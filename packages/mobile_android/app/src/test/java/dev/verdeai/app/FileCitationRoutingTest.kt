@@ -1,11 +1,17 @@
 package dev.verdeai.app
 
 import android.os.Looper
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
+import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import dev.verdeai.core.*
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -20,13 +26,16 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.ByteArrayOutputStream
+import java.security.MessageDigest
 import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * Unit + Fold-width Compose UI verification for cross-host file citation routing, access
- * boundaries, ambiguous-path host selection, and preview/download across README/manifest/DOCX/ZIP.
+ * boundaries, ambiguous-path selection, universal Edit (open -> edit -> save -> reopen,
+ * extensionless files, conflicts, unsaved changes, read-only & truncated guards), and
+ * README/manifest/DOCX/ZIP preview & download.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], qualifiers = "w882dp-h900dp")
@@ -41,8 +50,10 @@ class FileCitationRoutingTest {
         compose.waitForIdle()
     }
 
-    private fun pump() = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(20))
-    private fun await(condition: () -> Boolean) = compose.waitUntil(5_000) { pump(); condition() }
+    private fun pump() = shadowOf(Looper.getMainLooper()).idle()
+    private fun await(condition: () -> Boolean) = compose.waitUntil(10_000) { pump(); condition() }
+    private fun sha256(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
     private fun hostProjection(
         hostId: String,
@@ -51,7 +62,7 @@ class FileCitationRoutingTest {
         workspaces: List<Workspace>,
         authState: String = "paired",
         phase: String = "ready",
-        scopes: List<String> = listOf("chat:read", "repository:read"),
+        scopes: List<String> = listOf("chat:read", "repository:read", "chat:write"),
     ): DeviceProjection {
         val view = HostView(
             host_id = hostId,
@@ -63,7 +74,7 @@ class FileCitationRoutingTest {
             lifecycle = Lifecycle.foreground,
             auth_state = authState,
             sync_state = if (phase == "ready") "ready" else "loading",
-            capabilities = emptyList(),
+            capabilities = listOf("workspace.files.write.v1"),
             scopes = scopes,
             retry_at_ms = null,
             trust_proposal = null,
@@ -128,17 +139,49 @@ class FileCitationRoutingTest {
         }
     }
 
+    @Test fun resolveWorkspaceFileTargetHandlesHomeNestedExtraFoldersAndExtensionlessFiles() {
+        val slsWorkspaces = slsDevice.workspaces!!.items
+        assertEquals(
+            WorkspaceFileTarget("b9fb95249045d321", HOME_ROOT, "bi-platform/report-bundles/2026-fall/README.md"),
+            resolveWorkspaceFileTarget(
+                "/home/rtg/development/clients/mirage/bi-platform/report-bundles/2026-fall/README.md",
+                "b9fb95249045d321",
+                slsWorkspaces,
+            ),
+        )
+        // Extensionless and dotfile paths resolve cleanly under home root.
+        assertEquals(
+            WorkspaceFileTarget("b9fb95249045d321", HOME_ROOT, "Makefile"),
+            resolveWorkspaceFileTarget("/home/rtg/development/clients/mirage/Makefile", "b9fb95249045d321", slsWorkspaces),
+        )
+        assertEquals(
+            WorkspaceFileTarget("b9fb95249045d321", HOME_ROOT, ".env"),
+            resolveWorkspaceFileTarget("/home/rtg/development/clients/mirage/.env", "b9fb95249045d321", slsWorkspaces),
+        )
+        // Extra verde.toml explorer root resolves to its folder root id.
+        val extraRoots = listOf(
+            ExplorerRoot("home", "mirage", "/home/rtg/development/clients/mirage", true),
+            ExplorerRoot("shared-docs", "shared-docs", "/srv/shared-docs", false),
+        )
+        assertEquals(
+            WorkspaceFileTarget("b9fb95249045d321", "shared-docs", "notes/guide.md"),
+            resolveWorkspaceFileTarget("/srv/shared-docs/notes/guide.md", "b9fb95249045d321", slsWorkspaces, extraRoots),
+        )
+        // Out-of-workspace, sibling prefix, traversal, and root dir itself never return a target.
+        assertNull(resolveWorkspaceFileTarget("/home/rtg/development/clients/mirage-other/README.md", "b9fb95249045d321", slsWorkspaces))
+        assertNull(resolveWorkspaceFileTarget("/home/rtg/development/clients/mirage", "b9fb95249045d321", slsWorkspaces))
+        assertNull(resolveWorkspaceFileTarget("/etc/passwd", "b9fb95249045d321", slsWorkspaces))
+        assertNull(resolveWorkspaceFileTarget("/home/rtg/development/clients/mirage/../secret", "b9fb95249045d321", slsWorkspaces))
+    }
+
     @Test fun preservesAccessBoundariesScopesRevocationSiblingPrefixAndRelativePaths() {
         val base = "/home/rtg/development/clients/mirage/bi-platform/report-bundles/2026-fall/README.md"
 
-        // Sibling directory sharing a prefix must never match `/home/rtg/development/clients/mirage`.
         assertFalse(pathWithinRoot("/home/rtg/development/clients/mirage-other/README.md", "/home/rtg/development/clients/mirage"))
         assertEquals(
             FileCitationResolution.Direct("lightning", COMPANIONS_WORKSPACE_ID, null),
             resolveFileCitation(FileCitation("/home/rtg/development/clients/mirage-other/README.md"), "lightning", COMPANIONS_WORKSPACE_ID, listOf(lightningDevice, slsDevice)),
         )
-
-        // Out-of-workspace path and path traversal stay on origin (gateway rejects with No access / invalid_path).
         assertEquals(
             FileCitationResolution.Direct("lightning", COMPANIONS_WORKSPACE_ID, null),
             resolveFileCitation(FileCitation("/etc/passwd"), "lightning", COMPANIONS_WORKSPACE_ID, listOf(lightningDevice, slsDevice)),
@@ -147,32 +190,23 @@ class FileCitationRoutingTest {
             FileCitationResolution.Direct("lightning", COMPANIONS_WORKSPACE_ID, null),
             resolveFileCitation(FileCitation("/home/rtg/development/clients/mirage/../../.ssh/id_rsa"), "lightning", COMPANIONS_WORKSPACE_ID, listOf(lightningDevice, slsDevice)),
         )
-
-        // Relative paths never cross hosts.
         assertEquals(
             FileCitationResolution.Direct("lightning", COMPANIONS_WORKSPACE_ID, null),
             resolveFileCitation(FileCitation("README.md"), "lightning", COMPANIONS_WORKSPACE_ID, listOf(lightningDevice, slsDevice)),
         )
 
-        // Host lacking repository:read scope is never routed to.
-        val noRepoReadSls = hostProjection(
-            "sls", "SLS", "rt-sls", slsDevice.workspaces!!.items, scopes = listOf("chat:read"),
-        )
+        val noRepoReadSls = hostProjection("sls", "SLS", "rt-sls", slsDevice.workspaces!!.items, scopes = listOf("chat:read"))
         assertEquals(
             FileCitationResolution.Direct("lightning", COMPANIONS_WORKSPACE_ID, null),
             resolveFileCitation(FileCitation(base), "lightning", COMPANIONS_WORKSPACE_ID, listOf(lightningDevice, noRepoReadSls)),
         )
 
-        // Revoked / unpaired host is never routed to.
-        val revokedSls = hostProjection(
-            "sls", "SLS", "rt-sls", slsDevice.workspaces!!.items, authState = "revoked",
-        )
+        val revokedSls = hostProjection("sls", "SLS", "rt-sls", slsDevice.workspaces!!.items, authState = "revoked")
         assertEquals(
             FileCitationResolution.Direct("lightning", COMPANIONS_WORKSPACE_ID, null),
             resolveFileCitation(FileCitation(base), "lightning", COMPANIONS_WORKSPACE_ID, listOf(lightningDevice, revokedSls)),
         )
 
-        // Foreign-runtime or unavailable repository bindings are ignored (mirrors gateway served_files.zig).
         val foreignBindingHost = hostProjection(
             "other",
             "Other",
@@ -194,7 +228,6 @@ class FileCitationRoutingTest {
             resolveFileCitation(FileCitation(base), "lightning", COMPANIONS_WORKSPACE_ID, listOf(lightningDevice, foreignBindingHost)),
         )
 
-        // Nested workspaces on the same host pick the longest root without ambiguity.
         val nestedSls = hostProjection(
             "sls",
             "SLS",
@@ -220,17 +253,14 @@ class FileCitationRoutingTest {
         val sls = hostProjection("sls", "SLS", "rt-sls", listOf(ws("ws-sls", "mirage", "/home/shared/mirage")))
         val mac = hostProjection("mac", "Mac Studio", "rt-mac", listOf(ws("ws-mac", "mirage-mac", "/home/shared/mirage")))
 
-        // From Moss on Lightning, two matching paired hosts produce Ambiguous.
         val companionRes = resolveFileCitation(FileCitation(sharedPath), "lightning", COMPANIONS_WORKSPACE_ID, listOf(lightningDevice, sls, mac))
         assertTrue(companionRes is FileCitationResolution.Ambiguous)
         val candidates = (companionRes as FileCitationResolution.Ambiguous).candidates
         assertEquals(listOf("sls", "mac"), candidates.map { it.hostId })
 
-        // From inside SLS's own mirage workspace, the same path stays direct to SLS.
         val projectRes = resolveFileCitation(FileCitation(sharedPath), "sls", "ws-sls", listOf(lightningDevice, sls, mac))
         assertEquals(FileCitationResolution.Direct("sls", "ws-sls", null), projectRes)
 
-        // Dialog UI renders both matching devices and picks the selected host.
         var picked: FileCitationTarget? = null
         compose.setContent {
             VerdeTheme {
@@ -250,33 +280,35 @@ class FileCitationRoutingTest {
         assertEquals("ws-mac", picked?.workspaceId)
     }
 
-    @Test fun crossHostViewerPreviewsReadmeManifestDocxAndDownloadsDocxAnd25MbZipFromSlsWithoutTouchingLightning() {
-        val base = "/home/rtg/development/clients/mirage/bi-platform/report-bundles/2026-fall"
-        val readmePath = "$base/README.md"
-        val manifestPath = "$base/manifest.json"
-        val docxPath = "$base/Fall-2026-Report-Bundle-Guide.docx"
-        val zipPath = "$base/mirage_bundled_reports_fall_2026.zip"
-
+    private fun setupTwoHosts(
+        lightningFiles: MutableMap<String, MockFile> = ConcurrentHashMap(),
+        slsFiles: MutableMap<String, MockFile> = ConcurrentHashMap(),
+        slsCanEdit: Boolean = true,
+        lightningCanEdit: Boolean = true,
+    ): Pair<HostsModel, BrowseModel> {
         val sinks = ConcurrentHashMap<String, FileSink>()
         val lightningSink = FileSink().also { sinks["lightning"] = it }
         val slsSink = FileSink().also { sinks["sls"] = it }
-        val lightningCore = MockHostCore(SavedHost("lightning", "Lightning"), lightningSink, allowedRoot = "/home/volt")
-        val slsCore = MockHostCore(
-            SavedHost("sls", "SLS"),
-            slsSink,
-            allowedRoot = "/home/rtg/development/clients/mirage",
-            files = mapOf(
-                readmePath to MockFile("# Mirage Fall 2026\n\nAll 46 PDFs verified.".encodeToByteArray()),
-                manifestPath to MockFile("""{"territories":11,"pdfs":46}""".encodeToByteArray()),
-                docxPath to MockFile(
-                    bytes = "PK\u0003\u0004docx-original".encodeToByteArray(),
-                    previewBytes = "%PDF-1.4 fake-docx-preview".encodeToByteArray(),
-                ),
-                zipPath to MockFile(bytes = ByteArray(1024) { 0x5A }, reportedPreviewSize = 25_335_946L),
+        cores["lightning"] = MockHostCore(
+            saved = SavedHost("lightning", "Lightning"),
+            sink = lightningSink,
+            workspaceRoots = mapOf(
+                COMPANIONS_WORKSPACE_ID to "/home/volt/.local/share/verde/Native/companions",
+                "dd1e48af92e33f49" to "/home/volt/development/verde_workspace",
             ),
+            files = lightningFiles,
+            canEdit = lightningCanEdit,
         )
-        cores["lightning"] = lightningCore
-        cores["sls"] = slsCore
+        cores["sls"] = MockHostCore(
+            saved = SavedHost("sls", "SLS"),
+            sink = slsSink,
+            workspaceRoots = mapOf(
+                "b9fb95249045d321" to "/home/rtg/development/clients/mirage",
+                "baaa819e66d8f3be" to "/home/rtg/development/verde",
+            ),
+            files = slsFiles,
+            canEdit = slsCanEdit,
+        )
         store.values[HostsModel.CATALOG_KEY] = CoreJson.encodeToString(
             HostCatalog(listOf(SavedHost("lightning", "Lightning"), SavedHost("sls", "SLS")), "lightning"),
         )
@@ -296,57 +328,208 @@ class FileCitationRoutingTest {
             browse = provider[BrowseModel::class.java]
         }
         await { browse.state.value.hostId == "lightning" }
+        return hosts to browse
+    }
 
-        // 1. README.md routed from Lightning's Moss to SLS renders formatted markdown with "SLS" subtitle, never hitting Lightning.
+    @Test fun crossHostCitationOpenEditSaveReopenAndSameHostExtensionlessMakefileWorkEndToEnd() {
+        val readmePath = "/home/rtg/development/clients/mirage/bi-platform/report-bundles/2026-fall/README.md"
+        val makefilePath = "/home/volt/development/verde_workspace/Makefile"
+        val slsFiles = ConcurrentHashMap<String, MockFile>().apply {
+            put(readmePath, MockFile("# Mirage Fall 2026\n\nInitial guide.".encodeToByteArray()))
+        }
+        val lightningFiles = ConcurrentHashMap<String, MockFile>().apply {
+            put(makefilePath, MockFile("build:\n\tzig build\n".encodeToByteArray()))
+        }
+        val (hosts, browse) = setupTwoHosts(lightningFiles = lightningFiles, slsFiles = slsFiles)
+        val slsCore = cores["sls"]!!
+        val lightningCore = cores["lightning"]!!
+
+        var openRoute by mutableStateOf<Triple<String, String, String>?>(Triple("sls", "b9fb95249045d321", readmePath))
+        var viewerStore by mutableStateOf(ViewModelStore())
+
         compose.setContent {
             VerdeTheme {
-                FileRoute(
-                    hosts = hosts,
-                    browse = browse,
-                    workspaceId = "b9fb95249045d321",
-                    rawPath = readmePath,
-                    line = null,
-                    endLine = null,
-                    onCitation = {},
-                    onBack = {},
-                    hostId = "sls",
-                    devices = listOf(lightningDevice, slsDevice),
-                )
+                val active = openRoute
+                if (active != null) {
+                    val owner = object : ViewModelStoreOwner { override val viewModelStore = viewerStore }
+                    CompositionLocalProvider(LocalViewModelStoreOwner provides owner) {
+                        FileRoute(
+                            hosts = hosts,
+                            browse = browse,
+                            workspaceId = active.second,
+                            rawPath = active.third,
+                            line = null,
+                            endLine = null,
+                            onCitation = {},
+                            onBack = { openRoute = null },
+                            hostId = active.first,
+                            devices = listOf(lightningDevice, slsDevice),
+                        )
+                    }
+                }
             }
         }
-        await { compose.onAllNodesWithText("Mirage Fall 2026", substring = true).fetchSemanticsNodes().isNotEmpty() }
+
+        // 1. Cross-host README.md opens from SLS with visible Edit button; zero calls hit Lightning.
+        await { compose.onAllNodesWithText("Initial guide.", substring = true).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("README.md").assertIsDisplayed()
         compose.onNodeWithText("SLS").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Edit file").assertIsDisplayed()
+        assertEquals(0, lightningCore.workspaceReads.size)
         assertEquals(0, lightningCore.fileOpens.size)
-        assertEquals(listOf(readmePath to FileKind.file), slsCore.fileOpens.map { it.path to it.kind })
 
-        // 2. manifest.json previews JSON directly from SLS.
-        val manifestModel = FileViewerModel(hosts, "sls", manifestPath, decoders = TestDecoders)
-        await { manifestModel.state.value.content is FileContent.Text }
-        val manifestContent = manifestModel.state.value.content as FileContent.Text
-        assertTrue(manifestContent.text.contains("\"pdfs\":46"))
+        // 2. Tap Edit -> dirty cancel asks before discarding -> Keep editing -> Save writes to SLS.
+        compose.onNodeWithContentDescription("Edit file").performClick()
+        await { compose.onAllNodesWithTag(FILE_EDITOR_TAG).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("SLS · Editing").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Save file").assertIsNotEnabled()
+        compose.onNodeWithTag(FILE_EDITOR_TAG).performTextReplacement("# Mirage Fall 2026\n\nUpdated guide from Fold.")
+        compose.onNodeWithContentDescription("Save file").assertIsEnabled()
 
-        // 3. Fall-2026-Report-Bundle-Guide.docx previews via FileKind.preview (PDF) and downloads original bytes via FileKind.download.
-        val docxModel = FileViewerModel(hosts, "sls", docxPath, decoders = TestDecoders)
+        // Cancel with unsaved edits prompts before discarding; Keep editing preserves draft.
+        compose.onNodeWithContentDescription("Cancel editing").performClick()
+        compose.onNodeWithText("Discard your changes?").assertIsDisplayed()
+        compose.onNodeWithText("Keep editing").performClick()
+        compose.onNodeWithTag(FILE_EDITOR_TAG).assertIsDisplayed()
+
+        // Save persists to SLS with exact workspace/root/relative path and initial SHA-256.
+        compose.onNodeWithContentDescription("Save file").performClick()
+        await {
+            compose.onAllNodesWithTag(FILE_EDITOR_TAG).fetchSemanticsNodes().isEmpty() &&
+                compose.onAllNodesWithText("Updated guide from Fold.", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        assertEquals(1, slsCore.workspaceSaves.size)
+        assertEquals("b9fb95249045d321", slsCore.workspaceSaves[0].workspace_id)
+        assertEquals(HOME_ROOT, slsCore.workspaceSaves[0].root)
+        assertEquals("bi-platform/report-bundles/2026-fall/README.md", slsCore.workspaceSaves[0].path)
+        assertEquals(0, lightningCore.workspaceSaves.size)
+
+        // 3. Reopen the same cross-host file -> reads updated content from SLS and still offers Edit.
+        compose.runOnUiThread { viewerStore.clear(); viewerStore = ViewModelStore() }
+        await { compose.onAllNodesWithText("Updated guide from Fold.", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithContentDescription("Edit file").assertIsDisplayed()
+
+        // 4. Concurrent edit conflict on SLS -> prompts Reload / Overwrite / Keep Editing -> Overwrite persists.
+        compose.onNodeWithContentDescription("Edit file").performClick()
+        await { compose.onAllNodesWithTag(FILE_EDITOR_TAG).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag(FILE_EDITOR_TAG).performTextReplacement("# Mirage Fall 2026\n\nResolved conflict edit.")
+        // Simulate another editor modifying the file on SLS concurrently.
+        slsFiles[readmePath] = MockFile("# Mirage Fall 2026\n\nExternal edit on SLS.".encodeToByteArray())
+        compose.onNodeWithContentDescription("Save file").performClick()
+        await { compose.onAllNodesWithText("This file changed on the computer").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Overwrite").performClick()
+        await {
+            compose.onAllNodesWithTag(FILE_EDITOR_TAG).fetchSemanticsNodes().isEmpty() &&
+                compose.onAllNodesWithText("Resolved conflict edit.", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        assertEquals("# Mirage Fall 2026\n\nResolved conflict edit.", slsFiles[readmePath]!!.bytes.decodeToString())
+
+        // 5. Same-host extensionless Makefile opens, edits, saves, and reopens cleanly on Lightning.
+        compose.runOnUiThread {
+            viewerStore.clear()
+            viewerStore = ViewModelStore()
+            openRoute = Triple("lightning", "dd1e48af92e33f49", makefilePath)
+        }
+        await { compose.onAllNodesWithText("zig build", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithContentDescription("Edit file").assertIsDisplayed().performClick()
+        await { compose.onAllNodesWithTag(FILE_EDITOR_TAG).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag(FILE_EDITOR_TAG).performTextReplacement("build:\n\tzig build --release=safe\n")
+        compose.onNodeWithContentDescription("Save file").performClick()
+        await {
+            compose.onAllNodesWithTag(FILE_EDITOR_TAG).fetchSemanticsNodes().isEmpty() &&
+                compose.onAllNodesWithText("zig build --release=safe", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        assertEquals(1, lightningCore.workspaceSaves.size)
+        assertEquals("Makefile", lightningCore.workspaceSaves[0].path)
+        assertEquals("build:\n\tzig build --release=safe\n", lightningFiles[makefilePath]!!.bytes.decodeToString())
+    }
+
+    @Test fun readOnlyTruncatedAndNonTextFilesNeverOfferEditWhilePreviewAndDownloadStillWork() {
+        val base = "/home/rtg/development/clients/mirage/bi-platform/report-bundles/2026-fall"
+        val readmePath = "$base/README.md"
+        val manifestPath = "$base/manifest.json"
+        val bigLogPath = "$base/huge.log"
+        val docxPath = "$base/Fall-2026-Report-Bundle-Guide.docx"
+        val zipPath = "$base/mirage_bundled_reports_fall_2026.zip"
+
+        val slsFiles = ConcurrentHashMap<String, MockFile>().apply {
+            put(readmePath, MockFile("# Read only guide\n\nBody.".encodeToByteArray()))
+            put(manifestPath, MockFile("""{"territories":11,"pdfs":46}""".encodeToByteArray()))
+            put(bigLogPath, MockFile("first lines\n".encodeToByteArray(), truncated = true, totalSize = 900_000L))
+            put(docxPath, MockFile("PK\u0003\u0004docx-original".encodeToByteArray(), previewBytes = "%PDF-1.4 fake-docx-preview".encodeToByteArray(), kind = "external"))
+            put(zipPath, MockFile(ByteArray(1024) { 0x5A }, reportedPreviewSize = 25_335_946L, totalSize = 25_335_946L, kind = "external"))
+        }
+        val (hosts, browse) = setupTwoHosts(slsFiles = slsFiles, slsCanEdit = false)
+        val slsCore = cores["sls"]!!
+
+        // 1. Read-only device (can_edit = false): README.md renders, Edit is hidden.
+        var activePath by mutableStateOf(readmePath)
+        var viewerStore by mutableStateOf(ViewModelStore())
+        compose.setContent {
+            VerdeTheme {
+                val owner = object : ViewModelStoreOwner { override val viewModelStore = viewerStore }
+                CompositionLocalProvider(LocalViewModelStoreOwner provides owner) {
+                    FileRoute(
+                        hosts = hosts,
+                        browse = browse,
+                        workspaceId = "b9fb95249045d321",
+                        rawPath = activePath,
+                        line = null,
+                        endLine = null,
+                        onCitation = {},
+                        onBack = {},
+                        hostId = "sls",
+                        devices = listOf(lightningDevice, slsDevice),
+                    )
+                }
+            }
+        }
+        await { compose.onAllNodesWithText("Read only guide", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        compose.onAllNodesWithContentDescription("Edit file").assertCountEquals(0)
+
+        // 2. Truncated file (> 512 KiB): shows partial banner and hides Edit even when host permits writes.
+        slsCore.canEdit = true
+        compose.runOnUiThread { viewerStore.clear(); viewerStore = ViewModelStore(); activePath = bigLogPath }
+        await { compose.onAllNodesWithText("first lines", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Showing the first", substring = true).assertIsDisplayed()
+        compose.onAllNodesWithContentDescription("Edit file").assertCountEquals(0)
+
+        // 3. manifest.json with write permission shows Edit and previews JSON.
+        compose.runOnUiThread { viewerStore.clear(); viewerStore = ViewModelStore(); activePath = manifestPath }
+        await { compose.onAllNodesWithText("\"pdfs\":46", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithContentDescription("Edit file").assertIsDisplayed()
+
+        // 4. DOCX previews as PDF (via /api/preview fallback when workspace.files.read returns external), downloads original .docx, and never offers text Edit.
+        val docxModel = FileViewerModel(
+            hosts, "sls", docxPath, decoders = TestDecoders,
+            reader = { host -> readWorkspaceFile(host, "b9fb95249045d321", HOME_ROOT, "bi-platform/report-bundles/2026-fall/Fall-2026-Report-Bundle-Guide.docx") },
+            saver = { host, save -> saveWorkspaceFile(host, "b9fb95249045d321", HOME_ROOT, "bi-platform/report-bundles/2026-fall/Fall-2026-Report-Bundle-Guide.docx", save) },
+        )
         await { docxModel.state.value.content is FileContent.Pdf }
+        assertFalse(docxModel.canEdit())
         val downloadedDocx = ByteArrayOutputStream()
         docxModel.save(write = { it.copyTo(downloadedDocx) }, discard = {})
         await { docxModel.download.value == DownloadStatus.Saved }
         assertEquals("PK\u0003\u0004docx-original", downloadedDocx.toString(Charsets.UTF_8.name()))
 
-        // 4. 25.3 MB ZIP fails preview immediately with TooLarge (authorized & existing on SLS), then downloads cleanly via FileKind.download.
-        val zipModel = FileViewerModel(hosts, "sls", zipPath, decoders = TestDecoders)
-        await { zipModel.state.value.problem == FileProblem.TooLarge }
+        // 5. 25.3 MB ZIP shows Unsupported (no text Edit) and streams cleanly on Download.
+        val zipModel = FileViewerModel(
+            hosts, "sls", zipPath, decoders = TestDecoders,
+            reader = { host -> readWorkspaceFile(host, "b9fb95249045d321", HOME_ROOT, "bi-platform/report-bundles/2026-fall/mirage_bundled_reports_fall_2026.zip") },
+            saver = { host, save -> saveWorkspaceFile(host, "b9fb95249045d321", HOME_ROOT, "bi-platform/report-bundles/2026-fall/mirage_bundled_reports_fall_2026.zip", save) },
+        )
+        await { zipModel.state.value.content is FileContent.Unsupported }
+        assertFalse(zipModel.canEdit())
         val downloadedZip = ByteArrayOutputStream()
         zipModel.save(write = { it.copyTo(downloadedZip) }, discard = {})
         await { zipModel.download.value == DownloadStatus.Saved }
         assertEquals(1024, downloadedZip.size())
         assertTrue(slsCore.fileOpens.any { it.path == zipPath && it.kind == FileKind.download })
 
-        // 5. Unauthorized path falls back to Lightning and displays Forbidden ("No access").
+        // 6. Unauthorized path stays on Lightning and returns Forbidden ("No access") without Edit.
         val forbiddenModel = FileViewerModel(hosts, "lightning", "/etc/passwd", decoders = TestDecoders)
         await { forbiddenModel.state.value.problem == FileProblem.Forbidden }
-        assertEquals(listOf("/etc/passwd"), lightningCore.fileOpens.map { it.path })
+        assertFalse(forbiddenModel.canEdit())
     }
 
     private class MemoryStore : SecureStore {
@@ -360,6 +543,9 @@ class FileCitationRoutingTest {
         val bytes: ByteArray,
         val previewBytes: ByteArray? = null,
         val reportedPreviewSize: Long? = null,
+        val truncated: Boolean = false,
+        val totalSize: Long? = null,
+        val kind: String? = null,
     )
 
     private object TestDecoders : FileDecoders {
@@ -372,41 +558,116 @@ class FileCitationRoutingTest {
         }
     }
 
-    private class MockHostCore(
+    private inner class MockHostCore(
         private val saved: SavedHost,
         private val sink: FileSink,
-        private val allowedRoot: String,
-        private val files: Map<String, MockFile> = emptyMap(),
+        private val workspaceRoots: Map<String, String>,
+        private val files: MutableMap<String, MockFile> = ConcurrentHashMap(),
+        @Volatile var canEdit: Boolean = true,
     ) : CoreBridge {
         val fileOpens = CopyOnWriteArrayList<EventFileOpen>()
+        val workspaceReads = CopyOnWriteArrayList<EventWorkspaceFileRead>()
+        val workspaceSaves = CopyOnWriteArrayList<EventWorkspaceFileSave>()
         private val operations = ConcurrentHashMap<String, Operation>()
+        @Volatile private var lastReadView: ExplorerFileView? = null
+        @Volatile private var lastSaveView: ExplorerSaveView? = null
         private var seq = 0
         private val row = HostView(
             saved.id, saved.label, "https://${saved.id}.example", "rt-${saved.id}", null, "ready",
-            Lifecycle.foreground, "paired", "ready", emptyList(), listOf("chat:read", "repository:read"),
+            Lifecycle.foreground, "paired", "ready", listOf("workspace.files.write.v1"), listOf("chat:read", "repository:read", "chat:write"),
             null, null, false, null,
         )
 
         override fun create(config: ByteArray) = 1L
 
+        private fun resolveWsAbs(wsId: String, root: String, relPath: String): String? {
+            if (root != HOME_ROOT) return null
+            val base = workspaceRoots[wsId] ?: return null
+            return base.trimEnd('/') + "/" + relPath
+        }
+
         override fun handle(host: Long, event: ByteArray): ByteArray {
             val decoded = CoreJson.decodeFromString<Event>(event.decodeToString())
-            if (decoded is EventFileOpen) {
-                fileOpens += decoded
-                val file = files[decoded.path]
-                operations[decoded.intent_id] = when {
-                    !pathWithinRoot(decoded.path, allowedRoot) ->
-                        Operation(decoded.intent_id, "failed", LocalError("file", "forbidden", "This file is outside the host's workspaces."))
-                    file == null ->
-                        Operation(decoded.intent_id, "failed", LocalError("file", "not_found", "File not found."))
-                    decoded.kind != FileKind.download && (file.reportedPreviewSize ?: file.bytes.size.toLong()) > decoded.max_bytes.toLong() ->
-                        Operation(decoded.intent_id, "failed", LocalError("file", "too_large", "Too large to preview."))
-                    else -> {
-                        val payload = if (decoded.kind == FileKind.preview) (file.previewBytes ?: file.bytes) else file.bytes
-                        sink.put(decoded.intent_id, FileBody(payload, null))
-                        Operation(decoded.intent_id, "succeeded", null)
+            when (decoded) {
+                is EventFileOpen -> {
+                    fileOpens += decoded
+                    val allowed = workspaceRoots.values.any { pathWithinRoot(decoded.path, it) }
+                    val file = files[decoded.path]
+                    operations[decoded.intent_id] = when {
+                        !allowed -> Operation(decoded.intent_id, "failed", LocalError("file", "forbidden", "This file is outside the host's workspaces."))
+                        file == null -> Operation(decoded.intent_id, "failed", LocalError("file", "not_found", "File not found."))
+                        decoded.kind != FileKind.download && (file.reportedPreviewSize ?: file.bytes.size.toLong()) > decoded.max_bytes.toLong() ->
+                            Operation(decoded.intent_id, "failed", LocalError("file", "too_large", "Too large to preview."))
+                        else -> {
+                            val payload = if (decoded.kind == FileKind.preview) (file.previewBytes ?: file.bytes) else file.bytes
+                            sink.put(decoded.intent_id, FileBody(payload, null))
+                            Operation(decoded.intent_id, "succeeded", null)
+                        }
                     }
                 }
+                is EventWorkspaceFileRead -> {
+                    workspaceReads += decoded
+                    val abs = resolveWsAbs(decoded.workspace_id, decoded.root, decoded.path)
+                    val file = abs?.let { files[it] }
+                    if (abs == null) {
+                        operations[decoded.intent_id] = Operation(decoded.intent_id, "failed", LocalError("explorer", "resource_not_found", "Workspace not found."))
+                    } else if (file == null) {
+                        operations[decoded.intent_id] = Operation(decoded.intent_id, "failed", LocalError("explorer", "not_found", "File not found."))
+                    } else {
+                        val kind = file.kind ?: if (fileExtension(decoded.path) in setOf("md", "markdown")) "markdown" else "text"
+                        val text = if (kind == "external" || kind == "binary") "" else file.bytes.decodeToString()
+                        val size = (file.totalSize ?: file.bytes.size.toLong()).toULong()
+                        val hash = if (!file.truncated && (kind == "text" || kind == "markdown")) sha256(file.bytes) else null
+                        val editable = canEdit && !file.truncated && hash != null
+                        lastReadView = ExplorerFileView(
+                            workspace_id = decoded.workspace_id,
+                            root = decoded.root,
+                            path = decoded.path,
+                            supported = true,
+                            loading = false,
+                            result = ExplorerReadResult(
+                                root = decoded.root,
+                                path = decoded.path,
+                                size = size,
+                                kind = kind,
+                                encoding = if (kind == "external" || kind == "binary") "none" else "utf8",
+                                content = text,
+                                truncated = file.truncated,
+                                sha256 = hash,
+                            ),
+                            can_edit = editable,
+                            error = null,
+                        )
+                        operations[decoded.intent_id] = Operation(decoded.intent_id, "succeeded", null)
+                    }
+                }
+                is EventWorkspacePreviewClose -> {
+                    operations[decoded.intent_id] = Operation(decoded.intent_id, "succeeded", null)
+                }
+                is EventWorkspaceFileSave -> {
+                    workspaceSaves += decoded
+                    val abs = resolveWsAbs(decoded.workspace_id, decoded.root, decoded.path)
+                    val existing = abs?.let { files[it] }
+                    when {
+                        !canEdit -> operations[decoded.intent_id] = Operation(decoded.intent_id, "failed", LocalError("explorer", "scope_denied", "No write access."))
+                        abs == null || existing == null -> operations[decoded.intent_id] = Operation(decoded.intent_id, "failed", LocalError("explorer", "not_found", "File not found."))
+                        !decoded.overwrite && decoded.base_sha256 != sha256(existing.bytes) ->
+                            operations[decoded.intent_id] = Operation(decoded.intent_id, "failed", LocalError("explorer", "conflict", "Changed on host."))
+                        else -> {
+                            val nextBytes = decoded.content.encodeToByteArray()
+                            val nextHash = sha256(nextBytes)
+                            files[abs] = existing.copy(bytes = nextBytes, truncated = false, totalSize = nextBytes.size.toLong())
+                            lastSaveView = ExplorerSaveView(
+                                workspace_id = decoded.workspace_id,
+                                root = decoded.root,
+                                path = decoded.path,
+                                result = ExplorerWriteResult(decoded.root, decoded.path, nextBytes.size.toULong(), nextHash),
+                            )
+                            operations[decoded.intent_id] = Operation(decoded.intent_id, "succeeded", null)
+                        }
+                    }
+                }
+                else -> Unit
             }
             val effects = listOf<Effect>(EffectStateChanged("s${seq++}", "1", "1", listOf("hosts", "operations")))
             return CoreJson.encodeToString(EffectBatch(1, "1", effects)).encodeToByteArray()
@@ -415,6 +676,8 @@ class FileCitationRoutingTest {
         override fun query(host: Long, selector: String): ByteArray = when {
             selector == "hosts" -> CoreJson.encodeToString(HostsQuery(1, "1", HostsView(listOf(row), emptyList()), null))
             selector == "operations" -> CoreJson.encodeToString(OperationsQuery(1, "1", OperationsView(operations.values.toList()), null))
+            selector == "workspace_file" -> CoreJson.encodeToString(ExplorerFileQuery(1, "1", lastReadView, null))
+            selector == "workspace_file_save" -> CoreJson.encodeToString(ExplorerSaveQuery(1, "1", lastSaveView, null))
             selector.startsWith("{") -> {
                 val q = CoreJson.parseToJsonElement(selector).jsonObject
                 if ((q["utility"] as JsonPrimitive).content == "markdown") {

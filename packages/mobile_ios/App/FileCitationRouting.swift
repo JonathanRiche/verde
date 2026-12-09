@@ -37,6 +37,51 @@ struct AmbiguousFileChoice: Identifiable {
     let candidates: [FileCitationTarget]
 }
 
+/// Resolves an absolute host file `absPath` to its `(workspaceID, root, relativePath)` editable
+/// target on the owning host so citations, patches, and nested markdown links reuse the same
+/// `workspace.files.read` / `workspace.files.write` editor pipeline as the Files tab.
+///
+/// Matches strictly beneath a workspace's `path` (`root = "home"`) or loaded `explorerRoots`
+/// (`verde.toml` folders), preferring the longest matching root (breaking ties in favor of
+/// `preferredWorkspaceID`). Returns nil when the file lies outside known editable roots.
+func resolveWorkspaceFileTarget(
+    absPath: String?,
+    preferredWorkspaceID: String,
+    workspaces: [Workspace],
+    explorerRoots: [ExplorerRoot] = []
+) -> FileEditTarget? {
+    guard let absPath, let normPath = normalizeAbsolutePath(absPath) else { return nil }
+    var bestLen = -1
+    var bestPreferred = false
+    var best: FileEditTarget?
+
+    func consider(workspaceID: String, rootID: String, rootPath: String) {
+        guard let normRoot = normalizeAbsolutePath(rootPath),
+              pathWithinRoot(normPath, root: normRoot),
+              normPath != normRoot else { return }
+        let prefix = normRoot == "/" ? "/" : normRoot + "/"
+        guard normPath.hasPrefix(prefix) else { return }
+        let rel = String(normPath.dropFirst(prefix.count))
+        guard !rel.isEmpty else { return }
+        let preferred = workspaceID == preferredWorkspaceID
+        if normRoot.count > bestLen || (normRoot.count == bestLen && preferred && !bestPreferred) {
+            bestLen = normRoot.count
+            bestPreferred = preferred
+            best = FileEditTarget(workspaceID: workspaceID, root: rootID, path: rel)
+        }
+    }
+
+    if !preferredWorkspaceID.isEmpty {
+        for root in explorerRoots {
+            consider(workspaceID: preferredWorkspaceID, rootID: root.id, rootPath: root.path)
+        }
+    }
+    for ws in workspaces {
+        consider(workspaceID: ws.workspace_id, rootID: homeRoot, rootPath: ws.path)
+    }
+    return best
+}
+
 /// Lexical path-boundary check mirroring gateway `served_files.pathWithinRoot` and desktop `locate`:
 /// `/w/mirage` contains `/w/mirage` and `/w/mirage/a`, never `/w/mirage-other/a`.
 func pathWithinRoot(_ absPath: String, root: String) -> Bool {

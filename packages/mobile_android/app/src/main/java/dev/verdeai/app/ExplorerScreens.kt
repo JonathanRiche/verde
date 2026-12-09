@@ -562,8 +562,9 @@ internal fun SelectableFileRoute(
     val workspace = device?.workspaces?.items?.find { it.workspace_id == workspaceId }
         ?: browseState.workspaces?.items?.takeIf { browseState.hostId == resolvedHostId }?.find { it.workspace_id == workspaceId }
     val resolved = remember(rawPath, workspace?.path) { resolveFilePath(rawPath, workspace?.path) }
+    val explorerState by model.state.collectAsState()
     SelectionScope(model, resolvedHostId, resolved, workspace, onOpenThread) {
-        FileRoute(hosts, browse, workspaceId, rawPath, line, endLine, onCitation, onBack, hostId = resolvedHostId, devices = devices)
+        FileRoute(hosts, browse, workspaceId, rawPath, line, endLine, onCitation, onBack, hostId = resolvedHostId, devices = devices, explorerRoots = explorerState.files?.roots.orEmpty())
     }
 }
 

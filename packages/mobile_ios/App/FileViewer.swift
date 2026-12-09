@@ -458,20 +458,40 @@ struct FileViewer: View {
     @State private var linkedFile: ViewerRequest?
     @State private var ambiguousLink: AmbiguousFileChoice?
     private var path: String? { resolveFilePath(citation.path, root: browse.state.workspaces?.items.first { $0.workspace_id == workspaceID }?.path) }
+    private var resolvedEditTarget: FileEditTarget? {
+        if let editTarget { return editTarget }
+        return resolveWorkspaceFileTarget(
+            absPath: path,
+            preferredWorkspaceID: workspaceID,
+            workspaces: browse.state.workspaces?.items ?? []
+        )
+    }
+    private var loadTaskID: String {
+        let t = resolvedEditTarget
+        return "\(attempt)|\(t?.workspaceID ?? "")|\(t?.root ?? "")|\(t?.path ?? "")"
+    }
     var body: some View {
         Group {
             if embedded { page } else { NavigationStack { page } }
         }
         .tint(VerdeTheme.accent).foregroundStyle(VerdeTheme.text).font(VerdeTheme.ui())
-        .task(id: attempt) {
-            if editor == nil, let editTarget { editor = FileEditor(browse: browse, target: editTarget) }
+        .task(id: loadTaskID) {
+            let activeTarget = resolvedEditTarget
+            if let activeTarget, editor?.target != activeTarget, editor?.editing != true {
+                editor = FileEditor(browse: browse, target: activeTarget)
+            }
             source = citation.line != nil
             if !htmlChoiceLoaded { htmlPreview = ViewerPreferences.htmlPreview; htmlChoiceLoaded = true }
             guard path != nil || reader != nil, let session = browse.session else { model.problem = .unresolved; return }
             await session.start()
             guard let host = session.host else { self.host = nil; model.problem = .unavailable; return }
             self.host = host
-            await model.load(host: host, path: path ?? citation.path, reader: reader)
+            let activeReader: ((CoreHost) async throws -> WorkspaceReadOutcome?)? = reader ?? activeTarget.map { target in
+                { host in
+                    try await host.readWorkspaceFile(workspaceID: target.workspaceID, root: target.root, path: target.path, limit: ViewerKind.of(target.path).limit)
+                }
+            }
+            await model.load(host: host, path: path ?? citation.path, reader: activeReader)
         }
         .onChange(of: browse.hostID) { dismiss(); model.clear(); host = nil; download?.cancel() }
         .onChange(of: browse.state.host?.auth_state) { _, state in if state != "paired" { dismiss(); model.clear(); host = nil; download?.cancel() } }
@@ -601,6 +621,14 @@ struct FileViewer: View {
                 .keyboardShortcut(.cancelAction)
                 .accessibilityLabel("Cancel editing")
                 .accessibilityIdentifier("file-edit-cancel")
+        }
+        if let hostLabel, !hostLabel.isEmpty {
+            ToolbarItem(placement: .principal) {
+                VStack(spacing: 0) {
+                    Text((citation.path as NSString).lastPathComponent).font(VerdeTheme.ui(15, bold: true)).lineLimit(1)
+                    Text("\(hostLabel) · Editing").font(VerdeTheme.ui(12)).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
         }
         ToolbarItem(placement: .confirmationAction) {
             Button { saveEdit(overwrite: false) } label: {

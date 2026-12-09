@@ -14,8 +14,60 @@ import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import dev.verdeai.core.ExplorerRoot
 import dev.verdeai.core.FileCitation
 import dev.verdeai.core.Workspace
+
+/** Root-relative target inside a workspace for `workspace.files.read` / `workspace.files.write`. */
+internal data class WorkspaceFileTarget(
+    val workspaceId: String,
+    val root: String,
+    val path: String,
+)
+
+/**
+ * Resolves an absolute host file [absPath] to its `(workspaceId, root, relativePath)` editable
+ * target on the owning host so citations, patches, and nested markdown links reuse the same
+ * `workspace.files.read` / `workspace.files.write` editor pipeline as the Files tab.
+ *
+ * Matches strictly beneath a workspace's `path` (`root = "home"`) or loaded [explorerRoots]
+ * (`verde.toml` folders), preferring the longest matching root (breaking ties in favor of
+ * [preferredWorkspaceId]). Returns null when the file lies outside known editable roots.
+ */
+internal fun resolveWorkspaceFileTarget(
+    absPath: String?,
+    preferredWorkspaceId: String,
+    workspaces: List<Workspace>,
+    explorerRoots: List<ExplorerRoot> = emptyList(),
+): WorkspaceFileTarget? {
+    val normPath = absPath?.let(::normalizeAbsolutePath) ?: return null
+    var bestLen = -1
+    var bestPreferred = false
+    var best: WorkspaceFileTarget? = null
+
+    fun consider(wsId: String, rootId: String, rootPath: String) {
+        val normRoot = normalizeAbsolutePath(rootPath) ?: return
+        if (!pathWithinRoot(normPath, normRoot) || normPath == normRoot) return
+        val rel = if (normRoot == "/") normPath.removePrefix("/") else normPath.removePrefix("$normRoot/")
+        if (rel.isEmpty()) return
+        val preferred = wsId == preferredWorkspaceId
+        if (normRoot.length > bestLen || (normRoot.length == bestLen && preferred && !bestPreferred)) {
+            bestLen = normRoot.length
+            bestPreferred = preferred
+            best = WorkspaceFileTarget(wsId, rootId, rel)
+        }
+    }
+
+    if (preferredWorkspaceId.isNotEmpty()) {
+        for (root in explorerRoots) {
+            consider(preferredWorkspaceId, root.id, root.path)
+        }
+    }
+    for (ws in workspaces) {
+        consider(ws.workspace_id, HOME_ROOT, ws.path)
+    }
+    return best
+}
 
 /** One authorized `(host, workspace)` candidate whose shared root contains an absolute file path. */
 internal data class FileCitationTarget(

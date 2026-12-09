@@ -63,6 +63,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import dev.verdeai.core.ExplorerRoot
 import dev.verdeai.core.FileCitation
 
 internal object ViewerPreferences {
@@ -101,6 +102,7 @@ internal fun FileRoute(
     onBack: () -> Unit,
     hostId: String? = null,
     devices: List<DeviceProjection> = emptyList(),
+    explorerRoots: List<ExplorerRoot> = emptyList(),
 ) {
     val browseState by browse.state.collectAsState()
     val targetHostId = remember(hostId) { hostId?.takeIf { it.isNotEmpty() } ?: browse.state.value.hostId }
@@ -114,8 +116,23 @@ internal fun FileRoute(
         return
     }
     val resolved = remember(rawPath, root) { resolveFilePath(rawPath, root) }
-    val model: FileViewerModel = viewModel(key = "file:$targetHostId:${resolved ?: rawPath}",
-        factory = viewModelFactory { initializer { FileViewerModel(hosts, targetHostId, resolved, previewRoot = root) } })
+    val editTarget = remember(resolved, workspaceId, workspaces?.items, explorerRoots) {
+        resolveWorkspaceFileTarget(resolved, workspaceId, workspaces?.items.orEmpty(), explorerRoots)
+    }
+    val modelKey = "file:$targetHostId:${resolved ?: rawPath}:${editTarget?.workspaceId.orEmpty()}:${editTarget?.root.orEmpty()}:${editTarget?.path.orEmpty()}"
+    val model: FileViewerModel = viewModel(key = modelKey,
+        factory = viewModelFactory {
+            initializer {
+                FileViewerModel(
+                    hosts = hosts,
+                    hostId = targetHostId,
+                    path = resolved,
+                    reader = editTarget?.let { t -> { host -> readWorkspaceFile(host, t.workspaceId, t.root, t.path) } },
+                    previewRoot = root,
+                    saver = editTarget?.let { t -> { host, save -> saveWorkspaceFile(host, t.workspaceId, t.root, t.path, save) } },
+                )
+            }
+        })
     val crossHostLabel = device?.label?.takeIf { targetHostId != null && targetHostId != browseState.hostId }
     // Relative citations inside a viewed markdown file resolve against the same workspace and host.
     FileViewerScreen(model, LineTarget.of(line, endLine), onCitation, onBack, title = basename(rawPath), hostLabel = crossHostLabel)
@@ -175,7 +192,8 @@ internal fun FileViewerScreen(
         }
     }
     val buttonModifier = Modifier.heightIn(min = 48.dp).pointerHoverIcon(PointerIcon.Hand)
-    FileScaffold(title, if (editing) "Editing" else subtitle, back, modifier = editKeys, actions = {
+    val editingSubtitle = listOfNotNull(hostLabel, "Editing").joinToString(" · ")
+    FileScaffold(title, if (editing) editingSubtitle else subtitle, back, modifier = editKeys, actions = {
         if (editing) {
             TextButton(onClick = cancelEdit, enabled = !saveBusy, modifier = buttonModifier.named("Cancel editing")) { Text("Cancel") }
             if (saveBusy) CircularProgressIndicator(Modifier.padding(12.dp).size(24.dp).testTag(FILE_EDIT_SAVING_TAG).named("Saving"), strokeWidth = 2.dp)

@@ -164,20 +164,24 @@ internal fun readOutcome(view: ExplorerFileView): Any? {
     }
 }
 
+private class ReadBox(val value: Any?)
+
 /**
  * Reads one workspace file through the core (`workspace.files.read`), then closes the preview so
- * the body isn't held in core state. Returns what [readOutcome] does; a timeout is retryable.
+ * the body isn't held in core state. Returns what [readOutcome] does (including `null` when the
+ * viewer must fall back to `/api/file` or `/api/preview`, e.g. PDF/Office/older hosts); a timeout
+ * is retryable.
  */
 internal suspend fun readWorkspaceFile(host: CoreHost, workspaceId: String, root: String, path: String, waitMs: Long = READ_WAIT_MS): Any? {
     val intent = UUID.randomUUID().toString()
     return try {
-        withTimeoutOrNull(waitMs) {
+        (withTimeoutOrNull(waitMs) {
             host.send { n, w -> EventWorkspaceFileRead(now_ms = n, wall_time_ms = w, intent_id = intent, workspace_id = workspaceId, root = root, path = path) }
             val op = host.operations.map { q -> q?.data?.items?.find { it.intent_id == intent } }.first { it != null && it.state != "pending" }!!
-            if (op.state != "succeeded") return@withTimeoutOrNull readFailure(op.error?.code, op.error?.retryable == true)
+            if (op.state != "succeeded") return@withTimeoutOrNull ReadBox(readFailure(op.error?.code, op.error?.retryable == true))
             val view = CoreJson.decodeFromJsonElement<ExplorerFileQuery>(host.query("workspace_file")).data
-            if (view == null || view.root != root || view.path != path) readProblem(FileProblem.Failed, retryable = true) else readOutcome(view)
-        } ?: readProblem(FileProblem.Timeout, retryable = true)
+            ReadBox(if (view == null || view.root != root || view.path != path) readProblem(FileProblem.Failed, retryable = true) else readOutcome(view))
+        } ?: ReadBox(readProblem(FileProblem.Timeout, retryable = true))).value
     } finally {
         withContext(NonCancellable) {
             try { host.send { n, w -> EventWorkspacePreviewClose(now_ms = n, wall_time_ms = w, intent_id = UUID.randomUUID().toString(), workspace_id = workspaceId) } }
