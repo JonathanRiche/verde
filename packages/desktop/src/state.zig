@@ -5469,8 +5469,8 @@ pub const AppState = struct {
             .sidebar_notice_storage = std.mem.zeroes([256:0]u8),
             .import_thread_id_storage = std.mem.zeroes([256:0]u8),
             .import_notice_storage = std.mem.zeroes([256:0]u8),
-            .sidebar_collapsed = false,
-            .sidebar_hidden = false,
+            .sidebar_collapsed = true,
+            .sidebar_hidden = true,
             .sidebar_hover_revealed = false,
             .alt_shortcut_hints_visible = false,
             .ctrl_shortcut_hints_visible = false,
@@ -14737,9 +14737,9 @@ pub const AppState = struct {
     fn companionAttentionForLink(status: linked_chats_controller.Status) companion_controller.Attention {
         return switch (status) {
             .waiting_approval => .approval,
-            .blocked => .blocked,
+            .blocked, .lost, .unreachable_state => .blocked,
             .running => .running,
-            .failed, .aborted, .interrupted => .failed,
+            .failed, .aborted, .interrupted, .access_revoked => .failed,
             .completed => .done,
             .idle, .unknown => .idle,
         };

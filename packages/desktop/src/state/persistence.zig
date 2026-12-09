@@ -296,7 +296,7 @@ test "snapshot retains pane-backed draft threads without shifting indexes" {
         .projects = projects[0..],
         .archived_projects = &.{},
         .selected_project_index = 0,
-        .sidebar_collapsed = false,
+        .sidebar_collapsed = true,
     }, allocator);
     defer snapshot.deinit();
 
@@ -327,7 +327,7 @@ test "terminal dock snapshot payload round trips through production consumer" {
         .projects = &source_projects,
         .archived_projects = &.{},
         .selected_project_index = 0,
-        .sidebar_collapsed = false,
+        .sidebar_collapsed = true,
     }, allocator);
     defer snapshot.deinit();
     const docks_json = snapshot.value.projects[0].terminal_docks_json orelse return error.TestExpectedEqual;

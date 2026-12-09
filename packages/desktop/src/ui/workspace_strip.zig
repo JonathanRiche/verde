@@ -1,7 +1,9 @@
-//! Compact horizontal tab strip across the top of the pane region: one tab per
-//! workspace tab (see `state/workspace_tabs.zig`) of the selected workspace,
-//! plus a trailing "+" that opens a new chat tab. Workspace switching stays in
-//! the sidebar rail.
+//! Primary Herdr-style top navigation bar across the top of the workspace:
+//! leading sidebar toggle (when hidden) and workspace switcher pill, center
+//! scrollable workspace tabs (one per tile) with pinned "+" chat and ">_"
+//! terminal triggers, and right utility cluster (Search, Companion with
+//! Needs-you badge, Settings, and Right Inspector toggle). Fully usable with
+//! the sidebar closed and fully keyboard operable.
 
 const std = @import("std");
 const palette = @import("palette");
@@ -27,9 +29,11 @@ pub const TAB_INSET_Y_UI: f32 = 4.0;
 /// Leading/trailing breathing room so the first tab does not butt against
 /// the sidebar rail edge and the "+" tab never touches the window edge.
 pub const STRIP_PAD_X_UI: f32 = 8.0;
-/// Narrowest tab: provider glyph plus a readable title (~12 characters).
-/// Tabs never shrink below it; extra tabs overflow and the strip scrolls.
-pub const MIN_TAB_WIDTH_UI: f32 = 132.0;
+/// Narrowest tab on wide windows: provider glyph plus a readable title.
+/// Shrinks slightly on narrow windows (<960px) so 2-3 tabs stay legible before
+/// overflowing and scrolling.
+pub const MIN_TAB_WIDTH_UI: f32 = 128.0;
+const MIN_TAB_WIDTH_NARROW_UI: f32 = 108.0;
 /// Widest tab; keeps long labels from swallowing the strip on wide windows.
 pub const MAX_TAB_WIDTH_UI: f32 = 220.0;
 /// Leading pane-kind glyph (provider logo, terminal, globe, file icon).
@@ -43,15 +47,19 @@ const OVERFLOW_CHEVRON_W_UI: f32 = 22.0;
 const OVERFLOW_CHEVRON_GLYPH_UI: f32 = 12.0;
 const OVERFLOW_FADE_W_UI: f32 = 24.0;
 const OVERFLOW_FADE_STEPS: usize = 6;
+const NF_COD_CHEVRON_DOWN = "\u{EAB4}";
 const NF_COD_CHEVRON_LEFT = "\u{EAB5}";
 const NF_COD_CHEVRON_RIGHT = "\u{EAB6}";
+const NF_COD_TERMINAL = "\u{EA85}";
+const NF_COD_SEARCH = "\u{EA6D}";
+const NF_COD_GEAR = "\u{EB51}";
+const NF_COD_HUBOT = "\u{EB08}";
 /// Adjacent tabs are separated by a hairline gap instead of a border so they
 /// read as one tab row (Herdr-style) rather than floating pills.
-pub const TAB_GAP_UI: f32 = 3.0;
+pub const TAB_GAP_UI: f32 = 4.0;
 pub const TAB_PAD_X_UI: f32 = 12.0;
-/// The trailing "+" tab is square-ish: tab height plus a little side padding
-/// so the glyph has a comfortable hit target without reading as a label tab.
-pub const PLUS_TAB_WIDTH_UI: f32 = 30.0;
+/// Compact square icon button width in the top bar ("+", ">_", Search, etc.).
+pub const PLUS_TAB_WIDTH_UI: f32 = 28.0;
 const LABEL_FONT_UI: f32 = theme.ui.FONT_BODY;
 const TAB_RADIUS_UI: f32 = theme.ui.RADIUS_SM;
 const PIP_SIZE_UI: f32 = 6.0;
@@ -72,28 +80,48 @@ const LINE_HEIGHT_FACTOR: f32 = 1.25;
 /// Bounded label buffer; tabs are short so longer titles are truncated.
 const LABEL_BUFFER_LEN: usize = 96;
 
-/// `sidebar_toggle` is the leading show-sidebar button drawn while the rail
-/// is hidden (the old collapsed rail carried it; the hidden rail cannot).
-/// `side_panel_toggle` is the trailing show/hide for the tab's right panel.
-/// `close_tab` is the X on closable (file viewer) tabs; it precedes its
-/// tab's hit so it wins the overlap.
+/// Interactive controls on the Herdr-style top navigation bar.
+/// `close_tab` precedes its tab's hit so it wins the overlap.
 /// `scroll_left`/`scroll_right` are the overflow chevrons at the ends of
 /// an overflowing tab row.
-pub const HitKind = enum { tab, companion_tab, add_tab, sidebar_toggle, side_panel_toggle, close_tab, scroll_left, scroll_right };
+pub const HitKind = enum {
+    sidebar_toggle,
+    workspace_switcher,
+    tab,
+    companion_tab,
+    add_tab,
+    add_terminal,
+    search,
+    settings,
+    side_panel_toggle,
+    close_tab,
+    scroll_left,
+    scroll_right,
+};
 
 const StripHit = struct {
     rect: palette.Rect,
     kind: HitKind,
     project_index: usize,
-    /// Pane focused when the tab is activated; unused for `add_tab`.
+    /// Pane focused when the tab is activated; unused for non-tab hits.
     pane_id: runtime.WorkspacePaneId,
 };
+
+const FocusKey = struct {
+    kind: HitKind,
+    pane_id: runtime.WorkspacePaneId = 0,
+};
+
+const FocusReturn = enum { none, composer, terminal };
 
 /// Mirrors the sidebar's fixed hit array so pointer routing needs no allocation.
 var strip_hits: [128]StripHit = undefined;
 var strip_hit_count: usize = 0;
 var strip_rect: palette.Rect = .{};
+var workspace_switcher_anchor: palette.Rect = .{};
 var hovered_hit: ?usize = null;
+var keyboard_focus: ?FocusKey = null;
+var keyboard_focus_return: FocusReturn = .none;
 /// Horizontal scroll of the tab row when tabs overflow (pixels).
 var scroll_x: f32 = 0.0;
 var max_scroll_x: f32 = 0.0;
@@ -104,17 +132,33 @@ var page_w: f32 = 0.0;
 var revealed_tab_id: ?runtime.workspace_tabs.WorkspaceTabId = null;
 var revealed_viewport_w: f32 = 0.0;
 
+/// Last rendered rect of the top-bar workspace switcher trigger, used by
+/// `command_palette.zig` to anchor the switcher popover when the sidebar is
+/// closed.
+pub fn workspaceSwitcherAnchor() palette.Rect {
+    return workspace_switcher_anchor;
+}
+
+pub fn hasKeyboardFocus() bool {
+    return keyboard_focus != null;
+}
+
+pub fn clearKeyboardFocus(state: *runtime.AppState) void {
+    if (keyboard_focus == null) return;
+    keyboard_focus = null;
+    keyboard_focus_return = .none;
+    state.markDirty();
+}
+
 pub const Split = struct {
     strip: ?palette.Rect,
     content: palette.Rect,
 };
 
-/// By default the strip exists only when the sidebar cannot show the pane
-/// list itself (collapsed rails reduce panes to dots, hidden rails show
-/// nothing); `ui.workspace_tabs` can force it on beside the expanded sidebar
-/// or turn it off entirely.
+/// Primary Herdr-style top navigation is shown by default (`.always`) so core
+/// workspace, tab, search, companion, and settings navigation stays usable
+/// even when the sidebar is closed or before the first workspace is added.
 pub fn isVisible(state: *const runtime.AppState) bool {
-    if (state.project_controller.projects.items.len == 0) return false;
     return switch (state.app_config.workspace_tabs) {
         .disabled => false,
         .always => true,
@@ -130,10 +174,12 @@ pub fn height() f32 {
 /// lay out panes in `content` so tiled and scrolling layouts never overlap it.
 pub fn splitWorkspaceRect(state: *const runtime.AppState, workspace: palette.Rect) Split {
     if (!isVisible(state)) {
-        // No strip this frame: drop the stale rect so wheel/hover routing
-        // (which has no state access) cannot claim the old region.
+        // No strip this frame: drop stale rects so wheel/hover/switcher routing
+        // cannot claim the old region.
         strip_rect = .{};
+        workspace_switcher_anchor = .{};
         strip_hit_count = 0;
+        keyboard_focus = null;
         return .{ .strip = null, .content = workspace };
     }
     const strip_h = @min(height(), workspace.h);
@@ -194,110 +240,142 @@ pub fn tabLabel(state: *const runtime.AppState, project_index: usize, tab: runti
     return sidebar.paneTitle(state, project_index, project, pane, term_title_buf);
 }
 
-/// Tab strip: a Herdr-style row of rectangular tabs along the top of the
-/// pane region, one per tab of the selected workspace (a split tile is one
-/// tab) plus a trailing "+" tab. Rendered only when the sidebar is collapsed
-/// or hidden. Tabs keep a readable minimum width; when they overflow, the
-/// row scrolls horizontally (mouse wheel) and keeps the focused tab in view.
+/// Primary Herdr-style top navigation bar:
+/// - Left cluster: optional sidebar toggle (when sidebar is closed) and active
+///   workspace switcher pill (opens switcher popover anchored directly below).
+/// - Center cluster: scrollable workspace tabs (one per tile, with status pips,
+///   draft cues, Ctrl+N key-tips, overflow chevrons + fades) plus pinned "+"
+///   (new chat) and ">_" (new terminal) triggers.
+/// - Right cluster: global Search, Companion toggle with Needs-you badge,
+///   Settings (when sidebar is closed), and Right Inspector toggle.
 pub fn render(state: *runtime.AppState, strip: palette.Rect) void {
     strip_hit_count = 0;
     strip_rect = strip;
-    queueRect(state, strip, paletteColor(theme.COLOR_PANEL));
+    workspace_switcher_anchor = .{};
+    queueRect(state, strip, paletteColor(theme.ui.surfaceChrome()));
     // Neutral hairline under the strip, drawn last so nothing covers it.
-    // (The accent belongs to the focused pane, not this chrome.)
     defer queueBottomRule(state, strip);
-    if (state.project_controller.projects.items.len == 0) return;
+    defer renderKeyboardFocusRing(state, strip);
+    const has_projects = state.project_controller.projects.items.len > 0;
     const in_companion = state.companionMainViewActive();
     const context_index = state.contextWorkspaceIndex();
-    const project_index = context_index orelse state.project_controller.selected_index;
-    const project = &state.project_controller.projects.items[project_index];
-    const layout = &project.workspace_layout;
+    const project_index = context_index orelse if (has_projects) @min(state.project_controller.selected_index, state.project_controller.projects.items.len - 1) else 0;
+    const project: ?*const runtime.Project = if (has_projects) &state.project_controller.projects.items[project_index] else null;
+    const layout: ?*const runtime.WorkspaceLayout = if (project) |p| &p.workspace_layout else null;
     const arena = state.palette_frame_text_arena.allocator();
-    const tab_buffer = arena.alloc(runtime.WorkspaceTab, if (context_index != null) layout.panes.items.len else 0) catch return;
-    const tabs = if (context_index != null) runtime.workspace_tabs.collect(layout, tab_buffer) else tab_buffer[0..0];
-    const focused_tab_id = if (context_index != null and !in_companion) runtime.workspace_tabs.focusedTabId(layout) else null;
+    const tab_buffer = arena.alloc(runtime.WorkspaceTab, if (context_index != null and layout != null) layout.?.panes.items.len else 0) catch return;
+    const tabs = if (context_index != null and layout != null) runtime.workspace_tabs.collect(layout.?, tab_buffer) else tab_buffer[0..0];
+    const focused_tab_id = if (context_index != null and layout != null and !in_companion) runtime.workspace_tabs.focusedTabId(layout.?) else null;
+
     const gap = theme.scaledUi(TAB_GAP_UI);
     const font_size = theme.scaledUi(LABEL_FONT_UI);
     const pad_x = theme.scaledUi(TAB_PAD_X_UI);
-    const plus_w = theme.scaledUi(PLUS_TAB_WIDTH_UI);
+    const btn_w = theme.scaledUi(PLUS_TAB_WIDTH_UI);
     const strip_pad = theme.scaledUi(STRIP_PAD_X_UI);
     const icon_slot = theme.scaledUi(ICON_SLOT_UI);
     const icon_reserve = icon_slot + theme.scaledUi(ICON_GAP_UI);
-    // Hidden sidebar: a leading show-sidebar button takes the first slot so
-    // the rail can be brought back without a keybind or edge hover.
-    const leading_w = if (state.isSidebarHidden()) theme.scaledUi(PLUS_TAB_WIDTH_UI) + gap else 0.0;
-    // Companion main view: pin a leading active companion tab so real
-    // workspace tabs and "+" stay honest without stacking companion chrome.
-    const comp_name = if (in_companion) blk: {
-        const name = state.companion_controller.identity.name.slice();
-        break :blk if (name.len > 0) name else "Companion";
-    } else "";
-    const comp_tab_w: f32 = if (in_companion) blk: {
-        const label_w = runtime.paletteUiTextPrefixWidth(comp_name, font_size, comp_name.len);
-        break :blk theme.clampf(label_w + icon_reserve + pad_x * 1.5, theme.scaledUi(96.0), theme.scaledUi(170.0));
-    } else 0.0;
-    const comp_leading_w = if (in_companion) comp_tab_w + gap else 0.0;
-    const cap = tabWidthCap(strip.w - leading_w - comp_leading_w, tabs.len);
-    // The side panel toggle owns the right edge; tabs may not run under it
-    // or the "+" tab's reserved slot.
-    const toggle_slot_w = plus_w + gap;
-    const plus_reserve = if (context_index != null) plus_w + gap else 0.0;
-    const tabs_right = strip.x + strip.w - strip_pad - toggle_slot_w - plus_reserve;
-    // Holding Ctrl reveals the Ctrl+N ordinal of each tab, mirroring the
-    // sidebar pane rows; the badge takes a slot at the tab's right edge.
-    const key_tip_w = theme.scaledUi(KEY_TIP_SIZE_UI) + theme.scaledUi(KEY_TIP_INSET_X_UI);
+    const sep_w = theme.ui.hairlineWidth();
+    const sep_gap = theme.scaledUi(6.0);
+    const narrow = strip.w < theme.scaledUi(960.0);
+    const show_terminal_btn = context_index != null and strip.w >= theme.scaledUi(680.0);
+    const show_sidebar_toggle = state.isSidebarHidden();
+    const show_settings_btn = state.isSidebarHidden();
+    const show_companion_btn = state.isCompanionEnabled();
+    const companion_labeled = show_companion_btn and !narrow;
+    const needs_total = if (show_companion_btn) companion_ui.sidebarNeedsYouTotal(state) else 0;
+
+    // ---- 1. Left cluster: [Sidebar toggle] [Workspace switcher ▾] | --------
     var x = strip.x + strip_pad;
-    if (leading_w > 0.0) {
-        const toggle_rect = tabRect(strip, x, theme.scaledUi(PLUS_TAB_WIDTH_UI));
+    if (show_sidebar_toggle) {
+        const toggle_rect = tabRect(strip, x, btn_w);
         const toggle_hovered = hovered_hit == strip_hit_count;
-        if (toggle_hovered) queueRoundedRectClipped(state, toggle_rect, paletteColor(sidebar.hoverFill()), theme.scaledUi(TAB_RADIUS_UI), strip);
+        if (toggle_hovered) queueRoundedRectClipped(state, toggle_rect, paletteColor(theme.ui.surfaceRowHover()), theme.scaledUi(TAB_RADIUS_UI), strip);
         sidebar.queueSidebarToggleGlyph(state, toggle_rect, false, toggle_hovered, strip);
-        // The hidden rail's ACTIVE section is out of view: badge the toggle
-        // when another workspace has a working/waiting pane, and say so in
-        // the toggle's tooltip so the dot is never unexplained.
-        const background = backgroundActivityPip(state, project_index);
+        const background = if (has_projects) backgroundActivityPip(state, project_index) else null;
         if (background) |bg| queueCountBadge(state, toggle_rect, strip, bg.working + bg.waiting, bg.pip.color);
         addHit(toggle_rect, .sidebar_toggle, project_index, 0);
         const toggle_tip = sidebar.shortcutTooltip(state, "Show sidebar", "toggle_sidebar_hidden");
         const tip = if (background) |bg| blk: {
             var activity_buf: [64]u8 = undefined;
             const activity = backgroundActivityLabel(&activity_buf, bg.working, bg.waiting);
-            break :blk std.fmt.allocPrint(state.palette_frame_text_arena.allocator(), "{s} · {s}", .{ toggle_tip, activity }) catch toggle_tip;
+            break :blk std.fmt.allocPrint(arena, "{s} · {s}", .{ toggle_tip, activity }) catch toggle_tip;
         } else toggle_tip;
-        // The toggle sits at the window's left edge, so below means over the
-        // pane title and terminal text. Protect the toggle and the pane title
-        // band but NOT the strip row: the tooltip solver can then put this
-        // short label beside the toggle, inside the strip, over neighbouring
-        // tabs, without relying on its "containing chrome row" exception.
-        const avoid = [_]palette.Rect{ toggle_rect, paneTitleBand(layout, strip) };
-        sidebar.offerTooltipAvoiding(state, toggle_rect, tip, &avoid);
-        x += leading_w;
-    }
-    if (in_companion) {
-        const comp_rect = tabRect(strip, x, comp_tab_w);
-        const comp_hovered = hovered_hit == strip_hit_count;
-        renderTab(state, comp_rect, strip, true, comp_hovered);
-        const cy = comp_rect.y + comp_rect.h * 0.5;
-        const avatar = theme.scaledUi(16.0);
-        const content_x = comp_rect.x + pad_x * 0.75;
-        companion_ui.drawChipAvatar(state, state.companion_controller.identity.appearance, .{ .x = content_x, .y = cy - avatar * 0.5, .w = avatar, .h = avatar }, strip);
-        const label_x = content_x + icon_reserve;
-        const label_w = @max(comp_rect.x + comp_rect.w - pad_x * 0.75 - label_x, 0.0);
-        var comp_buf: [LABEL_BUFFER_LEN]u8 = undefined;
-        const shown = truncatedLabel(&comp_buf, comp_name, label_w, font_size);
-        const line_h = font_size * LINE_HEIGHT_FACTOR;
-        queueText(state, .{ .x = label_x, .y = comp_rect.y + @max((comp_rect.h - line_h) * 0.5, 0.0), .w = label_w, .h = line_h }, shown, paletteColor(theme.COLOR_WHITE), font_size, strip);
-        addHit(comp_rect, .companion_tab, state.project_controller.selected_index, 0);
-        offerStripTooltip(state, comp_rect, sidebar.shortcutTooltip(state, "Active companion", "companion"));
-        x += comp_leading_w;
+        if (layout) |active_layout| {
+            const avoid = [_]palette.Rect{ toggle_rect, paneTitleBand(active_layout, strip) };
+            sidebar.offerTooltipAvoiding(state, toggle_rect, tip, &avoid);
+        } else {
+            offerStripTooltip(state, toggle_rect, tip);
+        }
+        x += btn_w + gap;
     }
 
-    // Tabs scroll inside this viewport; the toggle, "+" and side panel
-    // toggle stay pinned outside it.
-    var viewport: palette.Rect = .{ .x = x, .y = strip.y, .w = @max(tabs_right - x, 0.0), .h = strip.h };
+    // Workspace switcher pill: always names the active context workspace whose
+    // tabs are displayed in the strip so switching works directly with the
+    // sidebar closed without duplicating an "All workspaces" label.
+    const switcher_label: []const u8 = if (context_index) |ctx|
+        state.project_controller.projects.items[ctx].label
+    else if (state.sidebar_all_workspaces)
+        "All workspaces"
+    else
+        "Workspaces";
+    const switcher_min_w = theme.scaledUi(if (narrow) 76.0 else 92.0);
+    const switcher_max_w = theme.scaledUi(if (narrow) 124.0 else 168.0);
+    const switcher_text_w = runtime.paletteUiTextPrefixWidth(switcher_label, font_size, switcher_label.len);
+    const chevron_slot = theme.scaledUi(14.0);
+    const switcher_w = theme.clampf(
+        theme.scaledUi(8.0) + icon_slot + theme.scaledUi(6.0) + switcher_text_w + theme.scaledUi(6.0) + chevron_slot + theme.scaledUi(6.0),
+        switcher_min_w,
+        switcher_max_w,
+    );
+    const switcher_rect = tabRect(strip, x, switcher_w);
+    workspace_switcher_anchor = switcher_rect;
+    renderWorkspaceSwitcherButton(state, switcher_rect, strip, context_index, switcher_label, hovered_hit == strip_hit_count);
+    addHit(switcher_rect, .workspace_switcher, project_index, 0);
+    offerStripTooltip(state, switcher_rect, "Switch workspace (Alt+1..9)");
+    x += switcher_w + sep_gap;
+    queueVerticalDivider(state, x, strip);
+    x += sep_w + sep_gap;
 
-    // Measure pass: every tab's width and offset, so the overflow extent
-    // and the focused tab's offset are known before anything is drawn.
+    // ---- 2. Measure right utility cluster so tabs never collide ------------
+    const comp_name = if (show_companion_btn) blk: {
+        const name = state.companion_controller.identity.name.slice();
+        break :blk if (name.len > 0) name else "Companion";
+    } else "";
+    const comp_btn_w: f32 = if (!show_companion_btn)
+        0.0
+    else if (companion_labeled) blk: {
+        const label_w = runtime.paletteUiTextPrefixWidth(comp_name, font_size, comp_name.len);
+        const badge_extra: f32 = if (needs_total > 0) theme.scaledUi(24.0) else 0.0;
+        break :blk theme.clampf(theme.scaledUi(10.0) + icon_slot + theme.scaledUi(6.0) + label_w + badge_extra + theme.scaledUi(10.0), theme.scaledUi(86.0), theme.scaledUi(160.0));
+    } else btn_w;
+
+    var right_cluster_w: f32 = btn_w; // side_panel_toggle
+    if (show_settings_btn) right_cluster_w += btn_w + gap;
+    if (show_companion_btn) right_cluster_w += comp_btn_w + gap;
+    right_cluster_w += btn_w + gap; // search button
+    const right_cluster_left = strip.x + strip.w - strip_pad - right_cluster_w;
+    const right_sep_x = right_cluster_left - sep_gap - sep_w;
+
+    const add_cluster_w: f32 = if (context_index == null)
+        0.0
+    else if (show_terminal_btn)
+        (btn_w + gap) * 2.0
+    else
+        btn_w + gap;
+    const tabs_right = @max(right_sep_x - sep_gap - add_cluster_w, x);
+
+    // ---- 3. Center scrolling Herdr tab row ---------------------------------
+    const min_tab_w = theme.scaledUi(if (narrow) MIN_TAB_WIDTH_NARROW_UI else MIN_TAB_WIDTH_UI);
+    const max_tab_w = theme.scaledUi(MAX_TAB_WIDTH_UI);
+    const avail_tabs_w = @max(tabs_right - x, 0.0);
+    const cap: f32 = if (tabs.len == 0)
+        0.0
+    else
+        theme.clampf((avail_tabs_w - gap * @as(f32, @floatFromInt(tabs.len - 1))) / @as(f32, @floatFromInt(tabs.len)), min_tab_w, max_tab_w);
+
+    const key_tip_w = theme.scaledUi(KEY_TIP_SIZE_UI) + theme.scaledUi(KEY_TIP_INSET_X_UI);
+    var viewport: palette.Rect = .{ .x = x, .y = strip.y, .w = avail_tabs_w, .h = strip.h };
+
     const widths = arena.alloc(f32, tabs.len) catch return;
     const lefts = arena.alloc(f32, tabs.len) catch return;
     var content_w: f32 = 0.0;
@@ -307,11 +385,11 @@ pub fn render(state: *runtime.AppState, strip: palette.Rect) void {
         var term_title_buf: sidebar.TerminalTitleBuffer = undefined;
         const title = tabLabel(state, project_index, tab, &term_title_buf);
         var key_tip_buf: [16]u8 = undefined;
-        const tip_reserve = tabTrailingReserve(state, layout, tab, tab_index, &key_tip_buf, key_tip_w);
-        const pip_reserve = if (tabActivityPip(state, project_index, layout, tab.id) != null) theme.scaledUi(PIP_SIZE_UI) + theme.scaledUi(PIP_GAP_UI) else 0.0;
-        // Measure through the GPU text path so tab widths match drawn glyphs.
+        const tip_reserve = tabTrailingReserve(state, layout.?, tab, tab_index, &key_tip_buf, key_tip_w);
+        const pip_reserve = if (tabActivityPip(state, project_index, layout.?, tab.id) != null) theme.scaledUi(PIP_SIZE_UI) + theme.scaledUi(PIP_GAP_UI) else 0.0;
         const label_w = runtime.paletteUiTextPrefixWidth(title, font_size, title.len);
-        widths[tab_index] = tabWidth(label_w + icon_reserve + tip_reserve + pip_reserve, cap);
+        const natural = label_w + icon_reserve + tip_reserve + pip_reserve + pad_x * 1.75;
+        widths[tab_index] = theme.clampf(natural, min_tab_w, cap);
         if (tab_index > 0) content_w += gap;
         lefts[tab_index] = content_w;
         if (focused_tab_id != null and focused_tab_id.? == tab.id) {
@@ -320,8 +398,7 @@ pub fn render(state: *runtime.AppState, strip: palette.Rect) void {
         }
         content_w += widths[tab_index];
     }
-    // Overflowing tabs give up a chevron slot at each end of the viewport
-    // (both, so the row does not jump when one end is reached).
+
     const chevron_w = theme.scaledUi(OVERFLOW_CHEVRON_W_UI);
     const overflowing = content_w > viewport.w + 0.5 and viewport.w > chevron_w * 4.0;
     var left_chevron: palette.Rect = .{};
@@ -341,32 +418,27 @@ pub fn render(state: *runtime.AppState, strip: palette.Rect) void {
     }
     scroll_x = theme.clampf(scroll_x, 0.0, max_scroll_x);
 
-    // Chevron hits register before the tabs so they win any overlap; a
-    // chevron with nothing left to reveal is drawn dimmed with no hit.
     const hidden = hiddenTabCounts(lefts, widths, scroll_x, viewport.w);
     const left_slot: ?usize = if (overflowing and hidden.before > 0) strip_hit_count else null;
     if (left_slot != null) addHit(left_chevron, .scroll_left, project_index, 0);
     const right_slot: ?usize = if (overflowing and hidden.after > 0) strip_hit_count else null;
     if (right_slot != null) addHit(right_chevron, .scroll_right, project_index, 0);
 
-    x = viewport.x - scroll_x;
+    var tab_cursor_x = viewport.x - scroll_x;
     for (tabs, 0..) |tab, tab_index| {
-        const rect = tabRect(strip, x, widths[tab_index]);
-        x = rect.x + rect.w + gap;
-        // Off-screen tabs cost nothing and register no hits.
+        const rect = tabRect(strip, tab_cursor_x, widths[tab_index]);
+        tab_cursor_x = rect.x + rect.w + gap;
         const visible = intersect(rect, viewport) orelse continue;
-        // Backs a terminal tab's live title for the measure + draw below.
         var term_title_buf: sidebar.TerminalTitleBuffer = undefined;
         const title = tabLabel(state, project_index, tab, &term_title_buf);
         var key_tip_buf: [16]u8 = undefined;
         const key_tip = tabKeyTip(state, &key_tip_buf, tab_index);
-        const tip_reserve = tabTrailingReserve(state, layout, tab, tab_index, &key_tip_buf, key_tip_w);
-        const closable = tabClosable(layout, tab);
-        const pip = tabActivityPip(state, project_index, layout, tab.id);
+        const tip_reserve = tabTrailingReserve(state, layout.?, tab, tab_index, &key_tip_buf, key_tip_w);
+        const closable = tabClosable(layout.?, tab);
+        const pip = tabActivityPip(state, project_index, layout.?, tab.id);
         const pip_reserve = if (pip != null) theme.scaledUi(PIP_SIZE_UI) + theme.scaledUi(PIP_GAP_UI) else 0.0;
         const clip = viewport;
         const selected = focused_tab_id != null and focused_tab_id.? == tab.id;
-        // A closable tab registers its X first, so the tab's own slot follows.
         const show_close = closable and key_tip.len == 0;
         const close_slot = strip_hit_count;
         const tab_slot = if (show_close) strip_hit_count + 1 else strip_hit_count;
@@ -376,14 +448,13 @@ pub fn render(state: *runtime.AppState, strip: palette.Rect) void {
         const cy = rect.y + rect.h * 0.5;
         var content_x = rect.x + pad_x * 0.75;
         if (pip) |p| {
-            // Same status mark as the sidebar pane rows, leading the tab.
             const dot = theme.scaledUi(PIP_SIZE_UI);
             const alpha: f32 = if (p.animated) sidebar.pipPulse(state, project_index) else 1.0;
             sidebar.queueStatusMark(state, p.mark, content_x + dot * 0.5, cy, p.color, alpha, clip);
             content_x += pip_reserve;
         }
-        if (layout.paneById(tab.preferred_pane_id)) |pane| {
-            sidebar.queuePaneGlyph(state, project_index, project, pane, .{ .x = content_x, .y = cy - icon_slot * 0.5, .w = icon_slot, .h = icon_slot }, clip);
+        if (layout.?.paneById(tab.preferred_pane_id)) |pane| {
+            sidebar.queuePaneGlyph(state, project_index, project.?, pane, .{ .x = content_x, .y = cy - icon_slot * 0.5, .w = icon_slot, .h = icon_slot }, clip);
         }
         content_x += icon_reserve;
         var draft_buf: [LABEL_BUFFER_LEN]u8 = undefined;
@@ -400,7 +471,6 @@ pub fn render(state: *runtime.AppState, strip: palette.Rect) void {
         if (key_tip.len > 0) renderTabKeyTip(state, rect, clip, key_tip);
         if (show_close) renderTabClose(state, rect, clip, project_index, tab.preferred_pane_id, selected or hovered, close_hovered);
         addHit(visible, .tab, project_index, tab.preferred_pane_id);
-        // Truncated titles (and tabs half scrolled out) show the full title.
         if (label.ptr != title.ptr or label.len != title.len or visible.w < rect.w) offerStripTooltip(state, visible, title);
     }
     if (overflowing) {
@@ -409,19 +479,346 @@ pub fn render(state: *runtime.AppState, strip: palette.Rect) void {
         renderOverflowChevron(state, left_chevron, strip, .left, left_slot, hidden.before);
         renderOverflowChevron(state, right_chevron, strip, .right, right_slot, hidden.after);
     }
-    // The "+" follows the last tab, or the right chevron while overflowing.
+
+    // Pinned "+" (new chat) and ">_" (new terminal) follow tabs directly, never scrolling away.
     if (context_index != null) {
-        const plus_x = if (overflowing) right_chevron.x + right_chevron.w + gap else @min(x, viewport.x + viewport.w + gap);
-        const plus_rect = plusTabRect(strip, plus_x);
+        const after_tabs = if (overflowing) right_chevron.x + right_chevron.w + gap else @min(tab_cursor_x, tabs_right);
+        const max_plus_x = @max(right_sep_x - sep_gap - add_cluster_w, x);
+        const plus_x = @min(after_tabs, max_plus_x);
+        const plus_rect = tabRect(strip, plus_x, btn_w);
         const plus_hovered = hovered_hit == strip_hit_count;
-        renderTab(state, plus_rect, strip, false, plus_hovered);
-        const plus_w_text = runtime.paletteUiTextPrefixWidth("+", font_size, 1);
-        const plus_color = if (plus_hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED;
-        queueCenteredText(state, plus_rect, "+", plus_w_text, paletteColor(plus_color), font_size, strip);
+        renderIconChip(state, plus_rect, strip, "+", false, plus_hovered, false);
         addHit(plus_rect, .add_tab, project_index, 0);
-        offerStripTooltip(state, plus_rect, "New tab");
+        offerStripTooltip(state, plus_rect, "New chat (Ctrl+B c)");
+
+        if (show_terminal_btn) {
+            const term_rect = tabRect(strip, plus_rect.x + plus_rect.w + gap, btn_w);
+            const term_hovered = hovered_hit == strip_hit_count;
+            renderIconChip(state, term_rect, strip, NF_COD_TERMINAL, true, term_hovered, false);
+            addHit(term_rect, .add_terminal, project_index, 0);
+            offerStripTooltip(state, term_rect, "New terminal (Ctrl+B t)");
+        }
     }
-    renderSidePanelToggle(state, strip, tabRect(strip, strip.x + strip.w - strip_pad - plus_w, plus_w), project_index);
+
+    // ---- 4. Right cluster: | [🔍] [Companion (N)] [⚙] [◨] -----------------
+    queueVerticalDivider(state, right_sep_x, strip);
+    var rx = right_cluster_left;
+    const search_rect = tabRect(strip, rx, btn_w);
+    const search_hovered = hovered_hit == strip_hit_count;
+    renderIconChip(state, search_rect, strip, NF_COD_SEARCH, true, search_hovered, false);
+    addHit(search_rect, .search, project_index, 0);
+    offerStripTooltip(state, search_rect, "Search chats & commands (Ctrl+Shift+P)");
+    rx += btn_w + gap;
+
+    if (show_companion_btn) {
+        const comp_rect = tabRect(strip, rx, comp_btn_w);
+        const comp_hovered = hovered_hit == strip_hit_count;
+        renderCompanionButton(state, comp_rect, strip, comp_name, companion_labeled, in_companion, comp_hovered, needs_total);
+        addHit(comp_rect, .companion_tab, state.project_controller.selected_index, 0);
+        offerStripTooltip(state, comp_rect, sidebar.shortcutTooltip(state, if (in_companion) "Return to workspace" else "Open companion", "companion"));
+        rx += comp_btn_w + gap;
+    }
+
+    if (show_settings_btn) {
+        const settings_rect = tabRect(strip, rx, btn_w);
+        const settings_hovered = hovered_hit == strip_hit_count;
+        renderIconChip(state, settings_rect, strip, NF_COD_GEAR, true, settings_hovered, false);
+        addHit(settings_rect, .settings, project_index, 0);
+        offerStripTooltip(state, settings_rect, "Settings");
+        rx += btn_w + gap;
+    }
+
+    renderSidePanelToggle(state, strip, tabRect(strip, rx, btn_w), project_index);
+}
+
+fn queueVerticalDivider(state: *runtime.AppState, x: f32, strip: palette.Rect) void {
+    const stroke = theme.ui.hairlineWidth();
+    const h = @round(theme.scaledUi(16.0));
+    const y = @round(strip.y + (strip.h - h) * 0.5);
+    queueRect(state, .{ .x = @round(x), .y = y, .w = stroke, .h = h }, paletteColor(theme.ui.dividerColor()));
+}
+
+fn renderIconChip(state: *runtime.AppState, rect: palette.Rect, strip: palette.Rect, glyph: []const u8, is_icon_font: bool, hovered: bool, selected: bool) void {
+    const snapped = theme.ui.snapEdges(rect);
+    const radius = theme.scaledUi(TAB_RADIUS_UI);
+    if (selected) {
+        state.palette_overlay_batch.panel(state.allocator, snapped, paletteColor(theme.ui.surfaceSelected()), paletteColor(theme.ui.borderSelected()), radius, theme.ui.hairlineWidth()) catch {};
+    } else if (hovered) {
+        state.palette_overlay_batch.panel(state.allocator, snapped, paletteColor(theme.ui.surfaceRowHover()), paletteColor(theme.ui.borderControlHover()), radius, theme.ui.hairlineWidth()) catch {};
+    }
+    const fg = if (selected or hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED;
+    if (is_icon_font) {
+        const size = theme.scaledUi(14.0);
+        const w = text_measure.textWidth(.icon, size, glyph);
+        state.palette_overlay_batch.roleText(state.allocator, .{
+            .x = @round(snapped.x + (snapped.w - w) * 0.5),
+            .y = @round(snapped.y + (snapped.h - size * 1.25) * 0.5),
+            .w = w + theme.scaledUi(2.0),
+            .h = size * 1.25,
+        }, glyph, paletteColor(fg), size, .icon, null, strip) catch {};
+    } else {
+        const font_size = theme.scaledUi(LABEL_FONT_UI);
+        const w = runtime.paletteUiTextPrefixWidth(glyph, font_size, glyph.len);
+        queueCenteredText(state, snapped, glyph, w, paletteColor(fg), font_size, strip);
+    }
+}
+
+fn renderWorkspaceSwitcherButton(state: *runtime.AppState, rect: palette.Rect, strip: palette.Rect, context_index: ?usize, label: []const u8, hovered: bool) void {
+    const snapped = theme.ui.snapEdges(rect);
+    const open = state.command_controller.open and state.command_controller.mode == .workspaces;
+    const radius = theme.scaledUi(TAB_RADIUS_UI);
+    const fill = if (open) theme.ui.surfaceSelected() else if (hovered) theme.ui.surfaceControlHover() else theme.ui.surfaceControl();
+    const border = if (open) theme.ui.borderSelected() else if (hovered) theme.ui.borderControlHover() else theme.ui.borderSubtle();
+    state.palette_overlay_batch.panel(state.allocator, snapped, paletteColor(fill), paletteColor(border), radius, theme.ui.hairlineWidth()) catch {};
+
+    const cy = snapped.y + snapped.h * 0.5;
+    const chip_sz = theme.scaledUi(16.0);
+    const pad = theme.scaledUi(7.0);
+    const project: ?*const runtime.Project = if (context_index) |ctx|
+        &state.project_controller.projects.items[ctx]
+    else
+        null;
+    sidebar.queueWorkspaceChip(state, .{ .x = snapped.x + pad, .y = cy - chip_sz * 0.5, .w = chip_sz, .h = chip_sz }, project, false, strip);
+
+    const chev_sz = theme.scaledUi(12.0);
+    const chev_w = text_measure.textWidth(.icon, chev_sz, NF_COD_CHEVRON_DOWN);
+    const chev_x = snapped.x + snapped.w - pad - chev_w;
+    state.palette_overlay_batch.roleText(state.allocator, .{
+        .x = @round(chev_x),
+        .y = @round(cy - chev_sz * 0.6),
+        .w = chev_w + theme.scaledUi(2.0),
+        .h = chev_sz * 1.25,
+    }, NF_COD_CHEVRON_DOWN, paletteColor(if (hovered or open) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), chev_sz, .icon, null, strip) catch {};
+
+    const font_size = theme.scaledUi(LABEL_FONT_UI);
+    const text_x = snapped.x + pad + chip_sz + theme.scaledUi(6.0);
+    const text_w = @max(chev_x - theme.scaledUi(4.0) - text_x, 0.0);
+    var buf: [LABEL_BUFFER_LEN]u8 = undefined;
+    const shown = truncatedLabel(&buf, label, text_w, font_size);
+    const line_h = font_size * LINE_HEIGHT_FACTOR;
+    const stable = state.palette_frame_text_arena.allocator().dupe(u8, shown) catch shown;
+    state.palette_overlay_batch.roleText(state.allocator, .{
+        .x = text_x,
+        .y = snapped.y + @max((snapped.h - line_h) * 0.5, 0.0),
+        .w = text_w,
+        .h = line_h,
+    }, stable, paletteColor(theme.COLOR_WHITE), font_size, .ui_bold, null, strip) catch {};
+}
+
+fn renderCompanionButton(state: *runtime.AppState, rect: palette.Rect, strip: palette.Rect, name: []const u8, labeled: bool, active: bool, hovered: bool, needs_total: usize) void {
+    const snapped = theme.ui.snapEdges(rect);
+    const radius = theme.scaledUi(TAB_RADIUS_UI);
+    const fill = if (active) theme.ui.surfaceSelected() else if (hovered) theme.ui.surfaceControlHover() else theme.ui.surfaceControl();
+    const border = if (active) theme.ui.borderSelected() else if (hovered) theme.ui.borderControlHover() else theme.ui.borderSubtle();
+    state.palette_overlay_batch.panel(state.allocator, snapped, paletteColor(fill), paletteColor(border), radius, theme.ui.hairlineWidth()) catch {};
+
+    const cy = snapped.y + snapped.h * 0.5;
+    const icon_sz = theme.scaledUi(15.0);
+    if (!labeled) {
+        const icon_rect = palette.Rect{ .x = @round(snapped.x + (snapped.w - icon_sz) * 0.5), .y = @round(cy - icon_sz * 0.5), .w = icon_sz, .h = icon_sz };
+        if (state.gl_texture_uploads_enabled) {
+            companion_ui.drawChipAvatar(state, state.companion_controller.identity.appearance, icon_rect, strip);
+        } else {
+            const gw = text_measure.textWidth(.icon, icon_sz, NF_COD_HUBOT);
+            state.palette_overlay_batch.roleText(state.allocator, .{
+                .x = @round(snapped.x + (snapped.w - gw) * 0.5),
+                .y = @round(cy - icon_sz * 0.6),
+                .w = gw + theme.scaledUi(2.0),
+                .h = icon_sz * 1.25,
+            }, NF_COD_HUBOT, paletteColor(if (active) theme.accent() else theme.COLOR_WHITE), icon_sz, .icon, null, strip) catch {};
+        }
+        if (needs_total > 0) queueCountBadge(state, snapped, strip, needs_total, theme.warning());
+        return;
+    }
+
+    const pad = theme.scaledUi(8.0);
+    const icon_rect = palette.Rect{ .x = snapped.x + pad, .y = cy - icon_sz * 0.5, .w = icon_sz, .h = icon_sz };
+    if (state.gl_texture_uploads_enabled) {
+        companion_ui.drawChipAvatar(state, state.companion_controller.identity.appearance, icon_rect, strip);
+    } else {
+        const gw = text_measure.textWidth(.icon, icon_sz, NF_COD_HUBOT);
+        state.palette_overlay_batch.roleText(state.allocator, .{
+            .x = @round(icon_rect.x + (icon_sz - gw) * 0.5),
+            .y = @round(cy - icon_sz * 0.6),
+            .w = gw + theme.scaledUi(2.0),
+            .h = icon_sz * 1.25,
+        }, NF_COD_HUBOT, paletteColor(theme.accent()), icon_sz, .icon, null, strip) catch {};
+    }
+
+    var badge_w: f32 = 0.0;
+    if (needs_total > 0) {
+        var count_buf: [8]u8 = undefined;
+        const badge_label = countBadgeLabel(&count_buf, needs_total);
+        const badge_font = theme.scaledUi(COUNT_BADGE_FONT_UI);
+        const tw = runtime.paletteUiTextPrefixWidth(badge_label, badge_font, badge_label.len);
+        const bh = @round(theme.scaledUi(16.0));
+        badge_w = @round(@max(bh, tw + theme.scaledUi(8.0)));
+        const badge_rect: palette.Rect = .{
+            .x = snapped.x + snapped.w - pad - badge_w,
+            .y = @round(cy - bh * 0.5),
+            .w = badge_w,
+            .h = bh,
+        };
+        const warn = theme.warning();
+        const fill_c: [4]f32 = .{ warn[0], warn[1], warn[2], 1.0 };
+        queueRoundedRectClipped(state, badge_rect, paletteColor(fill_c), bh * 0.5, strip);
+        queueCenteredText(state, badge_rect, badge_label, tw, paletteColor(theme.foregroundOn(fill_c)), badge_font, strip);
+        badge_w += theme.scaledUi(6.0);
+    }
+
+    const font_size = theme.scaledUi(LABEL_FONT_UI);
+    const label_x = icon_rect.x + icon_sz + theme.scaledUi(6.0);
+    const label_w = @max(snapped.x + snapped.w - pad - badge_w - label_x, 0.0);
+    var name_buf: [LABEL_BUFFER_LEN]u8 = undefined;
+    const shown = truncatedLabel(&name_buf, name, label_w, font_size);
+    const line_h = font_size * LINE_HEIGHT_FACTOR;
+    queueText(state, .{ .x = label_x, .y = snapped.y + @max((snapped.h - line_h) * 0.5, 0.0), .w = label_w, .h = line_h }, shown, paletteColor(if (active or hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), font_size, strip);
+}
+
+fn renderKeyboardFocusRing(state: *runtime.AppState, strip: palette.Rect) void {
+    const target = keyboard_focus orelse return;
+    for (strip_hits[0..strip_hit_count]) |hit| {
+        if (hit.kind == target.kind and (hit.kind != .tab or hit.pane_id == target.pane_id)) {
+            const ring = theme.ui.focusRingRect(hit.rect, 1.0);
+            state.palette_overlay_batch.panel(
+                state.allocator,
+                ring,
+                .{ .a = 0 },
+                paletteColor(theme.ui.focusRingColor()),
+                theme.scaledUi(TAB_RADIUS_UI) + 1.0,
+                theme.ui.focusRingWidth(),
+            ) catch {};
+            _ = strip;
+            return;
+        }
+    }
+}
+
+fn isFocusableHit(kind: HitKind) bool {
+    return switch (kind) {
+        .close_tab, .scroll_left, .scroll_right => false,
+        else => true,
+    };
+}
+
+fn leaveKeyboardFocus(state: *runtime.AppState) void {
+    const ret = keyboard_focus_return;
+    keyboard_focus = null;
+    keyboard_focus_return = .none;
+    switch (ret) {
+        .composer => state.restoreComposerFocus(),
+        .terminal => state.terminal_controller.focused = true,
+        .none => {},
+    }
+    state.markDirty();
+}
+
+/// Top-bar keyboard focus loop: Shift+F6 enters when the sidebar is closed
+/// (and Alt+F6 enters anytime the top bar is visible). Left/Right/Tab move
+/// across every top-bar control in visual order; Enter/Space activates;
+/// Escape/F6 restores focus to the active pane.
+pub fn handleKeyboardFocusKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEvent) bool {
+    if (!event.down or !isVisible(state)) return false;
+    const shift_f6 = event.key == .f6 and event.mod.shift and !event.mod.primary() and !event.mod.alt;
+    const alt_f6 = event.key == .f6 and event.mod.alt and !event.mod.primary() and !event.mod.shift;
+    const enter_key = (shift_f6 and state.isSidebarHidden()) or alt_f6;
+
+    if (keyboard_focus == null) {
+        if (!enter_key or event.repeat or strip_hit_count == 0) return false;
+        keyboard_focus_return = if (state.composer_controller.focused)
+            .composer
+        else if (state.terminal_controller.focused)
+            .terminal
+        else
+            .none;
+        state.blurPaletteComposer();
+        state.terminal_controller.focused = false;
+        // Start on the workspace switcher (or first focusable control).
+        for (strip_hits[0..strip_hit_count]) |hit| {
+            if (hit.kind == .workspace_switcher) {
+                keyboard_focus = .{ .kind = hit.kind, .pane_id = hit.pane_id };
+                state.markDirty();
+                return true;
+            }
+        }
+        for (strip_hits[0..strip_hit_count]) |hit| {
+            if (isFocusableHit(hit.kind)) {
+                keyboard_focus = .{ .kind = hit.kind, .pane_id = hit.pane_id };
+                state.markDirty();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    switch (event.key) {
+        .lshift, .rshift, .lctrl, .rctrl, .lalt, .ralt, .lgui, .rgui => return true,
+        else => {},
+    }
+    if (event.mod.primary() or event.mod.alt) {
+        leaveKeyboardFocus(state);
+        return false;
+    }
+
+    var focusable: [128]usize = undefined;
+    var count: usize = 0;
+    var current: ?usize = null;
+    for (strip_hits[0..strip_hit_count], 0..) |hit, slot| {
+        if (!isFocusableHit(hit.kind)) continue;
+        if (keyboard_focus) |fk| {
+            if (hit.kind == fk.kind and (hit.kind != .tab or hit.pane_id == fk.pane_id)) current = count;
+        }
+        focusable[count] = slot;
+        count += 1;
+    }
+    if (count == 0) {
+        leaveKeyboardFocus(state);
+        return false;
+    }
+
+    switch (event.key) {
+        .f6, .escape => leaveKeyboardFocus(state),
+        .right, .tab => {
+            const backward = event.key == .tab and event.mod.shift;
+            const next_idx: usize = if (current) |pos|
+                if (backward) (if (pos == 0) count - 1 else pos - 1) else (pos + 1) % count
+            else
+                0;
+            const hit = strip_hits[focusable[next_idx]];
+            keyboard_focus = .{ .kind = hit.kind, .pane_id = hit.pane_id };
+            state.markDirty();
+        },
+        .left => {
+            const next_idx: usize = if (current) |pos| (if (pos == 0) count - 1 else pos - 1) else count - 1;
+            const hit = strip_hits[focusable[next_idx]];
+            keyboard_focus = .{ .kind = hit.kind, .pane_id = hit.pane_id };
+            state.markDirty();
+        },
+        .home => {
+            const hit = strip_hits[focusable[0]];
+            keyboard_focus = .{ .kind = hit.kind, .pane_id = hit.pane_id };
+            state.markDirty();
+        },
+        .end => {
+            const hit = strip_hits[focusable[count - 1]];
+            keyboard_focus = .{ .kind = hit.kind, .pane_id = hit.pane_id };
+            state.markDirty();
+        },
+        .@"return", .kp_enter, .space => {
+            if (event.repeat) return true;
+            const pos = current orelse return true;
+            const hit = strip_hits[focusable[pos]];
+            keyboard_focus = null;
+            keyboard_focus_return = .none;
+            activateHit(state, hit);
+            state.markDirty();
+        },
+        else => {
+            leaveKeyboardFocus(state);
+            return false;
+        },
+    }
+    return true;
 }
 
 /// Header band of the panes directly under the strip: full strip width,
@@ -885,19 +1282,46 @@ test "truncation never splits a multi-byte codepoint" {
 pub fn handlePaletteMouseButton(state: *runtime.AppState, x: f32, y: f32, down: bool) bool {
     if (!isVisible(state) or !rectContains(strip_rect, x, y)) return false;
     if (!down) return true;
+    clearKeyboardFocus(state);
     if (hitAt(x, y)) |hit| activateHit(state, hit);
     return true;
 }
 
 pub fn activateHit(state: *runtime.AppState, hit: StripHit) void {
-    if (hit.project_index >= state.project_controller.projects.items.len) return;
     switch (hit.kind) {
-        .tab => state.focusWorkspaceOpenPaneFromSidebar(hit.project_index, hit.pane_id),
-        .companion_tab => state.openCompanion(),
-        .add_tab => state.addWorkspaceTab(hit.project_index, null),
         .sidebar_toggle => state.setSidebarHidden(false),
+        .workspace_switcher => state.openWorkspaceSwitcher(),
+        .tab => {
+            if (hit.project_index < state.project_controller.projects.items.len) {
+                state.focusWorkspaceOpenPaneFromSidebar(hit.project_index, hit.pane_id);
+            }
+        },
+        .companion_tab => {
+            if (state.companionMainViewActive()) {
+                state.toggleCompanion();
+            } else switch (state.companion_roster.sidebarAction()) {
+                .open_empty_create => companion_ui.openNewCompanion(state),
+                else => state.openCompanion(),
+            }
+        },
+        .add_tab => {
+            if (hit.project_index < state.project_controller.projects.items.len) {
+                state.addWorkspaceTab(hit.project_index, null);
+            }
+        },
+        .add_terminal => {
+            if (hit.project_index < state.project_controller.projects.items.len) {
+                _ = state.openTerminalPaneForProjectIndex(hit.project_index);
+            }
+        },
+        .search => state.openCommandPalette(null),
+        .settings => state.openSettingsModal(),
         .side_panel_toggle => state.toggleSidePanel(),
-        .close_tab => _ = state.closeWorkspacePane(hit.project_index, hit.pane_id),
+        .close_tab => {
+            if (hit.project_index < state.project_controller.projects.items.len) {
+                _ = state.closeWorkspacePane(hit.project_index, hit.pane_id);
+            }
+        },
         .scroll_left, .scroll_right => {
             scroll_x = pagedScroll(scroll_x, max_scroll_x, page_w, hit.kind == .scroll_right);
             state.markDirty();
@@ -1142,6 +1566,90 @@ test "context-workspace rule excludes Companions workspace from strip, Active, O
     try std.testing.expect(saw_companion_tab);
     try std.testing.expect(saw_real_tab);
     try std.testing.expect(saw_real_add);
+}
+
+test "top navigation bar is default with sidebar closed, handles narrow overflow, and supports Shift+F6 keyboard focus" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, app_config.AppConfig{ .companion_enabled = true }, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer {
+        clearKeyboardFocus(&state);
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    // Primary Herdr-style top navigation by default with sidebar closed.
+    try std.testing.expectEqual(app_config.WorkspaceTabsMode.always, state.app_config.workspace_tabs);
+    try std.testing.expect(state.isSidebarHidden());
+    try std.testing.expect(isVisible(&state));
+    // Companion lives in the top bar instead of floating a corner bubble over composers.
+    try std.testing.expect(!companion_ui.floatingDockVisible(&state));
+
+    // Populate Companion + a real workspace with 6 tabs to exercise narrow-window overflow.
+    const companion_roster = @import("../state/companion_roster.zig");
+    for (state.project_controller.projects.items) |*project| project.deinit(allocator);
+    state.project_controller.projects.clearRetainingCapacity();
+    try state.project_controller.projects.append(allocator, try runtime.Project.init(allocator, companion_roster.HOME_WORKSPACE_ID, "Companions", "/tmp/companions", 0));
+    try state.project_controller.projects.append(allocator, try runtime.Project.init(allocator, "ws_real", "Workspace A", "/tmp/workspace-a", 0));
+    state.companion_roster = .{ .loaded = true, .count = 1 };
+    state.companion_roster.entries[0].id.set("cmp_j");
+    state.companion_roster.entries[0].name.set("Juniper");
+    state.companion_roster.entries[0].home_workspace_id.set(companion_roster.HOME_WORKSPACE_ID);
+    state.companion_controller.identity.name.set("Juniper");
+    state.project_controller.selected_index = 1;
+    state.project_controller.projects.items[1].threads.items[0].committed = true;
+    for (0..5) |_| {
+        state.createThreadForProject(1);
+        const idx = state.project_controller.projects.items[1].threads.items.len - 1;
+        state.project_controller.projects.items[1].threads.items[idx].committed = true;
+    }
+    state.selectThreadForProject(1, 0);
+    render(&state, .{ .x = 0.0, .y = 0.0, .w = 760.0, .h = height() });
+    try std.testing.expect(workspaceSwitcherAnchor().w >= theme.scaledUi(70.0));
+    var saw_switcher = false;
+    var saw_add_chat = false;
+    var saw_add_term = false;
+    var saw_search = false;
+    var saw_companion = false;
+    var saw_settings = false;
+    var saw_inspector = false;
+    var saw_overflow = false;
+    for (strip_hits[0..strip_hit_count]) |hit| {
+        try std.testing.expect(hit.rect.x >= 0.0 and hit.rect.x + hit.rect.w <= 760.5);
+        if (hit.rect.w > 0.0 and hit.rect.h > 0.0) {
+            try std.testing.expectEqual(@as(?palette.platform.CursorShape, .pointer), systemCursorAt(hit.rect.x + hit.rect.w * 0.5, hit.rect.y + hit.rect.h * 0.5));
+        }
+        switch (hit.kind) {
+            .workspace_switcher => saw_switcher = true,
+            .add_tab => saw_add_chat = true,
+            .add_terminal => saw_add_term = true,
+            .search => saw_search = true,
+            .companion_tab => saw_companion = true,
+            .settings => saw_settings = true,
+            .side_panel_toggle => saw_inspector = true,
+            .scroll_left, .scroll_right => saw_overflow = true,
+            else => {},
+        }
+    }
+    try std.testing.expect(saw_switcher and saw_add_chat and saw_add_term and saw_search and saw_companion and saw_settings and saw_inspector);
+    try std.testing.expect(saw_overflow);
+
+    // Shift+F6 enters top-bar keyboard focus when sidebar is closed; Right/Tab walk controls; Enter activates.
+    var enter_key = palette.event.KeyEvent{ .key = .f6, .down = true, .mod = .{ .shift = true } };
+    try std.testing.expect(handleKeyboardFocusKeyDown(&state, &enter_key));
+    try std.testing.expect(hasKeyboardFocus());
+    var right_key = palette.event.KeyEvent{ .key = .right, .down = true };
+    try std.testing.expect(handleKeyboardFocusKeyDown(&state, &right_key));
+    var esc_key = palette.event.KeyEvent{ .key = .escape, .down = true };
+    try std.testing.expect(handleKeyboardFocusKeyDown(&state, &esc_key));
+    try std.testing.expect(!hasKeyboardFocus());
 }
 
 // The rail shares this module's test registration (desktop_test_root.zig

@@ -726,8 +726,8 @@ pub const ui = struct {
     pub const RADIUS_LG: f32 = 12.0;
 
     // Shared structural bar & control heights (CSS px).
-    /// Compact horizontal workspace tab strip.
-    pub const STRIP_H: f32 = 34.0;
+    /// Primary Herdr-style top navigation bar (workspace switcher, tabs, utilities).
+    pub const STRIP_H: f32 = 38.0;
     /// Unified primary header height shared across chat panes, companion
     /// header, right inspector, and file viewer so horizontal hairlines meet
     /// on one continuous baseline across columns while fitting two-line

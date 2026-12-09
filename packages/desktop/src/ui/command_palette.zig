@@ -745,13 +745,19 @@ fn computeSwitcherLayout(state: *runtime.AppState, width: f32, height: f32) void
         switcher_seeded = true;
         seedSwitcherSelection(state);
     }
-    const anchor = sidebar.workspaceSwitcherAnchor();
+    const strip_anchor = @import("workspace_strip.zig").workspaceSwitcherAnchor();
+    const sidebar_anchor = sidebar.workspaceSwitcherAnchor();
+    const anchor = if ((state.isSidebarHidden() or sidebar_anchor.w <= 0.0) and strip_anchor.w > 0.0)
+        strip_anchor
+    else
+        sidebar_anchor;
     const margin = theme.scaledUi(8.0);
     const pad = theme.scaledUi(SWITCHER_PAD_CSS);
     const row_h = theme.scaledUi(SWITCHER_ROW_H_CSS);
     const input_h = theme.scaledUi(SWITCHER_INPUT_H_CSS);
     const popover_w = @min(@max(anchor.w, theme.scaledUi(300.0)), @max(width - margin * 2.0, theme.scaledUi(200.0)));
-    const x = if (anchor.w > 0.0) anchor.x else margin;
+    const raw_x = if (anchor.w > 0.0) anchor.x else margin;
+    const x = theme.clampf(raw_x, margin, @max(width - popover_w - margin, margin));
     const y = if (anchor.h > 0.0) anchor.y + anchor.h + theme.scaledUi(4.0) else theme.scaledUi(48.0);
     const content_h = row_h * @as(f32, @floatFromInt(@max(result_count, 1)));
     const max_h = @max(height - y - margin, theme.scaledUi(120.0));

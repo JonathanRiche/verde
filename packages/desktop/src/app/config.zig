@@ -393,7 +393,7 @@ pub const AppConfig = struct {
     workspace_scroll_threshold: u8 = DEFAULT_WORKSPACE_SCROLL_THRESHOLD,
     unzoom_on_pane_navigation: bool = false,
     reduced_motion: ReducedMotion = .{},
-    workspace_tabs: WorkspaceTabsMode = .automatic,
+    workspace_tabs: WorkspaceTabsMode = .always,
     /// Pane kind the tab strip's "+" opens as a new tab.
     workspace_new_tab_pane: WorkspaceSplitDefaultPane = .chat,
     companion_enabled: bool = false,

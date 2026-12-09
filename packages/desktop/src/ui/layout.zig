@@ -1537,6 +1537,12 @@ pub fn isSidebarAnimating() bool {
     return sidebar_animating or sidebar.isAttentionMotionAnimating();
 }
 
+pub fn snapSidebarAnimationForTest() void {
+    sidebar_anim_width = -1.0;
+    sidebar_anim_x = 0.0;
+    sidebar_animating = false;
+}
+
 fn computeRootLayout(state: *runtime.AppState, width: f32, height: f32) RootLayout {
     const gap: f32 = 0.0;
     const target_sidebar_width = if (state.isSidebarCollapsed())

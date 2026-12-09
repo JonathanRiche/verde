@@ -561,6 +561,7 @@ test "sidebar keyboard focus hands a typed key back to the pane input" {
     var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
     defer storage.deinit();
     var state = try runtime.AppState.init(allocator, &storage, app_config.AppConfig{}, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    state.setSidebarHidden(false);
     const previous_stop_count = focus_stop_count;
     defer {
         focus_stop_count = previous_stop_count;

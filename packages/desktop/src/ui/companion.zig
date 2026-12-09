@@ -3735,13 +3735,14 @@ pub var inspector_body: palette.Rect = .{};
 pub var main_header_rect: palette.Rect = .{};
 pub var main_header_right_reserve: f32 = 0.0;
 
-/// Floating bottom-right bubble: hidden in companion main view always, and
-/// hidden while the expanded sidebar already shows the COMPANIONS section.
-/// Shown only when the sidebar is collapsed or hidden so a companion entry
-/// point remains reachable.
+/// Floating bottom-right bubble: hidden in companion main view always, hidden
+/// while the expanded sidebar already shows the Companions section, and hidden
+/// when the top navigation bar already carries the Companion entry pill. Shown
+/// only as a fallback when both the sidebar and top bar are hidden.
 pub fn floatingDockVisible(state: *const runtime.AppState) bool {
     if (!state.isCompanionEnabled()) return false;
     if (state.companionMainViewActive()) return false;
+    if (@import("workspace_strip.zig").isVisible(state)) return false;
     return state.isSidebarHidden() or state.isSidebarCollapsed();
 }
 
@@ -7482,7 +7483,9 @@ fn testState(allocator: std.mem.Allocator, state: *runtime.AppState) !void {
     state.composer_controller.input_bounds_valid = false;
     state.provider_controller = .{};
     state.allocator = allocator;
-    state.app_config = .{ .companion_enabled = true };
+    state.app_config = .{ .companion_enabled = true, .workspace_tabs = .disabled };
+    state.sidebar_hidden = true;
+    state.sidebar_collapsed = true;
     state.project_controller = .{};
     state.companion_controller = controller.init();
     state.companion_schedules = .{};

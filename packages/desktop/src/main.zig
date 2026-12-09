@@ -2077,6 +2077,16 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
             if (!state.prefix_armed and !state.prefix_navigate and !agent_prompt_popover_ui.isOpen() and !state.companion_composer.focused and sidebar_ui.handleKeyboardFocusKeyDown(state, key_event)) {
                 // Sidebar focus replaces pane-header focus; returning to the
                 // terminal must not revive a stale header ring and eat Tab.
+                workspace_strip_ui.clearKeyboardFocus(state);
+                workspace_panes_ui.clearPaneHeaderFocus();
+                side_panel_ui.clearHeaderFocus(state);
+                transient_keys.capture(key_event);
+                if (key_event.key == .space) state.prefix_swallow_text_input = true;
+                syncWindowTextInput(window, state);
+                return true;
+            }
+            if (!state.prefix_armed and !state.prefix_navigate and !agent_prompt_popover_ui.isOpen() and !state.companion_composer.focused and workspace_strip_ui.handleKeyboardFocusKeyDown(state, key_event)) {
+                sidebar_ui.clearKeyboardFocus(state);
                 workspace_panes_ui.clearPaneHeaderFocus();
                 side_panel_ui.clearHeaderFocus(state);
                 transient_keys.capture(key_event);
@@ -2085,6 +2095,7 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 return true;
             }
             if (!state.prefix_armed and !state.prefix_navigate and !agent_prompt_popover_ui.isOpen() and !state.companion_composer.focused and side_panel_ui.handleHeaderKeyDown(state, key_event)) {
+                workspace_strip_ui.clearKeyboardFocus(state);
                 workspace_panes_ui.clearPaneHeaderFocus();
                 transient_keys.capture(key_event);
                 if (key_event.key == .space) state.prefix_swallow_text_input = true;
@@ -2092,6 +2103,7 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 return true;
             }
             if (!state.prefix_armed and !state.prefix_navigate and !agent_prompt_popover_ui.isOpen() and !state.companion_composer.focused and workspace_panes_ui.handlePaneHeaderKeyDown(state, key_event)) {
+                workspace_strip_ui.clearKeyboardFocus(state);
                 transient_keys.capture(key_event);
                 if (key_event.key == .space) state.prefix_swallow_text_input = true;
                 syncWindowTextInput(window, state);

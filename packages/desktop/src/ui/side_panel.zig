@@ -2050,6 +2050,12 @@ test "floating companion dock never overlaps composer runtime pill at narrow wid
     state.setSidePanelOpen(false);
     state.closeCompanion();
     state.selectThreadForProject(1, 0);
+    // In default top-bar navigation mode, Companion lives cleanly in the top
+    // bar so no floating corner bubble overlaps the composer.
+    try std.testing.expect(!companion.floatingDockVisible(state));
+    // Even when workspace_tabs is explicitly disabled (fallback floating dock),
+    // the composer's trailing runtime pill stays cleanly clear of the dock.
+    state.app_config.workspace_tabs = .disabled;
     for ([_]f32{ 960.0, 760.0 }) |width| {
         fixture.frame(width, 760.0);
         fixture.frame(width, 760.0);
@@ -2059,5 +2065,226 @@ test "floating companion dock never overlaps composer runtime pill at narrow wid
         try std.testing.expect(runtime_rect.x + runtime_rect.w <= dock.x - 4.0);
         // Directory pill must never mislabel an ordinary workspace as "Companions".
         try std.testing.expect(!std.mem.eql(u8, state.composer_controller.composer.directory_label_buffer.items, "Companions"));
+    }
+}
+
+test "desktop top-bar default workflow captures: wide, light, switcher, companion, overflow, narrow, fractional" {
+    const destination = std.c.getenv("VERDE_TOPNAV_VISUAL_DIR") orelse return;
+    const allocator = std.heap.page_allocator;
+    const changes_ctrl = @import("../state/workspace_changes_controller.zig");
+    const file_explorer = @import("../state/file_explorer.zig");
+    const gfx = try palette.Graphics.init(allocator, null, .{ .fonts = .{
+        .ui = .{ .memory = @embedFile("../assets/fonts/NotoSans-Regular.ttf") },
+        .bold = .{ .memory = @embedFile("../assets/fonts/NotoSans-Bold.ttf") },
+        .prose = .{ .memory = @embedFile("../assets/fonts/NotoSans-Regular.ttf") },
+        .mono = .{ .memory = @embedFile("../assets/fonts/JetBrainsMonoNerdFont-Regular.ttf") },
+        .icon = .{ .memory = @embedFile("../assets/fonts/SymbolsNerdFontMono-Regular.ttf") },
+        .icon_fallback = .{ .memory = @embedFile("../assets/fonts/Codicon.ttf") },
+        .symbols = .{ .memory = @embedFile("../assets/fonts/NotoSansSymbols2-Regular.ttf") },
+        .symbols_alt = .{ .memory = @embedFile("../assets/fonts/NotoSansSymbols-Regular.ttf") },
+    }, .font_options = .{ .io = std.testing.io } });
+    defer gfx.deinit();
+    @import("text_measure.zig").configure(gfx.fonts);
+    defer @import("text_measure.zig").clear();
+    var fixture = try InspectorFixture.init();
+    defer fixture.deinit();
+    const state = fixture.state;
+
+    // Populate Workspace A with realistic everyday chat, sibling tabs (working, done, draft),
+    // populated Changes, populated Files, and Companion Needs-you cards.
+    const ws_a = &state.project_controller.projects.items[1];
+    const primary_thread = &ws_a.threads.items[0];
+    try primary_thread.setTitleText(std.testing.allocator, "Fix Unconfirmed Steer Cards");
+    try state.appendProjectedMessageToThread(primary_thread, .user, "You", "Move primary Herdr-style navigation across the top bar by default so core switching works cleanly with the sidebar closed.", null, &.{});
+    try state.appendProjectedMessageToThread(primary_thread, .system, "Bash · zig build test", "314 passed; 0 skipped; 0 failed (ReleaseSafe, native_webview)", null, &.{});
+    try state.appendProjectedMessageToThread(primary_thread, .assistant, "Claude", "## Top-bar navigation ready\n\n- **Workspace switching**: `[Workspace A ▾]` in the top bar opens the switcher popover directly beneath it (`Alt+1..9`).\n- **Herdr tabs & overflow**: Active tabs, draft cues, `+` chat, and `>_` terminal stay reachable at wide and narrow widths.\n- **Companion & utilities**: Search, `Juniper` (with Needs-you count), Settings, and Right Inspector sit in one calm top strip.\n\n```zig\npub const STRIP_H: f32 = 38.0;\n```", null, &.{});
+
+    state.createThreadForProject(1);
+    if (ws_a.threads.items.len > 1) {
+        try ws_a.threads.items[1].setTitleText(std.testing.allocator, "API refactor & streaming");
+        ws_a.threads.items[1].committed = true;
+        ws_a.threads.items[1].setDraft("Finish migrating remote host retry backoff before release");
+        ws_a.threads.items[1].send_state.status = .pending;
+        ws_a.threads.items[1].send_state.started_at_ms = @import("platform_runtime").unixTimestampMs() - 135_000;
+    }
+    state.createThreadForProject(1);
+    if (ws_a.threads.items.len > 2) {
+        try ws_a.threads.items[2].setTitleText(std.testing.allocator, "Review Light theme contrast");
+        ws_a.threads.items[2].committed = true;
+        ws_a.threads.items[2].completion_pending = true;
+    }
+    state.selectThreadForProject(1, 0);
+
+    // Companion Needs-you cards.
+    state.companion_controller.card_count = 2;
+    state.companion_controller.cards[0] = .{ .kind = .approval };
+    state.companion_controller.cards[0].id.set("card-approval-1");
+    state.companion_controller.cards[0].companion_id.set("companion-fixture");
+    state.companion_controller.cards[0].title.set("Approve shell command");
+    state.companion_controller.cards[0].summary.set("git push origin release/v0.14 --tags && mise run verify-install");
+    state.companion_controller.cards[0].ref2.set(ws_a.threads.items[0].local_thread_id);
+    state.companion_controller.cards[0].turn_id.set("turn-approval-1");
+    state.companion_controller.cards[0].call_id.set("call-approval-1");
+
+    state.companion_controller.cards[1] = .{ .kind = .blocked };
+    state.companion_controller.cards[1].id.set("card-blocked-1");
+    state.companion_controller.cards[1].companion_id.set("companion-fixture");
+    state.companion_controller.cards[1].title.set("Release build failed");
+    state.companion_controller.cards[1].summary.set("Android signing keystore expired on CI runner; update credentials or retry locally.");
+    state.companion_controller.cards[1].ref2.set(ws_a.threads.items[1].local_thread_id);
+    state.companion_controller.needs_approval = true;
+    state.companion_roster.entries[0].needs_you = 2;
+
+    // Populated Changes.
+    const changes_json = try std.fmt.allocPrint(
+        allocator,
+        "{{\"workspace_id\":\"{s}\",\"revision\":4,\"repos\":[{{\"root\":\"/home/volt/development/verde_workspace/verde\",\"name\":\"verde\",\"branch\":\"master\",\"default_branch\":\"master\",\"is_default_branch\":true,\"files\":[{{\"path\":\"packages/desktop/src/ui/workspace_strip.zig\",\"status\":\"modified\",\"ownership\":\"mine\",\"owners\":[{{\"local_thread_id\":\"{s}\",\"title\":\"Fix Unconfirmed Steer Cards\"}}],\"additions\":248,\"deletions\":42}},{{\"path\":\"packages/desktop/src/ui/command_palette.zig\",\"status\":\"modified\",\"ownership\":\"mine\",\"owners\":[{{\"local_thread_id\":\"{s}\",\"title\":\"Fix Unconfirmed Steer Cards\"}}],\"additions\":18,\"deletions\":4}},{{\"path\":\"packages/desktop/src/ui/theme.zig\",\"status\":\"modified\",\"ownership\":\"unassigned\",\"additions\":4,\"deletions\":2}},{{\"path\":\"packages/desktop/src/app/config.zig\",\"status\":\"modified\",\"ownership\":\"unassigned\",\"additions\":2,\"deletions\":2}}]}}]}}",
+        .{ ws_a.id, ws_a.threads.items[0].local_thread_id, ws_a.threads.items[0].local_thread_id },
+    );
+    defer allocator.free(changes_json);
+    const parsed_changes = try std.json.parseFromSlice(changes_ctrl.WorkspaceResult, std.heap.page_allocator, changes_json, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+    state.workspace_changes.workspace_id = try std.heap.page_allocator.dupe(u8, ws_a.id);
+    state.workspace_changes.data = parsed_changes;
+    state.workspace_changes.chips = try changes_ctrl.collectChips(std.heap.page_allocator, parsed_changes.value);
+    state.workspace_changes.data_serial = 1;
+    state.workspace_changes.loading = false;
+    state.workspace_changes.shown = true;
+
+    // Populated Files.
+    {
+        var roots_entry = @import("../state/file_viewer_controller.zig").RootsEntry{
+            .workspace_id = try std.heap.page_allocator.dupe(u8, ws_a.id),
+            .status = .ready,
+        };
+        const root_alloc = roots_entry.arena.allocator();
+        const roots_slice = try root_alloc.alloc(file_explorer.Root, 1);
+        roots_slice[0] = .{
+            .id = try root_alloc.dupe(u8, "home"),
+            .name = try root_alloc.dupe(u8, "verde_workspace"),
+            .path = try root_alloc.dupe(u8, "/home/volt/development/verde_workspace"),
+        };
+        roots_entry.roots = roots_slice;
+        try state.file_viewer.roots.append(std.heap.page_allocator, roots_entry);
+
+        const explorer = try file_explorer.Explorer.create(ws_a.id);
+        try state.file_viewer.explorers.append(std.heap.page_allocator, explorer);
+        explorer.initialized = true;
+        var root_key: std.ArrayList(u8) = .empty;
+        defer root_key.deinit(allocator);
+        try file_explorer.makeKey(&root_key, "home", "");
+        try explorer.setExpanded(root_key.items, true);
+        var root_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        const ra = root_arena.allocator();
+        const root_entries = try ra.alloc(file_explorer.Entry, 5);
+        root_entries[0] = .{ .name = try ra.dupe(u8, "packages"), .path = try ra.dupe(u8, "packages"), .kind = .directory };
+        root_entries[1] = .{ .name = try ra.dupe(u8, "docs"), .path = try ra.dupe(u8, "docs"), .kind = .directory };
+        root_entries[2] = .{ .name = try ra.dupe(u8, "AGENTS.md"), .path = try ra.dupe(u8, "AGENTS.md"), .kind = .file, .size = 4820 };
+        root_entries[3] = .{ .name = try ra.dupe(u8, "build.zig"), .path = try ra.dupe(u8, "build.zig"), .kind = .file, .size = 9140 };
+        root_entries[4] = .{ .name = try ra.dupe(u8, "mise.toml"), .path = try ra.dupe(u8, "mise.toml"), .kind = .file, .size = 2210 };
+        try explorer.applyListing(root_key.items, &root_arena, root_entries, false, std.math.maxInt(i64) - 10_000);
+        try explorer.flatten(state.fileViewerRoots());
+    }
+
+    defer {
+        theme.applyConfigTheme(allocator, .{ .source = .verde_dark });
+        theme.applyTheme(1.0);
+    }
+
+    const ScenarioKind = enum {
+        wide_dark_default,
+        wide_light_default_files,
+        wide_dark_switcher,
+        wide_dark_companion,
+        wide_light_companion,
+        fractional_dark_default,
+        narrow_960_overflow,
+        narrow_760_companion_slideover,
+        wide_dark_contextual_sidebar,
+    };
+    // Run sidebar-closed scenarios first so the hidden sidebar stays settled at
+    // x = -width before opening the contextual sidebar at the end.
+    const scenarios = [_]struct {
+        name: []const u8,
+        w: u32,
+        h: u32,
+        scale: f32 = 1.0,
+        theme_source: theme.ThemeSource = .verde_dark,
+        kind: ScenarioKind,
+    }{
+        .{ .name = "01-wide-dark-default-chat-changes", .w = 1600, .h = 960, .kind = .wide_dark_default },
+        .{ .name = "02-wide-light-default-chat-files", .w = 1600, .h = 960, .theme_source = .verde_light, .kind = .wide_light_default_files },
+        .{ .name = "03-wide-dark-default-workspace-switcher", .w = 1600, .h = 960, .kind = .wide_dark_switcher },
+        .{ .name = "04-wide-dark-default-companion-needs", .w = 1600, .h = 960, .kind = .wide_dark_companion },
+        .{ .name = "05-wide-light-default-companion-needs", .w = 1600, .h = 960, .theme_source = .verde_light, .kind = .wide_light_companion },
+        .{ .name = "06-fractional-125-dark-default", .w = 1600, .h = 960, .scale = 1.25, .kind = .fractional_dark_default },
+        .{ .name = "07-narrow-960-dark-overflow", .w = 960, .h = 760, .kind = .narrow_960_overflow },
+        .{ .name = "08-narrow-760-dark-companion-slideover", .w = 760, .h = 760, .kind = .narrow_760_companion_slideover },
+        .{ .name = "09-wide-dark-contextual-sidebar-open", .w = 1600, .h = 960, .kind = .wide_dark_contextual_sidebar },
+    };
+    var added_overflow_tabs = false;
+    for (scenarios) |scenario| {
+        theme.applyConfigTheme(allocator, .{ .source = scenario.theme_source });
+        theme.applyTheme(scenario.scale);
+        state.cancelSettingsModal();
+        state.settings_controller.modal_visible = false;
+        state.settings_controller.modal_closing = false;
+        state.settings_controller.modal_anim_progress = 0.0;
+        state.closeCommandPalette();
+        state.closeCompanion();
+        state.project_controller.show_creator = false;
+        state.app_config.workspace_tabs = .always;
+        state.app_config.reduced_motion.chrome = true;
+        state.setSidebarHidden(scenario.kind != .wide_dark_contextual_sidebar);
+        @import("layout.zig").snapSidebarAnimationForTest();
+        state.selectThreadForProject(1, 0);
+        if (scenario.kind == .narrow_960_overflow and !added_overflow_tabs) {
+            added_overflow_tabs = true;
+            for ([_][]const u8{ "Daemon lease queue", "Settings modal contrast", "Remote host reconnect", "Mobile sync polish" }) |extra_title| {
+                state.createThreadForProject(1);
+                const idx = state.project_controller.projects.items[1].threads.items.len - 1;
+                try state.project_controller.projects.items[1].threads.items[idx].setTitleText(std.testing.allocator, extra_title);
+                state.project_controller.projects.items[1].threads.items[idx].committed = true;
+            }
+            state.selectThreadForProject(1, 0);
+        }
+        switch (scenario.kind) {
+            .wide_dark_default, .fractional_dark_default, .wide_dark_contextual_sidebar => {
+                state.setSidePanelOpen(true);
+                state.setSidePanelView(.changes);
+            },
+            .wide_light_default_files => {
+                state.setSidePanelOpen(true);
+                state.setSidePanelView(.files);
+            },
+            .wide_dark_switcher => {
+                state.setSidePanelOpen(true);
+                state.setSidePanelView(.changes);
+                // Render one frame first so top-bar workspaceSwitcherAnchor() is populated.
+                fixture.frame(@floatFromInt(scenario.w), @floatFromInt(scenario.h));
+                state.openWorkspaceSwitcher();
+            },
+            .wide_dark_companion, .wide_light_companion, .narrow_760_companion_slideover => {
+                companion.openFullView(state, 0, .needs_you);
+                state.setSidePanelOpen(true);
+                state.companion_controller.inspector_page = .companion;
+            },
+            .narrow_960_overflow => {
+                state.setSidePanelOpen(false);
+            },
+        }
+        fixture.frame(@floatFromInt(scenario.w), @floatFromInt(scenario.h));
+        fixture.frame(@floatFromInt(scenario.w), @floatFromInt(scenario.h));
+        var offscreen = try palette.gpu.Offscreen.init(gfx.renderer, scenario.w, scenario.h);
+        defer offscreen.deinit();
+        const bg = theme.background();
+        _ = try offscreen.render(&state.palette_overlay_batch, .{ .clear = paletteColor(bg) });
+        const pixels = try allocator.alloc(u8, @as(usize, scenario.w) * scenario.h * 4);
+        defer allocator.free(pixels);
+        try offscreen.readRgba(pixels);
+        const png = try palette.image_codec.encodeRgba(allocator, pixels, scenario.w, scenario.h, .{});
+        defer allocator.free(png);
+        const path = try std.fmt.allocPrint(allocator, "{s}/{s}.png", .{ std.mem.span(destination), scenario.name });
+        defer allocator.free(path);
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = png });
     }
 }

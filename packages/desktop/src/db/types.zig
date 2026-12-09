@@ -299,7 +299,7 @@ pub const PersistedClosedThread = struct {
 
 pub const PersistedState = struct {
     selected_project_index: usize = 0,
-    sidebar_collapsed: bool = false,
+    sidebar_collapsed: bool = true,
     projects: []const PersistedProject = &.{},
     surface_states: []const PersistedSurfaceState = &.{},
     chat_completions: []const PersistedChatCompletion = &.{},
