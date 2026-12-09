@@ -2295,7 +2295,7 @@ pub fn defaultNavigationBindings(direction: NavigationDirection) [1]Keybind {
         .back => .back,
         .forward => .forward,
     };
-    return .{.{ .key = .unknown, .mouse_button = @intFromEnum(button) }};
+    return .{.{ .key = .unknown, .mouse_button = @backingInt(button) }};
 }
 
 fn cloneDefaultWorkspaceShowAllKeybinds(allocator: std.mem.Allocator) ![]Keybind {
@@ -2483,8 +2483,8 @@ fn formatKeybindForOs(buf: []u8, binding: Keybind, os_tag: std.Target.Os.Tag) []
 
 fn mouseButtonLabel(buf: []u8, button: u8) []const u8 {
     return switch (button) {
-        @intFromEnum(palette.event.MouseButton.back) => "Mouse Back",
-        @intFromEnum(palette.event.MouseButton.forward) => "Mouse Forward",
+        @backingInt(palette.event.MouseButton.back) => "Mouse Back",
+        @backingInt(palette.event.MouseButton.forward) => "Mouse Forward",
         else => std.fmt.bufPrint(buf, "Mouse{d}", .{button}) catch "Mouse",
     };
 }
@@ -2494,8 +2494,8 @@ fn mouseButtonLabel(buf: []u8, button: u8) []const u8 {
 pub fn formatAccelerator(buf: []u8, binding: Keybind) []const u8 {
     if (binding.mouse_button != 0) {
         return switch (binding.mouse_button) {
-            @intFromEnum(palette.event.MouseButton.back) => "MouseBack",
-            @intFromEnum(palette.event.MouseButton.forward) => "MouseForward",
+            @backingInt(palette.event.MouseButton.back) => "MouseBack",
+            @backingInt(palette.event.MouseButton.forward) => "MouseForward",
             else => std.fmt.bufPrint(buf, "Mouse{d}", .{binding.mouse_button}) catch "",
         };
     }
@@ -2525,7 +2525,7 @@ pub fn keybindFromKeyEvent(event: *const palette.event.KeyEvent) ?Keybind {
 /// Builds a binding from a pointer button. Primary, middle, and secondary
 /// clicks stay reserved for the UI itself.
 pub fn keybindFromMouseButton(button: u8) ?Keybind {
-    if (button <= @intFromEnum(palette.event.MouseButton.right)) return null;
+    if (button <= @backingInt(palette.event.MouseButton.right)) return null;
     return .{ .key = .unknown, .mouse_button = button };
 }
 
@@ -2627,8 +2627,8 @@ fn containsKeybind(bindings: []const Keybind, needle: Keybind) bool {
 /// Parses `MouseBack` / `MouseForward` / `Mouse4`…`Mouse16` (plus the
 /// `XButton1`/`XButton2` Windows spellings). Pointer bindings take no modifiers.
 fn parseMouseToken(token: []const u8) ?u8 {
-    const back = @intFromEnum(palette.event.MouseButton.back);
-    const forward = @intFromEnum(palette.event.MouseButton.forward);
+    const back = @backingInt(palette.event.MouseButton.back);
+    const forward = @backingInt(palette.event.MouseButton.forward);
     if (std.ascii.eqlIgnoreCase(token, "MouseBack") or std.ascii.eqlIgnoreCase(token, "XButton1")) return back;
     if (std.ascii.eqlIgnoreCase(token, "MouseForward") or std.ascii.eqlIgnoreCase(token, "XButton2")) return forward;
     if (token.len > 5 and std.ascii.startsWithIgnoreCase(token, "Mouse")) {
@@ -2855,7 +2855,7 @@ test "punctuation accelerators parse and format" {
 
 test "mouse navigation bindings parse, match, and round-trip" {
     const back = parseAccelerator("MouseBack").?;
-    try std.testing.expectEqual(@as(u8, @intFromEnum(palette.event.MouseButton.back)), back.mouse_button);
+    try std.testing.expectEqual(@as(u8, @backingInt(palette.event.MouseButton.back)), back.mouse_button);
     try std.testing.expectEqual(@as(u8, 7), parseAccelerator("mouse7").?.mouse_button);
     try std.testing.expect(parseAccelerator("Mouse3") == null);
     try std.testing.expect(parseAccelerator("Alt+MouseBack") == null);
@@ -2873,7 +2873,7 @@ test "mouse navigation bindings parse, match, and round-trip" {
     try std.testing.expect(parseAccelerator(spelled).?.eql(chord));
 
     const defaults = defaultNavigationBindings(.forward);
-    try std.testing.expectEqual(@as(u8, @intFromEnum(palette.event.MouseButton.forward)), defaults[0].mouse_button);
+    try std.testing.expectEqual(@as(u8, @backingInt(palette.event.MouseButton.forward)), defaults[0].mouse_button);
 
     // Ctrl+B ; provides keyboard Go back without colliding with Alt+Left (terminal.split_left).
     var prefix = try cloneDefaultPrefixConfig(std.testing.allocator);

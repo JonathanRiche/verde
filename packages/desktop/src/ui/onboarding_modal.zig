@@ -910,7 +910,7 @@ const TextBlock = enum(u8) {
 };
 
 fn blockId(kind: TextBlock, index: usize) u32 {
-    return (@as(u32, @intFromEnum(kind)) << 8) | @as(u32, @intCast(index & 0xff));
+    return (@as(u32, @backingInt(kind)) << 8) | @as(u32, @intCast(index & 0xff));
 }
 
 const MAX_TEXT_LINES: usize = 48;

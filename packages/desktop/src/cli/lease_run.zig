@@ -327,7 +327,7 @@ pub fn recordLive(record: Record, now_ms: i64) bool {
 fn pidAlive(pid: u32) bool {
     if (builtin.os.tag == .windows) return true; // heartbeat decides
     if (pid == 0) return false;
-    const rc = std.c.kill(@intCast(pid), @enumFromInt(0));
+    const rc = std.c.kill(@intCast(pid), @fromBackingInt(@intCast(0)));
     if (rc == 0) return true;
     return std.c.errno(rc) == .PERM;
 }
@@ -961,7 +961,7 @@ var stop_signal: std.atomic.Value(u8) = .init(0);
 
 fn handleStopSignal(signal: std.posix.SIG) callconv(.c) void {
     // Async-signal-safe: one atomic store.
-    stop_signal.store(@truncate(@intFromEnum(signal)), .release);
+    stop_signal.store(@truncate(@backingInt(signal)), .release);
 }
 
 fn installStopHandlers() void {
@@ -997,7 +997,7 @@ const ChildWaiter = struct {
         const term = self.term orelse return 1;
         return switch (term) {
             .exited => |code| code,
-            .signal => |signal| @truncate(128 +% @as(u32, @intFromEnum(signal))),
+            .signal => |signal| @truncate(128 +% @as(u32, @backingInt(signal))),
             else => 1,
         };
     }
@@ -1010,7 +1010,7 @@ fn runUnleased(io: std.Io, argv: []const []const u8) !u8 {
     const term = child.wait(io) catch return 1;
     return switch (term) {
         .exited => |code| code,
-        .signal => |signal| @truncate(128 +% @as(u32, @intFromEnum(signal))),
+        .signal => |signal| @truncate(128 +% @as(u32, @backingInt(signal))),
         else => 1,
     };
 }

@@ -426,12 +426,12 @@ pub fn parseTimestampMs(value: []const u8) ?i64 {
     const minute = std.fmt.parseInt(u8, value[14..16], 10) catch return null;
     const second = std.fmt.parseInt(u8, value[17..19], 10) catch return null;
     if (year < 1970 or month < 1 or month > 12 or day < 1 or hour > 23 or minute > 59 or second > 60) return null;
-    if (day > std.time.epoch.getDaysInMonth(year, @enumFromInt(month))) return null;
+    if (day > std.time.epoch.getDaysInMonth(year, @fromBackingInt(@intCast(month)))) return null;
     var days: i64 = 0;
     var cursor: u16 = 1970;
     while (cursor < year) : (cursor += 1) days += std.time.epoch.getDaysInYear(cursor);
     var month_cursor: u8 = 1;
-    while (month_cursor < month) : (month_cursor += 1) days += std.time.epoch.getDaysInMonth(year, @enumFromInt(month_cursor));
+    while (month_cursor < month) : (month_cursor += 1) days += std.time.epoch.getDaysInMonth(year, @fromBackingInt(@intCast(month_cursor)));
     days += @as(i64, day) - 1;
     const seconds = days * std.time.epoch.secs_per_day + @as(i64, hour) * 3600 + @as(i64, minute) * 60 + @as(i64, second);
     return seconds * std.time.ms_per_s;

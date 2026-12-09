@@ -694,7 +694,7 @@ test "rewind sheet status labels cover every file status" {
             .root = "/r",
             .repo_name = "r",
             .path = "a",
-            .status = @enumFromInt(field_value),
+            .status = @fromBackingInt(@intCast(field_value)),
             .action = .write,
             .attribution = .mine,
             .default_selected = false,

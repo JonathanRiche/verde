@@ -388,7 +388,7 @@ fn writeFileAtomic(allocator: std.mem.Allocator, io: std.Io, path: []const u8, c
         const private_permissions: std.Io.File.Permissions = if (builtin.os.tag == .windows)
             .default_file
         else
-            @enumFromInt(0o600);
+            @fromBackingInt(@intCast(0o600));
         var file = try std.Io.Dir.cwd().createFile(io, tmp_path, .{ .permissions = private_permissions });
         defer file.close(io);
         try file.writeStreamingAll(io, content);

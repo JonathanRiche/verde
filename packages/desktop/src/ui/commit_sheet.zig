@@ -544,12 +544,12 @@ fn registerConfirmHits(state: *runtime.AppState, quick: *const Quick, width: f32
     const geo = confirmGeometry(&text, width, height);
     queue_hit(state, .{ .x = 0, .y = 0, .w = width, .h = height }, .modal_dismiss, 0);
     queue_hit(state, geo.modal, .modal_block, 0);
-    queue_hit(state, geo.abort, .commit_sheet_control, @intFromEnum(Control.confirm_abort));
-    queue_hit(state, geo.direct, .commit_sheet_control, @intFromEnum(Control.confirm_direct));
-    queue_hit(state, geo.branch, .commit_sheet_control, @intFromEnum(Control.confirm_branch));
-    recordStop(.commit_sheet_control, @intFromEnum(Control.confirm_abort), geo.abort, .footer);
-    recordStop(.commit_sheet_control, @intFromEnum(Control.confirm_direct), geo.direct, .footer);
-    recordStop(.commit_sheet_control, @intFromEnum(Control.confirm_branch), geo.branch, .footer);
+    queue_hit(state, geo.abort, .commit_sheet_control, @backingInt(Control.confirm_abort));
+    queue_hit(state, geo.direct, .commit_sheet_control, @backingInt(Control.confirm_direct));
+    queue_hit(state, geo.branch, .commit_sheet_control, @backingInt(Control.confirm_branch));
+    recordStop(.commit_sheet_control, @backingInt(Control.confirm_abort), geo.abort, .footer);
+    recordStop(.commit_sheet_control, @backingInt(Control.confirm_direct), geo.direct, .footer);
+    recordStop(.commit_sheet_control, @backingInt(Control.confirm_branch), geo.branch, .footer);
 }
 
 fn renderConfirm(state: *runtime.AppState, quick: *const Quick, width: f32, height: f32) void {
@@ -731,38 +731,38 @@ fn registerPrHits(state: *runtime.AppState, sheet: *Sheet, width: f32, height: f
         state.modal_text_input_rect = geo.message;
         state.modal_text_input_font_size = scaled(MESSAGE_FONT_CSS);
         if (sheet.phase == .ready and !locked) {
-            recordStop(control, @intFromEnum(Control.regenerate), geo.regenerate, .single);
-            queue_hit(state, geo.regenerate, control, @intFromEnum(Control.regenerate));
+            recordStop(control, @backingInt(Control.regenerate), geo.regenerate, .single);
+            queue_hit(state, geo.regenerate, control, @backingInt(Control.regenerate));
         }
     }
     if (!sheet.running()) {
-        queue_hit(state, geo.cancel, control, @intFromEnum(Control.cancel));
-        recordStop(control, @intFromEnum(Control.cancel), geo.cancel, .footer);
+        queue_hit(state, geo.cancel, control, @backingInt(Control.cancel));
+        recordStop(control, @backingInt(Control.cancel), geo.cancel, .footer);
     }
     switch (sheet.phase) {
         .ready => if (!locked) {
             if (geo.alternate) |rect| {
-                queue_hit(state, rect, control, @intFromEnum(Control.alternate));
-                recordStop(control, @intFromEnum(Control.alternate), rect, .footer);
+                queue_hit(state, rect, control, @backingInt(Control.alternate));
+                recordStop(control, @backingInt(Control.alternate), rect, .footer);
             }
             if (geo.primary) |rect| {
-                queue_hit(state, rect, control, @intFromEnum(Control.primary));
-                recordStop(control, @intFromEnum(Control.primary), rect, .footer);
+                queue_hit(state, rect, control, @backingInt(Control.primary));
+                recordStop(control, @backingInt(Control.primary), rect, .footer);
             }
         },
         .result => {
             if (geo.alternate) |rect| {
-                queue_hit(state, rect, control, @intFromEnum(Control.pr_copy));
-                recordStop(control, @intFromEnum(Control.pr_copy), rect, .footer);
+                queue_hit(state, rect, control, @backingInt(Control.pr_copy));
+                recordStop(control, @backingInt(Control.pr_copy), rect, .footer);
             }
             if (geo.primary) |rect| {
-                queue_hit(state, rect, control, @intFromEnum(Control.pr_open));
-                recordStop(control, @intFromEnum(Control.pr_open), rect, .footer);
+                queue_hit(state, rect, control, @backingInt(Control.pr_open));
+                recordStop(control, @backingInt(Control.pr_open), rect, .footer);
             }
         },
         .load_error => if (geo.primary) |rect| {
-            queue_hit(state, rect, control, @intFromEnum(Control.reload));
-            recordStop(control, @intFromEnum(Control.reload), rect, .footer);
+            queue_hit(state, rect, control, @backingInt(Control.reload));
+            recordStop(control, @backingInt(Control.reload), rect, .footer);
         },
         .loading => {},
     }
@@ -1170,24 +1170,24 @@ fn registerPrStatusHits(state: *runtime.AppState, sheet: *Sheet, width: f32, hei
         if (!running) {
             // Method choices: one Tab stop on the selected chip.
             for (geo.chips[0..geo.chip_count], 0..) |chip, index| {
-                const ordinal = @intFromEnum(Control.pr_method_0) + index;
+                const ordinal = @backingInt(Control.pr_method_0) + index;
                 queue_hit(state, chip, control, ordinal);
                 if (index == sheet.pr.method_index) recordStop(control, ordinal, chip, .choices);
             }
-            queue_hit(state, geo.delete_row, control, @intFromEnum(Control.pr_delete_branch));
-            recordStop(control, @intFromEnum(Control.pr_delete_branch), geo.delete_row, .single);
+            queue_hit(state, geo.delete_row, control, @backingInt(Control.pr_delete_branch));
+            recordStop(control, @backingInt(Control.pr_delete_branch), geo.delete_row, .single);
             if (prAutoMergeAllowed(sheet)) {
-                queue_hit(state, geo.auto_row, control, @intFromEnum(Control.pr_auto_merge));
-                recordStop(control, @intFromEnum(Control.pr_auto_merge), geo.auto_row, .single);
+                queue_hit(state, geo.auto_row, control, @backingInt(Control.pr_auto_merge));
+                recordStop(control, @backingInt(Control.pr_auto_merge), geo.auto_row, .single);
             }
             if (geo.override_row) |row| {
-                queue_hit(state, row, control, @intFromEnum(Control.pr_override));
-                recordStop(control, @intFromEnum(Control.pr_override), row, .single);
+                queue_hit(state, row, control, @backingInt(Control.pr_override));
+                recordStop(control, @backingInt(Control.pr_override), row, .single);
             }
         }
     } else {
-        queue_hit(state, geo.refresh, control, @intFromEnum(Control.pr_refresh));
-        recordStop(control, @intFromEnum(Control.pr_refresh), geo.refresh, .single);
+        queue_hit(state, geo.refresh, control, @backingInt(Control.pr_refresh));
+        recordStop(control, @backingInt(Control.pr_refresh), geo.refresh, .single);
         if (sheet.pr.statusValue()) |status| {
             for (status.checks.items, 0..) |_, index| {
                 // Stops keep the unclipped rect so focus can scroll a row in.
@@ -1200,13 +1200,13 @@ fn registerPrStatusHits(state: *runtime.AppState, sheet: *Sheet, width: f32, hei
         queue_hit(state, geo.details, .commit_sheet_message_input, 0);
         state.modal_text_input_rect = geo.details;
         state.modal_text_input_font_size = scaled(MESSAGE_FONT_CSS);
-        queue_hit(state, geo.copy, control, @intFromEnum(Control.pr_copy));
-        recordStop(control, @intFromEnum(Control.pr_copy), geo.copy, .single);
+        queue_hit(state, geo.copy, control, @backingInt(Control.pr_copy));
+        recordStop(control, @backingInt(Control.pr_copy), geo.copy, .single);
     }
     for (geo.footerButtons()) |button| {
         if (!button.enabled) continue;
-        queue_hit(state, button.rect, control, @intFromEnum(button.control));
-        recordStop(control, @intFromEnum(button.control), button.rect, .footer);
+        queue_hit(state, button.rect, control, @backingInt(button.control));
+        recordStop(control, @backingInt(button.control), button.rect, .footer);
     }
 }
 
@@ -1475,7 +1475,7 @@ pub fn registerHits(state: *runtime.AppState, width: f32, height: f32, queue_hit
     if (sheet.phase == .ready) {
         if (!locked) {
             // Tab order follows the screen: diffs toggle, file rows, message.
-            recordStop(.commit_sheet_control, @intFromEnum(Control.edit_toggle), geo.edit, .single);
+            recordStop(.commit_sheet_control, @backingInt(Control.edit_toggle), geo.edit, .single);
             for (layout.rows) |row| {
                 const rect = rowRect(row, geo.list, sheet.scroll_y);
                 // Stops keep the unclipped rect so focus can scroll a row
@@ -1505,41 +1505,41 @@ pub fn registerHits(state: *runtime.AppState, width: f32, height: f32, queue_hit
                 }
             }
             recordStop(.commit_sheet_message_input, 0, geo.message, .single);
-            recordStop(.commit_sheet_control, @intFromEnum(Control.regenerate), geo.regenerate, .single);
+            recordStop(.commit_sheet_control, @backingInt(Control.regenerate), geo.regenerate, .single);
         }
         // Remember the message field so drags and line navigation map onto
         // the same wrap as the frame being drawn.
         state.modal_text_input_rect = geo.message;
         state.modal_text_input_font_size = scaled(MESSAGE_FONT_CSS);
         if (!locked) {
-            queue_hit(state, geo.edit, .commit_sheet_control, @intFromEnum(Control.edit_toggle));
+            queue_hit(state, geo.edit, .commit_sheet_control, @backingInt(Control.edit_toggle));
             queue_hit(state, geo.message, .commit_sheet_message_input, 0);
-            queue_hit(state, geo.regenerate, .commit_sheet_control, @intFromEnum(Control.regenerate));
-            if (geo.new_branch) |rect| queue_hit(state, rect, .commit_sheet_control, @intFromEnum(Control.new_branch));
-            if (geo.alternate) |rect| queue_hit(state, rect, .commit_sheet_control, @intFromEnum(Control.alternate));
-            if (geo.primary) |rect| queue_hit(state, rect, .commit_sheet_control, @intFromEnum(Control.primary));
+            queue_hit(state, geo.regenerate, .commit_sheet_control, @backingInt(Control.regenerate));
+            if (geo.new_branch) |rect| queue_hit(state, rect, .commit_sheet_control, @backingInt(Control.new_branch));
+            if (geo.alternate) |rect| queue_hit(state, rect, .commit_sheet_control, @backingInt(Control.alternate));
+            if (geo.primary) |rect| queue_hit(state, rect, .commit_sheet_control, @backingInt(Control.primary));
         }
     } else if (sheet.phase == .result) {
         if (geo.primary) |rect| {
-            if (!sheet.pull_push_busy) queue_hit(state, rect, .commit_sheet_control, @intFromEnum(Control.pull_push));
+            if (!sheet.pull_push_busy) queue_hit(state, rect, .commit_sheet_control, @backingInt(Control.pull_push));
         }
     } else if (sheet.phase == .load_error) {
-        if (geo.primary) |rect| queue_hit(state, rect, .commit_sheet_control, @intFromEnum(Control.reload));
+        if (geo.primary) |rect| queue_hit(state, rect, .commit_sheet_control, @backingInt(Control.reload));
     }
-    if (sheet.busy == null) queue_hit(state, geo.cancel, .commit_sheet_control, @intFromEnum(Control.cancel));
+    if (sheet.busy == null) queue_hit(state, geo.cancel, .commit_sheet_control, @backingInt(Control.cancel));
 
     // Footer stops, left to right.
-    if (sheet.busy == null) recordStop(.commit_sheet_control, @intFromEnum(Control.cancel), geo.cancel, .footer);
+    if (sheet.busy == null) recordStop(.commit_sheet_control, @backingInt(Control.cancel), geo.cancel, .footer);
     switch (sheet.phase) {
         .ready => if (!locked) {
-            if (geo.new_branch) |rect| recordStop(.commit_sheet_control, @intFromEnum(Control.new_branch), rect, .footer);
-            if (geo.alternate) |rect| recordStop(.commit_sheet_control, @intFromEnum(Control.alternate), rect, .footer);
-            if (geo.primary) |rect| recordStop(.commit_sheet_control, @intFromEnum(Control.primary), rect, .footer);
+            if (geo.new_branch) |rect| recordStop(.commit_sheet_control, @backingInt(Control.new_branch), rect, .footer);
+            if (geo.alternate) |rect| recordStop(.commit_sheet_control, @backingInt(Control.alternate), rect, .footer);
+            if (geo.primary) |rect| recordStop(.commit_sheet_control, @backingInt(Control.primary), rect, .footer);
         },
         .result => if (geo.primary) |rect| {
-            if (!sheet.pull_push_busy) recordStop(.commit_sheet_control, @intFromEnum(Control.pull_push), rect, .footer);
+            if (!sheet.pull_push_busy) recordStop(.commit_sheet_control, @backingInt(Control.pull_push), rect, .footer);
         },
-        .load_error => if (geo.primary) |rect| recordStop(.commit_sheet_control, @intFromEnum(Control.reload), rect, .footer),
+        .load_error => if (geo.primary) |rect| recordStop(.commit_sheet_control, @backingInt(Control.reload), rect, .footer),
         .loading => {},
     }
 }
@@ -1548,7 +1548,7 @@ pub fn registerHits(state: *runtime.AppState, width: f32, height: f32, queue_hit
 pub fn applyControl(state: *runtime.AppState, index: usize) void {
     if (index >= PR_CHECK_INDEX_BASE) return state.prSheetOpenCheck(index - PR_CHECK_INDEX_BASE);
     if (index >= @typeInfo(Control).@"enum".field_names.len) return;
-    const control: Control = @enumFromInt(index);
+    const control: Control = @fromBackingInt(@intCast(index));
     switch (control) {
         .cancel => state.closeCommitSheet(),
         .primary => {
@@ -1584,7 +1584,7 @@ pub fn applyControl(state: *runtime.AppState, index: usize) void {
         .pr_merge_back => state.prSheetCancelMerge(),
         .pr_merge_confirm => state.prSheetConfirmMerge(),
         .pr_ready => state.prSheetMarkReady(),
-        .pr_method_0, .pr_method_1, .pr_method_2 => state.prSheetSelectMethod(index - @intFromEnum(Control.pr_method_0)),
+        .pr_method_0, .pr_method_1, .pr_method_2 => state.prSheetSelectMethod(index - @backingInt(Control.pr_method_0)),
         .pr_delete_branch => state.prSheetToggleMergeOption(.delete_branch),
         .pr_auto_merge => state.prSheetToggleMergeOption(.auto_merge),
         .pr_override => state.prSheetToggleMergeOption(.override_checks),
@@ -1608,7 +1608,7 @@ pub fn updateHover(state: *runtime.AppState, x: f32, y: f32) void {
         i -= 1;
         const hit = state.palette_modal_hits.items[i];
         if (!pointInRect(x, y, hit.rect)) continue;
-        action = @intFromEnum(hit.action);
+        action = @backingInt(hit.action);
         index = hit.index;
         found = true;
         break;
@@ -1712,7 +1712,7 @@ fn beginFocusPass(owner: FocusOwner) void {
     // The confirmation starts on its default action, so Enter (and the
     // first arrow press) works from the moment it appears.
     keyboard_focus = if (owner == .confirm)
-        .{ .action = .commit_sheet_control, .index = @intFromEnum(Control.confirm_branch) }
+        .{ .action = .commit_sheet_control, .index = @backingInt(Control.confirm_branch) }
     else
         null;
 }
@@ -1844,8 +1844,8 @@ fn activateStop(state: *runtime.AppState, stop: FocusStop) void {
 fn stepChoice(state: *runtime.AppState, stop: FocusStop, forward: bool) void {
     focus_ring_visible = true;
     if (stop.action != .commit_sheet_control) return;
-    const first = @intFromEnum(Control.pr_method_0);
-    const last = @intFromEnum(Control.pr_method_2);
+    const first = @backingInt(Control.pr_method_0);
+    const last = @backingInt(Control.pr_method_2);
     if (stop.index < first or stop.index > last) return;
     const current = stop.index - first;
     const count = blk: {

@@ -510,7 +510,7 @@ fn readerThreadMain(state: *IoState, output_read: windows.HANDLE) void {
         var read_len: windows.DWORD = 0;
         if (ReadFile(output_read, &buffer, buffer.len, &read_len, null) == FALSE) {
             const error_value = windows.GetLastError();
-            state.finishReader(workerStatusForError(error_value), @intCast(@intFromEnum(error_value)));
+            state.finishReader(workerStatusForError(error_value), @intCast(@backingInt(error_value)));
             return;
         }
         if (read_len == 0) {
@@ -533,7 +533,7 @@ fn writerThreadMain(state: *IoState, input_write: windows.HANDLE) void {
             const wait_result = WaitForSingleObject(state.input_ready_event, INFINITE);
             if (wait_result != WAIT_OBJECT_0) {
                 const error_value = windows.GetLastError();
-                state.finishWriter(.failed, @intCast(@intFromEnum(error_value)));
+                state.finishWriter(.failed, @intCast(@backingInt(error_value)));
                 return;
             }
             continue;
@@ -544,7 +544,7 @@ fn writerThreadMain(state: *IoState, input_write: windows.HANDLE) void {
             var written: windows.DWORD = 0;
             if (WriteFile(input_write, buffer[offset..].ptr, @intCast(next.bytes - offset), &written, null) == FALSE) {
                 const error_value = windows.GetLastError();
-                state.finishWriter(workerStatusForError(error_value), @intCast(@intFromEnum(error_value)));
+                state.finishWriter(workerStatusForError(error_value), @intCast(@backingInt(error_value)));
                 return;
             }
             if (written == 0) {

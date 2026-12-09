@@ -2685,7 +2685,7 @@ pub fn handlePaletteMouseButton(state: *runtime.AppState, x: f32, y: f32, down: 
             .runtime_wizard_submit => state.submitRuntimeConnectionWizard(),
             .runtime_wizard_connect => state.runtimeConnectionWizardConnect(),
             .runtime_wizard_done => state.cancelRuntimeConnectionWizard(),
-            .runtime_wizard_method => state.chooseRuntimeWizardMethod(@enumFromInt(@min(hit.index, @typeInfo(runtime_connections.WizardMethod).@"enum".field_names.len - 1))),
+            .runtime_wizard_method => state.chooseRuntimeWizardMethod(@fromBackingInt(@intCast(@min(hit.index, @typeInfo(runtime_connections.WizardMethod).@"enum".field_names.len - 1)))),
             .runtime_wizard_select => state.selectRuntimeWizardConnectRuntime(hit.index),
             .runtime_wizard_nearby => {
                 state.runtime_connections.method_focus_visible = false;
@@ -3650,7 +3650,7 @@ fn focusedTextLen(state: *runtime.AppState) usize {
 const WizardField = runtime_connections.WizardField;
 
 fn runtimeWizardFocusForIndex(index: usize) runtime.PaletteModalTextFocus {
-    const field: WizardField = @enumFromInt(@min(index, @typeInfo(WizardField).@"enum".field_names.len - 1));
+    const field: WizardField = @fromBackingInt(@intCast(@min(index, @typeInfo(WizardField).@"enum".field_names.len - 1)));
     return switch (field) {
         .label => .runtime_wizard_label,
         .host => .runtime_wizard_host,
@@ -3765,24 +3765,24 @@ fn runtimeWizardLayout(state: *const runtime.AppState, width: f32, height: f32) 
         .form => {
             if (rc.wizard_method == .pair) {
                 for (rc.visibleFields()) |field| {
-                    layout.fields[@intFromEnum(field)] = .{ .x = x, .y = y + label_h, .w = content_w, .h = input_h };
+                    layout.fields[@backingInt(field)] = .{ .x = x, .y = y + label_h, .w = content_w, .h = input_h };
                     y += field_row_h;
                 }
             } else {
                 for ([_]WizardField{ .label, .host, .user }) |field| {
-                    layout.fields[@intFromEnum(field)] = .{ .x = x, .y = y + label_h, .w = content_w, .h = input_h };
+                    layout.fields[@backingInt(field)] = .{ .x = x, .y = y + label_h, .w = content_w, .h = input_h };
                     y += field_row_h;
                 }
                 const half_w = (content_w - theme.scaledUi(10.0)) * 0.5;
-                layout.fields[@intFromEnum(WizardField.ssh_port)] = .{ .x = x, .y = y + label_h, .w = half_w, .h = input_h };
-                layout.fields[@intFromEnum(WizardField.gateway_port)] = .{ .x = x + half_w + theme.scaledUi(10.0), .y = y + label_h, .w = half_w, .h = input_h };
+                layout.fields[@backingInt(WizardField.ssh_port)] = .{ .x = x, .y = y + label_h, .w = half_w, .h = input_h };
+                layout.fields[@backingInt(WizardField.gateway_port)] = .{ .x = x + half_w + theme.scaledUi(10.0), .y = y + label_h, .w = half_w, .h = input_h };
                 y += field_row_h;
             }
         },
         .pair_grant => {
             const fields = [_]WizardField{ .grant_id, .pairing_code, .device_label };
             for (fields) |field| {
-                layout.fields[@intFromEnum(field)] = .{ .x = x, .y = y + label_h, .w = content_w, .h = input_h };
+                layout.fields[@backingInt(field)] = .{ .x = x, .y = y + label_h, .w = content_w, .h = input_h };
                 y += field_row_h;
             }
         },
@@ -3795,7 +3795,7 @@ fn runtimeWizardLayout(state: *const runtime.AppState, width: f32, height: f32) 
         .connect_setup => {
             const fields = [_]WizardField{ .label, .control_plane_url };
             for (fields) |field| {
-                layout.fields[@intFromEnum(field)] = .{ .x = x, .y = y + label_h, .w = content_w, .h = input_h };
+                layout.fields[@backingInt(field)] = .{ .x = x, .y = y + label_h, .w = content_w, .h = input_h };
                 y += field_row_h;
             }
             layout.status_y = y;
@@ -3831,7 +3831,7 @@ fn runtimeWizardLayout(state: *const runtime.AppState, width: f32, height: f32) 
                     layout.advanced_label_y = y;
                     y += label_h + gap;
                 }
-                layout.methods[@intFromEnum(method)] = .{ .x = x, .y = y, .w = content_w, .h = method_card_h };
+                layout.methods[@backingInt(method)] = .{ .x = x, .y = y, .w = content_w, .h = method_card_h };
                 y += method_card_h + row_gap;
             }
         },
@@ -3855,7 +3855,7 @@ fn registerRuntimeWizardModalHits(state: *runtime.AppState, width: f32, height: 
     // Not dismissible from the scrim: a stray click must not lose the draft.
     registerModalChromeHits(state, width, height, layout.modal, false);
     for (rc.visibleFields()) |field| {
-        queueModalHit(state, layout.fields[@intFromEnum(field)], .runtime_wizard_input, @intFromEnum(field));
+        queueModalHit(state, layout.fields[@backingInt(field)], .runtime_wizard_input, @backingInt(field));
     }
     switch (rc.wizard_step) {
         .method => {
@@ -3955,9 +3955,9 @@ fn connectPrimaryLabel(rc: *const runtime_connections.State) []const u8 {
 }
 
 fn drawWizardField(state: *runtime.AppState, layout: WizardLayout, field: WizardField, label: []const u8, hint: []const u8) void {
-    const rect = layout.fields[@intFromEnum(field)];
+    const rect = layout.fields[@backingInt(field)];
     queuePaletteText(state, .{ .x = rect.x, .y = rect.y - theme.scaledUi(18.0), .w = rect.w, .h = theme.scaledUi(16.0) }, label, paletteColor(theme.COLOR_TEXT_SUBTLE), theme.scaledUi(11.0), layout.modal);
-    const focus = runtimeWizardFocusForIndex(@intFromEnum(field));
+    const focus = runtimeWizardFocusForIndex(@backingInt(field));
     const value = state.runtime_connections.fieldValue(field);
     if (isSecretModalFocus(state, focus)) {
         // Same-length mask: pairing codes and an unimported one-paste Pair
@@ -4022,7 +4022,7 @@ fn renderRuntimeWizardModal(state: *runtime.AppState, width: f32, height: f32) v
             renderWizardNearbySection(state, layout);
             queuePaletteText(state, .{ .x = modal.x + pad, .y = layout.advanced_label_y, .w = layout.content_w, .h = theme.scaledUi(16.0) }, "ADVANCED", paletteColor(theme.COLOR_TEXT_SUBTLE), theme.scaledUi(11.0), modal);
             for (layout.methods, 0..) |rect, index| {
-                const method: runtime_connections.WizardMethod = @enumFromInt(index);
+                const method: runtime_connections.WizardMethod = @fromBackingInt(@intCast(index));
                 if (rc.method_focus_visible) if (rc.method_focus) |focus| if (runtime_connections.methodFocusEql(focus, .{ .method = method })) drawWizardFocusRing(state, rect);
                 const hovered = pointInRect(state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y, rect);
                 queuePaletteRoundedRect(state, rect, paletteColor(if (hovered) theme.raise(theme.COLOR_PANEL_ALT, 0.055) else theme.COLOR_PANEL_ALT), theme.scaledUi(7.0));
@@ -5163,9 +5163,9 @@ test "Pair wizard form stacks link, runtime name, and device name on separate ro
     state.runtime_connections.wizard_method = .pair;
 
     const pair_layout = runtimeWizardLayout(&state, 1200.0, 900.0);
-    const pair_link = pair_layout.fields[@intFromEnum(WizardField.control_plane_url)];
-    const label = pair_layout.fields[@intFromEnum(WizardField.label)];
-    const device_label = pair_layout.fields[@intFromEnum(WizardField.device_label)];
+    const pair_link = pair_layout.fields[@backingInt(WizardField.control_plane_url)];
+    const label = pair_layout.fields[@backingInt(WizardField.label)];
+    const device_label = pair_layout.fields[@backingInt(WizardField.device_label)];
     try std.testing.expect(label.y >= pair_link.y + pair_link.h);
     try std.testing.expect(device_label.y >= label.y + label.h);
     try std.testing.expectEqual(label.x, pair_link.x);
@@ -5351,8 +5351,8 @@ test "bug report sheet owns input, edits its description and keeps a submission 
     var cancel_rect: ?palette.Rect = null;
     for (state.palette_modal_hits.items) |hit| {
         if (hit.action != .bug_report_control) continue;
-        try std.testing.expect(hit.index != @intFromEnum(bug_report_controller.Control.submit));
-        if (hit.index == @intFromEnum(bug_report_controller.Control.cancel)) cancel_rect = hit.rect;
+        try std.testing.expect(hit.index != @backingInt(bug_report_controller.Control.submit));
+        if (hit.index == @backingInt(bug_report_controller.Control.cancel)) cancel_rect = hit.rect;
     }
     const cancel = cancel_rect.?;
     try std.testing.expect(handlePaletteMouseButton(&state, cancel.x + cancel.w * 0.5, cancel.y + cancel.h * 0.5, true, 1));

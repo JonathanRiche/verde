@@ -5469,8 +5469,8 @@ test "materializing older rows keeps a manual upward scroll on the same content"
 
 fn transcriptLayoutVariantHash(state: *app_state.AppState) u64 {
     var hasher = std.hash.Wyhash.init(0x7A4E_5C81_91D2_0B33);
-    const tool_group_preference: u8 = @intFromEnum(state.app_config.tool_call_group_preference);
-    const diff_layout_preference: u8 = @intFromEnum(state.app_config.diff_layout_preference);
+    const tool_group_preference: u8 = @backingInt(state.app_config.tool_call_group_preference);
+    const diff_layout_preference: u8 = @backingInt(state.app_config.diff_layout_preference);
     hasher.update(std.mem.asBytes(&tool_group_preference));
     hasher.update(std.mem.asBytes(&diff_layout_preference));
     hasher.update(std.mem.asBytes(&state.app_config.tool_call_groups_last_expanded));
@@ -6229,7 +6229,7 @@ fn pendingRowHeightKey(
     hasher.update(std.mem.asBytes(&ui_scale));
     hasher.update(std.mem.asBytes(&turn_started_at_ms));
     hasher.update(std.mem.asBytes(&msg_idx));
-    const status_tag: u8 = if (status) |value| @intFromEnum(value) +% 1 else 0;
+    const status_tag: u8 = if (status) |value| @backingInt(value) +% 1 else 0;
     hasher.update(std.mem.asBytes(&status_tag));
     hasher.update(std.mem.asBytes(&image_count));
     const body_ptr = @intFromPtr(body.ptr);
@@ -6295,7 +6295,7 @@ fn pendingToolCallGroupHeight(
         const body_ptr = @intFromPtr(member.body.ptr);
         hasher.update(std.mem.asBytes(&body_ptr));
         hasher.update(std.mem.asBytes(&member.body.len));
-        const status_tag: u8 = if (toolCallEntryStatus(member)) |value| @intFromEnum(value) +% 1 else 0;
+        const status_tag: u8 = if (toolCallEntryStatus(member)) |value| @backingInt(value) +% 1 else 0;
         hasher.update(std.mem.asBytes(&status_tag));
     }
     const key = hasher.final();
@@ -12164,7 +12164,7 @@ fn transcriptRenderCacheKeysEqual(a: chat_types.TranscriptRenderCacheKey, b: cha
 
 fn transcriptBodyRenderStyleHash(kind: chat_types.TranscriptBodyKind, options: chat_markdown.RenderOptions) u64 {
     var hasher = std.hash.Wyhash.init(0x87A6_41D9_10B3_E52C);
-    const kind_value: u8 = @intFromEnum(kind);
+    const kind_value: u8 = @backingInt(kind);
     hasher.update(std.mem.asBytes(&kind_value));
     hasher.update(std.mem.asBytes(&theme.current_colors));
     hasher.update(std.mem.asBytes(&options.base_font_size));

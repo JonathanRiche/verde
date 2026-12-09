@@ -114,7 +114,7 @@ fn refresh(pref_path: []const u8) void {
 fn pidAlive(pid: u32) bool {
     if (builtin.os.tag == .windows) return true; // heartbeat decides
     if (pid == 0) return false;
-    const rc = std.c.kill(@intCast(pid), @enumFromInt(0));
+    const rc = std.c.kill(@intCast(pid), @fromBackingInt(@intCast(0)));
     if (rc == 0) return true;
     return std.c.errno(rc) == .PERM;
 }

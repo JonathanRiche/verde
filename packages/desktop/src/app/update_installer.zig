@@ -80,7 +80,7 @@ pub const TERMINAL_INSTALL_SCRIPT =
 /// pacman queries read the package database and can take seconds on a cold
 /// page cache, so they must never run on the UI thread.
 pub const PackageUpdateProbe = struct {
-    status_value: std.atomic.Value(u8) = .init(@intFromEnum(Status.idle)),
+    status_value: std.atomic.Value(u8) = .init(@backingInt(Status.idle)),
     worker: ?std.Thread = null,
     /// Static string written by the worker before it publishes `.done`.
     command: ?[]const u8 = null,
@@ -89,15 +89,15 @@ pub const PackageUpdateProbe = struct {
 
     pub fn start(self: *PackageUpdateProbe) void {
         if (self.status() != .idle) return;
-        self.status_value.store(@intFromEnum(Status.running), .release);
+        self.status_value.store(@backingInt(Status.running), .release);
         self.worker = std.Thread.spawn(.{}, probeWorker, .{self}) catch {
-            self.status_value.store(@intFromEnum(Status.failed), .release);
+            self.status_value.store(@backingInt(Status.failed), .release);
             return;
         };
     }
 
     pub fn status(self: *const PackageUpdateProbe) Status {
-        return @enumFromInt(self.status_value.load(.acquire));
+        return @fromBackingInt(@intCast(self.status_value.load(.acquire)));
     }
 
     pub fn deinit(self: *PackageUpdateProbe) void {
@@ -107,10 +107,10 @@ pub const PackageUpdateProbe = struct {
 
     fn probeWorker(self: *PackageUpdateProbe) void {
         self.command = packageUpdateCommand(std.heap.page_allocator) catch {
-            self.status_value.store(@intFromEnum(Status.failed), .release);
+            self.status_value.store(@backingInt(Status.failed), .release);
             return;
         };
-        self.status_value.store(@intFromEnum(Status.done), .release);
+        self.status_value.store(@backingInt(Status.done), .release);
     }
 };
 

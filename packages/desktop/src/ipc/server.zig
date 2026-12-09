@@ -4621,21 +4621,21 @@ fn paramIsNonNull(params: std.json.Value, name: []const u8) bool {
 
 fn parseSurfaceStatus(value: []const u8) ?app_state.SurfaceStatus {
     inline for (@typeInfo(app_state.SurfaceStatus).@"enum".field_names, @typeInfo(app_state.SurfaceStatus).@"enum".field_values) |field_name, field_value| {
-        if (std.mem.eql(u8, value, field_name)) return @enumFromInt(field_value);
+        if (std.mem.eql(u8, value, field_name)) return @fromBackingInt(@intCast(field_value));
     }
     return null;
 }
 
 fn parseProvider(value: []const u8) ?app_state.Provider {
     inline for (@typeInfo(app_state.Provider).@"enum".field_names, @typeInfo(app_state.Provider).@"enum".field_values) |field_name, field_value| {
-        if (std.mem.eql(u8, value, field_name)) return @enumFromInt(field_value);
+        if (std.mem.eql(u8, value, field_name)) return @fromBackingInt(@intCast(field_value));
     }
     return null;
 }
 
 fn parseSurfaceProvider(value: []const u8) ?app_state.SurfaceProvider {
     inline for (@typeInfo(app_state.SurfaceProvider).@"enum".field_names, @typeInfo(app_state.SurfaceProvider).@"enum".field_values) |field_name, field_value| {
-        if (std.mem.eql(u8, value, field_name)) return @enumFromInt(field_value);
+        if (std.mem.eql(u8, value, field_name)) return @fromBackingInt(@intCast(field_value));
     }
     return null;
 }

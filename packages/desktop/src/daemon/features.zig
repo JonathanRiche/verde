@@ -146,7 +146,7 @@ fn contains(names: []const []const u8, wanted: []const u8) bool {
 test "unknown capabilities allow everything" {
     const unknown: Availability = .{};
     inline for (@typeInfo(Feature).@"enum".field_values) |field_value| {
-        try std.testing.expect(unknown.allows(@enumFromInt(field_value)));
+        try std.testing.expect(unknown.allows(@fromBackingInt(@intCast(field_value))));
     }
     // An empty or unrelated list is "not read", not "nothing supported".
     try std.testing.expect(!Availability.fromRuntimeCapabilities(&.{}).known);
@@ -164,7 +164,7 @@ test "a protocol 28 daemon lacks rewind, issues, PR checks and usage" {
     const old = Availability.fromRuntimeCapabilities(&v0_1_130);
     try std.testing.expect(old.known);
     inline for (@typeInfo(Feature).@"enum".field_values) |field_value| {
-        const feature: Feature = @enumFromInt(field_value);
+        const feature: Feature = @fromBackingInt(@intCast(field_value));
         try std.testing.expect(!old.allows(feature));
         try std.testing.expectEqualStrings(UPDATE_NEEDED_REASON, old.unavailableReason(feature).?);
     }
@@ -173,7 +173,7 @@ test "a protocol 28 daemon lacks rewind, issues, PR checks and usage" {
 test "the current daemon offers every gated feature" {
     const now = Availability.fromRuntimeCapabilities(&protocol.RUNTIME_CAPABILITY_NAMES);
     inline for (@typeInfo(Feature).@"enum".field_values) |field_value| {
-        try std.testing.expect(now.allows(@enumFromInt(field_value)));
+        try std.testing.expect(now.allows(@fromBackingInt(@intCast(field_value))));
     }
     // Without the store only usage is advertised; store-backed features are
     // not blamed on the daemon version.

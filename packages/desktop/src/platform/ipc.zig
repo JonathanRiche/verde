@@ -588,7 +588,7 @@ fn connectUnixWithDeadline(endpoint: []const u8, deadline: u64) !std.Io.net.Stre
             &socket_error,
             &socket_error_len,
         ) != 0) return error.Unexpected;
-        if (socket_error != 0) return unixConnectError(@enumFromInt(socket_error));
+        if (socket_error != 0) return unixConnectError(@fromBackingInt(@intCast(socket_error)));
     }
 
     if (std.c.fcntl(socket_fd, std.c.F.SETFL, blocking_flags) < 0) return error.Unexpected;

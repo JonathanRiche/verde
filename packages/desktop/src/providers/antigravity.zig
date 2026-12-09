@@ -1074,7 +1074,7 @@ fn desiredEffort(requested_model: ?[]const u8, requested_effort: ?provider_types
     if (requested_model) |model| {
         if (splitModelId(model).effort) |tier| {
             inline for (@typeInfo(provider_types.ReasoningEffort).@"enum".field_names, @typeInfo(provider_types.ReasoningEffort).@"enum".field_values) |field_name, field_value| {
-                if (std.mem.eql(u8, field_name, tier)) return @enumFromInt(field_value);
+                if (std.mem.eql(u8, field_name, tier)) return @fromBackingInt(@intCast(field_value));
             }
         }
     }

@@ -1762,7 +1762,7 @@ fn waitForProcessGroupExit(process_group: std.posix.pid_t, timeout_ms: u16) void
     var waited_ms: u16 = 0;
     while (waited_ms <= timeout_ms) : (waited_ms += 5) {
         // kill(-pgid, 0) fails with ESRCH once no member remains.
-        if (std.c.kill(-process_group, @enumFromInt(0)) != 0) return;
+        if (std.c.kill(-process_group, @fromBackingInt(@intCast(0))) != 0) return;
         sleepMillis(5);
     }
 }

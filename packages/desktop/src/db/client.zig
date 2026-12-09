@@ -302,10 +302,10 @@ pub const Client = struct {
             std.mem.eql(u8, row.text(1), surface.workspace_path) and
             row.int(2) == @as(i64, @intCast(surface.dock_id)) and
             optionalIntEqual(row.nullableInt(3), if (surface.pane_id) |value| @as(i64, @intCast(value)) else null) and
-            optionalIntEqual(row.nullableInt(4), if (surface.provider) |value| @as(i64, @intFromEnum(value)) else null) and
+            optionalIntEqual(row.nullableInt(4), if (surface.provider) |value| @as(i64, @backingInt(value)) else null) and
             optionalTextEqual(row.nullableText(5), surface.provider_thread_id) and
             std.mem.eql(u8, row.text(6), surface.title) and
-            row.int(7) == @as(i64, @intFromEnum(surface.status)) and
+            row.int(7) == @as(i64, @backingInt(surface.status)) and
             row.int(8) == surface.status_changed_at_ms and
             row.int(9) == surface.completed_at_ms and
             optionalTextEqual(row.nullableText(10), surface.last_event_title) and
@@ -327,7 +327,7 @@ pub const Client = struct {
             .{session_id},
         )) orelse return false;
         defer row.deinit();
-        return row.int(0) == @as(i64, @intFromEnum(db_types.SurfaceStatus.done)) and
+        return row.int(0) == @as(i64, @backingInt(db_types.SurfaceStatus.done)) and
             row.int(1) == completed_at_ms;
     }
 
@@ -778,7 +778,7 @@ fn decodeOptionalEnum(comptime Enum: type, raw: ?i64) ?Enum {
     const value = raw orelse return null;
     const enum_value: u8 = @intCast(value);
     inline for (@typeInfo(Enum).@"enum".field_values) |field_value| {
-        if (field_value == enum_value) return @enumFromInt(enum_value);
+        if (field_value == enum_value) return @fromBackingInt(@intCast(enum_value));
     }
     return null;
 }
@@ -796,7 +796,7 @@ fn optionalTextEqual(actual: ?[]const u8, expected: ?[]const u8) bool {
 fn decodeEnumOr(comptime Enum: type, raw: i64, fallback: Enum) Enum {
     const enum_value: u8 = @intCast(raw);
     inline for (@typeInfo(Enum).@"enum".field_values) |field_value| {
-        if (field_value == enum_value) return @enumFromInt(enum_value);
+        if (field_value == enum_value) return @fromBackingInt(@intCast(enum_value));
     }
     return fallback;
 }
@@ -843,8 +843,8 @@ fn testSeedThread(
             workspace_id,
             title,
             local_thread_id,
-            @as(i64, @intFromEnum(db_types.Provider.opencode)),
-            @as(i64, @intFromEnum(db_types.Harness.local_cli)),
+            @as(i64, @backingInt(db_types.Provider.opencode)),
+            @as(i64, @backingInt(db_types.Harness.local_cli)),
         },
     );
 }

@@ -3043,7 +3043,7 @@ fn composerModelOptions(state: *const AppState, provider: Provider) []const Mode
 /// created by the web or mobile client). Prefers the user's remembered choice
 /// so the picker never falls back to an unrelated built-in default.
 fn composerUnsetModelRef(state: *const AppState, provider: Provider) []const u8 {
-    if (state.app_config.remembered_models[@intFromEnum(configChatProvider(provider))]) |entry| {
+    if (state.app_config.remembered_models[@backingInt(configChatProvider(provider))]) |entry| {
         if (entry.model.len > 0 and state.providerSupportsModel(provider, entry.model)) return entry.model;
     }
     return composerDefaultModelRef(state, provider);
@@ -8741,7 +8741,7 @@ pub const AppState = struct {
     fn applyProviderModelDefaults(self: *AppState, thread: *ChatThread, provider: Provider, use_configured: bool) !void {
         // Explicit new-chat model defaults take precedence over remembered choices.
         const explicit_model = if (use_configured) self.app_config.new_chat_model else null;
-        const saved = self.app_config.remembered_models[@intFromEnum(configChatProvider(provider))];
+        const saved = self.app_config.remembered_models[@backingInt(configChatProvider(provider))];
         const remembered = if (explicit_model == null and saved != null and self.providerSupportsModel(provider, saved.?.model)) saved else null;
         const configured_model = explicit_model orelse if (remembered) |entry| entry.model else composerDefaultModelRef(self, provider);
         const model = if (self.providerSupportsModel(provider, configured_model)) configured_model else composerDefaultModelRef(self, provider);
@@ -13284,7 +13284,7 @@ pub const AppState = struct {
             if (!managedWatchPathMatches(patterns, rel_path)) continue;
             const stat = entry.dir.statFile(threaded.io(), entry.basename, .{}) catch continue;
             hashBytes(&hasher, rel_path);
-            hashU64(&hasher, @intFromEnum(stat.kind));
+            hashU64(&hasher, @backingInt(stat.kind));
             hashU64(&hasher, stat.size);
             const mtime_ns: i128 = stat.mtime.nanoseconds;
             hashBytes(&hasher, std.mem.asBytes(&mtime_ns));
@@ -14421,7 +14421,7 @@ pub const AppState = struct {
                 fold.int(bytes.len);
             }
             fn toolStatus(fold: *@This(), value: ?provider_types.ToolCallStatus) void {
-                fold.int(if (value) |status| @as(u64, @intFromEnum(status)) + 1 else 0);
+                fold.int(if (value) |status| @as(u64, @backingInt(status)) + 1 else 0);
             }
         };
         var fold: Fold = .{ .hasher = std.hash.Wyhash.init(0x636f_6d70) };
@@ -14431,14 +14431,14 @@ pub const AppState = struct {
         const messages = thread.messages.items;
         fold.int(messages.len);
         for (messages, 0..) |message, index| {
-            fold.int(@intFromEnum(message.role));
+            fold.int(@backingInt(message.role));
             fold.slice(message.author);
             fold.slice(message.body);
             fold.slice(message.tool_call_id);
             fold.toolStatus(message.tool_call_status);
             if (index + 4 >= messages.len) fold.hasher.update(message.body);
         }
-        fold.int(@intFromEnum(send_state.status));
+        fold.int(@backingInt(send_state.status));
         // The streamed text itself is `companionStreamKey` (reveal steps
         // update in place); only whether there is any is structural.
         fold.int(@intFromBool(send_state.streamRevealedText().len > 0));
@@ -14458,7 +14458,7 @@ pub const AppState = struct {
         fold.slice(send_state.control_error_message);
         fold.int(thread.background_tasks.items.len);
         for (thread.background_tasks.items) |task| {
-            fold.int(@intFromEnum(task.status));
+            fold.int(@backingInt(task.status));
             fold.int(@bitCast(task.started_at_ms));
             fold.int(@bitCast(task.updated_at_ms));
         }
@@ -14656,7 +14656,7 @@ pub const AppState = struct {
         const provider = self.companionSheetBrainProvider() orelse return;
         var levels: [MAX_COMPANION_REASONING_LEVELS]CompanionReasoningLevel = undefined;
         const count = self.companionSheetEffortLevels(&levels);
-        const remembered = self.app_config.remembered_models[@intFromEnum(configChatProvider(provider))];
+        const remembered = self.app_config.remembered_models[@backingInt(configChatProvider(provider))];
         const wanted: ?[]const u8 = if (remembered) |entry| entry.reasoning else null;
         for (levels[0..count], 0..) |level, index| {
             const token = companionEffortToken(level);
@@ -15440,7 +15440,7 @@ pub const AppState = struct {
         if (configChatProvider(provider) == self.app_config.new_chat_provider) {
             if (self.app_config.new_chat_model) |model| if (self.providerSupportsModel(provider, model)) return model;
         }
-        if (self.app_config.remembered_models[@intFromEnum(configChatProvider(provider))]) |entry| {
+        if (self.app_config.remembered_models[@backingInt(configChatProvider(provider))]) |entry| {
             if (self.providerSupportsModel(provider, entry.model)) return entry.model;
         }
         return composerDefaultModelRef(self, provider);
@@ -17167,19 +17167,19 @@ pub const AppState = struct {
         const thread = self.currentThread();
         const style = paletteRunStepperStyle();
         for (&self.composer_controller.run_steppers, 0..) |*stepper, index| {
-            self.composer_controller.run_stepper_contexts[index] = .{ .state = self, .kind = @enumFromInt(@as(u8, @intCast(index))) };
+            self.composer_controller.run_stepper_contexts[index] = .{ .state = self, .kind = @fromBackingInt(@intCast(@as(u8, @intCast(index)))) };
             stepper.setCallbacks(.{ .context = &self.composer_controller.run_stepper_contexts[index], .on_event = paletteRunStepperEvent });
             stepper.setStyle(style);
             stepper.setUiScale(theme.uiScaleFactor());
             stepper.setFontMetrics(paletteEstimatedFontMetrics(theme.scaledUi(13.0)));
         }
-        const reasoning = &self.composer_controller.run_steppers[@intFromEnum(RunConfigRowKind.reasoning)];
+        const reasoning = &self.composer_controller.run_steppers[@backingInt(RunConfigRowKind.reasoning)];
         reasoning.setStepCount(if (thread.provider == .codex) codexReasoningOptions(thread.model_ref).len else self.opencode_reasoning_menu.items.len);
         reasoning.setSelected(composerReasoningIndexForThread(self, thread));
-        const speed = &self.composer_controller.run_steppers[@intFromEnum(RunConfigRowKind.speed)];
+        const speed = &self.composer_controller.run_steppers[@backingInt(RunConfigRowKind.speed)];
         speed.setStepCount(RUN_SPEED_STEP_LABELS.len);
         speed.setSelected(if (thread.fast_mode == .on) 1 else 0);
-        const access = &self.composer_controller.run_steppers[@intFromEnum(RunConfigRowKind.access)];
+        const access = &self.composer_controller.run_steppers[@backingInt(RunConfigRowKind.access)];
         access.setStepCount(RUN_ACCESS_STEP_LABELS.len);
         access.setSelected(if (thread.access_mode == .full_access) 1 else 0);
     }
@@ -17386,7 +17386,7 @@ pub const AppState = struct {
             const count = self.runConfigVisibleRows(&kinds);
             var index: usize = 0;
             while (index < count) : (index += 1) {
-                if (self.composer_controller.run_steppers[@intFromEnum(kinds[index])].wantsPointerAt(point)) return true;
+                if (self.composer_controller.run_steppers[@backingInt(kinds[index])].wantsPointerAt(point)) return true;
             }
         }
         // The overlay-valid flag guarantees the composer toolbar was laid
@@ -17447,7 +17447,7 @@ pub const AppState = struct {
         var height = pad * 2.0;
         var index: usize = 0;
         while (index < layout.row_count) : (index += 1) {
-            height += title_h + title_gap + self.composer_controller.run_steppers[@intFromEnum(layout.row_kinds[index])].requiredHeight();
+            height += title_h + title_gap + self.composer_controller.run_steppers[@backingInt(layout.row_kinds[index])].requiredHeight();
             if (index + 1 < layout.row_count) height += row_gap;
         }
 
@@ -17460,7 +17460,7 @@ pub const AppState = struct {
         var cursor_y = y + pad;
         index = 0;
         while (index < layout.row_count) : (index += 1) {
-            const stepper = &self.composer_controller.run_steppers[@intFromEnum(layout.row_kinds[index])];
+            const stepper = &self.composer_controller.run_steppers[@backingInt(layout.row_kinds[index])];
             layout.title_rects[index] = .{ .x = x + pad, .y = cursor_y, .w = @max(width - pad * 2.0, 0.0), .h = title_h };
             cursor_y += title_h + title_gap;
             stepper.setBounds(.{ .x = x + pad, .y = cursor_y, .w = @max(width - pad * 2.0, 0.0), .h = stepper.requiredHeight() });
@@ -17586,7 +17586,7 @@ pub const AppState = struct {
         // Ctrl+1..9 selects the picker's shortcut-chip rows. Digits never
         // survive `paletteComposerKeyFromEvent`, so read the raw key.
         if (self.composer_controller.model_picker.isOpen()) {
-            const key_value: i32 = @as(i32, @intFromEnum(event.key)) - @intFromEnum(palette.event.Keycode.@"1");
+            const key_value: i32 = @as(i32, @backingInt(event.key)) - @backingInt(palette.event.Keycode.@"1");
             const ctrl_held = event.mod.ctrl;
             if (ctrl_held and key_value >= 0 and key_value <= 8) {
                 const handled = self.composer_controller.model_picker.selectVisibleOrdinal(self.allocator, @intCast(key_value)) catch |err| blk: {
@@ -17818,7 +17818,7 @@ pub const AppState = struct {
             },
             .left, .right, .home, .end => {
                 _ = self.layoutRunConfigPopover();
-                const stepper = &self.composer_controller.run_steppers[@intFromEnum(kinds[self.composer_controller.run_config_focused_row])];
+                const stepper = &self.composer_controller.run_steppers[@backingInt(kinds[self.composer_controller.run_config_focused_row])];
                 const handled = stepper.handleInput(.{ .key = key });
                 if (handled) self.noteInteraction();
                 return true;
@@ -17932,7 +17932,7 @@ pub const AppState = struct {
         const layout = self.layoutRunConfigPopover();
         var index: usize = 0;
         while (index < layout.row_count) : (index += 1) {
-            const stepper = &self.composer_controller.run_steppers[@intFromEnum(layout.row_kinds[index])];
+            const stepper = &self.composer_controller.run_steppers[@backingInt(layout.row_kinds[index])];
             if (stepper.handleInput(.{ .mouse_down = point })) {
                 self.composer_controller.run_config_focused_row = index;
                 self.composer_controller.run_config_focus_visible = false;
@@ -17957,7 +17957,7 @@ pub const AppState = struct {
         var hovered = false;
         var index: usize = 0;
         while (index < layout.row_count) : (index += 1) {
-            const stepper = &self.composer_controller.run_steppers[@intFromEnum(layout.row_kinds[index])];
+            const stepper = &self.composer_controller.run_steppers[@backingInt(layout.row_kinds[index])];
             if (stepper.handleInput(.{ .mouse_move = point })) hovered = true;
         }
         return hovered or layout.panel.contains(point);

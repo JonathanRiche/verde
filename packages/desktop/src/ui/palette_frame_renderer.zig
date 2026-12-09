@@ -451,7 +451,7 @@ pub const Renderer = struct {
         try renderer.gfx.dmabufImportFormats(allocator, &formats);
         try out.ensureUnusedCapacity(allocator, formats.items.len);
         for (formats.items) |format| {
-            out.appendAssumeCapacity(.{ .fourcc = @intFromEnum(format.format), .modifier = format.modifier });
+            out.appendAssumeCapacity(.{ .fourcc = @backingInt(format.format), .modifier = format.modifier });
         }
     }
 
@@ -463,7 +463,7 @@ pub const Renderer = struct {
         var image: present.DmabufImage = .{
             .width = frame.width,
             .height = frame.height,
-            .format = @enumFromInt(frame.fourcc),
+            .format = @fromBackingInt(@intCast(frame.fourcc)),
             .modifier = frame.modifier,
             .plane_count = frame.plane_count,
             .planes = undefined,

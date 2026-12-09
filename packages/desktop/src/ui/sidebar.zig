@@ -2098,8 +2098,8 @@ pub fn collectActivityRows(state: *runtime.AppState, all_scope: bool, out: []Act
 }
 
 fn activityRowLessThan(_: void, a: ActivityRow, b: ActivityRow) bool {
-    const ba = @intFromEnum(a.bucket);
-    const bb = @intFromEnum(b.bucket);
+    const ba = @backingInt(a.bucket);
+    const bb = @backingInt(b.bucket);
     if (ba != bb) return ba < bb;
     return switch (a.bucket) {
         .pinned => a.pin_order < b.pin_order,

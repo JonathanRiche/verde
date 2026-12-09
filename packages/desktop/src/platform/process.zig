@@ -366,7 +366,7 @@ pub fn processIdIsAlive(pid: u32) bool {
 
     const native_pid = std.math.cast(std.posix.pid_t, pid) orelse return false;
     const group_alive = blk: {
-        std.posix.kill(-native_pid, @enumFromInt(0)) catch |group_err| switch (group_err) {
+        std.posix.kill(-native_pid, @fromBackingInt(@intCast(0))) catch |group_err| switch (group_err) {
             error.ProcessNotFound => break :blk false,
             error.PermissionDenied => break :blk true,
             else => break :blk false,
@@ -374,7 +374,7 @@ pub fn processIdIsAlive(pid: u32) bool {
         break :blk true;
     };
     if (group_alive) return true;
-    std.posix.kill(native_pid, @enumFromInt(0)) catch |pid_err| switch (pid_err) {
+    std.posix.kill(native_pid, @fromBackingInt(@intCast(0))) catch |pid_err| switch (pid_err) {
         error.ProcessNotFound => return false,
         error.PermissionDenied => return true,
         else => return false,

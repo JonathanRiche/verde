@@ -264,12 +264,12 @@ fn keycode(name: []const u8) Keycode {
 }
 
 fn codepointFor(key: Keycode, shift: bool) u21 {
-    const k = @intFromEnum(key);
-    if (k >= @intFromEnum(Keycode.a) and k <= @intFromEnum(Keycode.z)) {
-        const base: u21 = 'a' + @as(u21, @intCast(k - @intFromEnum(Keycode.a)));
+    const k = @backingInt(key);
+    if (k >= @backingInt(Keycode.a) and k <= @backingInt(Keycode.z)) {
+        const base: u21 = 'a' + @as(u21, @intCast(k - @backingInt(Keycode.a)));
         return if (shift) base - 32 else base;
     }
-    if (k >= @intFromEnum(Keycode.@"0") and k <= @intFromEnum(Keycode.@"9")) return '0' + @as(u21, @intCast(k - @intFromEnum(Keycode.@"0")));
+    if (k >= @backingInt(Keycode.@"0") and k <= @backingInt(Keycode.@"9")) return '0' + @as(u21, @intCast(k - @backingInt(Keycode.@"0")));
     return switch (key) {
         .space => ' ',
         .minus => '-',
@@ -318,7 +318,7 @@ fn evdevFor(key: Keycode) u32 {
         .rshift => 54,
         .lalt => 56,
         .space => 57,
-        .f1, .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10 => 59 + @as(u32, @intFromEnum(key) - @intFromEnum(Keycode.f1)),
+        .f1, .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10 => 59 + @as(u32, @backingInt(key) - @backingInt(Keycode.f1)),
         .f11 => 87,
         .f12 => 88,
         .rctrl => 97,

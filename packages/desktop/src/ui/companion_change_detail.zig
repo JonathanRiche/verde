@@ -440,7 +440,7 @@ pub fn draw(state: *runtime.AppState) void {
         bx -= bw;
         const rect = snap(.{ .x = @max(bx, panel.x + pad), .y = by, .w = @min(bw, @max(panel.x + panel.w - pad - @max(bx, panel.x + pad), 0.0)), .h = button_h });
         bx -= btn_gap;
-        layout.buttons[@intFromEnum(button)] = rect;
+        layout.buttons[@backingInt(button)] = rect;
         const hovered = contains(rect, mx, my);
         const fill = theme.mix(theme.COLOR_PANEL_ALT, theme.COLOR_WHITE, if (hovered) 0.12 else 0.06);
         state.palette_overlay_batch.panel(state.allocator, rect, color(fill), color(theme.borderMuted()), theme.scaledUi(7.0), @max(@round(theme.scaledUi(1.0)), 1.0)) catch {};
@@ -453,7 +453,7 @@ pub fn draw(state: *runtime.AppState) void {
         }
     }
     // A focused button that vanished (Retry after a reload) falls back to Close.
-    if (open.focus) |focus| if (layout.buttons[@intFromEnum(focus)] == null) {
+    if (open.focus) |focus| if (layout.buttons[@backingInt(focus)] == null) {
         open.focus = .close;
     };
     last_layout = layout;
@@ -487,7 +487,7 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
             const r = rect orelse continue;
             if (!contains(r, x, y)) continue;
             open.focus = null;
-            activateButton(state, @enumFromInt(index));
+            activateButton(state, @fromBackingInt(@intCast(index)));
             state.noteInteraction();
             return true;
         }
@@ -570,7 +570,7 @@ fn nextButton(layout: Layout, current: Button, backwards: bool) Button {
     const order = [_]Button{ .copy, .secondary, .retry, .close };
     var shown: [4]Button = undefined;
     var count: usize = 0;
-    for (order) |button| if (layout.buttons[@intFromEnum(button)] != null) {
+    for (order) |button| if (layout.buttons[@backingInt(button)] != null) {
         shown[count] = button;
         count += 1;
     };
@@ -676,5 +676,5 @@ pub fn lastPanel() ?palette.Rect {
 }
 
 pub fn lastButton(button: Button) ?palette.Rect {
-    return if (last_layout) |layout| layout.buttons[@intFromEnum(button)] else null;
+    return if (last_layout) |layout| layout.buttons[@backingInt(button)] else null;
 }

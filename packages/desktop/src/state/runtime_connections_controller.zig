@@ -151,7 +151,7 @@ pub const RowAction = enum(u8) {
 pub const ACTION_BITS: u6 = 8;
 
 pub fn encodeRowAction(row: usize, action: RowAction) usize {
-    return (row << ACTION_BITS) | @intFromEnum(action);
+    return (row << ACTION_BITS) | @backingInt(action);
 }
 
 pub const DecodedRowAction = struct { row: usize, action: RowAction };
@@ -159,7 +159,7 @@ pub const DecodedRowAction = struct { row: usize, action: RowAction };
 pub fn decodeRowAction(index: usize) ?DecodedRowAction {
     const raw: usize = index & ((@as(usize, 1) << ACTION_BITS) - 1);
     if (raw >= @typeInfo(RowAction).@"enum".field_names.len) return null;
-    return .{ .row = index >> ACTION_BITS, .action = @enumFromInt(raw) };
+    return .{ .row = index >> ACTION_BITS, .action = @fromBackingInt(@intCast(raw)) };
 }
 
 pub const ReadinessState = enum { idle, loading, loaded, failed, unsupported, not_ready };
@@ -2883,7 +2883,7 @@ test "readiness state machine serializes manifest before providers" {
 
 test "row action encoding round-trips every action for the last profile row and account machines" {
     inline for (@typeInfo(RowAction).@"enum".field_values) |field_value| {
-        const action: RowAction = @enumFromInt(field_value);
+        const action: RowAction = @fromBackingInt(@intCast(field_value));
         const decoded = decodeRowAction(encodeRowAction(profile.MAX_PROFILES, action)).?;
         try std.testing.expectEqual(profile.MAX_PROFILES, decoded.row);
         try std.testing.expectEqual(action, decoded.action);

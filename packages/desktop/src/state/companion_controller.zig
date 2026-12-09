@@ -1914,7 +1914,7 @@ pub fn setCrew(self: *Self, next: []const ChatRow) void {
     var new_need = false;
     for (self.crew[0..self.crew_count]) |*row| {
         if (!crewRowNeedsYou(row)) continue;
-        const key = crewRowKey(row) ^ (@as(u64, @intFromEnum(row.attention)) +% 1) *% 0x9E3779B97F4A7C15;
+        const key = crewRowKey(row) ^ (@as(u64, @backingInt(row.attention)) +% 1) *% 0x9E3779B97F4A7C15;
         if (std.mem.indexOfScalar(u64, self.crew_need_keys[0..self.crew_need_count], key) == null) new_need = true;
         keys[count] = key;
         count += 1;

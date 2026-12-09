@@ -306,14 +306,14 @@ pub fn writeSynced(io: std.Io, path: []const u8, bytes: []const u8, mode: u32) !
 
 pub fn permissionsFromMode(mode: u32) std.Io.File.Permissions {
     if (comptime std.Io.File.Permissions.has_executable_bit) {
-        return @enumFromInt(@as(std.posix.mode_t, @intCast(mode & 0o7777)));
+        return @fromBackingInt(@intCast(@as(std.posix.mode_t, @intCast(mode & 0o7777))));
     }
     return .default_file;
 }
 
 pub fn modeFromPermissions(permissions: std.Io.File.Permissions) u32 {
     if (comptime std.Io.File.Permissions.has_executable_bit) {
-        return @as(u32, @intCast(@intFromEnum(permissions))) & 0o7777;
+        return @as(u32, @intCast(@backingInt(permissions))) & 0o7777;
     }
     return 0o644;
 }

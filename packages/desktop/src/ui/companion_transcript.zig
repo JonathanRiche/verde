@@ -234,8 +234,8 @@ var cache: Cache = .{};
 fn messagesSignature(messages: []const chat_types.ChatMessage) u64 {
     var hasher = std.hash.Wyhash.init(0x7A1E_51A9);
     for (messages) |message| {
-        const role_tag: u8 = @intFromEnum(message.role);
-        const status_tag: u8 = if (message.tool_call_status) |status| @intFromEnum(status) + 1 else 0;
+        const role_tag: u8 = @backingInt(message.role);
+        const status_tag: u8 = if (message.tool_call_status) |status| @backingInt(status) + 1 else 0;
         const has_time: u8 = @intFromBool(message.updated_at_ms != null);
         const ts: i64 = message.updated_at_ms orelse 0;
         hasher.update(&.{ role_tag, status_tag, has_time });

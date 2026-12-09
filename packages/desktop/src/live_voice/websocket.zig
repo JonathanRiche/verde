@@ -28,7 +28,7 @@ pub const Opcode = enum(u4) {
     _,
 
     fn control(self: Opcode) bool {
-        return @intFromEnum(self) >= 8;
+        return @backingInt(self) >= 8;
     }
 };
 
@@ -39,7 +39,7 @@ pub const Frame = struct { fin: bool, opcode: Opcode, payload: []const u8 };
 /// Encodes one masked client frame.
 pub fn encodeFrameAlloc(allocator: std.mem.Allocator, opcode: Opcode, payload: []const u8, mask: [4]u8) ![]u8 {
     var header: [14]u8 = undefined;
-    header[0] = 0x80 | @as(u8, @intFromEnum(opcode));
+    header[0] = 0x80 | @as(u8, @backingInt(opcode));
     var len: usize = 2;
     if (payload.len < 126) {
         header[1] = 0x80 | @as(u8, @intCast(payload.len));
@@ -68,7 +68,7 @@ pub fn parseFrame(bytes: []const u8) ParseError!?struct { frame: Frame, consumed
     if (bytes.len < 2) return null;
     const fin = bytes[0] & 0x80 != 0;
     if (bytes[0] & 0x70 != 0) return error.ProtocolError; // no extensions negotiated
-    const opcode: Opcode = @enumFromInt(@as(u4, @truncate(bytes[0])));
+    const opcode: Opcode = @fromBackingInt(@intCast(@as(u4, @truncate(bytes[0]))));
     if (bytes[1] & 0x80 != 0) return error.MaskedServerFrame;
     var len: u64 = bytes[1] & 0x7F;
     var offset: usize = 2;

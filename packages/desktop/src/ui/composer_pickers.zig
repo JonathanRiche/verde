@@ -111,7 +111,7 @@ fn renderRunConfigPopover(state: *AppState) void {
             null,
             layout.panel,
         ) catch {};
-        const stepper = &state.composer_controller.run_steppers[@intFromEnum(layout.row_kinds[index])];
+        const stepper = &state.composer_controller.run_steppers[@backingInt(layout.row_kinds[index])];
         stepper.setStyle(runStepperStyle());
         stepper.render(state.allocator, batch) catch |err| {
             log.warn("failed to render run config stepper: {s}", .{@errorName(err)});

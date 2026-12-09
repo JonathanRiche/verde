@@ -43,7 +43,7 @@ pub const ChatProvider = enum {
 
     pub fn parse(value: []const u8) ?ChatProvider {
         inline for (@typeInfo(ChatProvider).@"enum".field_names, @typeInfo(ChatProvider).@"enum".field_values) |field_name, field_value| {
-            if (std.mem.eql(u8, value, field_name)) return @enumFromInt(field_value);
+            if (std.mem.eql(u8, value, field_name)) return @fromBackingInt(@intCast(field_value));
         }
         return null;
     }
@@ -61,7 +61,7 @@ pub const ChatReasoning = enum {
     pub fn parse(value: []const u8) ?ChatReasoning {
         if (std.mem.eql(u8, value, "default")) return .provider_default;
         inline for (@typeInfo(ChatReasoning).@"enum".field_names, @typeInfo(ChatReasoning).@"enum".field_values) |field_name, field_value| {
-            if (std.mem.eql(u8, value, field_name)) return @enumFromInt(field_value);
+            if (std.mem.eql(u8, value, field_name)) return @fromBackingInt(@intCast(field_value));
         }
         return null;
     }
@@ -135,7 +135,7 @@ pub const CommitMessageProvider = enum {
 
     pub fn parse(value: []const u8) ?CommitMessageProvider {
         inline for (@typeInfo(CommitMessageProvider).@"enum".field_names, @typeInfo(CommitMessageProvider).@"enum".field_values) |field_name, field_value| {
-            if (std.mem.eql(u8, value, field_name)) return @enumFromInt(field_value);
+            if (std.mem.eql(u8, value, field_name)) return @fromBackingInt(@intCast(field_value));
         }
         return null;
     }
@@ -503,7 +503,7 @@ pub const AppConfig = struct {
     }
 
     pub fn isProviderEnabled(self: AppConfig, provider: ChatProvider) bool {
-        return !self.disabled_providers[@intFromEnum(provider)];
+        return !self.disabled_providers[@backingInt(provider)];
     }
 
     /// Record an explicit GUI choice, including the provider for the next chat.
@@ -529,7 +529,7 @@ pub const AppConfig = struct {
         const configured = self.last_chat_provider == null and provider == self.new_chat_provider;
         const explicit_model = if (configured) self.new_chat_model else null;
         if (explicit_model == null) {
-            if (self.remembered_models[@intFromEnum(provider)]) |entry| {
+            if (self.remembered_models[@backingInt(provider)]) |entry| {
                 if (entry.model.len > 0) return .{ .model = entry.model, .reasoning = entry.reasoning, .fast = entry.fast };
             }
         }
@@ -544,7 +544,7 @@ pub const AppConfig = struct {
         const owned_model = try allocator.dupe(u8, model);
         errdefer allocator.free(owned_model);
         const owned_reasoning = if (reasoning) |value| try allocator.dupe(u8, value) else null;
-        const entry = &self.remembered_models[@intFromEnum(provider)];
+        const entry = &self.remembered_models[@backingInt(provider)];
         if (entry.*) |*previous| previous.deinit(allocator);
         entry.* = .{ .model = owned_model, .reasoning = owned_reasoning, .fast = fast };
     }
@@ -1172,7 +1172,7 @@ fn applyChatOverrides(allocator: std.mem.Allocator, config: *AppConfig, chat_val
             for (disabled.array.items) |item| {
                 if (item != .string) continue;
                 const provider = ChatProvider.parse(item.string) orelse continue;
-                config.disabled_providers[@intFromEnum(provider)] = true;
+                config.disabled_providers[@backingInt(provider)] = true;
             }
         } else {
             log.warn("chat.disabled_providers must be an array when provided", .{});
@@ -2143,16 +2143,16 @@ test "remembered model options round trip and stay separate per provider" {
     defer loaded.deinit(allocator);
     applyAppOverrides(allocator, &loaded, saved.value);
     try std.testing.expectEqual(ChatProvider.claude, loaded.last_chat_provider.?);
-    const codex = loaded.remembered_models[@intFromEnum(ChatProvider.codex)].?;
+    const codex = loaded.remembered_models[@backingInt(ChatProvider.codex)].?;
     try std.testing.expectEqualStrings("gpt-5.6-sol", codex.model);
     try std.testing.expectEqualStrings("high", codex.reasoning.?);
     try std.testing.expect(codex.fast);
-    const opencode = loaded.remembered_models[@intFromEnum(ChatProvider.opencode)].?;
+    const opencode = loaded.remembered_models[@backingInt(ChatProvider.opencode)].?;
     try std.testing.expectEqualStrings("custom/model", opencode.model);
     try std.testing.expectEqualStrings("custom-variant", opencode.reasoning.?);
     try std.testing.expect(!opencode.fast);
-    try std.testing.expect(loaded.remembered_models[@intFromEnum(ChatProvider.claude)].?.reasoning == null);
-    try std.testing.expect(loaded.remembered_models[@intFromEnum(ChatProvider.cursor)] == null);
+    try std.testing.expect(loaded.remembered_models[@backingInt(ChatProvider.claude)].?.reasoning == null);
+    try std.testing.expect(loaded.remembered_models[@backingInt(ChatProvider.cursor)] == null);
 }
 
 test "remembered model options ignore malformed entries and unknown providers" {
@@ -2163,10 +2163,10 @@ test "remembered model options ignore malformed entries and unknown providers" {
     var config: AppConfig = .{};
     defer config.deinit(std.testing.allocator);
     applyAppOverrides(std.testing.allocator, &config, root.value);
-    try std.testing.expect(config.remembered_models[@intFromEnum(ChatProvider.codex)] == null);
-    try std.testing.expect(config.remembered_models[@intFromEnum(ChatProvider.claude)] == null);
-    try std.testing.expect(config.remembered_models[@intFromEnum(ChatProvider.cursor)] == null);
-    try std.testing.expectEqualStrings("valid", config.remembered_models[@intFromEnum(ChatProvider.pi)].?.model);
+    try std.testing.expect(config.remembered_models[@backingInt(ChatProvider.codex)] == null);
+    try std.testing.expect(config.remembered_models[@backingInt(ChatProvider.claude)] == null);
+    try std.testing.expect(config.remembered_models[@backingInt(ChatProvider.cursor)] == null);
+    try std.testing.expectEqualStrings("valid", config.remembered_models[@backingInt(ChatProvider.pi)].?.model);
 }
 
 test "new chat defaults follow the configured model until an explicit choice" {
@@ -2195,7 +2195,7 @@ test "new chat defaults follow the configured model until an explicit choice" {
     try std.testing.expectEqualStrings("sonnet", config.newChatDefault(.claude).model.?);
     try std.testing.expect(config.newChatDefault(.claude).reasoning == null);
 
-    config.disabled_providers[@intFromEnum(ChatProvider.claude)] = true;
+    config.disabled_providers[@backingInt(ChatProvider.claude)] = true;
     try std.testing.expectEqual(ChatProvider.claude, config.new_chat_provider);
     config.new_chat_provider = .codex;
     try std.testing.expectEqual(ChatProvider.codex, config.nextChatProvider());

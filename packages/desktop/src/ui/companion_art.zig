@@ -193,11 +193,11 @@ pub const Poles = struct {
     roles: [7][4]f32,
 
     pub fn get(self: Poles, role: Role) [4]f32 {
-        return self.roles[@intFromEnum(role)];
+        return self.roles[@backingInt(role)];
     }
 
     fn set(self: *Poles, role: Role, value: [4]f32) void {
-        self.roles[@intFromEnum(role)] = value;
+        self.roles[@backingInt(role)] = value;
     }
 };
 
@@ -501,9 +501,9 @@ pub const Options = struct {
 };
 
 fn displayList(look: Look, shape: Shape, pose: Pose) []const data.Op {
-    const p = @intFromEnum(pose);
-    if (look == .cubby and shape != .cube) return data.cubby_shapes[@intFromEnum(shape) - 1][p];
-    return data.looks[@intFromEnum(look)][p];
+    const p = @backingInt(pose);
+    if (look == .cubby and shape != .cube) return data.cubby_shapes[@backingInt(shape) - 1][p];
+    return data.looks[@backingInt(look)][p];
 }
 
 /// True when the avatar moves in this state (drives redraw scheduling and cache reuse).
@@ -540,7 +540,7 @@ pub fn render(
     var palette_colors: [data.colors.len][4]f32 = undefined;
     evalColors(poles, &palette_colors);
 
-    const vb = data.view_boxes[@intFromEnum(avatar.look)];
+    const vb = data.view_boxes[@backingInt(avatar.look)];
     const fit = @min(box.w / vb[2], box.h / vb[3]);
     const view = vector.Affine.translate(box.x + (box.w - vb[2] * fit) * 0.5 - vb[0] * fit, box.y + (box.h - vb[3] * fit) * 0.5 - vb[1] * fit)
         .mul(vector.Affine.scale(fit, fit));
@@ -835,7 +835,7 @@ fn prepare(c: *Cache, host: Host, gpa: std.mem.Allocator, rect: palette.Rect, av
 
 fn identityHash(avatar: Avatar, colors: ThemeColors, bw: f32, bh: f32, reduce_motion: bool, status_badge: bool) u64 {
     var h = std.hash.Wyhash.init(0x636f6d70);
-    h.update(&.{ @intFromEnum(avatar.look), @intFromEnum(avatar.shape), @intFromEnum(avatar.state), @intFromBool(avatar.match_theme_colors), @intFromBool(reduce_motion), @intFromBool(status_badge) });
+    h.update(&.{ @backingInt(avatar.look), @backingInt(avatar.shape), @backingInt(avatar.state), @intFromBool(avatar.match_theme_colors), @intFromBool(reduce_motion), @intFromBool(status_badge) });
     switch (avatar.color) {
         .auto => h.update("a"),
         .original => h.update("o"),

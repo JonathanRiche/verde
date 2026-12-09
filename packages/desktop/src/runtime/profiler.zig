@@ -33,12 +33,12 @@ pub const FrameSample = struct {
     sections: [section_count]u64 = @as([section_count]u64, @splat(0)),
 
     pub fn add(self: *FrameSample, section: Section, ns: u64) void {
-        self.sections[@intFromEnum(section)] +|= ns;
+        self.sections[@backingInt(section)] +|= ns;
         self.active_ns +|= ns;
     }
 
     pub fn sectionNs(self: *const FrameSample, section: Section) u64 {
-        return self.sections[@intFromEnum(section)];
+        return self.sections[@backingInt(section)];
     }
 };
 

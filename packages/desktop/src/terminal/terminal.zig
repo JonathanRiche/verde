@@ -90,7 +90,7 @@ pub const TerminalKey = enum {
 
     pub fn parse(value: []const u8) ?TerminalKey {
         inline for (@typeInfo(TerminalKey).@"enum".field_names, @typeInfo(TerminalKey).@"enum".field_values) |field_name, field_value| {
-            if (std.ascii.eqlIgnoreCase(value, field_name)) return @enumFromInt(field_value);
+            if (std.ascii.eqlIgnoreCase(value, field_name)) return @fromBackingInt(@intCast(field_value));
         }
         return null;
     }
@@ -3485,7 +3485,7 @@ const UnixSession = struct {
             return .{ .running = false, .confirmed_exit = true, .exit_code = @intCast(std.c.W.EXITSTATUS(status)) };
         }
         if (std.c.W.IFSIGNALED(status)) {
-            return .{ .running = false, .confirmed_exit = true, .signal = @intFromEnum(std.c.W.TERMSIG(status)) };
+            return .{ .running = false, .confirmed_exit = true, .signal = @backingInt(std.c.W.TERMSIG(status)) };
         }
         return .{ .running = false, .confirmed_exit = true };
     }
@@ -5545,9 +5545,9 @@ fn synthesizeTerminalUtf8(event: *const palette.event.KeyEvent, buf: *[8]u8) []c
 
     const shift = event.mod.shift;
     const caps = event.mod.caps_lock;
-    const scancode_value = @intFromEnum(event.hidScancode());
-    const a_value = @intFromEnum(palette.keyboard.Scancode.a);
-    const z_value = @intFromEnum(palette.keyboard.Scancode.z);
+    const scancode_value = @backingInt(event.hidScancode());
+    const a_value = @backingInt(palette.keyboard.Scancode.a);
+    const z_value = @backingInt(palette.keyboard.Scancode.z);
     if (scancode_value >= a_value and scancode_value <= z_value) {
         const base = @as(u8, @intCast(scancode_value - a_value)) + 'a';
         const upper = shift != caps;

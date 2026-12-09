@@ -404,7 +404,7 @@ pub fn registerHits(state: *runtime.AppState, width: f32, height: f32) void {
     appendHit(state, geo.card, .modal_block, 0);
     if (geo.field) |rect| appendHit(state, rect, .bug_report_describe_input, 0);
     for (geo.buttons[0..geo.button_count]) |button| {
-        if (button.enabled) appendHit(state, button.rect, .bug_report_control, @intFromEnum(button.control));
+        if (button.enabled) appendHit(state, button.rect, .bug_report_control, @backingInt(button.control));
     }
 }
 
@@ -417,7 +417,7 @@ fn appendHit(state: *runtime.AppState, rect: palette.Rect, action: runtime.Palet
 /// Runs a clicked or keyboard-activated control.
 pub fn applyControl(state: *runtime.AppState, index: usize) void {
     if (index >= @typeInfo(Control).@"enum".field_names.len) return;
-    activate(state, @enumFromInt(index));
+    activate(state, @fromBackingInt(@intCast(index)));
 }
 
 fn activate(state: *runtime.AppState, control: Control) void {
@@ -439,7 +439,7 @@ pub fn noteClickedHit(state: *runtime.AppState, action: runtime.PaletteModalActi
     switch (action) {
         .bug_report_describe_input => controller.focus = .describe,
         .bug_report_control => if (index < @typeInfo(Control).@"enum".field_names.len) {
-            controller.focus = @enumFromInt(index);
+            controller.focus = @fromBackingInt(@intCast(index));
         },
         else => return,
     }

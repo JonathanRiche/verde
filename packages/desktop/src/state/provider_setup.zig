@@ -191,7 +191,7 @@ pub const Setup = struct {
     }
 
     pub fn note(self: *const Setup, provider: Provider) RowNote {
-        return self.notes[@intFromEnum(provider)];
+        return self.notes[@backingInt(provider)];
     }
 
     /// The open command's note: its tool's, else its provider row's.
@@ -200,7 +200,7 @@ pub const Setup = struct {
     }
 
     fn setCurrentNote(self: *Setup, value: RowNote) void {
-        if (self.tool != null) self.tool_note = value else self.notes[@intFromEnum(self.provider)] = value;
+        if (self.tool != null) self.tool_note = value else self.notes[@backingInt(self.provider)] = value;
     }
 
     /// Name the setup view uses for the open command's subject.
@@ -341,7 +341,7 @@ pub fn startCommand(self: anytype, provider: Provider, mode: Mode, shell: []cons
     setup.tool = null;
     setup.mode = mode;
     setup.status = .running;
-    setup.notes[@intFromEnum(provider)] = .none;
+    setup.notes[@backingInt(provider)] = .none;
     // Typing goes to the setup terminal, not any field behind the dialog.
     self.palette_modal_text_focus = .none;
     self.markDirty();
@@ -402,7 +402,7 @@ pub fn copyCommand(self: anytype, provider: Provider) void {
     if (self.setClipboardText(shell)) {
         // The clipboard holds one command, so only the latest row says Copied.
         clearCopiedNotes(&self.settings_controller.provider_setup);
-        self.settings_controller.provider_setup.notes[@intFromEnum(provider)] = .copied;
+        self.settings_controller.provider_setup.notes[@backingInt(provider)] = .copied;
         self.settings_controller.provider_setup.copied_until_ms = platform_runtime.unixTimestampMs() + COPIED_FEEDBACK_MS;
     }
     self.markDirty();
@@ -507,7 +507,7 @@ fn resolveNotes(setup: *Setup, snapshot: ProviderReadinessSnapshot, generation: 
     if (setup.awaited_generation == 0 or generation < setup.awaited_generation) return;
     setup.awaited_generation = 0;
     for (std.enums.values(Provider)) |provider| {
-        const index = @intFromEnum(provider);
+        const index = @backingInt(provider);
         setup.notes[index] = resolvedNote(setup.notes[index], snapshot.forProvider(provider), snapshot.requirementForProvider(provider));
     }
 }
@@ -641,7 +641,7 @@ pub fn openForRuntime(self: anytype, profile_id: []const u8, provider: Provider,
     setPin(self, .runtime, profile_id);
     setTarget(self, profile_id);
     startCommand(self, provider, if (missing) .install else .sign_in, remoteCommand(provider, missing));
-    if (!sc.provider_setup.visible()) sc.provider_setup.notes[@intFromEnum(provider)] = .failed;
+    if (!sc.provider_setup.visible()) sc.provider_setup.notes[@backingInt(provider)] = .failed;
     sc.provider_setup.origin_settings = sc.provider_setup.visible();
     self.markDirty();
 }
@@ -985,7 +985,7 @@ pub fn remoteRowState(self: anytype, provider: Provider) RemoteRowState {
 fn resolveRemoteNotes(setup: *Setup, snapshot: ProviderReadinessSnapshot, generation: u32) void {
     if (setup.awaited_generation == 0 or generation < setup.awaited_generation) return;
     for (std.enums.values(Provider)) |provider| {
-        const index = @intFromEnum(provider);
+        const index = @backingInt(provider);
         if (snapshot.forProvider(provider) != .unavailable) continue;
         setup.notes[index] = switch (setup.notes[index]) {
             .sign_in_finished => .signed_in_unverified,
@@ -1569,7 +1569,7 @@ test "remote commands are POSIX and remote notes wait for the remote check" {
     var setup: Setup = .{};
     setup.target_profile_id = @constCast("cloud");
     defer setup.target_profile_id = null;
-    setup.notes[@intFromEnum(Provider.claude)] = .sign_in_finished;
+    setup.notes[@backingInt(Provider.claude)] = .sign_in_finished;
     setup.awaited_generation = requestRemoteRecheck(&setup);
     var local: ProviderReadinessSnapshot = .{};
     local.claude = .ready;
@@ -1597,7 +1597,7 @@ test "post-command readiness resolves the row note" {
 
 test "notes wait for the readiness check that started after the command" {
     var setup: Setup = .{};
-    setup.notes[@intFromEnum(Provider.codex)] = .install_finished;
+    setup.notes[@backingInt(Provider.codex)] = .install_finished;
     setup.awaited_generation = 4;
     var snapshot: ProviderReadinessSnapshot = .{};
     snapshot.codex = .signed_out;
@@ -1614,7 +1614,7 @@ test "setup rank prefers ready, then installed, then missing" {
     snapshot.codex = .missing;
     snapshot.pi = .signed_out;
     snapshot.claude = .missing;
-    snapshot.requirements[@intFromEnum(Provider.claude)] = .node;
+    snapshot.requirements[@backingInt(Provider.claude)] = .node;
     snapshot.cursor = .ready;
     try std.testing.expectEqual(@as(u8, 0), snapshot.setupRank(.cursor));
     try std.testing.expectEqual(@as(u8, 1), snapshot.setupRank(.pi));

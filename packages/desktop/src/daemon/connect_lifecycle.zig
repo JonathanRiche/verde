@@ -544,14 +544,14 @@ fn parseRfc3339Seconds(value: []const u8) !i64 {
     if (year < 1970 or month_number < 1 or month_number > 12 or day < 1 or hour > 23 or minute > 59 or second > 59) {
         return error.InvalidTimestamp;
     }
-    const month: std.time.epoch.Month = @enumFromInt(month_number);
+    const month: std.time.epoch.Month = @fromBackingInt(@intCast(month_number));
     if (day > std.time.epoch.getDaysInMonth(year, month)) return error.InvalidTimestamp;
     var days: u64 = 0;
     var cursor: u16 = 1970;
     while (cursor < year) : (cursor += 1) days += std.time.epoch.getDaysInYear(cursor);
     var month_cursor: u4 = 1;
     while (month_cursor < month_number) : (month_cursor += 1) {
-        days += std.time.epoch.getDaysInMonth(year, @enumFromInt(month_cursor));
+        days += std.time.epoch.getDaysInMonth(year, @fromBackingInt(@intCast(month_cursor)));
     }
     const result = days * std.time.epoch.secs_per_day +
         (@as(u64, day) - 1) * std.time.epoch.secs_per_day +

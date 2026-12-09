@@ -2446,7 +2446,7 @@ fn writeClientFrame(
     var header: [14]u8 = undefined;
     var index: usize = 0;
 
-    header[index] = @as(u8, 0x80) | @as(u8, @intCast(@intFromEnum(opcode)));
+    header[index] = @as(u8, 0x80) | @as(u8, @intCast(@backingInt(opcode)));
     index += 1;
 
     if (payload.len <= 125) {
@@ -2564,7 +2564,7 @@ fn readServerFrameAlloc(allocator: std.mem.Allocator, stream: std.Io.net.Stream)
     var header: [2]u8 = undefined;
     try readExact(stream, &header);
 
-    const opcode: FrameOpcode = @enumFromInt(header[0] & 0x0f);
+    const opcode: FrameOpcode = @fromBackingInt(@intCast(header[0] & 0x0f));
     const masked = (header[1] & 0x80) != 0;
     const len_marker = header[1] & 0x7f;
 
@@ -2626,7 +2626,7 @@ fn readServerFrameAllocInterruptible(
     var header: [2]u8 = undefined;
     try readExactInterruptible(stream, &header, wait);
 
-    const opcode: FrameOpcode = @enumFromInt(header[0] & 0x0f);
+    const opcode: FrameOpcode = @fromBackingInt(@intCast(header[0] & 0x0f));
     const masked = (header[1] & 0x80) != 0;
     const len_marker = header[1] & 0x7f;
 

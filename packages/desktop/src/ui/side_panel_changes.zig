@@ -1156,7 +1156,7 @@ fn hoverKey(x: f32, y: f32) u64 {
         if (rectContains(hits[index].rect, x, y)) return index + 1;
     }
     if (diffRowAt(x, y)) |hit| {
-        return 0x1000_0000 | (@as(u64, @intFromEnum(hit.row.kind)) << 20) | (hit.row.index & 0xFFFFF);
+        return 0x1000_0000 | (@as(u64, @backingInt(hit.row.kind)) << 20) | (hit.row.index & 0xFFFFF);
     }
     return 0;
 }

@@ -14,7 +14,7 @@ pub const LifecycleLock = struct {
         std.Io.Dir.cwd().createDirPath(io, state_dir) catch
             return error.TailscaleLifecycleLockFailed;
         if (builtin.os.tag != .windows and std.posix.mode_t != u0) {
-            std.Io.Dir.cwd().setFilePermissions(io, state_dir, @enumFromInt(0o700), .{ .follow_symlinks = false }) catch
+            std.Io.Dir.cwd().setFilePermissions(io, state_dir, @fromBackingInt(@intCast(0o700)), .{ .follow_symlinks = false }) catch
                 return error.TailscaleLifecycleLockFailed;
         }
         const dir = std.Io.Dir.openDirAbsolute(io, state_dir, .{}) catch
@@ -24,7 +24,7 @@ pub const LifecycleLock = struct {
             .read = true,
             .truncate = false,
             .lock = .exclusive,
-            .permissions = @enumFromInt(0o600),
+            .permissions = @fromBackingInt(@intCast(0o600)),
         }) catch return error.TailscaleLifecycleLockFailed;
         return .{ .file = file };
     }
@@ -652,14 +652,14 @@ fn writeIntentRecord(
 ) !void {
     try std.Io.Dir.cwd().createDirPath(io, state_dir);
     if (builtin.os.tag != .windows and std.posix.mode_t != u0) {
-        try std.Io.Dir.cwd().setFilePermissions(io, state_dir, @enumFromInt(0o700), .{ .follow_symlinks = false });
+        try std.Io.Dir.cwd().setFilePermissions(io, state_dir, @fromBackingInt(@intCast(0o700)), .{ .follow_symlinks = false });
     }
     const encoded = try std.json.Stringify.valueAlloc(allocator, intent, .{});
     defer allocator.free(encoded);
     const dir = try std.Io.Dir.openDirAbsolute(io, state_dir, .{});
     defer dir.close(io);
     var atomic = try dir.createFileAtomic(io, STATE_FILE, .{
-        .permissions = @enumFromInt(0o600),
+        .permissions = @fromBackingInt(@intCast(0o600)),
         .replace = true,
     });
     defer atomic.deinit(io);

@@ -9,7 +9,7 @@ const MAX_TOKEN_BYTES: usize = 4096;
 const PRIVATE_PERMISSIONS: std.Io.File.Permissions = if (builtin.os.tag == .windows)
     .default_file
 else
-    @enumFromInt(0o600);
+    @fromBackingInt(@intCast(0o600));
 
 pub const Token = struct {
     bytes: []u8,
@@ -133,7 +133,7 @@ test "credential handoff requires owner-only file and never retains source buffe
     const dir_path = path_buffer[0..path_len];
     const source_path = try std.fs.path.join(std.testing.allocator, &.{ dir_path, "handoff" });
     defer std.testing.allocator.free(source_path);
-    var source = try std.Io.Dir.cwd().createFile(std.testing.io, source_path, .{ .permissions = @enumFromInt(0o600) });
+    var source = try std.Io.Dir.cwd().createFile(std.testing.io, source_path, .{ .permissions = @fromBackingInt(@intCast(0o600)) });
     try source.writeStreamingAll(std.testing.io, "0123456789abcdef0123456789abcdef\n");
     source.close(std.testing.io);
     var imported = try importCredential(std.testing.allocator, std.testing.io, dir_path, source_path);

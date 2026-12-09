@@ -236,27 +236,27 @@ pub const ProviderReadinessSnapshot = struct {
     }
 
     pub fn versionForProvider(self: *const ProviderReadinessSnapshot, provider: Provider) []const u8 {
-        return self.versions[@intFromEnum(provider)].slice();
+        return self.versions[@backingInt(provider)].slice();
     }
 
     pub fn releaseForProvider(self: *const ProviderReadinessSnapshot, provider: Provider) ProviderRelease {
-        return self.releases[@intFromEnum(provider)];
+        return self.releases[@backingInt(provider)];
     }
 
     pub fn latestVersionForProvider(self: *const ProviderReadinessSnapshot, provider: Provider) []const u8 {
-        return self.latest_versions[@intFromEnum(provider)].slice();
+        return self.latest_versions[@backingInt(provider)].slice();
     }
 
     pub fn packageManagedForProvider(self: *const ProviderReadinessSnapshot, provider: Provider) bool {
-        return self.package_managed[@intFromEnum(provider)];
+        return self.package_managed[@backingInt(provider)];
     }
 
     pub fn updateShellForProvider(self: *const ProviderReadinessSnapshot, provider: Provider) []const u8 {
-        return self.update_shells[@intFromEnum(provider)].slice();
+        return self.update_shells[@backingInt(provider)].slice();
     }
 
     pub fn requirementForProvider(self: *const ProviderReadinessSnapshot, provider: Provider) ?MissingRequirement {
-        return self.requirements[@intFromEnum(provider)];
+        return self.requirements[@backingInt(provider)];
     }
 
     /// How close `provider` is to chatting: 0 ready (or still checking),
@@ -739,7 +739,7 @@ fn publishProviderReadiness(state: *ProviderReadinessState, provider: Provider, 
         .muse => state.snapshot.muse = fetched.readiness,
         .custom_acp => state.snapshot.custom_acp = fetched.readiness,
     }
-    const index = @intFromEnum(provider);
+    const index = @backingInt(provider);
     state.snapshot.versions[index] = fetched.version;
     state.snapshot.releases[index] = fetched.release;
     state.snapshot.latest_versions[index] = fetched.latest;
@@ -754,7 +754,7 @@ fn publishProviderReadiness(state: *ProviderReadinessState, provider: Provider, 
 fn publishVersionWhileChecking(state: *ProviderReadinessState, provider: Provider, version: ProviderHarnessVersion) void {
     state.mutex.lock();
     const checking = state.snapshot.forProvider(provider) == .checking;
-    if (checking) state.snapshot.versions[@intFromEnum(provider)] = version;
+    if (checking) state.snapshot.versions[@backingInt(provider)] = version;
     state.mutex.unlock();
     if (!checking) return;
     _ = state.revision.fetchAdd(1, .release);
@@ -775,7 +775,7 @@ fn computeProviderRelease(
     var shell: ProviderUpdateShell = .{};
     shell.set(plan.shellSlice());
     state.mutex.lock();
-    const index = @intFromEnum(provider);
+    const index = @backingInt(provider);
     state.snapshot.releases[index] = release;
     state.snapshot.latest_versions[index] = lookup.latest;
     state.snapshot.package_managed[index] = plan.managed;
@@ -1237,14 +1237,14 @@ fn syncMcpForNewProviders(self: anytype, snapshot: ProviderReadinessSnapshot) vo
     const summary = self.settings_controller.mcp_summary;
     var wanted = false;
     for (MCP_CAPABLE_PROVIDERS) |provider| {
-        if (sync.attempted[@intFromEnum(provider)]) continue;
+        if (sync.attempted[@backingInt(provider)]) continue;
         if (!snapshot.installedForProvider(provider)) continue;
         const integration = mcpIntegrationProvider(provider) orelse continue;
         switch (summary.forProvider(integration)) {
             .unavailable, .not_installed => {},
             .installed, .conflict, .failed => continue,
         }
-        sync.attempted[@intFromEnum(provider)] = true;
+        sync.attempted[@backingInt(provider)] = true;
         wanted = true;
     }
     if (!wanted) return;
@@ -1456,7 +1456,7 @@ pub fn openProviderSetupCommand(self: anytype, provider: Provider, mode: provide
     provider_setup.startCommand(self, provider, mode, shell);
     if (!self.settings_controller.provider_setup.visible()) {
         // The terminal failed to start; the list still offers Copy.
-        self.settings_controller.provider_setup.notes[@intFromEnum(provider)] = .failed;
+        self.settings_controller.provider_setup.notes[@backingInt(provider)] = .failed;
     }
     self.markDirty();
 }

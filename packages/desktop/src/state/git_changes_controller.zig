@@ -2098,7 +2098,7 @@ pub const State = struct {
     }
 
     fn lane(self: *State, id: LaneId) *Lane {
-        return &self.lanes[@intFromEnum(id)];
+        return &self.lanes[@backingInt(id)];
     }
 
     pub fn threadSummary(self: *const State, local_thread_id: []const u8) ?ThreadSummary {

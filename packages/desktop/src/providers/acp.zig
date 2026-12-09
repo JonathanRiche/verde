@@ -149,7 +149,7 @@ pub fn rememberAvailableCommands(category: provider_diagnostics.ErrorCategory, c
     };
     live_commands_mutex.lock();
     defer live_commands_mutex.unlock();
-    const slot = &live_commands[@intFromEnum(category)];
+    const slot = &live_commands[@backingInt(category)];
     freeLiveCommands(allocator, slot.commands);
     slot.commands = owned;
 }
@@ -199,7 +199,7 @@ pub fn slashCommandsWithLiveAlloc(
         errdefer allocator.free(copy.usage);
         try out.append(allocator, copy);
     }
-    const slot_index = @intFromEnum(category orelse return out.toOwnedSlice(allocator));
+    const slot_index = @backingInt(category orelse return out.toOwnedSlice(allocator));
     live_commands_mutex.lock();
     defer live_commands_mutex.unlock();
     for (live_commands[slot_index].commands) |live| {

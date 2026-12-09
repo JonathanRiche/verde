@@ -652,7 +652,7 @@ fn parentDeathWatchThread(parent_pid: std.posix.pid_t, pref_path: []const u8) vo
     const io = threaded.io();
     while (true) {
         // Signal 0 only checks liveness (portable parent-death fallback).
-        std.posix.kill(parent_pid, @enumFromInt(0)) catch |err| switch (err) {
+        std.posix.kill(parent_pid, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
             error.ProcessNotFound => {
                 cleanupAfterItParentDeath(pref_path, io);
                 std.process.exit(1);
@@ -11999,7 +11999,7 @@ fn runConnectUnlinkLogoutScenario(allocator: std.mem.Allocator, io: std.Io) !voi
             var dir = try std.Io.Dir.cwd().openDir(io, pref, .{});
             defer dir.close(io);
             try dir.writeFile(io, .{ .sub_path = "identity.json", .data = identity_json });
-            var source = try dir.createFile(io, "source.token", .{ .permissions = @enumFromInt(0o600) });
+            var source = try dir.createFile(io, "source.token", .{ .permissions = @fromBackingInt(@intCast(0o600)) });
             try source.writeStreamingAll(io, "synthetic-connect-fixture-credential-0001");
             source.close(io);
             const source_path = try std.fs.path.join(allocator, &.{ pref, "source.token" });

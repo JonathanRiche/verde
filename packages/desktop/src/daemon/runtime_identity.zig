@@ -16,7 +16,7 @@ const TEMP_SUFFIX = ".tmp";
 const PRIVATE_FILE_PERMISSIONS: std.Io.File.Permissions = if (builtin.os.tag == .windows)
     .default_file
 else
-    @enumFromInt(0o600);
+    @fromBackingInt(@intCast(0o600));
 
 const DatabaseState = enum {
     fresh,
@@ -333,7 +333,7 @@ fn ensurePrivateDirectory(io: std.Io, path: []const u8) !void {
     if (path.len == 0) return error.InvalidRuntimeIdentityDirectory;
     try std.Io.Dir.cwd().createDirPath(io, path);
     if (builtin.os.tag == .windows) return;
-    try std.Io.Dir.cwd().setFilePermissions(io, path, @enumFromInt(0o700), .{
+    try std.Io.Dir.cwd().setFilePermissions(io, path, @fromBackingInt(@intCast(0o700)), .{
         .follow_symlinks = true,
     });
 }

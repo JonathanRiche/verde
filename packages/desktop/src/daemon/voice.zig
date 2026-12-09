@@ -102,7 +102,7 @@ pub const Config = struct {
     }
 
     pub fn get(self: *const Config, id: ProviderId) ProviderConfig {
-        return self.providers[@intFromEnum(id)];
+        return self.providers[@backingInt(id)];
     }
 
     pub fn configured(self: *const Config, id: ProviderId) bool {
@@ -159,12 +159,12 @@ pub fn load(allocator: std.mem.Allocator, pref_path: []const u8, env: EnvLookup)
         config.providers = .{ parsed.xai, parsed.openai, parsed.gemini };
     }
     for ([_]ProviderId{ .xai, .openai, .gemini }) |id| {
-        const slot = &config.providers[@intFromEnum(id)];
+        const slot = &config.providers[@backingInt(id)];
         if (slot.api_key.len > 0) continue;
         for (id.envKeys()) |name| {
             if (env(arena, name)) |value| {
                 slot.api_key = value;
-                config.from_env[@intFromEnum(id)] = true;
+                config.from_env[@backingInt(id)] = true;
                 break;
             }
         }
@@ -243,7 +243,7 @@ pub fn writeProviders(s: *std.json.Stringify, config: *const Config) !void {
             .label = id.label(),
             .protocol = id.protocol(),
             .configured = config.configured(id),
-            .key_source = if (!config.configured(id)) "none" else if (config.from_env[@intFromEnum(id)]) "environment" else "verde",
+            .key_source = if (!config.configured(id)) "none" else if (config.from_env[@backingInt(id)]) "environment" else "verde",
             .model = config.model(id),
             .voice = config.voice(id),
             .voices = id.voices(),
@@ -431,7 +431,7 @@ pub fn httpPost(allocator: std.mem.Allocator, url: []const u8, headers: []const 
     select.async(.timeout, std.Io.sleep, .{ threaded.io(), std.Io.Duration.fromMilliseconds(10_000), .awake });
     defer select.cancelDiscard();
     const status: u16 = switch (try select.await()) {
-        .fetch => |result| @intFromEnum((try result).status),
+        .fetch => |result| @backingInt((try result).status),
         .timeout => return error.ProviderTimeout,
     };
     return .{ .status = status, .body = try allocator.dupe(u8, response.written()) };

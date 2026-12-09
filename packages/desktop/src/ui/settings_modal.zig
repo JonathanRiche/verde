@@ -143,28 +143,28 @@ pub const Control = enum(u8) {
 const PROVIDER_ROW_COUNT = settings_controller.PROVIDER_OPTIONS.len;
 
 comptime {
-    std.debug.assert(@intFromEnum(Control.provider_row_last) - @intFromEnum(Control.provider_row_first) + 1 == PROVIDER_ROW_COUNT);
-    std.debug.assert(@intFromEnum(Control.provider_update_last) - @intFromEnum(Control.provider_update_first) + 1 == PROVIDER_ROW_COUNT);
+    std.debug.assert(@backingInt(Control.provider_row_last) - @backingInt(Control.provider_row_first) + 1 == PROVIDER_ROW_COUNT);
+    std.debug.assert(@backingInt(Control.provider_update_last) - @backingInt(Control.provider_update_first) + 1 == PROVIDER_ROW_COUNT);
 }
 
 fn providerRowControl(row: usize) Control {
-    return @enumFromInt(@intFromEnum(Control.provider_row_first) + @as(u8, @intCast(row)));
+    return @fromBackingInt(@intCast(@backingInt(Control.provider_row_first) + @as(u8, @intCast(row))));
 }
 
 fn providerUpdateControl(row: usize) Control {
-    return @enumFromInt(@intFromEnum(Control.provider_update_first) + @as(u8, @intCast(row)));
+    return @fromBackingInt(@intCast(@backingInt(Control.provider_update_first) + @as(u8, @intCast(row))));
 }
 
 fn providerUpdateRowForControl(control: Control) ?usize {
-    const index = @intFromEnum(control);
-    if (index < @intFromEnum(Control.provider_update_first) or index > @intFromEnum(Control.provider_update_last)) return null;
-    return index - @intFromEnum(Control.provider_update_first);
+    const index = @backingInt(control);
+    if (index < @backingInt(Control.provider_update_first) or index > @backingInt(Control.provider_update_last)) return null;
+    return index - @backingInt(Control.provider_update_first);
 }
 
 fn providerRowForControl(control: Control) ?usize {
-    const index = @intFromEnum(control);
-    if (index < @intFromEnum(Control.provider_row_first) or index > @intFromEnum(Control.provider_row_last)) return null;
-    return index - @intFromEnum(Control.provider_row_first);
+    const index = @backingInt(control);
+    if (index < @backingInt(Control.provider_row_first) or index > @backingInt(Control.provider_row_last)) return null;
+    return index - @backingInt(Control.provider_row_first);
 }
 
 const OpenChoice = struct {
@@ -1175,7 +1175,7 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) SettingsLayo
 }
 
 fn isControlHovered(state: *const runtime.AppState, control: Control) bool {
-    return state.settings_controller.hover_control != null and state.settings_controller.hover_control.? == @intFromEnum(control);
+    return state.settings_controller.hover_control != null and state.settings_controller.hover_control.? == @backingInt(control);
 }
 
 fn openActionSelectedIndex(state: *const runtime.AppState) usize {
@@ -1237,9 +1237,9 @@ fn queueControlHit(
     control: Control,
     queue_hit: *const fn (*runtime.AppState, palette.Rect, runtime.PaletteModalAction, usize) void,
 ) void {
-    recordFocusStop(.settings_control, @intFromEnum(control), rect, clip);
+    recordFocusStop(.settings_control, @backingInt(control), rect, clip);
     const visible = intersectRect(rect, clip) orelse return;
-    queue_hit(state, visible, .settings_control, @intFromEnum(control));
+    queue_hit(state, visible, .settings_control, @backingInt(control));
 }
 
 fn themeMenuVisibleCount(state: *const runtime.AppState) usize {
@@ -1915,7 +1915,7 @@ pub fn render(state: *runtime.AppState, width: f32, height: f32) void {
             layout.workspace_scroll_mode_always,
             layout.workspace_scroll_mode_disabled,
             .{ "Auto", "Always", "Off" },
-            @intFromEnum(state.settings_controller.draft.workspace_scroll_mode),
+            @backingInt(state.settings_controller.draft.workspace_scroll_mode),
             .{
                 isControlHovered(state, .workspace_scroll_mode_automatic),
                 isControlHovered(state, .workspace_scroll_mode_always),
@@ -1986,9 +1986,9 @@ pub fn render(state: *runtime.AppState, width: f32, height: f32) void {
         queueText(state, .{ .x = layout.links_verde_browser.x, .y = layout.links_verde_browser.y - m.inner_gap - m.label_h, .w = layout.links_verde_browser.w + layout.links_system_browser.w, .h = m.label_h }, "Web links", paletteColor(textLabel()), theme.scaledUi(12.5), layout.body_clip);
         drawSegmentedPair(state, layout.links_verde_browser, layout.links_system_browser, "Verde", "System", state.settings_controller.draft.link_open_target == .verde_browser, isControlHovered(state, .links_verde_browser), isControlHovered(state, .links_system_browser), layout.body_clip);
         queueText(state, .{ .x = layout.chat_links_global.x, .y = layout.chat_links_global.y - m.inner_gap - m.label_h, .w = layout.chat_links_global.w * 3.0, .h = m.label_h }, "Chat links", paletteColor(textLabel()), theme.scaledUi(12.5), layout.body_clip);
-        drawSegmentedTriple(state, layout.chat_links_global, layout.chat_links_verde_browser, layout.chat_links_system_browser, .{ "Global", "Verde", "System" }, @intFromEnum(state.settings_controller.draft.chat_link_open_override), .{ isControlHovered(state, .chat_links_global), isControlHovered(state, .chat_links_verde_browser), isControlHovered(state, .chat_links_system_browser) }, layout.body_clip);
+        drawSegmentedTriple(state, layout.chat_links_global, layout.chat_links_verde_browser, layout.chat_links_system_browser, .{ "Global", "Verde", "System" }, @backingInt(state.settings_controller.draft.chat_link_open_override), .{ isControlHovered(state, .chat_links_global), isControlHovered(state, .chat_links_verde_browser), isControlHovered(state, .chat_links_system_browser) }, layout.body_clip);
         queueText(state, .{ .x = layout.terminal_links_global.x, .y = layout.terminal_links_global.y - m.inner_gap - m.label_h, .w = layout.terminal_links_global.w * 3.0, .h = m.label_h }, "Terminal links", paletteColor(textLabel()), theme.scaledUi(12.5), layout.body_clip);
-        drawSegmentedTriple(state, layout.terminal_links_global, layout.terminal_links_verde_browser, layout.terminal_links_system_browser, .{ "Global", "Verde", "System" }, @intFromEnum(state.settings_controller.draft.terminal_link_open_override), .{ isControlHovered(state, .terminal_links_global), isControlHovered(state, .terminal_links_verde_browser), isControlHovered(state, .terminal_links_system_browser) }, layout.body_clip);
+        drawSegmentedTriple(state, layout.terminal_links_global, layout.terminal_links_verde_browser, layout.terminal_links_system_browser, .{ "Global", "Verde", "System" }, @backingInt(state.settings_controller.draft.terminal_link_open_override), .{ isControlHovered(state, .terminal_links_global), isControlHovered(state, .terminal_links_verde_browser), isControlHovered(state, .terminal_links_system_browser) }, layout.body_clip);
         drawBrowserScrollSpeedSlider(state, layout.browser_scroll_speed, state.settings_controller.draft.browser_scroll_speed, isControlHovered(state, .browser_scroll_speed), layout.body_clip);
     } else if (category == .providers) {
         drawProvidersCard(state, layout, m);
@@ -2144,7 +2144,7 @@ pub fn render(state: *runtime.AppState, width: f32, height: f32) void {
         drawCard(state, layout.files_card, layout.body_clip);
         drawCardTitle(state, layout.files_card, "Files", layout.body_clip);
         queueText(state, .{ .x = layout.files_open_verde.x, .y = layout.files_open_verde.y - m.inner_gap - m.label_h, .w = layout.files_open_verde.w * 3.0, .h = m.label_h }, "Open file links in", paletteColor(textLabel()), theme.scaledUi(12.5), layout.body_clip);
-        drawSegmentedTriple(state, layout.files_open_verde, layout.files_open_system, layout.files_open_neovim, .{ "Verde", "System default", "Neovim (terminal)" }, @intFromEnum(state.settings_controller.draft.file_open_target), .{ isControlHovered(state, .files_open_verde), isControlHovered(state, .files_open_system), isControlHovered(state, .files_open_neovim) }, layout.body_clip);
+        drawSegmentedTriple(state, layout.files_open_verde, layout.files_open_system, layout.files_open_neovim, .{ "Verde", "System default", "Neovim (terminal)" }, @backingInt(state.settings_controller.draft.file_open_target), .{ isControlHovered(state, .files_open_verde), isControlHovered(state, .files_open_system), isControlHovered(state, .files_open_neovim) }, layout.body_clip);
     }
 
     drawBodyEdgeFades(state, layout);
@@ -2333,7 +2333,7 @@ pub fn updateHover(state: *runtime.AppState, x: f32, y: f32) void {
 /// Applies a settings control interaction to the in-modal draft.
 pub fn applyControlAt(state: *runtime.AppState, control_index: usize, rect: palette.Rect, x: f32) void {
     applyControl(state, control_index);
-    const control: Control = @enumFromInt(control_index);
+    const control: Control = @fromBackingInt(@intCast(control_index));
     if (control != .browser_scroll_speed) return;
     state.settings_controller.browser_scroll_speed_drag_active = true;
     state.settings_controller.browser_scroll_speed_drag_x = rect.x;
@@ -2367,7 +2367,7 @@ pub fn endBrowserScrollSpeedDrag(state: *runtime.AppState) void {
 
 /// Applies a settings control that does not require pointer geometry.
 pub fn applyControl(state: *runtime.AppState, control_index: usize) void {
-    const control: Control = @enumFromInt(control_index);
+    const control: Control = @fromBackingInt(@intCast(control_index));
     if (control != .theme_dropdown) {
         state.settings_controller.theme_dropdown_open = false;
         state.settings_controller.theme_hover_index = null;
@@ -2891,7 +2891,7 @@ fn handleFocusKeyDown(state: *runtime.AppState, key: palette.event.Keycode) bool
         .left, .right => {
             const index = current orelse return false;
             const stop = focus_stops[index];
-            if (stop.action == .settings_control and stop.index == @intFromEnum(Control.browser_scroll_speed)) {
+            if (stop.action == .settings_control and stop.index == @backingInt(Control.browser_scroll_speed)) {
                 stepBrowserScrollSpeed(state, key == .right);
                 return true;
             }
@@ -3705,7 +3705,7 @@ fn pointInRect(x: f32, y: f32, rect: palette.Rect) bool {
 
 fn drawCategoryNav(state: *runtime.AppState, layout: SettingsLayout) void {
     last_nav_clip_h = layout.nav_clip.h;
-    const active = @intFromEnum(state.settings_controller.active_category);
+    const active = @backingInt(state.settings_controller.active_category);
     for (settings_controller.Category.all, 0..) |category, index| {
         const rect = layout.nav[index];
         if (rect.y + rect.h <= layout.nav_clip.y or rect.y >= layout.nav_clip.y + layout.nav_clip.h) continue;
@@ -5210,7 +5210,7 @@ var open_details: [16]u64 = @splat(0);
 const DetailsKind = enum(u8) { runtime, device };
 
 fn detailsKey(kind: DetailsKind, id: []const u8) u64 {
-    var hasher = std.hash.Wyhash.init(@intFromEnum(kind));
+    var hasher = std.hash.Wyhash.init(@backingInt(kind));
     hasher.update(id);
     return hasher.final() | 1;
 }

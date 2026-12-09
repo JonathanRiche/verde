@@ -321,7 +321,7 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
             },
             .full_more => state.companion_controller.openMenu(.more),
             .full_tab => if (result.index < FULL_TAB_COUNT) {
-                state.companion_controller.full_tab = @enumFromInt(result.index);
+                state.companion_controller.full_tab = @fromBackingInt(@intCast(result.index));
                 state.companion_controller.memory_scroll_y = 0.0;
                 state.requestCompanionReads();
             },
@@ -1822,7 +1822,7 @@ fn companionProvider(state: *runtime.AppState) ?runtime.Provider {
 fn resolvedDefaultModelLabel(state: *runtime.AppState, provider: runtime.Provider, provider_name: []const u8, buf: []u8) ?[]const u8 {
     var ref: []const u8 = builtinDefaultModel(provider) orelse return null;
     if (std.meta.stringToEnum(app_config.ChatProvider, @tagName(provider))) |config_provider| {
-        if (state.app_config.remembered_models[@intFromEnum(config_provider)]) |entry| {
+        if (state.app_config.remembered_models[@backingInt(config_provider)]) |entry| {
             if (entry.model.len > 0) ref = entry.model;
         }
     }
@@ -2477,7 +2477,7 @@ fn wrapCacheKey(body: []const u8, max_width: f32, role: palette.FontRole, font_s
     hasher.update(body);
     hasher.update(std.mem.asBytes(&max_width));
     hasher.update(std.mem.asBytes(&font_size));
-    hasher.update(&.{@as(u8, @intCast(@intFromEnum(role)))});
+    hasher.update(&.{@as(u8, @intCast(@backingInt(role)))});
     hasher.update(std.mem.asBytes(&@as(u64, max_lines)));
     hasher.update(std.mem.asBytes(&text_measure.fontGeneration()));
     const key = hasher.final();
@@ -3923,7 +3923,7 @@ fn registerFullViewHits(state: *runtime.AppState, geometry: Geometry) void {
     addTabHit(companion, geometry.more_button, .full_more, 0);
     if (geometry.right_panel.w <= 0.0) return;
     for (geometry.tabs, 0..) |rect, index| companion.addIndexedHit(rect, .full_tab, index);
-    addMainStop(companion, geometry.tabs[@intFromEnum(companion.full_tab)], .full_tab, 0);
+    addMainStop(companion, geometry.tabs[@backingInt(companion.full_tab)], .full_tab, 0);
     const layout = fullTabLayout(state, geometry);
     switch (companion.full_tab) {
         .needs_you, .routines => {
@@ -4028,12 +4028,12 @@ pub fn handleMainViewKeyDown(state: *runtime.AppState, event: *const palette.eve
             } else {
                 if (focus.action != .full_tab) return true;
                 const tabs = std.enums.values(controller.FullTab).len;
-                var tab: usize = @intFromEnum(companion.full_tab);
+                var tab: usize = @backingInt(companion.full_tab);
                 for (0..tabs) |_| {
                     tab = if (event.key == .right) (tab + 1) % tabs else (tab + tabs - 1) % tabs;
-                    if (fullTabShown(@enumFromInt(tab))) break;
+                    if (fullTabShown(@fromBackingInt(@intCast(tab)))) break;
                 }
-                companion.full_tab = @enumFromInt(tab);
+                companion.full_tab = @fromBackingInt(@intCast(tab));
                 state.requestCompanionReads();
             }
         },
@@ -6014,7 +6014,7 @@ fn editSheetBody(pass: *SheetPass) void {
         const w = text_measure.textWidth(.ui_bold, SHEET_SMALL_FONT * s, tab.label()) + 24.0 * s;
         const rect = pass.body(x, pass.y, w, SHEET_CHIP_H * s);
         const selected = tab == sheet.tab;
-        pass.control(rect, .sheet_tab, @intFromEnum(tab), if (selected) 0 else null, false);
+        pass.control(rect, .sheet_tab, @backingInt(tab), if (selected) 0 else null, false);
         if (pass.mode == .draw) renderSheetChip(pass, rect, tab.label(), selected, .sheet_tab, if (selected) 0 else std.math.maxInt(usize));
         x += w + 6.0 * s;
     }
@@ -6169,7 +6169,7 @@ fn activateSheetControl(state: *runtime.AppState, action: controller.HitAction, 
         },
         .sheet_name_suggest => suggestName(state),
         .sheet_tab => if (index < std.enums.values(controller.SheetTab).len) {
-            sheet.tab = @enumFromInt(index);
+            sheet.tab = @fromBackingInt(@intCast(index));
             sheet.scroll_y = 0.0;
         },
         .sheet_look => if (index < companion_roster.Look.all.len) {
@@ -6292,10 +6292,10 @@ fn sheetGroupValue(state: *runtime.AppState, action: controller.HitAction) ?stru
             }
             break :blk .{ .value = value, .count = count, .columns = 0 };
         },
-        .sheet_look => .{ .value = @intFromEnum(sheet.appearance.look), .count = companion_roster.Look.all.len, .columns = LOOK_COLUMNS },
-        .sheet_shape => .{ .value = @intFromEnum(sheet.appearance.shape), .count = companion_roster.Shape.all.len, .columns = SHAPE_COLUMNS },
+        .sheet_look => .{ .value = @backingInt(sheet.appearance.look), .count = companion_roster.Look.all.len, .columns = LOOK_COLUMNS },
+        .sheet_shape => .{ .value = @backingInt(sheet.appearance.shape), .count = companion_roster.Shape.all.len, .columns = SHAPE_COLUMNS },
         .sheet_color => .{ .value = colorChoiceIndex(sheet.appearance.color) orelse 0, .count = COLOR_CHOICES, .columns = COLOR_COLUMNS },
-        .sheet_scope => .{ .value = if (state.companion_roster.activeConst()) |active| @intFromEnum(active.scope) else 0, .count = 2, .columns = 1 },
+        .sheet_scope => .{ .value = if (state.companion_roster.activeConst()) |active| @backingInt(active.scope) else 0, .count = 2, .columns = 1 },
         .sheet_brain => blk: {
             const home = state.resolveCompanionCreateHome();
             const count = if (home.is_remote) state.remote_companion_sync.create_catalog.provider_count else companion.brain_provider_count;
@@ -6313,13 +6313,13 @@ fn sheetGroupValue(state: *runtime.AppState, action: controller.HitAction) ?stru
             }
             break :blk .{ .value = sheet.model, .count = @min(state.companionSheetModelOptions().len, MAX_SHEET_MODELS), .columns = 0 };
         },
-        .sheet_autonomy => .{ .value = @intFromEnum(sheet.autonomy), .count = companion_roster.Autonomy.all.len, .columns = 0 },
+        .sheet_autonomy => .{ .value = @backingInt(sheet.autonomy), .count = companion_roster.Autonomy.all.len, .columns = 0 },
         .sheet_effort => blk: {
             var levels: [runtime.AppState.MAX_COMPANION_REASONING_LEVELS]runtime.AppState.CompanionReasoningLevel = undefined;
             break :blk .{ .value = sheet.effort, .count = state.companionSheetEffortLevels(&levels), .columns = 0 };
         },
         .sheet_speed => .{ .value = @intFromBool(sheet.fast), .count = 2, .columns = 0 },
-        .sheet_tab => .{ .value = @intFromEnum(sheet.tab), .count = std.enums.values(controller.SheetTab).len, .columns = 0 },
+        .sheet_tab => .{ .value = @backingInt(sheet.tab), .count = std.enums.values(controller.SheetTab).len, .columns = 0 },
         else => null,
     };
 }
@@ -6342,7 +6342,7 @@ fn moveSheetGroup(state: *runtime.AppState, action: controller.HitAction, key: p
     if (action == .sheet_tab) {
         // Skip the Shape tab when the look is not Cubby.
         const look = state.companion_controller.sheet.appearance.look;
-        while (!sheetTabVisible(@enumFromInt(next), look)) {
+        while (!sheetTabVisible(@fromBackingInt(@intCast(next)), look)) {
             next = if (next > group.value) @min(next + 1, last) else next -| 1;
             if (next == 0 or next == last) break;
         }
@@ -6688,7 +6688,7 @@ const AvatarSize = struct { w: f32, h: f32 };
 
 /// Art aspect of a look: its view box.
 fn avatarSize(look: companion_roster.Look) AvatarSize {
-    const box = companion_art_data.view_boxes[@intFromEnum(look)];
+    const box = companion_art_data.view_boxes[@backingInt(look)];
     return .{ .w = box[2], .h = box[3] };
 }
 
@@ -6746,8 +6746,8 @@ fn drawAvatarWith(state: *runtime.AppState, rect: palette.Rect, visual: controll
     // Unit tests run without a renderer to upload avatar textures to.
     if (!builtin.is_test) {
         const avatar: companion_art.Avatar = .{
-            .look = @enumFromInt(@intFromEnum(appearance.look)),
-            .shape = @enumFromInt(@intFromEnum(appearance.shape)),
+            .look = @fromBackingInt(@intCast(@backingInt(appearance.look))),
+            .shape = @fromBackingInt(@intCast(@backingInt(appearance.shape))),
             .color = artColor(appearance.color),
             .state = if (options.thumbnail) .idle else avatarState(visual),
             // "Match companion colors to theme" off renders Auto as Original.
@@ -9203,7 +9203,7 @@ test "R9 rules tab: rules and commitments render as hits and stops, the editor s
 
     // A daemon without the methods: the tab disappears and the view moves off it.
     rules_store.setSupportForTest(.unsupported, .unsupported);
-    try std.testing.expectEqual(@as(f32, 0.0), fullTabRects(&state, computeGeometry(&state, 2000.0, 900.0).right_panel, 1.0)[@intFromEnum(controller.FullTab.rules)].w);
+    try std.testing.expectEqual(@as(f32, 0.0), fullTabRects(&state, computeGeometry(&state, 2000.0, 900.0).right_panel, 1.0)[@backingInt(controller.FullTab.rules)].w);
     companion.full_tab = .needs_you;
     registerHits(&state, computeGeometry(&state, 2000.0, 900.0));
     try std.testing.expectEqual(FULL_TAB_COUNT - 1, countHits(&state, .full_tab));

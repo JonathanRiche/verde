@@ -2953,7 +2953,7 @@ fn nextIssueZone(current: command_controller.IssueFocus, backward: bool) command
 
 fn stepIssueFilter(state: *runtime.AppState, step: i32) void {
     const all = issue_controller.Filter.all;
-    const current: i32 = @intCast(@intFromEnum(state.issues.picker.filter));
+    const current: i32 = @intCast(@backingInt(state.issues.picker.filter));
     const count: i32 = @intCast(all.len);
     const next: usize = @intCast(@mod(current + step, count));
     state.issuePickerSetFilter(all[next], state.commandPaletteQuery());
@@ -3417,7 +3417,7 @@ fn renderIssueFocusRing(state: *runtime.AppState) void {
     if (!cc.issue_focus_visible or cc.action_menu_open) return;
     const target: palette.Rect = switch (cc.issue_focus) {
         .list => return,
-        .filters => issue_filter_rects[@intFromEnum(state.issues.picker.filter)],
+        .filters => issue_filter_rects[@backingInt(state.issues.picker.filter)],
         .repos => issue_repo_rect orelse return,
         .refresh => issue_refresh_rect orelse return,
         .retry => issue_retry_rect orelse return,

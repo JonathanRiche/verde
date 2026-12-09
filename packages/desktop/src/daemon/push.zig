@@ -376,7 +376,7 @@ pub fn send(allocator: std.mem.Allocator, base_url: []const u8, delivery: Delive
     select.async(.timeout, std.Io.sleep, .{ threaded.io(), std.Io.Duration.fromMilliseconds(5000), .awake });
     defer select.cancelDiscard();
     return switch (try select.await()) {
-        .fetch => |result| @intFromEnum((try result).status),
+        .fetch => |result| @backingInt((try result).status),
         .timeout => error.PushRelayTimeout,
     };
 }

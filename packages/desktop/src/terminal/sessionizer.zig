@@ -1243,8 +1243,8 @@ const PosixPtyBackend = if (builtin.os.tag == .windows) struct {} else struct {
             if (read_raw > 0) return .{ .bytes = @intCast(read_raw) };
             if (read_raw == 0) return .{ .eof = true };
             const errno = std.c._errno().*;
-            if (errno == @intFromEnum(std.c.E.INTR)) continue;
-            if (errno == @intFromEnum(std.c.E.AGAIN)) return .{};
+            if (errno == @backingInt(std.c.E.INTR)) continue;
+            if (errno == @backingInt(std.c.E.AGAIN)) return .{};
             return .{ .eof = true };
         }
     }
@@ -12210,7 +12210,7 @@ fn ensureChatAttachmentStagingDirectory(io: std.Io, dir_path: []const u8) !void 
     // the staging directory as unavailable.
     var dir = try cwd.openDir(io, dir_path, .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io);
-    try dir.setPermissions(io, @enumFromInt(0o700));
+    try dir.setPermissions(io, @fromBackingInt(@intCast(0o700)));
 }
 
 fn ensurePrivateDataDirectory(io: std.Io, pref_path: []const u8) !void {
@@ -12222,7 +12222,7 @@ fn ensurePrivateDataDirectory(io: std.Io, pref_path: []const u8) !void {
     // Runtime identity, SQLite state, provider metadata, socket, and lock file
     // all live below this directory. Tighten an existing directory too so a
     // permissive umask cannot leave daemon state readable by another user.
-    try data_dir.setPermissions(io, @enumFromInt(0o700));
+    try data_dir.setPermissions(io, @fromBackingInt(@intCast(0o700)));
 }
 
 const SessionizerServerContext = struct {
@@ -12637,7 +12637,7 @@ fn storeFaultFromEnv(allocator: std.mem.Allocator) !daemon_store.StoreFault {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0) return .none;
     inline for (@typeInfo(daemon_store.StoreFault).@"enum".field_names, @typeInfo(daemon_store.StoreFault).@"enum".field_values) |field_name, field_value| {
-        if (std.mem.eql(u8, trimmed, field_name)) return @enumFromInt(field_value);
+        if (std.mem.eql(u8, trimmed, field_name)) return @fromBackingInt(@intCast(field_value));
     }
     return error.InvalidParams;
 }
@@ -26390,7 +26390,7 @@ fn browserCookieExportResponse(daemon: *Daemon, id_value: std.json.Value, params
             .expires_unix = cookie.expires_unix,
             .secure = cookie.secure,
             .http_only = cookie.http_only,
-            .same_site = @intFromEnum(cookie.same_site),
+            .same_site = @backingInt(cookie.same_site),
         });
     }
     return try okValueResponse(allocator, id_value, .{
@@ -27240,7 +27240,7 @@ test "attachment staging directory is created private and reusable" {
     const stat = try std.Io.Dir.cwd().statFile(io, dir_path, .{ .follow_symlinks = false });
     try std.testing.expectEqual(std.Io.File.Kind.directory, stat.kind);
     if (builtin.os.tag != .windows) {
-        try std.testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(@intFromEnum(stat.permissions) & 0o777)));
+        try std.testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(@backingInt(stat.permissions) & 0o777)));
     }
 }
 
@@ -30502,7 +30502,7 @@ fn jsonBool(value: std.json.Value) ?bool {
 
 fn parseEnum(comptime T: type, text: []const u8) ?T {
     inline for (@typeInfo(T).@"enum".field_names, @typeInfo(T).@"enum".field_values) |field_name, field_value| {
-        if (std.mem.eql(u8, field_name, text)) return @enumFromInt(field_value);
+        if (std.mem.eql(u8, field_name, text)) return @fromBackingInt(@intCast(field_value));
     }
     return null;
 }
@@ -30871,7 +30871,7 @@ fn writeAll(fd: std.posix.fd_t, bytes: []const u8) !void {
     while (remaining.len > 0) {
         const written_raw = std.c.write(fd, remaining.ptr, remaining.len);
         if (written_raw < 0) {
-            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
             return error.WriteFailed;
         }
         const written: usize = @intCast(written_raw);
@@ -31977,7 +31977,7 @@ test "session.kill ends PTY children that ignore SIGTERM" {
 
         // Reaped by the kill itself: the pid is gone, not merely signaled.
         try std.testing.expect(!daemon.find(case.id).?.running);
-        try std.testing.expect(std.c.kill(pid, @enumFromInt(0)) != 0);
+        try std.testing.expect(std.c.kill(pid, @fromBackingInt(@intCast(0))) != 0);
     }
 }
 

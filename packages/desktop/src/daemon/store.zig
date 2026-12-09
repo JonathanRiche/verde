@@ -6687,7 +6687,7 @@ fn freeOwnedResources(allocator: std.mem.Allocator, resources: *std.ArrayListUnm
 
 fn parseOutcomeStatus(value: []const u8) !TerminalProcessOutcomeStatus {
     inline for (@typeInfo(TerminalProcessOutcomeStatus).@"enum".field_names, @typeInfo(TerminalProcessOutcomeStatus).@"enum".field_values) |field_name, field_value| {
-        if (std.mem.eql(u8, value, field_name)) return @enumFromInt(field_value);
+        if (std.mem.eql(u8, value, field_name)) return @fromBackingInt(@intCast(field_value));
     }
     return error.StoreCorrupt;
 }

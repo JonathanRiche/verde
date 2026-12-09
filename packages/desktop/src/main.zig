@@ -1390,7 +1390,7 @@ fn recordFrameWithStallDiagnostic(frame_sample: profiler.FrameSample) void {
         var slowest: profiler.Section = .event_handling;
         var slowest_ns = frame_sample.sectionNs(slowest);
         inline for (@typeInfo(profiler.Section).@"enum".field_values) |field_value| {
-            const section: profiler.Section = @enumFromInt(field_value);
+            const section: profiler.Section = @fromBackingInt(@intCast(field_value));
             const section_ns = frame_sample.sectionNs(section);
             if (section_ns > slowest_ns) {
                 slowest = section;
@@ -1928,7 +1928,7 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
         },
         .close_requested => |close_event| {
             const keep_running = handleWindowCloseRequested(window, state);
-            runtime_log.diagnostic("window close requested keep_running={} window_id={d}", .{ keep_running, @intFromEnum(close_event.window) });
+            runtime_log.diagnostic("window close requested keep_running={} window_id={d}", .{ keep_running, @backingInt(close_event.window) });
             return keep_running;
         },
         .window_hidden => {
@@ -1984,7 +1984,7 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
             if (browserInputDebugEnabled()) {
                 log.info(
                     "browser-input platform key_down key=0x{x} scancode={} focused={} visible={}",
-                    .{ @intFromEnum(key_event.key), @intFromEnum(key_event.hidScancode()), state.isBrowserPaneFocused(), state.isBrowserVisible() },
+                    .{ @backingInt(key_event.key), @backingInt(key_event.hidScancode()), state.isBrowserPaneFocused(), state.isBrowserVisible() },
                 );
             }
             // Credential and first-contact trust are security boundaries, so
@@ -2392,7 +2392,7 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
             if (browserInputDebugEnabled()) {
                 log.info(
                     "browser-input platform key_up key=0x{x} scancode={} focused={} visible={}",
-                    .{ @intFromEnum(key_event.key), @intFromEnum(key_event.hidScancode()), state.isBrowserPaneFocused(), state.isBrowserVisible() },
+                    .{ @backingInt(key_event.key), @backingInt(key_event.hidScancode()), state.isBrowserPaneFocused(), state.isBrowserVisible() },
                 );
             }
             if (key_event.key == .escape and ui_layout.handleCompanionEscapeKey(state, false)) {
@@ -3153,7 +3153,7 @@ fn legacyKeyCode(event: *const palette.event.KeyEvent) u32 {
     } else if (printableAsciiForKey(event.key)) |ch| {
         return ch;
     }
-    return @as(u32, @intFromEnum(event.hidScancode())) | 0x4000_0000;
+    return @as(u32, @backingInt(event.hidScancode())) | 0x4000_0000;
 }
 
 const printable_ascii_by_key = blk: {
@@ -3162,13 +3162,13 @@ const printable_ascii_by_key = blk: {
     while (ch <= 0x7e) : (ch += 1) {
         if (ch >= 'A' and ch <= 'Z') continue;
         const key = palette.event.Keycode.fromAscii(ch);
-        if (key != .character) table[@intFromEnum(key)] = ch;
+        if (key != .character) table[@backingInt(key)] = ch;
     }
     break :blk table;
 };
 
 fn printableAsciiForKey(key: palette.event.Keycode) ?u8 {
-    const index = @intFromEnum(key);
+    const index = @backingInt(key);
     if (index >= printable_ascii_by_key.len) return null;
     const ch = printable_ascii_by_key[index];
     return if (ch == 0) null else ch;
@@ -3383,7 +3383,7 @@ fn handleArmedPrefixKeyDown(
     }
     if (event.key == .escape) return true;
     const target = keyboard.prefixTargetForEvent(event) orelse {
-        runtime_log.trace("prefix chord unbound key=0x{x} mod=0x{x}", .{ @intFromEnum(event.key), keymodBits(event.mod) });
+        runtime_log.trace("prefix chord unbound key=0x{x} mod=0x{x}", .{ @backingInt(event.key), keymodBits(event.mod) });
         return true;
     };
     state.prefix_swallow_text_input = true;
@@ -3813,7 +3813,7 @@ fn isWorkspacePaneAction(action: keybinds.NativeKeyboardAction) bool {
 /// navigation. Settings' shortcut recorder sees them first; the browser pane
 /// keeps them for page history while the pointer is over it.
 fn handleNavigationMouseButton(state: *AppState, keyboard: *const keybinds.NativeKeyboardConfig, button_event: *const palette.event.ButtonEvent) bool {
-    if (button_event.button <= @intFromEnum(palette.event.MouseButton.right)) return false;
+    if (button_event.button <= @backingInt(palette.event.MouseButton.right)) return false;
     if (ui_layout.settingsShortcutCaptureActive(state)) {
         if (button_event.down) ui_layout.captureSettingsShortcutMouseButton(state, button_event.button);
         return true;

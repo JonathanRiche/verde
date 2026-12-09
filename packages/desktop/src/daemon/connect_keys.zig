@@ -10,7 +10,7 @@ const MAX_FILE_BYTES: usize = 4096;
 const PRIVATE_PERMISSIONS: std.Io.File.Permissions = if (builtin.os.tag == .windows)
     .default_file
 else
-    @enumFromInt(0o600);
+    @fromBackingInt(@intCast(0o600));
 
 const Wire = struct {
     version: u8,

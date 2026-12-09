@@ -1324,7 +1324,7 @@ pub fn settingsProviderForRow(row: usize) Provider {
 }
 
 pub fn settingsProviderEnabled(self: anytype, row: usize) bool {
-    return !self.settings_controller.draft.disabled_providers[@intFromEnum(PROVIDER_OPTIONS[row])];
+    return !self.settings_controller.draft.disabled_providers[@backingInt(PROVIDER_OPTIONS[row])];
 }
 
 /// Flips one provider's availability. The last enabled provider stays on so
@@ -1332,11 +1332,11 @@ pub fn settingsProviderEnabled(self: anytype, row: usize) bool {
 pub fn toggleSettingsProviderEnabled(self: anytype, row: usize) void {
     if (row >= PROVIDER_OPTIONS.len) return;
     const draft = &self.settings_controller.draft;
-    const slot = &draft.disabled_providers[@intFromEnum(PROVIDER_OPTIONS[row])];
+    const slot = &draft.disabled_providers[@backingInt(PROVIDER_OPTIONS[row])];
     if (!slot.*) {
         var enabled_count: usize = 0;
         for (PROVIDER_OPTIONS) |candidate| {
-            if (!draft.disabled_providers[@intFromEnum(candidate)]) enabled_count += 1;
+            if (!draft.disabled_providers[@backingInt(candidate)]) enabled_count += 1;
         }
         if (enabled_count <= 1) {
             self.setSidebarNotice("At least one provider must stay enabled.");
@@ -1346,7 +1346,7 @@ pub fn toggleSettingsProviderEnabled(self: anytype, row: usize) void {
     slot.* = !slot.*;
     if (slot.* and draft.new_chat_provider == PROVIDER_OPTIONS[row]) {
         for (NEW_CHAT_PROVIDER_OPTIONS, 0..) |candidate, index| {
-            if (draft.disabled_providers[@intFromEnum(candidate)]) continue;
+            if (draft.disabled_providers[@backingInt(candidate)]) continue;
             // Commits the draft, including the flipped toggle.
             selectSettingsNewChatProvider(self, index);
             return;
@@ -1532,7 +1532,7 @@ pub fn providerUpdateToastView(self: anytype) ?provider_controller.UpdateToastVi
     for (PROVIDER_OPTIONS) |option| {
         if (!self.app_config.isProviderEnabled(option)) continue;
         const provider = dbProviderForChatProvider(option);
-        if (dismissed[@intFromEnum(provider)]) continue;
+        if (dismissed[@backingInt(provider)]) continue;
         if (snapshot.releaseForProvider(provider) != .available) continue;
         if (!snapshot.installedForProvider(provider)) continue;
         if (view) |*first| {
@@ -1542,8 +1542,8 @@ pub fn providerUpdateToastView(self: anytype) ?provider_controller.UpdateToastVi
         view = .{
             .provider = provider,
             .name = provider_setup.displayName(provider),
-            .installed = snapshot.versions[@intFromEnum(provider)],
-            .latest = snapshot.latest_versions[@intFromEnum(provider)],
+            .installed = snapshot.versions[@backingInt(provider)],
+            .latest = snapshot.latest_versions[@backingInt(provider)],
         };
     }
     return view;
@@ -1552,7 +1552,7 @@ pub fn providerUpdateToastView(self: anytype) ?provider_controller.UpdateToastVi
 /// × on the update toast: hide it for this provider until Verde restarts.
 pub fn dismissProviderUpdateToast(self: anytype) void {
     const view = providerUpdateToastView(self) orelse return;
-    self.provider_controller.update_toast.dismissed[@intFromEnum(view.provider)] = true;
+    self.provider_controller.update_toast.dismissed[@backingInt(view.provider)] = true;
     self.markDirty();
 }
 
@@ -1561,7 +1561,7 @@ pub fn dismissProviderUpdateToast(self: anytype) void {
 /// exits clears the release state if the update took.
 pub fn updateProviderFromToast(self: anytype) void {
     const view = providerUpdateToastView(self) orelse return;
-    self.provider_controller.update_toast.dismissed[@intFromEnum(view.provider)] = true;
+    self.provider_controller.update_toast.dismissed[@backingInt(view.provider)] = true;
     const row = for (PROVIDER_OPTIONS, 0..) |option, index| {
         if (dbProviderForChatProvider(option) == view.provider) break index;
     } else return;
@@ -1642,7 +1642,7 @@ pub fn updateAllSettingsProviders(self: anytype) void {
         self.markDirty();
         return;
     }
-    for (providers) |option| self.provider_controller.update_toast.dismissed[@intFromEnum(dbProviderForChatProvider(option))] = true;
+    for (providers) |option| self.provider_controller.update_toast.dismissed[@backingInt(dbProviderForChatProvider(option))] = true;
     if (!providerTerminalSupported()) {
         self.setSidebarNotice(if (self.setClipboardText(combined))
             "Update command copied. Run it in a terminal on this machine."

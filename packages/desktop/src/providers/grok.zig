@@ -116,7 +116,7 @@ fn clampEffortForModel(efforts: ?EffortSet, requested: ReasoningEffort) Reasonin
     const tiers = [_]ReasoningEffort{ .low, .medium, .high, .xhigh, .max };
     var best: ?ReasoningEffort = null;
     for (tiers) |tier| {
-        if (@intFromEnum(tier) > @intFromEnum(requested)) break;
+        if (@backingInt(tier) > @backingInt(requested)) break;
         if (set.contains(tier)) best = tier;
     }
     if (best) |tier| return tier;

@@ -4257,8 +4257,8 @@ fn drainPosixAttachInput(
             return;
         }
         const err = std.c._errno().*;
-        if (err == @intFromEnum(std.c.E.AGAIN)) return;
-        if (err == @intFromEnum(std.c.E.INTR)) continue;
+        if (err == @backingInt(std.c.E.AGAIN)) return;
+        if (err == @backingInt(std.c.E.INTR)) continue;
         stdin_eof.* = true;
         return;
     }
@@ -4430,8 +4430,8 @@ fn enterRawMode() !TerminalMode {
     raw.lflag.ICANON = false;
     raw.lflag.IEXTEN = false;
     raw.lflag.ISIG = false;
-    raw.cc[@intFromEnum(std.posix.V.MIN)] = 1;
-    raw.cc[@intFromEnum(std.posix.V.TIME)] = 0;
+    raw.cc[@backingInt(std.posix.V.MIN)] = 1;
+    raw.cc[@backingInt(std.posix.V.TIME)] = 0;
     try std.posix.tcsetattr(std.posix.STDIN_FILENO, .FLUSH, raw);
     return .{ .original = original };
 }
@@ -4571,7 +4571,7 @@ fn writeStdout(bytes: []const u8) !void {
     while (remaining.len > 0) {
         const written_raw = std.c.write(std.posix.STDOUT_FILENO, remaining.ptr, remaining.len);
         if (written_raw < 0) {
-            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
             return error.StdoutWriteFailed;
         }
         const written: usize = @intCast(written_raw);

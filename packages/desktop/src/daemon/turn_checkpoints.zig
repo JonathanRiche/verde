@@ -356,7 +356,7 @@ pub fn planFile(io: std.Io, store: checkpoint_store.Store, history: PathHistory,
     const last = records[records.len - 1];
     var attribution: Attribution = .mine;
     for (records) |record| {
-        if (@intFromEnum(record.attribution) > @intFromEnum(attribution)) attribution = record.attribution;
+        if (@backingInt(record.attribution) > @backingInt(attribution)) attribution = record.attribution;
     }
     var planned: Planned = .{ .status = .restore, .target = first.before, .current = current, .attribution = attribution };
 

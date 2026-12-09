@@ -436,11 +436,14 @@ pub fn build(b: *std.Build) void {
         // Zig 0.17 knows install locations only at make time, so the entry's
         // absolute Exec/Icon paths (deployed, i.e. without DESTDIR) are filled
         // in by a make-phase step.
-        const desktop_entry = b.addSystemCommand(&.{ "sh", "-c",
+        const desktop_entry = b.addSystemCommand(&.{
+            "sh",                  "-c",
             \\printf '%s\n' '[Desktop Entry]' 'Version=1.0' 'Type=Application' 'Name=Verde' \
             \\  'Comment=Desktop chat app for Codex and OpenCode' "Exec=$1/verde" "Icon=$2/verde.png" \
             \\  'Terminal=false' 'Categories=Development;' 'StartupNotify=true' 'StartupWMClass=com.verde.native' > "$3"
-        , "verde-desktop-entry" });
+            ,
+            "verde-desktop-entry",
+        });
         const absolute: std.Build.Step.Run.PathArgOptions = .{ .make_absolute = true };
         desktop_entry.addDirectoryArg2(.{ .relative = .{ .base = .deployed_bin } }, absolute);
         desktop_entry.addDirectoryArg2(.{ .relative = .{ .base = .deployed_prefix, .sub_path = "share/pixmaps" } }, absolute);

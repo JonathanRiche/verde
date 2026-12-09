@@ -15,7 +15,7 @@ const TEMP_SUFFIX = ".tmp";
 const PRIVATE_FILE_PERMISSIONS: std.Io.File.Permissions = if (builtin.os.tag == .windows)
     .default_file
 else
-    @enumFromInt(0o600);
+    @fromBackingInt(@intCast(0o600));
 
 /// Cross-process ownership for one profile load-modify-save transaction.
 /// Readers do not need this lock because saves replace the document atomically.

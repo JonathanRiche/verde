@@ -56,7 +56,7 @@ pub const Problem = enum {
     /// How far a repository got towards a PR; when no repository of a chat
     /// is eligible, the furthest one's problem is reported.
     fn rank(self: Problem) u8 {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 
     pub fn code(self: Problem) []const u8 {

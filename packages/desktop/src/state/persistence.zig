@@ -989,7 +989,7 @@ fn hashPersistedValue(hasher: *std.hash.Wyhash, value: anytype) void {
     switch (@typeInfo(T)) {
         .bool => hasher.update(&[_]u8{@intFromBool(value)}),
         .int, .float => hasher.update(std.mem.asBytes(&value)),
-        .@"enum" => hashPersistedValue(hasher, @intFromEnum(value)),
+        .@"enum" => hashPersistedValue(hasher, @backingInt(value)),
         .optional => {
             if (value) |inner| {
                 hasher.update(&[_]u8{1});

@@ -237,7 +237,7 @@ pub const Controller = struct {
         defer verde_windows_webview2_free_string(payload_ptr);
 
         const payload = if (payload_ptr) |ptr| std.mem.span(ptr) else "";
-        const kind: EventKind = @enumFromInt(kind_int);
+        const kind: EventKind = @fromBackingInt(@intCast(kind_int));
         return switch (kind) {
             .opened => .opened,
             .closed => .closed,

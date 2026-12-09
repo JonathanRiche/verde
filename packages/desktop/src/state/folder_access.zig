@@ -62,7 +62,7 @@ pub const Status = enum(u8) {
     missing,
 };
 
-var statuses: [FOLDERS.len]std.atomic.Value(u8) = @splat(.init(@intFromEnum(Status.unknown)));
+var statuses: [FOLDERS.len]std.atomic.Value(u8) = @splat(.init(@backingInt(Status.unknown)));
 /// Bumped on every status change; the UI polls it to know when to redraw.
 var revision: std.atomic.Value(u32) = .init(0);
 /// Bit per `Folder` waiting for the worker.
@@ -70,7 +70,7 @@ var pending: std.atomic.Value(u8) = .init(0);
 var worker_running: std.atomic.Value(bool) = .init(false);
 
 pub fn status(folder: Folder) Status {
-    return @enumFromInt(statuses[@intFromEnum(folder)].load(.acquire));
+    return @fromBackingInt(@intCast(statuses[@backingInt(folder)].load(.acquire)));
 }
 
 pub fn currentRevision() u32 {
@@ -92,7 +92,7 @@ pub fn request(folder: Folder) void {
     if (status(folder) == .checking) return;
     // Mark first: the worker may finish the probe before this returns.
     setStatus(folder, .checking);
-    _ = pending.fetchOr(@as(u8, 1) << @intFromEnum(folder), .acq_rel);
+    _ = pending.fetchOr(@as(u8, 1) << @backingInt(folder), .acq_rel);
     ensureWorker();
 }
 
@@ -128,7 +128,7 @@ fn statusForError(err: anyerror) Status {
 }
 
 fn setStatus(folder: Folder, value: Status) void {
-    statuses[@intFromEnum(folder)].store(@intFromEnum(value), .release);
+    statuses[@backingInt(folder)].store(@backingInt(value), .release);
     _ = revision.fetchAdd(1, .acq_rel);
 }
 
@@ -139,7 +139,7 @@ fn ensureWorker() void {
         // No thread: report the queued folders as unanswered again.
         const queued = pending.swap(0, .acq_rel);
         for (FOLDERS) |folder| {
-            if (queued & (@as(u8, 1) << @intFromEnum(folder)) != 0) setStatus(folder, .unknown);
+            if (queued & (@as(u8, 1) << @backingInt(folder)) != 0) setStatus(folder, .unknown);
         }
         return;
     };
@@ -172,7 +172,7 @@ fn takePending() ?Folder {
     while (current != 0) {
         const index: u2 = @intCast(@ctz(current));
         const bit = @as(u8, 1) << index;
-        current = pending.cmpxchgWeak(current, current & ~bit, .acq_rel, .acquire) orelse return @enumFromInt(index);
+        current = pending.cmpxchgWeak(current, current & ~bit, .acq_rel, .acquire) orelse return @fromBackingInt(@intCast(index));
     }
     return null;
 }

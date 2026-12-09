@@ -64,12 +64,12 @@ pub const Control = enum(u8) { add, edit, delete, source, done, drop, resolved, 
 
 /// `rule_control` hit index: the control and its item (rule, commitment or flag index).
 pub fn code(control: Control, item: usize) usize {
-    return item * 16 + @intFromEnum(control);
+    return item * 16 + @backingInt(control);
 }
 
 pub fn decode(index: usize) struct { control: Control, item: usize } {
     const raw: u8 = @intCast(index % 16);
-    const control: Control = if (raw <= @intFromEnum(Control.flag)) @enumFromInt(raw) else .add;
+    const control: Control = if (raw <= @backingInt(Control.flag)) @fromBackingInt(@intCast(raw)) else .add;
     return .{ .control = control, .item = index / 16 };
 }
 

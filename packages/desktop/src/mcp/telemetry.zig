@@ -64,7 +64,7 @@ pub fn append(allocator: std.mem.Allocator, io: std.Io, pref_path: []const u8, e
     const private_permissions: std.Io.File.Permissions = if (builtin.os.tag == .windows)
         .default_file
     else
-        @enumFromInt(0o600);
+        @fromBackingInt(@intCast(0o600));
     var file = try std.Io.Dir.cwd().createFile(io, path, .{
         .read = true,
         .truncate = false,

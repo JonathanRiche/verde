@@ -22,7 +22,7 @@ const ENTRY_FIELDS = [_][]const u8{ "workspace_id", "profile_id" };
 const PRIVATE_FILE_PERMISSIONS: std.Io.File.Permissions = if (builtin.os.tag == .windows)
     .default_file
 else
-    @enumFromInt(0o600);
+    @fromBackingInt(@intCast(0o600));
 
 pub const WorkspaceRuntimeDefault = struct {
     workspace_id: []u8,

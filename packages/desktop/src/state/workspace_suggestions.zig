@@ -119,7 +119,7 @@ fn collect(arena: std.mem.Allocator, out: *[MAX_SUGGESTIONS]Suggestion) !usize {
     std.mem.sort(Candidate, candidates.items, {}, struct {
         fn lessThan(_: void, a: Candidate, b: Candidate) bool {
             if (a.modified_ns != b.modified_ns) return a.modified_ns > b.modified_ns;
-            return @intFromEnum(a.source) < @intFromEnum(b.source);
+            return @backingInt(a.source) < @backingInt(b.source);
         }
     }.lessThan);
 

@@ -145,7 +145,7 @@ fn checkExecutableAccess(allocator: std.mem.Allocator, path: []const u8) !void {
     const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
     if (std.c.access(path_z.ptr, std.c.X_OK) == 0) return;
-    return switch (@as(std.c.E, @enumFromInt(std.c._errno().*))) {
+    return switch (@as(std.c.E, @fromBackingInt(@intCast(std.c._errno().*)))) {
         .NOENT, .NOTDIR => error.FileNotFound,
         .ACCES => error.AccessDenied,
         else => error.Unexpected,
