@@ -418,6 +418,8 @@ final class HostsModelTests: XCTestCase {
         slsCore.enableThread = true
         slsCore.catalogReady = true
         slsCore.publishCatalog(ws: "ws-mirage", thread: "th-pipeline", title: "Fall Email Data Pipeline")
+        try await coreHosts["beta"]?.send(.foreground(EventForeground(now_ms: 0, wall_time_ms: 0)))
+        try await waitUntil("beta ready") { model.row("beta")?.view?.sync_state == "ready" }
 
         let first = TranscriptModel(browse: slsBrowse, workspaceID: "ws-mirage", threadID: "th-pipeline")
         first.start()
