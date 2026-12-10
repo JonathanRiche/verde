@@ -11,6 +11,7 @@ export const Route = createFileRoute('/sitemap.xml')({
           '/',
           '/about',
           '/compare',
+          '/privacy',
           '/docs',
           ...getAllDocs().map((doc) => `/docs/${doc.slug}`),
         ]
