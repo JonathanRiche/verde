@@ -8910,6 +8910,7 @@ pub const AppState = struct {
     }
 
     pub const providerExecutionTargetForProjectThread = chat_controller.providerExecutionTargetForProjectThread;
+    pub const localSlashCommandExecutionTargetForProjectThread = chat_controller.localSlashCommandExecutionTargetForProjectThread;
     pub const handleBangCommandSubmission = chat_controller.handleBangCommandSubmission;
     pub const beginBangCommand = chat_controller.beginBangCommand;
     pub const retryBangCommand = chat_controller.retryBangCommand;
@@ -13176,7 +13177,6 @@ pub const AppState = struct {
         const page_alloc = std.heap.page_allocator;
         const project_index = self.project_controller.selected_index;
         const thread_index = self.currentProject().selected_thread_index;
-        const project = self.currentProject();
         const thread = self.currentThread();
 
         self.slash_command_state.mutex.lock();
@@ -13187,7 +13187,7 @@ pub const AppState = struct {
         }
         self.slash_command_state.mutex.unlock();
 
-        _ = self.providerExecutionTargetForProjectThread(project_index, thread, 0) orelse return;
+        const execution_target = self.localSlashCommandExecutionTargetForProjectThread(project_index, thread) orelse return;
 
         const command_display_name = try page_alloc.dupe(u8, command.name);
         errdefer page_alloc.free(command_display_name);
@@ -13196,7 +13196,7 @@ pub const AppState = struct {
         errdefer page_alloc.destroy(request);
         const pref_path = try page_alloc.dupe(u8, self.storage.pref_path);
         errdefer page_alloc.free(pref_path);
-        const project_path = try page_alloc.dupe(u8, project.path);
+        const project_path = try page_alloc.dupe(u8, execution_target.cwd());
         errdefer page_alloc.free(project_path);
         request.* = .{
             .provider = thread.provider,

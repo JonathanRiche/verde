@@ -172,6 +172,7 @@ pub const SandboxMode = enum(u8) {
 };
 
 pub const ServiceTier = enum(u8) {
+    standard,
     fast,
     flex,
 };

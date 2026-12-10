@@ -1224,11 +1224,12 @@ pub const Client = struct {
         return allocator.dupe(u8, id);
     }
 
-    fn callThreadStartAlloc(self: *Client, request: provider_types.SendPromptRequest) ![]u8 {
-        const id = self.next_request_id;
-        self.next_request_id += 1;
-
-        var writer: std.Io.Writer.Allocating = .init(self.allocator);
+    fn buildThreadStartPayloadAlloc(
+        allocator: std.mem.Allocator,
+        id: u64,
+        request: provider_types.SendPromptRequest,
+    ) ![]u8 {
+        var writer: std.Io.Writer.Allocating = .init(allocator);
         defer writer.deinit();
 
         var stringify: std.json.Stringify = .{
@@ -1251,10 +1252,7 @@ pub const Client = struct {
             try stringify.objectField("model");
             try stringify.write(selected_model);
         }
-        if (request.service_tier) |service_tier| {
-            try stringify.objectField("serviceTier");
-            try stringify.write(service_tier);
-        }
+        try writeServiceTierOverride(&stringify, request.service_tier);
         if (request.approval_policy) |approval_policy| {
             try stringify.objectField("approvalPolicy");
             try stringify.write(approvalPolicyString(approval_policy));
@@ -1270,7 +1268,14 @@ pub const Client = struct {
         try stringify.endObject();
         try stringify.endObject();
 
-        const payload = try writer.toOwnedSlice();
+        return writer.toOwnedSlice();
+    }
+
+    fn callThreadStartAlloc(self: *Client, request: provider_types.SendPromptRequest) ![]u8 {
+        const id = self.next_request_id;
+        self.next_request_id += 1;
+
+        const payload = try buildThreadStartPayloadAlloc(self.allocator, id, request);
         defer self.allocator.free(payload);
         runtime_log.trace("Codex RPC thread/start id={d} payload_len={d}", .{ id, payload.len });
         try self.writeTextMessage(payload);
@@ -1282,16 +1287,73 @@ pub const Client = struct {
         return result;
     }
 
+    fn buildThreadResumePayloadAlloc(
+        allocator: std.mem.Allocator,
+        id: u64,
+        thread_id: []const u8,
+        service_tier: ?provider_types.ServiceTier,
+    ) ![]u8 {
+        var writer: std.Io.Writer.Allocating = .init(allocator);
+        defer writer.deinit();
+
+        var stringify: std.json.Stringify = .{
+            .writer = &writer.writer,
+            .options = .{},
+        };
+
+        try stringify.beginObject();
+        try stringify.objectField("method");
+        try stringify.write("thread/resume");
+        try stringify.objectField("id");
+        try stringify.write(id);
+        try stringify.objectField("params");
+        try stringify.beginObject();
+        try stringify.objectField("threadId");
+        try stringify.write(thread_id);
+        try writeServiceTierOverride(&stringify, service_tier);
+        // Verde already owns the visible transcript, so avoid returning the
+        // potentially very large saved history merely to resume the thread.
+        try stringify.objectField("excludeTurns");
+        try stringify.write(true);
+        try stringify.endObject();
+        try stringify.endObject();
+
+        return writer.toOwnedSlice();
+    }
+
+    fn callThreadResumeAlloc(
+        self: *Client,
+        thread_id: []const u8,
+        service_tier: ?provider_types.ServiceTier,
+        wait: ReadWait,
+    ) ![]u8 {
+        var attempt: usize = 0;
+        while (true) : (attempt += 1) {
+            const id = self.next_request_id;
+            self.next_request_id += 1;
+            const payload = try buildThreadResumePayloadAlloc(self.allocator, id, thread_id, service_tier);
+            defer self.allocator.free(payload);
+            runtime_log.trace("Codex RPC thread/resume id={d} payload_len={d}", .{ id, payload.len });
+            try self.writeTextMessage(payload);
+            const maybe_payload = self.awaitResultPayloadAlloc(id, wait);
+            if (maybe_payload) |result| {
+                return result;
+            } else |err| switch (err) {
+                error.ServerOverloaded => {
+                    if (attempt + 1 >= MAX_RPC_RETRIES) return err;
+                    sleepMs(@min(@as(u64, 100) * (@as(u64, 1) << @intCast(attempt)), 1500));
+                    continue;
+                },
+                else => return err,
+            }
+        }
+    }
+
     fn ensureThreadLoaded(self: *Client, thread_id: []const u8, wait: ReadWait) !void {
         if (self.loaded_threads.contains(thread_id)) return;
 
-        const params = .{
-            .threadId = thread_id,
-            // Verde already owns the visible transcript, so avoid returning the
-            // potentially very large saved history merely to resume the thread.
-            .excludeTurns = true,
-        };
-        const payload = try self.callRpcForResultAllocWait("thread/resume", params, wait);
+        const service_tier: ?provider_types.ServiceTier = if (wait.request) |req| req.service_tier else null;
+        const payload = try self.callThreadResumeAlloc(thread_id, service_tier, wait);
         defer self.allocator.free(payload);
 
         // Codex persists a thread's MCP policy snapshot. Refresh after resume
@@ -1423,7 +1485,7 @@ pub const Client = struct {
                 had_non_text_item_since_delta = true;
             }
 
-            try emitNotificationEvent(self, root, &collab_agents, request);
+            try emitNotificationEvent(self, root, thread_id, started_turn_id, &collab_agents, request);
 
             if (isAgentMessageDeltaNotification(root)) {
                 if (extractNotificationDelta(root)) |delta| {
@@ -1613,15 +1675,13 @@ pub const Client = struct {
         }
     }
 
-    fn sendTurnStartRequest(
-        self: *Client,
+    fn buildTurnStartPayloadAlloc(
+        allocator: std.mem.Allocator,
+        id: u64,
         thread_id: []const u8,
         request: provider_types.SendPromptRequest,
-    ) !u64 {
-        const id = self.next_request_id;
-        self.next_request_id += 1;
-
-        var writer: std.Io.Writer.Allocating = .init(self.allocator);
+    ) ![]u8 {
+        var writer: std.Io.Writer.Allocating = .init(allocator);
         defer writer.deinit();
 
         var stringify: std.json.Stringify = .{
@@ -1646,10 +1706,7 @@ pub const Client = struct {
             try stringify.objectField("model");
             try stringify.write(selected_model);
         }
-        if (request.service_tier) |service_tier| {
-            try stringify.objectField("serviceTier");
-            try stringify.write(service_tier);
-        }
+        try writeServiceTierOverride(&stringify, request.service_tier);
         if (request.reasoning_effort) |effort| {
             try stringify.objectField("effort");
             try stringify.write(effort);
@@ -1662,7 +1719,18 @@ pub const Client = struct {
         try stringify.endObject();
         try stringify.endObject();
 
-        const payload = try writer.toOwnedSlice();
+        return writer.toOwnedSlice();
+    }
+
+    fn sendTurnStartRequest(
+        self: *Client,
+        thread_id: []const u8,
+        request: provider_types.SendPromptRequest,
+    ) !u64 {
+        const id = self.next_request_id;
+        self.next_request_id += 1;
+
+        const payload = try buildTurnStartPayloadAlloc(self.allocator, id, thread_id, request);
         defer self.allocator.free(payload);
         runtime_log.trace("Codex RPC turn/start id={d} thread_id_len={d} payload_len={d}", .{ id, thread_id.len, payload.len });
         try self.writeTextMessage(payload);
@@ -3423,13 +3491,42 @@ fn extractNotificationDelta(root: std.json.Value) ?[]const u8 {
         findFirstStringByPath(params, &.{"text"});
 }
 
+fn writeServiceTierOverride(
+    stringify: *std.json.Stringify,
+    service_tier: ?provider_types.ServiceTier,
+) !void {
+    const tier = service_tier orelse return;
+    try stringify.objectField("serviceTier");
+    switch (tier) {
+        // Explicit JSON null tells Codex app-server to clear any config.toml or
+        // prior-thread service_tier override back to standard speed.
+        .standard => try stringify.write(null),
+        .fast => try stringify.write("fast"),
+        .flex => try stringify.write("flex"),
+    }
+}
+
 fn emitNotificationEvent(
     self: *Client,
     root: std.json.Value,
+    thread_id: []const u8,
+    turn_id: ?[]const u8,
     collab_agents: *CollabAgentTracker,
     request: provider_types.SendPromptRequest,
 ) !void {
     const method = getOptionalObjectString(root, "method") orelse return;
+
+    if (std.mem.eql(u8, method, "error")) {
+        _ = try emitErrorNotificationEvent(
+            self.allocator,
+            root,
+            thread_id,
+            turn_id,
+            request.stream_context,
+            request.on_stream_event,
+        );
+        return;
+    }
 
     const on_stream_event = request.on_stream_event orelse return;
 
@@ -3479,6 +3576,136 @@ fn emitNotificationEvent(
             .body = method,
         } });
     }
+}
+
+const CodexErrorInfoSummary = struct {
+    label: ?[]const u8 = null,
+    http_status: ?i64 = null,
+};
+
+fn summarizeCodexErrorInfo(value: ?std.json.Value) CodexErrorInfoSummary {
+    const info = value orelse return .{};
+    switch (info) {
+        .string => |name| return .{ .label = friendlyCodexErrorInfoLabel(name) },
+        .object => |obj| {
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                const status = if (entry.value_ptr.* == .object)
+                    getOptionalObjectInteger(entry.value_ptr.*, "httpStatusCode")
+                else
+                    null;
+                return .{
+                    .label = friendlyCodexErrorInfoLabel(entry.key_ptr.*),
+                    .http_status = status,
+                };
+            }
+            return .{};
+        },
+        else => return .{},
+    }
+}
+
+fn friendlyCodexErrorInfoLabel(name: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, name, "rateLimitExceeded")) return "Rate limit exceeded";
+    if (std.mem.eql(u8, name, "usageLimitExceeded")) return "Usage limit exceeded";
+    if (std.mem.eql(u8, name, "serverOverloaded")) return "Server overloaded";
+    if (std.mem.eql(u8, name, "contextWindowExceeded")) return "Context window exceeded";
+    if (std.mem.eql(u8, name, "sessionBudgetExceeded")) return "Session budget exceeded";
+    if (std.mem.eql(u8, name, "apiKeySpendLimitExceeded")) return "API key spend limit exceeded";
+    if (std.mem.eql(u8, name, "projectSpendLimitExceeded")) return "Project spend limit exceeded";
+    if (std.mem.eql(u8, name, "organizationSpendLimitExceeded")) return "Organization spend limit exceeded";
+    if (std.mem.eql(u8, name, "unauthorized")) return "Unauthorized";
+    if (std.mem.eql(u8, name, "responseStreamDisconnected")) return "Stream disconnected";
+    if (std.mem.eql(u8, name, "responseStreamConnectionFailed")) return "Stream connection failed";
+    if (std.mem.eql(u8, name, "httpConnectionFailed")) return "HTTP connection failed";
+    if (std.mem.eql(u8, name, "responseTooManyFailedAttempts")) return "Too many failed attempts";
+    if (std.mem.eql(u8, name, "internalServerError")) return "Internal server error";
+    if (std.mem.eql(u8, name, "other") or name.len == 0) return null;
+    return name;
+}
+
+/// Surfaces Codex app-server `error` notifications (including transient
+/// `willRetry: true` rate-limit / disconnect backoffs) so long retry waits
+/// appear in the transcript instead of looking stalled.
+fn emitErrorNotificationEvent(
+    allocator: std.mem.Allocator,
+    root: std.json.Value,
+    thread_id: []const u8,
+    turn_id: ?[]const u8,
+    context: ?*anyopaque,
+    on_stream_event: ?*const fn (?*anyopaque, provider_types.StreamEvent) void,
+) !bool {
+    const method = getOptionalObjectString(root, "method") orelse return false;
+    if (!std.mem.eql(u8, method, "error")) return false;
+    const params = getObjectField(root, "params") orelse return false;
+
+    if (getOptionalObjectString(params, "threadId")) |notification_thread_id| {
+        if (notification_thread_id.len > 0 and !std.mem.eql(u8, notification_thread_id, thread_id)) return false;
+    }
+    if (turn_id) |expected_turn_id| {
+        if (getOptionalObjectString(params, "turnId")) |notification_turn_id| {
+            if (notification_turn_id.len > 0 and !std.mem.eql(u8, notification_turn_id, expected_turn_id)) return false;
+        }
+    }
+
+    const will_retry = getOptionalObjectBool(params, "willRetry") orelse false;
+    const error_obj = getObjectField(params, "error");
+    const raw_message = if (error_obj) |obj|
+        std.mem.trim(u8, getOptionalObjectString(obj, "message") orelse "", &std.ascii.whitespace)
+    else
+        "";
+    const additional_details = if (error_obj) |obj|
+        std.mem.trim(u8, getOptionalObjectString(obj, "additionalDetails") orelse "", &std.ascii.whitespace)
+    else
+        "";
+    const info = summarizeCodexErrorInfo(if (error_obj) |obj| getObjectField(obj, "codexErrorInfo") else null);
+
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(allocator);
+    if (raw_message.len > 0) {
+        try body.appendSlice(allocator, raw_message);
+    } else if (info.label) |label| {
+        try body.appendSlice(allocator, label);
+    } else {
+        try body.appendSlice(
+            allocator,
+            if (will_retry)
+                "Codex encountered a transient error and is retrying."
+            else
+                "Codex reported an error.",
+        );
+    }
+    if (additional_details.len > 0 and std.mem.indexOf(u8, body.items, additional_details) == null) {
+        try body.append(allocator, '\n');
+        try body.appendSlice(allocator, additional_details);
+    }
+    if (info.http_status) |status_code| {
+        var code_buf: [24]u8 = undefined;
+        const code_text = std.fmt.bufPrint(&code_buf, "{d}", .{status_code}) catch "";
+        if (code_text.len > 0 and std.mem.indexOf(u8, body.items, code_text) == null) {
+            const suffix = try std.fmt.allocPrint(allocator, " (HTTP {d})", .{status_code});
+            defer allocator.free(suffix);
+            try body.appendSlice(allocator, suffix);
+        }
+    } else if (info.label) |label| {
+        if (raw_message.len > 0 and std.ascii.findIgnoreCase(body.items, label) == null) {
+            try body.appendSlice(allocator, " (");
+            try body.appendSlice(allocator, label);
+            try body.append(allocator, ')');
+        }
+    }
+
+    runtime_log.diagnostic(
+        "codex.error_notification will_retry={} thread_id={s} message={s}",
+        .{ will_retry, thread_id, body.items },
+    );
+    if (on_stream_event) |callback| {
+        callback(context, .{ .message = .{
+            .title = if (will_retry) "Codex retrying" else "Codex error",
+            .body = body.items,
+        } });
+    }
+    return true;
 }
 
 // Long-running items surface as structured tool-call lifecycle updates
@@ -5738,6 +5965,130 @@ test "codex extracts input token counts from tokenUsage and turn completion noti
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
     defer parsed.deinit();
     try std.testing.expectEqual(@as(?i64, 48200), extractNotificationInputTokens(parsed.value));
+}
+
+test "codex serviceTier override writes explicit null for standard mode on thread start, resume, and turn start" {
+    const allocator = std.testing.allocator;
+
+    const start_standard = try Client.buildThreadStartPayloadAlloc(allocator, 1, .{
+        .prompt = "hi",
+        .service_tier = .standard,
+    });
+    defer allocator.free(start_standard);
+    try std.testing.expect(std.mem.indexOf(u8, start_standard, "\"serviceTier\":null") != null);
+
+    const start_fast = try Client.buildThreadStartPayloadAlloc(allocator, 2, .{
+        .prompt = "hi",
+        .service_tier = .fast,
+    });
+    defer allocator.free(start_fast);
+    try std.testing.expect(std.mem.indexOf(u8, start_fast, "\"serviceTier\":\"fast\"") != null);
+
+    const start_omitted = try Client.buildThreadStartPayloadAlloc(allocator, 3, .{
+        .prompt = "hi",
+        .service_tier = null,
+    });
+    defer allocator.free(start_omitted);
+    try std.testing.expect(std.mem.indexOf(u8, start_omitted, "\"serviceTier\"") == null);
+
+    const resume_standard = try Client.buildThreadResumePayloadAlloc(allocator, 4, "thr-1", .standard);
+    defer allocator.free(resume_standard);
+    try std.testing.expect(std.mem.indexOf(u8, resume_standard, "\"serviceTier\":null") != null);
+
+    const resume_omitted = try Client.buildThreadResumePayloadAlloc(allocator, 5, "thr-1", null);
+    defer allocator.free(resume_omitted);
+    try std.testing.expect(std.mem.indexOf(u8, resume_omitted, "\"serviceTier\"") == null);
+
+    const turn_standard = try Client.buildTurnStartPayloadAlloc(allocator, 6, "thr-1", .{
+        .prompt = "hi",
+        .service_tier = .standard,
+    });
+    defer allocator.free(turn_standard);
+    try std.testing.expect(std.mem.indexOf(u8, turn_standard, "\"serviceTier\":null") != null);
+
+    const turn_fast = try Client.buildTurnStartPayloadAlloc(allocator, 7, "thr-1", .{
+        .prompt = "hi",
+        .service_tier = .fast,
+    });
+    defer allocator.free(turn_fast);
+    try std.testing.expect(std.mem.indexOf(u8, turn_fast, "\"serviceTier\":\"fast\"") != null);
+}
+
+test "codex error notifications surface retrying and non-retrying status and filter by thread and turn" {
+    const allocator = std.testing.allocator;
+    const Capture = struct {
+        allocator: std.mem.Allocator,
+        titles: std.ArrayList([]u8) = .empty,
+        bodies: std.ArrayList([]u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            for (self.titles.items) |t| self.allocator.free(t);
+            for (self.bodies.items) |b| self.allocator.free(b);
+            self.titles.deinit(self.allocator);
+            self.bodies.deinit(self.allocator);
+        }
+
+        fn onEvent(ctx: ?*anyopaque, event: provider_types.StreamEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            switch (event) {
+                .message => |msg| {
+                    self.titles.append(self.allocator, self.allocator.dupe(u8, msg.title) catch return) catch return;
+                    self.bodies.append(self.allocator, self.allocator.dupe(u8, msg.body) catch return) catch return;
+                },
+                else => {},
+            }
+        }
+    };
+
+    var capture: Capture = .{ .allocator = allocator };
+    defer capture.deinit();
+
+    // Retryable 429 rate-limit backoff notification emits "Codex retrying".
+    {
+        const raw =
+            \\{"method":"error","params":{"threadId":"thr-1","turnId":"turn-1","willRetry":true,"error":{"message":"Reconnecting... 1/5","codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":429}},"additionalDetails":"exceeded retry limit, last status: 429 Too Many Requests"}}}
+        ;
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+        defer parsed.deinit();
+        try std.testing.expect(try emitErrorNotificationEvent(allocator, parsed.value, "thr-1", "turn-1", &capture, Capture.onEvent));
+        try std.testing.expectEqual(@as(usize, 1), capture.titles.items.len);
+        try std.testing.expectEqualStrings("Codex retrying", capture.titles.items[0]);
+        try std.testing.expect(std.mem.indexOf(u8, capture.bodies.items[0], "Reconnecting... 1/5") != null);
+        try std.testing.expect(std.mem.indexOf(u8, capture.bodies.items[0], "429 Too Many Requests") != null);
+    }
+
+    // Non-retrying error with rateLimitExceeded emits "Codex error" with readable label.
+    {
+        const raw =
+            \\{"method":"error","params":{"threadId":"thr-1","turnId":"turn-1","willRetry":false,"error":{"message":"Request rejected","codexErrorInfo":"rateLimitExceeded","additionalDetails":null}}}
+        ;
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+        defer parsed.deinit();
+        try std.testing.expect(try emitErrorNotificationEvent(allocator, parsed.value, "thr-1", "turn-1", &capture, Capture.onEvent));
+        try std.testing.expectEqual(@as(usize, 2), capture.titles.items.len);
+        try std.testing.expectEqualStrings("Codex error", capture.titles.items[1]);
+        try std.testing.expectEqualStrings("Request rejected (Rate limit exceeded)", capture.bodies.items[1]);
+    }
+
+    // Notifications for a different thread or turn are ignored.
+    {
+        const other_thread =
+            \\{"method":"error","params":{"threadId":"thr-other","turnId":"turn-1","willRetry":true,"error":{"message":"ignore"}}}
+        ;
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, other_thread, .{});
+        defer parsed.deinit();
+        try std.testing.expect(!try emitErrorNotificationEvent(allocator, parsed.value, "thr-1", "turn-1", &capture, Capture.onEvent));
+        try std.testing.expectEqual(@as(usize, 2), capture.titles.items.len);
+    }
+    {
+        const other_turn =
+            \\{"method":"error","params":{"threadId":"thr-1","turnId":"turn-other","willRetry":true,"error":{"message":"ignore"}}}
+        ;
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, other_turn, .{});
+        defer parsed.deinit();
+        try std.testing.expect(!try emitErrorNotificationEvent(allocator, parsed.value, "thr-1", "turn-1", &capture, Capture.onEvent));
+        try std.testing.expectEqual(@as(usize, 2), capture.titles.items.len);
+    }
 }
 
 /// The URI's raw host (IP literals and underscores allowed, as with Zig 0.16

@@ -28,6 +28,7 @@ pub const SCHEMA_SQL: [:0]const u8 =
     \\ provider text not null default '',
     \\ compacted integer not null default 0,
     \\ last_input_tokens integer,
+    \\ rules_hash text not null default '',
     \\ updated_at_ms integer not null default 0,
     \\ primary key (workspace_id, thread_id)
     \\);
@@ -56,6 +57,9 @@ pub const TOOL_DISCOVERY_LINE =
 
 pub fn initialize(conn: zqlite.Conn) !void {
     try conn.execNoArgs(SCHEMA_SQL);
+    // Existing state.sqlite databases created before `rules_hash` gain the
+    // column in place without a schema version bump.
+    conn.execNoArgs("alter table companion_prompt_state add column rules_hash text not null default ''") catch {};
 }
 
 pub fn purgeThread(conn: zqlite.Conn, workspace_id: []const u8, thread_id: []const u8) !void {
@@ -90,6 +94,7 @@ pub const State = struct {
     provider: []const u8 = "",
     compacted: bool = false,
     last_input_tokens: ?i64 = null,
+    rules_hash: []const u8 = "",
 };
 
 /// Picks the tier for the next turn from the stored counters and the
@@ -108,7 +113,7 @@ pub fn decide(state: ?State, session_id: []const u8, provider: []const u8) Reaso
 
 pub fn loadState(conn: zqlite.Conn, arena: std.mem.Allocator, workspace_id: []const u8, thread_id: []const u8) !?State {
     var row = (try conn.row(
-        "select turns,last_full_turn,session_id,provider,compacted,last_input_tokens from companion_prompt_state where workspace_id=? and thread_id=?",
+        "select turns,last_full_turn,session_id,provider,compacted,last_input_tokens,rules_hash from companion_prompt_state where workspace_id=? and thread_id=?",
         .{ workspace_id, thread_id },
     )) orelse return null;
     defer row.deinit();
@@ -119,11 +124,17 @@ pub fn loadState(conn: zqlite.Conn, arena: std.mem.Allocator, workspace_id: []co
         .provider = try arena.dupe(u8, row.text(3)),
         .compacted = row.int(4) != 0,
         .last_input_tokens = row.nullableInt(5),
+        .rules_hash = try arena.dupe(u8, row.nullableText(6) orelse ""),
     };
 }
 
 /// Records that a turn went out with `reason`'s tier.
 pub fn advance(conn: zqlite.Conn, workspace_id: []const u8, thread_id: []const u8, state: ?State, reason: Reason, session_id: []const u8, provider: []const u8, now_ms: i64) !void {
+    const previous = state orelse State{};
+    return advanceWithRulesHash(conn, workspace_id, thread_id, state, reason, session_id, provider, previous.rules_hash, now_ms);
+}
+
+fn advanceWithRulesHash(conn: zqlite.Conn, workspace_id: []const u8, thread_id: []const u8, state: ?State, reason: Reason, session_id: []const u8, provider: []const u8, rules_hash: []const u8, now_ms: i64) !void {
     const previous = state orelse State{};
     const turn = previous.turns + 1;
     const full = reason.tier() == .session_start;
@@ -134,14 +145,32 @@ pub fn advance(conn: zqlite.Conn, workspace_id: []const u8, thread_id: []const u
     };
     const stored_session = if (session_id.len > 0) session_id else previous.session_id;
     try conn.exec(
-        "insert into companion_prompt_state(workspace_id,thread_id,turns,last_full_turn,session_id,provider,compacted,last_input_tokens,updated_at_ms) values(?,?,?,?,?,?,0,?,?) " ++
+        "insert into companion_prompt_state(workspace_id,thread_id,turns,last_full_turn,session_id,provider,compacted,last_input_tokens,rules_hash,updated_at_ms) values(?,?,?,?,?,?,0,?,?,?) " ++
             "on conflict(workspace_id,thread_id) do update set turns=excluded.turns,last_full_turn=excluded.last_full_turn,session_id=excluded.session_id," ++
-            "provider=excluded.provider,compacted=0,last_input_tokens=excluded.last_input_tokens,updated_at_ms=excluded.updated_at_ms",
+            "provider=excluded.provider,compacted=0,last_input_tokens=excluded.last_input_tokens,rules_hash=excluded.rules_hash,updated_at_ms=excluded.updated_at_ms",
         .{
             workspace_id,                                                       thread_id, turn,                                                    if (full) turn else previous.last_full_turn,
-            if (reason == .no_session) @as([]const u8, "") else stored_session, provider,  if (fresh_session) null else previous.last_input_tokens, now_ms,
+            if (reason == .no_session) @as([]const u8, "") else stored_session, provider,  if (fresh_session) null else previous.last_input_tokens, rules_hash,
+            now_ms,
         },
     );
+}
+
+fn updateRulesHash(conn: zqlite.Conn, workspace_id: []const u8, thread_id: []const u8, rules_hash: []const u8, now_ms: i64) !void {
+    try conn.exec(
+        "update companion_prompt_state set rules_hash=?,updated_at_ms=? where workspace_id=? and thread_id=?",
+        .{ rules_hash, now_ms, workspace_id, thread_id },
+    );
+}
+
+fn rulesAndCommitmentsHashAlloc(allocator: std.mem.Allocator, context: ContextText) ![]u8 {
+    const rules = std.mem.trim(u8, context.rules, "\r\n");
+    const commitments = std.mem.trim(u8, context.commitments, "\r\n");
+    var hasher = std.hash.Wyhash.init(0);
+    hasher.update(rules);
+    hasher.update("\x00");
+    hasher.update(commitments);
+    return std.fmt.allocPrint(allocator, "{x:0>16}", .{hasher.final()});
 }
 
 /// A provider reported a context compaction on this thread: its next turn
@@ -254,6 +283,9 @@ pub const Inputs = struct {
     context: ContextText = .{},
     /// True only when at least one paired remote host exists on this machine.
     has_paired_hosts: bool = false,
+    /// When false on a warm turn, rules and commitments are omitted because
+    /// the identical set was already injected earlier in this provider session.
+    include_rules_and_commitments: bool = true,
 };
 
 fn clip(text: []const u8, cap: usize) []const u8 {
@@ -352,21 +384,23 @@ fn hasCustomProfileContent(body_raw: []const u8) bool {
     return false;
 }
 
-fn writeRulesAndCommitments(w: *std.Io.Writer, context: ContextText) !void {
+fn writeRulesAndCommitments(w: *std.Io.Writer, context: ContextText, include_rules_and_commitments: bool) !void {
     const crew_digest = std.mem.trim(u8, context.crew_digest, "\r\n");
     if (crew_digest.len > 0) try w.print("{s}\n", .{crew_digest});
-    const rules = std.mem.trim(u8, context.rules, "\r\n");
-    if (rules.len > 0) try w.print("Rules from the user (always follow; Verde enforces them):\n{s}\n", .{rules});
-    const commitments = std.mem.trim(u8, context.commitments, "\r\n");
-    if (commitments.len > 0) {
-        try w.writeAll("Your open commitments (deliver, then resolve_commitment):\n");
-        var lines = std.mem.splitScalar(u8, commitments, '\n');
-        var count: usize = 0;
-        while (lines.next()) |line| {
-            if (line.len == 0) continue;
-            if (count == MAX_COMPACT_COMMITMENTS) break;
-            try w.print("{s}\n", .{line});
-            count += 1;
+    if (include_rules_and_commitments) {
+        const rules = std.mem.trim(u8, context.rules, "\r\n");
+        if (rules.len > 0) try w.print("Rules from the user (always follow; Verde enforces them):\n{s}\n", .{rules});
+        const commitments = std.mem.trim(u8, context.commitments, "\r\n");
+        if (commitments.len > 0) {
+            try w.writeAll("Your open commitments (deliver, then resolve_commitment):\n");
+            var lines = std.mem.splitScalar(u8, commitments, '\n');
+            var count: usize = 0;
+            while (lines.next()) |line| {
+                if (line.len == 0) continue;
+                if (count == MAX_COMPACT_COMMITMENTS) break;
+                try w.print("{s}\n", .{line});
+                count += 1;
+            }
         }
     }
     const decisions = std.mem.trim(u8, context.decisions, "\r\n");
@@ -424,7 +458,7 @@ pub fn sessionStartAlloc(allocator: std.mem.Allocator, inputs: Inputs) ![]u8 {
             }
         }
     }
-    try writeRulesAndCommitments(w, inputs.context);
+    try writeRulesAndCommitments(w, inputs.context, true);
     const snapshot = std.mem.trim(u8, inputs.context.snapshot, "\r\n");
     if (snapshot.len > 0) try w.print("Your last verified state (re-check before relying on anything time-sensitive):\n{s}\n", .{snapshot});
     try w.print(
@@ -482,7 +516,7 @@ pub fn compactAlloc(allocator: std.mem.Allocator, inputs: Inputs) ![]u8 {
         const voice_hint = try extractCompactVoiceAlloc(voice_arena.allocator(), inputs.soul);
         if (voice_hint.len > 0) try w.print("Style: {s}\n", .{voice_hint});
     }
-    try writeRulesAndCommitments(w, inputs.context);
+    try writeRulesAndCommitments(w, inputs.context, inputs.include_rules_and_commitments);
     try w.writeAll(TOOL_DISCOVERY_LINE);
     // Setup must finish even across a warm session.
     if (std.mem.eql(u8, companion.setup_state, "pending")) try w.print(companions.ONBOARDING_NOTE, .{companion.name});
@@ -614,6 +648,14 @@ pub fn noteForTurnAlloc(conn: zqlite.Conn, allocator: std.mem.Allocator, pref_pa
         }
     }
     inputs.has_paired_hosts = options.has_paired_hosts;
+    const current_rules_hash = try rulesAndCommitmentsHashAlloc(arena, inputs.context);
+    inputs.include_rules_and_commitments = switch (tier) {
+        .session_start => true,
+        .compact => if (state) |known|
+            known.rules_hash.len == 0 or !std.mem.eql(u8, known.rules_hash, current_rules_hash)
+        else
+            true,
+    };
     const block = switch (tier) {
         .session_start => try sessionStartAlloc(arena, inputs),
         .compact => try compactAlloc(arena, inputs),
@@ -623,7 +665,9 @@ pub fn noteForTurnAlloc(conn: zqlite.Conn, allocator: std.mem.Allocator, pref_pa
     const is_automated_wake = std.mem.startsWith(u8, options.turn_id, "child-event:") or
         std.mem.startsWith(u8, options.turn_id, "remote-child-event:");
     if (!is_automated_wake or tier == .session_start) {
-        try advance(conn, workspace_id, thread_id, state, reason, session_id, options.provider, options.now_ms);
+        try advanceWithRulesHash(conn, workspace_id, thread_id, state, reason, session_id, options.provider, current_rules_hash, options.now_ms);
+    } else if (inputs.include_rules_and_commitments) {
+        try updateRulesHash(conn, workspace_id, thread_id, current_rules_hash, options.now_ms);
     }
     log.debug("companion prompt thread={s} tier={s} reason={s}", .{ thread_id, @tagName(tier), @tagName(reason) });
     const text = if (handoff) |value| try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ block, value }) else try allocator.dupe(u8, block);
@@ -1027,16 +1071,16 @@ test "companion prompt R9 benchmark: 20 turns, one provider switch, one compacti
         const full = note.reason.tier() == .session_start;
         try std.testing.expectEqual(n == 1 or n == switch_turn or n == compact_turn, full);
 
-        // Every turn: identity in the first person, the Richetech rule and the commitment.
-        for ([_][]const u8{ "You are Juniper", "first person", rule.id, RULE_TEXT, COMMITMENT_TEXT, "search your tool list for \"verde\"" }) |wanted| {
+        // Every turn: identity in the first person and tool discovery.
+        for ([_][]const u8{ "You are Juniper", "first person", "search your tool list for \"verde\"" }) |wanted| {
             if (std.mem.indexOf(u8, r9, wanted) == null) {
                 std.debug.print("turn {d} is missing: {s}\n", .{ n, wanted });
                 return error.TestExpectedR9Text;
             }
         }
         if (full) {
-            // Session start (incl. after the switch and the compaction): profile and snapshot.
-            for ([_][]const u8{ "<profile>", "<soul>", "Voice: warm, direct", "<user>", "solo founder", "<recovery_snapshot", "Richetech v0.10.0" }) |wanted| {
+            // Session start (incl. after the switch and the compaction): profile, snapshot, rules and commitments.
+            for ([_][]const u8{ "<profile>", "<soul>", "Voice: warm, direct", "<user>", "solo founder", "<recovery_snapshot", "Richetech v0.10.0", rule.id, RULE_TEXT, COMMITMENT_TEXT }) |wanted| {
                 if (std.mem.indexOf(u8, r9, wanted) == null) {
                     std.debug.print("session-start turn {d} is missing: {s}\n", .{ n, wanted });
                     return error.TestExpectedR9Text;
@@ -1044,10 +1088,9 @@ test "companion prompt R9 benchmark: 20 turns, one provider switch, one compacti
             }
         } else {
             try std.testing.expect(std.mem.indexOf(u8, r9, "<profile>") == null);
-            // ≤ ~700 bytes before rules and commitments.
-            const rules_at = std.mem.indexOf(u8, r9, "Rules from the user").?;
-            const rules_end = std.mem.indexOf(u8, r9, "If a Verde tool").?;
-            try std.testing.expect(r9.len - (rules_end - rules_at) <= 700);
+            // Warm turns skip unchanged rules/commitments to keep per-turn token growth low.
+            try std.testing.expect(std.mem.indexOf(u8, r9, "Rules from the user") == null);
+            try std.testing.expect(r9.len <= 700);
         }
         if (n == switch_turn) try std.testing.expect(std.mem.indexOf(u8, r9, "[you (Juniper)]") != null);
         // The baseline never carries the rule or the commitment.
@@ -1180,4 +1223,41 @@ test "companion prompt polish: compact voice hint, memory injection, local time 
     try std.testing.expect(std.mem.indexOf(u8, n4.text, "<onboarding>") == null);
     const updated = (try companions.find(conn, arena, juniper.id)).?;
     try std.testing.expectEqualStrings("done", updated.setup_state);
+}
+
+test "companion prompt delta rules: omitted when unchanged on warm turns and re-injected when changed" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const conn = env.store.conn;
+    const arena = env.arena();
+    const juniper = try env.createCompanion("Juniper");
+    const thread = juniper.thread_id;
+    _ = try companion_rules.upsertRule(conn, arena, juniper.id, .{ .scope = "global", .text = "Rule A" }, "user", 1_000);
+
+    // Turn 1 (session start): includes Rule A.
+    const t1 = try env.turn(thread, "codex", 1_100);
+    defer std.testing.allocator.free(t1.text);
+    try std.testing.expectEqual(Reason.no_session, t1.reason);
+    try std.testing.expect(std.mem.indexOf(u8, t1.text, "Rule A") != null);
+
+    // Turn 2 (warm, rules unchanged): omits Rules block.
+    try env.setSession(thread, "codex-delta-1");
+    const t2 = try env.turn(thread, "codex", 1_200);
+    defer std.testing.allocator.free(t2.text);
+    try std.testing.expectEqual(Reason.warm, t2.reason);
+    try std.testing.expect(std.mem.indexOf(u8, t2.text, "Rules from the user") == null);
+
+    // Add Rule B -> Turn 3 (warm, rules changed): re-injects rules with Rule B.
+    _ = try companion_rules.upsertRule(conn, arena, juniper.id, .{ .scope = "global", .text = "Rule B" }, "user", 1_250);
+    const t3 = try env.turn(thread, "codex", 1_300);
+    defer std.testing.allocator.free(t3.text);
+    try std.testing.expectEqual(Reason.warm, t3.reason);
+    try std.testing.expect(std.mem.indexOf(u8, t3.text, "Rule B") != null);
+
+    // Turn 4 (warm, unchanged again): omits Rules block again.
+    const t4 = try env.turn(thread, "codex", 1_400);
+    defer std.testing.allocator.free(t4.text);
+    try std.testing.expectEqual(Reason.warm, t4.reason);
+    try std.testing.expect(std.mem.indexOf(u8, t4.text, "Rules from the user") == null);
 }

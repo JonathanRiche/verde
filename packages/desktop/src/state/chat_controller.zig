@@ -1826,6 +1826,72 @@ pub fn providerExecutionTargetForProjectThread(
     return .{ .local = effectiveThreadCwd(project.path, thread) };
 }
 
+/// Provider slash commands run against the local session daemon. Any thread on
+/// the Local profile (including pinned local runtime routes such as companions)
+/// may run them locally, while remote-profile threads fail closed.
+pub fn localSlashCommandExecutionTargetForProjectThread(
+    self: anytype,
+    project_index: usize,
+    thread: *const ChatThread,
+) ?ProviderExecutionTarget {
+    if (project_index >= self.project_controller.projects.items.len) return null;
+    const project = &self.project_controller.projects.items[project_index];
+    if (project.herdr_link != null) {
+        self.setSidebarNotice("Local Herdr GUI sends use the Herdr terminal/TUI pane for now.");
+        return null;
+    }
+    const route = thread.selectedRuntimeRoute();
+    if (!std.mem.eql(u8, route.profile_id, chat_types.LOCAL_RUNTIME_PROFILE_ID)) {
+        self.setSidebarNotice("Connect the thread's selected runtime before sending.");
+        return null;
+    }
+    return .{ .local = effectiveThreadCwd(project.path, thread) };
+}
+
+test "local slash command execution allows pinned local threads and rejects remote profiles" {
+    const allocator = std.testing.allocator;
+    const FakeProject = struct {
+        path: []const u8,
+        herdr_link: ?[]const u8 = null,
+    };
+    const FakeState = struct {
+        project_controller: struct {
+            projects: struct { items: []const FakeProject },
+        },
+        notice: ?[]const u8 = null,
+
+        fn setSidebarNotice(self: *@This(), msg: []const u8) void {
+            self.notice = msg;
+        }
+    };
+
+    const projects = [_]FakeProject{.{ .path = "/tmp/companions" }};
+    var state: FakeState = .{ .project_controller = .{ .projects = .{ .items = projects[0..] } } };
+
+    var local_pinned = try ChatThread.init(allocator, "Juniper");
+    defer local_pinned.deinit(allocator);
+    try std.testing.expectEqual(.unchanged, try local_pinned.selectRuntimeRoute(allocator, .{
+        .profile_id = chat_types.LOCAL_RUNTIME_PROFILE_ID,
+        .repository_id = chat_types.PRIMARY_REPOSITORY_ID,
+    }));
+    try local_pinned.pinRuntimeRoute(allocator, "6735b118063e752fc6ed2e24ecce3487");
+    try std.testing.expect(!mayUseLegacyLocalExecution(&local_pinned));
+
+    const target = localSlashCommandExecutionTargetForProjectThread(&state, 0, &local_pinned);
+    try std.testing.expect(target != null);
+    try std.testing.expectEqualStrings("/tmp/companions", target.?.cwd());
+    try std.testing.expect(state.notice == null);
+
+    var remote_thread = try ChatThread.init(allocator, "Remote");
+    defer remote_thread.deinit(allocator);
+    try std.testing.expectEqual(.updated, try remote_thread.selectRuntimeRoute(allocator, .{
+        .profile_id = "remote-box",
+        .repository_id = chat_types.PRIMARY_REPOSITORY_ID,
+    }));
+    try std.testing.expect(localSlashCommandExecutionTargetForProjectThread(&state, 0, &remote_thread) == null);
+    try std.testing.expectEqualStrings("Connect the thread's selected runtime before sending.", state.notice.?);
+}
+
 test "explicit or unknown runtime routes never fall through to local execution" {
     const allocator = std.testing.allocator;
     var thread = try ChatThread.init(allocator, "Route guard");

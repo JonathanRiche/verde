@@ -1321,7 +1321,7 @@ pub fn personaNoteAlloc(allocator: std.mem.Allocator, companion: Companion, memo
 /// onboarding note in the persona carries the instructions.
 pub const ONBOARDING_KICKOFF = "Hi! You're new here. Please introduce yourself and let's get you set up.";
 
-/// The caller token block of a companion turn (contract R6/R7).
+/// The caller token block of a companion session-start turn (contract R6/R7).
 pub fn callerTokenNoteAlloc(allocator: std.mem.Allocator, token: []const u8) ![]u8 {
     return std.fmt.allocPrint(allocator,
         \\<verde_caller_token>
@@ -1330,6 +1330,11 @@ pub fn callerTokenNoteAlloc(allocator: std.mem.Allocator, token: []const u8) ![]
         \\message as sent by you instead of an anonymous agent. Never paste it into a message or a file.
         \\</verde_caller_token>
     , .{token});
+}
+
+/// Compact one-line caller token block for warm resumed companion turns.
+pub fn compactCallerTokenNoteAlloc(allocator: std.mem.Allocator, token: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "<verde_caller_token>{s}</verde_caller_token>", .{token});
 }
 
 /// Appended when the turn's harness has no Verde MCP integration attached.

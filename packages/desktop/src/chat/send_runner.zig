@@ -213,7 +213,10 @@ fn serviceTierForMode(provider: harness.Provider, fast_mode: FastMode) ?harness.
     if (provider != .codex and provider != .fx) return null;
     return switch (fast_mode) {
         .on => .fast,
-        .off => null,
+        // Explicitly send `.standard` for Codex so `fast_mode = off` always
+        // overrides any `service_tier = "fast"` in ~/.codex/config.toml or a
+        // prior turn on the resumed thread.
+        .off => if (provider == .codex) .standard else null,
     };
 }
 
@@ -223,4 +226,13 @@ fn sandboxModeForMode(provider: harness.Provider, mode: AccessMode) ?harness.San
         .full_access => .danger_full_access,
         .supervised => .workspace_write,
     };
+}
+
+test "serviceTierForMode explicitly overrides Codex service tier when fast mode is off" {
+    try std.testing.expectEqual(@as(?harness.ServiceTier, .standard), serviceTierForMode(.codex, .off));
+    try std.testing.expectEqual(@as(?harness.ServiceTier, .fast), serviceTierForMode(.codex, .on));
+    try std.testing.expectEqual(@as(?harness.ServiceTier, null), serviceTierForMode(.fx, .off));
+    try std.testing.expectEqual(@as(?harness.ServiceTier, .fast), serviceTierForMode(.fx, .on));
+    try std.testing.expectEqual(@as(?harness.ServiceTier, null), serviceTierForMode(.claude, .off));
+    try std.testing.expectEqual(@as(?harness.ServiceTier, null), serviceTierForMode(.claude, .on));
 }
