@@ -4,6 +4,7 @@ const headless = @import("headless");
 
 const app_config = @import("../app/config.zig");
 const app_state = @import("../state.zig");
+const chat_types = @import("../state/chat_types.zig");
 const state_storage = @import("../state/storage.zig");
 const browser_runtime = @import("../browser/mod.zig");
 const browser_runtime_access = @import("../state/browser_runtime_access.zig");
@@ -2865,7 +2866,7 @@ fn writeTerminalWorkspaceProcess(
     try s.objectField("classification");
     try s.write(@tagName(app_state.classifyWorkspaceCommand(command)));
     try s.objectField("resources");
-    try writeWorkspaceResources(s, &.{}, command);
+    try writeWorkspaceResources(s, &.{}, command, dock.cwd orelse project.path);
     try s.objectField("pid");
     if (snapshot.pid) |pid| try s.write(pid) else try s.write(null);
     try s.objectField("process_group");
@@ -3070,6 +3071,10 @@ fn writeGuiAgentWorkspaceProcess(
     try s.write(thread_index);
     try s.objectField("thread_id");
     try s.write(thread.local_thread_id);
+    try s.objectField("runtime_profile");
+    try s.write(threadRuntimeProfileId(thread));
+    try s.objectField("remote");
+    try s.write(!threadRunsLocally(thread));
     try s.objectField("owner");
     try s.beginObject();
     try s.objectField("id");
@@ -3115,14 +3120,25 @@ fn writeBackgroundWorkspaceProcesses(
         try s.write(task.command);
         try s.objectField("command");
         try s.write(task.command);
+        const task_cwd = task.cwd orelse thread.cwd orelse project.path;
+        const is_local = threadRunsLocally(thread);
         try s.objectField("cwd");
-        try s.write(task.cwd orelse project.path);
+        try s.write(task_cwd);
         try s.objectField("status");
         try s.write(@tagName(task.status));
         try s.objectField("classification");
         try s.write(@tagName(app_state.classifyWorkspaceCommand(task.command)));
         try s.objectField("resources");
-        try writeWorkspaceResources(s, &.{}, task.command);
+        if (is_local) {
+            try writeWorkspaceResources(s, &.{}, task.command, task_cwd);
+        } else {
+            try s.beginArray();
+            try s.endArray();
+        }
+        try s.objectField("runtime_profile");
+        try s.write(threadRuntimeProfileId(thread));
+        try s.objectField("remote");
+        try s.write(!is_local);
         try s.objectField("pid");
         if (task.pid) |pid| try s.write(pid) else try s.write(null);
         try s.objectField("process_group");
@@ -3158,18 +3174,38 @@ fn writeBackgroundWorkspaceProcesses(
     }
 }
 
-fn writeWorkspaceResources(s: *std.json.Stringify, explicit: anytype, command: []const u8) !void {
+fn threadRuntimeProfileId(thread: *const app_state.ChatThread) []const u8 {
+    if (thread.pinnedRuntimeRoute()) |pinned| return pinned.profile_id;
+    return thread.selectedRuntimeRoute().profile_id;
+}
+
+fn threadRunsLocally(thread: *const app_state.ChatThread) bool {
+    return std.mem.eql(u8, threadRuntimeProfileId(thread), chat_types.LOCAL_RUNTIME_PROFILE_ID);
+}
+
+fn ownerMatchesThread(request_owner: []const u8, thread_id: []const u8) bool {
+    if (std.mem.eql(u8, request_owner, thread_id)) return true;
+    return request_owner.len > thread_id.len and
+        std.mem.startsWith(u8, request_owner, thread_id) and
+        request_owner[thread_id.len] == '#';
+}
+
+fn writeWorkspaceResources(s: *std.json.Stringify, explicit: anytype, command: []const u8, cwd: ?[]const u8) !void {
+    var build_buf: [app_state.BUILD_RESOURCE_MAX_LEN]u8 = undefined;
     try s.beginArray();
-    for (explicit) |resource| try s.write(resource);
+    for (explicit) |resource| try s.write(app_state.scopeWorkspaceResource(&build_buf, resource, command, cwd));
     if (app_state.inferredWorkspaceResource(command)) |inferred| {
+        const scoped_inferred = app_state.scopeWorkspaceResource(&build_buf, inferred, command, cwd);
         var duplicate = false;
         for (explicit) |resource| {
-            if (std.mem.eql(u8, resource, inferred)) {
+            var explicit_buf: [app_state.BUILD_RESOURCE_MAX_LEN]u8 = undefined;
+            const scoped_explicit = app_state.scopeWorkspaceResource(&explicit_buf, resource, command, cwd);
+            if (std.mem.eql(u8, scoped_explicit, scoped_inferred)) {
                 duplicate = true;
                 break;
             }
         }
-        if (!duplicate) try s.write(inferred);
+        if (!duplicate) try s.write(scoped_inferred);
     }
     try s.endArray();
 }
@@ -3224,19 +3260,29 @@ const WorkspaceResourceRequest = struct {
     }
 };
 
-fn workspaceResourceRequest(params: std.json.Value, command: []const u8) !WorkspaceResourceRequest {
+fn workspaceResourceRequest(
+    params: std.json.Value,
+    command: []const u8,
+    default_cwd: ?[]const u8,
+    build_buf: *[app_state.BUILD_RESOURCE_MAX_LEN]u8,
+) !WorkspaceResourceRequest {
+    const cwd = stringParam(params, "cwd") orelse default_cwd;
     var request: WorkspaceResourceRequest = .{};
     if (params == .object) {
         if (params.object.get("resources")) |resources| {
             if (resources != .array) return error.InvalidResource;
             for (resources.array.items) |resource| {
                 const value = jsonString(resource) orelse return error.InvalidResource;
-                try request.append(value);
+                try request.append(app_state.scopeWorkspaceResource(build_buf, value, command, cwd));
             }
         }
-        if (stringParam(params, "resource")) |resource| try request.append(resource);
+        if (stringParam(params, "resource")) |resource| {
+            try request.append(app_state.scopeWorkspaceResource(build_buf, resource, command, cwd));
+        }
     }
-    if (app_state.inferredWorkspaceResource(command)) |resource| try request.append(resource);
+    if (app_state.inferredWorkspaceResource(command)) |resource| {
+        try request.append(app_state.scopeWorkspaceResource(build_buf, resource, command, cwd));
+    }
     return request;
 }
 
@@ -3249,9 +3295,11 @@ fn workspaceCheckCommandResponse(
 ) ![]u8 {
     const project_index = resolveProjectIndex(state, params) orelse
         return try errorResponseAlloc(allocator, id_value, "not_found", "workspace not found");
+    const project = &state.project_controller.projects.items[project_index];
     const command = stringParam(params, "command") orelse "";
     const owner = stringParam(params, "owner") orelse "";
-    const resource_request = workspaceResourceRequest(params, command) catch |err|
+    var build_buf: [app_state.BUILD_RESOURCE_MAX_LEN]u8 = undefined;
+    const resource_request = workspaceResourceRequest(params, command, project.path, &build_buf) catch |err|
         return try errorResponseAlloc(allocator, id_value, "invalid_request", @errorName(err));
     if (command.len == 0 and resource_request.len == 0) {
         return try errorResponseAlloc(allocator, id_value, "invalid_request", "workspace.checkCommand requires command or resources");
@@ -3308,10 +3356,13 @@ fn workspaceCheckCommandResponse(
 fn workspaceAcquireLeaseResponse(allocator: std.mem.Allocator, id_value: std.json.Value, state: *app_state.AppState, params: std.json.Value) ![]u8 {
     const project_index = resolveProjectIndex(state, params) orelse
         return try errorResponseAlloc(allocator, id_value, "not_found", "workspace not found");
+    const project = &state.project_controller.projects.items[project_index];
     const owner = stringParam(params, "owner") orelse
         return try errorResponseAlloc(allocator, id_value, "invalid_request", "workspace.acquireLease requires owner");
     const command = stringParam(params, "command") orelse "";
-    const resources = workspaceResourceRequest(params, command) catch |err|
+    const cwd = stringParam(params, "cwd") orelse project.path;
+    var build_buf: [app_state.BUILD_RESOURCE_MAX_LEN]u8 = undefined;
+    const resources = workspaceResourceRequest(params, command, project.path, &build_buf) catch |err|
         return try errorResponseAlloc(allocator, id_value, "invalid_request", @errorName(err));
     if (resources.len == 0) return try errorResponseAlloc(allocator, id_value, "invalid_request", "workspace.acquireLease requires resources or a classified command");
     const force = boolParam(params, "force") orelse false;
@@ -3327,7 +3378,7 @@ fn workspaceAcquireLeaseResponse(allocator: std.mem.Allocator, id_value: std.jso
     // under the daemon's lease id so reads before the next projection agree.
     var daemon_arena = std.heap.ArenaAllocator.init(allocator);
     defer daemon_arena.deinit();
-    const daemon_lease = switch (daemonLeaseAcquire(daemon_arena.allocator(), state, project_index, owner, command, resources.items(), ttl_ms, force)) {
+    const daemon_lease = switch (daemonLeaseAcquire(daemon_arena.allocator(), state, project_index, owner, command, cwd, resources.items(), ttl_ms, force)) {
         .acquired => |value| value,
         .conflict => return try workspaceCheckCommandResponse(allocator, id_value, state, params, true),
         .failed => |message| return try errorResponseAlloc(allocator, id_value, "daemon_error", message),
@@ -3406,6 +3457,7 @@ fn daemonLeaseAcquire(
     project_index: usize,
     owner: []const u8,
     command: []const u8,
+    cwd: ?[]const u8,
     resources: []const []const u8,
     ttl_ms: i64,
     force: bool,
@@ -3421,6 +3473,7 @@ fn daemonLeaseAcquire(
         .workspace = daemonLeaseWorkspaceRef(state, project_index),
         .owner = owner,
         .command = command,
+        .cwd = cwd,
         .resources = resources,
         .force = force,
         .ttl_ms = ttl_ms,
@@ -3496,7 +3549,8 @@ fn workspaceWaitForResourcesResponse(allocator: std.mem.Allocator, id_value: std
         return try errorResponseAlloc(allocator, id_value, "invalid_request", "workspace.waitForResources requires local_thread_id");
     if (local_thread_id.len == 0 or local_thread_id.len > 256)
         return try errorResponseAlloc(allocator, id_value, "invalid_request", "invalid local_thread_id");
-    const resources = workspaceResourceRequest(params, "") catch |err|
+    var build_buf: [app_state.BUILD_RESOURCE_MAX_LEN]u8 = undefined;
+    const resources = workspaceResourceRequest(params, "", null, &build_buf) catch |err|
         return try errorResponseAlloc(allocator, id_value, "invalid_request", @errorName(err));
     if (resources.len == 0) return try errorResponseAlloc(allocator, id_value, "invalid_request", "workspace.waitForResources requires resources");
     const reason_full = stringParam(params, "reason") orelse "";
@@ -3569,7 +3623,8 @@ fn writeWorkspaceConflicts(
     for (project.managed_processes.items) |*process| {
         if (!managedProcessStatusActive(process.status)) continue;
         const command = if (process.command.len > 0) process.command else process.name;
-        const resource = conflictingWorkspaceResource(request_resources, process.resources.items, command) orelse continue;
+        const process_cwd = if (process.cwd.len > 0) process.cwd else project.path;
+        const resource = conflictingWorkspaceResource(request_resources, process.resources.items, command, process_cwd) orelse continue;
         const dock = if (process.dock_id) |dock_id| state.projectTerminalDock(project_index, dock_id) else null;
         const session_id = if (dock) |process_dock| process_dock.activeSessionId() else null;
         if (session_id != null and std.mem.eql(u8, request_owner, session_id.?)) continue;
@@ -3596,8 +3651,8 @@ fn writeWorkspaceConflicts(
         count += try writeTerminalWorkspaceConflict(s, state, project_index, entry.id, &entry.dock, request_owner, request_resources);
     }
     count += try writeTerminalWorkspaceConflict(s, state, project_index, 0, &project.terminal_dock, request_owner, request_resources);
-    for (project.threads.items) |*thread| count += try writeBackgroundWorkspaceConflicts(s, thread, request_owner, request_resources);
-    for (project.archived_threads.items) |*thread| count += try writeBackgroundWorkspaceConflicts(s, thread, request_owner, request_resources);
+    for (project.threads.items) |*thread| count += try writeBackgroundWorkspaceConflicts(s, project, thread, request_owner, request_resources);
+    for (project.archived_threads.items) |*thread| count += try writeBackgroundWorkspaceConflicts(s, project, thread, request_owner, request_resources);
 
     for (project.workspace_leases.items) |*lease| {
         if (std.mem.eql(u8, request_owner, lease.owner)) continue;
@@ -3684,7 +3739,7 @@ fn writeTerminalWorkspaceConflict(
     if (std.mem.eql(u8, request_owner, session_id)) return 0;
     var label_buffer: [96]u8 = undefined;
     const command = dock.activeForegroundProcessName(&label_buffer) orelse dock.activeProcessLabel(&label_buffer);
-    const resource = conflictingWorkspaceResource(request_resources, &.{}, command) orelse return 0;
+    const resource = conflictingWorkspaceResource(request_resources, &.{}, command, dock.cwd orelse project.path) orelse return 0;
     try writeWorkspaceConflict(s, .{
         .kind = "process",
         .source = "terminal",
@@ -3704,15 +3759,18 @@ fn writeTerminalWorkspaceConflict(
 
 fn writeBackgroundWorkspaceConflicts(
     s: *std.json.Stringify,
+    project: *const app_state.Project,
     thread: *const app_state.ChatThread,
     request_owner: []const u8,
     request_resources: []const []const u8,
 ) !usize {
-    if (std.mem.eql(u8, request_owner, thread.local_thread_id)) return 0;
+    if (!threadRunsLocally(thread)) return 0;
+    if (ownerMatchesThread(request_owner, thread.local_thread_id)) return 0;
     var count: usize = 0;
     for (thread.background_tasks.items, 0..) |task, task_index| {
         if (task.status != .running) continue;
-        const resource = conflictingWorkspaceResource(request_resources, &.{}, task.command) orelse continue;
+        const task_cwd = task.cwd orelse thread.cwd orelse project.path;
+        const resource = conflictingWorkspaceResource(request_resources, &.{}, task.command, task_cwd) orelse continue;
         var id_buffer: [256]u8 = undefined;
         const process_id = if (task.task_id) |task_id|
             std.fmt.bufPrint(&id_buffer, "task:{s}", .{task_id}) catch task_id
@@ -3740,10 +3798,17 @@ fn managedProcessStatusActive(status: app_state.ManagedProcessStatus) bool {
     return status == .starting or status == .running or status == .stopping or status == .restarting;
 }
 
-fn conflictingWorkspaceResource(request: []const []const u8, explicit: anytype, command: []const u8) ?[]const u8 {
-    if (firstWorkspaceResourceOverlap(request, explicit)) |resource| return resource;
+fn conflictingWorkspaceResource(request: []const []const u8, explicit: anytype, command: []const u8, cwd: ?[]const u8) ?[]const u8 {
+    var build_buf: [app_state.BUILD_RESOURCE_MAX_LEN]u8 = undefined;
+    for (explicit) |right_resource| {
+        const scoped = app_state.scopeWorkspaceResource(&build_buf, right_resource, command, cwd);
+        for (request) |left_resource| {
+            if (std.mem.eql(u8, left_resource, scoped)) return left_resource;
+        }
+    }
     const inferred = app_state.inferredWorkspaceResource(command) orelse return null;
-    for (request) |resource| if (std.mem.eql(u8, resource, inferred)) return resource;
+    const scoped_inferred = app_state.scopeWorkspaceResource(&build_buf, inferred, command, cwd);
+    for (request) |resource| if (std.mem.eql(u8, resource, scoped_inferred)) return resource;
     return null;
 }
 
@@ -3763,7 +3828,8 @@ fn workspaceProcessConflictCount(state: *app_state.AppState, project_index: usiz
     for (project.managed_processes.items) |*process| {
         if (!managedProcessStatusActive(process.status)) continue;
         const command = if (process.command.len > 0) process.command else process.name;
-        if (conflictingWorkspaceResource(resources, process.resources.items, command) == null) continue;
+        const process_cwd = if (process.cwd.len > 0) process.cwd else project.path;
+        if (conflictingWorkspaceResource(resources, process.resources.items, command, process_cwd) == null) continue;
         const session_id = if (process.dock_id) |dock_id|
             if (state.projectTerminalDock(project_index, dock_id)) |dock| dock.activeSessionId() else null
         else
@@ -3773,29 +3839,31 @@ fn workspaceProcessConflictCount(state: *app_state.AppState, project_index: usiz
     }
     for (project.terminal_docks.items) |*entry| {
         if (managedProcessUsesDock(project, entry.id)) continue;
-        count += terminalWorkspaceConflictCount(&entry.dock, owner, resources);
+        count += terminalWorkspaceConflictCount(project, &entry.dock, owner, resources);
     }
-    count += terminalWorkspaceConflictCount(&project.terminal_dock, owner, resources);
-    for (project.threads.items) |*thread| count += backgroundWorkspaceConflictCount(thread, owner, resources);
-    for (project.archived_threads.items) |*thread| count += backgroundWorkspaceConflictCount(thread, owner, resources);
+    count += terminalWorkspaceConflictCount(project, &project.terminal_dock, owner, resources);
+    for (project.threads.items) |*thread| count += backgroundWorkspaceConflictCount(project, thread, owner, resources);
+    for (project.archived_threads.items) |*thread| count += backgroundWorkspaceConflictCount(project, thread, owner, resources);
     return count;
 }
 
-fn terminalWorkspaceConflictCount(dock: anytype, owner: []const u8, resources: []const []const u8) usize {
+fn terminalWorkspaceConflictCount(project: *const app_state.Project, dock: anytype, owner: []const u8, resources: []const []const u8) usize {
     const snapshot = dock.activeRuntimeProcessSnapshot() orelse return 0;
     if (!snapshot.running) return 0;
     const session_id = dock.activeSessionId() orelse return 0;
     if (std.mem.eql(u8, owner, session_id)) return 0;
     var label_buffer: [96]u8 = undefined;
     const command = dock.activeForegroundProcessName(&label_buffer) orelse dock.activeProcessLabel(&label_buffer);
-    return if (conflictingWorkspaceResource(resources, &.{}, command) != null) 1 else 0;
+    return if (conflictingWorkspaceResource(resources, &.{}, command, dock.cwd orelse project.path) != null) 1 else 0;
 }
 
-fn backgroundWorkspaceConflictCount(thread: *const app_state.ChatThread, owner: []const u8, resources: []const []const u8) usize {
-    if (std.mem.eql(u8, owner, thread.local_thread_id)) return 0;
+fn backgroundWorkspaceConflictCount(project: *const app_state.Project, thread: *const app_state.ChatThread, owner: []const u8, resources: []const []const u8) usize {
+    if (!threadRunsLocally(thread)) return 0;
+    if (ownerMatchesThread(owner, thread.local_thread_id)) return 0;
     var count: usize = 0;
     for (thread.background_tasks.items) |task| {
-        if (task.status == .running and conflictingWorkspaceResource(resources, &.{}, task.command) != null) count += 1;
+        const task_cwd = task.cwd orelse thread.cwd orelse project.path;
+        if (task.status == .running and conflictingWorkspaceResource(resources, &.{}, task.command, task_cwd) != null) count += 1;
     }
     return count;
 }
@@ -3810,19 +3878,20 @@ fn notifyForcedWorkspaceConflictOwners(
     if (project_index >= state.project_controller.projects.items.len) return;
     const project = &state.project_controller.projects.items[project_index];
     for (project.terminal_docks.items) |*entry| {
-        notifyForcedWorkspaceDockOwner(state, &entry.dock, request_owner, command, resources);
+        notifyForcedWorkspaceDockOwner(state, project, &entry.dock, request_owner, command, resources);
     }
-    notifyForcedWorkspaceDockOwner(state, &project.terminal_dock, request_owner, command, resources);
+    notifyForcedWorkspaceDockOwner(state, project, &project.terminal_dock, request_owner, command, resources);
 }
 
 fn notifyForcedWorkspaceDockOwner(
     state: *app_state.AppState,
+    project: *const app_state.Project,
     dock: anytype,
     request_owner: []const u8,
     command: []const u8,
     resources: []const []const u8,
 ) void {
-    if (terminalWorkspaceConflictCount(dock, request_owner, resources) == 0) return;
+    if (terminalWorkspaceConflictCount(project, dock, request_owner, resources) == 0) return;
     const session_id = dock.activeSessionId() orelse return;
     if (state.surfaceBySessionIdConst(session_id) == null) return;
     _ = state.updateSurface(.{
@@ -3955,7 +4024,12 @@ fn writeManagedProcess(s: *std.json.Stringify, state: *app_state.AppState, proje
     try s.objectField("classification");
     try s.write(@tagName(app_state.classifyWorkspaceCommand(if (process.command.len > 0) process.command else process.name)));
     try s.objectField("resources");
-    try writeWorkspaceResources(s, process.resources.items, if (process.command.len > 0) process.command else process.name);
+    try writeWorkspaceResources(
+        s,
+        process.resources.items,
+        if (process.command.len > 0) process.command else process.name,
+        if (process.cwd.len > 0) process.cwd else project.path,
+    );
     try s.objectField("owner");
     try s.beginObject();
     try s.objectField("id");
@@ -5005,4 +5079,145 @@ test "surface receipt proof is current while superseded delivery is inert" {
     try std.testing.expectError(error.SessionDaemonUnavailable, notificationClearResponse(allocator, .{ .integer = 97 }, &state, raw_clear_params.value));
     try std.testing.expectEqual(@as(u64, 4), try store.storeRevision());
     try std.testing.expectEqual(app_state.SurfaceStatus.working, state.surfaceBySessionIdConst("live-proof-session").?.status);
+}
+
+test "workspace build conflicts ignore remote-host threads and allow different local commands in parallel" {
+    const allocator = std.testing.allocator;
+    var state: app_state.AppState = undefined;
+    state.allocator = allocator;
+    state.project_controller.projects = .empty;
+    state.project_controller.selected_index = 0;
+    defer {
+        for (state.project_controller.projects.items) |*project| project.deinit(allocator);
+        state.project_controller.projects.deinit(allocator);
+    }
+
+    var project = try app_state.Project.init(allocator, "ws-parallel", "Workspace", "/tmp/verde_workspace", 0);
+    // Thread 0: remote host (Richetech) running `mise run dev-build` in `/tmp/verde_workspace/verde`.
+    _ = try project.threads.items[0].selectRuntimeRoute(allocator, .{
+        .profile_id = "richetech",
+        .repository_id = "primary",
+    });
+    try project.threads.items[0].background_tasks.append(allocator, .{
+        .command = try allocator.dupeSentinel(u8, "mise run dev-build", 0),
+        .cwd = try allocator.dupeSentinel(u8, "/tmp/verde_workspace/verde", 0),
+        .status = .running,
+        .started_at_ms = 1_000,
+        .updated_at_ms = 1_000,
+    });
+
+    // Thread 1: local host (Lightning) running `zig build test -Dtest-filter=sidebar` in `/tmp/verde_workspace/verde`.
+    const local_idx = try project.addThread(allocator);
+    const local_thread_id = try allocator.dupe(u8, project.threads.items[local_idx].local_thread_id);
+    defer allocator.free(local_thread_id);
+    try project.threads.items[local_idx].background_tasks.append(allocator, .{
+        .command = try allocator.dupeSentinel(u8, "zig build test -Dtest-filter=sidebar", 0),
+        .cwd = try allocator.dupeSentinel(u8, "/tmp/verde_workspace/verde", 0),
+        .status = .running,
+        .started_at_ms = 1_000,
+        .updated_at_ms = 1_000,
+    });
+
+    state.project_controller.projects.append(allocator, project) catch |err| {
+        project.deinit(allocator);
+        return err;
+    };
+
+    // 1. Local `mise run dev-build` must NOT be blocked by either the remote Richetech
+    //    `mise run dev-build` or the local `zig build test -Dtest-filter=sidebar`.
+    {
+        var params = try std.json.parseFromSlice(std.json.Value, allocator,
+            \\{"workspace":"ws-parallel","command":"mise run dev-build","cwd":"/tmp/verde_workspace/verde","owner":"local-agent-a"}
+        , .{});
+        defer params.deinit();
+        const resp = try workspaceCheckCommandResponse(allocator, .{ .integer = 1 }, &state, params.value, false);
+        defer allocator.free(resp);
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp, .{});
+        defer parsed.deinit();
+        const result = parsed.value.object.get("result").?.object;
+        try std.testing.expect(result.get("allowed").?.bool);
+        try std.testing.expectEqual(@as(i64, 0), result.get("conflict_count").?.integer);
+    }
+
+    // 2. Exact same local command in the same directory DOES conflict for another owner.
+    {
+        var params = try std.json.parseFromSlice(std.json.Value, allocator,
+            \\{"workspace":"ws-parallel","command":"zig build  test -Dtest-filter=sidebar","cwd":"/tmp/verde_workspace/verde/","owner":"local-agent-b"}
+        , .{});
+        defer params.deinit();
+        const resp = try workspaceCheckCommandResponse(allocator, .{ .integer = 2 }, &state, params.value, false);
+        defer allocator.free(resp);
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp, .{});
+        defer parsed.deinit();
+        const result = parsed.value.object.get("result").?.object;
+        try std.testing.expect(!result.get("allowed").?.bool);
+        try std.testing.expectEqual(@as(i64, 1), result.get("conflict_count").?.integer);
+    }
+
+    // 3. Same command in a different directory (`cloud` vs `verde`) does NOT conflict.
+    {
+        var params = try std.json.parseFromSlice(std.json.Value, allocator,
+            \\{"workspace":"ws-parallel","command":"zig build test -Dtest-filter=sidebar","cwd":"/tmp/verde_workspace/cloud","owner":"local-agent-b"}
+        , .{});
+        defer params.deinit();
+        const resp = try workspaceCheckCommandResponse(allocator, .{ .integer = 3 }, &state, params.value, false);
+        defer allocator.free(resp);
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp, .{});
+        defer parsed.deinit();
+        const result = parsed.value.object.get("result").?.object;
+        try std.testing.expect(result.get("allowed").?.bool);
+        try std.testing.expectEqual(@as(i64, 0), result.get("conflict_count").?.integer);
+    }
+
+    // 4. A thread's own `verde lease run --owner <thread_id>` owner does not conflict with its own thread.
+    {
+        const own_json = try std.fmt.allocPrint(
+            allocator,
+            "{{\"workspace\":\"ws-parallel\",\"command\":\"zig build test -Dtest-filter=sidebar\",\"cwd\":\"/tmp/verde_workspace/verde\",\"owner\":\"{s}#lease-run:1-2\"}}",
+            .{local_thread_id},
+        );
+        defer allocator.free(own_json);
+        var params = try std.json.parseFromSlice(std.json.Value, allocator, own_json, .{});
+        defer params.deinit();
+        const resp = try workspaceCheckCommandResponse(allocator, .{ .integer = 4 }, &state, params.value, false);
+        defer allocator.free(resp);
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp, .{});
+        defer parsed.deinit();
+        const result = parsed.value.object.get("result").?.object;
+        try std.testing.expect(result.get("allowed").?.bool);
+    }
+
+    // 5. Two different build commands acquire leases concurrently even with explicit `resources: ["build"]`;
+    //    the exact same command conflicts.
+    {
+        var params_a = try std.json.parseFromSlice(std.json.Value, allocator,
+            \\{"workspace":"ws-parallel","command":"mise run dev-build","cwd":"/tmp/verde_workspace/verde","resources":["build"],"owner":"agent-a"}
+        , .{});
+        defer params_a.deinit();
+        const resp_a = try workspaceAcquireLeaseResponse(allocator, .{ .integer = 5 }, &state, params_a.value);
+        defer allocator.free(resp_a);
+        var parsed_a = try std.json.parseFromSlice(std.json.Value, allocator, resp_a, .{});
+        defer parsed_a.deinit();
+        try std.testing.expect(parsed_a.value.object.get("result").?.object.get("acquired").?.bool);
+
+        var params_b = try std.json.parseFromSlice(std.json.Value, allocator,
+            \\{"workspace":"ws-parallel","command":"zig build daemon-test","cwd":"/tmp/verde_workspace/verde","resources":["build"],"owner":"agent-b"}
+        , .{});
+        defer params_b.deinit();
+        const resp_b = try workspaceAcquireLeaseResponse(allocator, .{ .integer = 6 }, &state, params_b.value);
+        defer allocator.free(resp_b);
+        var parsed_b = try std.json.parseFromSlice(std.json.Value, allocator, resp_b, .{});
+        defer parsed_b.deinit();
+        try std.testing.expect(parsed_b.value.object.get("result").?.object.get("acquired").?.bool);
+
+        var params_dup = try std.json.parseFromSlice(std.json.Value, allocator,
+            \\{"workspace":"ws-parallel","command":"mise run dev-build","cwd":"/tmp/verde_workspace/verde","resources":["build"],"owner":"agent-c"}
+        , .{});
+        defer params_dup.deinit();
+        const resp_dup = try workspaceAcquireLeaseResponse(allocator, .{ .integer = 7 }, &state, params_dup.value);
+        defer allocator.free(resp_dup);
+        var parsed_dup = try std.json.parseFromSlice(std.json.Value, allocator, resp_dup, .{});
+        defer parsed_dup.deinit();
+        try std.testing.expect(!parsed_dup.value.object.get("result").?.object.get("acquired").?.bool);
+    }
 }

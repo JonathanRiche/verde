@@ -42,20 +42,26 @@ const RUNS_DIR = "lease-runs";
 pub const usage =
     \\Usage: verde lease run [options] -- <command> [args...]
     \\
-    \\Runs a command that needs an exclusive workspace resource (build, deps,
-    \\db, browser, port:<n>). It waits in line for the resource, holds the lease
-    \\only while the command runs, and releases it when the command exits.
-    \\If an identical command is already running (or just succeeded) and no
-    \\source file changed since it started, it shows that run's output and
-    \\exit status instead of running again. If files changed, it lists them
-    \\and runs again once the other run is done.
+    \\Runs a command under a local workspace lease. Build and test commands are
+    \\scoped to the exact command and working directory, so different build/test
+    \\commands (and work on other connected devices) run in parallel without
+    \\blocking each other. Other exclusive resources (deps, db, browser,
+    \\port:<n>) serialize by resource name.
+    \\
+    \\It waits in line only for a conflicting resource, holds the lease only
+    \\while the command runs, and releases it when the command exits. If an
+    \\identical command is already running (or just succeeded) and no source
+    \\file changed since it started, it shows that run's output and exit status
+    \\instead of running again. If files changed, it lists them and runs again
+    \\once the other run is done.
     \\
     \\Options:
     \\  --resource <name>     Resource to lease (repeatable). Default: inferred
-    \\                        from the command (build/test -> build, installs -> deps).
+    \\                        from the command (build/test -> command-scoped build,
+    \\                        installs -> deps).
     \\  --workspace <id|path> Verde workspace. Default: $VERDE_WORKSPACE_ID or cwd.
     \\  --owner <id>          Your Verde thread id. Shown to other agents, and your
-    \\                        chat's sidebar row reads "Waiting · build" / "Building".
+    \\                        chat's sidebar row reads "Queued · build" / "Building".
     \\                        Default: $VERDE_MCP_OWNER or $VERDE_SESSION_ID.
     \\  --no-reuse            Always run, even when an identical run can be reused.
     \\  --wait-timeout <sec>  Give up (exit 124) if the resource stays busy this long.
@@ -539,12 +545,14 @@ fn acquire(
     workspace_id: []const u8,
     owner: []const u8,
     command: []const u8,
+    cwd: []const u8,
     resources: []const []const u8,
     now_ms: i64,
 ) !Acquire {
     if (live.call(arena, "workspace.checkCommand", .{
         .workspace = workspace_id,
         .command = command,
+        .cwd = cwd,
         .resources = resources,
         .owner = owner,
     })) |check| if (resultObject(check)) |result| {
@@ -555,6 +563,7 @@ fn acquire(
         .workspace = .{ .workspace_id = workspace_id },
         .owner = owner,
         .command = command,
+        .cwd = cwd,
         .resources = resources,
         .ttl_ms = LEASE_TTL_MS,
     }) orelse return .{ .busy = "the Verde session daemon is not answering" };
@@ -567,6 +576,13 @@ fn acquire(
     const result = response.object.get("result") orelse return .{ .failed = "lease.acquire returned no result" };
     if (result != .object) return .{ .failed = "lease.acquire returned an invalid result" };
     return .{ .acquired = stringField(result, "lease_id") orelse return .{ .failed = "lease.acquire returned no lease_id" } };
+}
+
+fn displayResource(resource: []const u8) []const u8 {
+    return if (std.mem.eql(u8, resource, "build") or std.mem.startsWith(u8, resource, "build:"))
+        "build"
+    else
+        resource;
 }
 
 fn isWrapperOrWaitLoop(command: []const u8) bool {
@@ -666,6 +682,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, out: output.Output, rest: [
         const check = live.call(arena, "workspace.checkCommand", .{
             .workspace = workspace,
             .command = command,
+            .cwd = cwd,
             .resources = options.resources.items,
             .owner = owner,
         }) orelse {
@@ -731,7 +748,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, out: output.Output, rest: [
 
         if (options.wait_timeout_ms) |limit| {
             if (now_ms - queued_ms > limit) {
-                try out.stderr("verde lease: gave up after {d}s waiting for {s}.\n", .{ @divTrunc(limit, 1000), resources[0] });
+                try out.stderr("verde lease: gave up after {d}s waiting for {s}.\n", .{ @divTrunc(limit, 1000), displayResource(resources[0]) });
                 return 124;
             }
         }
@@ -775,7 +792,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, out: output.Output, rest: [
             },
         }
 
-        const lease_id = switch (try acquire(tick, &live, workspace_id, owner, command, resources, now_ms)) {
+        const lease_id = switch (try acquire(tick, &live, workspace_id, owner, command, cwd, resources, now_ms)) {
             .acquired => |id| try arena.dupe(u8, id),
             .busy => |holders| {
                 try reporter.busy(holders);
@@ -870,7 +887,7 @@ fn runLeased(
     me.lease_id = lease_id;
     try runs.write(allocator, io, me.*);
     if (waited_ms >= 2_000) {
-        try out.stderr("verde lease: got {s} after waiting {d}s; running `{s}`.\n", .{ me.resources[0], @divTrunc(waited_ms, 1000), me.command });
+        try out.stderr("verde lease: got {s} after waiting {d}s; running `{s}`.\n", .{ displayResource(me.resources[0]), @divTrunc(waited_ms, 1000), me.command });
     }
 
     const log_path = try runs.logPathAlloc(allocator, me.run_id);
@@ -912,7 +929,7 @@ fn runLeased(
                 var renew_arena: std.heap.ArenaAllocator = .init(allocator);
                 defer renew_arena.deinit();
                 if (!live.renew(renew_arena.allocator(), me.workspace_id, me.owner, lease_id)) {
-                    out.stderr("verde lease: could not renew the {s} lease; it may lapse before the command ends.\n", .{me.resources[0]}) catch {};
+                    out.stderr("verde lease: could not renew the {s} lease; it may lapse before the command ends.\n", .{displayResource(me.resources[0])}) catch {};
                 }
                 last_renew_ms = now_ms;
             }
@@ -1176,4 +1193,35 @@ test "lease run serves oldest live shared-resource waiter without starving or cy
     newest.queued_ms = oldest.queued_ms;
     try std.testing.expectEqual(Decision{ .queued_behind = 0 }, decide(newest, &.{oldest}, now, false, &stale));
     try std.testing.expectEqual(Decision.acquire, decide(oldest, &.{newest}, now, false, &stale));
+}
+
+test "lease run lets different command-scoped build commands acquire in parallel" {
+    const now: i64 = 40_000;
+    const pid = platform_runtime.processId();
+    const dev_build: Record = .{
+        .run_id = "a",
+        .pid = pid,
+        .workspace_id = "ws",
+        .command = "mise run dev-build",
+        .cwd = "/repo/verde",
+        .resources = &.{"build:1111111111111111"},
+        .state = .waiting,
+        .queued_ms = 1,
+        .heartbeat_ms = now,
+    };
+    const unit_test: Record = .{
+        .run_id = "b",
+        .pid = pid,
+        .workspace_id = "ws",
+        .command = "zig build test -Dtest-filter=sidebar",
+        .cwd = "/repo/verde",
+        .resources = &.{"build:2222222222222222"},
+        .state = .waiting,
+        .queued_ms = 2,
+        .heartbeat_ms = now,
+    };
+    var stale: ?usize = null;
+    try std.testing.expectEqual(Decision.acquire, decide(unit_test, &.{dev_build}, now, true, &stale));
+    try std.testing.expectEqualStrings("build", displayResource("build:1111111111111111"));
+    try std.testing.expectEqualStrings("deps", displayResource("deps"));
 }

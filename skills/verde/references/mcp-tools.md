@@ -47,9 +47,9 @@ index, path, or `current`. Prefer stable ids.
 
 | Tool | Parameters | Notes |
 | --- | --- | --- |
-| `list_processes` (RO) | `workspace` | Configured processes, terminal commands, agent turns, background tasks, active leases. |
-| `check_command` (RO) | **`command`**, `resources`, `owner`, `workspace` | Classifies a command and reports conflicts before you start it. |
-| `acquire_lease` | **`command`**, `resources`, `owner`, `ttl_ms` (default 120000, max 1 h), `force`, `workspace` | Call again to renew. Never set `force` without the user's say-so. |
+| `list_processes` (RO) | `workspace` | Configured processes, terminal commands, agent turns, background tasks (with `runtime_profile` / `remote`), active leases. |
+| `check_command` (RO) | **`command`**, `cwd`, `resources`, `owner`, `workspace` | Classifies a command and reports local conflicts before you start it. `build` is scoped to the exact command and `cwd`; remote-host work never conflicts. |
+| `acquire_lease` | **`command`**, `cwd`, `resources`, `owner`, `ttl_ms` (default 120000, max 1 h), `force`, `workspace` | Call again to renew. Bare `build` is scoped to the exact command and `cwd`. Never set `force` without the user's say-so. |
 | `release_lease` | `lease_id`, `owner`, `workspace` | Omitting `lease_id` releases all of the owner's leases. |
 | `wait_for_process` (RO) | **`process_id`**, `timeout_ms` (default 300000, max 900000), `workspace` | `completed` is not success; read status and exit fields. |
 | `start_process` / `restart_process` / `stop_process` | **`name`**, `workspace` | `verde.toml` processes; start and restart keep focus. Stop and restart are destructive. |

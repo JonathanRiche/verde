@@ -52,15 +52,20 @@ pub fn forThread(pref_path: []const u8, thread_id: []const u8) ?Status {
     return found;
 }
 
+fn isBuildResource(resource: []const u8) bool {
+    return std.mem.eql(u8, resource, "build") or std.mem.startsWith(u8, resource, "build:");
+}
+
 /// Sidebar label: "Queued · build" while waiting on a lease, "Building" (or
 /// "Running deps") while the leased command runs.
 pub fn label(buf: []u8, status: Status) []const u8 {
+    const display = if (isBuildResource(status.resource)) "build" else status.resource;
     return switch (status.phase) {
-        .waiting => std.fmt.bufPrint(buf, "Queued · {s}", .{status.resource}) catch "Queued",
-        .running => if (std.mem.eql(u8, status.resource, "build"))
+        .waiting => std.fmt.bufPrint(buf, "Queued · {s}", .{display}) catch "Queued",
+        .running => if (isBuildResource(status.resource))
             "Building"
         else
-            std.fmt.bufPrint(buf, "Running {s}", .{status.resource}) catch "Running",
+            std.fmt.bufPrint(buf, "Running {s}", .{display}) catch "Running",
     };
 }
 

@@ -4895,6 +4895,11 @@ pub const TERMINAL_PROCESS_EXIT_GRACE_MS = project_state.TERMINAL_PROCESS_EXIT_G
 pub const CommandClass = workspace_controller.CommandClass;
 pub const classifyWorkspaceCommand = workspace_controller.classifyWorkspaceCommand;
 pub const inferredWorkspaceResource = workspace_controller.inferredWorkspaceResource;
+pub const BUILD_RESOURCE_PREFIX = workspace_controller.BUILD_RESOURCE_PREFIX;
+pub const BUILD_RESOURCE_MAX_LEN = workspace_controller.BUILD_RESOURCE_MAX_LEN;
+pub const isBuildResource = workspace_controller.isBuildResource;
+pub const buildCommandResource = workspace_controller.buildCommandResource;
+pub const scopeWorkspaceResource = workspace_controller.scopeWorkspaceResource;
 pub const workspaceResourcesOverlap = workspace_controller.workspaceResourcesOverlap;
 const appendOwnedString = workspace_controller.appendOwnedString;
 

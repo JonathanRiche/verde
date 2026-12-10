@@ -5392,7 +5392,7 @@ fn mcpDefaultWorkspace(workspace_id: ?[]const u8, workspace_path: ?[]const u8, c
     return workspace_id orelse workspace_path orelse cwd;
 }
 
-const MCP_INSTRUCTIONS = "Use explicit workspace and stable process/session ids when available. Read-only list, inspect, status, check, read, and tail tools are safe to call without confirmation. Run exclusive builds, dependency installs, and migrations as `verde lease run --owner <your Verde thread id> -- <command>` in your shell (as a background task if it may wait): it queues for the resource, reuses an identical in-flight or just-finished run when sources are unchanged, says which files changed when they are not, and releases when the command exits. Use acquire_lease only for shared work that is not one command (browser automation, a dev server) and release it when finished. Never wait for a lease with sleep or polling loops. Preserve the user's desktop focus. Browser tools operate on the addressed workspace without selecting its tab; never switch tabs or focus panes to inspect, interact with, or capture a browser page.";
+const MCP_INSTRUCTIONS = "Use explicit workspace and stable process/session ids when available. Read-only list, inspect, status, check, read, and tail tools are safe to call without confirmation. Run builds, dependency installs, and migrations as `verde lease run --owner <your Verde thread id> -- <command>` in your shell (as a background task if it may wait): build/test leases are scoped to the exact command and working directory on this machine, so different build/test commands and work on other connected devices run in parallel while identical runs reuse output on unchanged sources (or queue behind the matching run when files changed) and release on exit. Use acquire_lease only for shared work that is not one command (browser automation, a dev server) and release it when finished. Never wait for a lease with sleep or polling loops. Preserve the user's desktop focus. Browser tools operate on the addressed workspace without selecting its tab; never switch tabs or focus panes to inspect, interact with, or capture a browser page.";
 
 fn mcpInitialize(
     allocator: std.mem.Allocator,
@@ -5515,7 +5515,7 @@ fn mcpToolsList(allocator: std.mem.Allocator, out: output.Output, id_value: std.
     try writeMcpTypedTool(&s, "report_chat_blocked", "Report a concrete blocker, then yield. Delegated chats notify their orchestrating parent; top-level chats notify the user. A follow-up chat turn resumes work. When blocked only by a busy shared resource (a held lease or a conflicting build/process), pass waiting_for_resources and Verde starts a follow-up turn in this chat once they are free. Use your current Verde turn_id.", &.{
         .{ .name = "turn_id", .type_name = "string", .description = "Your current Verde turn id.", .required = true },
         .{ .name = "reason", .type_name = "string", .description = "What input or dependency is needed to continue.", .required = true },
-        .{ .name = "waiting_for_resources", .type_name = "array", .items_type_name = "string", .description = "Optional workspace resources (build, deps, db, browser, port:<n>) whose release should resume this chat automatically." },
+        .{ .name = "waiting_for_resources", .type_name = "array", .items_type_name = "string", .description = "Optional workspace resources returned by check_command or acquire_lease (such as build:<hash>, deps, db, browser, port:<n>) whose release should resume this chat automatically." },
     });
     try writeMcpTypedTool(&s, "list_linked_chats", "List chats delegated by a parent conversation and their current status.", &CHAT_LINKS_MCP_INPUTS);
     try writeMcpTypedTool(&s, "clear_linked_chats", "Unlink a specific linked chat (link_id from list_linked_chats), or every finished link when link_id is omitted: it leaves the panel and stops notifying the parent. Does not cancel work or delete the chat; delegating to it again relinks it.", &CHAT_LINKS_MCP_INPUTS);
@@ -5553,15 +5553,17 @@ fn mcpToolsList(allocator: std.mem.Allocator, out: output.Output, id_value: std.
     try writeMcpTypedTool(&s, "runtime_pair_status", "Pairing progress for a profile from pair_runtime: exchanging, awaiting_confirmation (the user must click Trust and pair), paired, failed, or unknown_profile.", &.{
         .{ .name = "profile_id", .type_name = "string", .description = "profile_id returned by pair_runtime.", .required = true },
     });
-    try writeMcpTypedTool(&s, "check_command", "Classify a command and return structured conflicts before starting it.", &.{
+    try writeMcpTypedTool(&s, "check_command", "Classify a command and return structured local conflicts before starting it. Build/test leases are scoped to the exact command and working directory on this machine; different build/test commands and work on other connected devices do not conflict.", &.{
         .{ .name = "command", .type_name = "string", .description = "Command that may be started.", .required = true },
-        .{ .name = "resources", .type_name = "array", .items_type_name = "string", .description = "Optional explicit workspace resources, such as build, deps, db, or port:3000." },
+        .{ .name = "cwd", .type_name = "string", .description = "Optional working directory where the command will run; defaults to the workspace root." },
+        .{ .name = "resources", .type_name = "array", .items_type_name = "string", .description = "Optional explicit workspace resources, such as build, deps, db, or port:3000. Bare `build` is scoped to the exact command and cwd." },
         .{ .name = "owner", .type_name = "string", .description = "Your Verde thread id from <verde_orchestration>; pass it, because chats using the same provider otherwise share one owner. Defaults to VERDE_SESSION_ID." },
         .{ .name = "workspace", .type_name = "string", .description = "Optional workspace id, index, path, or current." },
     });
-    try writeMcpTypedTool(&s, "acquire_lease", "Acquire or renew an expiring workspace resource lease for shared work that is not a single command, such as browser automation or a dev server. For builds, installs, and migrations run `verde lease run -- <command>` in your shell instead; it waits in line, reuses an identical run on unchanged sources, and releases on exit. Conflicts are rejected unless force is true; on a conflict do not sleep or poll: use `verde lease run`, or call report_chat_blocked with waiting_for_resources and yield.", &.{
+    try writeMcpTypedTool(&s, "acquire_lease", "Acquire or renew an expiring local workspace resource lease for shared work that is not a single command, such as browser automation or a dev server. Build/test leases are scoped to the exact command and working directory so different build/test commands and work on other devices run in parallel. For builds, installs, and migrations run `verde lease run -- <command>` in your shell instead; it waits in line only for matching commands or shared resources, reuses an identical run on unchanged sources, and releases on exit. Conflicts are rejected unless force is true; on a conflict do not sleep or poll: use `verde lease run`, or call report_chat_blocked with waiting_for_resources and yield.", &.{
         .{ .name = "command", .type_name = "string", .description = "Command the lease protects.", .required = true },
-        .{ .name = "resources", .type_name = "array", .items_type_name = "string", .description = "Optional explicit workspace resources. Classified commands infer a conventional resource." },
+        .{ .name = "cwd", .type_name = "string", .description = "Optional working directory for command-scoped build leases; defaults to the workspace root." },
+        .{ .name = "resources", .type_name = "array", .items_type_name = "string", .description = "Optional explicit workspace resources. Classified commands infer a conventional resource, with `build` scoped to the exact command and cwd." },
         .{ .name = "owner", .type_name = "string", .description = "Your Verde thread id from <verde_orchestration>; pass it, because chats using the same provider otherwise share one owner. Defaults to VERDE_SESSION_ID." },
         .{ .name = "ttl_ms", .type_name = "integer", .description = "Lease lifetime in milliseconds; defaults to 120000 and is capped at one hour. Keep it short and renew while working; others wait for it." },
         .{ .name = "force", .type_name = "boolean", .description = "Run anyway despite conflicts and notify affected terminal agents." },
@@ -7275,6 +7277,7 @@ fn mcpToolsCall(
             break :blk sendLiveRequestAlloc(allocator, io, "workspace.checkCommand", .{
                 .workspace = workspace,
                 .command = command,
+                .cwd = mcpArgString(arguments, "cwd"),
                 .resources = resources,
                 .owner = coordination_owner,
             }, 1);
@@ -7285,6 +7288,7 @@ fn mcpToolsCall(
             break :blk sendLiveRequestAlloc(allocator, io, "workspace.acquireLease", .{
                 .workspace = workspace,
                 .command = command,
+                .cwd = mcpArgString(arguments, "cwd"),
                 .resources = resources,
                 .owner = owner,
                 .ttl_ms = mcpArgU32(arguments, "ttl_ms"),

@@ -34,10 +34,12 @@ verde lease run [--resource build|deps|db|browser|port:<n>]... [--workspace <id|
   [--owner <thread-id>] [--no-reuse] [--wait-timeout <sec>] -- <command> [args...]
 ```
 
-Waits in line, reuses an identical run on unchanged sources, releases on exit,
-and exits with the command's status (`124` if `--wait-timeout` expires). Read
-the `verde lease:` lines. Run it in the background when your shell timeout is
-short.
+Build/test leases are scoped to the exact command and working directory on this
+machine, so different build/test commands and work on other connected devices
+run in parallel. Waits in line only for a matching command or exclusive
+resource, reuses an identical run on unchanged sources, releases on exit, and
+exits with the command's status (`124` if `--wait-timeout` expires). Read the
+`verde lease:` lines. Run it in the background when your shell timeout is short.
 
 ## Chats
 

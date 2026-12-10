@@ -143,6 +143,11 @@ const TerminalProcessFinish = project_state.TerminalProcessFinish;
 pub const CommandClass = process_registry.CommandClass;
 pub const classifyWorkspaceCommand = process_registry.classifyWorkspaceCommand;
 pub const inferredWorkspaceResource = process_registry.inferredWorkspaceResource;
+pub const BUILD_RESOURCE_PREFIX = process_registry.BUILD_RESOURCE_PREFIX;
+pub const BUILD_RESOURCE_MAX_LEN = process_registry.BUILD_RESOURCE_MAX_LEN;
+pub const isBuildResource = process_registry.isBuildResource;
+pub const buildCommandResource = process_registry.buildCommandResource;
+pub const scopeWorkspaceResource = process_registry.scopeWorkspaceResource;
 pub const workspaceResourcesOverlap = process_registry.workspaceResourcesOverlap;
 pub const appendOwnedString = process_registry.appendOwnedString;
 

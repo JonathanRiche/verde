@@ -471,13 +471,19 @@ pub const CommandClass = enum {
     dev_server,
 };
 
+pub const BUILD_RESOURCE_PREFIX: []const u8 = "build:";
+pub const BUILD_RESOURCE_MAX_LEN: usize = BUILD_RESOURCE_PREFIX.len + 16;
+
 /// Conservatively classifies commands whose shared output is well-known.
 /// Unknown commands remain concurrent unless callers declare resources.
 pub fn classifyWorkspaceCommand(command: []const u8) CommandClass {
     // `verde lease run` (often `$V lease run` in a script) holds its own lease
-    // only while its command runs, and `pgrep` wait loops build nothing.
-    // Counting either as a build made waiting scripts block each other.
-    if (isLeaseRunCommand(command) or commandHasAnyToken(command, &.{"pgrep"})) return .other;
+    // only while its command runs, `pgrep` wait loops build nothing, and
+    // remote shells (`ssh`/`mosh`) execute on another host. Counting any of
+    // them as a local build made unrelated work block local builds.
+    if (isLeaseRunCommand(command) or
+        commandHasAnyToken(command, &.{"pgrep"}) or
+        commandStartsWithAnyToken(command, &.{ "ssh", "mosh" })) return .other;
     if (commandHasAnyToken(command, &.{ "migrate", "migration", "migrations" })) return .migration;
     if (isPackageInstallCommand(command)) return .package_install;
     if (commandHasAnyToken(command, &.{ "fmt", "format", "formatter", "prettier", "gofmt", "rustfmt" })) return .formatter;
@@ -495,6 +501,55 @@ pub fn inferredWorkspaceResource(command: []const u8) ?[]const u8 {
         .migration => "db",
         .other, .dev_server => null,
     };
+}
+
+pub fn isBuildResource(resource: []const u8) bool {
+    return std.mem.eql(u8, resource, "build") or std.mem.startsWith(u8, resource, BUILD_RESOURCE_PREFIX);
+}
+
+/// Deterministic `build:<16-hex>` key for a normalized command (and optional
+/// working directory). Build leases only serialize the exact same command in
+/// the same directory; different build/test commands run in parallel.
+pub fn buildCommandResource(buf: *[BUILD_RESOURCE_MAX_LEN]u8, command: []const u8, cwd: ?[]const u8) ?[]const u8 {
+    var hasher = std.hash.Wyhash.init(0x76657264655f626c);
+    var token_count: usize = 0;
+    var tokens = std.mem.tokenizeAny(u8, command, " \t\r\n");
+    while (tokens.next()) |token| {
+        if (token_count > 0) hasher.update(" ");
+        hasher.update(token);
+        token_count += 1;
+    }
+    if (token_count == 0) return null;
+    if (cwd) |dir| {
+        const trimmed = trimTrailingPathSeparators(dir);
+        if (trimmed.len > 0) {
+            hasher.update("\x00");
+            hasher.update(trimmed);
+        }
+    }
+    return std.fmt.bufPrint(buf, "{s}{x:0>16}", .{ BUILD_RESOURCE_PREFIX, hasher.final() }) catch unreachable;
+}
+
+/// Scopes bare `"build"` to the exact command (and directory) when `command` is
+/// non-empty, leaving all other resources (`deps`, `db`, `browser`, `port:<n>`,
+/// or an already-scoped `build:<hash>`) untouched.
+pub fn scopeWorkspaceResource(
+    buf: *[BUILD_RESOURCE_MAX_LEN]u8,
+    resource: []const u8,
+    command: []const u8,
+    cwd: ?[]const u8,
+) []const u8 {
+    if (!std.mem.eql(u8, resource, "build")) return resource;
+    return buildCommandResource(buf, command, cwd) orelse resource;
+}
+
+fn trimTrailingPathSeparators(path: []const u8) []const u8 {
+    var trimmed = std.mem.trim(u8, path, " \t\r\n");
+    while (trimmed.len > 1 and (trimmed[trimmed.len - 1] == '/' or trimmed[trimmed.len - 1] == '\\')) {
+        if (trimmed.len == 3 and trimmed[1] == ':') break;
+        trimmed = trimmed[0 .. trimmed.len - 1];
+    }
+    return trimmed;
 }
 
 fn isLeaseRunCommand(command: []const u8) bool {
@@ -2669,4 +2724,46 @@ test "terminate-process style finishes classify without signals" {
         TerminalProcessOutcomeStatus.completed,
         registry.workspace("workspace-win").?.terminal_process_outcomes.items[2].status,
     );
+}
+
+test "build resource scoping serializes identical commands and lets different commands or dirs run in parallel" {
+    var buf_a: [BUILD_RESOURCE_MAX_LEN]u8 = undefined;
+    var buf_b: [BUILD_RESOURCE_MAX_LEN]u8 = undefined;
+    var buf_c: [BUILD_RESOURCE_MAX_LEN]u8 = undefined;
+    var buf_d: [BUILD_RESOURCE_MAX_LEN]u8 = undefined;
+
+    const dev_build_a = scopeWorkspaceResource(&buf_a, "build", "mise run dev-build", "/work/verde/");
+    const dev_build_b = scopeWorkspaceResource(&buf_b, "build", "mise   run\tdev-build ", "/work/verde");
+    const unit_test = scopeWorkspaceResource(&buf_c, "build", "zig build test -Dtest-filter=sidebar", "/work/verde");
+    const other_repo = scopeWorkspaceResource(&buf_d, "build", "mise run dev-build", "/work/cloud");
+
+    try std.testing.expect(isBuildResource(dev_build_a));
+    try std.testing.expect(std.mem.startsWith(u8, dev_build_a, BUILD_RESOURCE_PREFIX));
+    try std.testing.expectEqualStrings(dev_build_a, dev_build_b);
+    try std.testing.expect(!std.mem.eql(u8, dev_build_a, unit_test));
+    try std.testing.expect(!std.mem.eql(u8, dev_build_a, other_repo));
+
+    // Non-build resources and empty-command bare build stay untouched.
+    var passthrough_buf: [BUILD_RESOURCE_MAX_LEN]u8 = undefined;
+    try std.testing.expectEqualStrings("deps", scopeWorkspaceResource(&passthrough_buf, "deps", "bun install", "/work/verde"));
+    try std.testing.expectEqualStrings("build", scopeWorkspaceResource(&passthrough_buf, "build", "   ", "/work/verde"));
+    try std.testing.expectEqualStrings(dev_build_a, scopeWorkspaceResource(&passthrough_buf, dev_build_a, "something else", "/work/other"));
+
+    // Remote shell commands do not classify as local workspace builds.
+    try std.testing.expectEqual(CommandClass.other, classifyWorkspaceCommand("ssh richetech 'cd ~/verde && zig build test'"));
+    try std.testing.expectEqual(CommandClass.other, classifyWorkspaceCommand("bash -lc 'ssh richetech zig build'"));
+    try std.testing.expect(inferredWorkspaceResource("ssh richetech 'mise run dev-build'") == null);
+
+    // Registry allows different scoped build commands to acquire concurrently
+    // while still rejecting duplicate runs of the exact same command.
+    const a = std.testing.allocator;
+    var registry = try ProcessRegistry.init(a, "cmd-scope");
+    defer registry.deinit(a);
+    var first = try registry.acquireLease(a, "ws", "agent-a", "c1", "mise run dev-build", &.{dev_build_a}, false, 0, 100);
+    defer first.deinit(a);
+    var parallel = try registry.acquireLease(a, "ws", "agent-b", "c2", "zig build test -Dtest-filter=sidebar", &.{unit_test}, false, 0, 101);
+    defer parallel.deinit(a);
+    var other_dir = try registry.acquireLease(a, "ws", "agent-c", "c3", "mise run dev-build", &.{other_repo}, false, 0, 102);
+    defer other_dir.deinit(a);
+    try std.testing.expectError(error.LeaseConflict, registry.acquireLease(a, "ws", "agent-d", "c4", "mise   run dev-build", &.{dev_build_b}, false, 0, 103));
 }

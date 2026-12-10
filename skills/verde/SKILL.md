@@ -129,22 +129,27 @@ Run builds, dependency installs, and migrations as one leased command:
 verde lease run --owner <your thread id> -- <command>
 ```
 
-- It queues for the resource (`build`, `deps`, `db`, `browser`, `port:<n>`;
-  inferred from the command, or pass `--resource`), holds it only while the
-  command runs, releases on exit, and returns the command's exit status.
+- Build and test leases are scoped to the exact command and working directory on
+  this machine: different build/test commands and work on other connected
+  devices run in parallel without blocking each other. Other exclusive resources
+  (`deps`, `db`, `browser`, `port:<n>`) serialize by resource name.
+- It queues only when a matching command or exclusive resource is busy, holds
+  the lease only while the command runs, releases on exit, and returns the
+  command's exit status.
 - If an identical command is running or just succeeded on unchanged sources, it
   replays that result. Read its `verde lease:` lines before trusting the output.
 - Waiting can take minutes: run it as a background task when your shell tool
-  has a short timeout. `--owner` makes your chat show "Waiting · build"; outside
-  a native chat it defaults to `VERDE_SESSION_ID`.
+  has a short timeout. `--owner` makes your chat show "Queued · build" /
+  "Building"; outside a native chat it defaults to `VERDE_SESSION_ID`.
 
 For shared work that is **not** one command (browser automation, a dev server
-on a port), use `acquire_lease` (`command`, `resources`, `owner`, short
+on a port), use `acquire_lease` (`command`, `cwd`, `resources`, `owner`, short
 `ttl_ms`), call it again to renew while working, and `release_lease` on success,
-failure, or cancellation. Use `check_command` to see conflicts before starting
-something. On a conflict, do not force or wait: use `verde lease run`, or call
-`report_chat_blocked` with `waiting_for_resources: ["build"]` (etc.) and yield;
-Verde starts a follow-up turn in your chat when the resource frees up.
+failure, or cancellation. Use `check_command` to see local conflicts before
+starting something. On a conflict, do not force or wait: use `verde lease run`,
+or call `report_chat_blocked` with `waiting_for_resources` set to the resource
+string(s) returned by `check_command` / `acquire_lease` and yield; Verde starts
+a follow-up turn in your chat when the resource frees up.
 
 ## 6. Dev servers and processes
 
