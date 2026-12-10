@@ -2243,6 +2243,7 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
     state.setSidebarThreadPinned(ws_a.id, ws_a.threads.items[2].local_thread_id, true);
 
     defer {
+        @import("workspace_strip.zig").setKeyboardFocusForTest(null);
         @import("sidebar.zig").setDoneSectionExpanded(false);
         theme.applyConfigTheme(allocator, .{ .source = .verde_dark });
         theme.applyTheme(1.0);
@@ -2266,6 +2267,12 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
         busy_light_open,
         wide_dark_font26,
         narrow_960_changes_drawer,
+        auto_open,
+        always_open_companion,
+        auto_open_companion,
+        always_open_1280_overflow,
+        always_open_960_overflow,
+        always_open_toggle_focus,
     };
     const scenarios = [_]struct {
         name: []const u8,
@@ -2292,6 +2299,14 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
         .{ .name = "14-busy-light-sidebar-open", .w = 1600, .h = 960, .theme_source = .verde_light, .kind = .busy_light_open },
         .{ .name = "15-wide-dark-font26-changes", .w = 1600, .h = 960, .font_size = 26.0, .kind = .wide_dark_font26 },
         .{ .name = "16-narrow-960-dark-changes-drawer", .w = 960, .h = 760, .kind = .narrow_960_changes_drawer },
+        // Tabs Auto vs Always with the sidebar open: the rail must sit at the
+        // same left inset and the toggle must rest neutral in both modes.
+        .{ .name = "17-auto-sidebar-open", .w = 1600, .h = 960, .kind = .auto_open },
+        .{ .name = "18-always-sidebar-open-companion", .w = 1600, .h = 960, .kind = .always_open_companion },
+        .{ .name = "19-auto-sidebar-open-companion", .w = 1600, .h = 960, .kind = .auto_open_companion },
+        .{ .name = "20-always-1280-sidebar-open-overflow", .w = 1280, .h = 800, .kind = .always_open_1280_overflow },
+        .{ .name = "21-always-960-sidebar-open-overflow", .w = 960, .h = 760, .kind = .always_open_960_overflow },
+        .{ .name = "22-always-sidebar-open-toggle-keyboard-focus", .w = 1280, .h = 800, .kind = .always_open_toggle_focus },
     };
     var added_overflow_tabs = false;
     var added_busy_sessions = false;
@@ -2310,8 +2325,10 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
         state.app_config.reduced_motion.chrome = true;
         const sidebar_open = switch (scenario.kind) {
             .wide_dark_open_done_collapsed, .wide_dark_open_done_expanded, .wide_light_open_done_collapsed, .fractional_dark_open, .busy_dark_open, .busy_light_open => true,
+            .auto_open, .always_open_companion, .auto_open_companion, .always_open_1280_overflow, .always_open_960_overflow, .always_open_toggle_focus => true,
             else => false,
         };
+        if (scenario.kind == .auto_open or scenario.kind == .auto_open_companion) state.app_config.workspace_tabs = .automatic;
         state.setSidebarHidden(!sidebar_open);
         @import("sidebar.zig").setDoneSectionExpanded(scenario.kind == .wide_dark_open_done_expanded);
         @import("layout.zig").snapSidebarAnimationForTest();
@@ -2374,6 +2391,18 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
             },
             .narrow_960_overflow => {
                 state.setSidePanelOpen(false);
+            },
+            .auto_open, .always_open_1280_overflow, .always_open_960_overflow => {
+                state.setSidePanelOpen(false);
+            },
+            .always_open_companion, .auto_open_companion => {
+                companion.openFullView(state, 0, .needs_you);
+                state.setSidePanelOpen(false);
+            },
+            .always_open_toggle_focus => {
+                state.setSidePanelOpen(false);
+                fixture.frame(@floatFromInt(scenario.w), @floatFromInt(scenario.h));
+                @import("workspace_strip.zig").setKeyboardFocusForTest(.sidebar_toggle);
             },
         }
         fixture.frame(@floatFromInt(scenario.w), @floatFromInt(scenario.h));

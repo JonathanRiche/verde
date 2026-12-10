@@ -16,6 +16,7 @@ const runtime = @import("runtime.zig");
 const sidebar = @import("sidebar.zig");
 const chat_panel = @import("chat_panel.zig");
 const companion_ui = @import("companion.zig");
+const companion_roster = @import("../state/companion_roster.zig");
 const workspace_panes = @import("workspace_panes.zig");
 const profiler = @import("../runtime/profiler.zig");
 
@@ -148,6 +149,12 @@ pub fn hitSliceForTest() []const StripHit {
     return strip_hits[0..strip_hit_count];
 }
 
+/// Visual fixtures: show the keyboard focus ring on a strip control.
+pub fn setKeyboardFocusForTest(kind: ?HitKind) void {
+    keyboard_focus = if (kind) |k| .{ .kind = k } else null;
+    keyboard_focus_return = .none;
+}
+
 pub fn hasKeyboardFocus() bool {
     return keyboard_focus != null;
 }
@@ -258,12 +265,23 @@ pub fn tabLabel(state: *const runtime.AppState, project_index: usize, tab: runti
 /// - Right cluster: global Search, Companion toggle with Needs-you badge,
 ///   Settings (when sidebar is closed), and Right Inspector toggle.
 pub fn render(state: *runtime.AppState, strip: palette.Rect) void {
+    renderBesideSidebar(state, strip, 0.0);
+}
+
+/// `sidebar_right` is the right edge of the open sidebar column below the
+/// strip (0 when the sidebar is hidden). When the leading controls fit inside
+/// that column, the strip's span above it becomes the sidebar's header: no
+/// hairline under it, the sidebar's divider continues up to the window top,
+/// and tabs start at the pane column, so the sidebar reads as one full-height
+/// rail (as it does with tabs on Auto) instead of being cut off by the bar.
+pub fn renderBesideSidebar(state: *runtime.AppState, strip: palette.Rect, sidebar_right: f32) void {
     strip_hit_count = 0;
     strip_rect = strip;
     workspace_switcher_anchor = .{};
     queueRect(state, strip, paletteColor(theme.ui.surfaceChrome()));
+    var rule_left = strip.x;
     // Neutral hairline under the strip, drawn last so nothing covers it.
-    defer queueBottomRule(state, strip);
+    defer queueBottomRule(state, .{ .x = rule_left, .y = strip.y, .w = @max(strip.x + strip.w - rule_left, 0.0), .h = strip.h });
     defer renderKeyboardFocusRing(state, strip);
     const has_projects = state.project_controller.projects.items.len > 0;
     const in_companion = state.companionMainViewActive();
@@ -300,20 +318,16 @@ pub fn render(state: *runtime.AppState, strip: palette.Rect) void {
     if (show_sidebar_toggle) {
         const toggle_rect = tabRect(strip, x, btn_w);
         const toggle_hovered = hovered_hit == strip_hit_count;
+        const toggle_focused = keyboard_focus != null and keyboard_focus.?.kind == .sidebar_toggle;
         const sidebar_open = !state.isSidebarHidden();
-        if (sidebar_open) {
-            state.palette_overlay_batch.panel(
-                state.allocator,
-                theme.ui.snapEdges(toggle_rect),
-                paletteColor(theme.ui.surfaceSelected()),
-                paletteColor(theme.ui.borderSelected()),
-                theme.scaledUi(TAB_RADIUS_UI),
-                theme.ui.hairlineWidth(),
-            ) catch {};
-        } else if (toggle_hovered) {
-            queueRoundedRectClipped(state, toggle_rect, paletteColor(theme.ui.surfaceRowHover()), theme.scaledUi(TAB_RADIUS_UI), strip);
+        // Neutral at rest whether the sidebar is open or not, like the rail's
+        // own toggle and the right panel toggle: an open sidebar is not a
+        // selection. Hover gets the shared wash; keyboard focus keeps its ring
+        // (renderKeyboardFocusRing) and brightens the glyph.
+        if (toggle_hovered) {
+            queueRoundedRectClipped(state, toggle_rect, paletteColor(sidebar.hoverFill()), theme.scaledUi(TAB_RADIUS_UI), strip);
         }
-        sidebar.queueSidebarToggleGlyph(state, toggle_rect, sidebar_open, toggle_hovered or sidebar_open, strip);
+        sidebar.queueSidebarToggleGlyph(state, toggle_rect, sidebar_open, toggle_hovered or toggle_focused, strip);
         const background = if (!sidebar_open and has_projects) backgroundActivityPip(state, project_index) else null;
         if (background) |bg| queueCountBadge(state, toggle_rect, strip, bg.working + bg.waiting, bg.pip.color);
         addHit(toggle_rect, .sidebar_toggle, project_index, 0);
@@ -356,14 +370,21 @@ pub fn render(state: *runtime.AppState, strip: palette.Rect) void {
     addHit(switcher_rect, .workspace_switcher, project_index, 0);
     offerStripTooltip(state, switcher_rect, "Switch workspace (Alt+1..9)");
     x += switcher_w + sep_gap;
-    queueVerticalDivider(state, x, strip);
-    x += sep_w + sep_gap;
+    const column_edge = @round(sidebar_right);
+    if (column_edge > 0.0 and x + sep_w + sep_gap <= column_edge and column_edge < strip.x + strip.w) {
+        // Sidebar header band: continue the sidebar's divider through the
+        // strip and start the tab row on the pane column.
+        rule_left = column_edge;
+        queueRect(state, .{ .x = column_edge - sep_w, .y = strip.y, .w = sep_w, .h = strip.h }, paletteColor(theme.ui.dividerColor()));
+        x = column_edge + strip_pad;
+    } else {
+        queueVerticalDivider(state, x, strip);
+        x += sep_w + sep_gap;
+    }
 
     // ---- 2. Measure right utility cluster so tabs never collide ------------
-    const comp_name = if (show_companion_btn) blk: {
-        const name = state.companion_controller.identity.name.slice();
-        break :blk if (name.len > 0) name else "Companion";
-    } else "";
+    const comp = if (show_companion_btn) selectedCompanion(state) else SelectedCompanion{ .name = "", .appearance = state.companion_controller.identity.appearance };
+    const comp_name = comp.name;
     const comp_btn_w: f32 = if (!show_companion_btn)
         0.0
     else if (companion_labeled) blk: {
@@ -546,7 +567,7 @@ pub fn render(state: *runtime.AppState, strip: palette.Rect) void {
     if (show_companion_btn) {
         const comp_rect = tabRect(strip, rx, comp_btn_w);
         const comp_hovered = hovered_hit == strip_hit_count;
-        renderCompanionButton(state, comp_rect, strip, comp_name, companion_labeled, in_companion, comp_hovered, needs_total);
+        renderCompanionButton(state, comp_rect, strip, comp, companion_labeled, in_companion, comp_hovered, needs_total);
         addHit(comp_rect, .companion_tab, state.project_controller.selected_index, 0);
         offerStripTooltip(state, comp_rect, sidebar.shortcutTooltip(state, if (in_companion) "Return to workspace" else "Open companion", "companion"));
         rx += comp_btn_w + gap;
@@ -638,7 +659,34 @@ fn renderWorkspaceSwitcherButton(state: *runtime.AppState, rect: palette.Rect, s
     }, stable, paletteColor(theme.COLOR_WHITE), font_size, .ui_bold, null, strip) catch {};
 }
 
-fn renderCompanionButton(state: *runtime.AppState, rect: palette.Rect, strip: palette.Rect, name: []const u8, labeled: bool, active: bool, hovered: bool, needs_total: usize) void {
+const SelectedCompanion = struct {
+    name: []const u8,
+    appearance: companion_roster.Appearance,
+};
+
+/// The companion the sidebar marks as selected (the roster's active entry,
+/// local or remote), so the top-bar button shows the same name and avatar as
+/// its sidebar row. Before the roster loads it falls back to the local
+/// identity, then to a generic "Companion".
+fn selectedCompanion(state: *runtime.AppState) SelectedCompanion {
+    const roster = &state.companion_roster;
+    if (roster.count > 0 and roster.active_index < roster.count) {
+        const row = companion_ui.sidebarCompanion(state, roster.active_index);
+        if (row.name.len > 0) return .{ .name = row.name, .appearance = row.appearance };
+    }
+    const identity = &state.companion_controller.identity;
+    const name = identity.name.slice();
+    return .{ .name = if (name.len > 0) name else "Companion", .appearance = identity.appearance };
+}
+
+/// Companion art is rasterized into a texture; the live app uploads through
+/// the renderer callback rather than the legacy GL path, so either counts.
+fn avatarTexturesAvailable(state: *const runtime.AppState) bool {
+    return state.gl_texture_uploads_enabled or state.texture_upload_fn != null;
+}
+
+fn renderCompanionButton(state: *runtime.AppState, rect: palette.Rect, strip: palette.Rect, comp: SelectedCompanion, labeled: bool, active: bool, hovered: bool, needs_total: usize) void {
+    const name = comp.name;
     const snapped = theme.ui.snapEdges(rect);
     const radius = theme.scaledUi(TAB_RADIUS_UI);
     const fill = if (active) theme.ui.surfaceSelected() else if (hovered) theme.ui.surfaceControlHover() else theme.ui.surfaceControl();
@@ -649,8 +697,8 @@ fn renderCompanionButton(state: *runtime.AppState, rect: palette.Rect, strip: pa
     const icon_sz = theme.scaledUi(15.0);
     if (!labeled) {
         const icon_rect = palette.Rect{ .x = @round(snapped.x + (snapped.w - icon_sz) * 0.5), .y = @round(cy - icon_sz * 0.5), .w = icon_sz, .h = icon_sz };
-        if (state.gl_texture_uploads_enabled) {
-            companion_ui.drawChipAvatar(state, state.companion_controller.identity.appearance, icon_rect, strip);
+        if (avatarTexturesAvailable(state)) {
+            companion_ui.drawChipAvatar(state, comp.appearance, icon_rect, strip);
         } else {
             const gw = text_measure.textWidth(.icon, icon_sz, NF_COD_HUBOT);
             state.palette_overlay_batch.roleText(state.allocator, .{
@@ -666,8 +714,8 @@ fn renderCompanionButton(state: *runtime.AppState, rect: palette.Rect, strip: pa
 
     const pad = theme.scaledUi(8.0);
     const icon_rect = palette.Rect{ .x = snapped.x + pad, .y = cy - icon_sz * 0.5, .w = icon_sz, .h = icon_sz };
-    if (state.gl_texture_uploads_enabled) {
-        companion_ui.drawChipAvatar(state, state.companion_controller.identity.appearance, icon_rect, strip);
+    if (avatarTexturesAvailable(state)) {
+        companion_ui.drawChipAvatar(state, comp.appearance, icon_rect, strip);
     } else {
         const gw = text_measure.textWidth(.icon, icon_sz, NF_COD_HUBOT);
         state.palette_overlay_batch.roleText(state.allocator, .{
@@ -1617,7 +1665,6 @@ test "workspace strip tabs follow tiles: a split tile is one tab and activation 
 }
 
 test "context-workspace rule excludes Companions workspace from strip, Active, Open, Files, and Changes" {
-    const companion_roster = @import("../state/companion_roster.zig");
     const composer_mentions = @import("../state/composer_mentions.zig");
     const file_viewer_controller = @import("../state/file_viewer_controller.zig");
     const workspace_changes_controller = @import("../state/workspace_changes_controller.zig");
@@ -1714,7 +1761,6 @@ test "top navigation bar is default with sidebar closed, handles narrow overflow
     try std.testing.expect(!companion_ui.floatingDockVisible(&state));
 
     // Populate Companion + a real workspace with 6 tabs to exercise narrow-window overflow.
-    const companion_roster = @import("../state/companion_roster.zig");
     for (state.project_controller.projects.items) |*project| project.deinit(allocator);
     state.project_controller.projects.clearRetainingCapacity();
     try state.project_controller.projects.append(allocator, try runtime.Project.init(allocator, companion_roster.HOME_WORKSPACE_ID, "Companions", "/tmp/companions", 0));
@@ -2073,4 +2119,82 @@ test "workspace selection scopes top tabspaces: A->B->A restores tab order and s
 // imports the strip, not the sidebar), so its inline tests run too.
 test {
     _ = sidebar;
+}
+
+test "top-bar companion button follows the sidebar's selected companion and tabs clear an open sidebar column" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, app_config.AppConfig{ .companion_enabled = true }, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer {
+        clearKeyboardFocus(&state);
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+
+    // No roster yet: the local identity, then a generic name.
+    state.companion_controller.identity.name.set("");
+    try std.testing.expectEqualStrings("Companion", selectedCompanion(&state).name);
+    state.companion_controller.identity.name.set("Juniper");
+    try std.testing.expectEqualStrings("Juniper", selectedCompanion(&state).name);
+
+    // With a roster, the sidebar's selected entry wins (name and look).
+    for (state.project_controller.projects.items) |*project| project.deinit(allocator);
+    state.project_controller.projects.clearRetainingCapacity();
+    try state.project_controller.projects.append(allocator, try runtime.Project.init(allocator, companion_roster.HOME_WORKSPACE_ID, "Companions", "/tmp/companions", 0));
+    try state.project_controller.projects.append(allocator, try runtime.Project.init(allocator, "ws_real", "Workspace A", "/tmp/workspace-a", 0));
+    state.companion_roster = .{ .loaded = true, .count = 2, .active_index = 1 };
+    state.companion_roster.entries[0].id.set("cmp_j");
+    state.companion_roster.entries[0].name.set("Juniper");
+    state.companion_roster.entries[0].home_workspace_id.set(companion_roster.HOME_WORKSPACE_ID);
+    state.companion_roster.entries[1].id.set("cmp_m");
+    state.companion_roster.entries[1].name.set("Moss");
+    state.companion_roster.entries[1].home_workspace_id.set(companion_roster.HOME_WORKSPACE_ID);
+    const selected = selectedCompanion(&state);
+    try std.testing.expectEqualStrings("Moss", selected.name);
+    try std.testing.expect(std.meta.eql(companion_ui.sidebarCompanion(&state, 1).appearance, selected.appearance));
+
+    state.project_controller.selected_index = 1;
+    state.project_controller.projects.items[1].threads.items[0].committed = true;
+    state.createThreadForProject(1);
+    state.selectThreadForProject(1, 0);
+    const strip: palette.Rect = .{ .x = 0.0, .y = 0.0, .w = 1280.0, .h = height() };
+
+    render(&state, strip);
+    var closed_toggle: palette.Rect = .{};
+    var closed_first_tab_x: f32 = std.math.floatMax(f32);
+    for (strip_hits[0..strip_hit_count]) |hit| switch (hit.kind) {
+        .sidebar_toggle => closed_toggle = hit.rect,
+        .tab => closed_first_tab_x = @min(closed_first_tab_x, hit.rect.x),
+        else => {},
+    };
+
+    // Open sidebar column 300px wide: leading controls stay put, tabs start
+    // on the pane column.
+    const sidebar_right: f32 = 300.0;
+    renderBesideSidebar(&state, strip, sidebar_right);
+    var saw_tab = false;
+    for (strip_hits[0..strip_hit_count]) |hit| switch (hit.kind) {
+        .sidebar_toggle => try std.testing.expect(std.meta.eql(closed_toggle, hit.rect)),
+        .tab, .close_tab, .add_tab, .add_terminal => {
+            saw_tab = saw_tab or hit.kind == .tab;
+            try std.testing.expect(hit.rect.x >= sidebar_right);
+        },
+        else => {},
+    };
+    try std.testing.expect(saw_tab);
+    try std.testing.expect(closed_first_tab_x < sidebar_right);
+
+    // A sidebar too narrow for the leading controls keeps the closed layout.
+    renderBesideSidebar(&state, strip, 120.0);
+    for (strip_hits[0..strip_hit_count]) |hit| {
+        if (hit.kind == .tab) try std.testing.expect(hit.rect.x >= closed_first_tab_x - 0.5);
+    }
 }

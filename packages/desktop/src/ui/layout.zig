@@ -253,7 +253,8 @@ pub fn renderRoot(state: *runtime.AppState, width: f32, height: f32) void {
     // without shifting tabs or controls; the sidebar and panes sit beneath it.
     const content_rect: palette.Rect = if (workspace_strip.isVisible(state)) blk: {
         const strip_h = @min(workspace_strip.height(), height);
-        workspace_strip.render(state, .{ .x = 0.0, .y = 0.0, .w = width, .h = strip_h });
+        const sidebar_right: f32 = if (state.isSidebarHidden()) 0.0 else root_layout.sidebar.x + root_layout.sidebar.w;
+        workspace_strip.renderBesideSidebar(state, .{ .x = 0.0, .y = 0.0, .w = width, .h = strip_h }, sidebar_right);
         break :blk root_layout.workspace;
     } else blk: {
         const split = workspace_strip.splitWorkspaceRect(state, root_layout.workspace);

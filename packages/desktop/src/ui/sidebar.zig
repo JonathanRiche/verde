@@ -75,6 +75,9 @@ const SIDEBAR_ACTIVE_MAX_ROWS: usize = 10;
 const SIDEBAR_ACTIVE_LABEL_H_CSS: f32 = 20.0;
 /// Section captions ("Active", "Companions", "Open"): sentence case, shared meta tier.
 const SIDEBAR_SECTION_LABEL_FONT_CSS: f32 = theme.ui.FONT_META;
+/// Leading inset shared by every section caption and disclosure row
+/// (Companions, Companions here, Pinned, Active, Done) so they line up.
+const SIDEBAR_SECTION_CAPTION_INSET_CSS: f32 = 4.0;
 /// Hairline divider plus trailing gap that separates ACTIVE from the tree.
 const SIDEBAR_ACTIVE_TRAILING_H_CSS: f32 = 12.0;
 /// Keep at least this much of the workspace tree visible under a tall ACTIVE
@@ -2264,7 +2267,7 @@ fn renderPaletteExpandedSidebar(state: *runtime.AppState, rect: palette.Rect) vo
                 (std.fmt.allocPrint(arena, "Pinned ({d})", .{activity.pinned.len}) catch "Pinned")
             else
                 "Pinned";
-            queuePaletteText(state, .{ .x = x, .y = y, .w = rail_w, .h = theme.scaledUi(18.0) }, pin_caption, paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(SIDEBAR_SECTION_LABEL_FONT_CSS), list_clip);
+            queuePaletteText(state, .{ .x = x + theme.scaledUi(SIDEBAR_SECTION_CAPTION_INSET_CSS), .y = y, .w = rail_w, .h = theme.scaledUi(18.0) }, pin_caption, paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(SIDEBAR_SECTION_LABEL_FONT_CSS), list_clip);
         }
         y += caption_h;
         for (activity.pinned) |row| {
@@ -2287,7 +2290,7 @@ fn renderPaletteExpandedSidebar(state: *runtime.AppState, rect: palette.Rect) vo
                 (std.fmt.allocPrint(arena, "Active ({d})", .{activity.active.len}) catch "Active")
             else
                 "Active";
-            queuePaletteText(state, .{ .x = x, .y = y, .w = rail_w, .h = theme.scaledUi(18.0) }, active_caption, paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(SIDEBAR_SECTION_LABEL_FONT_CSS), list_clip);
+            queuePaletteText(state, .{ .x = x + theme.scaledUi(SIDEBAR_SECTION_CAPTION_INSET_CSS), .y = y, .w = rail_w, .h = theme.scaledUi(18.0) }, active_caption, paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(SIDEBAR_SECTION_LABEL_FONT_CSS), list_clip);
         }
         y += caption_h;
         if (activity.active.len == 0) {
@@ -2323,7 +2326,7 @@ fn renderPaletteExpandedSidebar(state: *runtime.AppState, rect: palette.Rect) vo
             const chev_sz = theme.scaledUi(12.0);
             const chev_glyph = if (done_section_expanded) NF_COD_CHEVRON_DOWN else NF_COD_CHEVRON_RIGHT;
             queuePaletteIcon(state, .{
-                .x = toggle_rect.x + theme.scaledUi(4.0),
+                .x = toggle_rect.x + theme.scaledUi(SIDEBAR_SECTION_CAPTION_INSET_CSS),
                 .y = @round(cy - chev_sz * 0.6),
                 .w = chev_sz,
                 .h = chev_sz * 1.25,
@@ -2775,7 +2778,7 @@ fn renderCompanionsSection(state: *runtime.AppState, rect: palette.Rect, clip: p
             (std.fmt.allocPrint(arena, "⌂ Companions ({d})", .{count}) catch "⌂ Companions"))
     else if (collapsed) "⌂ Companions ›" else "⌂ Companions";
     if (companionsHovered(.companions_toggle, 0)) queuePaletteRoundedRect(state, caption, paletteColor(hoverFill()), theme.scaledUi(theme.ui.RADIUS_SM));
-    queuePaletteText(state, .{ .x = caption.x + theme.scaledUi(4.0), .y = @round(caption.y + (caption_h - caption_font * 1.3) * 0.5), .w = caption.w, .h = caption_font * 1.3 }, caption_text, paletteColor(theme.COLOR_TEXT_SUBTLE), caption_font, clip);
+    queuePaletteText(state, .{ .x = caption.x + theme.scaledUi(SIDEBAR_SECTION_CAPTION_INSET_CSS), .y = @round(caption.y + (caption_h - caption_font * 1.3) * 0.5), .w = caption.w, .h = caption_font * 1.3 }, caption_text, paletteColor(theme.COLOR_TEXT_SUBTLE), caption_font, clip);
     addPaletteHit(caption, .companions_toggle, 0, 0);
     offerTooltip(state, caption, if (count == 1) "Open companion" else if (collapsed) "Show companions" else "Hide companions");
     renderPaletteSidebarActionIcon(state, add, NF_COD_ADD, companionsHovered(.companions_add, 0), clip);
@@ -2869,7 +2872,7 @@ fn renderCompanionsHere(state: *runtime.AppState, here: companion_ui.Here, rect:
     const avatar = theme.scaledUi(18.0);
     const arena = state.palette_frame_text_arena.allocator();
     const caption_font = theme.scaledUi(SIDEBAR_SECTION_LABEL_FONT_CSS);
-    queuePaletteText(state, .{ .x = rect.x + theme.scaledUi(4.0), .y = rect.y, .w = rect.w, .h = caption_font * 1.3 }, "Companions here", paletteColor(theme.COLOR_TEXT_MUTED), caption_font, clip);
+    queuePaletteText(state, .{ .x = rect.x + theme.scaledUi(SIDEBAR_SECTION_CAPTION_INSET_CSS), .y = rect.y, .w = rect.w, .h = caption_font * 1.3 }, "Companions here", paletteColor(theme.COLOR_TEXT_MUTED), caption_font, clip);
     const rows_y = rect.y + theme.scaledUi(20.0);
     for (here.entries[0..here.count], 0..) |entry, index| {
         const row: palette.Rect = .{ .x = rect.x, .y = rows_y + @as(f32, @floatFromInt(index)) * row_h, .w = rect.w, .h = row_h };
@@ -5526,7 +5529,9 @@ test "activity sidebar: Active only current work, Done collapsed by default, pin
     try std.testing.expectEqual(@as(usize, 0), part.pinned.len);
     try std.testing.expectEqual(@as(usize, 3), part.done.len);
 
-    // 5. Same top tab strip in sidebar-open and sidebar-closed states + toggle preserves selected tab & split arrangement!
+    // 5. Same top tab strip controls in sidebar-open and sidebar-closed states + toggle preserves selected tab & split arrangement!
+    // The toggle, switcher and right cluster never move; with the sidebar open
+    // the tab row starts on the pane column so the rail reads full height.
     state.setSidebarHidden(true);
     layout_ui.snapSidebarAnimationForTest();
     state.palette_overlay_batch.clear();
@@ -5543,12 +5548,18 @@ test "activity sidebar: Active only current work, Done collapsed by default, pin
     layout_ui.renderRoot(&state, 1600.0, 960.0);
     const open_hits_slice = workspace_strip.hitSliceForTest();
     try std.testing.expectEqual(closed_count, open_hits_slice.len);
+    const rail_right = palette_sidebar_rect.x + palette_sidebar_rect.w;
     for (closed_hits_copy[0..closed_count], open_hits_slice) |c_hit, o_hit| {
         try std.testing.expectEqual(c_hit.kind, o_hit.kind);
         try std.testing.expectEqual(c_hit.pane_id, o_hit.pane_id);
-        try std.testing.expectApproxEqAbs(c_hit.rect.x, o_hit.rect.x, 0.5);
         try std.testing.expectApproxEqAbs(c_hit.rect.y, o_hit.rect.y, 0.5);
-        try std.testing.expectApproxEqAbs(c_hit.rect.w, o_hit.rect.w, 0.5);
+        switch (o_hit.kind) {
+            .tab, .close_tab, .add_tab, .add_terminal => try std.testing.expect(o_hit.rect.x >= rail_right),
+            else => {
+                try std.testing.expectApproxEqAbs(c_hit.rect.x, o_hit.rect.x, 0.5);
+                try std.testing.expectApproxEqAbs(c_hit.rect.w, o_hit.rect.w, 0.5);
+            },
+        }
     }
     try std.testing.expectEqual(selected_pane_before, state.project_controller.projects.items[0].workspace_layout.focused_pane_id.?);
     try std.testing.expectEqual(pane_count_before, state.project_controller.projects.items[0].workspace_layout.panes.items.len);
