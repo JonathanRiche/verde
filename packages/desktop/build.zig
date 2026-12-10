@@ -373,13 +373,22 @@ pub fn build(b: *std.Build) void {
         integration_options.addOption([]const u8, "payload_sha256", envVar(b, "VERDE_RUNTIME_INTEGRATION_PAYLOAD_SHA256") orelse "");
         const integration_module = b.createModule(.{ .root_source_file = .{ .cwd_relative = source }, .target = target, .optimize = optimize, .link_libc = true });
         integration_module.addImport("runtime_integration_options", integration_options.createModule());
+        // Zig 0.17 has no @cImport: an integration that needs C declarations
+        // names one header, translated here and imported as
+        // `runtime_integration_c` with the same system libraries' include paths.
+        const integration_c = if (envVar(b, "VERDE_RUNTIME_INTEGRATION_C_HEADER")) |header| blk: {
+            if (!std.fs.path.isAbsolute(header)) @panic("Runtime integration C header must be absolute");
+            break :blk b.addTranslateC(.{ .root_source_file = .{ .cwd_relative = header }, .target = target, .optimize = optimize });
+        } else null;
         if (envVar(b, "VERDE_RUNTIME_INTEGRATION_LIBRARIES")) |libraries| {
             var names = std.mem.splitScalar(u8, libraries, ',');
             while (names.next()) |name| {
                 if (name.len == 0) @panic("Empty runtime integration library");
                 integration_module.linkSystemLibrary(name, .{});
+                if (integration_c) |translate| translate.linkSystemLibrary(name, .{});
             }
         }
+        if (integration_c) |translate| integration_module.addImport("runtime_integration_c", translate.createModule());
         gui_exe.root_module.addImport("runtime_integration", integration_module);
         runtime_integration_module = integration_module;
     }
