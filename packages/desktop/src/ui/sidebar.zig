@@ -2509,11 +2509,15 @@ fn renderPaletteExpandedSidebar(state: *runtime.AppState, rect: palette.Rect) vo
     const search_top = if (has_top_strip) rect.y + theme.scaledUi(10.0) else header_top + header_h + theme.scaledUi(8.0);
     const companions_h = if (state.companionSidebarEntryVisible()) companionsSectionHeight(state) else 0.0;
     const companions_top = search_top + search_h + theme.scaledUi(8.0);
-    const switcher_h = theme.scaledUi(34.0);
+    // The top bar's workspace pill (and its popover: All workspaces, New
+    // workspace) owns switching, so the rail drops its own switcher row and
+    // keeps a single hairline between the companions and the chat lists.
+    const show_switcher = !has_top_strip;
+    const switcher_h: f32 = if (show_switcher) theme.scaledUi(34.0) else 0.0;
     const switcher_pad = theme.scaledUi(SIDEBAR_SWITCHER_PAD_CSS);
     const divider_above = (if (companions_h > 0.0) companions_top + companions_h else companions_top - theme.scaledUi(8.0)) + switcher_pad * 0.5;
-    const switcher_top = divider_above + switcher_pad * 0.5;
-    const divider_below = switcher_top + switcher_h + switcher_pad * 0.5;
+    const switcher_top = if (show_switcher) divider_above + switcher_pad * 0.5 else divider_above;
+    const divider_below = if (show_switcher) switcher_top + switcher_h + switcher_pad * 0.5 else divider_above;
     const raw_here = if (state.companionSidebarEntryVisible() and has_selected and !all_scope) companion_ui.companionsHere(state, projects[selected_index].id) else companion_ui.Here{};
     const show_here = raw_here.count > 0 and (companion_ui.sidebarCompanionCount(state) > 1 or blk: {
         for (raw_here.entries[0..raw_here.count]) |entry| {
@@ -2745,14 +2749,17 @@ fn renderPaletteExpandedSidebar(state: *runtime.AppState, rect: palette.Rect) vo
     if (companions_h > 0.0) renderCompanionsSection(state, .{ .x = x, .y = companions_top, .w = rail_w, .h = companions_h }, rect);
 
     // Activity scope selector between hairlines.
-    for ([_]f32{ divider_above, divider_below }) |divider_y| {
+    const dividers = [_]f32{ divider_above, divider_below };
+    for (dividers[0..if (show_switcher) 2 else 1]) |divider_y| {
         queuePaletteRect(state, .{ .x = x, .y = @round(divider_y), .w = rail_w, .h = hairline }, paletteColor(theme.borderMuted()));
     }
-    renderWorkspaceSwitcherTrigger(state, .{ .x = x, .y = switcher_top, .w = rail_w - action_w - add_gap, .h = switcher_h }, if (all_scope) null else selected_index);
-    const add_rect: palette.Rect = .{ .x = x + rail_w - action_w, .y = switcher_top + (switcher_h - action_w) * 0.5, .w = action_w, .h = action_w };
-    renderPaletteSidebarActionIcon(state, add_rect, NF_COD_ADD, add_workspace_hovered, rect);
-    addPaletteHit(add_rect, .add_workspace, 0, 0);
-    offerTooltip(state, add_rect, "New workspace");
+    if (show_switcher) {
+        renderWorkspaceSwitcherTrigger(state, .{ .x = x, .y = switcher_top, .w = rail_w - action_w - add_gap, .h = switcher_h }, if (all_scope) null else selected_index);
+        const add_rect: palette.Rect = .{ .x = x + rail_w - action_w, .y = switcher_top + (switcher_h - action_w) * 0.5, .w = action_w, .h = action_w };
+        renderPaletteSidebarActionIcon(state, add_rect, NF_COD_ADD, add_workspace_hovered, rect);
+        addPaletteHit(add_rect, .add_workspace, 0, 0);
+        offerTooltip(state, add_rect, "New workspace");
+    }
 
     if (here.count > 0) renderCompanionsHere(state, here, .{ .x = x, .y = here_top, .w = rail_w, .h = here_h }, rect);
 }
@@ -4919,6 +4926,11 @@ fn queuePaletteChevron(state: *runtime.AppState, x: f32, center_y: f32, color: [
     }, glyph, font_size, paletteColor(color), null);
 }
 
+/// The Verde mark (tinted mask texture, or a drawn fallback) fitted in `rect`.
+pub fn queueLogoMark(state: *runtime.AppState, rect: palette.Rect) void {
+    queuePaletteLogoMark(state, rect);
+}
+
 fn queuePaletteLogoMark(state: *runtime.AppState, rect: palette.Rect) void {
     if (rect.w <= 0.0 or rect.h <= 0.0) return;
     if (state.logo_texture) |cached| {
@@ -5546,6 +5558,17 @@ test "pinned Companions row shows by default and hides with its setting" {
         }
     }.check;
 
+    // With the top bar showing (the default), its workspace pill owns
+    // switching: the rail has no second switcher row or "New workspace" +.
+    renderPalette(&state, rail);
+    for (palette_hits[0..palette_hit_count]) |hit| {
+        try std.testing.expect(hit.kind != .workspace_switcher and hit.kind != .add_workspace);
+    }
+    try std.testing.expect(hasCompanionsHit() != null);
+    // Without the top bar the rail keeps its own switcher row.
+    state.app_config.workspace_tabs = .disabled;
+    defer state.app_config.workspace_tabs = .always;
+    state.palette_overlay_batch.clear();
     renderPalette(&state, rail);
     const row = hasCompanionsHit() orelse return error.TestExpectedEqual;
     // Top to bottom (R3): search, "Needs you" + COMPANIONS, then the

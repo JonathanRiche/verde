@@ -2151,6 +2151,14 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
     var fixture = try InspectorFixture.init();
     defer fixture.deinit();
     const state = fixture.state;
+    // The real Verde mark, as the app uploads it (the fixture skips textures).
+    {
+        const logo = try @import("../media/stb_image.zig").loadFromMemory(@import("../state.zig").VERDE_LOGO_BYTES);
+        defer logo.deinit();
+        const logo_id: u32 = 0x7E_0001;
+        try gfx.uploadTexture(logo_id, @intCast(logo.width), @intCast(logo.height), .rgba8, logo.pixels[0 .. @as(usize, @intCast(logo.width)) * @as(usize, @intCast(logo.height)) * 4]);
+        state.logo_texture = .{ .texture_id = logo_id, .width = logo.width, .height = logo.height, .valid = true, .backend = .external };
+    }
 
     // Populate Workspace A with realistic everyday chat, sibling tabs (working, done, draft),
     // populated Changes, populated Files, and Companion Needs-you cards.

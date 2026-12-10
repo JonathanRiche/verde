@@ -27,6 +27,9 @@ pub const STRIP_HEIGHT_UI: f32 = theme.ui.STRIP_H;
 /// rectangles inside it so every tab shares one height and the bottom gap
 /// to pane content stays constant.
 pub const TAB_INSET_Y_UI: f32 = 4.0;
+/// Verde mark at the left end of the bar: glyph size and its slot width.
+const LOGO_MARK_UI: f32 = 20.0;
+const LOGO_SLOT_UI: f32 = 24.0;
 /// Leading/trailing breathing room so the first tab does not butt against
 /// the sidebar rail edge and the "+" tab never touches the window edge.
 pub const STRIP_PAD_X_UI: f32 = 8.0;
@@ -390,8 +393,16 @@ pub fn renderBesideSidebar(state: *runtime.AppState, strip: palette.Rect, sideba
     const companion_labeled = show_companion_btn and !narrow;
     const needs_total = if (show_companion_btn) companion_ui.sidebarNeedsYouTotal(state) else 0;
 
-    // ---- 1. Left cluster: [Sidebar toggle] [Workspace switcher ▾] | --------
+    // ---- 1. Left cluster: [Verde] [Sidebar toggle] [Workspace switcher ▾] |
     var x = strip.x + strip_pad;
+    // The Verde mark leads the bar whether the sidebar is open or closed; it
+    // gives way first when the window is too narrow for the tabs.
+    if (strip.w >= theme.scaledUi(720.0)) {
+        const mark = theme.scaledUi(LOGO_MARK_UI);
+        const slot_w = theme.scaledUi(LOGO_SLOT_UI);
+        sidebar.queueLogoMark(state, .{ .x = @round(x + (slot_w - mark) * 0.5), .y = @round(strip.y + (strip.h - mark) * 0.5), .w = mark, .h = mark });
+        x += slot_w + gap;
+    }
     if (show_sidebar_toggle) {
         const toggle_rect = tabRect(strip, x, btn_w);
         const toggle_hovered = hovered_hit == strip_hit_count;
