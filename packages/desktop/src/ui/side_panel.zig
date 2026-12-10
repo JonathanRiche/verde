@@ -2302,6 +2302,7 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
         file_open_menu,
         file_editing_light,
         sidebar_companions_two,
+        sidebar_short_lists,
     };
     const scenarios = [_]struct {
         name: []const u8,
@@ -2347,10 +2348,12 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
         .{ .name = "31-explorer-file-open-menu", .w = 1600, .h = 960, .kind = .file_open_menu },
         .{ .name = "32-light-file-editing-1280", .w = 1280, .h = 800, .theme_source = .verde_light, .kind = .file_editing_light },
         .{ .name = "33-sidebar-companions-two", .w = 1600, .h = 960, .kind = .sidebar_companions_two },
+        .{ .name = "34-short-window-lists-scroll-independently", .w = 1280, .h = 560, .kind = .sidebar_short_lists },
     };
     const viewer_ctrl = @import("../state/file_viewer_controller.zig");
     viewer_ctrl.test_hold_requests = true;
     defer {
+        @import("sidebar.zig").resetListScrollForTest();
         viewer_ctrl.test_hold_requests = false;
         viewer_ctrl.testResetRequests();
         state.closeSidebarContextMenu();
@@ -2377,12 +2380,12 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
         const sidebar_open = switch (scenario.kind) {
             .wide_dark_open_done_collapsed, .wide_dark_open_done_expanded, .wide_light_open_done_collapsed, .fractional_dark_open, .busy_dark_open, .busy_light_open => true,
             .auto_open, .always_open_companion, .auto_open_companion, .always_open_1280_overflow, .always_open_960_overflow, .always_open_toggle_focus, .always_drag_chat_onto_tab, .always_few_tabs_new_tab_label => true,
-            .file_split_beside_chat, .file_editing_unsaved, .file_close_prompt, .file_conflict, .file_split_below, .tab_context_menu, .file_open_menu, .file_editing_light, .sidebar_companions_two => true,
+            .file_split_beside_chat, .file_editing_unsaved, .file_close_prompt, .file_conflict, .file_split_below, .tab_context_menu, .file_open_menu, .file_editing_light, .sidebar_companions_two, .sidebar_short_lists => true,
             else => false,
         };
         if (scenario.kind == .auto_open or scenario.kind == .auto_open_companion) state.app_config.workspace_tabs = .automatic;
         state.setSidebarHidden(!sidebar_open);
-        @import("sidebar.zig").setDoneSectionExpanded(scenario.kind == .wide_dark_open_done_expanded);
+        @import("sidebar.zig").setDoneSectionExpanded(scenario.kind == .wide_dark_open_done_expanded or scenario.kind == .sidebar_short_lists);
         @import("layout.zig").snapSidebarAnimationForTest();
         state.selectThreadForProject(1, 0);
         if (scenario.kind == .narrow_960_overflow and !added_overflow_tabs) {
@@ -2553,6 +2556,13 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
                 second.id.set("companion-fern");
                 second.name.set("Fern");
                 second.home_workspace_id.set("verde-companions");
+            },
+            .sidebar_short_lists => {
+                // A short window: Active and Done both overflow and scroll on
+                // their own; Active is scrolled one step, Done is not.
+                fixture.frame(@floatFromInt(scenario.w), @floatFromInt(scenario.h));
+                const body = @import("sidebar.zig").listBodyForTest(.active);
+                _ = @import("sidebar.zig").handlePaletteWheel(body.x + body.w * 0.5, body.y + body.h * 0.5, -1.0);
             },
         }
         fixture.frame(@floatFromInt(scenario.w), @floatFromInt(scenario.h));

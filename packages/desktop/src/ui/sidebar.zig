@@ -142,8 +142,13 @@ var workspace_switcher_anchor: palette.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 
 pub fn workspaceSwitcherAnchor() palette.Rect {
     return workspace_switcher_anchor;
 }
-var sidebar_scroll_y: f32 = 0.0;
-var sidebar_max_scroll_y: f32 = 0.0;
+/// The rail's chat lists. Each visible, expanded list scrolls on its own;
+/// a hidden or collapsed list has no body, no height and no scroll input.
+pub const ListSection = enum(u2) { pinned, active, done };
+var list_scroll_y: [3]f32 = @splat(0.0);
+var list_max_scroll_y: [3]f32 = @splat(0.0);
+/// Scrolling body of each list this frame (zero-sized when it has none).
+var list_body_clips: [3]palette.Rect = @splat(.{ .x = 0, .y = 0, .w = 0, .h = 0 });
 var sidebar_revealed_project_index: ?usize = null;
 var sidebar_revealed_pane_id: ?native_state.WorkspacePaneId = null;
 var sidebar_revealed_view_h: f32 = 0.0;
@@ -345,7 +350,7 @@ var sidebar_menu_row_count: usize = 0;
 var sidebar_menu_anchor_row: ?palette.Rect = null;
 /// Hover bands of this frame's list scrollbars (OPEN tree, ACTIVE cluster)
 /// and whether the pointer is over one, so motion repaints the thumb.
-var scrollbar_bands: [2]palette.Rect = undefined;
+var scrollbar_bands: [4]palette.Rect = undefined;
 var scrollbar_band_count: usize = 0;
 var scrollbar_hovered: bool = false;
 /// Keyboard highlight in the open context menu; null until an arrow/Tab key.
@@ -844,7 +849,11 @@ fn moveKeyboardFocus(state: *runtime.AppState, stops: []const FocusStop, order: 
 fn revealFocusStop(stop: FocusStop) void {
     switch (focusBand(stop.key.kind)) {
         1 => attention_scroll_y = revealSidebarRow(attention_scroll_y, stop.rect.y + attention_scroll_y, stop.rect.h, stop.clip, attention_max_scroll_y),
-        2 => sidebar_scroll_y = revealSidebarRow(sidebar_scroll_y, stop.rect.y + sidebar_scroll_y, stop.rect.h, stop.clip, sidebar_max_scroll_y),
+        2 => for (list_body_clips, 0..) |body, index| {
+            if (!std.meta.eql(body, stop.clip) or body.h <= 0.0) continue;
+            list_scroll_y[index] = revealSidebarRow(list_scroll_y[index], stop.rect.y + list_scroll_y[index], stop.rect.h, stop.clip, list_max_scroll_y[index]);
+            break;
+        },
         else => {},
     }
 }
@@ -1177,8 +1186,98 @@ pub fn handlePaletteWheel(x: f32, y: f32, wheel_y: f32) bool {
         attention_scroll_y = theme.clampf(attention_scroll_y - step, 0.0, attention_max_scroll_y);
         return true;
     }
-    sidebar_scroll_y = theme.clampf(sidebar_scroll_y - step, 0.0, sidebar_max_scroll_y);
+    // Only the overflowing list under the pointer scrolls; Pinned, Active
+    // and Done never drag each other along.
+    for (list_body_clips, 0..) |body, index| {
+        if (list_max_scroll_y[index] <= 1.0 or !rectContainsPoint(body, x, y)) continue;
+        list_scroll_y[index] = theme.clampf(list_scroll_y[index] - step, 0.0, list_max_scroll_y[index]);
+        break;
+    }
     return true;
+}
+
+/// Splits `avail` between list bodies wanting `naturals` (0 = no body):
+/// lists that fit their fair share keep their natural height and the rest
+/// is shared evenly by the ones that overflow. A body is never squeezed
+/// below `min_body` (one row) while it has rows.
+fn fitListBodies(avail: f32, naturals: [3]f32, min_body: f32) [3]f32 {
+    var out: [3]f32 = @splat(0.0);
+    var remaining = @max(avail, 0.0);
+    var open: [3]bool = undefined;
+    var open_count: usize = 0;
+    for (naturals, 0..) |natural, index| {
+        open[index] = natural > 0.0;
+        if (open[index]) open_count += 1;
+    }
+    while (open_count > 0) {
+        const share = remaining / @as(f32, @floatFromInt(open_count));
+        var settled = false;
+        for (naturals, 0..) |natural, index| {
+            if (!open[index] or natural > share) continue;
+            out[index] = natural;
+            remaining -= natural;
+            open[index] = false;
+            open_count -= 1;
+            settled = true;
+        }
+        if (settled) continue;
+        for (naturals, 0..) |_, index| {
+            if (open[index]) out[index] = @floor(share);
+        }
+        break;
+    }
+    for (naturals, 0..) |natural, index| {
+        if (natural > 0.0) out[index] = @max(out[index], @min(natural, min_body));
+    }
+    return out;
+}
+
+/// Draws one list's rows inside its own scrolling body at `top` and returns
+/// the y just below the body.
+fn renderListBody(
+    state: *runtime.AppState,
+    section: ListSection,
+    rows: []const ActivityRow,
+    shortcuts: bool,
+    x: f32,
+    w: f32,
+    top: f32,
+    height: f32,
+    row_h: f32,
+    row_step: f32,
+    list_clip: palette.Rect,
+) f32 {
+    const index = @backingInt(section);
+    const body: palette.Rect = .{ .x = list_clip.x, .y = top, .w = list_clip.w, .h = height };
+    const clip = intersectRects(body, list_clip) orelse palette.Rect{ .x = body.x, .y = top, .w = 0, .h = 0 };
+    list_body_clips[index] = clip;
+    var y = top - list_scroll_y[index];
+    for (rows, 0..) |row, row_index| {
+        // Off-screen rows still register a focus stop (renderActivityRow),
+        // so focusing one scrolls its own list to reveal it.
+        renderActivityRow(state, row, .{ .x = x, .y = y, .w = w, .h = row_h }, clip, if (shortcuts) row_index else null);
+        y += row_step;
+    }
+    renderSidebarOverflowScrollbar(state, clip, list_scroll_y[index], list_max_scroll_y[index]);
+    return top + height;
+}
+
+pub fn resetListScrollForTest() void {
+    list_scroll_y = @splat(0.0);
+}
+
+/// Scroll offset of one list body (tests).
+pub fn listScrollForTest(section: ListSection) f32 {
+    return list_scroll_y[@backingInt(section)];
+}
+
+/// Scrolling body rect of one list this frame; zero-sized when it has none.
+pub fn listBodyForTest(section: ListSection) palette.Rect {
+    return list_body_clips[@backingInt(section)];
+}
+
+pub fn listMaxScrollForTest(section: ListSection) f32 {
+    return list_max_scroll_y[@backingInt(section)];
 }
 
 /// Platform mouse button id for right-click (`MouseButton.right`).
@@ -2549,31 +2648,40 @@ fn renderPaletteExpandedSidebar(state: *runtime.AppState, rect: palette.Rect) vo
     const section_gap = theme.scaledUi(10.0);
     const hairline = @max(@round(theme.scaledUi(1.0)), 1.0);
 
-    // Measure total scrollable content height first to clamp scroll cleanly.
-    var total_h: f32 = 0.0;
-    if (activity.pinned.len > 0) {
-        total_h += caption_h + @as(f32, @floatFromInt(activity.pinned.len)) * row_step + section_gap;
+    // Pinned, Active and Done each scroll on their own. Captions, the Done
+    // toggle and the gaps between lists stay put; only a list that is shown
+    // and expanded gets a body. Bodies keep their natural height while they
+    // fit; when they overflow they share the rail evenly (a short list gives
+    // its leftover to the others) and only the hovered one scrolls.
+    const empty_h = theme.scaledUi(26.0);
+    const toggle_h = theme.scaledUi(28.0);
+    const done_pad = theme.scaledUi(4.0);
+    const show_pinned = activity.pinned.len > 0;
+    const show_done = activity.done.len > 0;
+    const done_open = show_done and done_section_expanded;
+    var fixed_h: f32 = caption_h;
+    if (show_pinned) fixed_h += caption_h + section_gap;
+    if (activity.active.len == 0) fixed_h += empty_h;
+    if (show_done) fixed_h += section_gap + toggle_h;
+    if (done_open) fixed_h += done_pad;
+    const naturals = [3]f32{
+        if (show_pinned) @as(f32, @floatFromInt(activity.pinned.len)) * row_step else 0.0,
+        @as(f32, @floatFromInt(activity.active.len)) * row_step,
+        if (done_open) @as(f32, @floatFromInt(activity.done.len)) * row_step else 0.0,
+    };
+    const body_heights = fitListBodies(list_clip.h - fixed_h - theme.scaledUi(12.0), naturals, row_step);
+    for (naturals, 0..) |natural, index| {
+        list_max_scroll_y[index] = if (natural > 0.0) @max(0.0, natural - body_heights[index]) else 0.0;
+        if (list_max_scroll_y[index] <= 0.5) list_max_scroll_y[index] = 0.0;
+        list_scroll_y[index] = theme.clampf(list_scroll_y[index], 0.0, list_max_scroll_y[index]);
+        list_body_clips[index] = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
     }
-    total_h += caption_h;
-    if (activity.active.len > 0) {
-        total_h += @as(f32, @floatFromInt(activity.active.len)) * row_step;
-    } else {
-        total_h += theme.scaledUi(26.0);
-    }
-    if (activity.done.len > 0) {
-        total_h += section_gap + theme.scaledUi(28.0);
-        if (done_section_expanded) {
-            total_h += theme.scaledUi(4.0) + @as(f32, @floatFromInt(activity.done.len)) * row_step;
-        }
-    }
-    sidebar_max_scroll_y = @max(0.0, total_h - list_clip.h + theme.scaledUi(12.0));
-    sidebar_scroll_y = theme.clampf(sidebar_scroll_y, 0.0, sidebar_max_scroll_y);
 
-    var y = list_clip.y - sidebar_scroll_y;
+    var y = list_clip.y;
     const arena = state.palette_frame_text_arena.allocator();
 
     // 1. PINNED section (always shown when >= 1 pinned item exists, irrespective of activity).
-    if (activity.pinned.len > 0) {
+    if (show_pinned) {
         const cap_rect: palette.Rect = .{ .x = x, .y = y, .w = rail_w, .h = caption_h };
         if (rowVisible(cap_rect, list_clip)) {
             const pin_caption = if (activity.pinned.len > 1)
@@ -2583,11 +2691,7 @@ fn renderPaletteExpandedSidebar(state: *runtime.AppState, rect: palette.Rect) vo
             queuePaletteText(state, .{ .x = x + theme.scaledUi(SIDEBAR_SECTION_CAPTION_INSET_CSS), .y = y, .w = rail_w, .h = theme.scaledUi(18.0) }, pin_caption, paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(SIDEBAR_SECTION_LABEL_FONT_CSS), list_clip);
         }
         y += caption_h;
-        for (activity.pinned) |row| {
-            const row_rect: palette.Rect = .{ .x = x, .y = y, .w = rail_w, .h = row_h };
-            renderActivityRow(state, row, row_rect, list_clip, null);
-            y += row_step;
-        }
+        y = renderListBody(state, .pinned, activity.pinned, false, x, rail_w, y, body_heights[0], row_h, row_step, list_clip);
         const div_rect: palette.Rect = .{ .x = x, .y = @round(y + section_gap * 0.4), .w = rail_w, .h = hairline };
         if (rowVisible(div_rect, list_clip)) {
             queuePaletteRectClipped(state, div_rect, paletteColor(theme.borderMuted()), list_clip);
@@ -2611,25 +2715,20 @@ fn renderPaletteExpandedSidebar(state: *runtime.AppState, rect: palette.Rect) vo
             if (rowVisible(empty_rect, list_clip)) {
                 queuePaletteText(state, empty_rect, "No active work", paletteColor(theme.withAlpha(theme.COLOR_TEXT_SUBTLE, 200)), theme.scaledUi(12.5), list_clip);
             }
-            y += theme.scaledUi(26.0);
+            y += empty_h;
         } else {
-            for (activity.active, 0..) |row, active_idx| {
-                const row_rect: palette.Rect = .{ .x = x, .y = y, .w = rail_w, .h = row_h };
-                renderActivityRow(state, row, row_rect, list_clip, active_idx);
-                y += row_step;
-            }
+            y = renderListBody(state, .active, activity.active, true, x, rail_w, y, body_heights[1], row_h, row_step, list_clip);
         }
     }
 
     // 3. DONE section (completed/settled work, COLLAPSED BY DEFAULT).
-    if (activity.done.len > 0) {
+    if (show_done) {
         const div_rect: palette.Rect = .{ .x = x, .y = @round(y + section_gap * 0.4), .w = rail_w, .h = hairline };
         if (rowVisible(div_rect, list_clip)) {
             queuePaletteRectClipped(state, div_rect, paletteColor(theme.borderMuted()), list_clip);
         }
         y += section_gap;
 
-        const toggle_h = theme.scaledUi(28.0);
         const toggle_rect: palette.Rect = .{ .x = x, .y = y, .w = rail_w, .h = toggle_h };
         if (rowVisible(toggle_rect, list_clip)) {
             if (done_toggle_hovered) {
@@ -2679,17 +2778,11 @@ fn renderPaletteExpandedSidebar(state: *runtime.AppState, rect: palette.Rect) vo
         }
         y += toggle_h;
 
-        if (done_section_expanded) {
-            y += theme.scaledUi(4.0);
-            for (activity.done) |row| {
-                const row_rect: palette.Rect = .{ .x = x, .y = y, .w = rail_w, .h = row_h };
-                renderActivityRow(state, row, row_rect, list_clip, null);
-                y += row_step;
-            }
+        if (done_open) {
+            y += done_pad;
+            y = renderListBody(state, .done, activity.done, false, x, rail_w, y, body_heights[2], row_h, row_step, list_clip);
         }
     }
-
-    renderSidebarOverflowScrollbar(state, list_clip, sidebar_scroll_y, sidebar_max_scroll_y);
 
     // Pinned footer band with the global settings gear (legacy top-bar-disabled mode only).
     if (!has_top_strip and list_bottom < rect.y + rect.h) {
@@ -3441,6 +3534,120 @@ fn revealSidebarRow(scroll_y: f32, row_y: f32, row_h: f32, clip: palette.Rect, m
     if (visible_y < clip.y) return theme.clampf(scroll_y + visible_y - clip.y, 0.0, max_scroll_y);
     if (visible_y + row_h > clip.y + clip.h) return theme.clampf(scroll_y + visible_y + row_h - clip.y - clip.h, 0.0, max_scroll_y);
     return scroll_y;
+}
+
+test "list bodies keep natural heights that fit and share the rest evenly" {
+    // Everything fits: natural heights.
+    try std.testing.expectEqual([3]f32{ 80, 120, 0 }, fitListBodies(400, .{ 80, 120, 0 }, 40));
+    // A short list keeps its height; the overflowing one gets the rest.
+    try std.testing.expectEqual([3]f32{ 100, 200, 0 }, fitListBodies(300, .{ 100, 500, 0 }, 40));
+    // All overflow: an even share each.
+    try std.testing.expectEqual([3]f32{ 100, 100, 100 }, fitListBodies(300, .{ 500, 500, 500 }, 40));
+    // Never below one row while a list has rows, even with no room.
+    try std.testing.expectEqual([3]f32{ 40, 40, 0 }, fitListBodies(-20, .{ 400, 400, 0 }, 40));
+}
+
+test "Pinned, Active and Done scroll independently; collapsed Done takes no height or wheel" {
+    const storage_mod = @import("../state/storage.zig");
+    const app_config = @import("../app/config.zig");
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, app_config.AppConfig{}, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        setDoneSectionExpanded(false);
+        list_scroll_y = @splat(0.0);
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    setDoneSectionExpanded(false);
+    list_scroll_y = @splat(0.0);
+    for (state.project_controller.projects.items) |*project| project.deinit(allocator);
+    state.project_controller.projects.clearRetainingCapacity();
+    try state.project_controller.projects.append(allocator, try native_state.Project.init(allocator, "ws_lists", "Lists", "/tmp/ws-lists", 0));
+    state.project_controller.selected_index = 0;
+    // 10 pinned, 10 running (Active) and 10 finished (Done) chats.
+    for (0..30) |n| {
+        const project = &state.project_controller.projects.items[0];
+        const index = try project.addThread(allocator);
+        const thread = &project.threads.items[index];
+        thread.committed = true;
+        thread.last_activity_at = @intCast(100 + n);
+        if (n < 10) state.setSidebarThreadPinned(project.id, thread.local_thread_id, true);
+        if (n >= 10 and n < 20) thread.send_state.status = .pending;
+    }
+    defer for (state.project_controller.projects.items[0].threads.items) |*thread| {
+        thread.send_state.status = .idle;
+    };
+    const rail: palette.Rect = .{ .x = 0, .y = 0, .w = 260, .h = 600 };
+    const center = struct {
+        fn of(r: palette.Rect) [2]f32 {
+            return .{ r.x + r.w * 0.5, r.y + r.h * 0.5 };
+        }
+    }.of;
+
+    // Done collapsed: Pinned and Active both overflow; Done has no body.
+    renderPalette(&state, rail);
+    const pinned_body = listBodyForTest(.pinned);
+    const active_body = listBodyForTest(.active);
+    try std.testing.expect(pinned_body.h > 0 and active_body.h > 0);
+    try std.testing.expect(listMaxScrollForTest(.pinned) > 0 and listMaxScrollForTest(.active) > 0);
+    try std.testing.expectEqual(@as(f32, 0), listBodyForTest(.done).h);
+    try std.testing.expectEqual(@as(f32, 0), listMaxScrollForTest(.done));
+    try std.testing.expect(pinned_body.y + pinned_body.h <= active_body.y);
+
+    // The wheel scrolls only the hovered list.
+    const over_active = center(active_body);
+    try std.testing.expect(handlePaletteWheel(over_active[0], over_active[1], -1.0));
+    try std.testing.expect(listScrollForTest(.active) > 0);
+    try std.testing.expectEqual(@as(f32, 0), listScrollForTest(.pinned));
+    const over_pinned = center(pinned_body);
+    _ = handlePaletteWheel(over_pinned[0], over_pinned[1], -1.0);
+    try std.testing.expect(listScrollForTest(.pinned) > 0);
+    const active_scrolled = listScrollForTest(.active);
+    // Over the captions or the Done toggle nothing scrolls.
+    _ = handlePaletteWheel(over_pinned[0], pinned_body.y - 4.0, -1.0);
+    try std.testing.expectEqual(active_scrolled, listScrollForTest(.active));
+
+    // Expanding Done gives it its own body; all three overflow and share.
+    setDoneSectionExpanded(true);
+    renderPalette(&state, rail);
+    const done_body = listBodyForTest(.done);
+    try std.testing.expect(done_body.h > 0 and listMaxScrollForTest(.done) > 0);
+    try std.testing.expect(listBodyForTest(.active).y + listBodyForTest(.active).h <= done_body.y);
+    try std.testing.expect(done_body.y + done_body.h <= rail.y + rail.h);
+    try std.testing.expect(listBodyForTest(.pinned).h < pinned_body.h);
+    const over_done = center(done_body);
+    const pinned_before = listScrollForTest(.pinned);
+    const active_before = listScrollForTest(.active);
+    _ = handlePaletteWheel(over_done[0], over_done[1], -1.0);
+    try std.testing.expect(listScrollForTest(.done) > 0);
+    try std.testing.expectEqual(pinned_before, listScrollForTest(.pinned));
+    try std.testing.expectEqual(active_before, listScrollForTest(.active));
+    // Scrolling far down clamps to that list's own end.
+    for (0..40) |_| _ = handlePaletteWheel(over_done[0], over_done[1], -1.0);
+    try std.testing.expectEqual(listMaxScrollForTest(.done), listScrollForTest(.done));
+
+    // Collapsing Done hands its height back and drops its scroll input.
+    setDoneSectionExpanded(false);
+    renderPalette(&state, rail);
+    try std.testing.expectEqual(@as(f32, 0), listBodyForTest(.done).h);
+    try std.testing.expectEqual(@as(f32, 0), listScrollForTest(.done));
+    try std.testing.expectEqual(pinned_body.h, listBodyForTest(.pinned).h);
+    try std.testing.expectEqual(active_body.h, listBodyForTest(.active).h);
+    _ = handlePaletteWheel(over_done[0], over_done[1], -1.0);
+    try std.testing.expectEqual(@as(f32, 0), listScrollForTest(.done));
+
+    // Reopening starts Done at its top; the other lists kept their place.
+    setDoneSectionExpanded(true);
+    renderPalette(&state, rail);
+    try std.testing.expect(listBodyForTest(.done).h > 0);
+    try std.testing.expectEqual(@as(f32, 0), listScrollForTest(.done));
+    try std.testing.expect(listScrollForTest(.pinned) > 0);
 }
 
 test "sidebar reveals a newly focused row past the viewport edge" {
