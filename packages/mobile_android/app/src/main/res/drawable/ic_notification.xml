@@ -1,4 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Status-bar icon: the system uses only the alpha channel of the logo. -->
-<bitmap xmlns:android="http://schemas.android.com/apk/res/android"
-    android:src="@drawable/verde_logo" android:gravity="fill" android:tint="#FFFFFFFF" />
+<!-- Vector source derived from assets/verde-app-icon.svg (exact logo geometry). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:pathData="M12.00,2.32 L20.39,7.16 L20.39,16.84 L12.00,21.68 L3.61,16.84 L3.61,7.16 Z"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.41"
+        android:strokeLineJoin="miter" />
+    <path
+        android:pathData="M3.61,7.16 L9.15,10.35 M20.39,7.16 L14.85,10.35 M12.00,21.68 L12.00,15.12"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.41"
+        android:strokeLineCap="butt" />
+    <path
+        android:pathData="M8.09,10.35 a1.06,1.06 0 1,0 2.12,0 a1.06,1.06 0 1,0 -2.12,0 Z M13.79,10.35 a1.06,1.06 0 1,0 2.12,0 a1.06,1.06 0 1,0 -2.12,0 Z M10.94,15.12 a1.06,1.06 0 1,0 2.12,0 a1.06,1.06 0 1,0 -2.12,0 Z"
+        android:fillColor="#FFFFFF" />
+</vector>

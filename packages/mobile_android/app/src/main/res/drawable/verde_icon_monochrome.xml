@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Vector source derived from assets/verde-app-icon.svg (exact logo geometry). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:pathData="M54.00,26.79 L77.56,40.40 L77.56,67.60 L54.00,81.21 L30.44,67.60 L30.44,40.40 Z"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.97"
+        android:strokeLineJoin="miter" />
+    <path
+        android:pathData="M30.44,40.40 L45.99,49.37 M77.56,40.40 L62.01,49.37 M54.00,81.21 L54.00,62.76"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.97"
+        android:strokeLineCap="butt" />
+    <path
+        android:pathData="M43.01,49.37 a2.98,2.98 0 1,0 5.95,0 a2.98,2.98 0 1,0 -5.95,0 Z M59.04,49.37 a2.98,2.98 0 1,0 5.95,0 a2.98,2.98 0 1,0 -5.95,0 Z M51.02,62.76 a2.98,2.98 0 1,0 5.95,0 a2.98,2.98 0 1,0 -5.95,0 Z"
+        android:fillColor="#FFFFFF" />
+</vector>
