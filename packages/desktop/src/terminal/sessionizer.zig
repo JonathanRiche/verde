@@ -5137,6 +5137,8 @@ pub const Daemon = struct {
         // OutOfMemory is re-raised (never remapped to invalid_params).
         var decode_failed = false;
         var decoded_mutation: ?daemon_store.Mutation = null;
+        var thread_upsert_caller_token: ?[]const u8 = null;
+        var thread_upsert_parent_thread_id: ?[]const u8 = null;
         var decoded_workspace_list: ?store_protocol.WorkspaceListRequest = null;
         var decoded_repository_manifest: ?store_protocol.WorkspaceRepositoryManifestRequest = null;
         var decoded_thread_get: ?store_protocol.ThreadGetRequest = null;
@@ -5429,6 +5431,16 @@ pub const Daemon = struct {
                 decode_failed = true;
                 break :blk null;
             };
+            if (params == .object) {
+                thread_upsert_caller_token = optionalObjectString(params.object, "caller_token") catch blk: {
+                    decode_failed = true;
+                    break :blk null;
+                };
+                thread_upsert_parent_thread_id = optionalObjectString(params.object, "parent_thread_id") catch blk: {
+                    decode_failed = true;
+                    break :blk null;
+                };
+            }
             if (req) |value| decoded_mutation = .{ .thread_upsert = value };
         } else if (std.mem.eql(u8, method, store_protocol.METHOD_CHAT_THREAD_ARCHIVE_SET)) {
             const req = std.json.parseFromValueLeaky(
@@ -5895,6 +5907,81 @@ pub const Daemon = struct {
             headless.protocol.ERR_INVALID_PARAMS,
             "invalid params",
         );
+
+        // Enforce companion workspace scope before daemon-direct thread upsert
+        // writes anything to SQLite (contract R2 workspace access).
+        switch (mutation) {
+            .thread_upsert => |req| {
+                if (thread_upsert_caller_token != null or thread_upsert_parent_thread_id != null) {
+                    const conn = service.store.conn;
+                    const already_committed = blk: {
+                        const row = conn.row("select 1 from store_receipts where request_key = ?1", .{req.mutation.request_key}) catch
+                            return try storeErrorResponse(self.allocator, id_value, error.StoreUnavailable);
+                        if (row) |r| {
+                            r.deinit();
+                            break :blk true;
+                        }
+                        break :blk false;
+                    };
+                    if (!already_committed) {
+                        const workspace_exists = blk: {
+                            const row = conn.row("select 1 from workspaces where workspace_id = ?1", .{req.workspace_id}) catch
+                                return try storeErrorResponse(self.allocator, id_value, error.StoreUnavailable);
+                            if (row) |r| {
+                                r.deinit();
+                                break :blk true;
+                            }
+                            break :blk false;
+                        };
+                        if (workspace_exists) {
+                            const blocked = companion_ops.accessBlockForCaller(
+                                conn,
+                                arena,
+                                thread_upsert_caller_token,
+                                null,
+                                thread_upsert_parent_thread_id,
+                                req.workspace_id,
+                            ) catch |err| switch (err) {
+                                error.OutOfMemory => return error.OutOfMemory,
+                                else => return try storeErrorResponse(self.allocator, id_value, error.StoreUnavailable),
+                            };
+                            if (blocked) |b| {
+                                const reason = if (req.thread.title.len > 0 and !std.mem.eql(u8, req.thread.title, "New Chat"))
+                                    req.thread.title[0..@min(req.thread.title.len, 200)]
+                                else
+                                    "";
+                                const request_id = companion_ops.requestAccess(
+                                    conn,
+                                    arena,
+                                    std.Io.Threaded.global_single_threaded.io(),
+                                    b.companion_id,
+                                    req.workspace_id,
+                                    reason,
+                                    null,
+                                    nowMs(),
+                                ) catch |err| switch (err) {
+                                    error.OutOfMemory => return error.OutOfMemory,
+                                    else => return try storeErrorResponse(self.allocator, id_value, error.StoreUnavailable),
+                                };
+                                _ = companions.touch(conn) catch {};
+                                publishCompanionsChange(self, service, b.companion_id);
+                                var data: std.json.ObjectMap = .empty;
+                                try data.put(arena, "request_id", .{ .string = request_id });
+                                try data.put(arena, "companion_id", .{ .string = b.companion_id });
+                                try data.put(arena, "workspace_id", .{ .string = req.workspace_id });
+                                const message = try std.fmt.allocPrint(
+                                    arena,
+                                    "{s} is limited to its selected workspaces; the user was asked to allow this one (request {s})",
+                                    .{ b.name, request_id },
+                                );
+                                return try errorResponseAllocWithData(self.allocator, id_value, "workspace_access_required", message, .{ .object = data });
+                            }
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
 
         const write_result = service.store.applyMutation(mutation) catch |err| {
             return try storeErrorResponse(self.allocator, id_value, err);
@@ -8637,18 +8724,23 @@ pub const Daemon = struct {
                 return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_RESOURCE_NOT_FOUND, "parent thread not found");
             // A companion limited to selected workspaces asks the user first
             // (contract R2 workspace access); the open runs on approval.
-            if (companion_ops.accessBlock(conn, arena, parent_workspace_id, parent_thread_id, workspace_id) catch null) |blocked| {
+            const subagent_caller_token = optionalObjectString(object, "caller_token") catch null;
+            const blocked = companion_ops.accessBlockForCaller(conn, arena, subagent_caller_token, parent_workspace_id, parent_thread_id, workspace_id) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return try storeErrorResponse(self.allocator, id_value, error.StoreUnavailable),
+            };
+            if (blocked) |b| {
                 const params_json = try std.json.Stringify.valueAlloc(arena, params, .{});
                 const reason = title_param orelse if (prompt) |text| text[0..@min(text.len, 200)] else "";
-                const request_id = companion_ops.requestAccess(conn, arena, std.Io.Threaded.global_single_threaded.io(), blocked.companion_id, workspace_id, reason, params_json, nowMs()) catch
+                const request_id = companion_ops.requestAccess(conn, arena, std.Io.Threaded.global_single_threaded.io(), b.companion_id, workspace_id, reason, params_json, nowMs()) catch
                     return try storeErrorResponse(self.allocator, id_value, error.StoreUnavailable);
                 _ = companions.touch(conn) catch {};
-                publishCompanionsChange(self, svc, blocked.companion_id);
+                publishCompanionsChange(self, svc, b.companion_id);
                 var data: std.json.ObjectMap = .empty;
                 try data.put(arena, "request_id", .{ .string = request_id });
-                try data.put(arena, "companion_id", .{ .string = blocked.companion_id });
+                try data.put(arena, "companion_id", .{ .string = b.companion_id });
                 try data.put(arena, "workspace_id", .{ .string = workspace_id });
-                const message = try std.fmt.allocPrint(arena, "{s} is limited to its selected workspaces; the user was asked to allow this one (request {s})", .{ blocked.name, request_id });
+                const message = try std.fmt.allocPrint(arena, "{s} is limited to its selected workspaces; the user was asked to allow this one (request {s})", .{ b.name, request_id });
                 return try errorResponseAllocWithData(self.allocator, id_value, "workspace_access_required", message, .{ .object = data });
             }
             const child_row = conn.row(thread_sql, .{ workspace_id, child_id }) catch
@@ -38520,4 +38612,207 @@ test "platform_ipc.secureZeroBytes erases all alignment offsets and lengths" {
             for (raw[offset + len ..]) |b| try std.testing.expectEqual(@as(u8, 0xA5), b);
         }
     }
+}
+
+test "daemon-direct chat.thread.upsert enforces companion workspace scope before mutation" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const service = daemon.store_service.?;
+
+    const H = struct {
+        fn ok(reply: std.json.Value) !std.json.ObjectMap {
+            if (reply.object.get("error")) |err| {
+                std.debug.print("unexpected error: {s}\n", .{err.object.get("message").?.string});
+                return error.TestUnexpectedError;
+            }
+            return reply.object.get("result").?.object;
+        }
+        fn threadCount(d: *Daemon, workspace_id: []const u8) !i64 {
+            const svc = d.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            var row = (try svc.store.conn.row(
+                "select count(*) from threads t join workspaces w on w.id = t.workspace_id where w.workspace_id = ?1",
+                .{workspace_id},
+            )).?;
+            defer row.deinit();
+            return row.int(0);
+        }
+        fn pendingRequestCount(d: *Daemon, companion_id: []const u8, workspace_id: []const u8) !i64 {
+            const svc = d.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            var row = (try svc.store.conn.row(
+                "select count(*) from companion_access_requests where companion_id = ?1 and workspace_id = ?2 and status = 'pending'",
+                .{ companion_id, workspace_id },
+            )).?;
+            defer row.deinit();
+            return row.int(0);
+        }
+        fn upsertThreadRpc(
+            d: *Daemon,
+            a: std.mem.Allocator,
+            client_id: []const u8,
+            request_key: []const u8,
+            workspace_id: []const u8,
+            local_thread_id: []const u8,
+            token: ?[]const u8,
+            parent_thread_id: ?[]const u8,
+        ) !std.json.Value {
+            return testPrRpc(d, a, store_protocol.METHOD_CHAT_THREAD_UPSERT, .{
+                .mutation = .{ .request_key = request_key, .client_id = client_id },
+                .workspace_id = workspace_id,
+                .thread = .{
+                    .local_thread_id = local_thread_id,
+                    .title = "New Chat",
+                    .provider = "grok",
+                    .harness = "local_cli",
+                },
+                .caller_token = token,
+                .parent_thread_id = parent_thread_id,
+            });
+        }
+    };
+
+    const client_reg = try H.ok(try testPrRpc(&daemon, arena, headless.registry.METHOD_DAEMON_CLIENT_REGISTER, .{ .persistent = false }));
+    const client_id = client_reg.get("client_id").?.string;
+
+    const setup = blk: {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        for ([_][2][]const u8{ .{ "ws-allowed", "Allowed" }, .{ "ws-forbidden", "Forbidden" }, .{ "ws-third", "Third" } }) |ws| {
+            _ = try service.store.upsertWorkspace(.{
+                .mutation = .{ .request_key = try std.fmt.allocPrint(arena, "ws:{s}", .{ws[0]}), .client_id = client_id },
+                .workspace = .{ .workspace_id = ws[0], .label = ws[1], .path = root },
+            });
+        }
+        // Seed a non-companion thread in ws-allowed to verify a verified
+        // companion caller_token cannot be bypassed with an unrelated parent.
+        _ = try service.store.upsertThread(.{
+            .mutation = .{ .request_key = "seed:non-companion-parent", .client_id = client_id },
+            .workspace_id = "ws-allowed",
+            .thread = .{ .local_thread_id = "user-parent-thread", .title = "User Chat", .provider = "codex", .harness = "local_cli" },
+        });
+        const scoped = try companions.create(&service.store, std.testing.io, arena, root, .{
+            .name = "Scoped",
+            .provider = "grok",
+            .model = "grok-4",
+        }, 1);
+        _ = try companions.update(service.store.conn, arena, .{
+            .id = scoped.companion.id,
+            .scope = "selected",
+            .scope_workspace_ids = &.{"ws-allowed"},
+        }, 2);
+        const unrestricted = try companions.create(&service.store, std.testing.io, arena, root, .{
+            .name = "Unrestricted",
+            .provider = "codex",
+            .model = "gpt-5",
+        }, 3);
+        break :blk .{ .scoped = scoped.companion, .unrestricted = unrestricted.companion };
+    };
+    const scoped_token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, setup.scoped.thread_id);
+    const unrestricted_token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, setup.unrestricted.thread_id);
+
+    // 1. Denied via caller_token alone (omitted parent_thread_id): blocked
+    //    with workspace_access_required and zero unauthorized rows written.
+    const denied_token = try H.upsertThreadRpc(&daemon, arena, client_id, "rk-deny-token", "ws-forbidden", "cli-deny-token", scoped_token, null);
+    try std.testing.expectEqualStrings("workspace_access_required", testPrErrorCode(denied_token));
+    const deny_data = denied_token.object.get("error").?.object.get("data").?.object;
+    const req_id = deny_data.get("request_id").?.string;
+    try std.testing.expect(req_id.len > 0);
+    try std.testing.expectEqualStrings(setup.scoped.id, deny_data.get("companion_id").?.string);
+    try std.testing.expectEqualStrings("ws-forbidden", deny_data.get("workspace_id").?.string);
+    try std.testing.expectEqual(@as(i64, 0), try H.threadCount(&daemon, "ws-forbidden"));
+    try std.testing.expectEqual(@as(i64, 1), try H.pendingRequestCount(&daemon, setup.scoped.id, "ws-forbidden"));
+
+    // 2. Denied via parent_thread_id alone (no caller_token): still blocked,
+    //    reuses pending request, zero threads written.
+    const denied_parent = try H.upsertThreadRpc(&daemon, arena, client_id, "rk-deny-parent", "ws-forbidden", "cli-deny-parent", null, setup.scoped.thread_id);
+    try std.testing.expectEqualStrings("workspace_access_required", testPrErrorCode(denied_parent));
+    try std.testing.expectEqual(@as(i64, 0), try H.threadCount(&daemon, "ws-forbidden"));
+    try std.testing.expectEqual(@as(i64, 1), try H.pendingRequestCount(&daemon, setup.scoped.id, "ws-forbidden"));
+
+    // 3. Denied via verified caller_token even when paired with a non-companion
+    //    parent_thread_id: token identity wins and blocks mutation.
+    const denied_spoof_parent = try H.upsertThreadRpc(&daemon, arena, client_id, "rk-deny-spoof", "ws-forbidden", "cli-deny-spoof", scoped_token, "user-parent-thread");
+    try std.testing.expectEqualStrings("workspace_access_required", testPrErrorCode(denied_spoof_parent));
+    try std.testing.expectEqual(@as(i64, 0), try H.threadCount(&daemon, "ws-forbidden"));
+
+    // 4. chat.subagent.open with verified companion caller_token + non-companion
+    //    parent_thread_id on ws-third is also blocked before mutation.
+    const denied_subagent = try testPrRpc(&daemon, arena, "chat.subagent.open", .{
+        .workspace_id = "ws-third",
+        .parent_thread_id = "user-parent-thread",
+        .provider = "grok",
+        .caller_token = scoped_token,
+        .local_thread_id = "sub-deny-spoof",
+    });
+    try std.testing.expectEqualStrings("workspace_access_required", testPrErrorCode(denied_subagent));
+    try std.testing.expectEqual(@as(i64, 0), try H.threadCount(&daemon, "ws-third"));
+
+    // 5. Nonexistent workspace returns resource_not_found and does NOT record
+    //    a bogus pending access request.
+    const missing_ws = try H.upsertThreadRpc(&daemon, arena, client_id, "rk-missing-ws", "ws-does-not-exist", "cli-missing-ws", scoped_token, setup.scoped.thread_id);
+    try std.testing.expectEqualStrings(headless.protocol.ERR_RESOURCE_NOT_FOUND, testPrErrorCode(missing_ws));
+    try std.testing.expectEqual(@as(i64, 0), try H.pendingRequestCount(&daemon, setup.scoped.id, "ws-does-not-exist"));
+
+    // 6. Allowed workspace (in scope_workspace_ids) succeeds and persists.
+    const allowed_before = try H.threadCount(&daemon, "ws-allowed");
+    _ = try H.ok(try H.upsertThreadRpc(&daemon, arena, client_id, "rk-allow-scoped", "ws-allowed", "cli-allow-scoped", scoped_token, setup.scoped.thread_id));
+    try std.testing.expectEqual(allowed_before + 1, try H.threadCount(&daemon, "ws-allowed"));
+
+    // 7. Home workspace is always allowed for companions.
+    const home_before = try H.threadCount(&daemon, companions.HOME_WORKSPACE_ID);
+    _ = try H.ok(try H.upsertThreadRpc(&daemon, arena, client_id, "rk-allow-home", companions.HOME_WORKSPACE_ID, "cli-allow-home", scoped_token, setup.scoped.thread_id));
+    try std.testing.expectEqual(home_before + 1, try H.threadCount(&daemon, companions.HOME_WORKSPACE_ID));
+
+    // 8. One-time approval (`allow_once`) on the daemon-direct request leaves
+    //    no spurious replay error and allows exactly one new thread upsert
+    //    (plus idempotent replay of its request_key), then blocks again.
+    const resolved_once = try H.ok(try testPrRpc(&daemon, arena, companion_ops.METHOD_ACCESS_RESOLVE, .{
+        .id = setup.scoped.id,
+        .request_id = req_id,
+        .action = "allow_once",
+    }));
+    try std.testing.expect(resolved_once.get("open_error") == null);
+    try std.testing.expect(resolved_once.get("opened") == null);
+    _ = try H.ok(try H.upsertThreadRpc(&daemon, arena, client_id, "rk-once-1", "ws-forbidden", "cli-once-1", scoped_token, setup.scoped.thread_id));
+    try std.testing.expectEqual(@as(i64, 1), try H.threadCount(&daemon, "ws-forbidden"));
+    // Idempotent retry of the already-committed request_key succeeds.
+    _ = try H.ok(try H.upsertThreadRpc(&daemon, arena, client_id, "rk-once-1", "ws-forbidden", "cli-once-1", scoped_token, setup.scoped.thread_id));
+    try std.testing.expectEqual(@as(i64, 1), try H.threadCount(&daemon, "ws-forbidden"));
+    // A second distinct thread upsert is blocked again and does not mutate.
+    const denied_after_once = try H.upsertThreadRpc(&daemon, arena, client_id, "rk-once-2", "ws-forbidden", "cli-once-2", scoped_token, setup.scoped.thread_id);
+    try std.testing.expectEqualStrings("workspace_access_required", testPrErrorCode(denied_after_once));
+    try std.testing.expectEqual(@as(i64, 1), try H.threadCount(&daemon, "ws-forbidden"));
+
+    // 9. Permanent approval (`add`) adds ws-forbidden to scope_workspace_ids.
+    const req_id_2 = denied_after_once.object.get("error").?.object.get("data").?.object.get("request_id").?.string;
+    _ = try H.ok(try testPrRpc(&daemon, arena, companion_ops.METHOD_ACCESS_RESOLVE, .{
+        .id = setup.scoped.id,
+        .request_id = req_id_2,
+        .action = "add",
+    }));
+    _ = try H.ok(try H.upsertThreadRpc(&daemon, arena, client_id, "rk-added-1", "ws-forbidden", "cli-added-1", scoped_token, setup.scoped.thread_id));
+    try std.testing.expectEqual(@as(i64, 2), try H.threadCount(&daemon, "ws-forbidden"));
+
+    // 10. Unrestricted (`scope = "all"`) companion and non-companion callers
+    //     continue working on ws-third without restriction.
+    _ = try H.ok(try H.upsertThreadRpc(&daemon, arena, client_id, "rk-all-comp", "ws-third", "cli-all-comp", unrestricted_token, setup.unrestricted.thread_id));
+    _ = try H.ok(try H.upsertThreadRpc(&daemon, arena, client_id, "rk-non-comp", "ws-third", "cli-non-comp", null, null));
+    try std.testing.expectEqual(@as(i64, 2), try H.threadCount(&daemon, "ws-third"));
 }

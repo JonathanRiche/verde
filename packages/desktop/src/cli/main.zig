@@ -3325,6 +3325,7 @@ fn handleLiveChat(allocator: std.mem.Allocator, out: output.Output, io: std.Io, 
             return;
         }
         const validated = parseChatOpenValidation(parsed.value, workspace_id, provider) orelse return error.InvalidChatOpenResponse;
+        const cli_caller_token = getenvSlice("VERDE_CALLER_TOKEN");
         const durable = try chatDaemonOpenThreadEnvelopeAlloc(allocator, io, .{
             .workspace_id = validated.workspace_id,
             .provider = validated.provider,
@@ -3332,9 +3333,11 @@ fn handleLiveChat(allocator: std.mem.Allocator, out: output.Output, io: std.Io, 
             .reasoning_effort = validated.reasoning_effort,
             .reasoning_variant = validated.reasoning_variant,
             .fast_mode = if (creation_settings.fast_mode != null) validated.fast_mode else null,
+            .caller_token = cli_caller_token,
+            .parent_thread_id = parent_thread_id,
         });
         defer allocator.free(durable);
-        if (mcpLinkOpenedChat(allocator, io, durable, parent_thread_id, null)) |rule_applied| {
+        if (mcpLinkOpenedChat(allocator, io, durable, parent_thread_id, cli_caller_token)) |rule_applied| {
             if (rule_applied) |value| {
                 defer allocator.free(value);
                 try out.stderr("note: chat opened unlinked by a companion rule: {s}\n", .{value});
@@ -4957,6 +4960,14 @@ threadlocal var mcp_transport_caller_token: ?[]const u8 = null;
 
 fn mcpCallerToken(arguments: std.json.Value) ?[]const u8 {
     return mcpArgString(arguments, "caller_token") orelse mcp_transport_caller_token;
+}
+
+/// Prefer the transport-injected caller token (`X-Verde-Caller` /
+/// `VERDE_CALLER_TOKEN`) when present so a companion cannot shadow its
+/// verified transport identity with an empty or forged argument.
+fn mcpAuthoritativeCallerToken(arguments: std.json.Value) ?[]const u8 {
+    if (mcp_transport_caller_token) |token| if (token.len > 0) return token;
+    return mcpArgString(arguments, "caller_token");
 }
 
 pub fn handleMcpHttpRequest(
@@ -6968,6 +6979,8 @@ fn mcpToolsCall(
                 if (validation_route == .validated) {
                     const validated = parseChatOpenValidation(validation_parsed.value, workspace_id, provider) orelse
                         return try mcpError(allocator, out, id_value, -32000, "invalid chat.open.validate response");
+                    const open_caller_token = mcpAuthoritativeCallerToken(arguments);
+                    const open_parent_thread_id = mcpArgString(arguments, "parent_thread_id");
                     const daemon_response = chatDaemonOpenThreadEnvelopeAlloc(allocator, io, .{
                         .workspace_id = validated.workspace_id,
                         .provider = validated.provider,
@@ -6979,9 +6992,11 @@ fn mcpToolsCall(
                         // omitted setting into an explicit one, which providers
                         // without a Fast tier reject.
                         .fast_mode = if (creation_settings.fast_mode != null) validated.fast_mode else null,
+                        .caller_token = open_caller_token,
+                        .parent_thread_id = open_parent_thread_id,
                     }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
                     defer allocator.free(daemon_response);
-                    const rule_applied = mcpLinkOpenedChat(allocator, io, daemon_response, mcpArgString(arguments, "parent_thread_id"), mcpCallerToken(arguments)) catch |err|
+                    const rule_applied = mcpLinkOpenedChat(allocator, io, daemon_response, open_parent_thread_id, open_caller_token) catch |err|
                         return try mcpChatDaemonError(allocator, out, id_value, err);
                     defer if (rule_applied) |value| allocator.free(value);
                     const presented = presentDaemonChatOpenAlloc(
@@ -7002,6 +7017,8 @@ fn mcpToolsCall(
             // No GUI: return through mcpToolTextResult directly so a daemon
             // store-capability rejection in the envelope is not re-attributed
             // by the Live capability rewriting in mcpToolLiveTextResult.
+            const open_caller_token = mcpAuthoritativeCallerToken(arguments);
+            const open_parent_thread_id = mcpArgString(arguments, "parent_thread_id");
             const daemon_response = chatDaemonOpenThreadEnvelopeAlloc(allocator, io, .{
                 .workspace_id = workspace_id,
                 .provider = provider,
@@ -7009,9 +7026,11 @@ fn mcpToolsCall(
                 .reasoning_effort = creation_settings.reasoning_effort,
                 .reasoning_variant = creation_settings.reasoning_variant,
                 .fast_mode = creation_settings.fast_mode,
+                .caller_token = open_caller_token,
+                .parent_thread_id = open_parent_thread_id,
             }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
             defer allocator.free(daemon_response);
-            const rule_applied = mcpLinkOpenedChat(allocator, io, daemon_response, mcpArgString(arguments, "parent_thread_id"), mcpCallerToken(arguments)) catch |err|
+            const rule_applied = mcpLinkOpenedChat(allocator, io, daemon_response, open_parent_thread_id, open_caller_token) catch |err|
                 return try mcpChatDaemonError(allocator, out, id_value, err);
             defer if (rule_applied) |value| allocator.free(value);
             const reported = try mcpWithRuleAppliedAlloc(allocator, daemon_response, rule_applied);
@@ -8117,6 +8136,8 @@ const ChatDaemonOpenArgs = struct {
     reasoning_effort: ?[]const u8 = null,
     reasoning_variant: ?[]const u8 = null,
     fast_mode: ?bool = null,
+    caller_token: ?[]const u8 = null,
+    parent_thread_id: ?[]const u8 = null,
 };
 
 /// Pinned presentation defaults for daemon-created threads; the GUI
@@ -8152,13 +8173,13 @@ fn chatDaemonOpenThreadEnvelopeAlloc(allocator: std.mem.Allocator, io: std.Io, o
 
     const local_thread_id = try mintChatIdAlloc(arena, io, "cli-thread-");
     const request_key = try std.fmt.allocPrint(arena, "cli:chat.open:{s}", .{local_thread_id});
-    const request: headless.store.ThreadUpsertRequest = .{
-        .mutation = .{
+    const request = .{
+        .mutation = headless.store.MutationHeader{
             .request_key = request_key,
             .client_id = client_id,
         },
         .workspace_id = open.workspace_id,
-        .thread = .{
+        .thread = headless.store.Thread{
             .local_thread_id = local_thread_id,
             .title = CHAT_DAEMON_OPEN_TITLE,
             .provider = open.provider,
@@ -8169,6 +8190,8 @@ fn chatDaemonOpenThreadEnvelopeAlloc(allocator: std.mem.Allocator, io: std.Io, o
             .fast_mode = if (open.fast_mode) |value| (if (value) "on" else "off") else null,
             .last_activity_at = @divTrunc(unixTimestampMs(), std.time.ms_per_s),
         },
+        .caller_token = open.caller_token,
+        .parent_thread_id = open.parent_thread_id,
     };
     var parsed = try client.call(headless.store.METHOD_CHAT_THREAD_UPSERT, request);
     defer parsed.deinit();
@@ -8679,6 +8702,28 @@ test "open_chat and live chat open run in the background unless a tabspace is as
     // Background is the intended outcome, not a failed presentation to retry.
     try std.testing.expect(std.mem.indexOf(u8, reported, "retryable") == null);
     try std.testing.expect(std.mem.indexOf(u8, reported, "pane_id") == null);
+}
+
+test "mcpAuthoritativeCallerToken prevents tool arguments from shadowing transport identity" {
+    const allocator = std.testing.allocator;
+    var forged = try std.json.parseFromSlice(std.json.Value, allocator, "{\"caller_token\":\"forged\"}", .{});
+    defer forged.deinit();
+    var empty_arg = try std.json.parseFromSlice(std.json.Value, allocator, "{\"caller_token\":\"\"}", .{});
+    defer empty_arg.deinit();
+    var absent = try std.json.parseFromSlice(std.json.Value, allocator, "{}", .{});
+    defer absent.deinit();
+
+    const prev = mcp_transport_caller_token;
+    defer mcp_transport_caller_token = prev;
+
+    mcp_transport_caller_token = "vct1.transport.token";
+    try std.testing.expectEqualStrings("vct1.transport.token", mcpAuthoritativeCallerToken(forged.value).?);
+    try std.testing.expectEqualStrings("vct1.transport.token", mcpAuthoritativeCallerToken(empty_arg.value).?);
+    try std.testing.expectEqualStrings("vct1.transport.token", mcpAuthoritativeCallerToken(absent.value).?);
+
+    mcp_transport_caller_token = null;
+    try std.testing.expectEqualStrings("forged", mcpAuthoritativeCallerToken(forged.value).?);
+    try std.testing.expect(mcpAuthoritativeCallerToken(absent.value) == null);
 }
 
 fn parseChatOpenPresentation(

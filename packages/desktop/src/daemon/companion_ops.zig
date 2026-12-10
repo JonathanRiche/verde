@@ -680,8 +680,22 @@ pub const Blocked = struct {
 /// Non-null when `parent_thread_id` is a companion with scope `selected`
 /// that may not open chats in `workspace_id`. A one-time grant is consumed.
 pub fn accessBlock(conn: zqlite.Conn, arena: std.mem.Allocator, parent_workspace_id: []const u8, parent_thread_id: []const u8, workspace_id: []const u8) !?Blocked {
+    return accessBlockForCaller(conn, arena, null, parent_workspace_id, parent_thread_id, workspace_id);
+}
+
+/// Non-null when the acting companion (proven by `token`, else
+/// `parent_thread_id` in `parent_workspace_id` or `HOME`) has scope `selected`
+/// and may not open chats in `workspace_id`. A one-time grant is consumed.
+pub fn accessBlockForCaller(
+    conn: zqlite.Conn,
+    arena: std.mem.Allocator,
+    token: ?[]const u8,
+    parent_workspace_id: ?[]const u8,
+    parent_thread_id: ?[]const u8,
+    workspace_id: []const u8,
+) !?Blocked {
     if (std.mem.eql(u8, workspace_id, HOME)) return null;
-    const companion = (try companions.findByThread(conn, arena, parent_workspace_id, parent_thread_id)) orelse return null;
+    const companion = (try actingCompanion(conn, arena, token, parent_workspace_id, parent_thread_id)) orelse return null;
     if (!std.mem.eql(u8, companion.scope, "selected")) return null;
     for (companion.scope_workspace_ids) |allowed| if (std.mem.eql(u8, allowed, workspace_id)) return null;
     try conn.exec(
@@ -690,6 +704,25 @@ pub fn accessBlock(conn: zqlite.Conn, arena: std.mem.Allocator, parent_workspace
     );
     if (conn.changes() > 0) return null;
     return .{ .companion_id = companion.id, .name = companion.name };
+}
+
+fn actingCompanion(
+    conn: zqlite.Conn,
+    arena: std.mem.Allocator,
+    token: ?[]const u8,
+    parent_workspace_id: ?[]const u8,
+    parent_thread_id: ?[]const u8,
+) !?Companion {
+    if (token) |raw| if (raw.len > 0) {
+        if (try @import("caller_token.zig").verifyAlloc(arena, raw)) |caller| {
+            if (try companions.findByThread(conn, arena, caller.workspace_id, caller.thread_id)) |companion| {
+                return companion;
+            }
+        }
+    };
+    const parent = parent_thread_id orelse return null;
+    if (parent.len == 0) return null;
+    return try companions.findByThread(conn, arena, parent_workspace_id orelse HOME, parent);
 }
 
 /// Records (or refreshes) the pending request for this companion and
