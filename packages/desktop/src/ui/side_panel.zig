@@ -13,6 +13,7 @@
 //! panel keyboard focus until another surface takes it.
 
 const std = @import("std");
+const text_edit_mod = @import("text_edit.zig");
 const host = @import("host.zig");
 const palette = @import("palette");
 const runtime = @import("runtime.zig");
@@ -1122,6 +1123,14 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, down: bool, c
             return true;
         },
     }
+}
+
+/// Right-click in the Files view: the explorer's file menu.
+pub fn handleSecondaryMouseButton(state: *runtime.AppState, x: f32, y: f32) bool {
+    const view = body_view orelse return false;
+    if (view != .files or !rectContains(body_rect, x, y)) return false;
+    focusBody(state);
+    return files_view.handleSecondaryMouseButton(state, x, y);
 }
 
 pub fn handleMouseMotion(state: *runtime.AppState, x: f32, y: f32) bool {
@@ -2276,6 +2285,14 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
         always_open_toggle_focus,
         always_drag_chat_onto_tab,
         always_few_tabs_new_tab_label,
+        file_split_beside_chat,
+        file_editing_unsaved,
+        file_close_prompt,
+        file_conflict,
+        file_split_below,
+        tab_context_menu,
+        file_open_menu,
+        file_editing_light,
     };
     const scenarios = [_]struct {
         name: []const u8,
@@ -2312,7 +2329,26 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
         .{ .name = "22-always-sidebar-open-toggle-keyboard-focus", .w = 1280, .h = 800, .kind = .always_open_toggle_focus },
         .{ .name = "23-always-drag-chat-onto-tab", .w = 1600, .h = 960, .kind = .always_drag_chat_onto_tab },
         .{ .name = "24-always-few-tabs-new-tab-label", .w = 1600, .h = 960, .kind = .always_few_tabs_new_tab_label },
+        .{ .name = "25-file-split-beside-chat-preview", .w = 1600, .h = 960, .kind = .file_split_beside_chat },
+        .{ .name = "26-file-editing-unsaved", .w = 1600, .h = 960, .kind = .file_editing_unsaved },
+        .{ .name = "27-file-close-prompt", .w = 1600, .h = 960, .kind = .file_close_prompt },
+        .{ .name = "28-file-save-conflict", .w = 1600, .h = 960, .kind = .file_conflict },
+        .{ .name = "29-file-split-below-in-tab", .w = 1600, .h = 960, .kind = .file_split_below },
+        .{ .name = "30-tab-context-menu", .w = 1600, .h = 960, .kind = .tab_context_menu },
+        .{ .name = "31-explorer-file-open-menu", .w = 1600, .h = 960, .kind = .file_open_menu },
+        .{ .name = "32-light-file-editing-1280", .w = 1280, .h = 800, .theme_source = .verde_light, .kind = .file_editing_light },
     };
+    const viewer_ctrl = @import("../state/file_viewer_controller.zig");
+    viewer_ctrl.test_hold_requests = true;
+    defer {
+        viewer_ctrl.test_hold_requests = false;
+        viewer_ctrl.testResetRequests();
+        state.closeSidebarContextMenu();
+    }
+    const editor_path = "/home/volt/development/verde_workspace/verde/packages/desktop/src/state/file_editor.zig";
+    const build_path = "/home/volt/development/verde_workspace/verde/packages/desktop/src/state/workspace_tabs.zig";
+    const fixture_sha: [64]u8 = @splat('e');
+    var editor_pane: ?runtime.WorkspacePaneId = null;
     var added_overflow_tabs = false;
     var added_busy_sessions = false;
     for (scenarios) |scenario| {
@@ -2331,6 +2367,7 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
         const sidebar_open = switch (scenario.kind) {
             .wide_dark_open_done_collapsed, .wide_dark_open_done_expanded, .wide_light_open_done_collapsed, .fractional_dark_open, .busy_dark_open, .busy_light_open => true,
             .auto_open, .always_open_companion, .auto_open_companion, .always_open_1280_overflow, .always_open_960_overflow, .always_open_toggle_focus, .always_drag_chat_onto_tab, .always_few_tabs_new_tab_label => true,
+            .file_split_beside_chat, .file_editing_unsaved, .file_close_prompt, .file_conflict, .file_split_below, .tab_context_menu, .file_open_menu, .file_editing_light => true,
             else => false,
         };
         if (scenario.kind == .auto_open or scenario.kind == .auto_open_companion) state.app_config.workspace_tabs = .automatic;
@@ -2427,6 +2464,76 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
                 @import("sidebar.zig").setChatDragForTest(state, null, 0, 0);
                 state.setSidePanelOpen(false);
                 state.selectThreadForProject(2, 0);
+            },
+            .file_split_beside_chat => {
+                // An explorer click: the file opens beside the chat, in the
+                // active tabspace, as a read-only preview.
+                state.setSidePanelOpen(true);
+                state.setSidePanelView(.files);
+                state.openFileInViewer(editor_path);
+                editor_pane = state.project_controller.projects.items[1].workspace_layout.filePaneIdForPath(editor_path);
+                fixture.frame(@floatFromInt(scenario.w), @floatFromInt(scenario.h));
+                try viewer_ctrl.testFinishRead(state, editor_pane.?, @embedFile("../state/file_editor.zig"), &fixture_sha);
+            },
+            .file_editing_unsaved => {
+                state.setSidePanelOpen(false);
+                _ = state.focusCurrentProjectWorkspacePane(editor_pane.?);
+                _ = state.beginFileViewerEdit(editor_pane.?);
+                const buffer = state.fileViewerDocument(editor_pane.?).?.edit.?;
+                buffer.moveCaretToLine(57);
+                buffer.field.moveTo(text_edit_mod.lineEnd(buffer.text(), buffer.field.cursor), false);
+                _ = try buffer.insert(" // next: smarter coalescing", 0);
+                // A selected word two lines down.
+                buffer.moveCaretToLine(59);
+                const start = buffer.field.cursor + 4;
+                buffer.field.anchor = start;
+                buffer.field.cursor = start + 8;
+            },
+            .file_close_prompt => {
+                _ = state.closeCurrentProjectWorkspacePane(editor_pane.?);
+            },
+            .file_conflict => {
+                state.answerFileViewerPrompt(editor_pane.?, .cancel);
+                state.saveFileViewerDocument(editor_pane.?);
+                try viewer_ctrl.testFinishWrite(state, editor_pane.?, "conflict", "");
+            },
+            .file_split_below => {
+                state.answerFileViewerPrompt(editor_pane.?, .reload);
+                _ = state.focusCurrentProjectWorkspacePane(editor_pane.?);
+                state.openFileInViewerWith(build_path, .split_down);
+                const pane = state.project_controller.projects.items[1].workspace_layout.filePaneIdForPath(build_path).?;
+                fixture.frame(@floatFromInt(scenario.w), @floatFromInt(scenario.h));
+                try viewer_ctrl.testFinishRead(state, pane, @embedFile("../state/workspace_tabs.zig"), &fixture_sha);
+            },
+            .tab_context_menu => {
+                fixture.frame(@floatFromInt(scenario.w), @floatFromInt(scenario.h));
+                var seen: usize = 0;
+                for (@import("workspace_strip.zig").hitSliceForTest()) |hit| {
+                    if (hit.kind != .tab) continue;
+                    seen += 1;
+                    if (seen < 2) continue;
+                    _ = @import("workspace_strip.zig").handlePaletteSecondaryMouseButton(state, hit.rect.x + hit.rect.w * 0.4, hit.rect.y + hit.rect.h * 0.6);
+                    break;
+                }
+            },
+            .file_open_menu => {
+                state.closeSidebarContextMenu();
+                state.setSidePanelOpen(true);
+                state.setSidePanelView(.files);
+                fixture.frame(@floatFromInt(scenario.w), @floatFromInt(scenario.h));
+                const row = @import("side_panel_files.zig").entryRowRectForTest(state, "build.zig") orelse palette.Rect{ .x = 1300, .y = 200, .w = 280, .h = 28 };
+                @import("sidebar.zig").openFileMenu(state, "/home/volt/development/verde_workspace/build.zig", row, row.x + 60, row.y + row.h * 0.5, .{ .x = 0, .y = 0, .w = @floatFromInt(scenario.w), .h = @floatFromInt(scenario.h) }, false);
+            },
+            .file_editing_light => {
+                state.closeSidebarContextMenu();
+                state.setSidePanelOpen(false);
+                _ = state.focusCurrentProjectWorkspacePane(editor_pane.?);
+                _ = state.beginFileViewerEdit(editor_pane.?);
+                const buffer = state.fileViewerDocument(editor_pane.?).?.edit.?;
+                buffer.moveCaretToLine(30);
+                _ = try buffer.insert("// light theme check\n", 0);
+                buffer.field.anchor = buffer.field.cursor;
+                buffer.field.cursor = text_edit_mod.lineEnd(buffer.text(), buffer.field.cursor);
             },
         }
         fixture.frame(@floatFromInt(scenario.w), @floatFromInt(scenario.h));

@@ -28,6 +28,7 @@
 //!   `fileExplorerOpen(root_index, rel)`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 const palette = @import("palette");
 const loop_wakeup = @import("loop_wakeup");
@@ -41,6 +42,8 @@ const workspace_layout = @import("workspace_layout.zig");
 const ui_types = @import("ui_types.zig");
 const chat_markdown = @import("../ui/chat_markdown.zig");
 const file_explorer = @import("file_explorer.zig");
+const workspace_tabs = @import("workspace_tabs.zig");
+pub const file_editor = @import("file_editor.zig");
 
 const proto = headless.workspace_files_protocol;
 const page = std.heap.page_allocator;
@@ -61,6 +64,9 @@ const SEARCH_DEBOUNCE_MS: i64 = 150;
 /// being hidden this long.
 const EXPLORER_STALE_MS: i64 = 1500;
 const READ_TIMEOUT_MS: u32 = 20_000;
+const WRITE_TIMEOUT_MS: u32 = 20_000;
+/// Unsaved edits are written to a draft file once typing pauses this long.
+const DRAFT_DEBOUNCE_MS: i64 = 700;
 /// Text bytes requested per file; the daemon truncates beyond this.
 pub const TEXT_LIMIT_BYTES: u64 = proto.DEFAULT_TEXT_BYTES;
 pub const IMAGE_LIMIT_BYTES: u64 = proto.DEFAULT_IMAGE_BYTES;
@@ -68,7 +74,7 @@ pub const IMAGE_LIMIT_BYTES: u64 = proto.DEFAULT_IMAGE_BYTES;
 pub const MAX_IMAGE_EDGE: i32 = 8192;
 /// Lines longer than this (display bytes) are drawn without highlighting.
 const MAX_HIGHLIGHT_LINE_BYTES: usize = 1000;
-const TAB_WIDTH: usize = 4;
+pub const TAB_WIDTH: usize = 4;
 /// A tab that has not been drawn for this long reloads when it reappears,
 /// so files agents edited in the background are current when looked at.
 pub const STALE_RELOAD_MS: i64 = 1500;
@@ -221,7 +227,7 @@ pub fn messageForError(code: ?[]const u8, message: []const u8) []const u8 {
 // Worker calls
 // ------------------------------------------------------------------
 
-const CallKind = enum { roots, read, list, search };
+const CallKind = enum { roots, read, list, search, write };
 
 const Call = struct {
     kind: CallKind,
@@ -245,10 +251,15 @@ const Call = struct {
     entries: []const proto.Entry = &.{},
     search_paths: []const []const u8 = &.{},
     truncated: bool = false,
+    /// `write`: the LF-normalized text being saved (page-owned) and, on
+    /// success, the new content hash.
+    saved_text: []u8 = &.{},
+    write_sha: []const u8 = "",
 
     fn destroy(self: *Call) void {
         page.free(self.workspace_id);
         page.free(self.path);
+        page.free(self.saved_text);
         page.free(self.pref_path);
         page.free(self.params_json);
         if (self.loaded.image) |image| image.deinit();
@@ -268,6 +279,9 @@ const Loaded = struct {
     model: TextModel = .{},
     image: ?stb_image.LoadedImage = null,
     image_error: ?[]const u8 = null,
+    /// Hash of the whole file on complete text/markdown reads: the base a
+    /// save must name.
+    sha256: ?[]const u8 = null,
 };
 
 fn workerMain(call: *Call) void {
@@ -291,6 +305,7 @@ fn runCall(call: *Call) void {
             .read => READ_TIMEOUT_MS,
             .list => LIST_TIMEOUT_MS,
             .search => SEARCH_TIMEOUT_MS,
+            .write => WRITE_TIMEOUT_MS,
         },
     };
     var client = daemon_client.headlessClient(page, &transport);
@@ -298,6 +313,7 @@ fn runCall(call: *Call) void {
         .roots, .list => proto.METHOD_LIST,
         .read => proto.METHOD_READ,
         .search => headless.store_protocol.METHOD_WORKSPACE_FILES_SEARCH,
+        .write => proto.METHOD_WRITE,
     };
     var parsed = client.call(method, params.value) catch {
         call.err_message = "Could not reach the Verde daemon, or it took too long to answer.";
@@ -359,6 +375,13 @@ fn runCall(call: *Call) void {
                 call.err_message = "Not enough memory to show this file.";
             };
         },
+        .write => {
+            const result = std.json.parseFromValueLeaky(proto.WriteResult, arena, value, options) catch {
+                call.err_message = "The daemon returned an unexpected response.";
+                return;
+            };
+            call.write_sha = result.sha256;
+        },
     }
 }
 
@@ -376,6 +399,7 @@ fn prepareRead(call: *Call, arena: std.mem.Allocator, result: proto.ReadResult) 
         .size = result.size,
         .truncated = result.truncated,
         .mime = result.mime,
+        .sha256 = result.sha256,
     };
     switch (result.kind) {
         .text, .markdown => if (result.encoding == .utf8) {
@@ -416,6 +440,13 @@ fn startCall(self: anytype, call_template: Call, params: anytype) bool {
         page.destroy(call);
         return false;
     };
+    if (builtin.is_test and test_hold_requests) {
+        // Tests: record the request instead of reaching a daemon.
+        test_requests.append(page, .{ .kind = call.kind, .params_json = call.params_json }) catch {};
+        call.params_json = &.{};
+        call.destroy();
+        return true;
+    }
     call.pref_path = page.dupe(u8, self.storage.pref_path) catch {
         page.free(call.params_json);
         page.destroy(call);
@@ -506,6 +537,10 @@ pub const Document = struct {
     /// View state (drawable pixels, except `scroll_y` which lives on the pane).
     scroll_x: f32 = 0.0,
     selection: ?LineSelection = null,
+    /// Inline editing: the working copy, present while the pane edits.
+    edit: ?*file_editor.Buffer = null,
+    /// A draft left by an earlier session was looked for.
+    draft_checked: bool = false,
 
     fn deinit(self: *Document, app: anytype) void {
         self.dropContent(app);
@@ -513,6 +548,8 @@ pub const Document = struct {
     }
 
     fn freeOwned(self: *Document, allocator: std.mem.Allocator) void {
+        if (self.edit) |buffer| buffer.destroy();
+        self.edit = null;
         if (self.loaded.image) |image| image.deinit();
         self.loaded.image = null;
         if (self.markdown) |*view| view.deinit(allocator);
@@ -695,17 +732,39 @@ pub fn openFileInSidePanel(self: anytype, abs_path: []const u8) void {
     self.showSidePanelFile(pane_id);
 }
 
-/// Opens `abs_path` in a file tab of the selected workspace, or focuses the
-/// tab already showing it.
+/// Where a native file open lands in the selected workspace.
+pub const FileOpenPlacement = enum {
+    /// The active tabspace: the pane already showing the file, else the
+    /// tabspace's untouched preview pane, else a new split to the right of
+    /// the focused pane. Explorer clicks and chat file links use this.
+    auto,
+    /// A new pane beside (right of) the focused pane, in its tabspace.
+    split_right,
+    /// A new pane below the focused pane, in its tabspace.
+    split_down,
+    /// A tabspace of its own at the end of the top bar.
+    new_tab,
+    /// `auto`, but the pane is kept (never a preview another open reuses):
+    /// explorer double-clicks.
+    keep,
+};
+
+/// Opens `abs_path` in the selected workspace's active tabspace (see
+/// `FileOpenPlacement.auto`), or focuses the pane already showing it.
 pub fn openFileInViewer(self: anytype, abs_path: []const u8) void {
-    _ = openFileViewerTab(self, abs_path);
+    _ = openFilePane(self, abs_path, .auto);
+}
+
+/// `openFileInViewer` with an explicit placement.
+pub fn openFileInViewerWith(self: anytype, abs_path: []const u8, placement: FileOpenPlacement) void {
+    _ = openFilePane(self, abs_path, placement);
 }
 
 /// `openFileInViewer`, then scrolls to and selects 1-based `line` (when
 /// given) so a `file.zig:42` link lands on line 42. False when no tab
 /// opened (no workspace, or the file is outside its folders).
 fn openFileInViewerAt(self: anytype, abs_path: []const u8, line: ?usize) bool {
-    const pane_id = openFileViewerTab(self, abs_path) orelse return false;
+    const pane_id = openFilePane(self, abs_path, .auto) orelse return false;
     const target = line orelse return true;
     // Only the text view has source lines (markdown renders, images draw).
     if (target == 0 or proto.kindForPath(abs_path) != .text) return true;
@@ -715,7 +774,10 @@ fn openFileInViewerAt(self: anytype, abs_path: []const u8, line: ?usize) bool {
         const context_lines: f32 = 3.0;
         ref.scroll_y = @max(@as(f32, @floatFromInt(index)) - context_lines, 0.0) * CODE_LINE_CSS;
     }
-    if (fileViewerDocument(self, pane_id)) |doc| doc.selection = .{ .anchor = index, .head = index };
+    if (fileViewerDocument(self, pane_id)) |doc| {
+        doc.selection = .{ .anchor = index, .head = index };
+        if (doc.edit) |buffer| buffer.moveCaretToLine(index);
+    }
     self.markDirty();
     return true;
 }
@@ -776,6 +838,12 @@ fn clearPendingLink(self: anytype) void {
     self.file_viewer.pending_link = null;
 }
 
+/// Opens `path` with the system default application (explicit "Open
+/// externally" on a file that has no pane).
+pub fn openFilePathExternally(self: anytype, path: []const u8) void {
+    openPathExternally(self, path);
+}
+
 /// Opens `path` with the system default application.
 fn openPathExternally(self: anytype, path: []const u8) void {
     utils.openPathWithSystemHandler(self.allocator, path) catch |err| {
@@ -791,33 +859,61 @@ fn openPathExternally(self: anytype, path: []const u8) void {
 /// Line height of the text view in CSS px; matches `ui/file_viewer.zig`.
 const CODE_LINE_CSS: f32 = 20.0;
 
-fn openFileViewerTab(self: anytype, abs_path: []const u8) ?WorkspacePaneId {
+fn openFilePane(self: anytype, abs_path: []const u8, placement: FileOpenPlacement) ?WorkspacePaneId {
     const project_index = selectedProjectIndex(self) orelse return null;
     const normalized = viewablePath(self, project_index, abs_path) orelse return null;
     defer self.allocator.free(normalized);
-    const project = &self.project_controller.projects.items[project_index];
+    const layout = &self.project_controller.projects.items[project_index].workspace_layout;
 
-    const layout = &project.workspace_layout;
+    // One pane per file, so two editors never hold diverging copies.
     if (layout.filePaneIdForPath(normalized)) |pane_id| {
+        // An explicit open keeps a preview pane (it was asked for by name).
+        if (placement != .auto) if (layout.paneByIdMutable(pane_id)) |pane| switch (pane.ref) {
+            .file => |*ref| ref.preview = false,
+            else => {},
+        };
         self.focusWorkspaceOpenPaneFromSidebar(project_index, pane_id);
+        focusFilePane(self);
         self.markDirty();
         return pane_id;
+    }
+    const anchor = placementAnchor(layout);
+    if (placement == .auto or placement == .keep) {
+        if (anchor) |anchor_id| if (previewPaneInTab(self, project_index, anchor_id)) |pane_id| {
+            if (retargetFilePane(self, layout, pane_id, normalized, placement == .keep)) {
+                self.focusWorkspaceOpenPaneFromSidebar(project_index, pane_id);
+                focusFilePane(self);
+                self.markWorkspaceDirty(project_index);
+                self.markDirty();
+                return pane_id;
+            }
+        };
     }
     const pane_id = layout.createFilePane(self.allocator, normalized) catch {
         self.setSidebarNotice("Failed to open the file viewer.");
         return null;
     };
-    const placed = if (layout.root == null or layout.visiblePaneCount() == 0) blk: {
+    const placed = if (layout.root == null or layout.visiblePaneCount() == 0 or anchor == null) blk: {
         layout.replaceRootWithLeaf(self.allocator, pane_id) catch break :blk false;
         break :blk true;
-    } else blk: {
-        const placement: workspace_layout.WorkspacePanePlacement = layout.gridNewPanePlacement() orelse .{
-            .pane_id = layout.focused_pane_id orelse layout.firstVisiblePaneId() orelse break :blk false,
-            .axis = .vertical,
-            .new_after = true,
-        };
-        layout.splitPaneWithLeaf(self.allocator, placement.pane_id, pane_id, placement.axis, placement.new_after) catch break :blk false;
-        break :blk true;
+    } else switch (placement) {
+        .auto, .keep, .split_right, .split_down => blk: {
+            layout.splitPaneWithLeaf(self.allocator, anchor.?, pane_id, if (placement == .split_down) .horizontal else .vertical, true) catch break :blk false;
+            // A split stays in the anchor's tabspace.
+            _ = layout.joinPaneToScrollGroup(anchor.?, pane_id);
+            break :blk true;
+        },
+        .new_tab => blk: {
+            const grid: workspace_layout.WorkspacePanePlacement = layout.gridNewPanePlacement() orelse .{
+                .pane_id = anchor.?,
+                .axis = .vertical,
+                .new_after = true,
+            };
+            layout.splitPaneWithLeaf(self.allocator, grid.pane_id, pane_id, grid.axis, grid.new_after) catch break :blk false;
+            // Tab order is persisted pane order: new tabs go last.
+            _ = layout.movePaneBefore(pane_id, layout.panes.items.len);
+            break :blk true;
+        },
     };
     if (!placed) {
         if (layout.closePane(self.allocator, pane_id)) |removed| {
@@ -827,13 +923,61 @@ fn openFileViewerTab(self: anytype, abs_path: []const u8) ?WorkspacePaneId {
         self.setSidebarNotice("Failed to open the file viewer.");
         return null;
     }
-    // Tab order is persisted pane order: new tabs go last.
-    _ = layout.movePaneBefore(pane_id, layout.panes.items.len);
+    if (placement == .auto) if (layout.paneByIdMutable(pane_id)) |pane| switch (pane.ref) {
+        .file => |*ref| ref.preview = true,
+        else => {},
+    };
     layout.focusCreatedPane(pane_id, self.workspaceScrollingStripActive(layout));
     focusFilePane(self);
     self.markWorkspaceDirty(project_index);
     self.markDirty();
     return pane_id;
+}
+
+/// Tiled pane a new file pane splits from: the focused one, else the first
+/// visible one. Null in an empty workspace.
+fn placementAnchor(layout: *const workspace_layout.WorkspaceLayout) ?WorkspacePaneId {
+    if (layout.focused_pane_id) |focused| {
+        if (!layout.isDockedPane(focused) and layout.rootContainsPane(focused)) return focused;
+    }
+    return layout.firstVisiblePaneId();
+}
+
+/// The preview file pane in `anchor`'s tabspace that may show another file:
+/// untouched, not editing, and with no unsaved edits.
+fn previewPaneInTab(self: anytype, project_index: usize, anchor: WorkspacePaneId) ?WorkspacePaneId {
+    const project = &self.project_controller.projects.items[project_index];
+    const layout = &project.workspace_layout;
+    const tab = workspace_tabs.tabIdForPane(layout, anchor) orelse return null;
+    for (layout.panes.items) |pane| {
+        if (pane.docked_tab_id != null or !layout.rootContainsPane(pane.id)) continue;
+        const ref = switch (pane.ref) {
+            .file => |ref| ref,
+            else => continue,
+        };
+        if (!ref.preview) continue;
+        if (workspace_tabs.tabIdForPane(layout, pane.id) != tab) continue;
+        if (findDocument(self, project.id, pane.id, ref.path)) |doc| {
+            if (doc.edit != null) continue;
+        }
+        return pane.id;
+    }
+    return null;
+}
+
+/// Points file pane `pane_id` at `path` (its document reloads on next draw).
+fn retargetFilePane(self: anytype, layout: *workspace_layout.WorkspaceLayout, pane_id: WorkspacePaneId, path: []const u8, keep: bool) bool {
+    const pane = layout.paneByIdMutable(pane_id) orelse return false;
+    const ref = switch (pane.ref) {
+        .file => |*ref| ref,
+        else => return false,
+    };
+    const owned = self.allocator.dupe(u8, path) catch return false;
+    self.allocator.free(ref.path);
+    ref.path = owned;
+    ref.scroll_y = 0.0;
+    if (keep) ref.preview = false;
+    return true;
 }
 
 /// Keyboard ownership for a focused file tab: nothing else keeps a caret.
@@ -898,6 +1042,11 @@ pub fn fileViewerDocument(self: anytype, pane_id: WorkspacePaneId) ?*Document {
 }
 
 fn removeDocument(self: anytype, doc: *Document) void {
+    // Edits outliving their pane (a workspace removed under them) stay as a
+    // draft for the next time the file opens.
+    if (doc.edit) |buffer| if (buffer.dirty and buffer.draft_revision != buffer.revision) {
+        writeDraft(self, doc, buffer) catch {};
+    };
     for (self.file_viewer.documents.items, 0..) |candidate, index| {
         if (candidate != doc) continue;
         _ = self.file_viewer.documents.swapRemove(index);
@@ -911,6 +1060,12 @@ fn removeDocument(self: anytype, doc: *Document) void {
 /// until the new one arrives.
 pub fn reloadFileViewerDocument(self: anytype, pane_id: WorkspacePaneId) void {
     const doc = fileViewerDocument(self, pane_id) orelse return;
+    if (doc.edit) |buffer| if (buffer.dirty) {
+        // Reloading would drop the edits: ask first.
+        buffer.close_prompt = .reload;
+        self.markDirty();
+        return;
+    };
     if (doc.loading) return;
     startLoad(self, doc);
     self.markDirty();
@@ -1007,12 +1162,14 @@ pub fn pollFileViewer(self: anytype) void {
         switch (call.kind) {
             .roots, .read => applyCall(self, call),
             .list, .search => applyExplorerCall(self, call),
+            .write => applyWriteCall(self, call),
         }
         call.destroy();
         changed = true;
     }
     if (pruneDocuments(self)) changed = true;
     if (startDueSearches(self)) changed = true;
+    syncDrafts(self, platform_runtime.unixTimestampMs(), false);
     if (changed) self.markDirty();
 }
 
@@ -1103,8 +1260,9 @@ fn applyCall(self: anytype, call: *Call) void {
                 const count: u32 = @intCast(doc.loaded.model.lines.len);
                 if (count == 0 or selection.last() >= count) doc.selection = null;
             }
+            syncEditAfterRead(self, doc);
         },
-        .list, .search => {}, // applyExplorerCall
+        .list, .search, .write => {}, // applyExplorerCall / applyWriteCall
     }
 }
 
@@ -1141,7 +1299,7 @@ fn applyExplorerCall(self: anytype, call: *Call) void {
             }
             explorer.rows_dirty = true;
         },
-        .roots, .read => {},
+        .roots, .read, .write => {},
     }
 }
 
@@ -1185,6 +1343,462 @@ fn documentPaneAlive(self: anytype, doc: *const Document) bool {
         };
     }
     return false;
+}
+
+// ------------------------------------------------------------------
+// Inline editing (file_editor.Buffer on the document)
+// ------------------------------------------------------------------
+
+/// The pane can switch to inline editing: a complete text or markdown read
+/// with the hash a save needs, small enough to write back.
+pub fn fileViewerCanEditInline(doc: *const Document) bool {
+    if (!doc.has_content or doc.loaded.truncated or doc.loaded.sha256 == null) return false;
+    if (doc.loaded.kind != .text and doc.loaded.kind != .markdown) return false;
+    return doc.loaded.text.len <= file_editor.MAX_BYTES;
+}
+
+/// Starts inline editing of file pane `pane_id` (a no-op while it already
+/// edits). The caret starts at the selected line, else the top. False when
+/// the file cannot be edited here.
+pub fn beginFileViewerEdit(self: anytype, pane_id: WorkspacePaneId) bool {
+    const doc = fileViewerDocument(self, pane_id) orelse return false;
+    if (doc.edit != null) return true;
+    if (!fileViewerCanEditInline(doc)) {
+        self.setSidebarNotice(if (doc.loaded.truncated) "This file is too large to edit here. Open it externally instead." else "This file can't be edited here.");
+        return false;
+    }
+    const buffer = file_editor.Buffer.init(page, doc.loaded.text, doc.loaded.sha256.?) catch {
+        self.setSidebarNotice("Not enough memory to edit this file.");
+        return false;
+    };
+    if (doc.selection) |selection| buffer.moveCaretToLine(selection.first()) else buffer.field.moveTo(0, false);
+    doc.selection = null;
+    doc.edit = buffer;
+    keepPane(self, pane_id);
+    focusFilePane(self);
+    self.markDirty();
+    return true;
+}
+
+/// Leaves edit mode; with unsaved edits the pane asks first.
+pub fn stopFileViewerEdit(self: anytype, pane_id: WorkspacePaneId) void {
+    const doc = fileViewerDocument(self, pane_id) orelse return;
+    const buffer = doc.edit orelse return;
+    if (buffer.dirty) {
+        buffer.close_prompt = .stop_editing;
+        self.markDirty();
+        return;
+    }
+    dropEdit(self, doc);
+    self.markDirty();
+}
+
+/// The pane's buffer holds edits not yet on disk.
+pub fn fileViewerHasUnsavedEdits(doc: *const Document) bool {
+    const buffer = doc.edit orelse return false;
+    return buffer.dirty;
+}
+
+/// True when any open file in any workspace has unsaved edits.
+pub fn hasUnsavedFileEdits(self: anytype) bool {
+    for (self.file_viewer.documents.items) |doc| if (fileViewerHasUnsavedEdits(doc)) return true;
+    return false;
+}
+
+/// True when file pane `pane_id` of workspace `project_index` has unsaved
+/// edits (any workspace, not just the selected one).
+pub fn fileViewerPaneUnsaved(self: anytype, project_index: usize, pane_id: WorkspacePaneId) bool {
+    if (project_index >= self.project_controller.projects.items.len) return false;
+    const workspace_id = self.project_controller.projects.items[project_index].id;
+    for (self.file_viewer.documents.items) |doc| {
+        if (doc.pane_id == pane_id and std.mem.eql(u8, doc.workspace_id, workspace_id)) return fileViewerHasUnsavedEdits(doc);
+    }
+    return false;
+}
+
+/// Saves the pane's edits through `workspace.files.write`, guarded by the
+/// hash of the version the edits started from.
+pub fn saveFileViewerDocument(self: anytype, pane_id: WorkspacePaneId) void {
+    const doc = fileViewerDocument(self, pane_id) orelse return;
+    const buffer = doc.edit orelse return;
+    if (buffer.save_state == .saving) return;
+    if (!buffer.dirty) {
+        buffer.close_after_save = false;
+        if (buffer.close_prompt != null) resumeIntent(self, doc, pane_id);
+        return;
+    }
+    startSave(self, doc);
+    self.markDirty();
+}
+
+fn startSave(self: anytype, doc: *Document) void {
+    const buffer = doc.edit orelse return;
+    if (doc.root_id.len == 0) return failSave(buffer, "The file's folder is not known yet. Try again in a moment.");
+    const content = buffer.saveContentAlloc(page) catch return failSave(buffer, "Not enough memory to save.");
+    defer page.free(content);
+    if (content.len > file_editor.MAX_BYTES) return failSave(buffer, "This file is too large to save here.");
+    const saved_text = page.dupe(u8, buffer.text()) catch return failSave(buffer, "Not enough memory to save.");
+    const workspace_id = page.dupe(u8, doc.workspace_id) catch {
+        page.free(saved_text);
+        return failSave(buffer, "Not enough memory to save.");
+    };
+    const path = page.dupe(u8, doc.path) catch {
+        page.free(saved_text);
+        page.free(workspace_id);
+        return failSave(buffer, "Not enough memory to save.");
+    };
+    buffer.save_generation +%= 1;
+    const started = startCall(self, .{
+        .kind = .write,
+        .workspace_id = workspace_id,
+        .pane_id = doc.pane_id,
+        .path = path,
+        .generation = buffer.save_generation,
+        .saved_text = saved_text,
+        .pref_path = &.{},
+        .params_json = &.{},
+    }, proto.WriteRequest{
+        .workspace_id = doc.workspace_id,
+        .root = doc.root_id,
+        .path = doc.relative,
+        .content = content,
+        .base_sha256 = &buffer.base_sha,
+    });
+    if (!started) {
+        page.free(saved_text);
+        page.free(workspace_id);
+        page.free(path);
+        return failSave(buffer, "Could not start a daemon request.");
+    }
+    buffer.save_state = .saving;
+    buffer.save_message = "";
+}
+
+fn failSave(buffer: *file_editor.Buffer, message: []const u8) void {
+    buffer.save_state = .failed;
+    buffer.save_message = message;
+    buffer.close_after_save = false;
+}
+
+fn applyWriteCall(self: anytype, call: *Call) void {
+    const doc = findDocument(self, call.workspace_id, call.pane_id, call.path) orelse return;
+    const buffer = doc.edit orelse return;
+    if (call.generation != buffer.save_generation) return;
+    if (call.err_message.len > 0 or call.err_code != null) {
+        const code = call.err_code orelse "";
+        if (std.mem.eql(u8, code, proto.ERR_CONFLICT)) {
+            buffer.save_state = .conflict;
+            buffer.save_message = "This file changed on disk since you started editing.";
+            buffer.disk_changed = true;
+            buffer.close_after_save = false;
+            return;
+        }
+        failSave(buffer, saveErrorMessage(code, call.err_message));
+        return;
+    }
+    buffer.markSaved(call.saved_text, call.write_sha) catch return failSave(buffer, "Not enough memory.");
+    self.setSidebarNotice("Saved.");
+    // Refresh the preview (and its hash) from what is on disk now.
+    if (!doc.loading) startLoad(self, doc);
+    if (buffer.close_after_save and !buffer.dirty) {
+        buffer.close_after_save = false;
+        resumeIntent(self, doc, doc.pane_id);
+    }
+}
+
+fn saveErrorMessage(code: []const u8, message: []const u8) []const u8 {
+    if (std.mem.eql(u8, code, proto.ERR_TOO_LARGE)) return "This file is too large to save here.";
+    if (std.mem.eql(u8, code, proto.ERR_NOT_TEXT)) return "Only text files can be saved here.";
+    if (std.mem.eql(u8, code, "invalid_state")) return "The Verde daemon is shutting down. Try again once it restarts.";
+    if (std.mem.eql(u8, code, "method_not_found") or std.mem.eql(u8, code, "unknown_method"))
+        return "The running Verde daemon can't save files yet. Restart it to update.";
+    if (std.mem.eql(u8, code, proto.ERR_NOT_FOUND)) return "This file no longer exists on disk.";
+    const known = messageForError(if (code.len > 0) code else null, "");
+    if (known.len > 0 and !std.mem.eql(u8, known, "Could not load this file.")) return known;
+    _ = message;
+    return "Could not save this file.";
+}
+
+/// After a read: keep the editing buffer in step with the disk.
+fn syncEditAfterRead(self: anytype, doc: *Document) void {
+    const sha = doc.loaded.sha256 orelse return;
+    const buffer = doc.edit orelse {
+        if (!doc.draft_checked) {
+            doc.draft_checked = true;
+            restoreDraft(self, doc);
+        }
+        return;
+    };
+    if (buffer.overwrite_pending) {
+        // Overwrite: save the edits over whatever is on disk now.
+        buffer.overwrite_pending = false;
+        buffer.setBaseSha(sha);
+        buffer.disk_changed = false;
+        startSave(self, doc);
+        return;
+    }
+    if (std.mem.eql(u8, sha, &buffer.base_sha)) return;
+    if (!buffer.dirty) {
+        // Changed on disk (an agent, another editor) while clean: follow it.
+        buffer.resetToDisk(doc.loaded.text, sha) catch {};
+    } else buffer.disk_changed = true;
+}
+
+/// Answers a pane's "unsaved changes" or conflict prompt.
+pub const PromptAnswer = enum { save, discard, cancel, overwrite, reload };
+
+pub fn answerFileViewerPrompt(self: anytype, pane_id: WorkspacePaneId, answer: PromptAnswer) void {
+    const doc = fileViewerDocument(self, pane_id) orelse return;
+    const buffer = doc.edit orelse return;
+    switch (answer) {
+        .cancel => {
+            buffer.close_prompt = null;
+            buffer.close_after_save = false;
+        },
+        .save => {
+            buffer.close_after_save = buffer.close_prompt != null;
+            saveFileViewerDocument(self, pane_id);
+        },
+        .discard => {
+            const intent = buffer.close_prompt orelse file_editor.CloseIntent.stop_editing;
+            dropEdit(self, doc);
+            runIntent(self, doc, pane_id, intent);
+        },
+        .overwrite => {
+            buffer.overwrite_pending = true;
+            buffer.save_state = .saving;
+            buffer.save_message = "";
+            if (!doc.loading) startLoad(self, doc);
+        },
+        .reload => {
+            dropEdit(self, doc);
+            if (!doc.loading) startLoad(self, doc);
+        },
+    }
+    self.markDirty();
+}
+
+/// Runs the pending prompt's intent now that the buffer is clean.
+fn resumeIntent(self: anytype, doc: *Document, pane_id: WorkspacePaneId) void {
+    const buffer = doc.edit orelse return;
+    const intent = buffer.close_prompt orelse return;
+    buffer.close_prompt = null;
+    // Clean now: every intent ends editing.
+    dropEdit(self, doc);
+    runIntent(self, doc, pane_id, intent);
+}
+
+fn runIntent(self: anytype, doc: *Document, pane_id: WorkspacePaneId, intent: file_editor.CloseIntent) void {
+    // `doc` may be freed by a close below; copy what is needed first.
+    const project_index = projectIndexForWorkspace(self, doc.workspace_id) orelse return;
+    switch (intent) {
+        .stop_editing => {},
+        .reload => if (!doc.loading) startLoad(self, doc),
+        .pane => _ = self.closeWorkspacePane(project_index, pane_id),
+        .tab => |tab_id| _ = self.closeWorkspaceTab(project_index, tab_id),
+    }
+}
+
+fn projectIndexForWorkspace(self: anytype, workspace_id: []const u8) ?usize {
+    for (self.project_controller.projects.items, 0..) |project, index| {
+        if (std.mem.eql(u8, project.id, workspace_id)) return index;
+    }
+    return null;
+}
+
+/// Close guard for `closeWorkspacePane` / `closeWorkspaceTab`: true (and the
+/// pane shows a Save / Don't save / Cancel prompt, focused) when file pane
+/// `pane_id` has unsaved edits, so the close must wait for the answer.
+pub fn fileViewerBlocksClose(self: anytype, project_index: usize, pane_id: WorkspacePaneId, intent: file_editor.CloseIntent) bool {
+    if (project_index >= self.project_controller.projects.items.len) return false;
+    const project = &self.project_controller.projects.items[project_index];
+    // Only file panes can hold edits; chat/terminal/browser closes never
+    // consult the viewer.
+    const pane = project.workspace_layout.paneById(pane_id) orelse return false;
+    if (pane.ref != .file) return false;
+    const workspace_id = project.id;
+    for (self.file_viewer.documents.items) |doc| {
+        if (doc.pane_id != pane_id or !std.mem.eql(u8, doc.workspace_id, workspace_id)) continue;
+        const buffer = doc.edit orelse return false;
+        if (!buffer.dirty) return false;
+        buffer.close_prompt = intent;
+        buffer.close_after_save = false;
+        if (self.project_controller.selected_index == project_index) {
+            self.focusWorkspaceOpenPaneFromSidebar(project_index, pane_id);
+            focusFilePane(self);
+        } else self.setSidebarNotice("A file in that workspace has unsaved changes. Open it to save or discard them.");
+        self.markDirty();
+        return true;
+    }
+    return false;
+}
+
+/// Marks `pane_id` as kept: no longer a preview another open may reuse.
+fn keepPane(self: anytype, pane_id: WorkspacePaneId) void {
+    if (filePaneRef(self, pane_id)) |ref| {
+        if (ref.preview) {
+            ref.preview = false;
+            if (selectedProjectIndex(self)) |index| self.markWorkspaceDirty(index);
+        }
+    }
+}
+
+/// Ends inline editing, discarding the working copy and its draft.
+fn dropEdit(self: anytype, doc: *Document) void {
+    const buffer = doc.edit orelse return;
+    deleteDraft(self, doc.workspace_id, doc.path);
+    buffer.destroy();
+    doc.edit = null;
+}
+
+// ------------------------------------------------------------------
+// Drafts: unsaved edits survive quitting, crashes and restarts.
+// ------------------------------------------------------------------
+
+/// Tests point drafts at a temporary directory; they never touch the
+/// user's.
+pub var test_drafts_dir: ?[]const u8 = null;
+
+const Draft = struct {
+    workspace_id: []const u8,
+    path: []const u8,
+    base_sha256: []const u8,
+    cursor: usize = 0,
+    content: []const u8,
+};
+
+fn draftsDir(self: anytype, allocator: std.mem.Allocator) ?[]u8 {
+    if (builtin.is_test) {
+        const dir = test_drafts_dir orelse return null;
+        return allocator.dupe(u8, dir) catch null;
+    }
+    const pref_path = self.storage.pref_path;
+    if (pref_path.len == 0) return null;
+    return std.fs.path.join(allocator, &.{ pref_path, "file-drafts" }) catch null;
+}
+
+fn draftFileName(buffer: *[32]u8, workspace_id: []const u8, path: []const u8) []const u8 {
+    var hasher = std.hash.Wyhash.init(0);
+    hasher.update(workspace_id);
+    hasher.update(&.{0});
+    hasher.update(path);
+    return std.fmt.bufPrint(buffer, "{x:0>16}.json", .{hasher.final()}) catch unreachable;
+}
+
+/// Writes dirty buffers' drafts (once typing paused, or all of them when
+/// `flush`) and deletes drafts of buffers that are clean again.
+fn syncDrafts(self: anytype, now_ms: i64, flush: bool) void {
+    for (self.file_viewer.documents.items) |doc| {
+        const buffer = doc.edit orelse continue;
+        if (!buffer.dirty) {
+            if (buffer.draft_revision != 0) {
+                deleteDraft(self, doc.workspace_id, doc.path);
+                buffer.draft_revision = 0;
+            }
+            continue;
+        }
+        if (buffer.draft_revision == buffer.revision) continue;
+        if (!flush and now_ms - buffer.last_change_ms < DRAFT_DEBOUNCE_MS) continue;
+        if (writeDraft(self, doc, buffer)) buffer.draft_revision = buffer.revision else |err| {
+            log.warn("could not save a file draft: {s}", .{@errorName(err)});
+            // Retry after the next pause rather than every loop iteration.
+            buffer.last_change_ms = now_ms;
+        }
+    }
+}
+
+/// Writes every pending draft now; called before the app exits.
+pub fn flushFileDrafts(self: anytype) void {
+    syncDrafts(self, platform_runtime.unixTimestampMs(), true);
+}
+
+fn writeDraft(self: anytype, doc: *const Document, buffer: *const file_editor.Buffer) !void {
+    const dir_path = draftsDir(self, page) orelse return;
+    defer page.free(dir_path);
+    var threaded: std.Io.Threaded = .init(page, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    try std.Io.Dir.cwd().createDirPath(io, dir_path);
+    var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{});
+    defer dir.close(io);
+    var name_buf: [32]u8 = undefined;
+    const name = draftFileName(&name_buf, doc.workspace_id, doc.path);
+    var temp_buf: [40]u8 = undefined;
+    const temp_name = try std.fmt.bufPrint(&temp_buf, "{s}.tmp", .{name});
+    {
+        var file = try dir.createFile(io, temp_name, .{ .truncate = true });
+        defer file.close(io);
+        var write_buffer: [16 * 1024]u8 = undefined;
+        var writer = file.writer(io, &write_buffer);
+        try std.json.Stringify.value(Draft{
+            .workspace_id = doc.workspace_id,
+            .path = doc.path,
+            .base_sha256 = &buffer.base_sha,
+            .cursor = buffer.field.cursor,
+            .content = buffer.text(),
+        }, .{ .whitespace = .minified }, &writer.interface);
+        try writer.interface.flush();
+    }
+    try dir.rename(temp_name, dir, name, io);
+}
+
+fn deleteDraft(self: anytype, workspace_id: []const u8, path: []const u8) void {
+    const dir_path = draftsDir(self, page) orelse return;
+    defer page.free(dir_path);
+    var name_buf: [32]u8 = undefined;
+    const name = draftFileName(&name_buf, workspace_id, path);
+    const full = std.fs.path.join(page, &.{ dir_path, name }) catch return;
+    defer page.free(full);
+    var threaded: std.Io.Threaded = .init(page, .{});
+    defer threaded.deinit();
+    std.Io.Dir.cwd().deleteFile(threaded.io(), full) catch {};
+}
+
+/// Picks up a draft an earlier session left for this file: the pane opens
+/// editing it, marked unsaved (and as changed on disk when the file moved
+/// on since the draft's base).
+fn restoreDraft(self: anytype, doc: *Document) void {
+    const dir_path = draftsDir(self, page) orelse return;
+    defer page.free(dir_path);
+    var name_buf: [32]u8 = undefined;
+    const name = draftFileName(&name_buf, doc.workspace_id, doc.path);
+    const full = std.fs.path.join(page, &.{ dir_path, name }) catch return;
+    defer page.free(full);
+    var arena_state: std.heap.ArenaAllocator = .init(page);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var threaded: std.Io.Threaded = .init(page, .{});
+    defer threaded.deinit();
+    const bytes = std.Io.Dir.cwd().readFileAlloc(threaded.io(), full, arena, .limited(file_editor.MAX_BYTES * 7 + 4096)) catch return;
+    const draft = std.json.parseFromSliceLeaky(Draft, arena, bytes, .{ .ignore_unknown_fields = true }) catch return;
+    if (!std.mem.eql(u8, draft.workspace_id, doc.workspace_id) or !std.mem.eql(u8, draft.path, doc.path)) return;
+    if (!fileViewerCanEditInline(doc)) return;
+    const buffer = file_editor.Buffer.init(page, doc.loaded.text, doc.loaded.sha256.?) catch return;
+    buffer.restoreDraft(draft.content, draft.cursor) catch {
+        buffer.destroy();
+        return;
+    };
+    if (!buffer.dirty) {
+        // The disk already holds these edits.
+        buffer.destroy();
+        deleteDraft(self, doc.workspace_id, doc.path);
+        return;
+    }
+    buffer.disk_changed = !std.mem.eql(u8, draft.base_sha256, doc.loaded.sha256.?);
+    buffer.draft_revision = buffer.revision;
+    doc.edit = buffer;
+    doc.selection = null;
+    if (findPaneRef(self, doc.workspace_id, doc.pane_id)) |ref| ref.preview = false;
+    self.setSidebarNotice("Restored unsaved edits.");
+}
+
+fn findPaneRef(self: anytype, workspace_id: []const u8, pane_id: WorkspacePaneId) ?*workspace_layout.FilePaneRef {
+    const index = projectIndexForWorkspace(self, workspace_id) orelse return null;
+    const pane = self.project_controller.projects.items[index].workspace_layout.paneByIdMutable(pane_id) orelse return null;
+    return switch (pane.ref) {
+        .file => |*ref| ref,
+        else => null,
+    };
 }
 
 /// Opens the tab's file with the system default application.
@@ -1393,13 +2007,124 @@ fn startDueSearches(self: anytype) bool {
     return pending;
 }
 
-/// Opens `rel` under root `root_index` of the selected workspace in a file tab.
+/// Opens `rel` under root `root_index` of the selected workspace in the
+/// active tabspace (`FileOpenPlacement.auto`).
 pub fn fileExplorerOpen(self: anytype, root_index: usize, rel: []const u8) void {
+    fileExplorerOpenWith(self, root_index, rel, .auto);
+}
+
+/// Explorer open with an explicit placement; `null` docks the file in the
+/// focused tab's side panel instead.
+pub fn fileExplorerOpenWith(self: anytype, root_index: usize, rel: []const u8, placement: ?FileOpenPlacement) void {
     const roots = fileViewerRoots(self);
     if (root_index >= roots.len) return;
     const path = file_explorer.joinAbsolute(self.allocator, roots[root_index].path, rel) catch return;
     defer self.allocator.free(path);
-    openFileInSidePanel(self, path);
+    if (placement) |value| openFileInViewerWith(self, path, value) else openFileInSidePanel(self, path);
+}
+
+// ------------------------------------------------------------------
+// Test hooks: no daemon, no worker threads
+// ------------------------------------------------------------------
+
+/// Tests: `startCall` records requests in `test_requests` instead of
+/// spawning workers; `testFinishRead` / `testFinishWrite` complete them
+/// through the same apply paths a daemon answer takes.
+pub var test_hold_requests: bool = false;
+pub const TestRequest = struct { kind: CallKind, params_json: []u8 };
+pub var test_requests: std.ArrayList(TestRequest) = .empty;
+
+pub fn testClearRequests() void {
+    for (test_requests.items) |request| page.free(request.params_json);
+    test_requests.clearRetainingCapacity();
+}
+
+pub fn testResetRequests() void {
+    testClearRequests();
+    test_requests.deinit(page);
+    test_requests = .empty;
+}
+
+/// Marks the selected workspace's roots as fetched.
+pub fn testSetReadyRoots(self: anytype, roots: []const Root) !void {
+    const index = selectedProjectIndex(self) orelse return error.NoWorkspace;
+    const workspace_id = self.project_controller.projects.items[index].id;
+    const entry = rootsEntry(self, workspace_id) orelse blk: {
+        const owned = try page.dupe(u8, workspace_id);
+        try self.file_viewer.roots.append(page, .{ .workspace_id = owned });
+        break :blk &self.file_viewer.roots.items[self.file_viewer.roots.items.len - 1];
+    };
+    const arena = entry.arena.allocator();
+    const copies = try arena.alloc(Root, roots.len);
+    for (roots, copies) |root, *copy| copy.* = .{
+        .id = try arena.dupe(u8, root.id),
+        .name = try arena.dupe(u8, root.name),
+        .path = try arena.dupe(u8, root.path),
+    };
+    entry.roots = copies;
+    entry.status = .ready;
+}
+
+/// Completes file pane `pane_id`'s read with `text` (hash `sha`).
+pub fn testFinishRead(self: anytype, pane_id: WorkspacePaneId, text: []const u8, sha: []const u8) !void {
+    const doc = fileViewerDocument(self, pane_id) orelse return error.NoDocument;
+    // `fileViewerDocument` may only have waited for roots so far.
+    if (doc.status == .waiting_roots or !doc.loading) startLoad(self, doc);
+    const call = try page.create(Call);
+    call.* = .{
+        .kind = .read,
+        .workspace_id = try page.dupe(u8, doc.workspace_id),
+        .pane_id = pane_id,
+        .path = try page.dupe(u8, doc.path),
+        .generation = doc.load_generation,
+        .pref_path = try page.dupe(u8, ""),
+        .params_json = try page.dupe(u8, ""),
+    };
+    defer call.destroy();
+    const arena = call.arena.allocator();
+    try prepareRead(call, arena, .{
+        .root = try arena.dupe(u8, doc.root_id),
+        .path = try arena.dupe(u8, doc.relative),
+        .name = try arena.dupe(u8, doc.name()),
+        .size = text.len,
+        .kind = proto.kindForPath(doc.path),
+        .encoding = .utf8,
+        .content = try arena.dupe(u8, text),
+        .sha256 = try arena.dupe(u8, sha),
+    });
+    applyCall(self, call);
+}
+
+/// Completes the pane's save in flight: `err_code` null succeeds with `sha`.
+pub fn testFinishWrite(self: anytype, pane_id: WorkspacePaneId, err_code: ?[]const u8, sha: []const u8) !void {
+    const doc = fileViewerDocument(self, pane_id) orelse return error.NoDocument;
+    const buffer = doc.edit orelse return error.NotEditing;
+    const call = try page.create(Call);
+    call.* = .{
+        .kind = .write,
+        .workspace_id = try page.dupe(u8, doc.workspace_id),
+        .pane_id = pane_id,
+        .path = try page.dupe(u8, doc.path),
+        .generation = buffer.save_generation,
+        .pref_path = try page.dupe(u8, ""),
+        .params_json = try page.dupe(u8, ""),
+        .saved_text = try page.dupe(u8, buffer.text()),
+    };
+    defer call.destroy();
+    if (err_code) |code| {
+        call.err_code = try call.arena.allocator().dupe(u8, code);
+    } else call.write_sha = try call.arena.allocator().dupe(u8, sha);
+    applyWriteCall(self, call);
+}
+
+/// Forgets every document (and its edit buffer) as a restart would; drafts
+/// on disk stay.
+pub fn testForgetDocuments(self: anytype) void {
+    for (self.file_viewer.documents.items) |doc| {
+        doc.deinit(self);
+        page.destroy(doc);
+    }
+    self.file_viewer.documents.clearRetainingCapacity();
 }
 
 // ------------------------------------------------------------------

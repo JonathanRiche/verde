@@ -255,7 +255,68 @@ const SidebarContextMenuAction = enum {
     thread_open_new_tab,
     thread_add_to_current_tab,
     thread_close_pane,
+    tab_new_chat,
+    tab_new_terminal,
+    tab_close,
+    file_open,
+    file_open_right,
+    file_open_below,
+    file_open_new_tab,
+    file_open_side_panel,
+    file_open_external,
 };
+
+/// Absolute path of the file a `.file` menu acts on.
+var file_menu_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+var file_menu_path_len: usize = 0;
+
+/// Opens the "open this file" menu (Files explorer row): in the active
+/// tabspace, to the right, below, as a new tab, in the side panel, or with
+/// the system app. `keyboard` highlights the first row right away.
+pub fn openFileMenu(state: *runtime.AppState, abs_path: []const u8, row_rect: palette.Rect, x: f32, y: f32, bounds: palette.Rect, keyboard: bool) void {
+    if (abs_path.len == 0 or abs_path.len > file_menu_path_buf.len) return;
+    if (state.project_controller.projects.items.len == 0) return;
+    @memcpy(file_menu_path_buf[0..abs_path.len], abs_path);
+    file_menu_path_len = abs_path.len;
+    state.workspace_header_open_menu_open = false;
+    state.sidebar_context_menu_anchor_x = x;
+    state.sidebar_context_menu_anchor_y = y;
+    sidebar_menu_anchor_row = row_rect;
+    tab_menu_bounds = bounds;
+    state.sidebar_context_menu_project_index = state.contextWorkspaceIndex() orelse 0;
+    state.sidebar_context_menu_thread_index = 0;
+    state.sidebar_context_menu_kind = .file;
+    state.sidebar_context_menu_open = true;
+    sidebar_menu_key_index = if (keyboard) 0 else null;
+    sidebar_menu_key_visible = keyboard;
+    state.blurPaletteComposer();
+    state.noteInteraction();
+    state.markDirty();
+}
+
+/// Placement bounds for a top-bar tab menu (the window), set when it opens.
+var tab_menu_bounds: palette.Rect = .{};
+
+/// Opens the context menu of top-bar tabspace `tab_id` below its tab:
+/// start a chat or terminal in that tabspace, or close it. `keyboard` shows
+/// the row highlight right away (Shift+F10 / Menu key).
+pub fn openWorkspaceTabMenu(state: *runtime.AppState, project_index: usize, tab_id: runtime.workspace_tabs.WorkspaceTabId, tab_rect: palette.Rect, x: f32, y: f32, bounds: palette.Rect, keyboard: bool) void {
+    if (project_index >= state.project_controller.projects.items.len) return;
+    state.workspace_header_open_menu_open = false;
+    state.sidebar_context_menu_anchor_x = x;
+    state.sidebar_context_menu_anchor_y = y;
+    sidebar_menu_anchor_row = tab_rect;
+    tab_menu_bounds = bounds;
+    state.sidebar_context_menu_project_index = project_index;
+    state.sidebar_context_menu_thread_index = tab_id;
+    state.sidebar_context_menu_kind = .workspace_tab;
+    state.sidebar_context_menu_open = true;
+    sidebar_menu_key_index = if (keyboard) 0 else null;
+    sidebar_menu_key_visible = keyboard;
+    state.blurPaletteComposer();
+    state.noteInteraction();
+    state.markDirty();
+}
 
 /// The workspace pane showing this thread: its chat pane, or the agent TUI
 /// terminal pane when the thread is open in TUI mode.
@@ -1838,6 +1899,26 @@ fn activateSidebarContextMenuRow(state: *runtime.AppState, idx: usize) void {
             if (state.companionMainViewActive()) state.closeCompanion();
             _ = state.dropChatIntoWorkspaceTab(pi, ti, .{ .tab = tab_id });
         },
+        // Top-bar tab menu: `ti` is the tab id.
+        .tab_new_chat, .tab_new_terminal => {
+            if (state.companionMainViewActive()) state.closeCompanion();
+            if (!state.openPaneInWorkspaceTab(pi, @intCast(ti), if (action == .tab_new_chat) .chat else .terminal))
+                state.setSidebarNotice("Couldn't add a pane to that tab.");
+        },
+        .tab_close => _ = state.closeWorkspaceTab(pi, @intCast(ti)),
+        .file_open, .file_open_right, .file_open_below, .file_open_new_tab, .file_open_side_panel, .file_open_external => {
+            const path = file_menu_path_buf[0..file_menu_path_len];
+            if (state.companionMainViewActive() and action != .file_open_external and action != .file_open_side_panel) state.closeCompanion();
+            switch (action) {
+                .file_open => state.openFileInViewerWith(path, .auto),
+                .file_open_right => state.openFileInViewerWith(path, .split_right),
+                .file_open_below => state.openFileInViewerWith(path, .split_down),
+                .file_open_new_tab => state.openFileInViewerWith(path, .new_tab),
+                .file_open_side_panel => state.openFileInSidePanel(path),
+                .file_open_external => state.openFilePathExternally(path),
+                else => unreachable,
+            }
+        },
     }
 }
 
@@ -1930,14 +2011,22 @@ fn sidebarMenuActionGlyph(action: SidebarContextMenuAction) []const u8 {
         .thread_handoff => "\u{EA9C}", // arrow-right
         .thread_open_new_tab => NF_COD_ADD,
         .thread_add_to_current_tab => "\u{EB57}", // split-vertical
-        .workspace_archive, .thread_close_pane => NF_COD_CLOSE,
+        .tab_new_chat => "\u{EA6B}", // comment
+        .file_open => "\u{EA7B}", // file
+        .file_open_right => "\u{EB56}", // split-horizontal (side by side)
+        .file_open_below => "\u{EB57}", // split-vertical (stacked)
+        .file_open_new_tab => NF_COD_ADD,
+        .file_open_side_panel => "\u{EBF4}", // layout-sidebar-right
+        .file_open_external => "\u{EB14}", // link-external
+        .tab_new_terminal => NF_COD_TERMINAL,
+        .workspace_archive, .thread_close_pane, .tab_close => NF_COD_CLOSE,
     };
 }
 
 /// Close actions get the danger colour and a separator above them.
 fn sidebarMenuActionDestructive(action: SidebarContextMenuAction) bool {
     return switch (action) {
-        .thread_close_pane, .workspace_archive => true,
+        .thread_close_pane, .workspace_archive, .tab_close => true,
         else => false,
     };
 }
@@ -2095,6 +2184,21 @@ fn renderSidebarContextMenu(state: *runtime.AppState, sidebar_rect: palette.Rect
                 appendSidebarContextMenuRow(.thread_close_pane, threadPaneId(state, pi, ti) != null, "Close pane");
             }
         },
+        .workspace_tab => {
+            const pi = state.sidebar_context_menu_project_index;
+            const ok = pi < state.project_controller.projects.items.len;
+            appendSidebarContextMenuRow(.tab_new_chat, ok, "New chat in this tab");
+            appendSidebarContextMenuRow(.tab_new_terminal, ok, "New terminal in this tab");
+            appendSidebarContextMenuRow(.tab_close, ok, "Close tab");
+        },
+        .file => {
+            appendSidebarContextMenuRow(.file_open, true, "Open");
+            appendSidebarContextMenuRow(.file_open_right, true, "Open to the right");
+            appendSidebarContextMenuRow(.file_open_below, true, "Open below");
+            appendSidebarContextMenuRow(.file_open_new_tab, true, "Open in new tab");
+            appendSidebarContextMenuRow(.file_open_side_panel, true, "Open in side panel");
+            appendSidebarContextMenuRow(.file_open_external, true, "Open externally");
+        },
     }
 
     if (sidebar_menu_row_count == 0) return;
@@ -2115,7 +2219,7 @@ fn renderSidebarContextMenu(state: *runtime.AppState, sidebar_rect: palette.Rect
         sidebar_menu_anchor_row,
         menu_w,
         menu_h,
-        sidebar_rect,
+        if (state.sidebar_context_menu_kind == .workspace_tab or state.sidebar_context_menu_kind == .file) tab_menu_bounds else sidebar_rect,
         pad,
         theme.scaledUi(CONTEXT_MENU_ANCHOR_GAP_CSS),
     );
@@ -5925,4 +6029,125 @@ test "dragging a sidebar chat onto a top-bar tab joins it there, onto + opens a 
     _ = handlePaletteMouseButton(&state, to[0], to[1], false);
     try std.testing.expectEqual(gamma_tab, workspace_tabs.tabIdForPane(layout, gamma_pane).?);
     try std.testing.expectEqual(@as(usize, 2), Helpers.tabs(layout, &tab_buf).len);
+}
+
+test "a tab's right-click menu starts a chat inside that tabspace; the file menu opens files where asked" {
+    const storage_mod = @import("../state/storage.zig");
+    const app_config = @import("../app/config.zig");
+    const layout_ui = @import("layout.zig");
+    const viewer = @import("../state/file_viewer_controller.zig");
+    const workspace_tabs = runtime.workspace_tabs;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, app_config.AppConfig{}, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    viewer.test_hold_requests = true;
+    defer {
+        viewer.test_hold_requests = false;
+        viewer.testResetRequests();
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    for (state.project_controller.projects.items) |*project| project.deinit(allocator);
+    state.project_controller.projects.clearRetainingCapacity();
+    const home = "/tmp/verde-tab-menu-ws";
+    try state.project_controller.projects.append(allocator, try native_state.Project.init(allocator, "ws_menu", "Menu", home, 0));
+    state.project_controller.selected_index = 0;
+    const project = &state.project_controller.projects.items[0];
+    state.createThreadForProject(0);
+    state.selectThreadForProject(0, 0);
+    try viewer.testSetReadyRoots(&state, &.{.{ .id = "home", .name = "ws", .path = home }});
+    const layout = &project.workspace_layout;
+    const alpha_pane = layout.visibleChatPaneIdForThread(0).?;
+    const beta_pane = layout.visibleChatPaneIdForThread(1).?;
+    const alpha_tab = workspace_tabs.tabIdForPane(layout, alpha_pane).?;
+    const beta_tab = workspace_tabs.tabIdForPane(layout, beta_pane).?;
+    _ = state.focusCurrentProjectWorkspacePane(alpha_pane);
+
+    const W: f32 = 1600.0;
+    const H: f32 = 960.0;
+    const Helpers = struct {
+        fn frame(s: *runtime.AppState) void {
+            s.palette_overlay_batch.clear();
+            layout_ui.renderRoot(s, W, H);
+        }
+        fn tabCenter(tab_id: workspace_tabs.WorkspaceTabId) [2]f32 {
+            for (workspace_strip.hitSliceForTest()) |hit| {
+                if (hit.kind == .tab and hit.tab_id == tab_id) return .{ hit.rect.x + hit.rect.w * 0.5, hit.rect.y + hit.rect.h * 0.5 };
+            }
+            unreachable;
+        }
+        fn clickRow(s: *runtime.AppState, action: SidebarContextMenuAction) !void {
+            for (sidebar_menu_row_actions[0..sidebar_menu_row_count], 0..) |row_action, index| {
+                if (row_action != action) continue;
+                const rect = sidebar_menu_row_rects[index];
+                try std.testing.expect(handlePaletteMouseButton(s, rect.x + rect.w * 0.5, rect.y + rect.h * 0.5, true));
+                return;
+            }
+            return error.RowNotDrawn;
+        }
+    };
+
+    // Right-click the INACTIVE Beta tab: its menu opens under the tab.
+    Helpers.frame(&state);
+    const beta_center = Helpers.tabCenter(beta_tab);
+    try std.testing.expect(workspace_strip.handlePaletteSecondaryMouseButton(&state, beta_center[0], beta_center[1]));
+    try std.testing.expect(state.sidebar_context_menu_open);
+    try std.testing.expectEqual(native_state.SidebarContextMenuKind.workspace_tab, state.sidebar_context_menu_kind);
+    Helpers.frame(&state);
+    try std.testing.expect(sidebar_menu_panel_rect.y >= beta_center[1]);
+    const threads_before = project.threads.items.len;
+    try Helpers.clickRow(&state, .tab_new_chat);
+    try std.testing.expect(!state.sidebar_context_menu_open);
+    // A brand-new chat now lives in Beta, focused; tab order is unchanged.
+    try std.testing.expectEqual(threads_before + 1, project.threads.items.len);
+    const new_pane = layout.visibleChatPaneIdForThread(threads_before).?;
+    try std.testing.expectEqual(beta_tab, workspace_tabs.tabIdForPane(layout, new_pane).?);
+    try std.testing.expectEqual(new_pane, layout.focused_pane_id.?);
+    var tab_buf: [16]workspace_tabs.WorkspaceTab = undefined;
+    var tabs = workspace_tabs.collect(layout, &tab_buf);
+    try std.testing.expectEqual(@as(usize, 2), tabs.len);
+    try std.testing.expectEqual(alpha_tab, tabs[0].id);
+    try std.testing.expectEqual(beta_tab, tabs[1].id);
+
+    // Keyboard: Shift+F10 on a keyboard-focused tab opens the same menu.
+    Helpers.frame(&state);
+    workspace_strip.setTabKeyboardFocusForTest(alpha_pane);
+    const shift_f10: palette.event.KeyEvent = .{ .key = .f10, .mod = .{ .shift = true } };
+    try std.testing.expect(workspace_strip.handleKeyboardFocusKeyDown(&state, &shift_f10));
+    try std.testing.expect(state.sidebar_context_menu_open and state.sidebar_context_menu_kind == .workspace_tab);
+    const escape: palette.event.KeyEvent = .{ .key = .escape };
+    try std.testing.expect(handleContextMenuKeyDown(&state, &escape));
+    try std.testing.expect(!state.sidebar_context_menu_open);
+
+    // The file menu: "Open below" splits the focused pane inside its tab;
+    // "Open in new tab" makes the file a tabspace's first content.
+    _ = state.focusCurrentProjectWorkspacePane(alpha_pane);
+    Helpers.frame(&state);
+    openFileMenu(&state, home ++ "/README.md", .{ .x = 1300, .y = 200, .w = 280, .h = 28 }, 1320, 214, .{ .x = 0, .y = 0, .w = W, .h = H }, false);
+    Helpers.frame(&state);
+    try Helpers.clickRow(&state, .file_open_below);
+    const readme = layout.filePaneIdForPath(home ++ "/README.md").?;
+    try std.testing.expectEqual(alpha_tab, workspace_tabs.tabIdForPane(layout, readme).?);
+    openFileMenu(&state, home ++ "/build.zig", .{ .x = 1300, .y = 200, .w = 280, .h = 28 }, 1320, 214, .{ .x = 0, .y = 0, .w = W, .h = H }, true);
+    Helpers.frame(&state);
+    try Helpers.clickRow(&state, .file_open_new_tab);
+    const build_pane = layout.filePaneIdForPath(home ++ "/build.zig").?;
+    tabs = workspace_tabs.collect(layout, &tab_buf);
+    try std.testing.expectEqual(@as(usize, 3), tabs.len);
+    try std.testing.expectEqual(workspace_tabs.tabIdForPane(layout, build_pane).?, tabs[2].id);
+    // The tab menu closes a tabspace too.
+    Helpers.frame(&state);
+    const build_center = Helpers.tabCenter(tabs[2].id);
+    try std.testing.expect(workspace_strip.handlePaletteSecondaryMouseButton(&state, build_center[0], build_center[1]));
+    Helpers.frame(&state);
+    try Helpers.clickRow(&state, .tab_close);
+    try std.testing.expect(layout.paneById(build_pane) == null);
 }

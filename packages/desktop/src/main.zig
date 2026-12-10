@@ -2677,6 +2677,20 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 syncWindowTextInput(window, state);
                 return true;
             }
+            // Right-click on a Files explorer row: where to open the file.
+            if (button_event.down and button_event.button == sidebar_ui.palette_mouse_button_secondary and
+                side_panel_ui.handleSecondaryMouseButton(state, button_event.x, button_event.y))
+            {
+                syncWindowTextInput(window, state);
+                return true;
+            }
+            // Right-click on a top-bar tab: its tabspace menu.
+            if (button_event.down and button_event.button == sidebar_ui.palette_mouse_button_secondary and
+                workspace_strip_ui.handlePaletteSecondaryMouseButton(state, button_event.x, button_event.y))
+            {
+                syncWindowTextInput(window, state);
+                return true;
+            }
             // The approval card overlays the gap between transcript and
             // composer, so it must receive clicks before pane/browser routing.
             if (button_event.button == 1 and chat_panel_ui.handleApprovalPaletteMouseButton(state, button_event.x, button_event.y, button_event.down)) {
@@ -3918,6 +3932,8 @@ fn handleWindowCloseRequested(window: *palette.platform.Window, state: *AppState
 // leaves the event loop, window, and controllers live for an interactive retry.
 fn closePreflightPassed(state: anytype) bool {
     const started_at_ms = currentTimeMillis();
+    // Unsaved file edits outlive the app as drafts; the next launch reopens them.
+    if (@hasDecl(@TypeOf(state.*), "flushFileDrafts")) state.flushFileDrafts();
     runtime_log.diagnostic("close durability handoff begin", .{});
     if (@hasDecl(@TypeOf(state.*), "beginClosePreflight")) state.beginClosePreflight();
     state.handoffDirtyStateForShutdown() catch |err| {

@@ -31,6 +31,11 @@ pub const FilePaneRef = struct {
     path: []u8,
     /// Vertical scroll offset in CSS pixels, persisted with the layout.
     scroll_y: f32 = 0.0,
+    /// Opened by a plain click (explorer row, chat link) and not touched
+    /// since: the next plain open in its tabspace shows its file here instead
+    /// of adding another split. Editing, or opening it explicitly, keeps it.
+    /// In memory only; a restored pane is never a preview.
+    preview: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, path: []const u8) !FilePaneRef {
         return .{ .path = try allocator.dupe(u8, path) };

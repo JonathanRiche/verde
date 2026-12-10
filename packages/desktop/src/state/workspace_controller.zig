@@ -1353,6 +1353,10 @@ fn shouldTearDownClosedTerminalDock(has_remaining_pane: bool, preserve_agent_his
 
 pub fn closeWorkspacePane(self: anytype, project_index: usize, pane_id: WorkspacePaneId) bool {
     if (project_index >= self.project_controller.projects.items.len) return false;
+    // A file pane with unsaved edits asks Save / Don't save / Cancel first.
+    if (comptime @hasDecl(@TypeOf(self.*), "fileViewerBlocksClose")) {
+        if (self.fileViewerBlocksClose(project_index, pane_id, .pane)) return false;
+    }
     var project = &self.project_controller.projects.items[project_index];
     var layout = &project.workspace_layout;
     var removed_ref = layout.closePaneWithZoomScope(self.allocator, pane_id, self.workspaceScrollingStripActive(layout)) orelse return false;
@@ -1532,6 +1536,31 @@ fn lastTabPaneId(layout: *const WorkspaceLayout, tab_id: workspace_tabs.Workspac
     return last;
 }
 
+/// Starts a new chat (or terminal) directly inside tabspace `tab_id`, beside
+/// its last pane, and focuses it. The tab need not be the active one.
+pub fn openPaneInWorkspaceTab(self: anytype, project_index: usize, tab_id: workspace_tabs.WorkspaceTabId, kind: enum { chat, terminal }) bool {
+    if (project_index >= self.project_controller.projects.items.len) return false;
+    var layout = &self.project_controller.projects.items[project_index].workspace_layout;
+    const anchor = lastTabPaneId(layout, tab_id) orelse return false;
+    const before_focus = layout.focused_pane_id;
+    const created = switch (kind) {
+        .chat => splitWorkspacePaneWithChatPlacementAndFocus(self, project_index, anchor, .vertical, true, true),
+        .terminal => splitWorkspacePaneWithTerminalPlacementAndFocus(self, project_index, anchor, .vertical, true, true),
+    };
+    if (!created) return false;
+    layout = &self.project_controller.projects.items[project_index].workspace_layout;
+    const new_pane = layout.focused_pane_id orelse return false;
+    if (new_pane == anchor or new_pane == before_focus) return false;
+    _ = layout.joinPaneToScrollGroup(anchor, new_pane);
+    // Panes are created after the focused pane, which may sit in another
+    // tab; keep the new pane right after its tab's last pane so tab order
+    // (first occurrence) is unchanged.
+    if (layout.paneIndexById(anchor)) |anchor_index| _ = layout.movePaneBefore(new_pane, anchor_index + 1);
+    self.focusWorkspaceOpenPaneFromSidebar(project_index, new_pane);
+    self.markWorkspaceDirty(project_index);
+    return true;
+}
+
 /// Last rooted, undocked pane other than `skip`.
 fn lastRootedPaneId(layout: *const WorkspaceLayout, skip: ?WorkspacePaneId) ?WorkspacePaneId {
     var last: ?WorkspacePaneId = null;
@@ -1606,6 +1635,13 @@ pub fn closeWorkspaceTab(self: anytype, project_index: usize, tab_id: workspace_
         }
     } else {
         next_focus_pane = previous_focused;
+    }
+
+    // Unsaved file edits in the tabspace ask before anything closes.
+    if (comptime @hasDecl(@TypeOf(self.*), "fileViewerBlocksClose")) {
+        for (tab_panes[0..tab_pane_count]) |pane_id| {
+            if (self.fileViewerBlocksClose(project_index, pane_id, .{ .tab = tab_id })) return false;
+        }
     }
 
     // 3. Remove each pane in the tabspace while preserving underlying chat history & pins.

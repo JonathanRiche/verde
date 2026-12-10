@@ -5008,6 +5008,10 @@ pub const SidebarContextMenuKind = enum {
     project,
     project_new_thread,
     thread,
+    /// A top-bar tabspace (`sidebar_context_menu_thread_index` holds its tab id).
+    workspace_tab,
+    /// A file (Files explorer row): where to open it.
+    file,
 };
 
 const ComposerControllerState = composer_controller.State(
@@ -12005,6 +12009,17 @@ pub const AppState = struct {
     pub const fileExplorerRefresh = file_viewer_controller.fileExplorerRefresh;
     pub const fileExplorerSetQuery = file_viewer_controller.fileExplorerSetQuery;
     pub const fileExplorerOpen = file_viewer_controller.fileExplorerOpen;
+    pub const fileExplorerOpenWith = file_viewer_controller.fileExplorerOpenWith;
+    pub const openFileInViewerWith = file_viewer_controller.openFileInViewerWith;
+    pub const openFilePathExternally = file_viewer_controller.openFilePathExternally;
+    pub const beginFileViewerEdit = file_viewer_controller.beginFileViewerEdit;
+    pub const stopFileViewerEdit = file_viewer_controller.stopFileViewerEdit;
+    pub const saveFileViewerDocument = file_viewer_controller.saveFileViewerDocument;
+    pub const answerFileViewerPrompt = file_viewer_controller.answerFileViewerPrompt;
+    pub const fileViewerBlocksClose = file_viewer_controller.fileViewerBlocksClose;
+    pub const fileViewerPaneUnsaved = file_viewer_controller.fileViewerPaneUnsaved;
+    pub const hasUnsavedFileEdits = file_viewer_controller.hasUnsavedFileEdits;
+    pub const flushFileDrafts = file_viewer_controller.flushFileDrafts;
     pub const fileExplorerNoteRendered = file_viewer_controller.fileExplorerNoteRendered;
     pub const focusBrowserPane = browser_controller.focusBrowserPane;
     pub const focusBrowserPaneInWorkspace = browser_controller.focusBrowserPaneInWorkspace;
@@ -13360,6 +13375,7 @@ pub const AppState = struct {
     pub const closeWorkspacePane = workspace_controller.closeWorkspacePane;
     pub const closeWorkspaceTab = workspace_controller.closeWorkspaceTab;
     pub const dropChatIntoWorkspaceTab = workspace_controller.dropChatIntoWorkspaceTab;
+    pub const openPaneInWorkspaceTab = workspace_controller.openPaneInWorkspaceTab;
     pub const ChatTabDrop = workspace_controller.ChatTabDrop;
     pub const clearHerdrClosedPaneMetadata = workspace_controller.clearHerdrClosedPaneMetadata;
     pub const closeFocusedWorkspacePane = workspace_controller.closeFocusedWorkspacePane;

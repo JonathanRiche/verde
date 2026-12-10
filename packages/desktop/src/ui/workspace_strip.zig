@@ -210,6 +210,12 @@ pub fn setKeyboardFocusForTest(kind: ?HitKind) void {
     keyboard_focus_return = .none;
 }
 
+/// Tests: keyboard focus on a specific tab (its preferred pane).
+pub fn setTabKeyboardFocusForTest(pane_id: runtime.WorkspacePaneId) void {
+    keyboard_focus = .{ .kind = .tab, .pane_id = pane_id };
+    keyboard_focus_return = .none;
+}
+
 pub fn hasKeyboardFocus() bool {
     return keyboard_focus != null;
 }
@@ -305,6 +311,18 @@ fn tabHasUnsentDraft(state: *const runtime.AppState, project_index: usize, tab: 
         .chat => |ref| ref.thread_index < project.threads.items.len and sidebar.threadHasUnsentDraft(&project.threads.items[ref.thread_index]),
         else => false,
     };
+}
+
+/// True when a file pane in the tab holds unsaved edits (any tab, active
+/// or not): its label carries a dot so the work is not forgotten.
+fn tabHasUnsavedFile(state: *const runtime.AppState, project_index: usize, tab: runtime.WorkspaceTab) bool {
+    const layout = &state.project_controller.projects.items[project_index].workspace_layout;
+    for (layout.panes.items) |pane| {
+        if (pane.ref != .file or pane.docked_tab_id != null) continue;
+        if (runtime.workspace_tabs.tabIdForPane(layout, pane.id) != tab.id) continue;
+        if (state.fileViewerPaneUnsaved(project_index, pane.id)) return true;
+    }
+    return false;
 }
 
 pub fn tabLabel(state: *const runtime.AppState, project_index: usize, tab: runtime.WorkspaceTab, term_title_buf: *sidebar.TerminalTitleBuffer) []const u8 {
@@ -578,7 +596,9 @@ pub fn renderBesideSidebar(state: *runtime.AppState, strip: palette.Rect, sideba
         }
         content_x += icon_reserve;
         var draft_buf: [LABEL_BUFFER_LEN]u8 = undefined;
-        const display_title = if (!selected and tabHasUnsentDraft(state, project_index, tab))
+        const display_title = if (tabHasUnsavedFile(state, project_index, tab))
+            std.fmt.bufPrint(&draft_buf, "\u{25CF} {s}", .{title}) catch title
+        else if (!selected and tabHasUnsentDraft(state, project_index, tab))
             std.fmt.bufPrint(&draft_buf, "\u{270E} {s}", .{title}) catch title
         else
             title;
@@ -1008,6 +1028,19 @@ pub fn handleKeyboardFocusKeyDown(state: *runtime.AppState, event: *const palett
                 _ = state.closeWorkspaceTab(hit.project_index, hit.tab_id);
                 focusNextControlAfterTabClose(state, hit.project_index, hit.tab_id);
             }
+        },
+        .menu, .f10 => {
+            // Menu key / Shift+F10: the focused tab's context menu.
+            if (event.key == .f10 and !event.mod.shift) {
+                leaveKeyboardFocus(state);
+                return false;
+            }
+            const pos = current orelse return true;
+            const hit = strip_hits[focusable[pos]];
+            if (hit.kind != .tab and hit.kind != .close_tab) return true;
+            leaveKeyboardFocus(state);
+            const anchor = if (hit.kind == .tab) hit.rect else tabRectFor(hit) orelse hit.rect;
+            openTabMenu(state, hit, anchor.x, anchor.y + anchor.h, true);
         },
         .@"return", .kp_enter, .space => {
             if (event.repeat) return true;
@@ -1511,6 +1544,33 @@ pub fn handlePaletteMouseButton(state: *runtime.AppState, x: f32, y: f32, down: 
     clearKeyboardFocus(state);
     if (hitAt(x, y)) |hit| activateHit(state, hit);
     return true;
+}
+
+/// Right-click on a tab (or its X) opens that tabspace's menu: start a chat
+/// or terminal inside it, or close it. Right-clicks elsewhere on the strip
+/// are absorbed.
+pub fn handlePaletteSecondaryMouseButton(state: *runtime.AppState, x: f32, y: f32) bool {
+    if (!isVisible(state) or !rectContains(strip_rect, x, y)) return false;
+    const hit = hitAt(x, y) orelse return true;
+    if (hit.kind != .tab and hit.kind != .close_tab) return true;
+    clearKeyboardFocus(state);
+    openTabMenu(state, hit, x, y, false);
+    return true;
+}
+
+fn openTabMenu(state: *runtime.AppState, hit: StripHit, x: f32, y: f32, keyboard: bool) void {
+    const tab_id = if (hit.tab_id != 0) hit.tab_id else hit.pane_id;
+    const tab_rect = if (hit.kind == .tab) hit.rect else tabRectFor(hit) orelse hit.rect;
+    const bounds: palette.Rect = .{ .x = 0.0, .y = 0.0, .w = @max(state.companion_controller.frame_width, strip_rect.x + strip_rect.w), .h = @max(state.companion_controller.frame_height, strip_rect.h) };
+    sidebar.openWorkspaceTabMenu(state, hit.project_index, tab_id, tab_rect, x, y, bounds, keyboard);
+}
+
+/// The tab hit enclosing a close-X hit.
+fn tabRectFor(close_hit: StripHit) ?palette.Rect {
+    for (strip_hits[0..strip_hit_count]) |hit| {
+        if (hit.kind == .tab and hit.tab_id == close_hit.tab_id) return hit.rect;
+    }
+    return null;
 }
 
 pub fn activateHit(state: *runtime.AppState, hit: StripHit) void {

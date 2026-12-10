@@ -936,14 +936,15 @@ pub fn commentOnWorkspaceChangesSelection(self: anytype) void {
     }, snippet);
 }
 
-/// Opens `root/path` as a file tab in the side panel when the app provides
-/// `openFileInSidePanel(abs_path)`; otherwise says it is unavailable.
+/// Opens `root/path` in a file pane of the active tabspace (like explorer
+/// clicks and chat links) when the app provides `openFileInViewer(abs_path)`;
+/// otherwise says it is unavailable.
 pub fn openChangedFileInViewer(self: anytype, root: []const u8, path: []const u8) void {
     const Self = @TypeOf(self.*);
-    if (comptime @hasDecl(Self, "openFileInSidePanel")) {
+    if (comptime @hasDecl(Self, "openFileInViewer")) {
         const abs_path = std.fs.path.join(page, &.{ root, path }) catch return;
         defer page.free(abs_path);
-        self.openFileInSidePanel(abs_path);
+        self.openFileInViewer(abs_path);
     } else {
         self.setSidebarNotice("The file viewer is not available in this build.");
     }

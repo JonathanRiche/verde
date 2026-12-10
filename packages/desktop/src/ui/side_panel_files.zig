@@ -36,6 +36,7 @@ const file_icons = @import("file_icons.zig");
 const text_edit = @import("text_edit.zig");
 const platform_runtime = @import("platform_runtime");
 const file_explorer = @import("../state/file_explorer.zig");
+const sidebar = @import("sidebar.zig");
 
 const AppState = runtime.AppState;
 const Explorer = file_explorer.Explorer;
@@ -583,8 +584,63 @@ pub fn handleMouseButton(state: *AppState, x: f32, y: f32, down: bool, clicks: u
         return true;
     };
     selectRow(explorer, roots, index);
+    if (clicks >= 2) {
+        // Double-click keeps the file open (no longer a reusable preview).
+        if (rowFilePath(roots, explorer.rows.items[index])) |path| {
+            defer std.heap.page_allocator.free(path);
+            state.openFileInViewerWith(path, .keep);
+            return true;
+        }
+    }
     activateRow(state, explorer, roots, index);
     return true;
+}
+
+/// Right-click on a file row: the "open this file" menu (split, new tab,
+/// side panel, external). Folders and notes only take the selection.
+pub fn handleSecondaryMouseButton(state: *AppState, x: f32, y: f32) bool {
+    const explorer = currentExplorer(state) orelse return false;
+    const roots = state.fileViewerRoots();
+    const index = rowAt(explorer, x, y) orelse return contains(list_rect, x, y);
+    selectRow(explorer, roots, index);
+    openRowMenu(state, explorer, roots, index, x, y, false);
+    state.markDirty();
+    return true;
+}
+
+/// Visual fixtures: the drawn rect of the explorer row for root-relative `rel`.
+pub fn entryRowRectForTest(state: *AppState, rel: []const u8) ?palette.Rect {
+    const explorer = currentExplorer(state) orelse return null;
+    for (explorer.rows.items, 0..) |row, index| {
+        const entry = row.entry orelse continue;
+        if (std.mem.eql(u8, entry.path, rel)) return rowRect(explorer, index);
+    }
+    return null;
+}
+
+/// Absolute path of a file row (entry or search match); null for folders.
+fn rowFilePath(roots: []const file_explorer.Root, row: Row) ?[]u8 {
+    const allocator = std.heap.page_allocator;
+    return switch (row.kind) {
+        .entry => blk: {
+            const entry = row.entry orelse break :blk null;
+            if (entry.kind == .directory or row.root_index >= roots.len) break :blk null;
+            break :blk file_explorer.joinAbsolute(allocator, roots[row.root_index].path, entry.path) catch null;
+        },
+        .match => blk: {
+            const home = homeRootIndex(roots) orelse break :blk null;
+            break :blk file_explorer.joinAbsolute(allocator, roots[home].path, row.text) catch null;
+        },
+        else => null,
+    };
+}
+
+fn openRowMenu(state: *AppState, explorer: *Explorer, roots: []const file_explorer.Root, index: usize, x: f32, y: f32, keyboard: bool) void {
+    const path = rowFilePath(roots, explorer.rows.items[index]) orelse return;
+    defer std.heap.page_allocator.free(path);
+    const rect = rowRect(explorer, index);
+    const bounds: palette.Rect = .{ .x = 0.0, .y = 0.0, .w = state.companion_controller.frame_width, .h = state.companion_controller.frame_height };
+    sidebar.openFileMenu(state, path, rect, x, y, bounds, keyboard);
 }
 
 pub fn handleMouseMotion(state: *AppState, x: f32, y: f32) bool {
@@ -629,15 +685,30 @@ pub fn handleKey(state: *AppState, event: *const palette.event.KeyEvent) bool {
         state.markDirty();
         return true;
     }
+    const roots = state.fileViewerRoots();
+    if (primary and (event.key == .@"return" or event.key == .kp_enter)) {
+        // Ctrl+Enter: open the selected file to the right of the focused pane.
+        const index = selectedIndex(explorer, roots) orelse return false;
+        const path = rowFilePath(roots, explorer.rows.items[index]) orelse return false;
+        defer std.heap.page_allocator.free(path);
+        state.openFileInViewerWith(path, .split_right);
+        return true;
+    }
     if (primary) return false;
     if (event.key == .f5) {
         state.fileExplorerRefresh();
         return true;
     }
-    const roots = state.fileViewerRoots();
     const rows = explorer.rows.items;
     if (rows.len == 0) return false;
     const current = selectedIndex(explorer, roots);
+    if (event.key == .menu or (event.key == .f10 and mod.shift)) {
+        // Menu key / Shift+F10: the selected file's open menu.
+        const index = current orelse return true;
+        const rect = rowRect(explorer, index);
+        openRowMenu(state, explorer, roots, index, rect.x + theme.scaledUi(24.0), rect.y + rect.h, true);
+        return true;
+    }
     const page_rows: usize = @intFromFloat(@max(@floor(list_rect.h / row_h) - 1.0, 1.0));
     switch (event.key) {
         .down => moveSelection(explorer, roots, if (current) |index| index + 1 else 0, 1),
