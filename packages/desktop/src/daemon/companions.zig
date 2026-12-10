@@ -469,10 +469,21 @@ pub fn idForThread(conn: zqlite.Conn, arena: std.mem.Allocator, workspace_id: []
     return try arena.dupe(u8, row.text(0));
 }
 
+/// True when `(workspace_id, thread_id)` matches a durable companion record
+/// in the `companions` table.
+pub fn isCompanionThread(conn: zqlite.Conn, workspace_id: []const u8, thread_id: []const u8) !bool {
+    if (!std.mem.eql(u8, workspace_id, HOME_WORKSPACE_ID) or thread_id.len == 0) return false;
+    const row = (try conn.row("select 1 from companions where thread_id=? limit 1", .{thread_id})) orelse return false;
+    row.deinit();
+    return true;
+}
+
 /// Companion and its thread when `thread_id` is an active (visible) crew chat
-/// linked under a companion's current thread, or null. Companion home threads
-/// and cleared/hidden links never qualify as crew children.
+/// linked under a companion's current thread, or null. Durable companion
+/// threads (and any thread in `HOME_WORKSPACE_ID`) and cleared/hidden or
+/// historical links never qualify as crew children.
 pub fn parentForCrewChild(conn: zqlite.Conn, arena: std.mem.Allocator, workspace_id: []const u8, thread_id: []const u8) !?struct { id: []const u8, thread_id: []const u8 } {
+    if (try isCompanionThread(conn, workspace_id, thread_id)) return null;
     if (std.mem.eql(u8, workspace_id, HOME_WORKSPACE_ID)) return null;
     var row = (try conn.row(
         "select c.id,c.thread_id from chat_links l join companions c on c.thread_id=l.parent_thread_id " ++
@@ -2209,10 +2220,21 @@ test "companions.parentForCrewChild ignores hidden links and companion home thre
 
     // Companion home threads never resolve as crew children of another companion,
     // whether the link is hidden or visible.
+    try std.testing.expect(try isCompanionThread(conn, HOME_WORKSPACE_ID, juniper.thread_id));
+    try std.testing.expect(!(try isCompanionThread(conn, "ws", "crew-child")));
     try conn.exec("insert into chat_links(link_id,workspace_id,parent_thread_id,local_thread_id,hidden,delivery_enabled,parent_workspace_id) values('l-sibling',?,?,?,1,0,null)", .{ HOME_WORKSPACE_ID, moss.thread_id, juniper.thread_id });
     try std.testing.expect((try parentForCrewChild(conn, arena, HOME_WORKSPACE_ID, juniper.thread_id)) == null);
     try conn.exec("update chat_links set hidden=0, delivery_enabled=1 where link_id='l-sibling'", .{});
     try std.testing.expect((try parentForCrewChild(conn, arena, HOME_WORKSPACE_ID, juniper.thread_id)) == null);
+
+    // Historical crew link pointing to a companion's rotated (pre-newConversation)
+    // thread no longer resolves as an active crew child.
+    const old_juniper_thread = try arena.dupe(u8, juniper.thread_id);
+    try conn.exec("update chat_links set hidden=0, delivery_enabled=1 where link_id='l-crew'", .{});
+    const rotated = (try newConversation(&env.store, std.testing.io, arena, env.pref, juniper.id, 50)).companion;
+    try std.testing.expect(try isCompanionThread(conn, HOME_WORKSPACE_ID, rotated.thread_id));
+    try std.testing.expect(!(try isCompanionThread(conn, HOME_WORKSPACE_ID, old_juniper_thread)));
+    try std.testing.expect((try parentForCrewChild(conn, arena, "ws", "crew-child")) == null);
 }
 
 test "companion R6: backfill labels only rows a companion provably sent" {

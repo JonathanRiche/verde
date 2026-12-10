@@ -5809,7 +5809,7 @@ const OPTIONAL_CALLER_TOKEN_MCP_INPUT: McpToolInput = .{
 
 const OPEN_CHAT_MCP_INPUTS = [_]McpToolInput{
     HOST_MCP_INPUT,
-    .{ .name = "parent_thread_id", .type_name = "string", .description = "Your Verde local thread id; show the new child in your linked chats panel." },
+    .{ .name = "parent_thread_id", .type_name = "string", .description = "Your Verde local thread id; show the new regular crew child in your linked chats panel." },
     .{ .name = "caller_token", .type_name = "string", .description = "Companions: your caller token from your instructions, so your standing rules apply. Others omit it." },
     .{ .name = "workspace_id", .type_name = "string", .description = "Required workspace id, index, or path. Pass a stable id to avoid desktop-selection dependence.", .required = true },
     .{ .name = "provider", .type_name = "string", .description = "GUI provider: opencode, codex, claude, or cursor.", .required = true },
@@ -5858,7 +5858,7 @@ const CHAT_LINKS_MCP_INPUTS = [_]McpToolInput{
 
 const CHAT_SEND_MCP_INPUTS = [_]McpToolInput{
     HOST_MCP_INPUT,
-    .{ .name = "parent_thread_id", .type_name = "string", .description = "Your Verde local thread id; links this child and enables automatic status delivery to your conversation." },
+    .{ .name = "parent_thread_id", .type_name = "string", .description = "Your Verde local thread id; links this child and enables automatic status delivery to your conversation. Prefer regular workspace crew threads for delegated tasks; when consulting another companion, omit parent_thread_id or pass link: false by default." },
     .{ .name = "workspace_id", .type_name = "string", .description = "Stable workspace id owning the thread.", .required = true },
     .{ .name = "local_thread_id", .type_name = "string", .description = "Stable thread id returned by open_chat or read from the thread list.", .required = true },
     .{ .name = "prompt", .type_name = "string", .description = "User prompt text for the new turn. Required unless issue is given (then it defaults to \"Resolve this GitHub issue.\")." },
@@ -5866,7 +5866,7 @@ const CHAT_SEND_MCP_INPUTS = [_]McpToolInput{
     .{ .name = "project_path", .type_name = "string", .description = "Optional provider working directory; defaults to VERDE_WORKSPACE_PATH. Required when that environment variable is absent." },
     .{ .name = "turn_id", .type_name = "string", .description = "Optional stable turn id for idempotent retry; minted when omitted." },
     .{ .name = "title", .type_name = "string", .description = "Optional short title for this task (single line, at most 200 bytes). Set it when reusing a child chat for a new task so the chat list and orchestration drawer show the current task instead of the first one." },
-    .{ .name = "link", .type_name = "boolean", .description = "true: link this chat under you (it joins your crew and reports back when it finishes or needs input). false: never link (an existing link is kept). Omit for the default (link when parent_thread_id is given)." },
+    .{ .name = "link", .type_name = "boolean", .description = "true: link this chat under you (it joins your crew and reports back when it finishes or needs input). false: never link (an existing link is kept). Omit for the default (link when parent_thread_id is given). Use crew links for regular delegated threads; consult other companions directly without linking by default." },
     .{ .name = "caller_token", .type_name = "string", .description = "Companions: your caller token from your instructions, so the message is shown as sent by you. Others omit it." },
 };
 
@@ -5895,7 +5895,7 @@ const CHAT_FOLLOWUP_MCP_INPUTS = [_]McpToolInput{
     .{ .name = "image_paths", .type_name = "array", .items_type_name = "string", .description = "Optional local images." },
     .{ .name = "steer_id", .type_name = "string", .description = "Stable retry id; minted when omitted." },
     .{ .name = "parent_thread_id", .type_name = "string", .description = "Your Verde local thread id, so the child knows which agent is steering it." },
-    .{ .name = "link", .type_name = "boolean", .description = "true: link the steered chat under you (it joins your crew and reports back when this turn finishes or needs input). false or omitted: no new link." },
+    .{ .name = "link", .type_name = "boolean", .description = "true: link the steered chat under you (it joins your crew and reports back when this turn finishes or needs input). false or omitted: no new link (prefer unlinked when consulting another companion)." },
     .{ .name = "caller_token", .type_name = "string", .description = "Companions: your caller token from your instructions, so the message is shown as sent by you. Others omit it." },
 };
 

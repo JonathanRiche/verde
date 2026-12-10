@@ -2637,6 +2637,8 @@ pub const Daemon = struct {
     store_service: ?*StoreService = null,
     /// Empty (no sends) unless the daemon entry point configures it, so tests never reach the relay.
     push_relay_url: []const u8 = "",
+    /// Fair-priority outbox scheduling state owned by `pushSenderThread` under the store mutex.
+    push_scheduler: push.Scheduler = .{},
     /// Nonce-scoped change journal (M5-P2). A fresh Daemon IS the instance-start
     /// reset: `instance_nonce` is fixed for this Daemon's lifetime and the
     /// journal starts empty with it, so change_seq restarts at 1 per instance.
@@ -13330,13 +13332,14 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
     // update or final wrap-up (non-silent) should notify the user. Routine
     // `completed` pushes from companion-owned crew children are also suppressed
     // so the companion acts as the single filter (approvals/failures still push).
+    const is_durable_companion = companions.isCompanionThread(service.store.conn, workspace_id, local_thread_id) catch false;
     const is_child_or_agent_orchestration =
         std.mem.startsWith(u8, turn_id, "child-event:") or
         std.mem.startsWith(u8, turn_id, "remote-child-event:") or
-        (is_companion_thread and turn.agent_sent);
+        ((is_durable_companion or is_companion_thread) and turn.agent_sent);
     const interim_orchestration_reply = is_child_or_agent_orchestration and
         (chat_links.activeChildCount(service.store.conn, workspace_id, local_thread_id, null) catch 0) != 0;
-    const suppress_crew_child_completed_push = !is_companion_thread and
+    const suppress_crew_child_completed_push = !is_durable_companion and !is_companion_thread and
         (status == .completed and blocked_reason == null) and
         ((companions.parentForCrewChild(service.store.conn, arena, workspace_id, local_thread_id) catch null) != null);
     if (chatTurnStatusIsTerminal(status) and !interim_orchestration_reply and !silent_companion_reply and !suppress_crew_child_completed_push) {
@@ -16246,7 +16249,7 @@ fn sendNextPush(daemon: *Daemon) void {
     const gen_before = daemon.push_outbox_gen.load(.acquire);
     const now = nowMs();
     lockStoreService(svc);
-    const delivery = push.next(svc.store.conn, arena.allocator(), now) catch null;
+    const delivery = push.nextScheduled(svc.store.conn, arena.allocator(), now, &daemon.push_scheduler) catch null;
     const next_due: ?i64 = if (delivery == null) blk: {
         const row = (svc.store.conn.row(
             "select min(next_attempt_at) from device_push_outbox where done = 0",
@@ -38961,11 +38964,61 @@ test "companion completed push is not suppressed by hidden or sibling companion 
     try H.commitTurn(&daemon, allocator, root, "turn-active-crew-ok", "ws-work", "active-crew", "Active Crew", .completed, "Worker done.", null);
     try std.testing.expect((try H.outboxRow(&daemon, arena, "turn-active-crew-ok:completed")) == null);
 
-    // 5. ...but failures on an active crew child still push with Juniper crew metadata.
+    // 5. ...but failures on an active crew child still push with Juniper crew metadata
+    //    at ordinary priority, behind eligible direct companion notifications.
     try H.commitTurn(&daemon, allocator, root, "turn-active-crew-fail", "ws-work", "active-crew", "Active Crew", .failed, "", "build failed");
     const sealed_fail = (try H.outboxRow(&daemon, arena, "turn-active-crew-fail:failed")) orelse return error.TestUnexpectedResult;
     const opened_fail = try headless.push_seal.open(arena, key.secret_key, sealed_fail);
     const parsed_fail = try std.json.parseFromSliceLeaky(std.json.Value, arena, opened_fail, .{});
     try std.testing.expectEqualStrings("failed", parsed_fail.object.get("kind").?.string);
     try std.testing.expect(parsed_fail.object.get("companion").?.object.get("crew").?.bool);
+
+    // 6. Queue priority end-to-end: direct companion notifications (priority 1)
+    //    drain before earlier ordinary/crew notifications (priority 0), while
+    //    automated `<no_reply/>` silence preference stays preserved.
+    const silent_turn = try appendTestChatTurn(&daemon, allocator, "child-event:silent-1", companions.HOME_WORKSPACE_ID, root, "Juniper", "child done", .completed, 5000);
+    allocator.free(silent_turn.local_thread_id);
+    silent_turn.local_thread_id = try allocator.dupe(u8, setup.juniper.thread_id);
+    silent_turn.finished_at_ms = 6000;
+    silent_turn.result_reply_text = try allocator.dupe(u8, "<no_reply/>");
+    try commitChatTurnDurable(&daemon, silent_turn);
+    try std.testing.expect((try H.outboxRow(&daemon, arena, "child-event:silent-1:completed")) == null);
+
+    // Explicitly linking Moss -> Juniper remains allowed (advisory, not prohibited).
+    {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        try chat_links.linkAcross(service.store.conn, allocator, companions.HOME_WORKSPACE_ID, setup.moss.thread_id, companions.HOME_WORKSPACE_ID, setup.juniper.thread_id);
+    }
+
+    // Drain current outbox via fair scheduler: both direct Juniper completions
+    // must come out before unlinked/crew rows even though unlinked & crew exist.
+    {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        const now = nowMs();
+        var sched: push.Scheduler = .{};
+        const first = (try push.nextScheduled(service.store.conn, arena, now, &sched)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(push.PRIORITY_DIRECT_COMPANION, first.priority);
+        try push.complete(service.store.conn, first.id, 202, now);
+        const second = (try push.nextScheduled(service.store.conn, arena, now, &sched)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(push.PRIORITY_DIRECT_COMPANION, second.priority);
+        try push.complete(service.store.conn, second.id, 202, now);
+        const third = (try push.nextScheduled(service.store.conn, arena, now, &sched)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(push.PRIORITY_ORDINARY, third.priority);
+        try push.complete(service.store.conn, third.id, 202, now);
+        const fourth = (try push.nextScheduled(service.store.conn, arena, now, &sched)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(push.PRIORITY_ORDINARY, fourth.priority);
+        try push.complete(service.store.conn, fourth.id, 202, now);
+    }
+
+    // 7. Historical link from a rotated companion thread no longer suppresses
+    //    `completed` pushes for its former crew child.
+    {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        _ = try companions.newConversation(&service.store, std.testing.io, arena, root, setup.juniper.id, 7000);
+    }
+    try H.commitTurn(&daemon, allocator, root, "turn-former-crew-after-rotate", "ws-work", "active-crew", "Active Crew", .completed, "Former crew done.", null);
+    try std.testing.expect((try H.outboxRow(&daemon, arena, "turn-former-crew-after-rotate:completed")) != null);
 }

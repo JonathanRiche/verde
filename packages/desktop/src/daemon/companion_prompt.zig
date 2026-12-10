@@ -466,6 +466,8 @@ pub fn sessionStartAlloc(allocator: std.mem.Allocator, inputs: Inputs) ![]u8 {
         \\- Call list_models before guessing a provider model ID for open_chat; use read_chat_thread with last_n and include_tools: false for long threads.
         \\- link: true on send_chat_message / queue_chat_followup when you hand a chat work you will watch (it joins
         \\  your crew and reports back); link: false for a one-off note to a chat that is not yours; omit otherwise.
+        \\- Use regular workspace crew threads for delegated tasks. When consulting another companion, message it
+        \\  directly without linking it as crew by default (omit parent_thread_id or pass link: false).
         \\- React (react) instead of replying when a message needs no answer ("thanks", "ok"); answer in words for any
         \\  question, decision or report.
         \\- A chat linked to an issue means work already started: steer it. Take leases before shared builds, ports or
@@ -1180,6 +1182,10 @@ test "companion prompt: remote hosts note appears only when paired hosts exist a
     defer std.testing.allocator.free(none_hosts);
     try std.testing.expect(std.mem.indexOf(u8, none_hosts, "host_access: none") != null);
     try std.testing.expect(std.mem.indexOf(u8, none_hosts, "list_hosts") == null);
+    // Advisory delegation/link guidance: regular crew threads for tasks, direct
+    // unlinked consultation for sibling companions by default.
+    try std.testing.expect(std.mem.indexOf(u8, without_hosts, "Use regular workspace crew threads for delegated tasks") != null);
+    try std.testing.expect(std.mem.indexOf(u8, without_hosts, "without linking it as crew by default") != null);
 }
 
 test "companion prompt polish: compact voice hint, memory injection, local time and auto finish_setup" {

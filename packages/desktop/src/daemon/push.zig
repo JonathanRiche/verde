@@ -12,6 +12,13 @@ const seal = headless.push_seal;
 pub const DEFAULT_RELAY_URL: []const u8 = "https://verde-push-prod.blinkx.workers.dev";
 pub const MAX_PLAINTEXT_BYTES = 2560;
 pub const MAX_ATTEMPTS = 8;
+pub const PRIORITY_ORDINARY: i64 = 0;
+pub const PRIORITY_DIRECT_COMPANION: i64 = 1;
+/// Serve at most this many consecutive direct-companion pushes before giving
+/// one fair delivery slot to due ordinary/crew traffic (prevents starvation
+/// under sustained companion arrivals while still jumping ahead of crew bursts).
+pub const MAX_CONSECUTIVE_PRIORITY: u8 = 3;
+const MAX_PENDING_OUTBOX_ROWS: i64 = 4096;
 const MAX_RELAY_BODY_BYTES = 4096;
 // Include JSON quotes/escaping: the worst-case envelope plus the 64-byte
 // collapse id and these field separators must still fit one 4 KiB body.
@@ -51,6 +58,7 @@ pub fn initialize(conn: zqlite.Conn) !void {
         \\ kind text not null, dedupe_key text not null, sealed_payload text not null,
         \\ attempts integer not null default 0, next_attempt_at integer not null,
         \\ done integer not null default 0, created_at integer not null,
+        \\ priority integer not null default 0,
         \\ unique(device_id, kind, dedupe_key));
         \\create index if not exists device_push_due on device_push_outbox(done, next_attempt_at);
         \\create trigger if not exists device_push_revoke after update of revoked_at_ms on runtime_devices
@@ -62,6 +70,10 @@ pub fn initialize(conn: zqlite.Conn) !void {
         \\create trigger if not exists device_push_connect_delete after delete on runtime_connect_devices
         \\ begin delete from device_push_registrations where device_id = old.device_id; end;
     );
+    // Existing databases created before `priority` gain the column in place
+    // without a schema version bump.
+    conn.execNoArgs("alter table device_push_outbox add column priority integer not null default 0") catch {};
+    try conn.execNoArgs("create index if not exists device_push_due_priority on device_push_outbox(done, priority desc, next_attempt_at, id)");
 }
 
 pub fn register(conn: zqlite.Conn, allocator: std.mem.Allocator, io: std.Io, device_id: []const u8, platform: []const u8, token: []const u8, public_key: []const u8) !void {
@@ -258,6 +270,16 @@ fn trimBytes(value: []const u8, amount: usize) []const u8 {
     return value[0..end];
 }
 
+/// Direct notifications for a durable companion (`companion != null` with
+/// `crew == false`) outrank ordinary workspace and crew-child traffic in the
+/// delivery queue.
+pub fn payloadPriority(payload: Payload) i64 {
+    if (payload.companion) |c| {
+        if (!c.crew and c.id.len > 0) return PRIORITY_DIRECT_COMPANION;
+    }
+    return PRIORITY_ORDINARY;
+}
+
 /// Returns false for a duplicate; retain the newest 4096 completed keys for up to seven days.
 /// Caller may use an arena; no plaintext ever enters SQLite.
 pub fn enqueue(conn: zqlite.Conn, allocator: std.mem.Allocator, io: std.Io, device_id: []const u8, dedupe_key: []const u8, payload: Payload, now_ms: i64) !bool {
@@ -269,10 +291,18 @@ pub fn enqueue(conn: zqlite.Conn, allocator: std.mem.Allocator, io: std.Io, devi
         row.deinit();
         return false;
     }
+    const priority = payloadPriority(payload);
     var count = (try conn.row("select count(*) from device_push_outbox where done=0", .{})).?;
-    const full = count.int(0) >= 4096;
+    const full = count.int(0) >= MAX_PENDING_OUTBOX_ROWS;
     count.deinit();
-    if (full) return error.PushOutboxFull;
+    if (full) {
+        if (priority > PRIORITY_ORDINARY) {
+            try conn.execNoArgs("delete from device_push_outbox where id=(select id from device_push_outbox where done=0 and priority=0 order by id asc limit 1)");
+            if (conn.changes() == 0) return error.PushOutboxFull;
+        } else {
+            return error.PushOutboxFull;
+        }
+    }
     var row = (try conn.row("select public_key from device_push_registrations where device_id=?1", .{device_id})) orelse return error.PushNotRegistered;
     const key: [32]u8 = row.blob(0)[0..32].*;
     row.deinit();
@@ -283,7 +313,7 @@ pub fn enqueue(conn: zqlite.Conn, allocator: std.mem.Allocator, io: std.Io, devi
     }
     const ciphertext = try seal.seal(allocator, io, key, plaintext);
     defer allocator.free(ciphertext);
-    try conn.exec("insert into device_push_outbox(device_id,kind,dedupe_key,sealed_payload,next_attempt_at,created_at) values(?1,?2,?3,?4,?5,?5)", .{ device_id, payload.kind, dedupe_key, ciphertext, now_ms });
+    try conn.exec("insert into device_push_outbox(device_id,kind,dedupe_key,sealed_payload,next_attempt_at,created_at,priority) values(?1,?2,?3,?4,?5,?5,?6)", .{ device_id, payload.kind, dedupe_key, ciphertext, now_ms, priority });
     return true;
 }
 
@@ -302,26 +332,70 @@ pub const Delivery = struct {
     send_token: []const u8,
     ciphertext: []const u8,
     collapse_id: [64]u8,
+    priority: i64 = PRIORITY_ORDINARY,
 };
 
+/// Bounded fair-priority state owned by the sole sender thread.
+pub const Scheduler = struct {
+    consecutive_priority: u8 = 0,
+};
+
+const NEXT_PRIORITY_SQL =
+    "select o.id,r.send_token,o.sealed_payload,o.kind,o.dedupe_key,o.created_at,o.priority " ++
+    "from device_push_outbox o join device_push_registrations r using(device_id) " ++
+    "where o.done=0 and o.priority>0 and o.next_attempt_at<=?1 order by o.priority desc, o.id asc limit 1";
+
+const NEXT_ORDINARY_SQL =
+    "select o.id,r.send_token,o.sealed_payload,o.kind,o.dedupe_key,o.created_at,o.priority " ++
+    "from device_push_outbox o join device_push_registrations r using(device_id) " ++
+    "where o.done=0 and o.priority=0 and o.next_attempt_at<=?1 order by o.id asc limit 1";
+
 /// Strings belong to the supplied arena. Called by the sole sender, under the store mutex.
+/// Prioritizes eligible direct-companion notifications over queued ordinary/crew traffic.
 pub fn next(conn: zqlite.Conn, arena: std.mem.Allocator, now_ms: i64) !?Delivery {
-    while (try conn.row("select o.id,r.send_token,o.sealed_payload,o.kind,o.dedupe_key,o.created_at from device_push_outbox o join device_push_registrations r using(device_id) where o.done=0 and o.next_attempt_at<=?1 order by o.id limit 1", .{now_ms})) |record| {
-        var row = record;
+    var stateless: Scheduler = .{};
+    return nextScheduled(conn, arena, now_ms, &stateless);
+}
+
+/// Fair priority dequeue: serves direct companion pushes (`priority > 0`) ahead
+/// of ordinary/crew pushes (`priority = 0`), while guaranteeing one ordinary
+/// slot after `MAX_CONSECUTIVE_PRIORITY` consecutive priority deliveries when
+/// ordinary work is due.
+pub fn nextScheduled(conn: zqlite.Conn, arena: std.mem.Allocator, now_ms: i64, scheduler: *Scheduler) !?Delivery {
+    while (true) {
+        const prefer_ordinary = scheduler.consecutive_priority >= MAX_CONSECUTIVE_PRIORITY;
+        const primary_sql = if (prefer_ordinary) NEXT_ORDINARY_SQL else NEXT_PRIORITY_SQL;
+        const fallback_sql = if (prefer_ordinary) NEXT_PRIORITY_SQL else NEXT_ORDINARY_SQL;
+        var row = (try conn.row(primary_sql, .{now_ms})) orelse
+            (try conn.row(fallback_sql, .{now_ms})) orelse
+            return null;
         if (row.int(5) <= now_ms - MAX_PENDING_AGE_MS) {
             row.deinit();
             try expirePending(conn, now_ms);
             continue;
         }
         defer row.deinit();
+        const priority = row.int(6);
+        if (priority > PRIORITY_ORDINARY) {
+            if (scheduler.consecutive_priority < MAX_CONSECUTIVE_PRIORITY) {
+                scheduler.consecutive_priority += 1;
+            }
+        } else {
+            scheduler.consecutive_priority = 0;
+        }
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         hash.update(row.text(3));
         hash.update(&.{0});
         hash.update(row.text(4));
         const digest = hash.finalResult();
-        return .{ .id = row.int(0), .send_token = try arena.dupe(u8, row.text(1)), .ciphertext = try arena.dupe(u8, row.text(2)), .collapse_id = std.fmt.bytesToHex(&digest, .lower) };
+        return .{
+            .id = row.int(0),
+            .send_token = try arena.dupe(u8, row.text(1)),
+            .ciphertext = try arena.dupe(u8, row.text(2)),
+            .collapse_id = std.fmt.bytesToHex(&digest, .lower),
+            .priority = priority,
+        };
     }
-    return null;
 }
 
 /// Null status is a transport failure. A stale response cannot delete a new registration.
@@ -617,6 +691,121 @@ test "push outbox delivers through loopback retries dedupes survives reopen and 
     try std.testing.expect(try access_store.revokeDevice(store.conn, &connected.device_id, 10000));
     try std.testing.expect(try next(store.conn, arena.allocator(), 10000) == null);
     try std.testing.expectError(error.PushNotRegistered, enqueue(store.conn, a, std.testing.io, &connected.device_id, "connect-turn-2", payload, 10000));
+}
+
+test "push outbox prioritizes direct companion notifications with fair progress and preserves deduplication" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+    const db = try std.fs.path.join(a, &.{ path, "state.sqlite" });
+    defer a.free(db);
+    var store = try @import("store.zig").Store.init(a, db);
+    defer store.deinit();
+
+    // Simulate an older database whose `device_push_outbox` predates the `priority` column.
+    try store.conn.execNoArgs("drop table device_push_outbox");
+    try store.conn.execNoArgs(
+        \\create table device_push_outbox (
+        \\ id integer primary key autoincrement, device_id text not null references device_push_registrations(device_id) on delete cascade,
+        \\ kind text not null, dedupe_key text not null, sealed_payload text not null,
+        \\ attempts integer not null default 0, next_attempt_at integer not null,
+        \\ done integer not null default 0, created_at integer not null,
+        \\ unique(device_id, kind, dedupe_key));
+    );
+
+    var grant = try access_store.createPairingGrant(std.testing.io, store.conn, .{ .access_protocol_version = 1, .scopes = &.{"device:write"} }, 1000);
+    defer grant.clear();
+    var device = try access_store.exchangePairingGrant(std.testing.io, store.conn, .{ .access_protocol_version = 1, .grant_id = &grant.grant_id, .pairing_token = .{ .bytes = &grant.pairing_token }, .device_label = "SM-F976W" }, 1000);
+    defer device.clear();
+    const key = seal.generateKeyPair(std.testing.io);
+    var key_buf: [43]u8 = undefined;
+    const public_key = std.base64.url_safe_no_pad.Encoder.encode(&key_buf, &key.public_key);
+    try register(store.conn, a, std.testing.io, &device.device_id, "android", "fixture-token", public_key);
+
+    // Pre-existing legacy pending row before migration.
+    const legacy_ct = try seal.seal(a, std.testing.io, key.public_key, "{\"runtime_id\":\"r\",\"kind\":\"completed\",\"title\":\"Legacy\"}");
+    defer a.free(legacy_ct);
+    try store.conn.exec(
+        "insert into device_push_outbox(device_id,kind,dedupe_key,sealed_payload,next_attempt_at,created_at) values(?1,'completed','ord-legacy',?2,1000,1000)",
+        .{ &device.device_id, legacy_ct },
+    );
+
+    // In-place additive migration adds `priority` (default 0) and preserves legacy rows.
+    try initialize(store.conn);
+
+    const direct_companion: CompanionRef = .{ .id = "cmp_juniper", .name = "Juniper", .look = "cubby", .shape = "heart", .color = "#a1b2c3", .crew = false, .workspace_id = "verde-companions", .thread_id = "companion-thread-1" };
+    const crew_companion: CompanionRef = .{ .id = "cmp_juniper", .name = "Juniper", .look = "cubby", .shape = "heart", .color = "#a1b2c3", .crew = true, .workspace_id = "verde-companions", .thread_id = "companion-thread-1" };
+
+    // Queue ordinary and crew-child rows first, then sustained direct companion rows.
+    const ordinary_payload: Payload = .{ .runtime_id = "r", .kind = "completed", .title = "Plain chat" };
+    const crew_payload: Payload = .{ .runtime_id = "r", .kind = "failed", .title = "Juniper · Crew fail", .companion = crew_companion, .target = "companion" };
+    const direct_payload: Payload = .{ .runtime_id = "r", .kind = "completed", .title = "Juniper", .companion = direct_companion, .target = "companion" };
+
+    try std.testing.expectEqual(PRIORITY_ORDINARY, payloadPriority(ordinary_payload));
+    try std.testing.expectEqual(PRIORITY_ORDINARY, payloadPriority(crew_payload));
+    try std.testing.expectEqual(PRIORITY_DIRECT_COMPANION, payloadPriority(direct_payload));
+
+    try std.testing.expect(try enqueue(store.conn, a, std.testing.io, &device.device_id, "ord-1", ordinary_payload, 1001));
+    try std.testing.expect(try enqueue(store.conn, a, std.testing.io, &device.device_id, "crew-1", crew_payload, 1002));
+    try std.testing.expect(try enqueue(store.conn, a, std.testing.io, &device.device_id, "ord-2", ordinary_payload, 1003));
+    for ([_][]const u8{ "comp-1", "comp-2", "comp-3", "comp-4", "comp-5" }, 0..) |dk, i| {
+        try std.testing.expect(try enqueue(store.conn, a, std.testing.io, &device.device_id, dk, direct_payload, 1010 + @as(i64, @intCast(i))));
+    }
+    // Deduplication preserved for both priority and ordinary entries.
+    try std.testing.expect(!(try enqueue(store.conn, a, std.testing.io, &device.device_id, "comp-1", direct_payload, 1020)));
+    try std.testing.expect(!(try enqueue(store.conn, a, std.testing.io, &device.device_id, "ord-1", ordinary_payload, 1020)));
+
+    // Drain with fair scheduler: 3 direct companion pushes first, then 1 ordinary
+    // (legacy row) for bounded fair progress, then remaining 2 direct companion
+    // pushes, then remaining ordinary/crew rows in FIFO order.
+    var scheduler: Scheduler = .{};
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const expected_priorities = [_]i64{
+        PRIORITY_DIRECT_COMPANION,
+        PRIORITY_DIRECT_COMPANION,
+        PRIORITY_DIRECT_COMPANION,
+        PRIORITY_ORDINARY, // fair slot after MAX_CONSECUTIVE_PRIORITY (3)
+        PRIORITY_DIRECT_COMPANION,
+        PRIORITY_DIRECT_COMPANION,
+        PRIORITY_ORDINARY,
+        PRIORITY_ORDINARY,
+        PRIORITY_ORDINARY,
+    };
+    var ord_ids: std.ArrayList(i64) = .empty;
+    defer ord_ids.deinit(a);
+    for (expected_priorities, 0..) |want_prio, idx| {
+        const item = (try nextScheduled(store.conn, arena.allocator(), 2000, &scheduler)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(want_prio, item.priority);
+        if (want_prio == PRIORITY_ORDINARY) try ord_ids.append(a, item.id);
+        try complete(store.conn, item.id, 202, 2000 + @as(i64, @intCast(idx)));
+    }
+    try std.testing.expect((try nextScheduled(store.conn, arena.allocator(), 2050, &scheduler)) == null);
+    // Ordinary rows drained strictly in FIFO id order (legacy -> ord-1 -> crew-1 -> ord-2).
+    try std.testing.expectEqual(@as(usize, 4), ord_ids.items.len);
+    for (1..ord_ids.items.len) |i| try std.testing.expect(ord_ids.items[i - 1] < ord_ids.items[i]);
+
+    // Completed keys remain deduplicated after delivery.
+    try std.testing.expect(!(try enqueue(store.conn, a, std.testing.io, &device.device_id, "comp-1", direct_payload, 2100)));
+
+    // Sustained priority arrivals with no ordinary rows due stream uninterrupted,
+    // and a failed priority delivery backs off without blocking other due rows.
+    for ([_][]const u8{ "solo-1", "solo-2", "solo-3", "solo-4" }, 0..) |dk, i| {
+        try std.testing.expect(try enqueue(store.conn, a, std.testing.io, &device.device_id, dk, direct_payload, 3000 + @as(i64, @intCast(i))));
+    }
+    const fail_first = (try nextScheduled(store.conn, arena.allocator(), 3100, &scheduler)).?;
+    try complete(store.conn, fail_first.id, 503, 3100); // backs off to 4100ms
+    for (0..3) |_| {
+        const next_ok = (try nextScheduled(store.conn, arena.allocator(), 3100, &scheduler)).?;
+        try std.testing.expect(next_ok.id != fail_first.id);
+        try complete(store.conn, next_ok.id, 202, 3100);
+    }
+    // Original backed-off priority row retries once its backoff elapses.
+    const retried = (try nextScheduled(store.conn, arena.allocator(), 4200, &scheduler)).?;
+    try std.testing.expectEqual(fail_first.id, retried.id);
+    try complete(store.conn, retried.id, 202, 4200);
 }
 
 /// Comptime replacement for the `**` string repetition removed in Zig 0.17.
