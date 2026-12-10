@@ -2293,6 +2293,7 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
         tab_context_menu,
         file_open_menu,
         file_editing_light,
+        sidebar_companions_two,
     };
     const scenarios = [_]struct {
         name: []const u8,
@@ -2337,6 +2338,7 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
         .{ .name = "30-tab-context-menu", .w = 1600, .h = 960, .kind = .tab_context_menu },
         .{ .name = "31-explorer-file-open-menu", .w = 1600, .h = 960, .kind = .file_open_menu },
         .{ .name = "32-light-file-editing-1280", .w = 1280, .h = 800, .theme_source = .verde_light, .kind = .file_editing_light },
+        .{ .name = "33-sidebar-companions-two", .w = 1600, .h = 960, .kind = .sidebar_companions_two },
     };
     const viewer_ctrl = @import("../state/file_viewer_controller.zig");
     viewer_ctrl.test_hold_requests = true;
@@ -2367,7 +2369,7 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
         const sidebar_open = switch (scenario.kind) {
             .wide_dark_open_done_collapsed, .wide_dark_open_done_expanded, .wide_light_open_done_collapsed, .fractional_dark_open, .busy_dark_open, .busy_light_open => true,
             .auto_open, .always_open_companion, .auto_open_companion, .always_open_1280_overflow, .always_open_960_overflow, .always_open_toggle_focus, .always_drag_chat_onto_tab, .always_few_tabs_new_tab_label => true,
-            .file_split_beside_chat, .file_editing_unsaved, .file_close_prompt, .file_conflict, .file_split_below, .tab_context_menu, .file_open_menu, .file_editing_light => true,
+            .file_split_beside_chat, .file_editing_unsaved, .file_close_prompt, .file_conflict, .file_split_below, .tab_context_menu, .file_open_menu, .file_editing_light, .sidebar_companions_two => true,
             else => false,
         };
         if (scenario.kind == .auto_open or scenario.kind == .auto_open_companion) state.app_config.workspace_tabs = .automatic;
@@ -2534,6 +2536,15 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
                 _ = try buffer.insert("// light theme check\n", 0);
                 buffer.field.anchor = buffer.field.cursor;
                 buffer.field.cursor = text_edit_mod.lineEnd(buffer.text(), buffer.field.cursor);
+            },
+            .sidebar_companions_two => {
+                // Two companions: the caption reads "Companions (2)", flush
+                // with the "Pinned" / "Active" captions (no leading glyph).
+                state.companion_roster.count = 2;
+                const second = &state.companion_roster.entries[1];
+                second.id.set("companion-fern");
+                second.name.set("Fern");
+                second.home_workspace_id.set("verde-companions");
             },
         }
         fixture.frame(@floatFromInt(scenario.w), @floatFromInt(scenario.h));

@@ -3082,10 +3082,10 @@ fn renderCompanionsSection(state: *runtime.AppState, rect: palette.Rect, clip: p
     const arena = state.palette_frame_text_arena.allocator();
     const caption_text = if (count >= 2)
         (if (collapsed)
-            (std.fmt.allocPrint(arena, "⌂ Companions ({d}) ›", .{count}) catch "⌂ Companions ›")
+            (std.fmt.allocPrint(arena, "Companions ({d}) ›", .{count}) catch "Companions ›")
         else
-            (std.fmt.allocPrint(arena, "⌂ Companions ({d})", .{count}) catch "⌂ Companions"))
-    else if (collapsed) "⌂ Companions ›" else "⌂ Companions";
+            (std.fmt.allocPrint(arena, "Companions ({d})", .{count}) catch "Companions"))
+    else if (collapsed) "Companions ›" else "Companions";
     if (companionsHovered(.companions_toggle, 0)) queuePaletteRoundedRect(state, caption, paletteColor(hoverFill()), theme.scaledUi(theme.ui.RADIUS_SM));
     queuePaletteText(state, .{ .x = caption.x + theme.scaledUi(SIDEBAR_SECTION_CAPTION_INSET_CSS), .y = @round(caption.y + (caption_h - caption_font * 1.3) * 0.5), .w = caption.w, .h = caption_font * 1.3 }, caption_text, paletteColor(theme.COLOR_TEXT_SUBTLE), caption_font, clip);
     addPaletteHit(caption, .companions_toggle, 0, 0);
