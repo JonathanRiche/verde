@@ -30119,6 +30119,12 @@ fn runStubChatTurn(allocator: std.mem.Allocator, turn: *ChatTurn) void {
     turn.provider_thread_id = allocator.dupe(u8, "stub-provider-thread") catch null;
     turn.result_reply_text = allocator.dupe(u8, stub_reply) catch null;
     turn.appendStringEvent(allocator, "assistant_delta", "text", stub_reply);
+    if (std.mem.indexOf(u8, prompt, "codex snapshot") != null) {
+        // Codex ends each turn with a background-task snapshot marker, and the
+        // commit prunes the previous one: the durable sort-index gaps a long
+        // companion thread accumulates. Hermetic ITs reproduce them here.
+        turn.appendEvent(allocator, "message", "{\"title\":\"__verde_codex_background_snapshot\",\"body\":\"Provider thread ID: stub-provider-thread\"}");
+    }
     turn.appendEvent(allocator, "completed", "{}");
     turn.finished_at_ms = nowMs();
 }

@@ -249,6 +249,10 @@ pub fn main(init: std.process.Init) !void {
         try runCompanionMcpReactionScenario(allocator, io);
         return;
     };
+    if (scenario) |value| if (std.mem.eql(u8, value, "transcript_gaps")) {
+        try runChatTranscriptGapAdoptionScenario(allocator, io);
+        return;
+    };
     if (posix_pty_supported) try runConnectUnlinkLogoutScenario(allocator, io);
 
     // Transport tier first so a Windows subset exits cleanly without PTY work.
@@ -302,6 +306,7 @@ pub fn main(init: std.process.Init) !void {
     // M4-P5 fix amendment: failed-first identity adoption converges via retry
     // to a single identity set across flush + daemon restart. POSIX-gated.
     try runChatAdoptionRetryDurabilityScenario(allocator, io);
+    try runChatTranscriptGapAdoptionScenario(allocator, io);
 
     // M5-P2 composite snapshot + change-journal cursor (Windows-safe subset:
     // transport + store dir only). Scenario 1 now pins the M5-P3 bounded
@@ -10362,6 +10367,238 @@ fn runChatAdoptionRetryDurabilityScenario(allocator: std.mem.Allocator, io: std.
         if (!prepare.response.isOk()) return error.AdoptReopenPrepareFailed;
         kill_on_unwind = false;
         _ = try waitChildBounded(&daemon, io, 10_000);
+    }
+}
+
+/// Live regression (long companion thread, desktop vs mobile): every Codex
+/// turn ends with a background snapshot marker and its commit prunes the
+/// previous one, so durable sort indices have gaps. Terminal adoption treated
+/// `persisted_message_offset + messages.len` as the next sort index, landed
+/// inside shown history, and re-appended an older run under each new reply
+/// (the desktop "returned" to the 09:00 routine brief while mobile showed the
+/// newest reply) until the GUI restarted. Drives the real daemon commit/prune
+/// and the real `chat.thread.get` adoption across history turns, GUI turns,
+/// a turn from another client, and retry-pump passes.
+fn runChatTranscriptGapAdoptionScenario(allocator: std.mem.Allocator, io: std.Io) !void {
+    if (comptime !posix_pty_supported) {
+        std.debug.print("headless-daemon-it: skip runChatTranscriptGapAdoptionScenario (POSIX tier)\n", .{});
+        return;
+    }
+
+    const pref_path = try makePrefPath(allocator, "transcript-gaps");
+    defer allocator.free(pref_path);
+    defer std.Io.Dir.cwd().deleteTree(io, pref_path) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, pref_path);
+    const store_dir = try std.fs.path.join(allocator, &.{ pref_path, "store" });
+    defer allocator.free(store_dir);
+    try std.Io.Dir.cwd().createDirPath(io, store_dir);
+
+    var isolation = try EndpointIsolation.install(allocator, pref_path);
+    defer isolation.deinit(allocator);
+    const self_exe = try std.process.executablePathAlloc(io, allocator);
+    defer allocator.free(self_exe);
+
+    const workspace_id = "ws-gaps";
+    const local_thread_id = "thread-gaps";
+
+    var daemon = try spawnIsolatedDaemonWithEnv(allocator, io, self_exe, pref_path, .{
+        .store_dir = store_dir,
+        .chat_stub = true,
+    });
+    var kill_on_unwind = true;
+    errdefer if (kill_on_unwind) daemon.kill(io);
+
+    var decode_arena = std.heap.ArenaAllocator.init(allocator);
+    defer decode_arena.deinit();
+    var transport: sessionizer.HeadlessTransport = .{
+        .allocator = decode_arena.allocator(),
+        .pref_path = pref_path,
+    };
+    var client = sessionizer.headlessClient(decode_arena.allocator(), &transport);
+
+    var reg = try client.call(headless.registry.METHOD_DAEMON_CLIENT_REGISTER, .{ .persistent = false });
+    defer reg.deinit();
+    if (!reg.response.isOk()) return error.GapRegisterFailed;
+    const client_id = (try client.decodeClientRegister(&reg)).client_id;
+    {
+        const ws_request: headless.store.WorkspaceUpsertRequest = .{
+            .mutation = .{ .request_key = "gaps-ws", .client_id = client_id },
+            .workspace = .{ .workspace_id = workspace_id, .label = workspace_id, .path = pref_path },
+        };
+        var parsed = try client.call(headless.store.METHOD_WORKSPACE_UPSERT, ws_request);
+        defer parsed.deinit();
+        if (!parsed.response.isOk()) return error.GapWorkspaceUpsertFailed;
+    }
+    {
+        const thread_request: headless.store.ThreadUpsertRequest = .{
+            .mutation = .{ .request_key = "gaps-thread", .client_id = client_id },
+            .workspace_id = workspace_id,
+            .thread = .{ .local_thread_id = local_thread_id, .title = "Juniper", .provider = "codex", .harness = "local_cli" },
+        };
+        var parsed = try client.call(headless.store.METHOD_CHAT_THREAD_UPSERT, thread_request);
+        defer parsed.deinit();
+        if (!parsed.response.isOk()) return error.GapThreadUpsertFailed;
+    }
+
+    // History written while the desktop was not watching (routine runs,
+    // child notifications, other clients): each prunes the prior marker.
+    var id_buf: [96]u8 = undefined;
+    var turn_buf: [96]u8 = undefined;
+    var prompt_buf: [96]u8 = undefined;
+    for (0..4) |index| {
+        const turn_id = try std.fmt.bufPrint(&turn_buf, "turn-gap-history-{d}", .{index});
+        const message_id = try std.fmt.bufPrint(&id_buf, "history-msg:gaps:{d}", .{index});
+        const prompt = try std.fmt.bufPrint(&prompt_buf, "history {d} codex snapshot", .{index});
+        try startStubChatTurn(&client, turn_id, workspace_id, local_thread_id, pref_path, prompt, message_id);
+        try waitChatTurnTerminal(io, &client, turn_id, true);
+        try consumeChatTurn(&client, turn_id);
+    }
+
+    // The desktop hydrates the durable transcript (ids carried), keeping the
+    // newest snapshot marker that the next commit prunes from the store.
+    var thread = try chat_types.ChatThread.init(allocator, "Juniper");
+    defer thread.deinit(allocator);
+    allocator.free(thread.local_thread_id);
+    thread.local_thread_id = try allocator.dupeSentinel(u8, local_thread_id, 0);
+    {
+        const history = try gapItDurableRows(&client, workspace_id, local_thread_id);
+        if (history.len == 0) return error.GapHistoryEmpty;
+        const extent = history[history.len - 1].sort_index + 1;
+        if (extent <= history.len) {
+            std.debug.print("headless-daemon-it: transcript gaps not reproduced rows={d} extent={d}\n", .{ history.len, extent });
+            return error.GapNotReproduced;
+        }
+        thread.persisted_message_offset = history[0].sort_index;
+        for (history) |row| try gapItAppendRow(allocator, &thread, row.role, row.author, row.body, row.message_id);
+    }
+
+    const AdoptProject = struct { id: []const u8 };
+    const AdoptSelf = struct {
+        allocator: std.mem.Allocator,
+        storage: struct { pref_path: []const u8 },
+        project_controller: struct { projects: struct { items: []const AdoptProject } },
+        dirty: bool = false,
+        pub fn markDirty(self: *@This()) void {
+            self.dirty = true;
+        }
+    };
+    const projects = [_]AdoptProject{.{ .id = workspace_id }};
+    var adopt_self: AdoptSelf = .{
+        .allocator = allocator,
+        .storage = .{ .pref_path = pref_path },
+        .project_controller = .{ .projects = .{ .items = &projects } },
+    };
+
+    for (0..2) |round| {
+        // Desktop turn: the staged prompt carries its id; streamed rows are
+        // id-less until terminal adoption.
+        const turn_id = try std.fmt.bufPrint(&turn_buf, "turn-gap-gui-{d}", .{round});
+        const message_id = try std.fmt.bufPrint(&id_buf, "gui-msg:gaps:{d}", .{round});
+        const prompt = try std.fmt.bufPrint(&prompt_buf, "desktop ask {d} codex snapshot", .{round});
+        try gapItAppendRow(allocator, &thread, "user", "You", prompt, message_id);
+        try startStubChatTurn(&client, turn_id, workspace_id, local_thread_id, pref_path, prompt, message_id);
+        try waitChatTurnTerminal(io, &client, turn_id, true);
+        try gapItAppendRow(allocator, &thread, "assistant", "Codex", "stub-ok", null);
+        try gapItAppendRow(allocator, &thread, "system", "__verde_codex_background_snapshot", "Provider thread ID: stub-provider-thread", null);
+        if (chat_controller.adoptDaemonTranscriptIdentities(&adopt_self, 0, &thread) != .complete) return error.GapGuiAdoptionIncomplete;
+        try consumeChatTurn(&client, turn_id);
+        try gapItExpectProjectionMatchesDurable(&client, workspace_id, local_thread_id, &thread);
+
+        // Another client (mobile) finishes a turn while the desktop is idle;
+        // the retry pump's adoption pass must append exactly that suffix.
+        const mobile_turn = try std.fmt.bufPrint(&turn_buf, "turn-gap-mobile-{d}", .{round});
+        const mobile_id = try std.fmt.bufPrint(&id_buf, "mobile-msg:gaps:{d}", .{round});
+        const mobile_prompt = try std.fmt.bufPrint(&prompt_buf, "mobile ask {d} codex snapshot", .{round});
+        try startStubChatTurn(&client, mobile_turn, workspace_id, local_thread_id, pref_path, mobile_prompt, mobile_id);
+        try waitChatTurnTerminal(io, &client, mobile_turn, true);
+        try consumeChatTurn(&client, mobile_turn);
+        if (chat_controller.adoptDaemonTranscriptIdentities(&adopt_self, 0, &thread) != .complete) return error.GapMobileSuffixIncomplete;
+        try gapItExpectProjectionMatchesDurable(&client, workspace_id, local_thread_id, &thread);
+    }
+
+    // Repeated retry passes over the same durable read never grow it.
+    const settled_len = thread.messages.items.len;
+    for (0..3) |_| {
+        if (chat_controller.adoptDaemonTranscriptIdentities(&adopt_self, 0, &thread) != .complete) return error.GapRetryIncomplete;
+    }
+    if (thread.messages.items.len != settled_len) return error.GapRetryGrewProjection;
+    if (adopt_self.dirty) return error.GapAdoptionMarkedDirty;
+    try gapItExpectProjectionMatchesDurable(&client, workspace_id, local_thread_id, &thread);
+
+    var prepare = try client.call("daemon.prepareShutdown", .{});
+    defer prepare.deinit();
+    if (!prepare.response.isOk()) return error.GapPrepareFailed;
+    kill_on_unwind = false;
+    _ = try waitChildBounded(&daemon, io, 10_000);
+    std.debug.print("headless-daemon-it: transcript gap adoption ok rows={d}\n", .{thread.messages.items.len});
+}
+
+fn gapItDurableRows(client: *headless.Client, workspace_id: []const u8, local_thread_id: []const u8) ![]const headless.store.Message {
+    var get = try client.call(headless.store.METHOD_CHAT_THREAD_GET, .{
+        .workspace_id = workspace_id,
+        .local_thread_id = local_thread_id,
+    });
+    // Decoded rows live in the client's decode arena, not in `get`.
+    if (!get.response.isOk()) return error.GapThreadReadFailed;
+    return (try client.decodeThreadGet(&get)).thread.messages;
+}
+
+fn gapItAppendRow(
+    allocator: std.mem.Allocator,
+    thread: *chat_types.ChatThread,
+    role: []const u8,
+    author: []const u8,
+    body: []const u8,
+    message_id: ?[]const u8,
+) !void {
+    const Role = @FieldType(chat_types.ChatMessage, "role");
+    const owned_author = try allocator.dupeSentinel(u8, author, 0);
+    errdefer allocator.free(owned_author);
+    const owned_body = try allocator.dupeSentinel(u8, body, 0);
+    errdefer allocator.free(owned_body);
+    const owned_id = if (message_id) |id| try allocator.dupe(u8, id) else null;
+    errdefer if (owned_id) |id| allocator.free(id);
+    try thread.messages.append(allocator, .{
+        .role = std.meta.stringToEnum(Role, role) orelse .system,
+        .author = owned_author,
+        .body = owned_body,
+        .message_id = owned_id,
+    });
+}
+
+/// Every durable row in the materialized range appears exactly once, in
+/// durable order, and the newest durable row is the newest shown row. Live
+/// rows the store pruned (superseded snapshot markers) may remain in memory.
+fn gapItExpectProjectionMatchesDurable(
+    client: *headless.Client,
+    workspace_id: []const u8,
+    local_thread_id: []const u8,
+    thread: *const chat_types.ChatThread,
+) !void {
+    const durable = try gapItDurableRows(client, workspace_id, local_thread_id);
+    var cursor: usize = 0;
+    for (durable) |row| {
+        if (row.sort_index < thread.persisted_message_offset) continue;
+        var copies: usize = 0;
+        for (thread.messages.items) |message| {
+            const id = message.message_id orelse continue;
+            if (std.mem.eql(u8, id, row.message_id)) copies += 1;
+        }
+        if (copies != 1) {
+            std.debug.print("headless-daemon-it: durable row {s} (sort {d}) shown {d} times\n", .{ row.message_id, row.sort_index, copies });
+            return error.GapRowNotShownOnce;
+        }
+        while (cursor < thread.messages.items.len) : (cursor += 1) {
+            const id = thread.messages.items[cursor].message_id orelse continue;
+            if (std.mem.eql(u8, id, row.message_id)) break;
+        }
+        if (cursor == thread.messages.items.len) return error.GapRowOutOfOrder;
+        cursor += 1;
+    }
+    const newest = thread.messages.items[thread.messages.items.len - 1].message_id orelse return error.GapNewestRowUnadopted;
+    if (!std.mem.eql(u8, newest, durable[durable.len - 1].message_id)) {
+        std.debug.print("headless-daemon-it: newest shown row {s} != durable tail {s}\n", .{ newest, durable[durable.len - 1].message_id });
+        return error.GapNewestRowNotDurableTail;
     }
 }
 

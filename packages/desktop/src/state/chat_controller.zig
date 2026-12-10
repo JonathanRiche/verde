@@ -7106,32 +7106,44 @@ const TranscriptSuffixHydration = struct {
 };
 
 /// Terminal reconciliation for bounded projections. `chat.thread.get` is
-/// durable-first, so rows at or beyond the materialized absolute end are a
-/// committed suffix that the final live tail may not have projected yet.
+/// durable-first, so rows after the newest row the projection already shows
+/// are a committed suffix that the final live tail may not have projected yet.
+///
+/// Durable sort indices are NOT dense: the store deletes superseded rows
+/// (every turn replaces the previous provider snapshot marker), so
+/// `persisted_message_offset + messages.len` can land inside history the
+/// projection already shows. Treating that as the suffix start re-appended an
+/// older contiguous run (a long companion thread's 09:00 routine brief) under
+/// every new reply until the GUI restarted. Anchor on identity instead: the
+/// newest live row the store also holds, and never append a shown identity.
 fn hydrateTranscriptSuffixFromStoreMessages(
     allocator: std.mem.Allocator,
     thread: *ChatThread,
     store_messages: []const std.json.Value,
 ) TranscriptSuffixHydration {
     var result: TranscriptSuffixHydration = .{};
-    var expected_sort_index = thread.persisted_message_offset +| thread.messages.items.len;
-    for (store_messages) |message_value| {
+    // Without any shared identity (a rowless lazy tail, or legacy id-less
+    // rows) fall back to the absolute end; the identity check below still
+    // keeps a gap-shifted position from duplicating shown rows.
+    const anchor = storeIndexAfterNewestLiveIdentity(thread, store_messages);
+    const min_sort_index = thread.persisted_message_offset +| thread.messages.items.len;
+    for (store_messages[anchor orelse 0 ..]) |message_value| {
         if (message_value != .object) continue;
-        const sort_index_u64 = jsonValueU64(message_value.object.get("sort_index") orelse .null) orelse continue;
-        const sort_index = std.math.cast(usize, sort_index_u64) orelse {
-            result.incomplete = true;
-            break;
-        };
-        if (sort_index < expected_sort_index) continue;
-        if (sort_index != expected_sort_index) {
-            result.incomplete = true;
-            break;
+        if (anchor == null) {
+            const sort_index_u64 = jsonValueU64(message_value.object.get("sort_index") orelse .null) orelse continue;
+            const sort_index = std.math.cast(usize, sort_index_u64) orelse {
+                result.incomplete = true;
+                break;
+            };
+            if (sort_index < min_sort_index) continue;
+        }
+        if (jsonValueString(message_value.object.get("message_id") orelse .null)) |store_id| {
+            if (store_id.len > 0 and projectionHasMessageId(thread, store_id)) continue;
         }
         appendStoreMessageToThread(allocator, thread, message_value) catch {
             result.incomplete = true;
             break;
         };
-        expected_sort_index += 1;
         result.appended = true;
     }
     if (result.appended) {
@@ -7139,6 +7151,28 @@ fn hydrateTranscriptSuffixFromStoreMessages(
         thread.touch();
     }
     return result;
+}
+
+/// Index just past the durable row matching the projection's newest live
+/// identity the store still holds. Live rows whose identity the store dropped
+/// (a superseded snapshot marker kept in memory) are skipped so the anchor
+/// stays on a shared row.
+fn storeIndexAfterNewestLiveIdentity(thread: *const ChatThread, store_messages: []const std.json.Value) ?usize {
+    var live_index = thread.messages.items.len;
+    while (live_index > 0) {
+        live_index -= 1;
+        const live_id = thread.messages.items[live_index].message_id orelse continue;
+        if (live_id.len == 0) continue;
+        var store_index = store_messages.len;
+        while (store_index > 0) {
+            store_index -= 1;
+            const message_value = store_messages[store_index];
+            if (message_value != .object) continue;
+            const store_id = jsonValueString(message_value.object.get("message_id") orelse .null) orelse continue;
+            if (std.mem.eql(u8, store_id, live_id)) return store_index + 1;
+        }
+    }
+    return null;
 }
 
 /// Apply a committed daemon sync without replacing local identity or drafts.
@@ -8095,6 +8129,101 @@ test "terminal adoption hydrates the committed suffix of a bounded transcript" {
         adoptTranscriptIdentitiesFromStoreMessages(&state, &thread, store_parsed.value.array.items),
     );
     try std.testing.expectEqual(@as(usize, 4), thread.messages.items.len);
+}
+
+test "terminal adoption never re-appends shown history across durable sort-index gaps" {
+    // Live regression (long companion thread): the store deletes each turn's
+    // superseded provider snapshot marker, so durable sort indices have gaps
+    // and `offset + count` points inside shown history. Terminal adoption
+    // re-appended the older contiguous run (the 09:00 routine brief) under
+    // every new reply, and the retry pump kept doing it until a GUI restart.
+    const allocator = std.testing.allocator;
+    const AdoptState = struct {
+        allocator: std.mem.Allocator,
+        dirty: bool = false,
+        pub fn markDirty(self: *@This()) void {
+            self.dirty = true;
+        }
+    };
+    var state: AdoptState = .{ .allocator = allocator };
+
+    const Row = struct { role: provider_models.ChatRole, author: []const u8, body: []const u8, id: []const u8 };
+    const live_rows = [_]Row{
+        .{ .role = .user, .author = "You", .body = "earlier ask", .id = "gui-msg:t0" },
+        .{ .role = .assistant, .author = "Codex", .body = "earlier answer", .id = "turn:t0:msg:1" },
+        // Gap 22: t0's snapshot marker, deleted when the brief ran.
+        .{ .role = .system, .author = "Verde morning brief", .body = "brief prompt", .id = "turn:brief:user" },
+        .{ .role = .assistant, .author = "Codex", .body = "checking", .id = "turn:brief:msg:1" },
+        .{ .role = .assistant, .author = "Codex", .body = "brief answer", .id = "turn:brief:msg:2" },
+        // Gap 26: brief's snapshot marker, deleted by the next turn.
+        .{ .role = .user, .author = "You", .body = "desktop ask", .id = "gui-msg:t1" },
+        .{ .role = .assistant, .author = "Codex", .body = "desktop reply", .id = "turn:t1:msg:1" },
+        // Still in memory; the store already replaced it (gap 29).
+        .{ .role = .system, .author = "__verde_codex_background_snapshot", .body = "Provider thread ID: p", .id = "turn:t1:msg:2" },
+    };
+    var thread = try ChatThread.init(allocator, "Juniper");
+    defer thread.deinit(allocator);
+    thread.persisted_message_offset = 20;
+    for (live_rows) |row| try thread.messages.append(allocator, .{
+        .role = row.role,
+        .author = try allocator.dupeSentinel(u8, row.author, 0),
+        .body = try allocator.dupeSentinel(u8, row.body, 0),
+        .message_id = try allocator.dupe(u8, row.id),
+    });
+
+    // Dense math puts the suffix at 20 + 8 = 28: it re-appended the shown
+    // desktop reply, then stopped at gap 29 and never reached the turn a
+    // mobile client committed. (With fewer live rows the same math lands on
+    // the contiguous brief run 23..25 and duplicates it under the reply.)
+    var store_parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        allocator,
+        \\[{"sort_index":20,"message_id":"gui-msg:t0","role":"user","author":"You","body":"earlier ask","images":[]},
+        \\ {"sort_index":21,"message_id":"turn:t0:msg:1","role":"assistant","author":"Codex","body":"earlier answer","images":[]},
+        \\ {"sort_index":23,"message_id":"turn:brief:user","role":"system","author":"Verde morning brief","body":"brief prompt","images":[]},
+        \\ {"sort_index":24,"message_id":"turn:brief:msg:1","role":"assistant","author":"Codex","body":"checking","images":[]},
+        \\ {"sort_index":25,"message_id":"turn:brief:msg:2","role":"assistant","author":"Codex","body":"brief answer","images":[]},
+        \\ {"sort_index":27,"message_id":"gui-msg:t1","role":"user","author":"You","body":"desktop ask","images":[]},
+        \\ {"sort_index":28,"message_id":"turn:t1:msg:1","role":"assistant","author":"Codex","body":"desktop reply","images":[]},
+        \\ {"sort_index":30,"message_id":"mobile-msg:t2","role":"user","author":"You","body":"mobile ask","images":[]},
+        \\ {"sort_index":31,"message_id":"turn:t2:msg:1","role":"assistant","author":"Codex","body":"mobile reply","images":[]},
+        \\ {"sort_index":32,"message_id":"turn:t2:msg:2","role":"system","author":"__verde_codex_background_snapshot","body":"Provider thread ID: p","images":[]}]
+    ,
+        .{},
+    );
+    defer store_parsed.deinit();
+    const store_rows = store_parsed.value.array.items;
+
+    // The mobile-originated turn is the only new durable suffix: it lands
+    // once, in order, after the newest shown row, and nothing shown repeats.
+    try std.testing.expectEqual(
+        AdoptionOutcome.complete,
+        adoptTranscriptIdentitiesFromStoreMessages(&state, &thread, store_rows),
+    );
+    try std.testing.expect(!state.dirty);
+    const expected_tail = [_][]const u8{ "gui-msg:t1", "turn:t1:msg:1", "turn:t1:msg:2", "mobile-msg:t2", "turn:t2:msg:1", "turn:t2:msg:2" };
+    try std.testing.expectEqual(@as(usize, 11), thread.messages.items.len);
+    for (expected_tail, thread.messages.items[5..]) |id, message| {
+        try std.testing.expectEqualStrings(id, message.message_id.?);
+    }
+    try std.testing.expectEqualStrings("Provider thread ID: p", thread.messages.items[10].body);
+
+    // The retry pump and later turns' terminal passes re-run adoption over
+    // the same durable read: they must never grow the projection, and the
+    // newest durable reply stays the newest shown row.
+    for (0..3) |_| {
+        try std.testing.expectEqual(
+            AdoptionOutcome.complete,
+            adoptTranscriptIdentitiesFromStoreMessages(&state, &thread, store_rows),
+        );
+    }
+    try std.testing.expectEqual(@as(usize, 11), thread.messages.items.len);
+    var brief_rows: usize = 0;
+    for (thread.messages.items) |message| {
+        if (std.mem.eql(u8, message.message_id.?, "turn:brief:msg:2")) brief_rows += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), brief_rows);
+    try std.testing.expectEqualStrings("mobile reply", thread.messages.items[9].body);
 }
 
 test "quiet assistant markers are dropped on turn completion without dropping trailing-marker replies" {
