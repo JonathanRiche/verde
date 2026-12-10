@@ -1389,6 +1389,10 @@ fn chatPresentResponse(allocator: std.mem.Allocator, id_value: std.json.Value, s
     const axis = parseAxis(stringParam(params, "axis") orelse "horizontal") orelse return try errorResponseAlloc(allocator, id_value, "invalid_request", "invalid chat.present split axis");
     if (paramIsNonNull(params, "focus") and boolParam(params, "focus") == null) return try errorResponseAlloc(allocator, id_value, "invalid_request", "chat.present focus must be a boolean");
     const focus = boolParam(params, "focus") orelse true;
+    if (paramIsNonNull(params, "placement") and stringParam(params, "placement") == null) return try errorResponseAlloc(allocator, id_value, "invalid_request", "chat.present placement must be a string");
+    const placement = stringParam(params, "placement") orelse "pane";
+    const background = std.mem.eql(u8, placement, "background");
+    if (!background and !std.mem.eql(u8, placement, "pane")) return try errorResponseAlloc(allocator, id_value, "invalid_request", "chat.present placement must be pane or background");
     if (paramIsNonNull(params, "store_revision") and intParam(params, "store_revision") == null) return try errorResponseAlloc(allocator, id_value, "invalid_request", "chat.present store_revision must be a non-negative integer");
     const raw_store_revision = intParam(params, "store_revision") orelse return try errorResponseAlloc(allocator, id_value, "invalid_request", "chat.present requires store_revision");
     if (raw_store_revision < 0) return try errorResponseAlloc(allocator, id_value, "invalid_request", "chat.present store_revision must be a non-negative integer");
@@ -1407,6 +1411,16 @@ fn chatPresentResponse(allocator: std.mem.Allocator, id_value: std.json.Value, s
         .applied => {},
     }
     const project_index = resolveProjectIndex(state, params) orelse return try errorResponseAlloc(allocator, id_value, "projection_identity_missing", "workspace is absent from the applied GUI projection");
+    if (background) {
+        // Background chats (companion crew by default) are listed in the
+        // sidebar while they run; no pane or tab is made and focus,
+        // selection and layout stay exactly where the user left them.
+        const project = &state.project_controller.projects.items[project_index];
+        const thread_index = for (project.threads.items, 0..) |thread, index| {
+            if (std.mem.eql(u8, thread.local_thread_id, local_thread_id)) break index;
+        } else return try errorResponseAlloc(allocator, id_value, "projection_identity_missing", "thread is absent from the applied GUI projection");
+        return try chatBackgroundResultResponse(allocator, id_value, project.id, project_index, thread_index, local_thread_id, observed_revision);
+    }
     const result = state.presentWorkspaceChat(project_index, .{
         .local_thread_id = local_thread_id,
         .target_pane_id = target_pane_id,
@@ -1474,6 +1488,121 @@ fn chatOpenSubagentResponse(allocator: std.mem.Allocator, id_value: std.json.Val
         .focused = result.focused,
         .presentation = if (result.presentation_existing) "existing" else "created",
     });
+}
+
+/// A durable chat the GUI now lists without a pane (`placement: background`).
+fn chatBackgroundResultResponse(allocator: std.mem.Allocator, id_value: std.json.Value, workspace_id: []const u8, workspace_index: usize, thread_index: usize, thread_id: []const u8, projected_store_revision: u64) ![]u8 {
+    return try okValueResponse(allocator, id_value, .{
+        .workspace_id = workspace_id,
+        .workspace_index = workspace_index,
+        .thread_id = thread_id,
+        .local_thread_id = thread_id,
+        .presented = false,
+        .presentation_status = "background",
+        .thread_index = thread_index,
+        .focused = false,
+        .projected_store_revision = projected_store_revision,
+    });
+}
+
+test "chat.present background lists crew without a pane; pane placement is the explicit opt-in" {
+    const allocator = std.testing.allocator;
+    const storage_mod = @import("../state/storage.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try app_state.AppState.init(allocator, &storage, app_config.AppConfig{}, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+
+    // The user's workspace: their own chat open and focused in a tab.
+    var target = try app_state.Project.init(allocator, "ws-crew", "Crew target", "/tmp/ws-crew", 0);
+    const crew_index = target.addThread(allocator) catch |err| {
+        target.deinit(allocator);
+        return err;
+    };
+    target.selected_thread_index = 0;
+    state.project_controller.projects.append(allocator, target) catch |err| {
+        target.deinit(allocator);
+        return err;
+    };
+    const project_index = state.project_controller.projects.items.len - 1;
+    state.project_controller.selected_index = project_index;
+    const project = &state.project_controller.projects.items[project_index];
+    const crew_id = try allocator.dupe(u8, project.threads.items[crew_index].local_thread_id);
+    defer allocator.free(crew_id);
+    const pane_count = project.workspace_layout.panes.items.len;
+    const focused = project.workspace_layout.focused_pane_id;
+    try std.testing.expect(!project.hasChatPaneForThread(crew_index));
+
+    const params_json = try std.fmt.allocPrint(allocator, "{{\"workspace_id\":\"ws-crew\",\"local_thread_id\":\"{s}\",\"store_revision\":0,\"focus\":false,\"placement\":\"background\"}}", .{crew_id});
+    defer allocator.free(params_json);
+    const params = try std.json.parseFromSlice(std.json.Value, allocator, params_json, .{});
+    defer params.deinit();
+    const background = try chatPresentResponse(allocator, .{ .integer = 1 }, &state, params.value);
+    defer allocator.free(background);
+    try std.testing.expect(std.mem.indexOf(u8, background, "\"presentation_status\":\"background\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, background, "\"presented\":false") != null);
+    // No pane or tab; focus, selected workspace and selected chat unchanged.
+    try std.testing.expectEqual(pane_count, project.workspace_layout.panes.items.len);
+    try std.testing.expectEqual(focused, project.workspace_layout.focused_pane_id);
+    try std.testing.expectEqual(project_index, state.project_controller.selected_index);
+    try std.testing.expectEqual(@as(usize, 0), project.selected_thread_index);
+    try std.testing.expect(!project.hasChatPaneForThread(crew_index));
+
+    // While its turn runs the crew chat is listed under Active in the sidebar.
+    project.threads.items[crew_index].send_state.status = .pending;
+    var rows: [64]sidebar_ui.ActivityRow = undefined;
+    const activity = sidebar_ui.collectActivityRows(&state, false, &rows);
+    var listed = false;
+    for (activity.active) |row| switch (row.target) {
+        .thread => |index| listed = listed or (row.project_index == project_index and index == crew_index),
+        else => {},
+    };
+    project.threads.items[crew_index].send_state.status = .idle;
+    try std.testing.expect(listed);
+
+    // Explicit opt-in (present: true / present_chat): a pane, focus kept.
+    const pane_json = try std.mem.replaceOwned(u8, allocator, params_json, "\"background\"", "\"pane\"");
+    defer allocator.free(pane_json);
+    const pane_params = try std.json.parseFromSlice(std.json.Value, allocator, pane_json, .{});
+    defer pane_params.deinit();
+    const presented = try chatPresentResponse(allocator, .{ .integer = 2 }, &state, pane_params.value);
+    defer allocator.free(presented);
+    try std.testing.expect(std.mem.indexOf(u8, presented, "\"presentation\":\"created\"") != null);
+    try std.testing.expect(project.hasChatPaneForThread(crew_index));
+    try std.testing.expectEqual(focused, project.workspace_layout.focused_pane_id);
+
+    // A background chat can later be dragged from the sidebar into a tab.
+    const later_index = try project.addThread(allocator);
+    project.selected_thread_index = 0;
+    const later_id = try allocator.dupe(u8, project.threads.items[later_index].local_thread_id);
+    defer allocator.free(later_id);
+    const later_json = try std.mem.replaceOwned(u8, allocator, params_json, crew_id, later_id);
+    defer allocator.free(later_json);
+    const later_params = try std.json.parseFromSlice(std.json.Value, allocator, later_json, .{});
+    defer later_params.deinit();
+    const later = try chatPresentResponse(allocator, .{ .integer = 4 }, &state, later_params.value);
+    defer allocator.free(later);
+    try std.testing.expect(!project.hasChatPaneForThread(later_index));
+    const user_tab = app_state.workspace_tabs.tabIdForPane(&project.workspace_layout, focused.?) orelse return error.TestExpectedEqual;
+    try std.testing.expect(state.dropChatIntoWorkspaceTab(project_index, later_index, .{ .tab = user_tab }));
+    const dropped = project.workspace_layout.visibleChatPaneIdForThread(later_index) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(user_tab, app_state.workspace_tabs.tabIdForPane(&project.workspace_layout, dropped).?);
+
+    // Unknown placements are rejected rather than guessed.
+    const bad_json = try std.mem.replaceOwned(u8, allocator, params_json, "\"background\"", "\"tab\"");
+    defer allocator.free(bad_json);
+    const bad_params = try std.json.parseFromSlice(std.json.Value, allocator, bad_json, .{});
+    defer bad_params.deinit();
+    const rejected = try chatPresentResponse(allocator, .{ .integer = 3 }, &state, bad_params.value);
+    defer allocator.free(rejected);
+    try std.testing.expect(std.mem.indexOf(u8, rejected, "invalid_request") != null);
 }
 
 fn chatPresentResultResponse(allocator: std.mem.Allocator, id_value: std.json.Value, workspace_id: []const u8, workspace_index: usize, result: app_state.OpenChatResult, thread_id: []const u8, projected_store_revision: u64) ![]u8 {

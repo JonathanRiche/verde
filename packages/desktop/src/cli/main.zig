@@ -3343,7 +3343,7 @@ fn handleLiveChat(allocator: std.mem.Allocator, out: output.Output, io: std.Io, 
         } else |err| {
             try out.stderr("warning: chat opened but could not link it to parent {s}: {s}\n", .{ parent_thread_id.?, @errorName(err) });
         }
-        const response = try presentDaemonChatOpenAlloc(allocator, io, durable, target_pane_id, open_params.axis, open_params.focus);
+        const response = try presentDaemonChatOpenAlloc(allocator, io, durable, target_pane_id, open_params.axis, open_params.focus, .pane);
         defer allocator.free(response);
         if (json) {
             try out.stdout("{s}\n", .{response});
@@ -5508,7 +5508,7 @@ fn mcpToolsList(allocator: std.mem.Allocator, out: output.Output, id_value: std.
         .{ .name = "kind", .type_name = "string", .description = "chat or terminal; omit to use the user's configured default." },
         .{ .name = "workspace", .type_name = "string", .description = "Optional workspace id, index, path, or current; defaults to the desktop-selected workspace." },
     });
-    try writeMcpTypedTool(&s, "open_chat", "Create a durable chat thread in an explicitly selected Verde workspace and return its stable ids. The workspace row must already exist in the session daemon store (the desktop dual-write creates it; open_chat never creates workspaces). With the desktop GUI running the thread is also presented as a native chat pane without changing focus; with no GUI it is created daemon-direct.", &OPEN_CHAT_MCP_INPUTS);
+    try writeMcpTypedTool(&s, "open_chat", "Create a durable chat thread in an explicitly selected Verde workspace and return its stable ids. The workspace row must already exist in the session daemon store (the desktop dual-write creates it; open_chat never creates workspaces). With the desktop GUI running the thread is also presented as a native chat pane without changing focus, except companion crew, which runs in the background (sidebar only) unless present is true; with no GUI it is created daemon-direct.", &OPEN_CHAT_MCP_INPUTS);
     try writeMcpTypedTool(&s, "present_chat", "Present an existing durable chat thread in the desktop GUI without changing focus. Use this to recover a headless or deferred open_chat result.", &CHAT_PRESENT_MCP_INPUTS);
     try writeMcpTypedTool(&s, "set_chat_draft", "Stage or append a composer draft without sending it. Address either a live pane_id or a durable local_thread_id.", &CHAT_DRAFT_SET_MCP_INPUTS);
     try writeMcpTypedTool(&s, "get_chat_draft", "Read a staged composer draft without sending it. Address either a live pane_id or a durable local_thread_id.", &CHAT_DRAFT_GET_MCP_INPUTS);
@@ -5809,6 +5809,7 @@ const OPEN_CHAT_MCP_INPUTS = [_]McpToolInput{
     .{ .name = "fast_mode", .type_name = "boolean", .description = "Optional explicit Fast setting. Pass false to guarantee Fast is off." },
     .{ .name = "target_pane_id", .type_name = "integer", .description = "Optional pane beside which to place the chat; defaults to the workspace's focused pane." },
     .{ .name = "axis", .type_name = "string", .description = "Optional split axis: horizontal or vertical; defaults to horizontal." },
+    .{ .name = "present", .type_name = "boolean", .description = "Show the chat as a desktop pane. Companions (caller_token, or a companion parent thread) default to false: crew runs in the background, listed in the sidebar while it works, and the user can open or drag it into a tab. Pass true only when the user asks to see it; present_chat shows it later. Others default to true." },
 };
 
 const CHAT_PRESENT_MCP_INPUTS = [_]McpToolInput{
@@ -6934,6 +6935,11 @@ fn mcpToolsCall(
             if (mcpArgIsNonNull(arguments, "axis") and axis == null) {
                 return try mcpError(allocator, out, id_value, -32602, "open_chat axis must be a string");
             }
+            const present = mcpArgBool(arguments, "present");
+            if (mcpArgIsNonNull(arguments, "present") and present == null) {
+                return try mcpError(allocator, out, id_value, -32602, "open_chat present must be a boolean");
+            }
+            const placement = openChatPlacement(present, mcpCallerToken(arguments), mcpArgString(arguments, "parent_thread_id"), target_pane_id);
             // A running GUI validates creation settings without mutation. The
             // daemon then creates the exact canonical thread before the GUI is
             // asked to present that durable identity.
@@ -6986,6 +6992,7 @@ fn mcpToolsCall(
                         target_pane_id,
                         axis orelse "horizontal",
                         false,
+                        placement,
                     ) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
                     defer allocator.free(presented);
                     const reported = try mcpWithRuleAppliedAlloc(allocator, presented, rule_applied);
@@ -8601,6 +8608,74 @@ fn terminalChatOpenPresentation(ambiguous: bool, status: []const u8) ExhaustedCh
         .{ .presented = false, .status = status };
 }
 
+/// Where an MCP open_chat puts its chat in a running desktop GUI.
+const ChatOpenPlacement = enum { pane, background };
+
+/// Companion crew (a caller token, or a companion parent thread) runs in the
+/// background by default: listed in the sidebar while it works, no pane or
+/// tab, focus untouched. An explicit `present`, or a target pane, wins.
+fn openChatPlacement(present: ?bool, caller_token: ?[]const u8, parent_thread_id: ?[]const u8, target_pane_id: ?u32) ChatOpenPlacement {
+    if (present) |value| return if (value) .pane else .background;
+    if (target_pane_id != null) return .pane;
+    const companion_parent = if (parent_thread_id) |parent| std.mem.startsWith(u8, parent, "companion-thread-") else false;
+    return if (caller_token != null or companion_parent) .background else .pane;
+}
+
+const ChatOpenBackground = struct { workspace_index: i64, thread_index: i64, projected_store_revision: i64 };
+
+/// The GUI's answer to `chat.present` with `placement: background`.
+fn parseChatOpenBackground(envelope: std.json.Value, expected_workspace_id: []const u8, expected_thread_id: []const u8, expected_store_revision: i64) ?ChatOpenBackground {
+    if (envelope != .object or !(jsonBool(envelope.object.get("ok") orelse .null) orelse false)) return null;
+    const result = envelope.object.get("result") orelse return null;
+    if (result != .object) return null;
+    const status = jsonString(result.object.get("presentation_status") orelse .null) orelse return null;
+    if (!std.mem.eql(u8, status, "background")) return null;
+    const workspace_id = jsonString(result.object.get("workspace_id") orelse .null) orelse return null;
+    const local_thread_id = jsonString(result.object.get("local_thread_id") orelse .null) orelse return null;
+    if (!std.mem.eql(u8, workspace_id, expected_workspace_id) or !std.mem.eql(u8, local_thread_id, expected_thread_id)) return null;
+    const workspace_index = nonNegativeJsonInteger(result.object.get("workspace_index") orelse .null) orelse return null;
+    const thread_index = nonNegativeJsonInteger(result.object.get("thread_index") orelse .null) orelse return null;
+    const projected = nonNegativeJsonInteger(result.object.get("projected_store_revision") orelse .null) orelse return null;
+    if (projected < expected_store_revision) return null;
+    return .{ .workspace_index = workspace_index, .thread_index = thread_index, .projected_store_revision = projected };
+}
+
+test "open_chat keeps companion crew in the background unless presenting is asked for" {
+    // Companion callers (token or companion parent) default to background.
+    try std.testing.expectEqual(ChatOpenPlacement.background, openChatPlacement(null, "tok", null, null));
+    try std.testing.expectEqual(ChatOpenPlacement.background, openChatPlacement(null, null, "companion-thread-1-ab", null));
+    // Explicit opt-in, or a target pane, presents a pane.
+    try std.testing.expectEqual(ChatOpenPlacement.pane, openChatPlacement(true, "tok", "companion-thread-1-ab", null));
+    try std.testing.expectEqual(ChatOpenPlacement.pane, openChatPlacement(null, "tok", null, 7));
+    // Everyone else keeps today's pane, and may opt out.
+    try std.testing.expectEqual(ChatOpenPlacement.pane, openChatPlacement(null, null, "cli-thread-1-ab", null));
+    try std.testing.expectEqual(ChatOpenPlacement.pane, openChatPlacement(null, null, null, null));
+    try std.testing.expectEqual(ChatOpenPlacement.background, openChatPlacement(false, null, null, null));
+
+    const allocator = std.testing.allocator;
+    const live = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\{"ok":true,"result":{"workspace_id":"ws-1","workspace_index":2,"thread_id":"thread-1","local_thread_id":"thread-1","presented":false,"presentation_status":"background","thread_index":4,"focused":false,"projected_store_revision":18}}
+    , .{});
+    defer live.deinit();
+    const listed = parseChatOpenBackground(live.value, "ws-1", "thread-1", 17) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(i64, 4), listed.thread_index);
+    try std.testing.expect(parseChatOpenBackground(live.value, "ws-1", "thread-1", 19) == null);
+    try std.testing.expect(parseChatOpenBackground(live.value, "ws-1", "other", 17) == null);
+    // A pane presentation is not a background listing.
+    try std.testing.expect(parseChatOpenPresentation(live.value, "ws-1", "thread-1", 17) == null);
+
+    const core = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\{"workspace_id":"ws-1","local_thread_id":"thread-1","thread_id":"thread-1","store_revision":17}
+    , .{});
+    defer core.deinit();
+    const reported = try composeChatOpenResultAlloc(allocator, core.value.object, false, "background", listed.workspace_index, null, listed.thread_index, false, null, listed.projected_store_revision);
+    defer allocator.free(reported);
+    try std.testing.expect(std.mem.indexOf(u8, reported, "\"presentation_status\":\"background\"") != null);
+    // Background is the intended outcome, not a failed presentation to retry.
+    try std.testing.expect(std.mem.indexOf(u8, reported, "retryable") == null);
+    try std.testing.expect(std.mem.indexOf(u8, reported, "pane_id") == null);
+}
+
 fn parseChatOpenPresentation(
     envelope: std.json.Value,
     expected_workspace_id: []const u8,
@@ -8669,7 +8744,7 @@ fn composeChatOpenResultAlloc(allocator: std.mem.Allocator, core: std.json.Objec
     try s.write(presented);
     try s.objectField("presentation_status");
     try s.write(status);
-    if (presented != true) {
+    if (presented != true and !std.mem.eql(u8, status, "background")) {
         try s.objectField("retryable");
         try s.write(true);
         try s.objectField("retry_tool");
@@ -8714,6 +8789,7 @@ fn presentDaemonChatOpenAlloc(
     target_pane_id: ?u32,
     axis: []const u8,
     focus: bool,
+    placement: ChatOpenPlacement,
 ) ![]u8 {
     var daemon_parsed = try std.json.parseFromSlice(std.json.Value, allocator, daemon_response, .{});
     defer daemon_parsed.deinit();
@@ -8738,6 +8814,7 @@ fn presentDaemonChatOpenAlloc(
             .target_pane_id = target_pane_id,
             .axis = axis,
             .focus = focus,
+            .placement = @tagName(placement),
         }, 1, presentationTransportTimeoutMs(remaining_ms)) catch {
             ambiguous = true;
             sleepChatPresentationRetry(io, deadline_ms);
@@ -8752,6 +8829,11 @@ fn presentDaemonChatOpenAlloc(
         defer parsed.deinit();
         if (parseChatOpenPresentation(parsed.value, workspace_id, local_thread_id, store_revision)) |presentation| {
             return try composeChatOpenPresentationAlloc(allocator, result.object, presentation);
+        }
+        if (placement == .background) {
+            if (parseChatOpenBackground(parsed.value, workspace_id, local_thread_id, store_revision)) |listed| {
+                return try composeChatOpenResultAlloc(allocator, result.object, false, "background", listed.workspace_index, null, listed.thread_index, false, null, listed.projected_store_revision);
+            }
         }
         const error_code = liveEnvelopeErrorCode(parsed.value) orelse {
             ambiguous = true;
