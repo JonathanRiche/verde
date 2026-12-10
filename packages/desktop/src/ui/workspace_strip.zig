@@ -138,6 +138,61 @@ var revealed_project_index: ?usize = null;
 var revealed_tab_id: ?runtime.workspace_tabs.WorkspaceTabId = null;
 var revealed_viewport_w: f32 = 0.0;
 
+/// Chat drop zones for a sidebar drag: the "+" button and the empty strip
+/// after the add buttons (zero rects when absent), for `drop_project_index`.
+var new_tab_drop_rects: [2]palette.Rect = .{ .{}, .{} };
+var drop_project_index: ?usize = null;
+const PLUS_LABELED = "+  New tab";
+
+/// Where a chat dragged from the sidebar would land under the pointer.
+pub const ChatDropTarget = struct {
+    drop: runtime.AppState.ChatTabDrop,
+    /// Highlight rect: the hovered tab or the "+" button.
+    rect: palette.Rect,
+    /// Tab title for the drag label; empty for a new tab.
+    label: []const u8 = "",
+};
+
+/// The strip's drop target at (x, y) for a chat of workspace
+/// `project_index`. Tabs only accept chats of the workspace they show.
+pub fn chatDropTargetAt(project_index: usize, x: f32, y: f32) ?ChatDropTarget {
+    const target_project = drop_project_index orelse return null;
+    if (target_project != project_index) return null;
+    for (strip_hits[0..strip_hit_count]) |hit| {
+        if (hit.kind != .tab or hit.project_index != project_index) continue;
+        if (!rectContains(hit.rect, x, y)) continue;
+        return .{ .drop = .{ .tab = hit.tab_id }, .rect = hit.rect, .label = hit.accessible_name };
+    }
+    for (new_tab_drop_rects) |rect| {
+        if (rect.w > 0.0 and rectContains(rect, x, y)) return .{ .drop = .new_tab, .rect = new_tab_drop_rects[0] };
+    }
+    return null;
+}
+
+/// Every drop-capable rect for a chat of `project_index` (visible tabs then
+/// "+"), so an active drag can outline all of them. Writes into `out`.
+pub fn chatDropCandidateRects(project_index: usize, out: []palette.Rect) []palette.Rect {
+    const target_project = drop_project_index orelse return out[0..0];
+    if (target_project != project_index) return out[0..0];
+    var count: usize = 0;
+    for (strip_hits[0..strip_hit_count]) |hit| {
+        if (count >= out.len) break;
+        if (hit.kind != .tab or hit.project_index != project_index) continue;
+        out[count] = hit.rect;
+        count += 1;
+    }
+    if (count < out.len and new_tab_drop_rects[0].w > 0.0) {
+        out[count] = new_tab_drop_rects[0];
+        count += 1;
+    }
+    return out[0..count];
+}
+
+/// Workspace whose tabs the strip shows (null without a strip or context).
+pub fn dropProjectIndex() ?usize {
+    return drop_project_index;
+}
+
 /// Last rendered rect of the top-bar workspace switcher trigger, used by
 /// `command_palette.zig` to anchor the switcher popover when the sidebar is
 /// closed.
@@ -196,6 +251,8 @@ pub fn splitWorkspaceRect(state: *const runtime.AppState, workspace: palette.Rec
         workspace_switcher_anchor = .{};
         strip_hit_count = 0;
         keyboard_focus = null;
+        new_tab_drop_rects = .{ .{}, .{} };
+        drop_project_index = null;
         return .{ .strip = null, .content = workspace };
     }
     const strip_h = @min(height(), workspace.h);
@@ -278,6 +335,8 @@ pub fn renderBesideSidebar(state: *runtime.AppState, strip: palette.Rect, sideba
     strip_hit_count = 0;
     strip_rect = strip;
     workspace_switcher_anchor = .{};
+    new_tab_drop_rects = .{ .{}, .{} };
+    drop_project_index = null;
     queueRect(state, strip, paletteColor(theme.ui.surfaceChrome()));
     var rule_left = strip.x;
     // Neutral hairline under the strip, drawn last so nothing covers it.
@@ -400,12 +459,19 @@ pub fn renderBesideSidebar(state: *runtime.AppState, strip: palette.Rect, sideba
     const right_cluster_left = strip.x + strip.w - strip_pad - right_cluster_w;
     const right_sep_x = right_cluster_left - sep_gap - sep_w;
 
+    // With few tabs, "+" spells out what it makes so creating your own
+    // tabspaces is discoverable; it shrinks back to "+" once tabs need room.
+    const plus_labeled = context_index != null and !narrow and tabs.len <= 2;
+    const plus_w: f32 = if (plus_labeled)
+        @round(runtime.paletteUiTextPrefixWidth(PLUS_LABELED, font_size, PLUS_LABELED.len) + theme.scaledUi(20.0))
+    else
+        btn_w;
     const add_cluster_w: f32 = if (context_index == null)
         0.0
     else if (show_terminal_btn)
-        (btn_w + gap) * 2.0
+        plus_w + gap + btn_w + gap
     else
-        btn_w + gap;
+        plus_w + gap;
     const tabs_right = @max(right_sep_x - sep_gap - add_cluster_w, x);
 
     // ---- 3. Center scrolling Herdr tab row ---------------------------------
@@ -539,11 +605,13 @@ pub fn renderBesideSidebar(state: *runtime.AppState, strip: palette.Rect, sideba
         const after_tabs = if (overflowing) right_chevron.x + right_chevron.w + gap else @min(tab_cursor_x, tabs_right);
         const max_plus_x = @max(right_sep_x - sep_gap - add_cluster_w, x);
         const plus_x = @min(after_tabs, max_plus_x);
-        const plus_rect = tabRect(strip, plus_x, btn_w);
+        const plus_rect = tabRect(strip, plus_x, plus_w);
         const plus_hovered = hovered_hit == strip_hit_count;
-        renderIconChip(state, plus_rect, strip, "+", false, plus_hovered, false);
+        renderIconChip(state, plus_rect, strip, if (plus_labeled) PLUS_LABELED else "+", false, plus_hovered, false);
         addHit(plus_rect, .add_tab, project_index, 0);
-        offerStripTooltip(state, plus_rect, "New chat (Ctrl+B c)");
+        offerStripTooltip(state, plus_rect, "New tab (Ctrl+B c) · or drag a chat from the sidebar here");
+        new_tab_drop_rects[0] = plus_rect;
+        var add_end = plus_rect.x + plus_rect.w;
 
         if (show_terminal_btn) {
             const term_rect = tabRect(strip, plus_rect.x + plus_rect.w + gap, btn_w);
@@ -551,7 +619,14 @@ pub fn renderBesideSidebar(state: *runtime.AppState, strip: palette.Rect, sideba
             renderIconChip(state, term_rect, strip, NF_COD_TERMINAL, true, term_hovered, false);
             addHit(term_rect, .add_terminal, project_index, 0);
             offerStripTooltip(state, term_rect, "New terminal (Ctrl+B t)");
+            add_end = term_rect.x + term_rect.w;
         }
+        // The empty strip after the add buttons also opens a dropped chat
+        // as a new tab: a generous target for a drag.
+        const empty_left = add_end + gap;
+        const empty_right = right_sep_x - sep_gap;
+        if (empty_right - empty_left >= btn_w) new_tab_drop_rects[1] = tabRect(strip, empty_left, empty_right - empty_left);
+        drop_project_index = project_index;
     }
 
     // ---- 4. Right cluster: | [🔍] [Companion (N)] [⚙] [◨] -----------------

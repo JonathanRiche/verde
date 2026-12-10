@@ -252,6 +252,8 @@ const SidebarContextMenuAction = enum {
     thread_regenerate_title,
     thread_sync,
     thread_handoff,
+    thread_open_new_tab,
+    thread_add_to_current_tab,
     thread_close_pane,
 };
 
@@ -353,6 +355,25 @@ const PaneRowDragState = struct {
 };
 
 var pane_row_drag: PaneRowDragState = .{};
+
+/// A chat row from the activity list being dragged toward the top tab strip.
+/// Pressing a row arms it; moving past the threshold makes it a drag, and a
+/// release without a drag is an ordinary click on the row.
+const ChatRowDragState = struct {
+    pending: bool = false,
+    active: bool = false,
+    hit: SidebarHit = .{ .rect = .{}, .kind = .activity_thread },
+    /// Durable chat identity, re-resolved on drop so a thread list change
+    /// mid-drag can never land a different chat.
+    local_thread_id: [128]u8 = undefined,
+    local_thread_id_len: usize = 0,
+    start_x: f32 = 0.0,
+    start_y: f32 = 0.0,
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+};
+
+var chat_row_drag: ChatRowDragState = .{};
 /// Drop slot in the owning layout's persisted pane array.
 var pane_drop_before: usize = 0;
 var pane_drop_line_rect: palette.Rect = .{};
@@ -901,6 +922,7 @@ pub fn systemCursorAt(x: f32, y: f32) ?palette.platform.CursorShape {
     _ = x;
     _ = y;
     if (pane_row_drag.pending or pane_row_drag.active) return .move;
+    if (chat_row_drag.active) return .grabbing;
     return null;
 }
 
@@ -912,6 +934,7 @@ pub fn handlePaletteMouseMotion(state: *runtime.AppState, x: f32, y: f32) void {
     }
 
     updatePaneRowDrag(state, x, y);
+    updateChatRowDrag(state, x, y);
 
     var new_new_thread_hover: ?usize = null;
     var new_terminal_hover: ?usize = null;
@@ -990,6 +1013,7 @@ pub fn handlePaletteMouseButton(state: *runtime.AppState, x: f32, y: f32, down: 
     }
     if (!down) {
         if (pane_row_drag.pending or pane_row_drag.active) return finishPaneRowDrag(state, x, y);
+        if (chat_row_drag.pending or chat_row_drag.active) return finishChatRowDrag(state, x, y);
         return rectContainsPoint(palette_sidebar_rect, x, y) or (state.sidebar_context_menu_open and rectContainsPoint(sidebar_menu_panel_rect, x, y));
     }
 
@@ -1008,6 +1032,9 @@ pub fn handlePaletteMouseButton(state: *runtime.AppState, x: f32, y: f32, down: 
         if (hit.kind == .open_pane_reorder) {
             // Click focuses on release; a drag reorders instead.
             startPaneRowDrag(state, hit.project_index, @intCast(hit.thread_index), x, y);
+        } else if (hit.kind == .activity_thread) {
+            // Click opens on release; a drag carries the chat to a tab.
+            startChatRowDrag(state, hit, x, y);
         } else {
             activatePaletteHit(state, hit);
         }
@@ -1186,10 +1213,42 @@ pub fn handlePaletteSecondaryMouseButton(state: *runtime.AppState, x: f32, y: f3
 
 pub fn renderFloatingDragPreview(state: *runtime.AppState) void {
     renderPaneRowDragOverlay(state);
+    renderChatRowDragOverlay(state);
 }
 
 pub fn hasActiveThreadDrag() bool {
-    return pane_row_drag.pending or pane_row_drag.active;
+    return pane_row_drag.pending or pane_row_drag.active or chat_row_drag.pending or chat_row_drag.active;
+}
+
+/// True once a sidebar chat row is being dragged (past the click threshold).
+pub fn chatRowDragActive() bool {
+    return chat_row_drag.active;
+}
+
+/// Visual fixtures: hold a chat drag at (x, y), or clear it with null.
+pub fn setChatDragForTest(state: *const runtime.AppState, chat: ?struct { project_index: usize, thread_index: usize }, x: f32, y: f32) void {
+    chat_row_drag = .{};
+    const c = chat orelse return;
+    const id = state.project_controller.projects.items[c.project_index].threads.items[c.thread_index].local_thread_id;
+    chat_row_drag = .{ .active = true, .hit = .{ .rect = .{}, .kind = .activity_thread, .project_index = c.project_index, .thread_index = c.thread_index }, .x = x, .y = y };
+    @memcpy(chat_row_drag.local_thread_id[0..id.len], id);
+    chat_row_drag.local_thread_id_len = id.len;
+}
+
+/// True from press on a chat row until release: motion belongs to the row.
+pub fn chatRowDragHeld() bool {
+    return chat_row_drag.pending or chat_row_drag.active;
+}
+
+/// Escape: drop the drag without placing the chat anywhere.
+pub fn cancelThreadDrag(state: *runtime.AppState) bool {
+    if (!chat_row_drag.active and !pane_row_drag.active) return false;
+    chat_row_drag = .{};
+    pane_row_drag = .{};
+    pane_drop_valid = false;
+    pane_drop_target_project = null;
+    state.markDirty();
+    return true;
 }
 
 pub fn finishThreadDragIfMouseReleased(state: *runtime.AppState, x: f32, y: f32, buttons: palette.event.ButtonState) bool {
@@ -1197,7 +1256,124 @@ pub fn finishThreadDragIfMouseReleased(state: *runtime.AppState, x: f32, y: f32,
         if (buttons.left) return false;
         return finishPaneRowDrag(state, x, y);
     }
+    if (chat_row_drag.pending or chat_row_drag.active) {
+        if (buttons.left) return false;
+        return finishChatRowDrag(state, x, y);
+    }
     return false;
+}
+
+fn startChatRowDrag(state: *runtime.AppState, hit: SidebarHit, x: f32, y: f32) void {
+    if (hit.project_index >= state.project_controller.projects.items.len) return activatePaletteHit(state, hit);
+    const project = &state.project_controller.projects.items[hit.project_index];
+    if (hit.thread_index >= project.threads.items.len) return activatePaletteHit(state, hit);
+    const id = project.threads.items[hit.thread_index].local_thread_id;
+    chat_row_drag = .{ .pending = true, .hit = hit, .start_x = x, .start_y = y, .x = x, .y = y };
+    if (id.len > chat_row_drag.local_thread_id.len) {
+        // No stable identity to re-resolve: behave as a plain click.
+        chat_row_drag = .{};
+        return activatePaletteHit(state, hit);
+    }
+    @memcpy(chat_row_drag.local_thread_id[0..id.len], id);
+    chat_row_drag.local_thread_id_len = id.len;
+}
+
+fn updateChatRowDrag(state: *runtime.AppState, x: f32, y: f32) void {
+    if (!chat_row_drag.pending and !chat_row_drag.active) return;
+    chat_row_drag.x = x;
+    chat_row_drag.y = y;
+    if (chat_row_drag.pending) {
+        const dx = x - chat_row_drag.start_x;
+        const dy = y - chat_row_drag.start_y;
+        const threshold = theme.scaledUi(THREAD_DRAG_THRESHOLD_CSS);
+        if (dx * dx + dy * dy < threshold * threshold) return;
+        chat_row_drag.pending = false;
+        chat_row_drag.active = true;
+    }
+    state.markDirty();
+}
+
+/// Index of the dragged chat now, by its durable id.
+fn chatRowDragThreadIndex(state: *const runtime.AppState) ?usize {
+    const project_index = chat_row_drag.hit.project_index;
+    if (project_index >= state.project_controller.projects.items.len) return null;
+    const id = chat_row_drag.local_thread_id[0..chat_row_drag.local_thread_id_len];
+    for (state.project_controller.projects.items[project_index].threads.items, 0..) |thread, index| {
+        if (std.mem.eql(u8, thread.local_thread_id, id)) return index;
+    }
+    return null;
+}
+
+fn finishChatRowDrag(state: *runtime.AppState, x: f32, y: f32) bool {
+    const drag = chat_row_drag;
+    if (!drag.active) {
+        chat_row_drag = .{};
+        activatePaletteHit(state, drag.hit);
+        return true;
+    }
+    const thread_index = chatRowDragThreadIndex(state);
+    chat_row_drag = .{};
+    if (thread_index) |ti| {
+        if (workspace_strip.chatDropTargetAt(drag.hit.project_index, x, y)) |target| {
+            stepCompanionAsideFor(state, .activity_thread);
+            if (state.companionMainViewActive()) state.closeCompanion();
+            _ = state.dropChatIntoWorkspaceTab(drag.hit.project_index, ti, target.drop);
+        }
+    }
+    state.markDirty();
+    return true;
+}
+
+/// Drag feedback: every tab that accepts the chat gets a quiet accent
+/// outline, the one under the pointer a filled highlight, and a ghost by the
+/// pointer names the chat and what releasing will do.
+fn renderChatRowDragOverlay(state: *runtime.AppState) void {
+    if (!chat_row_drag.active) return;
+    const project_index = chat_row_drag.hit.project_index;
+    if (project_index >= state.project_controller.projects.items.len) return;
+    const thread_index = chatRowDragThreadIndex(state) orelse return;
+    const project = &state.project_controller.projects.items[project_index];
+
+    const previous_z = state.palette_overlay_batch.setZIndex(THREAD_DRAG_FLOATING_Z);
+    defer state.palette_overlay_batch.restoreZIndex(previous_z);
+
+    const radius = theme.scaledUi(theme.ui.RADIUS_SM);
+    const stroke = theme.ui.hairlineWidth();
+    var candidate_buf: [64]palette.Rect = undefined;
+    const candidates = workspace_strip.chatDropCandidateRects(project_index, &candidate_buf);
+    for (candidates) |rect| {
+        state.palette_overlay_batch.panel(state.allocator, theme.ui.snapEdges(rect), .{ .a = 0 }, paletteColor(theme.withAlpha(theme.accent(), 110)), radius, stroke) catch {};
+    }
+    const in_tui = state.threadIsOpenInTui(project_index, thread_index);
+    const target = if (in_tui) null else workspace_strip.chatDropTargetAt(project_index, chat_row_drag.x, chat_row_drag.y);
+    if (target) |t| {
+        state.palette_overlay_batch.panel(state.allocator, theme.ui.snapEdges(t.rect), paletteColor(theme.withAlpha(theme.accent(), 48)), paletteColor(theme.accent()), radius, @max(stroke, @round(theme.scaledUi(1.5)))) catch {};
+    }
+
+    var action_buf: [160]u8 = undefined;
+    const action: []const u8 = if (target) |t| switch (t.drop) {
+        .tab => std.fmt.bufPrint(&action_buf, "Add to \u{201C}{s}\u{201D}", .{workspace_strip.utf8Prefix(t.label, 96)}) catch "Add to this tab",
+        .new_tab => "Open in a new tab",
+    } else if (in_tui)
+        "Open it as a chat first to place it in a tab"
+    else if (candidates.len > 0)
+        "Drop on a tab, or on + for a new tab"
+    else if (workspace_strip.dropProjectIndex() != null)
+        "Tabs show another workspace"
+    else
+        "Turn on tabs to drop chats into them";
+
+    const title = chatDisplayTitle(project.threads.items[thread_index].title);
+    const font = theme.scaledUi(13.0);
+    const meta_font = theme.scaledUi(11.5);
+    const pad = theme.scaledUi(10.0);
+    // Measured with the bold face (the wider one) so the title never clips.
+    const w = @min(theme.scaledUi(300.0), @max(text_measure.textWidth(.ui_bold, font, title), text_measure.textWidth(.ui_bold, meta_font, action)) + pad * 2.0 + theme.scaledUi(6.0));
+    const h = theme.scaledUi(44.0);
+    const ghost: palette.Rect = .{ .x = chat_row_drag.x + theme.scaledUi(14.0), .y = chat_row_drag.y + theme.scaledUi(10.0), .w = w, .h = h };
+    state.palette_overlay_batch.panel(state.allocator, theme.ui.snapEdges(ghost), paletteColor(theme.withAlpha(theme.COLOR_PANEL_ALT, 240)), paletteColor(if (target != null) theme.accent() else theme.borderMuted()), theme.scaledUi(8.0), stroke) catch {};
+    queuePaletteText(state, .{ .x = ghost.x + pad, .y = ghost.y + theme.scaledUi(5.0), .w = w - pad * 2.0, .h = font * 1.3 }, title, paletteColor(theme.COLOR_WHITE), font, ghost);
+    queuePaletteText(state, .{ .x = ghost.x + pad, .y = ghost.y + theme.scaledUi(23.0), .w = w - pad * 2.0, .h = meta_font * 1.3 }, action, paletteColor(if (target != null) theme.accent() else theme.COLOR_TEXT_MUTED), meta_font, ghost);
 }
 
 fn updatePaneRowDrag(state: *runtime.AppState, x: f32, y: f32) void {
@@ -1653,7 +1829,24 @@ fn activateSidebarContextMenuRow(state: *runtime.AppState, idx: usize) void {
         .thread_close_pane => if (threadPaneId(state, pi, ti)) |pane_id| {
             _ = state.closeWorkspacePane(pi, pane_id);
         },
+        // Keyboard-reachable equivalents of dragging the row onto the strip.
+        .thread_open_new_tab => {
+            if (state.companionMainViewActive()) state.closeCompanion();
+            _ = state.dropChatIntoWorkspaceTab(pi, ti, .new_tab);
+        },
+        .thread_add_to_current_tab => if (currentTabForChatDrop(state, pi)) |tab_id| {
+            if (state.companionMainViewActive()) state.closeCompanion();
+            _ = state.dropChatIntoWorkspaceTab(pi, ti, .{ .tab = tab_id });
+        },
     }
+}
+
+/// The active tab of workspace `pi` when the strip shows that workspace.
+fn currentTabForChatDrop(state: *const runtime.AppState, pi: usize) ?runtime.workspace_tabs.WorkspaceTabId {
+    if (!workspace_strip.isVisible(state)) return null;
+    if (state.contextWorkspaceIndex() != pi) return null;
+    if (pi >= state.project_controller.projects.items.len) return null;
+    return runtime.workspace_tabs.focusedTabId(&state.project_controller.projects.items[pi].workspace_layout);
 }
 
 /// Keyboard for the open sidebar context menu (workspace and chat rows):
@@ -1735,6 +1928,8 @@ fn sidebarMenuActionGlyph(action: SidebarContextMenuAction) []const u8 {
         .thread_regenerate_title => "\u{EB37}", // refresh
         .thread_sync => "\u{EA77}", // sync
         .thread_handoff => "\u{EA9C}", // arrow-right
+        .thread_open_new_tab => NF_COD_ADD,
+        .thread_add_to_current_tab => "\u{EB57}", // split-vertical
         .workspace_archive, .thread_close_pane => NF_COD_CLOSE,
     };
 }
@@ -1884,6 +2079,16 @@ fn renderSidebarContextMenu(state: *runtime.AppState, sidebar_rect: palette.Rect
                 appendSidebarContextMenuRow(.thread_open_chat, true, "Open as chat");
             } else {
                 appendSidebarContextMenuRow(.thread_open_tui, can_sync, openTuiLabel(provider));
+            }
+            // Tabspace placement (the keyboard path for dragging onto the strip).
+            if (workspace_strip.isVisible(state) and state.contextWorkspaceIndex() == pi and !in_tui) {
+                appendSidebarContextMenuRow(.thread_open_new_tab, true, "Open in new tab");
+                const current_tab = currentTabForChatDrop(state, pi);
+                const already_there = if (current_tab) |tab_id| blk: {
+                    const pane_id = threadPaneId(state, pi, ti) orelse break :blk false;
+                    break :blk runtime.workspace_tabs.tabIdForPane(&state.project_controller.projects.items[pi].workspace_layout, pane_id) == tab_id;
+                } else false;
+                appendSidebarContextMenuRow(.thread_add_to_current_tab, current_tab != null and !already_there, "Add to current tab");
             }
             // No pane-layout controls in the activity sidebar when the top tab strip is active.
             if (!workspace_strip.isVisible(state)) {
@@ -5568,4 +5773,156 @@ test "activity sidebar: Active only current work, Done collapsed by default, pin
     try std.testing.expect(state.isSidebarHidden());
     try std.testing.expectEqual(selected_pane_before, state.project_controller.projects.items[0].workspace_layout.focused_pane_id.?);
     try std.testing.expectEqual(pane_count_before, state.project_controller.projects.items[0].workspace_layout.panes.items.len);
+}
+
+test "dragging a sidebar chat onto a top-bar tab joins it there, onto + opens a new tab, and a click still opens it" {
+    const storage_mod = @import("../state/storage.zig");
+    const app_config = @import("../app/config.zig");
+    const layout_ui = @import("layout.zig");
+    const workspace_tabs = runtime.workspace_tabs;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, app_config.AppConfig{}, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer {
+        chat_row_drag = .{};
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    try std.testing.expectEqual(app_config.WorkspaceTabsMode.always, state.app_config.workspace_tabs);
+
+    for (state.project_controller.projects.items) |*project| project.deinit(allocator);
+    state.project_controller.projects.clearRetainingCapacity();
+    try state.project_controller.projects.append(allocator, try native_state.Project.init(allocator, "ws_drag", "Workspace D", "/tmp/ws-drag", 0));
+    state.project_controller.selected_index = 0;
+    const project = &state.project_controller.projects.items[0];
+    // Alpha and Beta are open tabs; Gamma has history but no pane. All three
+    // are running so they list under Active.
+    try project.threads.items[0].setTitleText(allocator, "Alpha");
+    state.createThreadForProject(0);
+    try project.threads.items[1].setTitleText(allocator, "Beta");
+    const gamma = try project.addThread(allocator);
+    try project.threads.items[gamma].setTitleText(allocator, "Gamma");
+    try state.appendProjectedMessageToThread(&project.threads.items[gamma], .user, "You", "Keep this history.", null, &.{});
+    for (project.threads.items) |*thread| {
+        thread.committed = true;
+        thread.send_state.status = .pending;
+    }
+    const gamma_id = try allocator.dupe(u8, project.threads.items[gamma].local_thread_id);
+    defer allocator.free(gamma_id);
+    const gamma_messages = project.threads.items[gamma].messages.items.len;
+    state.setSidebarThreadPinned(project.id, gamma_id, true);
+    state.selectThreadForProject(0, 0);
+
+    const layout = &state.project_controller.projects.items[0].workspace_layout;
+    const alpha_pane = layout.visibleChatPaneIdForThread(0).?;
+    const beta_pane = layout.visibleChatPaneIdForThread(1).?;
+    const alpha_tab = workspace_tabs.tabIdForPane(layout, alpha_pane).?;
+    const beta_tab = workspace_tabs.tabIdForPane(layout, beta_pane).?;
+    try std.testing.expect(alpha_tab != beta_tab);
+    try std.testing.expect(layout.visibleChatPaneIdForThread(gamma) == null);
+
+    state.setSidebarHidden(false);
+    layout_ui.snapSidebarAnimationForTest();
+    const W: f32 = 1600.0;
+    const H: f32 = 960.0;
+
+    const Helpers = struct {
+        fn frame(s: *runtime.AppState) void {
+            s.palette_overlay_batch.clear();
+            layout_ui.renderRoot(s, W, H);
+        }
+        fn rowCenter(thread_index: usize) [2]f32 {
+            for (palette_hits[0..palette_hit_count]) |hit| {
+                if (hit.kind == .activity_thread and hit.project_index == 0 and hit.thread_index == thread_index) return .{ hit.rect.x + hit.rect.w * 0.3, hit.rect.y + hit.rect.h * 0.5 };
+            }
+            unreachable;
+        }
+        fn stripCenter(kind: workspace_strip.HitKind, tab_id: workspace_tabs.WorkspaceTabId) [2]f32 {
+            for (workspace_strip.hitSliceForTest()) |hit| {
+                if (hit.kind != kind) continue;
+                if (kind == .tab and hit.tab_id != tab_id) continue;
+                return .{ hit.rect.x + hit.rect.w * 0.5, hit.rect.y + hit.rect.h * 0.5 };
+            }
+            unreachable;
+        }
+        fn drag(s: *runtime.AppState, from: [2]f32, to: [2]f32) !void {
+            try std.testing.expect(handlePaletteMouseButton(s, from[0], from[1], true));
+            try std.testing.expect(hasActiveThreadDrag() and !chatRowDragActive());
+            handlePaletteMouseMotion(s, to[0], to[1]);
+            try std.testing.expect(chatRowDragActive());
+            try std.testing.expect(workspace_strip.chatDropTargetAt(0, to[0], to[1]) != null);
+            // The drag overlay renders target feedback mid-drag.
+            frame(s);
+            try std.testing.expect(handlePaletteMouseButton(s, to[0], to[1], false));
+            try std.testing.expect(!hasActiveThreadDrag());
+            frame(s);
+        }
+        fn tabs(l: *const runtime.WorkspaceLayout, buf: []workspace_tabs.WorkspaceTab) []workspace_tabs.WorkspaceTab {
+            return workspace_tabs.collect(l, buf);
+        }
+    };
+    var tab_buf: [16]workspace_tabs.WorkspaceTab = undefined;
+
+    // 1. Gamma (no pane yet) onto the INACTIVE Beta tab: it joins Beta.
+    Helpers.frame(&state);
+    try Helpers.drag(&state, Helpers.rowCenter(gamma), Helpers.stripCenter(.tab, beta_tab));
+    var tabs = Helpers.tabs(layout, &tab_buf);
+    try std.testing.expectEqual(@as(usize, 2), tabs.len);
+    try std.testing.expectEqual(alpha_tab, tabs[0].id);
+    try std.testing.expectEqual(beta_tab, tabs[1].id);
+    const gamma_pane = layout.visibleChatPaneIdForThread(gamma).?;
+    try std.testing.expectEqual(beta_tab, workspace_tabs.tabIdForPane(layout, gamma_pane).?);
+    try std.testing.expectEqual(beta_tab, workspace_tabs.tabIdForPane(layout, beta_pane).?);
+    try std.testing.expectEqual(alpha_tab, workspace_tabs.tabIdForPane(layout, alpha_pane).?);
+    try std.testing.expectEqual(gamma_pane, layout.focused_pane_id.?);
+    // Same chat: identity, history and pin intact.
+    try std.testing.expectEqualStrings(gamma_id, project.threads.items[gamma].local_thread_id);
+    try std.testing.expectEqual(gamma_messages, project.threads.items[gamma].messages.items.len);
+    try std.testing.expect(state.isSidebarThreadPinned(project.id, gamma_id));
+
+    // 2. Gamma onto "+": it leaves Beta (Beta keeps its own pane) as a new last tab.
+    try Helpers.drag(&state, Helpers.rowCenter(gamma), Helpers.stripCenter(.add_tab, 0));
+    tabs = Helpers.tabs(layout, &tab_buf);
+    try std.testing.expectEqual(@as(usize, 3), tabs.len);
+    try std.testing.expectEqual(alpha_tab, tabs[0].id);
+    try std.testing.expectEqual(beta_tab, tabs[1].id);
+    try std.testing.expectEqual(gamma_pane, layout.visibleChatPaneIdForThread(gamma).?);
+    const gamma_tab = workspace_tabs.tabIdForPane(layout, gamma_pane).?;
+    try std.testing.expectEqual(gamma_tab, tabs[2].id);
+    try std.testing.expectEqual(@as(usize, 1), layout.scrollGroupPaneCount(beta_tab));
+    try std.testing.expectEqual(gamma_pane, layout.focused_pane_id.?);
+
+    // 3. Beta (a lone tab) onto Gamma's tab: the Beta tab folds into Gamma's.
+    try Helpers.drag(&state, Helpers.rowCenter(1), Helpers.stripCenter(.tab, gamma_tab));
+    tabs = Helpers.tabs(layout, &tab_buf);
+    try std.testing.expectEqual(@as(usize, 2), tabs.len);
+    try std.testing.expectEqual(alpha_tab, tabs[0].id);
+    try std.testing.expectEqual(gamma_tab, tabs[1].id);
+    try std.testing.expectEqual(@as(usize, 2), layout.scrollGroupPaneCount(gamma_tab));
+    try std.testing.expectEqual(beta_pane, layout.visibleChatPaneIdForThread(1).?);
+
+    // 4. A press and release without moving is still a click: it opens Alpha.
+    const alpha_row = Helpers.rowCenter(0);
+    try std.testing.expect(handlePaletteMouseButton(&state, alpha_row[0], alpha_row[1], true));
+    try std.testing.expect(handlePaletteMouseButton(&state, alpha_row[0], alpha_row[1], false));
+    try std.testing.expectEqual(alpha_pane, layout.focused_pane_id.?);
+
+    // 5. Escape cancels a drag: nothing moves.
+    Helpers.frame(&state);
+    const from = Helpers.rowCenter(gamma);
+    const to = Helpers.stripCenter(.tab, alpha_tab);
+    try std.testing.expect(handlePaletteMouseButton(&state, from[0], from[1], true));
+    handlePaletteMouseMotion(&state, to[0], to[1]);
+    try std.testing.expect(cancelThreadDrag(&state));
+    _ = handlePaletteMouseButton(&state, to[0], to[1], false);
+    try std.testing.expectEqual(gamma_tab, workspace_tabs.tabIdForPane(layout, gamma_pane).?);
+    try std.testing.expectEqual(@as(usize, 2), Helpers.tabs(layout, &tab_buf).len);
 }

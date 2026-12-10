@@ -1981,6 +1981,8 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
             if (key_event.hidScancode() == .lshift or key_event.hidScancode() == .rshift) {
                 state.shift_shortcut_hints_visible = true;
             }
+            // Escape drops an in-flight sidebar drag before anything else sees it.
+            if (key_event.key == .escape and sidebar_ui.cancelThreadDrag(state)) return true;
             if (browserInputDebugEnabled()) {
                 log.info(
                     "browser-input platform key_down key=0x{x} scancode={} focused={} visible={}",
@@ -2505,6 +2507,13 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
             tooltip_ui.notePointer(motion_event.x, motion_event.y);
             if (sidebar_ui.finishThreadDragIfMouseReleased(state, motion_event.x, motion_event.y, motion_event.state)) {
                 syncWindowTextInput(window, state);
+                return true;
+            }
+            // A chat dragged out of the sidebar owns the pointer until release,
+            // so panes and the browser under it never claim the motion.
+            if (sidebar_ui.chatRowDragHeld()) {
+                state.notePaletteWorkspaceMouseMotion(motion_event.x, motion_event.y);
+                sidebar_ui.handlePaletteMouseMotion(state, motion_event.x, motion_event.y);
                 return true;
             }
             state.notePaletteWorkspaceMouseMotion(motion_event.x, motion_event.y);

@@ -2244,6 +2244,7 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
 
     defer {
         @import("workspace_strip.zig").setKeyboardFocusForTest(null);
+        @import("sidebar.zig").setChatDragForTest(state, null, 0, 0);
         @import("sidebar.zig").setDoneSectionExpanded(false);
         theme.applyConfigTheme(allocator, .{ .source = .verde_dark });
         theme.applyTheme(1.0);
@@ -2273,6 +2274,8 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
         always_open_1280_overflow,
         always_open_960_overflow,
         always_open_toggle_focus,
+        always_drag_chat_onto_tab,
+        always_few_tabs_new_tab_label,
     };
     const scenarios = [_]struct {
         name: []const u8,
@@ -2307,6 +2310,8 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
         .{ .name = "20-always-1280-sidebar-open-overflow", .w = 1280, .h = 800, .kind = .always_open_1280_overflow },
         .{ .name = "21-always-960-sidebar-open-overflow", .w = 960, .h = 760, .kind = .always_open_960_overflow },
         .{ .name = "22-always-sidebar-open-toggle-keyboard-focus", .w = 1280, .h = 800, .kind = .always_open_toggle_focus },
+        .{ .name = "23-always-drag-chat-onto-tab", .w = 1600, .h = 960, .kind = .always_drag_chat_onto_tab },
+        .{ .name = "24-always-few-tabs-new-tab-label", .w = 1600, .h = 960, .kind = .always_few_tabs_new_tab_label },
     };
     var added_overflow_tabs = false;
     var added_busy_sessions = false;
@@ -2325,7 +2330,7 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
         state.app_config.reduced_motion.chrome = true;
         const sidebar_open = switch (scenario.kind) {
             .wide_dark_open_done_collapsed, .wide_dark_open_done_expanded, .wide_light_open_done_collapsed, .fractional_dark_open, .busy_dark_open, .busy_light_open => true,
-            .auto_open, .always_open_companion, .auto_open_companion, .always_open_1280_overflow, .always_open_960_overflow, .always_open_toggle_focus => true,
+            .auto_open, .always_open_companion, .auto_open_companion, .always_open_1280_overflow, .always_open_960_overflow, .always_open_toggle_focus, .always_drag_chat_onto_tab, .always_few_tabs_new_tab_label => true,
             else => false,
         };
         if (scenario.kind == .auto_open or scenario.kind == .auto_open_companion) state.app_config.workspace_tabs = .automatic;
@@ -2403,6 +2408,25 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
                 state.setSidePanelOpen(false);
                 fixture.frame(@floatFromInt(scenario.w), @floatFromInt(scenario.h));
                 @import("workspace_strip.zig").setKeyboardFocusForTest(.sidebar_toggle);
+            },
+            .always_drag_chat_onto_tab => {
+                @import("workspace_strip.zig").setKeyboardFocusForTest(null);
+                state.setSidePanelOpen(false);
+                fixture.frame(@floatFromInt(scenario.w), @floatFromInt(scenario.h));
+                // Hold "Review Light theme contrast" over the second tab.
+                var seen: usize = 0;
+                for (@import("workspace_strip.zig").hitSliceForTest()) |hit| {
+                    if (hit.kind != .tab) continue;
+                    seen += 1;
+                    if (seen < 2) continue;
+                    @import("sidebar.zig").setChatDragForTest(state, .{ .project_index = 1, .thread_index = 2 }, hit.rect.x + hit.rect.w * 0.5, hit.rect.y + hit.rect.h * 0.5);
+                    break;
+                }
+            },
+            .always_few_tabs_new_tab_label => {
+                @import("sidebar.zig").setChatDragForTest(state, null, 0, 0);
+                state.setSidePanelOpen(false);
+                state.selectThreadForProject(2, 0);
             },
         }
         fixture.frame(@floatFromInt(scenario.w), @floatFromInt(scenario.h));

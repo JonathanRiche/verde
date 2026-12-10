@@ -1428,6 +1428,129 @@ pub fn closeWorkspacePane(self: anytype, project_index: usize, pane_id: Workspac
     return true;
 }
 
+/// Where a chat dragged from the sidebar lands in the top tab strip.
+pub const ChatTabDrop = union(enum) {
+    /// Join an existing tabspace beside its panes (active or not).
+    tab: workspace_tabs.WorkspaceTabId,
+    /// Open as a tabspace of its own at the end of the strip.
+    new_tab,
+};
+
+/// Places a workspace chat into a tabspace, keeping the chat itself (thread,
+/// history, pins) untouched: a chat already showing in a pane moves that same
+/// pane; otherwise a new chat pane opens. The target tab keeps its id, its
+/// panes, its side-panel state and its strip position; other tabs keep theirs.
+/// The chat ends focused. Returns false when nothing could be placed.
+pub fn dropChatIntoWorkspaceTab(self: anytype, project_index: usize, thread_index: usize, drop: ChatTabDrop) bool {
+    if (project_index >= self.project_controller.projects.items.len) return false;
+    var project = &self.project_controller.projects.items[project_index];
+    if (thread_index >= project.threads.items.len) return false;
+    // A chat running as its agent TUI lives in a terminal pane; placing a
+    // second, chat-view pane for it would show the same work twice.
+    if (self.threadIsOpenInTui(project_index, thread_index)) return false;
+    var layout = &project.workspace_layout;
+    const existing = layout.visibleChatPaneIdForThread(thread_index);
+    const source_tab: ?workspace_tabs.WorkspaceTabId = if (existing) |pane_id| workspace_tabs.tabIdForPane(layout, pane_id) else null;
+
+    const pane_id: WorkspacePaneId = switch (drop) {
+        .tab => |tab_id| blk: {
+            if (!layout.tabExists(tab_id)) return false;
+            if (existing != null and source_tab == tab_id) break :blk existing.?;
+            const anchor = lastTabPaneId(layout, tab_id) orelse return false;
+            const placed = if (existing) |pane_id| pane_id else layout.createChatPane(self.allocator, thread_index) catch |err| {
+                log.err("failed to create chat pane for tab drop: {s}", .{@errorName(err)});
+                return false;
+            };
+            if (existing != null) detachPaneFromTree(self, layout, placed);
+            layout.splitPaneWithLeaf(self.allocator, anchor, placed, .vertical, true) catch |err| {
+                log.err("failed to place chat in tab: {s}", .{@errorName(err)});
+                layout.ensurePaneInRootSplit(self.allocator, placed, .vertical, 0.5) catch {};
+                self.markWorkspaceDirty(project_index);
+                return false;
+            };
+            _ = layout.joinPaneToScrollGroup(anchor, placed);
+            // Tab order is first-occurrence pane order: keep the joined pane
+            // right after the target's panes so no tab changes position.
+            if (layout.paneIndexById(anchor)) |anchor_index| _ = layout.movePaneBefore(placed, anchor_index + 1);
+            break :blk placed;
+        },
+        .new_tab => blk: {
+            if (existing) |pane_id| {
+                // Already a tabspace of its own: just show it.
+                if (source_tab != null and layout.scrollGroupPaneCount(source_tab.?) <= 1) break :blk pane_id;
+                const anchor = lastRootedPaneId(layout, pane_id) orelse break :blk pane_id;
+                detachPaneFromTree(self, layout, pane_id);
+                layout.splitPaneWithLeaf(self.allocator, anchor, pane_id, .vertical, true) catch |err| {
+                    log.err("failed to split chat into a new tab: {s}", .{@errorName(err)});
+                    layout.ensurePaneInRootSplit(self.allocator, pane_id, .vertical, 0.5) catch {};
+                };
+                // The tile keeps the founder's id as its tab id, so a founder
+                // leaving takes a fresh id instead of re-keying the tile.
+                const index = layout.paneIndexById(pane_id).?;
+                if (source_tab == pane_id) {
+                    layout.panes.items[index].scroll_group_id = layout.next_pane_id;
+                    layout.next_pane_id += 1;
+                } else {
+                    layout.panes.items[index].scroll_group_id = null;
+                }
+                _ = layout.movePaneBefore(pane_id, layout.panes.items.len);
+                break :blk pane_id;
+            }
+            const anchor = lastRootedPaneId(layout, null);
+            const created = layout.createChatPane(self.allocator, thread_index) catch |err| {
+                log.err("failed to create chat pane for new tab: {s}", .{@errorName(err)});
+                return false;
+            };
+            if (anchor) |anchor_id| {
+                layout.splitPaneWithLeaf(self.allocator, anchor_id, created, .vertical, true) catch |err| {
+                    log.err("failed to open chat as a new tab: {s}", .{@errorName(err)});
+                    layout.ensurePaneInRootSplit(self.allocator, created, .vertical, 0.5) catch {};
+                };
+            } else {
+                layout.replaceRootWithLeaf(self.allocator, created) catch return false;
+            }
+            _ = layout.movePaneBefore(created, layout.panes.items.len);
+            break :blk created;
+        },
+    };
+    if (layout.maximized_pane_id == pane_id) layout.maximized_pane_id = null;
+    _ = layout.pruneSidePanels();
+    self.focusWorkspaceOpenPaneFromSidebar(project_index, pane_id);
+    project = &self.project_controller.projects.items[project_index];
+    project.selected_thread_index = thread_index;
+    self.markWorkspaceDirty(project_index);
+    return true;
+}
+
+/// Last rooted pane of `tab_id` in persisted order: the drop anchor.
+fn lastTabPaneId(layout: *const WorkspaceLayout, tab_id: workspace_tabs.WorkspaceTabId) ?WorkspacePaneId {
+    var last: ?WorkspacePaneId = null;
+    for (layout.panes.items) |pane| {
+        if (pane.docked_tab_id != null) continue;
+        if (workspace_tabs.tabIdForPane(layout, pane.id) == tab_id) last = pane.id;
+    }
+    return last;
+}
+
+/// Last rooted, undocked pane other than `skip`.
+fn lastRootedPaneId(layout: *const WorkspaceLayout, skip: ?WorkspacePaneId) ?WorkspacePaneId {
+    var last: ?WorkspacePaneId = null;
+    for (layout.panes.items) |pane| {
+        if (pane.docked_tab_id != null or (skip != null and pane.id == skip.?)) continue;
+        if (layout.rootContainsPane(pane.id)) last = pane.id;
+    }
+    return last;
+}
+
+/// Lifts a pane out of the tiled tree (its record stays) so it can be
+/// placed again; the split it leaves collapses into its sibling.
+fn detachPaneFromTree(self: anytype, layout: *WorkspaceLayout, pane_id: WorkspacePaneId) void {
+    if (layout.root) |root_node| {
+        layout.root = WorkspaceLayout.removePaneFromTree(self.allocator, root_node, pane_id);
+    }
+    if (layout.maximized_pane_id == pane_id) layout.maximized_pane_id = null;
+}
+
 /// Closes a targeted tabspace view (every pane in `tab_id`'s scroll group),
 /// preserving underlying chat work/history and sidebar pins. Closing an
 /// inactive tab keeps focus on the active tab; closing the active tab focuses

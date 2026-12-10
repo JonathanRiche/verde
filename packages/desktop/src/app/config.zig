@@ -327,6 +327,14 @@ pub const ReducedMotion = struct {
     }
 };
 
+/// Tabs Always became the default after configs had already persisted the old
+/// `automatic` default for every user. A stored `automatic` therefore counts as
+/// a choice only when `workspace_tabs_chosen` marks it as one.
+pub fn resolveStoredWorkspaceTabs(stored: WorkspaceTabsMode, chosen: bool) WorkspaceTabsMode {
+    if (stored == .automatic and !chosen) return .always;
+    return stored;
+}
+
 pub const WorkspaceTabsMode = enum {
     automatic,
     always,
@@ -394,6 +402,10 @@ pub const AppConfig = struct {
     unzoom_on_pane_navigation: bool = false,
     reduced_motion: ReducedMotion = .{},
     workspace_tabs: WorkspaceTabsMode = .always,
+    /// The user picked `workspace_tabs` themselves (Settings or a hand-edited
+    /// non-legacy value). Until then a stored `automatic` is the pre-0.17
+    /// default the config writer persisted, not a choice, and reads as Always.
+    workspace_tabs_chosen: bool = false,
     /// Pane kind the tab strip's "+" opens as a new tab.
     workspace_new_tab_pane: WorkspaceSplitDefaultPane = .chat,
     companion_enabled: bool = false,
@@ -814,6 +826,7 @@ fn writeUiSection(allocator: std.mem.Allocator, object: *std.json.ObjectMap, con
     }
     try ui_object.put(allocator, "reduced_motion_parts", .{ .object = motion_parts });
     try ui_object.put(allocator, "workspace_tabs", .{ .string = @tagName(config.workspace_tabs) });
+    if (config.workspace_tabs_chosen) try ui_object.put(allocator, "workspace_tabs_chosen", .{ .bool = true });
     try ui_object.put(allocator, "workspace_new_tab_pane", .{ .string = @tagName(config.workspace_new_tab_pane) });
     try ui_object.put(allocator, "companion_enabled", .{ .bool = config.companion_enabled });
     try ui_object.put(allocator, "companion_match_theme_colors", .{ .bool = config.companion_match_theme_colors });
@@ -1632,7 +1645,9 @@ fn applyUiOverrides(config: *AppConfig, ui_value: std.json.Value) void {
         if (tabs_value != .string) {
             log.warn("ui.workspace_tabs must be a string when provided", .{});
         } else if (WorkspaceTabsMode.parse(tabs_value.string)) |mode| {
-            config.workspace_tabs = mode;
+            const chosen = if (ui_value.object.get("workspace_tabs_chosen")) |flag| flag == .bool and flag.bool else false;
+            config.workspace_tabs = resolveStoredWorkspaceTabs(mode, chosen);
+            config.workspace_tabs_chosen = chosen or mode != .automatic;
         } else {
             log.warn("ignoring unsupported ui.workspace_tabs", .{});
         }
@@ -2199,4 +2214,39 @@ test "new chat defaults follow the configured model until an explicit choice" {
     try std.testing.expectEqual(ChatProvider.claude, config.new_chat_provider);
     config.new_chat_provider = .codex;
     try std.testing.expectEqual(ChatProvider.codex, config.nextChatProvider());
+}
+
+test "tabs Always is the default; a legacy implicit automatic upgrades, explicit choices stay" {
+    try std.testing.expectEqual(WorkspaceTabsMode.always, (AppConfig{}).workspace_tabs);
+    try std.testing.expectEqual(WorkspaceTabsMode.always, resolveStoredWorkspaceTabs(.automatic, false));
+    try std.testing.expectEqual(WorkspaceTabsMode.automatic, resolveStoredWorkspaceTabs(.automatic, true));
+    try std.testing.expectEqual(WorkspaceTabsMode.disabled, resolveStoredWorkspaceTabs(.disabled, false));
+    try std.testing.expectEqual(WorkspaceTabsMode.always, resolveStoredWorkspaceTabs(.always, false));
+
+    // A config the old writer saved with its `automatic` default loads as Always.
+    {
+        var legacy = try parseTestRoot("{\"ui\":{\"workspace_tabs\":\"automatic\"}}");
+        defer legacy.deinit();
+        var loaded: AppConfig = .{};
+        defer loaded.deinit(std.testing.allocator);
+        applyAppOverrides(std.testing.allocator, &loaded, legacy.value);
+        try std.testing.expectEqual(WorkspaceTabsMode.always, loaded.workspace_tabs);
+        try std.testing.expect(!loaded.workspace_tabs_chosen);
+    }
+    // A chosen mode, Auto included, survives a save and reload.
+    for ([_]WorkspaceTabsMode{ .automatic, .always, .disabled }) |mode| {
+        var root = try parseTestRoot("{\"ui\":{}}");
+        defer root.deinit();
+        var config: AppConfig = .{ .workspace_tabs = mode, .workspace_tabs_chosen = true };
+        try writeUiSection(root.arena.allocator(), &root.value.object, &config);
+        const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, root.value, .{});
+        defer std.testing.allocator.free(encoded);
+        var saved = try parseTestRoot(encoded);
+        defer saved.deinit();
+        var loaded: AppConfig = .{};
+        defer loaded.deinit(std.testing.allocator);
+        applyAppOverrides(std.testing.allocator, &loaded, saved.value);
+        try std.testing.expectEqual(mode, loaded.workspace_tabs);
+        try std.testing.expect(loaded.workspace_tabs_chosen);
+    }
 }

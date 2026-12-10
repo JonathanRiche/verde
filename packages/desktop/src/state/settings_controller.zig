@@ -712,6 +712,7 @@ fn applySettingsDraftToConfig(self: anytype) !void {
     self.app_config.workspace_scroll_direction = self.settings_controller.draft.workspace_scroll_direction;
     self.app_config.unzoom_on_pane_navigation = self.settings_controller.draft.unzoom_on_pane_navigation;
     self.app_config.reduced_motion = self.settings_controller.draft.reduced_motion;
+    if (self.settings_controller.draft.workspace_tabs != self.app_config.workspace_tabs) self.app_config.workspace_tabs_chosen = true;
     self.app_config.workspace_tabs = self.settings_controller.draft.workspace_tabs;
     self.app_config.companion_enabled = self.settings_controller.draft.companion_enabled;
     applyCompanionAppearanceDraft(&self.settings_controller, &self.app_config);
