@@ -16,6 +16,14 @@ for cmd in zig bun cargo; do
   fi
 done
 
+# scripts/dev/fetch-zig-deps.sh downloads Zig packages with these instead of
+# Zig's own HTTP client.
+for cmd in curl python3 git; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    problems+=("missing $cmd (used to download Zig packages): install it with your package manager (Arch: pacman -S $cmd, Debian/Ubuntu: apt-get install $cmd, Fedora: dnf install $cmd)")
+  fi
+done
+
 if [[ ! -d "$REPO_ROOT/node_modules/@anthropic-ai/claude-agent-sdk" ]]; then
   problems+=("missing provider bridge dependencies in node_modules: run \`mise run setup\` (or \`bun install --frozen-lockfile --production\`)")
 fi

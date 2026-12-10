@@ -67,4 +67,5 @@ if [[ -n "$root_command_needed" ]]; then
 fi
 
 bash "$REPO_ROOT/scripts/dev/check-desktop-build-deps.sh"
+bash "$REPO_ROOT/scripts/dev/fetch-zig-deps.sh"
 echo "desktop build dependencies are ready; next: mise run dev-build"

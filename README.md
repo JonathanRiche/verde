@@ -391,6 +391,8 @@ mise run dev        # build + run (native webview)
 
 On Linux, `setup` installs `pkg-config`, `clang` and WPE WebKit 2.0 (≥ 2.52, with the WPE Platform API) through `pacman`, `apt` or `dnf`, so it asks for your sudo password once. Without a terminal it prints the exact `sudo` command to run instead (Arch: `sudo pacman -S --needed pkgconf clang wpewebkit gst-plugins-good`).
 
+The build tasks download Zig packages with `curl` (HTTPS, system CA store, IPv6→IPv4 fallback) through [`scripts/dev/fetch-zig-deps.sh`](scripts/dev/fetch-zig-deps.sh) rather than Zig's own HTTP client, which fails with `TlsInitializationFailed` on networks where IPv6 is routed but does not pass traffic. Zig still checks every package against the hash in its `build.zig.zon`, so a bad download fails the build instead of being used. This needs `curl`, `python3` and `git` on `PATH`.
+
 | Task | Command |
 | --- | --- |
 | Desktop development build | `mise run dev-build` |

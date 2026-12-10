@@ -16,11 +16,11 @@ run = "bash -lc 'bash scripts/dev/setup-desktop-build-deps.sh'"
 
 [tasks.build]
 description = "Builds the desktop app."
-run = "bash -lc 'bash scripts/dev/check-desktop-build-deps.sh && case \"$(uname -s)\" in Darwin) VERDE_APPLICATIONS_DIR=\"${VERDE_APPLICATIONS_DIR:-/Applications}\" scripts/release/install-macos-local.sh ;; Linux) zig build --release=safe -Dbrowser-backend=native_webview && scripts/dev/check-native-webview-install.sh ;; *) echo \"unsupported build host: $(uname -s)\" >&2; exit 1 ;; esac'"
+run = "bash -lc 'bash scripts/dev/check-desktop-build-deps.sh && bash scripts/dev/fetch-zig-deps.sh && case \"$(uname -s)\" in Darwin) VERDE_APPLICATIONS_DIR=\"${VERDE_APPLICATIONS_DIR:-/Applications}\" scripts/release/install-macos-local.sh ;; Linux) zig build --release=safe -Dbrowser-backend=native_webview && scripts/dev/check-native-webview-install.sh ;; *) echo \"unsupported build host: $(uname -s)\" >&2; exit 1 ;; esac'"
 
 [tasks.dev-build]
 description = "Builds only the private desktop GUI executable for focused local iteration."
-run = "bash -lc 'bash scripts/dev/check-desktop-build-deps.sh && zig build dev-build --release=safe -Dbrowser-backend=native_webview -Ddev-trace=true'"
+run = "bash -lc 'bash scripts/dev/check-desktop-build-deps.sh && bash scripts/dev/fetch-zig-deps.sh && zig build dev-build --release=safe -Dbrowser-backend=native_webview -Ddev-trace=true'"
 
 [tasks.prune-zig-cache]
 description = "Deletes the repo's .zig-cache directories (Zig never prunes them) when no Zig build is running. Pass --dry-run or --min-gb N."
@@ -28,7 +28,7 @@ run = "bash scripts/dev/prune-zig-cache.sh"
 
 [tasks.build-verify-install]
 description = "Rebuilds the Linux desktop into an isolated prefix and verifies the packaged runtime payload."
-run = "bash -lc 'bash scripts/dev/check-desktop-build-deps.sh && case \"$(uname -s)\" in Linux) scripts/dev/check-native-webview-install.sh --isolated ;; *) echo \"build-verify-install is only supported on Linux\" >&2; exit 1 ;; esac'"
+run = "bash -lc 'bash scripts/dev/check-desktop-build-deps.sh && bash scripts/dev/fetch-zig-deps.sh && case \"$(uname -s)\" in Linux) scripts/dev/check-native-webview-install.sh --isolated ;; *) echo \"build-verify-install is only supported on Linux\" >&2; exit 1 ;; esac'"
 
 [tasks.build-windows]
 description = "Cross-builds the Windows x86-64 GNU package from Linux/macOS."
@@ -40,11 +40,11 @@ run = "python3 scripts/release/package-windows.py"
 
 [tasks.dev]
 description = "Builds and runs Verde from the repo-local Zig build output with WPE on Linux."
-run = "bash -lc 'bash scripts/dev/check-desktop-build-deps.sh && VERDE_BROWSER_LINUX_WPE=1 zig build run --release=safe -Dbrowser-backend=native_webview'"
+run = "bash -lc 'bash scripts/dev/check-desktop-build-deps.sh && bash scripts/dev/fetch-zig-deps.sh && VERDE_BROWSER_LINUX_WPE=1 zig build run --release=safe -Dbrowser-backend=native_webview'"
 
 [tasks.dev-term]
 description = "Like dev, but kills any running verde daemon/app first and exports terminal layout + parser debug logs so the freshly-spawned daemon picks them up. Use this for diagnosing terminal-pane issues (parser desync, freezes, render corruption)."
-run = "bash -lc 'pkill -x verde 2>/dev/null; sleep 0.3; bash scripts/dev/check-desktop-build-deps.sh && VERDE_BROWSER_LINUX_WPE=1 VERDE_TERMINAL_LAYOUT_LOG=1 VERDE_TERMINAL_PARSER_LOG=1 zig build run --release=safe -Dbrowser-backend=native_webview'"
+run = "bash -lc 'pkill -x verde 2>/dev/null; sleep 0.3; bash scripts/dev/check-desktop-build-deps.sh && bash scripts/dev/fetch-zig-deps.sh && VERDE_BROWSER_LINUX_WPE=1 VERDE_TERMINAL_LAYOUT_LOG=1 VERDE_TERMINAL_PARSER_LOG=1 zig build run --release=safe -Dbrowser-backend=native_webview'"
 
 [tasks.dev-mac]
 description = "Builds and runs Verde from the repo-local Zig build output with native WKWebView on macOS."
@@ -52,7 +52,7 @@ run = "VERDE_BROWSER_BACKEND=native_webview zig build run --release=safe -Dbrows
 
 [tasks.check-mac-webview]
 description = "Runs automated macOS WKWebView build/package and runtime readiness checks."
-run = "bash -lc 'bash scripts/dev/check-desktop-build-deps.sh && case \"$(uname -s)\" in Darwin) scripts/dev/check-macos-wkwebview-ready.sh ;; *) echo \"check-mac-webview is only supported on macOS\" >&2; exit 1 ;; esac'"
+run = "bash -lc 'bash scripts/dev/check-desktop-build-deps.sh && bash scripts/dev/fetch-zig-deps.sh && case \"$(uname -s)\" in Darwin) scripts/dev/check-macos-wkwebview-ready.sh ;; *) echo \"check-mac-webview is only supported on macOS\" >&2; exit 1 ;; esac'"
 
 [tasks.check-mac-webview-manual]
 description = "Checks the latest collected macOS WKWebView physical-input evidence run for final sign-off."
@@ -64,11 +64,11 @@ run = "bash -lc 'case \"$(uname -s)\" in Darwin) scripts/dev/run-macos-wkwebview
 
 [tasks.run]
 description = "Builds and launches Verde in development mode with WPE on Linux."
-run = "bash -lc 'bash scripts/dev/check-desktop-build-deps.sh && VERDE_BROWSER_LINUX_WPE=1 zig build run -Dbrowser-backend=native_webview'"
+run = "bash -lc 'bash scripts/dev/check-desktop-build-deps.sh && bash scripts/dev/fetch-zig-deps.sh && VERDE_BROWSER_LINUX_WPE=1 zig build run -Dbrowser-backend=native_webview'"
 
 [tasks.debug]
 description = "Builds and launches Verde with the in-app diagnostics window enabled and WPE on Linux."
-run = "bash -lc 'bash scripts/dev/check-desktop-build-deps.sh && VERDE_BROWSER_LINUX_WPE=1 zig build run -Dui-debug=true -Dbrowser-backend=native_webview'"
+run = "bash -lc 'bash scripts/dev/check-desktop-build-deps.sh && bash scripts/dev/fetch-zig-deps.sh && VERDE_BROWSER_LINUX_WPE=1 zig build run -Dui-debug=true -Dbrowser-backend=native_webview'"
 
 [tasks.web-app-setup]
 description = "Installs the Verde web client JS toolchain (bun) in packages/web_app."
