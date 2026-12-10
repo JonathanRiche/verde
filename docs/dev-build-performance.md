@@ -73,3 +73,26 @@ Final installed executable sizes after `mise run build`:
 | `zig-out/bin/verde` | public CLI and GUI launcher | 21,812,496 bytes |
 | `zig-out/bin/verde-gui` | private native desktop UI | 59,927,776 bytes |
 | `zig-out/bin/verde-daemon` | session, provider, and persistence owner | 30,099,048 bytes |
+
+## 2026-12-09 Zig 0.17.1 upgrade
+
+Same host, `--release=safe`, native webview, LLVM, `-Ddev-trace=true`,
+measured back to back under one `build` lease with
+`zig build dev-build` (not the RSS-sampling helper). The edit appends a comment
+to `packages/desktop/src/ui/chat_panel.zig`; the revert build is a second
+one-line edit.
+
+| Case | Zig 0.16.0 | Zig 0.17.1 |
+| --- | ---: | ---: |
+| No-op `dev-build` | 0.3 s | 0.3 s |
+| One-line `ui/chat_panel.zig` edit (4 samples each) | 238.1–239.7 s (≈239 s) | 247.9–251.1 s (≈249 s) |
+
+Zig 0.17.1 with LLVM is about 4% slower for the GUI rebuild. The
+GUI artifact grew past the 2026-09 numbers on both compilers, so compare
+against this table rather than the older ones.
+
+The self-hosted x86_64 backend and linker now build and link the libc-linked
+desktop test binary on 0.17.1 (the full suite compiled and ran in 55 s against
+291 s with LLVM), but three tests crashed only under it (a `switch on corrupt
+value` and two general protection faults in Palette's `composer_prompt`
+callbacks) while LLVM passes all 979. LLVM therefore remains the default.
