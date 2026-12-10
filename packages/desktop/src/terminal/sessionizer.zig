@@ -13336,7 +13336,8 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
         (is_companion_thread and turn.agent_sent);
     const interim_orchestration_reply = is_child_or_agent_orchestration and
         (chat_links.activeChildCount(service.store.conn, workspace_id, local_thread_id, null) catch 0) != 0;
-    const suppress_crew_child_completed_push = (status == .completed and blocked_reason == null) and
+    const suppress_crew_child_completed_push = !is_companion_thread and
+        (status == .completed and blocked_reason == null) and
         ((companions.parentForCrewChild(service.store.conn, arena, workspace_id, local_thread_id) catch null) != null);
     if (chatTurnStatusIsTerminal(status) and !interim_orchestration_reply and !silent_companion_reply and !suppress_crew_child_completed_push) {
         var threaded: std.Io.Threaded = .init(daemon.allocator, .{});
@@ -38821,4 +38822,150 @@ test "daemon-direct chat.thread.upsert enforces companion workspace scope before
     _ = try H.ok(try H.upsertThreadRpc(&daemon, arena, client_id, "rk-all-comp", "ws-third", "cli-all-comp", unrestricted_token, setup.unrestricted.thread_id));
     _ = try H.ok(try H.upsertThreadRpc(&daemon, arena, client_id, "rk-non-comp", "ws-third", "cli-non-comp", null, null));
     try std.testing.expectEqual(@as(i64, 2), try H.threadCount(&daemon, "ws-third"));
+}
+
+test "companion completed push is not suppressed by hidden or sibling companion links" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const service = daemon.store_service.?;
+
+    const key = headless.push_seal.generateKeyPair(std.testing.io);
+    const setup = blk: {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        const conn = service.store.conn;
+        var grant = try access_store.createPairingGrant(std.testing.io, conn, .{
+            .access_protocol_version = 1,
+            .scopes = &.{ "device:read", "device:write" },
+        }, 1000);
+        defer grant.clear();
+        var device = try access_store.exchangePairingGrant(std.testing.io, conn, .{
+            .access_protocol_version = 1,
+            .grant_id = &grant.grant_id,
+            .pairing_token = .{ .bytes = &grant.pairing_token },
+            .device_label = "SM-F976W-fixture",
+        }, 2000);
+        defer device.clear();
+        var key_buf: [43]u8 = undefined;
+        try push.register(conn, allocator, std.testing.io, &device.device_id, "android", "fixture-send-token", std.base64.url_safe_no_pad.Encoder.encode(&key_buf, &key.public_key));
+
+        const juniper = (try companions.create(&service.store, std.testing.io, arena, root, .{
+            .name = "Juniper",
+            .provider = "codex",
+            .model = "gpt-5",
+        }, 1)).companion;
+        const moss = (try companions.create(&service.store, std.testing.io, arena, root, .{
+            .name = "Moss",
+            .provider = "antigravity",
+            .model = "gemini",
+        }, 2)).companion;
+        _ = try service.store.upsertWorkspace(.{
+            .mutation = .{ .request_key = "ws-work", .client_id = "push-test" },
+            .workspace = .{ .workspace_id = "ws-work", .label = "Work", .path = root },
+        });
+        for ([_][]const u8{ "active-crew", "unlinked-chat" }) |tid| {
+            _ = try service.store.upsertThread(.{
+                .mutation = .{ .request_key = try std.fmt.allocPrint(arena, "t:{s}", .{tid}), .client_id = "push-test" },
+                .workspace_id = "ws-work",
+                .thread = .{ .local_thread_id = tid, .title = tid, .provider = "codex", .harness = "local_cli" },
+            });
+        }
+        // Exact production regression shape: hidden Moss -> Juniper link in HOME_WORKSPACE_ID.
+        try conn.exec(
+            "insert into chat_links(link_id,workspace_id,parent_thread_id,local_thread_id,hidden,delivery_enabled,parent_workspace_id) values('l-moss-juniper',?,?,?,1,0,null)",
+            .{ companions.HOME_WORKSPACE_ID, moss.thread_id, juniper.thread_id },
+        );
+        // Active crew child under Juniper.
+        try conn.exec(
+            "insert into chat_links(link_id,workspace_id,parent_thread_id,local_thread_id,hidden,delivery_enabled,parent_workspace_id) values('l-active','ws-work',?,'active-crew',0,1,?)",
+            .{ juniper.thread_id, companions.HOME_WORKSPACE_ID },
+        );
+        // Cleared/hidden link under Juniper.
+        try conn.exec(
+            "insert into chat_links(link_id,workspace_id,parent_thread_id,local_thread_id,hidden,delivery_enabled,parent_workspace_id) values('l-hidden','ws-work',?,'unlinked-chat',1,0,?)",
+            .{ juniper.thread_id, companions.HOME_WORKSPACE_ID },
+        );
+        break :blk .{ .juniper = juniper, .moss = moss };
+    };
+
+    const H = struct {
+        fn commitTurn(
+            d: *Daemon,
+            a: std.mem.Allocator,
+            p_root: []const u8,
+            turn_id: []const u8,
+            workspace_id: []const u8,
+            local_thread_id: []const u8,
+            title: []const u8,
+            status: ChatTurnStatus,
+            reply: []const u8,
+            err_msg: ?[]const u8,
+        ) !void {
+            const turn = try appendTestChatTurn(d, a, turn_id, workspace_id, p_root, title, "hello", status, 5000);
+            a.free(turn.local_thread_id);
+            turn.local_thread_id = try a.dupe(u8, local_thread_id);
+            turn.finished_at_ms = 6000;
+            turn.result_reply_text = try a.dupe(u8, reply);
+            if (err_msg) |m| turn.error_message = try a.dupe(u8, m);
+            try commitChatTurnDurable(d, turn);
+        }
+        fn outboxRow(d: *Daemon, a: std.mem.Allocator, dedupe_key: []const u8) !?[]u8 {
+            const svc = d.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            var row = (try svc.store.conn.row("select sealed_payload from device_push_outbox where dedupe_key=?1", .{dedupe_key})) orelse return null;
+            defer row.deinit();
+            return try a.dupe(u8, row.text(0));
+        }
+    };
+
+    // 1. Juniper completed turn WITH hidden sibling link MUST enqueue and decrypt cleanly.
+    try H.commitTurn(&daemon, allocator, root, "turn-juniper-hidden", companions.HOME_WORKSPACE_ID, setup.juniper.thread_id, "Juniper", .completed, "All set on Android.", null);
+    const sealed_juniper = (try H.outboxRow(&daemon, arena, "turn-juniper-hidden:completed")) orelse return error.TestUnexpectedResult;
+    const opened_juniper = try headless.push_seal.open(arena, key.secret_key, sealed_juniper);
+    const parsed_juniper = try std.json.parseFromSliceLeaky(std.json.Value, arena, opened_juniper, .{});
+    try std.testing.expectEqualStrings("Juniper", parsed_juniper.object.get("title").?.string);
+    try std.testing.expectEqualStrings("completed", parsed_juniper.object.get("kind").?.string);
+    try std.testing.expectEqualStrings("companion", parsed_juniper.object.get("target").?.string);
+    try std.testing.expectEqualStrings(setup.juniper.id, parsed_juniper.object.get("companion").?.object.get("id").?.string);
+    try std.testing.expect(!parsed_juniper.object.get("companion").?.object.get("crew").?.bool);
+
+    // 2. Even if Moss -> Juniper were visible (hidden=0), Juniper's own turn MUST still push.
+    {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        try service.store.conn.execNoArgs("update chat_links set hidden=0, delivery_enabled=1 where link_id='l-moss-juniper'");
+    }
+    try H.commitTurn(&daemon, allocator, root, "turn-juniper-visible", companions.HOME_WORKSPACE_ID, setup.juniper.thread_id, "Juniper", .completed, "Second reply.", null);
+    try std.testing.expect((try H.outboxRow(&daemon, arena, "turn-juniper-visible:completed")) != null);
+
+    // 3. Unlinked (hidden=1) workspace thread MUST NOT have its completed push suppressed.
+    try H.commitTurn(&daemon, allocator, root, "turn-unlinked", "ws-work", "unlinked-chat", "Unlinked Chat", .completed, "Done.", null);
+    try std.testing.expect((try H.outboxRow(&daemon, arena, "turn-unlinked:completed")) != null);
+
+    // 4. Active (hidden=0) crew child still suppresses routine completed pushes...
+    try H.commitTurn(&daemon, allocator, root, "turn-active-crew-ok", "ws-work", "active-crew", "Active Crew", .completed, "Worker done.", null);
+    try std.testing.expect((try H.outboxRow(&daemon, arena, "turn-active-crew-ok:completed")) == null);
+
+    // 5. ...but failures on an active crew child still push with Juniper crew metadata.
+    try H.commitTurn(&daemon, allocator, root, "turn-active-crew-fail", "ws-work", "active-crew", "Active Crew", .failed, "", "build failed");
+    const sealed_fail = (try H.outboxRow(&daemon, arena, "turn-active-crew-fail:failed")) orelse return error.TestUnexpectedResult;
+    const opened_fail = try headless.push_seal.open(arena, key.secret_key, sealed_fail);
+    const parsed_fail = try std.json.parseFromSliceLeaky(std.json.Value, arena, opened_fail, .{});
+    try std.testing.expectEqualStrings("failed", parsed_fail.object.get("kind").?.string);
+    try std.testing.expect(parsed_fail.object.get("companion").?.object.get("crew").?.bool);
 }

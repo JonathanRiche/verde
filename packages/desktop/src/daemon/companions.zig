@@ -469,12 +469,14 @@ pub fn idForThread(conn: zqlite.Conn, arena: std.mem.Allocator, workspace_id: []
     return try arena.dupe(u8, row.text(0));
 }
 
-/// Companion and its thread when `thread_id` is a crew chat linked under a
-/// companion's current thread, or null.
+/// Companion and its thread when `thread_id` is an active (visible) crew chat
+/// linked under a companion's current thread, or null. Companion home threads
+/// and cleared/hidden links never qualify as crew children.
 pub fn parentForCrewChild(conn: zqlite.Conn, arena: std.mem.Allocator, workspace_id: []const u8, thread_id: []const u8) !?struct { id: []const u8, thread_id: []const u8 } {
+    if (std.mem.eql(u8, workspace_id, HOME_WORKSPACE_ID)) return null;
     var row = (try conn.row(
         "select c.id,c.thread_id from chat_links l join companions c on c.thread_id=l.parent_thread_id " ++
-            "where l.workspace_id=? and l.local_thread_id=? and coalesce(l.parent_workspace_id,l.workspace_id)=? limit 1",
+            "where l.workspace_id=? and l.local_thread_id=? and coalesce(l.parent_workspace_id,l.workspace_id)=? and l.hidden=0 limit 1",
         .{ workspace_id, thread_id, HOME_WORKSPACE_ID },
     )) orelse return null;
     defer row.deinit();
@@ -2175,6 +2177,42 @@ test "companion push: own thread titled with the name, crew chats as name · tit
     try std.testing.expectEqualStrings("Juniper · Fix CI", try ops.crewPushTitle(arena, "Juniper", "Juniper: Fix CI"));
     try std.testing.expectEqualStrings("Juniper · Fix CI", try ops.crewPushTitle(arena, "Juniper", "Juniper · Fix CI"));
     try std.testing.expectEqualStrings("Juniper · Junipers notes", try ops.crewPushTitle(arena, "Juniper", "Junipers notes"));
+}
+
+test "companions.parentForCrewChild ignores hidden links and companion home threads" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const conn = env.store.conn;
+    const arena = env.arena();
+    try env.addWorkspace("ws");
+    const juniper = (try env.create(.{ .name = "Juniper" })).companion;
+    const moss = (try env.create(.{ .name = "Moss" })).companion;
+    _ = try env.store.upsertThread(.{
+        .mutation = .{ .request_key = "crew-child", .client_id = "test" },
+        .workspace_id = "ws",
+        .thread = .{ .local_thread_id = "crew-child", .title = "Fix CI" },
+    });
+
+    // Active workspace crew link resolves to Juniper.
+    try conn.exec("insert into chat_links(link_id,workspace_id,parent_thread_id,local_thread_id,hidden,delivery_enabled,parent_workspace_id) values('l-crew','ws',?,'crew-child',0,1,?)", .{ juniper.thread_id, HOME_WORKSPACE_ID });
+    const active_parent = (try parentForCrewChild(conn, arena, "ws", "crew-child")) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(juniper.id, active_parent.id);
+
+    // Cleared/hidden link no longer resolves as an active crew child.
+    try conn.exec("update chat_links set hidden=1, delivery_enabled=0 where link_id='l-crew'", .{});
+    try std.testing.expect((try parentForCrewChild(conn, arena, "ws", "crew-child")) == null);
+    const push_mod = @import("push.zig");
+    var unlinked_push: push_mod.Payload = .{ .runtime_id = "r", .workspace_id = "ws", .thread_id = "crew-child", .kind = "completed", .title = "Fix CI" };
+    try ops.decoratePush(conn, arena, &unlinked_push);
+    try std.testing.expect(unlinked_push.companion == null);
+
+    // Companion home threads never resolve as crew children of another companion,
+    // whether the link is hidden or visible.
+    try conn.exec("insert into chat_links(link_id,workspace_id,parent_thread_id,local_thread_id,hidden,delivery_enabled,parent_workspace_id) values('l-sibling',?,?,?,1,0,null)", .{ HOME_WORKSPACE_ID, moss.thread_id, juniper.thread_id });
+    try std.testing.expect((try parentForCrewChild(conn, arena, HOME_WORKSPACE_ID, juniper.thread_id)) == null);
+    try conn.exec("update chat_links set hidden=0, delivery_enabled=1 where link_id='l-sibling'", .{});
+    try std.testing.expect((try parentForCrewChild(conn, arena, HOME_WORKSPACE_ID, juniper.thread_id)) == null);
 }
 
 test "companion R6: backfill labels only rows a companion provably sent" {
