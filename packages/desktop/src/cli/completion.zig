@@ -914,6 +914,7 @@ fn writeFish(w: *std.Io.Writer) !void {
         \\complete -c verde -l pane -r -d 'Workspace pane id'
         \\complete -c verde -l focused -d 'Use the focused pane'
         \\complete -c verde -l no-focus -d 'Create without changing workspace or pane focus'
+        \\complete -c verde -l present -d 'Open the new chat in a tabspace instead of the background'
         \\complete -c verde -l first -r -d 'First sibling pane id'
         \\complete -c verde -l second -r -d 'Second sibling pane id'
         \\complete -c verde -l ratio -r -d 'Split ratio'

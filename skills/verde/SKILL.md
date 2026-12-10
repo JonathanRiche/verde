@@ -52,8 +52,10 @@ Full parameter lists: [references/mcp-tools.md](references/mcp-tools.md) and
 2. **Address things explicitly:** stable workspace id, pane id, thread id,
    process id, session id. Do not depend on whatever is selected or focused.
 3. **Preserve the user's focus.** Do not focus panes, select workspaces or tabs,
-   or focus the browser to look at something. MCP tools work without it. With
-   `verde live chat open`, pass `--no-focus`.
+   or focus the browser to look at something. MCP tools work without it. New
+   chats (`open_chat`, `verde live chat open`) run in the background, listed in
+   the sidebar; open one in a tabspace (`present: true`, `--present
+   --no-focus`) only when the user asks to see it.
 4. **Shared resources go through leases** (section 5). Never `force` a lease,
    kill processes you did not start, or take over another process's port.
 5. **No polling loops.** No `sleep`, `pgrep`, or timed retries. Child-chat

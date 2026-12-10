@@ -46,7 +46,7 @@ exits with the command's status (`124` if `--wait-timeout` expires). Read the
 ```bash
 verde live chat open --workspace <id> --provider <claude|codex|opencode|cursor|...> \
   [--model <id>] [--reasoning low|medium|high|xhigh] [--fast|--no-fast] \
-  [--parent-thread-id <your-thread-id>] --no-focus --json
+  [--parent-thread-id <your-thread-id>] [--present [--pane <id>] [--no-focus]] --json
 verde live chat send --workspace <id> --thread <thread-id> --prompt "..." [--turn <id>] [--path <dir>] --json
 verde live chat tail --turn <turn-id> [--after <seq>] --json
 verde live chat read --workspace <id> --thread <thread-id> --json
@@ -57,7 +57,11 @@ verde live chat followup --workspace <id> --pane <pane-id> --prompt "..." --json
 verde live chat status --workspace <id> --pane <pane-id> --json
 ```
 
-`chat open` focuses the new pane unless you pass `--no-focus`. `chat send
+`chat open` runs the new chat in the background: it is listed in the desktop
+sidebar while it works, with no pane or tabspace and no focus change. Pass
+`--present` (or `--pane <id>`) only when the user asks to see it; that opens it
+in a tabspace and focuses it unless you add `--no-focus`. `chat present` or
+dragging the sidebar row into a tab shows it later. `chat send
 --thread` goes daemon-direct but does not link a parent; use MCP
 `send_chat_message` with `parent_thread_id` when you want results delivered back
 to you.

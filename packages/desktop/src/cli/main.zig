@@ -2089,7 +2089,7 @@ fn liveFlagAllowed(argv: []const []const u8, flag: []const u8) bool {
         return false;
     }
     if (std.mem.eql(u8, command, "chat")) {
-        if (std.mem.eql(u8, subcommand, "open")) return flagIn(flag, &.{ "--workspace", "--project", "--provider", "--model", "--reasoning", "--reasoning-variant", "--fast", "--no-fast", "--pane", "--axis", "--no-focus", "--parent-thread-id" });
+        if (std.mem.eql(u8, subcommand, "open")) return flagIn(flag, &.{ "--workspace", "--project", "--provider", "--model", "--reasoning", "--reasoning-variant", "--fast", "--no-fast", "--pane", "--axis", "--no-focus", "--present", "--parent-thread-id" });
         if (std.mem.eql(u8, subcommand, "draft")) {
             if (std.mem.eql(u8, draft_command, "get")) return flagIn(flag, &.{ "--workspace", "--project", "--pane", "--focused", "--thread" });
             if (std.mem.eql(u8, draft_command, "set") or std.mem.eql(u8, draft_command, "append")) return flagIn(flag, &.{ "--workspace", "--project", "--pane", "--focused", "--thread", "--text" });
@@ -3302,18 +3302,17 @@ fn handleLiveChat(allocator: std.mem.Allocator, out: output.Output, io: std.Io, 
             .fast_mode = creation_settings.fast_mode,
             .target_pane_id = target_pane_id,
             .axis = args.optionValue(argv, "--axis") orelse "horizontal",
-            .focus = !args.hasFlag(argv, "--no-focus"),
+            // Only a chat opened in a tabspace can take focus.
+            .focus = liveChatOpenPlacement(argv, target_pane_id) == .pane and !args.hasFlag(argv, "--no-focus"),
         };
-        // A parent (e.g. a Companion delegating from its own chat) links the
-        // new chat into that parent's crew, exactly like MCP open_chat does.
+        // New chats run in the background (listed in the sidebar while they
+        // work, no pane, focus untouched) unless --present or --pane asks for
+        // a tabspace. A parent (e.g. a Companion delegating from its own chat)
+        // links the new chat into that parent's crew, exactly like MCP
+        // open_chat does.
+        const placement = liveChatOpenPlacement(argv, target_pane_id);
         const parent_thread_id = args.optionValue(argv, "--parent-thread-id");
-        if (parent_thread_id == null) {
-            try sendLiveRequest(allocator, out, io, "chat.open", open_params, json);
-            return;
-        }
-        // A GUI-created thread is not necessarily persisted when chat.open
-        // returns. Linking it immediately can reject the child as missing.
-        // Match MCP: validate, create durably, link, then present that identity.
+        // Match MCP: validate, create durably, link, then place that identity.
         const validation = sendLiveRequestAlloc(allocator, io, "chat.open.validate", open_params, 1) catch |err| {
             liveUnavailable(out, err, json);
         };
@@ -3343,7 +3342,7 @@ fn handleLiveChat(allocator: std.mem.Allocator, out: output.Output, io: std.Io, 
         } else |err| {
             try out.stderr("warning: chat opened but could not link it to parent {s}: {s}\n", .{ parent_thread_id.?, @errorName(err) });
         }
-        const response = try presentDaemonChatOpenAlloc(allocator, io, durable, target_pane_id, open_params.axis, open_params.focus, .pane);
+        const response = try presentDaemonChatOpenAlloc(allocator, io, durable, target_pane_id, open_params.axis, open_params.focus, placement);
         defer allocator.free(response);
         if (json) {
             try out.stdout("{s}\n", .{response});
@@ -5508,7 +5507,7 @@ fn mcpToolsList(allocator: std.mem.Allocator, out: output.Output, id_value: std.
         .{ .name = "kind", .type_name = "string", .description = "chat or terminal; omit to use the user's configured default." },
         .{ .name = "workspace", .type_name = "string", .description = "Optional workspace id, index, path, or current; defaults to the desktop-selected workspace." },
     });
-    try writeMcpTypedTool(&s, "open_chat", "Create a durable chat thread in an explicitly selected Verde workspace and return its stable ids. The workspace row must already exist in the session daemon store (the desktop dual-write creates it; open_chat never creates workspaces). With the desktop GUI running the thread is also presented as a native chat pane without changing focus, except companion crew, which runs in the background (sidebar only) unless present is true; with no GUI it is created daemon-direct.", &OPEN_CHAT_MCP_INPUTS);
+    try writeMcpTypedTool(&s, "open_chat", "Create a durable chat thread in an explicitly selected Verde workspace and return its stable ids. The workspace row must already exist in the session daemon store (the desktop dual-write creates it; open_chat never creates workspaces). With the desktop GUI running the chat runs in the background, listed in the sidebar with no pane and no focus change, unless present is true (or target_pane_id is set) to open it in a tabspace; with no GUI it is created daemon-direct.", &OPEN_CHAT_MCP_INPUTS);
     try writeMcpTypedTool(&s, "present_chat", "Present an existing durable chat thread in the desktop GUI without changing focus. Use this to recover a headless or deferred open_chat result.", &CHAT_PRESENT_MCP_INPUTS);
     try writeMcpTypedTool(&s, "set_chat_draft", "Stage or append a composer draft without sending it. Address either a live pane_id or a durable local_thread_id.", &CHAT_DRAFT_SET_MCP_INPUTS);
     try writeMcpTypedTool(&s, "get_chat_draft", "Read a staged composer draft without sending it. Address either a live pane_id or a durable local_thread_id.", &CHAT_DRAFT_GET_MCP_INPUTS);
@@ -5809,7 +5808,7 @@ const OPEN_CHAT_MCP_INPUTS = [_]McpToolInput{
     .{ .name = "fast_mode", .type_name = "boolean", .description = "Optional explicit Fast setting. Pass false to guarantee Fast is off." },
     .{ .name = "target_pane_id", .type_name = "integer", .description = "Optional pane beside which to place the chat; defaults to the workspace's focused pane." },
     .{ .name = "axis", .type_name = "string", .description = "Optional split axis: horizontal or vertical; defaults to horizontal." },
-    .{ .name = "present", .type_name = "boolean", .description = "Show the chat as a desktop pane. Companions (caller_token, or a companion parent thread) default to false: crew runs in the background, listed in the sidebar while it works, and the user can open or drag it into a tab. Pass true only when the user asks to see it; present_chat shows it later. Others default to true." },
+    .{ .name = "present", .type_name = "boolean", .description = "Open the chat in its own desktop tabspace (without taking focus). Default false: the chat runs in the background, listed in the sidebar while it works, and the user can open it or drag it into a tab. Pass true only when the user asks to see it; present_chat shows it later. A target_pane_id implies true." },
 };
 
 const CHAT_PRESENT_MCP_INPUTS = [_]McpToolInput{
@@ -6939,7 +6938,7 @@ fn mcpToolsCall(
             if (mcpArgIsNonNull(arguments, "present") and present == null) {
                 return try mcpError(allocator, out, id_value, -32602, "open_chat present must be a boolean");
             }
-            const placement = openChatPlacement(present, mcpCallerToken(arguments), mcpArgString(arguments, "parent_thread_id"), target_pane_id);
+            const placement = openChatPlacement(present, target_pane_id);
             // A running GUI validates creation settings without mutation. The
             // daemon then creates the exact canonical thread before the GUI is
             // asked to present that durable identity.
@@ -8611,14 +8610,18 @@ fn terminalChatOpenPresentation(ambiguous: bool, status: []const u8) ExhaustedCh
 /// Where an MCP open_chat puts its chat in a running desktop GUI.
 const ChatOpenPlacement = enum { pane, background };
 
-/// Companion crew (a caller token, or a companion parent thread) runs in the
-/// background by default: listed in the sidebar while it works, no pane or
-/// tab, focus untouched. An explicit `present`, or a target pane, wins.
-fn openChatPlacement(present: ?bool, caller_token: ?[]const u8, parent_thread_id: ?[]const u8, target_pane_id: ?u32) ChatOpenPlacement {
+/// Every MCP open_chat runs in the background by default, whoever calls:
+/// listed in the sidebar while it works, no pane or tabspace, focus
+/// untouched. `present: true`, or a target pane, opens it in a tabspace.
+fn openChatPlacement(present: ?bool, target_pane_id: ?u32) ChatOpenPlacement {
     if (present) |value| return if (value) .pane else .background;
-    if (target_pane_id != null) return .pane;
-    const companion_parent = if (parent_thread_id) |parent| std.mem.startsWith(u8, parent, "companion-thread-") else false;
-    return if (caller_token != null or companion_parent) .background else .pane;
+    return if (target_pane_id != null) .pane else .background;
+}
+
+/// `verde live chat open` placement: background unless `--present`, or a
+/// `--pane` to open beside, asks for a tabspace.
+fn liveChatOpenPlacement(argv: []const []const u8, target_pane_id: ?u32) ChatOpenPlacement {
+    return if (args.hasFlag(argv, "--present") or target_pane_id != null) .pane else .background;
 }
 
 const ChatOpenBackground = struct { workspace_index: i64, thread_index: i64, projected_store_revision: i64 };
@@ -8640,17 +8643,19 @@ fn parseChatOpenBackground(envelope: std.json.Value, expected_workspace_id: []co
     return .{ .workspace_index = workspace_index, .thread_index = thread_index, .projected_store_revision = projected };
 }
 
-test "open_chat keeps companion crew in the background unless presenting is asked for" {
-    // Companion callers (token or companion parent) default to background.
-    try std.testing.expectEqual(ChatOpenPlacement.background, openChatPlacement(null, "tok", null, null));
-    try std.testing.expectEqual(ChatOpenPlacement.background, openChatPlacement(null, null, "companion-thread-1-ab", null));
-    // Explicit opt-in, or a target pane, presents a pane.
-    try std.testing.expectEqual(ChatOpenPlacement.pane, openChatPlacement(true, "tok", "companion-thread-1-ab", null));
-    try std.testing.expectEqual(ChatOpenPlacement.pane, openChatPlacement(null, "tok", null, 7));
-    // Everyone else keeps today's pane, and may opt out.
-    try std.testing.expectEqual(ChatOpenPlacement.pane, openChatPlacement(null, null, "cli-thread-1-ab", null));
-    try std.testing.expectEqual(ChatOpenPlacement.pane, openChatPlacement(null, null, null, null));
-    try std.testing.expectEqual(ChatOpenPlacement.background, openChatPlacement(false, null, null, null));
+test "open_chat and live chat open run in the background unless a tabspace is asked for" {
+    // MCP: background for every caller by default; present: true or a
+    // target pane opens a tabspace; present: false wins over a target pane.
+    try std.testing.expectEqual(ChatOpenPlacement.background, openChatPlacement(null, null));
+    try std.testing.expectEqual(ChatOpenPlacement.background, openChatPlacement(false, null));
+    try std.testing.expectEqual(ChatOpenPlacement.background, openChatPlacement(false, 7));
+    try std.testing.expectEqual(ChatOpenPlacement.pane, openChatPlacement(true, null));
+    try std.testing.expectEqual(ChatOpenPlacement.pane, openChatPlacement(null, 7));
+    // CLI: the same default; --present or --pane opts in.
+    try std.testing.expectEqual(ChatOpenPlacement.background, liveChatOpenPlacement(&.{ "chat", "open", "--workspace", "w", "--provider", "codex" }, null));
+    try std.testing.expectEqual(ChatOpenPlacement.background, liveChatOpenPlacement(&.{ "chat", "open", "--no-focus", "--parent-thread-id", "p" }, null));
+    try std.testing.expectEqual(ChatOpenPlacement.pane, liveChatOpenPlacement(&.{ "chat", "open", "--present" }, null));
+    try std.testing.expectEqual(ChatOpenPlacement.pane, liveChatOpenPlacement(&.{ "chat", "open", "--pane", "3" }, 3));
 
     const allocator = std.testing.allocator;
     const live = try std.json.parseFromSlice(std.json.Value, allocator,

@@ -412,6 +412,7 @@ pub const all_flags = [_][]const u8{
     "--pane",
     "--focused",
     "--no-focus",
+    "--present",
     "--kind",
     "--axis",
     "--first",
@@ -535,6 +536,7 @@ pub const chat_open_flags = [_][]const u8{
     "--pane",
     "--axis",
     "--no-focus",
+    "--present",
     "--parent-thread-id",
     "--json",
 };

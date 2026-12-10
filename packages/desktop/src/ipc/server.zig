@@ -1412,8 +1412,8 @@ fn chatPresentResponse(allocator: std.mem.Allocator, id_value: std.json.Value, s
     }
     const project_index = resolveProjectIndex(state, params) orelse return try errorResponseAlloc(allocator, id_value, "projection_identity_missing", "workspace is absent from the applied GUI projection");
     if (background) {
-        // Background chats (companion crew by default) are listed in the
-        // sidebar while they run; no pane or tab is made and focus,
+        // Background chats (every MCP/CLI-created chat by default) are listed
+        // in the sidebar while they run; no pane or tab is made and focus,
         // selection and layout stay exactly where the user left them.
         const project = &state.project_controller.projects.items[project_index];
         const thread_index = for (project.threads.items, 0..) |thread, index| {
