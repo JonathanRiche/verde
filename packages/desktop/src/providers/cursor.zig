@@ -849,7 +849,8 @@ fn resolveCursorExecutableAlloc(
             error.FileNotFound, error.AccessDenied => continue,
             else => return err,
         };
-        if (std.mem.eql(u8, candidate, FALLBACK_EXECUTABLE) and provider_cli_version.isGrokAgentPath(resolved)) {
+        const is_default_name = std.mem.eql(u8, candidate, DEFAULT_EXECUTABLE) or std.mem.eql(u8, candidate, FALLBACK_EXECUTABLE);
+        if (is_default_name and provider_cli_version.isGrokBinaryPath(allocator, resolved)) {
             allocator.free(resolved);
             continue;
         }

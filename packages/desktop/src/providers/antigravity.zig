@@ -50,6 +50,8 @@ const SpawnOptions = struct {
 /// Auth probes spawn the full ACP agent; a wedged handshake must end before
 /// the next readiness poll instead of piling up.
 const AUTH_PROBE_DEADLINE_MS: u64 = 10_000;
+const CLI_PROBE_DEADLINE_MS: u64 = 10_000;
+const MAX_CLI_JSON_BYTES: usize = 2 * 1024 * 1024;
 
 /// agy reports account eligibility/license failures (#3501) as an ordinary
 /// assistant chunk followed by `end_turn`, so the raw notice would otherwise
@@ -351,6 +353,19 @@ pub const Client = struct {
     /// on the newest existing session (never mints a new session).
     pub fn readTierAlloc(self: *Client, allocator: std.mem.Allocator) !?[]u8 {
         return self.readTierAcp(allocator) catch |err| return mapAcpError(err);
+    }
+
+    /// Turn-free read of `agy usage --json` (agy 1.5.22+), returning raw JSON
+    /// with per-group 5-hour and weekly quota windows.
+    pub fn readUsageJsonAlloc(self: *Client, allocator: std.mem.Allocator) ![]u8 {
+        return self.runCliJsonAlloc(allocator, &.{ "usage", "--json" }) catch |err| return mapAcpError(err);
+    }
+
+    /// Forks an existing Antigravity conversation via ACP `session/fork`
+    /// (agy 1.5.23+, advertised by `sessionCapabilities.fork`), returning the
+    /// newly created session id without replaying inherited history.
+    pub fn forkSessionAlloc(self: *Client, allocator: std.mem.Allocator, thread_id: []const u8) ![]u8 {
+        return self.forkSessionAcp(allocator, thread_id) catch |err| return mapAcpError(err);
     }
 
     /// Signs out of Antigravity via standard ACP `auth/logout`.
@@ -696,7 +711,6 @@ pub const Client = struct {
 
         var state: acp.SendPromptState = .{};
         defer state.deinit(allocator);
-        defer clearRegistration(&proc.process);
         const requested_model = requestedModel(request.model orelse self.config.model);
         var config_plan: ConfigSwitchPlan = .{};
         defer config_plan.deinit(allocator);
@@ -867,6 +881,100 @@ pub const Client = struct {
             .thread_id = thread_id,
             .reply_text = reply_text,
         };
+    }
+
+    fn forkSessionAcp(self: *Client, allocator: std.mem.Allocator, thread_id: []const u8) ![]u8 {
+        var proc = try self.spawnAcp(allocator, .{});
+        defer proc.deinit();
+        var deadline: acp.ProcessDeadline = .{ .child = &proc.process, .deadline_ms = AUTH_PROBE_DEADLINE_MS };
+        try deadline.start();
+        defer deadline.finish();
+
+        const cwd = try self.cwdAbsoluteAlloc(allocator);
+        defer allocator.free(cwd);
+
+        try proc.writeLine(try acp.makeInitializeRequestAlloc(allocator, 1));
+
+        var capabilities: acp.Capabilities = .{};
+        var read_buffer: [16 * 1024]u8 = undefined;
+        var reader = proc.process.child.stdout.?.reader(proc.threaded.io(), &read_buffer);
+        while (try acp.takeLineAlloc(allocator, &reader)) |raw_line| {
+            defer allocator.free(raw_line);
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0) continue;
+            var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+            defer parsed.deinit();
+            try acp.failIfJsonRpcError(ACP_HARNESS, parsed.value);
+            const id = acp.responseId(parsed.value) orelse continue;
+            if (id == 1) {
+                capabilities = acp.parseCapabilities(parsed.value);
+                if (!capabilities.fork_session) return error.UnsupportedOperation;
+                try proc.writeLine(try acp.makeSessionForkRequestAlloc(allocator, 2, thread_id, cwd));
+                continue;
+            }
+            if (id == 2) {
+                const forked_id = acp.parseSessionId(parsed.value) orelse return error.AcpFailed;
+                const owned = try allocator.dupe(u8, forked_id);
+                if (capabilities.close_session) {
+                    closeSessionBestEffort(allocator, &proc, owned);
+                }
+                deadline.finish();
+                proc.closeStdin() catch {};
+                proc.stop();
+                return owned;
+            }
+        }
+        return error.AcpFailed;
+    }
+
+    fn runCliJsonAlloc(self: *Client, allocator: std.mem.Allocator, sub_args: []const []const u8) ![]u8 {
+        var env_map = try process_env.buildAugmentedEnvMap(allocator);
+        defer env_map.deinit();
+        const executable = try resolveAgyExecutableAlloc(allocator, &env_map, self.config.executable);
+        defer allocator.free(executable);
+
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(allocator);
+        try argv.append(allocator, executable);
+        try argv.appendSlice(allocator, sub_args);
+
+        var threaded: std.Io.Threaded = .init(allocator, .{});
+        defer threaded.deinit();
+        var child = try platform_process.spawn(allocator, threaded.io(), .{
+            .argv = argv.items,
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .ignore,
+            .cwd = if (self.config.cwd) |path| .{ .path = path } else .inherit,
+            .environ_map = &env_map,
+        });
+        defer child.kill(threaded.io());
+
+        var deadline: acp.ProcessDeadline = .{ .child = &child, .deadline_ms = CLI_PROBE_DEADLINE_MS };
+        try deadline.start();
+        defer deadline.finish();
+
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        errdefer out.deinit();
+        var read_buffer: [8 * 1024]u8 = undefined;
+        var reader = child.child.stdout.?.reader(threaded.io(), &read_buffer);
+        while (true) {
+            const raw_line = try acp.takeLineAlloc(allocator, &reader) orelse break;
+            defer allocator.free(raw_line);
+            if (out.written().len + raw_line.len + 1 > MAX_CLI_JSON_BYTES) break;
+            try out.writer.writeAll(raw_line);
+            try out.writer.writeByte('\n');
+        }
+        deadline.finish();
+        if (deadline.expired.load(.acquire)) return error.Timeout;
+        const trimmed = std.mem.trim(u8, out.written(), " \t\r\n");
+        if (trimmed.len == 0) {
+            out.deinit();
+            return error.AcpFailed;
+        }
+        const copy = try allocator.dupe(u8, trimmed);
+        out.deinit();
+        return copy;
     }
 
     fn spawnAcp(self: *Client, allocator: std.mem.Allocator, options: SpawnOptions) !acp.Process {

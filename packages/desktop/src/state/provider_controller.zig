@@ -672,7 +672,7 @@ const ReleaseLookup = struct {
 fn releaseForInstalledVersion(provider_name: []const u8, installed: []const u8, plan: *const provider_cli_version.UpdatePlan) ReleaseLookup {
     if (installed.len == 0) return .{};
     var latest_buf: [HARNESS_VERSION_BYTES]u8 = undefined;
-    const latest = provider_cli_version.fetchPlanLatest(std.heap.page_allocator, provider_name, plan, &latest_buf) orelse return .{};
+    const latest = provider_cli_version.fetchPlanLatestForInstalled(std.heap.page_allocator, provider_name, installed, plan, &latest_buf) orelse return .{};
     var lookup: ReleaseLookup = .{};
     lookup.latest.set(latest);
     const order = provider_cli_version.compareInstalled(installed, latest) orelse return lookup;

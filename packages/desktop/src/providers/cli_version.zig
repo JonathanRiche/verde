@@ -12,12 +12,12 @@ const PROBE_DEADLINE_MS: i64 = 800;
 const OUTPUT_LIMIT: usize = 512;
 
 /// Executable the daemon and desktop use for this provider's `--version` probe.
-/// Cursor is `cursor-agent`, falling back to `agent` unless that `agent` is
-/// the one Grok's installer links into `~/.grok/bin`.
+/// Cursor is `cursor-agent`, falling back to `agent`, rejecting symlinks that
+/// resolve into `~/.grok/` or unified Grok Build's `agent-host` binary.
 pub fn executableForProvider(provider_name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, provider_name, "cursor")) {
-        if (process_env.commandExists("cursor-agent")) return "cursor-agent";
-        if (cursorFallbackAgentExists()) return "agent";
+        if (cursorBinaryExists("cursor-agent")) return "cursor-agent";
+        if (cursorBinaryExists("agent")) return "agent";
         return null;
     }
     const executable: ?[]const u8 = if (std.mem.eql(u8, provider_name, "codex"))
@@ -42,23 +42,37 @@ pub fn executableForProvider(provider_name: []const u8) ?[]const u8 {
     return if (process_env.commandExists(name)) name else null;
 }
 
-/// Grok's installer links an `agent` binary into `~/.grok/bin`; it is not
-/// Cursor Agent even though it shares the fallback name.
+/// Grok's 1.x installer links `agent` into `~/.grok/bin`, and Grok Build 2.x
+/// links `cursor-agent` / `agent` to `agent-host` (under `~/.grok/` or
+/// `~/.local/bin/agent-host`). None of those are legacy Cursor Agent.
 pub fn isGrokAgentPath(path: []const u8) bool {
     var parts = std.mem.tokenizeAny(u8, path, "/\\");
+    var last: []const u8 = "";
     while (parts.next()) |part| {
         if (std.mem.eql(u8, part, ".grok")) return true;
+        last = part;
     }
-    return false;
+    return std.mem.eql(u8, last, "agent-host") or
+        std.mem.eql(u8, last, "agent-host.exe") or
+        std.mem.startsWith(u8, last, "agent-host-");
 }
 
-fn cursorFallbackAgentExists() bool {
+/// Checks both `path` and its symlink target (`realpath`) so `~/.local/bin/cursor-agent`
+/// pointing to `~/.grok/bin/agent-host` is recognized as Grok Build, not Cursor.
+pub fn isGrokBinaryPath(allocator: std.mem.Allocator, path: []const u8) bool {
+    if (isGrokAgentPath(path)) return true;
+    const canon = canonicalPathAlloc(allocator, path) orelse return false;
+    defer allocator.free(canon);
+    return isGrokAgentPath(canon);
+}
+
+fn cursorBinaryExists(name: []const u8) bool {
     const allocator = std.heap.page_allocator;
     var env_map = process_env.buildAugmentedEnvMap(allocator) catch return false;
     defer env_map.deinit();
-    const resolved = process_env.resolveExecutableInEnvMapAlloc(allocator, &env_map, "agent") catch return false;
+    const resolved = process_env.resolveExecutableInEnvMapAlloc(allocator, &env_map, name) catch return false;
     defer allocator.free(resolved);
-    return !isGrokAgentPath(resolved);
+    return !isGrokBinaryPath(allocator, resolved);
 }
 
 /// Prefers a version-shaped token (`0.154.0`, `v0.0.0-beta-18414`) over the
@@ -126,6 +140,10 @@ const LatestSource = struct {
 /// Official channel the provider's installer reads. These are small public
 /// documents, not the installers themselves.
 fn latestSource(provider_name: []const u8) ?LatestSource {
+    return latestSourceForInstalled(provider_name, null);
+}
+
+fn latestSourceForInstalled(provider_name: []const u8, installed_line: ?[]const u8) ?LatestSource {
     if (std.mem.eql(u8, provider_name, "codex")) {
         return .{ .url = "https://releases.openai.com/codex/channels/latest", .kind = .json_tag };
     }
@@ -145,6 +163,11 @@ fn latestSource(provider_name: []const u8) ?LatestSource {
         return .{ .url = "https://releases.fx.sh/latest.txt", .kind = .plain };
     }
     if (std.mem.eql(u8, provider_name, "grok")) {
+        if (installed_line) |line| {
+            if (isUnifiedGrokVersion(line)) {
+                return .{ .url = "https://x.ai/cli/unified/latest", .kind = .plain };
+            }
+        }
         return .{ .url = "https://x.ai/cli/stable", .kind = .plain };
     }
     if (std.mem.eql(u8, provider_name, "muse")) {
@@ -157,10 +180,25 @@ fn latestSource(provider_name: []const u8) ?LatestSource {
     return null;
 }
 
+fn isUnifiedGrokVersion(installed_line: []const u8) bool {
+    const ver = stripVersionPrefix(comparableVersion(installed_line));
+    const core = parseCore(ver) orelse return false;
+    return core.major >= 2;
+}
+
 /// Copies the published version for `provider_name` into `out`.
 /// Returns null when the channel is unknown, the request fails, or the body has no version.
 pub fn fetchLatest(allocator: std.mem.Allocator, provider_name: []const u8, out: []u8) ?[]const u8 {
-    const source = latestSource(provider_name) orelse return null;
+    return fetchLatestForInstalled(allocator, provider_name, null, out);
+}
+
+pub fn fetchLatestForInstalled(
+    allocator: std.mem.Allocator,
+    provider_name: []const u8,
+    installed_line: ?[]const u8,
+    out: []u8,
+) ?[]const u8 {
+    const source = latestSourceForInstalled(provider_name, installed_line) orelse return null;
     const body = httpGetLimited(allocator, source.url) orelse return null;
     defer allocator.free(body);
     return parseLatestToken(source.kind, body, out);
@@ -253,6 +291,18 @@ test "installed version is behind only when the published release is newer" {
     try std.testing.expectEqual(std.math.Order.eq, compareInstalled("opencode v2.0.12", "2.0.12").?);
     try std.testing.expectEqual(std.math.Order.gt, compareInstalled("0.87.0", "0.85.1").?);
     try std.testing.expect(compareInstalled("not a version", "1.2.3") == null);
+}
+
+test "grok 2.x uses unified release channel and agent-host paths are not Cursor" {
+    try std.testing.expectEqualStrings("https://x.ai/cli/stable", latestSourceForInstalled("grok", "grok 1.0.106 (f5c6f2a85b5a) [stable]").?.url);
+    try std.testing.expectEqualStrings("https://x.ai/cli/unified/latest", latestSourceForInstalled("grok", "grok 2.0.15 [unified]").?.url);
+    try std.testing.expectEqualStrings("https://x.ai/cli/stable", latestSourceForInstalled("grok", null).?.url);
+
+    try std.testing.expect(isGrokAgentPath("/home/u/.grok/bin/agent"));
+    try std.testing.expect(isGrokAgentPath("/home/u/.local/bin/agent-host"));
+    try std.testing.expect(isGrokAgentPath("/home/u/.grok/downloads/agent-host-2.0.15-linux-x86_64"));
+    try std.testing.expect(isGrokAgentPath("C:\\Users\\u\\bin\\agent-host.exe"));
+    try std.testing.expect(!isGrokAgentPath("/home/u/.local/bin/cursor-agent"));
 }
 
 const VersionCore = struct {
@@ -515,9 +565,19 @@ pub fn planUpdate(allocator: std.mem.Allocator, executable_name: []const u8, pla
 /// Latest release for this plan's installer. Package-managed copies do not
 /// fall back to the upstream curl channel, which can be a different build.
 pub fn fetchPlanLatest(allocator: std.mem.Allocator, provider_name: []const u8, plan: *const UpdatePlan, out: []u8) ?[]const u8 {
+    return fetchPlanLatestForInstalled(allocator, provider_name, null, plan, out);
+}
+
+pub fn fetchPlanLatestForInstalled(
+    allocator: std.mem.Allocator,
+    provider_name: []const u8,
+    installed_line: ?[]const u8,
+    plan: *const UpdatePlan,
+    out: []u8,
+) ?[]const u8 {
     if (plan.managed and plan.shell_len == 0) return null;
     return switch (plan.latest) {
-        .official => fetchLatest(allocator, provider_name, out),
+        .official => fetchLatestForInstalled(allocator, provider_name, installed_line, out),
         .mise => commandFirstLine(allocator, &.{ "mise", "latest", plan.argSlice() }, out),
         .npm => commandFirstLine(allocator, &.{ plan.npmSlice(), "view", plan.argSlice(), "version" }, out),
     };

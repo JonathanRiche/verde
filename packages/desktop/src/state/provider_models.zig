@@ -276,16 +276,18 @@ pub fn fxFastSupported(option: ?ModelOption) bool {
 }
 
 /// Static fallback shown until the async `agy acp` session catalog arrives.
-/// "default" defers to the model agy persisted for the conversation; agy
-/// folds its thinking level into the model id, so there is no effort menu.
+/// "default" defers to the model agy persisted for the conversation.
 pub const ANTIGRAVITY_MODEL_OPTIONS = [_]ModelOption{
     .{ .label = "Default (agy config)", .value = DEFAULT_ANTIGRAVITY_MODEL, .reasoning_supported = true },
-    .{ .label = "Gemini 3.8 Flash", .value = "gemini-3.8-flash", .reasoning_supported = true, .grok_effort_values = ANTIGRAVITY_DEFAULT_EFFORT_VALUES[0..] },
+    .{ .label = "Gemini 4 Neon", .value = "gemini-4-neon", .reasoning_supported = true, .grok_effort_values = ANTIGRAVITY_NEON_EFFORT_VALUES[0..] },
+    .{ .label = "Gemini 4 Carbon", .value = "gemini-4-carbon", .reasoning_supported = true, .grok_effort_values = ANTIGRAVITY_DEFAULT_EFFORT_VALUES[0..] },
+    .{ .label = "Gemini 4 Hydrogen", .value = "gemini-4-hydrogen", .reasoning_supported = true, .grok_effort_values = ANTIGRAVITY_NEON_EFFORT_VALUES[0..] },
 };
 
 /// agy's thinking tiers when a model row carries no catalog of its own (the
 /// "Default" row, or before discovery completes).
 const ANTIGRAVITY_DEFAULT_EFFORT_VALUES = [_][:0]const u8{ "low", "medium", "high" };
+const ANTIGRAVITY_NEON_EFFORT_VALUES = [_][:0]const u8{ "low", "medium", "high", "xhigh" };
 
 /// agy folds a thinking level into each model id (`gemini-3.8-flash-high`);
 /// Verde lists the base model and offers the tiers the catalog reports for
@@ -348,6 +350,7 @@ pub fn antigravityReasoningGauge(values: ?[]const [:0]const u8, selected: ?Reaso
 pub const GROK_MODEL_OPTIONS = [_]ModelOption{
     .{ .label = "Default (grok config)", .value = DEFAULT_GROK_MODEL, .reasoning_supported = true },
     .{ .label = "Grok 4.7", .value = "grok-4.7", .reasoning_supported = true },
+    .{ .label = "Grok 4.7 Fast", .value = "grok-4.7-build-fast", .reasoning_supported = true },
     .{ .label = "Grok 4.6", .value = "grok-4.6", .reasoning_supported = true },
     .{ .label = "Grok 4.5", .value = "grok-4.5", .reasoning_supported = true },
 };

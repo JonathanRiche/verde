@@ -8,9 +8,13 @@
 const std = @import("std");
 const acp = @import("acp.zig");
 const platform_process = @import("../platform/process.zig");
+const platform_runtime = @import("platform_runtime");
 const process_env = @import("../platform/env.zig");
+const provider_mcp = @import("mcp.zig");
 const provider_types = @import("types.zig");
 const runtime_log = @import("../runtime/log.zig");
+
+const log = std.log.scoped(.grok);
 
 const DEFAULT_EXECUTABLE = "grok";
 // The Grok Build installer places the binary here, which desktop launch
@@ -26,18 +30,154 @@ const GROK_ACCEPTS_IMAGES = true;
 // pass through `acp.handle*Line` untouched.
 const AUTHENTICATE_REQUEST_ID: i64 = 10;
 const SET_MODEL_REQUEST_ID: i64 = 11;
+const SESSION_CLOSE_REQUEST_ID: i64 = 15;
 
 /// Auth probes spawn the full ACP agent; a wedged handshake must end before
 /// the next readiness poll instead of piling up.
 const AUTH_PROBE_DEADLINE_MS: u64 = 10_000;
 
 const ACP_HARNESS: acp.Harness = .{
+    .cursor_extensions_enabled = true,
     .diagnostics_category = .grok_acp,
     .assistant_author = "Grok",
     .permission_default_title = "Grok permission request",
+    .stream_thought_text = true,
 };
 
+/// Guards `active_sessions`. Its own single child slot is unused so concurrent
+/// Grok turns each retain an independent Stop target.
 var active_process_state: acp.ActiveProcessState = .{};
+
+const MAX_ACTIVE_SESSIONS: usize = 32;
+const MAX_SESSION_ID_BYTES: usize = 128;
+
+const CANCEL_ACK_GRACE_MS: u64 = 8_000;
+const CANCEL_FORCE_GRACE_MS: u64 = 3_000;
+var cancel_ack_grace_ms: u64 = CANCEL_ACK_GRACE_MS;
+var cancel_force_grace_ms: u64 = CANCEL_FORCE_GRACE_MS;
+var next_session_generation: u64 = 1;
+
+const ActiveSession = struct {
+    child: *platform_process.OwnedChild,
+    stdin: ?std.Io.File = null,
+    session_id_buffer: [MAX_SESSION_ID_BYTES]u8 = undefined,
+    session_id_len: usize = 0,
+    generation: u64 = 0,
+    cancel_watchdog_armed: bool = false,
+
+    fn sessionId(self: *const ActiveSession) []const u8 {
+        return self.session_id_buffer[0..self.session_id_len];
+    }
+};
+
+var active_sessions: [MAX_ACTIVE_SESSIONS]?ActiveSession = @splat(null);
+
+fn sessionForIdLocked(session_id: []const u8) ?*ActiveSession {
+    for (&active_sessions) |*slot| {
+        if (slot.*) |*session| {
+            if (std.mem.eql(u8, session.sessionId(), session_id)) return session;
+        }
+    }
+    return null;
+}
+
+fn sessionForGenerationLocked(generation: u64) ?*ActiveSession {
+    for (&active_sessions) |*slot| {
+        if (slot.*) |*session| {
+            if (session.generation == generation) return session;
+        }
+    }
+    return null;
+}
+
+fn registerSession(
+    child: *platform_process.OwnedChild,
+    stdin: ?std.Io.File,
+    session_id: []const u8,
+) bool {
+    if (session_id.len == 0 or session_id.len > MAX_SESSION_ID_BYTES) return false;
+    active_process_state.lock();
+    defer active_process_state.unlock();
+    clearRegistrationLocked(child);
+    for (&active_sessions) |*slot| {
+        if (slot.*) |*session| {
+            if (std.mem.eql(u8, session.sessionId(), session_id)) slot.* = null;
+        }
+    }
+    for (&active_sessions) |*slot| {
+        if (slot.* != null) continue;
+        var entry: ActiveSession = .{ .child = child, .stdin = stdin };
+        @memcpy(entry.session_id_buffer[0..session_id.len], session_id);
+        entry.session_id_len = session_id.len;
+        entry.generation = next_session_generation;
+        next_session_generation += 1;
+        slot.* = entry;
+        return true;
+    }
+    return false;
+}
+
+fn clearRegistration(child: *platform_process.OwnedChild) void {
+    active_process_state.lock();
+    defer active_process_state.unlock();
+    clearRegistrationLocked(child);
+}
+
+fn clearRegistrationLocked(child: *platform_process.OwnedChild) void {
+    for (&active_sessions) |*slot| {
+        if (slot.*) |*session| {
+            if (session.child == child) slot.* = null;
+        }
+    }
+}
+
+fn interruptSession(session_id: []const u8) !void {
+    active_process_state.lock();
+    defer active_process_state.unlock();
+
+    const session = sessionForIdLocked(session_id) orelse return;
+    const child = session.child;
+    const stdin = session.stdin orelse {
+        child.terminateTree();
+        return;
+    };
+    const line = try acp.makeCancelNotificationAlloc(std.heap.page_allocator, session.sessionId());
+    defer std.heap.page_allocator.free(line);
+    acp.writeJsonLineToFile(std.heap.page_allocator, stdin, line) catch {
+        child.terminateTree();
+        return;
+    };
+    if (session.cancel_watchdog_armed) return;
+    session.cancel_watchdog_armed = true;
+    const thread = std.Thread.spawn(.{}, cancelAckWatchdog, .{session.generation}) catch {
+        child.terminateTree();
+        return;
+    };
+    thread.detach();
+}
+
+fn cancelAckWatchdog(generation: u64) void {
+    platform_runtime.sleepMillis(cancel_ack_grace_ms);
+    {
+        active_process_state.lock();
+        defer active_process_state.unlock();
+        const session = sessionForGenerationLocked(generation) orelse return;
+        log.warn("grok turn did not stop within {d} ms of cancel; terminating its process tree", .{cancel_ack_grace_ms});
+        session.child.terminateTree();
+    }
+    platform_runtime.sleepMillis(cancel_force_grace_ms);
+    active_process_state.lock();
+    defer active_process_state.unlock();
+    const session = sessionForGenerationLocked(generation) orelse return;
+    log.warn("grok turn ignored terminate; force-killing its process tree", .{});
+    session.child.forceTerminateTree();
+}
+
+const SpawnOptions = struct {
+    model: ?[]const u8 = null,
+    effort: ?[]const u8 = null,
+    always_approve: bool = false,
+};
 
 const ReasoningEffort = provider_types.ReasoningEffort;
 const EffortSet = std.EnumSet(ReasoningEffort);
@@ -299,7 +439,7 @@ pub const Client = struct {
     // auth probe. It fails with a JSON-RPC error when `grok login` has never
     // cached a token, which the shared layer maps to AcpSignedOut.
     pub fn authState(self: *Client) !provider_types.AuthState {
-        var proc = self.spawnAcp(self.allocator, null, null) catch |err| switch (err) {
+        var proc = self.spawnAcp(self.allocator, .{}) catch |err| switch (err) {
             error.FileNotFound => return .unknown,
             else => return err,
         };
@@ -310,11 +450,18 @@ pub const Client = struct {
 
         var read_buffer: [16 * 1024]u8 = undefined;
         var reader = proc.process.child.stdout.?.reader(proc.threaded.io(), &read_buffer);
-        _ = authenticate(&proc, &reader) catch |err| return switch (err) {
+        var auth_info = authenticateWithInfo(&proc, &reader, null) catch |err| return switch (err) {
             error.AcpSignedOut => .signed_out,
             else => .unknown,
         };
+        auth_info.deinit(self.allocator);
         return .signed_in;
+    }
+
+    /// Turn-free read of the account subscription tier (`_meta.subscription_tier`)
+    /// from the ACP `authenticate` response (never starts a session or turn).
+    pub fn readPlanTierAlloc(self: *Client, allocator: std.mem.Allocator) !?[]u8 {
+        return self.readPlanTierAcp(allocator) catch |err| return mapAcpError(err);
     }
 
     pub fn listThreads(self: *Client, allocator: std.mem.Allocator) ![]provider_types.ChatThreadSummary {
@@ -343,33 +490,40 @@ pub const Client = struct {
 
     pub fn interruptThread(self: *Client, request: provider_types.InterruptThreadRequest) !void {
         _ = self;
-        active_process_state.lock();
-        defer active_process_state.unlock();
-
-        const child = active_process_state.child orelse return;
-        const session_id = active_process_state.session_id orelse return;
-        if (!std.mem.eql(u8, session_id, request.thread_id)) return;
-        if (active_process_state.stdin) |stdin| {
-            const line = try acp.makeCancelNotificationAlloc(std.heap.page_allocator, session_id);
-            defer std.heap.page_allocator.free(line);
-            acp.writeJsonLineToFile(std.heap.page_allocator, stdin, line) catch {
-                child.terminateTree();
-            };
-        } else {
-            child.terminateTree();
-        }
+        try interruptSession(request.thread_id);
     }
 
     pub fn steerThread(self: *Client, request: provider_types.SteerThreadRequest) !void {
         _ = self;
         _ = request;
+        // Live probe on grok 1.0.106 confirmed that a second in-flight
+        // `session/prompt` queues until the active turn finishes rather than
+        // steering mid-turn; let Verde's own follow-up queue schedule it.
         return error.UnsupportedOperation;
+    }
+
+    fn readPlanTierAcp(self: *Client, allocator: std.mem.Allocator) !?[]u8 {
+        var proc = try self.spawnAcp(allocator, .{});
+        defer proc.deinit();
+        var deadline: acp.ProcessDeadline = .{ .child = &proc.process, .deadline_ms = AUTH_PROBE_DEADLINE_MS };
+        try deadline.start();
+        defer deadline.finish();
+
+        var read_buffer: [16 * 1024]u8 = undefined;
+        var reader = proc.process.child.stdout.?.reader(proc.threaded.io(), &read_buffer);
+        var auth_info = try authenticateWithInfo(&proc, &reader, allocator);
+        const tier = auth_info.subscription_tier;
+        auth_info.subscription_tier = null;
+        deadline.finish();
+        proc.closeStdin() catch {};
+        proc.stop();
+        return tier;
     }
 
     // grok exits as soon as stdin reaches EOF, cancelling in-flight requests,
     // so unlike fx every exchange keeps stdin open until its answer arrives.
     fn listThreadsAcp(self: *Client, allocator: std.mem.Allocator) ![]provider_types.ChatThreadSummary {
-        var proc = try self.spawnAcp(allocator, null, null);
+        var proc = try self.spawnAcp(allocator, .{});
         defer proc.deinit();
 
         var state: acp.ListThreadsState = .{};
@@ -399,7 +553,7 @@ pub const Client = struct {
     // grok publishes its model catalog (with per-model reasoning efforts) in
     // the initialize response, so discovery needs neither auth nor a session.
     fn listModelsAcp(self: *Client, allocator: std.mem.Allocator) ![]provider_types.ModelInfo {
-        var proc = try self.spawnAcp(allocator, null, null);
+        var proc = try self.spawnAcp(allocator, .{});
         defer proc.deinit();
 
         try proc.writeLine(try acp.makeInitializeRequestAlloc(allocator, 1));
@@ -429,7 +583,7 @@ pub const Client = struct {
         allocator: std.mem.Allocator,
         thread_id: []const u8,
     ) !provider_types.ReadThreadResult {
-        var proc = try self.spawnAcp(allocator, null, null);
+        var proc = try self.spawnAcp(allocator, .{});
         defer proc.deinit();
 
         const cwd = try self.cwdAbsoluteAlloc(allocator);
@@ -472,6 +626,21 @@ pub const Client = struct {
         allocator: std.mem.Allocator,
         request: provider_types.SendPromptRequest,
     ) !provider_types.SendPromptResult {
+        // grok 1.0.x+ advertises `mcpCapabilities.http: true`, overrides the
+        // global `verde` entry by name without duplication, and forwards
+        // `X-Verde-Caller` on both session/new and session/resume so
+        // companions keep per-turn caller identity.
+        var mcp_connection = if (provider_mcp.isInstalled(allocator, .grok))
+            try provider_mcp.loadHttpConnection(allocator)
+        else
+            null;
+        defer if (mcp_connection) |*connection| connection.deinit(allocator);
+        const mcp_http: ?acp.McpHttpServer = if (mcp_connection) |connection| .{
+            .url = connection.url,
+            .authorization = connection.authorization,
+            .client_name = "grok",
+        } else null;
+
         // `grok agent -m <id> --reasoning-effort <e> stdio` only shapes new
         // sessions; a loaded session restores its persisted model, so resumed
         // threads re-apply overrides through session/set_model below.
@@ -484,17 +653,23 @@ pub const Client = struct {
         // Clamp the effort to what the last handshake said this model
         // supports; the handshake below re-checks and corrects via
         // session/set_model when the cache was cold or stale.
-        const spawn_effort = if (request.reasoning_effort) |effort| clampEffortForModel(cachedModelEfforts(model_arg), effort) else null;
-        const effort_arg = if (spawn_effort) |effort| reasoningEffortArg(effort) else null;
+        const cached_efforts = cachedModelEfforts(model_arg);
+        const spawn_effort = if (request.reasoning_effort) |effort| clampEffortForModel(cached_efforts, effort) else null;
+        const effort_arg = if (spawn_effort) |effort| reasoningEffortArg(effort, cached_efforts) else null;
 
-        var proc = try self.spawnAcp(allocator, model_arg, effort_arg);
+        var proc = try self.spawnAcp(allocator, .{
+            .model = model_arg,
+            .effort = effort_arg,
+            .always_approve = acp.shouldAutoApprovePermission(request),
+        });
         defer proc.deinit();
+        defer clearRegistration(&proc.process);
 
         const cwd = try self.cwdAbsoluteAllocForRequest(allocator, request);
         defer allocator.free(cwd);
 
         var state: acp.SendPromptState = .{};
-        errdefer state.deinit(allocator);
+        defer state.deinit(allocator);
         // Model grok reports for the session (restored for loads, its own
         // default for new sessions when no -m override was given).
         var session_model: ?[]u8 = null;
@@ -504,11 +679,11 @@ pub const Client = struct {
         var reader = proc.process.child.stdout.?.reader(proc.threaded.io(), &read_buffer);
         const capabilities = try authenticate(&proc, &reader);
         state.capabilities = capabilities;
-        // grok already registers Verde's MCP server from its own global
-        // config, so no client-supplied server; resume skips history replay.
         try proc.writeLine(try acp.makeTurnSessionRequestAlloc(allocator, 2, capabilities, .{
             .cwd = cwd,
+            .additional_directories = request.workspace_roots,
             .session_id = request.thread_id,
+            .mcp_http = mcp_http,
         }));
 
         while (try acp.takeLineAlloc(allocator, &reader)) |raw_line| {
@@ -526,7 +701,9 @@ pub const Client = struct {
                 .continue_reading, .initialized => {},
                 .session_ready => {
                     if (state.session_id) |session_id| {
-                        active_process_state.register(&proc.process, proc.process.child.stdin, session_id);
+                        if (!registerSession(&proc.process, proc.process.child.stdin, session_id)) {
+                            log.warn("grok turn is not interruptible: session registry full or id too long", .{});
+                        }
                         if (request.on_thread_id) |on_thread_id| on_thread_id(request.stream_context, session_id);
                         if (request.on_turn_id) |on_turn_id| on_turn_id(request.stream_context, session_id);
                         // Loaded sessions restore their persisted model, so
@@ -534,8 +711,9 @@ pub const Client = struct {
                         // corrected effort when the fresh catalog shows the
                         // command-line tier is not one this model offers.
                         const session_model_id: ?[]const u8 = model_arg orelse session_model;
-                        const settled_effort = if (request.reasoning_effort) |effort| clampEffortForModel(cachedModelEfforts(session_model_id), effort) else null;
-                        const settled_effort_arg = if (settled_effort) |effort| reasoningEffortArg(effort) else null;
+                        const session_efforts = cachedModelEfforts(session_model_id);
+                        const settled_effort = if (request.reasoning_effort) |effort| clampEffortForModel(session_efforts, effort) else null;
+                        const settled_effort_arg = if (settled_effort) |effort| reasoningEffortArg(effort, session_efforts) else null;
                         const effort_corrected = effort_arg != null and settled_effort_arg != null and !std.mem.eql(u8, effort_arg.?, settled_effort_arg.?);
                         const reapply_overrides = request.thread_id != null and (model_arg != null or effort_arg != null);
                         if (reapply_overrides or effort_corrected) {
@@ -543,7 +721,9 @@ pub const Client = struct {
                                 try proc.writeLine(try makeSetModelRequestAlloc(allocator, SET_MODEL_REQUEST_ID, session_id, model, settled_effort_arg));
                             }
                         }
-                        try proc.writeLine(try acp.makePromptRequestAlloc(allocator, 3, session_id, request, GROK_ACCEPTS_IMAGES));
+                        var prompt_caps = state.capabilities;
+                        prompt_caps.image = GROK_ACCEPTS_IMAGES or state.capabilities.image;
+                        try proc.writeLine(try acp.makePromptRequestWithCapabilitiesAlloc(allocator, 3, session_id, request, prompt_caps));
                         state.prompt_submitted = true;
                     }
                 },
@@ -559,7 +739,12 @@ pub const Client = struct {
             }
         }
 
-        active_process_state.unregister(&proc.process);
+        clearRegistration(&proc.process);
+        if (state.capabilities.close_session) {
+            if (state.session_id) |session_id| {
+                closeSessionBestEffort(allocator, &proc, session_id);
+            }
+        }
         try proc.closeStdin();
         proc.stop();
 
@@ -573,7 +758,7 @@ pub const Client = struct {
         };
     }
 
-    fn spawnAcp(self: *Client, allocator: std.mem.Allocator, model_arg: ?[]const u8, effort_arg: ?[]const u8) !acp.Process {
+    fn spawnAcp(self: *Client, allocator: std.mem.Allocator, options: SpawnOptions) !acp.Process {
         var env_map = try process_env.buildAugmentedEnvMap(allocator);
         errdefer env_map.deinit();
         const executable = try resolveGrokExecutableAlloc(allocator, &env_map, self.config.executable);
@@ -581,8 +766,8 @@ pub const Client = struct {
 
         var threaded: std.Io.Threaded = .init(allocator, .{});
         errdefer threaded.deinit();
-        var argv_storage: [8][]const u8 = undefined;
-        const argv = buildArgv(&argv_storage, executable, model_arg, effort_arg);
+        var argv_storage: [10][]const u8 = undefined;
+        const argv = buildArgv(&argv_storage, executable, options);
         var child = try platform_process.spawn(allocator, threaded.io(), .{
             .argv = argv,
             .stdin = .pipe,
@@ -619,7 +804,14 @@ pub const Client = struct {
 pub fn shutdownOwnedServer() void {
     active_process_state.lock();
     defer active_process_state.unlock();
-    if (active_process_state.child) |child| child.terminateTree();
+    for (&active_sessions) |*slot| {
+        if (slot.*) |*session| session.child.terminateTree();
+    }
+}
+
+fn closeSessionBestEffort(allocator: std.mem.Allocator, proc: *acp.Process, session_id: []const u8) void {
+    const req = acp.makeSessionCloseRequestAlloc(allocator, SESSION_CLOSE_REQUEST_ID, session_id) catch return;
+    proc.writeLine(req) catch {};
 }
 
 /// Maps provider-neutral ACP errors to Grok error names so user-facing error
@@ -634,9 +826,9 @@ fn mapAcpError(err: anyerror) anyerror {
     };
 }
 
-// The model/effort flags belong to `grok agent`, ahead of the `stdio`
+// The model/effort/approval flags belong to `grok agent`, ahead of the `stdio`
 // subcommand.
-fn buildArgv(storage: *[8][]const u8, executable: []const u8, model_arg: ?[]const u8, effort_arg: ?[]const u8) []const []const u8 {
+fn buildArgv(storage: *[10][]const u8, executable: []const u8, options: SpawnOptions) []const []const u8 {
     var len: usize = 0;
     storage[len] = executable;
     len += 1;
@@ -644,12 +836,16 @@ fn buildArgv(storage: *[8][]const u8, executable: []const u8, model_arg: ?[]cons
     len += 1;
     storage[len] = "agent";
     len += 1;
-    if (model_arg) |model| {
+    if (options.always_approve) {
+        storage[len] = "--always-approve";
+        len += 1;
+    }
+    if (options.model) |model| {
         storage[len] = "--model";
         storage[len + 1] = model;
         len += 2;
     }
-    if (effort_arg) |effort| {
+    if (options.effort) |effort| {
         storage[len] = "--reasoning-effort";
         storage[len + 1] = effort;
         len += 2;
@@ -659,20 +855,37 @@ fn buildArgv(storage: *[8][]const u8, executable: []const u8, model_arg: ?[]cons
     return storage[0..len];
 }
 
-/// grok reasoning efforts top out at `xhigh`; Verde's `max` tier is clamped
-/// rather than rejected so an over-ambitious persisted thread still sends.
-fn reasoningEffortArg(effort: provider_types.ReasoningEffort) []const u8 {
+/// Maps Verde's reasoning effort to Grok's CLI/ACP string. Grok 1.x models top
+/// out at `xhigh`, while unified 2.x third-party models may advertise `max`;
+/// pass `"max"` only when the catalog explicitly advertised it.
+fn reasoningEffortArg(effort: provider_types.ReasoningEffort, supported: ?EffortSet) []const u8 {
     return switch (effort) {
         .minimal, .low => "low",
         .medium => "medium",
         .high => "high",
-        .xhigh, .max => "xhigh",
+        .xhigh => "xhigh",
+        .max => if (supported) |set| (if (set.contains(.max)) "max" else "xhigh") else "xhigh",
     };
 }
+
+const AuthInfo = struct {
+    capabilities: acp.Capabilities = .{},
+    subscription_tier: ?[]u8 = null,
+
+    fn deinit(self: *AuthInfo, allocator: std.mem.Allocator) void {
+        if (self.subscription_tier) |tier| allocator.free(tier);
+        self.subscription_tier = null;
+    }
+};
 
 /// Negotiates authentication before any session request; keep the same reader
 /// so buffered notifications are not discarded between handshake and session.
 fn authenticate(proc: *acp.Process, reader: anytype) !acp.Capabilities {
+    const info = try authenticateWithInfo(proc, reader, null);
+    return info.capabilities;
+}
+
+fn authenticateWithInfo(proc: *acp.Process, reader: anytype, tier_allocator: ?std.mem.Allocator) !AuthInfo {
     const allocator = proc.allocator;
     try proc.writeLine(try acp.makeInitializeRequestAlloc(allocator, 1));
     var capabilities: acp.Capabilities = .{};
@@ -696,9 +909,22 @@ fn authenticate(proc: *acp.Process, reader: anytype) !acp.Capabilities {
             const method = try selectAuthMethod(parsed.value, key.len > 0);
             try proc.writeLine(try makeAuthenticateRequestAlloc(allocator, AUTHENTICATE_REQUEST_ID, method));
             auth_sent = true;
-        } else if (id == AUTHENTICATE_REQUEST_ID and auth_sent) return capabilities;
+        } else if (id == AUTHENTICATE_REQUEST_ID and auth_sent) {
+            const tier = if (tier_allocator) |ta| try parseSubscriptionTierAlloc(ta, parsed.value) else null;
+            return .{ .capabilities = capabilities, .subscription_tier = tier };
+        }
     }
     return error.AcpFailed;
+}
+
+/// Extracts `result._meta.subscription_tier` from the Grok `authenticate` response.
+fn parseSubscriptionTierAlloc(allocator: std.mem.Allocator, value: std.json.Value) !?[]u8 {
+    const result = acp.getObjectField(value, "result") orelse return null;
+    const meta = acp.getObjectField(result, "_meta") orelse return null;
+    const raw = acp.getOptionalObjectString(meta, "subscription_tier") orelse return null;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    return try allocator.dupe(u8, trimmed);
 }
 
 fn selectAuthMethod(value: std.json.Value, has_api_key: bool) ![]const u8 {
@@ -804,6 +1030,9 @@ fn parseAvailableModelsAlloc(allocator: std.mem.Allocator, value: std.json.Value
         if (entry != .object) continue;
         const id = acp.getOptionalObjectString(entry, "modelId") orelse continue;
         const name = acp.getOptionalObjectString(entry, "name") orelse id;
+        const description = acp.getOptionalObjectString(entry, "description");
+        const owned_description: ?[]const u8 = if (description) |text| try allocator.dupe(u8, text) else null;
+        errdefer if (owned_description) |text| allocator.free(text);
         const efforts = try parseModelEffortsAlloc(allocator, entry);
         errdefer if (efforts) |values| {
             for (values) |effort_value| allocator.free(effort_value);
@@ -811,9 +1040,11 @@ fn parseAvailableModelsAlloc(allocator: std.mem.Allocator, value: std.json.Value
         };
         try models.append(allocator, .{
             .provider_id = try allocator.dupe(u8, "grok"),
-            .provider_name = try allocator.dupe(u8, "Grok"),
+            .provider_name = try allocator.dupe(u8, "Grok Build"),
             .model_id = try allocator.dupe(u8, id),
             .model_name = try allocator.dupe(u8, name),
+            .description = owned_description,
+            .reasoning_supported = efforts != null,
             .grok_effort_values = efforts,
         });
     }
@@ -954,4 +1185,65 @@ test "parseAvailableModelsAlloc keeps per-model reasoning efforts and clamps req
     var high_only: EffortSet = .empty;
     high_only.insert(.high);
     try std.testing.expectEqual(ReasoningEffort.high, clampEffortForModel(high_only, .low));
+}
+
+test "grok buildArgv passes --always-approve in Full Access and supports max effort when advertised" {
+    var storage: [10][]const u8 = undefined;
+    const full = buildArgv(&storage, "grok", .{ .model = "grok-4.7", .effort = "high", .always_approve = true });
+    try std.testing.expectEqual(@as(usize, 9), full.len);
+    try std.testing.expectEqualStrings("--always-approve", full[3]);
+    try std.testing.expectEqualStrings("--model", full[4]);
+    try std.testing.expectEqualStrings("grok-4.7", full[5]);
+    try std.testing.expectEqualStrings("--reasoning-effort", full[6]);
+    try std.testing.expectEqualStrings("high", full[7]);
+    try std.testing.expectEqualStrings("stdio", full[8]);
+
+    const supervised = buildArgv(&storage, "grok", .{});
+    try std.testing.expectEqual(@as(usize, 4), supervised.len);
+    try std.testing.expectEqualStrings("stdio", supervised[3]);
+
+    var with_max: EffortSet = .empty;
+    with_max.insert(.max);
+    try std.testing.expectEqualStrings("max", reasoningEffortArg(.max, with_max));
+    try std.testing.expectEqualStrings("xhigh", reasoningEffortArg(.max, null));
+    var without_max: EffortSet = .empty;
+    without_max.insert(.xhigh);
+    try std.testing.expectEqualStrings("xhigh", reasoningEffortArg(.max, without_max));
+}
+
+test "grok parses subscription_tier and model description" {
+    const allocator = std.testing.allocator;
+    var auth_resp = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\{"jsonrpc":"2.0","id":10,"result":{"_meta":{"subscription_tier":"SuperGrok","auth_mode":"Oidc"}}}
+    , .{});
+    defer auth_resp.deinit();
+    const tier = (try parseSubscriptionTierAlloc(allocator, auth_resp.value)).?;
+    defer allocator.free(tier);
+    try std.testing.expectEqualStrings("SuperGrok", tier);
+
+    var cat = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\{"jsonrpc":"2.0","id":1,"result":{"_meta":{"modelState":{"currentModelId":"grok-4.7","availableModels":[
+        \\{"modelId":"grok-4.7","name":"Grok 4.7","description":"SpaceXAI's latest frontier model","_meta":{"reasoningEfforts":[{"value":"high"}]}}]}}}}
+    , .{});
+    defer cat.deinit();
+    const models = try parseAvailableModelsAlloc(allocator, cat.value);
+    defer provider_types.freeModelInfos(allocator, models);
+    try std.testing.expectEqualStrings("Grok Build", models[0].provider_name);
+    try std.testing.expectEqualStrings("SpaceXAI's latest frontier model", models[0].description.?);
+    try std.testing.expect(models[0].reasoning_supported);
+}
+
+test "grok concurrent session registry tracks independent turns" {
+    var first: platform_process.OwnedChild = undefined;
+    var second: platform_process.OwnedChild = undefined;
+    try std.testing.expect(registerSession(&first, null, "grok-s1"));
+    try std.testing.expect(registerSession(&second, null, "grok-s2"));
+    defer clearRegistration(&first);
+    defer clearRegistration(&second);
+
+    active_process_state.lock();
+    defer active_process_state.unlock();
+    try std.testing.expectEqual(&first, sessionForIdLocked("grok-s1").?.child);
+    try std.testing.expectEqual(&second, sessionForIdLocked("grok-s2").?.child);
+    try std.testing.expect(sessionForIdLocked("grok-s1").?.generation != sessionForIdLocked("grok-s2").?.generation);
 }

@@ -41,7 +41,7 @@ pub fn providerLabel(provider: Provider) []const u8 {
 
 /// Providers whose limits or plan tier Verde reads without running a model turn.
 pub fn supportsTurnFreeRead(provider: Provider) bool {
-    return provider == .claude or provider == .codex or provider == .antigravity or provider == .fx;
+    return provider == .claude or provider == .codex or provider == .antigravity or provider == .fx or provider == .grok;
 }
 
 /// Why no limits are shown for a provider Verde cannot read turn-free.
@@ -69,17 +69,106 @@ pub fn unsupported(provider: Provider) ProviderUsage {
     };
 }
 
-/// Builds Antigravity plan metadata from `_meta.antigravity.tier.name`.
-pub fn antigravityUsage(arena: std.mem.Allocator, tier_name: ?[]const u8, fetched_at_ms: i64) !ProviderUsage {
-    const raw = tier_name orelse return unsupported(.antigravity);
-    const plan = try oneLineAlloc(arena, raw);
-    if (plan.len == 0) return unsupported(.antigravity);
-    return .{
+/// Builds Antigravity usage from `agy usage --json` (agy 1.5.22+) and optional
+/// plan/tier metadata from `_meta.antigravity.tier.name`.
+pub fn antigravityUsage(
+    arena: std.mem.Allocator,
+    usage_payload: ?[]const u8,
+    tier_name: ?[]const u8,
+    fetched_at_ms: i64,
+) !ProviderUsage {
+    var result: ProviderUsage = .{
         .provider = "antigravity",
         .label = providerLabel(.antigravity),
         .status = Status.ok,
+        .fetched_at_ms = fetched_at_ms,
+    };
+    if (tier_name) |raw| {
+        const plan = try oneLineAlloc(arena, raw);
+        if (plan.len > 0) result.plan = plan;
+    }
+
+    var windows: std.ArrayList(UsageWindow) = .empty;
+    if (usage_payload) |bytes| {
+        if (parseLoose(arena, bytes)) |root| if (root == .object) {
+            if (root.object.get("command")) |cmd| if (cmd == .object) {
+                if (cmd.object.get("data")) |data| if (data == .object) {
+                    if (data.object.get("groups")) |groups| if (groups == .array) {
+                        for (groups.array.items, 0..) |group, g_idx| {
+                            if (group != .object) continue;
+                            const group_name = stringField(group, "name");
+                            const buckets = group.object.get("buckets") orelse continue;
+                            if (buckets != .array) continue;
+                            for (buckets.array.items, 0..) |bucket, b_idx| {
+                                if (windows.items.len >= MAX_WINDOWS) break;
+                                if (bucket != .object) continue;
+                                const remaining_raw = numberField(bucket, "remaining_fraction") orelse continue;
+                                const remaining = std.math.clamp(remaining_raw, 0.0, 1.0);
+                                const used_pct = @round((1.0 - remaining) * 1000.0) / 10.0;
+                                const win_kind = stringField(bucket, "window") orelse "";
+                                const mins: ?i64 = if (std.mem.eql(u8, win_kind, "5h"))
+                                    5 * 60
+                                else if (std.mem.eql(u8, win_kind, "weekly"))
+                                    MINUTES_PER_WEEK
+                                else if (std.mem.eql(u8, win_kind, "daily"))
+                                    MINUTES_PER_DAY
+                                else
+                                    null;
+                                const base = if (mins) |m|
+                                    try windowLabelAlloc(arena, m)
+                                else if (stringField(bucket, "name")) |n|
+                                    try oneLineAlloc(arena, n)
+                                else
+                                    "Limit";
+                                const label = if (group_name) |gn| blk: {
+                                    const clean_gn = try oneLineAlloc(arena, gn);
+                                    break :blk if (clean_gn.len > 0)
+                                        try std.fmt.allocPrint(arena, "{s} · {s}", .{ base, clean_gn })
+                                    else
+                                        base;
+                                } else base;
+                                const id = if (stringField(bucket, "id")) |raw_id|
+                                    try oneLineAlloc(arena, raw_id)
+                                else
+                                    try std.fmt.allocPrint(arena, "agy:{d}:{d}", .{ g_idx, b_idx });
+                                const resets_at_ms = if (stringField(bucket, "reset_time")) |rt|
+                                    parseIso8601UtcMs(rt)
+                                else
+                                    null;
+                                try windows.append(arena, .{
+                                    .id = id,
+                                    .label = label,
+                                    .used_percent = used_pct,
+                                    .resets_at_ms = resets_at_ms,
+                                    .window_minutes = mins,
+                                });
+                            }
+                        }
+                    };
+                };
+            };
+        };
+    }
+
+    result.windows = windows.items;
+    if (result.windows.len == 0) {
+        if (result.plan == null) return unsupported(.antigravity);
+        result.message = "Antigravity shows detailed quota limits in its own /usage view.";
+    }
+    return result;
+}
+
+/// Builds Grok Build plan metadata from `authenticate` `_meta.subscription_tier`.
+pub fn grokUsage(arena: std.mem.Allocator, plan_tier: ?[]const u8, fetched_at_ms: i64) !ProviderUsage {
+    const raw = plan_tier orelse return unsupported(.grok);
+    const plan = try oneLineAlloc(arena, raw);
+    if (plan.len == 0) return unsupported(.grok);
+    return .{
+        .provider = "grok",
+        .label = providerLabel(.grok),
+        .status = Status.ok,
         .plan = plan,
-        .message = "Antigravity shows detailed quota limits in its own /usage view.",
+        .message = "Grok Build shows detailed quota limits in its own /usage view.",
         .fetched_at_ms = fetched_at_ms,
     };
 }
@@ -601,6 +690,33 @@ fn integerField(value: std.json.Value, field: []const u8) ?i64 {
     };
 }
 
+/// Parses RFC3339 UTC timestamps (`YYYY-MM-DDTHH:MM:SSZ` or with `.fffZ`)
+/// into Unix epoch milliseconds.
+fn parseIso8601UtcMs(raw: []const u8) ?i64 {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len < 20) return null;
+    if (s[4] != '-' or s[7] != '-' or (s[10] != 'T' and s[10] != 't') or s[13] != ':' or s[16] != ':') return null;
+    if (s[s.len - 1] != 'Z' and s[s.len - 1] != 'z') return null;
+    const year = std.fmt.parseInt(i64, s[0..4], 10) catch return null;
+    const month = std.fmt.parseInt(u32, s[5..7], 10) catch return null;
+    const day = std.fmt.parseInt(u32, s[8..10], 10) catch return null;
+    const hour = std.fmt.parseInt(i64, s[11..13], 10) catch return null;
+    const minute = std.fmt.parseInt(i64, s[14..16], 10) catch return null;
+    const second = std.fmt.parseInt(i64, s[17..19], 10) catch return null;
+    if (month < 1 or month > 12 or day < 1 or day > 31) return null;
+    if (hour < 0 or hour > 23 or minute < 0 or minute > 59 or second < 0 or second > 60) return null;
+    // Howard Hinnant civil-to-days algorithm relative to 1970-01-01.
+    const y: i64 = year - @as(i64, if (month <= 2) 1 else 0);
+    const era: i64 = @divFloor(y, 400);
+    const yoe: i64 = y - era * 400;
+    const mp: i64 = @as(i64, month) + (if (month > 2) @as(i64, -3) else @as(i64, 9));
+    const doy: i64 = @divTrunc(153 * mp + 2, 5) + @as(i64, day) - 1;
+    const doe: i64 = yoe * 365 + @divTrunc(yoe, 4) - @divTrunc(yoe, 100) + doy;
+    const days: i64 = era * 146097 + doe - 719468;
+    const secs: i64 = days * 86400 + hour * 3600 + minute * 60 + second;
+    return secs * 1000;
+}
+
 /// First line, trimmed and capped at a UTF-8 boundary, copied into `arena`.
 fn oneLineAlloc(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
     const first = std.mem.trim(u8, text[0 .. std.mem.indexOfAny(u8, text, "\r\n") orelse text.len], " \t");
@@ -823,6 +939,59 @@ test "fx usage reads AI Gateway Token Pass, Codex limits, Grok limits, and sign-
 
     const broken = try fxUsage(arena, null, null, 500);
     try std.testing.expectEqualStrings(Status.@"error", broken.status);
+}
+
+test "antigravity usage parses agy usage --json buckets and grok usage reads plan tier" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expectEqual(@as(?i64, 0), parseIso8601UtcMs("1970-01-01T00:00:00Z"));
+    try std.testing.expectEqual(@as(?i64, 1709251199000), parseIso8601UtcMs("2024-02-29T23:59:59Z"));
+    try std.testing.expectEqual(@as(?i64, 1797271289000), parseIso8601UtcMs("2026-12-14T18:01:29Z"));
+    try std.testing.expectEqual(@as(?i64, 1796886133000), parseIso8601UtcMs("2026-12-10T07:02:13Z"));
+    try std.testing.expectEqual(@as(?i64, null), parseIso8601UtcMs("not-a-timestamp"));
+
+    const agy_json =
+        \\{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+        \\{"name":"Gemini Models","buckets":[
+        \\{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.15,"reset_time":"2026-12-14T18:01:29Z"},
+        \\{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.82,"reset_time":"2026-12-10T07:02:13Z"}]},
+        \\{"name":"Claude and GPT models","buckets":[
+        \\{"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.64,"reset_time":"2026-12-16T16:25:22Z"},
+        \\{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1}]}]}}}
+    ;
+    const agy = try antigravityUsage(arena, agy_json, "Google AI Ultra", 77);
+    try std.testing.expectEqualStrings(Status.ok, agy.status);
+    try std.testing.expectEqualStrings("Google AI Ultra", agy.plan.?);
+    try std.testing.expect(agy.message == null);
+    try std.testing.expectEqual(@as(usize, 4), agy.windows.len);
+    try std.testing.expectEqualStrings("gemini-weekly", agy.windows[0].id);
+    try std.testing.expectEqualStrings("Weekly · Gemini Models", agy.windows[0].label);
+    try std.testing.expectEqual(@as(f64, 85.0), agy.windows[0].used_percent.?);
+    try std.testing.expectEqual(@as(i64, 1797271289000), agy.windows[0].resets_at_ms.?);
+    try std.testing.expectEqual(@as(i64, MINUTES_PER_WEEK), agy.windows[0].window_minutes.?);
+    try std.testing.expectEqualStrings("5-hour · Gemini Models", agy.windows[1].label);
+    try std.testing.expectEqual(@as(f64, 18.0), agy.windows[1].used_percent.?);
+    try std.testing.expectEqual(@as(f64, 0.0), agy.windows[3].used_percent.?);
+    try std.testing.expect(agy.windows[3].resets_at_ms == null);
+
+    // Fallback for older agy without `usage --json`: tier-only still works.
+    const legacy_agy = try antigravityUsage(arena, null, "Google AI Pro", 88);
+    try std.testing.expectEqualStrings(Status.ok, legacy_agy.status);
+    try std.testing.expectEqualStrings("Google AI Pro", legacy_agy.plan.?);
+    try std.testing.expectEqual(@as(usize, 0), legacy_agy.windows.len);
+    try std.testing.expect(legacy_agy.message != null);
+
+    // Grok plan tier from authenticate response.
+    const gk = try grokUsage(arena, "SuperGrok", 99);
+    try std.testing.expectEqualStrings("grok", gk.provider);
+    try std.testing.expectEqualStrings("Grok Build", gk.label);
+    try std.testing.expectEqualStrings(Status.ok, gk.status);
+    try std.testing.expectEqualStrings("SuperGrok", gk.plan.?);
+
+    const gk_none = try grokUsage(arena, null, 99);
+    try std.testing.expectEqualStrings(Status.not_supported, gk_none.status);
 }
 
 /// Comptime replacement for the `**` string repetition removed in Zig 0.17.

@@ -265,17 +265,43 @@ fn productionRead(arena: std.mem.Allocator, provider: Provider, now_ms: i64) any
         .antigravity => {
             var client = try send_runner.connectProvider(client_allocator, .antigravity, "", false);
             defer client.deinit();
-            const tier = client.antigravity.readTierAlloc(arena) catch |err| switch (err) {
+            const usage_json = client.antigravity.readUsageJsonAlloc(arena) catch |err| switch (err) {
                 error.AntigravitySignedOut => return .{
+                    .provider = "antigravity",
+                    .label = usage.providerLabel(.antigravity),
+                    .status = usage.Status.not_signed_in,
+                    .message = "Sign in to Antigravity to see your plan and limits.",
+                    .fetched_at_ms = now_ms,
+                },
+                error.FileNotFound => return err,
+                else => null,
+            };
+            const tier = client.antigravity.readTierAlloc(arena) catch |err| switch (err) {
+                error.AntigravitySignedOut => if (usage_json != null) null else return .{
                     .provider = "antigravity",
                     .label = usage.providerLabel(.antigravity),
                     .status = usage.Status.not_signed_in,
                     .message = "Sign in to Antigravity to see your plan.",
                     .fetched_at_ms = now_ms,
                 },
+                else => if (usage_json != null) null else return err,
+            };
+            return usage.antigravityUsage(arena, usage_json, tier, now_ms);
+        },
+        .grok => {
+            var client = try send_runner.connectProvider(client_allocator, .grok, "", false);
+            defer client.deinit();
+            const tier = client.grok.readPlanTierAlloc(arena) catch |err| switch (err) {
+                error.GrokSignedOut => return .{
+                    .provider = "grok",
+                    .label = usage.providerLabel(.grok),
+                    .status = usage.Status.not_signed_in,
+                    .message = "Sign in to Grok Build (`grok login`) to see your plan.",
+                    .fetched_at_ms = now_ms,
+                },
                 else => return err,
             };
-            return usage.antigravityUsage(arena, tier, now_ms);
+            return usage.grokUsage(arena, tier, now_ms);
         },
         .fx => {
             var client = try send_runner.connectProvider(client_allocator, .fx, "", false);

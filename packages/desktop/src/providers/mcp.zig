@@ -479,6 +479,64 @@ fn removeCodexBlockAlloc(allocator: std.mem.Allocator, content: []const u8) ![]u
     return writer.toOwnedSlice();
 }
 
+fn isGrokVerdeHeaderLine(trimmed: []const u8) bool {
+    if (std.mem.eql(u8, trimmed, "[mcp_servers.verde]")) return true;
+    return std.mem.startsWith(u8, trimmed, "[mcp_servers.verde.") and std.mem.endsWith(u8, trimmed, "]");
+}
+
+/// Grok CLI reserializes `~/.grok/config.toml` through a TOML writer whenever
+/// UI or marketplace settings change, which strips Verde's `# >>>` comments
+/// and expands inline `headers = { ... }` into `[mcp_servers.verde.headers]`.
+/// Recognize Verde's `X-Verde-MCP-Managed = "1"` marker inside those sections
+/// so `isInstalled`, refresh, and uninstall survive Grok config rewrites.
+fn hasManagedGrokVerdeSection(content: []const u8) bool {
+    var in_verde = false;
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        if (line[0] == '[') {
+            in_verde = isGrokVerdeHeaderLine(line);
+            continue;
+        }
+        if (!in_verde) continue;
+        if (std.mem.indexOf(u8, line, MANAGED_HEADER_KEY)) |pos| {
+            const after = std.mem.trimStart(u8, line[pos + MANAGED_HEADER_KEY.len ..], " \t\"'");
+            if (std.mem.startsWith(u8, after, "=")) {
+                const rhs = std.mem.trimStart(u8, after[1..], " \t");
+                if (std.mem.startsWith(u8, rhs, "\"1\"") or std.mem.startsWith(u8, rhs, "'1'")) return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn removeManagedGrokSectionsAlloc(allocator: std.mem.Allocator, content: []const u8) ![]u8 {
+    const without_block = try removeCodexBlockAlloc(allocator, content);
+    if (!hasManagedGrokVerdeSection(without_block)) return without_block;
+    defer allocator.free(without_block);
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    var skipping = false;
+    var index: usize = 0;
+    while (index < without_block.len) {
+        const nl = std.mem.indexOfScalarPos(u8, without_block, index, '\n');
+        const line_end = if (nl) |pos| pos + 1 else without_block.len;
+        const slice = without_block[index..line_end];
+        const trimmed = std.mem.trim(u8, slice, " \t\r\n");
+        if (trimmed.len > 0 and trimmed[0] == '[') {
+            skipping = isGrokVerdeHeaderLine(trimmed);
+        }
+        if (!skipping) try out.writer.writeAll(slice);
+        index = line_end;
+    }
+    const trimmed_start = std.mem.trimStart(u8, out.written(), "\r\n");
+    const owned = try allocator.dupe(u8, trimmed_start);
+    out.deinit();
+    return owned;
+}
+
 fn inspectGrokAtHome(allocator: std.mem.Allocator, home: []const u8) RegistrationStatus {
     const path = configPathAlloc(allocator, home, ".grok/config.toml") catch return .not_installed;
     defer allocator.free(path);
@@ -487,7 +545,11 @@ fn inspectGrokAtHome(allocator: std.mem.Allocator, home: []const u8) Registratio
     const content = readFileIfPresent(allocator, threaded.io(), path) catch return .conflict;
     defer if (content) |bytes| allocator.free(bytes);
     const bytes = content orelse return .not_installed;
-    if (std.mem.indexOf(u8, bytes, GROK_BLOCK_BEGIN) != null and std.mem.indexOf(u8, bytes, GROK_BLOCK_END) != null) return .installed;
+    if ((std.mem.indexOf(u8, bytes, GROK_BLOCK_BEGIN) != null and std.mem.indexOf(u8, bytes, GROK_BLOCK_END) != null) or
+        hasManagedGrokVerdeSection(bytes))
+    {
+        return .installed;
+    }
     if (std.mem.indexOf(u8, bytes, "[mcp_servers.verde]") != null) return .conflict;
     return .not_installed;
 }
@@ -501,10 +563,13 @@ fn installGrokAtHome(allocator: std.mem.Allocator, home: []const u8, endpoint: *
     const existing = try readFileIfPresent(allocator, io, path);
     defer if (existing) |bytes| allocator.free(bytes);
     const content = existing orelse "";
-    if (std.mem.indexOf(u8, content, "[mcp_servers.verde]") != null and std.mem.indexOf(u8, content, GROK_BLOCK_BEGIN) == null) {
+    if (std.mem.indexOf(u8, content, "[mcp_servers.verde]") != null and
+        std.mem.indexOf(u8, content, GROK_BLOCK_BEGIN) == null and
+        !hasManagedGrokVerdeSection(content))
+    {
         return error.ProviderMcpConflict;
     }
-    const without_block = try removeCodexBlockAlloc(allocator, content);
+    const without_block = try removeManagedGrokSectionsAlloc(allocator, content);
     defer allocator.free(without_block);
     const url = try endpoint.urlAlloc(allocator);
     defer allocator.free(url);
@@ -532,7 +597,7 @@ fn removeGrokAtHome(allocator: std.mem.Allocator, home: []const u8) !void {
     const io = threaded.io();
     const existing = try readFileIfPresent(allocator, io, path) orelse return;
     defer allocator.free(existing);
-    const updated = try removeCodexBlockAlloc(allocator, existing);
+    const updated = try removeManagedGrokSectionsAlloc(allocator, existing);
     defer allocator.free(updated);
     if (updated.len != existing.len) try writeOrDeleteConfig(allocator, io, home, path, updated);
 }
@@ -955,4 +1020,64 @@ test "disabling MCP deletes configs and directories that enabling created" {
     // The shared parent (`.config`) and the home directory itself stay.
     try std.Io.Dir.cwd().access(io, std.fs.path.dirname(std.fs.path.dirname(amp_path).?).?, .{});
     try std.Io.Dir.cwd().access(io, home, .{});
+}
+
+test "Grok MCP survives comment-stripping TOML rewrites while keeping user conflicts" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer std.testing.allocator.free(home);
+    const path = try configPathAlloc(std.testing.allocator, home, ".grok/config.toml");
+    defer std.testing.allocator.free(path);
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    try ensureParentDir(io, path);
+
+    // Exact format Grok CLI produces after rewriting config.toml: no comments,
+    // expanded `[mcp_servers.verde.headers]` table with X-Verde-MCP-Managed = "1".
+    const rewritten =
+        \\[mcp_servers.verde]
+        \\url = "http://127.0.0.1:47371/mcp"
+        \\enabled = true
+        \\
+        \\[mcp_servers.verde.headers]
+        \\Authorization = "Bearer oldtoken"
+        \\X-Verde-MCP-Client = "grok"
+        \\X-Verde-MCP-Managed = "1"
+        \\
+        \\[ui]
+        \\compact_mode = false
+        \\
+    ;
+    try writeFileAtomic(std.testing.allocator, io, path, rewritten);
+    try std.testing.expectEqual(RegistrationStatus.installed, inspectGrokAtHome(std.testing.allocator, home));
+
+    // Refreshing replaces the comment-stripped sections without conflict and keeps [ui].
+    const next_endpoint = testEndpoint(47_372);
+    try installGrokAtHome(std.testing.allocator, home, &next_endpoint);
+    const refreshed = (try readFileIfPresent(std.testing.allocator, io, path)).?;
+    defer std.testing.allocator.free(refreshed);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, refreshed, "[mcp_servers.verde]"));
+    try std.testing.expect(std.mem.indexOf(u8, refreshed, "http://127.0.0.1:47372/mcp") != null);
+    try std.testing.expect(std.mem.indexOf(u8, refreshed, "[ui]\ncompact_mode = false") != null);
+
+    // Uninstalling a comment-stripped managed entry removes it and preserves [ui].
+    try writeFileAtomic(std.testing.allocator, io, path, rewritten);
+    try removeGrokAtHome(std.testing.allocator, home);
+    const removed = (try readFileIfPresent(std.testing.allocator, io, path)).?;
+    defer std.testing.allocator.free(removed);
+    try std.testing.expect(std.mem.indexOf(u8, removed, "[mcp_servers.verde]") == null);
+    try std.testing.expect(std.mem.indexOf(u8, removed, "[ui]\ncompact_mode = false") != null);
+    try std.testing.expectEqual(RegistrationStatus.not_installed, inspectGrokAtHome(std.testing.allocator, home));
+
+    // A user-owned [mcp_servers.verde] without X-Verde-MCP-Managed stays a conflict.
+    const user_owned =
+        \\[mcp_servers.verde]
+        \\url = "http://127.0.0.1:9999/mcp"
+        \\
+    ;
+    try writeFileAtomic(std.testing.allocator, io, path, user_owned);
+    try std.testing.expectEqual(RegistrationStatus.conflict, inspectGrokAtHome(std.testing.allocator, home));
+    try std.testing.expectError(error.ProviderMcpConflict, installGrokAtHome(std.testing.allocator, home, &next_endpoint));
 }

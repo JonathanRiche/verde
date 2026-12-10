@@ -372,6 +372,9 @@ pub const Capabilities = struct {
     /// `sessionCapabilities.close`: agent accepts `session/close` to release
     /// in-memory session resources without deleting persisted history.
     close_session: bool = false,
+    /// `sessionCapabilities.fork`: agent accepts `session/fork` to branch an
+    /// existing session into a new active session without replaying history.
+    fork_session: bool = false,
     /// `sessionCapabilities.additionalDirectories`: agent accepts
     /// `additionalDirectories` in `session/new`, `session/load`, and `session/resume`.
     additional_directories: bool = false,
@@ -589,6 +592,7 @@ pub fn handleSendPromptLine(
             // "refused" (older agents); fail the turn instead of committing
             // any diagnostic text as an ordinary reply.
             if (getObjectField(parsed.value, "result")) |result| {
+                emitInputTokensFromPromptResult(result, request);
                 if (getOptionalObjectString(result, "stopReason")) |stop_reason| {
                     if (std.mem.eql(u8, stop_reason, "refused") or std.mem.eql(u8, stop_reason, "refusal")) {
                         provider_diagnostics.logError(
@@ -965,6 +969,26 @@ pub fn makeSessionCloseRequestAlloc(allocator: std.mem.Allocator, id: i64, sessi
     return writer.toOwnedSlice();
 }
 
+/// Standard ACP `session/fork` to branch an existing conversation into a new
+/// active session without replaying inherited history.
+pub fn makeSessionForkRequestAlloc(
+    allocator: std.mem.Allocator,
+    id: i64,
+    session_id: []const u8,
+    cwd: []const u8,
+) ![]u8 {
+    var writer: std.Io.Writer.Allocating = .init(allocator);
+    errdefer writer.deinit();
+    var stringify: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
+    try stringify.write(.{
+        .jsonrpc = "2.0",
+        .id = id,
+        .method = "session/fork",
+        .params = .{ .sessionId = session_id, .cwd = cwd },
+    });
+    return writer.toOwnedSlice();
+}
+
 /// Standard ACP `authenticate` with one of the agent's advertised `authMethods`.
 pub fn makeAuthenticateRequestAlloc(allocator: std.mem.Allocator, id: i64, method_id: []const u8) ![]u8 {
     var writer: std.Io.Writer.Allocating = .init(allocator);
@@ -1074,6 +1098,7 @@ pub fn parseCapabilities(value: std.json.Value) Capabilities {
         .list_sessions = if (sessions) |s| sessionCapabilityPresent(s, "list") else false,
         .resume_session = if (sessions) |s| sessionCapabilityPresent(s, "resume") else false,
         .close_session = if (sessions) |s| sessionCapabilityPresent(s, "close") else false,
+        .fork_session = if (sessions) |s| sessionCapabilityPresent(s, "fork") else false,
         .additional_directories = if (sessions) |s| sessionCapabilityPresent(s, "additionalDirectories") else false,
         .session_system_prompt = if (sessions) |s| sessionCapabilityPresent(s, "systemPrompt") else false,
         .logout = if (auth) |a| sessionCapabilityPresent(a, "logout") else false,
@@ -1258,8 +1283,12 @@ fn handleLiveSessionUpdate(
         return;
     }
     // ACP agents stream `usage_update` on ordinary turns; do not inject an
-    // unsolicited "Usage" card into the transcript after every reply.
-    if (std.mem.eql(u8, kind, "usage_update")) return;
+    // unsolicited "Usage" card into the transcript, but forward context size
+    // so companions can detect compaction across turns.
+    if (std.mem.eql(u8, kind, "usage_update")) {
+        emitInputTokensFromUsageUpdate(update, request);
+        return;
+    }
     if (std.mem.eql(u8, kind, "current_mode_update")) {
         // Agents switch modes themselves (Cursor enters Plan from its
         // create_plan flow); say so in the transcript.
@@ -1290,6 +1319,30 @@ fn handleLiveSessionUpdate(
             emitDiffUpdate(allocator, update, event.output, request.stream_context, on_stream_event);
         }
     }
+}
+
+fn emitInputTokensFromUsageUpdate(update: std.json.Value, request: provider_types.SendPromptRequest) void {
+    const on_input_tokens = request.on_input_tokens orelse return;
+    const tokens = getOptionalObjectInteger(update, "inputTokens") orelse
+        getOptionalObjectInteger(update, "used") orelse return;
+    if (tokens > 0) on_input_tokens(request.stream_context, tokens);
+}
+
+fn emitInputTokensFromPromptResult(result: std.json.Value, request: provider_types.SendPromptRequest) void {
+    const on_input_tokens = request.on_input_tokens orelse return;
+    const tokens: ?i64 = blk: {
+        if (getObjectField(result, "usage")) |usage| {
+            if (getOptionalObjectInteger(usage, "inputTokens")) |v| if (v > 0) break :blk v;
+        }
+        if (getObjectField(result, "_meta")) |meta| {
+            if (getOptionalObjectInteger(meta, "inputTokens")) |v| if (v > 0) break :blk v;
+            if (getObjectField(meta, "usage")) |usage| {
+                if (getOptionalObjectInteger(usage, "inputTokens")) |v| if (v > 0) break :blk v;
+            }
+        }
+        break :blk null;
+    };
+    if (tokens) |value| on_input_tokens(request.stream_context, value);
 }
 
 /// ACP v1 Session Notice: shown to the user as a system message event rather
@@ -3388,4 +3441,61 @@ test "ACP v1 stop reasons, notices, recovery, fx toolCall meta, systemPrompt, an
     const bad_resp = try elicitationResponseAlloc(allocator, TEST_HARNESS, .{ .integer = 51 }, bad_url.value, req);
     defer allocator.free(bad_resp);
     try std.testing.expect(std.mem.indexOf(u8, bad_resp, "\"action\":\"decline\"") != null);
+}
+
+test "ACP parses fork capability, builds session/fork, and reports inputTokens" {
+    const allocator = std.testing.allocator;
+    var init_parsed = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"sessionCapabilities":{"resume":{},"close":{},"fork":{}}}}}
+    , .{});
+    defer init_parsed.deinit();
+    const caps = parseCapabilities(init_parsed.value);
+    try std.testing.expect(caps.fork_session);
+
+    const fork_req = try makeSessionForkRequestAlloc(allocator, 2, "sess-1", "/tmp/work");
+    defer allocator.free(fork_req);
+    try std.testing.expect(std.mem.indexOf(u8, fork_req, "\"method\":\"session/fork\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fork_req, "\"sessionId\":\"sess-1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fork_req, "\"cwd\":\"/tmp/work\"") != null);
+
+    const Capture = struct {
+        tokens: [4]i64 = @splat(0),
+        len: usize = 0,
+        fn onTokens(ctx: ?*anyopaque, count: i64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.len < self.tokens.len) {
+                self.tokens[self.len] = count;
+                self.len += 1;
+            }
+        }
+    };
+    var capture: Capture = .{};
+    var state: SendPromptState = .{ .prompt_submitted = true };
+    defer state.deinit(allocator);
+    const req = provider_types.SendPromptRequest{
+        .prompt = "hi",
+        .stream_context = &capture,
+        .on_input_tokens = Capture.onTokens,
+    };
+
+    // Zero used is ignored; positive used from agy usage_update is reported.
+    _ = try handleSendPromptLine(allocator, TEST_HARNESS,
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":0,"size":1048576}}}
+    , req, &state, null);
+    _ = try handleSendPromptLine(allocator, TEST_HARNESS,
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":11674,"size":1048576}}}
+    , req, &state, null);
+    // agy session/prompt result.usage.inputTokens
+    _ = try handleSendPromptLine(allocator, TEST_HARNESS,
+        \\{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"inputTokens":11650,"outputTokens":24}}}
+    , req, &state, null);
+    // grok session/prompt result._meta.inputTokens
+    _ = try handleSendPromptLine(allocator, TEST_HARNESS,
+        \\{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","_meta":{"inputTokens":19244}}}
+    , req, &state, null);
+
+    try std.testing.expectEqual(@as(usize, 3), capture.len);
+    try std.testing.expectEqual(@as(i64, 11674), capture.tokens[0]);
+    try std.testing.expectEqual(@as(i64, 11650), capture.tokens[1]);
+    try std.testing.expectEqual(@as(i64, 19244), capture.tokens[2]);
 }
