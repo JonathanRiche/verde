@@ -100,4 +100,3 @@ jobs:
           releaseFiles: packages/mobile_android/app/build/outputs/bundle/release/app-release.aab
           track: internal
           status: completed
-          changesNotSentForReview: true
