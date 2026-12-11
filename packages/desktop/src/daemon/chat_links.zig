@@ -586,3 +586,51 @@ test "a new delegation from the same parent supersedes a held task silently" {
     defer count.deinit();
     try std.testing.expectEqual(@as(i64, 1), count.int(0));
 }
+
+test "a worker that ends blocked does not keep its orchestrator's task open" {
+    const allocator = std.testing.allocator;
+    var conn = try zqlite.open(":memory:", zqlite.OpenFlags.Create | zqlite.OpenFlags.EXResCode);
+    defer conn.close();
+    try conn.execNoArgs(@import("../db/chat_links_schema.zig").SCHEMA_SQL);
+    try initialize(conn);
+    // Live shape: an orchestrator dispatches five workers and yields.
+    try conn.execNoArgs("insert into chat_links(link_id,workspace_id,parent_thread_id,local_thread_id) values('l-orch','w','companion','orch')");
+    try createTask(conn, "orch-task", "w", "orch", "mcp", 1);
+    try setOrigin(conn, "orch-task", "companion");
+    const workers = [_][]const u8{ "w1", "w2", "w3", "w4", "w5" };
+    for (workers, 0..) |worker, index| {
+        const link_sql = try std.fmt.allocPrint(allocator, "insert into chat_links(link_id,workspace_id,parent_thread_id,local_thread_id) values('l-{s}','w','orch','{s}')", .{ worker, worker });
+        defer allocator.free(link_sql);
+        try conn.exec(link_sql, .{});
+        const task = try std.fmt.allocPrint(allocator, "{s}-task", .{worker});
+        defer allocator.free(task);
+        try createTask(conn, task, "w", worker, "mcp", @intCast(2 + index));
+    }
+    try std.testing.expectEqual(@as(usize, 5), try activeChildCount(conn, "w", "orch", null));
+    try holdTask(conn, "orch-task", "Dispatched five workers.", "{}", 10);
+    // One worker reports a blocker mid-turn, then its turn ends blocked.
+    try updateTask(conn, "w5-task", "blocked", "needs a login", null, null, 11);
+    // Its undelivered notice is pending work for the orchestrator too.
+    try std.testing.expectEqual(@as(usize, 6), try activeChildCount(conn, "w", "orch", null));
+    try conn.execNoArgs("update chat_deliveries set delivered=1");
+    try std.testing.expectEqual(@as(usize, 5), try activeChildCount(conn, "w", "orch", null));
+    try updateTask(conn, "w5-task", "blocked", "needs a login", null, "{}", 12);
+    try conn.execNoArgs("update chat_deliveries set delivered=1");
+    try std.testing.expectEqual(@as(usize, 4), try activeChildCount(conn, "w", "orch", null));
+    for (workers[0..4]) |worker| {
+        const task = try std.fmt.allocPrint(allocator, "{s}-task", .{worker});
+        defer allocator.free(task);
+        try updateTask(conn, task, "completed", "done", null, "{}", 20);
+    }
+    try conn.execNoArgs("update chat_deliveries set delivered=1");
+    // Nothing reached the companion until the crew settled.
+    var quiet = (try conn.row("select count(*) from chat_deliveries where link_id='l-orch'", .{})).?;
+    try std.testing.expectEqual(@as(i64, 0), quiet.int(0));
+    quiet.deinit();
+    try std.testing.expectEqual(@as(usize, 0), try activeChildCount(conn, "w", "orch", null));
+    try std.testing.expectEqual(@as(usize, 1), try settleHeldTasks(conn, allocator, "w", "orch", "completed", "Four done, one needs a login.", null, 30));
+    var done = (try conn.row("select status,summary from chat_deliveries where link_id='l-orch'", .{})).?;
+    defer done.deinit();
+    try std.testing.expectEqualStrings("completed", done.text(0));
+    try std.testing.expectEqualStrings("Four done, one needs a login.", done.text(1));
+}
