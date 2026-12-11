@@ -29024,7 +29024,7 @@ fn providerTurnPromptAlloc(daemon: *Daemon, allocator: std.mem.Allocator, turn: 
     else
         turn.request.provider_thread_id == null or turn.request.provider_thread_id.?.len == 0;
     if (full_orchestration) {
-        return std.fmt.allocPrint(allocator, "{s}\n\n<verde_orchestration>\nYour Verde workspace_id is {s}; this chat's thread id is {s}; your current turn_id is {s}. When you delegate with open_chat or send_chat_message, pass this chat's thread id as parent_thread_id so the child links back here. Verde delivers child completion and input-needed status automatically; no timed wait loop is necessary. Wait on your own subagents and commands through their background completion notices, never a foreground polling or sleep loop. When the user sends a message mid-turn, answer it in visible text before your next tool call. Once you no longer need a child's updates, call clear_linked_chats with its link_id to unlink it. If blocked on a missing decision or dependency, call report_chat_blocked with your turn_id and the precise reason, then yield. When you point the user to a file, place user-facing reports or screenshots inside the workspace (never in private scratch folders outside the workspace) and write its full absolute path in backticks, one per file (never a bare file name under a folder heading), so it opens from Verde's desktop and mobile apps.\n</verde_orchestration>", .{ user_prompt, turn.workspace_id, turn.local_thread_id, turn.turn_id }) catch null;
+        return std.fmt.allocPrint(allocator, "{s}\n\n<verde_orchestration>\nYour Verde workspace_id is {s}; this chat's thread id is {s}; your current turn_id is {s}. When you delegate with open_chat or send_chat_message, pass this chat's thread id as parent_thread_id so the child links back here. Verde delivers child completion and input-needed status automatically; no timed wait loop is necessary. Wait on your own subagents and commands through their background completion notices, never a foreground polling or sleep loop. When the user sends a message mid-turn, answer it in visible text before your next tool call. Once you no longer need a child's updates, call clear_linked_chats with its link_id to unlink it. For a structured choice or short form, call ask_user with this thread_id and turn_id. It records the decision and waits for the answer. Never also call record_decision for the same form. For other blockers, call report_chat_blocked with your turn_id and the precise reason, then yield. When you point the user to a file, place user-facing reports or screenshots inside the workspace (never in private scratch folders outside the workspace) and write its full absolute path in backticks, one per file (never a bare file name under a folder heading), so it opens from Verde's desktop and mobile apps.\n</verde_orchestration>", .{ user_prompt, turn.workspace_id, turn.local_thread_id, turn.turn_id }) catch null;
     }
     return std.fmt.allocPrint(allocator, "{s}\n\n<verde_orchestration>\nworkspace_id={s}; thread_id={s}; turn_id={s} (earlier Verde orchestration rules still apply).\n</verde_orchestration>", .{ user_prompt, turn.workspace_id, turn.local_thread_id, turn.turn_id }) catch null;
 }
@@ -30702,7 +30702,7 @@ fn delegatedPromptAlloc(allocator: std.mem.Allocator, prompt: []const u8, parent
             "Your final reply is delivered to that agent automatically and is often relayed to the human. " ++
             "Open it with one or two plain-language sentences a human could read on their own: the outcome, and anything the human must do. " ++
             "Then give the agent details: decisions, changed paths, verification, and open risks. " ++
-            "If you need a decision only the human can make, or you are blocked, call report_chat_blocked with your turn_id instead of asking in prose. " ++
+            "For a structured decision use ask_user, which routes crew questions to the owning companion first. For other blockers call report_chat_blocked with your turn_id instead of asking in prose. " ++
             "If you delegate to linked chats and yield, the parent keeps waiting: your wrap-up once they all finish is what it receives. For news it needs sooner, call report_chat_milestone; skip routine progress. " ++
             "Other messages in this chat, apart from bracketed [Verde ...] system notices, come from the human user and take precedence over the parent's instructions.",
         .{ sender, fenced, sender },
@@ -36088,6 +36088,7 @@ test "delegated prompts are wrapped for the provider and fence the closing tag" 
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, wrapped, "</verde_parent_message>"));
     try std.testing.expect(std.mem.indexOf(u8, wrapped, "not typed by the human user") != null);
 
+    try std.testing.expect(std.mem.indexOf(u8, wrapped, "ask_user") != null);
     const unknown = try delegatedPromptAlloc(a, "hi", null);
     defer a.free(unknown);
     try std.testing.expect(std.mem.startsWith(u8, unknown, "<verde_parent_message from_thread=\"unknown\">"));

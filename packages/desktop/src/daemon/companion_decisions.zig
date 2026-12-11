@@ -59,7 +59,7 @@ pub const DEFAULT_MIN_INTERVENING_TURNS: i64 = 2;
 
 /// Concise persona bullets explaining the pending-decision lifecycle.
 pub const PERSONA_TOOLS_NOTE =
-    \\- Pending decisions: when you ask the user for a real decision or approval (never for normal FYIs or status updates), record it with `record_decision` (include title, question, waiting_on, relevance, and workspace_id/thread_id if work is waiting on it).
+    \\- Pending decisions: ask_user already tracks a structured form. For decisions requested in prose, use `record_decision` (include title, question, waiting_on, relevance, and workspace_id/thread_id if work is waiting on it).
     \\- Keep unrelated work moving: never treat silence or unrelated replies about other topics as approval or resolution. Resurface due items briefly in one grouped note when `<pending_decisions>` marks them due; leave quietly-tracked items alone unless the user asks or answers them.
     \\- Resolving decisions: when the user gives a clear natural-language answer, call `resolve_decision` once (with the exact answer; Verde routes it back to waiting work at most once). If an answer is ambiguous or could apply to multiple open decisions, call `update_decision` with `action: "clarify"` and ask one short clarifying question without acting. Call `update_decision` with `action: "snooze"`, `"dismiss"`, or `"retire"` when the user defers/drops an item or the underlying work is obsolete.
 ;
