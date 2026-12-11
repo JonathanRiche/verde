@@ -204,6 +204,7 @@ final class TranscriptModel: DiffRenderSource {
     @ObservationIgnored private(set) var approvals: ApprovalController!
     /// Card disclosure state; survives lazy cell reuse.
     let disclosure = DisclosureStore()
+    let questions = QuestionFeed()
     @ObservationIgnored lazy var input = ComposerModel(chat: self)
 
     @ObservationIgnored let browse: BrowseModel
@@ -428,6 +429,7 @@ final class TranscriptModel: DiffRenderSource {
         if focusError != nil { focusError = nil }
         if fatal { fatal = false }
         approvals.reset()
+        questions.reset()
         // A missing session surfaces through `BrowseState.fatal`.
         guard let session else { return }
         if let existingHost = session.host {

@@ -1,0 +1,119 @@
+import Foundation
+
+struct UserQuestionCard: Decodable, Identifiable, Equatable {
+    struct Prompt: Decodable, Identifiable, Equatable {
+        struct Option: Decodable, Identifiable, Equatable {
+            let id: String
+            let label: String
+            let description: String?
+            let recommended: Bool?
+        }
+
+        let id: String
+        let question: String
+        let kind: String
+        let options: [Option]
+        let allow_other: Bool?
+        let `default`: [String]?
+
+        var multiple: Bool { kind == "multi" }
+        var initialSelection: [String] {
+            let ids = options.map(\.id).filter { self.default?.contains($0) == true }
+            return multiple ? ids : Array(ids.prefix(1))
+        }
+    }
+
+    struct Answer: Codable, Equatable {
+        let id: String
+        let selected: [String]?
+        var other: String?
+        var text: String?
+    }
+
+    let id: String
+    let thread_id: String
+    let workspace_id: String
+    let turn_id: String
+    let title: String
+    let status: String
+    let questions: [Prompt]
+    let answers: [Answer]?
+
+    var open: Bool { status == "open" }
+
+    func summary(for prompt: Prompt) -> String {
+        guard let answer = answers?.first(where: { $0.id == prompt.id }) else { return "Closed" }
+        let labels = (answer.selected ?? []).map { id in prompt.options.first { $0.id == id }?.label ?? id }
+        return (labels + [answer.other, answer.text].compactMap { $0 }).joined(separator: ", ")
+    }
+}
+
+/// Only explicit defaults start selected. A recommendation is a hint, never consent.
+struct QuestionDraft {
+    struct Field {
+        var selected: [String]
+        var other = false
+        var text = ""
+
+        mutating func choose(_ option: String, multiple: Bool) {
+            if multiple {
+                if selected.contains(option) { selected.removeAll { $0 == option } }
+                else { selected.append(option) }
+            } else {
+                selected = [option]
+                other = false
+            }
+        }
+
+        mutating func chooseOther(multiple: Bool) {
+            if !multiple { selected = [] }
+            other.toggle()
+        }
+
+        func answer(_ prompt: UserQuestionCard.Prompt) -> UserQuestionCard.Answer? {
+            let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if (prompt.kind == "text" || other) && value.utf8.count > 1600 { return nil }
+            if prompt.kind == "text" {
+                return value.isEmpty ? nil : .init(id: prompt.id, selected: [], text: value)
+            }
+            guard ["single", "multi", "yes_no"].contains(prompt.kind),
+                  !other || (prompt.allow_other == true && !value.isEmpty),
+                  !selected.isEmpty || other,
+                  prompt.multiple || selected.count + (other ? 1 : 0) == 1,
+                  selected.allSatisfy({ id in prompt.options.contains { $0.id == id } }) else { return nil }
+            return .init(id: prompt.id, selected: selected, other: other ? value : nil)
+        }
+    }
+
+    var fields: [String: Field] = [:]
+
+    init(_ card: UserQuestionCard) {
+        for prompt in card.questions { fields[prompt.id] = Field(selected: prompt.initialSelection) }
+    }
+
+    func answers(for card: UserQuestionCard) -> [UserQuestionCard.Answer]? {
+        guard card.open, !card.questions.isEmpty else { return nil }
+        let result = card.questions.compactMap { fields[$0.id]?.answer($0) }
+        return result.count == card.questions.count ? result : nil
+    }
+}
+
+/// A notification can name a choice, but only a fresh matching form can authorize it.
+struct QuickAnswer: Equatable, Sendable {
+    let workspace: String
+    let thread: String
+    let turn: String
+    let cardID: String
+    let promptID: String
+    let optionID: String
+    let expires: ContinuousClock.Instant
+
+    func answer(for card: UserQuestionCard) -> UserQuestionCard.Answer? {
+        guard ContinuousClock.now < expires, card.open, card.id == cardID,
+              card.workspace_id == workspace, card.thread_id == thread, card.turn_id == turn,
+              card.questions.count == 1, let prompt = card.questions.first, prompt.id == promptID,
+              ["single", "yes_no"].contains(prompt.kind),
+              prompt.options.contains(where: { $0.id == optionID }) else { return nil }
+        return .init(id: prompt.id, selected: [optionID])
+    }
+}

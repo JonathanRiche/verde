@@ -215,7 +215,7 @@ struct TranscriptBody: View {
                     OfflineStrip(text: offline, retry: retryAll)
                 }
                 ZStack {
-                    if let placeholder = transcriptPlaceholder(state) {
+                    if model.questions.cards.isEmpty, let placeholder = transcriptPlaceholder(state) {
                         PlaceholderView(kind: placeholder, retry: retryAll)
                     } else {
                         TranscriptList(model: model, page: state.thread?.page, approval: state.thread?.approval, turn: state.turn,
@@ -237,6 +237,11 @@ struct TranscriptBody: View {
                 ChatComposer(model: model.input, availableHeight: geometry.size.height, availableWidth: geometry.size.width, compact: compactComposer)
                     // Lines up with the transcript's capped text (the card has 8 points of margin).
                     .frame(maxWidth: adaptive.tier.wide && compactComposer == nil ? transcriptTextWidth + 16 : .infinity)
+            }
+        }
+        .background {
+            if let session = browse.session {
+                QuestionWatcher(session: session, feed: model.questions, workspace: model.workspaceID, thread: model.threadID)
             }
         }
         .environment(\.openURL, OpenURLAction { url in
@@ -426,7 +431,7 @@ private struct TranscriptList: View {
 
     /// Changes whenever the bottom of the transcript grows (new row, streaming delta, turn state).
     private func tailKey(_ items: [TranscriptItem]) -> String {
-        transcriptTailKey(items)
+        transcriptTailKey(items) + model.questions.cards.map { "|" + $0.id + $0.status }.joined()
     }
 
     private var wantsLatest: Bool { !atBottom && !follow && !model.items.isEmpty }
@@ -490,11 +495,13 @@ private struct TranscriptList: View {
         let live: Set<String> = liveStatus == nil ? [] : liveToolItemIDs(items, turnActive: turn.map { activeTurn($0.status) } ?? false)
         ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
             if case .working(let running, let waiting) = item, let liveStatus {
-                CompanionLiveStatusRow(status: liveStatus, turn: running, waiting: waiting,
+                let question = model.questions.cards.first { $0.open && $0.turn_id == running.turn_id }
+                CompanionLiveStatusRow(status: liveStatus, turn: running, waiting: waiting || question != nil,
                                        details: items.filter { live.contains($0.id) }, model: model) {
-                    guard let proxy, let approval = items.first(where: { if case .approval = $0 { return true }; return false }) else { return }
+                    let approval = items.first(where: { if case .approval = $0 { return true }; return false })
+                    guard let proxy, let id = approval?.id ?? question.map({ "question:" + $0.id }) else { return }
                     withAnimation(reducedMotion || AppearanceSettings.shared.reducedMotion ? nil : .default) {
-                        proxy.scrollTo(approval.id, anchor: .center)
+                        proxy.scrollTo(id, anchor: .center)
                     }
                 }
                 .id(item.id)
@@ -517,6 +524,13 @@ private struct TranscriptList: View {
                 if let extra = extras.after(item, window?.from, window?.until, window != nil) {
                     extra.frame(maxWidth: .infinity, alignment: .leading).id("x:" + item.id)
                 }
+            }
+        }
+        if let session = model.browse.session {
+            ForEach(model.questions.cards) { card in
+                QuestionCardView(card: card, session: session, feed: model.questions)
+                    .frame(maxWidth: transcriptTextWidth).frame(maxWidth: .infinity)
+                    .id("question:" + card.id)
             }
         }
         // The background bar's room sits above the bottom marker, so "scroll to the bottom" leaves
@@ -570,7 +584,7 @@ private struct TranscriptList: View {
                     // Scrolling or tapping the transcript puts the keyboard away (I-KB); the tap is
                     // simultaneous, so rows, links and buttons still get it.
                     .scrollDismissesKeyboard(.interactively)
-                    .simultaneousGesture(TapGesture().onEnded { dismissKeyboard() })
+                    .simultaneousGesture(TapGesture().onEnded { dismissKeyboard() }, including: model.questions.cards.contains(where: \.open) ? .subviews : .all)
                     .scrollPosition(id: $position)
                     .modifier(BottomAnchor())
                     // Lazy rows start at estimated heights, so the initial bottom offset can land
@@ -901,7 +915,10 @@ private struct TranscriptRow: View {
             .background(VerdeTheme.panel, in: RoundedRectangle(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(VerdeTheme.border))
             .clipShape(RoundedRectangle(cornerRadius: 12))
-        case .working(let turn, let waiting): WorkingRow(turn: turn, waitingApproval: waiting)
+        case .working(let turn, let waiting):
+            if waiting || !model.questions.cards.contains(where: { $0.open && $0.turn_id == turn.turn_id }) {
+                WorkingRow(turn: turn, waitingApproval: waiting)
+            }
         case .approval(let approval): ApprovalCard(approval: approval, controller: model.approvals, disclosure: model.disclosure)
         case .background(let rows): BackgroundTaskCard(rows: rows, disclosure: model.disclosure)
         case .routine(let row): RoutineRow(row: row, model: model)
@@ -1489,7 +1506,7 @@ private struct CompanionLiveStatusRow: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("\(status.name) needs you")
-                    .accessibilityHint("Shows the approval.")
+                    .accessibilityHint("Shows the request.")
                 } else {
                     Text(live.label).font(VerdeTheme.ui(13)).foregroundStyle(VerdeTheme.accent)
                         .accessibilityLabel("\(status.name) is \(live.label.lowercased().replacingOccurrences(of: "…", with: ""))")

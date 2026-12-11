@@ -27,6 +27,7 @@ struct VerdeApp: App {
         hosts.onPushChange = { [weak push] id in push?.hostChanged(id) }
         AppDelegate.registry = push
         PushInbox.shared.forward = { [weak hosts] target in
+            if target.kind == "input_needed" { hosts?.session(target.hostID)?.questionRevision += 1 }
             guard let host = hosts?.session(target.hostID)?.host, let workspace = target.workspaceID,
                   let thread = target.threadID, let turn = target.turnID else { return }
             Task {
@@ -618,7 +619,11 @@ struct RootView: View {
         case .approve: ApprovalHandoff.put(host: target.hostID, workspace: workspace, thread: thread, .init(decision: .approve, turnID: target.turnID))
         case .deny: ApprovalHandoff.put(host: target.hostID, workspace: workspace, thread: thread, .init(decision: .deny, turnID: target.turnID))
         case .reply(let text): PromptHandoff.put(host: target.hostID, workspace: workspace, thread: thread, text: text)
-        case .open: break
+        case .answer(let answer):
+            let session = hosts.session(target.hostID)
+            session?.questionAction = answer
+            session?.questionRevision += 1
+        case .open, .question: break
         }
         let route = HostRoute(host: target.hostID, route: .thread(workspace: workspace, thread: thread))
         if path.last == route {

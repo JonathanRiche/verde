@@ -70,6 +70,7 @@ struct DeviceSlice {
     let state: BrowseState
     /// The device's companion chats, kept out of the list.
     var hidden: Set<String> = []
+    var questions: [UserQuestionCard] = []
 }
 
 /// How one device is doing, for its own slim status line. No status ever empties another device.
@@ -120,7 +121,8 @@ func deviceSlices(_ browse: BrowseModel) -> [DeviceSlice] {
     var result: [DeviceSlice] = []
     for (index, row) in browse.hosts.rows.enumerated() {
         let model = browse.pinned(row.saved.id)
-        result.append(DeviceSlice(id: row.saved.id, label: row.saved.label, index: index, state: model.state, hidden: model.companionThreads))
+        result.append(DeviceSlice(id: row.saved.id, label: row.saved.label, index: index, state: model.state, hidden: model.companionThreads,
+                                  questions: model.session?.questions.cards ?? []))
     }
     return result
 }
@@ -170,6 +172,7 @@ struct ChatListEntry: Identifiable {
     var startedAt: Int64? = nil
     /// The device is offline: the row is cached, dimmed and tagged.
     var offline = false
+    var questions: [UserQuestionCard] = []
     var id: ChatListID { ChatListID(host: host, workspace: thread.workspace_id, thread: thread.thread_id) }
     var route: HostRoute { HostRoute(host: host, route: .thread(workspace: thread.workspace_id, thread: thread.thread_id)) }
 }
@@ -243,10 +246,27 @@ func mergeChatList(_ slices: [DeviceSlice], filter: ChatListFilter, recentLimit:
             case .unread, .idle: out.recent.append(entry(thread))
             }
         }
+        // A question may arrive before its chat is in the catalog, or belong to a
+        // companion thread normally hidden here. Keep one row per host/workspace/chat.
+        let forms = slice.questions.filter { $0.open && (filter.workspace == nil || $0.workspace_id == filter.workspace?.workspace) }
+        let questionsByThread = Dictionary(grouping: forms, by: \.thread_id)
+        let asking = questionsByThread.keys
+        var shown: Set<String> = []
+        for card in forms where shown.insert(card.thread_id).inserted {
+            var thread = all.first { $0.workspace_id == card.workspace_id }?.threads.first { $0.thread_id == card.thread_id }
+                ?? ThreadSummary(workspace_id: card.workspace_id, thread_id: card.thread_id, title: card.title, provider: "",
+                                 model: nil, cwd: nil, open: true, archived: false, last_activity_at_ms: nil,
+                                 status: "blocked", history_bucket: "")
+            thread.state = AttentionChatState.needs_you.rawValue
+            thread.status = "blocked"
+            var row = entry(thread)
+            row.questions = questionsByThread[card.thread_id] ?? []
+            out.needs.append(row)
+        }
         if let scope = filter.workspace {
             guard let workspace = all.first(where: { $0.workspace_id == scope.workspace }) else { continue }
             let live = attentionStates(slice.state.attention, workspace: workspace.workspace_id)
-            for thread in workspaceThreads(workspace, hidden: slice.hidden) where listed(thread) {
+            for thread in workspaceThreads(workspace, hidden: slice.hidden) where listed(thread) && !asking.contains(thread.thread_id) {
                 var current = thread
                 if let state = live[thread.thread_id] { current.state = state.rawValue }
                 if current.archived { out.archived.append(entry(current)) } else { bucket(current) }
@@ -257,13 +277,13 @@ func mergeChatList(_ slices: [DeviceSlice], filter: ChatListFilter, recentLimit:
         } else {
             if slice.state.attention != nil {
                 let sections = homeSections(slice.state, limit: 500, hidden: slice.hidden)
-                out.needs += sections.needs.map { entry($0) }
-                out.running += sections.running.map { entry($0, running: true) }
-                out.recent += sections.recent.map { entry($0) }
+                out.needs += sections.needs.filter { !asking.contains($0.thread_id) }.map { entry($0) }
+                out.running += sections.running.filter { !asking.contains($0.thread_id) }.map { entry($0, running: true) }
+                out.recent += sections.recent.filter { !asking.contains($0.thread_id) }.map { entry($0) }
             } else {
                 // A cached projection has no attention set: the catalog's own chat states (C11).
                 for thread in all.filter(\.open).flatMap(\.threads)
-                    where !thread.archived && listed(thread) && !slice.hidden.contains(thread.thread_id) { bucket(thread) }
+                    where !thread.archived && listed(thread) && !asking.contains(thread.thread_id) && !slice.hidden.contains(thread.thread_id) { bucket(thread) }
             }
             for pane in panes where pane.kind == "terminal" && pane.terminal_id != nil && pane.can_stop {
                 out.terminals.append(terminal(pane))
@@ -273,6 +293,7 @@ func mergeChatList(_ slices: [DeviceSlice], filter: ChatListFilter, recentLimit:
     let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
     func keep(_ entry: ChatListEntry) -> Bool {
         needle.isEmpty || entry.thread.title.localizedCaseInsensitiveContains(needle)
+            || entry.questions.contains { $0.title.localizedCaseInsensitiveContains(needle) }
             || entry.workspaceLabel.localizedCaseInsensitiveContains(needle) || entry.deviceLabel.localizedCaseInsensitiveContains(needle)
     }
     out.needs = byRecency(out.needs.filter(keep))
@@ -436,6 +457,13 @@ struct ChatListView: View {
             newChatBar(current: current, slices: slices, paired: paired, multi: multi)
         }
         .background(VerdeTheme.background)
+        .background {
+            ForEach(visible, id: \.id) { slice in
+                if let session = browse.hosts.session(slice.id) {
+                    QuestionWatcher(session: session, feed: session.questions)
+                }
+            }
+        }
         .overlay(alignment: .top) { reconnectCapsule(visible) }
         .confirmationDialog(devicePurpose?.title ?? "", isPresented: Binding(get: { devicePurpose != nil }, set: { if !$0 { devicePurpose = nil } }),
                             titleVisibility: .visible, presenting: devicePurpose) { purpose in
@@ -770,7 +798,15 @@ struct ChatListView: View {
             }
             if !merged.needs.isEmpty {
                 TitledSection("Needs you") {
-                    ForEach(merged.needs) { row($0, showWorkspace: showWorkspace, showDevice: showDevice, now: now) }
+                    ForEach(merged.needs) { entry in
+                        row(entry, showWorkspace: showWorkspace, showDevice: showDevice, now: now)
+                        if let session = browse.hosts.session(entry.host) {
+                            ForEach(entry.questions) { card in
+                                QuestionCardView(card: card, session: session, feed: session.questions)
+                                    .buttonStyle(.borderless)
+                            }
+                        }
+                    }
                 }
             }
             if !merged.running.isEmpty || (!merged.terminals.isEmpty && current.workspace == nil) {
@@ -941,6 +977,7 @@ struct ChatListView: View {
 
     private func refresh(_ visible: [DeviceSlice]) async {
         let models = visible.map { browse.pinned($0.id) }
+        for model in models { model.session?.questionRevision += 1 }
         await withTaskGroup(of: Void.self) { group in
             for model in models { group.addTask { await model.refresh() } }
         }

@@ -338,7 +338,12 @@ final class HostsModel {
         if let state = session.row?.auth_state {
             // Local removal or a missing credential retires this host's warm-start cache.
             if Self.wiped.contains(state) {
-                if !cleared.contains(id) { cleared.insert(id); cache?.clear(id) }
+                if !cleared.contains(id) {
+                    cleared.insert(id)
+                    cache?.clear(id)
+                    session.questions.reset()
+                    session.questionAction = nil
+                }
             } else if state == "paired" {
                 cleared.remove(id)
                 if session.row?.phase == "ready" { schedulePeerReconcile() }

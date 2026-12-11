@@ -36,6 +36,13 @@ struct PushModel: Decodable, Equatable {
     var dedupe_key: String?
     /// The companion that sent it (core `PushNotification.companion`); its avatar becomes the sender picture.
     var companion: PushSender?
+    var question_id: String?
+    struct Choice: Decodable, Equatable {
+        let id: String
+        let option_id: String
+        let label: String
+    }
+    var quick_answers: [Choice]?
 }
 
 enum PushDecrypt {
@@ -63,6 +70,9 @@ enum PushCategory {
     static let approveAction = "verde.approve"
     static let denyAction = "verde.deny"
     static let replyAction = "verde.reply"
+    static let yesNo = "verde.question.yesNo"
+    static let answerActions = ["verde.answer.1", "verde.answer.2", "verde.answer.3"]
+    static func numbered(_ count: Int) -> String { "verde.question.\(count)" }
 
     /// The core lists the allowed actions; approvals win over reply.
     static func identifier(for actions: [String]) -> String {
@@ -80,6 +90,8 @@ enum PushUserInfo {
     static let workspace = "workspace_id"
     static let thread = "thread_id"
     static let turn = "turn_id"
+    static let question = "question_id"
+    static let prompt = "prompt_id"
     static let kind = "kind"
     static let deepLink = "deep_link"
     static let dedupe = "dedupe_key"
@@ -112,6 +124,26 @@ enum PushContentBuilder {
         route[PushUserInfo.thread] = model.thread_id
         route[PushUserInfo.turn] = model.turn_id
         route[PushUserInfo.dedupe] = model.dedupe_key
+        if model.kind == "input_needed", let card = model.question_id {
+            route[PushUserInfo.question] = card
+            content.categoryIdentifier = PushCategory.open
+            // iOS registers action titles before delivery. Number the matching labels in
+            // the decrypted body for custom choices. Only IDs go in the routing dictionary.
+            if let choices = model.quick_answers, let first = choices.first,
+               choices.count <= PushCategory.answerActions.count, choices.allSatisfy({ $0.id == first.id }) {
+                route[PushUserInfo.prompt] = first.id
+                for (action, choice) in zip(PushCategory.answerActions, choices) { route[action] = choice.option_id }
+                if choices.map(\.option_id) == ["yes", "no"], choices.map(\.label) == ["Yes", "No"] {
+                    content.categoryIdentifier = PushCategory.yesNo
+                } else {
+                    content.categoryIdentifier = PushCategory.numbered(choices.count)
+                    for (index, choice) in choices.enumerated() {
+                        let label = choice.label.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+                        content.body += "\n\(index + 1). \(label)"
+                    }
+                }
+            }
+        }
         if let companion = model.companion, companion.usable { route[PushUserInfo.companion] = companion.id }
         info[PushUserInfo.root] = route
         content.userInfo = info

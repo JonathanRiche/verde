@@ -14,7 +14,7 @@ import UserNotifications
 
 /// One notification interaction, parsed from the extension's routing dictionary.
 struct PushTarget: Equatable, Sendable {
-    enum Action: Equatable, Sendable { case open, approve, deny, reply(String) }
+    enum Action: Equatable, Sendable { case open, approve, deny, reply(String), question, answer(QuickAnswer) }
 
     static let maxID = 256
 
@@ -51,6 +51,17 @@ struct PushTarget: Equatable, Sendable {
         target.companionID = id(PushUserInfo.companion)
         if target.workspaceID == nil || target.threadID == nil { target.workspaceID = nil; target.threadID = nil }
         guard target.threadKey != nil else { return target }
+        if kind == "input_needed", let card = id(PushUserInfo.question) {
+            target.action = .question
+            if PushCategory.answerActions.contains(identifier), let option = id(identifier),
+               let prompt = id(PushUserInfo.prompt), let workspace = target.workspaceID,
+               let thread = target.threadID, let turn = target.turnID {
+                target.action = .answer(QuickAnswer(workspace: workspace, thread: thread, turn: turn,
+                                                   cardID: card, promptID: prompt, optionID: option,
+                                                   expires: .now.advanced(by: .seconds(60))))
+            }
+            return target
+        }
         switch identifier {
         case PushCategory.approveAction: target.action = .approve
         case PushCategory.denyAction: target.action = .deny
@@ -70,11 +81,22 @@ struct PushTarget: Equatable, Sendable {
         let reply = UNTextInputNotificationAction(identifier: PushCategory.replyAction, title: "Reply",
                                                   options: [.authenticationRequired, .foreground],
                                                   textInputButtonTitle: "Send", textInputPlaceholder: "Reply to the agent")
-        return [
+        var categories: Set<UNNotificationCategory> = [
             UNNotificationCategory(identifier: PushCategory.approval, actions: [approve, deny], intentIdentifiers: []),
             UNNotificationCategory(identifier: PushCategory.reply, actions: [reply], intentIdentifiers: []),
             UNNotificationCategory(identifier: PushCategory.open, actions: [], intentIdentifiers: []),
         ]
+        func register(_ category: String, titles: [String]) {
+            let actions = zip(PushCategory.answerActions, titles).map { id, title in
+                UNNotificationAction(identifier: id, title: title, options: [.authenticationRequired, .foreground])
+            }
+            categories.insert(UNNotificationCategory(identifier: category, actions: actions, intentIdentifiers: []))
+        }
+        register(PushCategory.yesNo, titles: ["Yes", "No"])
+        for count in 1...PushCategory.answerActions.count {
+            register(PushCategory.numbered(count), titles: (1...count).map { "Option \($0)" })
+        }
+        return categories
     }
 }
 

@@ -116,6 +116,31 @@ final class PushContentTests: XCTestCase {
         }
     }
 
+    func testQuickAnswerActionsStayBoundToDecryptedChoice() throws {
+        let device = Curve25519.KeyAgreement.PrivateKey()
+        let records = [(host: "alpha", record: try Sealer.record(device, runtime: "rt-1"))]
+        for choices in [[("yes", "Yes"), ("no", "No")], [("r", "Red"), ("b", "Blue")]] {
+            let payload: [String: Any] = ["runtime_id": "rt-1", "workspace_id": "ws", "thread_id": "th",
+                "turn_id": "turn", "kind": "input_needed", "title": "Choose", "snippet": "Which one?",
+                "question_id": "card", "quick_answers": choices.map { ["id": "pick", "option_id": $0.0, "label": $0.1] }]
+            let envelope = try Sealer.seal(JSONSerialization.data(withJSONObject: payload), to: device.publicKey)
+            let content = PushContentBuilder.content(for: placeholder(envelope)) { records }
+            let category = try XCTUnwrap(PushTarget.categories().first { $0.identifier == content.categoryIdentifier })
+            XCTAssertEqual(category.actions.map(\.title), choices[0].0 == "yes" ? ["Yes", "No"] : ["Option 1", "Option 2"])
+            if choices[0].0 == "r" { XCTAssertTrue(content.body.contains("1. Red\n2. Blue")) }
+            let button = try XCTUnwrap(category.actions.last)
+            XCTAssertTrue(button.options.contains([.authenticationRequired, .foreground]))
+            let target = try XCTUnwrap(PushTarget.parse(content.userInfo, action: button.identifier))
+            guard case .answer(let action) = target.action else { return XCTFail("Expected a structured answer") }
+            XCTAssertEqual(target.hostID, "alpha")
+            XCTAssertEqual(action.cardID, "card")
+            XCTAssertEqual(action.promptID, "pick")
+            XCTAssertEqual(action.optionID, choices[1].0)
+            XCTAssertEqual(PushTarget.parse(content.userInfo, action: PushCategory.answerActions[2])?.action, .question)
+            XCTAssertEqual(PushTarget.parse(content.userInfo, action: PushCategory.replyAction, text: "ignore")?.action, .question)
+        }
+    }
+
     func testTargetParsingAndForegroundPresentation() {
         let info: [AnyHashable: Any] = ["verde": ["host_id": "alpha", "workspace_id": "ws", "thread_id": "th", "kind": "completed"]]
         XCTAssertEqual(PushTarget.parse(info, action: PushCategory.replyAction, text: "  ship it \n")?.action, .reply("ship it"))

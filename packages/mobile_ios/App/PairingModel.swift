@@ -32,6 +32,9 @@ enum PairingInput {
 /// and pairing input; the core owns every protocol decision.
 @MainActor @Observable
 final class PairingModel {
+    let questions = QuestionFeed()
+    var questionRevision = 0
+    var questionAction: QuickAnswer?
     let store: CoreViewStore
     private(set) var host: CoreHost?
     private let makeHost: (CoreViewStore) throws -> CoreHost
