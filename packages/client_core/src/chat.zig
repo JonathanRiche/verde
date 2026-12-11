@@ -16,7 +16,7 @@ const E = h.ApiError;
 const eq = h.eq;
 const add = c.append;
 const A = std.mem.Allocator;
-const Kind = enum { page, legacy, tail, followup_tail, followup_page, followup_legacy, register, upsert, create, append, commit, start, cancel, approve, steer, shell, slash_list, slash_run, model_list, mentions, history, react };
+const Kind = enum { page, legacy, tail, followup_tail, followup_page, followup_legacy, register, upsert, create, append, commit, start, cancel, approve, steer, shell, slash_list, slash_run, model_list, mentions, history, react, question_list, question_answer };
 const Request = struct { id: u64, thread: usize, kind: Kind, intent: []const u8 = "", cursor: ?[]const u8 = null, reconcile: bool = false, epoch: u64 = 0 };
 /// `orchestration_note` for a `send`/queued follow-up with `voice: true` (exact text is a
 /// cross-platform contract; the daemon appends it to the provider prompt only).
@@ -92,7 +92,9 @@ pub const Thread = struct {
     tail_sent_ms: i64 = 0,
     @"error": ?h.LocalError = null,
 };
-pub const State = struct { orchestration: []const @import("orchestration.zig").Parent = &.{}, threads: []Thread = &.{}, requests: []const Request = &.{}, client_id: ?[]const u8 = null, generation: u64 = 0, instance_id: ?[]const u8 = null, history: wire.HistoryView = .{ .query = "", .items = &.{}, .next_cursor = null, .loading = false, .@"error" = null }, history_epoch: u64 = 0, history_restarts: u8 = 0, history_workspace: []const u8 = "", history_cursors: []const []const u8 = &.{}, held: bool = false, watch_pending: ?PendingWatch = null, focus_pending: ?PendingWatch = null };
+pub const QuestionAnswer = struct { id: []const u8, answers: []const wire.QuestionResponse };
+const QuestionResult = struct { intent: []const u8, json: []const u8 };
+pub const State = struct { questions: []const QuestionResult = &.{}, orchestration: []const @import("orchestration.zig").Parent = &.{}, threads: []Thread = &.{}, requests: []const Request = &.{}, client_id: ?[]const u8 = null, generation: u64 = 0, instance_id: ?[]const u8 = null, history: wire.HistoryView = .{ .query = "", .items = &.{}, .next_cursor = null, .loading = false, .@"error" = null }, history_epoch: u64 = 0, history_restarts: u8 = 0, history_workspace: []const u8 = "", history_cursors: []const []const u8 = &.{}, held: bool = false, watch_pending: ?PendingWatch = null, focus_pending: ?PendingWatch = null };
 /// A `chat_watch` for a thread sync does not list yet (see `attachPendingWatch`).
 pub const PendingWatch = struct { workspace_id: []const u8, thread_id: []const u8, intent: []const u8 };
 fn value(a: A, item: anytype) E!V {
@@ -138,7 +140,13 @@ fn exists(tx: *h.Transaction, i: usize, kind: Kind) bool {
 fn call(tx: *h.Transaction, i: usize, kind: Kind, method: []const u8, params: anytype, mutation: bool, intent_id: []const u8) E!void {
     const wait: u32 = if (kind == .tail) @min(@as(u32, 25000), tx.state.rpc.limits.max_parked_wait_ms) else 0;
     const id = try rpc.request(tx, method, params, .{ .mutation = mutation, .intent_id = "@chat", .parked_wait_ms = wait });
-    try add(Request, tx.allocator(), &tx.state.chat.requests, .{ .id = id, .thread = i, .kind = kind, .intent = intent_id, .epoch = if (kind == .history) tx.state.chat.history_epoch else if (kind == .mentions) tx.state.chat.threads[i].search_epoch else tx.state.chat.threads[i].catalog_epoch });
+    const epoch = switch (kind) {
+        .question_list, .question_answer => 0,
+        .history => tx.state.chat.history_epoch,
+        .mentions => tx.state.chat.threads[i].search_epoch,
+        else => tx.state.chat.threads[i].catalog_epoch,
+    };
+    try add(Request, tx.allocator(), &tx.state.chat.requests, .{ .id = id, .thread = i, .kind = kind, .intent = intent_id, .epoch = epoch });
     if (intent_id.len > 0) operation(tx, intent_id, "pending", null);
 }
 fn route(a: A, t: *const Thread) E![]const u8 {
@@ -586,8 +594,49 @@ fn uploadChunk(tx: *h.Transaction, i: usize) E!void {
         try call(tx, i, .append, "chat.attachment.append", .{ .attachment_id = item.attachment_id.?, .offset = send.offset, .data = try rpc.encodeBase64(tx.allocator(), bytes[send.offset..end]) }, true, send.intent);
     }
 }
+// These requests can originate from Needs you without an open chat.
+fn questionIntent(tx: *h.Transaction, tag: []const u8, event: V) E!void {
+    const id = p.s(event, "intent_id");
+    const list = eq(tag, "question_list");
+    if (!online(tx)) return reject(tx, id, "offline");
+    if (!scope(tx, if (list) "chat:read" else "chat:write")) return reject(tx, id, "insufficient_scope");
+    for (tx.state.rpc.runtime_capabilities) |cap| {
+        if (eq(cap, @import("headless").protocol.CHAT_QUESTIONS_CAPABILITY)) break;
+    } else return reject(tx, id, "unsupported");
+    if (list) {
+        const thread = p.get(event, "thread_id");
+        if (thread == .null) return call(tx, 0, .question_list, "chat.question.list", .{}, false, id);
+        if (thread.string.len == 0) return reject(tx, id, "invalid_params");
+        return call(tx, 0, .question_list, "chat.question.list", .{ .thread_id = thread.string }, false, id);
+    }
+    const params = try h.decode(QuestionAnswer, tx.allocator(), event);
+    const bytes = std.json.Stringify.valueAlloc(tx.allocator(), params, .{ .emit_null_optional_fields = false }) catch |e| return h.mapError(e);
+    try call(tx, 0, .question_answer, "chat.question.answer", try h.parse(tx.allocator(), bytes), true, id);
+}
+
+fn questionResult(tx: *h.Transaction, request: Request, result: rpc.Result) E!void {
+    if (result.@"error") |failure| {
+        const uncertain = request.kind == .question_answer and eq(failure.delivery orelse "", "uncertain");
+        return operation(tx, request.intent, if (uncertain) "uncertain" else "failed", failure);
+    }
+    const data = result.value orelse .null;
+    if (request.kind == .question_list) {
+        if (p.get(data, "items") != .array) return reject(tx, request.intent, "invalid_response");
+    } else if (p.s(data, "id").len == 0 or p.get(data, "questions") != .array) return reject(tx, request.intent, "invalid_response");
+
+    // Bound in-memory replies while allowing concurrent thread and inbox reads.
+    const replies = &tx.state.chat.questions;
+    if (replies.len >= 8) replies.* = replies.*[1..];
+    try add(QuestionResult, tx.allocator(), replies, .{ .intent = request.intent, .json = try h.encode(tx.allocator(), data) });
+    operation(tx, request.intent, "succeeded", null);
+}
+
 /// Chat intents use the host's rolling receipt deduplication before entering here.
 pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
+    if (eq(tag, "question_list") or eq(tag, "question_answer")) {
+        try questionIntent(tx, tag, event);
+        return true;
+    }
     var owned = false;
     inline for (.{ "chat_react", "chat_watch", "focus", "thread_open", "thread_load_older", "history_search", "history_load_more", "draft_set", "composer_select", "composer_reply", "send", "turn_cancel", "followup_submit", "followup_retry", "followup_send_again", "followup_dismiss", "followup_pull_back", "followup_cancel", "approval_decide", "shell_prepare", "shell_confirm", "slash_search", "slash_run", "mention_search" }) |name| {
         if (eq(tag, name)) owned = true;
@@ -1952,7 +2001,7 @@ fn receiveResult(tx: *h.Transaction, request: Request, result: V) E!void {
                 }
             }
         },
-        .history => unreachable,
+        .history, .question_list, .question_answer => unreachable,
         .react => {
             const pending = try settleReaction(tx.allocator(), t, request.intent);
             // The host's answer, when it sends the message's reactions, replaces the optimistic set.
@@ -2021,6 +2070,10 @@ pub fn pump(tx: *h.Transaction) E!void {
             continue;
         };
         tx.changed = true;
+        if (request.kind == .question_list or request.kind == .question_answer) {
+            try questionResult(tx, request, result);
+            continue;
+        }
         if (request.kind == .history) {
             if (request.epoch != s.history_epoch) {
                 operation(tx, request.intent, "succeeded", null);
@@ -2194,9 +2247,13 @@ pub fn holdsIntent(state: *const State, id: []const u8) bool {
     }
     return false;
 }
-/// Single-pass JSON projection for `thread:`, `thread_live:`, and `composer:` selectors.
+/// Single-pass JSON projection for chat selectors, including recent question replies.
 /// Avoids encoding to JSON, re-parsing into `std.json.Value`, and encoding a second time.
 pub fn queryJson(a: A, state: *const h.State, selector: []const u8) E!?[]u8 {
+    if (std.mem.startsWith(u8, selector, "questions:")) {
+        for (state.chat.questions) |reply| if (eq(reply.intent, selector["questions:".len..])) return try a.dupe(u8, reply.json);
+        return null;
+    }
     const composer = std.mem.startsWith(u8, selector, "composer:");
     // `thread_live:` is `thread:` for a client that already holds the transcript: see `liveView`.
     const live = std.mem.startsWith(u8, selector, "thread_live:");

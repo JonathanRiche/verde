@@ -2047,6 +2047,8 @@ extension AttachmentInput {
 }
 
 enum Event: Codable {
+    case `question_list`(EventQuestionList)
+    case `question_answer`(EventQuestionAnswer)
     case `sign_out`(EventSignOut)
     case `forget_host`(EventForgetHost)
     case `start`(EventStart)
@@ -2178,6 +2180,8 @@ enum Event: Codable {
         let c = try decoder.container(keyedBy: ModelDiscriminator.self)
         let tag = try c.decode(String.self, forKey: .type)
         switch tag {
+        case "question_list": self = .`question_list`(try EventQuestionList(from: decoder))
+        case "question_answer": self = .`question_answer`(try EventQuestionAnswer(from: decoder))
         case "sign_out": self = .`sign_out`(try EventSignOut(from: decoder))
         case "forget_host": self = .`forget_host`(try EventForgetHost(from: decoder))
         case "start": self = .`start`(try EventStart(from: decoder))
@@ -2310,6 +2314,8 @@ enum Event: Codable {
     }
     func encode(to encoder: Encoder) throws {
         switch self {
+        case .`question_list`(let value): try value.encode(to: encoder)
+        case .`question_answer`(let value): try value.encode(to: encoder)
         case .`sign_out`(let value): try value.encode(to: encoder)
         case .`forget_host`(let value): try value.encode(to: encoder)
         case .`start`(let value): try value.encode(to: encoder)
@@ -2438,6 +2444,88 @@ enum Event: Codable {
         case .`push_received`(let value): try value.encode(to: encoder)
         case .`terminal_input`(let value): try value.encode(to: encoder)
         }
+    }
+}
+
+struct EventQuestionList: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `thread_id`: String? = nil
+}
+
+extension EventQuestionList {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `thread_id`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        if !c.contains(.`thread_id`) { self.`thread_id` = nil } else {
+        self.`thread_id` = try c.decodeIfPresent(String.self, forKey: .`thread_id`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`thread_id`, forKey: .`thread_id`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("question_list", forKey: .type)
+    }
+}
+
+struct EventQuestionAnswer: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `id`: String
+    var `answers`: [QuestionResponse]
+}
+
+extension EventQuestionAnswer {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `id`
+        case `answers`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`id` = try c.decode(String.self, forKey: .`id`)
+        self.`answers` = try c.decode([QuestionResponse].self, forKey: .`answers`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`id`, forKey: .`id`)
+        try c.encode(self.`answers`, forKey: .`answers`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("question_answer", forKey: .type)
     }
 }
 
@@ -10378,6 +10466,66 @@ extension Workspace {
     }
 }
 
+struct QuestionResponse: Codable {
+    var `id`: String
+    var `selected`: [String]
+    var `other`: String? = nil
+    var `text`: String? = nil
+}
+
+extension QuestionResponse {
+    private enum CodingKeys: String, CodingKey {
+        case `id`
+        case `selected`
+        case `other`
+        case `text`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`id` = try c.decode(String.self, forKey: .`id`)
+        self.`selected` = try c.decode([String].self, forKey: .`selected`)
+        if !c.contains(.`other`) { self.`other` = nil } else {
+        self.`other` = try c.decodeIfPresent(String.self, forKey: .`other`)
+        }
+        if !c.contains(.`text`) { self.`text` = nil } else {
+        self.`text` = try c.decodeIfPresent(String.self, forKey: .`text`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`id`, forKey: .`id`)
+        try c.encode(self.`selected`, forKey: .`selected`)
+        try c.encode(self.`other`, forKey: .`other`)
+        try c.encode(self.`text`, forKey: .`text`)
+    }
+}
+
+struct PushQuickAnswer: Codable {
+    var `id`: String
+    var `option_id`: String
+    var `label`: String
+}
+
+extension PushQuickAnswer {
+    private enum CodingKeys: String, CodingKey {
+        case `id`
+        case `option_id`
+        case `label`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`id` = try c.decode(String.self, forKey: .`id`)
+        self.`option_id` = try c.decode(String.self, forKey: .`option_id`)
+        self.`label` = try c.decode(String.self, forKey: .`label`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`id`, forKey: .`id`)
+        try c.encode(self.`option_id`, forKey: .`option_id`)
+        try c.encode(self.`label`, forKey: .`label`)
+    }
+}
+
 struct PushOpenKey: Codable {
     var `host_id`: String
     var `record_base64`: String
@@ -10499,6 +10647,8 @@ struct PushNotification: Codable {
     var `dedupe_key`: String?
     var `duplicate`: Bool
     var `companion`: PushCompanion? = nil
+    var `question_id`: String? = nil
+    var `quick_answers`: [PushQuickAnswer]? = nil
 }
 
 extension PushNotification {
@@ -10521,6 +10671,8 @@ extension PushNotification {
         case `dedupe_key`
         case `duplicate`
         case `companion`
+        case `question_id`
+        case `quick_answers`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -10544,6 +10696,12 @@ extension PushNotification {
         if !c.contains(.`companion`) { self.`companion` = nil } else {
         self.`companion` = try c.decodeIfPresent(PushCompanion.self, forKey: .`companion`)
         }
+        if !c.contains(.`question_id`) { self.`question_id` = nil } else {
+        self.`question_id` = try c.decodeIfPresent(String.self, forKey: .`question_id`)
+        }
+        if !c.contains(.`quick_answers`) { self.`quick_answers` = nil } else {
+        self.`quick_answers` = try c.decodeIfPresent([PushQuickAnswer].self, forKey: .`quick_answers`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -10565,6 +10723,8 @@ extension PushNotification {
         try c.encode(self.`dedupe_key`, forKey: .`dedupe_key`)
         try c.encode(self.`duplicate`, forKey: .`duplicate`)
         try c.encode(self.`companion`, forKey: .`companion`)
+        try c.encode(self.`question_id`, forKey: .`question_id`)
+        try c.encode(self.`quick_answers`, forKey: .`quick_answers`)
     }
 }
 

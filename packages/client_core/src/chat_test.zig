@@ -3401,3 +3401,39 @@ fn repeatString(comptime s: []const u8, comptime n: usize) *const [s.len * n:0]u
     };
     return &repeated;
 }
+
+test "chat questions support independent inbox and thread reads and one-shot answers without focus" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    _ = try f.event("question_list", .{ .intent_id = "old" });
+    try eql("unsupported", f.host.state.receipts[0].operation.@"error".?.code);
+    f.host.state.rpc.runtime_capabilities = &.{"chat.questions.v1"};
+    _ = try f.event("question_list", .{ .intent_id = "global", .thread_id = @as(?[]const u8, null) });
+    try expect(!(try f.params("chat.question.list")).object.contains("thread_id"));
+    _ = try f.event("question_list", .{ .intent_id = "thread", .thread_id = thread });
+    const card = .{ .id = "card", .questions = .{.{ .id = "one", .kind = "single" }} };
+    try f.reply("chat.question.list", .{ .items = .{card} });
+    try eql(thread, p.s(try f.params("chat.question.list"), "thread_id"));
+    try f.recorded("chat.question.list", "{\"items\":[]}");
+    const answer = .{ .intent_id = "respond", .id = "card", .answers = .{.{ .id = "one", .selected = .{"a"} }} };
+    _ = try f.event("question_answer", answer);
+    const params = try f.params("chat.question.answer");
+    const row = p.rows(p.get(params, "answers"))[0];
+    try eql("a", p.get(row, "selected").array.items[0].string);
+    try expect(!row.object.contains("other"));
+    try expect((try f.find("chat.question.answer")).mutation);
+    try f.reply("chat.question.answer", card);
+    _ = try f.event("question_answer", answer);
+    try std.testing.expectError(error.MissingRequest, f.find("chat.question.answer"));
+    const inbox = p.get(try h.parse(f.a(), try f.host.query("questions:global", f.a())), "data");
+    try eql("card", p.s(p.rows(p.get(inbox, "items"))[0], "id"));
+    const response = p.get(try h.parse(f.a(), try f.host.query("questions:respond", f.a())), "data");
+    try eql("card", p.s(response, "id"));
+    _ = try f.event("question_answer", .{ .intent_id = "stale", .id = "card", .answers = answer.answers });
+    _ = try f.response("chat.question.answer", .null, .{ .code = "invalid_state", .message = "closed" });
+    try eql("failed", f.host.state.receipts[4].operation.state);
+    f.host.state.auth.credential.?.scopes = &.{"chat:read"};
+    _ = try f.event("question_answer", .{ .intent_id = "read-only", .id = "card", .answers = answer.answers });
+    try eql("insufficient_scope", f.host.state.receipts[5].operation.@"error".?.code);
+    try std.testing.expectError(error.MissingRequest, f.find("chat.question.answer"));
+}

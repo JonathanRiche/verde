@@ -40,6 +40,10 @@ const HkdfSha256 = std.crypto.kdf.hkdf.HkdfSha256;
 const ChaCha20Poly1305 = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
 const base64 = std.base64.url_safe_no_pad;
 
+/// One button inside the authenticated question payload. The outer
+/// question_id identifies the card, id identifies its only prompt.
+pub const QuickAnswer = struct { id: []const u8, option_id: []const u8, label: []const u8 };
+
 /// Envelope format version; the first raw byte of every envelope.
 pub const VERSION: u8 = 1;
 /// HKDF-Expand `info` string for version 1.

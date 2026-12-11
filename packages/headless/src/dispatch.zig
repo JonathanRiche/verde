@@ -75,6 +75,8 @@ const MUTATING_METHODS = [_][]const u8{
     "chat.tasks.milestone",
     "chat.tasks.resume",
     "chat.tasks.retitle",
+    "chat.question.create",
+    "chat.question.answer",
     "chat.turn.approve",
     "chat.turn.steer",
     "chat.followup",
@@ -343,4 +345,12 @@ test "core.status and core.capabilities payloads carry mobile.min_client and onl
             }
         }
     }
+}
+
+test "paired chat questions require chat scopes and drain refuses answers" {
+    try std.testing.expect(!isMutatingMethod("chat.question.list"));
+    try std.testing.expect(isMutatingMethod("chat.question.answer"));
+    try std.testing.expectEqual(access_protocol.scopeBit(.chat_read), access_protocol.requiredScopeMaskForRpc("chat.question.list").?);
+    try std.testing.expectEqual(access_protocol.scopeBit(.chat_write), access_protocol.requiredScopeMaskForRpc("chat.question.answer").?);
+    try std.testing.expect(access_protocol.requiredScopeMaskForRpc("chat.question.create") == null);
 }

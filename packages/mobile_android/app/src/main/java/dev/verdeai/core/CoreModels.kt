@@ -512,6 +512,27 @@ data class AttachmentInput(
 sealed class Event
 
 @Serializable
+@SerialName("question_list")
+data class EventQuestionList(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `thread_id`: String? = null,
+) : Event()
+
+@Serializable
+@SerialName("question_answer")
+data class EventQuestionAnswer(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `id`: String,
+    val `answers`: List<QuestionResponse>,
+) : Event()
+
+@Serializable
 @SerialName("sign_out")
 data class EventSignOut(
     val `api_version`: Long = 1,
@@ -2516,6 +2537,21 @@ data class Workspace(
 )
 
 @Serializable
+data class QuestionResponse(
+    val `id`: String,
+    val `selected`: List<String>,
+    val `other`: String? = null,
+    val `text`: String? = null,
+)
+
+@Serializable
+data class PushQuickAnswer(
+    val `id`: String,
+    val `option_id`: String,
+    val `label`: String,
+)
+
+@Serializable
 data class PushOpenKey(
     val `host_id`: String,
     val `record_base64`: String,
@@ -2559,6 +2595,8 @@ data class PushNotification(
     val `dedupe_key`: String?,
     val `duplicate`: Boolean,
     val `companion`: PushCompanion? = null,
+    val `question_id`: String? = null,
+    val `quick_answers`: List<PushQuickAnswer>? = null,
 )
 
 @Serializable

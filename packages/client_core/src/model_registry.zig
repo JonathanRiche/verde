@@ -99,6 +99,8 @@ pub const types = .{
     .{ "RepositoryBinding", projection.RepositoryBinding },
     .{ "Repository", projection.Repository },
     .{ "Workspace", projection.Workspace },
+    .{ "QuestionResponse", wire.QuestionResponse },
+    .{ "PushQuickAnswer", push.QuickAnswer },
     .{ "PushOpenKey", push.OpenKey },
     .{ "PushOpenRequest", push.OpenRequest },
     .{ "PushCompanion", push.Companion },

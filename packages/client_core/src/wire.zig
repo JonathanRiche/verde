@@ -15,7 +15,10 @@ pub const Header = struct { name: []const u8, value: []const u8 };
 pub const Tls = struct { origin: []const u8, spki_sha256: []const u8 };
 pub const VtModes = struct { application_cursor: bool, bracketed_paste: bool };
 pub const AttachmentInput = struct { local_id: []const u8, name: []const u8, mime: []const u8, byte_size: []const u8, bytes_base64: []const u8 };
+pub const QuestionResponse = struct { id: []const u8, selected: []const []const u8, other: ?[]const u8 = null, text: ?[]const u8 = null };
 pub const Event = union(enum) {
+    question_list: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, thread_id: ?[]const u8 = null },
+    question_answer: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, id: []const u8, answers: []const QuestionResponse },
     sign_out: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, host_id: []const u8 },
     forget_host: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, host_id: []const u8 },
     start: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, foreground: bool, network_available: bool },

@@ -83,8 +83,10 @@ decrypt or payload problem instead returns a displayable `PushNotification`:
 | `channel` | `attention` (approval, input, failure) or `completed` |
 | `title`, `body` | display text (title ≤120, snippet ≤200 code points, controls removed) |
 | `deep_link` | `verde://open?host_id=…&workspace_id=…&thread_id=…` (percent-encoded) |
-| `actions` | `open`, plus `approve`/`deny` (approval) or `reply` (completed, input needed) |
-| `dedupe_key` | `<host_id>:<turn_id>:<kind>`, matching the daemon's `turn_id:kind` per host |
+| `actions` | `open`, plus `approve`/`deny` (approval) or `reply` (completed, unstructured input needed) |
+| `dedupe_key` | `<host_id>:<turn_id>:<kind>`, or `<host_id>:<question_id>:question` for structured cards |
+| `question_id` | Card ID for structured `input_needed` alerts |
+| `quick_answers` | Up to three buttons for a single prompt of kind `single` or `yes_no`. Each has a prompt `id`, `option_id` and `label`. Submit the chosen option with `question_answer` after checking the current card. Always offer opening the full form. |
 | `duplicate` | `dedupe_key` is in `recent`; the platform should suppress it |
 
 When the envelope cannot be opened, the result is the generic

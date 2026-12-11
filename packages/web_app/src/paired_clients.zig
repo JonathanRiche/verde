@@ -14,6 +14,7 @@ pub fn isActorStampedChatMethod(method: []const u8) bool {
     return std.mem.eql(u8, method, "chat.turn.start") or
         std.mem.eql(u8, method, "chat.thread.upsert") or
         std.mem.eql(u8, method, "chat.subagent.open") or
+        std.mem.eql(u8, method, "chat.question.answer") or
         std.mem.eql(u8, method, "chat.turn.approve") or
         std.mem.eql(u8, method, "chat.turn.cancel") or
         std.mem.eql(u8, method, "chat.turn.steer") or
@@ -672,6 +673,17 @@ test "gateway stamps _gateway_actor on mutating chat RPCs and strips spoofed val
         &claims.device_id,
         parsed_start.value.object.get("params").?.object.get(GATEWAY_ACTOR_FIELD).?.object.get("device_id").?.string,
     );
+
+    const answer =
+        \\{"id":3,"method":"chat.question.answer","params":{"id":"card","answers":[{"id":"q","selected":["yes"]}]}}
+    ;
+    const out_answer = try manager.forward(a, std.testing.io, claims, answer, &daemon);
+    defer a.free(out_answer);
+    var parsed_answer = try std.json.parseFromSlice(std.json.Value, a, out_answer, .{});
+    defer parsed_answer.deinit();
+    const params = parsed_answer.value.object.get("params").?.object;
+    try std.testing.expectEqualStrings(&claims.device_id, params.get(GATEWAY_ACTOR_FIELD).?.object.get("device_id").?.string);
+    try std.testing.expectEqualStrings("card", params.get("id").?.string);
 
     // Spoofed _gateway_actor on a read RPC is stripped completely.
     const spoofed_read =

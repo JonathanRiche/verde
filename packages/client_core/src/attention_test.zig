@@ -537,3 +537,20 @@ fn repeatString(comptime s: []const u8, comptime n: usize) *const [s.len * n:0]u
     };
     return &repeated;
 }
+
+test "structured question push opens its form without offering an unstructured reply" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const device = seal.KeyPair.generateDeterministic(hex("5555555555555555555555555555555555555555555555555555555555555555"));
+    const keys = [_]push.OpenKey{.{ .host_id = "home", .record_base64 = try record(a, device, runtime_id) }};
+    const payload = try h.encode(a, .{ .runtime_id = runtime_id, .kind = "input_needed", .workspace_id = "ws", .thread_id = "chat", .turn_id = "turn", .question_id = "second", .quick_answers = .{.{ .id = "inner", .option_id = "yes", .label = "Yes" }} });
+    const envelope = try seal.seal(a, std.testing.io, device.public_key, payload);
+    const model = try push.open(a, try request(a, envelope, &keys, &.{"home:first:question"}));
+    try expect(!model.duplicate and model.actions.len == 1);
+    try eql("open", model.actions[0]);
+    try eql("second", model.question_id.?);
+    try eql("yes", model.quick_answers.?[0].option_id);
+    try eql("home:second:question", model.dedupe_key.?);
+    try eql("blocked", model.attention.?);
+}

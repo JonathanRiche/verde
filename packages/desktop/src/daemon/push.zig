@@ -124,6 +124,9 @@ pub const Payload = struct {
     /// Set when the notification is about a companion's own thread or one of
     /// its crew chats; phones draw the avatar from these fields.
     companion: ?CompanionRef = null,
+    /// Structured input needs a separate alert for each card within a turn.
+    question_id: ?[]const u8 = null,
+    quick_answers: ?[]const seal.QuickAnswer = null,
     /// "companion" whenever `companion` is set: a tap opens that companion's
     /// chat (Companions tab), never the thread above, which for a crew push is
     /// the crew child (secondary info). Null for ordinary notifications.
@@ -152,26 +155,82 @@ pub fn encodePayload(allocator: std.mem.Allocator, payload: Payload) ![]u8 {
         if (bytes.len <= MAX_PLAINTEXT_BYTES) return bytes;
         const excess = bytes.len - MAX_PLAINTEXT_BYTES;
         allocator.free(bytes);
+        // Drop buttons before truncating the question they would answer.
+        if (bounded.quick_answers != null) {
+            bounded.quick_answers = null;
+            continue;
+        }
         if (bounded.snippet.len > 0) bounded.snippet = trimBytes(bounded.snippet, excess) else if (bounded.title.len > 0) bounded.title = trimBytes(bounded.title, excess) else return error.PushPayloadTooLarge;
     }
 }
 
+/// A button submits the whole form. Never offer it on a partial answer.
+fn quickAnswers(arena: std.mem.Allocator, questions: std.json.Value) !?[]const seal.QuickAnswer {
+    if (questions.array.items.len != 1) return null;
+    const q = questions.array.items[0].object;
+    const kind = q.get("kind").?.string;
+    if (!std.mem.eql(u8, kind, "single") and !std.mem.eql(u8, kind, "yes_no")) return null;
+    const options = q.get("options").?.array.items;
+    const choices = try arena.alloc(seal.QuickAnswer, @min(3, options.len));
+    for (choices, options[0..choices.len]) |*choice, opt| {
+        choice.* = .{ .id = q.get("id").?.string, .option_id = opt.object.get("id").?.string, .label = opt.object.get("label").?.string };
+    }
+    return choices;
+}
+
+/// Read the owning companion's preferences even after a crew question has
+/// escalated. Keep the original chat as the tap destination.
+pub fn enqueueQuestion(conn: zqlite.Conn, arena: std.mem.Allocator, io: std.Io, runtime_id: []const u8, card: @import("chat_questions.zig").Card, now_ms: i64, local_minute: ?u16) !void {
+    const companions = @import("companions.zig");
+    const direct = try companions.idForThread(conn, arena, card.workspace_id, card.thread_id);
+    const companion_id = direct orelse
+        if (try companions.parentForCrewChild(conn, arena, card.workspace_id, card.thread_id)) |parent| parent.id else null;
+    if (companion_id) |id| {
+        const settings = try @import("companion_decisions.zig").getSettings(conn, arena, id, null);
+        if (!settings.reminders_enabled or !settings.push_reminders_enabled or settings.inQuietHours(local_minute)) return;
+    }
+    var payload: Payload = .{
+        .runtime_id = runtime_id,
+        .workspace_id = card.workspace_id,
+        .thread_id = card.thread_id,
+        .turn_id = card.turn_id,
+        .question_id = card.id,
+        .kind = "input_needed",
+        .title = card.title,
+        .snippet = card.questions.array.items[0].object.get("question").?.string,
+        .quick_answers = try quickAnswers(arena, card.questions),
+    };
+    // Preserve normal fair-queue priority for direct companion alerts only.
+    if (direct != null) try @import("companion_ops.zig").decoratePush(conn, arena, &payload);
+    try enqueueAttention(conn, arena, io, payload, now_ms);
+}
+
 /// Fan out under the store mutex. Never persist unsealed notification content.
 pub fn enqueueAttention(conn: zqlite.Conn, allocator: std.mem.Allocator, io: std.Io, payload: Payload, now_ms: i64) !void {
-    const dedupe = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ payload.turn_id, payload.kind });
+    const dedupe = if (payload.question_id) |id|
+        try std.fmt.allocPrint(allocator, "question:{s}", .{id})
+    else
+        try std.fmt.allocPrint(allocator, "{s}:{s}", .{ payload.turn_id, payload.kind });
     defer allocator.free(dedupe);
-    // Every registered, unrevoked device gets the push. Recent credential use is not a reliable
+    // Only registered, unrevoked devices are eligible. Recent credential use is not a reliable
     // "looking at the app" signal (the app holds its socket for a while after it is backgrounded),
     // so the phone decides: it drops a push for the chat already on screen.
     var rows = try conn.rows(
-        \\select r.device_id from device_push_registrations r join (
-        \\ select device_id,revoked_at_ms from runtime_devices
-        \\ union all select device_id,revoked_at_ms from runtime_connect_devices
+        \\select r.device_id,d.scopes from device_push_registrations r join (
+        \\ select device_id,revoked_at_ms,scopes from runtime_devices
+        \\ union all select device_id,revoked_at_ms,scopes from runtime_connect_devices
         \\) d using(device_id) where d.revoked_at_ms is null
     , .{});
     defer rows.deinit();
     while (rows.next()) |row| {
-        _ = try enqueue(conn, allocator, io, row.text(0), dedupe, payload, now_ms);
+        var device_payload = payload;
+        if (payload.question_id != null) {
+            const access = headless.access_protocol;
+            const scopes = row.int(1);
+            if (scopes & access.scopeBit(.chat_read) == 0) continue;
+            if (scopes & access.scopeBit(.chat_write) == 0) device_payload.quick_answers = null;
+        }
+        _ = try enqueue(conn, allocator, io, row.text(0), dedupe, device_payload, now_ms);
     }
     if (rows.err) |err| return err;
 }
@@ -817,4 +876,99 @@ fn repeatString(comptime s: []const u8, comptime n: usize) *const [s.len * n:0]u
         break :blk buf;
     };
     return &repeated;
+}
+
+test "push outbox separately seals each structured question in one turn" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    var store = try @import("store.zig").Store.init(a, try std.fs.path.join(a, &.{ path, "state.sqlite" }));
+    defer store.deinit();
+    var device = try createTestDevice(store.conn);
+    defer device.clear();
+    const key = seal.generateKeyPair(std.testing.io);
+    var buf: [43]u8 = undefined;
+    try register(store.conn, a, std.testing.io, &device.device_id, "ios", "fixture-token", std.base64.url_safe_no_pad.Encoder.encode(&buf, &key.public_key));
+    try enqueueAttention(store.conn, a, std.testing.io, .{ .runtime_id = "runtime", .kind = "input_needed", .title = "Private", .question_id = "no-read" }, 3000);
+    try std.testing.expect(try next(store.conn, a, 3000) == null);
+    const access = headless.access_protocol;
+    try store.conn.exec("update runtime_devices set scopes=? where device_id=?", .{ @as(i64, access.scopeBit(.device_write) | access.scopeBit(.chat_read) | access.scopeBit(.chat_write)), &device.device_id });
+    const questions = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\[{"id":"prompt","question":"Continue?","kind":"yes_no","options":[{"id":"yes","label":"Yes"},{"id":"no","label":"No"}]}]
+    , .{});
+    for ([_][]const u8{ "first", "first", "second" }) |id| {
+        try enqueueQuestion(store.conn, a, std.testing.io, "runtime", .{
+            .id = id,
+            .turn_id = "turn",
+            .thread_id = "thread",
+            .workspace_id = "workspace",
+            .title = "Question",
+            .status = "open",
+            .questions = questions,
+        }, 3000, null);
+    }
+    for ([_][]const u8{ "first", "second" }) |id| {
+        const delivery = (try next(store.conn, a, 3000)).?;
+        const plaintext = try seal.open(a, key.secret_key, delivery.ciphertext);
+        const payload = try std.json.parseFromSliceLeaky(Payload, a, plaintext, .{});
+        try std.testing.expectEqualStrings(id, payload.question_id.?);
+        try std.testing.expectEqualStrings("yes", payload.quick_answers.?[0].option_id);
+        try std.testing.expectEqualStrings("No", payload.quick_answers.?[1].label);
+        try complete(store.conn, delivery.id, 200, 3000);
+    }
+    try std.testing.expect(try next(store.conn, a, 3000) == null);
+
+    const companions = @import("companions.zig");
+    const decisions = @import("companion_decisions.zig");
+    const companion = (try companions.create(&store, std.testing.io, a, path, .{ .name = "Fixture", .provider = "codex", .model = "gpt-5" }, 1)).companion;
+    _ = try decisions.setSettings(store.conn, a, companion.id, null, .{ .quiet_hours_enabled = true }, 3000);
+    const card: @import("chat_questions.zig").Card = .{
+        .id = "companion",
+        .turn_id = "turn",
+        .thread_id = companion.thread_id,
+        .workspace_id = companions.HOME_WORKSPACE_ID,
+        .title = "Question",
+        .status = "open",
+        .questions = questions,
+    };
+    try enqueueQuestion(store.conn, a, std.testing.io, "runtime", card, 3000, 23 * 60);
+    try std.testing.expect(try next(store.conn, a, 3000) == null);
+    _ = try decisions.setSettings(store.conn, a, companion.id, null, .{ .push_reminders_enabled = false }, 3000);
+    try enqueueQuestion(store.conn, a, std.testing.io, "runtime", card, 3000, 12 * 60);
+    try std.testing.expect(try next(store.conn, a, 3000) == null);
+    _ = try decisions.setSettings(store.conn, a, companion.id, null, .{ .push_reminders_enabled = true }, 3000);
+    try enqueueQuestion(store.conn, a, std.testing.io, "runtime", card, 3000, 12 * 60);
+    const direct = (try next(store.conn, a, 3000)).?;
+    try std.testing.expectEqual(PRIORITY_DIRECT_COMPANION, direct.priority);
+}
+
+test "push question actions require a complete single-choice form and fit the relay budget" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const choices = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\[{"id":"color","kind":"single","options":[{"id":"red","label":"Red"},{"id":"blue","label":"Blue"}]}]
+    , .{});
+    const actions = (try quickAnswers(a, choices)).?;
+    try std.testing.expectEqualStrings("blue", actions[1].option_id);
+    var multi = choices;
+    try multi.array.items[0].object.put(a, "kind", .{ .string = "multi" });
+    try std.testing.expect(try quickAnswers(a, multi) == null);
+    try multi.array.append(.null);
+    try std.testing.expect(try quickAnswers(a, multi) == null);
+    const oversized: seal.QuickAnswer = .{ .id = "color", .option_id = "red", .label = repeatString("\x01", 160) };
+    const bytes = try encodePayload(a, .{
+        .runtime_id = "r",
+        .kind = "input_needed",
+        .question_id = "card",
+        .title = "Colors",
+        .snippet = "Choose a color",
+        .quick_answers = &.{ oversized, oversized, oversized },
+    });
+    const decoded = try std.json.parseFromSliceLeaky(Payload, a, bytes, .{});
+    try std.testing.expect(decoded.quick_answers == null);
+    try std.testing.expectEqualStrings("Choose a color", decoded.snippet);
 }

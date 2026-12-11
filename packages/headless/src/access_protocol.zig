@@ -335,6 +335,7 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     .{ .method = "chat.thread.get", .scope_mask = CHAT_READ },
     .{ .method = "chat.thread.list", .scope_mask = CHAT_READ },
     .{ .method = "chat.message.list", .scope_mask = CHAT_READ },
+    .{ .method = "chat.question.list", .scope_mask = CHAT_READ },
     .{ .method = "chat.links.list", .scope_mask = CHAT_READ },
     // Image previews: only images a message in the named thread carries.
     .{ .method = "chat.attachment.read", .scope_mask = CHAT_READ },
@@ -431,6 +432,7 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     .{ .method = attachment_protocol.METHOD_CHAT_ATTACHMENT_CREATE, .scope_mask = CHAT_WRITE },
     .{ .method = attachment_protocol.METHOD_CHAT_ATTACHMENT_APPEND, .scope_mask = CHAT_WRITE },
     .{ .method = attachment_protocol.METHOD_CHAT_ATTACHMENT_COMMIT, .scope_mask = CHAT_WRITE },
+    .{ .method = "chat.question.answer", .scope_mask = CHAT_WRITE },
     .{ .method = "chat.turn.approve", .scope_mask = CHAT_WRITE },
     .{ .method = "chat.turn.steer", .scope_mask = CHAT_WRITE },
     .{ .method = "chat.followup", .scope_mask = CHAT_WRITE },

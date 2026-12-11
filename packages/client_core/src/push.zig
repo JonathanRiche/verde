@@ -7,6 +7,7 @@
 const std = @import("std");
 const h = @import("host.zig");
 const seal = @import("headless").push_seal;
+pub const QuickAnswer = seal.QuickAnswer;
 const companion_model = @import("companion.zig");
 const rpc = h.rpc;
 const A = std.mem.Allocator;
@@ -69,6 +70,8 @@ pub const Notification = struct {
     /// when `crew`); null for ordinary chats. When present, `title` already names the
     /// companion: show it as is.
     companion: ?Companion = null,
+    question_id: ?[]const u8 = null,
+    quick_answers: ?[]const QuickAnswer = null,
 };
 
 /// Companion avatar data from the daemon's push payload (contract "Push addendum").
@@ -83,7 +86,7 @@ pub const Companion = struct {
 };
 
 /// Plaintext sealed by the daemon (A-14 `push.Payload`).
-const Payload = struct { runtime_id: []const u8, workspace_id: []const u8 = "", thread_id: []const u8 = "", turn_id: []const u8 = "", kind: []const u8, title: []const u8 = "", snippet: []const u8 = "" };
+const Payload = struct { runtime_id: []const u8, workspace_id: []const u8 = "", thread_id: []const u8 = "", turn_id: []const u8 = "", question_id: ?[]const u8 = null, quick_answers: ?[]const QuickAnswer = null, kind: []const u8, title: []const u8 = "", snippet: []const u8 = "" };
 
 pub fn generic(code: ?[]const u8) Notification {
     return .{ .api_version = 1, .opened = false, .update_required = false, .@"error" = code, .host_id = null, .workspace_id = null, .thread_id = null, .turn_id = null, .kind = "generic", .attention = null, .channel = "attention", .title = GENERIC_TITLE, .body = GENERIC_BODY, .deep_link = "verde://open", .actions = &.{"open"}, .dedupe_key = null, .duplicate = false };
@@ -189,12 +192,21 @@ fn notification(a: A, host_id: []const u8, runtime_id: []const u8, plaintext: []
     const payload = try std.json.parseFromSliceLeaky(Payload, a, plaintext, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
     if (!h.eq(payload.runtime_id, runtime_id)) return error.InvalidPayload;
     if (payload.kind.len == 0 or payload.kind.len > 64) return error.InvalidPayload;
-    for ([_][]const u8{ host_id, payload.workspace_id, payload.thread_id, payload.turn_id }) |id| {
+    for ([_][]const u8{ host_id, payload.workspace_id, payload.thread_id, payload.turn_id, payload.question_id orelse "" }) |id| {
         if (id.len > MAX_ID) return error.InvalidPayload;
         for (id) |c| if (c < 0x20 or c == 0x7f) return error.InvalidPayload;
     }
     if (host_id.len == 0) return error.InvalidPayload;
     const kind = kindOf(payload.kind);
+    if (payload.question_id) |id| {
+        if (id.len == 0 or !h.eq(kind.name, "input_needed")) return error.InvalidPayload;
+    }
+    if (payload.quick_answers) |answers| {
+        if (payload.question_id == null or answers.len == 0 or answers.len > 3) return error.InvalidPayload;
+        for (answers) |item| {
+            if (item.id.len == 0 or item.id.len > 64 or item.option_id.len == 0 or item.option_id.len > 64 or item.label.len == 0 or item.label.len > 160) return error.InvalidPayload;
+        }
+    }
     const snippet = try clean(a, payload.snippet, MAX_SNIPPET, true);
     const title = try clean(a, payload.title, MAX_TITLE, false);
     const body = if (h.eq(kind.name, "completed") and snippet.len > 0) snippet else if (snippet.len > 0 and !h.eq(kind.name, "aborted") and !h.eq(kind.name, "other")) try std.fmt.allocPrint(a, "{s}: {s}", .{ kind.label, snippet }) else kind.label;
@@ -202,8 +214,10 @@ fn notification(a: A, host_id: []const u8, runtime_id: []const u8, plaintext: []
     var actions: std.ArrayList([]const u8) = .empty;
     try actions.append(a, "open");
     if (has_thread and payload.turn_id.len > 0 and h.eq(kind.name, "approval_pending")) try actions.appendSlice(a, &.{ "approve", "deny" });
-    if (has_thread and (h.eq(kind.name, "completed") or h.eq(kind.name, "input_needed"))) try actions.append(a, "reply");
-    const dedupe: ?[]const u8 = if (payload.turn_id.len > 0 and !h.eq(kind.name, "test")) try dedupeKey(a, host_id, payload.turn_id, kind.name) else null;
+    if (has_thread and payload.question_id == null and (h.eq(kind.name, "completed") or h.eq(kind.name, "input_needed"))) try actions.append(a, "reply");
+    const dedupe: ?[]const u8 = if (payload.question_id) |id|
+        try dedupeKey(a, host_id, id, "question")
+    else if (payload.turn_id.len > 0 and !h.eq(kind.name, "test")) try dedupeKey(a, host_id, payload.turn_id, kind.name) else null;
     var duplicate = false;
     if (dedupe) |key| for (recent) |seen| {
         if (h.eq(seen, key)) duplicate = true;
@@ -217,6 +231,8 @@ fn notification(a: A, host_id: []const u8, runtime_id: []const u8, plaintext: []
         .workspace_id = if (has_thread) payload.workspace_id else null,
         .thread_id = if (has_thread) payload.thread_id else null,
         .turn_id = if (payload.turn_id.len > 0) payload.turn_id else null,
+        .question_id = payload.question_id,
+        .quick_answers = payload.quick_answers,
         .kind = kind.name,
         .attention = kind.attention,
         .channel = kind.channel,
