@@ -3057,6 +3057,72 @@ test "benchmark streaming cadence across local WAN and long threads" {
     }
 }
 
+test "companion turn with empty cwd and missing workspace snapshot routes via primary instead of empty project_path" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        tx.state.rpc.runtime_id = runtime;
+        // Snapshot omits `verde-companions`, while catalog lists the companion thread with null cwd.
+        tx.state.sync.snapshot = try h.parse(tx.allocator(), "{\"snapshot\":{\"workspaces\":[]}}");
+        const entry = try h.parse(tx.allocator(), "{\"workspace_id\":\"verde-companions\",\"local_thread_id\":\"companion-thread-juniper\",\"title\":\"Juniper\",\"provider\":\"claude\",\"harness\":\"local_cli\",\"committed\":true,\"cwd\":null,\"profile_id\":null,\"runtime_id\":null,\"repository_id\":null,\"repository_cwd\":null}");
+        tx.state.sync.catalog = try tx.allocator().dupe(V, &.{entry});
+        f.a().free(try tx.commit(&f.host, f.a()));
+    }
+    _ = try f.event("thread_open", .{ .intent_id = "open-juniper-1", .workspace_id = "verde-companions", .thread_id = "companion-thread-juniper" });
+    _ = try f.storage(null, false);
+    try f.reply("chat.message.list", .{ .messages = .{}, .next_cursor = null });
+    _ = try f.event("draft_set", .{ .intent_id = "draft-juniper-1", .workspace_id = "verde-companions", .thread_id = "companion-thread-juniper", .text = "hey juniper", .attachments = .{} });
+    _ = try f.storage(null, false);
+    const comp_sel = try chat.selectorFor(f.a(), "composer", "verde-companions", "companion-thread-juniper");
+    const rev = p.s(p.get(p.get(try h.parse(f.a(), try f.host.query(comp_sel, f.a())), "data"), "draft"), "revision");
+    _ = try f.event("send", .{ .intent_id = "send-juniper-1", .workspace_id = "verde-companions", .thread_id = "companion-thread-juniper", .draft_revision = rev });
+    const sent = try f.params("chat.turn.start");
+    try eql("verde-companions", p.s(sent, "workspace_id"));
+    try eql("primary", p.s(sent, "repository_id"));
+    try expect(p.get(sent, "relative_cwd") == .null);
+    try expect(p.get(sent, "project_path") == .null);
+}
+
+test "companion thread with memory subdirectory routes via primary and relative_cwd" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        tx.state.rpc.runtime_id = runtime;
+        const snap = try h.encode(f.a(), .{ .snapshot = .{ .workspaces = .{.{
+            .workspace_id = "verde-companions",
+            .label = "Companions",
+            .path = "/pref/companions",
+            .default_repository_id = "primary",
+            .repositories = .{.{
+                .repository_id = "primary",
+                .label = "Primary",
+                .bindings = .{.{ .runtime_id = runtime, .root_path = "/pref/companions" }},
+            }},
+        }} } });
+        tx.state.sync.snapshot = try h.parse(tx.allocator(), snap);
+        const entry = try h.parse(tx.allocator(), "{\"workspace_id\":\"verde-companions\",\"local_thread_id\":\"companion-thread-juniper\",\"title\":\"Juniper\",\"provider\":\"claude\",\"harness\":\"local_cli\",\"committed\":true,\"cwd\":\"/pref/companions/cmp_abcdef\",\"profile_id\":null,\"runtime_id\":null,\"repository_id\":null,\"repository_cwd\":null}");
+        tx.state.sync.catalog = try tx.allocator().dupe(V, &.{entry});
+        f.a().free(try tx.commit(&f.host, f.a()));
+    }
+    _ = try f.event("thread_open", .{ .intent_id = "open-juniper-2", .workspace_id = "verde-companions", .thread_id = "companion-thread-juniper" });
+    _ = try f.storage(null, false);
+    try f.reply("chat.message.list", .{ .messages = .{}, .next_cursor = null });
+    _ = try f.event("draft_set", .{ .intent_id = "draft-juniper-2", .workspace_id = "verde-companions", .thread_id = "companion-thread-juniper", .text = "check status", .attachments = .{} });
+    _ = try f.storage(null, false);
+    const comp_sel = try chat.selectorFor(f.a(), "composer", "verde-companions", "companion-thread-juniper");
+    const rev = p.s(p.get(p.get(try h.parse(f.a(), try f.host.query(comp_sel, f.a())), "data"), "draft"), "revision");
+    _ = try f.event("send", .{ .intent_id = "send-juniper-2", .workspace_id = "verde-companions", .thread_id = "companion-thread-juniper", .draft_revision = rev });
+    const sent = try f.params("chat.turn.start");
+    try eql("verde-companions", p.s(sent, "workspace_id"));
+    try eql("primary", p.s(sent, "repository_id"));
+    try eql("cmp_abcdef", p.s(sent, "relative_cwd"));
+    try expect(p.get(sent, "project_path") == .null);
+}
+
 /// Comptime replacement for the `**` string repetition removed in Zig 0.17.
 fn repeatString(comptime s: []const u8, comptime n: usize) *const [s.len * n:0]u8 {
     const repeated = comptime blk: {

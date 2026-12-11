@@ -329,3 +329,27 @@ test "voice handoff recovers durable findings once by exact turn through delayed
     try eql("failed", p.s(missing, "status"));
     try eql("reply_unavailable", p.s(missing, "error_code"));
 }
+
+test "voice handoff resolves companion subdirectory cwd into repository relative_cwd" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        tx.state.rpc.runtime_id = "11111111111111111111111111111111";
+        tx.state.sync.snapshot = try h.parse(tx.allocator(),
+            \\{"snapshot":{"workspaces":[{"workspace_id":"verde-companions","label":"Companions","path":"/pref/companions","default_repository_id":"primary","repositories":[{"repository_id":"primary","label":"Primary","bindings":[{"runtime_id":"11111111111111111111111111111111","root_path":"/pref/companions"}]}]}]}}
+        );
+        _ = try tx.commit(&f.host, f.a());
+    }
+    _ = try f.intent("voice_request_submit", .{ .workspace_id = "verde-companions", .thread_id = "companion-thread-juniper", .prompt = "check my build" });
+    _ = try f.reply("chat.thread.get",
+        \\{"thread":{"provider":"claude","harness":"","title":"Juniper","cwd":"/pref/companions/cmp_juniper","repository_id":null,"repository_cwd":null}}
+    );
+    const params = try f.params("chat.turn.start");
+    try eql("verde-companions", p.s(params, "workspace_id"));
+    try eql("companion-thread-juniper", p.s(params, "local_thread_id"));
+    try eql("local_cli", p.s(params, "harness"));
+    try eql("primary", p.s(params, "repository_id"));
+    try eql("cmp_juniper", p.s(params, "relative_cwd"));
+}

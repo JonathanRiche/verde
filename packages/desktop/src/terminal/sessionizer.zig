@@ -2636,6 +2636,8 @@ pub const Daemon = struct {
     test_slow_io_delay_ms: u64 = 0,
     /// Test-only orphan retention override. It never changes registry TTLs.
     test_retention_override_ms: ?i64 = null,
+    /// Test-only: force stub chat turns without setting process-global env.
+    test_force_chat_stub: bool = false,
     /// Null until post-bind production (or hermetic override) store construction.
     store_service: ?*StoreService = null,
     /// Empty (no sends) unless the daemon entry point configures it, so tests never reach the relay.
@@ -8934,6 +8936,7 @@ pub const Daemon = struct {
 
         if (params != .object) return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "params must be an object");
         const turn_id = jsonString(params.object.get("turn_id") orelse .null) orelse return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "missing turn_id");
+        if (turn_id.len == 0) return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "turn_id must not be empty");
 
         lockDaemon(self);
         if (!self.accepting_mutations) {
@@ -9034,6 +9037,41 @@ pub const Daemon = struct {
             }
         }
         const route_ptr: ?*const ChatExecutionRoute = if (execution_route) |*route| route else null;
+        // Validate identity and path preconditions before claiming staged
+        // attachments or spawning a worker so bad params fail synchronously
+        // instead of failing asynchronously in acceptance staging.
+        const workspace_id = jsonString(params.object.get("workspace_id") orelse .null) orelse
+            return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "missing workspace_id");
+        if (!daemon_store.validWorkspaceId(workspace_id)) {
+            return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid workspace_id");
+        }
+        const local_thread_id = jsonString(params.object.get("local_thread_id") orelse .null) orelse
+            return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "missing local_thread_id");
+        if (local_thread_id.len == 0) {
+            return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "local_thread_id must not be empty");
+        }
+        if (params.object.get("message_id")) |message_id_value| {
+            if (message_id_value != .null) {
+                const message_id = jsonString(message_id_value) orelse
+                    return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid message_id");
+                if (message_id.len == 0) {
+                    return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "message_id must not be empty");
+                }
+            }
+        }
+        var stored_path_fallback: ?StoredTurnPathFallback = null;
+        defer if (stored_path_fallback) |*fallback| fallback.deinit(self.allocator);
+        if (route_ptr == null) {
+            const raw_project_path = jsonString(params.object.get("project_path") orelse .null) orelse
+                return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "missing project_path");
+            if (raw_project_path.len == 0) {
+                stored_path_fallback = try resolveStoredTurnPathFallbackAlloc(self, self.allocator, workspace_id, local_thread_id);
+                if (stored_path_fallback == null) {
+                    return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "project_path must not be empty");
+                }
+            }
+        }
+        const path_fallback_ptr: ?*const StoredTurnPathFallback = if (stored_path_fallback) |*fallback| fallback else null;
         // `chat.reply_to.v1`: validated before attachments are claimed.
         var reply_arena = std.heap.ArenaAllocator.init(self.allocator);
         defer reply_arena.deinit();
@@ -9084,8 +9122,12 @@ pub const Daemon = struct {
                 attachment_store.persistClaimed(self.allocator, self.pref_path, id, staged_path);
             }
         }
-        const turn = try createChatTurnFromParams(self.allocator, params, route_ptr, claimed_ptr);
+        const turn = createChatTurnFromParamsWithFallback(self.allocator, params, route_ptr, claimed_ptr, path_fallback_ptr) catch |err| switch (err) {
+            error.InvalidParams => return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid chat turn params"),
+            else => return err,
+        };
         errdefer turn.deinit(self.allocator);
+        if (self.test_force_chat_stub) turn.use_stub = true;
         if (reply_to) |reply| turn.user_reply_to = try message_replies.dupe(self.allocator, reply);
         try applyCallerToTurn(self, turn, params);
         // A routine run the scheduler is delivering carries its provenance.
@@ -13003,7 +13045,7 @@ fn stageAcceptedChatTurn(daemon: *Daemon, turn: *ChatTurn) !AcceptanceOwnership 
     const thread_title = try arena.dupe(u8, turn.request.thread_title);
     const prompt = try arena.dupe(u8, turn.request.prompt);
     const user_message_id = if (turn.user_message_id) |id|
-        try arena.dupe(u8, id)
+        if (id.len != 0) try arena.dupe(u8, id) else try std.fmt.allocPrint(arena, "turn:{s}:user", .{turn_id})
     else
         try std.fmt.allocPrint(arena, "turn:{s}:user", .{turn_id});
     const started_at_ms = turn.started_at_ms;
@@ -17632,6 +17674,56 @@ fn routeWorkspaceExists(daemon: *Daemon, params: std.json.Value) bool {
         return false;
     row.deinit();
     return true;
+}
+
+const StoredTurnPathFallback = struct {
+    project_path: []u8,
+    cwd: ?[]u8 = null,
+
+    fn deinit(self: *StoredTurnPathFallback, allocator: std.mem.Allocator) void {
+        allocator.free(self.project_path);
+        if (self.cwd) |value| allocator.free(value);
+    }
+};
+
+/// Resolve the stored workspace path (and thread cwd, when present) for a
+/// legacy path-mode `chat.turn.start` that arrived with an empty `project_path`.
+fn resolveStoredTurnPathFallbackAlloc(
+    daemon: *Daemon,
+    allocator: std.mem.Allocator,
+    workspace_id: []const u8,
+    local_thread_id: []const u8,
+) !?StoredTurnPathFallback {
+    lockDaemon(daemon);
+    const service = daemon.store_service;
+    if (service) |svc| _ = svc.lifetime_pins.fetchAdd(1, .monotonic);
+    daemon.mutex.unlock();
+    const svc = service orelse return null;
+    defer _ = svc.lifetime_pins.fetchSub(1, .monotonic);
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    const project_path = blk: {
+        const row = (svc.store.conn.row(
+            "select path from workspaces where workspace_id = ?1",
+            .{workspace_id},
+        ) catch return null) orelse return null;
+        defer row.deinit();
+        const text = row.text(0);
+        if (text.len == 0) return null;
+        break :blk try allocator.dupe(u8, text);
+    };
+    errdefer allocator.free(project_path);
+    const cwd: ?[]u8 = blk: {
+        const row = (svc.store.conn.row(
+            "select t.cwd from threads t join workspaces w on w.id = t.workspace_id where w.workspace_id = ?1 and t.local_thread_id = ?2",
+            .{ workspace_id, local_thread_id },
+        ) catch break :blk null) orelse break :blk null;
+        defer row.deinit();
+        const text = row.nullableText(0) orelse break :blk null;
+        if (text.len == 0) break :blk null;
+        break :blk try allocator.dupe(u8, text);
+    };
+    return .{ .project_path = project_path, .cwd = cwd };
 }
 
 /// Resolve a client-controlled stable repository identity to this daemon's
@@ -27663,6 +27755,16 @@ fn createChatTurnFromParams(
     execution_route: ?*const ChatExecutionRoute,
     claimed_attachments: ?*const ClaimedAttachments,
 ) !*ChatTurn {
+    return createChatTurnFromParamsWithFallback(allocator, params, execution_route, claimed_attachments, null);
+}
+
+fn createChatTurnFromParamsWithFallback(
+    allocator: std.mem.Allocator,
+    params: std.json.Value,
+    execution_route: ?*const ChatExecutionRoute,
+    claimed_attachments: ?*const ClaimedAttachments,
+    path_fallback: ?*const StoredTurnPathFallback,
+) !*ChatTurn {
     const turn = try allocator.create(ChatTurn);
     errdefer allocator.destroy(turn);
     // Repository-routed turns resolve attachments from staged runtime-local
@@ -27681,8 +27783,12 @@ fn createChatTurnFromParams(
     const harness_kind = parseEnum(harness.HarnessKind, jsonString(params.object.get("harness") orelse .null) orelse "local_cli") orelse return error.InvalidParams;
     const project_path = if (execution_route) |route|
         try allocator.dupe(u8, route.project_path)
-    else
-        try requiredDupe(allocator, params, "project_path");
+    else blk: {
+        const raw = jsonString(params.object.get("project_path") orelse .null) orelse return error.InvalidParams;
+        const resolved = if (raw.len != 0) raw else if (path_fallback) |fallback| fallback.project_path else return error.InvalidParams;
+        if (resolved.len == 0) return error.InvalidParams;
+        break :blk try allocator.dupe(u8, resolved);
+    };
     errdefer allocator.free(project_path);
     const prompt = if (claimed_attachments != null and claimed_attachments.?.file_lines.len > 0)
         try promptWithAttachedFilesAlloc(allocator, jsonString(params.object.get("prompt") orelse .null) orelse return error.InvalidParams, claimed_attachments.?.file_lines)
@@ -27701,8 +27807,17 @@ fn createChatTurnFromParams(
     errdefer if (cursor_model_params_json) |value| allocator.free(value);
     const cwd = if (execution_route) |route|
         if (route.cwd) |value| try allocator.dupe(u8, value) else null
-    else
-        try optionalDupe(allocator, params, "cwd");
+    else blk: {
+        const raw_cwd = try optionalDupe(allocator, params, "cwd");
+        if (raw_cwd) |value| {
+            if (value.len != 0) break :blk value;
+            allocator.free(value);
+        }
+        if (path_fallback) |fallback| {
+            if (fallback.cwd) |value| break :blk try allocator.dupe(u8, value);
+        }
+        break :blk null;
+    };
     errdefer if (cwd) |value| allocator.free(value);
     const request: send_runner.Request = .{
         .provider = provider,
@@ -27722,6 +27837,7 @@ fn createChatTurnFromParams(
     };
     const user_message_id = try optionalDupe(allocator, params, "message_id");
     errdefer if (user_message_id) |value| allocator.free(value);
+    if (user_message_id) |value| if (value.len == 0) return error.InvalidParams;
     const repository_id = if (execution_route) |route| try allocator.dupe(u8, route.repository_id) else null;
     errdefer if (repository_id) |value| allocator.free(value);
     const repository_cwd = if (execution_route) |route|
@@ -27731,10 +27847,13 @@ fn createChatTurnFromParams(
     errdefer if (repository_cwd) |value| allocator.free(value);
     const owned_turn_id = try requiredDupe(allocator, params, "turn_id");
     errdefer allocator.free(owned_turn_id);
+    if (owned_turn_id.len == 0) return error.InvalidParams;
     const workspace_id = try requiredDupe(allocator, params, "workspace_id");
     errdefer allocator.free(workspace_id);
+    if (!daemon_store.validWorkspaceId(workspace_id)) return error.InvalidParams;
     const local_thread_id = try requiredDupe(allocator, params, "local_thread_id");
     errdefer allocator.free(local_thread_id);
+    if (local_thread_id.len == 0) return error.InvalidParams;
     // MINOR-7: wire test_stub is only honored when the hermetic stub env is
     // also set, so a production client cannot force canned durable rows.
     // Env alone still enables the offline worker for hermetic ITs.
@@ -39234,4 +39353,230 @@ test "companion completed push is not suppressed by hidden or sibling companion 
     }
     try H.commitTurn(&daemon, allocator, root, "turn-former-crew-after-rotate", "ws-work", "active-crew", "Active Crew", .completed, "Former crew done.", null);
     try std.testing.expect((try H.outboxRow(&daemon, arena, "turn-former-crew-after-rotate:completed")) != null);
+}
+
+test "android companion handoff route-mode turn and upsert succeed without acceptance staging failure" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const pref_path = root_buf[0..root_len];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+
+    var daemon = Daemon.initWithPrefPath(allocator, pref_path);
+    daemon.test_force_chat_stub = true;
+    defer daemon.deinit();
+    const service = try allocator.create(StoreService);
+    const store = daemon_store.Store.initWithRuntimeIdentity(allocator, db_path, .none, .{
+        .runtime_id = daemon.runtime_id,
+        .instance_id = daemon.instance_id,
+    }) catch |err| {
+        allocator.destroy(service);
+        return err;
+    };
+    service.* = .{ .store = store };
+    daemon.store_service = service;
+    defer detachTestStoreService(&daemon);
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Create a real companion (`verde-companions`, committed=1, cwd=<pref>/companions/cmp_..., null route columns).
+    const created = blk: {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        break :blk try companions.create(&service.store, std.testing.io, arena, pref_path, .{
+            .name = "Juniper",
+            .provider = "claude",
+            .model = "claude-opus-4-6",
+        }, 1_000);
+    };
+    const rel_cwd = created.companion.id;
+    const expected_cwd = try std.fs.path.join(arena, &.{ pref_path, "companions", rel_cwd });
+
+    // Mobile client sends route-mode `chat.turn.start` with `repository_id="primary"` and `relative_cwd="cmp_..."`.
+    const start_raw = try std.json.Stringify.valueAlloc(arena, .{
+        .jsonrpc = "2.0",
+        .id = 1,
+        .method = "chat.turn.start",
+        .params = .{
+            .turn_id = "mobile:companion-handoff:143",
+            .workspace_id = companions.HOME_WORKSPACE_ID,
+            .local_thread_id = created.companion.thread_id,
+            .message_id = "mobile:companion-handoff:143:user",
+            .prompt = "Hey Juniper, check my repo",
+            .thread_title = "Juniper",
+            .provider = "claude",
+            .harness = "local_cli",
+            .model_ref = "claude-opus-4-6",
+            .repository_id = "primary",
+            .relative_cwd = rel_cwd,
+        },
+    }, .{});
+    const start_resp = try daemon.handleRequest(start_raw);
+    defer allocator.free(start_resp);
+    var parsed_start = try std.json.parseFromSlice(std.json.Value, allocator, start_resp, .{});
+    defer parsed_start.deinit();
+    try std.testing.expect(parsed_start.value.object.get("error") == null);
+    try std.testing.expectEqualStrings("mobile:companion-handoff:143", parsed_start.value.object.get("result").?.object.get("turn_id").?.string);
+
+    // Wait for stub worker + durable commit to finish cleanly.
+    var waited: usize = 0;
+    while (waited < 300) : (waited += 1) {
+        lockDaemon(&daemon);
+        const turn = daemon.findChatTurn("mobile:companion-handoff:143").?;
+        lockTurn(turn);
+        const done = turn.worker_done and !turn.durability_pending;
+        const status = turn.status;
+        const err_msg = turn.error_message;
+        const actual_cwd = turn.request.cwd;
+        turn.mutex.unlock();
+        daemon.mutex.unlock();
+        if (done) {
+            try std.testing.expectEqual(ChatTurnStatus.completed, status);
+            try std.testing.expect(err_msg == null);
+            try std.testing.expect(actual_cwd != null);
+            try std.testing.expectEqualStrings(expected_cwd, actual_cwd.?);
+            break;
+        }
+        platform_runtime.sleepMillis(10);
+    }
+    try std.testing.expect(waited < 300);
+
+    // A follow-up `chat.thread.upsert` with the mobile-adopted local route (e.g., model change)
+    // must also succeed without tripping `threads_committed_route_immutable`.
+    {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        _ = try service.store.upsertThread(.{
+            .mutation = .{ .request_key = "mobile:companion-handoff:upsert", .client_id = "mobile-test" },
+            .workspace_id = companions.HOME_WORKSPACE_ID,
+            .thread = .{
+                .local_thread_id = created.companion.thread_id,
+                .title = "Juniper",
+                .committed = true,
+                .provider = "claude",
+                .harness = "local_cli",
+                .model_ref = "claude-sonnet-4-6",
+                .cwd = expected_cwd,
+                .profile_id = "local",
+                .runtime_id = daemon.runtime_id,
+                .repository_id = "primary",
+                .repository_cwd = rel_cwd,
+            },
+        });
+    }
+}
+
+test "chat.turn.start resolves empty project_path for stored workspace and rejects unknown empty project_path upfront" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const pref_path = root_buf[0..root_len];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+
+    var daemon = Daemon.initWithPrefPath(allocator, pref_path);
+    daemon.test_force_chat_stub = true;
+    defer daemon.deinit();
+    const service = try allocator.create(StoreService);
+    const store = daemon_store.Store.initWithRuntimeIdentity(allocator, db_path, .none, .{
+        .runtime_id = daemon.runtime_id,
+        .instance_id = daemon.instance_id,
+    }) catch |err| {
+        allocator.destroy(service);
+        return err;
+    };
+    service.* = .{ .store = store };
+    daemon.store_service = service;
+    defer detachTestStoreService(&daemon);
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Unknown workspace with empty `project_path` rejects synchronously with `invalid_params`
+    //    instead of accepting and failing asynchronously in acceptance staging.
+    const bad_raw = try std.json.Stringify.valueAlloc(arena, .{
+        .jsonrpc = "2.0",
+        .id = 1,
+        .method = "chat.turn.start",
+        .params = .{
+            .turn_id = "mobile:empty-unknown:1",
+            .workspace_id = "missing-workspace",
+            .local_thread_id = "t1",
+            .project_path = "",
+            .prompt = "hi",
+            .thread_title = "T",
+            .provider = "claude",
+            .harness = "local_cli",
+        },
+    }, .{});
+    const bad_resp = try daemon.handleRequest(bad_raw);
+    defer allocator.free(bad_resp);
+    var parsed_bad = try std.json.parseFromSlice(std.json.Value, allocator, bad_resp, .{});
+    defer parsed_bad.deinit();
+    try std.testing.expect(parsed_bad.value.object.get("error") != null);
+    try std.testing.expectEqualStrings(headless.protocol.ERR_INVALID_PARAMS, parsed_bad.value.object.get("error").?.object.get("code").?.string);
+    try std.testing.expect(daemon.findChatTurn("mobile:empty-unknown:1") == null);
+
+    // 2. Existing companion workspace with empty `project_path` resolves stored workspace path + thread cwd.
+    const created = blk: {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        break :blk try companions.create(&service.store, std.testing.io, arena, pref_path, .{
+            .name = "Moss",
+            .provider = "claude",
+            .model = "claude-opus-4-6",
+        }, 2_000);
+    };
+    const expected_ws_path = try std.fs.path.join(arena, &.{ pref_path, "companions" });
+    const expected_cwd = try std.fs.path.join(arena, &.{ pref_path, "companions", created.companion.id });
+    const ok_raw = try std.json.Stringify.valueAlloc(arena, .{
+        .jsonrpc = "2.0",
+        .id = 2,
+        .method = "chat.turn.start",
+        .params = .{
+            .turn_id = "mobile:empty-known:2",
+            .workspace_id = companions.HOME_WORKSPACE_ID,
+            .local_thread_id = created.companion.thread_id,
+            .project_path = "",
+            .prompt = "hello moss",
+            .thread_title = "Moss",
+            .provider = "claude",
+            .harness = "local_cli",
+        },
+    }, .{});
+    const ok_resp = try daemon.handleRequest(ok_raw);
+    defer allocator.free(ok_resp);
+    var parsed_ok = try std.json.parseFromSlice(std.json.Value, allocator, ok_resp, .{});
+    defer parsed_ok.deinit();
+    try std.testing.expect(parsed_ok.value.object.get("error") == null);
+
+    var waited: usize = 0;
+    while (waited < 300) : (waited += 1) {
+        lockDaemon(&daemon);
+        const turn = daemon.findChatTurn("mobile:empty-known:2").?;
+        lockTurn(turn);
+        const done = turn.worker_done and !turn.durability_pending;
+        const status = turn.status;
+        const actual_project_path = turn.request.project_path;
+        const actual_cwd = turn.request.cwd;
+        turn.mutex.unlock();
+        daemon.mutex.unlock();
+        if (done) {
+            try std.testing.expectEqual(ChatTurnStatus.completed, status);
+            try std.testing.expectEqualStrings(expected_ws_path, actual_project_path);
+            try std.testing.expect(actual_cwd != null);
+            try std.testing.expectEqualStrings(expected_cwd, actual_cwd.?);
+            break;
+        }
+        platform_runtime.sleepMillis(10);
+    }
+    try std.testing.expect(waited < 300);
 }

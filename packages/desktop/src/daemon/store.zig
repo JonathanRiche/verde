@@ -1617,11 +1617,11 @@ pub const Store = struct {
             .workspace = self.insertChatTurnWorkspaceIfMissing(request.workspace) catch |err| return mapStoreError(err),
             .thread = self.insertChatTurnThreadIfMissing(request.workspace.workspace_id, request.thread) catch |err| return mapStoreError(err),
         };
-        self.updateTurnPresentationMetadata(
+        self.updateTurnExecutionSettings(
             request.workspace.workspace_id,
             request.thread,
         ) catch |err| return mapStoreError(err);
-        self.updateTurnExecutionSettings(
+        self.updateTurnPresentationMetadata(
             request.workspace.workspace_id,
             request.thread,
         ) catch |err| return mapStoreError(err);
@@ -1766,8 +1766,8 @@ pub const Store = struct {
         }
         if (request.thread) |thread| {
             inserted.thread = self.insertChatTurnThreadIfMissing(request.workspace_id, thread) catch |err| return mapStoreError(err);
-            self.updateTurnPresentationMetadata(request.workspace_id, thread) catch |err| return mapStoreError(err);
             self.updateTurnExecutionSettings(request.workspace_id, thread) catch |err| return mapStoreError(err);
+            self.updateTurnPresentationMetadata(request.workspace_id, thread) catch |err| return mapStoreError(err);
         }
         if (request.generated_title) |generated_title| {
             self.applyGeneratedTurnTitle(
@@ -4318,21 +4318,39 @@ pub const Store = struct {
         const fast_code = if (thread.fast_mode) |value| try fastModeCode(value) else null;
         const access_code = if (thread.access_mode) |value| try accessModeCode(value) else null;
 
-        const existing = try self.conn.row(
-            "select id, open from threads where workspace_id = ?1 and local_thread_id = ?2",
-            .{ workspace_id, thread.local_thread_id },
-        );
-        if (existing) |row| {
+        const existing_thread: ?struct { id: i64, open: bool, preserve_legacy_route: bool } = blk: {
+            const row = (try self.conn.row(
+                "select id, open, committed, profile_id, runtime_id, repository_id, repository_cwd from threads where workspace_id = ?1 and local_thread_id = ?2",
+                .{ workspace_id, thread.local_thread_id },
+            )) orelse break :blk null;
             defer row.deinit();
+            break :blk .{
+                .id = row.int(0),
+                .open = row.int(1) != 0,
+                .preserve_legacy_route = preservesLegacyUnroutedCommittedThread(
+                    row.int(2) != 0,
+                    row.nullableText(3),
+                    row.nullableText(4),
+                    row.nullableText(5),
+                    row.nullableText(6),
+                    thread,
+                ),
+            };
+        };
+        if (existing_thread) |found| {
             // A send from another client (phone, web) reopens a closed chat;
             // capture the pane ordinals first so its pane comes back too.
-            const reopening = row.int(1) == 0 and !thread.archived;
+            const reopening = !found.open and !thread.archived;
             var before: std.ArrayList([]u8) = if (reopening) try self.visibleThreadIds(workspace_id) else .empty;
             defer freeThreadIds(self.allocator, &before);
             const draft_images_json = try encodeExtraImagesJson(self.allocator, thread.draft_images);
             defer if (draft_images_json) |value| self.allocator.free(value);
-            const provider_thread = try self.providerThreadIdForClientWrite(row.int(0), thread.provider_thread_id);
+            const provider_thread = try self.providerThreadIdForClientWrite(found.id, thread.provider_thread_id);
             defer if (provider_thread.owned) self.allocator.free(provider_thread.value.?);
+            const profile_id: ?[]const u8 = if (found.preserve_legacy_route) null else thread.profile_id;
+            const runtime_id: ?[]const u8 = if (found.preserve_legacy_route) null else thread.runtime_id;
+            const repository_id: ?[]const u8 = if (found.preserve_legacy_route) null else thread.repository_id;
+            const repository_cwd: ?[]const u8 = if (found.preserve_legacy_route) null else thread.repository_cwd;
             try self.conn.exec(
                 "update threads set title = ?1, archived = ?2, committed = ?3, last_activity_at = ?4, provider_thread_id = ?5, model_ref = ?6, reasoning_effort = ?7, reasoning_variant = ?8, fast_mode = ?9, access_mode = ?10, provider = ?11, harness = ?12, tui_dock_id = ?13, draft = ?14, draft_image_path = ?15, draft_image_mime = ?16, draft_image_byte_size = ?17, draft_images_json = ?18, cwd = ?19, profile_id = ?20, runtime_id = ?21, repository_id = ?22, repository_cwd = ?23 where id = ?24",
                 .{
@@ -4355,14 +4373,14 @@ pub const Store = struct {
                     if (primary_draft_image) |value| @as(i64, @intCast(value.byte_size)) else null,
                     draft_images_json,
                     thread.cwd,
-                    thread.profile_id,
-                    thread.runtime_id,
-                    thread.repository_id,
-                    thread.repository_cwd,
-                    row.int(0),
+                    profile_id,
+                    runtime_id,
+                    repository_id,
+                    repository_cwd,
+                    found.id,
                 },
             );
-            try self.conn.exec("update threads set open = ?1 where id = ?2 and open != ?1", .{ boolToInt(!thread.archived), row.int(0) });
+            try self.conn.exec("update threads set open = ?1 where id = ?2 and open != ?1", .{ boolToInt(!thread.archived), found.id });
             if (reopening) try self.restoreReopenedThreadPane(workspace_id, thread.local_thread_id, before.items);
             return;
         }
@@ -4472,6 +4490,36 @@ pub const Store = struct {
         return error.ResourceNotFound;
     }
 
+    /// A thread committed without explicit repository route columns (such as a
+    /// companion thread created with a subdirectory `cwd` and null route columns)
+    /// cannot transition `repository_id` away from `primary` or set a non-null
+    /// `repository_cwd` under `threads_committed_route_immutable`. Preserve its
+    /// legacy unrouted columns for local route-mode turns and upserts instead of
+    /// tripping the trigger during acceptance staging.
+    fn preservesLegacyUnroutedCommittedThread(
+        existing_committed: bool,
+        existing_profile_id: ?[]const u8,
+        existing_runtime_id: ?[]const u8,
+        existing_repository_id: ?[]const u8,
+        existing_repository_cwd: ?[]const u8,
+        thread: store_protocol.Thread,
+    ) bool {
+        if (!existing_committed or !thread.committed) return false;
+        if (existing_profile_id != null or existing_runtime_id != null or
+            existing_repository_id != null or existing_repository_cwd != null)
+        {
+            return false;
+        }
+        if (thread.profile_id) |profile| {
+            if (!std.mem.eql(u8, profile, "local")) return false;
+        }
+        const non_primary = if (thread.repository_id) |repo|
+            !std.mem.eql(u8, repo, store_protocol.PRIMARY_REPOSITORY_ID)
+        else
+            false;
+        return non_primary or thread.repository_cwd != null;
+    }
+
     fn updateTurnExecutionSettings(
         self: *Self,
         workspace_id: []const u8,
@@ -4480,6 +4528,39 @@ pub const Store = struct {
         const reasoning_code = if (thread.reasoning_effort) |value| try reasoningEffortCode(value) else null;
         const fast_code = if (thread.fast_mode) |value| try fastModeCode(value) else null;
         const access_code = if (thread.access_mode) |value| try accessModeCode(value) else null;
+        const preserve_legacy_route = blk: {
+            const row = (try self.conn.row(
+                "select committed, profile_id, runtime_id, repository_id, repository_cwd from threads " ++
+                    "where workspace_id = (select id from workspaces where workspace_id = ?1) and local_thread_id = ?2",
+                .{ workspace_id, thread.local_thread_id },
+            )) orelse return error.ResourceNotFound;
+            defer row.deinit();
+            break :blk preservesLegacyUnroutedCommittedThread(
+                row.int(0) != 0,
+                row.nullableText(1),
+                row.nullableText(2),
+                row.nullableText(3),
+                row.nullableText(4),
+                thread,
+            );
+        };
+        if (preserve_legacy_route) {
+            try self.conn.exec(
+                "update threads set model_ref = ?1, reasoning_effort = ?2, reasoning_variant = ?3, fast_mode = ?4, access_mode = ?5 " ++
+                    "where workspace_id = (select id from workspaces where workspace_id = ?6) and local_thread_id = ?7",
+                .{
+                    thread.model_ref,
+                    reasoning_code,
+                    thread.reasoning_variant,
+                    fast_code,
+                    access_code,
+                    workspace_id,
+                    thread.local_thread_id,
+                },
+            );
+            if (self.conn.changes() == 0) return error.ResourceNotFound;
+            return;
+        }
         try self.conn.exec(
             "update threads set model_ref = ?1, reasoning_effort = ?2, reasoning_variant = ?3, fast_mode = ?4, access_mode = ?5, " ++
                 "profile_id = coalesce(?6, profile_id), runtime_id = coalesce(?7, runtime_id), " ++

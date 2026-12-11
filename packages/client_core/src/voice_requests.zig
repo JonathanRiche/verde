@@ -128,6 +128,31 @@ pub fn pump(tx: *h.Transaction) E!void {
                         receipt(tx, item.intent_id, "failed", "thread_unavailable");
                         break;
                     }
+                    const repo_id_raw = p.s(t, "repository_id");
+                    const has_explicit_route = repo_id_raw.len > 0 or p.get(t, "repository_cwd") == .string;
+                    const resolved_route = if (has_explicit_route)
+                        null
+                    else
+                        @import("chat.zig").manifestRouteFor(
+                            &tx.state,
+                            item.workspace_id,
+                            if (p.s(t, "runtime_id").len > 0) p.s(t, "runtime_id") else null,
+                            p.s(t, "cwd"),
+                            true,
+                        );
+                    const repository_id = if (repo_id_raw.len > 0)
+                        repo_id_raw
+                    else if (resolved_route) |found|
+                        found.repository_id
+                    else
+                        "primary";
+                    const relative_cwd: V = if (has_explicit_route)
+                        p.get(t, "repository_cwd")
+                    else if (resolved_route) |found|
+                        if (found.relative_cwd) |rel| .{ .string = rel } else .null
+                    else
+                        .null;
+                    const harness = if (p.s(t, "harness").len > 0) p.s(t, "harness") else "local_cli";
                     item.phase = .start;
                     item.rpc_id = try rpc.request(tx, "chat.turn.start", .{
                         .turn_id = item.turn_id,
@@ -137,7 +162,7 @@ pub fn pump(tx: *h.Transaction) E!void {
                         .task_owner = "voice",
                         .orchestration_note = @import("chat.zig").VOICE_NOTE,
                         .provider = p.s(t, "provider"),
-                        .harness = p.s(t, "harness"),
+                        .harness = harness,
                         .thread_title = p.s(t, "title"),
                         .model_ref = p.get(t, "model_ref"),
                         .provider_thread_id = p.get(t, "provider_thread_id"),
@@ -145,8 +170,8 @@ pub fn pump(tx: *h.Transaction) E!void {
                         .opencode_reasoning_variant = p.get(t, "reasoning_variant"),
                         .access_mode = p.get(t, "access_mode"),
                         .fast_mode = eq(p.s(t, "fast_mode"), "on"),
-                        .repository_id = if (p.s(t, "repository_id").len > 0) p.s(t, "repository_id") else "primary",
-                        .relative_cwd = p.get(t, "repository_cwd"),
+                        .repository_id = repository_id,
+                        .relative_cwd = relative_cwd,
                     }, .{ .intent_id = PREFIX });
                 },
                 .start => {

@@ -266,7 +266,8 @@ fn insert(tx: *h.Transaction, ws: []const u8, id: []const u8, meta: store.Thread
     const next = try tx.allocator().alloc(Thread, i + 1);
     @memcpy(next[0..i], tx.state.chat.threads);
     const selection = hostSelection(meta);
-    next[i] = .{ .workspace_id = ws, .id = id, .metadata = meta, .cwd = meta.cwd orelse path, .saved = .{ .selection = selection, .selection_base = selection } };
+    const cwd = if (meta.cwd) |v| (if (v.len > 0) v else path) else path;
+    next[i] = .{ .workspace_id = ws, .id = id, .metadata = meta, .cwd = cwd, .saved = .{ .selection = selection, .selection_base = selection } };
     tx.state.chat.threads = next;
     const storage_key = try key(tx, &next[i]);
     const effect = try tx.emit("secure_store_get", .{ .key = storage_key });
@@ -488,6 +489,12 @@ fn uploadNext(tx: *h.Transaction, i: usize) E!void {
         try call(tx, i, .start, "chat.turn.start", params, true, send.intent);
     }
 }
+fn workspacePath(state: *const h.State, workspace_id: []const u8) []const u8 {
+    for (p.rows(p.get(p.get(state.sync.snapshot, "snapshot"), "workspaces"))) |w| {
+        if (eq(p.s(w, "workspace_id"), workspace_id)) return p.s(w, "path");
+    }
+    return "";
+}
 /// Turn and shell routes. Like the web client, a remote turn runs on a repository route: the host
 /// stages uploaded attachments only there. A thread without repository metadata (legacy or
 /// desktop-created) takes the workspace manifest repository that holds its cwd.
@@ -500,7 +507,19 @@ fn addRoute(a: A, state: *const h.State, t: *const Thread, params: *V, staged: b
         try params.object.put(a, "repository_id", .{ .string = found.repository_id });
         try params.object.put(a, "relative_cwd", if (found.relative_cwd) |v| .{ .string = v } else .null);
         return found;
-    } else try params.object.put(a, "project_path", .{ .string = t.cwd });
+    } else {
+        const fallback_path = if (t.cwd.len > 0) t.cwd else workspacePath(state, t.workspace_id);
+        if (fallback_path.len > 0) {
+            try params.object.put(a, "project_path", .{ .string = fallback_path });
+        } else {
+            // Never send an empty `project_path`: the daemon rejects empty workspace paths
+            // during acceptance staging. Route through the workspace's `primary` repository.
+            const fallback: ManifestRoute = .{ .repository_id = store.PRIMARY_REPOSITORY_ID, .relative_cwd = null };
+            try params.object.put(a, "repository_id", .{ .string = fallback.repository_id });
+            try params.object.put(a, "relative_cwd", .null);
+            return fallback;
+        }
+    }
     return null;
 }
 pub const ManifestRoute = struct { repository_id: []const u8, relative_cwd: ?[]const u8 };
@@ -510,8 +529,11 @@ pub const ManifestRoute = struct { repository_id: []const u8, relative_cwd: ?[]c
 /// project path then stays. An empty manifest is a legacy one-path workspace whose stable
 /// `primary` repository is its path; staged uploads need that route even on such a listing.
 pub fn manifestRoute(state: *const h.State, t: *const Thread, staged: bool) ?ManifestRoute {
+    return manifestRouteFor(state, t.workspace_id, t.metadata.runtime_id, t.cwd, staged);
+}
+pub fn manifestRouteFor(state: *const h.State, workspace_id: []const u8, runtime_id: ?[]const u8, thread_cwd: []const u8, staged: bool) ?ManifestRoute {
     var ws: V = .null;
-    for (p.rows(p.get(p.get(state.sync.snapshot, "snapshot"), "workspaces"))) |w| if (eq(p.s(w, "workspace_id"), t.workspace_id)) {
+    for (p.rows(p.get(p.get(state.sync.snapshot, "snapshot"), "workspaces"))) |w| if (eq(p.s(w, "workspace_id"), workspace_id)) {
         ws = w;
     };
     if (ws == .null) return null;
@@ -520,8 +542,8 @@ pub fn manifestRoute(state: *const h.State, t: *const Thread, staged: bool) ?Man
     const legacy = [_]V{V{ .object = .empty }};
     const repositories = if (listed.len > 0) listed else &legacy;
     const default_id = if (p.s(ws, "default_repository_id").len > 0) p.s(ws, "default_repository_id") else store.PRIMARY_REPOSITORY_ID;
-    const runtime = t.metadata.runtime_id orelse state.rpc.runtime_id orelse "";
-    const cwd = std.mem.trimEnd(u8, t.cwd, "/");
+    const runtime = runtime_id orelse state.rpc.runtime_id orelse "";
+    const cwd = std.mem.trimEnd(u8, thread_cwd, "/");
     var best: ?ManifestRoute = null;
     var best_len: usize = 0;
     for (repositories) |repo| {
@@ -2077,7 +2099,13 @@ pub fn pump(tx: *h.Transaction) E!void {
                 t.confirmation = null;
                 if (t.saved.followup) |*f| f.paused = true;
                 t.metadata = latest;
-                t.cwd = latest.cwd orelse t.cwd;
+                if (latest.cwd) |v| if (v.len > 0) {
+                    t.cwd = v;
+                };
+            }
+            if (t.cwd.len == 0) {
+                const ws_path = workspacePath(&tx.state, t.workspace_id);
+                if (ws_path.len > 0) t.cwd = ws_path;
             }
             // A generated/renamed title and activity can change without a route
             // change. Do not write the initial "New Chat" metadata back on send.
