@@ -68,6 +68,65 @@ answered visibly, even when that turn's guidance would allow `<no_reply/>`.
 agents. Both require a workspace and parent thread ID. Clear accepts a specific
 `link_id`; without one it hides finished rows.
 
+## Structured questions
+
+During a running turn, call `ask_user` with the local thread and turn IDs
+from the orchestration prompt. Use a one-element `questions` array for one
+question. The following form asks for a format and optional extras.
+
+```json
+{
+  "thread_id": "thread-1",
+  "turn_id": "turn-1",
+  "title": "Export settings",
+  "questions": [
+    {
+      "id": "format", "kind": "single", "question": "Which format?",
+      "options": [
+        {"id": "csv", "label": "CSV", "recommended": true},
+        {"id": "json", "label": "JSON", "description": "Preserves nested fields"}
+      ]
+    },
+    {
+      "id": "extras", "kind": "multi", "question": "Which extras should I include?",
+      "allow_other": true,
+      "options": [{"id": "notes", "label": "Notes"}, {"id": "tags", "label": "Tags"}]
+    }
+  ]
+}
+```
+
+A form contains one to five required questions. Use two to ten options
+for `single` or `multi`. Omit options for `yes_no` (IDs `yes` and `no`) and
+`text`. Use distinct IDs within each list. An explicit `default` array
+preselects option IDs. Neither defaults nor recommendations submit a form.
+
+The MCP call waits while the daemon stores the form as a decision.
+Only continue on a successful result with `status: "resolved"`. For example,
+`result.answers` might contain the following selections.
+
+```json
+[{"id":"format","selected":["csv"]},{"id":"extras","selected":["tags"],"other":"Source links"}]
+```
+
+Match answers by question ID. A free-text question uses `text`. An Other
+answer replaces the selection for single choice and can accompany a multi
+selection. Retry an interrupted wait with the same form while it is open.
+Stopping the turn closes the wait. MCP clients need a tool timeout long
+enough for a human response.
+
+Crew forms go first to the owning companion. Call `answer_question` with
+the companion's `caller_token`, card `id` and `answers` only within previously
+granted authority. For a human decision, pass `escalate: true` in place of
+`answers`. The same card then appears in Needs you. Avoid duplicating the
+form with `record_decision`. A structured answer never grants a provider
+tool approval.
+
+Clients check `chat.questions.v1` before calling `chat.question.list`.
+Omit `thread_id` for open human questions across chats, or supply it for
+thread history including resolved cards. Submit `{id, answers}` through
+`chat.question.answer`. Creation and waiting use local daemon calls.
+
 ## Remote companion children (paired hosts)
 
 Verified companions (with a daemon-minted caller token) can also delegate chats

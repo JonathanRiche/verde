@@ -5522,6 +5522,18 @@ fn mcpToolsList(allocator: std.mem.Allocator, out: output.Output, id_value: std.
     try writeMcpTypedTool(&s, "present_chat", "Present an existing durable chat thread in the desktop GUI without changing focus. Use this to recover a headless or deferred open_chat result.", &CHAT_PRESENT_MCP_INPUTS);
     try writeMcpTypedTool(&s, "set_chat_draft", "Stage or append a composer draft without sending it. Address either a live pane_id or a durable local_thread_id.", &CHAT_DRAFT_SET_MCP_INPUTS);
     try writeMcpTypedTool(&s, "get_chat_draft", "Read a staged composer draft without sending it. Address either a live pane_id or a durable local_thread_id.", &CHAT_DRAFT_GET_MCP_INPUTS);
+    try writeMcpTypedTool(&s, "ask_user", "Wait for a structured decision in your current Verde chat. Crew questions go to the owning companion first. Use the same form and IDs to retry an interrupted wait. Only resolved answers authorize continuation.", &.{
+        .{ .name = "thread_id", .type_name = "string", .description = "Your Verde local thread id.", .required = true },
+        .{ .name = "turn_id", .type_name = "string", .description = "Your current Verde turn id.", .required = true },
+        .{ .name = "title", .type_name = "string", .description = "Short decision title (160 bytes maximum).", .required = true },
+        .{ .name = "questions", .type_name = "array", .form_items = .question, .description = "One to five questions with unique IDs. Defaults are suggestions only.", .required = true },
+    });
+    try writeMcpTypedTool(&s, "answer_question", "Owning companion only. Answer a crew form within your authority or escalate it to the human. Never infer consent from silence.", &.{
+        .{ .name = "caller_token", .type_name = "string", .description = "Your companion caller token.", .required = true },
+        .{ .name = "id", .type_name = "string", .description = "Decision ID from the crew question.", .required = true },
+        .{ .name = "answers", .type_name = "array", .form_items = .answer, .description = "One answer per question with its ID, selected option IDs and optional other, or text." },
+        .{ .name = "escalate", .type_name = "boolean", .description = "True to ask the human instead of supplying answers." },
+    });
     try writeMcpTypedTool(&s, "report_chat_blocked", "Report a concrete blocker, then yield. Delegated chats notify their orchestrating parent; top-level chats notify the user. A follow-up chat turn resumes work. When blocked only by a busy shared resource (a held lease or a conflicting build/process), pass waiting_for_resources and Verde starts a follow-up turn in this chat once they are free. Use your current Verde turn_id.", &.{
         .{ .name = "turn_id", .type_name = "string", .description = "Your current Verde turn id.", .required = true },
         .{ .name = "reason", .type_name = "string", .description = "What input or dependency is needed to continue.", .required = true },
@@ -5790,7 +5802,10 @@ fn mcpToolAnnotations(name: []const u8) McpToolAnnotations {
     };
 }
 
+const question_schema = @import("question_schema.zig");
+
 const McpToolInput = struct {
+    form_items: ?enum { question, answer } = null,
     name: []const u8,
     type_name: []const u8,
     items_type_name: ?[]const u8 = null,
@@ -6013,6 +6028,17 @@ fn writeMcpTypedTool(s: *std.json.Stringify, name: []const u8, description: []co
         try s.beginObject();
         try s.objectField("type");
         try s.write(input.type_name);
+        if (input.form_items) |items| {
+            try s.objectField("minItems");
+            try s.write(1);
+            try s.objectField("maxItems");
+            try s.write(5);
+            try s.objectField("items");
+            switch (items) {
+                .question => try s.write(question_schema.question),
+                .answer => try s.write(question_schema.answer),
+            }
+        }
         if (input.items_type_name) |items_type_name| {
             try s.objectField("items");
             try s.beginObject();
@@ -6371,6 +6397,48 @@ fn mcpBrowserThreadForCall(arguments: std.json.Value, workspace: []const u8) ?[]
     return mcp_browser_sticky_thread[0..mcp_browser_sticky_thread_len];
 }
 
+/// The MCP request remains in flight. Release the daemon connection and its
+/// request arena between reads so human think time cannot park IPC workers.
+/// Cancellation/turn deletion makes get return a terminal error.
+fn mcpAskUser(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    out: output.Output,
+    id_value: std.json.Value,
+    arguments: std.json.Value,
+) !void {
+    const thread = mcpArgString(arguments, "thread_id") orelse return mcpError(allocator, out, id_value, -32602, "ask_user requires thread_id");
+    const turn = mcpArgString(arguments, "turn_id") orelse return mcpError(allocator, out, id_value, -32602, "ask_user requires turn_id");
+    const title = mcpArgString(arguments, "title") orelse return mcpError(allocator, out, id_value, -32602, "ask_user requires title");
+    const questions = arguments.object.get("questions") orelse .null;
+    if (questions != .array or questions.array.items.len == 0 or questions.array.items.len > 5)
+        return mcpError(allocator, out, id_value, -32602, "ask_user requires one to five questions");
+    var response = chatDaemonCallEnvelopeAlloc(allocator, io, "chat.question.create", .{
+        .thread_id = thread,
+        .turn_id = turn,
+        .title = title,
+        .questions = questions,
+    }) catch |err| return mcpChatDaemonError(allocator, out, id_value, err);
+    var delay: i64 = 300;
+    while (true) {
+        const current = response;
+        defer allocator.free(current);
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, current, .{});
+        defer parsed.deinit();
+        const card = parsed.value.object.get("result") orelse .null;
+        const status = mcpArgString(card, "status") orelse "";
+        if (!std.mem.eql(u8, status, "open")) return mcpToolTextResult(allocator, out, id_value, current, "ask_user");
+        const id = mcpArgString(card, "id") orelse return error.InvalidResponse;
+        try std.Io.sleep(io, .fromMilliseconds(delay), .awake);
+        delay = @min(delay * 2, 2000);
+        response = chatDaemonCallEnvelopeAlloc(allocator, io, "chat.question.get", .{
+            .thread_id = thread,
+            .turn_id = turn,
+            .id = id,
+        }) catch |err| return mcpChatDaemonError(allocator, out, id_value, err);
+    }
+}
+
 fn mcpToolsCall(
     allocator: std.mem.Allocator,
     out: output.Output,
@@ -6547,6 +6615,20 @@ fn mcpToolsCall(
         const resolved = response catch |err| return try mcpLiveCallError(allocator, out, id_value, tool_name, err);
         defer allocator.free(resolved);
         return try mcpToolLiveTextResult(allocator, out, id_value, resolved, tool_name);
+    }
+    if (std.mem.eql(u8, tool_name, "ask_user")) return mcpAskUser(allocator, io, out, id_value, arguments);
+    if (std.mem.eql(u8, tool_name, "answer_question")) {
+        const token = mcpCallerToken(arguments) orelse return mcpError(allocator, out, id_value, -32602, "answer_question requires a companion caller token");
+        const id = mcpArgString(arguments, "id") orelse return mcpError(allocator, out, id_value, -32602, "answer_question requires id");
+        const answers = arguments.object.get("answers");
+        const escalate = mcpArgBool(arguments, "escalate") orelse false;
+        if (token.len == 0 or escalate == (answers != null)) return mcpError(allocator, out, id_value, -32602, "Supply either answers or escalate=true");
+        const response = (if (escalate)
+            chatDaemonCallEnvelopeAlloc(allocator, io, "chat.question.answer", .{ .id = id, .caller_token = token, .escalate = true })
+        else
+            chatDaemonCallEnvelopeAlloc(allocator, io, "chat.question.answer", .{ .id = id, .caller_token = token, .answers = answers.? })) catch |err| return mcpChatDaemonError(allocator, out, id_value, err);
+        defer allocator.free(response);
+        return mcpToolTextResult(allocator, out, id_value, response, tool_name);
     }
     if (std.mem.eql(u8, tool_name, "report_chat_blocked")) {
         var wait_storage: [16][]const u8 = undefined;
@@ -9876,6 +9958,7 @@ fn mcpUnavailableCapability(tool_name: []const u8) ?McpUnavailableCapability {
     if (std.mem.eql(u8, tool_name, "capture_browser_screenshot")) {
         return mcpHeadlessUnavailableCapability(.browser_screenshot);
     }
+    if (std.mem.eql(u8, tool_name, "ask_user") or std.mem.eql(u8, tool_name, "answer_question")) return mcpChatUnavailableCapability();
     // M4-P5: daemon-direct chat tools map to the coarse chat capability so an
     // old daemon's rejection carries the stable capability payload.
     if (std.mem.eql(u8, tool_name, "open_chat") or
@@ -11449,4 +11532,33 @@ test "MCP tools/list exposes list_models read-only and bounded read_chat_thread 
     }
     try std.testing.expect(saw_list_models);
     try std.testing.expect(saw_read_bounded);
+}
+
+test "MCP ask_user exposes typed questions and companion answers" {
+    const a = std.testing.allocator;
+    var writer: std.Io.Writer.Allocating = .init(a);
+    defer writer.deinit();
+    try mcpToolsList(a, .{ .io = std.testing.io, .stdout_writer = &writer.writer }, .{ .integer = 1 });
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, writer.written(), .{});
+    defer parsed.deinit();
+    var seen: usize = 0;
+    for (parsed.value.object.get("result").?.object.get("tools").?.array.items) |tool| {
+        const name = tool.object.get("name").?.string;
+        const ask = std.mem.eql(u8, name, "ask_user");
+        if (!ask and !std.mem.eql(u8, name, "answer_question")) continue;
+        const schema = tool.object.get("inputSchema").?.object;
+        const inputs = schema.get("properties").?.object;
+        const array = inputs.get(if (ask) "questions" else "answers").?.object;
+        const items = array.get("items").?.object;
+        try std.testing.expectEqualStrings("id", items.get("required").?.array.items[0].string);
+        const props = items.get("properties").?.object;
+        if (ask) {
+            try std.testing.expectEqual(@as(usize, 4), props.get("kind").?.object.get("enum").?.array.items.len);
+            try std.testing.expect(props.get("options").?.object.get("items").?.object.get("properties").?.object.contains("recommended"));
+        } else {
+            try std.testing.expect(props.contains("selected") and props.contains("other") and inputs.contains("escalate"));
+        }
+        seen += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), seen);
 }

@@ -269,6 +269,8 @@ pub const mcp_chat_tools = [_][]const u8{
     "get_chat_draft",
     "send_chat_message",
     "list_linked_chats",
+    "ask_user",
+    "answer_question",
     "report_chat_blocked",
     "report_chat_milestone",
     "clear_linked_chats",
