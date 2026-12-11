@@ -373,11 +373,17 @@ pub const Client = struct {
                 &models,
                 &default_index,
             );
+            // A server that echoes the same cursor would page forever.
+            const repeated = if (next_cursor) |next| (if (cursor) |prev| std.mem.eql(u8, prev, next) else false) else false;
             if (cursor) |owned_cursor| {
                 self.allocator.free(owned_cursor);
                 cursor = null;
             }
             if (next_cursor) |owned_next| {
+                if (repeated) {
+                    self.allocator.free(owned_next);
+                    break;
+                }
                 cursor = owned_next;
             } else {
                 break;
@@ -2862,7 +2868,11 @@ fn parseModelListPageAlloc(
                     const raw_effort = getOptionalObjectString(entry, "reasoningEffort") orelse continue;
                     const trimmed_effort = std.mem.trim(u8, raw_effort, &std.ascii.whitespace);
                     if (trimmed_effort.len == 0) continue;
-                    try effort_list.append(allocator, try allocator.dupeSentinel(u8, trimmed_effort, 0));
+                    // Drop tiers the daemon's ReasoningEffort enum cannot represent.
+                    if (std.meta.stringToEnum(provider_types.ReasoningEffort, trimmed_effort) == null) continue;
+                    const owned_effort = try allocator.dupeSentinel(u8, trimmed_effort, 0);
+                    errdefer allocator.free(owned_effort);
+                    try effort_list.append(allocator, owned_effort);
                 }
                 codex_efforts = try effort_list.toOwnedSlice(allocator);
             }

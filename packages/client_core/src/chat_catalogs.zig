@@ -48,7 +48,7 @@ pub fn catalogs(a: A, selection: m.Selection, dynamic: V, slash: V) h.ApiError!m
     if (eq(provider, "codex")) {
         if (!(p.get(selected, "reasoning_supported") == .bool and !p.yes(p.get(selected, "reasoning_supported")))) {
             var tiers: []const []const u8 = &.{""};
-            for (p.rows(p.get(selected, "codex_effort_values"))) |v| if (v == .string) {
+            for (p.rows(p.get(selected, "codex_effort_values"))) |v| if (v == .string and knownCodexEffort(v.string)) {
                 try append([]const u8, a, &tiers, v.string);
             };
             const fallback_tiers: []const []const u8 = if (eq(model, "gpt-6.3-astra"))
@@ -149,6 +149,12 @@ fn defaultModelLabel(provider: []const u8, dynamic: V, models: []const m.Choice)
     return builtinDefault(provider);
 }
 /// Model names carry a version ("Opus 5.5", "Wonder 1.0"); config pointers do not.
+/// Only tiers the daemon's ReasoningEffort enum accepts may be offered; anything else would fail on send.
+fn knownCodexEffort(v: []const u8) bool {
+    for ([_][]const u8{ "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent" }) |k| if (eq(v, k)) return true;
+    return false;
+}
+
 fn namesModel(text: []const u8) bool {
     if (std.mem.endsWith(u8, text, " config")) return false;
     for (text) |byte| if (std.ascii.isDigit(byte)) return true;

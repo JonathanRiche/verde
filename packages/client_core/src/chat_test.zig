@@ -3373,6 +3373,15 @@ test "codex static fallback and live discovery expose GPT-6.3 Astra and per-mode
     try eql("Ultra", live_astra.efforts[6].label);
     try eql("Persistent", live_astra.efforts[7].label);
 
+    // Unknown live tiers (e.g. "none") are dropped so they can never be selected and then fail on send.
+    const odd = try h.parse(a,
+        \\{"models":[{"model_id":"gpt-x","model_name":"X","codex_effort_values":["none","low","bogus","high"]}]}
+    );
+    const live_odd = try cat.catalogs(a, .{ .provider = "codex", .model = "gpt-x" }, odd, .null);
+    try expect(live_odd.efforts.len == 3);
+    try eql("low", live_odd.efforts[1].id);
+    try eql("high", live_odd.efforts[2].id);
+
     const live_sol = try cat.catalogs(a, .{ .provider = "codex", .model = "gpt-6.2-sol" }, dynamic, .null);
     try expect(live_sol.efforts.len == 7);
     try eql("ultra", live_sol.efforts[6].id);
