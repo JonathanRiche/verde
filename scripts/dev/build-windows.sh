@@ -51,7 +51,20 @@ fi
 deps_root="$(python3 scripts/dev/bootstrap_windows_deps.py --toolchain gnu)"
 
 if [[ ! -d node_modules/@anthropic-ai/claude-agent-sdk ]]; then
-  BUN_TMPDIR="${BUN_TMPDIR:-/tmp/verde-bun-tmp}" bun install --frozen-lockfile --production
+  bun_tmpdir_owned=""
+  if [[ -n "${BUN_TMPDIR:-}" ]]; then
+    bun_tmpdir="$BUN_TMPDIR"
+    mkdir -p "$bun_tmpdir"
+  else
+    bun_tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/verde-bun-tmp.XXXXXX")"
+    bun_tmpdir_owned="$bun_tmpdir"
+    trap 'rm -rf -- "$bun_tmpdir_owned"' EXIT
+  fi
+  BUN_TMPDIR="$bun_tmpdir" bun install --frozen-lockfile --production
+  if [[ -n "$bun_tmpdir_owned" ]]; then
+    rm -rf -- "$bun_tmpdir_owned"
+    bun_tmpdir_owned=""
+  fi
 fi
 
 zig build --release=safe \

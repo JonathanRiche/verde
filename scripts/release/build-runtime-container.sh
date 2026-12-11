@@ -33,11 +33,24 @@ rootfs="$repo_root/zig-out/container-rootfs"
 rm -rf -- "$rootfs"
 install -d "$rootfs/opt/verde/bin" "$rootfs/opt/verde/share/verde"
 
+bun_tmpdir_owned=""
+if [[ -n "${BUN_TMPDIR:-}" ]]; then
+    bun_tmpdir="$BUN_TMPDIR"
+    mkdir -p "$bun_tmpdir"
+else
+    bun_tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/verde-bun-tmp.XXXXXX")"
+    bun_tmpdir_owned="$bun_tmpdir"
+    trap 'rm -rf -- "$bun_tmpdir_owned"' EXIT
+fi
 (
     cd "$repo_root"
-    BUN_TMPDIR="${BUN_TMPDIR:-/tmp/verde-bun-tmp}" \
+    BUN_TMPDIR="$bun_tmpdir" \
         bun install --frozen-lockfile --production
 )
+if [[ -n "$bun_tmpdir_owned" ]]; then
+    rm -rf -- "$bun_tmpdir_owned"
+    bun_tmpdir_owned=""
+fi
 
 # Match the container's glibc floor as well as its CPU architecture. Never
 # copy the host-built desktop library into a cross-target runtime image.

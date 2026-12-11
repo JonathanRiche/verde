@@ -51,8 +51,20 @@ install_linux_system_deps() {
 # system packages below still need a manual sudo step.
 if command -v bun >/dev/null 2>&1 && [[ ! -d "$REPO_ROOT/node_modules/@anthropic-ai/claude-agent-sdk" ]]; then
   echo "installing provider bridge dependencies (bun install --frozen-lockfile --production)"
-  mkdir -p /tmp/verde-bun-tmp
-  (cd "$REPO_ROOT" && BUN_TMPDIR=/tmp/verde-bun-tmp bun install --frozen-lockfile --production)
+  bun_tmpdir_owned=""
+  if [[ -n "${BUN_TMPDIR:-}" ]]; then
+    bun_tmpdir="$BUN_TMPDIR"
+    mkdir -p "$bun_tmpdir"
+  else
+    bun_tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/verde-bun-tmp.XXXXXX")"
+    bun_tmpdir_owned="$bun_tmpdir"
+    trap 'rm -rf -- "$bun_tmpdir_owned"' EXIT
+  fi
+  (cd "$REPO_ROOT" && BUN_TMPDIR="$bun_tmpdir" bun install --frozen-lockfile --production)
+  if [[ -n "$bun_tmpdir_owned" ]]; then
+    rm -rf -- "$bun_tmpdir_owned"
+    bun_tmpdir_owned=""
+  fi
 fi
 
 if [[ "$(uname -s)" == "Linux" && "${VERDE_BROWSER_BACKEND:-native_webview}" == "native_webview" ]]; then
