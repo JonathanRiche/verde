@@ -35,6 +35,23 @@ immediate status event and a parent notification. The next follow-up is a new
 turn. A reported blocker is distinct from a tool approval, which can be answered
 with `approve_chat_turn` or the MCP Tasks input-response mechanism.
 
+A child that delegates to its own linked chats and yields has not finished its
+parent's task. Its task stays `working` and the parent is not woken by the
+interim reply. When the child's own crew settles, the child's wrap-up reply
+completes the task and is the single done event the parent receives. A
+blocker reported during that wrap-up reaches the parent too. Workers' own
+results go only to the chat that delegated to them, never to their
+grandparent.
+
+`report_chat_milestone` (`turn_id`, `summary`) lets a delegated child post an
+explicit milestone to the parent that asked for its work without ending its
+turn or task. The parent receives it as a `running` child notification. Use it
+for news the parent needs before the child finishes, not for routine progress.
+
+Human messages always go ahead of automatic child notifications in a parent's
+queue. A human message steered into an automatic notification turn is always
+answered visibly, even when that turn's guidance would allow `<no_reply/>`.
+
 `list_linked_chats` and `clear_linked_chats` expose the same panel operations to
 agents. Both require a workspace and parent thread ID. Clear accepts a specific
 `link_id`; without one it hides finished rows.

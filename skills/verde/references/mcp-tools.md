@@ -26,6 +26,7 @@ index, path, or `current`. Prefer stable ids.
 | `get_chat_draft` (RO) / `set_chat_draft` | `pane_id` or `local_thread_id` (+ `workspace_id`), `text`, `append` | Reads or stages composer text without sending (local only). |
 | `list_linked_chats` (RO) | **`workspace_id`**, **`parent_thread_id`**, `host`, `caller_token` | Your delegated children (including remote children) and their status. |
 | `clear_linked_chats` | **`workspace_id`**, **`parent_thread_id`**, `link_id`, `host`, `caller_token` | Unlinks one child, or all finished ones. Does not cancel. |
+| `report_chat_milestone` | **`turn_id`**, **`summary`** | Posts an explicit milestone to the delegating parent without ending your turn or task. Not for routine progress. |
 | `report_chat_blocked` | **`turn_id`**, **`reason`**, `waiting_for_resources` | Notifies the parent (or user), then yield. Resources such as `build` or `port:3000` resume you automatically when free. |
 | `add_workspace_tab` | `kind` (`chat`/`terminal`), `workspace` | Opens a background tab without changing selection. |
 | `close_pane` (destructive) | **`workspace`**, **`pane_id`** | Only when the user asked. |

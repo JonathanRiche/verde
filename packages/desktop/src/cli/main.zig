@@ -5527,6 +5527,10 @@ fn mcpToolsList(allocator: std.mem.Allocator, out: output.Output, id_value: std.
         .{ .name = "reason", .type_name = "string", .description = "What input or dependency is needed to continue.", .required = true },
         .{ .name = "waiting_for_resources", .type_name = "array", .items_type_name = "string", .description = "Optional workspace resources returned by check_command or acquire_lease (such as build:<hash>, deps, db, browser, port:<n>) whose release should resume this chat automatically." },
     });
+    try writeMcpTypedTool(&s, "report_chat_milestone", "Post an explicit milestone to the parent that delegated your current work, without ending your turn or task. Use it sparingly for news the parent needs before you finish (a phase done, a decision made, a result it can act on), never for routine progress. Your final reply and any blocker are delivered automatically. Top-level chats have no parent and the call reports notified \"none\". Use your current Verde turn_id.", &.{
+        .{ .name = "turn_id", .type_name = "string", .description = "Your current Verde turn id.", .required = true },
+        .{ .name = "summary", .type_name = "string", .description = "The milestone in one or two plain sentences.", .required = true },
+    });
     try writeMcpTypedTool(&s, "list_linked_chats", "List chats delegated by a parent conversation and their current status.", &CHAT_LINKS_MCP_INPUTS);
     try writeMcpTypedTool(&s, "clear_linked_chats", "Unlink a specific linked chat (link_id from list_linked_chats), or every finished link when link_id is omitted: it leaves the panel and stops notifying the parent. Does not cancel work or delete the chat; delegating to it again relinks it.", &CHAT_LINKS_MCP_INPUTS);
     try writeMcpTypedTool(&s, "send_chat_message", "Send a prompt on an existing chat thread daemon-direct (no GUI required) and return the accepted turn_id. The thread and its workspace row must already exist in the daemon store (open_chat creates the thread, the desktop dual-write creates the workspace). Task-capable clients receive an asynchronous task handle; subscribe through subscriptions/listen for completion and input-needed notifications. Set parent_thread_id for automatic Verde parent delivery. Legacy clients can read tail_chat_turn. When the thread already has a running turn, the prompt is queued (status \"queued\") and starts as the next turn, with the returned turn_id, once that turn ends.", &CHAT_SEND_MCP_INPUTS);
@@ -6561,6 +6565,18 @@ fn mcpToolsCall(
         const combined = try reportBlockedWithResourceWaitAlloc(allocator, io, response, reason, wait_for);
         defer allocator.free(combined);
         return mcpToolTextResult(allocator, out, id_value, combined, tool_name);
+    }
+    if (std.mem.eql(u8, tool_name, "report_chat_milestone")) {
+        const summary = mcpArgString(arguments, "summary") orelse
+            return try mcpError(allocator, out, id_value, -32602, "report_chat_milestone requires summary");
+        const turn_id = mcpArgString(arguments, "turn_id") orelse
+            return try mcpError(allocator, out, id_value, -32602, "report_chat_milestone requires turn_id");
+        const response = chatDaemonCallEnvelopeAlloc(allocator, io, "chat.tasks.milestone", .{
+            .task_id = turn_id,
+            .summary = summary,
+        }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
+        defer allocator.free(response);
+        return mcpToolTextResult(allocator, out, id_value, response, tool_name);
     }
     if (std.mem.eql(u8, tool_name, "list_linked_chats") or std.mem.eql(u8, tool_name, "clear_linked_chats")) {
         const workspace_id = mcpArgString(arguments, "workspace_id") orelse
@@ -10936,6 +10952,10 @@ test "MCP tool argument failures answer the call instead of ending the server" {
         \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"report_chat_blocked","arguments":{"reason":"waiting"}}}
         ,
         \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_linked_chats","arguments":{"workspace_id":"ws"}}}
+        ,
+        \\{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"report_chat_milestone","arguments":{"turn_id":"turn-1"}}}
+        ,
+        \\{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"report_chat_milestone","arguments":{"summary":"phase one done"}}}
         ,
     };
     for (requests) |request| {

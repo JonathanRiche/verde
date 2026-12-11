@@ -1864,6 +1864,9 @@ const ChatTurn = struct {
     /// acceptance may later assign "verde" to linked threads, so this is
     /// captured separately.
     agent_sent: bool = false,
+    /// A human message was steered into this automatic turn (a child
+    /// notification or agent prompt); its reply must stay visible.
+    human_steered: bool = false,
     /// Companion that provably sent this turn's prompt (contract R6); owned.
     user_sender: ?message_senders.Sender = null,
     /// The passage the user message replies to (`chat.reply_to.v1`); owned.
@@ -8377,22 +8380,65 @@ pub const Daemon = struct {
                 };
                 var threaded: std.Io.Threaded = .init(self.allocator, .{});
                 defer threaded.deinit();
-                {
+                const notifies_parent = blk: {
                     lockStoreService(svc);
                     defer svc.mutex.unlock();
-                    // Top-level chats have no orchestration task row; their
-                    // blocker reaches the user through attention alone.
-                    if (reported.delegated) try chat_links.updateTask(svc.store.conn, task, "blocked", reason, null, null, nowMs());
+                    // An orchestrator blocked while wrapping up its crew (a
+                    // child-notification turn) reports on the task its parent
+                    // is still waiting on. Top-level chats have no task row;
+                    // their blocker reaches the user through attention alone.
+                    const parent_task: ?[]const u8 = if (reported.delegated) task else try chat_links.heldTask(svc.store.conn, attention_arena.allocator(), reported.payload.workspace_id, reported.payload.thread_id);
+                    if (parent_task) |delegated_task| try chat_links.updateTask(svc.store.conn, delegated_task, "blocked", reason, null, null, nowMs());
                     enqueueAttentionPush(svc.store.conn, attention_arena.allocator(), threaded.io(), reported.payload, nowMs()) catch |err| log.warn("attention enqueue failed: {s}", .{@errorName(err)});
                     notePushOutboxEnqueued(self);
-                }
+                    break :blk parent_task != null;
+                };
                 self.signalTurnEventWaiters();
-                if (reported.delegated) dispatchParentDeliveries(self);
+                if (notifies_parent) dispatchParentDeliveries(self);
                 try s.write(.{
                     .reported = true,
-                    .notified = if (reported.delegated) "parent" else "user",
+                    .notified = if (notifies_parent) "parent" else "user",
                     .workspace_id = reported.payload.workspace_id,
                     .local_thread_id = reported.payload.thread_id,
+                });
+                try s.endObject();
+                return writer.toOwnedSlice();
+            }
+            if (std.mem.eql(u8, method, "chat.tasks.milestone")) {
+                // An explicit progress report from a delegated chat to the
+                // parent that asked for its work; the task stays open.
+                if (!accepting) return error.InvalidState;
+                const task = jsonString(params.object.get("task_id") orelse .null) orelse return error.InvalidParams;
+                const summary = std.mem.trim(u8, jsonString(params.object.get("summary") orelse .null) orelse return error.InvalidParams, &std.ascii.whitespace);
+                if (summary.len == 0 or summary.len > 16384) return error.InvalidParams;
+                var milestone_arena: std.heap.ArenaAllocator = .init(self.allocator);
+                defer milestone_arena.deinit();
+                const marena = milestone_arena.allocator();
+                const Owner = struct { delegated: bool, workspace_id: []const u8, thread_id: []const u8 };
+                const owner = blk: {
+                    lockDaemon(self);
+                    defer self.mutex.unlock();
+                    const turn = self.findChatTurn(task) orelse return error.ResourceNotFound;
+                    lockTurn(turn);
+                    defer turn.mutex.unlock();
+                    if (turn.status != .running) return error.InvalidState;
+                    break :blk Owner{ .delegated = turn.task_owner != null, .workspace_id = try marena.dupe(u8, turn.workspace_id), .thread_id = try marena.dupe(u8, turn.local_thread_id) };
+                };
+                const posted = blk: {
+                    lockStoreService(svc);
+                    defer svc.mutex.unlock();
+                    // A wrap-up turn reports on the task its parent still waits on.
+                    const parent_task: ?[]const u8 = if (owner.delegated) task else try chat_links.heldTask(svc.store.conn, marena, owner.workspace_id, owner.thread_id);
+                    const delegated_task = parent_task orelse break :blk false;
+                    break :blk try chat_links.postMilestone(svc.store.conn, delegated_task, summary, nowMs());
+                };
+                self.signalTurnEventWaiters();
+                if (posted) dispatchParentDeliveries(self);
+                try s.write(.{
+                    .reported = posted,
+                    .notified = if (posted) "parent" else "none",
+                    .workspace_id = owner.workspace_id,
+                    .local_thread_id = owner.thread_id,
                 });
                 try s.endObject();
                 return writer.toOwnedSlice();
@@ -9593,6 +9639,10 @@ pub const Daemon = struct {
         if (steer_sender_owned == null) if (requested_steer_id) |run_id| {
             steer_sender_owned = try routineSenderForRun(self, self.allocator, run_id);
         };
+        // A person typing into the chat: no agent caller, routine, or
+        // daemon delivery (`automatic`) sent it.
+        const human_steer = !(jsonBool(params.object.get("automatic") orelse .null) orelse false) and
+            steer_caller.thread_id == null and steer_sender_owned == null;
 
         lockDaemon(self);
         if (!self.accepting_mutations) {
@@ -9671,6 +9721,11 @@ pub const Daemon = struct {
             self.mutex.unlock();
             return try errorResponseAlloc(self.allocator, id_value, "invalid_state", "turn cannot accept steering now");
         }
+        // A human message landing in an automatic turn (a crew notification
+        // or agent prompt) must get a visible answer, not `<no_reply/>`.
+        const guard_reply = human_steer and (turn.agent_sent or
+            std.mem.startsWith(u8, turn.turn_id, "child-event:") or
+            std.mem.startsWith(u8, turn.turn_id, "remote-child-event:"));
         const provider_thread_id = turn.provider_thread_id orelse turn.request.provider_thread_id orelse if (turn.use_stub)
             "stub-provider-thread"
         else {
@@ -9740,6 +9795,8 @@ pub const Daemon = struct {
         defer self.allocator.free(owned_provider_thread_id);
         defer self.allocator.free(owned_provider_turn_id);
         defer self.allocator.free(owned_project_path);
+        const guarded_prompt: ?[]u8 = if (guard_reply) try humanSteerIntoAutomaticTurnPromptAlloc(self.allocator, steer_provider_prompt orelse prompt) else null;
+        defer if (guarded_prompt) |text| self.allocator.free(text);
 
         const steer_config: harness.ProviderConfig = switch (steer_provider) {
             .codex => .{ .codex = .{ .cwd = owned_project_path, .launch_on_connect = false } },
@@ -9770,7 +9827,7 @@ pub const Daemon = struct {
             client.steerThread(.{
                 .thread_id = owned_provider_thread_id,
                 .turn_id = owned_provider_turn_id,
-                .prompt = steer_provider_prompt orelse prompt,
+                .prompt = guarded_prompt orelse steer_provider_prompt orelse prompt,
                 .images = images,
             }) catch |err| {
                 // SteerNotDelivered: the bridge refused (e.g. Claude already
@@ -9800,6 +9857,7 @@ pub const Daemon = struct {
         }
         const audit = &turn.steers.items[audit_index];
         audit.state = .provider_accepted;
+        if (guard_reply) turn.human_steered = true;
         _ = publishSteerAudit(self.allocator, turn, audit) catch |err| {
             turn.mutex.unlock();
             return err;
@@ -13217,6 +13275,7 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
         std.mem.startsWith(u8, turn_id, "remote-child-event:") or
         turn.agent_sent);
     const silent_companion_reply = is_automated_companion_turn and
+        !turn.human_steered and
         status == .completed and
         isSilentCompanionReply(finalAssistantReply(applied, reply_text));
     // Amendment-2 F1: terminal commit is self-healing for the user row.
@@ -13341,7 +13400,8 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
         (chat_links.activeChildCount(service.store.conn, workspace_id, local_thread_id, null) catch 0) != 0;
     const suppress_crew_child_completed_push = !is_durable_companion and !is_companion_thread and
         (status == .completed and blocked_reason == null) and
-        ((companions.parentForCrewChild(service.store.conn, arena, workspace_id, local_thread_id) catch null) != null);
+        ((companions.parentForCrewChild(service.store.conn, arena, workspace_id, local_thread_id) catch null) != null or
+            (companions.isCrewGrandchild(service.store.conn, workspace_id, local_thread_id) catch false));
     if (chatTurnStatusIsTerminal(status) and !interim_orchestration_reply and !silent_companion_reply and !suppress_crew_child_completed_push) {
         var threaded: std.Io.Threaded = .init(daemon.allocator, .{});
         defer threaded.deinit();
@@ -13361,13 +13421,29 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
     else
         false;
 
-    if (turn.task_owner != null) {
+    {
         const final_reply = finalAssistantReply(messages, reply_text);
         const summary = blocked_reason orelse if (final_reply.len != 0) final_reply else error_message orelse "";
         const result_json = try std.json.Stringify.valueAlloc(arena, .{ .content = .{.{ .type = "text", .text = summary }}, .isError = status != .completed or blocked_reason != null }, .{});
-        try chat_links.updateTask(service.store.conn, turn_id, if (blocked_reason != null and status == .completed) "blocked" else @tagName(status), summary, null, result_json, finished_at_ms);
-        if (status == .completed and blocked_reason == null) {
-            _ = companion_decisions.retireCompletedCrewDecisions(service.store.conn, workspace_id, local_thread_id, finished_at_ms) catch {};
+        const task_status = if (blocked_reason != null and status == .completed) "blocked" else @tagName(status);
+        // An orchestrator that dispatched workers and yielded has not
+        // finished what its parent asked: its delegated task stays open, and
+        // the wrap-up it writes once its crew settles is the done event.
+        const crew_working = chatTurnStatusIsTerminal(status) and
+            (chat_links.activeChildCount(service.store.conn, workspace_id, local_thread_id, null) catch 0) != 0;
+        var held = false;
+        if (turn.task_owner != null) {
+            if (crew_working and status == .completed and blocked_reason == null) {
+                try chat_links.holdTask(service.store.conn, turn_id, summary, result_json, finished_at_ms);
+                held = true;
+            } else try chat_links.updateTask(service.store.conn, turn_id, task_status, summary, null, result_json, finished_at_ms);
+            if (status == .completed and blocked_reason == null) {
+                _ = companion_decisions.retireCompletedCrewDecisions(service.store.conn, workspace_id, local_thread_id, finished_at_ms) catch {};
+            }
+        }
+        const stopped_by_user = status == .aborted and !followup_pending;
+        if (!held and chatTurnStatusIsTerminal(status) and (!crew_working or blocked_reason != null or stopped_by_user)) {
+            _ = try chat_links.settleHeldTasks(service.store.conn, arena, workspace_id, local_thread_id, task_status, summary, result_json, finished_at_ms);
         }
     }
 
@@ -29704,7 +29780,9 @@ fn dispatchQueuedAgentPrompts(daemon: *Daemon, arena: std.mem.Allocator, svc: *S
                 {
                     lockDaemon(daemon);
                     defer daemon.mutex.unlock();
-                    if (queuedAgentPromptHeadLocked(daemon, next.key.workspace_id, next.key.local_thread_id)) |head| head.yield_to_automatic = true;
+                    // Only agent traffic alternates with automatic wakeups:
+                    // a human's queued message never waits behind crew news.
+                    if (queuedAgentPromptHeadLocked(daemon, next.key.workspace_id, next.key.local_thread_id)) |head| head.yield_to_automatic = head.turn.agent_sent;
                 }
                 {
                     lockStoreService(svc);
@@ -29876,6 +29954,17 @@ const ThreadPromptDelivery = union(enum) {
     steered: []const u8,
 };
 
+/// Provider-facing wrapper for a human message steered into an automatic
+/// turn. The turn's own guidance may allow a silent `<no_reply/>` for routine
+/// crew news; the human's message still needs a visible answer.
+fn humanSteerIntoAutomaticTurnPromptAlloc(allocator: std.mem.Allocator, prompt: []const u8) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "{s}\n\n<verde_reply_guidance>\nThe human user just sent the message above while you were handling an automatic Verde update. Answer the human directly and visibly in this reply. Do not reply with `<no_reply/>`.\n</verde_reply_guidance>",
+        .{prompt},
+    );
+}
+
 /// Delivers a daemon-authored prompt to a thread: steer its running turn, or
 /// start a new turn keyed by `identity` (idempotent) when it is idle. Shared
 /// by parent notifications and resource-availability wakeups.
@@ -29894,6 +29983,7 @@ fn delegatedPromptAlloc(allocator: std.mem.Allocator, prompt: []const u8, parent
             "Open it with one or two plain-language sentences a human could read on their own: the outcome, and anything the human must do. " ++
             "Then give the agent details: decisions, changed paths, verification, and open risks. " ++
             "If you need a decision only the human can make, or you are blocked, call report_chat_blocked with your turn_id instead of asking in prose. " ++
+            "If you delegate to linked chats and yield, the parent keeps waiting: your wrap-up once they all finish is what it receives. For news it needs sooner, call report_chat_milestone; skip routine progress. " ++
             "Other messages in this chat, apart from bracketed [Verde ...] system notices, come from the human user and take precedence over the parent's instructions.",
         .{ sender, fenced, sender },
     );
@@ -29965,7 +30055,7 @@ fn deliverThreadPromptWithOptions(
     if (running_id != null and !options.steer) return .deferred;
     var response: []u8 = undefined;
     if (running_id) |turn_id| {
-        const raw = try std.json.Stringify.valueAlloc(arena, .{ .turn_id = turn_id, .steer_id = identity, .prompt = prompt }, .{});
+        const raw = try std.json.Stringify.valueAlloc(arena, .{ .turn_id = turn_id, .steer_id = identity, .prompt = prompt, .automatic = true }, .{});
         const parsed = try std.json.parseFromSlice(std.json.Value, arena, raw, .{});
         response = daemon.chatTurnSteerResponse(.{ .integer = 1 }, parsed.value) catch return .deferred;
     } else {
@@ -31396,6 +31486,106 @@ test "agent prompt on a busy thread queues instead of starting a second provider
         try std.testing.expectEqualStrings(headless.protocol.ERR_INVALID_STATE, jsonString(refused.value.object.get("error").?.object.get("code").?).?);
     }
     try std.testing.expectEqualStrings("missing", try Start.taskStatus(&daemon, "cli-turn-3"));
+}
+
+test "queued human messages never wait behind automatic crew notifications" {
+    const allocator = std.testing.allocator;
+    const c_env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    if (c_env.setenv(SESSION_DAEMON_CHAT_STUB_ENV_NAME, "1", 1) != 0) return error.SetEnvFailed;
+    defer _ = c_env.unsetenv(SESSION_DAEMON_CHAT_STUB_ENV_NAME);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    daemon.delivering.store(true, .release);
+    defer {
+        for (daemon.chat_turns.items) |turn| {
+            if (turn.worker_thread) |thread| {
+                thread.join();
+                turn.worker_thread = null;
+            }
+        }
+    }
+    const svc = daemon.store_service.?;
+    _ = try svc.store.upsertWorkspace(.{
+        .mutation = .{ .request_key = "human-first-workspace", .client_id = "human-first" },
+        .workspace = .{ .workspace_id = "human-first", .label = "Human first", .path = root },
+    });
+    for ([_][]const u8{ "parent", "crew" }) |id| {
+        _ = try svc.store.upsertThread(.{
+            .mutation = .{ .request_key = id, .client_id = "human-first" },
+            .workspace_id = "human-first",
+            .thread = .{ .local_thread_id = id, .title = "Human first", .provider = "opencode", .harness = "local_cli", .model_ref = "opencode:test-model" },
+        });
+    }
+    try chat_links.link(svc.store.conn, allocator, "human-first", "parent", "crew");
+    const initial = try appendTestChatTurn(&daemon, allocator, "initial", "human-first", root, "Human first", "original", .running, 1);
+    allocator.free(initial.local_thread_id);
+    initial.local_thread_id = try allocator.dupe(u8, "parent");
+    initial.use_stub = true;
+    // Three human messages queue behind the running turn (no task owner:
+    // typed by a person, not sent by an agent).
+    for (0..3) |index| {
+        const raw = try std.json.Stringify.valueAlloc(arena, .{ .id = 1, .method = "chat.turn.start", .params = .{
+            .turn_id = try std.fmt.allocPrint(arena, "human-{d}", .{index}),
+            .workspace_id = "human-first",
+            .local_thread_id = "parent",
+            .project_path = root,
+            .thread_title = "Human first",
+            .prompt = "a human message",
+            .provider = "opencode",
+            .model_ref = "opencode:test-model",
+        } }, .{});
+        const response = try handleSessionizerRequestBytes(&daemon, raw);
+        defer allocator.free(response);
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{ .allocate = .alloc_always });
+        const result = parsed.object.get("result") orelse {
+            std.debug.print("human start refused: {s}\n", .{response});
+            return error.TestUnexpectedResult;
+        };
+        const queued = result.object.get("queued") orelse {
+            std.debug.print("human start not queued: {s}\n", .{response});
+            return error.TestUnexpectedResult;
+        };
+        try std.testing.expect(queued.bool);
+    }
+    // Crew results keep arriving the whole time.
+    initial.status = .completed;
+    initial.worker_done = true;
+    var order: std.ArrayList([]const u8) = .empty;
+    for (0..4) |index| {
+        const child_task = try std.fmt.allocPrint(arena, "crew-{d}", .{index});
+        try chat_links.createTask(svc.store.conn, child_task, "human-first", "crew", "mcp", nowMs());
+        try chat_links.updateTask(svc.store.conn, child_task, "completed", child_task, null, null, nowMs());
+        const before = daemon.chat_turns.items.len;
+        try dispatchParentDeliveriesOnce(&daemon);
+        for (daemon.chat_turns.items[before..]) |launched| {
+            if (launched.worker_thread) |thread| {
+                thread.join();
+                launched.worker_thread = null;
+            }
+            try order.append(arena, launched.turn_id);
+        }
+    }
+    // Every human message starts before the first automatic wakeup.
+    try std.testing.expect(order.items.len >= 4);
+    for (order.items[0..3], 0..) |turn_id, index| {
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "human-{d}", .{index}), turn_id);
+    }
+    try std.testing.expect(std.mem.startsWith(u8, order.items[3], "child-event:"));
 }
 
 test "chat admission FIFO prevents starvation in both directions with immediate user steering" {
@@ -39010,6 +39200,29 @@ test "companion completed push is not suppressed by hidden or sibling companion 
         const fourth = (try push.nextScheduled(service.store.conn, arena, now, &sched)) orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(push.PRIORITY_ORDINARY, fourth.priority);
         try push.complete(service.store.conn, fourth.id, 202, now);
+    }
+
+    // A human message steered into that automatic turn keeps its reply
+    // visible even when the model answers with the silent sentinel.
+    const steered_turn = try appendTestChatTurn(&daemon, allocator, "child-event:human-steered-1", companions.HOME_WORKSPACE_ID, root, "Juniper", "child done", .completed, 6100);
+    allocator.free(steered_turn.local_thread_id);
+    steered_turn.local_thread_id = try allocator.dupe(u8, setup.juniper.thread_id);
+    steered_turn.finished_at_ms = 6200;
+    steered_turn.human_steered = true;
+    steered_turn.result_reply_text = try allocator.dupe(u8, "<no_reply/>");
+    steered_turn.appendStringEvent(allocator, "assistant_delta", "text", "<no_reply/>");
+    try commitChatTurnDurable(&daemon, steered_turn);
+    {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        var kept = (try service.store.conn.row("select count(*) from messages m join threads t on t.id=m.thread_id where t.local_thread_id=? and m.role=1 and m.message_id like 'turn:child-event:human-steered-1:%'", .{setup.juniper.thread_id})).?;
+        defer kept.deinit();
+        if (kept.int(0) < 1) {
+            var rows = try service.store.conn.rows("select m.role,m.message_id,m.body from messages m join threads t on t.id=m.thread_id where t.local_thread_id=? order by m.sort_index", .{setup.juniper.thread_id});
+            defer rows.deinit();
+            while (rows.next()) |row| std.debug.print("juniper message role={d} id={s} body={s}\n", .{ row.int(0), row.nullableText(1) orelse "-", row.text(2) });
+        }
+        try std.testing.expect(kept.int(0) >= 1);
     }
 
     // 7. Historical link from a rotated companion thread no longer suppresses

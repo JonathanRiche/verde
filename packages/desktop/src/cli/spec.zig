@@ -270,6 +270,7 @@ pub const mcp_chat_tools = [_][]const u8{
     "send_chat_message",
     "list_linked_chats",
     "report_chat_blocked",
+    "report_chat_milestone",
     "clear_linked_chats",
     "queue_chat_followup",
     "tail_chat_turn",

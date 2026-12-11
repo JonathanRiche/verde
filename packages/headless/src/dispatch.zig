@@ -72,6 +72,7 @@ const MUTATING_METHODS = [_][]const u8{
     "chat.subagent.open",
     "chat.links.clear",
     "chat.tasks.blocked",
+    "chat.tasks.milestone",
     "chat.tasks.resume",
     "chat.tasks.retitle",
     "chat.turn.approve",

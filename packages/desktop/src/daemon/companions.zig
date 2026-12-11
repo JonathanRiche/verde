@@ -494,6 +494,22 @@ pub fn parentForCrewChild(conn: zqlite.Conn, arena: std.mem.Allocator, workspace
     return .{ .id = try arena.dupe(u8, row.text(0)), .thread_id = try arena.dupe(u8, row.text(1)) };
 }
 
+/// True when `thread_id` is a worker a companion's crew chat delegated to (a
+/// grandchild of the companion). Its orchestrator follows it and reports the
+/// run's outcome, so its routine completions are not the human's news. The
+/// orchestrator must be a crew chat, not a (current or former) companion
+/// thread, whose own crew rules apply instead.
+pub fn isCrewGrandchild(conn: zqlite.Conn, workspace_id: []const u8, thread_id: []const u8) !bool {
+    var row = (try conn.row(
+        "select 1 from chat_links l join chat_links p on p.workspace_id=coalesce(l.parent_workspace_id,l.workspace_id) and p.local_thread_id=l.parent_thread_id " ++
+            "join companions c on c.thread_id=p.parent_thread_id " ++
+            "where l.workspace_id=?1 and l.local_thread_id=?2 and l.hidden=0 and p.hidden=0 and coalesce(p.parent_workspace_id,p.workspace_id)=?3 and p.workspace_id<>?3 limit 1",
+        .{ workspace_id, thread_id, HOME_WORKSPACE_ID },
+    )) orelse return false;
+    row.deinit();
+    return true;
+}
+
 /// The requested companion when it exists, else the active one, else the first.
 pub fn findOrActive(conn: zqlite.Conn, arena: std.mem.Allocator, id: ?[]const u8) !?Companion {
     if (id) |wanted| if (try find(conn, arena, wanted)) |companion| return companion;
@@ -2235,6 +2251,28 @@ test "companions.parentForCrewChild ignores hidden links and companion home thre
     try std.testing.expect(try isCompanionThread(conn, HOME_WORKSPACE_ID, rotated.thread_id));
     try std.testing.expect(!(try isCompanionThread(conn, HOME_WORKSPACE_ID, old_juniper_thread)));
     try std.testing.expect((try parentForCrewChild(conn, arena, "ws", "crew-child")) == null);
+}
+
+test "companions.isCrewGrandchild finds workers of a companion's crew chat only" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const conn = env.store.conn;
+    try env.addWorkspace("ws");
+    const juniper = (try env.create(.{ .name = "Juniper" })).companion;
+    const moss = (try env.create(.{ .name = "Moss" })).companion;
+    // Juniper -> orchestrator (crew) -> worker.
+    try conn.exec("insert into chat_links(link_id,workspace_id,parent_thread_id,local_thread_id,hidden,delivery_enabled,parent_workspace_id) values('l-orch','ws',?,'orch',0,1,?)", .{ juniper.thread_id, HOME_WORKSPACE_ID });
+    try conn.execNoArgs("insert into chat_links(link_id,workspace_id,parent_thread_id,local_thread_id,hidden,delivery_enabled) values('l-worker','ws','orch','worker',0,1)");
+    try std.testing.expect(try isCrewGrandchild(conn, "ws", "worker"));
+    try std.testing.expect(!(try isCrewGrandchild(conn, "ws", "orch")));
+    // A cleared crew link ends the relationship.
+    try conn.execNoArgs("update chat_links set hidden=1 where link_id='l-orch'");
+    try std.testing.expect(!(try isCrewGrandchild(conn, "ws", "worker")));
+    // A companion's own crew is never another companion's grandchild.
+    try conn.exec("insert into chat_links(link_id,workspace_id,parent_thread_id,local_thread_id,hidden,delivery_enabled,parent_workspace_id) values('l-crew','ws',?,'crew',0,1,?)", .{ juniper.thread_id, HOME_WORKSPACE_ID });
+    try conn.exec("insert into chat_links(link_id,workspace_id,parent_thread_id,local_thread_id,hidden,delivery_enabled,parent_workspace_id) values('l-sibling',?,?,?,0,1,null)", .{ HOME_WORKSPACE_ID, moss.thread_id, juniper.thread_id });
+    try std.testing.expect(!(try isCrewGrandchild(conn, "ws", "crew")));
 }
 
 test "companion R6: backfill labels only rows a companion provably sent" {

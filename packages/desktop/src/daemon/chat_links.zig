@@ -20,8 +20,21 @@ pub const ORIGINS_SQL: [:0]const u8 =
     \\);
 ;
 
+/// Delegated tasks whose own turn finished while the chat still had linked
+/// children working (an orchestrator that dispatched workers and yielded).
+/// The task stays `running` (MCP `working`) and its parent is not woken by
+/// the interim reply; the chat's wrap-up once its crew settles completes it.
+/// A side ledger like `chat_task_origins`, so no schema version bump.
+pub const HOLDS_SQL: [:0]const u8 =
+    \\create table if not exists chat_task_holds (
+    \\ task_id text primary key references chat_tasks(task_id) on delete cascade,
+    \\ held_at_ms integer not null
+    \\);
+;
+
 pub fn initialize(conn: zqlite.Conn) !void {
     try conn.execNoArgs(ORIGINS_SQL);
+    try conn.execNoArgs(HOLDS_SQL);
     try ensureParentWorkspaceColumn(conn);
 }
 
@@ -50,6 +63,7 @@ pub const PARENT_WORKSPACE_SQL = "coalesce(l.parent_workspace_id,l.workspace_id)
 /// its outcome, so work a shared child does for others stays out of it.
 pub fn setOrigin(conn: zqlite.Conn, task: []const u8, parent: []const u8) !void {
     try conn.exec("insert or ignore into chat_task_origins(task_id,parent_thread_id) values(?,?)", .{ task, parent });
+    try supersedeHeldTasks(conn, task, parent);
 }
 
 /// A resumed turn continues the delegated work it was blocked on, so it
@@ -155,6 +169,81 @@ pub fn createTask(conn: zqlite.Conn, task: []const u8, workspace: []const u8, ch
     var existing = (try conn.row("select workspace_id,local_thread_id,owner from chat_tasks where task_id=?", .{task})).?;
     defer existing.deinit();
     if (!std.mem.eql(u8, existing.text(0), workspace) or !std.mem.eql(u8, existing.text(1), child) or !std.mem.eql(u8, existing.text(2), owner)) return error.InvalidParams;
+}
+
+/// Keeps `task` open while the chat's linked children still work: records
+/// the interim reply as the task's status message and result, without the
+/// terminal status that would wake its parent.
+pub fn holdTask(conn: zqlite.Conn, task: []const u8, summary: []const u8, result: ?[]const u8, now: i64) !void {
+    try updateTask(conn, task, "running", summary, null, result, now);
+    try conn.exec("insert or ignore into chat_task_holds(task_id,held_at_ms) values(?,?)", .{ task, now });
+}
+
+/// The newest delegated task held open on a chat, if any.
+pub fn heldTask(conn: zqlite.Conn, allocator: std.mem.Allocator, workspace: []const u8, child: []const u8) !?[]u8 {
+    var row = (try conn.row(
+        \\select k.task_id from chat_task_holds h join chat_tasks k on k.task_id=h.task_id
+        \\where k.workspace_id=? and k.local_thread_id=? order by k.created_at_ms desc,k.rowid desc limit 1
+    , .{ workspace, child })) orelse return null;
+    defer row.deinit();
+    return try allocator.dupe(u8, row.text(0));
+}
+
+/// The chat's crew settled: publish its wrap-up as the held task's outcome,
+/// which is the single done event its parent hears for the whole run.
+pub fn settleHeldTasks(conn: zqlite.Conn, allocator: std.mem.Allocator, workspace: []const u8, child: []const u8, status: []const u8, summary: []const u8, result: ?[]const u8, now: i64) !usize {
+    var ids: std.ArrayList([]u8) = .empty;
+    defer {
+        for (ids.items) |id| allocator.free(id);
+        ids.deinit(allocator);
+    }
+    {
+        var rows = try conn.rows("select h.task_id from chat_task_holds h join chat_tasks k on k.task_id=h.task_id where k.workspace_id=? and k.local_thread_id=? order by k.created_at_ms,k.rowid", .{ workspace, child });
+        defer rows.deinit();
+        while (rows.next()) |row| try ids.append(allocator, try allocator.dupe(u8, row.text(0)));
+        if (rows.err) |err| return err;
+    }
+    for (ids.items) |id| {
+        try conn.exec("delete from chat_task_holds where task_id=?", .{id});
+        try updateTask(conn, id, status, summary, null, result, now);
+    }
+    return ids.items.len;
+}
+
+/// A newer task from the same parent replaces any task held for it on that
+/// chat: the held one closes with its interim result and without a delivery,
+/// since the newer task reports. Tasks other agents send (a worker pinging
+/// its orchestrator) leave the parent's held task alone.
+fn supersedeHeldTasks(conn: zqlite.Conn, task: []const u8, parent: []const u8) !void {
+    const held_sql =
+        \\select h.task_id from chat_task_holds h join chat_tasks k on k.task_id=h.task_id
+        \\join chat_tasks n on n.task_id=?1 and n.workspace_id=k.workspace_id and n.local_thread_id=k.local_thread_id
+        \\join chat_task_origins o on o.task_id=k.task_id and o.parent_thread_id=?2
+        \\where k.task_id<>?1
+    ;
+    try conn.exec("update chat_tasks set status='completed',updated_at_ms=max(updated_at_ms,(select created_at_ms from chat_tasks where task_id=?1)),revision=revision+1 where status in ('running','blocked') and task_id in (" ++ held_sql ++ ")", .{ task, parent });
+    try conn.exec("delete from chat_task_holds where task_id in (" ++ held_sql ++ ")", .{ task, parent });
+}
+
+/// An explicit progress report from a delegated chat to the parent that asked
+/// for `task`. The task stays open; the parent hears one `running` notice per
+/// distinct milestone. Returns false when no parent can hear it.
+pub fn postMilestone(conn: zqlite.Conn, task: []const u8, summary: []const u8, now: i64) !bool {
+    try conn.exec("savepoint chat_task_milestone", .{});
+    errdefer conn.execNoArgs("rollback to chat_task_milestone; release chat_task_milestone") catch {};
+    try conn.exec("update chat_tasks set summary=?,updated_at_ms=?,revision=revision+1 where task_id=?", .{ summary, now, task });
+    try conn.exec(
+        \\insert or ignore into chat_deliveries(task_id,link_id,revision,status,summary)
+        \\select t.task_id,l.link_id,t.revision,'running',t.summary from chat_tasks t
+        \\join chat_links l on l.workspace_id=t.workspace_id and l.local_thread_id=t.local_thread_id
+        \\where t.task_id=? and l.delivery_enabled=1 and
+    ++ ORIGIN_MATCHES_SQL ++
+        \\
+        \\and not exists(select 1 from chat_deliveries d where d.task_id=t.task_id and d.link_id=l.link_id and d.status='running' and d.summary=t.summary)
+    , .{task});
+    const inserted = conn.changes() > 0;
+    try conn.execNoArgs("release chat_task_milestone");
+    return inserted;
 }
 
 /// Messages sent to a busy child queue as separate turns that the provider
@@ -328,6 +417,8 @@ pub fn recoverTasks(conn: zqlite.Conn, allocator: std.mem.Allocator, now: i64) !
     }
     for (pending.items) |item| {
         const result = try std.json.Stringify.valueAlloc(arena, .{ .content = .{.{ .type = "text", .text = item.summary }}, .isError = !std.mem.eql(u8, item.status, "completed") }, .{});
+        // A restart ends the crew run a held task waited on.
+        try conn.exec("delete from chat_task_holds where task_id=?", .{item.id});
         try updateTask(conn, item.id, item.status, item.summary, null, result, now);
         // Work cut short by the restart itself is not news for the parent;
         // waking it would start a turn nobody asked for.
@@ -407,4 +498,91 @@ test "cross-workspace links count, deliver, and clear under the parent's workspa
     var hidden = (try conn.row("select hidden from chat_links where link_id='l'", .{})).?;
     defer hidden.deinit();
     try std.testing.expectEqual(@as(i64, 1), hidden.int(0));
+}
+
+test "an orchestrator's task waits for its crew and reports the wrap-up once" {
+    const allocator = std.testing.allocator;
+    var conn = try zqlite.open(":memory:", zqlite.OpenFlags.Create | zqlite.OpenFlags.EXResCode);
+    defer conn.close();
+    try conn.execNoArgs(@import("../db/chat_links_schema.zig").SCHEMA_SQL);
+    try initialize(conn);
+    // companion -> orchestrator -> two workers.
+    try conn.execNoArgs("insert into chat_links(link_id,workspace_id,parent_thread_id,local_thread_id) values('l-orch','w','companion','orch'),('l-w1','w','orch','w1'),('l-w2','w','orch','w2')");
+    try createTask(conn, "orch-task", "w", "orch", "mcp", 1);
+    try setOrigin(conn, "orch-task", "companion");
+    try createTask(conn, "w1-task", "w", "w1", "mcp", 2);
+    try setOrigin(conn, "w1-task", "orch");
+    try createTask(conn, "w2-task", "w", "w2", "mcp", 3);
+    try setOrigin(conn, "w2-task", "orch");
+    const Count = struct {
+        fn deliveries(c: zqlite.Conn, link_id: []const u8) !i64 {
+            var row = (try c.row("select count(*) from chat_deliveries where link_id=?", .{link_id})).?;
+            defer row.deinit();
+            return row.int(0);
+        }
+    };
+    // The orchestrator yields with its workers running: held, parent not woken.
+    try std.testing.expectEqual(@as(usize, 2), try activeChildCount(conn, "w", "orch", null));
+    try holdTask(conn, "orch-task", "Dispatched two workers.", "{}", 10);
+    try std.testing.expectEqual(@as(i64, 0), try Count.deliveries(conn, "l-orch"));
+    try std.testing.expectEqual(@as(usize, 1), try activeChildCount(conn, "w", "companion", null));
+    const held = (try heldTask(conn, allocator, "w", "orch")).?;
+    defer allocator.free(held);
+    try std.testing.expectEqualStrings("orch-task", held);
+    // A worker pinging its orchestrator does not supersede the held task.
+    try createTask(conn, "ping", "w", "orch", "mcp", 11);
+    try setOrigin(conn, "ping", "w1");
+    const still_held = (try heldTask(conn, allocator, "w", "orch")).?;
+    defer allocator.free(still_held);
+    try std.testing.expectEqualStrings("orch-task", still_held);
+    // An explicit milestone reaches the companion once, as a running notice.
+    try std.testing.expect(try postMilestone(conn, "orch-task", "iOS audit done.", 12));
+    try std.testing.expect(!(try postMilestone(conn, "orch-task", "iOS audit done.", 13)));
+    var milestone = (try conn.row("select status,summary from chat_deliveries where link_id='l-orch'", .{})).?;
+    try std.testing.expectEqualStrings("running", milestone.text(0));
+    try std.testing.expectEqualStrings("iOS audit done.", milestone.text(1));
+    milestone.deinit();
+    try conn.execNoArgs("update chat_deliveries set delivered=1");
+    // Workers finish: only the orchestrator hears them, never the companion.
+    try updateTask(conn, "w1-task", "completed", "w1 done", null, null, 20);
+    try updateTask(conn, "w2-task", "completed", "w2 done", null, null, 21);
+    try std.testing.expectEqual(@as(i64, 1), try Count.deliveries(conn, "l-orch"));
+    try std.testing.expectEqual(@as(i64, 1), try Count.deliveries(conn, "l-w1"));
+    try std.testing.expectEqual(@as(i64, 1), try Count.deliveries(conn, "l-w2"));
+    // The wrap-up settles the held task: exactly one done event upward.
+    try conn.execNoArgs("update chat_deliveries set delivered=1");
+    try std.testing.expectEqual(@as(usize, 0), try activeChildCount(conn, "w", "orch", null));
+    try std.testing.expectEqual(@as(usize, 1), try settleHeldTasks(conn, allocator, "w", "orch", "completed", "Both audits done.", null, 30));
+    try std.testing.expectEqual(@as(usize, 0), try settleHeldTasks(conn, allocator, "w", "orch", "completed", "Both audits done.", null, 31));
+    var done = (try conn.row("select status,summary from chat_deliveries where link_id='l-orch' and delivered=0", .{})).?;
+    try std.testing.expectEqualStrings("completed", done.text(0));
+    try std.testing.expectEqualStrings("Both audits done.", done.text(1));
+    done.deinit();
+    try std.testing.expectEqual(@as(i64, 2), try Count.deliveries(conn, "l-orch"));
+}
+
+test "a new delegation from the same parent supersedes a held task silently" {
+    const allocator = std.testing.allocator;
+    var conn = try zqlite.open(":memory:", zqlite.OpenFlags.Create | zqlite.OpenFlags.EXResCode);
+    defer conn.close();
+    try conn.execNoArgs(@import("../db/chat_links_schema.zig").SCHEMA_SQL);
+    try initialize(conn);
+    try conn.execNoArgs("insert into chat_links(link_id,workspace_id,parent_thread_id,local_thread_id) values('l','w','p','o')");
+    try createTask(conn, "first", "w", "o", "mcp", 1);
+    try setOrigin(conn, "first", "p");
+    try holdTask(conn, "first", "started", null, 2);
+    // A blocker during the wrap-up reaches the parent through the held task.
+    try updateTask(conn, "first", "blocked", "need a token", null, null, 3);
+    var blocked = (try conn.row("select count(*) from chat_deliveries where task_id='first' and status='blocked'", .{})).?;
+    try std.testing.expectEqual(@as(i64, 1), blocked.int(0));
+    blocked.deinit();
+    try createTask(conn, "second", "w", "o", "mcp", 4);
+    try setOrigin(conn, "second", "p");
+    try std.testing.expect((try heldTask(conn, allocator, "w", "o")) == null);
+    var closed = (try conn.row("select status from chat_tasks where task_id='first'", .{})).?;
+    defer closed.deinit();
+    try std.testing.expectEqualStrings("completed", closed.text(0));
+    var count = (try conn.row("select count(*) from chat_deliveries where task_id='first'", .{})).?;
+    defer count.deinit();
+    try std.testing.expectEqual(@as(i64, 1), count.int(0));
 }

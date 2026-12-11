@@ -120,8 +120,11 @@ final reply goes to the parent agent automatically and is often relayed to the
 human. Open with one or two plain sentences (outcome, anything the human must
 do), then details: decisions, changed paths, verification, open risks. If you
 need a human decision or are blocked, call `report_chat_blocked` with your
-`turn_id` and a precise `reason`, then stop. Messages from the human in the same
-chat take precedence over the parent.
+`turn_id` and a precise `reason`, then stop. If you delegate to your own linked
+chats and yield, your parent keeps waiting until they settle; your wrap-up
+then is its result. Post news it needs sooner with `report_chat_milestone`
+(`turn_id`, `summary`), never routine progress. Messages from the human in the
+same chat take precedence over the parent.
 
 ## 5. Builds and shared resources
 

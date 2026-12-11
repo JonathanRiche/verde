@@ -226,6 +226,11 @@ pub fn main(init: std.process.Init) !void {
     };
     if (scenario) |value| if (std.mem.eql(u8, value, "orchestration")) {
         try runChatOrchestrationScenario(allocator, io);
+        try runCrewEventsScenario(allocator, io);
+        return;
+    };
+    if (scenario) |value| if (std.mem.eql(u8, value, "crew_events")) {
+        try runCrewEventsScenario(allocator, io);
         return;
     };
     if (scenario) |value| if (std.mem.eql(u8, value, "remote_hosts")) {
@@ -298,6 +303,7 @@ pub fn main(init: std.process.Init) !void {
     // Self-gates POSIX-only (bounded pipe reads use std.posix.poll).
     try runChatMcpToolLayerScenario(allocator, io);
     try runChatOrchestrationScenario(allocator, io);
+    try runCrewEventsScenario(allocator, io);
     try runChatSubagentOpenScenario(allocator, io); // A-18
     // A rewind by one client survives another client's stale state save.
     if (posix_pty_supported) try runRewindStaleSaveScenario(allocator, io);
@@ -11810,6 +11816,125 @@ fn runClientInfoScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     };
     defer Installer.cleanup(allocator);
     try @import("client_info_it.zig").run(allocator, io, root_dir, Installer.install);
+}
+
+/// Companion-style parent -> orchestrator -> two workers, on the stub
+/// provider. The parent must hear exactly: one explicit milestone and one
+/// done event carrying the orchestrator's wrap-up, never a worker's result
+/// or the orchestrator's interim "dispatched" reply.
+fn runCrewEventsScenario(allocator: std.mem.Allocator, io: std.Io) !void {
+    const pref = try makePrefPath(allocator, "crew-events");
+    defer allocator.free(pref);
+    defer std.Io.Dir.cwd().deleteTree(io, pref) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, pref);
+    var isolation = try EndpointIsolation.install(allocator, pref);
+    defer isolation.deinit(allocator);
+    const exe = try std.process.executablePathAlloc(io, allocator);
+    defer allocator.free(exe);
+    var daemon = try spawnIsolatedDaemonWithEnv(allocator, io, exe, pref, .{ .store_dir = pref, .chat_stub = true });
+    defer daemon.kill(io);
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var transport: sessionizer.HeadlessTransport = .{ .allocator = arena, .pref_path = pref };
+    var client = sessionizer.headlessClient(arena, &transport);
+    var registered = try client.call(headless.registry.METHOD_DAEMON_CLIENT_REGISTER, .{ .persistent = false });
+    const client_id = (try client.decodeClientRegister(&registered)).client_id;
+    var workspace = try client.call(headless.store.METHOD_WORKSPACE_UPSERT, headless.store.WorkspaceUpsertRequest{
+        .mutation = .{ .request_key = "crew-ws", .client_id = client_id },
+        .workspace = .{ .workspace_id = "crew", .label = "Crew", .path = pref },
+    });
+    if (!workspace.response.isOk()) return error.CrewWorkspace;
+    for ([_][]const u8{ "companion", "orch", "w1", "w2" }) |id| {
+        var thread = try client.call(headless.store.METHOD_CHAT_THREAD_UPSERT, headless.store.ThreadUpsertRequest{
+            .mutation = .{ .request_key = id, .client_id = client_id },
+            .workspace_id = "crew",
+            .thread = .{ .local_thread_id = id, .title = id, .provider = "codex", .harness = "local_cli" },
+        });
+        if (!thread.response.isOk()) return error.CrewThread;
+    }
+    const t0 = platform_runtime.unixTimestampMs();
+    // The orchestrator's delegated turn runs while it dispatches two workers
+    // that outlive it ("slow steer target" holds the stub ~1.5 s).
+    var orch = try client.call("chat.turn.start", .{ .turn_id = "orch-task", .workspace_id = "crew", .local_thread_id = "orch", .parent_thread_id = "companion", .task_owner = "crew-it", .project_path = pref, .thread_title = "orch", .provider = "codex", .harness = "local_cli", .prompt = "slow dispatch two workers" });
+    if (!orch.response.isOk()) return error.CrewOrchestratorStart;
+    for ([_][]const u8{ "w1", "w2" }) |worker| {
+        var started = try client.call("chat.turn.start", .{ .turn_id = try std.fmt.allocPrint(arena, "{s}-task", .{worker}), .workspace_id = "crew", .local_thread_id = worker, .parent_thread_id = "orch", .task_owner = "crew-it", .project_path = pref, .thread_title = worker, .provider = "codex", .harness = "local_cli", .prompt = "slow steer target worker" });
+        if (!started.response.isOk()) return error.CrewWorkerStart;
+    }
+    // An explicit milestone from the orchestrator's running turn.
+    var milestone = try client.call("chat.tasks.milestone", .{ .task_id = "orch-task", .summary = "Both workers are running." });
+    if (!milestone.response.isOk()) return error.CrewMilestoneRejected;
+    if (!std.mem.eql(u8, jsonObjectField(milestone.response.result.?, "notified").?.string, "parent")) return error.CrewMilestoneNotRouted;
+    try waitChatTurnTerminal(io, &client, "orch-task", true);
+    var held = try client.call("chat.tasks.get", .{ .task_id = "orch-task" });
+    if (!held.response.isOk()) return error.CrewTaskGet;
+    // Workers still run, so the orchestrator's task is still working.
+    if (!std.mem.eql(u8, jsonObjectField(held.response.result.?, "status").?.string, "working")) return error.CrewTaskNotHeld;
+    try waitChatTurnTerminal(io, &client, "w1-task", true);
+    try waitChatTurnTerminal(io, &client, "w2-task", true);
+    const db_path = try std.fs.path.join(arena, &.{ pref, "state.sqlite" });
+    var conn = try zqlite.open(try arena.dupeSentinel(u8, db_path, 0), zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode);
+    defer conn.close();
+    // Wait for the done event to reach the companion and its turn to commit.
+    const deadline = platform_runtime.unixTimestampMs() + 20_000;
+    while (true) {
+        const settled = blk: {
+            const row = (try conn.row("select count(*) from chat_turns where local_thread_id='companion' and status='completed' and turn_id like 'child-event:orch-task:%'", .{})) orelse break :blk false;
+            defer row.deinit();
+            break :blk row.int(0) >= 2;
+        };
+        const done = blk: {
+            const row = (try conn.row("select status from chat_tasks where task_id='orch-task'", .{})) orelse break :blk false;
+            defer row.deinit();
+            break :blk std.mem.eql(u8, row.text(0), "completed");
+        };
+        if (settled and done) break;
+        if (platform_runtime.unixTimestampMs() >= deadline) return error.CrewDoneNeverReachedParent;
+        try io.sleep(.fromMilliseconds(20), .awake);
+    }
+    // Log exactly what reached the parent, with latency from the last worker.
+    const last_worker_ms = blk: {
+        const row = (try conn.row("select max(finished_at_ms) from chat_turns where turn_id in ('w1-task','w2-task')", .{})).?;
+        defer row.deinit();
+        break :blk row.int(0);
+    };
+    var parent_turns: usize = 0;
+    {
+        var rows = try conn.rows("select turn_id,started_at_ms from chat_turns where local_thread_id='companion' order by started_at_ms", .{});
+        defer rows.deinit();
+        while (rows.next()) |row| {
+            parent_turns += 1;
+            std.debug.print("crew-events: parent turn {s} at +{d} ms ({d} ms after last worker)\n", .{ row.text(0), row.int(1) - t0, row.int(1) - last_worker_ms });
+            if (std.mem.indexOf(u8, row.text(0), "w1-task") != null or std.mem.indexOf(u8, row.text(0), "w2-task") != null) return error.CrewGrandchildLeaked;
+        }
+        if (rows.err) |err| return err;
+    }
+    {
+        var rows = try conn.rows("select d.task_id,d.revision,d.status,d.summary,d.delivered from chat_deliveries d join chat_links l on l.link_id=d.link_id where l.parent_thread_id='companion' order by d.rowid", .{});
+        defer rows.deinit();
+        var count: usize = 0;
+        while (rows.next()) |row| {
+            count += 1;
+            std.debug.print("crew-events: delivery to parent task={s} rev={d} status={s} delivered={d} summary={s}\n", .{ row.text(0), row.int(1), row.text(2), row.int(4), row.text(3) });
+            if (!std.mem.eql(u8, row.text(0), "orch-task")) return error.CrewGrandchildLeaked;
+            if (count == 1 and !std.mem.eql(u8, row.text(2), "running")) return error.CrewMilestoneMissing;
+            if (count == 2 and !std.mem.eql(u8, row.text(2), "completed")) return error.CrewDoneMissing;
+        }
+        if (rows.err) |err| return err;
+        if (count != 2) {
+            std.debug.print("crew-events: expected 2 parent deliveries, saw {d}\n", .{count});
+            return error.CrewParentDeliveriesWrong;
+        }
+    }
+    if (parent_turns != 2) return error.CrewParentTurnsWrong;
+    {
+        var rows = try conn.rows("select d.task_id,l.parent_thread_id,d.status from chat_deliveries d join chat_links l on l.link_id=d.link_id where l.parent_thread_id='orch' order by d.rowid", .{});
+        defer rows.deinit();
+        while (rows.next()) |row| std.debug.print("crew-events: delivery to orchestrator task={s} status={s}\n", .{ row.text(0), row.text(2) });
+        if (rows.err) |err| return err;
+    }
+    std.debug.print("crew-events: ok\n", .{});
 }
 
 fn runChatOrchestrationScenario(allocator: std.mem.Allocator, io: std.Io) !void {

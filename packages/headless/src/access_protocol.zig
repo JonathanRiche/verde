@@ -423,6 +423,7 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     .{ .method = "chat.subagent.open", .scope_mask = CHAT_WRITE },
     .{ .method = "chat.links.clear", .scope_mask = CHAT_WRITE },
     .{ .method = "chat.tasks.blocked", .scope_mask = CHAT_WRITE },
+    .{ .method = "chat.tasks.milestone", .scope_mask = CHAT_WRITE },
     .{ .method = "chat.tasks.resume", .scope_mask = CHAT_WRITE },
     .{ .method = "chat.tasks.retitle", .scope_mask = CHAT_WRITE },
     .{ .method = "chat.turn.start", .scope_mask = CHAT_WRITE },
