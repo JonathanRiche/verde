@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       upload:
-        description: Upload to the Play internal track (off for the first, manual upload)
+        description: Upload to Play internal (enable only when Publishing overview has no pending or in-review changes)
         type: boolean
-        default: true
+        default: false
       version_code:
         description: Reuse the version code when retrying an unpublished release (otherwise use the run number)
         type: string
@@ -90,7 +90,9 @@ jobs:
           retention-days: 14
 
       - name: Upload to Play internal track
-        if: github.event_name == 'push' || inputs.upload
+        # Play can submit other pending changes when an API edit is committed.
+        # Tag builds produce the signed artifact without committing an edit.
+        if: github.event_name == 'workflow_dispatch' && inputs.upload
         uses: r0adkll/upload-google-play@e738b9dd8f2476ea806d921b64aacd24f34515a5 # v1.1.5
         with:
           serviceAccountJsonPlainText: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
@@ -98,3 +100,4 @@ jobs:
           releaseFiles: packages/mobile_android/app/build/outputs/bundle/release/app-release.aab
           track: internal
           status: completed
+          changesNotSentForReview: true
