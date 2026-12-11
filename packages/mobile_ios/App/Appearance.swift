@@ -265,6 +265,8 @@ struct AppSettings: View {
         Section {
             LabeledContent("Version", value: appVersionLabel(Bundle.main.infoDictionary))
             LabeledContent("Client core", value: ClientCore.version)
+            NavigationLink("Report a reply") { ReplyReportPage() }
+            Link("Privacy policy", destination: verdePrivacyURL)
             NavigationLink("Open-source licences") { LicencesPage() }
             Link(destination: URL(string: "https://github.com/JonathanRiche/verde")!) {
                 HStack { Text("Source code").foregroundStyle(VerdeTheme.text); Spacer(); Image(systemName: "arrow.up.right").foregroundStyle(VerdeTheme.subtle) }

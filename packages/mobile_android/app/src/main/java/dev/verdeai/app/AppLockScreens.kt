@@ -15,6 +15,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -194,9 +195,13 @@ internal fun SecuritySettingsScreen(model: AppLockModel, auth: DeviceAuth, onHos
             HorizontalDivider()
             VerdeSection("About")
             SettingValue("Version", appVersionLabel())
+            var reporting by remember { mutableStateOf(false) }
+            SettingLink("Report a reply", "Flag AI-generated text or voice for the Verde team.") { reporting = true }
+            if (reporting) ReplyReportDialog { reporting = false }
             var licences by rememberSaveable { mutableStateOf(false) }
             SettingLink("Open-source licences", "The fonts and icons verde ships with.") { licences = true }
             val uri = androidx.compose.ui.platform.LocalUriHandler.current
+            SettingLink("Privacy policy", "How Verde handles your data.") { uri.openUri(VERDE_PRIVACY_URL) }
             SettingLink("Source code", SOURCE_URL.removePrefix("https://")) { uri.openUri(SOURCE_URL) }
             if (licences) LicencesScreen { licences = false }
         }
