@@ -83,6 +83,7 @@ const c = struct {
 /// Safety-net idle for every IT daemon so a crashed run cannot leave a
 /// permanent daemon+socket when persistent-by-default is enabled.
 const IT_SAFETY_IDLE_EXIT_MS = "30000";
+const IT_SERVE_PARENT_ENV = "VERDE_IT_SERVE_PARENT_PID";
 const IT_DAEMON_PREF_PATH_ENV = "VERDE_IT_DAEMON_PREF_PATH";
 /// CLI executable path the `--core-cli` arm hands to the core handler. Its
 /// directory holds the `verde-daemon` sibling that autostart execs.
@@ -127,6 +128,18 @@ pub fn main(init: std.process.Init) !void {
     _ = iterator.next(); // executable
 
     if (iterator.next()) |arg| {
+        if (posix_pty_supported and std.mem.eql(u8, arg, "serve")) {
+            // Exercise the standalone command's real SIGTERM watcher. Require
+            // an explicit test directory and parent before entering the CLI.
+            if (!std.mem.eql(u8, iterator.next() orelse "", "--data-dir")) return error.MissingServeDataDir;
+            const pref_path = iterator.next() orelse return error.MissingServeDataDir;
+            const raw = try currentEnviron().getAlloc(allocator, IT_SERVE_PARENT_ENV);
+            defer allocator.free(raw);
+            const parent_pid = try std.fmt.parseInt(std.posix.pid_t, raw, 10);
+            if (parent_pid <= 0) return error.InvalidParentPid;
+            installItDaemonCleanupGuards(parent_pid, pref_path);
+            return @import("daemon_main.zig").main(init);
+        }
         if (std.mem.eql(u8, arg, "--daemon")) {
             const pref_path = iterator.next() orelse {
                 std.debug.print("headless-daemon-it --daemon requires pref_path\n", .{});
@@ -508,6 +521,7 @@ const IsolatedDaemonOptions = struct {
     /// When true, chat workers complete with canned events (no provider I/O).
     chat_stub: bool = false,
     auto_resume: ?bool = null,
+    serve: bool = false,
     /// When set with `store_dir`, maps to `VERDE_SESSION_DAEMON_CHAT_COMMIT_FAULT`
     /// (MAJOR-3 bounded-retry IT: `fail_once`).
     chat_commit_fault: ?[]const u8 = null,
@@ -620,8 +634,16 @@ fn spawnIsolatedDaemonWithOptions(
     var parent_pid_buf: [32]u8 = undefined;
     const parent_pid_arg = try std.fmt.bufPrint(&parent_pid_buf, "{d}", .{platform_runtime.processId()});
 
+    if (options.serve) {
+        // Standalone serve rejects socket overrides. On POSIX --data-dir
+        // derives the same private endpoint as isolationEndpoint above.
+        _ = env_map.swapRemove(sessionizer.SESSIONIZER_SOCKET_ENV_NAME);
+        try env_map.put(IT_SERVE_PARENT_ENV, parent_pid_arg);
+    }
     var child = try std.process.spawn(io, .{
-        .argv = if (options.connect_test_ca) |ca|
+        .argv = if (options.serve)
+            &.{ self_exe, "serve", "--data-dir", pref_path }
+        else if (options.connect_test_ca) |ca|
             &.{ self_exe, "--daemon", pref_path, "--parent-pid", parent_pid_arg, "--connect-test-ca", ca }
         else
             &.{ self_exe, "--daemon", pref_path, "--parent-pid", parent_pid_arg },
@@ -783,6 +805,8 @@ fn waitChildBounded(child: *std.process.Child, io: std.Io, timeout_ms: u64) !std
             }
             std.Io.sleep(io, .fromMilliseconds(50), .awake) catch {};
         }
+        // A stuck serve watcher can intercept Child.kill's SIGTERM.
+        std.posix.kill(pid, .KILL) catch {};
         child.kill(io);
         return error.ChildTimedOut;
     }
@@ -11839,8 +11863,10 @@ fn runClientInfoScenario(allocator: std.mem.Allocator, io: std.Io) !void {
 /// or the orchestrator's interim "dispatched" reply.
 fn runCrewEventsScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     try runCrewEventsCase(allocator, io, .none);
-    if (posix_pty_supported) try runCrewEventsCase(allocator, io, .sigkill);
-    try runCrewEventsCase(allocator, io, .quit);
+    if (posix_pty_supported) {
+        try runCrewEventsCase(allocator, io, .sigkill);
+        try runCrewEventsCase(allocator, io, .quit);
+    }
 }
 
 const CrewRestart = enum { none, sigkill, quit };
@@ -11855,7 +11881,7 @@ fn runCrewEventsCase(allocator: std.mem.Allocator, io: std.Io, restart: CrewRest
     defer isolation.deinit(allocator);
     const exe = try std.process.executablePathAlloc(io, allocator);
     defer allocator.free(exe);
-    const options: IsolatedDaemonOptions = .{ .store_dir = pref, .chat_stub = true, .auto_resume = true };
+    const options: IsolatedDaemonOptions = .{ .store_dir = pref, .chat_stub = true, .auto_resume = true, .serve = restart == .quit };
     var daemon = try spawnIsolatedDaemonWithEnv(allocator, io, exe, pref, options);
     defer if (daemon.id != null) daemon.kill(io);
     var arena_state: std.heap.ArenaAllocator = .init(allocator);
@@ -11901,26 +11927,15 @@ fn runCrewEventsCase(allocator: std.mem.Allocator, io: std.Io, restart: CrewRest
     if (!std.mem.eql(u8, jsonObjectField(held.response.result.?, "status").?.string, "working")) return error.CrewTaskNotHeld;
     const db_path = try arena.dupeSentinel(u8, try std.fs.path.join(arena, &.{ pref, "state.sqlite" }), 0);
     const flags = zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode;
-    if (restart != .none) {
+    if (posix_pty_supported and restart != .none) {
         // The milestone must already be durable. The only unfinished turns
         // on disk at the boundary should be the two delegated workers.
         try waitChatTurnTerminal(io, &client, "child-event:orch-task:companion:2", true);
-        switch (restart) {
-            .sigkill => if (comptime posix_pty_supported) {
-                // Child.kill sends SIGTERM on POSIX.
-                try std.posix.kill(daemon.id.?, .KILL);
-                const term = try waitChildBounded(&daemon, io, 10_000);
-                if (term != .signal or term.signal != .KILL) return error.CrewKillFailed;
-            } else unreachable,
-            .quit => {
-                const quit = try client.call("daemon.prepareShutdown", .{ .interrupt_turns = true });
-                if (!quit.response.isOk() or !jsonObjectField(quit.response.result.?, "accepted").?.bool)
-                    return error.CrewQuitRejected;
-                const term = try waitChildBounded(&daemon, io, 10_000);
-                if (term != .exited or term.exited != 0) return error.CrewQuitFailed;
-            },
-            .none => unreachable,
-        }
+        try std.posix.kill(daemon.id.?, if (restart == .sigkill) .KILL else .TERM);
+        const term = try waitChildBounded(&daemon, io, 10_000);
+        if (restart == .sigkill) {
+            if (term != .signal or term.signal != .KILL) return error.CrewKillFailed;
+        } else if (term != .exited or term.exited != 0) return error.CrewQuitFailed;
         // Inspect the stopped daemon's store before startup can change it.
         {
             var stopped = try zqlite.open(db_path, flags);
@@ -12025,6 +12040,7 @@ fn runCrewEventsCase(allocator: std.mem.Allocator, io: std.Io, restart: CrewRest
     if (restart != .none) {
         const markers = (try conn.row(
             \\select count(*),count(distinct thread_id) from messages where author='Resumed after restart'
+            \\and body like 'Verde restarted%continue where you left off%'
         , .{})).?;
         defer markers.deinit();
         if (markers.int(0) != 2 or markers.int(1) != 2) return error.CrewRestartMarkers;
