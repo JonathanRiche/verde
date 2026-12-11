@@ -26,7 +26,7 @@ function Privacy() {
         <p class="tag">Verde · Privacy</p>
         <h1 class="heading">Privacy policy</h1>
         <p class="privacy-date">Updated December 10, 2026</p>
-        <p>This policy describes how Riche Works handles information in the Verde Android companion app (package <code>dev.verdeai.app</code>), its connections to paired Verde hosts, and this website. For privacy questions, contact <a href="mailto:developer@verdeai.dev">developer@verdeai.dev</a>. You can also <a href="#data-deletion">request data deletion</a>.</p>
+        <p>This policy describes how Riche Works handles information in the Verde Android companion app (package <code>dev.verdeai.app</code>), its connections to paired Verde hosts, and this website. For privacy questions, contact <a href="mailto:privacy@verdeai.dev">privacy@verdeai.dev</a>. You can also <a href="#data-deletion">request data deletion</a>.</p>
 
         <h2>Your phone, your host, your providers</h2>
         <p>The Android app pairs with a Verde host you choose. Coding agents, workspace files, and terminals run on that host. The app sends your requests to the host and displays the host’s responses. If you start a live voice session, the app also connects directly to your host’s configured voice provider.</p>
@@ -62,7 +62,7 @@ function Privacy() {
         <p>Local pairing and cached records remain until you remove them, the app replaces them, or you clear app storage. Push relay registrations remain until revoked or removed when the provider reports an invalid token. Host and provider retention depends on their settings and policies. When you contact support, Riche Works and its email provider receive your address and the message. Support correspondence is retained as needed to resolve and follow up on the request.</p>
 
         <h2 id="data-deletion">Request data deletion</h2>
-        <p>To request deletion of Android app data held by Riche Works, including related support correspondence or Verde push relay records, <a href="mailto:developer@verdeai.dev?subject=Verde%20Android%20data%20deletion%20request">email a Verde Android data deletion request</a>. Describe the data you want deleted and give enough context for us to locate it. We may ask for information to verify the request. Keep passwords, pairing codes, and private workspace content out of your message.</p>
+        <p>To request deletion of Android app data held by Riche Works, including related support correspondence or Verde push relay records, <a href="mailto:privacy@verdeai.dev?subject=Verde%20Android%20data%20deletion%20request">email a Verde Android data deletion request</a>. Describe the data you want deleted and give enough context for us to locate it. We may ask for information to verify the request. Keep passwords, pairing codes, and private workspace content out of your message.</p>
         <ul>
           <li><strong>On your phone:</strong> sign out or remove the host in Verde to clear its local credentials and associated cached data. To remove remaining app-local data, clear Verde’s storage in Android Settings or uninstall the app. Delete separate exports or copies where you saved them.</li>
           <li><strong>On your host:</strong> use its deletion controls or contact the host operator to remove chats, files, logs, or backups and revoke device access. Removing Verde from your phone does not delete host records.</li>
@@ -76,7 +76,7 @@ function Privacy() {
         <p>The Verde website is served through Cloudflare. Requests expose information such as your IP address, browser/request details, requested URL, and timing to the hosting service for delivery, security, and operational logging. If you choose a theme, a <code>verde_theme</code> cookie remembers that preference; you can clear it in your browser. Website operational records follow the hosting service’s configuration and retention practices. See <a href="https://www.cloudflare.com/privacypolicy/">Cloudflare’s Privacy Policy</a>. The site also loads fonts from Google Fonts, which receives your IP address and browser request information when those fonts are fetched. See <a href="https://developers.google.com/fonts/faq/privacy">Google Fonts privacy information</a>. Following an external link subjects your visit to that destination’s policies.</p>
 
         <h2>Changes and contact</h2>
-        <p>We will update this page and its effective date when these practices change. For questions about this policy or access, correction, or deletion requests concerning information held by the Verde developer, email <a href="mailto:developer@verdeai.dev">developer@verdeai.dev</a>.</p>
+        <p>We will update this page and its effective date when these practices change. For questions about this policy or access, correction, or deletion requests concerning information held by the Verde developer, email <a href="mailto:privacy@verdeai.dev">privacy@verdeai.dev</a>.</p>
         <p class="privacy-back"><a href="/">Back to Verde</a></p>
       </article>
     </main>
