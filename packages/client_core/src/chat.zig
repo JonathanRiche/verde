@@ -59,6 +59,7 @@ pub const Thread = struct {
     seen_cursors: []const []const u8 = &.{},
     loading: bool = false,
     reconcile: bool = false,
+    page_refresh: bool = false,
     turn: ?m.Turn = null,
     approval: ?m.Approval = null,
     after_seq: u64 = 0,
@@ -242,7 +243,7 @@ fn attachPendingFocus(tx: *h.Transaction) E!void {
     }
     tx.changed = true;
     if (!online(tx) or !scope(tx, "chat:read")) {
-        t.reconcile = true;
+        if (active(t)) t.page_refresh = true else t.reconcile = true;
         reject(tx, f.intent, "unavailable");
         return;
     }
@@ -405,7 +406,9 @@ fn metadata(t: *const Thread) store.Thread {
     out.draft_image = null;
     // Sending makes a draft chat visible to other clients, as the web does.
     out.committed = true;
-    out.provider = t.saved.selection.provider orelse out.provider;
+    const next_provider = t.saved.selection.provider orelse out.provider;
+    if (!eq(next_provider, out.provider)) out.provider_thread_id = null;
+    out.provider = next_provider;
     out.model_ref = t.saved.selection.model;
     out.reasoning_effort = if (eq(out.provider, "cursor") or eq(out.provider, "opencode")) null else t.saved.selection.effort;
     out.reasoning_variant = if (eq(out.provider, "cursor") or eq(out.provider, "opencode")) t.saved.selection.effort else null;
@@ -835,7 +838,7 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
             // Keep focus and schedule reconciliation so the transcript and composer recover
             // automatically once the host reconnects, and load the local draft immediately.
             t.focused = true;
-            t.reconcile = true;
+            if (active(t)) t.page_refresh = true else t.reconcile = true;
             t.retry_at = 0;
             if (!t.loaded and t.storage_id == null) {
                 const storage_key = try key(tx, t);
@@ -1462,10 +1465,15 @@ fn receivePage(tx: *h.Transaction, request: Request, result: V) E!void {
     };
     t.reaction_overrides = kept;
     t.cursor = if (cursor == .string) cursor.string else null;
+    if (request.cursor == null) t.page_refresh = false;
     if (request.reconcile) {
-        // Terminal publication is durable-first. Only clear after this read commits.
-        t.overlay = &.{};
-        t.events = &.{};
+        // Terminal publication is durable-first. Only clear live overlay/events once the turn
+        // is no longer active; clearing during an active turn drops streamed cards while
+        // `after_seq` stays ahead.
+        if (!active(t)) {
+            t.overlay = &.{};
+            t.events = &.{};
+        }
         t.reconcile = false;
     }
     if (t.retry_at != std.math.maxInt(i64)) t.@"error" = null;
@@ -1569,7 +1577,7 @@ fn receiveTail(tx: *h.Transaction, i: usize, result: V) E!void {
                 if (chunk.len > 0) {
                     if (!has_pending_delta and events_list.items.len > 0 and eq(events_list.items[events_list.items.len - 1].kind, "assistant_delta")) {
                         const prev = events_list.pop().?;
-                        if (h.parse(tx.allocator(), prev.payload_json)) |prev_decoded| {
+                        if (h.parseLimit(tx.allocator(), prev.payload_json, h.MAX_HTTP_INPUT)) |prev_decoded| {
                             if (p.get(prev_decoded, "text") == .string) {
                                 try pending_delta.appendSlice(tx.allocator(), prev_decoded.object.get("text").?.string);
                             }
@@ -1732,9 +1740,10 @@ fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback:
         const backoff_ms: u32 = if (t.retry_count == 0) 150 else 1000;
         const auto_retry = (failure.retryable or rpc.cancelled(failure)) and request.cursor == null and (t.focused or t.watched);
         if (auto_retry) {
-            // Cancelled or transient initial/reconcile page loads must keep reconciling so
+            // Cancelled or transient initial/reconcile page loads must keep retrying so
             // `chat_retry` or reconnect automatically re-fetches instead of stranding blank.
-            t.reconcile = true;
+            // While a turn is active, refresh committed history without wiping live overlay/events.
+            if (request.reconcile or !active(t)) t.reconcile = true else t.page_refresh = true;
             t.retry_count +|= 1;
             t.retry_at = (tx.state.now_ms orelse 0) + backoff_ms;
             if (online(tx)) try tx.setTimer("chat_retry", backoff_ms);
@@ -1747,19 +1756,19 @@ fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback:
         if (eq(code, "revision_expired")) {
             t.cursor = null;
             t.seen_cursors = &.{};
-            t.reconcile = true;
+            if (request.reconcile or !active(t)) t.reconcile = true else t.page_refresh = true;
             t.retry_at = (tx.state.now_ms orelse 0) + 1000;
             try tx.setTimer("chat_retry", 1000);
         }
     } else if (request.kind == .tail) {
-        if (failure.retryable) {
+        if (failure.retryable or rpc.cancelled(failure)) {
             const backoff_ms: u32 = if (t.retry_count == 0) 150 else 1000;
             t.retry_count +|= 1;
             t.retry_at = (tx.state.now_ms orelse 0) + backoff_ms;
             if (online(tx)) try tx.setTimer("chat_retry", backoff_ms);
         } else {
             t.retry_at = std.math.maxInt(i64);
-            t.reconcile = true;
+            if (!active(t)) t.reconcile = true else t.page_refresh = true;
             if (online(tx) and !t.loading) try page(tx, request.thread, false, "");
         }
         if (t.saved.followup) |f| if (eq(f.delivery, "uncertain")) operation(tx, t.followup_intent, "uncertain", failure);
@@ -1888,6 +1897,7 @@ fn receiveResult(tx: *h.Transaction, request: Request, result: V) E!void {
             t.events = &.{};
             t.after_seq = 0;
             t.retry_at = 0;
+            t.reconcile = false;
             if (send.followup) {
                 t.saved.followup = null;
                 t.saved.followup_inputs = &.{};
@@ -1984,7 +1994,13 @@ pub fn pump(tx: *h.Transaction) E!void {
     s.held = held;
     if (reconnected or resumed) for (s.threads) |*t| {
         if (!(t.focused or t.watched) or t.send != null) continue;
-        if (active(t) and t.rows.len > 0) continue;
+        if (active(t)) {
+            if (t.rows.len == 0) {
+                t.page_refresh = true;
+                t.retry_at = 0;
+            }
+            continue;
+        }
         t.reconcile = true;
         t.retry_at = 0;
     };
@@ -2111,9 +2127,13 @@ pub fn pump(tx: *h.Transaction) E!void {
             // change. Do not write the initial "New Chat" metadata back on send.
             t.metadata.title = latest.title;
             t.metadata.last_activity_at = latest.last_activity_at;
+            const provider_changed = !eq(t.metadata.provider, latest.provider);
             try reconcileSelection(tx, i, latest);
             inline for (.{ "provider", "model_ref", "reasoning_effort", "reasoning_variant", "access_mode", "fast_mode" }) |field| {
                 @field(t.metadata, field) = @field(latest, field);
+            }
+            if (provider_changed or latest.provider_thread_id != null or (!active(t) and t.send == null and !t.reconcile)) {
+                t.metadata.provider_thread_id = latest.provider_thread_id;
             }
         }
         // A different client can start another turn after the one we tailed.
@@ -2155,7 +2175,8 @@ pub fn pump(tx: *h.Transaction) E!void {
         const wanted = t.focused or t.saved.followup != null or t.send_intent != null or
             // A watched thread's tail is the extra one; never let it crowd out the RPC queue.
             (t.watched and tx.state.rpc.calls.len + tx.state.rpc.results.len + 8 < h.MAX_PENDING);
-        if (t.reconcile and !t.loading) try page(tx, i, false, "") else if (active(t) and wanted and !t.reconcile) try tail(tx, i);
+        if ((t.reconcile or t.page_refresh) and !t.loading) try page(tx, i, false, "");
+        if (active(t) and wanted and !t.reconcile) try tail(tx, i);
     }
     try armRetry(tx);
 }
@@ -2260,7 +2281,7 @@ pub fn queryJson(a: A, state: *const h.State, selector: []const u8) E!?[]u8 {
     if (active(t)) try @import("orchestration.zig").countRunningSubagents(a, &agents);
     const from = if (live) liveFrom(t, background.rows) else 0;
     const thread_summary = try summary(a, t, state.wall_time_ms);
-    const page_view: m.Page = .{ .has_older = t.cursor != null, .cursor = t.cursor, .loading = t.loading or (t.reconcile and t.rows.len == 0 and t.@"error" == null and state.lifecycle == .foreground and state.network_available and state.rpc.phase == .ready) };
+    const page_view: m.Page = .{ .has_older = t.cursor != null, .cursor = t.cursor, .loading = t.loading or ((t.reconcile or t.page_refresh) and t.rows.len == 0 and t.@"error" == null and state.lifecycle == .foreground and state.network_available and state.rpc.phase == .ready) };
     if (!live) {
         return try h.encode(a, m.ThreadView{ .orchestration = agents, .thread = thread_summary, .rows = background.rows[from..], .page = page_view, .turn = turn, .approval = t.approval, .usage = usage_, .stale = state.stale, .@"error" = t.@"error", .background_tasks = background.running });
     }
@@ -2461,7 +2482,7 @@ fn sameThreadView(a: Thread, b: Thread) bool {
         equal([]const m.Row, a.rows, b.rows) and
         equal([]const m.Row, a.overlay, b.overlay) and
         optEq(a.cursor, b.cursor) and
-        a.loading == b.loading and a.reconcile == b.reconcile and
+        a.loading == b.loading and a.reconcile == b.reconcile and a.page_refresh == b.page_refresh and
         sameTurnView(a.turn, b.turn) and
         equal(?m.Approval, a.approval, b.approval) and
         a.activity_ms == b.activity_ms and

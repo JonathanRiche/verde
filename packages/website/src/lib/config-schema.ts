@@ -711,7 +711,7 @@ const chatSchema = closedObject(
     default_model: { type: 'string' },
     default_reasoning: {
       type: 'string',
-      enum: ['default', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+      enum: ['default', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
     },
     favorite_models: {
       type: 'array',

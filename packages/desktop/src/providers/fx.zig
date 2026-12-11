@@ -495,9 +495,8 @@ pub const Client = struct {
         errdefer state.deinit(allocator);
 
         try proc.writeLine(try acp.makeInitializeRequestAlloc(allocator, 1));
-        try proc.writeLine(try acp.makeSessionListRequestAlloc(allocator, 2, try self.cwdAbsoluteAlloc(allocator)));
-        try proc.closeStdin();
 
+        var sent_list = false;
         var read_buffer: [16 * 1024]u8 = undefined;
         var reader = proc.process.child.stdout.?.reader(proc.threaded.io(), &read_buffer);
         while (try acp.takeLineAlloc(allocator, &reader)) |raw_line| {
@@ -505,8 +504,13 @@ pub const Client = struct {
             const line = std.mem.trim(u8, raw_line, " \t\r");
             if (line.len == 0) continue;
             if (try acp.handleListThreadsLine(allocator, ACP_HARNESS, line, &state)) break;
+            if (!sent_list and state.saw_initialize) {
+                sent_list = true;
+                try proc.writeLine(try acp.makeSessionListRequestAlloc(allocator, 2, try self.cwdAbsoluteAlloc(allocator)));
+            }
         }
 
+        proc.closeStdin() catch {};
         proc.stop();
         const threads = try state.threads.toOwnedSlice(allocator);
         state.threads = .empty;
@@ -528,7 +532,6 @@ pub const Client = struct {
         defer allocator.free(cwd);
 
         try proc.writeLine(try acp.makeInitializeRequestAlloc(allocator, 1));
-        try proc.writeLine(try acp.makeSessionNewRequestAlloc(allocator, 2, cwd, null));
 
         var capabilities: acp.Capabilities = .{};
         var models: []provider_types.ModelInfo = &.{};
@@ -550,6 +553,7 @@ pub const Client = struct {
             if (id == 1) {
                 try acp.failIfJsonRpcError(ACP_HARNESS, parsed.value);
                 capabilities = acp.parseCapabilities(parsed.value);
+                try proc.writeLine(try acp.makeSessionNewRequestAlloc(allocator, 2, cwd, null));
                 continue;
             }
             if (id == 2) {
@@ -611,8 +615,8 @@ pub const Client = struct {
         var close_supported = false;
 
         try proc.writeLine(try acp.makeInitializeRequestAlloc(allocator, 1));
-        try proc.writeLine(try acp.makeSessionLoadRequestWithHttpMcpAlloc(allocator, 2, thread_id, cwd, mcp_http));
 
+        var sent_load = false;
         var read_buffer: [16 * 1024]u8 = undefined;
         var reader = proc.process.child.stdout.?.reader(proc.threaded.io(), &read_buffer);
         while (try acp.takeLineAlloc(allocator, &reader)) |raw_line| {
@@ -629,6 +633,10 @@ pub const Client = struct {
                 }
             }
             if (try acp.handleReadThreadLine(allocator, ACP_HARNESS, line, thread_id, &state)) break;
+            if (!sent_load and state.saw_initialize) {
+                sent_load = true;
+                try proc.writeLine(try acp.makeSessionLoadRequestWithHttpMcpAlloc(allocator, 2, thread_id, cwd, mcp_http));
+            }
         }
 
         if (close_supported) closeSessionBestEffort(allocator, &proc, thread_id);
@@ -887,6 +895,14 @@ const SessionOptions = struct {
     ultrafast_on: bool = false,
 };
 
+fn parseFxEffort(tier: []const u8) ?provider_types.ReasoningEffort {
+    const effort = std.meta.stringToEnum(provider_types.ReasoningEffort, tier) orelse return null;
+    return switch (effort) {
+        .low, .medium, .high, .xhigh, .max => effort,
+        .minimal, .ultra, .persistent => null,
+    };
+}
+
 fn parseSessionOptions(value: std.json.Value) SessionOptions {
     var options: SessionOptions = .{};
     const result = acp.getObjectField(value, "result") orelse return options;
@@ -903,11 +919,11 @@ fn parseSessionOptions(value: std.json.Value) SessionOptions {
                 const tier = acp.getOptionalObjectString(entry, "value") orelse continue;
                 if (std.mem.eql(u8, tier, "auto")) {
                     options.has_auto_effort = true;
-                } else if (std.meta.stringToEnum(provider_types.ReasoningEffort, tier)) |effort| {
+                } else if (parseFxEffort(tier)) |effort| {
                     options.efforts.insert(effort);
                 }
             }
-            if (current) |tier| options.current_effort = std.meta.stringToEnum(provider_types.ReasoningEffort, tier);
+            if (current) |tier| options.current_effort = parseFxEffort(tier);
         } else if (std.mem.eql(u8, option_id, "fast")) {
             options.fast_available = true;
             options.fast_on = if (current) |flag| std.mem.eql(u8, flag, "true") else false;

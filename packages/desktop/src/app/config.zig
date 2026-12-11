@@ -57,6 +57,8 @@ pub const ChatReasoning = enum {
     xhigh,
     max,
     minimal,
+    ultra,
+    persistent,
 
     pub fn parse(value: []const u8) ?ChatReasoning {
         if (std.mem.eql(u8, value, "default")) return .provider_default;
@@ -437,6 +439,7 @@ pub const AppConfig = struct {
     tool_call_groups_last_expanded: bool = false,
     diff_layout_preference: DiffLayoutPreference = .stacked,
     automatic_chat_titles_enabled: bool = true,
+    auto_resume_interrupted_threads: bool = true,
     chat_title_provider: ChatTitleProvider = .codex,
     chat_title_model: ?[]u8 = null,
     commit_message_provider: CommitMessageProvider = .auto,
@@ -962,6 +965,7 @@ fn writeTranscriptSection(allocator: std.mem.Allocator, object: *std.json.Object
 fn writeChatSection(allocator: std.mem.Allocator, object: *std.json.ObjectMap, config: *const AppConfig) !void {
     const chat_object = try objectSection(allocator, object, "chat");
     try chat_object.put(allocator, "automatic_titles", .{ .bool = config.automatic_chat_titles_enabled });
+    try chat_object.put(allocator, "auto_resume_interrupted_threads", .{ .bool = config.auto_resume_interrupted_threads });
     try chat_object.put(allocator, "title_provider", .{ .string = @tagName(config.chat_title_provider) });
     try chat_object.put(allocator, "title_model", .{ .string = config.chatTitleModel() });
     try chat_object.put(allocator, "commit_message_provider", .{ .string = @tagName(config.commit_message_provider) });
@@ -1215,6 +1219,13 @@ fn applyChatOverrides(allocator: std.mem.Allocator, config: *AppConfig, chat_val
             config.automatic_chat_titles_enabled = enabled_value.bool;
         } else {
             log.warn("chat.automatic_titles must be a boolean when provided", .{});
+        }
+    }
+    if (chat_value.object.get("auto_resume_interrupted_threads")) |enabled_value| {
+        if (enabled_value == .bool) {
+            config.auto_resume_interrupted_threads = enabled_value.bool;
+        } else {
+            log.warn("chat.auto_resume_interrupted_threads must be a boolean when provided", .{});
         }
     }
     if (chat_value.object.get("title_provider")) |provider_value| {

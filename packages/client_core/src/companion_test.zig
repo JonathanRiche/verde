@@ -608,7 +608,7 @@ test "effort and speed ride on create, update and brain switch, checked like the
         var tx = try h.Transaction.init(&f.host);
         defer tx.deinit();
         tx.state.chat.threads = try tx.allocator().alloc(@import("chat.zig").Thread, 1);
-        tx.state.chat.threads[0] = .{ .workspace_id = "verde-companions", .id = "tb", .cwd = "/fixture", .metadata = .{ .local_thread_id = "tb", .title = "Moss", .provider = "codex" }, .loaded = true, .dynamic_models = try h.parse(tx.allocator(), "{\"models\":[{\"model_id\":\"gpt-5\",\"reasoning_variant_keys\":[\"low\",\"high\"]}]}") };
+        tx.state.chat.threads[0] = .{ .workspace_id = "verde-companions", .id = "tb", .cwd = "/fixture", .metadata = .{ .local_thread_id = "tb", .title = "Moss", .provider = "codex" }, .loaded = true, .dynamic_models = try h.parse(tx.allocator(), "{\"models\":[{\"model_id\":\"gpt-5\",\"codex_effort_values\":[\"low\",\"high\"]}]}") };
         std.testing.allocator.free(try tx.commit(&f.host, std.testing.allocator));
     }
     try eql("invalid_params", (try f.receipt(try f.intent("companion_update", .{ .id = "cmp_b", .effort = "max" }))).@"error".?.code);

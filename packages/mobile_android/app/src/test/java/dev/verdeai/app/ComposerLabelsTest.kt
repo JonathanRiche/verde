@@ -60,11 +60,15 @@ class ComposerLabelsTest {
         assertEquals("Med", chipShort(ComposerPicker.Effort, "Medium"))
         assertEquals("Auto", chipShort(ComposerPicker.Effort, "Auto"))
         assertEquals("High", chipShort(ComposerPicker.Effort, "High"))
+        assertEquals("Min", chipShort(ComposerPicker.Effort, "Minimal"))
+        assertEquals("Ultra", chipShort(ComposerPicker.Effort, "Ultra"))
+        assertEquals("Persist", chipShort(ComposerPicker.Effort, "Persistent"))
         assertEquals("Fast", chipShort(ComposerPicker.Speed, "on"))
         assertEquals("Std", chipShort(ComposerPicker.Speed, "off"))
         assertEquals("Ask", chipShort(ComposerPicker.Access, "Supervised"))
         assertEquals("Full", chipShort(ComposerPicker.Access, "Full access"))
         assertEquals("GPT-6.1 Sol", chipShort(ComposerPicker.Model, "GPT-6.1 Sol"))
+        assertEquals("GPT-6.3 Astra", chipShort(ComposerPicker.Model, "GPT-6.3 Astra"))
         // S35: one wording on both platforms: "<value> (default)", never a bare "Default".
         assertEquals("Auto (default)", pickerRowLabel(ComposerPicker.Effort, ChatChoice("", "Default")))
         // S45: one default model row, "Opus 5.5 (default)"; the explicit "Opus 5.5" row is left out.

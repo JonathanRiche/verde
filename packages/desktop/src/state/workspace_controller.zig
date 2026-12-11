@@ -109,7 +109,7 @@ fn composerModelOptions(self: anytype, provider: Provider) []const ModelOption {
         ModelOption,
         provider,
         self.opencodeModelOptionsSnapshot(),
-        CODEX_MODEL_OPTIONS[0..],
+        self.codexModelOptionsSnapshot(),
         self.claudeModelOptionsSnapshot(),
         self.cursorModelOptionsSnapshot(),
         self.piModelOptionsSnapshot(),
@@ -123,7 +123,7 @@ fn composerModelOptions(self: anytype, provider: Provider) []const ModelOption {
 
 fn composerDefaultModelRef(self: anytype, provider: Provider) [:0]const u8 {
     return switch (provider) {
-        .codex => DEFAULT_CODEX_MODEL,
+        .codex => self.cachedDefaultModelRefForProvider(.codex),
         .opencode => self.cachedDefaultModelRefForProvider(.opencode),
         .claude => DEFAULT_CLAUDE_MODEL,
         .cursor => DEFAULT_CURSOR_MODEL,
@@ -2463,7 +2463,7 @@ pub fn resolveChatCreationSettings(self: anytype, request: OpenChatRequest, mode
 
     if (request.reasoning_effort) |effort| {
         const supported = switch (request.provider) {
-            .codex => codexSupportsReasoningEffort(model_ref, effort),
+            .codex => provider_models.codexEffortSupported(self.modelOptionForProvider(.codex, model_ref), model_ref, effort),
             .claude => blk: {
                 const option = self.modelOptionForProvider(.claude, model_ref) orelse break :blk false;
                 if (!option.reasoning_supported) break :blk false;
@@ -2475,8 +2475,8 @@ pub fn resolveChatCreationSettings(self: anytype, request: OpenChatRequest, mode
                 }
                 break :blk false;
             },
-            // Pi accepts every Verde effort tag as a thinking level.
-            .pi => effort != .minimal,
+            // Pi accepts Verde's standard effort tags as thinking levels.
+            .pi => provider_models.piEffortSupported(effort),
             .opencode, .cursor => false,
             // fx tiers follow the probed catalog for the model.
             .fx => provider_models.fxEffortSupported(self.modelOptionForProvider(.fx, model_ref), effort),

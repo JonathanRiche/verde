@@ -34,6 +34,7 @@ const DEFAULT_ANTIGRAVITY_MODEL = provider_models.DEFAULT_ANTIGRAVITY_MODEL;
 const DEFAULT_GROK_MODEL = provider_models.DEFAULT_GROK_MODEL;
 const DEFAULT_MUSE_MODEL = provider_models.DEFAULT_MUSE_MODEL;
 const OPENCODE_MODEL_OPTIONS = provider_models.OPENCODE_MODEL_OPTIONS;
+const CODEX_MODEL_OPTIONS = provider_models.CODEX_MODEL_OPTIONS;
 const PI_MODEL_OPTIONS = provider_models.PI_MODEL_OPTIONS;
 const FX_MODEL_OPTIONS = provider_models.FX_MODEL_OPTIONS;
 const ANTIGRAVITY_MODEL_OPTIONS = provider_models.ANTIGRAVITY_MODEL_OPTIONS;
@@ -113,6 +114,15 @@ pub const MuseModelCacheStatus = OpencodeModelCacheStatus;
 pub const MuseModelCacheState = struct {
     mutex: Mutex = .{},
     status: MuseModelCacheStatus = .idle,
+    models: ?[]const provider_types.ModelInfo = null,
+    worker: ?std.Thread = null,
+};
+
+pub const CodexModelCacheStatus = OpencodeModelCacheStatus;
+
+pub const CodexModelCacheState = struct {
+    mutex: Mutex = .{},
+    status: CodexModelCacheStatus = .idle,
     models: ?[]const provider_types.ModelInfo = null,
     worker: ?std.Thread = null,
 };
@@ -439,6 +449,7 @@ pub const State = struct {
     antigravity_model_cache: AntigravityModelCacheState = .{},
     grok_model_cache: GrokModelCacheState = .{},
     muse_model_cache: MuseModelCacheState = .{},
+    codex_model_cache: CodexModelCacheState = .{},
     /// Picker rows for `chat.custom_acp_agents`, one per agent; rebuilt when
     /// the configured list changes (see `syncCustomAcpModelOptions`).
     custom_acp_model_options: std.ArrayList(ModelOption) = .empty,
@@ -641,6 +652,10 @@ pub fn grokModelCacheWorker(state: *GrokModelCacheState, request: ModelCacheWork
 
 pub fn museModelCacheWorker(state: *MuseModelCacheState, request: ModelCacheWorkerRequest) void {
     runModelCacheWorker(state, .muse, request);
+}
+
+pub fn codexModelCacheWorker(state: *CodexModelCacheState, request: ModelCacheWorkerRequest) void {
+    runModelCacheWorker(state, .codex, request);
 }
 
 const ProviderReadinessWorkerRequest = struct {
@@ -981,6 +996,13 @@ pub fn museModelOptionsSnapshot(self: anytype) []const ModelOption {
         MUSE_MODEL_OPTIONS[0..];
 }
 
+pub fn codexModelOptionsSnapshot(self: anytype) []const ModelOption {
+    return if (self.codex_model_options.items.len > 0)
+        self.codex_model_options.items
+    else
+        CODEX_MODEL_OPTIONS[0..];
+}
+
 pub fn cursorModelOptionsSnapshot(self: anytype) []const ModelOption {
     return if (self.cursor_model_options.items.len > 0)
         self.cursor_model_options.items
@@ -990,7 +1012,12 @@ pub fn cursorModelOptionsSnapshot(self: anytype) []const ModelOption {
 
 pub fn cachedDefaultModelRefForProvider(self: anytype, provider: Provider) [:0]const u8 {
     return switch (provider) {
-        .codex => DEFAULT_CODEX_MODEL,
+        .codex => blk: {
+            for (self.codexModelOptionsSnapshot()) |option| {
+                if (option.value) |value| break :blk value;
+            }
+            break :blk DEFAULT_CODEX_MODEL;
+        },
         .claude => DEFAULT_CLAUDE_MODEL,
         .cursor => DEFAULT_CURSOR_MODEL,
         .pi => DEFAULT_PI_MODEL,
@@ -1041,6 +1068,10 @@ pub fn startGrokModelOptionsRefresh(self: anytype) void {
 
 pub fn startMuseModelOptionsRefresh(self: anytype) void {
     self.refreshMuseModelOptionsCacheAsync();
+}
+
+pub fn startCodexModelOptionsRefresh(self: anytype) void {
+    self.refreshCodexModelOptionsCacheAsync();
 }
 
 pub fn startProviderReadinessCheck(self: anytype) void {
@@ -1665,6 +1696,25 @@ pub fn refreshMuseModelOptionsCacheAsync(self: anytype) void {
     };
 }
 
+pub fn refreshCodexModelOptionsCacheAsync(self: anytype) void {
+    self.pollCodexModelOptionsCache();
+
+    self.provider_controller.codex_model_cache.mutex.lock();
+    defer self.provider_controller.codex_model_cache.mutex.unlock();
+    if (self.provider_controller.codex_model_cache.status == .pending) return;
+
+    self.provider_controller.codex_model_cache.status = .pending;
+    self.provider_controller.codex_model_cache.worker = spawnModelCacheWorker(
+        self,
+        codexModelCacheWorker,
+        &self.provider_controller.codex_model_cache,
+        .codex,
+    ) orelse {
+        self.provider_controller.codex_model_cache.status = .idle;
+        return;
+    };
+}
+
 pub fn duplicateReasoningVariantKeys(allocator: std.mem.Allocator, src: ?[]const [:0]const u8) !?[][:0]const u8 {
     const keys = src orelse return null;
     if (keys.len == 0) return null;
@@ -1953,6 +2003,35 @@ pub fn populateMuseModelOptions(self: anytype, models: []const provider_types.Mo
     }
 }
 
+/// Rebuilds the Codex picker from `codex app-server` `model/list`.
+pub fn populateCodexModelOptions(self: anytype, models: []const provider_types.ModelInfo) !void {
+    for (models) |model| {
+        if (model.model_id.len == 0) continue;
+        const label_text = if (model.model_name.len > 0) model.model_name else model.model_id;
+        const label = try self.allocator.dupeSentinel(u8, label_text, 0);
+        errdefer self.allocator.free(label);
+        const value = try self.allocator.dupeSentinel(u8, model.model_id, 0);
+        errdefer self.allocator.free(value);
+        const description = if (model.description) |text|
+            if (text.len > 0) try self.allocator.dupeSentinel(u8, text, 0) else null
+        else
+            null;
+        errdefer if (description) |owned| self.allocator.free(owned);
+        const effort_values = try duplicateReasoningVariantKeys(self.allocator, model.codex_effort_values);
+        errdefer if (effort_values) |values| {
+            for (values) |effort_value| self.allocator.free(effort_value);
+            self.allocator.free(values);
+        };
+        try self.codex_model_options.append(self.allocator, .{
+            .label = label,
+            .value = value,
+            .description = description,
+            .reasoning_supported = model.reasoning_supported,
+            .codex_effort_values = effort_values,
+        });
+    }
+}
+
 // Dynamic rows own their strings, so the static default row is copied rather
 // than referenced to keep the clear path uniform.
 fn appendDefaultModelOption(self: anytype, list: *std.ArrayList(ModelOption), template: ModelOption) !void {
@@ -2037,6 +2116,7 @@ pub fn refreshOpencodeReasoningMenu(self: anytype, thread: *const ChatThread) !v
     if (thread.provider == .antigravity) return self.refreshAntigravityReasoningMenu(thread);
     if (thread.provider == .fx) return self.refreshFxReasoningMenu(thread);
     if (thread.provider == .muse) return self.refreshMuseReasoningMenu(thread);
+    if (thread.provider == .codex) return self.refreshCodexReasoningMenu(thread);
     if (thread.provider != .opencode) return;
     const opt = self.opencodeModelOptionForRef(thread.model_ref) orelse return;
     if (!opt.reasoning_supported) return;
@@ -2138,6 +2218,32 @@ pub fn refreshMuseReasoningMenu(self: anytype, thread: *const ChatThread) !void 
     }
 }
 
+pub fn refreshCodexReasoningMenu(self: anytype, thread: *const ChatThread) !void {
+    if (self.codexModelOptionForRef(thread.model_ref)) |opt| {
+        if (!opt.reasoning_supported) return;
+        if (opt.codex_effort_values) |values| {
+            const default_label = try self.allocator.dupeSentinel(u8, "Default", 0);
+            errdefer self.allocator.free(default_label);
+            try self.opencode_reasoning_menu.append(self.allocator, .{ .label = default_label, .variant = null });
+
+            for (values) |value| {
+                const effort = parseReasoningEffort(value) orelse continue;
+                const label = try self.allocator.dupeSentinel(u8, provider_models.reasoningEffortDisplayLabel(effort), 0);
+                errdefer self.allocator.free(label);
+                const variant = try self.allocator.dupeSentinel(u8, @tagName(effort), 0);
+                try self.opencode_reasoning_menu.append(self.allocator, .{ .label = label, .variant = variant });
+            }
+            return;
+        }
+    }
+    for (provider_models.codexReasoningOptions(thread.model_ref)) |option| {
+        const label = try self.allocator.dupeSentinel(u8, option.label, 0);
+        errdefer self.allocator.free(label);
+        const variant: ?[:0]u8 = if (option.value) |value| try self.allocator.dupeSentinel(u8, @tagName(value), 0) else null;
+        try self.opencode_reasoning_menu.append(self.allocator, .{ .label = label, .variant = variant });
+    }
+}
+
 pub fn refreshClaudeReasoningMenu(self: anytype, thread: *const ChatThread) !void {
     const opt = self.claudeModelOptionForRef(thread.model_ref) orelse return;
     if (!opt.reasoning_supported) return;
@@ -2176,6 +2282,11 @@ pub fn cursorModelOptionForRef(self: anytype, model_ref: ?[:0]const u8) ?ModelOp
 pub fn grokModelOptionForRef(self: anytype, model_ref: ?[:0]const u8) ?ModelOption {
     const ref: []const u8 = model_ref orelse return null;
     return findModelOptionByValue(self.grokModelOptionsSnapshot(), ref);
+}
+
+pub fn codexModelOptionForRef(self: anytype, model_ref: ?[:0]const u8) ?ModelOption {
+    const ref: []const u8 = model_ref orelse DEFAULT_CODEX_MODEL;
+    return findModelOptionByValue(self.codexModelOptionsSnapshot(), ref);
 }
 
 /// fx picker row for a thread's model ref; a missing ref is fx's Default row.
@@ -2473,6 +2584,23 @@ pub fn clearMuseModelOptions(self: anytype) void {
     self.clearDynamicMuseModelOptions();
 }
 
+pub fn clearDynamicCodexModelOptions(self: anytype) void {
+    for (self.codex_model_options.items) |option| {
+        self.allocator.free(option.label);
+        if (option.value) |value| self.allocator.free(value);
+        if (option.description) |description| self.allocator.free(description);
+        if (option.codex_effort_values) |values| {
+            for (values) |value| self.allocator.free(value);
+            self.allocator.free(values);
+        }
+    }
+    self.codex_model_options.clearRetainingCapacity();
+}
+
+pub fn clearCodexModelOptions(self: anytype) void {
+    self.clearDynamicCodexModelOptions();
+}
+
 pub fn clearCursorModelOptions(self: anytype) void {
     self.clearDynamicCursorModelOptions();
 }
@@ -2767,6 +2895,31 @@ pub fn pollMuseModelOptionsCache(self: anytype) void {
         },
         .failed => {
             log.warn("failed to refresh muse model cache", .{});
+        },
+        else => {},
+    }
+}
+
+pub fn pollCodexModelOptionsCache(self: anytype) void {
+    const poll = takeModelCachePoll(&self.provider_controller.codex_model_cache);
+    if (poll.status != .idle) {
+        self.finishCodexModelCacheThread();
+    }
+
+    switch (poll.status) {
+        .completed => {
+            const models = poll.models orelse return;
+            defer provider_types.freeModelInfos(std.heap.page_allocator, models);
+            self.clearCodexModelOptions();
+            if (models.len == 0) return;
+            self.populateCodexModelOptions(models) catch |err| {
+                log.warn("failed to cache codex models: {s}", .{@errorName(err)});
+                self.clearDynamicCodexModelOptions();
+                return;
+            };
+        },
+        .failed => {
+            log.warn("failed to refresh codex model cache", .{});
         },
         else => {},
     }

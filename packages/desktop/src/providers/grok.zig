@@ -864,7 +864,7 @@ fn reasoningEffortArg(effort: provider_types.ReasoningEffort, supported: ?Effort
         .medium => "medium",
         .high => "high",
         .xhigh => "xhigh",
-        .max => if (supported) |set| (if (set.contains(.max)) "max" else "xhigh") else "xhigh",
+        .max, .ultra, .persistent => if (supported) |set| (if (set.contains(.max)) "max" else "xhigh") else "xhigh",
     };
 }
 

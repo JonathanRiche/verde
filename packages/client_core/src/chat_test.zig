@@ -2559,6 +2559,7 @@ test "idle wall_time_ms ticks do not re-emit thread scopes and repeat focus reus
     try f.open();
     // Switch to a model-discovery provider ("claude") and populate dynamic_models once.
     @constCast(&f.host.state.chat.threads[0]).saved.selection.provider = "claude";
+    @constCast(&f.host.state.chat.threads[0]).dynamic_models = .null;
     _ = try f.intent("focus", .{ .terminal_id = @as(?[]const u8, null) });
     try f.recorded("chat.message.list", @embedFile("fixtures/chat/page-0.json"));
     try f.reply("provider.models.list", .{ .models = .{.{ .id = "claude-sonnet-4-6", .label = "Claude Sonnet 4.6" }} });
@@ -3057,6 +3058,211 @@ test "benchmark streaming cadence across local WAN and long threads" {
     }
 }
 
+test "active turn preserves streamed cards across failed initial page retry" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    _ = try f.intent("focus", .{ .terminal_id = @as(?[]const u8, null) });
+    _ = try f.storage(null, false);
+    try f.reply("chat.message.list", .{ .messages = .{}, .next_cursor = @as(?[]const u8, null), .store_revision = 1 });
+    try f.draft("How do I swap a brain?");
+    _ = try f.intent("send", .{ .draft_revision = try draftRevision(&f) });
+    const start = try f.params("chat.turn.start");
+    const turn_id = p.s(start, "turn_id");
+    const user_id = p.s(start, "message_id");
+    try f.reply("chat.turn.start", .{ .turn_id = turn_id });
+
+    // First page after `.start` fails transiently while tail streams initial tool cards.
+    const failed_page_id = try f.a().dupe(u8, (try f.find("chat.message.list")).effect_id);
+    try f.tail(.{
+        .status = "running",
+        .user_message_id = user_id,
+        .user_prompt = "How do I swap a brain?",
+        .events = .{
+            .{ .seq = 1, .kind = "message", .payload_json = "{\"title\":\"Ran command\",\"body\":\"grep companion\"}" },
+            .{ .seq = 2, .kind = "tool_call", .payload_json = "{\"call_id\":\"sub-1\",\"title\":\"Explore\",\"kind\":\"subagent\",\"status\":\"in_progress\",\"input\":\"{\\\"description\\\":\\\"Find brain\\\"}\"}" },
+        },
+        .has_more_events = false,
+    });
+    _ = try f.event("http_response", .{
+        .effect_id = failed_page_id,
+        .generation = try std.fmt.allocPrint(f.a(), "{d}", .{f.host.state.generation}),
+        .status = @as(?u16, null),
+        .headers = .{},
+        .body_base64 = @as(?[]const u8, null),
+        .@"error" = .{ .kind = "network", .code = "reset" },
+    });
+    try expect(!f.host.state.chat.threads[0].reconcile and f.host.state.chat.threads[0].page_refresh);
+
+    // Retry timer fires both the refreshed page (containing only the committed user message)
+    // and continues the live tail.
+    try f.tick(150);
+    try f.reply("chat.message.list", .{
+        .messages = .{.{ .sort_index = 1, .message_id = user_id, .role = "user", .author = "You", .body = "How do I swap a brain?" }},
+        .next_cursor = @as(?[]const u8, null),
+        .store_revision = 2,
+    });
+    // Streamed cards must still be present (not wiped by the retried page).
+    try expect(f.host.state.chat.threads[0].events.len == 2);
+    try expect(p.rows(p.get(p.get(try f.query("thread"), "data"), "rows")).len == 3);
+
+    // Subsequent tail event appends to the preserved history rather than showing only the tail suffix.
+    try f.tail(.{
+        .status = "running",
+        .user_message_id = user_id,
+        .events = .{
+            .{ .seq = 3, .kind = "assistant_delta", .payload_json = "{\"text\":\"Open Brain menu.\"}" },
+        },
+        .has_more_events = false,
+    });
+    const rows = p.rows(p.get(p.get(try f.query("thread"), "data"), "rows"));
+    try expect(rows.len == 4);
+    try eql("How do I swap a brain?", p.s(rows[0], "body"));
+    try eql("grep companion", p.s(rows[1], "body"));
+    try eql("Subagent", p.s(rows[2], "author"));
+    try eql("Open Brain menu.", p.s(rows[3], "body"));
+}
+
+test "active turn preserves streamed cards across platform-cancelled tail" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try f.seedTurn();
+    try f.tail(.{
+        .status = "running",
+        .events = .{
+            .{ .seq = 1, .kind = "tool_call", .payload_json = "{\"call_id\":\"c1\",\"title\":\"Read\",\"kind\":\"read\",\"status\":\"completed\",\"input\":\"a.zig\"}" },
+            .{ .seq = 2, .kind = "assistant_delta", .payload_json = "{\"text\":\"First part \"}" },
+        },
+        .has_more_events = false,
+    });
+    try f.tick(160);
+    const tail_call = try f.find("chat.turn.tail");
+    _ = try f.event("http_response", .{
+        .effect_id = tail_call.effect_id,
+        .generation = try std.fmt.allocPrint(f.a(), "{d}", .{f.host.state.generation}),
+        .status = @as(?u16, null),
+        .headers = .{},
+        .body_base64 = @as(?[]const u8, null),
+        .@"error" = .{ .kind = "cancelled", .code = "cancelled" },
+    });
+    try expect(f.host.state.chat.threads[0].@"error" == null);
+    try expect(!f.host.state.chat.threads[0].reconcile);
+    try expect(f.host.state.chat.threads[0].events.len == 2);
+
+    // Tail retries automatically at after_seq=2 and preserves earlier cards + text.
+    try f.tick(150);
+    try expect(p.uint(p.get(try f.params("chat.turn.tail"), "after_seq")).? == 2);
+    try f.tail(.{
+        .status = "running",
+        .events = .{
+            .{ .seq = 3, .kind = "assistant_delta", .payload_json = "{\"text\":\"second part.\"}" },
+        },
+        .has_more_events = false,
+    });
+    const rows = p.rows(p.get(p.get(try f.query("thread"), "data"), "rows"));
+    try eql("First part second part.", p.s(rows[rows.len - 1], "body"));
+    try eql("Read", p.s(rows[rows.len - 2], "author"));
+}
+
+test "active turn preserves streamed cards across offline focus and Turn 1 reconnect then reconciles on completion" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    _ = try f.intent("focus", .{ .terminal_id = @as(?[]const u8, null) });
+    _ = try f.storage(null, false);
+    try f.reply("chat.message.list", .{ .messages = .{}, .next_cursor = @as(?[]const u8, null), .store_revision = 1 });
+    try f.seedTurn();
+    try f.tail(.{
+        .status = "running",
+        .user_message_id = "u-1",
+        .user_prompt = "prompt",
+        .events = .{
+            .{ .seq = 1, .kind = "message", .payload_json = "{\"title\":\"Ran command\",\"body\":\"ls\"}" },
+        },
+        .has_more_events = false,
+    });
+    // Go offline and focus while rows is still empty.
+    f.host.state.network_available = false;
+    _ = try f.intent("focus", .{ .terminal_id = @as(?[]const u8, null) });
+    try expect(!f.host.state.chat.threads[0].reconcile and f.host.state.chat.threads[0].page_refresh);
+    // Reconnect: page refreshes committed user row AND tail continues without losing seq 1.
+    f.host.state.network_available = true;
+    f.host.state.generation += 1;
+    _ = try f.event("foreground", .{});
+    try expect(!f.host.state.chat.threads[0].reconcile and f.host.state.chat.threads[0].page_refresh);
+    try f.reply("chat.message.list", .{
+        .messages = .{.{ .sort_index = 1, .message_id = "u-1", .role = "user", .author = "You", .body = "prompt" }},
+        .next_cursor = @as(?[]const u8, null),
+        .store_revision = 2,
+    });
+    try expect(f.host.state.chat.threads[0].events.len == 1);
+    try expect(p.rows(p.get(p.get(try f.query("thread"), "data"), "rows")).len == 2);
+
+    // Turn completes: durable reconcile page commits and clears overlay/events.
+    try f.tail(.{
+        .status = "completed",
+        .user_message_id = "u-1",
+        .events = .{
+            .{ .seq = 2, .kind = "assistant_delta", .payload_json = "{\"text\":\"done\"}" },
+            .{ .seq = 3, .kind = "completed", .payload_json = "{}" },
+        },
+        .has_more_events = false,
+    });
+    try expect(f.host.state.chat.threads[0].reconcile);
+    try f.reply("chat.message.list", .{
+        .messages = .{
+            .{ .sort_index = 1, .message_id = "u-1", .role = "user", .author = "You", .body = "prompt" },
+            .{ .sort_index = 2, .message_id = "turn:fixture-turn:msg:1", .role = "system", .author = "Ran command", .body = "ls" },
+            .{ .sort_index = 3, .message_id = "turn:fixture-turn:msg:2", .role = "assistant", .author = "Codex", .body = "done" },
+        },
+        .next_cursor = @as(?[]const u8, null),
+        .store_revision = 3,
+    });
+    try expect(!f.host.state.chat.threads[0].reconcile);
+    try expect(f.host.state.chat.threads[0].overlay.len == 0);
+    try expect(f.host.state.chat.threads[0].events.len == 0);
+    try expect(p.rows(p.get(p.get(try f.query("thread"), "data"), "rows")).len == 3);
+}
+
+test "sync clearing provider_thread_id on provider switch drops stale session id on next send" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    // Seed an existing Codex thread with a saved Codex session id.
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        var meta = try h.parse(tx.allocator(), try h.encode(f.a(), tx.state.sync.catalog[0]));
+        try meta.object.put(tx.allocator(), "provider", .{ .string = "codex" });
+        try meta.object.put(tx.allocator(), "provider_thread_id", .{ .string = "01a241df-codex" });
+        try meta.object.put(tx.allocator(), "committed", .{ .bool = true });
+        tx.state.sync.catalog = try tx.allocator().dupe(V, &.{meta});
+        _ = try tx.commit(&f.host, f.a());
+    }
+    try f.open();
+    try eql("01a241df-codex", f.host.state.chat.threads[0].metadata.provider_thread_id.?);
+
+    // Daemon brain switch updates catalog to Claude with provider_thread_id = null.
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        var meta = try h.parse(tx.allocator(), try h.encode(f.a(), tx.state.sync.catalog[0]));
+        try meta.object.put(tx.allocator(), "provider", .{ .string = "claude" });
+        try meta.object.put(tx.allocator(), "model_ref", .{ .string = "claude-opus-4-6" });
+        try meta.object.put(tx.allocator(), "provider_thread_id", .null);
+        tx.state.sync.catalog = try tx.allocator().dupe(V, &.{meta});
+        try chat.pump(&tx);
+        _ = try tx.commit(&f.host, f.a());
+    }
+    try eql("claude", f.host.state.chat.threads[0].metadata.provider);
+    try expect(f.host.state.chat.threads[0].metadata.provider_thread_id == null);
+
+    // Next send must pass provider = "claude" and provider_thread_id = null.
+    try f.draft("hello after switch");
+    _ = try f.intent("send", .{ .draft_revision = try draftRevision(&f) });
+    const sent = try f.params("chat.turn.start");
+    try eql("claude", p.s(sent, "provider"));
+    try expect(p.get(sent, "provider_thread_id") == .null);
+}
+
 test "companion turn with empty cwd and missing workspace snapshot routes via primary instead of empty project_path" {
     var f = try Fixture.init();
     defer f.deinit();
@@ -3121,6 +3327,59 @@ test "companion thread with memory subdirectory routes via primary and relative_
     try eql("primary", p.s(sent, "repository_id"));
     try eql("cmp_abcdef", p.s(sent, "relative_cwd"));
     try expect(p.get(sent, "project_path") == .null);
+}
+
+test "codex static fallback and live discovery expose GPT-6.3 Astra and per-model efforts" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cat = @import("chat_catalogs.zig");
+
+    try expect(cat.supportsModelDiscovery("codex"));
+
+    // Static fallback: GPT-6.3 Astra first with persistent effort tiers.
+    const static_out = try cat.catalogs(a, .{ .provider = "codex" }, .null, .null);
+    try expect(static_out.models.len >= 12);
+    try eql("gpt-6.3-astra", static_out.models[0].id);
+    try eql("GPT-6.3 Astra", static_out.models[0].label);
+    const expected_astra: []const []const u8 = &.{ "", "low", "medium", "high", "xhigh", "max", "ultra", "persistent" };
+    try expect(static_out.efforts.len == expected_astra.len);
+    for (expected_astra, static_out.efforts) |id, choice| try eql(id, choice.id);
+    try eql("Ultra", static_out.efforts[6].label);
+    try eql("Persistent", static_out.efforts[7].label);
+
+    // Static fallback for ultra-tier and max-tier models.
+    const static_sol = try cat.catalogs(a, .{ .provider = "codex", .model = "gpt-6.2-sol" }, .null, .null);
+    try expect(static_sol.efforts.len == 7);
+    try eql("ultra", static_sol.efforts[6].id);
+    const static_luna = try cat.catalogs(a, .{ .provider = "codex", .model = "gpt-6-luna" }, .null, .null);
+    try expect(static_luna.efforts.len == 6);
+    try eql("max", static_luna.efforts[5].id);
+
+    // Live discovery with codex_effort_values populates models and per-model tiers accurately.
+    const dynamic = try h.parse(a,
+        \\{"models":[
+        \\  {"model_id":"gpt-6.3-astra","model_name":"GPT-6.3-Astra","codex_effort_values":["low","medium","high","xhigh","max","ultra","persistent"]},
+        \\  {"model_id":"gpt-6.2-sol","model_name":"GPT-6.2-Sol","codex_effort_values":["low","medium","high","xhigh","max","ultra"]},
+        \\  {"model_id":"gpt-6-luna","model_name":"GPT-6-Luna","codex_effort_values":["low","medium","high","xhigh","max"]}
+        \\]}
+    );
+    const live_astra = try cat.catalogs(a, .{ .provider = "codex", .model = "gpt-6.3-astra" }, dynamic, .null);
+    try expect(live_astra.models.len == 3);
+    try eql("gpt-6.3-astra", live_astra.models[0].id);
+    try eql("GPT-6.3-Astra", live_astra.models[0].label);
+    try expect(live_astra.efforts.len == 8);
+    for (expected_astra, live_astra.efforts) |id, choice| try eql(id, choice.id);
+    try eql("Ultra", live_astra.efforts[6].label);
+    try eql("Persistent", live_astra.efforts[7].label);
+
+    const live_sol = try cat.catalogs(a, .{ .provider = "codex", .model = "gpt-6.2-sol" }, dynamic, .null);
+    try expect(live_sol.efforts.len == 7);
+    try eql("ultra", live_sol.efforts[6].id);
+
+    const live_luna = try cat.catalogs(a, .{ .provider = "codex", .model = "gpt-6-luna" }, dynamic, .null);
+    try expect(live_luna.efforts.len == 6);
+    try eql("max", live_luna.efforts[5].id);
 }
 
 /// Comptime replacement for the `**` string repetition removed in Zig 0.17.

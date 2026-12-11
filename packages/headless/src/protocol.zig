@@ -415,6 +415,7 @@ pub const RUNTIME_CAPABILITY_NAMES = RUNTIME_CAPABILITY_NAMES_BASE ++
         DEVICE_CLIENT_INFO_CAPABILITY,
         PEER_INTRODUCE_CAPABILITY,
         COMPANION_DECISIONS_CAPABILITY,
+        CHAT_INTERRUPTED_RESUME_CAPABILITY,
     };
 
 // Mobile capability names. Advertising a name promises the feature works;
@@ -460,6 +461,10 @@ pub const DEVICE_CLIENT_INFO_CAPABILITY: []const u8 = "device.client_info.v1";
 /// Owner-authorized peer host introductions orchestrated by a trusted mobile
 /// device (`peer.introduce.status|grant|accept`); store-backed.
 pub const PEER_INTRODUCE_CAPABILITY: []const u8 = "peer.introduce.v1";
+/// Auto-resuming chats whose turns were interrupted by a daemon restart
+/// (`chat.turns.resumeInterrupted`); store-backed.
+pub const CHAT_INTERRUPTED_RESUME_CAPABILITY: []const u8 = "chat.interrupted_resume.v1";
+pub const METHOD_CHAT_TURNS_RESUME_INTERRUPTED: []const u8 = "chat.turns.resumeInterrupted";
 
 /// Reserved names that must not be advertised yet; tests assert their absence.
 /// To turn one on, the owning task moves its constant from this list into

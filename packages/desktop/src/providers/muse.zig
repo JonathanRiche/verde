@@ -1552,14 +1552,19 @@ fn cancelUserInput(allocator: std.mem.Allocator, proc: *acp.Process, params: std
 }
 
 fn reasoningEffortName(model: ?[]const u8, effort: provider_types.ReasoningEffort) []const u8 {
-    if (model) |id| if (std.mem.eql(u8, id, EMBER_MODEL_ID)) return @tagName(effort);
+    if (model) |id| if (std.mem.eql(u8, id, EMBER_MODEL_ID)) {
+        return switch (effort) {
+            .ultra, .persistent => "max",
+            else => @tagName(effort),
+        };
+    };
     return switch (effort) {
         .minimal => "low",
         .low => "low",
         .medium => "medium",
         .high => "high",
         .xhigh => "xhigh",
-        .max => "ultra",
+        .max, .ultra, .persistent => "ultra",
     };
 }
 

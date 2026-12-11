@@ -206,6 +206,7 @@ test "new_chat_select pre-fills the desktop's new-chat defaults and keeps explic
 
     // Opening the sheet starts on the configured provider, not the workspace's.
     _ = try f.intent("new_chat_select", .{ .workspace_id = "ws-1" });
+    try f.replyJson("provider.models.list", "{\"models\":[]}");
     var selection = p.get(p.get(try f.view(), "new_chat"), "selection");
     try eql("codex", p.s(selection, "provider"));
     try eql("gpt-5.5", p.s(selection, "model"));

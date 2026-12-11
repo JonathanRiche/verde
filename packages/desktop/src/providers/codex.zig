@@ -345,9 +345,47 @@ pub const Client = struct {
     }
 
     pub fn listModels(self: *Client, allocator: std.mem.Allocator) ![]provider_types.ModelInfo {
-        _ = self;
-        _ = allocator;
-        return error.UnsupportedOperation;
+        try self.ensureConnected();
+
+        var models: std.ArrayList(provider_types.ModelInfo) = .empty;
+        errdefer {
+            for (models.items) |model| model.deinit(allocator);
+            models.deinit(allocator);
+        }
+
+        var default_index: ?usize = null;
+        var cursor: ?[]u8 = null;
+        defer if (cursor) |owned_cursor| self.allocator.free(owned_cursor);
+
+        while (true) {
+            const params = .{
+                .limit = 100,
+                .includeHidden = false,
+                .cursor = cursor,
+            };
+            const payload = try self.callRpcForResultAlloc("model/list", params);
+            defer self.allocator.free(payload);
+
+            const next_cursor = try parseModelListPageAlloc(
+                allocator,
+                self.allocator,
+                payload,
+                &models,
+                &default_index,
+            );
+            if (cursor) |owned_cursor| {
+                self.allocator.free(owned_cursor);
+                cursor = null;
+            }
+            if (next_cursor) |owned_next| {
+                cursor = owned_next;
+            } else {
+                break;
+            }
+        }
+
+        promoteDefaultModelFirst(models.items, default_index);
+        return models.toOwnedSlice(allocator);
     }
 
     pub fn readThread(
@@ -2771,6 +2809,110 @@ fn serverRequestKind(method: []const u8) ServerRequestKind {
     if (std.mem.eql(u8, method, "mcpServer/elicitation/request")) return .mcp_elicitation;
     if (std.mem.eql(u8, method, "item/tool/call")) return .dynamic_tool;
     return .unsupported;
+}
+
+fn parseModelListPageAlloc(
+    allocator: std.mem.Allocator,
+    scratch_allocator: std.mem.Allocator,
+    payload: []const u8,
+    models: *std.ArrayList(provider_types.ModelInfo),
+    default_index: *?usize,
+) !?[]u8 {
+    var parsed = try std.json.parseFromSlice(std.json.Value, scratch_allocator, payload, .{});
+    defer parsed.deinit();
+
+    const data_value = getObjectField(parsed.value, "data") orelse return null;
+    if (data_value != .array) return null;
+
+    for (data_value.array.items) |item| {
+        if (item != .object) continue;
+        if (getOptionalObjectBool(item, "hidden") orelse false) continue;
+
+        const raw_model_id = getOptionalObjectString(item, "model") orelse
+            getOptionalObjectString(item, "id") orelse continue;
+        const model_id = std.mem.trim(u8, raw_model_id, &std.ascii.whitespace);
+        if (model_id.len == 0) continue;
+
+        const raw_display_name = getOptionalObjectString(item, "displayName");
+        const model_name = if (raw_display_name) |display_name| blk: {
+            const trimmed = std.mem.trim(u8, display_name, &std.ascii.whitespace);
+            break :blk if (trimmed.len > 0) trimmed else model_id;
+        } else model_id;
+
+        const raw_description = getOptionalObjectString(item, "description");
+        const description_text = if (raw_description) |desc| blk: {
+            const trimmed = std.mem.trim(u8, desc, &std.ascii.whitespace);
+            break :blk if (trimmed.len > 0) trimmed else null;
+        } else null;
+
+        var codex_efforts: ?[]const [:0]const u8 = null;
+        errdefer if (codex_efforts) |values| {
+            for (values) |value| allocator.free(value);
+            allocator.free(values);
+        };
+        if (getObjectField(item, "supportedReasoningEfforts")) |efforts_value| {
+            if (efforts_value == .array) {
+                var effort_list: std.ArrayList([:0]const u8) = .empty;
+                errdefer {
+                    for (effort_list.items) |value| allocator.free(value);
+                    effort_list.deinit(allocator);
+                }
+                for (efforts_value.array.items) |entry| {
+                    if (entry != .object) continue;
+                    const raw_effort = getOptionalObjectString(entry, "reasoningEffort") orelse continue;
+                    const trimmed_effort = std.mem.trim(u8, raw_effort, &std.ascii.whitespace);
+                    if (trimmed_effort.len == 0) continue;
+                    try effort_list.append(allocator, try allocator.dupeSentinel(u8, trimmed_effort, 0));
+                }
+                codex_efforts = try effort_list.toOwnedSlice(allocator);
+            }
+        }
+
+        const provider_id_owned = try allocator.dupe(u8, "codex");
+        errdefer allocator.free(provider_id_owned);
+        const provider_name_owned = try allocator.dupe(u8, "Codex");
+        errdefer allocator.free(provider_name_owned);
+        const model_id_owned = try allocator.dupe(u8, model_id);
+        errdefer allocator.free(model_id_owned);
+        const model_name_owned = try allocator.dupe(u8, model_name);
+        errdefer allocator.free(model_name_owned);
+        const description_owned = if (description_text) |text| try allocator.dupe(u8, text) else null;
+        errdefer if (description_owned) |text| allocator.free(text);
+
+        const reasoning_supported = codex_efforts == null or codex_efforts.?.len > 0;
+        const item_index = models.items.len;
+        try models.append(allocator, .{
+            .provider_id = provider_id_owned,
+            .provider_name = provider_name_owned,
+            .model_id = model_id_owned,
+            .model_name = model_name_owned,
+            .description = description_owned,
+            .reasoning_supported = reasoning_supported,
+            .codex_effort_values = codex_efforts,
+        });
+
+        if (default_index.* == null and (getOptionalObjectBool(item, "isDefault") orelse false)) {
+            default_index.* = item_index;
+        }
+    }
+
+    if (getOptionalObjectString(parsed.value, "nextCursor")) |next_cursor| {
+        if (next_cursor.len > 0) {
+            return try scratch_allocator.dupe(u8, next_cursor);
+        }
+    }
+    return null;
+}
+
+fn promoteDefaultModelFirst(items: []provider_types.ModelInfo, default_index: ?usize) void {
+    const idx = default_index orelse return;
+    if (idx == 0 or idx >= items.len) return;
+    const default_item = items[idx];
+    var i: usize = idx;
+    while (i > 0) : (i -= 1) {
+        items[i] = items[i - 1];
+    }
+    items[0] = default_item;
 }
 
 fn getObjectField(value: std.json.Value, field: []const u8) ?std.json.Value {
@@ -6089,6 +6231,119 @@ test "codex error notifications surface retrying and non-retrying status and fil
         try std.testing.expect(!try emitErrorNotificationEvent(allocator, parsed.value, "thr-1", "turn-1", &capture, Capture.onEvent));
         try std.testing.expectEqual(@as(usize, 2), capture.titles.items.len);
     }
+}
+
+test "codex parseModelListPageAlloc filters hidden models, parses efforts, and promotes default first" {
+    const allocator = std.testing.allocator;
+    const page1 =
+        \\{
+        \\  "data": [
+        \\    {
+        \\      "id": "gpt-6.2-sol",
+        \\      "model": "gpt-6.2-sol",
+        \\      "displayName": "GPT-6.2-Sol",
+        \\      "description": "Fast flagship model.",
+        \\      "hidden": false,
+        \\      "isDefault": false,
+        \\      "supportedReasoningEfforts": [
+        \\        {"reasoningEffort": "low"},
+        \\        {"reasoningEffort": "medium"},
+        \\        {"reasoningEffort": "high"},
+        \\        {"reasoningEffort": "xhigh"},
+        \\        {"reasoningEffort": "max"},
+        \\        {"reasoningEffort": "ultra"}
+        \\      ]
+        \\    },
+        \\    {
+        \\      "id": "gpt-hidden-internal",
+        \\      "model": "gpt-hidden-internal",
+        \\      "displayName": "Hidden Model",
+        \\      "hidden": true,
+        \\      "isDefault": false
+        \\    }
+        \\  ],
+        \\  "nextCursor": "page-2"
+        \\}
+    ;
+    const page2 =
+        \\{
+        \\  "data": [
+        \\    {
+        \\      "id": "gpt-6.3-astra",
+        \\      "model": "gpt-6.3-astra",
+        \\      "displayName": "GPT-6.3-Astra",
+        \\      "description": "Our most capable and intuitive model.",
+        \\      "hidden": false,
+        \\      "isDefault": true,
+        \\      "supportedReasoningEfforts": [
+        \\        {"reasoningEffort": "low"},
+        \\        {"reasoningEffort": "medium"},
+        \\        {"reasoningEffort": "high"},
+        \\        {"reasoningEffort": "xhigh"},
+        \\        {"reasoningEffort": "max"},
+        \\        {"reasoningEffort": "ultra"},
+        \\        {"reasoningEffort": "persistent"}
+        \\      ]
+        \\    },
+        \\    {
+        \\      "id": "gpt-6-luna",
+        \\      "model": "gpt-6-luna",
+        \\      "displayName": "GPT-6-Luna",
+        \\      "description": "",
+        \\      "hidden": false,
+        \\      "isDefault": false,
+        \\      "supportedReasoningEfforts": [
+        \\        {"reasoningEffort": "low"},
+        \\        {"reasoningEffort": "medium"},
+        \\        {"reasoningEffort": "high"},
+        \\        {"reasoningEffort": "xhigh"},
+        \\        {"reasoningEffort": "max"}
+        \\      ]
+        \\    }
+        \\  ],
+        \\  "nextCursor": null
+        \\}
+    ;
+
+    var models: std.ArrayList(provider_types.ModelInfo) = .empty;
+    defer {
+        for (models.items) |model| model.deinit(allocator);
+        models.deinit(allocator);
+    }
+
+    var default_index: ?usize = null;
+    const cursor1 = try parseModelListPageAlloc(allocator, allocator, page1, &models, &default_index);
+    defer if (cursor1) |c| allocator.free(c);
+    try std.testing.expect(cursor1 != null);
+    try std.testing.expectEqualStrings("page-2", cursor1.?);
+
+    const cursor2 = try parseModelListPageAlloc(allocator, allocator, page2, &models, &default_index);
+    defer if (cursor2) |c| allocator.free(c);
+    try std.testing.expect(cursor2 == null);
+
+    try std.testing.expectEqual(@as(usize, 3), models.items.len);
+    try std.testing.expectEqual(@as(?usize, 1), default_index);
+
+    promoteDefaultModelFirst(models.items, default_index);
+
+    try std.testing.expectEqualStrings("codex", models.items[0].provider_id);
+    try std.testing.expectEqualStrings("Codex", models.items[0].provider_name);
+    try std.testing.expectEqualStrings("gpt-6.3-astra", models.items[0].model_id);
+    try std.testing.expectEqualStrings("GPT-6.3-Astra", models.items[0].model_name);
+    try std.testing.expectEqualStrings("Our most capable and intuitive model.", models.items[0].description.?);
+    try std.testing.expect(models.items[0].reasoning_supported);
+    try std.testing.expectEqual(@as(usize, 7), models.items[0].codex_effort_values.?.len);
+    try std.testing.expectEqualStrings("ultra", models.items[0].codex_effort_values.?[5]);
+    try std.testing.expectEqualStrings("persistent", models.items[0].codex_effort_values.?[6]);
+
+    try std.testing.expectEqualStrings("gpt-6.2-sol", models.items[1].model_id);
+    try std.testing.expectEqual(@as(usize, 6), models.items[1].codex_effort_values.?.len);
+    try std.testing.expectEqualStrings("ultra", models.items[1].codex_effort_values.?[5]);
+
+    try std.testing.expectEqualStrings("gpt-6-luna", models.items[2].model_id);
+    try std.testing.expect(models.items[2].description == null);
+    try std.testing.expectEqual(@as(usize, 5), models.items[2].codex_effort_values.?.len);
+    try std.testing.expectEqualStrings("max", models.items[2].codex_effort_values.?[4]);
 }
 
 /// The URI's raw host (IP literals and underscores allowed, as with Zig 0.16

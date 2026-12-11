@@ -152,8 +152,10 @@ pub fn listModels(
             .working_directory = project_path,
             .launch_if_missing = false,
         } },
-        // Codex has no model-discovery RPC; clients use the static table.
-        .codex => return error.UnsupportedOperation,
+        .codex => harness.ProviderConfig{ .codex = .{
+            .cwd = if (project_path.len == 0) null else project_path,
+            .launch_on_connect = true,
+        } },
         .claude => harness.ProviderConfig{ .claude = .{ .cwd = project_path } },
         .cursor => harness.ProviderConfig{ .cursor = .{ .cwd = project_path } },
         .pi => harness.ProviderConfig{ .pi = .{ .cwd = project_path } },

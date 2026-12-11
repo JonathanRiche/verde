@@ -420,7 +420,9 @@ fn mainInner(init: std.process.Init) !void {
     state.startAntigravityModelOptionsRefresh();
     state.startGrokModelOptionsRefresh();
     state.startMuseModelOptionsRefresh();
+    state.startCodexModelOptionsRefresh();
     state.startAutomaticUpdateCheck();
+    state.startInterruptedChatResume();
     var live_server: ?live_ipc.LiveServer = live_ipc.LiveServer.init(allocator, storage.pref_path) catch |err| blk: {
         log.warn("failed to initialize live-control server: {s}", .{@errorName(err)});
         break :blk null;
@@ -525,6 +527,7 @@ fn mainInner(init: std.process.Init) !void {
                 app_state.pollAntigravityModelOptionsCache();
                 app_state.pollGrokModelOptionsCache();
                 app_state.pollMuseModelOptionsCache();
+                app_state.pollCodexModelOptionsCache();
                 app_state.pollProviderReadiness();
                 app_state.pollCookieImport();
                 app_state.pollGitChanges();
@@ -532,6 +535,7 @@ fn mainInner(init: std.process.Init) !void {
                 // Files stage 2 defines this; guarded so the hook lands first.
                 if (@hasDecl(AppState, "pollFileViewer")) app_state.pollFileViewer();
                 app_state.pollUpdateCheck();
+                app_state.pollInterruptedChatResume();
             }
         }.run, .{&state});
         const runtime_now_ms: u64 = std.math.cast(

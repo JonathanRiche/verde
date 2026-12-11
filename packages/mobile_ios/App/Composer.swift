@@ -203,6 +203,8 @@ func composerShortLabel(_ kind: ComposerPicker, id: String?, label: String) -> S
         case "high": return "High"
         case "xhigh", "extra-high": return "XHigh"
         case "max": return "Max"
+        case "ultra": return "Ultra"
+        case "persistent": return "Persist"
         case "minimal": return "Min"
         case "none": return "None"
         default: return String(label.prefix(4))

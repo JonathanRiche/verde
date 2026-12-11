@@ -154,6 +154,8 @@ final class ComposerChipPlanTests: XCTestCase {
     func testShortLabelTable() {
         XCTAssertEqual(composerShortLabel(.effort, id: "", label: "Default"), "Auto")
         XCTAssertEqual(composerShortLabel(.effort, id: "medium", label: "Medium"), "Med")
+        XCTAssertEqual(composerShortLabel(.effort, id: "ultra", label: "Ultra"), "Ultra")
+        XCTAssertEqual(composerShortLabel(.effort, id: "persistent", label: "Persistent"), "Persist")
         XCTAssertEqual(composerShortLabel(.speed, id: "off", label: "Normal"), "Std")
         XCTAssertEqual(composerShortLabel(.speed, id: "on", label: "Fast"), "Fast")
         XCTAssertEqual(composerShortLabel(.access, id: "supervised", label: "Supervised"), "Ask")

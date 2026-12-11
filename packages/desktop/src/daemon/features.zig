@@ -18,6 +18,7 @@ pub const Feature = enum {
     pr_checks,
     usage,
     remote_hosts,
+    interrupted_resume,
 
     pub fn capabilityName(self: Feature) []const u8 {
         return switch (self) {
@@ -26,6 +27,7 @@ pub const Feature = enum {
             .pr_checks => protocol.PR_CHECKS_CAPABILITY,
             .usage => protocol.PROVIDERS_USAGE_CAPABILITY,
             .remote_hosts => protocol.COMPANION_REMOTE_HOSTS_CAPABILITY,
+            .interrupted_resume => protocol.CHAT_INTERRUPTED_RESUME_CAPABILITY,
         };
     }
 
@@ -56,6 +58,7 @@ pub const Availability = struct {
     pr_checks: bool = false,
     usage: bool = false,
     remote_hosts: bool = false,
+    interrupted_resume: bool = false,
 
     pub fn fromRuntimeCapabilities(names: []const []const u8) Availability {
         if (!contains(names, BASE_MARKER)) return .{};
@@ -67,6 +70,7 @@ pub const Availability = struct {
             .pr_checks = contains(names, Feature.pr_checks.capabilityName()),
             .usage = contains(names, Feature.usage.capabilityName()),
             .remote_hosts = contains(names, Feature.remote_hosts.capabilityName()),
+            .interrupted_resume = contains(names, Feature.interrupted_resume.capabilityName()),
         };
     }
 
@@ -79,6 +83,7 @@ pub const Availability = struct {
             .pr_checks => self.pr_checks,
             .usage => self.usage,
             .remote_hosts => self.remote_hosts,
+            .interrupted_resume => self.interrupted_resume,
         };
     }
 
@@ -96,6 +101,7 @@ pub const Availability = struct {
         if (self.pr_checks) bits |= 1 << 4;
         if (self.usage) bits |= 1 << 5;
         if (self.remote_hosts) bits |= 1 << 6;
+        if (self.interrupted_resume) bits |= 1 << 7;
         return bits;
     }
 
@@ -108,6 +114,7 @@ pub const Availability = struct {
             .pr_checks = bits & (1 << 4) != 0,
             .usage = bits & (1 << 5) != 0,
             .remote_hosts = bits & (1 << 6) != 0,
+            .interrupted_resume = bits & (1 << 7) != 0,
         };
     }
 };

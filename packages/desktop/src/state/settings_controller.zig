@@ -31,7 +31,7 @@ const NEW_CHAT_PROVIDER_OPTIONS = [_]app_config.ChatProvider{ .codex, .claude, .
 /// Settings > Providers rows, in display order: the "Connect an AI provider"
 /// dialog's order (`onboarding_modal.PROVIDERS`), so both list providers alike.
 pub const PROVIDER_OPTIONS = [_]app_config.ChatProvider{ .codex, .opencode, .claude, .cursor, .pi, .fx, .grok, .antigravity, .muse };
-const NEW_CHAT_REASONING_OPTIONS = [_]app_config.ChatReasoning{ .provider_default, .minimal, .low, .medium, .high, .xhigh, .max };
+const NEW_CHAT_REASONING_OPTIONS = [_]app_config.ChatReasoning{ .provider_default, .minimal, .low, .medium, .high, .xhigh, .max, .ultra, .persistent };
 
 fn monotonicMs() i64 {
     return @intCast(@divTrunc(profiler.nowNs(), std.time.ns_per_ms));
@@ -188,6 +188,7 @@ pub const Draft = struct {
     tool_call_group_preference: app_config.ToolCallGroupPreference = .collapsed,
     diff_layout_preference: app_config.DiffLayoutPreference = .stacked,
     automatic_chat_titles_enabled: bool = true,
+    auto_resume_interrupted_threads: bool = true,
     chat_title_provider: app_config.ChatTitleProvider = .codex,
     new_chat_provider: app_config.ChatProvider = .codex,
     /// Indexed by `app_config.ChatProvider`, like `AppConfig.disabled_providers`.
@@ -476,6 +477,7 @@ pub fn syncSettingsDraftFromConfig(self: anytype) void {
         .tool_call_group_preference = self.app_config.tool_call_group_preference,
         .diff_layout_preference = self.app_config.diff_layout_preference,
         .automatic_chat_titles_enabled = self.app_config.automatic_chat_titles_enabled,
+        .auto_resume_interrupted_threads = self.app_config.auto_resume_interrupted_threads,
         .chat_title_provider = self.app_config.chat_title_provider,
         .new_chat_provider = self.app_config.new_chat_provider,
         .disabled_providers = self.app_config.disabled_providers,
@@ -521,6 +523,7 @@ pub fn isSettingsDraftDirty(self: anytype) bool {
     if (draft.tool_call_group_preference != self.app_config.tool_call_group_preference) return true;
     if (draft.diff_layout_preference != self.app_config.diff_layout_preference) return true;
     if (draft.automatic_chat_titles_enabled != self.app_config.automatic_chat_titles_enabled) return true;
+    if (draft.auto_resume_interrupted_threads != self.app_config.auto_resume_interrupted_threads) return true;
     if (draft.chat_title_provider != self.app_config.chat_title_provider) return true;
     if (draft.new_chat_provider != self.app_config.new_chat_provider) return true;
     if (!std.mem.eql(bool, &draft.disabled_providers, &self.app_config.disabled_providers)) return true;
@@ -726,6 +729,7 @@ fn applySettingsDraftToConfig(self: anytype) !void {
     self.app_config.tool_call_group_preference = self.settings_controller.draft.tool_call_group_preference;
     self.app_config.diff_layout_preference = self.settings_controller.draft.diff_layout_preference;
     self.app_config.automatic_chat_titles_enabled = self.settings_controller.draft.automatic_chat_titles_enabled;
+    self.app_config.auto_resume_interrupted_threads = self.settings_controller.draft.auto_resume_interrupted_threads;
     self.app_config.chat_title_provider = self.settings_controller.draft.chat_title_provider;
     self.app_config.new_chat_provider = self.settings_controller.draft.new_chat_provider;
     self.app_config.disabled_providers = self.settings_controller.draft.disabled_providers;
@@ -965,7 +969,7 @@ fn settingsChatTitleModelOptions(self: anytype) []const ModelOption {
         ModelOption,
         dbProviderForChatTitleProvider(self.settings_controller.draft.chat_title_provider),
         self.opencodeModelOptionsSnapshot(),
-        provider_models.CODEX_MODEL_OPTIONS[0..],
+        self.codexModelOptionsSnapshot(),
         self.claudeModelOptionsSnapshot(),
         self.cursorModelOptionsSnapshot(),
         self.piModelOptionsSnapshot(),
@@ -1031,7 +1035,7 @@ fn settingsCommitModelOptions(self: anytype) []const ModelOption {
         ModelOption,
         dbProviderForChatTitleProvider(provider),
         self.opencodeModelOptionsSnapshot(),
-        provider_models.CODEX_MODEL_OPTIONS[0..],
+        self.codexModelOptionsSnapshot(),
         self.claudeModelOptionsSnapshot(),
         self.cursorModelOptionsSnapshot(),
         self.piModelOptionsSnapshot(),
@@ -1080,7 +1084,8 @@ pub fn selectSettingsCommitProvider(self: anytype, option_index: usize) void {
     if (provider != self.app_config.commit_message_provider) {
         self.setCommitSettings(provider, null, null);
         switch (provider) {
-            .auto, .codex => {},
+            .auto => {},
+            .codex => self.startCodexModelOptionsRefresh(),
             .claude => self.startClaudeModelOptionsRefresh(),
             .cursor => self.startCursorModelOptionsRefresh(),
             .opencode => self.startOpencodeModelOptionsRefresh(),
@@ -1141,7 +1146,7 @@ fn settingsNewChatModelOptions(self: anytype) []const ModelOption {
         ModelOption,
         dbProviderForChatProvider(self.settings_controller.draft.new_chat_provider),
         self.opencodeModelOptionsSnapshot(),
-        provider_models.CODEX_MODEL_OPTIONS[0..],
+        self.codexModelOptionsSnapshot(),
         self.claudeModelOptionsSnapshot(),
         self.cursorModelOptionsSnapshot(),
         self.piModelOptionsSnapshot(),
@@ -1155,7 +1160,7 @@ fn settingsNewChatModelOptions(self: anytype) []const ModelOption {
 
 fn defaultNewChatModelRef(self: anytype, provider: app_config.ChatProvider) []const u8 {
     return switch (dbProviderForChatProvider(provider)) {
-        .codex => provider_models.DEFAULT_CODEX_MODEL,
+        .codex => self.cachedDefaultModelRefForProvider(.codex),
         .opencode => self.cachedDefaultModelRefForProvider(.opencode),
         .claude => provider_models.DEFAULT_CLAUDE_MODEL,
         .cursor => provider_models.DEFAULT_CURSOR_MODEL,
@@ -1226,10 +1231,7 @@ fn settingsNewChatReasoningSupported(self: anytype, reasoning: app_config.ChatRe
     return switch (provider) {
         .codex => blk: {
             const effort = provider_models.parseReasoningEffort(reasoning.configValue()) orelse break :blk false;
-            for (provider_models.codexReasoningOptions(option.value)) |candidate| {
-                if (candidate.value != null and candidate.value.? == effort) break :blk true;
-            }
-            break :blk false;
+            break :blk provider_models.codexEffortSupported(option, option.value, effort);
         },
         .claude => blk: {
             if (!option.reasoning_supported) break :blk false;
@@ -1242,8 +1244,11 @@ fn settingsNewChatReasoningSupported(self: anytype, reasoning: app_config.ChatRe
             for (values) |value| if (reasoningValueMatches(value, reasoning)) break :blk true;
             break :blk false;
         },
-        // Pi accepts every Verde effort tag as a thinking level.
-        .pi => provider_models.parseReasoningEffort(reasoning.configValue()) != null,
+        // Pi accepts Verde's standard effort tags as thinking levels.
+        .pi => blk: {
+            const effort = provider_models.parseReasoningEffort(reasoning.configValue()) orelse break :blk false;
+            break :blk provider_models.piEffortSupported(effort);
+        },
         // fx tiers, narrowed to the selected model's probed catalog.
         .fx => blk: {
             const effort = provider_models.parseReasoningEffort(reasoning.configValue()) orelse break :blk false;
@@ -1302,6 +1307,8 @@ pub fn settingsNewChatReasoningLabel(self: anytype, option_index: usize) []const
         .high => "High",
         .xhigh => "Xhigh",
         .max => "Max",
+        .ultra => "Ultra",
+        .persistent => "Persistent",
     };
 }
 
@@ -1364,7 +1371,7 @@ pub fn selectSettingsNewChatProvider(self: anytype, option_index: usize) void {
         self.settings_controller.draft.new_chat_provider = provider;
         self.settings_controller.draft.new_chat_reasoning = .provider_default;
         switch (provider) {
-            .codex => {},
+            .codex => self.startCodexModelOptionsRefresh(),
             .pi => self.startPiModelOptionsRefresh(),
             .fx => self.startFxModelOptionsRefresh(),
             .antigravity => self.startAntigravityModelOptionsRefresh(),

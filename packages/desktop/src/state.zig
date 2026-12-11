@@ -3027,7 +3027,7 @@ fn composerModelOptions(state: *const AppState, provider: Provider) []const Mode
         ModelOption,
         provider,
         state.opencodeModelOptionsSnapshot(),
-        CODEX_MODEL_OPTIONS[0..],
+        state.codexModelOptionsSnapshot(),
         state.claudeModelOptionsSnapshot(),
         state.cursorModelOptionsSnapshot(),
         state.piModelOptionsSnapshot(),
@@ -3051,7 +3051,7 @@ fn composerUnsetModelRef(state: *const AppState, provider: Provider) []const u8 
 
 fn composerDefaultModelRef(state: *const AppState, provider: Provider) [:0]const u8 {
     return switch (provider) {
-        .codex => DEFAULT_CODEX_MODEL,
+        .codex => state.cachedDefaultModelRefForProvider(.codex),
         .opencode => state.cachedDefaultModelRefForProvider(.opencode),
         .claude => DEFAULT_CLAUDE_MODEL,
         .cursor => DEFAULT_CURSOR_MODEL,
@@ -3106,22 +3106,8 @@ fn paletteComposerPromptEvent(context: ?*anyopaque, event: palette.ComposerPromp
         },
         .reasoning_changed => |index| {
             const thread = state.currentThreadMutable();
-            if (thread.provider == .codex) {
-                const options = codexReasoningOptions(thread.model_ref);
-                if (index >= options.len) return;
-                const next = options[index].value;
-                const changed = if (next) |value|
-                    thread.reasoning_effort == null or thread.reasoning_effort.? != value
-                else
-                    thread.reasoning_effort != null;
-                if (!changed) return;
-                thread.reasoning_effort = next;
-                state.rememberCurrentModelOptions();
-                state.markDirty();
-                return;
-            }
-            // Claude, Pi, and Grok menus carry effort tag names as row variants.
-            if (thread.provider == .claude or thread.provider == .pi or thread.provider == .grok or thread.provider == .antigravity or thread.provider == .muse or thread.provider == .fx) {
+            // Codex, Claude, Pi, Grok, Antigravity, Muse, and FX menus carry effort tag names as row variants.
+            if (thread.provider == .codex or thread.provider == .claude or thread.provider == .pi or thread.provider == .grok or thread.provider == .antigravity or thread.provider == .muse or thread.provider == .fx) {
                 const rows = state.opencode_reasoning_menu.items;
                 if (index >= rows.len) return;
                 const row = rows[index];
@@ -4508,11 +4494,6 @@ fn runStepperStateFromContext(context: ?*anyopaque) ?struct { state: *AppState, 
 }
 
 fn runReasoningStepLabel(state: *const AppState, index: usize) []const u8 {
-    if (state.currentThread().provider == .codex) {
-        const options = codexReasoningOptions(state.currentThread().model_ref);
-        if (index >= options.len) return "";
-        return options[index].label;
-    }
     const rows = state.opencode_reasoning_menu.items;
     if (index >= rows.len) return "";
     return rows[index].label;
@@ -4527,15 +4508,12 @@ fn reasoningEffortStepDescription(effort: ?ReasoningEffort) []const u8 {
         .high => "Deeper reasoning for harder tasks",
         .xhigh => "Very deep reasoning, slower",
         .max => "Maximum depth for the hardest problems",
+        .ultra => "Maximum reasoning with automatic task delegation",
+        .persistent => "Keep working on long-running tasks",
     };
 }
 
 fn runReasoningStepDescription(state: *const AppState, index: usize) []const u8 {
-    if (state.currentThread().provider == .codex) {
-        const options = codexReasoningOptions(state.currentThread().model_ref);
-        if (index >= options.len) return "";
-        return reasoningEffortStepDescription(options[index].value);
-    }
     const rows = state.opencode_reasoning_menu.items;
     if (index >= rows.len) return "";
     const variant = rows[index].variant orelse return reasoningEffortStepDescription(null);
@@ -4759,6 +4737,58 @@ const TranscriptHydrationArgs = struct {
         self.allocator.destroy(self);
     }
 };
+
+const InterruptedChatResumeArgs = struct {
+    allocator: std.mem.Allocator,
+    pref_path: []u8,
+    auto_resume: bool,
+    resumed_count: usize = 0,
+    dismissed_count: usize = 0,
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn deinitAndDestroy(self: *InterruptedChatResumeArgs) void {
+        self.allocator.free(self.pref_path);
+        self.allocator.destroy(self);
+    }
+};
+
+const InterruptedChatResume = struct {
+    armed: bool = false,
+    started: bool = false,
+    worker: ?std.Thread = null,
+    args: ?*InterruptedChatResumeArgs = null,
+};
+
+fn interruptedChatResumeWorkerMain(args: *InterruptedChatResumeArgs) void {
+    defer {
+        args.done.store(true, .release);
+        loop_wakeup.notify();
+    }
+    const response = daemon_client.requestAllocWithTimeout(
+        args.allocator,
+        args.pref_path,
+        headless.protocol.METHOD_CHAT_TURNS_RESUME_INTERRUPTED,
+        .{ .auto_resume = args.auto_resume },
+        1,
+        30_000,
+    ) catch |err| {
+        log.warn("interrupted chat resume RPC failed: {s}", .{@errorName(err)});
+        return;
+    };
+    defer args.allocator.free(response);
+
+    var parsed = std.json.parseFromSlice(std.json.Value, args.allocator, response, .{}) catch return;
+    defer parsed.deinit();
+    if (parsed.value != .object) return;
+    const result = parsed.value.object.get("result") orelse return;
+    if (result != .object) return;
+    if (result.object.get("resumed")) |v| {
+        if (v == .integer and v.integer > 0) args.resumed_count = @intCast(v.integer);
+    }
+    if (result.object.get("dismissed")) |v| {
+        if (v == .integer and v.integer > 0) args.dismissed_count = @intCast(v.integer);
+    }
+}
 
 /// Extra live rows scanned past the page length when locating a suffix
 /// page's overlap with rows already materialized.
@@ -5221,6 +5251,7 @@ pub const AppState = struct {
     expanded_cards_revision: u64,
     pending_ui_snapshot_cache: chat_types.PendingUiSnapshotCache,
     transcript_hydration: TranscriptHydration,
+    interrupted_resume: InterruptedChatResume = .{},
     palette_modal_text_focus: PaletteModalTextFocus,
     gl_texture_uploads_enabled: bool,
     browser_textures_enabled: bool,
@@ -5261,6 +5292,7 @@ pub const AppState = struct {
     antigravity_model_options: std.ArrayList(ModelOption),
     grok_model_options: std.ArrayList(ModelOption),
     muse_model_options: std.ArrayList(ModelOption),
+    codex_model_options: std.ArrayList(ModelOption),
     cursor_model_options: std.ArrayList(ModelOption),
     opencode_reasoning_menu: std.ArrayList(OpencodeReasoningMenuRow),
     image_texture_cache: std.StringHashMap(CachedImageTexture),
@@ -5529,6 +5561,7 @@ pub const AppState = struct {
             .antigravity_model_options = .empty,
             .grok_model_options = .empty,
             .muse_model_options = .empty,
+            .codex_model_options = .empty,
             .cursor_model_options = .empty,
             .opencode_reasoning_menu = .empty,
             .image_texture_cache = std.StringHashMap(CachedImageTexture).init(allocator),
@@ -6595,6 +6628,7 @@ pub const AppState = struct {
     pub const antigravityModelOptionsSnapshot = provider_controller.antigravityModelOptionsSnapshot;
     pub const grokModelOptionsSnapshot = provider_controller.grokModelOptionsSnapshot;
     pub const museModelOptionsSnapshot = provider_controller.museModelOptionsSnapshot;
+    pub const codexModelOptionsSnapshot = provider_controller.codexModelOptionsSnapshot;
     pub const customAcpModelOptionsSnapshot = provider_controller.customAcpModelOptionsSnapshot;
     pub const syncCustomAcpModelOptions = provider_controller.syncCustomAcpModelOptions;
     pub const cachedDefaultModelRefForProvider = provider_controller.cachedDefaultModelRefForProvider;
@@ -6606,6 +6640,7 @@ pub const AppState = struct {
     pub const startAntigravityModelOptionsRefresh = provider_controller.startAntigravityModelOptionsRefresh;
     pub const startGrokModelOptionsRefresh = provider_controller.startGrokModelOptionsRefresh;
     pub const startMuseModelOptionsRefresh = provider_controller.startMuseModelOptionsRefresh;
+    pub const startCodexModelOptionsRefresh = provider_controller.startCodexModelOptionsRefresh;
     pub const startProviderReadinessCheck = provider_controller.startProviderReadinessCheck;
     pub const completeMcpOnboarding = provider_controller.completeMcpOnboarding;
     pub const completeFolderAccessOnboarding = provider_controller.completeFolderAccessOnboarding;
@@ -6628,6 +6663,7 @@ pub const AppState = struct {
     pub const refreshAntigravityModelOptionsCacheAsync = provider_controller.refreshAntigravityModelOptionsCacheAsync;
     pub const refreshGrokModelOptionsCacheAsync = provider_controller.refreshGrokModelOptionsCacheAsync;
     pub const refreshMuseModelOptionsCacheAsync = provider_controller.refreshMuseModelOptionsCacheAsync;
+    pub const refreshCodexModelOptionsCacheAsync = provider_controller.refreshCodexModelOptionsCacheAsync;
     pub const duplicateReasoningVariantKeys = provider_controller.duplicateReasoningVariantKeys;
     pub const populateOpencodeModelOptions = provider_controller.populateOpencodeModelOptions;
     pub const opencodeModelIdSuffixFromRef = provider_controller.opencodeModelIdSuffixFromRef;
@@ -6640,6 +6676,7 @@ pub const AppState = struct {
     pub const populateAntigravityModelOptions = provider_controller.populateAntigravityModelOptions;
     pub const populateGrokModelOptions = provider_controller.populateGrokModelOptions;
     pub const populateMuseModelOptions = provider_controller.populateMuseModelOptions;
+    pub const populateCodexModelOptions = provider_controller.populateCodexModelOptions;
     pub const asciiCaseInsensitiveCompare = provider_controller.asciiCaseInsensitiveCompare;
     pub const normalizeCurrentOpencodeThreadModel = provider_controller.normalizeCurrentOpencodeThreadModel;
     pub const opencodeModelOptionForRef = provider_controller.opencodeModelOptionForRef;
@@ -6651,9 +6688,11 @@ pub const AppState = struct {
     pub const refreshAntigravityReasoningMenu = provider_controller.refreshAntigravityReasoningMenu;
     pub const refreshFxReasoningMenu = provider_controller.refreshFxReasoningMenu;
     pub const refreshMuseReasoningMenu = provider_controller.refreshMuseReasoningMenu;
+    pub const refreshCodexReasoningMenu = provider_controller.refreshCodexReasoningMenu;
     pub const cursorModelOptionForRef = provider_controller.cursorModelOptionForRef;
     pub const claudeModelOptionForRef = provider_controller.claudeModelOptionForRef;
     pub const grokModelOptionForRef = provider_controller.grokModelOptionForRef;
+    pub const codexModelOptionForRef = provider_controller.codexModelOptionForRef;
     pub const antigravityModelOptionForRef = provider_controller.antigravityModelOptionForRef;
     pub const fxModelOptionForRef = provider_controller.fxModelOptionForRef;
     pub const cursorModelParamsJsonAlloc = provider_controller.cursorModelParamsJsonAlloc;
@@ -6675,6 +6714,8 @@ pub const AppState = struct {
     pub const clearGrokModelOptions = provider_controller.clearGrokModelOptions;
     pub const clearDynamicMuseModelOptions = provider_controller.clearDynamicMuseModelOptions;
     pub const clearMuseModelOptions = provider_controller.clearMuseModelOptions;
+    pub const clearDynamicCodexModelOptions = provider_controller.clearDynamicCodexModelOptions;
+    pub const clearCodexModelOptions = provider_controller.clearCodexModelOptions;
     pub const loadCursorModelOptionsDiskCache = provider_controller.loadCursorModelOptionsDiskCache;
     pub const saveCursorModelOptionsDiskCache = provider_controller.saveCursorModelOptionsDiskCache;
 
@@ -8769,7 +8810,7 @@ pub const AppState = struct {
         if (raw_reasoning) |raw| {
             switch (provider) {
                 .codex => if (parseReasoningEffort(raw)) |effort| {
-                    if (workspace_controller.codexSupportsReasoningEffort(model, effort)) reasoning_effort = effort;
+                    if (provider_models.codexEffortSupported(self.codexModelOptionForRef(owned_model), model, effort)) reasoning_effort = effort;
                 },
                 .claude => if (self.claudeModelOptionForRef(owned_model)) |option| {
                     const values = option.claude_effort_values orelse CLAUDE_STANDARD_EFFORT_VALUES[0..];
@@ -8796,9 +8837,9 @@ pub const AppState = struct {
                         }
                     };
                 },
-                // pi thinking levels match Verde's effort tags one-to-one.
+                // pi thinking levels match Verde's non-Codex effort tags.
                 .pi => if (parseReasoningEffort(raw)) |effort| {
-                    reasoning_effort = effort;
+                    if (provider_models.piEffortSupported(effort)) reasoning_effort = effort;
                 },
                 // fx tiers share Verde's tag names; the probed catalog
                 // decides which the chosen model offers.
@@ -8818,7 +8859,7 @@ pub const AppState = struct {
                     if (provider_models.grokEffortSupported(values, effort)) reasoning_effort = effort;
                 },
                 .muse => if (parseReasoningEffort(raw)) |effort| {
-                    reasoning_effort = effort;
+                    if (provider_models.museEffortSupported(owned_model, effort)) reasoning_effort = effort;
                 },
                 // Custom agents expose no Verde-managed effort control.
                 .custom_acp => {},
@@ -10768,12 +10809,6 @@ pub const AppState = struct {
 
     pub fn currentComposerReasoningLabel(self: *const AppState) []const u8 {
         const thread = self.currentThread();
-        if (thread.provider == .codex) {
-            if (self.composerReasoningIndexForThread(thread)) |index| {
-                const options = codexReasoningOptions(thread.model_ref);
-                if (index < options.len) return std.mem.sliceTo(options[index].label, 0);
-            }
-        }
         if (thread.provider == .muse) {
             // Ember uses Max; older Muse models keep their Ultra label.
             if (thread.reasoning_effort) |effort| {
@@ -10814,9 +10849,13 @@ pub const AppState = struct {
 
     fn threadReasoningGauge(self: *const AppState, thread: *const ChatThread) ?ReasoningGauge {
         switch (thread.provider) {
-            .codex => return .{
-                .index = composerReasoningIndexForOptions(codexReasoningOptions(thread.model_ref), thread.reasoning_effort) orelse 0,
-                .count = codexReasoningOptions(thread.model_ref).len,
+            .codex => {
+                const gauge = provider_models.codexReasoningGauge(
+                    self.codexModelOptionForRef(thread.model_ref),
+                    thread.model_ref,
+                    thread.reasoning_effort,
+                ) orelse return null;
+                return .{ .index = gauge.index, .count = gauge.count };
             },
             // Pi accepts every Verde effort tag; rows mirror PI_REASONING_OPTIONS.
             .pi => return .{
@@ -11621,6 +11660,72 @@ pub const AppState = struct {
         if (self.transcript_hydration.args) |args| args.deinitAndDestroy();
         self.transcript_hydration.args = null;
         self.transcript_hydration.in_flight = false;
+    }
+
+    /// Launch hook: arm one-shot reconciliation for turns that were working
+    /// when the daemon stopped. Actual dispatch waits until `core.capabilities`
+    /// confirms the running daemon advertises `chat.interrupted_resume.v1`.
+    pub fn startInterruptedChatResume(self: *AppState) void {
+        self.interrupted_resume.armed = true;
+    }
+
+    pub fn pollInterruptedChatResume(self: *AppState) void {
+        if (self.interrupted_resume.armed and !self.interrupted_resume.started) {
+            const availability = daemon_features.current();
+            if (!availability.known) return;
+            self.interrupted_resume.started = true;
+            if (!availability.allows(.interrupted_resume)) return;
+
+            const args = self.allocator.create(InterruptedChatResumeArgs) catch return;
+            const pref_path = self.allocator.dupe(u8, self.storage.pref_path) catch {
+                self.allocator.destroy(args);
+                return;
+            };
+            args.* = .{
+                .allocator = self.allocator,
+                .pref_path = pref_path,
+                .auto_resume = self.app_config.auto_resume_interrupted_threads,
+            };
+            const worker = std.Thread.spawn(.{}, interruptedChatResumeWorkerMain, .{args}) catch {
+                args.deinitAndDestroy();
+                return;
+            };
+            self.interrupted_resume.worker = worker;
+            self.interrupted_resume.args = args;
+            return;
+        }
+        const args = self.interrupted_resume.args orelse return;
+        if (!args.done.load(.acquire)) return;
+        if (self.interrupted_resume.worker) |worker| worker.join();
+        self.interrupted_resume.worker = null;
+        self.interrupted_resume.args = null;
+        defer args.deinitAndDestroy();
+
+        var notice_buf: [96]u8 = undefined;
+        if (args.resumed_count > 0) {
+            const notice = std.fmt.bufPrint(
+                &notice_buf,
+                "Resumed {d} interrupted {s}.",
+                .{ args.resumed_count, if (args.resumed_count == 1) "chat" else "chats" },
+            ) catch "Resumed interrupted chats.";
+            self.setSidebarNotice(notice);
+            self.markDirty();
+        } else if (!args.auto_resume and args.dismissed_count > 0) {
+            const notice = std.fmt.bufPrint(
+                &notice_buf,
+                "{d} {s} interrupted when the daemon stopped.",
+                .{ args.dismissed_count, if (args.dismissed_count == 1) "chat was" else "chats were" },
+            ) catch "Chats were interrupted when the daemon stopped.";
+            self.setSidebarNotice(notice);
+            self.markDirty();
+        }
+    }
+
+    fn finishInterruptedChatResume(self: *AppState) void {
+        if (self.interrupted_resume.worker) |worker| worker.join();
+        self.interrupted_resume.worker = null;
+        if (self.interrupted_resume.args) |args| args.deinitAndDestroy();
+        self.interrupted_resume.args = null;
     }
 
     /// The icon-only collapsed rail no longer exists; kept so layout callers
@@ -14653,7 +14758,22 @@ pub const AppState = struct {
             }
         };
         switch (thread.provider) {
-            .codex => for (codexReasoningOptions(thread.model_ref)) |option| Add.level(out, &count, .{ .label = option.label, .effort = option.value }),
+            .codex => {
+                if (self.codexModelOptionForRef(thread.model_ref)) |opt| {
+                    if (!opt.reasoning_supported) return 0;
+                    if (opt.codex_effort_values) |values| {
+                        Add.level(out, &count, .{ .label = "Default" });
+                        for (values) |value| {
+                            const effort = parseReasoningEffort(value) orelse continue;
+                            Add.level(out, &count, .{ .label = reasoningEffortDisplayLabel(effort), .effort = effort });
+                        }
+                    } else {
+                        for (codexReasoningOptions(thread.model_ref)) |option| Add.level(out, &count, .{ .label = option.label, .effort = option.value });
+                    }
+                } else {
+                    for (codexReasoningOptions(thread.model_ref)) |option| Add.level(out, &count, .{ .label = option.label, .effort = option.value });
+                }
+            },
             .pi => for (PI_REASONING_OPTIONS) |option| Add.level(out, &count, .{ .label = option.label, .effort = option.value }),
             .muse => for (provider_models.museReasoningOptions(thread.model_ref)) |option| Add.level(out, &count, .{ .label = option.label, .effort = option.value }),
             .grok => {
@@ -16442,6 +16562,9 @@ pub const AppState = struct {
         if (self.muse_model_options.items.len == 0) {
             self.refreshMuseModelOptionsCacheAsync();
         }
+        if (self.codex_model_options.items.len == 0) {
+            self.refreshCodexModelOptionsCacheAsync();
+        }
         self.closeRunConfigPopover();
         self.closePaletteDirectoryPicker();
         self.closePaletteRuntimePicker();
@@ -17257,11 +17380,7 @@ pub const AppState = struct {
     /// provider/model, access always applies. Fills `out` in display order.
     pub fn runConfigVisibleRows(self: *const AppState, out: *[3]RunConfigRowKind) usize {
         var count: usize = 0;
-        const thread = self.currentThread();
-        const reasoning_count: usize = if (thread.provider == .codex)
-            codexReasoningOptions(thread.model_ref).len
-        else
-            self.opencode_reasoning_menu.items.len;
+        const reasoning_count: usize = self.opencode_reasoning_menu.items.len;
         if (reasoning_count > 0) {
             out[count] = .reasoning;
             count += 1;
@@ -17286,7 +17405,7 @@ pub const AppState = struct {
             stepper.setFontMetrics(paletteEstimatedFontMetrics(theme.scaledUi(13.0)));
         }
         const reasoning = &self.composer_controller.run_steppers[@backingInt(RunConfigRowKind.reasoning)];
-        reasoning.setStepCount(if (thread.provider == .codex) codexReasoningOptions(thread.model_ref).len else self.opencode_reasoning_menu.items.len);
+        reasoning.setStepCount(self.opencode_reasoning_menu.items.len);
         reasoning.setSelected(composerReasoningIndexForThread(self, thread));
         const speed = &self.composer_controller.run_steppers[@backingInt(RunConfigRowKind.speed)];
         speed.setStepCount(RUN_SPEED_STEP_LABELS.len);
@@ -18299,7 +18418,7 @@ pub const AppState = struct {
         self.normalizeOpencodeReasoningVariant(thread);
         if (thread.provider == .codex) {
             if (thread.reasoning_effort) |effort| {
-                if (!workspace_controller.codexSupportsReasoningEffort(thread.model_ref orelse DEFAULT_CODEX_MODEL, effort)) {
+                if (!provider_models.codexEffortSupported(self.codexModelOptionForRef(thread.model_ref), thread.model_ref, effort)) {
                     thread.reasoning_effort = null;
                 }
             }
@@ -18348,11 +18467,8 @@ pub const AppState = struct {
     }
 
     fn composerReasoningIndexForThread(self: *const AppState, thread: *const ChatThread) ?usize {
-        if (thread.provider == .codex) {
-            return composerReasoningIndexForOptions(codexReasoningOptions(thread.model_ref), thread.reasoning_effort);
-        }
-        // Claude, Pi, and Grok rows carry effort tag names as variants.
-        if (thread.provider == .claude or thread.provider == .pi or thread.provider == .grok or thread.provider == .antigravity or thread.provider == .muse or thread.provider == .fx) {
+        // Codex, Claude, Pi, Grok, Antigravity, Muse, and FX rows carry effort tag names as variants.
+        if (thread.provider == .codex or thread.provider == .claude or thread.provider == .pi or thread.provider == .grok or thread.provider == .antigravity or thread.provider == .muse or thread.provider == .fx) {
             const rows = self.opencode_reasoning_menu.items;
             for (rows, 0..) |row, i| {
                 if (thread.reasoning_effort == null and row.variant == null) return i;
@@ -18713,6 +18829,8 @@ pub const AppState = struct {
         runtime_log.diagnostic("AppState.deinit grok model cache finished", .{});
         self.finishMuseModelCacheThread();
         runtime_log.diagnostic("AppState.deinit muse model cache finished", .{});
+        self.finishCodexModelCacheThread();
+        runtime_log.diagnostic("AppState.deinit codex model cache finished", .{});
         self.finishProviderReadinessThread();
         provider_controller.finishMcpSyncWorker(self);
         runtime_log.diagnostic("AppState.deinit provider readiness finished", .{});
@@ -18722,6 +18840,7 @@ pub const AppState = struct {
         runtime_log.diagnostic("AppState.deinit background task poller finished", .{});
         self.finishTranscriptHydrationWorker();
         runtime_log.diagnostic("AppState.deinit transcript hydration finished", .{});
+        self.finishInterruptedChatResume();
         self.settings_controller.phone.deinit();
         self.settings_controller.usage.deinit();
         self.settings_controller.remote_access.deinit();
@@ -18781,6 +18900,7 @@ pub const AppState = struct {
         self.clearAntigravityModelOptions();
         self.clearGrokModelOptions();
         self.clearMuseModelOptions();
+        self.clearCodexModelOptions();
         self.file_viewer.deinit(self.allocator);
         self.opencode_reasoning_menu.deinit(self.allocator);
         self.opencode_model_options.deinit(self.allocator);
@@ -18791,6 +18911,7 @@ pub const AppState = struct {
         self.antigravity_model_options.deinit(self.allocator);
         self.grok_model_options.deinit(self.allocator);
         self.muse_model_options.deinit(self.allocator);
+        self.codex_model_options.deinit(self.allocator);
         provider_controller.deinitCustomAcpModelOptions(&self.provider_controller, self.allocator);
         if (self.settings_controller.chat_title_model) |model| self.allocator.free(model);
         if (self.settings_controller.new_chat_model) |model| self.allocator.free(model);
@@ -18942,6 +19063,7 @@ pub const AppState = struct {
     pub const pollAntigravityModelOptionsCache = provider_controller.pollAntigravityModelOptionsCache;
     pub const pollGrokModelOptionsCache = provider_controller.pollGrokModelOptionsCache;
     pub const pollMuseModelOptionsCache = provider_controller.pollMuseModelOptionsCache;
+    pub const pollCodexModelOptionsCache = provider_controller.pollCodexModelOptionsCache;
 
     /// Frame-loop entry point (main.zig calls this every frame): starts the
     /// M5-P4 change-cursor loop lazily (AppState.init returns by value, so
@@ -19556,6 +19678,7 @@ pub const AppState = struct {
     pub const finishAntigravityModelCacheThread = chat_controller.finishAntigravityModelCacheThread;
     pub const finishGrokModelCacheThread = chat_controller.finishGrokModelCacheThread;
     pub const finishMuseModelCacheThread = chat_controller.finishMuseModelCacheThread;
+    pub const finishCodexModelCacheThread = chat_controller.finishCodexModelCacheThread;
     pub const finishProviderReadinessThread = chat_controller.finishProviderReadinessThread;
     pub const finishAllSendThreads = chat_controller.finishAllSendThreads;
     pub const finishAllTitleGenerationThreads = chat_controller.finishAllTitleGenerationThreads;

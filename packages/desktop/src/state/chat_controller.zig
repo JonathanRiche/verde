@@ -4356,12 +4356,16 @@ fn reconcileAttachedTerminalTurn(thread: *ChatThread, turn: headless.store.TurnR
             .{ turn.turn_id, thread.local_thread_id },
         );
         return true;
-    } else if (std.mem.eql(u8, turn.status, "failed")) {
+    } else if (std.mem.eql(u8, turn.status, "failed") or std.mem.eql(u8, turn.status, "interrupted")) {
         var failure_buf: [96]u8 = undefined;
+        const fallback = if (std.mem.eql(u8, turn.status, "interrupted"))
+            "The daemon restarted before the provider reply completed."
+        else
+            providerNotice(&failure_buf, thread.provider, "request failed.", "Provider request failed.");
         if (send_state.error_message) |old| std.heap.page_allocator.free(old);
         send_state.error_message = std.heap.page_allocator.dupe(
             u8,
-            turn.error_message orelse providerNotice(&failure_buf, thread.provider, "request failed.", "Provider request failed."),
+            turn.error_message orelse fallback,
         ) catch null;
         send_state.status = .failed;
     } else if (std.mem.eql(u8, turn.status, "aborted")) {
@@ -4381,7 +4385,8 @@ pub fn reconcileTerminalDaemonChatTurnsSnapshot(self: anytype, turns: []const he
     for (turns) |turn| {
         const terminal = std.mem.eql(u8, turn.status, "completed") or
             std.mem.eql(u8, turn.status, "failed") or
-            std.mem.eql(u8, turn.status, "aborted");
+            std.mem.eql(u8, turn.status, "aborted") or
+            std.mem.eql(u8, turn.status, "interrupted");
         if (!terminal) continue;
         const thread = retryAdoptionThreadByLocalId(self, turn.workspace_id, turn.local_thread_id) orelse continue;
         // An attached send's tail path reports the terminal state and
@@ -9470,6 +9475,23 @@ pub fn finishMuseModelCacheThread(self: anytype) void {
     self.provider_controller.muse_model_cache.models = null;
     self.provider_controller.muse_model_cache.status = .idle;
     self.provider_controller.muse_model_cache.mutex.unlock();
+
+    if (maybe_worker) |worker| {
+        worker.join();
+    }
+    if (maybe_models) |models| {
+        provider_types.freeModelInfos(std.heap.page_allocator, models);
+    }
+}
+
+pub fn finishCodexModelCacheThread(self: anytype) void {
+    self.provider_controller.codex_model_cache.mutex.lock();
+    const maybe_worker = self.provider_controller.codex_model_cache.worker;
+    self.provider_controller.codex_model_cache.worker = null;
+    const maybe_models = self.provider_controller.codex_model_cache.models;
+    self.provider_controller.codex_model_cache.models = null;
+    self.provider_controller.codex_model_cache.status = .idle;
+    self.provider_controller.codex_model_cache.mutex.unlock();
 
     if (maybe_worker) |worker| {
         worker.join();

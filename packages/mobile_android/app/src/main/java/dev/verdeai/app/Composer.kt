@@ -871,13 +871,13 @@ internal fun effortValueLabel(c: ChatCatalogs, s: ChatSelection): String {
 }
 
 /**
- * S25: the one abbreviation table both apps use for composer chips. Effort: Low / Med / High / XHigh
- * / Max / Auto; speed: Std / Fast; access: Supervised → "Ask", Full access → "Full". The model keeps
- * its name and is truncated instead.
+ * S25: the one abbreviation table both apps use for composer chips. Effort: Min / None / Low / Med
+ * / High / XHigh / Max / Ultra / Persist / Auto; speed: Std / Fast; access: Supervised → "Ask",
+ * Full access → "Full". The model keeps its name and is truncated instead.
  */
 internal fun chipShort(picker: ComposerPicker, value: String): String = when (picker) {
     ComposerPicker.Effort -> when (value.lowercase()) {
-        "low" -> "Low"; "medium" -> "Med"; "high" -> "High"; "xhigh" -> "XHigh"; "max" -> "Max"; "auto", "default" -> "Auto"
+        "minimal" -> "Min"; "none" -> "None"; "low" -> "Low"; "medium" -> "Med"; "high" -> "High"; "xhigh", "extra-high" -> "XHigh"; "max" -> "Max"; "ultra" -> "Ultra"; "persistent" -> "Persist"; "auto", "default" -> "Auto"
         else -> value
     }
     ComposerPicker.Speed -> if (value.equals("Fast", ignoreCase = true) || value == "on") "Fast" else "Std"

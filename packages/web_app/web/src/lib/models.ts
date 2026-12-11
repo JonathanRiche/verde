@@ -39,6 +39,8 @@ export interface DynamicModelRow {
   cursor_reasoning_values?: string[] | null
   /// Per-model effort tiers (grok, and agy's thinking levels for Antigravity).
   grok_effort_values?: string[] | null
+  /// Per-model effort tiers reported by Codex (`model/list` supportedReasoningEfforts).
+  codex_effort_values?: string[] | null
 }
 
 /// Convert a daemon catalog into picker options, mirroring how the desktop
@@ -55,6 +57,17 @@ export function dynamicModelOptions(provider: string, rows: DynamicModelRow[]): 
         label,
         value,
         ...(row.reasoning_variant_keys?.length ? { variants: row.reasoning_variant_keys } : {}),
+      })
+    } else if (provider === 'codex') {
+      const staticMatch = CODEX_MODELS.find((option) => option.value === row.model_id)
+      const efforts = row.codex_effort_values?.length
+        ? [DEFAULT_EFFORT, ...row.codex_effort_values.map((value) => ({ label: effortLabel(value), value }))]
+        : (staticMatch?.efforts ?? CODEX_MAX_EFFORTS)
+      options.push({
+        label,
+        value: row.model_id,
+        ...(row.description ? { description: row.description } : {}),
+        ...(row.reasoning_supported !== false ? { efforts } : {}),
       })
     } else if (provider === 'claude') {
       const effort_values = row.claude_effort_values?.length
@@ -145,6 +158,18 @@ const CODEX_MAX_EFFORTS: EffortOption[] = [
   { label: 'Max', value: 'max' },
 ]
 
+/// Codex models supporting ultra reasoning effort.
+const CODEX_ULTRA_EFFORTS: EffortOption[] = [
+  ...CODEX_MAX_EFFORTS,
+  { label: 'Ultra', value: 'ultra' },
+]
+
+/// Flagship Codex models supporting persistent reasoning effort.
+const CODEX_PERSISTENT_EFFORTS: EffortOption[] = [
+  ...CODEX_ULTRA_EFFORTS,
+  { label: 'Persistent', value: 'persistent' },
+]
+
 /// CLAUDE_FULL_EFFORT_VALUES for reasoning-capable Claude models.
 const CLAUDE_FULL_EFFORTS: EffortOption[] = [
   DEFAULT_EFFORT,
@@ -156,12 +181,18 @@ const CLAUDE_FULL_EFFORTS: EffortOption[] = [
 ]
 
 const CODEX_MODELS: ModelOption[] = [
-  { label: 'GPT-6.1 Sol', value: 'gpt-6.1-sol', efforts: CODEX_MAX_EFFORTS },
-  { label: 'GPT-6.2 Sol', value: 'gpt-6.2-sol', efforts: CODEX_MAX_EFFORTS },
-  { label: 'GPT-6.2 Astra', value: 'gpt-6.2-astra', efforts: CODEX_MAX_EFFORTS },
-  { label: 'GPT-6 Astra', value: 'gpt-6-astra', efforts: CODEX_MAX_EFFORTS },
-  { label: 'GPT-6.1 Terra', value: 'gpt-6.1-terra', efforts: CODEX_MAX_EFFORTS },
-  { label: 'GPT-6 Sol', value: 'gpt-6-sol', efforts: CODEX_MAX_EFFORTS },
+  {
+    label: 'GPT-6.3 Astra',
+    value: 'gpt-6.3-astra',
+    description: 'Our most capable and intuitive model.',
+    efforts: CODEX_PERSISTENT_EFFORTS,
+  },
+  { label: 'GPT-6.2 Sol', value: 'gpt-6.2-sol', efforts: CODEX_ULTRA_EFFORTS },
+  { label: 'GPT-6.2 Astra', value: 'gpt-6.2-astra', efforts: CODEX_ULTRA_EFFORTS },
+  { label: 'GPT-6.1 Terra', value: 'gpt-6.1-terra', efforts: CODEX_ULTRA_EFFORTS },
+  { label: 'GPT-6.1 Sol', value: 'gpt-6.1-sol', efforts: CODEX_ULTRA_EFFORTS },
+  { label: 'GPT-6 Astra', value: 'gpt-6-astra', efforts: CODEX_ULTRA_EFFORTS },
+  { label: 'GPT-6 Sol', value: 'gpt-6-sol', efforts: CODEX_ULTRA_EFFORTS },
   { label: 'GPT-6 Luna', value: 'gpt-6-luna', efforts: CODEX_MAX_EFFORTS },
   { label: 'GPT-5.6 Sol', value: 'gpt-5.6-sol', efforts: CODEX_MAX_EFFORTS },
   { label: 'GPT-5.5', value: 'gpt-5.5', efforts: CODEX_EFFORTS },
@@ -370,6 +401,8 @@ export function effortOptionsFor(
 export function effortLabel(value: string | null | undefined): string {
   if (!value) return 'Default'
   if (value === 'minimal') return 'Minimal'
+  if (value === 'ultra') return 'Ultra'
+  if (value === 'persistent') return 'Persistent'
   const known = CLAUDE_FULL_EFFORTS.find((option) => option.value === value)
   return known?.label ?? value
 }

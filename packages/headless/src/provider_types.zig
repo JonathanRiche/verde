@@ -97,6 +97,8 @@ pub const ModelInfo = struct {
     cursor_reasoning_values: ?[][:0]const u8 = null,
     cursor_reasoning_requires_thinking: bool = false,
     claude_effort_values: ?[]const [:0]const u8 = null,
+    /// Codex `model/list` `supportedReasoningEfforts` values for this model.
+    codex_effort_values: ?[]const [:0]const u8 = null,
     /// grok catalog `_meta.reasoningEfforts` values for this model (e.g. no
     /// `xhigh` on grok-4.5). Null when the catalog lists none.
     grok_effort_values: ?[][:0]const u8 = null,
@@ -117,6 +119,10 @@ pub const ModelInfo = struct {
             allocator.free(values);
         }
         if (self.claude_effort_values) |values| {
+            for (values) |value| allocator.free(value);
+            allocator.free(values);
+        }
+        if (self.codex_effort_values) |values| {
             for (values) |value| allocator.free(value);
             allocator.free(values);
         }
@@ -159,6 +165,8 @@ pub const ReasoningEffort = enum(u8) {
     max,
     // Append new tiers to preserve persisted enum values.
     minimal,
+    ultra,
+    persistent,
 };
 
 pub const ApprovalPolicy = enum(u8) {

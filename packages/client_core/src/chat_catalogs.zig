@@ -18,9 +18,10 @@ fn choices(a: A, ids: []const []const u8) ![]const m.Choice {
     for (ids, out) |id, *v| v.* = .{ .id = id, .label = choiceLabel(id) };
     return out;
 }
-/// Codex has no model discovery RPC; the host explicitly requires its static catalog.
+/// All providers support model discovery through `provider.models.list`, falling back to their static catalog when unavailable.
 pub fn supportsModelDiscovery(provider: []const u8) bool {
-    return !eq(provider, "codex");
+    _ = provider;
+    return true;
 }
 pub fn catalogs(a: A, selection: m.Selection, dynamic: V, slash: V) h.ApiError!m.Catalogs {
     const provider = selection.provider orelse "codex";
@@ -44,7 +45,23 @@ pub fn catalogs(a: A, selection: m.Selection, dynamic: V, slash: V) h.ApiError!m
     for (p.rows(p.get(selected, key))) |v| if (v == .string) {
         try append([]const u8, a, &effort_values, v.string);
     };
-    if (eq(provider, "antigravity")) {
+    if (eq(provider, "codex")) {
+        if (!(p.get(selected, "reasoning_supported") == .bool and !p.yes(p.get(selected, "reasoning_supported")))) {
+            var tiers: []const []const u8 = &.{""};
+            for (p.rows(p.get(selected, "codex_effort_values"))) |v| if (v == .string) {
+                try append([]const u8, a, &tiers, v.string);
+            };
+            const fallback_tiers: []const []const u8 = if (eq(model, "gpt-6.3-astra"))
+                &.{ "", "low", "medium", "high", "xhigh", "max", "ultra", "persistent" }
+            else if (eq(model, "gpt-6.2-sol") or eq(model, "gpt-6.2-astra") or eq(model, "gpt-6.1-terra") or eq(model, "gpt-6.1-sol") or eq(model, "gpt-6-astra") or eq(model, "gpt-6-sol"))
+                &.{ "", "low", "medium", "high", "xhigh", "max", "ultra" }
+            else if (eq(model, "gpt-5.5"))
+                &.{ "", "low", "medium", "high", "xhigh" }
+            else
+                &.{ "", "low", "medium", "high", "xhigh", "max" };
+            out.efforts = try choices(a, if (tiers.len > 1) tiers else fallback_tiers);
+        }
+    } else if (eq(provider, "antigravity")) {
         // agy lists each model's thinking tiers; "Default" keeps agy's own.
         var tiers: []const []const u8 = &.{""};
         for (p.rows(p.get(selected, "grok_effort_values"))) |v| if (v == .string) {
@@ -63,8 +80,8 @@ pub fn catalogs(a: A, selection: m.Selection, dynamic: V, slash: V) h.ApiError!m
         }
     } else if (effort_values.len > 0) {
         out.efforts = try choices(a, effort_values);
-    } else if ((eq(provider, "codex") or eq(provider, "claude") or eq(provider, "pi") or eq(provider, "grok") or eq(provider, "muse")) and !(p.get(selected, "reasoning_supported") == .bool and !p.yes(p.get(selected, "reasoning_supported")))) {
-        out.efforts = try choices(a, if (eq(provider, "muse") and eq(model, "muse-ember-1.0")) &.{ "", "minimal", "low", "medium", "high", "xhigh", "max" } else if (eq(provider, "grok") or eq(model, "gpt-5.5")) &.{ "", "low", "medium", "high", "xhigh" } else &.{ "", "low", "medium", "high", "xhigh", "max" });
+    } else if ((eq(provider, "claude") or eq(provider, "pi") or eq(provider, "grok") or eq(provider, "muse")) and !(p.get(selected, "reasoning_supported") == .bool and !p.yes(p.get(selected, "reasoning_supported")))) {
+        out.efforts = try choices(a, if (eq(provider, "muse") and eq(model, "muse-ember-1.0")) &.{ "", "minimal", "low", "medium", "high", "xhigh", "max" } else if (eq(provider, "grok")) &.{ "", "low", "medium", "high", "xhigh" } else &.{ "", "low", "medium", "high", "xhigh", "max" });
     }
     if (eq(provider, "cursor") and selected == .null) {
         const variants: []const []const u8 = if (eq(model, "grok-4.7-medium")) &.{ "low", "medium", "high", "xhigh" } else if (eq(model, "cursor-grok-4.5-high")) &.{ "low", "medium", "high" } else if (eq(model, "gpt-5.5-medium")) &.{ "none", "low", "medium", "high", "extra-high" } else if (eq(model, "gpt-5.4-medium")) &.{ "low", "medium", "high", "xhigh" } else if (std.mem.startsWith(u8, model, "gpt-5.6-")) &.{ "none", "low", "medium", "high", "xhigh", "max" } else if (std.mem.startsWith(u8, model, "claude-")) &.{ "low", "medium", "high", "xhigh", "max" } else &.{};
@@ -138,7 +155,7 @@ fn namesModel(text: []const u8) bool {
     return false;
 }
 fn fallback(provider: []const u8) []const []const u8 {
-    if (eq(provider, "codex")) return &.{ "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.5", "gpt-5.6-terra", "gpt-5.6-luna" };
+    if (eq(provider, "codex")) return &.{ "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.5", "gpt-5.6-terra", "gpt-5.6-luna" };
     if (eq(provider, "claude")) return &.{ "default", "opus[1m]", "claude-fable-5-2", "fable[1m]", "sonnet", "haiku" };
     if (eq(provider, "opencode")) return &.{ "opencode/gpt-5.5", "opencode/gpt-5.4", "opencode/claude-opus-4-7", "opencode/claude-opus-4-6", "opencode/claude-sonnet-4-5", "opencode/gemini-3.1-pro" };
     if (eq(provider, "grok")) return &.{ "default", "grok-4.7", "grok-4.6", "grok-4.5" };
@@ -201,6 +218,7 @@ fn choiceLabel(id: []const u8) []const u8 {
     if (eq(id, "low")) return "Low";
     if (eq(id, "medium")) return "Medium";
     if (eq(id, "high")) return "High";
+    if (eq(id, "gpt-6.3-astra")) return "GPT-6.3 Astra";
     if (eq(id, "gpt-6.2-sol")) return "GPT-6.2 Sol";
     if (eq(id, "gpt-6.2-astra")) return "GPT-6.2 Astra";
     if (eq(id, "gpt-6-astra")) return "GPT-6 Astra";
@@ -254,6 +272,8 @@ fn choiceLabel(id: []const u8) []const u8 {
     if (eq(id, "")) return "Default";
     if (eq(id, "default")) return "Default";
     if (eq(id, "max")) return "Max";
+    if (eq(id, "ultra")) return "Ultra";
+    if (eq(id, "persistent")) return "Persistent";
     if (eq(id, "xhigh")) return "Xhigh";
     if (eq(id, "supervised")) return "Supervised";
     if (eq(id, "full_access")) return "Full access";
