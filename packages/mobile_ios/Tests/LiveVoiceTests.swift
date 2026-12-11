@@ -106,6 +106,99 @@ final class CompanionLiveButtonParityTests: XCTestCase {
         XCTAssertEqual(live.phase, .idle)
         await harness.close()
     }
+
+    private final class SessionLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var items: [String] = []
+        func add(_ item: String) { lock.lock(); items.append(item); lock.unlock() }
+        var all: [String] { lock.lock(); defer { lock.unlock() }; return items }
+    }
+
+    func testEndRightAfterToggleBeforeStartTaskRunsNeverActivatesAudioSession() async throws {
+        let harness = ChatHarness()
+        try await harness.launch()
+        let companion = CompanionModel(browse: harness.browse)
+        let voice = CompanionVoice()
+        let log = SessionLog()
+        let queue = DispatchQueue(label: "live-voice-toggle-race-test")
+        let session = LiveAudioSession(backend: .init(
+            activate: { log.add("activate") },
+            deactivate: { log.add("deactivate") }
+        ), queue: queue)
+        let live = LiveVoice(companion: companion, speech: voice, audioSession: session)
+        live.requestRecordPermission = { true }
+
+        live.toggle(companionID: "juniper")
+        XCTAssertEqual(live.phase, .connecting)
+        // User taps End/Cancel immediately before the spawned Task runs start().
+        live.end()
+        XCTAssertEqual(live.phase, .idle)
+
+        // Let the cancelled Task and audio queue drain.
+        for _ in 0..<5 { await Task.yield() }
+        let drained = expectation(description: "queue drained")
+        queue.async { drained.fulfill() }
+        await fulfillment(of: [drained], timeout: 5)
+
+        XCTAssertEqual(live.phase, .idle)
+        XCTAssertFalse(voice.suspended)
+        XCTAssertEqual(log.all, [], "a call cancelled before start() runs must never activate the audio session")
+        await harness.close()
+    }
+
+    func testEndDuringConnectingDeactivatesAudioSessionAndAllowsImmediateRestart() async throws {
+        let harness = ChatHarness()
+        try await harness.launch()
+        let companion = CompanionModel(browse: harness.browse)
+        let voice = CompanionVoice()
+        let log = SessionLog()
+        let queue = DispatchQueue(label: "live-voice-connecting-end-test")
+        let session = LiveAudioSession(backend: .init(
+            activate: { log.add("activate") },
+            deactivate: { log.add("deactivate") }
+        ), queue: queue)
+        let live = LiveVoice(companion: companion, speech: voice, audioSession: session)
+
+        var firstPermissionGate: CheckedContinuation<Bool, Never>?
+        var permissionCalls = 0
+        live.requestRecordPermission = {
+            permissionCalls += 1
+            if permissionCalls == 1 {
+                return await withCheckedContinuation { firstPermissionGate = $0 }
+            }
+            return false
+        }
+
+        let firstStart = Task { await live.start(companionID: "juniper") }
+        try await waitUntil("first permission prompt") { firstPermissionGate != nil }
+        // Let audioSession.begin() activate on the audio queue while connecting.
+        let activated = expectation(description: "activated")
+        queue.async { activated.fulfill() }
+        await fulfillment(of: [activated], timeout: 5)
+
+        // End while still connecting (before run() was ever called).
+        live.end()
+        XCTAssertEqual(live.phase, .idle)
+
+        let deactivated = expectation(description: "deactivated")
+        queue.async { deactivated.fulfill() }
+        await fulfillment(of: [deactivated], timeout: 5)
+        try await waitUntil("speech resumed") { !voice.suspended }
+
+        XCTAssertEqual(log.all, ["activate", "deactivate"])
+
+        // A second start must work immediately even before the first permission prompt resolves.
+        await live.start(companionID: "juniper")
+        XCTAssertEqual(permissionCalls, 2)
+        XCTAssertEqual(live.failure, "Allow Microphone access for verde in Settings to talk live.")
+
+        // Resolving the abandoned first start must not clobber state.
+        firstPermissionGate?.resume(returning: true)
+        await firstStart.value
+        XCTAssertEqual(live.failure, "Allow Microphone access for verde in Settings to talk live.")
+
+        await harness.close()
+    }
 }
 
 @MainActor

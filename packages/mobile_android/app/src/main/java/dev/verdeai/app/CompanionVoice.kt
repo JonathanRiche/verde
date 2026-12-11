@@ -568,6 +568,7 @@ internal class CompanionVoice(private val context: Context) : ViewModel() {
                 send(model, effect.text)
             }
             is TalkEffect.Failed -> {
+                input.release()
                 mutableError.value = effect.message
                 draftBefore?.let { before -> model?.composer?.restoreDraft(before) }
                 draftBefore = null
@@ -656,7 +657,7 @@ internal class CompanionVoice(private val context: Context) : ViewModel() {
     fun voices(): List<Voice> = output.voices()
 
     override fun onCleared() {
-        input.release()
+        input.cancel()
         outputInstance?.shutdown()
         watchJob?.cancel()
     }

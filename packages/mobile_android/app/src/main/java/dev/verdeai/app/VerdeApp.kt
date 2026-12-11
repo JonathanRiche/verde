@@ -391,15 +391,15 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             voice.clearError(); companionTranscript?.composer?.clearNotice()
         }
         when {
-            live.ui.value.active -> { liveStarting = false; live.stop() }
-            liveStarting -> { liveStarting = false; mic.cancel(); live.stop() }
+            live.ui.value.active -> { liveStarting = false; mic.cancel(); voice.cancel(); live.stop() }
+            liveStarting -> { liveStarting = false; mic.cancel(); voice.cancel(); live.stop() }
             // Granting the microphone carries straight on into the call. A7-8: the call bar is set up
             // while the permission dialog is open, so "Connecting…" shows the first frame after it.
             !mic.granted() -> {
                 voice.clearError(); companionTranscript?.composer?.clearNotice(); live.dismissError()
                 liveStarting = true
                 mic.request(
-                    onGranted = { if (liveStarting && !live.ui.value.active) { voice.pause(); live.start(companionId) } },
+                    onGranted = { if (liveStarting && !live.ui.value.active) { liveStarting = false; voice.pause(); live.start(companionId) } },
                     onDismiss = {
                         if (liveStarting) companionTranscript?.composer?.showNotice("Allow microphone access to start live voice.")
                         liveStarting = false
@@ -436,7 +436,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             onExpand = { liveExpanded = true; openActiveCompanion() },
             onSettings = { liveSettings = true },
             onCaptions = { liveCaptions = !liveCaptions }, onMute = live::toggleMute,
-            onEnd = { liveStarting = false; mic.cancel(); live.stop() },
+            onEnd = { liveStarting = false; mic.cancel(); voice.cancel(); live.stop() },
             onRetry = { toggleLive() }, onClose = live::dismissError, statusBarHeight = top)
     }
     val currentCallBar = rememberUpdatedState(callBarUi)

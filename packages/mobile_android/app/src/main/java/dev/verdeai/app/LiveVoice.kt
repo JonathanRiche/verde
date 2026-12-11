@@ -138,6 +138,7 @@ internal class LiveVoice(
     @OptIn(ExperimentalCoroutinesApi::class)
     private val audio = LiveAudioLane(Dispatchers.IO.limitedParallelism(1), acquire = { route.acquire() }, release = { route.release() })
     private var job: Job? = null
+    private var activeCallToken: Long? = null
     private val replyJobs = mutableListOf<Job>()
     private val handoffCalls = LiveHandoffCalls()
     private val responseGate = LiveResponseGate()
@@ -236,6 +237,7 @@ internal class LiveVoice(
         val started = System.currentTimeMillis()
         // Like a phone call: keeps going while verde is in the background, with a notification to return to it.
         val call = LiveCalls.started(context, name)
+        activeCallToken = call
         job = viewModelScope.launch {
             // Long sessions save as they go; every ending (End, background, silence, error) saves the rest.
             val ticker = launch { while (isActive) { delay(LIVE_SAVE_INTERVAL_MS); saveActive() } }
@@ -243,8 +245,8 @@ internal class LiveVoice(
             audio.hold(this)
             try { converseLoop(record, started) } finally {
                 ticker.cancel()
+                endCall(call)
                 audio.drop()
-                LiveCalls.ended(context, call)
                 finishTranscript(record)
             }
         }
@@ -327,14 +329,25 @@ internal class LiveVoice(
     private suspend inline fun <T> kotlinx.coroutines.sync.Mutex.withLockSafe(block: () -> T): T? =
         if (tryLock()) try { block() } finally { unlock() } else null
 
-    /** Ends Live now; cancelling the conversation releases the socket, mic, speaker and audio route. */
+    private fun endCall(token: Long? = activeCallToken) {
+        val target = token ?: return
+        if (activeCallToken == target) activeCallToken = null
+        LiveCalls.ended(context, target)
+    }
+
+    /** Ends Live now; cancelling the conversation releases the socket, mic, speaker, notification and audio route. */
     fun stop() {
         replyRevision++
         latestRequestId = null; supersededRequests.clear()
         replyJobs.forEach { it.cancel() }; replyJobs.clear()
+        mic?.cancel()
+        signals?.trySend(Signal.Stop)
         job?.cancel()
         job = null
+        endCall()
         mutableUi.value = LiveUi()
+        mutableInput.value = 0f
+        mutableOutput.value = 0f
     }
 
     fun toggleMute() {
@@ -419,7 +432,10 @@ internal class LiveVoice(
             created.muted = ui.value.muted
             capture = created
             mic = created
-            audio.launch(viewModelScope) { if (!created.start()) channel.trySend(Signal.Closed("microphone")) }
+            audio.launch(viewModelScope) {
+                if (socket !== ws) { created.stop(); return@launch }
+                if (!created.start() && socket === ws) channel.trySend(Signal.Closed("microphone"))
+            }
         }
         try {
             // The socket connects meanwhile; Open waits in the channel.
@@ -662,10 +678,10 @@ internal class LiveVoice(
         }
     }
 
-    // The cancelled conversation stops the mic, speaker and route on the audio lane.
+    // The cancelled conversation stops the mic, speaker, notification and route.
     override fun onCleared() {
         if (LiveCalls.hangUp === hangUp) LiveCalls.hangUp = {}
-        job?.cancel()
+        stop()
     }
 
     companion object {

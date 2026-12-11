@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import os
 
 /// One live call's audio engine, started and stopped only on `LiveAudioSession`'s queue.
 protocol LiveAudioEngine: AnyObject, Sendable {
@@ -61,12 +62,56 @@ final class LiveAudioSession: @unchecked Sendable {
         var activate: @Sendable () throws -> Void
         var deactivate: @Sendable () -> Void
 
+        private static let logger = Logger(subsystem: "dev.verdeai.app", category: "LiveAudio")
+
+        /// Resets the audio category away from `.playAndRecord` and deactivates the session,
+        /// retrying briefly if VoiceProcessingIO teardown transiently reports `isBusy`.
+        @discardableResult
+        static func deactivateAudioSession(
+            resetCategory: () throws -> Void,
+            setActiveFalse: () throws -> Void,
+            sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
+            maxAttempts: Int = 3
+        ) -> Bool {
+            do {
+                try resetCategory()
+            } catch {
+                let nsError = error as NSError
+                logger.warning("Failed to reset audio category before deactivation (\(nsError.domain, privacy: .public):\(nsError.code))")
+            }
+            let attempts = max(1, maxAttempts)
+            for attempt in 1...attempts {
+                do {
+                    try setActiveFalse()
+                    return true
+                } catch {
+                    let nsError = error as NSError
+                    if attempt < attempts {
+                        logger.debug("Audio session deactivation failed on attempt \(attempt) (\(nsError.domain, privacy: .public):\(nsError.code)); retrying")
+                        sleep(0.05)
+                    } else {
+                        logger.warning("Failed to deactivate audio session after \(attempt) attempts (\(nsError.domain, privacy: .public):\(nsError.code))")
+                    }
+                }
+            }
+            return false
+        }
+
         static let system = Backend(activate: {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker])
-            try session.setActive(true)
+            do {
+                try session.setActive(true)
+            } catch {
+                try? session.setCategory(.ambient, mode: .default, options: [])
+                throw error
+            }
         }, deactivate: {
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            let session = AVAudioSession.sharedInstance()
+            _ = deactivateAudioSession(
+                resetCategory: { try session.setCategory(.ambient, mode: .default, options: []) },
+                setActiveFalse: { try session.setActive(false, options: .notifyOthersOnDeactivation) }
+            )
         })
     }
 
@@ -117,12 +162,16 @@ final class LiveAudioSession: @unchecked Sendable {
         }
     }
 
-    /// Ends the call: skips its queued steps, stops its engine and, when no other call holds or
-    /// waits for the session, deactivates it.
+    /// Ends the call: skips its queued steps, stops and releases its engine and, when no other call
+    /// holds or waits for the session, deactivates it.
     func finish(_ token: Int, completion: (@Sendable () -> Void)? = nil) {
         withHolds { $0.end(token) }
         queue.async { [self] in
-            engines.removeValue(forKey: token)?.stop()
+            var engine = engines.removeValue(forKey: token)
+            engine?.stop()
+            // Release the LiveAudio / AVAudioEngine reference before deactivating AVAudioSession
+            // so the VoiceProcessingIO AudioUnit is fully deallocated first.
+            engine = nil
             if withHolds({ $0.release(token) }) { backend.deactivate() }
             completion?()
         }
@@ -135,6 +184,74 @@ final class LiveAudioSession: @unchecked Sendable {
     }
 }
 
+/// Thin wrapper around `AVAudioEngine` + `AVAudioPlayerNode` so teardown (including `reset()`)
+/// can be verified deterministically in unit tests without microphone hardware.
+protocol LiveAudioGraph: AnyObject, Sendable {
+    func setVoiceProcessingEnabled(_ enabled: Bool) throws
+    func inputFormat() -> AVAudioFormat
+    func attachAndConnectPlayer(format: AVAudioFormat)
+    func removeInputTap()
+    func installInputTap(bufferSize: AVAudioFrameCount, format: AVAudioFormat, block: @escaping AVAudioNodeTapBlock)
+    func prepare()
+    func startEngine() throws
+    func playPlayer()
+    func schedulePlayback(_ buffer: AVAudioPCMBuffer)
+    func flushPlayer()
+    func stopPlayer()
+    func stopEngine()
+    func detachPlayerIfAttached()
+    func resetEngine()
+}
+
+final class AVLiveAudioGraph: LiveAudioGraph, @unchecked Sendable {
+    private let engine = AVAudioEngine()
+    private let player = AVAudioPlayerNode()
+
+    func setVoiceProcessingEnabled(_ enabled: Bool) throws {
+        try engine.inputNode.setVoiceProcessingEnabled(enabled)
+    }
+
+    func inputFormat() -> AVAudioFormat {
+        engine.inputNode.outputFormat(forBus: 0)
+    }
+
+    func attachAndConnectPlayer(format: AVAudioFormat) {
+        if player.engine == nil { engine.attach(player) }
+        engine.connect(player, to: engine.mainMixerNode, format: format)
+    }
+
+    func removeInputTap() {
+        engine.inputNode.removeTap(onBus: 0)
+    }
+
+    func installInputTap(bufferSize: AVAudioFrameCount, format: AVAudioFormat, block: @escaping AVAudioNodeTapBlock) {
+        engine.inputNode.installTap(onBus: 0, bufferSize: bufferSize, format: format, block: block)
+    }
+
+    func prepare() { engine.prepare() }
+    func startEngine() throws { try engine.start() }
+    func playPlayer() { player.play() }
+
+    func schedulePlayback(_ buffer: AVAudioPCMBuffer) {
+        player.scheduleBuffer(buffer, completionHandler: nil)
+        if !player.isPlaying { player.play() }
+    }
+
+    func flushPlayer() {
+        player.stop()
+        player.play()
+    }
+
+    func stopPlayer() { player.stop() }
+    func stopEngine() { engine.stop() }
+
+    func detachPlayerIfAttached() {
+        if player.engine != nil { engine.detach(player) }
+    }
+
+    func resetEngine() { engine.reset() }
+}
+
 /*
  * Full-duplex audio for live voice: the microphone with voice processing (echo cancellation so the
  * model doesn't hear itself), converted to 16-bit mono PCM at the protocol's input rate in ~40 ms
@@ -143,8 +260,8 @@ final class LiveAudioSession: @unchecked Sendable {
  * the callbacks on the audio thread.
  */
 final class LiveAudio: LiveAudioEngine, @unchecked Sendable {
-    private let engine = AVAudioEngine()
-    private let player = AVAudioPlayerNode()
+    private let graph: any LiveAudioGraph
+    private let isMicrophoneAvailable: @Sendable () -> Bool
     private let lock = NSLock()
     private var running = false
     private var mutedFlag = false
@@ -157,9 +274,16 @@ final class LiveAudio: LiveAudioEngine, @unchecked Sendable {
     /// Microphone level 0...1.
     private let onLevel: @Sendable (Double) -> Void
 
-    init(onChunk: @escaping @Sendable (Data) -> Void, onLevel: @escaping @Sendable (Double) -> Void) {
+    init(
+        onChunk: @escaping @Sendable (Data) -> Void,
+        onLevel: @escaping @Sendable (Double) -> Void,
+        graph: any LiveAudioGraph = AVLiveAudioGraph(),
+        isMicrophoneAvailable: @escaping @Sendable () -> Bool = microphoneAvailable
+    ) {
         self.onChunk = onChunk
         self.onLevel = onLevel
+        self.graph = graph
+        self.isMicrophoneAvailable = isMicrophoneAvailable
     }
 
     var muted: Bool {
@@ -168,11 +292,10 @@ final class LiveAudio: LiveAudioEngine, @unchecked Sendable {
     }
 
     func start(inputRate: Double) throws {
-        guard microphoneAvailable() else { throw LiveVoiceError.failed("audio") }
-        let input = engine.inputNode
+        guard isMicrophoneAvailable() else { throw LiveVoiceError.failed("audio") }
         do {
-            try input.setVoiceProcessingEnabled(true)
-            let hardware = input.outputFormat(forBus: 0)
+            try graph.setVoiceProcessingEnabled(true)
+            let hardware = graph.inputFormat()
             guard hardware.sampleRate > 0, hardware.channelCount > 0,
                   let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: inputRate, channels: 1, interleaved: true),
                   let converter = AVAudioConverter(from: hardware, to: target), let playbackFormat else {
@@ -182,19 +305,16 @@ final class LiveAudio: LiveAudioEngine, @unchecked Sendable {
             self.converter = converter
             self.target = target
             lock.lock(); chunker = PCMChunker(chunkBytes: pcmChunkBytes(rate: inputRate)); lock.unlock()
-            engine.attach(player)
-            engine.connect(player, to: engine.mainMixerNode, format: playbackFormat)
-            input.removeTap(onBus: 0)
-            input.installTap(onBus: 0, bufferSize: 1024, format: hardware) { [weak self] buffer, _ in self?.captured(buffer) }
-            engine.prepare()
-            try engine.start()
-            player.play()
+            graph.attachAndConnectPlayer(format: playbackFormat)
+            graph.removeInputTap()
+            graph.installInputTap(bufferSize: 1024, format: hardware) { [weak self] buffer, _ in self?.captured(buffer) }
+            graph.prepare()
+            try graph.startEngine()
+            graph.playPlayer()
         } catch {
-            // A half-started engine releases the microphone before the session is deactivated.
-            input.removeTap(onBus: 0)
-            engine.stop()
-            try? input.setVoiceProcessingEnabled(false)
-            if player.engine != nil { engine.detach(player) }
+            // A half-started engine releases the microphone and tears down VoiceProcessingIO
+            // before the session is deactivated.
+            teardownEngine()
             throw error
         }
         lock.lock(); running = true; lock.unlock()
@@ -238,16 +358,14 @@ final class LiveAudio: LiveAudioEngine, @unchecked Sendable {
         for (index, value) in floats.enumerated() { channel[index] = value; sum += value * value }
         buffer.frameLength = AVAudioFrameCount(floats.count)
         guard isRunning else { return 0 }
-        player.scheduleBuffer(buffer, completionHandler: nil)
-        if !player.isPlaying { player.play() }
+        graph.schedulePlayback(buffer)
         return normalizedLevel(rms: (sum / Float(floats.count)).squareRoot())
     }
 
     /// Barge-in: drop everything queued.
     func flush() {
         guard isRunning else { return }
-        player.stop()
-        player.play()
+        graph.flushPlayer()
     }
 
     /// The main actor only plays into a started engine; `stop` runs after it has let go of this one.
@@ -259,10 +377,20 @@ final class LiveAudio: LiveAudioEngine, @unchecked Sendable {
         running = false
         lock.unlock()
         guard wasRunning else { return }
-        engine.inputNode.removeTap(onBus: 0)
-        player.stop()
-        engine.stop()
-        try? engine.inputNode.setVoiceProcessingEnabled(false)
-        engine.detach(player)
+        teardownEngine()
+    }
+
+    /// Removes the mic tap, stops the player and engine, disables voice processing, detaches the
+    /// player and calls `reset()` so the VoiceProcessingIO AudioUnit releases the mic hardware
+    /// before `AVAudioSession.setActive(false)` runs.
+    private func teardownEngine() {
+        graph.removeInputTap()
+        graph.stopPlayer()
+        graph.stopEngine()
+        try? graph.setVoiceProcessingEnabled(false)
+        graph.detachPlayerIfAttached()
+        graph.resetEngine()
+        converter = nil
+        target = nil
     }
 }

@@ -31,15 +31,24 @@ import java.util.concurrent.atomic.AtomicBoolean
 /** Captures PCM16 mono in [chunkMs] slices on its own thread. */
 internal class LiveMic(private val rate: Int, private val chunkMs: Int = 20, private val onChunk: (ByteArray, Float) -> Unit) {
     private val running = AtomicBoolean(false)
+    private val stopped = AtomicBoolean(false)
+    private val stateLock = Any()
     @Volatile var muted = false
     private var thread: Thread? = null
     private var record: AudioRecord? = null
     private var echo: AcousticEchoCanceler? = null
     private var noise: NoiseSuppressor? = null
 
-    /** False when the microphone could not be opened (permission revoked, in use, unsupported). */
+    /** Non-blocking cancellation: prevents a queued [start] from opening the mic and stops callbacks. */
+    fun cancel() {
+        stopped.set(true)
+        running.set(false)
+    }
+
+    /** False when the microphone could not be opened (permission revoked, in use, unsupported, or stopped). */
     @SuppressLint("MissingPermission") // Callers check RECORD_AUDIO first.
     fun start(): Boolean {
+        if (stopped.get()) return false
         if (running.get()) return true
         val chunk = pcmChunkBytes(rate, chunkMs)
         val min = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
@@ -49,35 +58,73 @@ internal class LiveMic(private val rate: Int, private val chunkMs: Int = 20, pri
                 AudioFormat.ENCODING_PCM_16BIT, maxOf(min, chunk * 4))
         } catch (_: Exception) { return false }
         if (created.state != AudioRecord.STATE_INITIALIZED) { created.release(); return false }
-        record = created
-        if (AcousticEchoCanceler.isAvailable()) echo = try { AcousticEchoCanceler.create(created.audioSessionId)?.also { it.setEnabled(true) } } catch (_: Exception) { null }
-        if (NoiseSuppressor.isAvailable()) noise = try { NoiseSuppressor.create(created.audioSessionId)?.also { it.setEnabled(true) } } catch (_: Exception) { null }
+        synchronized(stateLock) {
+            if (stopped.get()) { created.release(); return false }
+            record = created
+        }
+        val aec = if (AcousticEchoCanceler.isAvailable()) try { AcousticEchoCanceler.create(created.audioSessionId)?.also { it.setEnabled(true) } } catch (_: Exception) { null } else null
+        val ns = if (NoiseSuppressor.isAvailable()) try { NoiseSuppressor.create(created.audioSessionId)?.also { it.setEnabled(true) } } catch (_: Exception) { null } else null
+        synchronized(stateLock) {
+            if (stopped.get()) {
+                aec?.release()
+                ns?.release()
+                stop()
+                return false
+            }
+            echo = aec
+            noise = ns
+        }
         try { created.startRecording() } catch (_: Exception) { stop(); return false }
+        if (stopped.get()) { stop(); return false }
         running.set(true)
-        thread = Thread({
+        val captureThread = Thread({
             val buffer = ByteArray(chunk)
-            while (running.get()) {
+            while (running.get() && !stopped.get()) {
                 var filled = 0
-                while (filled < chunk && running.get()) {
+                while (filled < chunk && running.get() && !stopped.get()) {
                     val read = created.read(buffer, filled, chunk - filled)
                     if (read <= 0) break
                     filled += read
                 }
-                if (filled == chunk && !muted) onChunk(buffer.copyOf(), pcmLevel(buffer))
-                else if (filled == 0) Thread.sleep(5)
+                if (filled == chunk && !muted && running.get() && !stopped.get()) onChunk(buffer.copyOf(), pcmLevel(buffer))
+                else if (filled == 0 && running.get() && !stopped.get()) {
+                    try { Thread.sleep(5) } catch (_: InterruptedException) { break }
+                }
             }
-        }, "verde-live-mic").also { it.start() }
+        }, "verde-live-mic")
+        synchronized(stateLock) {
+            if (stopped.get()) {
+                running.set(false)
+                stop()
+                return false
+            }
+            thread = captureThread
+        }
+        captureThread.start()
         return true
     }
 
     fun stop() {
+        stopped.set(true)
         running.set(false)
-        thread?.join(500)
-        thread = null
-        try { record?.stop() } catch (_: Exception) { }
-        record?.release(); record = null
-        echo?.release(); echo = null
-        noise?.release(); noise = null
+        val rec: AudioRecord?
+        val thr: Thread?
+        val aec: AcousticEchoCanceler?
+        val ns: NoiseSuppressor?
+        synchronized(stateLock) {
+            rec = record; record = null
+            thr = thread; thread = null
+            aec = echo; echo = null
+            ns = noise; noise = null
+        }
+        // Stop AudioRecord before joining the capture thread so a blocked read() returns at once
+        // and Android clears the microphone hardware indicator immediately.
+        try { rec?.stop() } catch (_: Exception) { }
+        thr?.interrupt()
+        try { thr?.join(500) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+        try { rec?.release() } catch (_: Exception) { }
+        try { aec?.release() } catch (_: Exception) { }
+        try { ns?.release() } catch (_: Exception) { }
     }
 }
 
@@ -134,11 +181,12 @@ internal class LiveSpeaker(private val rate: Int, private val onLevel: (Float) -
     fun stop() {
         running.set(false)
         queue.clear()
+        try { track?.pause(); track?.flush(); track?.stop() } catch (_: Exception) { }
         thread?.interrupt()
-        thread?.join(500)
+        try { thread?.join(500) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
         thread = null
-        try { track?.stop() } catch (_: Exception) { }
-        track?.release(); track = null
+        try { track?.release() } catch (_: Exception) { }
+        track = null
         onLevel(0f)
     }
 }
@@ -183,10 +231,12 @@ internal class LiveAudioRoute(context: Context) {
         val manager = audio ?: return
         if (!active) return
         active = false
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) manager.clearCommunicationDevice()
-        else manager.isSpeakerphoneOn = previousSpeaker
-        manager.mode = previousMode
-        manager.abandonAudioFocusRequest(focus)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) manager.clearCommunicationDevice()
+            else manager.isSpeakerphoneOn = previousSpeaker
+        } catch (_: Exception) { }
+        try { manager.mode = previousMode } catch (_: Exception) { }
+        try { manager.abandonAudioFocusRequest(focus) } catch (_: Exception) { }
     }
 
     private companion object {

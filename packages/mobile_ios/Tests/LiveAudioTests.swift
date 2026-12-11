@@ -1,3 +1,4 @@
+import AVFoundation
 import UIKit
 import XCTest
 @testable import VerdeApp
@@ -85,6 +86,7 @@ final class LiveAudioSessionTests: XCTestCase {
         let name: String
         let log: Log
         var fails = false
+        var logDeinit = false
         /// Signalled when start begins; start waits for `proceed` when set.
         var started: DispatchSemaphore?
         var proceed: DispatchSemaphore?
@@ -96,6 +98,7 @@ final class LiveAudioSessionTests: XCTestCase {
             if fails { throw LiveVoiceError.failed("audio") }
         }
         func stop() { log.add("stop \(name)") }
+        deinit { if logDeinit { log.add("deinit \(name)") } }
     }
 
     private func makeSession(_ log: Log, queue: DispatchQueue, activationFails: Bool = false) -> LiveAudioSession {
@@ -191,6 +194,115 @@ final class LiveAudioSessionTests: XCTestCase {
         session.finish(token) { released.fulfill() }
         wait(for: [released], timeout: 5)
         XCTAssertEqual(log.all, ["activate", "start a", "ran a false", "deactivate"])
+    }
+
+    func testFinishReleasesEngineReferenceBeforeDeactivatingSession() {
+        let log = Log()
+        let queue = DispatchQueue(label: "live-audio-test")
+        let session = makeSession(log, queue: queue)
+        let token = session.begin()
+        let ran = expectation(description: "ran")
+        do {
+            let engine = FakeEngine("a", log)
+            engine.logDeinit = true
+            session.run(engine, token: token, inputRate: 24000) { ok in log.add("ran a \(ok)"); ran.fulfill() }
+        }
+        wait(for: [ran], timeout: 5)
+        let released = expectation(description: "released")
+        session.finish(token) { released.fulfill() }
+        wait(for: [released], timeout: 5)
+        XCTAssertEqual(log.all, ["activate", "start a", "ran a true", "stop a", "deinit a", "deactivate"])
+    }
+
+    func testBeginThenFinishBeforeRunStillDeactivatesSession() {
+        let log = Log()
+        let queue = DispatchQueue(label: "live-audio-test")
+        let session = makeSession(log, queue: queue)
+        let token = session.begin()
+        // Wait for begin() to activate on the serial queue before calling finish().
+        let activated = expectation(description: "activated")
+        queue.async { activated.fulfill() }
+        wait(for: [activated], timeout: 5)
+        let released = expectation(description: "released")
+        session.finish(token) { released.fulfill() }
+        wait(for: [released], timeout: 5)
+        XCTAssertEqual(log.all, ["activate", "deactivate"])
+    }
+}
+
+final class LiveAudioTeardownTests: XCTestCase {
+    private final class FakeGraph: LiveAudioGraph, @unchecked Sendable {
+        private let lock = NSLock()
+        private var events: [String] = []
+        var failStartEngine = false
+        private let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 1, interleaved: false)!
+
+        var allEvents: [String] { lock.lock(); defer { lock.unlock() }; return events }
+        private func record(_ event: String) { lock.lock(); events.append(event); lock.unlock() }
+
+        func setVoiceProcessingEnabled(_ enabled: Bool) throws { record("vp:\(enabled)") }
+        func inputFormat() -> AVAudioFormat { format }
+        func attachAndConnectPlayer(format: AVAudioFormat) { record("attach") }
+        func removeInputTap() { record("removeTap") }
+        func installInputTap(bufferSize: AVAudioFrameCount, format: AVAudioFormat, block: @escaping AVAudioNodeTapBlock) { record("installTap") }
+        func prepare() { record("prepare") }
+        func startEngine() throws {
+            record("startEngine")
+            if failStartEngine { throw LiveVoiceError.failed("audio") }
+        }
+        func playPlayer() { record("playPlayer") }
+        func schedulePlayback(_ buffer: AVAudioPCMBuffer) {}
+        func flushPlayer() {}
+        func stopPlayer() { record("stopPlayer") }
+        func stopEngine() { record("stopEngine") }
+        func detachPlayerIfAttached() { record("detach") }
+        func resetEngine() { record("resetEngine") }
+    }
+
+    func testStopDisablesVoiceProcessingDetachesPlayerAndResetsEngine() throws {
+        let graph = FakeGraph()
+        let audio = LiveAudio(onChunk: { _ in }, onLevel: { _ in }, graph: graph, isMicrophoneAvailable: { true })
+        try audio.start(inputRate: 24000)
+        audio.stop()
+        // Repeat stop is a safe no-op.
+        audio.stop()
+        XCTAssertEqual(
+            graph.allEvents,
+            ["vp:true", "attach", "removeTap", "installTap", "prepare", "startEngine", "playPlayer",
+             "removeTap", "stopPlayer", "stopEngine", "vp:false", "detach", "resetEngine"]
+        )
+    }
+
+    func testFailedStartStillResetsEngine() {
+        let graph = FakeGraph()
+        graph.failStartEngine = true
+        let audio = LiveAudio(onChunk: { _ in }, onLevel: { _ in }, graph: graph, isMicrophoneAvailable: { true })
+        XCTAssertThrowsError(try audio.start(inputRate: 24000))
+        XCTAssertEqual(
+            Array(graph.allEvents.suffix(6)),
+            ["removeTap", "stopPlayer", "stopEngine", "vp:false", "detach", "resetEngine"]
+        )
+    }
+
+    func testDeactivateAudioSessionResetsCategoryAndRetriesOnBusy() {
+        var events: [String] = []
+        var attempts = 0
+        var sleeps = 0
+        let ok = LiveAudioSession.Backend.deactivateAudioSession(
+            resetCategory: { events.append("resetCategory") },
+            setActiveFalse: {
+                attempts += 1
+                events.append("setActiveFalse:\(attempts)")
+                if attempts < 3 {
+                    throw NSError(domain: NSOSStatusErrorDomain, code: Int(AVAudioSession.ErrorCode.isBusy.rawValue))
+                }
+            },
+            sleep: { _ in sleeps += 1 },
+            maxAttempts: 3
+        )
+        XCTAssertTrue(ok)
+        XCTAssertEqual(sleeps, 2)
+        XCTAssertEqual(events, ["resetCategory", "setActiveFalse:1", "setActiveFalse:2", "setActiveFalse:3"])
     }
 }
 

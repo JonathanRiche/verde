@@ -66,7 +66,8 @@ final class LiveVoice {
     @ObservationIgnored var requestRecordPermission: @MainActor () async -> Bool = {
         await SystemPrompts.shared.run { await AVAudioApplication.requestRecordPermission() }
     }
-    @ObservationIgnored private var starting = false
+    @ObservationIgnored private var startingGeneration: Int?
+    @ObservationIgnored private var startTask: Task<Void, Never>?
     var failure: String? { if case .failed(let message) = phase { return message }; return nil }
     /// The failure is fixed in Companion settings (no voice key, or a rejected one), not by retrying.
     private(set) var failureNeedsSetup = false
@@ -132,7 +133,12 @@ final class LiveVoice {
         if active { end(); return }
         speech.notice = nil
         connectingNow()
-        Task { await start(companionID: companionID) }
+        generation += 1
+        let expected = generation
+        startTask?.cancel()
+        startTask = Task { [weak self] in
+            await self?.start(companionID: companionID, expectedGeneration: expected)
+        }
     }
 
     /// Shows Connecting at once; `start` then runs from that state.
@@ -143,10 +149,24 @@ final class LiveVoice {
     }
 
     func start(companionID: String? = nil) async {
+        await start(companionID: companionID, expectedGeneration: nil)
+    }
+
+    private func start(companionID: String?, expectedGeneration: Int?) async {
+        if let expectedGeneration {
+            guard expectedGeneration == generation, !Task.isCancelled else { return }
+        }
         // `toggle` may already show Connecting; only a start in progress or a live call stops this one.
-        guard !starting && phase != .live else { return }
-        starting = true
-        defer { starting = false }
+        guard startingGeneration == nil && phase != .live else { return }
+        let current: Int
+        if let expectedGeneration {
+            current = expectedGeneration
+        } else {
+            generation += 1
+            current = generation
+        }
+        startingGeneration = current
+        defer { if startingGeneration == current { startingGeneration = nil } }
         let targetCompanionID = companionID ?? companion.active?.id
         activeCompanionID = targetCompanionID
         statusHostID = companion.browse.hostID
@@ -163,28 +183,26 @@ final class LiveVoice {
         lastSaved = Date()
         audioRunning = false
         sessionReady = false
-        generation += 1
-        let current = generation
         releaseAudio()
         // The session activates on the audio queue while permission is checked and the host mints
         // the provider token; teardown hands it back on every path.
         audioToken = audioSession.begin()
         guard await requestRecordPermission() else {
-            if current == generation { fail("Allow Microphone access for verde in Settings to talk live.") }
+            if current == generation && !Task.isCancelled { fail("Allow Microphone access for verde in Settings to talk live.") }
             return
         }
-        guard current == generation else { return }
+        guard current == generation, !Task.isCancelled else { return }
         do {
             let session = try await LiveVoiceClient(browse: companion.browse).createSession(companionID: targetCompanionID ?? companion.active?.id)
-            guard current == generation else { return }
+            guard current == generation, !Task.isCancelled else { return }
             statusTarget = session.companion
             try connect(session, generation: current)
         } catch LiveVoiceError.failed(let code) {
-            if current == generation {
+            if current == generation && !Task.isCancelled {
                 fail(code == "audio" ? "Couldn't start the microphone." : liveVoiceMessage(code), needsSetup: liveVoiceNeedsSetup(code))
             }
         } catch {
-            if current == generation { fail(liveVoiceMessage(nil)) }
+            if current == generation && !Task.isCancelled { fail(liveVoiceMessage(nil)) }
         }
     }
 
@@ -253,6 +271,8 @@ final class LiveVoice {
         latestRequestID = nil
         supersededRequests.removeAll()
         generation += 1
+        startTask?.cancel(); startTask = nil
+        startingGeneration = nil
         receiver?.cancel(); receiver = nil
         watchdog?.cancel(); watchdog = nil
         watchers.forEach { $0.cancel() }; watchers = []

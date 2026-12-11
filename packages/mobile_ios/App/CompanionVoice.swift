@@ -43,6 +43,8 @@ final class CompanionVoice {
     private let engine = AVAudioEngine()
     /// The input tap is installed (the engine reached its microphone input).
     @ObservationIgnored private var tapped = false
+    /// The engine graph was touched (inputNode accessed) and must be reset on stop.
+    @ObservationIgnored private var engineTouched = false
     @ObservationIgnored private var request: SFSpeechAudioBufferRecognitionRequest?
     @ObservationIgnored private var task: SFSpeechRecognitionTask?
     @ObservationIgnored private var finalText: String?
@@ -100,6 +102,7 @@ final class CompanionVoice {
             // Touching `inputNode` without an input route aborts the app (the simulator has no
             // microphone), so check the session's route first (I3-2).
             guard microphoneAvailable() else { return fail("No microphone is available.") }
+            engineTouched = true
             let input = engine.inputNode
             let format = input.outputFormat(forBus: 0)
             guard format.sampleRate > 0, format.channelCount > 0 else { return fail("No microphone is available.") }
@@ -164,6 +167,7 @@ final class CompanionVoice {
         // Only an engine that got as far as its input has a tap; touching `inputNode` again
         // without a microphone would abort (I3-2).
         if tapped { engine.inputNode.removeTap(onBus: 0); tapped = false }
+        if engineTouched { engine.reset(); engineTouched = false }
     }
 
     private func reset() {
@@ -228,10 +232,15 @@ final class CompanionVoice {
         let audio = AVAudioSession.sharedInstance()
         if recording {
             try audio.setCategory(.playAndRecord, mode: .default, options: [.duckOthers, .defaultToSpeaker])
-        } else if audio.category != .playAndRecord {
+        } else {
             try audio.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
         }
-        try audio.setActive(true)
+        do {
+            try audio.setActive(true)
+        } catch {
+            if recording { try? audio.setCategory(.ambient, mode: .default, options: []) }
+            throw error
+        }
         audioActive = true
     }
 
@@ -240,7 +249,9 @@ final class CompanionVoice {
         audioActive = false
         // Live voice is taking the session over and deactivates it off the main thread when it ends.
         guard !suspended else { return }
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        let audio = AVAudioSession.sharedInstance()
+        try? audio.setCategory(.ambient, mode: .default, options: [])
+        try? audio.setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     // MARK: Speaking
