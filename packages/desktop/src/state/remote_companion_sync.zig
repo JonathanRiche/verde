@@ -16,6 +16,10 @@ const runtime_service_mod = @import("../runtime/service.zig");
 const log = std.log.scoped(.remote_companion_sync);
 
 pub const REFRESH_INTERVAL_MS: i64 = 10_000;
+/// Re-read cadence for the remote companion transcript on screen. The host
+/// streams nothing to this client, so new turns (from mobile, routines, crew
+/// notifications, or this desktop) appear by re-reading its newest page.
+pub const ACTIVE_CHAT_REFRESH_MS: i64 = 3_000;
 pub const BUSY_RETRY_MS: i64 = 350;
 pub const MAX_REMOTE_PROFILES: usize = roster_mod.MAX_REMOTE_HOSTS;
 pub const MAX_ISOLATED_DRAFTS: usize = roster_mod.MAX_UNIFIED_COMPANIONS;
@@ -111,6 +115,9 @@ pub const RemoteMessage = struct {
     role: roster_mod.Text(16) = .{},
     author: roster_mod.Text(roster_mod.NAME_CAPACITY) = .{},
     body: roster_mod.Text(1024) = .{},
+    tool_call_id: roster_mod.Text(96) = .{},
+    tool_call_kind: roster_mod.Text(32) = .{},
+    tool_call_status: roster_mod.Text(32) = .{},
 };
 
 pub const MAX_REMOTE_MESSAGES: usize = 64;
@@ -223,6 +230,9 @@ trackers: [MAX_REMOTE_PROFILES]ProfileTracker = @as([MAX_REMOTE_PROFILES]Profile
 tracker_count: usize = 0,
 drafts: DraftStore = .{},
 active_remote_chat: RemoteChatView = .{},
+/// Bumped whenever `active_remote_chat` changes, so the panel rebuilds its
+/// frame only when the remote transcript or its status actually moved.
+active_chat_revision: u64 = 0,
 create_catalog: RemoteCreateCatalog = .{},
 create_job: RemoteCreateJob = .{},
 
@@ -307,7 +317,10 @@ pub fn poll(
     }
 
     // 2. Collect active remote companion chat reads/sends/mutations and create catalog/create RPCs.
-    if (self.pollActiveRemoteChat(allocator, service, now_ms)) changed = true;
+    if (self.pollActiveRemoteChat(allocator, service, now_ms)) {
+        self.active_chat_revision +%= 1;
+        changed = true;
+    }
     if (self.pollRemoteCreateCatalog(allocator, service)) changed = true;
     if (self.pollRemoteCreateJob(allocator, service, roster)) changed = true;
 
@@ -324,6 +337,7 @@ pub fn poll(
                 self.active_remote_chat.error_message.set("Access to this device was revoked. Re-pair to continue.");
                 self.active_remote_chat.loading = false;
                 self.active_remote_chat.sending = false;
+                self.active_chat_revision +%= 1;
                 changed = true;
             }
             continue;
@@ -403,24 +417,49 @@ pub fn openRemoteCompanion(
     if (!self.active_remote_chat.matches(host_id, entry.id.slice())) {
         self.active_remote_chat.resetFor(host_id, entry.id.slice(), entry.home_workspace_id.slice(), entry.thread_id.slice());
     }
+    self.active_chat_revision +%= 1;
     if (!entry.host_online) {
         self.active_remote_chat.loading = false;
         self.active_remote_chat.error_message.set("This companion's home device is offline.");
         return true;
     }
     self.active_remote_chat.error_message.set("");
-    if (self.active_remote_chat.in_flight_read == null and !entry.thread_id.isEmpty()) {
-        const ws = if (entry.home_workspace_id.isEmpty()) roster_mod.HOME_WORKSPACE_ID else entry.home_workspace_id.slice();
-        if (service.beginRpc(host_id, "chat.message.list", .{
-            .workspace_id = ws,
-            .local_thread_id = entry.thread_id.slice(),
-            .limit = @as(u32, 64),
-        })) |ticket| {
-            self.active_remote_chat.in_flight_read = ticket;
-            self.active_remote_chat.last_read_ms = now_ms;
-            self.active_remote_chat.loading = true;
-        } else |_| {}
-    }
+    if (self.beginActiveRead(service, now_ms)) self.active_remote_chat.loading = self.active_remote_chat.message_count == 0;
+    return true;
+}
+
+/// Re-reads the open remote companion's newest transcript page on the
+/// `ACTIVE_CHAT_REFRESH_MS` cadence (immediately after a send settles), so
+/// turns the host commits keep appearing without reopening the companion.
+/// The caller passes the companion on screen; a different one is ignored.
+pub fn refreshActiveRemoteChat(
+    self: *Self,
+    service: *runtime_service_mod,
+    entry: *const roster_mod.Companion,
+    now_ms: i64,
+) bool {
+    if (!entry.is_remote or !entry.host_online) return false;
+    if (!self.active_remote_chat.matches(entry.profile_id.slice(), entry.id.slice())) return false;
+    if (!activeReadDue(&self.active_remote_chat, now_ms)) return false;
+    return self.beginActiveRead(service, now_ms);
+}
+
+fn activeReadDue(chat: *const RemoteChatView, now_ms: i64) bool {
+    if (chat.in_flight_read != null or chat.in_flight_send != null) return false;
+    return chat.last_read_ms == 0 or now_ms - chat.last_read_ms >= ACTIVE_CHAT_REFRESH_MS;
+}
+
+fn beginActiveRead(self: *Self, service: *runtime_service_mod, now_ms: i64) bool {
+    const chat = &self.active_remote_chat;
+    if (chat.in_flight_read != null or chat.thread_id.isEmpty() or chat.host_id.isEmpty()) return false;
+    const ws = if (chat.workspace_id.isEmpty()) roster_mod.HOME_WORKSPACE_ID else chat.workspace_id.slice();
+    const ticket = service.beginRpc(chat.host_id.slice(), "chat.message.list", .{
+        .workspace_id = ws,
+        .local_thread_id = chat.thread_id.slice(),
+        .limit = @as(u32, MAX_REMOTE_MESSAGES),
+    }) catch return false;
+    chat.in_flight_read = ticket;
+    chat.last_read_ms = now_ms;
     return true;
 }
 
@@ -435,6 +474,7 @@ pub fn sendRemotePrompt(
     if (!entry.is_remote or prompt.len == 0) return false;
     if (!entry.host_online) {
         self.active_remote_chat.error_message.set("Cannot send: this companion's home device is offline.");
+        self.active_chat_revision +%= 1;
         return false;
     }
     const host_id = entry.profile_id.slice();
@@ -446,11 +486,13 @@ pub fn sendRemotePrompt(
         .prompt = prompt,
     }) catch {
         self.active_remote_chat.error_message.set("Could not reach the companion's home device.");
+        self.active_chat_revision +%= 1;
         return false;
     };
     self.active_remote_chat.in_flight_send = ticket;
     self.active_remote_chat.sending = true;
     self.active_remote_chat.error_message.set("");
+    self.active_chat_revision +%= 1;
     self.drafts.save(entry.hostIdSlice(), entry.id.slice(), "");
     return true;
 }
@@ -786,6 +828,9 @@ fn applyRemoteMessages(self: *Self, val: std.json.Value) void {
         if (out.body.isEmpty()) {
             if (item.object.get("body")) |b| if (b == .string) out.body.set(b.string);
         }
+        if (item.object.get("tool_call_id")) |v| if (v == .string) out.tool_call_id.set(v.string);
+        if (item.object.get("tool_call_kind")) |v| if (v == .string) out.tool_call_kind.set(v.string);
+        if (item.object.get("tool_call_status")) |v| if (v == .string) out.tool_call_status.set(v.string);
         self.active_remote_chat.messages[self.active_remote_chat.message_count] = out;
         self.active_remote_chat.message_count += 1;
     }
@@ -824,6 +869,22 @@ fn removeTrackerAt(self: *Self, idx: usize) bool {
     self.tracker_count -= 1;
     self.trackers[self.tracker_count] = .{};
     return true;
+}
+
+test "the open remote companion transcript re-reads on its cadence and right after a send" {
+    var chat: RemoteChatView = .{};
+    chat.resetFor("prof-lightning", "cmp_j", "verde-companions", "th-lightning");
+    // Never read yet (or a send just settled): read now.
+    try std.testing.expect(activeReadDue(&chat, 1_000));
+    chat.last_read_ms = 1_000;
+    try std.testing.expect(!activeReadDue(&chat, 1_000 + ACTIVE_CHAT_REFRESH_MS - 1));
+    try std.testing.expect(activeReadDue(&chat, 1_000 + ACTIVE_CHAT_REFRESH_MS));
+    // Never stacks a read on an in-flight read or send.
+    chat.in_flight_send = .{ .id = 1 };
+    try std.testing.expect(!activeReadDue(&chat, 1_000 + ACTIVE_CHAT_REFRESH_MS));
+    chat.in_flight_send = null;
+    chat.in_flight_read = .{ .id = 2 };
+    try std.testing.expect(!activeReadDue(&chat, 1_000 + ACTIVE_CHAT_REFRESH_MS));
 }
 
 test "isolated draft store separates identically named companions across hosts and purges revoked hosts" {

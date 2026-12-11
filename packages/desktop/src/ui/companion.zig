@@ -1096,6 +1096,16 @@ fn tabBadgeWidth(state: *runtime.AppState, tab: controller.FullTab, s: f32) f32 
     return @max(text_measure.textWidth(.ui_bold, 10.5 * s, badge) + 10.0 * s, 17.0 * s) + 6.0 * s;
 }
 
+/// Needs-you items a remote active companion's host reports, which this
+/// client cannot list (its cards are read from the local daemon only).
+pub const RemoteNeedsYou = struct { count: usize, host: []const u8 };
+
+pub fn remoteNeedsYouElsewhere(state: *const runtime.AppState) ?RemoteNeedsYou {
+    const active = state.companion_roster.activeConst() orelse return null;
+    if (!active.is_remote or active.needs_you == 0) return null;
+    return .{ .count = active.needs_you, .host = active.hostLabelSlice() };
+}
+
 /// Needs-you cards for the active companion: its own count plus chats anywhere.
 pub fn fullNeedsYouCount(state: *runtime.AppState) usize {
     const own: usize = if (state.companion_roster.activeConst()) |active| active.needs_you else 0;
@@ -4549,7 +4559,16 @@ fn renderRightPanel(state: *runtime.AppState, geometry: Geometry) void {
             }
             if (layout.approval.w > 0.0) renderApprovalCard(state, layout.approval, layout.deny, layout.approve);
             for (layout.rows[0..layout.row_count], layout.row_ref[0..layout.row_count]) |rect, ref| renderInboxRow(state, rect, &companion.inbox[ref]);
-            if (layout.card_count == 0 and layout.row_count == 0 and layout.approval.w <= 0.0) renderTabEmpty(state, body, "All clear", framePrint(state, "Nothing needs you right now. Approvals, workspace requests and routine proposals from {s} land here.", .{name}));
+            if (layout.card_count == 0 and layout.row_count == 0 and layout.approval.w <= 0.0) {
+                if (remoteNeedsYouElsewhere(state)) |remote| {
+                    // A remote companion's cards live on its host; this client
+                    // has none to list, so say where they wait instead of
+                    // contradicting the badge with "All clear".
+                    renderTabEmpty(state, body, framePrint(state, "{d} waiting on {s}", .{ remote.count, remote.host }), framePrint(state, "{s} lives on {s}. Answer its requests in Verde on {s} or on your phone.", .{ name, remote.host, remote.host }));
+                } else {
+                    renderTabEmpty(state, body, "All clear", framePrint(state, "Nothing needs you right now. Approvals, workspace requests and routine proposals from {s} land here.", .{name}));
+                }
+            }
         },
         .crew => {
             for (layout.rows[0..layout.row_count], layout.row_ref[0..layout.row_count], layout.caption_before[0..layout.row_count]) |rect, ref, caption| {
@@ -7494,6 +7513,7 @@ fn testState(allocator: std.mem.Allocator, state: *runtime.AppState) !void {
     state.companion_sync = .{};
     state.runtime_service = null;
     state.remote_companion_sync = .{};
+    state.companion_remote_frame_revision = 0;
     state.companion_restore_chat_focus = false;
     state.companion_controller.identity.name.set("Juniper");
     state.companion_controller.identity.brain.set("Claude · Opus");
@@ -8944,6 +8964,92 @@ test "with zero companions Create opens once per panel open and Cancel collapses
     registerHits(&state, computeGeometry(&state, 1360.0, 860.0));
     try std.testing.expect(!handleMouseButton(&state, 5.0, 5.0, 1, true, 1));
     try std.testing.expectEqual(controller.Menu.none, state.companion_controller.menu);
+}
+
+test "a remote companion shows its host transcript and names where its needs wait" {
+    // Live regression (Richetech desktop, companions hosted on Lightning):
+    // the host transcript was fetched but never projected, so selecting
+    // Juniper showed the first-run "Hi, I'm Juniper." welcome, and the
+    // Needs-you tab said "All clear" under a badge counting the host's cards.
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+    const roster = &state.companion_roster;
+    roster.loaded = true;
+    roster.count = 1;
+    roster.active_index = 0;
+    const entry = &roster.entries[0];
+    entry.* = .{ .is_remote = true, .host_online = true, .needs_you = 1 };
+    entry.id.set("cmp_j");
+    entry.name.set("Juniper");
+    entry.profile_id.set("prof-lightning");
+    entry.host_id.set("prof-lightning");
+    entry.host_label.set("Lightning");
+    entry.thread_id.set("th-lightning");
+    entry.home_workspace_id.set("verde-companions");
+
+    // The host ids never resolve to (or erase) a local thread.
+    try std.testing.expect(state.activeCompanionThreadLocation() == null);
+    try std.testing.expectEqualStrings("verde-companions", entry.home_workspace_id.slice());
+
+    // Opened, page still loading: a status row, never the welcome.
+    const sync = &state.remote_companion_sync;
+    sync.active_remote_chat.resetFor("prof-lightning", "cmp_j", "verde-companions", "th-lightning");
+    sync.active_chat_revision +%= 1;
+    state.syncRemoteCompanionFrame(entry);
+    openTestPanel(&state, 1360.0, 860.0);
+    state.companion_controller.expanded = true;
+    state.companion_controller.full_tab = .needs_you;
+    render(&state, 1360.0, 860.0);
+    try std.testing.expect(!batchHasText(&state.palette_overlay_batch, "Hi, I'm Juniper."));
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Loading this conversation from Lightning"));
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "1 waiting on Lightning"));
+    try std.testing.expect(!batchHasText(&state.palette_overlay_batch, "All clear"));
+
+    // The host's newest page arrives (mobile prompt, reply, tool row).
+    const chat = &sync.active_remote_chat;
+    chat.loading = false;
+    const rows = [_][3][]const u8{
+        .{ "user", "You", "How do I get the reviewer password?" },
+        .{ "assistant", "Codex", "Run the reviewer command on Lightning." },
+        .{ "system", "MCP tool", "Input: verde.list_hosts" },
+    };
+    for (rows, 0..) |row, index| {
+        chat.messages[index] = .{};
+        chat.messages[index].role.set(row[0]);
+        chat.messages[index].author.set(row[1]);
+        chat.messages[index].body.set(row[2]);
+    }
+    chat.messages[2].tool_call_id.set("call-1");
+    chat.messages[2].tool_call_kind.set("mcp");
+    chat.messages[2].tool_call_status.set("completed");
+    chat.message_count = rows.len;
+    sync.active_chat_revision +%= 1;
+    state.syncRemoteCompanionFrame(entry);
+    const frame = &state.companion_controller.presentation;
+    try std.testing.expectEqualStrings("prof-lightning", frame.workspace_id.slice());
+    try std.testing.expectEqualStrings("Run the reviewer command on Lightning.", frame.answer.slice());
+    try std.testing.expectEqualStrings("How do I get the reviewer password?", frame.objective.slice());
+    try std.testing.expect(frame.activity_count >= 2);
+    state.companion_controller.full_tab = .crew;
+    state.palette_overlay_batch.clear();
+    render(&state, 1360.0, 860.0);
+    try std.testing.expect(!batchHasText(&state.palette_overlay_batch, "Hi, I'm Juniper."));
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Run the reviewer command on Lightning."));
+
+    // Unchanged host page: the frame is not rebuilt (scroll/selection kept).
+    state.companion_controller.conversation_scroll_y = 12.0;
+    state.syncRemoteCompanionFrame(entry);
+    try std.testing.expectEqual(@as(f32, 12.0), state.companion_controller.conversation_scroll_y);
+
+    // Host reports nothing waiting: "All clear" is true again.
+    entry.needs_you = 0;
+    state.companion_controller.full_tab = .needs_you;
+    state.palette_overlay_batch.clear();
+    render(&state, 1360.0, 860.0);
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "All clear"));
 }
 
 test "full view needs-you cards carry their actions and activity and memory render" {

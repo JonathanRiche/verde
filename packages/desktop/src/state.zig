@@ -5194,6 +5194,9 @@ pub const AppState = struct {
     /// so the panel hydrates it once instead of every frame.
     companion_hydration_thread: companion_controller.ExactText = .{},
     companion_hydration_offset: usize = 0,
+    /// `remote_companion_sync.active_chat_revision` the panel frame last
+    /// projected, so a remote companion rebuilds only when its host moved.
+    companion_remote_frame_revision: u64 = 0,
     /// The chat composer had focus when the Companion opened; restore it on close.
     companion_restore_chat_focus: bool = false,
     /// Daemon-linked child chats shown in the parent pane drawer.
@@ -13544,53 +13547,129 @@ pub const AppState = struct {
 
     fn projectCompanionTranscript(frame: *companion_controller.Frame, thread: *const ChatThread) void {
         for (thread.messages.items, 0..) |message, index| {
-            const sequence: i64 = @intCast(index);
-            // Saved Live voice lines read like typed turns but keep their
-            // "(voice)" author for the label, and never become the objective.
-            const voice = live_voice_controller_mod.isVoiceAuthor(message.author);
-            // A mid-turn steer reads as the user's own turn ("You · steering").
-            const steer = message.role == .system and std.mem.eql(u8, message.author, COMPANION_STEER_AUTHOR);
-            // The Objective mirrors the user's most recent meaningful
-            // instruction, not the first prompt of the thread.
-            if (message.role == .user and !voice) {
-                const trimmed = std.mem.trim(u8, message.body, " \t\r\n");
-                if (trimmed.len > 0) {
-                    frame.objective.set(trimmed);
-                    // A meaningful user prompt starts a new turn, so the prior
-                    // assistant answer must not present as this turn's result.
-                    frame.answer.set("");
-                    // The newer objective also supersedes older failure
-                    // posture: failed operations stay as red evidence, but
-                    // they no longer poison the global chip/header state.
-                    // Current-turn failures re-assert during sync.
-                    frame.has_failure = false;
-                }
+            projectCompanionRow(frame, .{
+                .role = message.role,
+                .author = message.author,
+                .body = message.body,
+                .tool_call_id = message.tool_call_id,
+                .tool_call_kind = message.tool_call_kind,
+                .tool_call_status = message.tool_call_status,
+            }, @intCast(index));
+        }
+    }
+
+    const CompanionRow = struct {
+        role: @FieldType(ChatMessage, "role"),
+        author: []const u8,
+        body: []const u8,
+        tool_call_id: ?[]const u8 = null,
+        tool_call_kind: ?provider_types.ToolCallKind = null,
+        tool_call_status: ?provider_types.ToolCallStatus = null,
+    };
+
+    /// One durable transcript row into the panel frame. Shared by the local
+    /// companion thread and a remote companion's host transcript so both
+    /// present (objective, answer, tool rows, steers) identically.
+    fn projectCompanionRow(frame: *companion_controller.Frame, message: CompanionRow, sequence: i64) void {
+        // Saved Live voice lines read like typed turns but keep their
+        // "(voice)" author for the label, and never become the objective.
+        const voice = live_voice_controller_mod.isVoiceAuthor(message.author);
+        // A mid-turn steer reads as the user's own turn ("You · steering").
+        const steer = message.role == .system and std.mem.eql(u8, message.author, COMPANION_STEER_AUTHOR);
+        // The Objective mirrors the user's most recent meaningful
+        // instruction, not the first prompt of the thread.
+        if (message.role == .user and !voice) {
+            const trimmed = std.mem.trim(u8, message.body, " \t\r\n");
+            if (trimmed.len > 0) {
+                frame.objective.set(trimmed);
+                // A meaningful user prompt starts a new turn, so the prior
+                // assistant answer must not present as this turn's result.
+                frame.answer.set("");
+                // The newer objective also supersedes older failure
+                // posture: failed operations stay as red evidence, but
+                // they no longer poison the global chip/header state.
+                // Current-turn failures re-assert during sync.
+                frame.has_failure = false;
             }
-            if (message.role == .assistant and !voice) {
-                const trimmed = std.mem.trim(u8, message.body, " \t\r\n");
-                if (trimmed.len > 0) frame.answer.set(trimmed);
-            }
-            frame.latest_body.set(message.body);
-            if (message.role == .system and
-                (std.mem.eql(u8, message.author, "Send failed") or std.mem.eql(u8, message.author, "Command failed")))
-            {
-                frame.has_failure = true;
-            }
-            if (message.tool_call_id) |call_id| {
-                appendCompanionTool(frame, call_id, message.author, message.body, message.tool_call_kind, message.tool_call_status, sequence, null);
-                continue;
-            }
-            const kind: companion_controller.ActivityKind = if (steer) .user else switch (message.role) {
-                .user => .user,
-                .assistant => .assistant,
-                .system => .system,
-            };
-            const author = if (voice or steer) message.author else switch (message.role) {
-                .user => "You",
-                .assistant => "Sprout",
-                .system => message.author,
-            };
-            appendCompanionActivity(frame, "", author, message.body, kind, sequence);
+        }
+        if (message.role == .assistant and !voice) {
+            const trimmed = std.mem.trim(u8, message.body, " \t\r\n");
+            if (trimmed.len > 0) frame.answer.set(trimmed);
+        }
+        frame.latest_body.set(message.body);
+        if (message.role == .system and
+            (std.mem.eql(u8, message.author, "Send failed") or std.mem.eql(u8, message.author, "Command failed")))
+        {
+            frame.has_failure = true;
+        }
+        if (message.tool_call_id) |call_id| {
+            appendCompanionTool(frame, call_id, message.author, message.body, message.tool_call_kind, message.tool_call_status, sequence, null);
+            return;
+        }
+        const kind: companion_controller.ActivityKind = if (steer) .user else switch (message.role) {
+            .user => .user,
+            .assistant => .assistant,
+            .system => .system,
+        };
+        const author = if (voice or steer) message.author else switch (message.role) {
+            .user => "You",
+            .assistant => "Sprout",
+            .system => message.author,
+        };
+        appendCompanionActivity(frame, "", author, message.body, kind, sequence);
+    }
+
+    /// The panel frame for a companion that lives on another Verde host: its
+    /// newest transcript page as read from that host (`chat.message.list`).
+    /// The owner is keyed by the host profile, never a local workspace, so
+    /// local approval/hit actions can never target a same-id local thread.
+    pub fn syncRemoteCompanionFrame(self: *AppState, entry: *const companion_roster_mod.Companion) void {
+        const sync = &self.remote_companion_sync;
+        const chat = &sync.active_remote_chat;
+        if (!chat.matches(entry.profile_id.slice(), entry.id.slice())) {
+            // Not opened yet (selected from the dock/cycle): start the read.
+            if (self.runtime_service) |service| _ = sync.openRemoteCompanion(service, entry, unixTimestampMs());
+            if (!chat.matches(entry.profile_id.slice(), entry.id.slice())) return self.resetCompanionNoThreadPresentation();
+        }
+        const owner_matches = std.mem.eql(u8, self.companion_controller.presentation.workspace_id.slice(), chat.host_id.slice()) and
+            std.mem.eql(u8, self.companion_controller.presentation.thread_id.slice(), chat.thread_id.slice());
+        if (owner_matches and self.companion_remote_frame_revision == sync.active_chat_revision) return;
+        self.companion_remote_frame_revision = sync.active_chat_revision;
+        var frame: companion_controller.Frame = .{ .has_thread = true };
+        _ = frame.setOwner(chat.host_id.slice(), chat.thread_id.slice());
+        projectRemoteCompanionTranscript(&frame, chat, entry.hostLabelSlice());
+        frame.working = chat.sending;
+        if (!owner_matches) self.companion_controller.clearHits();
+        self.companion_controller.setFrame(frame);
+    }
+
+    fn projectRemoteCompanionTranscript(
+        frame: *companion_controller.Frame,
+        chat: *const remote_companion_sync_mod.RemoteChatView,
+        host_label: []const u8,
+    ) void {
+        for (chat.messages[0..chat.message_count], 0..) |*message, index| {
+            const role = std.meta.stringToEnum(@FieldType(ChatMessage, "role"), message.role.slice()) orelse .system;
+            projectCompanionRow(frame, .{
+                .role = role,
+                .author = message.author.slice(),
+                .body = message.body.slice(),
+                .tool_call_id = if (message.tool_call_id.isEmpty()) null else message.tool_call_id.slice(),
+                .tool_call_kind = std.meta.stringToEnum(provider_types.ToolCallKind, message.tool_call_kind.slice()),
+                .tool_call_status = std.meta.stringToEnum(provider_types.ToolCallStatus, message.tool_call_status.slice()),
+            }, @intCast(index));
+        }
+        // An empty remote page is a loading or unreachable host, not a new
+        // companion: never fall through to the first-run welcome.
+        if (frame.activity_count == 0) {
+            var status_buf: [160]u8 = undefined;
+            const status: []const u8 = if (!chat.error_message.isEmpty())
+                chat.error_message.slice()
+            else if (chat.loading or chat.in_flight_read != null)
+                std.fmt.bufPrint(&status_buf, "Loading this conversation from {s}…", .{host_label}) catch "Loading…"
+            else
+                std.fmt.bufPrint(&status_buf, "No messages on {s} yet.", .{host_label}) catch "No messages yet.";
+            appendCompanionActivity(frame, "", host_label, status, .system, 0);
         }
     }
 
@@ -13888,6 +13967,11 @@ pub const AppState = struct {
         }
         self.companion_sync.pump(self.storage.pref_path, roster.loaded, unixTimestampMs());
         if (self.runtime_service) |service| {
+            if (self.companion_controller.visibility == .sidecar_open or self.companionMainViewActive()) {
+                if (self.companion_roster.activeConst()) |entry| {
+                    _ = self.remote_companion_sync.refreshActiveRemoteChat(service, entry, unixTimestampMs());
+                }
+            }
             if (self.remote_companion_sync.poll(self.allocator, service, &self.companion_roster, unixTimestampMs())) {
                 if (self.remote_companion_sync.takeCreateOutcome()) |outcome| {
                     self.companion_controller.sheet.submitting = false;
@@ -14202,6 +14286,10 @@ pub const AppState = struct {
 
     pub fn activeCompanionThreadLocation(self: *AppState) ?CompanionThreadLocation {
         const companion = self.companion_roster.active() orelse return null;
+        // A remote companion's ids name its host's workspace and thread; a
+        // local lookup could match an unrelated thread, and the miss below
+        // would erase the host workspace its transcript reads need.
+        if (companion.is_remote) return null;
         if (companion.thread_id.isEmpty() or companion.home_workspace_id.isEmpty()) return null;
         const resolved = self.projectThreadIndexByLocalId(companion.home_workspace_id.slice(), companion.thread_id.slice()) orelse {
             // The thread moved or the workspace went away: search again.
@@ -14336,6 +14424,7 @@ pub const AppState = struct {
         self.syncCompanionIdentity();
         self.syncCompanionCrew();
         self.syncCompanionInbox();
+        if (self.companion_roster.activeConst()) |entry| if (entry.is_remote) return self.syncRemoteCompanionFrame(entry);
         const location = self.activeCompanionThreadLocation() orelse return self.resetCompanionNoThreadPresentation();
         const project = &self.project_controller.projects.items[location.project_index];
         self.syncCompanionFrameForThread(project, &project.threads.items[location.thread_index]);
