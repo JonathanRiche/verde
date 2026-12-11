@@ -203,10 +203,16 @@ pub fn settleHeldTasks(conn: zqlite.Conn, allocator: std.mem.Allocator, workspac
         while (rows.next()) |row| try ids.append(allocator, try allocator.dupe(u8, row.text(0)));
         if (rows.err) |err| return err;
     }
+    if (ids.items.len == 0) return 0;
+    // Never expose the original interim turn to recovery without its hold
+    // before the wrap-up and its delivery are durable.
+    try conn.execNoArgs("savepoint settle_held_tasks");
+    errdefer conn.execNoArgs("rollback to settle_held_tasks; release settle_held_tasks") catch {};
     for (ids.items) |id| {
         try conn.exec("delete from chat_task_holds where task_id=?", .{id});
         try updateTask(conn, id, status, summary, null, result, now);
     }
+    try conn.execNoArgs("release settle_held_tasks");
     return ids.items.len;
 }
 
@@ -391,13 +397,43 @@ pub fn writeTask(conn: zqlite.Conn, allocator: std.mem.Allocator, s: *std.json.S
     return @intCast(row.int(2));
 }
 
+/// A committed wrap-up must never leave its hold behind, even if the
+/// process dies immediately after the transcript transaction commits.
+pub const TurnOutcome = struct {
+    delegated: bool,
+    status: []const u8,
+    summary: []const u8,
+    stopped_by_user: bool,
+
+    pub fn publish(self: TurnOutcome, conn: zqlite.Conn, allocator: std.mem.Allocator, turn: []const u8, workspace: []const u8, thread: []const u8, now: i64) !void {
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        const working = try activeChildCount(conn, workspace, thread, null) != 0;
+        const completed = std.mem.eql(u8, self.status, "completed");
+        const result = try std.json.Stringify.valueAlloc(arena, .{ .content = .{.{ .type = "text", .text = self.summary }}, .isError = !completed }, .{});
+        if (self.delegated) {
+            if (working and completed) {
+                try holdTask(conn, turn, self.summary, result, now);
+            } else try updateTask(conn, turn, self.status, self.summary, null, result, now);
+        }
+        if (!working or std.mem.eql(u8, self.status, "blocked") or self.stopped_by_user) {
+            _ = try settleHeldTasks(conn, arena, workspace, thread, self.status, self.summary, result, now);
+        }
+        try conn.exec("update chat_deliveries set delivered=1 where delivered=2 and parent_turn_id=?", .{turn});
+        try conn.exec("update remote_deliveries set delivered=1 where delivered=2 and parent_turn_id=?", .{turn});
+    }
+};
+
 /// Reconcile the small crash window between transcript commit and task
-/// publication, recovering the final assistant result from the durable turn.
+/// publication. A running turn survived the sweep and will publish its own
+/// result. A held task's original turn is always interim, even when its last
+/// child notification has been consumed or lost. Only the wrap-up settles it.
 pub fn recoverTasks(conn: zqlite.Conn, allocator: std.mem.Allocator, now: i64) !void {
     var arena_state: std.heap.ArenaAllocator = .init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const Pending = struct { id: []const u8, status: []const u8, summary: []const u8 };
+    const Pending = struct { id: []const u8, status: []const u8, summary: []const u8, hold: bool };
     var pending: std.ArrayList(Pending) = .empty;
     {
         var rows = try conn.rows(
@@ -407,23 +443,105 @@ pub fn recoverTasks(conn: zqlite.Conn, allocator: std.mem.Allocator, now: i64) !
             \\ (select m.body from messages m join threads h on h.id=m.thread_id join workspaces w on w.id=h.workspace_id
             \\ where w.workspace_id=k.workspace_id and h.local_thread_id=k.local_thread_id and m.role=1
             \\ and substr(m.message_id,1,length('turn:'||k.task_id||':msg:'))='turn:'||k.task_id||':msg:' order by m.sort_index desc limit 1),
-            \\ t.error_message,'Daemon restarted before the task completed') end
+            \\ t.error_message,'Daemon restarted before the task completed') end,
+            \\ k.workspace_id,k.local_thread_id
             \\from chat_tasks k left join chat_turns t on t.turn_id=k.task_id
-            \\where k.status in ('running','waiting_approval') or (k.status='blocked' and k.result_json is null)
+            \\where (k.status in ('running','waiting_approval') or (k.status='blocked' and k.result_json is null))
+            \\and t.status is not 'running'
+            \\and not exists(select 1 from agent_prompt_queue q where q.turn_id=k.task_id)
+            \\and not exists(select 1 from chat_task_holds h where h.task_id=k.task_id)
         , .{});
         defer rows.deinit();
-        while (rows.next()) |row| try pending.append(arena, .{ .id = try arena.dupe(u8, row.text(0)), .status = try arena.dupe(u8, row.text(1)), .summary = try arena.dupe(u8, row.text(2)) });
+        // Decide holds before publishing any recovered child outcomes so
+        // the order of this scan cannot change which parents were waiting.
+        while (rows.next()) |row| try pending.append(arena, .{
+            .id = try arena.dupe(u8, row.text(0)),
+            .status = try arena.dupe(u8, row.text(1)),
+            .summary = try arena.dupe(u8, row.text(2)),
+            .hold = std.mem.eql(u8, row.text(1), "completed") and try activeChildCount(conn, row.text(3), row.text(4), null) != 0,
+        });
         if (rows.err) |err| return err;
     }
+    if (pending.items.len == 0) return;
+    // A second crash must not settle a child without persisting its
+    // parent's recovered hold (or suppressing an interruption notice).
+    try conn.execNoArgs("savepoint recover_chat_tasks");
+    errdefer conn.execNoArgs("rollback to recover_chat_tasks; release recover_chat_tasks") catch {};
     for (pending.items) |item| {
         const result = try std.json.Stringify.valueAlloc(arena, .{ .content = .{.{ .type = "text", .text = item.summary }}, .isError = !std.mem.eql(u8, item.status, "completed") }, .{});
-        // A restart ends the crew run a held task waited on.
-        try conn.exec("delete from chat_task_holds where task_id=?", .{item.id});
+        if (item.hold) {
+            try holdTask(conn, item.id, item.summary, result, now);
+            continue;
+        }
         try updateTask(conn, item.id, item.status, item.summary, null, result, now);
         // Work cut short by the restart itself is not news for the parent;
         // waking it would start a turn nobody asked for.
         if (std.mem.eql(u8, item.status, "interrupted")) try conn.exec("update chat_deliveries set delivered=1 where task_id=? and delivered=0", .{item.id});
     }
+    try conn.execNoArgs("release recover_chat_tasks");
+}
+
+test "recoverTasks retains restored turns and holds through the final child notification" {
+    const allocator = std.testing.allocator;
+    var conn = try zqlite.open(":memory:", zqlite.OpenFlags.Create | zqlite.OpenFlags.EXResCode);
+    defer conn.close();
+    try conn.execNoArgs(@import("../db/chat_links_schema.zig").SCHEMA_SQL);
+    try @import("agent_prompt_queue.zig").initialize(conn);
+    try initialize(conn);
+    try conn.execNoArgs(
+        \\create table chat_turns(turn_id text primary key,status text,error_message text);
+        \\create table workspaces(id integer,workspace_id text);
+        \\create table threads(id integer,workspace_id integer,local_thread_id text);
+        \\create table messages(thread_id integer,role integer,message_id text,sort_index integer,body text);
+        \\insert into workspaces values(1,'w');
+        \\insert into threads values(1,1,'orch');
+        \\insert into messages values(1,1,'turn:dispatch:msg:0',0,'Workers started');
+        \\insert into chat_links(link_id,workspace_id,parent_thread_id,local_thread_id)
+        \\values('up','w','parent','orch'),('down','w','orch','worker');
+        \\insert into chat_turns values('dispatch','completed',null),('job','running',null);
+    );
+    try createTask(conn, "dispatch", "w", "orch", "mcp", 1);
+    try createTask(conn, "job", "w", "worker", "mcp", 2);
+
+    // The transcript committed, but holdTask had not run yet.
+    try recoverTasks(conn, allocator, 3);
+    var job = (try conn.row("select status,revision,result_json from chat_tasks where task_id='job'", .{})).?;
+    try std.testing.expectEqualStrings("running", job.text(0));
+    try std.testing.expectEqual(@as(i64, 1), job.int(1));
+    try std.testing.expect(job.nullableText(2) == null);
+    job.deinit();
+    var held = (try conn.row("select summary from chat_tasks join chat_task_holds using(task_id) where task_id='dispatch'", .{})).?;
+    try std.testing.expectEqualStrings("Workers started", held.text(0));
+    held.deinit();
+
+    // Reproduce the same window with only an outbox entry left to process.
+    try conn.execNoArgs("delete from chat_task_holds; update chat_turns set status='completed' where turn_id='job'");
+    try updateTask(conn, "job", "completed", "Worker done", null, "{}", 4);
+    try recoverTasks(conn, allocator, 5);
+    try std.testing.expect(try postMilestone(conn, "dispatch", "Reviewing result", 6));
+    // No pending delivery remains to distinguish a lost notification from
+    // an accepted wrap-up. Neither makes the interim answer final.
+    try conn.execNoArgs("update chat_deliveries set delivered=1");
+    try recoverTasks(conn, allocator, 7);
+    var pending = (try conn.row("select status,summary,held_at_ms from chat_tasks join chat_task_holds using(task_id) where task_id='dispatch'", .{})).?;
+    try std.testing.expectEqualStrings("running", pending.text(0));
+    try std.testing.expectEqualStrings("Reviewing result", pending.text(1));
+    try std.testing.expectEqual(@as(i64, 5), pending.int(2));
+    pending.deinit();
+
+    // A failed publication must leave the hold intact for the next attempt.
+    try conn.execNoArgs(
+        \\create trigger reject_wrap_up before insert on chat_deliveries
+        \\begin select raise(abort, 'injected delivery failure'); end
+    );
+    try std.testing.expectError(error.ConstraintTrigger, settleHeldTasks(conn, allocator, "w", "orch", "completed", "Reviewed", "{}", 8));
+    try conn.execNoArgs("drop trigger reject_wrap_up");
+    try recoverTasks(conn, allocator, 8);
+    try std.testing.expectEqual(@as(usize, 1), try settleHeldTasks(conn, allocator, "w", "orch", "completed", "Reviewed", "{}", 8));
+    try recoverTasks(conn, allocator, 9);
+    var done = (try conn.row("select group_concat(summary) from chat_deliveries where link_id='up' and status='completed'", .{})).?;
+    defer done.deinit();
+    try std.testing.expectEqualStrings("Reviewed", done.text(0));
 }
 
 test "turns folded into one child run notify the parent once" {

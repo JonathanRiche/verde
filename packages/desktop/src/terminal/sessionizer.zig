@@ -1867,6 +1867,8 @@ const ChatTurn = struct {
     /// A human message was steered into this automatic turn (a child
     /// notification or agent prompt); its reply must stay visible.
     human_steered: bool = false,
+    /// Provider-only continuation. Keep the original prompt for attach and commit.
+    resume_prompt: ?[]u8 = null,
     /// Companion that provably sent this turn's prompt (contract R6); owned.
     user_sender: ?message_senders.Sender = null,
     /// The passage the user message replies to (`chat.reply_to.v1`); owned.
@@ -1918,6 +1920,8 @@ const ChatTurn = struct {
     /// Set only after commitTurn returns a WriteResult (including receipt replay).
     committed_store_revision: ?u64 = null,
     cancel_requested: bool = false,
+    /// Signal drain stops the provider but leaves the staged turn for replay.
+    suspend_requested: bool = false,
     /// Q5 cancel hint: suppress "Conversation interrupted" when a follow-up is pending.
     followup_pending: bool = false,
     /// Optional client-supplied user message id staged at acceptance (M4-P2/P3).
@@ -1982,6 +1986,7 @@ const ChatTurn = struct {
             worker_thread.join();
         }
         stopInFlightTitleWorker(self);
+        if (self.resume_prompt) |v| allocator.free(v);
         if (self.blocked_reason) |v| allocator.free(v);
         if (self.task_owner) |v| allocator.free(v);
         if (self.parent_thread_id) |v| allocator.free(v);
@@ -2581,9 +2586,7 @@ pub const Daemon = struct {
     /// Agent-sent prompts (MCP send_chat_message) that arrived while their
     /// thread already had a turn, in arrival order. Each starts as the next
     /// turn once the thread is idle (see dispatchQueuedAgentPrompts). Guarded
-    /// by lockDaemon. In memory only: after a daemon restart the durable task
-    /// created at admission reports `interrupted` (chat_links.recoverTasks),
-    /// while chat.turn.tail for the never-started turn id is not_found.
+    /// by lockDaemon. Restored from agent_prompt_queue before dispatch.
     queued_agent_prompts: std.ArrayList(QueuedAgentPrompt) = .empty,
     /// Staged chat attachments awaiting a claiming turn. Guarded by lockDaemon;
     /// per-record `busy` flags keep file I/O outside the lock.
@@ -2628,16 +2631,16 @@ pub const Daemon = struct {
     reported_identity: ReportedIdentity = .{},
     /// False after a successful prepareShutdown while the daemon drains out.
     accepting_mutations: bool = true,
-    /// Set only when prepareShutdown accepted a safe upgrade handoff.
+    /// Drain requested. Exit still waits for live workers to finish.
     shutdown_requested: bool = false,
     /// Requesting threads drain their own slow job; this queue only bounds and
     /// deduplicates in-flight registry work, it is not a background worker.
     registry_jobs: process_registry.RegistryJobQueue,
     test_slow_io_delay_ms: u64 = 0,
+    /// Test-only: force stub chat turns without setting process-wide env vars.
+    test_force_chat_stub: bool = false,
     /// Test-only orphan retention override. It never changes registry TTLs.
     test_retention_override_ms: ?i64 = null,
-    /// Test-only: force stub chat turns without setting process-global env.
-    test_force_chat_stub: bool = false,
     /// Null until post-bind production (or hermetic override) store construction.
     store_service: ?*StoreService = null,
     /// Empty (no sends) unless the daemon entry point configures it, so tests never reach the relay.
@@ -2834,12 +2837,7 @@ pub const Daemon = struct {
         }
         for (self.chat_turns.items) |turn| {
             lockTurn(turn);
-            const keep_alive = turn.steering_requests != 0 or chatTurnKeepsDaemonAlive(
-                turn.status,
-                turn.consumed,
-                turn.worker_done,
-                turn.durability_pending,
-            );
+            const keep_alive = chatTurnKeepsDaemonAlive(turn);
             turn.mutex.unlock();
             if (keep_alive) return true;
         }
@@ -2881,12 +2879,7 @@ pub const Daemon = struct {
         var count: usize = 0;
         for (self.chat_turns.items) |turn| {
             lockTurn(turn);
-            const keep_alive = turn.steering_requests != 0 or chatTurnKeepsDaemonAlive(
-                turn.status,
-                turn.consumed,
-                turn.worker_done,
-                turn.durability_pending,
-            );
+            const keep_alive = chatTurnKeepsDaemonAlive(turn);
             turn.mutex.unlock();
             if (keep_alive) count += 1;
         }
@@ -3338,6 +3331,7 @@ pub const Daemon = struct {
             !std.mem.eql(u8, method, "chat.turn.start") and
             !std.mem.eql(u8, method, "chat.turn.steer") and
             !std.mem.eql(u8, method, "chat.followup") and
+            !std.mem.eql(u8, method, headless.protocol.METHOD_CHAT_TURNS_RESUME_INTERRUPTED) and
             !std.mem.eql(u8, method, store_protocol.METHOD_CHAT_SHELL_RUN) and
             !std.mem.eql(u8, method, headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_CREATE) and
             !std.mem.eql(u8, method, headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_APPEND) and
@@ -3382,6 +3376,7 @@ pub const Daemon = struct {
         if (std.mem.eql(u8, method, "chat.followup")) return try self.chatFollowupResponse(id_value, params);
         if (std.mem.eql(u8, method, "chat.turn.cancel")) return try self.chatTurnCancelResponse(id_value, params);
         if (std.mem.eql(u8, method, "chat.turn.consume")) return try self.chatTurnConsumeResponse(id_value, params);
+        if (std.mem.eql(u8, method, headless.protocol.METHOD_CHAT_TURNS_RESUME_INTERRUPTED)) return try self.chatTurnsResumeInterruptedResponse(id_value, params);
         if (std.mem.eql(u8, method, store_protocol.METHOD_CHAT_SHELL_RUN)) return try self.chatShellRunResponse(id_value, params);
         if (std.mem.eql(u8, method, headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_CREATE)) return try self.chatAttachmentCreateResponse(id_value, params);
         if (std.mem.eql(u8, method, headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_APPEND)) return try self.chatAttachmentAppendResponse(id_value, params);
@@ -6358,6 +6353,19 @@ pub const Daemon = struct {
         });
     }
 
+    // The queue is durable. Every other live turn needs a worker that can
+    // either suspend after staging or finish its existing terminal commit.
+    // Let unlocked steers checkpoint their accepted input before draining.
+    fn canDrainChatTurns(self: *Daemon) bool {
+        for (self.chat_turns.items) |turn| {
+            lockTurn(turn);
+            defer turn.mutex.unlock();
+            if (!chatTurnKeepsDaemonAlive(turn)) continue;
+            if (turn.steering_requests != 0 or turn.worker_thread == null or turn.worker_exited) return false;
+        }
+        return true;
+    }
+
     /// Prepare-for-upgrade shutdown (headless_verde.md Lifetime §Protocol-version
     /// replacement). Enters drain only when the full shared state gate is clear
     /// so a refused upgrade does not freeze a healthy daemon.
@@ -6406,8 +6414,12 @@ pub const Daemon = struct {
         // Hermetic store open: leases transfer at drain and stop blocking prepare.
         // Production (store-less) keeps the pre-M3 DaemonReplacementBlocked path.
         const leases_block = if (self.store_service != null) @as(usize, 0) else leases;
-        const safe_to_exit = running_sessions == 0 and managed == 0 and keep_alive_turns == 0 and leases_block == 0 and registry_jobs == 0;
-        if (!safe_to_exit) {
+        // Only an explicit quit may transfer active work and the durable
+        // prompt queue. Upgrade and expected_pid-only requests still refuse.
+        const interrupt_turns = self.store_service != null and params == .object and
+            (jsonBool(params.object.get("interrupt_turns") orelse .null) orelse false);
+        const turns_block = keep_alive_turns != 0 and !(interrupt_turns and self.canDrainChatTurns());
+        if (running_sessions != 0 or managed != 0 or turns_block or leases_block != 0 or registry_jobs != 0) {
             return prepareShutdownRefusalResponse(
                 self,
                 id_value,
@@ -6431,6 +6443,21 @@ pub const Daemon = struct {
         }
         self.accepting_mutations = false;
         self.shutdown_requested = true;
+        if (interrupt_turns) {
+            for (self.chat_turns.items) |turn| {
+                lockTurn(turn);
+                defer turn.mutex.unlock();
+                // Workers always stage before honoring suspension. A user
+                // cancel or answer-ready publication that won the lock must
+                // still finish its ordinary terminal commit.
+                if (turn.worker_thread != null and turn.durability_pending and
+                    !turn.cancel_requested and (turn.status == .running or turn.status == .waiting_approval))
+                {
+                    turn.suspend_requested = true;
+                    turn.title_stop = true;
+                }
+            }
+        }
         // Accepted handoff: terminate parked core.changes long-polls with the
         // structured drain response NOW (atomics + futex only — safe under
         // the caller's daemon lock) so no waiter rides out its wait against a
@@ -6438,7 +6465,7 @@ pub const Daemon = struct {
         self.beginChangesDrain();
         return try okValueResponse(self.allocator, id_value, .{
             .accepted = true,
-            .safe_to_exit = true,
+            .safe_to_exit = keep_alive_turns == 0 or !self.hasLiveKeepAliveState(),
             .running_sessions = running_sessions,
             .managed_processes = managed,
             .keep_alive_turns = keep_alive_turns,
@@ -9226,6 +9253,8 @@ pub const Daemon = struct {
             turn_launched = accepted_queued;
             return response;
         }
+        // Claimed uploads live in the scratch directory wiped on restart.
+        if (claimed_ptr != null) try freezeTurnAttachments(self, turn, claimed_ptr);
         if (turn.task_owner) |owner| {
             lockDaemon(self);
             const task_service = self.store_service;
@@ -9923,6 +9952,10 @@ pub const Daemon = struct {
         const reply_for_record: ?message_replies.ReplyTo = if (audit.reply_to) |reply| message_replies.dupe(self.allocator, reply) catch null else null;
         defer if (reply_for_record) |reply| message_replies.free(self.allocator, reply);
         turn.mutex.unlock();
+        // Persist the same event that will become the transcript steer.
+        // Keep the request pinned, but never take the store under the turn lock.
+        rememberAcceptedSteer(self, turn, steer_id, guard_reply) catch |err|
+            log.warn("steer checkpoint failed turn_id={s}: {s}", .{ turn_id, @errorName(err) });
         // Store work after the turn lock (store before turn is the global order).
         afterSteerAccepted(self, turn, steer_caller, steer_link, workspace_for_link, thread_for_link, turn_id, steer_id);
         if (reply_for_record) |reply| recordSteerReply(self, reply, workspace_for_link, thread_for_link, turn_id, steer_id);
@@ -10001,6 +10034,11 @@ pub const Daemon = struct {
         // Move it into the terminal turn list atomically. If the dispatcher
         // already selected it, start's identity guard sees this aborted turn.
         lockDaemon(self);
+        // A signal drain can win the lock after the dispatch admission check.
+        if (!self.accepting_mutations) {
+            self.mutex.unlock();
+            return try errorResponseAlloc(self.allocator, id_value, "invalid_state", "daemon is preparing shutdown");
+        }
         if (queuedAgentPromptIndexLocked(self, requested_id)) |index| {
             const queued = self.queued_agent_prompts.items[index].turn;
             self.chat_turns.append(self.allocator, queued) catch |err| {
@@ -10083,6 +10121,12 @@ pub const Daemon = struct {
         defer if (owned_project_path) |path| self.allocator.free(path);
         defer if (owned_thread_id) |thread_id| self.allocator.free(thread_id);
         defer if (owned_turn_id) |active_turn_id| self.allocator.free(active_turn_id);
+        // A user stop must survive a crash before provider teardown finishes.
+        if (self.store_service) |svc| {
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            try svc.store.conn.exec("update chat_turn_recovery set cancelled=1 where turn_id=?", .{requested_id});
+        }
         if (owned_project_path) |path| {
             if (owned_thread_id) |thread_id| {
                 interruptChatTurnProvider(self.allocator, provider, path, thread_id, owned_turn_id);
@@ -10114,6 +10158,240 @@ pub const Daemon = struct {
             return try okValueResponse(self.allocator, id_value, .{ .accepted = true });
         }
         return try errorResponseAlloc(self.allocator, id_value, "not_found", "turn not found");
+    }
+
+    /// Best-effort provider history sync before auto-resuming an interrupted
+    /// thread so any progress made before the daemon stopped appears in the
+    /// transcript. Commits only when the synced history contains more rows
+    /// than currently stored; errors are logged and never block resume.
+    fn syncInterruptedThreadBeforeResume(
+        self: *Daemon,
+        service: *StoreService,
+        workspace_id: []const u8,
+        local_thread_id: []const u8,
+        provider_name: []const u8,
+        project_path: []const u8,
+        provider_thread_id: []const u8,
+    ) void {
+        const provider = std.meta.stringToEnum(harness.Provider, provider_name) orelse return;
+        var provider_client = send_runner.connectProvider(self.allocator, provider, project_path, true) catch |err| {
+            log.warn("auto-resume sync skipped (connect failed) thread={s} err={s}", .{ local_thread_id, @errorName(err) });
+            return;
+        };
+        defer provider_client.deinit();
+        const imported = provider_client.readThread(self.allocator, provider_thread_id) catch |err| {
+            log.warn("auto-resume sync skipped (readThread failed) thread={s} err={s}", .{ local_thread_id, @errorName(err) });
+            return;
+        };
+        defer imported.deinit(self.allocator);
+        if (!std.mem.eql(u8, imported.thread_id, provider_thread_id) or imported.messages.len == 0) return;
+
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        service.store.requireIdleThread(workspace_id, local_thread_id) catch return;
+        const current = loadThreadGetResult(self.allocator, &service.store, .{
+            .workspace_id = workspace_id,
+            .local_thread_id = local_thread_id,
+        }) catch return;
+        defer freeThreadGetResult(self.allocator, current);
+        if (!std.mem.eql(u8, current.thread.provider_thread_id orelse "", provider_thread_id)) return;
+        const merged = providerSyncMessagesAlloc(self.allocator, current.thread.messages, imported.messages) catch return;
+        defer self.allocator.free(merged);
+        if (merged.len <= current.thread.messages.len) return;
+        const written = service.store.replaceThreadTranscript(workspace_id, local_thread_id, merged) catch return;
+        self.appendJournalEntry(.chat_thread, local_thread_id, workspace_id, .{ .store = written.store_revision });
+    }
+
+    /// `chat.turns.resumeInterrupted`: claim turns swept to `interrupted` by a
+    /// daemon restart and either auto-resume them (`auto_resume: true`) or
+    /// dismiss them (`auto_resume: false`). Runs unlocked (see methodRunsUnlocked).
+    fn chatTurnsResumeInterruptedResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+        const auto_resume = if (params == .object) (jsonBool(params.object.get("auto_resume") orelse .null) orelse true) else true;
+        const sync_before_resume = if (params == .object) (jsonBool(params.object.get("sync_before_resume") orelse .null) orelse true) else true;
+        const service = (self.beginStagedAttachmentRequest() catch
+            return try self.stagedAttachmentDrainingResponse(id_value)) orelse
+            return try storeErrorResponse(self.allocator, id_value, error.StoreUnavailable);
+        defer _ = service.in_flight.fetchSub(1, .monotonic);
+
+        var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const Candidate = struct {
+            turn_id: []const u8,
+            workspace_id: []const u8,
+            local_thread_id: []const u8,
+            user_message_id: ?[]const u8,
+            started_at_ms: i64,
+        };
+        var candidates: std.ArrayList(Candidate) = .empty;
+        {
+            lockStoreService(service);
+            defer service.mutex.unlock();
+            service.store.conn.execNoArgs("begin immediate") catch |err|
+                return try storeErrorResponse(self.allocator, id_value, mapStageStoreError(err));
+            var tx_open = true;
+            defer if (tx_open) service.store.conn.rollback();
+
+            {
+                var stmt = service.store.conn.rows(
+                    \\select r.turn_id, r.workspace_id, r.local_thread_id, r.user_message_id, coalesce(ct.started_at_ms, 0)
+                    \\from interrupted_turn_resumes r
+                    \\left join chat_turns ct on ct.turn_id = r.turn_id
+                    \\where r.state = 'pending'
+                    \\order by r.interrupted_at_ms asc
+                ,
+                    .{},
+                ) catch |err| return try storeErrorResponse(self.allocator, id_value, mapStageStoreError(err));
+                defer stmt.deinit();
+                while (stmt.next()) |row| {
+                    try candidates.append(arena, .{
+                        .turn_id = try arena.dupe(u8, row.text(0)),
+                        .workspace_id = try arena.dupe(u8, row.text(1)),
+                        .local_thread_id = try arena.dupe(u8, row.text(2)),
+                        .user_message_id = if (row.nullableText(3)) |mid| try arena.dupe(u8, mid) else null,
+                        .started_at_ms = row.int(4),
+                    });
+                }
+                if (stmt.err != null) return try storeErrorResponse(self.allocator, id_value, error.StoreUnavailable);
+            }
+            if (candidates.items.len > 0) {
+                const next_state = if (auto_resume) "resumed" else "dismissed";
+                service.store.conn.exec(
+                    "update interrupted_turn_resumes set state = ?1 where state = 'pending'",
+                    .{next_state},
+                ) catch |err| return try storeErrorResponse(self.allocator, id_value, mapStageStoreError(err));
+            }
+            service.store.conn.commit() catch |err|
+                return try storeErrorResponse(self.allocator, id_value, mapStageStoreError(err));
+            tx_open = false;
+        }
+
+        const ResumedThread = struct {
+            workspace_id: []const u8,
+            local_thread_id: []const u8,
+            turn_id: []const u8,
+        };
+        var resumed_threads: std.ArrayList(ResumedThread) = .empty;
+        var dismissed: usize = 0;
+
+        if (!auto_resume) {
+            dismissed = candidates.items.len;
+        } else {
+            const is_stub = self.test_force_chat_stub or chatStubEnabledFromEnv(self.allocator);
+            for (candidates.items) |candidate| {
+                const ThreadMeta = struct {
+                    provider: []const u8,
+                    provider_thread_id: ?[]const u8,
+                    project_path: []const u8,
+                    original_prompt: ?[]const u8,
+                };
+                const meta_or_null: ?ThreadMeta = blk: {
+                    lockStoreService(service);
+                    defer service.mutex.unlock();
+                    const thread_row = (service.store.conn.row(
+                        \\select t.archived, coalesce(t.profile_id, 'local'), t.provider, t.provider_thread_id, coalesce(t.cwd, w.path)
+                        \\from threads t
+                        \\join workspaces w on w.id = t.workspace_id
+                        \\where w.workspace_id = ?1 and t.local_thread_id = ?2 and w.archived = 0
+                    ,
+                        .{ candidate.workspace_id, candidate.local_thread_id },
+                    ) catch break :blk null) orelse break :blk null;
+                    defer thread_row.deinit();
+                    if (thread_row.int(0) != 0) break :blk null;
+                    if (!std.mem.eql(u8, thread_row.text(1), "local")) break :blk null;
+
+                    if (service.store.conn.row(
+                        "select 1 from chat_turns where workspace_id = ?1 and local_thread_id = ?2 and started_at_ms > ?3 and turn_id != ?4 limit 1",
+                        .{ candidate.workspace_id, candidate.local_thread_id, candidate.started_at_ms, candidate.turn_id },
+                    ) catch null) |newer| {
+                        newer.deinit();
+                        break :blk null;
+                    }
+
+                    const provider_name = providerNameFromCode(thread_row.int(2));
+                    const provider_thread_id = if (thread_row.nullableText(3)) |sid|
+                        if (sid.len > 0) try arena.dupe(u8, sid) else null
+                    else
+                        null;
+                    const project_path = try arena.dupe(u8, thread_row.text(4));
+                    var original_prompt: ?[]const u8 = null;
+                    if (provider_thread_id == null) {
+                        if (candidate.user_message_id) |msg_id| {
+                            if (service.store.conn.row(
+                                "select body from messages where message_id = ?1 limit 1",
+                                .{msg_id},
+                            ) catch null) |msg_row| {
+                                defer msg_row.deinit();
+                                const body = std.mem.trim(u8, msg_row.text(0), &std.ascii.whitespace);
+                                if (body.len > 0) original_prompt = try arena.dupe(u8, body);
+                            }
+                        }
+                    }
+                    break :blk .{
+                        .provider = provider_name,
+                        .provider_thread_id = provider_thread_id,
+                        .project_path = project_path,
+                        .original_prompt = original_prompt,
+                    };
+                };
+                const meta = meta_or_null orelse {
+                    dismissed += 1;
+                    continue;
+                };
+
+                if (sync_before_resume and !is_stub) {
+                    if (meta.provider_thread_id) |provider_thread_id| {
+                        self.syncInterruptedThreadBeforeResume(
+                            service,
+                            candidate.workspace_id,
+                            candidate.local_thread_id,
+                            meta.provider,
+                            meta.project_path,
+                            provider_thread_id,
+                        );
+                    }
+                }
+
+                const resume_turn_id = try std.fmt.allocPrint(arena, "{s}{s}", .{ AUTO_RESUME_TURN_PREFIX, candidate.turn_id });
+                const prompt = if (meta.provider_thread_id != null)
+                    AUTO_RESUME_CONTINUATION_PROMPT
+                else
+                    meta.original_prompt orelse AUTO_RESUME_CONTINUATION_PROMPT;
+                const outcome = deliverThreadPromptWithOptions(
+                    self,
+                    arena,
+                    service,
+                    candidate.workspace_id,
+                    candidate.local_thread_id,
+                    resume_turn_id,
+                    prompt,
+                    null,
+                    .{ .steer = false, .honor_stop = true },
+                ) catch |err| {
+                    log.warn("auto-resume failed thread={s} err={s}", .{ candidate.local_thread_id, @errorName(err) });
+                    dismissed += 1;
+                    continue;
+                };
+                switch (outcome) {
+                    .started, .already_started => try resumed_threads.append(arena, .{
+                        .workspace_id = candidate.workspace_id,
+                        .local_thread_id = candidate.local_thread_id,
+                        .turn_id = resume_turn_id,
+                    }),
+                    .steered, .deferred => dismissed += 1,
+                }
+            }
+        }
+
+        if (resumed_threads.items.len > 0) {
+            log.info("auto-resumed {d} interrupted chat turn(s) (dismissed={d})", .{ resumed_threads.items.len, dismissed });
+        }
+        return try okValueResponse(self.allocator, id_value, .{
+            .resumed = resumed_threads.items.len,
+            .dismissed = dismissed,
+            .threads = resumed_threads.items,
+        });
     }
 
     /// Drain-safe entry for the unlocked chat.attachment.* handlers: confirm
@@ -12260,8 +12538,9 @@ pub fn runDaemonWithMcp(
     allocator: std.mem.Allocator,
     pref_path: []const u8,
     mcp_handler: mcp_http.Handler,
+    callback: DaemonReadyCallback,
 ) !void {
-    return runDaemonOptions(allocator, pref_path, .{ .mcp_handler = mcp_handler });
+    return runDaemonOptions(allocator, pref_path, .{ .mcp_handler = mcp_handler, .ready_callback = callback });
 }
 
 pub const TestDaemonConfigureFn = *const fn (context: *anyopaque, daemon: *Daemon) anyerror!void;
@@ -12479,6 +12758,12 @@ fn sessionizerServerReady(raw_context: *anyopaque) !void {
             log.err("daemon MCP HTTP transport failed to start: {s}", .{@errorName(err)});
             return err;
         };
+    }
+    // Register every interrupted turn before the first notification or
+    // queued prompt can claim its thread. Providers need the MCP server up.
+    if (context.daemon.store_service) |svc| {
+        restoreQueuedAgentPrompts(context.daemon, svc);
+        try startRecoveredTurns(context.daemon, svc);
     }
     dispatchParentDeliveries(context.daemon);
     context.push_thread = try std.Thread.spawn(.{}, pushSenderThread, .{context});
@@ -12939,15 +13224,15 @@ pub fn maybeInitStoreService(daemon: *Daemon) !void {
     defer imported.deinit(daemon.allocator);
     try seedRegistryFromTransfer(daemon, &imported);
 
-    // Crash recovery: any non-terminal ledger rows left by a killed predecessor
-    // become `interrupted` before the writer is published.
+    // Restore under exclusive endpoint ownership, before task reconciliation.
+    var config = app_config.loadAppConfig(daemon.allocator) catch app_config.AppConfig{};
+    defer config.deinit(daemon.allocator);
+    try prepareRecoveredTurns(daemon, &service.store, config.auto_resume_interrupted_threads);
     try sweepInterruptedChatTurns(&service.store);
     sweepStaleLiveSurfaces(&service.store);
     try chat_links.recoverTasks(service.store.conn, daemon.allocator, nowMs());
-    // A restart must never wake an idle parent. Steers already reached the
-    // parent turn this restart interrupted; results parked behind a
-    // user-stopped parent stay dropped rather than flooding in once the
-    // link is re-enabled. Finished tasks are not backfilled here.
+    // Resumed parents already have the steers in their saved input.
+    // Never wake a stopped parent or backfill old completions.
     try service.store.conn.execNoArgs("update chat_deliveries set delivered=1 where delivered=2");
     try service.store.conn.execNoArgs("update chat_links set delivery_enabled=0 where hidden=1");
     try service.store.conn.execNoArgs("update chat_deliveries set delivered=1 where delivered=0 and link_id in (select link_id from chat_links where delivery_enabled=0)");
@@ -12988,17 +13273,203 @@ fn sweepStaleLiveSurfaces(store: *daemon_store.Store) void {
     };
 }
 
+/// Keep only the resolved invocation, never client authorization tokens.
+fn recoveryParams(arena: std.mem.Allocator, turn: *const ChatTurn, message_id: []const u8, author: []const u8) ![]const u8 {
+    const req = turn.request;
+    return std.json.Stringify.valueAlloc(arena, .{
+        .turn_id = turn.turn_id,
+        .workspace_id = turn.workspace_id,
+        .local_thread_id = turn.local_thread_id,
+        .message_id = message_id,
+        .author = author,
+        .reply = turn.user_reply_to,
+        .repository_id = turn.repository_id,
+        .repository_cwd = turn.repository_cwd,
+        .project_path = req.project_path,
+        .cwd = req.cwd,
+        .thread_title = req.thread_title,
+        .provider = @tagName(req.provider),
+        .harness = @tagName(req.harness_kind),
+        .model_ref = req.model_ref,
+        .reasoning_effort = req.reasoning_effort,
+        .opencode_reasoning_variant = req.opencode_reasoning_variant,
+        .cursor_model_params_json = req.cursor_model_params_json,
+        .fast_mode = req.fast_mode == .on,
+        .access_mode = @tagName(req.access_mode),
+        .prompt = req.prompt,
+        .image_paths = req.image_paths,
+        .images = turn.owned_images,
+        .parent_thread_id = turn.parent_thread_id,
+        .task_owner = turn.task_owner,
+        .agent_sent = turn.agent_sent,
+        .orchestration_note = turn.orchestration_note,
+    }, .{});
+}
+
+fn rememberAcceptedSteer(daemon: *Daemon, turn: *ChatTurn, steer_id: []const u8, human: bool) !void {
+    const svc = daemon.store_service orelse return;
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    const payload = blk: {
+        lockTurn(turn);
+        defer turn.mutex.unlock();
+        const audit = findSteerAudit(turn, steer_id) orelse return;
+        const seq = audit.event_seq orelse return;
+        for (turn.events.items) |event| if (event.seq == seq) break :blk try daemon.allocator.dupe(u8, event.payload_json);
+        return;
+    };
+    defer daemon.allocator.free(payload);
+    try svc.store.conn.exec(
+        "insert or ignore into chat_turn_steers(turn_id,steer_id,payload,human) select turn_id,?,?,? from chat_turn_recovery where turn_id=?",
+        .{ steer_id, payload, human, turn.turn_id },
+    );
+}
+
+fn restoreTurnInput(daemon: *Daemon, conn: zqlite.Conn, arena: std.mem.Allocator, params: std.json.Value, started: i64, attempt: i64) !*ChatTurn {
+    const allocator = daemon.allocator;
+    const turn = try createChatTurnFromParams(allocator, params, null, null);
+    errdefer turn.deinit(allocator);
+    turn.daemon = daemon;
+    turn.started_at_ms = started;
+    turn.durability_pending = true;
+    turn.use_stub = turn.use_stub or daemon.test_force_chat_stub;
+    turn.repository_id = try optionalDupe(allocator, params, "repository_id");
+    turn.repository_cwd = try optionalDupe(allocator, params, "repository_cwd");
+    turn.user_author = try optionalDupe(allocator, params, "author");
+    turn.agent_sent = jsonBool(params.object.get("agent_sent") orelse .null) orelse false;
+    if (params.object.get("reply")) |value| if (value != .null) {
+        turn.user_reply_to = try message_replies.dupe(allocator, try std.json.parseFromValueLeaky(message_replies.ReplyTo, arena, value, .{}));
+    };
+
+    // Detached clients may still be polling with a pre-restart sequence.
+    // Give each attempt a fresh range within JavaScript's safe integers.
+    turn.next_seq = (@as(u64, @intCast(attempt)) << 40) + 1;
+    const native = if (turn.request.provider_thread_id) |id| id.len != 0 else false;
+    const automatic = std.mem.startsWith(u8, turn.turn_id, "child-event:") or std.mem.startsWith(u8, turn.turn_id, "remote-child-event:");
+    var prompt: std.Io.Writer.Allocating = .init(arena);
+    try prompt.writer.writeAll(AUTO_RESUME_CONTINUATION_PROMPT);
+    if (!native or automatic) {
+        const original = if (turn.user_reply_to) |reply| try message_replies.promptWithQuoteAlloc(arena, reply, turn.request.prompt) else turn.request.prompt;
+        try prompt.writer.print("\n\nInterrupted request:\n{s}", .{original});
+    }
+    var steers = try conn.rows("select steer_id,payload,human from chat_turn_steers where turn_id=? order by rowid", .{turn.turn_id});
+    defer steers.deinit();
+    while (steers.next()) |row| {
+        const payload = row.text(1);
+        const event = try std.json.parseFromSliceLeaky(std.json.Value, arena, payload, .{ .allocate = .alloc_always });
+        const body = jsonString(event.object.get("body") orelse .null) orelse return error.InvalidParams;
+        const images = try jsonAttachmentArray(arena, event.object.get("images") orelse .null);
+        const paths = try arena.alloc([]const u8, images.len);
+        for (images, 0..) |img, i| paths[i] = img.path;
+        try turn.steers.ensureUnusedCapacity(allocator, 1);
+        var audit = try initSteerAudit(allocator, row.text(0), body, paths);
+        errdefer audit.deinit(allocator);
+        audit.state = .published;
+        audit.event_seq = try turn.appendEventFallible(allocator, "steer", payload);
+        turn.human_steered = turn.human_steered or row.int(2) != 0;
+        try prompt.writer.print("\n\nFollow-up received before restart:\n{s}", .{body});
+        turn.steers.appendAssumeCapacity(audit);
+    }
+    if (steers.err) |err| return err;
+    turn.resume_prompt = try allocator.dupe(u8, prompt.written());
+    _ = try turn.appendEventFallible(allocator, "message", try std.json.Stringify.valueAlloc(arena, .{ .title = "Resumed after restart", .body = AUTO_RESUME_CONTINUATION_PROMPT }, .{}));
+    return turn;
+}
+
+/// The endpoint is exclusively owned. Populate all busy slots before any
+/// worker can finish, so even an immediate result queues behind its parent.
+fn prepareRecoveredTurns(daemon: *Daemon, store: *daemon_store.Store, enabled: bool) !void {
+    const conn = store.conn;
+    try conn.execNoArgs("begin immediate");
+    errdefer conn.rollback();
+    try conn.exec(
+        \\update chat_turns set status='interrupted',finished_at_ms=?,error_message=?
+        \\where turn_id in (select turn_id from chat_turn_recovery where cancelled or not ? or attempts>=?)
+        \\or (turn_id in (select turn_id from chat_turn_recovery) and not exists (
+        \\ select 1 from threads t join workspaces w on w.id=t.workspace_id
+        \\ where w.workspace_id=chat_turns.workspace_id and t.local_thread_id=chat_turns.local_thread_id
+        \\ and w.archived=0 and t.archived=0))
+    , .{ nowMs(), INTERRUPTED_TURN_MESSAGE, enabled, MAX_AUTO_RESUME_ATTEMPTS });
+    // Retry exhaustion is a real failure for the delegating chat. Without
+    // that notification a held orchestrator would wait forever.
+    if (enabled) {
+        var exhausted = try conn.rows(
+            \\select t.turn_id,t.workspace_id,t.local_thread_id,k.task_id
+            \\from chat_turn_recovery r join chat_turns t using(turn_id)
+            \\left join chat_tasks k on k.task_id=t.turn_id
+            \\where r.attempts>=? and not r.cancelled
+        , .{MAX_AUTO_RESUME_ATTEMPTS});
+        defer exhausted.deinit();
+        while (exhausted.next()) |row| {
+            const failure: chat_links.TurnOutcome = .{
+                .delegated = row.nullableText(3) != null,
+                .status = "failed",
+                .summary = "Verde stopped repeatedly while running this turn. Automatic recovery stopped after two retries.",
+                .stopped_by_user = false,
+            };
+            try failure.publish(conn, daemon.allocator, row.text(0), row.text(1), row.text(2), nowMs());
+        }
+        if (exhausted.err) |err| return err;
+    }
+    try conn.execNoArgs("delete from chat_turn_recovery where turn_id not in (select turn_id from chat_turns where status='running')");
+    var rows = try conn.rows(
+        \\select r.params_json, t.provider_thread_id, t.started_at_ms, r.attempts, k.owner
+        \\from chat_turn_recovery r join chat_turns t on t.turn_id=r.turn_id
+        \\left join chat_tasks k on k.task_id=t.turn_id order by t.started_at_ms
+    , .{});
+    defer rows.deinit();
+    while (rows.next()) |row| {
+        var scratch = std.heap.ArenaAllocator.init(daemon.allocator);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        var params = try std.json.parseFromSliceLeaky(std.json.Value, arena, row.text(0), .{ .allocate = .alloc_always });
+        if (row.nullableText(1)) |id| try putQueuedParam(arena, &params, "provider_thread_id", id);
+        if (row.nullableText(4)) |owner| try putQueuedParam(arena, &params, "task_owner", owner);
+        const turn = try restoreTurnInput(daemon, conn, arena, params, row.int(2), row.int(3) + 1);
+        errdefer turn.deinit(daemon.allocator);
+        try daemon.chat_turns.append(daemon.allocator, turn);
+    }
+    if (rows.err) |err| return err;
+    try conn.execNoArgs("update chat_deliveries set delivered=1 where status='waiting_approval' and task_id in (select turn_id from chat_turn_recovery)");
+    try conn.execNoArgs("update chat_tasks set status='running',approval_json=null,summary='',revision=revision+1 where status='waiting_approval' and task_id in (select turn_id from chat_turn_recovery)");
+    try conn.commit();
+}
+
+fn startRecoveredTurns(daemon: *Daemon, svc: *StoreService) !void {
+    // Charge only invocations that reach launch, never a scan or client reconnect.
+    const pending = try daemon.allocator.dupe(*ChatTurn, daemon.chat_turns.items);
+    defer daemon.allocator.free(pending);
+    for (pending) |turn| {
+        if (turn.resume_prompt == null or turn.worker_thread != null) continue;
+        {
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            try svc.store.conn.exec("update chat_turn_recovery set attempts=attempts+1 where turn_id=?", .{turn.turn_id});
+        }
+        lockDaemon(daemon);
+        defer daemon.mutex.unlock();
+        turn.worker_thread = try std.Thread.spawn(.{}, chatTurnThread, .{ daemon, turn });
+    }
+}
+
+const MAX_AUTO_RESUME_ATTEMPTS: i64 = 2;
+const AUTO_RESUME_TURN_PREFIX = "auto-resume:";
+const AUTO_RESUME_CONTINUATION_PROMPT =
+    "Verde restarted while you were working on the previous request. Review your current progress and continue where you left off to finish the task. If the task is already complete, briefly summarize what was done.";
+
 /// Mark dangling non-terminal ledger rows interrupted. Runs under the store
 /// open path before the service is published; no lockDaemon. Propagates so a
 /// failed sweep fails readiness loudly (NIT-4).
 fn sweepInterruptedChatTurns(store: *daemon_store.Store) !void {
     const finished_at = nowMs();
+    recordInterruptedResumeCandidates(store, finished_at);
     store.conn.exec(
         \\update chat_turns
         \\set status = 'interrupted',
         \\    finished_at_ms = coalesce(finished_at_ms, ?1),
         \\    error_message = coalesce(error_message, ?2)
         \\where status in ('accepted', 'running', 'waiting_approval')
+        \\and turn_id not in (select turn_id from chat_turn_recovery)
     ,
         .{ finished_at, INTERRUPTED_TURN_MESSAGE },
     ) catch |err| {
@@ -13015,6 +13486,76 @@ fn sweepInterruptedChatTurns(store: *daemon_store.Store) !void {
         log.err("interrupted-turn replay guard failed err={s}", .{@errorName(err)});
         return mapStageStoreError(err);
     };
+}
+
+/// Capture actively working turns (`accepted` / `running`) right before
+/// `sweepInterruptedChatTurns` marks them `interrupted`, so the app can
+/// auto-resume them when it restarts. Synthetic child-event notifications are
+/// skipped, and repeated auto-resume interruptions are capped to prevent
+/// crash loops. Best-effort: a recording error never blocks startup.
+fn recordInterruptedResumeCandidates(store: *daemon_store.Store, interrupted_at_ms: i64) void {
+    var arena_state: std.heap.ArenaAllocator = .init(store.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const SweptRow = struct {
+        turn_id: []const u8,
+        workspace_id: []const u8,
+        local_thread_id: []const u8,
+        user_message_id: ?[]const u8,
+    };
+    var rows: std.ArrayList(SweptRow) = .empty;
+    {
+        var stmt = store.conn.rows(
+            "select turn_id, workspace_id, local_thread_id, user_message_id from chat_turns where status in ('accepted', 'running') and turn_id not in (select turn_id from chat_turn_recovery) order by started_at_ms asc",
+            .{},
+        ) catch |err| {
+            log.warn("interrupted-resume scan failed err={s}", .{@errorName(err)});
+            return;
+        };
+        defer stmt.deinit();
+        while (stmt.next()) |row| {
+            const turn_id = row.text(0);
+            if (std.mem.startsWith(u8, turn_id, "child-event:") or std.mem.startsWith(u8, turn_id, "remote-child-event:")) continue;
+            rows.append(arena, .{
+                .turn_id = arena.dupe(u8, turn_id) catch return,
+                .workspace_id = arena.dupe(u8, row.text(1)) catch return,
+                .local_thread_id = arena.dupe(u8, row.text(2)) catch return,
+                .user_message_id = if (row.nullableText(3)) |mid| arena.dupe(u8, mid) catch return else null,
+            }) catch return;
+        }
+        if (stmt.err != null) return;
+    }
+    if (rows.items.len == 0) return;
+
+    for (rows.items) |item| {
+        var attempt_count: i64 = 0;
+        if (std.mem.startsWith(u8, item.turn_id, AUTO_RESUME_TURN_PREFIX)) {
+            if (store.conn.row(
+                "select coalesce(max(attempt_count), 0) + 1 from interrupted_turn_resumes where workspace_id = ?1 and local_thread_id = ?2 and state = 'resumed'",
+                .{ item.workspace_id, item.local_thread_id },
+            ) catch null) |prev_row| {
+                defer prev_row.deinit();
+                attempt_count = @max(@as(i64, 1), prev_row.int(0));
+            } else {
+                attempt_count = 1;
+            }
+        }
+        store.conn.exec(
+            "update interrupted_turn_resumes set state = 'dismissed' where workspace_id = ?1 and local_thread_id = ?2 and state = 'pending'",
+            .{ item.workspace_id, item.local_thread_id },
+        ) catch {};
+        const next_state = if (attempt_count < MAX_AUTO_RESUME_ATTEMPTS) "pending" else "dismissed";
+        store.conn.exec(
+            \\insert or replace into interrupted_turn_resumes
+            \\    (turn_id, workspace_id, local_thread_id, user_message_id, interrupted_at_ms, attempt_count, state)
+            \\values (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        ,
+            .{ item.turn_id, item.workspace_id, item.local_thread_id, item.user_message_id, interrupted_at_ms, attempt_count, next_state },
+        ) catch |err| {
+            log.warn("interrupted-resume record failed turn_id={s} err={s}", .{ item.turn_id, @errorName(err) });
+        };
+    }
 }
 
 /// Stage a running ledger row (+ optional user message) at turn acceptance.
@@ -13098,7 +13639,13 @@ fn stageAcceptedChatTurn(daemon: *Daemon, turn: *ChatTurn) !AcceptanceOwnership 
         .created_at_ms = started_at_ms,
         .updated_at_ms = started_at_ms,
     };
+    // Cancellation may have beaten the worker to the store mutex.
+    lockTurn(turn);
+    const cancelled = turn.cancel_requested;
+    turn.mutex.unlock();
     _ = svc.store.acceptTurn(.{
+        .cancelled = cancelled,
+        .recovery_json = try recoveryParams(arena, turn, user_message_id, user_author),
         .mutation = .{ .request_key = acceptance_key, .client_id = "daemon" },
         .turn_id = turn_id,
         .workspace = .{
@@ -13275,7 +13822,7 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
     const status = turn.status;
     const user_message_id = if (turn.user_message_id) |id| try arena.dupe(u8, id) else null;
     const prompt = try arena.dupe(u8, turn.request.prompt);
-    const provider_thread_id = if (turn.provider_thread_id) |id| try arena.dupe(u8, id) else null;
+    const provider_thread_id = if (turn.provider_thread_id orelse turn.request.provider_thread_id) |id| try arena.dupe(u8, id) else null;
     const error_message = if (turn.error_message) |msg| try arena.dupe(u8, msg) else null;
     const failure_reason = turn.failure_reason;
     const blocked_reason = if (turn.blocked_reason) |v| try arena.dupe(u8, v) else null;
@@ -13377,7 +13924,14 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
         platform_runtime.sleepMillis(daemon_store.STORE_FAULT_COMMIT_STALL_MS);
     }
 
+    const final_reply = finalAssistantReply(messages, reply_text);
     const write_result = try service.store.commitTurn(.{
+        .crew = if (chatTurnStatusIsTerminal(status)) .{
+            .delegated = turn.task_owner != null,
+            .status = if (blocked_reason != null and status == .completed) "blocked" else @tagName(status),
+            .summary = blocked_reason orelse if (final_reply.len != 0) final_reply else error_message orelse "",
+            .stopped_by_user = status == .aborted and !followup_pending,
+        } else null,
         .turn_id = turn_id,
         .workspace_id = workspace_id,
         .local_thread_id = local_thread_id,
@@ -13463,36 +14017,9 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
     else
         false;
 
-    {
-        const final_reply = finalAssistantReply(messages, reply_text);
-        const summary = blocked_reason orelse if (final_reply.len != 0) final_reply else error_message orelse "";
-        const result_json = try std.json.Stringify.valueAlloc(arena, .{ .content = .{.{ .type = "text", .text = summary }}, .isError = status != .completed or blocked_reason != null }, .{});
-        const task_status = if (blocked_reason != null and status == .completed) "blocked" else @tagName(status);
-        // An orchestrator that dispatched workers and yielded has not
-        // finished what its parent asked: its delegated task stays open, and
-        // the wrap-up it writes once its crew settles is the done event.
-        const crew_working = chatTurnStatusIsTerminal(status) and
-            (chat_links.activeChildCount(service.store.conn, workspace_id, local_thread_id, null) catch 0) != 0;
-        var held = false;
-        if (turn.task_owner != null) {
-            if (crew_working and status == .completed and blocked_reason == null) {
-                try chat_links.holdTask(service.store.conn, turn_id, summary, result_json, finished_at_ms);
-                held = true;
-            } else try chat_links.updateTask(service.store.conn, turn_id, task_status, summary, null, result_json, finished_at_ms);
-            if (status == .completed and blocked_reason == null) {
-                _ = companion_decisions.retireCompletedCrewDecisions(service.store.conn, workspace_id, local_thread_id, finished_at_ms) catch {};
-            }
-        }
-        const stopped_by_user = status == .aborted and !followup_pending;
-        if (!held and chatTurnStatusIsTerminal(status) and (!crew_working or blocked_reason != null or stopped_by_user)) {
-            _ = try chat_links.settleHeldTasks(service.store.conn, arena, workspace_id, local_thread_id, task_status, summary, result_json, finished_at_ms);
-        }
+    if (turn.task_owner != null and status == .completed and blocked_reason == null) {
+        _ = companion_decisions.retireCompletedCrewDecisions(service.store.conn, workspace_id, local_thread_id, finished_at_ms) catch {};
     }
-
-    // Steering notifications are only acknowledged after the receiving
-    // parent's transcript is durable. A crash before this point replays them.
-    try service.store.conn.exec("update chat_deliveries set delivered=1 where delivered=2 and parent_turn_id=?", .{turn_id});
-    try service.store.conn.exec("update remote_deliveries set delivered=1 where delivered=2 and parent_turn_id=?", .{turn_id});
 
     if (status == .aborted and !followup_pending) {
         // The user stopped this parent: drop queued child results with the
@@ -13601,25 +14128,63 @@ fn freeTurnRecord(allocator: std.mem.Allocator, record: store_protocol.TurnRecor
     if (record.user_message_id) |value| allocator.free(value);
 }
 
+/// Strip the daemon-injected `<verde_orchestration>...</verde_orchestration>`
+/// suffix that `providerTurnPromptAlloc` appends to user prompts before sending
+/// them to providers. Provider thread history (`session/load`, etc.) replays
+/// the raw prompt text including that suffix; removing it keeps synced user
+/// messages clean and lets them match their saved Verde rows (and attachments).
+fn stripVerdeOrchestrationSuffix(body: []const u8) []const u8 {
+    const close_tag = "</verde_orchestration>";
+    const open_tag = "<verde_orchestration>";
+    const trimmed_end = std.mem.trimEnd(u8, body, " \t\r\n");
+    if (!std.mem.endsWith(u8, trimmed_end, close_tag)) return body;
+    const open_idx = std.mem.lastIndexOf(u8, trimmed_end, open_tag) orelse return body;
+    if (open_idx == 0) return "";
+    const prefix = trimmed_end[0..open_idx];
+    if (std.mem.endsWith(u8, prefix, "\n\n")) return prefix[0 .. prefix.len - 2];
+    if (std.mem.endsWith(u8, prefix, "\n")) return prefix[0 .. prefix.len - 1];
+    return body;
+}
+
 // Provider-native history currently carries text only. Retain attachment and
-// tool metadata on matching rows; refuse replacement if an attachment would
-// disappear. The returned array borrows strings/attachments from both inputs.
+// tool metadata on matching rows (plus saved system/tool rows between matched
+// turns when the provider replay only contains user/assistant messages);
+// refuse replacement if an attachment would disappear. The returned array
+// borrows strings/attachments from both inputs.
 fn providerSyncMessagesAlloc(
     allocator: std.mem.Allocator,
     saved: []const store_protocol.Message,
     imported: []const harness.ChatMessage,
 ) ![]store_protocol.Message {
-    const messages = try allocator.alloc(store_protocol.Message, imported.len);
-    errdefer allocator.free(messages);
     const matched = try allocator.alloc(bool, saved.len);
     defer allocator.free(matched);
     @memset(matched, false);
-    for (imported, messages) |source, *message| {
-        message.* = .{ .message_id = "", .role = @tagName(source.role), .author = source.author, .body = source.body };
+
+    var imported_has_system = false;
+    for (imported) |source| {
+        if (source.role == .system) {
+            imported_has_system = true;
+            break;
+        }
+    }
+
+    const mapped = try allocator.alloc(store_protocol.Message, imported.len);
+    defer allocator.free(mapped);
+    const matched_saved_index = try allocator.alloc(?usize, imported.len);
+    defer allocator.free(matched_saved_index);
+
+    for (imported, mapped, matched_saved_index) |source, *message, *saved_idx| {
+        const clean_body = if (source.role == .user) stripVerdeOrchestrationSuffix(source.body) else source.body;
+        message.* = .{ .message_id = "", .role = @tagName(source.role), .author = source.author, .body = clean_body };
+        saved_idx.* = null;
         for (saved, 0..) |old, index| {
-            if (matched[index] or !std.mem.eql(u8, old.role, message.role) or !std.mem.eql(u8, old.body, message.body)) continue;
+            if (matched[index] or !std.mem.eql(u8, old.role, message.role)) continue;
+            const old_clean = if (source.role == .user) stripVerdeOrchestrationSuffix(old.body) else old.body;
+            if (!std.mem.eql(u8, old_clean, clean_body)) continue;
             matched[index] = true;
+            saved_idx.* = index;
             message.* = old;
+            message.body = old_clean;
             message.author = source.author;
             break;
         }
@@ -13627,7 +14192,30 @@ fn providerSyncMessagesAlloc(
     for (saved, matched) |old, retained| {
         if (!retained and (old.image != null or old.images.len > 0)) return error.ProviderHistoryWouldDropAttachments;
     }
-    return messages;
+
+    if (imported_has_system or saved.len == 0) {
+        return try allocator.dupe(store_protocol.Message, mapped);
+    }
+
+    var out: std.ArrayList(store_protocol.Message) = .empty;
+    errdefer out.deinit(allocator);
+    var prev_saved_idx: ?usize = null;
+    for (mapped, matched_saved_index) |message, saved_idx| {
+        if (prev_saved_idx) |prev| {
+            if (saved_idx) |curr| {
+                if (curr > prev + 1) {
+                    for (saved[prev + 1 .. curr], prev + 1..) |between, idx| {
+                        if (!matched[idx] and std.mem.eql(u8, between.role, "system")) {
+                            try out.append(allocator, between);
+                        }
+                    }
+                }
+            }
+        }
+        try out.append(allocator, message);
+        if (saved_idx != null) prev_saved_idx = saved_idx;
+    }
+    return try out.toOwnedSlice(allocator);
 }
 
 const MESSAGE_SELECT_BASE_COLS =
@@ -15891,6 +16479,7 @@ fn methodRunsUnlocked(method: []const u8) bool {
         std.mem.eql(u8, method, "chat.turn.tail") or
         std.mem.eql(u8, method, "chat.turn.steer") or
         std.mem.eql(u8, method, "chat.followup") or
+        std.mem.eql(u8, method, headless.protocol.METHOD_CHAT_TURNS_RESUME_INTERRUPTED) or
         // Composer shell commands run for up to shell_command.TIMEOUT_MS and
         // take only short store windows around the transcript appends.
         std.mem.eql(u8, method, store_protocol.METHOD_CHAT_SHELL_RUN) or
@@ -16744,18 +17333,14 @@ fn lockJournal(daemon: *Daemon) void {
     daemon.journal_mutex.lock();
 }
 
-fn chatTurnKeepsDaemonAlive(
-    status: ChatTurnStatus,
-    consumed: bool,
-    worker_done: bool,
-    durability_pending: bool,
-) bool {
-    // M4-P4 authority flip: committed terminal turns no longer keep the daemon
-    // alive. Only in-flight work and durability_pending do. `consumed` is a
-    // retention hint for GC, not a keep-alive / prepareShutdown gate.
-    _ = consumed;
-    if (!worker_done or durability_pending) return true;
-    return status == .running or status == .waiting_approval;
+// Caller holds the turn mutex. A suspended worker deliberately leaves the
+// durable status running and never publishes a terminal receipt. Keep it
+// pinned through provider cleanup, including its title worker.
+fn chatTurnKeepsDaemonAlive(turn: *const ChatTurn) bool {
+    if (turn.steering_requests != 0) return true;
+    if (turn.suspend_requested and turn.worker_exited and !turn.worker_done) return false;
+    return !turn.worker_done or turn.durability_pending or
+        turn.status == .running or turn.status == .waiting_approval;
 }
 
 /// Durable-first publication: terminal statuses are only visible on tail/list
@@ -28418,7 +29003,7 @@ fn providerTurnPromptAlloc(daemon: *Daemon, allocator: std.mem.Allocator, turn: 
     // the stored body stays the text the user typed).
     const reply_prompt = if (turn.user_reply_to) |reply| message_replies.promptWithQuoteAlloc(allocator, reply, turn.request.prompt) catch null else null;
     defer if (reply_prompt) |text| allocator.free(text);
-    const user_text = reply_prompt orelse turn.request.prompt;
+    const user_text = turn.resume_prompt orelse reply_prompt orelse turn.request.prompt;
     const delegated_prompt = if (turn.agent_sent) delegatedPromptAlloc(allocator, user_text, turn.parent_thread_id) catch null else null;
     defer if (delegated_prompt) |text| allocator.free(text);
     const noted_prompt = if (turn.orchestration_note) |note| std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ user_text, note }) catch null else null;
@@ -28455,7 +29040,7 @@ fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
     // row (self-healing) when staging partially succeeded; a total staging
     // failure fails the turn loudly so the GUI does not wait forever.
     var staging_failed = false;
-    const acceptance_ownership = stageAcceptedChatTurn(daemon, turn) catch |err| ownership: {
+    const acceptance_ownership = if (turn.resume_prompt != null) AcceptanceOwnership.owned else stageAcceptedChatTurn(daemon, turn) catch |err| ownership: {
         log.warn("chat turn acceptance staging failed turn_id={s} err={s}", .{ turn.turn_id, @errorName(err) });
         lockTurn(turn);
         turn.status = .failed;
@@ -28491,6 +29076,10 @@ fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
         turn.mutex.unlock();
         return;
     }
+    lockTurn(turn);
+    const suspended = turn.suspend_requested;
+    turn.mutex.unlock();
+    if (suspended) return;
     if (turn.provider_invocation_count) |count| count.* += 1;
     // The opening prompt is durable now, so its title can be generated while
     // the provider streams instead of after the turn completes. It waits for
@@ -28521,9 +29110,9 @@ fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
             .on_approval_request = chatSinkApproval,
         });
         lockTurn(turn);
-        if (turn.committed_store_revision != null) {
-            // A visible answer was committed before provider housekeeping.
-            // Its outcome is immutable, including when draining fails.
+        if (turn.suspend_requested or turn.committed_store_revision != null) {
+            // A suspended turn stays running for replay. A previously
+            // committed visible answer is immutable during provider drain.
             if (result) |value| {
                 allocator.free(value.provider_thread_id);
                 allocator.free(value.reply_text);
@@ -28560,6 +29149,13 @@ fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
         turn.mutex.unlock();
     }
 
+    lockTurn(turn);
+    const suspend_after_provider = turn.suspend_requested;
+    turn.mutex.unlock();
+    if (suspend_after_provider) {
+        stopInFlightTitleWorker(turn);
+        return;
+    }
     gitChangesEndTurn(daemon, turn);
     maybeGenerateAutomaticChatTurnTitle(daemon, turn);
     finalizeChatTurnWorker(daemon, turn);
@@ -28579,6 +29175,9 @@ fn finalizeChatTurnWorker(daemon: *Daemon, turn: *ChatTurn) void {
 fn markChatTurnWorkerExited(turn: *ChatTurn) void {
     lockTurn(turn);
     turn.worker_exited = true;
+    if (turn.suspend_requested) {
+        if (turn.daemon) |daemon| daemon.signalBackgroundThreads();
+    }
     turn.mutex.unlock();
 }
 
@@ -29650,8 +30249,7 @@ fn putQueuedParam(arena: std.mem.Allocator, params: *std.json.Value, key: []cons
     try params.object.put(arena, key, try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}));
 }
 
-/// Freeze the complete accepted request and attachment bytes before queue acceptance.
-fn prepareQueuedChatTurn(daemon: *Daemon, turn: *ChatTurn, params: std.json.Value, claim: ?*const ClaimedAttachments) !void {
+fn freezeTurnAttachments(daemon: *Daemon, turn: *ChatTurn, claim: ?*const ClaimedAttachments) !void {
     const allocator = daemon.allocator;
     const paths = try dupeStringArray(allocator, turn.owned_image_paths);
     var owns_paths = true;
@@ -29688,6 +30286,12 @@ fn prepareQueuedChatTurn(daemon: *Daemon, turn: *ChatTurn, params: std.json.Valu
     turn.owned_image_paths = paths;
     turn.request.image_paths = paths;
     owns_paths = false;
+}
+
+/// Freeze the complete accepted request and attachment bytes before queue acceptance.
+fn prepareQueuedChatTurn(daemon: *Daemon, turn: *ChatTurn, params: std.json.Value, claim: ?*const ClaimedAttachments) !void {
+    const allocator = daemon.allocator;
+    try freezeTurnAttachments(daemon, turn, claim);
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -29903,11 +30507,8 @@ fn dispatchQueuedAgentPrompts(daemon: *Daemon, arena: std.mem.Allocator, svc: *S
                     // a human's queued message never waits behind crew news.
                     if (queuedAgentPromptHeadLocked(daemon, next.key.workspace_id, next.key.local_thread_id)) |head| head.yield_to_automatic = head.turn.agent_sent;
                 }
-                {
-                    lockStoreService(svc);
-                    defer svc.mutex.unlock();
-                    agent_prompt_queue.forget(svc.store.conn, next.turn_id) catch {};
-                }
+                // Keep the queued copy until stageAcceptedChatTurn has
+                // committed its replacement in chat_turn_recovery.
             },
             .deferred => if (threadTurnBusy(daemon, next.key.workspace_id, next.key.local_thread_id)) {
                 setQueuedAgentPromptRetry(daemon, next.turn_id, 0);
@@ -30296,7 +30897,7 @@ fn daemonStoreIsOpen(daemon: *Daemon) bool {
 /// - contains "slow" → sleep then complete (cancel may abort)
 /// - otherwise complete with a canned assistant delta.
 fn runStubChatTurn(allocator: std.mem.Allocator, turn: *ChatTurn) void {
-    const prompt = turn.request.prompt;
+    const prompt = turn.resume_prompt orelse turn.request.prompt;
     var approval_denied = false;
     if (std.mem.indexOf(u8, prompt, "orchestration approval") != null) {
         const decision = chatSinkApproval(turn, .{ .call_id = "orch-approval", .title = "Approval needed", .body = "Allow the isolated test operation?" });
@@ -30310,6 +30911,7 @@ fn runStubChatTurn(allocator: std.mem.Allocator, turn: *ChatTurn) void {
     }
     lockTurn(turn);
     defer turn.mutex.unlock();
+    if (turn.suspend_requested) return;
     if (turn.cancel_requested or turn.status == .aborted) {
         // NIT-2: cancel path may already have set aborted + appended the event.
         if (turn.status != .aborted) {
@@ -30326,7 +30928,12 @@ fn runStubChatTurn(allocator: std.mem.Allocator, turn: *ChatTurn) void {
         turn.finished_at_ms = nowMs();
         return;
     }
-    const stub_reply = if (approval_denied) "stub-denied" else "stub-ok";
+    // Let the restart IT inspect the native session and actual continuation
+    // prompt through the same result the orchestrator receives.
+    var echo: [1024]u8 = undefined;
+    const stub_reply = if (turn.resume_prompt != null and std.mem.indexOf(u8, turn.request.prompt, "echo resume") != null)
+        std.fmt.bufPrint(&echo, "{s} {s}", .{ turn.request.provider_thread_id orelse "", prompt }) catch "stub-echo-overflow"
+    else if (approval_denied) "stub-denied" else "stub-ok";
     turn.status = .completed;
     if (turn.provider_thread_id) |old| allocator.free(old);
     turn.provider_thread_id = allocator.dupe(u8, "stub-provider-thread") catch null;
@@ -30365,10 +30972,40 @@ fn chatSinkThreadId(context: ?*anyopaque, thread_id: []const u8) void {
     const turn = chatTurnFromContext(context) orelse return;
     const allocator = turn.allocator;
     lockTurn(turn);
-    defer turn.mutex.unlock();
-    if (turn.provider_thread_id) |old| allocator.free(old);
+    if (turn.provider_thread_id) |old| {
+        if (std.mem.eql(u8, old, thread_id)) {
+            turn.mutex.unlock();
+            return;
+        }
+        allocator.free(old);
+    }
     turn.provider_thread_id = allocator.dupe(u8, thread_id) catch null;
     turn.appendStringEvent(allocator, "thread_id", "thread_id", thread_id);
+    const daemon = turn.daemon;
+    turn.mutex.unlock();
+
+    // Persist the provider session id durably right away so a daemon restart
+    // mid-turn still has the session id for sync and auto-resume.
+    if (daemon) |owner| {
+        lockDaemon(owner);
+        const service = owner.store_service;
+        if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+        owner.mutex.unlock();
+        if (service) |svc| {
+            defer _ = svc.in_flight.fetchSub(1, .monotonic);
+            lockStoreService(svc);
+            const revision = svc.store.applyInFlightProviderThreadId(
+                turn.workspace_id,
+                turn.local_thread_id,
+                turn.turn_id,
+                thread_id,
+            ) catch null;
+            svc.mutex.unlock();
+            if (revision) |store_revision| {
+                owner.appendJournalEntry(.chat_thread, turn.local_thread_id, turn.workspace_id, .{ .store = store_revision });
+            }
+        }
+    }
 }
 
 fn chatSinkThreadTitle(context: ?*anyopaque, raw_title: []const u8) void {
@@ -30561,7 +31198,7 @@ fn chatSinkAnswerReady(context: ?*anyopaque, reply_text: []const u8) void {
     {
         lockTurn(turn);
         defer turn.mutex.unlock();
-        if (turn.cancel_requested or turn.status == .aborted or turn.status == .failed) return;
+        if (turn.suspend_requested or turn.cancel_requested or turn.status == .aborted or turn.status == .failed) return;
         if (turn.status == .completed) return;
         const answer = allocator.dupe(u8, reply_text) catch return;
         turn.status = .completed;
@@ -30751,13 +31388,17 @@ fn chatSinkShouldStop(context: ?*anyopaque) bool {
     const turn = chatTurnFromContext(context) orelse return true;
     lockTurn(turn);
     defer turn.mutex.unlock();
-    return turn.cancel_requested or turn.status == .aborted;
+    return turn.suspend_requested or turn.cancel_requested or turn.status == .aborted;
 }
 
 fn chatSinkApproval(context: ?*anyopaque, request: harness.ApprovalRequest) harness.ApprovalDecision {
     const turn = chatTurnFromContext(context) orelse return .deny;
     const allocator = turn.allocator;
     lockTurn(turn);
+    if (turn.suspend_requested or turn.cancel_requested) {
+        turn.mutex.unlock();
+        return .deny;
+    }
     if (turn.pending_approval) |*old| {
         old.deinit(allocator);
         turn.pending_approval = null;
@@ -30787,7 +31428,7 @@ fn chatSinkApproval(context: ?*anyopaque, request: harness.ApprovalRequest) harn
     while (true) {
         sleepMs(20);
         lockTurn(turn);
-        if (turn.cancel_requested) {
+        if (turn.suspend_requested or turn.cancel_requested) {
             turn.mutex.unlock();
             return .deny;
         }
@@ -33121,6 +33762,52 @@ test "prepareShutdown expected pid cannot drain a different endpoint owner" {
     try std.testing.expectEqual(@as(i64, @intCast(platform_runtime.processId())), result.get("pid").?.integer);
     try std.testing.expect(daemon.accepting_mutations);
     try std.testing.expect(!daemon.shutdown_requested);
+}
+
+test "prepareShutdown interrupt stages before suspension and preserves user cancellation" {
+    const allocator = std.testing.allocator;
+    var params = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\{"interrupt_turns":true}
+    , .{});
+    defer params.deinit();
+    for ([_]bool{ false, true }) |cancelled| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const db_path = try testStoreDbPath(&tmp);
+        defer allocator.free(db_path);
+        var daemon = Daemon.init(allocator);
+        defer daemon.deinit();
+        try attachTestStoreService(&daemon, db_path);
+        defer detachTestStoreService(&daemon);
+
+        const turn = try appendTestChatTurn(&daemon, allocator, "quit-turn", "ws", "/tmp", "Test", "hello", .running, 1);
+        turn.use_stub = true;
+        turn.durability_pending = true;
+        turn.cancel_requested = cancelled;
+        if (cancelled) turn.status = .aborted;
+        // Hold the admission lock so shutdown deterministically beats staging.
+        {
+            lockDaemon(&daemon);
+            defer {
+                daemon.mutex.unlock();
+                if (turn.worker_thread) |worker| worker.join();
+                turn.worker_thread = null;
+            }
+            turn.worker_thread = try std.Thread.spawn(.{}, chatTurnThread, .{ &daemon, turn });
+            const upgrade = try daemon.prepareShutdownResponse(.null, .{ .object = .empty });
+            defer allocator.free(upgrade);
+            try std.testing.expect(daemon.accepting_mutations and !turn.suspend_requested);
+            const quit = try daemon.prepareShutdownResponse(.null, params.value);
+            defer allocator.free(quit);
+            try std.testing.expect(daemon.shutdown_requested and !daemon.shouldExitForIdle());
+            try std.testing.expectEqual(!cancelled, turn.suspend_requested);
+        }
+        try std.testing.expect(daemon.shouldExitForIdle());
+        const row = (try daemon.store_service.?.store.conn.row("select status from chat_turns where turn_id=?", .{turn.turn_id})).?;
+        defer row.deinit();
+        try std.testing.expectEqualStrings(if (cancelled) "aborted" else "running", row.text(0));
+        try std.testing.expectEqual(cancelled, turn.committed_store_revision != null);
+    }
 }
 
 test "prepareShutdown accepts committed unconsumed turns; blocks on durability_pending" {
@@ -39355,6 +40042,219 @@ test "companion completed push is not suppressed by hidden or sibling companion 
     try std.testing.expect((try H.outboxRow(&daemon, arena, "turn-former-crew-after-rotate:completed")) != null);
 }
 
+test "providerSyncMessagesAlloc strips verde_orchestration suffix and preserves saved system rows" {
+    const allocator = std.testing.allocator;
+    const saved = [_]store_protocol.Message{
+        .{
+            .message_id = "user-1",
+            .role = "user",
+            .author = "You",
+            .body = "Fix the bug",
+            .images = &.{.{ .path = "/fixture/shot.png", .mime = "image/png", .attachment_id = "img-1" }},
+        },
+        .{
+            .message_id = "tool-1",
+            .role = "system",
+            .author = "Ran command",
+            .body = "Tool:\nzig build",
+        },
+        .{
+            .message_id = "asst-1",
+            .role = "assistant",
+            .author = "Antigravity",
+            .body = "First reply",
+        },
+        .{
+            .message_id = "user-2",
+            .role = "user",
+            .author = "You",
+            .body = "Yup",
+        },
+    };
+    const imported = [_]harness.ChatMessage{
+        .{
+            .role = .user,
+            .author = "You",
+            .body = "Fix the bug\n\n<verde_orchestration>\nYour Verde workspace_id is ws-1.\n</verde_orchestration>",
+        },
+        .{
+            .role = .assistant,
+            .author = "Antigravity",
+            .body = "First reply",
+        },
+        .{
+            .role = .user,
+            .author = "You",
+            .body = "Yup\n\n<verde_orchestration>\nworkspace_id=ws-1; thread_id=t-1; turn_id=turn-2\n</verde_orchestration>",
+        },
+        .{
+            .role = .assistant,
+            .author = "Antigravity",
+            .body = "Recovered progress",
+        },
+    };
+    const merged = try providerSyncMessagesAlloc(allocator, &saved, &imported);
+    defer allocator.free(merged);
+    try std.testing.expectEqual(@as(usize, 5), merged.len);
+    try std.testing.expectEqualStrings("Fix the bug", merged[0].body);
+    try std.testing.expectEqual(@as(usize, 1), merged[0].images.len);
+    try std.testing.expectEqualStrings("Ran command", merged[1].author);
+    try std.testing.expectEqualStrings("First reply", merged[2].body);
+    try std.testing.expectEqualStrings("Yup", merged[3].body);
+    try std.testing.expectEqualStrings("Recovered progress", merged[4].body);
+}
+
+test "applyInFlightProviderThreadId persists session id on both chat_turns and threads" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testStoreDbPath(&tmp);
+    defer allocator.free(path);
+    var store = try daemon_store.Store.init(allocator, path);
+    defer store.deinit();
+
+    _ = try store.acceptTurn(.{
+        .mutation = .{ .request_key = "in-flight-sid-accept", .client_id = "test" },
+        .turn_id = "turn-in-flight-1",
+        .workspace = .{ .workspace_id = "ws-sid", .label = "WS", .path = "/tmp/ws-sid" },
+        .thread = .{
+            .local_thread_id = "thread-sid",
+            .title = "Thread SID",
+            .provider = "antigravity",
+            .harness = "local_cli",
+        },
+        .started_at_ms = 1_000,
+        .provider = "antigravity",
+        .harness = "local_cli",
+        .user_message = .{
+            .message_id = "msg-u1",
+            .role = "user",
+            .author = "You",
+            .body = "hello",
+            .created_at_ms = 1_000,
+            .updated_at_ms = 1_000,
+        },
+    });
+
+    const rev = try store.applyInFlightProviderThreadId("ws-sid", "thread-sid", "turn-in-flight-1", "agy-session-42");
+    try std.testing.expect(rev != null);
+    // Repeat with the same session id is a no-op.
+    try std.testing.expect((try store.applyInFlightProviderThreadId("ws-sid", "thread-sid", "turn-in-flight-1", "agy-session-42")) == null);
+
+    const turn_row = (try store.conn.row("select provider_thread_id from chat_turns where turn_id = ?1", .{"turn-in-flight-1"})).?;
+    defer turn_row.deinit();
+    try std.testing.expectEqualStrings("agy-session-42", turn_row.text(0));
+
+    const thread_row = (try store.conn.row("select provider_thread_id from threads where local_thread_id = ?1", .{"thread-sid"})).?;
+    defer thread_row.deinit();
+    try std.testing.expectEqualStrings("agy-session-42", thread_row.text(0));
+}
+
+test "sweepInterruptedChatTurns queues working turns and chat.turns.resumeInterrupted resumes or dismisses them" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testStoreDbPath(&tmp);
+    defer allocator.free(path);
+
+    // Seed two running turns (one with provider_thread_id, one without) plus one
+    // archived thread's running turn, then reopen via attachTestStoreService to
+    // trigger sweepInterruptedChatTurns.
+    {
+        var store = try daemon_store.Store.init(allocator, path);
+        defer store.deinit();
+        _ = try store.acceptTurn(.{
+            .mutation = .{ .request_key = "resume-t1", .client_id = "test" },
+            .turn_id = "turn-working-1",
+            .workspace = .{ .workspace_id = "ws-resume", .label = "WS", .path = "/tmp/ws-resume" },
+            .thread = .{
+                .local_thread_id = "thread-working-1",
+                .title = "Working 1",
+                .provider = "antigravity",
+                .harness = "local_cli",
+                .provider_thread_id = "agy-sess-1",
+            },
+            .started_at_ms = 1_000,
+            .provider = "antigravity",
+            .harness = "local_cli",
+            .provider_thread_id = "agy-sess-1",
+            .user_message = .{
+                .message_id = "u-1",
+                .role = "user",
+                .author = "You",
+                .body = "fix selector",
+                .created_at_ms = 1_000,
+                .updated_at_ms = 1_000,
+            },
+        });
+        _ = try store.acceptTurn(.{
+            .mutation = .{ .request_key = "resume-t2", .client_id = "test" },
+            .turn_id = "turn-working-2",
+            .workspace = .{ .workspace_id = "ws-resume", .label = "WS", .path = "/tmp/ws-resume" },
+            .thread = .{
+                .local_thread_id = "thread-working-2",
+                .title = "Working 2",
+                .provider = "antigravity",
+                .harness = "local_cli",
+            },
+            .started_at_ms = 1_010,
+            .provider = "antigravity",
+            .harness = "local_cli",
+            .user_message = .{
+                .message_id = "u-2",
+                .role = "user",
+                .author = "You",
+                .body = "review providers",
+                .created_at_ms = 1_010,
+                .updated_at_ms = 1_010,
+            },
+        });
+        // Sweep interrupts both turns and records them as pending resumes.
+        try sweepInterruptedChatTurns(&store);
+    }
+
+    var daemon = Daemon.init(allocator);
+    daemon.test_force_chat_stub = true;
+    defer daemon.deinit();
+    try attachTestStoreService(&daemon, path);
+    defer detachTestStoreService(&daemon);
+
+    // Calling resumeInterrupted with auto_resume=true starts stub turns for both.
+    const raw = try daemon.handleRequest(
+        \\{"jsonrpc":"2.0","id":1,"method":"chat.turns.resumeInterrupted","params":{"auto_resume":true,"sync_before_resume":false}}
+    );
+    defer allocator.free(raw);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+    defer parsed.deinit();
+    const result = parsed.value.object.get("result").?.object;
+    try std.testing.expectEqual(@as(i64, 2), result.get("resumed").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), result.get("dismissed").?.integer);
+
+    // A second call finds nothing pending (idempotent claim).
+    const second = try daemon.handleRequest(
+        \\{"jsonrpc":"2.0","id":2,"method":"chat.turns.resumeInterrupted","params":{"auto_resume":true,"sync_before_resume":false}}
+    );
+    defer allocator.free(second);
+    var parsed2 = try std.json.parseFromSlice(std.json.Value, allocator, second, .{});
+    defer parsed2.deinit();
+    try std.testing.expectEqual(@as(i64, 0), parsed2.value.object.get("result").?.object.get("resumed").?.integer);
+
+    // Wait briefly for stub workers to settle cleanly before teardown.
+    var waited: usize = 0;
+    while (waited < 200) : (waited += 1) {
+        lockDaemon(&daemon);
+        var active: usize = 0;
+        for (daemon.chat_turns.items) |turn| {
+            lockTurn(turn);
+            if (!turn.worker_done or turn.durability_pending) active += 1;
+            turn.mutex.unlock();
+        }
+        daemon.mutex.unlock();
+        if (active == 0) break;
+        platform_runtime.sleepMillis(10);
+    }
+}
+
 test "android companion handoff route-mode turn and upsert succeed without acceptance staging failure" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -39579,4 +40479,71 @@ test "chat.turn.start resolves empty project_path for stored workspace and rejec
         platform_runtime.sleepMillis(10);
     }
     try std.testing.expect(waited < 300);
+}
+
+test "restart restores original identity, native sessions, pending input and bounded retries" {
+    const allocator = std.testing.allocator;
+    for ([_]harness.Provider{ .codex, .claude, .antigravity, .opencode }) |provider| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try testStoreDbPath(&tmp);
+        defer allocator.free(path);
+        const native = provider != .claude;
+        {
+            var daemon = Daemon.init(allocator);
+            defer daemon.deinit();
+            try attachTestStoreService(&daemon, path);
+            defer detachTestStoreService(&daemon);
+            const turn = try appendTestChatTurn(&daemon, allocator, "job", "test", "/tmp", "Test", "original request", .running, 1);
+            turn.daemon = &daemon;
+            turn.request.provider = provider;
+            turn.agent_sent = true;
+            turn.parent_thread_id = try allocator.dupe(u8, "orch");
+            try chat_links.createTask(daemon.store_service.?.store.conn, "job", "test", "local-thread", "crew", 1);
+            _ = try stageAcceptedChatTurn(&daemon, turn);
+            if (native) chatSinkThreadId(turn, "native-id");
+            var audit = try initSteerAudit(allocator, "steer-1", "follow-up text", &.{});
+            audit.state = .provider_accepted;
+            try turn.steers.append(allocator, audit);
+            _ = try publishSteerAudit(allocator, turn, &turn.steers.items[0]);
+            try rememberAcceptedSteer(&daemon, turn, "steer-1", true);
+        }
+        for (0..3) |attempt| {
+            var daemon = Daemon.init(allocator);
+            defer daemon.deinit();
+            try attachTestStoreService(&daemon, path);
+            defer detachTestStoreService(&daemon);
+            const svc = daemon.store_service.?;
+            try prepareRecoveredTurns(&daemon, &svc.store, true);
+            try sweepInterruptedChatTurns(&svc.store);
+            const row = (try svc.store.conn.row("select status, (select count(*) from interrupted_turn_resumes) from chat_turns where turn_id='job'", .{})).?;
+            defer row.deinit();
+            try std.testing.expectEqual(@as(i64, 0), row.int(1));
+            if (attempt == 2) {
+                try std.testing.expectEqualStrings("interrupted", row.text(0));
+                try std.testing.expect(daemon.chat_turns.items.len == 0);
+                try std.testing.expect(try ledgerHasConsumedTurnId(svc, "job"));
+                const task = (try svc.store.conn.row("select status from chat_tasks where task_id='job'", .{})).?;
+                defer task.deinit();
+                try std.testing.expectEqualStrings("failed", task.text(0));
+                continue;
+            }
+            try std.testing.expectEqualStrings("running", row.text(0));
+            const turn = daemon.findChatTurn("job").?;
+            try std.testing.expectEqual(provider, turn.request.provider);
+            try std.testing.expectEqualStrings("orch", turn.parent_thread_id.?);
+            try std.testing.expect(turn.agent_sent and turn.human_steered);
+            try std.testing.expectEqualStrings("original request", turn.request.prompt);
+            if (native) try std.testing.expectEqualStrings("native-id", turn.request.provider_thread_id.?);
+            const prompt = providerTurnPromptAlloc(&daemon, allocator, turn).?;
+            defer allocator.free(prompt);
+            try std.testing.expectEqual(!native, std.mem.indexOf(u8, prompt, "original request") != null);
+            try std.testing.expect(std.mem.indexOf(u8, prompt, "follow-up text") != null);
+            try std.testing.expect(std.mem.indexOf(u8, prompt, "continue where you left off") != null);
+            try std.testing.expect(findSteerAudit(turn, "steer-1").?.state == .published);
+            try std.testing.expect(chatTailEventsAfter(turn, 100).len == 2);
+            // Simulate death immediately after launch.
+            try svc.store.conn.execNoArgs("update chat_turn_recovery set attempts=attempts+1");
+        }
+    }
 }

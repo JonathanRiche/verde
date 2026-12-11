@@ -230,6 +230,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     };
     if (scenario) |value| if (std.mem.eql(u8, value, "crew_events")) {
+        if (posix_pty_supported) try runChatKillMidTurnScenario(allocator, io);
         try runCrewEventsScenario(allocator, io);
         return;
     };
@@ -506,6 +507,7 @@ const IsolatedDaemonOptions = struct {
     store_disable: bool = false,
     /// When true, chat workers complete with canned events (no provider I/O).
     chat_stub: bool = false,
+    auto_resume: ?bool = null,
     /// When set with `store_dir`, maps to `VERDE_SESSION_DAEMON_CHAT_COMMIT_FAULT`
     /// (MAJOR-3 bounded-retry IT: `fail_once`).
     chat_commit_fault: ?[]const u8 = null,
@@ -586,6 +588,18 @@ fn spawnIsolatedDaemonWithOptions(
     if (options.store_fault) |value| try env_map.put(sessionizer.SESSION_DAEMON_STORE_FAULT_ENV_NAME, value);
     if (options.store_disable) try env_map.put(sessionizer.SESSION_DAEMON_STORE_DISABLE_ENV_NAME, "1");
     if (options.chat_stub) try env_map.put(sessionizer.SESSION_DAEMON_CHAT_STUB_ENV_NAME, "1");
+    if (options.auto_resume) |auto_resume| {
+        // Keep startup recovery independent of the developer's chat settings.
+        const config_path = try std.fs.path.join(allocator, &.{ pref_path, "it-verde.json" });
+        defer allocator.free(config_path);
+        try env_map.put("VERDE_CONFIG", config_path);
+        try std.Io.Dir.cwd().writeFile(io, .{
+            .sub_path = config_path,
+            .data = if (auto_resume) "{}" else
+                \\{"chat":{"auto_resume_interrupted_threads":false}}
+            ,
+        });
+    }
     if (options.chat_commit_fault) |value| try env_map.put(sessionizer.SESSION_DAEMON_CHAT_COMMIT_FAULT_ENV_NAME, value);
     if (options.journal_entry_cap) |value| try env_map.put(sessionizer.SESSION_DAEMON_JOURNAL_ENTRY_CAP_ENV_NAME, value);
     if (options.test_identity) |value| {
@@ -7206,11 +7220,12 @@ fn runChatKillMidTurnScenario(allocator: std.mem.Allocator, io: std.Io) !void {
         kill_on_unwind = false;
     }
 
-    // Successor open runs interrupt sweep.
+    // With auto-resume disabled the interrupted ID must remain consumed.
     {
         var child2 = try spawnIsolatedDaemonWithEnv(allocator, io, self_exe, pref_path, .{
             .store_dir = store_dir,
             .chat_stub = true,
+            .auto_resume = false,
         });
         var kill_on_unwind = true;
         errdefer if (kill_on_unwind) child2.kill(io);
@@ -11823,6 +11838,15 @@ fn runClientInfoScenario(allocator: std.mem.Allocator, io: std.Io) !void {
 /// done event carrying the orchestrator's wrap-up, never a worker's result
 /// or the orchestrator's interim "dispatched" reply.
 fn runCrewEventsScenario(allocator: std.mem.Allocator, io: std.Io) !void {
+    try runCrewEventsCase(allocator, io, .none);
+    if (posix_pty_supported) try runCrewEventsCase(allocator, io, .sigkill);
+    try runCrewEventsCase(allocator, io, .quit);
+}
+
+const CrewRestart = enum { none, sigkill, quit };
+
+fn runCrewEventsCase(allocator: std.mem.Allocator, io: std.Io, restart: CrewRestart) !void {
+    std.debug.print("crew-events: restart={s}\n", .{@tagName(restart)});
     const pref = try makePrefPath(allocator, "crew-events");
     defer allocator.free(pref);
     defer std.Io.Dir.cwd().deleteTree(io, pref) catch {};
@@ -11831,8 +11855,9 @@ fn runCrewEventsScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     defer isolation.deinit(allocator);
     const exe = try std.process.executablePathAlloc(io, allocator);
     defer allocator.free(exe);
-    var daemon = try spawnIsolatedDaemonWithEnv(allocator, io, exe, pref, .{ .store_dir = pref, .chat_stub = true });
-    defer daemon.kill(io);
+    const options: IsolatedDaemonOptions = .{ .store_dir = pref, .chat_stub = true, .auto_resume = true };
+    var daemon = try spawnIsolatedDaemonWithEnv(allocator, io, exe, pref, options);
+    defer if (daemon.id != null) daemon.kill(io);
     var arena_state: std.heap.ArenaAllocator = .init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -11859,7 +11884,10 @@ fn runCrewEventsScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     var orch = try client.call("chat.turn.start", .{ .turn_id = "orch-task", .workspace_id = "crew", .local_thread_id = "orch", .parent_thread_id = "companion", .task_owner = "crew-it", .project_path = pref, .thread_title = "orch", .provider = "codex", .harness = "local_cli", .prompt = "slow dispatch two workers" });
     if (!orch.response.isOk()) return error.CrewOrchestratorStart;
     for ([_][]const u8{ "w1", "w2" }) |worker| {
-        var started = try client.call("chat.turn.start", .{ .turn_id = try std.fmt.allocPrint(arena, "{s}-task", .{worker}), .workspace_id = "crew", .local_thread_id = worker, .parent_thread_id = "orch", .task_owner = "crew-it", .project_path = pref, .thread_title = worker, .provider = "codex", .harness = "local_cli", .prompt = "slow steer target worker" });
+        // The stub normally reports a session only at completion. Start each
+        // worker in a distinct existing native session so it can resume mid-turn.
+        const session = try std.fmt.allocPrint(arena, "native-{s}", .{worker});
+        var started = try client.call("chat.turn.start", .{ .turn_id = try std.fmt.allocPrint(arena, "{s}-task", .{worker}), .workspace_id = "crew", .local_thread_id = worker, .provider_thread_id = session, .parent_thread_id = "orch", .task_owner = "crew-it", .project_path = pref, .thread_title = worker, .provider = "codex", .harness = "local_cli", .prompt = "slow steer target worker echo resume" });
         if (!started.response.isOk()) return error.CrewWorkerStart;
     }
     // An explicit milestone from the orchestrator's running turn.
@@ -11871,10 +11899,46 @@ fn runCrewEventsScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     if (!held.response.isOk()) return error.CrewTaskGet;
     // Workers still run, so the orchestrator's task is still working.
     if (!std.mem.eql(u8, jsonObjectField(held.response.result.?, "status").?.string, "working")) return error.CrewTaskNotHeld;
+    const db_path = try arena.dupeSentinel(u8, try std.fs.path.join(arena, &.{ pref, "state.sqlite" }), 0);
+    const flags = zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode;
+    if (restart != .none) {
+        // The milestone must already be durable. The only unfinished turns
+        // on disk at the boundary should be the two delegated workers.
+        try waitChatTurnTerminal(io, &client, "child-event:orch-task:companion:2", true);
+        switch (restart) {
+            .sigkill => if (comptime posix_pty_supported) {
+                // Child.kill sends SIGTERM on POSIX.
+                try std.posix.kill(daemon.id.?, .KILL);
+                const term = try waitChildBounded(&daemon, io, 10_000);
+                if (term != .signal or term.signal != .KILL) return error.CrewKillFailed;
+            } else unreachable,
+            .quit => {
+                const quit = try client.call("daemon.prepareShutdown", .{ .interrupt_turns = true });
+                if (!quit.response.isOk() or !jsonObjectField(quit.response.result.?, "accepted").?.bool)
+                    return error.CrewQuitRejected;
+                const term = try waitChildBounded(&daemon, io, 10_000);
+                if (term != .exited or term.exited != 0) return error.CrewQuitFailed;
+            },
+            .none => unreachable,
+        }
+        // Inspect the stopped daemon's store before startup can change it.
+        {
+            var stopped = try zqlite.open(db_path, flags);
+            defer stopped.close();
+            const row = (try stopped.row(
+                \\select count(*) from chat_turns t join chat_turn_recovery r using(turn_id)
+                \\where t.turn_id in ('w1-task','w2-task') and t.status='running'
+                \\and t.provider_thread_id='native-'||t.local_thread_id
+            , .{})).?;
+            defer row.deinit();
+            if (row.int(0) != 2) return error.CrewWorkersNotInFlight;
+        }
+        // Startup alone must resume the original turns without a client request.
+        daemon = try spawnIsolatedDaemonWithEnv(allocator, io, exe, pref, options);
+    }
     try waitChatTurnTerminal(io, &client, "w1-task", true);
     try waitChatTurnTerminal(io, &client, "w2-task", true);
-    const db_path = try std.fs.path.join(arena, &.{ pref, "state.sqlite" });
-    var conn = try zqlite.open(try arena.dupeSentinel(u8, db_path, 0), zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode);
+    var conn = try zqlite.open(db_path, flags);
     defer conn.close();
     // Wait for the done event to reach the companion and its turn to commit.
     const deadline = platform_runtime.unixTimestampMs() + 20_000;
@@ -11895,8 +11959,9 @@ fn runCrewEventsScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     }
     // Log exactly what reached the parent, with latency from the last worker.
     const last_worker_ms = blk: {
-        const row = (try conn.row("select max(finished_at_ms) from chat_turns where turn_id in ('w1-task','w2-task')", .{})).?;
+        const row = (try conn.row("select max(finished_at_ms),count(*) from chat_turns where local_thread_id in ('w1','w2') and status='completed'", .{})).?;
         defer row.deinit();
+        if (row.int(1) != 2) return error.CrewWorkerCompletionsWrong;
         break :blk row.int(0);
     };
     var parent_turns: usize = 0;
@@ -11906,6 +11971,7 @@ fn runCrewEventsScenario(allocator: std.mem.Allocator, io: std.Io) !void {
         while (rows.next()) |row| {
             parent_turns += 1;
             std.debug.print("crew-events: parent turn {s} at +{d} ms ({d} ms after last worker)\n", .{ row.text(0), row.int(1) - t0, row.int(1) - last_worker_ms });
+            if (parent_turns == 2 and row.int(1) < last_worker_ms) return error.CrewPrematureDone;
             if (std.mem.indexOf(u8, row.text(0), "w1-task") != null or std.mem.indexOf(u8, row.text(0), "w2-task") != null) return error.CrewGrandchildLeaked;
         }
         if (rows.err) |err| return err;
@@ -11918,6 +11984,7 @@ fn runCrewEventsScenario(allocator: std.mem.Allocator, io: std.Io) !void {
             count += 1;
             std.debug.print("crew-events: delivery to parent task={s} rev={d} status={s} delivered={d} summary={s}\n", .{ row.text(0), row.int(1), row.text(2), row.int(4), row.text(3) });
             if (!std.mem.eql(u8, row.text(0), "orch-task")) return error.CrewGrandchildLeaked;
+            if (row.int(4) != 1) return error.CrewParentDeliveryUnacknowledged;
             if (count == 1 and !std.mem.eql(u8, row.text(2), "running")) return error.CrewMilestoneMissing;
             if (count == 2 and !std.mem.eql(u8, row.text(2), "completed")) return error.CrewDoneMissing;
         }
@@ -11929,10 +11996,38 @@ fn runCrewEventsScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     }
     if (parent_turns != 2) return error.CrewParentTurnsWrong;
     {
-        var rows = try conn.rows("select d.task_id,l.parent_thread_id,d.status from chat_deliveries d join chat_links l on l.link_id=d.link_id where l.parent_thread_id='orch' order by d.rowid", .{});
+        // Either worker may finish first, and both results can be batched into
+        // one wrap-up. Each must be acknowledged before the one done delivery.
+        var rows = try conn.rows(
+            \\select d.task_id,d.status,d.summary,d.delivered,d.rowid,
+            \\ (select rowid from chat_deliveries where task_id='orch-task' and status='completed')
+            \\from chat_deliveries d join chat_links l on l.link_id=d.link_id
+            \\where l.parent_thread_id='orch' order by d.task_id
+        , .{});
         defer rows.deinit();
-        while (rows.next()) |row| std.debug.print("crew-events: delivery to orchestrator task={s} status={s}\n", .{ row.text(0), row.text(2) });
+        for ([_][]const u8{ "w1", "w2" }) |worker| {
+            const row = rows.next() orelse return error.CrewWorkerDeliveryMissing;
+            std.debug.print("crew-events: delivery to orchestrator task={s} status={s} summary={s}\n", .{ row.text(0), row.text(1), row.text(2) });
+            if (!std.mem.eql(u8, row.text(0), try std.fmt.allocPrint(arena, "{s}-task", .{worker})) or
+                !std.mem.eql(u8, row.text(1), "completed") or row.int(3) != 1 or row.int(4) >= row.int(5))
+                return error.CrewWorkerDeliveryWrong;
+            if (restart != .none) {
+                const prefix = try std.fmt.allocPrint(arena, "native-{s} Verde restarted", .{worker});
+                if (!std.mem.startsWith(u8, row.text(2), prefix) or
+                    std.mem.indexOf(u8, row.text(2), "continue where you left off") == null or
+                    std.mem.indexOf(u8, row.text(2), "slow steer target") != null)
+                    return error.CrewNativeResumeMissing;
+            }
+        }
+        if (rows.next() != null) return error.CrewWorkerDeliveryDuplicate;
         if (rows.err) |err| return err;
+    }
+    if (restart != .none) {
+        const markers = (try conn.row(
+            \\select count(*),count(distinct thread_id) from messages where author='Resumed after restart'
+        , .{})).?;
+        defer markers.deinit();
+        if (markers.int(0) != 2 or markers.int(1) != 2) return error.CrewRestartMarkers;
     }
     std.debug.print("crew-events: ok\n", .{});
 }
@@ -12226,7 +12321,8 @@ fn runChatOrchestrationScenario(allocator: std.mem.Allocator, io: std.Io) !void 
     var interrupted = try client.call("chat.turn.start", .{ .turn_id = "restart-child", .workspace_id = "orch", .local_thread_id = "restart-child", .task_owner = "orchestration-it", .project_path = pref, .thread_title = "restart-child", .provider = "codex", .harness = "local_cli", .prompt = "orchestration approval" });
     if (!interrupted.response.isOk()) return error.OrchestrationRestartStart;
     daemon.kill(io);
-    daemon = try spawnIsolatedDaemonWithEnv(allocator, io, exe, pref, .{ .store_dir = pref, .chat_stub = true });
+    // Exercise the terminal interruption result when recovery is disabled.
+    daemon = try spawnIsolatedDaemonWithEnv(allocator, io, exe, pref, .{ .store_dir = pref, .chat_stub = true, .auto_resume = false });
     const recovered = try client.call("chat.tasks.get", .{ .task_id = "restart-child" });
     if (!recovered.response.isOk()) return error.OrchestrationRestartMissing;
     if (!std.mem.eql(u8, jsonObjectField(recovered.response.result.?, "status").?.string, "completed")) return error.OrchestrationRestartStillWorking;

@@ -29,6 +29,18 @@ Explicitly stopping the parent disables automatic continuations for its links;
 a new user turn or explicit delegation enables them again. Delivery uses stable
 event IDs to reconcile retries. Pending events survive a daemon restart.
 
+On startup the daemon continues active chats under their original turn and
+task IDs. It passes the saved session ID and a continuation prompt to the
+provider. If the session ID had not arrived, Verde includes the original
+request. A **Resumed after restart** transcript entry marks each continuation.
+Queued prompts keep their order, and a delegated chat waiting for workers
+stays open until its wrap-up.
+
+Automatic recovery stops after two retries per turn. Explicitly cancelled
+turns stay stopped. To disable recovery, turn off **Auto-resume interrupted
+chats** in Chat settings. Provider actions outside Verde may already have
+taken effect before a crash. Check their results before repeating them.
+
 A child blocked on a decision or dependency can call `report_chat_blocked` with
 its current `turn_id` and a precise `reason`, then yield. This produces an
 immediate status event and a parent notification. The next follow-up is a new

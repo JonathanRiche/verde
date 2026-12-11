@@ -168,6 +168,8 @@ pub const TurnStatus = enum {
 };
 
 pub const TurnCommitRequest = struct {
+    /// Publish crew state and its outbox in the transcript transaction.
+    crew: ?@import("chat_links.zig").TurnOutcome = null,
     turn_id: []const u8,
     workspace_id: []const u8,
     local_thread_id: []const u8,
@@ -210,6 +212,9 @@ pub const TurnCommitRequest = struct {
 /// One durable acceptance transition: owner creation, provider identity, the
 /// user row, and the running ledger share one revision and rollback boundary.
 pub const TurnAcceptanceRequest = struct {
+    /// Private provider input. Never part of a wire response or receipt.
+    recovery_json: ?[]const u8 = null,
+    cancelled: bool = false,
     mutation: store_protocol.MutationHeader,
     turn_id: []const u8,
     workspace: store_protocol.Workspace,
@@ -536,6 +541,36 @@ pub const Store = struct {
             \\insert or ignore into terminal_turn_replay_guard (turn_id, status)
             \\select turn_id, status from chat_turns
             \\where status in ('completed', 'failed', 'aborted', 'interrupted');
+        ) catch |err| return mapOpenError(err);
+        // Only live provider invocations retain restart input. Acceptance
+        // and terminal commit own these rows in their existing transactions.
+        conn.execNoArgs(
+            \\create table if not exists chat_turn_recovery (
+            \\ turn_id text primary key references chat_turns(turn_id) on delete cascade,
+            \\ params_json text not null, attempts integer not null default 0, cancelled integer not null default 0
+            \\);
+            \\create table if not exists chat_turn_steers (
+            \\ turn_id text not null references chat_turn_recovery(turn_id) on delete cascade,
+            \\ steer_id text not null, payload text not null, human integer not null,
+            \\ primary key(turn_id, steer_id)
+            \\);
+        ) catch |err| return mapOpenError(err);
+        // Tracks turns swept to `interrupted` by a daemon restart so the app
+        // can optionally auto-resume threads that were working when it closed.
+        conn.execNoArgs(
+            \\create table if not exists interrupted_turn_resumes (
+            \\    turn_id text primary key,
+            \\    workspace_id text not null,
+            \\    local_thread_id text not null,
+            \\    user_message_id text,
+            \\    interrupted_at_ms integer not null,
+            \\    attempt_count integer not null default 0,
+            \\    state text not null check (state in ('pending', 'resumed', 'dismissed'))
+            \\);
+        ) catch |err| return mapOpenError(err);
+        conn.execNoArgs(
+            \\create index if not exists interrupted_turn_resumes_state_idx
+            \\    on interrupted_turn_resumes(state, interrupted_at_ms);
         ) catch |err| return mapOpenError(err);
 
         return .{
@@ -1651,6 +1686,10 @@ pub const Store = struct {
             .provider_thread_id = request.provider_thread_id,
             .user_message_id = request.user_message.message_id,
         }, next_revision_sql) catch |err| return mapStoreError(err);
+        if (request.recovery_json) |payload| self.conn.exec(
+            "insert into chat_turn_recovery(turn_id,params_json,cancelled) values(?,?,?)",
+            .{ request.turn_id, payload, request.cancelled },
+        ) catch |err| return mapStoreError(err);
         if (self.acceptance_test_fail_before_revision) return error.Internal;
         self.conn.exec("update store_state set store_revision = ?1 where id = 1", .{next_revision_sql}) catch |err| return mapStoreError(err);
         const result: store_protocol.WriteResult = .{ .store_revision = next_revision, .applied = true, .duplicate = false };
@@ -1789,7 +1828,9 @@ pub const Store = struct {
         ) catch |err| return mapStoreError(err);
         self.insertTurnMessages(request, next_revision_sql) catch |err| return mapStoreError(err);
         self.insertTurnLedger(request, next_revision_sql) catch |err| return mapStoreError(err);
+        self.conn.exec("delete from chat_turn_recovery where turn_id=?", .{request.turn_id}) catch |err| return mapStoreError(err);
         self.insertTerminalTurnReplayGuard(request) catch |err| return mapStoreError(err);
+        if (request.crew) |crew| crew.publish(self.conn, self.allocator, request.turn_id, request.workspace_id, request.local_thread_id, request.finished_at_ms orelse request.started_at_ms) catch |err| return mapStoreError(err);
         if (request.status == .completed) {
             const completion: store_protocol.ChatCompletion = request.completion orelse .{
                 .workspace_id = request.workspace_id,
@@ -4660,6 +4701,53 @@ pub const Store = struct {
         self.conn.commit() catch |err| return mapStoreError(err);
         transaction_open = false;
         return next_revision;
+    }
+
+    /// Persist a provider-assigned session id as soon as an in-flight turn
+    /// receives it, so a daemon crash or restart before turn completion never
+    /// loses the link needed to sync or auto-resume the provider session.
+    /// Returns the new store revision when `threads.provider_thread_id`
+    /// changed, or null when only `chat_turns` (or nothing) changed.
+    pub fn applyInFlightProviderThreadId(
+        self: *Self,
+        workspace_id: []const u8,
+        local_thread_id: []const u8,
+        turn_id: []const u8,
+        provider_thread_id: []const u8,
+    ) StoreError!?u64 {
+        if (provider_thread_id.len == 0) return null;
+        self.conn.execNoArgs("begin immediate") catch |err| return mapStoreError(err);
+        var transaction_open = true;
+        defer if (transaction_open) self.conn.rollback();
+
+        self.conn.exec(
+            "update chat_turns set provider_thread_id = ?1 where turn_id = ?2 and coalesce(provider_thread_id, '') != ?1",
+            .{ provider_thread_id, turn_id },
+        ) catch |err| return mapStoreError(err);
+        const turn_changed = self.conn.changes() > 0;
+
+        self.conn.exec(
+            "update threads set provider_thread_id = ?1 where workspace_id = (select id from workspaces where workspace_id = ?2) " ++
+                "and local_thread_id = ?3 and coalesce(provider_thread_id, '') != ?1",
+            .{ provider_thread_id, workspace_id, local_thread_id },
+        ) catch |err| return mapStoreError(err);
+        const thread_changed = self.conn.changes() > 0;
+
+        if (!turn_changed and !thread_changed) return null;
+        var next_revision_out: ?u64 = null;
+        if (thread_changed) {
+            const revision = self.readStoreRevision() catch |err| return mapStoreError(err);
+            const next_revision = std.math.add(u64, revision, 1) catch return error.StoreUnavailable;
+            const next_revision_sql: i64 = std.math.cast(i64, next_revision) orelse return error.StoreUnavailable;
+            self.conn.exec(
+                "update store_state set store_revision = ?1 where id = 1",
+                .{next_revision_sql},
+            ) catch |err| return mapStoreError(err);
+            next_revision_out = next_revision;
+        }
+        self.conn.commit() catch |err| return mapStoreError(err);
+        transaction_open = false;
+        return next_revision_out;
     }
 
     /// Explicit title from an orchestrating parent (one child chat reused for

@@ -361,9 +361,8 @@ fn execute(
     data_dir: []const u8,
 ) !void {
     switch (options.command) {
-        .session_daemon_compat => try sessionizer.runDaemonWithMcp(allocator, data_dir, cli.handleMcpHttpRequest),
+        .session_daemon_compat, .serve => try handleServe(allocator, io, data_dir, options.command),
         .init => try handleInit(allocator, io, data_dir, options.json),
-        .serve => try handleServe(allocator, io, data_dir),
         .status => try handleStatus(allocator, io, data_dir, options.json),
         .providers_status => try handleProvidersStatus(allocator, io, data_dir, options.json),
         .workspace_show => try handleWorkspaceShow(allocator, io, data_dir, options),
@@ -536,14 +535,15 @@ fn stringIn(value: []const u8, candidates: []const []const u8) bool {
     return false;
 }
 
-fn handleServe(allocator: std.mem.Allocator, io: std.Io, data_dir: []const u8) !void {
-    try writeStderr(io, "verde-daemon: serving data directory {s}\n", .{data_dir});
+fn handleServe(allocator: std.mem.Allocator, io: std.Io, data_dir: []const u8, command: Command) !void {
+    if (command == .serve) try writeStderr(io, "verde-daemon: serving data directory {s}\n", .{data_dir});
     var watcher = TerminationWatcher.init(allocator, data_dir);
     defer watcher.deinit();
-    try sessionizer.runDaemonWithReadyCallback(allocator, data_dir, .{
-        .context = &watcher,
-        .notify = startTerminationWatcher,
-    });
+    const ready: sessionizer.DaemonReadyCallback = .{ .context = &watcher, .notify = startTerminationWatcher };
+    if (command == .session_daemon_compat) {
+        return sessionizer.runDaemonWithMcp(allocator, data_dir, cli.handleMcpHttpRequest, ready);
+    }
+    try sessionizer.runDaemonWithReadyCallback(allocator, data_dir, ready);
 }
 
 fn startTerminationWatcher(raw_context: *anyopaque) !void {
@@ -556,7 +556,7 @@ fn requestPrepareShutdown(allocator: std.mem.Allocator, data_dir: []const u8) !b
         allocator,
         data_dir,
         "daemon.prepareShutdown",
-        .{ .expected_pid = platform_runtime.processId() },
+        .{ .expected_pid = platform_runtime.processId(), .interrupt_turns = true },
         1,
         SIGNAL_DRAIN_REQUEST_TIMEOUT_MS,
     );
