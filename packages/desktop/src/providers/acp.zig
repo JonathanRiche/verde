@@ -16,6 +16,7 @@ const provider_diagnostics = @import("diagnostics.zig");
 const platform_process = @import("../platform/process.zig");
 const platform_runtime = @import("platform_runtime");
 const provider_types = @import("types.zig");
+const image_type = @import("../chat/image_type.zig");
 const cursor_extensions = @import("cursor_extensions.zig");
 
 pub const MAX_LINE_BYTES = 16 * 1024 * 1024;
@@ -2568,7 +2569,7 @@ fn writeImageContentBlock(allocator: std.mem.Allocator, stringify: *std.json.Str
     try stringify.objectField("type");
     try stringify.write("image");
     try stringify.objectField("mimeType");
-    try stringify.write(mimeTypeForPath(image.path));
+    try stringify.write(image_type.mimeFor(image.path, bytes) orelse "image/png");
     try stringify.objectField("data");
     try stringify.write(encoded);
     try stringify.endObject();
@@ -2599,14 +2600,6 @@ fn encodeBase64Alloc(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
     const out = try allocator.alloc(u8, size);
     _ = std.base64.standard.Encoder.encode(out, bytes);
     return out;
-}
-
-fn mimeTypeForPath(path: []const u8) []const u8 {
-    const ext = std.fs.path.extension(path);
-    if (std.ascii.eqlIgnoreCase(ext, ".jpg") or std.ascii.eqlIgnoreCase(ext, ".jpeg")) return "image/jpeg";
-    if (std.ascii.eqlIgnoreCase(ext, ".gif")) return "image/gif";
-    if (std.ascii.eqlIgnoreCase(ext, ".webp")) return "image/webp";
-    return "image/png";
 }
 
 fn isAuthError(message: []const u8) bool {

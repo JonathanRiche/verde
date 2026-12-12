@@ -673,3 +673,37 @@ test('a Claude auto-compaction is reported as a Context compacted stream event',
   } }, { prompt: 'test' });
   assert.ok(events.some(event => event.type === 'stream_event' && event.title === 'Context compacted'));
 });
+
+test('Claude image attachments are typed by magic bytes, with or without an extension', async () => {
+  const { mkdtempSync, writeFileSync, rmSync, openSync, readSync, closeSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join, extname } = await import('node:path');
+  const { Buffer } = await import('node:buffer');
+  const { context } = bridge();
+  Object.assign(context, { openSync, readSync, closeSync, extname, Buffer });
+  const dir = mkdtempSync(join(tmpdir(), 'verde-bridge-images-'));
+  try {
+    const samples = {
+      png: [Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]), 'image/png'],
+      jpg: [Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46]), 'image/jpeg'],
+      webp: [Buffer.from('RIFF\x24\x00\x00\x00WEBPVP8 ', 'latin1'), 'image/webp'],
+      gif: [Buffer.from('GIF89a\x01\x00\x01\x00', 'latin1'), 'image/gif'],
+    };
+    for (const [ext, [bytes, mime]] of Object.entries(samples)) {
+      for (const name of [`with.${ext}`, `96e57367ae87d2b3ef9923890c365f5a-${ext}`]) {
+        const path = join(dir, name);
+        writeFileSync(path, bytes);
+        assert.equal(context.imageMimeType(path), mime, name);
+        const prompt = context.buildClaudePrompt({ prompt: 'look', images: [{ path }] });
+        assert.match(prompt, new RegExp(`- ${path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+      }
+    }
+    const text = join(dir, 'notes');
+    writeFileSync(text, 'plain text');
+    assert.throws(() => context.buildClaudePrompt({ prompt: 'look', images: [{ path: text }] }), /unsupported file type/);
+    // A missing file still falls back to its extension.
+    assert.equal(context.imageMimeType(join(dir, 'gone.webp')), 'image/webp');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

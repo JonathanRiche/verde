@@ -12,11 +12,15 @@ const std = @import("std");
 const builtin = @import("builtin");
 const zqlite = @import("zqlite");
 const attachment_protocol = @import("headless").attachment_protocol;
+const image_type = @import("../chat/image_type.zig");
 
 const log = std.log.scoped(.attachment_store);
 
 pub const METHOD_READ = "chat.attachment.read";
 pub const DIR_NAME = attachment_protocol.ATTACHMENT_STORE_DIR_NAME;
+comptime {
+    std.debug.assert(std.mem.eql(u8, DIR_NAME, image_type.STORE_DIR_NAME));
+}
 pub const REFERENCE_PREFIX = "verde-attachment:";
 /// Largest chunk returned per read (raw bytes, before base64).
 pub const MAX_CHUNK_BYTES: usize = 512 * 1024;
@@ -37,6 +41,8 @@ pub fn storePathAlloc(allocator: std.mem.Allocator, pref_path: []const u8, id: [
 
 /// A queued turn owns a stable copy, independent of upload TTLs and caller files.
 /// These copies use the image store's existing retention and private permissions.
+/// The copy keeps the source's extension (or, for an extensionless image, the
+/// one its bytes name): provider tools type images and files by name.
 pub fn snapshotQueuedFile(allocator: std.mem.Allocator, pref_path: []const u8, turn_id: []const u8, index: usize, source: []const u8, reference: ?[]const u8) ![]u8 {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(turn_id, &digest, .{});
@@ -48,10 +54,19 @@ pub fn snapshotQueuedFile(allocator: std.mem.Allocator, pref_path: []const u8, t
     else
         try std.fmt.allocPrint(allocator, "queued-{s}-{d}", .{ std.fmt.bytesToHex(digest[0..16].*, .lower), index });
     defer allocator.free(id);
-    const target = try storePathAlloc(allocator, pref_path, id);
+    var threaded = std.Io.Threaded.init_single_threaded;
+    const bare = try storePathAlloc(allocator, pref_path, id);
+    defer allocator.free(bare);
+    var extension_buffer: [attachment_protocol.MAX_FILE_EXTENSION_BYTES]u8 = undefined;
+    const extension: ?[]const u8 = if (std.fs.path.extension(source).len > 1)
+        attachment_protocol.fileExtension(std.fs.path.basename(source), &extension_buffer)
+    else if (image_type.sniffFile(threaded.io(), source)) |kind|
+        kind.extension()
+    else
+        null;
+    const target = if (extension) |ext| try std.fmt.allocPrint(allocator, "{s}.{s}", .{ bare, ext }) else try allocator.dupe(u8, bare);
     errdefer allocator.free(target);
     if (!std.mem.eql(u8, source, target)) {
-        var threaded = std.Io.Threaded.init_single_threaded;
         const cwd = std.Io.Dir.cwd();
         try cwd.copyFile(source, cwd, target, threaded.io(), .{
             .make_path = true,
@@ -222,4 +237,37 @@ test "message images resolve only through their own message row" {
     try std.testing.expect((try resolveForMessage(conn, allocator, "/pref", "ws", "chat-1", "m2", 1)) == null); // not an image
     try std.testing.expect((try resolveForMessage(conn, allocator, "/pref", "ws", "other", "m1", 0)) == null);
     try std.testing.expectError(error.InvalidParams, storePathAlloc(allocator, "/pref", "../escape"));
+}
+
+test "queued snapshots keep an extension providers can type" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "staged.png", .data = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "legacy", .data = "RIFF\x24\x00\x00\x00WEBPVP8 " });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Report.PDF", .data = "%PDF-1.7" });
+    const Case = struct { source: []const u8, reference: ?[]const u8, want: []const u8 };
+    const cases = [_]Case{
+        .{ .source = "staged.png", .reference = REFERENCE_PREFIX ++ "abc123", .want = "abc123.png" },
+        .{ .source = "legacy", .reference = null, .want = "queued-" },
+        .{ .source = "Report.PDF", .reference = null, .want = "queued-" },
+    };
+    const suffixes = [_][]const u8{ ".png", ".webp", ".pdf" };
+    for (cases, suffixes, 0..) |case, suffix, index| {
+        const source = try std.fs.path.join(allocator, &.{ root, case.source });
+        defer allocator.free(source);
+        const target = try snapshotQueuedFile(allocator, root, "turn-1", index, source, case.reference);
+        defer allocator.free(target);
+        const name = std.fs.path.basename(target);
+        try std.testing.expect(std.mem.startsWith(u8, name, case.want));
+        try std.testing.expect(std.mem.endsWith(u8, name, suffix));
+        const copied = try std.Io.Dir.cwd().readFileAlloc(io, target, allocator, .limited(1024));
+        defer allocator.free(copied);
+        const original = try std.Io.Dir.cwd().readFileAlloc(io, source, allocator, .limited(1024));
+        defer allocator.free(original);
+        try std.testing.expectEqualStrings(original, copied);
+    }
 }

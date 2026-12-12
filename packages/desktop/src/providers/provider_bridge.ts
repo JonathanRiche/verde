@@ -2,6 +2,7 @@
 
 import readline from "node:readline";
 import { Buffer } from "node:buffer";
+import { closeSync, openSync, readSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import * as claudeSdkStatic from "@anthropic-ai/claude-agent-sdk";
@@ -29,6 +30,32 @@ function mimeTypeForPath(path) {
     default:
       return undefined;
   }
+}
+
+// Stored chat images may have no extension, so the leading bytes decide the
+// type and the extension is only a fallback.
+function sniffImageMime(path) {
+  let fd;
+  try {
+    fd = openSync(String(path), "r");
+    const head = Buffer.alloc(12);
+    const length = readSync(fd, head, 0, 12, 0);
+    const bytes = head.subarray(0, length);
+    if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
+    if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+    const ascii = bytes.toString("latin1");
+    if (ascii.startsWith("GIF87a") || ascii.startsWith("GIF89a")) return "image/gif";
+    if (ascii.startsWith("RIFF") && ascii.slice(8, 12) === "WEBP") return "image/webp";
+    return undefined;
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function imageMimeType(path) {
+  return sniffImageMime(path) ?? mimeTypeForPath(path);
 }
 
 function textFromContent(content) {
@@ -185,7 +212,7 @@ function buildClaudePrompt(request) {
     if (typeof path !== "string" || path.length === 0) {
       throw new Error("Claude image attachment is missing a local path.");
     }
-    if (!mimeTypeForPath(path)) {
+    if (!imageMimeType(path)) {
       throw new Error(`Claude image attachment has an unsupported file type: ${path}`);
     }
     lines.push(`- ${path}`);

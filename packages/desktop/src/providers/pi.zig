@@ -11,6 +11,7 @@ const platform_process = @import("../platform/process.zig");
 const platform_runtime = @import("platform_runtime");
 const process_env = @import("../platform/env.zig");
 const provider_types = @import("types.zig");
+const image_type = @import("../chat/image_type.zig");
 const runtime_log = @import("../runtime/log.zig");
 
 const MAX_RPC_LINE_BYTES = 8 * 1024 * 1024;
@@ -917,16 +918,6 @@ fn containsImagePath(images: []const provider_types.ImageAttachment, path: []con
     return false;
 }
 
-fn imageMimeType(path: []const u8) ?[]const u8 {
-    const extension = std.fs.path.extension(path);
-    if (std.ascii.eqlIgnoreCase(extension, ".png")) return "image/png";
-    if (std.ascii.eqlIgnoreCase(extension, ".jpg")) return "image/jpeg";
-    if (std.ascii.eqlIgnoreCase(extension, ".jpeg")) return "image/jpeg";
-    if (std.ascii.eqlIgnoreCase(extension, ".gif")) return "image/gif";
-    if (std.ascii.eqlIgnoreCase(extension, ".webp")) return "image/webp";
-    return null;
-}
-
 /// Reads and base64-encodes attachments for pi's inline image payloads.
 /// Unsupported or unreadable attachments fail the turn visibly instead of
 /// being dropped, per the provider contract.
@@ -941,10 +932,10 @@ fn encodeImagesAlloc(
         encoded.deinit(allocator);
     }
     for (images) |image| {
-        const mime = imageMimeType(image.path) orelse return error.UnsupportedImageType;
         const bytes = std.Io.Dir.cwd().readFileAlloc(io, image.path, allocator, .limited(MAX_IMAGE_FILE_BYTES)) catch
             return error.ImageAttachmentUnreadable;
         defer allocator.free(bytes);
+        const mime = image_type.mimeFor(image.path, bytes) orelse return error.UnsupportedImageType;
         const encoder = std.base64.standard.Encoder;
         const data = try allocator.alloc(u8, encoder.calcSize(bytes.len));
         errdefer allocator.free(data);

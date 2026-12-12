@@ -68,6 +68,7 @@ const schedules = @import("../daemon/schedules.zig");
 const voice = @import("../daemon/voice.zig");
 const provider_usage = @import("../daemon/provider_usage.zig");
 const attachment_store = @import("../daemon/attachment_store.zig");
+const image_type = @import("../chat/image_type.zig");
 const browser_history = @import("../daemon/browser_history.zig");
 const daemon_store = @import("../daemon/store.zig");
 const daemon_runtime_identity = @import("../daemon/runtime_identity.zig");
@@ -9924,9 +9925,18 @@ pub const Daemon = struct {
                 break :blk false;
             };
             defer client.deinit();
+            // Same extension guarantee as send_runner: providers type images by name.
             const images = try self.allocator.alloc(harness.types.ImageAttachment, image_paths.len);
-            defer self.allocator.free(images);
-            for (image_paths, 0..) |path, index| images[index] = .{ .path = path };
+            var image_count: usize = 0;
+            defer {
+                for (images[0..image_count]) |image| self.allocator.free(image.path);
+                self.allocator.free(images);
+            }
+            var image_threaded = std.Io.Threaded.init_single_threaded;
+            for (image_paths) |path| {
+                images[image_count] = .{ .path = try image_type.providerPathAlloc(self.allocator, image_threaded.io(), path) };
+                image_count += 1;
+            }
             client.steerThread(.{
                 .thread_id = owned_provider_thread_id,
                 .turn_id = owned_provider_turn_id,
@@ -33031,6 +33041,15 @@ test "chat admission native and RPC mixed attachments retain FIFO identity retri
     const staged = try Fixture.rpc(arena, root, "chat.turn.start", staged_params);
     try std.testing.expect(staged.object.get("result").?.object.get("queued").?.bool);
     try std.testing.expect(daemon.findStagedChatAttachment(image_id).?.state == .consumed);
+    // Store snapshots keep a type extension: provider tools type files by name.
+    var checked_snapshot = false;
+    for (daemon.queued_agent_prompts.items) |queued| if (std.mem.eql(u8, queued.turn.turn_id, "staged-mixed")) {
+        checked_snapshot = true;
+        try std.testing.expect(std.mem.endsWith(u8, queued.turn.request.image_paths[0], ".png"));
+        const stored = std.mem.indexOf(u8, queued.turn.request.prompt, attachment_store.DIR_NAME).?;
+        try std.testing.expect(std.mem.indexOfPos(u8, queued.turn.request.prompt, stored, ".txt") != null);
+    };
+    try std.testing.expect(checked_snapshot);
     const duplicate_staged = try Fixture.rpc(arena, root, "chat.turn.start", staged_params);
     try std.testing.expect(duplicate_staged.object.get("result").?.object.get("queued").?.bool);
     // Expiring consumed uploads cannot remove the accepted queue's own bytes.

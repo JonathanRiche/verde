@@ -2203,6 +2203,7 @@ test {
     _ = @import("daemon/schedules.zig");
     _ = @import("daemon/voice.zig");
     _ = @import("daemon/attachment_store.zig");
+    _ = @import("chat/image_type.zig");
     _ = @import("daemon/change_journal.zig");
     _ = @import("daemon/pairing_requests.zig");
     _ = @import("daemon/process_registry.zig");

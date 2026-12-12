@@ -12,6 +12,7 @@ const platform_process = @import("../platform/process.zig");
 const platform_runtime = @import("platform_runtime");
 const process_env = @import("../platform/env.zig");
 const provider_types = @import("types.zig");
+const image_type = @import("../chat/image_type.zig");
 
 const log = std.log.scoped(.native_opencode);
 
@@ -2885,7 +2886,7 @@ fn writeInlineFile(allocator: std.mem.Allocator, stringify: *std.json.Stringify,
     try stringify.objectField("data");
     try stringify.write(encoded);
     try stringify.objectField("mime");
-    try stringify.write(mimeTypeForPath(path));
+    try stringify.write(mimeTypeForPath(path, bytes));
     try stringify.objectField("name");
     try stringify.write(std.fs.path.basename(path));
     try stringify.objectField("source");
@@ -2896,7 +2897,8 @@ fn writeInlineFile(allocator: std.mem.Allocator, stringify: *std.json.Stringify,
     try stringify.endObject();
 }
 
-fn mimeTypeForPath(path: []const u8) []const u8 {
+fn mimeTypeForPath(path: []const u8, bytes: []const u8) []const u8 {
+    if (image_type.sniff(bytes)) |kind| return kind.mime();
     const extension = std.fs.path.extension(path);
     if (std.ascii.eqlIgnoreCase(extension, ".png")) return "image/png";
     if (std.ascii.eqlIgnoreCase(extension, ".jpg") or std.ascii.eqlIgnoreCase(extension, ".jpeg")) return "image/jpeg";

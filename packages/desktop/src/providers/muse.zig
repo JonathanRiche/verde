@@ -7,6 +7,7 @@ const acp = @import("acp.zig");
 const platform_process = @import("../platform/process.zig");
 const process_env = @import("../platform/env.zig");
 const provider_types = @import("types.zig");
+const image_type = @import("../chat/image_type.zig");
 const platform_runtime = @import("platform_runtime");
 
 const DEFAULT_EXECUTABLE = "muse";
@@ -1911,11 +1912,11 @@ fn containsImage(images: []const provider_types.ImageAttachment, path: []const u
 }
 
 fn writeImagePart(allocator: std.mem.Allocator, json: *std.json.Stringify, image: provider_types.ImageAttachment) !void {
-    const media_type = imageMimeType(image.path) orelse return error.MuseUnsupportedImageType;
     var threaded: std.Io.Threaded = .init(allocator, .{});
     defer threaded.deinit();
     const bytes = std.Io.Dir.cwd().readFileAlloc(threaded.io(), image.path, allocator, .limited(MAX_IMAGE_BYTES)) catch return error.MuseImageUnreadable;
     defer allocator.free(bytes);
+    const media_type = image_type.mimeFor(image.path, bytes) orelse return error.MuseUnsupportedImageType;
     const size = std.base64.standard.Encoder.calcSize(bytes.len);
     const encoded = try allocator.alloc(u8, size);
     defer allocator.free(encoded);
@@ -1928,15 +1929,6 @@ fn writeImagePart(allocator: std.mem.Allocator, json: *std.json.Stringify, image
     try json.objectField("base64Data");
     try json.write(encoded);
     try json.endObject();
-}
-
-fn imageMimeType(path: []const u8) ?[]const u8 {
-    const extension = std.fs.path.extension(path);
-    if (std.ascii.eqlIgnoreCase(extension, ".png")) return "image/png";
-    if (std.ascii.eqlIgnoreCase(extension, ".jpg") or std.ascii.eqlIgnoreCase(extension, ".jpeg")) return "image/jpeg";
-    if (std.ascii.eqlIgnoreCase(extension, ".gif")) return "image/gif";
-    if (std.ascii.eqlIgnoreCase(extension, ".webp")) return "image/webp";
-    return null;
 }
 
 fn uuidV7Alloc(allocator: std.mem.Allocator, io: std.Io) ![]u8 {

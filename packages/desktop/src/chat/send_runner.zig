@@ -3,6 +3,7 @@
 const std = @import("std");
 const workspace_folders = @import("../workspace/folders.zig");
 const harness = @import("../providers/harness.zig");
+const image_type = @import("image_type.zig");
 
 const log = std.log.scoped(.chat_send_runner);
 
@@ -100,9 +101,24 @@ pub fn run(allocator: std.mem.Allocator, request: Request, sink: Sink) !Result {
     var client = try harness.connect(allocator, provider_config);
     defer client.deinit();
 
+    // Stored chat images may lack an extension; provider CLIs type images by
+    // name, so each one gets a path whose extension matches its bytes.
+    const provider_image_paths = try allocator.alloc([]u8, request.image_paths.len);
+    var provider_image_count: usize = 0;
+    defer {
+        for (provider_image_paths[0..provider_image_count]) |path| allocator.free(path);
+        allocator.free(provider_image_paths);
+    }
+    {
+        var threaded = std.Io.Threaded.init_single_threaded;
+        for (request.image_paths) |path| {
+            provider_image_paths[provider_image_count] = try image_type.providerPathAlloc(allocator, threaded.io(), path);
+            provider_image_count += 1;
+        }
+    }
     const image_attachments = try allocator.alloc(harness.types.ImageAttachment, request.image_paths.len);
     defer allocator.free(image_attachments);
-    for (request.image_paths, 0..) |path, index| image_attachments[index] = .{ .path = path };
+    for (provider_image_paths, 0..) |path, index| image_attachments[index] = .{ .path = path };
 
     const send_result = try client.sendPrompt(allocator, .{
         .thread_id = request.provider_thread_id,
@@ -111,7 +127,7 @@ pub fn run(allocator: std.mem.Allocator, request: Request, sink: Sink) !Result {
         .system_prompt_append = if (workspace.configured and use_system_prompt_append) workspace.context else null,
         .user_message_uuid = request.user_message_uuid,
         .workspace_roots = if (workspace.folders.len > 0) workspace.roots else &.{},
-        .image = if (request.image_paths.len > 0) .{ .path = request.image_paths[0] } else null,
+        .image = if (provider_image_paths.len > 0) .{ .path = provider_image_paths[0] } else null,
         .images = image_attachments,
         .cwd = request_cwd,
         .model = request.model_ref,
