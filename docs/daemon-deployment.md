@@ -25,6 +25,22 @@ The current remote deployment has these boundaries:
 
 Use a dedicated VM account if the runtime should not share the administrator's home or provider credentials. Do not run the runtime as root.
 
+## Restart a Linux development desktop
+
+From an external graphical terminal in the checkout, preview with
+`mise run restart -- --dry-run`, then run `mise run restart`. This requires
+Python 3.9+ and Linux pidfds. It targets one directly launched GUI and its
+session daemon under `zig-out/bin` using the same desktop profile. It skips
+the build and refuses service-managed processes and standalone servers.
+
+Accepted, running and approval-blocked turns prevent restart. Pause new work
+before restarting because the check is a snapshot. Use
+`mise run restart -- --force` only if interruption is acceptable. The task
+sends SIGTERM to the GUI, waits for exit, then does the same for the daemon
+so it can preserve crew and chat state for recovery. It stops on a 60-second
+timeout per process without escalating. The replacement GUI runs in the
+foreground and starts its sibling daemon as usual. Keep the terminal open.
+
 ## Package layout
 
 Keep the daemon binary and provider bridge in this relative layout when installing a release archive:

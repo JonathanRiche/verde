@@ -1,0 +1,74 @@
+"""Exercise restart.py in a temporary checkout with two fake Linux processes."""
+
+import os
+from pathlib import Path
+import select
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+
+
+def test_restart(root):
+    script = root / "scripts/dev/restart.py"
+    script.parent.mkdir(parents=True)
+    shutil.copy(Path(__file__).with_name("restart.py"), script)
+    gui = root / "zig-out/bin/verde-gui"
+    daemon = gui.with_name("verde-daemon")
+    gui.parent.mkdir(parents=True)
+    for binary in (gui, daemon):
+        shutil.copy(sys.executable, binary)
+    profile = root / "verde/Native"
+    profile.mkdir(parents=True)
+    db = sqlite3.connect(profile / "state.sqlite")
+    db.executescript("CREATE TABLE chat_turns(status); INSERT INTO chat_turns VALUES ('running');")
+    db.close()
+    fake = b"""
+import signal, sys
+db = open("verde/Native/state.sqlite")
+def stop(*args):
+    with open("events", "a") as log:
+        print(sys.executable.split("/")[-1], file=log)
+    sys.exit(0)
+signal.signal(signal.SIGTERM, stop)
+print("ready", flush=True)
+signal.pause()
+"""
+    (root / "__session-daemon").write_bytes(fake)
+    (root / "gui.py").write_bytes(fake)
+    env = dict(os.environ, DISPLAY=":fake", XDG_DATA_HOME=str(root))
+    env.pop("VERDE_SESSIONIZER_SOCKET", None)
+
+    def run(*args):
+        return subprocess.run([sys.executable, script, *args], cwd=root, env=env, timeout=10)
+
+    children = []
+    try:
+        with open(root / "gui.py") as source:
+            for command in ([gui], [daemon, "__session-daemon"]):
+                child = subprocess.Popen(command, cwd=root, stdin=source, stdout=subprocess.PIPE)
+                children.append(child)
+                assert select.select([child.stdout], [], [], 5)[0]
+                assert child.stdout.readline() == b"ready\n"
+        # Simulate a rebuild while the old GUI is still running.
+        gui.unlink()
+        gui.write_text("#!/bin/sh\necho relaunch >> events\n")
+        gui.chmod(0o755)
+        run("--dry-run", "--force").check_returncode()
+        assert run().returncode == 1
+        assert all(child.poll() is None for child in children)
+        run("--force").check_returncode()
+        assert all(child.wait(timeout=5) == 0 for child in children)
+        assert (root / "events").read_text().splitlines() == ["verde-gui", "verde-daemon", "relaunch"]
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.terminate()
+            child.wait(timeout=5)
+            child.stdout.close()
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        test_restart(Path(directory))
