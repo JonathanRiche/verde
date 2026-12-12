@@ -219,14 +219,20 @@ struct MergedChatList {
 
 /// The Done list excludes every pending result. The count opens the other reviews.
 struct FinishedChats {
+    let failed: [ChatListEntry]
+    let settled: [ChatListEntry]
     let pending: [ChatListEntry]
     let done: [ChatListEntry]
     let preview: ChatListEntry?
+    let previewRevision: Int64?
 
-    init(_ settled: [ChatListEntry], review: ChatReview) {
+    init(_ entries: [ChatListEntry], review: ChatReview) {
+        failed = entries.filter { coreChatState($0.thread.state) == .failed }
+        settled = entries.filter { coreChatState($0.thread.state) != .failed }
         pending = settled.filter { review.pending[$0.id] != nil }.sorted { review.precedes($0.id, $1.id) }
         done = settled.filter { review.pending[$0.id] == nil }
         preview = pending.first { $0.id == review.preferred } ?? pending.first
+        previewRevision = preview.flatMap { review.pending[$0.id] }
     }
 }
 
@@ -503,6 +509,7 @@ struct ChatListView: View {
         let visible = slices.filter { paired.contains($0.id) && (current.device == nil || current.device == $0.id) }
         let review = ChatReview.read(reviewData)
         let merged = mergeChatList(slices, filter: current, recentLimit: .max, query: searching ? query : "", review: review)
+        let finished = FinishedChats(merged.recent, review: review)
         VStack(spacing: 0) {
             header(slices: slices, paired: paired, current: current, multi: multi)
             statusLines(visible)
@@ -512,12 +519,16 @@ struct ChatListView: View {
             }
             TimelineView(.periodic(from: .now, by: relativeTimeRefresh)) { context in
                 let now = Int64(context.date.timeIntervalSince1970 * 1000)
-                list(merged, review: review, visible: visible, current: current, multi: multi, now: now, paired: paired)
+                list(merged, finished: finished, visible: visible, current: current, multi: multi, now: now, paired: paired)
             }
             newChatBar(current: current, slices: slices, paired: paired, multi: multi)
         }
         .background(VerdeTheme.background)
         .overlay(alignment: .top) { reconnectCapsule(visible) }
+        // A lazy List section can lose its presentation host when SwiftUI rebuilds the rows.
+        .accessibleSheet(isPresented: $showReviews) {
+            reviewPicker(finished, showWorkspace: current.workspace == nil, showDevice: multi && current.device == nil)
+        }
         .confirmationDialog(devicePurpose?.title ?? "", isPresented: Binding(get: { devicePurpose != nil }, set: { if !$0 { devicePurpose = nil } }),
                             titleVisibility: .visible, presenting: devicePurpose) { purpose in
             ForEach(slices.filter { paired.contains($0.id) }, id: \.id) { slice in
@@ -847,7 +858,7 @@ struct ChatListView: View {
 
     // MARK: List
 
-    private func list(_ merged: MergedChatList, review: ChatReview, visible: [DeviceSlice], current: ChatListFilter, multi: Bool, now: Int64,
+    private func list(_ merged: MergedChatList, finished: FinishedChats, visible: [DeviceSlice], current: ChatListFilter, multi: Bool, now: Int64,
                       paired: [String]) -> some View {
         let showDevice = multi && current.device == nil
         let showWorkspace = current.workspace == nil
@@ -888,7 +899,7 @@ struct ChatListView: View {
                 }
             }
             if !merged.recent.isEmpty {
-                finishedSections(merged.recent, review: review, showWorkspace: showWorkspace, showDevice: showDevice, now: now)
+                finishedSections(finished, showWorkspace: showWorkspace, showDevice: showDevice, now: now)
             }
             ForEach(placeholders, id: \.id) { slice in
                 Section {
@@ -931,26 +942,21 @@ struct ChatListView: View {
         .refreshable { await refresh(visible) }
     }
 
-    @ViewBuilder private func finishedSections(_ entries: [ChatListEntry], review: ChatReview,
-                                                showWorkspace: Bool, showDevice: Bool, now: Int64) -> some View {
-        let failed = entries.filter { coreChatState($0.thread.state) == .failed }
-        let settled = entries.filter { coreChatState($0.thread.state) != .failed }
-        let finished = FinishedChats(settled, review: review)
-        let preview = finished.preview
-        if !failed.isEmpty {
+    @ViewBuilder private func finishedSections(_ finished: FinishedChats, showWorkspace: Bool, showDevice: Bool, now: Int64) -> some View {
+        if !finished.failed.isEmpty {
             TitledSection("Failed") {
-                ForEach(failed) { row($0, showWorkspace: showWorkspace, showDevice: showDevice, now: now) }
+                ForEach(finished.failed) { row($0, showWorkspace: showWorkspace, showDevice: showDevice, now: now) }
             }
         }
         if searching {
-            if !settled.isEmpty {
+            if !finished.settled.isEmpty {
                 TitledSection("Chats") {
-                    ForEach(settled) { row($0, showWorkspace: showWorkspace, showDevice: showDevice, now: now) }
+                    ForEach(finished.settled) { row($0, showWorkspace: showWorkspace, showDevice: showDevice, now: now) }
                 }
             }
-        } else if !settled.isEmpty {
+        } else if !finished.settled.isEmpty {
             Section {
-                if let preview, let revision = review.pending[preview.id] {
+                if let preview = finished.preview, let revision = finished.previewRevision {
                     HStack(spacing: 4) {
                         row(preview, showWorkspace: showWorkspace, showDevice: showDevice, now: now)
                         Button {
@@ -979,25 +985,27 @@ struct ChatListView: View {
                     }
                 }
             }
-            .accessibleSheet(isPresented: $showReviews) {
-                NavigationStack {
-                    List(finished.pending) { item in
-                        ChatListRow(entry: item, now: now, showWorkspace: showWorkspace, showDevice: showDevice,
-                                    selected: item.id == preview?.id) {
-                            var latest = ChatReview.read(reviewData)
-                            latest.prefer(item.id)
-                            reviewData = latest.data
-                            showReviews = false
-                            actions.open(item.route)
-                        }
-                    }
-                    .navigationTitle("To review")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("Close") { showReviews = false }.keyboardShortcut(.cancelAction)
-                        }
-                    }
+        }
+    }
+
+    private func reviewPicker(_ finished: FinishedChats, showWorkspace: Bool, showDevice: Bool) -> some View {
+        let now = Int64(Date.now.timeIntervalSince1970 * 1000)
+        return NavigationStack {
+            List(finished.pending) { item in
+                ChatListRow(entry: item, now: now, showWorkspace: showWorkspace, showDevice: showDevice,
+                            selected: item.id == finished.preview?.id) {
+                    var latest = ChatReview.read(reviewData)
+                    latest.prefer(item.id)
+                    reviewData = latest.data
+                    showReviews = false
+                    actions.open(item.route)
+                }
+            }
+            .navigationTitle("To review")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { showReviews = false }.keyboardShortcut(.cancelAction)
                 }
             }
         }
