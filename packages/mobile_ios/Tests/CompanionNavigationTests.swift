@@ -55,11 +55,14 @@ final class CompanionNavigationTests: XCTestCase {
     }
 
     private var window: UIWindow?
+    private var harness: ChatHarness?
 
     override func tearDown() async throws {
         window?.isHidden = true
         window?.rootViewController = nil
         window = nil
+        await harness?.close()
+        harness = nil
         UserDefaults.standard.removeObject(forKey: "layout.sidebar.collapsed")
         CompanionModel.makeRPC = CompanionModel.liveRPC
         FocusClaim.owner = nil
@@ -109,6 +112,7 @@ final class CompanionNavigationTests: XCTestCase {
         }
         CompanionModel.makeRPC = { _, _ in rpc }
         let harness = ChatHarness()
+        self.harness = harness
         try await harness.launch()
         let companion = CompanionModel(browse: harness.browse)
         let voice = CompanionVoice()
@@ -126,9 +130,26 @@ final class CompanionNavigationTests: XCTestCase {
         return Shell(harness: harness, navigation: navigation, companion: companion, window: window)
     }
 
-    /// The companion conversation the full-size screen shows (made by the screen itself).
-    private func conversation(_ shell: Shell) -> TranscriptModel {
-        shell.navigation.companionSurface.conversation(browse: shell.harness.browse, workspace: chatWS, thread: chatThread)
+    /// Observe the screen's model without creating one before SwiftUI presents the destination.
+    private func conversation(_ shell: Shell) -> TranscriptModel? {
+        shell.navigation.companionSurface.cachedConversation(hostID: companionRoute.host, workspace: chatWS, thread: chatThread)
+    }
+
+    private func openLoadedConversation(_ shell: Shell) async throws -> TranscriptModel {
+        shell.navigation.openCompanion(host: companionRoute.host)
+        // ChatCore only publishes the thread and composer after the screen's onAppear sends focus.
+        // Give navigation and the subsequent asynchronous decode separate bounded waits.
+        try await waitUntil("Juniper presented and focused", timeout: 10) {
+            self.conversation(shell) != nil && shell.harness.core.ensured
+        }
+        let model = try XCTUnwrap(conversation(shell))
+        try await waitUntil("Juniper transcript and composer loaded", timeout: 10) {
+            model.thread?.rows.isEmpty == false && model.input.view != nil
+        }
+        // waitUntil records a failure but returns on timeout. Never proceed with an unloaded model.
+        _ = try XCTUnwrap(model.thread?.rows.first)
+        _ = try XCTUnwrap(model.input.view)
+        return model
     }
 
     /// Nothing is presented over the root: the companion is in the stack, not a sheet.
@@ -179,17 +200,16 @@ final class CompanionNavigationTests: XCTestCase {
 
             shell.window.isHidden = true
             await shell.harness.close()
+            harness = nil
         }
     }
 
     func testDraftTranscriptAndTabsSurviveSizeClassChanges() async throws {
         let shell = try await launch(width: 1024)
-        shell.navigation.openCompanion(host: "alpha")
-        let model = conversation(shell)
-        try await waitUntil("transcript loaded") { model.thread != nil && model.input.view != nil }
+        let model = try await openLoadedConversation(shell)
         model.input.edit("Half-written thought", selection: NSRange(location: 20, length: 0))
         shell.navigation.companionSurface.tabs["juniper"] = .memory
-        let rows = model.thread?.rows.count
+        let rows = try XCTUnwrap(model.thread).rows.map(\.id)
 
         // Beside the list → one stack → beside the list again (an iPad split or a rotated phone).
         for width: CGFloat in [390, 700, 1024] {
@@ -199,7 +219,7 @@ final class CompanionNavigationTests: XCTestCase {
             assertNoSheet(shell, "width \(width)")
             XCTAssertTrue(conversation(shell) === model, "the same conversation at \(width)")
             XCTAssertEqual(model.input.text, "Half-written thought", "the draft at \(width)")
-            XCTAssertEqual(model.thread?.rows.count, rows, "the transcript at \(width)")
+            XCTAssertEqual(model.thread?.rows.map(\.id), rows, "the transcript at \(width)")
         }
 
         // Closed and opened again: the same surface (tabs, draft, reading position).
@@ -210,15 +230,12 @@ final class CompanionNavigationTests: XCTestCase {
         XCTAssertEqual(shell.navigation.companionSurface.tabs["juniper"], .memory)
         XCTAssertTrue(conversation(shell) === model)
         XCTAssertEqual(model.input.text, "Half-written thought")
-        await shell.harness.close()
     }
 
     func testNewCompanionCreateOpensNewCompanionWhileCancelPreservesJuniperAndDraft() async throws {
         let rpc = OneCompanionRPC()
         let shell = try await launch(width: 1024, rpc: rpc)
-        shell.navigation.openCompanion(host: "alpha")
-        let model = conversation(shell)
-        try await waitUntil("juniper loaded") { model.thread != nil && model.input.view != nil }
+        let model = try await openLoadedConversation(shell)
         model.input.edit("Draft for Juniper", selection: NSRange(location: 0, length: 5))
 
         // Cancelling creation (never calling create) leaves Juniper active and its draft + selection untouched.
@@ -233,15 +250,12 @@ final class CompanionNavigationTests: XCTestCase {
         XCTAssertEqual(rpc.createdNames, ["Nova"])
         XCTAssertEqual(shell.companion.active?.name, "Nova")
         XCTAssertEqual(shell.navigation.path, [companionRoute])
-        await shell.harness.close()
     }
 
     func testSidebarCollapsePreservesDraftSelectionAndScrollOnLargeAndPhoneLayouts() async throws {
         UserDefaults.standard.set(false, forKey: "layout.sidebar.collapsed")
         let shell = try await launch(width: 1024)
-        shell.navigation.openCompanion(host: "alpha")
-        let model = conversation(shell)
-        try await waitUntil("companion loaded") { model.thread != nil && model.input.view != nil }
+        let model = try await openLoadedConversation(shell)
         model.input.edit("Draft kept across sidebar toggle", selection: NSRange(location: 6, length: 4))
         shell.navigation.companionSurface.scroll.position = "anchor-row-1"
         shell.navigation.companionSurface.scroll.follow = false
@@ -269,6 +283,5 @@ final class CompanionNavigationTests: XCTestCase {
         XCTAssertFalse(AdaptivePanes(width: 390, sidebarCollapsed: false).tier.docked)
         XCTAssertEqual(model.input.text, "Draft kept across sidebar toggle")
         XCTAssertEqual(model.input.selection, NSRange(location: 6, length: 4))
-        await shell.harness.close()
     }
 }
