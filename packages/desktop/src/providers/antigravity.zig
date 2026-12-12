@@ -438,9 +438,8 @@ pub const Client = struct {
         errdefer state.deinit(allocator);
 
         try proc.writeLine(try acp.makeInitializeRequestAlloc(allocator, 1));
-        try proc.writeLine(try acp.makeSessionListRequestAlloc(allocator, 2, try self.cwdAbsoluteAlloc(allocator)));
-        try proc.closeStdin();
 
+        var sent_list = false;
         var read_buffer: [16 * 1024]u8 = undefined;
         var reader = proc.process.child.stdout.?.reader(proc.threaded.io(), &read_buffer);
         while (try acp.takeLineAlloc(allocator, &reader)) |raw_line| {
@@ -448,8 +447,13 @@ pub const Client = struct {
             const line = std.mem.trim(u8, raw_line, " \t\r");
             if (line.len == 0) continue;
             if (try acp.handleListThreadsLine(allocator, ACP_HARNESS, line, &state)) break;
+            if (!sent_list and state.saw_initialize) {
+                sent_list = true;
+                try proc.writeLine(try acp.makeSessionListRequestAlloc(allocator, 2, try self.cwdAbsoluteAlloc(allocator)));
+            }
         }
 
+        proc.closeStdin() catch {};
         proc.stop();
         const threads = try state.threads.toOwnedSlice(allocator);
         state.threads = .empty;
@@ -468,7 +472,6 @@ pub const Client = struct {
         defer allocator.free(cwd);
 
         try proc.writeLine(try acp.makeInitializeRequestAlloc(allocator, 1));
-        try proc.writeLine(try acp.makeSessionListRequestAlloc(allocator, 2, try allocator.dupe(u8, cwd)));
 
         var capabilities: acp.Capabilities = .{};
         var read_buffer: [16 * 1024]u8 = undefined;
@@ -483,6 +486,7 @@ pub const Client = struct {
             const id = acp.responseId(parsed.value) orelse continue;
             if (id == 1) {
                 capabilities = acp.parseCapabilities(parsed.value);
+                try proc.writeLine(try acp.makeSessionListRequestAlloc(allocator, 2, try allocator.dupe(u8, cwd)));
                 continue;
             }
             if (id == 2) {
@@ -520,7 +524,6 @@ pub const Client = struct {
         defer allocator.free(cwd);
 
         try proc.writeLine(try acp.makeInitializeRequestAlloc(allocator, 1));
-        try proc.writeLine(try acp.makeSessionListRequestAlloc(allocator, 2, try allocator.dupe(u8, cwd)));
 
         var capabilities: acp.Capabilities = .{};
         var read_buffer: [16 * 1024]u8 = undefined;
@@ -535,6 +538,7 @@ pub const Client = struct {
             const id = acp.responseId(parsed.value) orelse continue;
             if (id == 1) {
                 capabilities = acp.parseCapabilities(parsed.value);
+                try proc.writeLine(try acp.makeSessionListRequestAlloc(allocator, 2, try allocator.dupe(u8, cwd)));
                 continue;
             }
             if (id == 2) {
@@ -648,9 +652,8 @@ pub const Client = struct {
         errdefer state.deinit(allocator);
 
         try proc.writeLine(try acp.makeInitializeRequestAlloc(allocator, 1));
-        try proc.writeLine(try acp.makeSessionLoadRequestWithHttpMcpAlloc(allocator, 2, thread_id, cwd, null));
-        try proc.closeStdin();
 
+        var sent_load = false;
         var read_buffer: [16 * 1024]u8 = undefined;
         var reader = proc.process.child.stdout.?.reader(proc.threaded.io(), &read_buffer);
         while (try acp.takeLineAlloc(allocator, &reader)) |raw_line| {
@@ -658,8 +661,13 @@ pub const Client = struct {
             const line = std.mem.trim(u8, raw_line, " \t\r");
             if (line.len == 0) continue;
             if (try acp.handleReadThreadLine(allocator, ACP_HARNESS, line, thread_id, &state)) break;
+            if (!sent_load and state.saw_initialize) {
+                sent_load = true;
+                try proc.writeLine(try acp.makeSessionLoadRequestWithHttpMcpAlloc(allocator, 2, thread_id, cwd, null));
+            }
         }
 
+        proc.closeStdin() catch {};
         proc.stop();
         const messages = try state.messages.toOwnedSlice(allocator);
         state.messages = .empty;
@@ -1895,4 +1903,68 @@ test "a turn that stops in time is left alone by the cancel watchdog" {
     try std.testing.expect(sessionForGenerationLocked(stale) == null);
     try std.testing.expect(sessionForIdLocked("watchdog-first").?.generation != stale);
     try std.testing.expect(sessionForIdLocked("watchdog-first").?.generation != sessionForIdLocked("watchdog-second").?.generation);
+}
+
+test "antigravity readThread and listThreads wait for initialize before sending session requests" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Emulates agy acp: fails with -32000 Authentication required if a second
+    // request arrives before the server finishes answering initialize.
+    const script =
+        \\#!/bin/sh
+        \\IFS= read -r line1 || exit 1
+        \\# Yield briefly so a pipelining client would already have buffered line2.
+        \\sleep 0.05
+        \\printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{},"load":{}}}}}'
+        \\IFS= read -r line2 || exit 1
+        \\case "$line2" in
+        \\  *'"method":"session/list"'*)
+        \\    printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessions":[{"sessionId":"sess-1","title":"Recovered Chat"}]}}'
+        \\    ;;
+        \\  *'"method":"session/load"'*)
+        \\    printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"hello"}}}}'
+        \\    printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"world"}}}}'
+        \\    printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess-1"}}'
+        \\    ;;
+        \\  *)
+        \\    printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}'
+        \\    ;;
+        \\esac
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "fake-agy", .data = script });
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(tmp_path);
+    const exe_path = try std.fs.path.join(allocator, &.{ tmp_path, "fake-agy" });
+    defer allocator.free(exe_path);
+    const exe_z = try allocator.printSentinel("{s}", .{exe_path}, 0);
+    defer allocator.free(exe_z);
+    if (std.c.chmod(exe_z, 0o755) != 0) return error.ChmodFailed;
+
+    var client = try Client.init(allocator, .{ .cwd = tmp_path, .executable = exe_path });
+    defer client.deinit();
+
+    const threads = try client.listThreads(allocator);
+    defer {
+        for (threads) |thread| {
+            allocator.free(thread.id);
+            allocator.free(thread.title);
+        }
+        allocator.free(threads);
+    }
+    try std.testing.expectEqual(@as(usize, 1), threads.len);
+    try std.testing.expectEqualStrings("sess-1", threads[0].id);
+
+    const read_result = try client.readThread(allocator, "sess-1");
+    defer read_result.deinit(allocator);
+    try std.testing.expectEqualStrings("sess-1", read_result.thread_id);
+    try std.testing.expectEqual(@as(usize, 2), read_result.messages.len);
+    try std.testing.expectEqualStrings("hello", read_result.messages[0].body);
+    try std.testing.expectEqualStrings("world", read_result.messages[1].body);
 }

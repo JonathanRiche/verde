@@ -234,9 +234,8 @@ pub const Client = struct {
         errdefer state.deinit(allocator);
 
         try proc.writeLine(try acp.makeInitializeRequestAlloc(allocator, 1));
-        try proc.writeLine(try acp.makeSessionListRequestAlloc(allocator, 2, try self.cwdAbsoluteAlloc(allocator)));
-        try proc.closeStdin();
 
+        var sent_list = false;
         var read_buffer: [16 * 1024]u8 = undefined;
         var reader = proc.process.child.stdout.?.reader(proc.threaded.io(), &read_buffer);
         while (try acp.takeLineAlloc(allocator, &reader)) |raw_line| {
@@ -244,8 +243,13 @@ pub const Client = struct {
             const line = std.mem.trim(u8, raw_line, " \t\r");
             if (line.len == 0) continue;
             if (try acp.handleListThreadsLine(allocator, ACP_HARNESS, line, &state)) break;
+            if (!sent_list and state.saw_initialize) {
+                sent_list = true;
+                try proc.writeLine(try acp.makeSessionListRequestAlloc(allocator, 2, try self.cwdAbsoluteAlloc(allocator)));
+            }
         }
 
+        proc.closeStdin() catch {};
         proc.stop();
         const threads = try state.threads.toOwnedSlice(allocator);
         state.threads = .empty;
@@ -277,9 +281,8 @@ pub const Client = struct {
         errdefer state.deinit(allocator);
 
         try proc.writeLine(try acp.makeInitializeRequestAlloc(allocator, 1));
-        try proc.writeLine(try acp.makeSessionLoadRequestWithHttpMcpAlloc(allocator, 2, thread_id, cwd, mcp_http));
-        try proc.closeStdin();
 
+        var sent_load = false;
         var read_buffer: [16 * 1024]u8 = undefined;
         var reader = proc.process.child.stdout.?.reader(proc.threaded.io(), &read_buffer);
         while (try acp.takeLineAlloc(allocator, &reader)) |raw_line| {
@@ -287,8 +290,13 @@ pub const Client = struct {
             const line = std.mem.trim(u8, raw_line, " \t\r");
             if (line.len == 0) continue;
             if (try acp.handleReadThreadLine(allocator, ACP_HARNESS, line, thread_id, &state)) break;
+            if (!sent_load and state.saw_initialize) {
+                sent_load = true;
+                try proc.writeLine(try acp.makeSessionLoadRequestWithHttpMcpAlloc(allocator, 2, thread_id, cwd, mcp_http));
+            }
         }
 
+        proc.closeStdin() catch {};
         proc.stop();
         const messages = try state.messages.toOwnedSlice(allocator);
         state.messages = .empty;
