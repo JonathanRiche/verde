@@ -59,19 +59,34 @@ struct LiveCallBarContent: View {
     /// The bar's frame in its window, for touch routing only.
     let onFrame: (CGRect) -> Void
 
+    private enum Space: Hashable { case window }
+
     var body: some View {
-        GeometryReader { proxy in
-            let safe = proxy.frame(in: .global)
-            let pane = live.active ? pill.transcriptFrame?.intersection(safe) ?? safe : safe
-            if !pane.isNull && pane.height >= 60 {
-                bar(in: pane)
-                    .frame(width: pane.width, height: pane.height, alignment: .top)
-                    .clipped()
-                    .offset(x: pane.minX - safe.minX, y: pane.minY - safe.minY)
-                    .onDisappear { onFrame(.null) }
+        // Read the anchor in the observed body, including when it arrives after the call starts.
+        let pane = live.active ? pill.transcriptFrame : nil
+        Group {
+            if let pane {
+                // The transcript already excludes the safe area and composer. Use its window
+                // coordinates directly: a newly attached hosting view can have a transient global origin.
+                GeometryReader { _ in
+                    if !pane.isNull && pane.height >= 60 {
+                        bar(in: pane)
+                            .frame(width: pane.width, height: pane.height, alignment: .top)
+                            .clipped()
+                            .position(x: pane.midX, y: pane.midY)
+                    }
+                }
+                .coordinateSpace(name: Space.window)
+                .ignoresSafeArea()
+            } else {
+                bar(in: nil)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .ignoresSafeArea(.keyboard)
             }
         }
-        .ignoresSafeArea(.keyboard)
+        .onChange(of: pane) { _, frame in
+            if let frame, frame.isNull || frame.height < 60 { onFrame(.null) }
+        }
         .preferredColorScheme(AppearanceSettings.shared.scheme)
         .tint(VerdeTheme.accent)
         .foregroundStyle(VerdeTheme.text)
@@ -81,12 +96,12 @@ struct LiveCallBarContent: View {
         }
     }
 
-    private func bar(in pane: CGRect) -> some View {
+    private func bar(in pane: CGRect?) -> some View {
         let entry = companion.active
         return VStack(spacing: 0) {
             if live.active {
                 LivePill(live: live, appearance: entry?.appearance ?? CompanionAppearance(), name: entry?.name ?? "Companion",
-                         captionsShown: $pill.captionsShown, roomForCaptions: pane.height >= 130, expand: { open(.fullView) },
+                         captionsShown: $pill.captionsShown, roomForCaptions: (pane?.height ?? .infinity) >= 130, expand: { open(.fullView) },
                          openSettings: { open(.voiceSettings) })
             } else if live.failure != nil, live.failureNeedsSetup {
                 LiveSetupCard(setup: { live.dismissFailure(); open(.voiceSettings) }, close: { live.dismissFailure() })
@@ -99,7 +114,10 @@ struct LiveCallBarContent: View {
         }
         .padding(.top, 4)
         .background(GeometryReader { proxy in
-            Color.clear.onChange(of: proxy.frame(in: .global), initial: true) { _, frame in onFrame(frame.intersection(pane)) }
+            let frame = pane == nil ? proxy.frame(in: .global) : proxy.frame(in: .named(Space.window))
+            Color.clear.onChange(of: frame, initial: true) { _, rect in
+                onFrame(pane.map { rect.intersection($0) } ?? rect)
+            }
         })
     }
 }
@@ -257,13 +275,14 @@ struct LiveCallBar: UIViewRepresentable {
                     controller.rootView = content
                 } else {
                     let overlay = LiveCallBarWindow(windowScene: scene)
+                    overlay.frame = host.frame
                     // Above the app window and everything it presents; the lock shield is higher.
                     overlay.windowLevel = .normal + 1
                     overlay.backgroundColor = .clear
                     overlay.accessibilityViewIsModal = false
                     let controller = UIHostingController(rootView: content)
-                    controller.view.backgroundColor = .clear
                     overlay.rootViewController = controller
+                    controller.view.backgroundColor = .clear
                     bar = overlay
                     self.controller = controller
                 }

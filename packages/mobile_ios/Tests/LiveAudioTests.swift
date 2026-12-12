@@ -307,6 +307,64 @@ final class LiveAudioTeardownTests: XCTestCase {
 }
 
 @MainActor final class LiveCallBarWindowTests: XCTestCase {
+    func testFirstCallFrameUsesTranscriptBeforeKeyboardWithEarlyAndLateAnchor() async throws {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
+            throw XCTSkip("No window scene in the test host.")
+        }
+        let harness = ChatHarness()
+        try await harness.launch()
+        let companion = CompanionModel(browse: harness.browse)
+        let session = LiveAudioSession(backend: .init(activate: {}, deactivate: {}))
+        let live = LiveVoice(companion: companion, speech: CompanionVoice(), audioSession: session)
+        var permission: CheckedContinuation<Bool, Never>?
+        live.requestRecordPermission = { await withCheckedContinuation { permission = $0 } }
+        let window = UIWindow(windowScene: scene)
+        let root = UIViewController()
+        window.rootViewController = root
+        window.makeKeyAndVisible()
+        root.view.layoutIfNeeded()
+        defer {
+            live.end()
+            permission?.resume(returning: false)
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        // Keep Connecting on screen without opening a permission prompt, keyboard or network session.
+        live.toggle(companionID: "juniper")
+        try await waitUntil("connecting") { permission != nil }
+        let safe = root.view.safeAreaLayoutGuide.layoutFrame
+        let pane = CGRect(x: safe.minX, y: safe.minY + 104, width: safe.width, height: safe.height - 168)
+        for late in [false, true] {
+            let pill = LivePillState()
+            if !late { pill.transcriptFrame = pane }
+            let anchor = LiveCallBar.Anchor()
+            root.view.addSubview(anchor)
+            defer { anchor.tearDown(); anchor.removeFromSuperview() }
+            var frames: [CGRect] = []
+            anchor.content = LiveCallBarContent(live: live, companion: companion, pill: pill, open: { _ in },
+                                                onFrame: { if !$0.isEmpty { frames.append($0) } })
+            anchor.covered = false
+            anchor.call = true
+            anchor.refresh()
+            try await waitUntil("first rendered call bar") { !frames.isEmpty }
+            if late {
+                frames.removeAll()
+                pill.transcriptFrame = pane
+                // No refresh or keyboard event should be needed to update the separate window.
+                try await waitUntil("call bar follows transcript") { !frames.isEmpty }
+            }
+            let first = try XCTUnwrap(frames.first)
+            XCTAssertEqual(first.minY, pane.minY, accuracy: 1)
+            XCTAssertEqual(first.midX, pane.midX, accuracy: 1)
+            XCTAssertEqual(first.width, min(444, pane.width), accuracy: 1)
+            XCTAssertGreaterThanOrEqual(first.height, 56)
+            XCTAssertLessThanOrEqual(first.maxY, pane.maxY)
+            XCTAssertTrue(window.isKeyWindow)
+        }
+        await harness.close()
+    }
+
     func testPhoneAndTabletContentKeepsItsGeometryThroughCallAndCaptionChanges() async throws {
         guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
             throw XCTSkip("No window scene in the test host.")
