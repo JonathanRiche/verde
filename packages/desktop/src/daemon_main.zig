@@ -16,6 +16,14 @@ const NOTIFY_REQUEST_TIMEOUT_MS: u32 = 5_000;
 const SIGNAL_WATCH_INTERVAL_MS: i64 = 25;
 const SIGNAL_DRAIN_RETRY_MS: i64 = 250;
 const SIGNAL_DRAIN_REQUEST_TIMEOUT_MS: u32 = 500;
+/// SIGTERM/SIGINT is an explicit stop: running turns get this long to
+/// checkpoint, terminals and managed processes are ended, and then the process
+/// exits even if something is still stuck. Interrupted turns resume from the
+/// durable store on the next start, exactly as after a crash.
+const SIGNAL_EXIT_DEADLINE_MS: i64 = 30_000;
+
+const signal_log = std.log.scoped(.daemon_signal);
+extern "c" fn getpgrp() std.c.pid_t;
 
 var termination_signal_requested = std.atomic.Value(bool).init(false);
 /// Async-signal-safe self-pipe write end (-1 when inactive) so the POSIX
@@ -113,28 +121,81 @@ const TerminationWatcher = if (builtin.os.tag == .windows) struct {
     fn watch(self: *@This()) void {
         var threaded = std.Io.Threaded.init_single_threaded;
         const io = threaded.io();
+        var deadline_ms: ?i64 = null;
+        var accepted = false;
+        var last_refusal: std.ArrayList(u8) = .empty;
+        defer last_refusal.deinit(self.allocator);
         while (!self.stop_requested.load(.acquire)) {
             if (!termination_signal_requested.load(.acquire)) {
-                if (self.wake_pipe[0] >= 0) {
-                    var pfd = [_]std.posix.pollfd{.{
-                        .fd = self.wake_pipe[0],
-                        .events = std.posix.POLL.IN,
-                        .revents = 0,
-                    }};
-                    _ = std.c.poll(&pfd, 1, -1);
-                    var drain_buf: [64]u8 = undefined;
-                    while (std.c.read(self.wake_pipe[0], &drain_buf, drain_buf.len) > 0) {}
-                } else {
-                    std.Io.sleep(io, .fromMilliseconds(SIGNAL_WATCH_INTERVAL_MS), .awake) catch {};
-                }
+                self.waitForWake(io, -1);
                 continue;
             }
 
-            const accepted = requestPrepareShutdown(self.allocator, self.data_dir) catch false;
-            if (accepted) return;
-            if (self.stop_requested.load(.acquire)) return;
-            std.Io.sleep(io, .fromMilliseconds(SIGNAL_DRAIN_RETRY_MS), .awake) catch {};
+            const now_ms = sessionizer.monotonicNowMs();
+            const deadline = deadline_ms orelse blk: {
+                signal_log.info("termination signal received; checkpointing turns and stopping live work (hard exit in {d}s)", .{@divTrunc(SIGNAL_EXIT_DEADLINE_MS, 1000)});
+                deadline_ms = now_ms + SIGNAL_EXIT_DEADLINE_MS;
+                break :blk deadline_ms.?;
+            };
+            if (now_ms >= deadline) {
+                if (last_refusal.items.len != 0) {
+                    signal_log.warn("graceful shutdown did not finish in {d}s (last refusal: {s}); exiting now, unfinished turns resume on the next start", .{ @divTrunc(SIGNAL_EXIT_DEADLINE_MS, 1000), last_refusal.items });
+                } else {
+                    signal_log.warn("graceful shutdown did not finish in {d}s (accepted={}); exiting now, unfinished turns resume on the next start", .{ @divTrunc(SIGNAL_EXIT_DEADLINE_MS, 1000), accepted });
+                }
+                // Committed SQLite transactions are durable; anything still in
+                // flight is recovered on the next start, as after a crash.
+                // Provider children that share our process group go with us;
+                // only signal the group when this daemon leads it.
+                if (getpgrp() == std.c.getpid()) _ = std.c.kill(0, std.posix.SIG.TERM);
+                std.c._exit(1);
+            }
+            if (!accepted) {
+                accepted = self.requestDrain(&last_refusal);
+                if (accepted) {
+                    signal_log.info("graceful shutdown accepted; waiting for turns to checkpoint", .{});
+                    last_refusal.clearRetainingCapacity();
+                }
+            }
+            // After acceptance the daemon exits on its own; keep only the
+            // deadline armed. deinit() wakes this loop on a normal exit.
+            const wait_ms: i64 = if (accepted) deadline - now_ms else @min(SIGNAL_DRAIN_RETRY_MS, deadline - now_ms);
+            self.waitForWake(io, @intCast(@max(wait_ms, 1)));
         }
+    }
+
+    /// Block on the self-pipe for up to `timeout_ms` (-1 = forever), then
+    /// drain it. Falls back to a short sleep when the pipe is unavailable.
+    fn waitForWake(self: *@This(), io: std.Io, timeout_ms: i32) void {
+        if (self.wake_pipe[0] < 0) {
+            const sleep_ms: i64 = if (timeout_ms < 0) SIGNAL_WATCH_INTERVAL_MS else @min(SIGNAL_WATCH_INTERVAL_MS, timeout_ms);
+            std.Io.sleep(io, .fromMilliseconds(sleep_ms), .awake) catch {};
+            return;
+        }
+        var pfd = [_]std.posix.pollfd{.{
+            .fd = self.wake_pipe[0],
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        _ = std.c.poll(&pfd, 1, timeout_ms);
+        var drain_buf: [64]u8 = undefined;
+        while (std.c.read(self.wake_pipe[0], &drain_buf, drain_buf.len) > 0) {}
+    }
+
+    /// One prepareShutdown attempt. Logs each new refusal reason once so the
+    /// log shows what a slow stop is waiting on.
+    fn requestDrain(self: *@This(), last_refusal: *std.ArrayList(u8)) bool {
+        const response = requestPrepareShutdown(self.allocator, self.data_dir) catch return false;
+        defer self.allocator.free(response);
+        if (prepareShutdownAccepted(self.allocator, response)) return true;
+        var parsed = headless.parseResponse(self.allocator, response) catch return false;
+        defer parsed.deinit();
+        const err = parsed.response.err orelse return false;
+        if (std.mem.eql(u8, last_refusal.items, err.message)) return false;
+        last_refusal.clearRetainingCapacity();
+        last_refusal.appendSlice(self.allocator, err.message) catch {};
+        signal_log.info("shutdown waiting: {s}", .{err.message});
+        return false;
     }
 };
 
@@ -551,17 +612,15 @@ fn startTerminationWatcher(raw_context: *anyopaque) !void {
     try watcher.start();
 }
 
-fn requestPrepareShutdown(allocator: std.mem.Allocator, data_dir: []const u8) !bool {
-    const response = try sessionizer.requestAllocWithTimeout(
+fn requestPrepareShutdown(allocator: std.mem.Allocator, data_dir: []const u8) ![]u8 {
+    return sessionizer.requestAllocWithTimeout(
         allocator,
         data_dir,
         "daemon.prepareShutdown",
-        .{ .expected_pid = platform_runtime.processId(), .interrupt_turns = true },
+        .{ .expected_pid = platform_runtime.processId(), .interrupt_turns = true, .stop_live_work = true },
         1,
         SIGNAL_DRAIN_REQUEST_TIMEOUT_MS,
     );
-    defer allocator.free(response);
-    return prepareShutdownAccepted(allocator, response);
 }
 
 fn prepareShutdownAccepted(allocator: std.mem.Allocator, response: []const u8) bool {

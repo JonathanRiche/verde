@@ -8,9 +8,10 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 
 
-def test_restart(root):
+def test_restart(root, stuck_daemon=False):
     script = root / "scripts/dev/restart.py"
     script.parent.mkdir(parents=True)
     shutil.copy(Path(__file__).with_name("restart.py"), script)
@@ -31,7 +32,11 @@ def stop(*args):
     with open("events", "a") as log:
         print(sys.executable.split("/")[-1], file=log)
     sys.exit(0)
-signal.signal(signal.SIGTERM, stop)
+import os
+if os.environ.get("FAKE_IGNORE_TERM") == sys.executable.split("/")[-1]:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+else:
+    signal.signal(signal.SIGTERM, stop)
 print("ready", flush=True)
 signal.pause()
 """
@@ -39,6 +44,7 @@ signal.pause()
     (root / "gui.py").write_bytes(fake)
     env = dict(os.environ, DISPLAY=":fake", XDG_DATA_HOME=str(root))
     env.pop("VERDE_SESSIONIZER_SOCKET", None)
+    child_env = dict(env, FAKE_IGNORE_TERM="verde-daemon" if stuck_daemon else "")
 
     def run(*args):
         return subprocess.run([sys.executable, script, *args], cwd=root, env=env, timeout=10)
@@ -47,7 +53,8 @@ signal.pause()
     try:
         with open(root / "gui.py") as source:
             for command in ([gui], [daemon, "__session-daemon"]):
-                child = subprocess.Popen(command, cwd=root, stdin=source, stdout=subprocess.PIPE)
+                child = subprocess.Popen(command, cwd=root, stdin=source, stdout=subprocess.PIPE,
+                                         env=child_env)
                 children.append(child)
                 assert select.select([child.stdout], [], [], 5)[0]
                 assert child.stdout.readline() == b"ready\n"
@@ -58,17 +65,36 @@ signal.pause()
         run("--dry-run", "--force").check_returncode()
         assert run().returncode == 1
         assert all(child.poll() is None for child in children)
+        if stuck_daemon:
+            # A daemon that never exits must not leave the user without a GUI.
+            assert run("--force", "--timeout", "1").returncode == 1
+            assert children[0].wait(timeout=5) == 0
+            assert children[1].poll() is None
+            wait_for_lines(root / "events", ["verde-gui", "relaunch"])
+            return
         run("--force").check_returncode()
         assert all(child.wait(timeout=5) == 0 for child in children)
         assert (root / "events").read_text().splitlines() == ["verde-gui", "verde-daemon", "relaunch"]
     finally:
         for child in children:
             if child.poll() is None:
-                child.terminate()
+                child.kill()
             child.wait(timeout=5)
             child.stdout.close()
 
 
+def wait_for_lines(path, expected):
+    # The detached relaunch runs on its own; give it a bounded moment.
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if path.exists() and path.read_text().splitlines() == expected:
+            return
+        select.select([], [], [], 0.05)
+    raise AssertionError(f"{path}: {path.read_text() if path.exists() else '(missing)'}")
+
+
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as directory:
-        test_restart(Path(directory))
+    for stuck in (False, True):
+        with tempfile.TemporaryDirectory() as directory:
+            test_restart(Path(directory), stuck_daemon=stuck)
+    print("restart tests passed")

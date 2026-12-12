@@ -6431,7 +6431,13 @@ pub const Daemon = struct {
         const interrupt_turns = self.store_service != null and params == .object and
             (jsonBool(params.object.get("interrupt_turns") orelse .null) orelse false);
         const turns_block = keep_alive_turns != 0 and !(interrupt_turns and self.canDrainChatTurns());
-        if (running_sessions != 0 or managed != 0 or turns_block or leases_block != 0 or registry_jobs != 0) {
+        // An explicit stop (SIGTERM) also ends terminals and managed processes
+        // instead of waiting for them forever. They only end once nothing else
+        // blocks, so a refused attempt leaves them running.
+        const stop_live_work = interrupt_turns and params == .object and
+            (jsonBool(params.object.get("stop_live_work") orelse .null) orelse false);
+        const live_work_blocks = !stop_live_work and (running_sessions != 0 or managed != 0);
+        if (live_work_blocks or turns_block or leases_block != 0 or registry_jobs != 0) {
             return prepareShutdownRefusalResponse(
                 self,
                 id_value,
@@ -6455,6 +6461,7 @@ pub const Daemon = struct {
         }
         self.accepting_mutations = false;
         self.shutdown_requested = true;
+        if (stop_live_work) self.stopLiveWorkForShutdown(now_ms);
         if (interrupt_turns) {
             for (self.chat_turns.items) |turn| {
                 lockTurn(turn);
@@ -7948,6 +7955,24 @@ pub const Daemon = struct {
         try s.endObject();
         try s.endObject();
         return try writer.toOwnedSlice();
+    }
+
+    /// Explicit-stop drain: hang up every running terminal and stop managed
+    /// processes. Each termination arms the drain-tick SIGKILL backstop, so the
+    /// keep-alive state clears within SESSION_TERMINATION_BACKSTOP_MS.
+    fn stopLiveWorkForShutdown(self: *Daemon, now_ms: i64) void {
+        var sessions: usize = 0;
+        for (self.sessions.items) |session| {
+            if (!session.running) continue;
+            _ = session.requestTermination(.hangup, "daemon.shutdown", now_ms);
+            self.noteSessionExitInRegistry(session, "daemon.shutdown", now_ms);
+            sessions += 1;
+        }
+        const managed = self.countLiveManagedProcesses();
+        self.stopAllManagedProcessesInline(now_ms);
+        if (sessions != 0 or managed != 0) {
+            log.info("shutdown ending live work terminals={d} managed_processes={d}", .{ sessions, managed });
+        }
     }
 
     /// Force-all stop is deliberately bounded to immediate terminate calls on
@@ -34046,6 +34071,70 @@ test "prepareShutdown expected pid cannot drain a different endpoint owner" {
     try std.testing.expectEqual(@as(i64, @intCast(platform_runtime.processId())), result.get("pid").?.integer);
     try std.testing.expect(daemon.accepting_mutations);
     try std.testing.expect(!daemon.shutdown_requested);
+}
+
+test "prepareShutdown on an explicit stop ends terminals instead of waiting forever" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+
+    var daemon = Daemon.init(allocator);
+    defer daemon.deinit();
+    try attachTestStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    defer for (daemon.sessions.items) |session| {
+        _ = session.forceTerminate();
+        _ = daemon.waitForManagedSessionStopped(session.session_id, 2000);
+    };
+
+    const create_request = try std.json.Stringify.valueAlloc(allocator, .{
+        .jsonrpc = "2.0",
+        .id = 1,
+        .method = "session.create",
+        .params = .{
+            .id = "open-terminal",
+            .cwd = tmp_path,
+            .project_path = tmp_path,
+            .pref_path = tmp_path,
+            .command = &[_][]const u8{ "/bin/sh", "-c", "exec sleep 60" },
+        },
+    }, .{});
+    defer allocator.free(create_request);
+    const create_response = try testSessionRpc(&daemon, create_request);
+    defer allocator.free(create_response);
+    try std.testing.expect(std.mem.indexOf(u8, create_response, "\"error\"") == null);
+    const session = daemon.find("open-terminal").?;
+    try std.testing.expect(session.running);
+
+    // A plain quit (the GUI's) still refuses while a terminal is open and
+    // leaves the terminal alone.
+    const quit = try daemon.handleRequest(
+        \\{"jsonrpc":"2.0","id":2,"method":"daemon.prepareShutdown","params":{"interrupt_turns":true}}
+    );
+    defer allocator.free(quit);
+    try std.testing.expect(std.mem.indexOf(u8, quit, "running_sessions=1") != null);
+    try std.testing.expect(daemon.accepting_mutations and !daemon.shutdown_requested);
+    try std.testing.expect(session.termination_reason == null);
+
+    // SIGTERM's explicit stop hangs the terminal up (with the SIGKILL
+    // backstop armed) and accepts the drain.
+    const stop = try daemon.handleRequest(
+        \\{"jsonrpc":"2.0","id":3,"method":"daemon.prepareShutdown","params":{"interrupt_turns":true,"stop_live_work":true}}
+    );
+    defer allocator.free(stop);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, stop, .{});
+    defer parsed.deinit();
+    const result = parsed.value.object.get("result").?.object;
+    try std.testing.expect(jsonBool(result.get("accepted") orelse .null).?);
+    try std.testing.expect(jsonBool(result.get("safe_to_exit") orelse .null).?);
+    try std.testing.expect(daemon.shutdown_requested and !daemon.accepting_mutations);
+    try std.testing.expectEqualStrings("daemon.shutdown", session.termination_reason.?);
+    try std.testing.expect(session.force_kill_at_ms != null);
 }
 
 test "prepareShutdown interrupt stages before suspension and preserves user cancellation" {

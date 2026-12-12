@@ -79,6 +79,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true", help="show plan without signaling")
     parser.add_argument("--force", action="store_true", help="allow interrupted turns")
+    parser.add_argument("--timeout", type=int, default=60, metavar="SECONDS",
+                        help="how long to wait for each process to exit (default 60)")
     args = parser.parse_args()
     if sys.platform != "linux" or not hasattr(os, "pidfd_open"):
         sys.exit("Requires Linux with pidfd support and Python 3.9+")
@@ -94,18 +96,44 @@ def main():
         return
     if os.getenv("VERDE_SESSIONIZER_SOCKET") or not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
         sys.exit("Run from an external graphical terminal")
-    # Stop the reconnecting client first. Never escalate a slow shutdown.
-    for path in (GUI, DAEMON):
-        _, fd = pair[path]
-        poll = select.poll()
-        poll.register(fd, select.POLLIN)
-        try:
-            signal.pidfd_send_signal(fd, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        if not poll.poll(60000):
-            sys.exit(f"Timed out waiting for {path}, stopping without escalation")
+    # Stop the reconnecting client first. Never escalate a slow shutdown, but
+    # once the GUI is gone always bring it back: a failed restart must not
+    # leave the user without a window.
+    gui_stopped = False
+    try:
+        for path in (GUI, DAEMON):
+            proc, fd = pair[path]
+            poll = select.poll()
+            poll.register(fd, select.POLLIN)
+            try:
+                signal.pidfd_send_signal(fd, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            if not poll.poll(args.timeout * 1000):
+                if path == GUI:
+                    sys.exit(f"Timed out waiting for {path}; nothing was restarted")
+                print(f"Daemon {proc.name} did not exit within {args.timeout}s, so it still runs "
+                      "the old build. Relaunching the GUI against it without escalation; see "
+                      "verde.stderr.log for what the daemon was waiting on.", file=sys.stderr)
+                gui_stopped = False
+                relaunch_detached()
+                sys.exit(1)
+            if path == GUI:
+                gui_stopped = True
+    except BaseException:
+        if gui_stopped:
+            relaunch_detached()
+        raise
     os.execv(GUI, [str(GUI)])
+
+
+def relaunch_detached():
+    """Start the GUI outside this process so the error exit status survives."""
+    try:
+        os.posix_spawn(str(GUI), [str(GUI)], dict(os.environ), setsid=True)
+        print(f"Relaunched {GUI}", file=sys.stderr, flush=True)
+    except OSError as error:
+        print(f"Could not relaunch {GUI}: {error}. Start it by hand.", file=sys.stderr, flush=True)
 
 
 if __name__ == "__main__":
