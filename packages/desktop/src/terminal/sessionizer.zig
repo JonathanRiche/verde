@@ -38015,6 +38015,15 @@ test "chat questions: persistence, turn scope, validated answer, companion owner
     const token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, owner.thread_id);
     try chat_links.linkAcross(reopened.conn, allocator, companions.HOME_WORKSPACE_ID, owner.thread_id, "ws", "chat");
     const params = try std.json.parseFromSliceLeaky(std.json.Value, arena, try std.json.Stringify.valueAlloc(arena, request, .{}), .{});
+    _ = try reopened.upsertThread(.{
+        .mutation = .{ .request_key = "worker", .client_id = "test" },
+        .workspace_id = "ws",
+        .thread = .{ .local_thread_id = "worker", .title = "Nested", .provider = "codex", .harness = "local_cli" },
+    });
+    try chat_links.linkAcross(reopened.conn, allocator, "ws", "chat", "ws", "worker");
+    try std.testing.expectEqualStrings(owner.id, (try chat_questions.crewOwner(reopened.conn, arena, "ws", "worker")).?.id);
+    try chat_links.clear(reopened.conn, "ws", "chat", null, false);
+    try std.testing.expect(try chat_questions.crewOwner(reopened.conn, arena, "ws", "worker") == null);
     const crew = try chat_questions.create(reopened.conn, arena, params, 20);
     const crew_id = crew.entry.card.id;
     try std.testing.expectEqualStrings(owner.thread_id, crew.companion_thread.?);

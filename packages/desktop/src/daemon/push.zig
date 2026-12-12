@@ -184,7 +184,7 @@ pub fn enqueueQuestion(conn: zqlite.Conn, arena: std.mem.Allocator, io: std.Io, 
     const companions = @import("companions.zig");
     const direct = try companions.idForThread(conn, arena, card.workspace_id, card.thread_id);
     const companion_id = direct orelse
-        if (try companions.parentForCrewChild(conn, arena, card.workspace_id, card.thread_id)) |parent| parent.id else null;
+        if (try @import("chat_questions.zig").crewOwner(conn, arena, card.workspace_id, card.thread_id)) |parent| parent.id else null;
     if (companion_id) |id| {
         const settings = try @import("companion_decisions.zig").getSettings(conn, arena, id, null);
         if (!settings.reminders_enabled or !settings.push_reminders_enabled or settings.inQuietHours(local_minute)) return;

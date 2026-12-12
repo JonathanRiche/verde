@@ -84,6 +84,25 @@ pub fn get(conn: zqlite.Conn, arena: Allocator, params: Value) !Entry {
     return entry;
 }
 
+/// Follow visible delegation across workspaces, including a crew member's
+/// own workers. When two different companions share a worker, neither can
+/// decide unilaterally. The question goes to the human.
+pub fn crewOwner(conn: zqlite.Conn, arena: Allocator, workspace: []const u8, thread: []const u8) !?struct { id: []const u8, thread_id: []const u8 } {
+    if (std.mem.eql(u8, workspace, companions.HOME_WORKSPACE_ID)) return null;
+    var row = (try conn.row(
+        \\with recursive ancestors(ws,id) as (
+        \\  select ?1,?2
+        \\  union select coalesce(l.parent_workspace_id,l.workspace_id),l.parent_thread_id
+        \\  from chat_links l join ancestors a on l.workspace_id=a.ws and l.local_thread_id=a.id
+        \\  where l.hidden=0 and a.ws<>?3
+        \\)
+        \\select min(c.id),min(c.thread_id) from ancestors a join companions c on c.thread_id=a.id
+        \\where a.ws=?3 having count(*)=1
+    , .{ workspace, thread, companions.HOME_WORKSPACE_ID })) orelse return null;
+    defer row.deinit();
+    return .{ .id = try arena.dupe(u8, row.text(0)), .thread_id = try arena.dupe(u8, row.text(1)) };
+}
+
 pub const Created = struct {
     entry: Entry,
     inserted: bool,
@@ -106,7 +125,7 @@ pub fn create(conn: zqlite.Conn, arena: Allocator, params: Value, now: i64) !Cre
         defer row.deinit();
         return .{ .entry = try read(arena, row), .inserted = false };
     }
-    const owner = try companions.parentForCrewChild(conn, arena, workspace, thread);
+    const owner = try crewOwner(conn, arena, workspace, thread);
     const id = try decisions.mintId(arena);
     try conn.exec(
         \\insert into companion_decisions(id,companion_id,origin_kind,title,question,workspace_id,thread_id,turn_id,blocking,created_at_ms,updated_at_ms)
@@ -119,7 +138,7 @@ pub fn create(conn: zqlite.Conn, arena: Allocator, params: Value, now: i64) !Cre
 /// The waiting tool's next poll hands the still-open form to the human.
 pub fn needsFallback(conn: zqlite.Conn, arena: Allocator, entry: Entry) !bool {
     if (entry.companion_id.len == 0 or entry.card.answers != null) return false;
-    const parent = (try companions.parentForCrewChild(conn, arena, entry.card.workspace_id, entry.card.thread_id)) orelse return true;
+    const parent = (try crewOwner(conn, arena, entry.card.workspace_id, entry.card.thread_id)) orelse return true;
     if (!std.mem.eql(u8, parent.id, entry.companion_id)) return true;
     var row = (try conn.row(
         "select 1 from chat_turns where workspace_id=? and local_thread_id=? and status in ('accepted','running','waiting_approval') limit 1",
@@ -138,7 +157,7 @@ pub fn answer(conn: zqlite.Conn, arena: Allocator, params: Value, caller: ?[]con
     const entry = try find(conn, arena, try required(params, "id"));
     if (!std.mem.eql(u8, entry.companion_id, caller orelse "")) return error.AccessDenied;
     if (caller) |id| {
-        const owner = (try companions.parentForCrewChild(conn, arena, entry.card.workspace_id, entry.card.thread_id)) orelse return error.AccessDenied;
+        const owner = (try crewOwner(conn, arena, entry.card.workspace_id, entry.card.thread_id)) orelse return error.AccessDenied;
         if (!std.mem.eql(u8, owner.id, id)) return error.AccessDenied;
     }
     const escalate_value = params.object.get("escalate") orelse Value{ .bool = false };
