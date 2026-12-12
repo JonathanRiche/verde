@@ -50,6 +50,11 @@ struct LiveWindowFrame: UIViewRepresentable {
         view.measureAfterLayout()
     }
 
+    static func dismantleUIView(_ view: Marker, coordinator: ()) {
+        // A queued measurement must not publish again after its screen disappears.
+        view.report = nil
+    }
+
     final class Marker: UIView {
         var report: ((CGRect) -> Void)?
         private var scheduled = false
@@ -97,32 +102,32 @@ struct LiveCallBarContent: View {
     let live: LiveVoice
     let companion: CompanionModel
     @Bindable var pill: LivePillState
+    let companionOnTop: Bool
     let open: (LiveBarTarget) -> Void
     /// The bar's frame in its window, for touch routing only.
     let onFrame: (CGRect) -> Void
 
+    private var needsTranscript: Bool { live.active && companionOnTop && !pill.expanded }
+
     var body: some View {
-        // Read the anchor in the observed body, including when it arrives after the call starts.
-        let pane = live.active ? pill.transcriptFrame : nil
         Group {
-            if let pane {
-                // Keep the origin fixed at the window's top corner even on the first layout.
-                if !pane.isNull && pane.height >= 60 {
+            if needsTranscript {
+                if let pane = pill.transcriptFrame, !pane.isEmpty, pane.minX >= -0.5, pane.minY >= 0, pane.height >= 60 {
                     bar(in: pane)
                         .frame(width: pane.width, height: pane.height, alignment: .top)
                         .clipped()
                         .offset(x: pane.minX, y: pane.minY)
                         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
                         .ignoresSafeArea()
+                } else {
+                    // The window's safe-area fallback would cover the companion header.
+                    Color.clear.allowsHitTesting(false).onAppear { onFrame(.null) }
                 }
             } else {
                 bar(in: nil)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     .ignoresSafeArea(.keyboard)
             }
-        }
-        .onChange(of: pane) { _, frame in
-            if let frame, frame.isNull || frame.height < 60 { onFrame(.null) }
         }
         .preferredColorScheme(AppearanceSettings.shared.scheme)
         .tint(VerdeTheme.accent)
@@ -151,6 +156,8 @@ struct LiveCallBarContent: View {
         }
         .padding(.top, 4)
         .background(LiveWindowFrame { rect in
+            // A measurement can arrive one turn after a change of anchor.
+            guard (pane != nil) == needsTranscript, pane == nil || pane == pill.transcriptFrame else { return }
             onFrame(pane.map { rect.intersection($0) } ?? rect)
         }.allowsHitTesting(false))
     }
@@ -266,6 +273,7 @@ struct LiveCallBar: UIViewRepresentable {
     let live: LiveVoice
     let companion: CompanionModel
     let pill: LivePillState
+    let companionOnTop: Bool
     /// A call is connecting, live or failed.
     let call: Bool
     /// The lock shield covers the app.
@@ -280,7 +288,7 @@ struct LiveCallBar: UIViewRepresentable {
     func updateUIView(_ view: Anchor, context: Context) {
         view.prepare = prepare
         view.present = present
-        view.content = LiveCallBarContent(live: live, companion: companion, pill: pill,
+        view.content = LiveCallBarContent(live: live, companion: companion, pill: pill, companionOnTop: companionOnTop,
                                           open: { [weak view] target in view?.open(target) },
                                           onFrame: { [weak view] frame in view?.barMoved(frame) })
         view.call = call

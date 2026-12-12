@@ -343,18 +343,23 @@ final class LiveAudioTeardownTests: XCTestCase {
             root.view.addSubview(anchor)
             defer { anchor.tearDown(); anchor.removeFromSuperview() }
             var frames: [CGRect] = []
-            anchor.content = LiveCallBarContent(live: live, companion: companion, pill: pill, open: { _ in },
-                                                onFrame: { if !$0.isEmpty { frames.append($0) } })
+            var waiting = false
+            anchor.content = LiveCallBarContent(live: live, companion: companion, pill: pill, companionOnTop: true, open: { _ in },
+                                                onFrame: { frame in
+                                                    if frame.isNull { waiting = true }
+                                                    else if !frame.isEmpty { frames.append(frame) }
+                                                })
             anchor.covered = false
             anchor.call = true
             anchor.refresh()
-            try await waitUntil("first rendered call bar") { !frames.isEmpty }
             if late {
-                frames.removeAll()
+                try await waitUntil("waiting for the transcript") { waiting || !frames.isEmpty }
+                XCTAssertTrue(waiting)
+                XCTAssertTrue(frames.isEmpty, "Do not draw over the header before the transcript is measured")
                 pill.transcriptFrame = pane
-                // No refresh or keyboard event should be needed to update the separate window.
-                try await waitUntil("call bar follows transcript") { !frames.isEmpty }
             }
+            // Keep every measurement, including any delayed fallback before the correct frame.
+            try await waitUntil("first rendered call bar") { !frames.isEmpty }
             let first = try XCTUnwrap(frames.first)
             XCTAssertEqual(first.minY, pane.minY, accuracy: 1)
             XCTAssertEqual(first.midX, pane.midX, accuracy: 1)
@@ -362,7 +367,25 @@ final class LiveAudioTeardownTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(first.height, 56)
             XCTAssertLessThanOrEqual(first.maxY, pane.maxY)
             XCTAssertTrue(window.isKeyWindow)
+
+            waiting = false
+            pill.transcriptFrame = nil
+            try await waitUntil("lost anchor clears the touch target") { waiting }
+            XCTAssertTrue(frames.allSatisfy { abs($0.minY - pane.minY) <= 1 })
         }
+
+        // Away from the companion the same call still needs controls without a transcript.
+        let global = LiveCallBar.Anchor()
+        root.view.addSubview(global)
+        defer { global.tearDown(); global.removeFromSuperview() }
+        var globalFrame = CGRect.null
+        global.content = LiveCallBarContent(live: live, companion: companion, pill: LivePillState(),
+                                            companionOnTop: false, open: { _ in }, onFrame: { globalFrame = $0 })
+        global.covered = false
+        global.call = true
+        global.refresh()
+        try await waitUntil("app-wide call bar") { !globalFrame.isEmpty }
+        XCTAssertEqual(globalFrame.minY, safe.minY, accuracy: 1)
         await harness.close()
     }
 
@@ -392,7 +415,7 @@ final class LiveAudioTeardownTests: XCTestCase {
             window.rootViewController = nil
         }
         anchor.covered = false
-        anchor.content = LiveCallBarContent(live: live, companion: companion, pill: pill, open: { _ in },
+        anchor.content = LiveCallBarContent(live: live, companion: companion, pill: pill, companionOnTop: true, open: { _ in },
                                             onFrame: { [weak anchor] frame in anchor?.barMoved(frame) })
 
         // Read UIKit's actual descendant bounds, independently of the touch rectangle or SwiftUI preferences.
@@ -472,7 +495,7 @@ final class LiveAudioTeardownTests: XCTestCase {
             ])
             let anchor = LiveCallBar.Anchor()
             root.view.addSubview(anchor)
-            anchor.content = LiveCallBarContent(live: live, companion: companion, pill: pill, open: { _ in }, onFrame: { _ in })
+            anchor.content = LiveCallBarContent(live: live, companion: companion, pill: pill, companionOnTop: true, open: { _ in }, onFrame: { _ in })
             anchor.covered = false
             window.makeKeyAndVisible()
             root.view.layoutIfNeeded()

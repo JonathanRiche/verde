@@ -478,7 +478,8 @@ struct RootView: View {
         .headerProminence(.increased)
         .environment(\.defaultMinListRowHeight, 44)
         .background(SecurityShield(lock: lock, covered: lock.covered).frame(width: 0, height: 0))
-        .background(LiveCallBar(live: live, companion: companion, pill: livePill, call: live.active || (live.failure != nil && !companionOnTop), covered: lock.covered,
+        .background(LiveCallBar(live: live, companion: companion, pill: livePill, companionOnTop: companionOnTop,
+                                call: live.active || (live.failure != nil && !companionOnTop), covered: lock.covered,
                                 prepare: prepareLiveTarget, present: presentLiveTarget).frame(width: 0, height: 0))
         .accessibleSheet(isPresented: $settings) { AppSettings(lock: lock, browse: browse, push: push) }
         .accessibleSheet(isPresented: $devicesSheet) {
