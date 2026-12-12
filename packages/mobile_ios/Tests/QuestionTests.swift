@@ -1,3 +1,5 @@
+import SwiftUI
+import UIKit
 import XCTest
 @testable import VerdeApp
 
@@ -104,5 +106,22 @@ final class QuestionTests: XCTestCase {
                                     expires: wrong == "expired" ? .now : action.expires)
             XCTAssertNil(stale.answer(for: card))
         }
+    }
+
+    /// Mirrors Android's `FlowRow`: the three actions share one row on an iPhone 16 and only an
+    /// overflowing action wraps; large Dynamic Type still wraps instead of clipping.
+    @MainActor func testActionsStayInOneRowWhileTheyFit() {
+        func height(_ width: CGFloat, _ size: DynamicTypeSize = .large) -> CGFloat {
+            let row = QuestionActionRow(actions: UserQuestionCard.Action.allCases, companion: "Juniper") { _ in }
+                .dynamicTypeSize(size)
+            return UIHostingController(rootView: row)
+                .sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude)).height
+        }
+        let line = height(2000)
+        XCTAssertGreaterThanOrEqual(line, 44)
+        // iPhone 16: 393 points less plain-list margins (2 x 20) and the card's padding (2 x 12).
+        XCTAssertEqual(height(329), line, accuracy: 0.5)
+        XCTAssertGreaterThanOrEqual(height(120), 3 * line - 0.5)
+        XCTAssertGreaterThan(height(329, .accessibility3), line)
     }
 }

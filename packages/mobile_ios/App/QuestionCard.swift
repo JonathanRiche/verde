@@ -90,15 +90,6 @@ struct QuestionCardView: View {
         }
     }
 
-    private var actions: some View {
-        ForEach(card.supportedActions, id: \.rawValue) { action in
-            Button(action.label(companion: card.companionName)) {
-                feed.submit(card, action: action, session: session)
-            }
-            .buttonStyle(TonalButtonStyle(fullWidth: false))
-        }
-    }
-
     private var form: some View {
         let answers = draft.answers(for: card)
         let sending = session.questions.sending.contains(card.id)
@@ -136,9 +127,9 @@ struct QuestionCardView: View {
             .buttonStyle(PrimaryButtonStyle())
             .disabled(answers == nil || !canSend)
             if !card.supportedActions.isEmpty {
-                ViewThatFits(in: .horizontal) {
-                    HStack { actions.fixedSize(horizontal: true, vertical: false) }
-                    VStack(alignment: .leading) { actions }
+                Divider().overlay(VerdeTheme.border)
+                QuestionActionRow(actions: card.supportedActions, companion: card.companionName) { action in
+                    feed.submit(card, action: action, session: session)
                 }
                 .disabled(!canSend)
             }
@@ -152,6 +143,89 @@ struct QuestionCardView: View {
         .background(VerdeTheme.assistant, in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(VerdeTheme.warning))
         .accessibilityIdentifier("question-card")
+    }
+}
+
+/// Snooze, Dismiss and "Let <companion> decide", mirroring Android's `FlowRow` of `TextButton`s:
+/// text buttons with 8-point side padding, 4 points apart, in one row while they fit. Only a
+/// button that would overflow moves to the next line, so larger Dynamic Type wraps one action at
+/// a time down to a stack.
+struct QuestionActionRow: View {
+    let actions: [UserQuestionCard.Action]
+    let companion: String?
+    let submit: (UserQuestionCard.Action) -> Void
+
+    var body: some View {
+        FlowRow(spacing: 4) {
+            ForEach(actions, id: \.rawValue) { action in
+                Button { submit(action) } label: {
+                    Text(action.label(companion: companion))
+                        .multilineTextAlignment(.leading)
+                        .padding(.horizontal, 8).frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless).tint(VerdeTheme.accent)
+                .font(VerdeTheme.ui(14, bold: true))
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// Places children left to right and starts a new line only for a child that would overflow,
+/// like Compose's `FlowRow`. Each child gets its ideal width; one wider than the row is offered
+/// the row's width so its label wraps instead of clipping.
+struct FlowRow: Layout {
+    var spacing: CGFloat = 4
+    var lineSpacing: CGFloat = 0
+
+    private struct Line {
+        var items: [(index: Int, size: CGSize)] = []
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let lines = arrange(proposal.width, subviews)
+        let height = lines.reduce(0) { $0 + $1.height } + lineSpacing * CGFloat(max(lines.count - 1, 0))
+        // Claim a finite proposed width so placement arranges with the same limit it measured.
+        if let width = proposal.width, width.isFinite { return CGSize(width: width, height: height) }
+        return CGSize(width: lines.map(\.width).max() ?? 0, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var y = bounds.minY
+        for line in arrange(bounds.width, subviews) {
+            var x = bounds.minX
+            for item in line.items {
+                subviews[item.index].place(at: CGPoint(x: x, y: y + (line.height - item.size.height) / 2),
+                                           anchor: .topLeading, proposal: ProposedViewSize(item.size))
+                x += item.size.width + spacing
+            }
+            y += line.height + lineSpacing
+        }
+    }
+
+    private func arrange(_ limit: CGFloat?, _ subviews: Subviews) -> [Line] {
+        let available = limit ?? .infinity
+        var lines: [Line] = []
+        var line = Line()
+        for index in subviews.indices {
+            var size = subviews[index].sizeThatFits(.unspecified)
+            if size.width > available {
+                size = subviews[index].sizeThatFits(ProposedViewSize(width: available, height: nil))
+            }
+            if !line.items.isEmpty && line.width + spacing + size.width > available {
+                lines.append(line)
+                line = Line()
+            }
+            line.width += (line.items.isEmpty ? 0 : spacing) + size.width
+            line.height = max(line.height, size.height)
+            line.items.append((index: index, size: size))
+        }
+        if !line.items.isEmpty { lines.append(line) }
+        return lines
     }
 }
 
