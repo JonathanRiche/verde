@@ -121,6 +121,8 @@ const SidebarHitKind = enum {
     activity_terminal,
     /// Inline pin/unpin toggle on a thread activity row.
     pin_thread,
+    mark_reviewed,
+    review_search,
     /// Collapsible "Done" section header in the activity sidebar (collapsed by default).
     done_section_toggle,
 };
@@ -362,7 +364,10 @@ var settings_hovered: bool = false;
 var add_workspace_hovered: bool = false;
 var done_section_expanded: bool = false;
 var done_toggle_hovered: bool = false;
-var hovered_pin_key: ?FocusKey = null;
+var hovered_row_key: ?FocusKey = null;
+var hovered_action_key: ?FocusKey = null;
+/// Captured when rendering, so an old hit cannot acknowledge a newer result.
+var frame_review_at_ms: i64 = 0;
 
 pub fn isDoneSectionExpanded() bool {
     return done_section_expanded;
@@ -571,7 +576,8 @@ const FocusKey = struct {
     }
 };
 
-var focus_stops: [palette_hits.len]FocusStop = undefined;
+// Even an off-screen chat has two stops (row and action), plus fixed chrome.
+var focus_stops: [palette_hits.len * 2 + 64]FocusStop = undefined;
 var focus_stop_count: usize = 0;
 /// Focused rail control while the rail owns the keyboard; null otherwise.
 var keyboard_focus: ?FocusKey = null;
@@ -605,7 +611,7 @@ fn focusBand(kind: SidebarHitKind) u8 {
     return switch (kind) {
         .collapse, .companions, .companions_toggle, .companions_add, .companion_row, .companion_here, .workspace_switcher, .add_workspace, .command_palette, .new_thread, .new_terminal => 0,
         .open_pane => 1, // legacy ACTIVE cluster rows
-        .open_pane_reorder, .activity_thread, .activity_terminal, .pin_thread, .done_section_toggle => 2, // Activity list rows
+        .open_pane_reorder, .activity_thread, .activity_terminal, .pin_thread, .mark_reviewed, .review_search, .done_section_toggle => 2, // Activity list rows
         .settings => 3,
     };
 }
@@ -745,8 +751,16 @@ pub fn handleKeyboardFocusKeyDown(state: *runtime.AppState, event: *const palett
     switch (event.key) {
         .f6, .escape => leaveKeyboardFocus(state),
         .tab => moveKeyboardFocus(state, stops, order, current, if (event.mod.shift) -1 else 1),
-        .down => moveKeyboardFocus(state, stops, order, current, 1),
-        .up => moveKeyboardFocus(state, stops, order, current, -1),
+        .down, .up => {
+            // Arrow keys traverse rows. Tab visits each row's secondary action.
+            const delta: i32 = if (event.key == .down) 1 else -1;
+            const next = nextFocusPosition(order.len, current, delta) orelse return true;
+            const skip = switch (stops[order[next]].key.kind) {
+                .pin_thread, .mark_reviewed => true,
+                else => false,
+            };
+            moveKeyboardFocus(state, stops, order, if (skip) next else current, delta);
+        },
         .home => moveKeyboardFocus(state, stops, order, null, 1),
         .end => moveKeyboardFocus(state, stops, order, null, -1),
         .@"return", .kp_enter, .space => {
@@ -1013,7 +1027,8 @@ pub fn handlePaletteMouseMotion(state: *runtime.AppState, x: f32, y: f32) void {
     var new_settings_hover = false;
     var new_add_workspace_hover = false;
     var new_done_toggle_hover = false;
-    var new_pin_hover: ?FocusKey = null;
+    var new_row_hover: ?FocusKey = null;
+    var new_action_hover: ?FocusKey = null;
     var new_companions_hover: ?FocusKey = null;
     if (rectContainsPoint(palette_sidebar_rect, x, y)) {
         // Walk hits in reverse so later (visually-topmost) rows win when
@@ -1035,9 +1050,8 @@ pub fn handlePaletteMouseMotion(state: *runtime.AppState, x: f32, y: f32) void {
                 .command_palette => new_search_hover = true,
                 .settings => new_settings_hover = true,
                 .done_section_toggle => new_done_toggle_hover = true,
-                .pin_thread => {
-                    if (new_pin_hover == null) new_pin_hover = .{ .kind = .pin_thread, .project_index = hit.project_index, .thread_index = hit.thread_index };
-                },
+                .activity_thread, .activity_terminal => new_row_hover = .{ .kind = hit.kind, .project_index = hit.project_index, .thread_index = hit.thread_index },
+                .pin_thread, .mark_reviewed, .review_search => new_action_hover = .{ .kind = hit.kind, .project_index = hit.project_index, .thread_index = hit.thread_index },
                 .companions, .companions_toggle, .companions_add, .companion_row, .companion_here => {
                     if (new_companions_hover == null) new_companions_hover = .{ .kind = hit.kind, .project_index = hit.project_index, .thread_index = 0 };
                 },
@@ -1053,11 +1067,13 @@ pub fn handlePaletteMouseMotion(state: *runtime.AppState, x: f32, y: f32) void {
     const settings_changed = settings_hovered != new_settings_hover;
     const add_workspace_changed = add_workspace_hovered != new_add_workspace_hover or
         done_toggle_hovered != new_done_toggle_hover or
-        !std.meta.eql(hovered_pin_key, new_pin_hover) or
+        !std.meta.eql(hovered_row_key, new_row_hover) or
+        !std.meta.eql(hovered_action_key, new_action_hover) or
         !std.meta.eql(companions_hover, new_companions_hover);
     companions_hover = new_companions_hover;
     done_toggle_hovered = new_done_toggle_hover;
-    hovered_pin_key = new_pin_hover;
+    hovered_row_key = new_row_hover;
+    hovered_action_key = new_action_hover;
     var new_scrollbar_hover = false;
     for (scrollbar_bands[0..scrollbar_band_count]) |band| {
         if (rectContainsPoint(band, x, y)) new_scrollbar_hover = true;
@@ -1153,6 +1169,8 @@ fn activatePaletteHit(state: *runtime.AppState, hit: SidebarHit) void {
                 }
             }
         },
+        .mark_reviewed => state.markSidebarReviewed(hit.project_index, hit.thread_index, frame_review_at_ms),
+        .review_search => command_palette.openReviewSearch(state),
         .done_section_toggle => {
             done_section_expanded = !done_section_expanded;
             state.markDirty();
@@ -1255,7 +1273,7 @@ fn renderListBody(
     for (rows, 0..) |row, row_index| {
         // Off-screen rows still register a focus stop (renderActivityRow),
         // so focusing one scrolls its own list to reveal it.
-        renderActivityRow(state, row, .{ .x = x, .y = y, .w = w, .h = row_h }, clip, if (shortcuts) row_index else null);
+        renderActivityRow(state, row, .{ .x = x, .y = y, .w = w, .h = row_h }, clip, if (shortcuts) row_index else null, false);
         y += row_step;
     }
     renderSidebarOverflowScrollbar(state, clip, list_scroll_y[index], list_max_scroll_y[index]);
@@ -2393,6 +2411,8 @@ pub const ActivityPartition = struct {
     pinned: []const ActivityRow,
     active: []const ActivityRow,
     done: []const ActivityRow,
+    review: ?ActivityRow = null,
+    review_count: usize = 0,
 };
 
 fn sidebarPinIndex(state: *const runtime.AppState, workspace_id: []const u8, local_thread_id: []const u8) ?usize {
@@ -2409,23 +2429,53 @@ fn sidebarPinIndex(state: *const runtime.AppState, workspace_id: []const u8, loc
     return null;
 }
 
+/// Shared with the hidden-rail indicator and search. Callers choose the workspace scope.
+pub fn sidebarReviewEligible(state: *runtime.AppState, project_index: usize, thread_index: usize) bool {
+    if (state.sidebarReviewAt(project_index, thread_index) <= 0) return false;
+    const project = &state.project_controller.projects.items[project_index];
+    const thread = &project.threads.items[thread_index];
+    if (runtime.AppState.isCompanionsWorkspace(project) or thread.isSubagentView() or thread.archived or
+        state.isSidebarThreadPinned(project.id, thread.local_thread_id)) return false;
+    return switch (thread.activityStatusForUi()) {
+        .working, .waiting, .background => false,
+        else => !chatAgentActivity(state, project, thread).waiting(),
+    };
+}
+
 /// Collects sidebar activity items directly from threads and terminal surfaces,
 /// completely independent of workspace pane/tab layout.
 /// - `pinned`: user-pinned threads in pinned order, irrespective of activity or completion.
 /// - `active`: genuinely in-flight current work only (working/waiting/background/linked agents).
+/// - `review`: oldest unreviewed result, stable as more arrive.
 /// - `done`: completed or settled work (collapsed by default in the sidebar).
 pub fn collectActivityRows(state: *runtime.AppState, all_scope: bool, out: []ActivityRow) ActivityPartition {
     const projects = state.project_controller.projects.items;
     const selected_index = state.sidebarProjectIndex();
     var count: usize = 0;
+    var review: ?ActivityRow = null;
+    var review_count: usize = 0;
 
     for (projects, 0..) |*project, project_index| {
         if (runtime.AppState.isCompanionsWorkspace(project)) continue;
         if (!all_scope and project_index != selected_index) continue;
 
         for (project.threads.items, 0..) |*thread, thread_index| {
-            if (count >= out.len) break;
-            if (thread.isSubagentView() or thread.archived) continue;
+            // Reviews remain discoverable even when history exceeds the fixed row buffer.
+            if (sidebarReviewEligible(state, project_index, thread_index)) {
+                const at_ms = state.sidebarReviewAt(project_index, thread_index);
+                review_count += 1;
+                if (review == null or at_ms < review.?.sort_ms) {
+                    review = .{
+                        .project_index = project_index,
+                        .target = .{ .thread = thread_index },
+                        .bucket = .done,
+                        .status = chatSurfaceStatusForUi(thread),
+                        .sort_ms = at_ms,
+                    };
+                }
+                continue;
+            }
+            if (count >= out.len or thread.isSubagentView() or thread.archived) continue;
             const pin_order = sidebarPinIndex(state, project.id, thread.local_thread_id);
             const is_pinned = pin_order != null;
             const activity = thread.activityStatusForUi();
@@ -2505,6 +2555,8 @@ pub fn collectActivityRows(state: *runtime.AppState, all_scope: bool, out: []Act
         .pinned = slice[0..pinned_end],
         .active = slice[pinned_end..active_end],
         .done = slice[active_end..],
+        .review = review,
+        .review_count = review_count,
     };
 }
 
@@ -2657,13 +2709,18 @@ fn renderPaletteExpandedSidebar(state: *runtime.AppState, rect: palette.Rect) vo
     const toggle_h = theme.scaledUi(28.0);
     const done_pad = theme.scaledUi(4.0);
     const show_pinned = activity.pinned.len > 0;
-    const show_done = activity.done.len > 0;
-    const done_open = show_done and done_section_expanded;
+    const show_done = activity.done.len > 0 or activity.review != null;
+    const done_open = activity.done.len > 0 and done_section_expanded;
     var fixed_h: f32 = caption_h;
     if (show_pinned) fixed_h += caption_h + section_gap;
     if (activity.active.len == 0) fixed_h += empty_h;
     if (show_done) fixed_h += section_gap + toggle_h;
     if (done_open) fixed_h += done_pad;
+    // On a short rail retain the queue button, giving active work room to scroll.
+    const min_list_rows: usize = @as(usize, @intFromBool(show_pinned)) + @intFromBool(activity.active.len > 0) + @intFromBool(done_open and activity.done.len != 0);
+    const show_review = activity.review != null and list_clip.h >= fixed_h + row_step * @as(f32, @floatFromInt(min_list_rows + 1)) + theme.scaledUi(12.0);
+    if (show_review) fixed_h += row_step;
+    frame_review_at_ms = if (show_review) activity.review.?.sort_ms else 0;
     const naturals = [3]f32{
         if (show_pinned) @as(f32, @floatFromInt(activity.pinned.len)) * row_step else 0.0,
         @as(f32, @floatFromInt(activity.active.len)) * row_step,
@@ -2729,7 +2786,18 @@ fn renderPaletteExpandedSidebar(state: *runtime.AppState, rect: palette.Rect) vo
         }
         y += section_gap;
 
-        const toggle_rect: palette.Rect = .{ .x = x, .y = y, .w = rail_w, .h = toggle_h };
+        if (show_review) {
+            renderActivityRow(state, activity.review.?, .{ .x = x, .y = y, .w = rail_w, .h = row_h }, list_clip, null, true);
+            y += row_step;
+        }
+
+        var review_buf: [40]u8 = undefined;
+        const review_label = std.fmt.bufPrint(&review_buf, "{d} to review", .{activity.review_count}) catch "To review";
+        const review_width = if (activity.review_count > 0)
+            @min(rail_w - theme.scaledUi(64.0), text_measure.textWidth(.ui, theme.scaledUi(12.0), review_label) + theme.scaledUi(24.0))
+        else
+            0;
+        const toggle_rect: palette.Rect = .{ .x = x, .y = y, .w = rail_w - review_width, .h = toggle_h };
         if (rowVisible(toggle_rect, list_clip)) {
             if (done_toggle_hovered) {
                 queuePaletteRoundedRectClipped(state, toggle_rect, paletteColor(hoverFill()), theme.scaledUi(theme.ui.RADIUS_SM), list_clip);
@@ -2747,12 +2815,12 @@ fn renderPaletteExpandedSidebar(state: *runtime.AppState, rect: palette.Rect) vo
             queuePaletteText(state, .{
                 .x = toggle_rect.x + theme.scaledUi(20.0),
                 .y = @round(cy - label_font * 0.65),
-                .w = toggle_rect.w - theme.scaledUi(54.0),
+                .w = toggle_rect.w - theme.scaledUi(20.0),
                 .h = label_font * 1.3,
             }, "Done", paletteColor(if (done_toggle_hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), label_font, list_clip);
             var count_buf: [16]u8 = undefined;
             const count_str = std.fmt.bufPrint(&count_buf, "{d}", .{activity.done.len}) catch "";
-            if (count_str.len > 0) {
+            if (count_str.len > 0 and toggle_rect.w >= theme.scaledUi(94.0)) {
                 const badge_font = theme.scaledUi(11.0);
                 const tw = text_measure.textWidth(.ui, badge_font, count_str);
                 const pill_h = theme.scaledUi(17.0);
@@ -2771,10 +2839,28 @@ fn renderPaletteExpandedSidebar(state: *runtime.AppState, rect: palette.Rect) vo
                     .h = badge_font * 1.3,
                 }, count_str, paletteColor(theme.COLOR_TEXT_MUTED), badge_font, list_clip);
             }
-            addClippedPaletteHit(toggle_rect, list_clip, .done_section_toggle, 0, 0);
             offerTooltip(state, toggle_rect, if (done_section_expanded) "Collapse completed work" else "Expand completed work");
-        } else {
-            addFocusStop(toggle_rect, list_clip, .done_section_toggle, 0, 0);
+        }
+        addClippedPaletteHit(toggle_rect, list_clip, .done_section_toggle, 0, 0);
+        if (activity.review_count > 0) {
+            const review_hit: palette.Rect = .{ .x = x + toggle_rect.w, .y = y, .w = review_width, .h = toggle_h };
+            const active = hovered_action_key != null and hovered_action_key.?.kind == .review_search;
+            const pill: palette.Rect = .{ .x = review_hit.x + theme.scaledUi(2.0), .y = y + theme.scaledUi(3.0), .w = review_width - theme.scaledUi(4.0), .h = toggle_h - theme.scaledUi(6.0) };
+            queuePaletteRoundedRectClipped(state, pill, paletteColor(if (active) selectedRowFill() else theme.ui.surfaceControl()), pill.h * 0.5, list_clip);
+            const font = theme.scaledUi(12.0);
+            var compact_buf: [20]u8 = undefined;
+            const label = if (text_measure.textWidth(.ui, font, review_label) > pill.w - theme.scaledUi(8.0))
+                std.fmt.bufPrint(&compact_buf, "{d}", .{activity.review_count}) catch "…"
+            else
+                review_label;
+            queuePaletteUiText(state, .{
+                .x = pill.x + (pill.w - text_measure.textWidth(.ui, font, label)) * 0.5,
+                .y = @round(y + (toggle_h - font * 1.3) * 0.5),
+                .w = pill.w,
+                .h = font * 1.3,
+            }, label, paletteColor(if (active) theme.COLOR_WHITE else theme.accent()), font, list_clip);
+            addClippedPaletteHit(review_hit, list_clip, .review_search, 0, 0);
+            offerTooltip(state, review_hit, "Search chats to review");
         }
         y += toggle_h;
 
@@ -2868,6 +2954,7 @@ fn renderActivityRow(
     rect: palette.Rect,
     clip: palette.Rect,
     active_shortcut_index: ?usize,
+    is_review: bool,
 ) void {
     const projects = state.project_controller.projects.items;
     if (row.project_index >= projects.len) return;
@@ -2882,8 +2969,17 @@ fn renderActivityRow(
         .terminal => |dock_id| dock_id,
     };
 
+    const action_kind: SidebarHitKind = if (is_review) .mark_reviewed else .pin_thread;
+    const action_size = theme.scaledUi(if (is_review) 26.0 else 22.0);
+    const action_rect: palette.Rect = .{
+        .x = @round(rect.x + rect.w - theme.scaledUi(6.0) - action_size),
+        .y = @round(rect.y + (rect.h - action_size) * 0.5),
+        .w = action_size,
+        .h = action_size,
+    };
     if (!rowVisible(rect, clip)) {
         addFocusStop(rect, clip, hit_kind, row.project_index, hit_id);
+        if (row.target == .thread) addFocusStop(action_rect, clip, action_kind, row.project_index, hit_id);
         return;
     }
 
@@ -2905,8 +3001,8 @@ fn renderActivityRow(
             .w = bar_w,
             .h = @max(rect.h - bar_inset * 2.0, bar_w),
         }), paletteColor(selectedBarColor()), bar_w * 0.5, clip);
-    } else if (hovered) {
-        queuePaletteRoundedRectClipped(state, rect, paletteColor(hoverFill()), theme.scaledUi(8.0), clip);
+    } else if (hovered or is_review) {
+        queuePaletteRoundedRectClipped(state, rect, paletteColor(if (hovered) hoverFill() else theme.ui.surfaceControl()), theme.scaledUi(8.0), clip);
     }
 
     // Register main row hit first; inline pin button registers after so it wins clicks on its rect.
@@ -2927,8 +3023,6 @@ fn renderActivityRow(
     var lease_status: ?lease_run_status.Status = null;
     var agent_activity: chat_panel.AgentActivity = .{};
     var has_unsent_draft = false;
-    var show_pin_button = false;
-    var pin_thread_index: usize = 0;
 
     switch (row.target) {
         .thread => |ti| {
@@ -2942,8 +3036,6 @@ fn renderActivityRow(
                     status_started_at_ms = thread.sendStartedAtMsForUi();
                     lease_status = lease_run_status.forThread(state.storage.pref_path, thread.local_thread_id);
                 }
-                show_pin_button = row.pinned or hovered;
-                pin_thread_index = ti;
             }
         },
         .terminal => |dock_id| {
@@ -2973,41 +3065,34 @@ fn renderActivityRow(
     }
 
     const title_x = cursor_x + theme.scaledUi(SIDEBAR_THREAD_PROVIDER_GLYPH_CSS) + theme.scaledUi(6.0);
-    var content_right = rect.x + rect.w;
-
-    // Inline pin/unpin button at the trailing edge of thread rows (always shown on
-    // pinned rows for 1-click unpin; shown on hover for Active/Done rows for 1-click pin).
-    if (show_pin_button) {
-        const pin_btn = theme.scaledUi(22.0);
-        const pin_rect: palette.Rect = .{
-            .x = @round(rect.x + rect.w - theme.scaledUi(6.0) - pin_btn),
-            .y = @round(cy - pin_btn * 0.5),
-            .w = pin_btn,
-            .h = pin_btn,
-        };
-        const pin_hovered = hovered_pin_key != null and
-            hovered_pin_key.?.project_index == row.project_index and
-            hovered_pin_key.?.thread_index == pin_thread_index;
-        if (pin_hovered) {
-            queuePaletteRoundedRectClipped(state, pin_rect, paletteColor(theme.ui.surfaceControlHover()), theme.scaledUi(5.0), clip);
+    const action_key: FocusKey = .{ .kind = action_kind, .project_index = row.project_index, .thread_index = hit_id };
+    const keyboard_row = if (keyboard_focus) |key|
+        (key.kind == .activity_thread or key.kind == action_kind) and key.project_index == row.project_index and key.thread_index == hit_id
+    else
+        false;
+    const show_action = is_review or row.pinned or hovered or keyboard_row;
+    if (row.target == .thread) {
+        // Reserve a Tab stop even while the pointer affordance is hidden.
+        if (show_action) {
+            const hot = if (hovered_action_key) |key| key.eql(action_key) else false;
+            if (hot or is_review) {
+                queuePaletteRoundedRectClipped(state, action_rect, paletteColor(if (hot) theme.ui.surfaceControlHover() else selectedRowFill()), theme.scaledUi(5.0), clip);
+            }
+            const size = theme.scaledUi(if (is_review) 16.0 else 12.0);
+            const glyph = if (is_review) NF_COD_CHECK else NF_COD_PINNED;
+            const glyph_w = text_measure.textWidth(.icon, size, glyph);
+            const color = if (hot) theme.COLOR_WHITE else if (row.pinned or is_review) theme.accent() else theme.COLOR_TEXT_MUTED;
+            queuePaletteIcon(state, .{
+                .x = @round(action_rect.x + (action_rect.w - glyph_w) * 0.5),
+                .y = @round(cy - size * 0.6),
+                .w = glyph_w + theme.scaledUi(2.0),
+                .h = size * 1.25,
+            }, glyph, size, paletteColor(color), clip);
+            addClippedPaletteHit(action_rect, clip, action_kind, row.project_index, hit_id);
+            offerTooltip(state, action_rect, if (is_review) "Mark reviewed" else if (row.pinned) "Unpin from sidebar" else "Pin to sidebar");
+        } else {
+            addFocusStop(action_rect, clip, action_kind, row.project_index, hit_id);
         }
-        const pin_size = theme.scaledUi(12.0);
-        const pin_w = text_measure.textWidth(.icon, pin_size, NF_COD_PINNED);
-        const pin_color = if (pin_hovered)
-            theme.COLOR_WHITE
-        else if (row.pinned)
-            theme.accent()
-        else
-            theme.COLOR_TEXT_MUTED;
-        queuePaletteIcon(state, .{
-            .x = @round(pin_rect.x + (pin_rect.w - pin_w) * 0.5),
-            .y = @round(cy - pin_size * 0.6),
-            .w = pin_w + theme.scaledUi(2.0),
-            .h = pin_size * 1.25,
-        }, NF_COD_PINNED, pin_size, paletteColor(pin_color), clip);
-        addClippedPaletteHit(pin_rect, clip, .pin_thread, row.project_index, pin_thread_index);
-        offerTooltip(state, pin_rect, if (row.pinned) "Unpin from sidebar" else "Pin to sidebar");
-        content_right = pin_rect.x - theme.scaledUi(2.0);
     }
 
     var shortcut_buf: [16]u8 = undefined;
@@ -3035,7 +3120,11 @@ fn renderActivityRow(
         .done
     else
         row.status;
-    const status_label = if (agents_label.len > 0)
+    const full_label = if (is_review and row.status != .@"error")
+        ""
+    else if (row.status == .waiting and row.target == .thread)
+        "Needs input"
+    else if (agents_label.len > 0)
         agents_label
     else if (row.chat_background)
         "Background"
@@ -3045,29 +3134,41 @@ fn renderActivityRow(
         (lease_status != null and lease_status.?.phase == .waiting and agent_wait_label.len == 0) or
         (agent_activity.waiting() and agent_activity.attention == 0 and agent_wait_label.len > 0);
     const status_font = theme.scaledUi(STATUS_TEXT_FONT_CSS);
-    const status_color_opt: ?[4]f32 = if (shortcut_label.len > 0)
+    const needs_input = row.status == .waiting or agent_activity.attention > 0;
+    const status_color_opt: ?[4]f32 = if (shortcut_label.len > 0 or (is_review and full_label.len == 0))
         null
+    else if (needs_input)
+        theme.warning()
     else if (passive_wait)
         theme.COLOR_TEXT_MUTED
     else
         paneStatusColor(effective_status, row.running) orelse
             (if (agent_activity.waiting()) chat_panel.agentActivityColor(agent_activity) else null);
 
+    // The trailing slot holds either elapsed time or the action. Neither
+    // hovering nor tabbing changes the available title width or mark position.
+    const content_right = if (row.target == .thread) action_rect.x - theme.scaledUi(2.0) else rect.x + rect.w;
+    const timed = row.target == .thread and std.mem.startsWith(u8, full_label, "Working · ");
+    const base_label = if (timed) "Working" else full_label;
+    const base_w = text_measure.textWidth(SIDEBAR_ROW_TITLE_ROLE, status_font, base_label);
+    const timer_w = if (timed) text_measure.textWidth(SIDEBAR_ROW_TITLE_ROLE, status_font, full_label) - base_w else 0;
+    const timer_space = if (timed and rect.x + rect.w - title_x >= theme.scaledUi(160.0))
+        @max(theme.scaledUi(42.0), timer_w)
+    else
+        0;
+    const reserve = @max(0.0, timer_space - (rect.x + rect.w - content_right));
+    const compact = content_right - reserve - title_x < base_w + theme.scaledUi(60.0);
+    const status_label = if (compact) "" else if (timer_space > 0 and !show_action) full_label else base_label;
     const trailing = rowTrailingLayout(.{
-        .row_right = content_right,
+        .row_right = content_right - reserve,
         .key_tip = shortcut_label.len > 0,
         .has_mark = status_color_opt != null,
-        .label_w = if (status_label.len > 0) text_measure.textWidth(SIDEBAR_ROW_TITLE_ROLE, status_font, status_label) else 0.0,
-        .min_column = if (shortcut_label.len > 0)
-            0.0
-        else if (agents_label.len > 0)
-            theme.scaledUi(SIDEBAR_AGENTS_STATUS_COLUMN_CSS)
-        else if (status_label.len > 0 and row.bucket == .active)
-            theme.scaledUi(SIDEBAR_STATUS_COLUMN_CSS)
-        else
-            0.0,
+        .label_w = if (compact) 0 else base_w,
         .scale = theme.scaledUi(1.0),
     });
+    if (compact and full_label.len > 0) {
+        offerTooltip(state, .{ .x = rect.x, .y = rect.y, .w = content_right - rect.x, .h = rect.h }, full_label);
+    }
 
     const title_font = theme.scaledUi(13.5);
     var draft_title_buf: [192]u8 = undefined;
@@ -3077,7 +3178,7 @@ fn renderActivityRow(
         title;
     var title_buf: [192]u8 = undefined;
     const shown = workspace_strip.ellipsize(&title_buf, display_title, @max(trailing.title_right - title_x, 0.0), title_font, SIDEBAR_ROW_TITLE_ROLE);
-    const emphasis = focused or hovered or row.running;
+    const emphasis = focused or hovered or row.running or (is_review and row.status == .done);
     const title_color = if (emphasis) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED;
     const title_line = title_font * 1.30;
     queuePaletteText(state, .{
@@ -3091,19 +3192,20 @@ fn renderActivityRow(
         renderSidebarShortcutKeyTip(state, .{ .x = rect.x, .y = rect.y, .w = content_right - rect.x, .h = rect.h }, clip, shortcut_label);
     } else if (status_color_opt) |status_color| {
         const pip_color = if (agent_activity.attention > 0) theme.warning() else status_color;
-        const animated = row.running or agent_activity.waiting() or (if (effective_status) |s| s == .working or s == .waiting else false);
-        const pulse: f32 = if (animated) attentionPulse(state, row.project_index) else 1.0;
-        const mark_kind: StatusMark = if (agents_label.len > 0 or row.chat_background)
+        const mark_kind: StatusMark = if (needs_input)
+            .attention
+        else if (passive_wait)
             .dot
         else
             statusMarkFor(effective_status, row.running);
+        const pulse: f32 = if (mark_kind == .working) attentionPulse(state, row.project_index) else 1.0;
         queueStatusMark(state, mark_kind, trailing.mark_cx, cy, pip_color, pulse, clip);
         if (status_label.len > 0) {
             const label_color = if (focused) theme.COLOR_WHITE else pip_color;
             queuePaletteText(state, .{
                 .x = trailing.label_x,
                 .y = @round(cy - status_font * 0.65),
-                .w = trailing.label_w + theme.scaledUi(8.0),
+                .w = trailing.label_w + timer_space + theme.scaledUi(8.0),
                 .h = status_font * 1.3,
             }, status_label, paletteColor(label_color), status_font, clip);
         }
@@ -4691,9 +4793,9 @@ const STATUS_MARK_RADIUS_CSS: f32 = 6.0;
 
 /// Shape of a pane status mark; shared by sidebar rows and strip tabs so
 /// a state reads the same everywhere and never by colour alone.
-pub const StatusMark = enum { dot, working, check, cross };
+pub const StatusMark = enum { dot, working, attention, check, cross };
 
-/// Status → mark shape (working ring, done check, failed cross, else dot).
+/// Waiting for input has its own glyph. Passive waits still use a quiet dot.
 pub fn statusMarkFor(status: ?native_state.SurfaceStatus, running: bool) StatusMark {
     if (running) return .working;
     const s = status orelse return .dot;
@@ -4701,7 +4803,8 @@ pub fn statusMarkFor(status: ?native_state.SurfaceStatus, running: bool) StatusM
         .working => .working,
         .done => .check,
         .@"error" => .cross,
-        .waiting, .idle => .dot,
+        .waiting => .attention,
+        .idle => .dot,
     };
 }
 
@@ -4731,9 +4834,9 @@ pub fn queueStatusMark(state: *runtime.AppState, kind: StatusMark, cx: f32, cy: 
                 }), paletteColor(color), ring * 0.5, stroke, clip) catch {};
             }
         },
-        .check, .cross => {
+        .attention, .check, .cross => {
             const size = theme.scaledUi(12.0);
-            const glyph = if (kind == .check) NF_COD_CHECK else NF_COD_CLOSE;
+            const glyph = if (kind == .attention) NF_COD_WARNING else if (kind == .check) NF_COD_CHECK else NF_COD_CLOSE;
             const glyph_w = text_measure.textWidth(.icon, size, glyph);
             queuePaletteIcon(state, .{
                 .x = cx - glyph_w * 0.5,
@@ -4902,7 +5005,7 @@ pub fn panePip(
                 const activity = chatAgentActivity(state, project, thread);
                 if (activity.waiting()) {
                     const color = if (activity.attention > 0) theme.warning() else theme.COLOR_TEXT_MUTED;
-                    return .{ .color = color, .animated = activity.attention > 0, .rank = if (activity.attention > 0) 4 else 2 };
+                    return .{ .color = color, .animated = activity.attention > 0, .rank = if (activity.attention > 0) 4 else 2, .mark = if (activity.attention > 0) .attention else .dot };
                 }
             }
         },
@@ -4937,16 +5040,16 @@ fn paneStatusColor(status: ?native_state.SurfaceStatus, running: bool) ?[4]f32 {
     // even in themes whose accent is green (Verde Dark/Light).
     if (status) |s| {
         return switch (s) {
-            .working => theme.statusRunning(),
+            .working => theme.sidebarRunning(),
             .waiting => theme.warning(),
             .@"error" => theme.statusFailed(),
             // Quiet check for unread completion: reserves bright colour for
             // actionable attention (amber) and failures (red).
             .done => theme.COLOR_TEXT_MUTED,
-            .idle => if (running) theme.statusRunning() else null,
+            .idle => if (running) theme.sidebarRunning() else null,
         };
     }
-    if (running) return theme.statusRunning();
+    if (running) return theme.sidebarRunning();
     return null;
 }
 
@@ -5071,6 +5174,7 @@ const NF_COD_GEAR = "\u{EB51}";
 const NF_COD_TERMINAL = "\u{EA85}";
 const NF_COD_HISTORY = "\u{EA82}";
 const NF_COD_SEARCH = "\u{EA6D}";
+const NF_COD_WARNING = "\u{EA6C}";
 const NF_COD_CHECK = "\u{EAB2}";
 const NF_COD_CLOSE = "\u{EA76}";
 const NF_COD_PINNED = "\u{EB2B}";
@@ -6109,6 +6213,102 @@ test "activity sidebar: Active only current work, Done collapsed by default, pin
     try std.testing.expect(state.isSidebarHidden());
     try std.testing.expectEqual(selected_pane_before, state.project_controller.projects.items[0].workspace_layout.focused_pane_id.?);
     try std.testing.expectEqual(pane_count_before, state.project_controller.projects.items[0].workspace_layout.panes.items.len);
+}
+
+test "activity sidebar keeps one review above Done through focus and new arrivals" {
+    const storage_mod = @import("../state/storage.zig");
+    const app_config = @import("../app/config.zig");
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, app_config.AppConfig{}, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer {
+        setDoneSectionExpanded(false);
+        clearKeyboardFocus(&state);
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    for (state.project_controller.projects.items) |*project| project.deinit(allocator);
+    state.project_controller.projects.clearRetainingCapacity();
+    try state.project_controller.projects.append(allocator, try native_state.Project.init(allocator, "reviews", "Reviews", "/tmp/ws-review", 0));
+    state.project_controller.selected_index = 0;
+    const project = &state.project_controller.projects.items[0];
+    _ = try project.addThread(allocator);
+    _ = try project.addThread(allocator);
+    for (project.threads.items) |*thread| thread.committed = true;
+    state.setSidebarHidden(false);
+    setDoneSectionExpanded(false);
+    state.noteSidebarReview(0, 1, 10);
+    state.noteSidebarReview(0, 2, 20);
+    var small_buf: [1]ActivityRow = undefined;
+    const part = collectActivityRows(&state, true, &small_buf);
+    try std.testing.expectEqual(2, part.review_count);
+    try std.testing.expectEqual(1, part.review.?.target.thread);
+    try std.testing.expectEqual(1, part.done.len);
+    try std.testing.expectEqual(0, part.active.len);
+
+    const rect: palette.Rect = .{ .x = 0, .y = workspace_strip.height(), .w = 280, .h = 700 };
+    renderPalette(&state, rect);
+    var check: ?palette.Rect = null;
+    var toggle: ?palette.Rect = null;
+    var search: ?palette.Rect = null;
+    var title: ?palette.Rect = null;
+    for (palette_hits[0..palette_hit_count]) |hit| switch (hit.kind) {
+        .mark_reviewed => check = hit.rect,
+        .activity_thread => {
+            try std.testing.expectEqual(1, hit.thread_index);
+            title = hit.rect;
+        },
+        .review_search => search = hit.rect,
+        .done_section_toggle => toggle = hit.rect,
+        else => {},
+    };
+    try std.testing.expect(check.?.y + check.?.h <= toggle.?.y);
+    try std.testing.expect(toggle.?.x + toggle.?.w <= search.?.x);
+    const tx = title.?.x + 12;
+    const ty = title.?.y + 12;
+    try std.testing.expect(handlePaletteMouseButton(&state, tx, ty, true));
+    try std.testing.expect(handlePaletteMouseButton(&state, tx, ty, false));
+    try std.testing.expectEqual(10, state.sidebarReviewAt(0, 1));
+    // A stale hit must not clear a more recent result on the same thread.
+    state.noteSidebarReview(0, 1, 30);
+    try std.testing.expect(handlePaletteMouseButton(&state, check.?.x + 5, check.?.y + 5, true));
+    try std.testing.expectEqual(30, state.sidebarReviewAt(0, 1));
+    state.palette_overlay_batch.clear();
+    renderPalette(&state, rect);
+    try std.testing.expect(handlePaletteMouseButton(&state, check.?.x + 5, check.?.y + 5, true));
+    try std.testing.expectEqual(0, state.sidebarReviewAt(0, 2));
+    try std.testing.expect(!isDoneSectionExpanded());
+    var buf: [3]ActivityRow = undefined;
+    const next = collectActivityRows(&state, true, &buf);
+    try std.testing.expectEqual(1, next.review_count);
+    try std.testing.expectEqual(1, next.review.?.target.thread);
+    try std.testing.expectEqual(2, next.done.len);
+
+    // The keyboard action follows its row even when no pointer is present.
+    state.palette_overlay_batch.clear();
+    renderPalette(&state, rect);
+    enterKeyboardFocus(&state);
+    keyboard_focus = .{ .kind = .activity_thread, .project_index = 0, .thread_index = 1 };
+    try std.testing.expect(handleKeyboardFocusKeyDown(&state, &.{ .key = .tab }));
+    try std.testing.expectEqual(SidebarHitKind.mark_reviewed, keyboard_focus.?.kind);
+    try std.testing.expect(handleKeyboardFocusKeyDown(&state, &.{ .key = .space }));
+    try std.testing.expectEqual(0, state.sidebarReviewAt(0, 1));
+    try std.testing.expectEqual(3, collectActivityRows(&state, true, &buf).done.len);
+}
+
+test "activity sidebar distinguishes work, approval, completion and failure marks" {
+    try std.testing.expectEqual(StatusMark.working, statusMarkFor(.working, true));
+    try std.testing.expectEqual(StatusMark.attention, statusMarkFor(.waiting, false));
+    try std.testing.expectEqual(StatusMark.check, statusMarkFor(.done, false));
+    try std.testing.expectEqual(StatusMark.cross, statusMarkFor(.@"error", false));
 }
 
 test "dragging a sidebar chat onto a top-bar tab joins it there, onto + opens a new tab, and a click still opens it" {

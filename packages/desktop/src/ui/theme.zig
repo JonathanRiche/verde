@@ -492,6 +492,25 @@ fn statusRunningFor(active: ThemeColors) [4]f32 {
     return withHue(active.accent, STATUS_INFO_HUE);
 }
 
+/// Sidebar rows and tab pips distinguish work in flight from amber requests,
+/// even when the theme uses amber for both accent and warning.
+pub fn sidebarRunning() [4]f32 {
+    return sidebarRunningFor(current_colors);
+}
+
+fn sidebarRunningFor(active: ThemeColors) [4]f32 {
+    const info = withHue(active.accent, STATUS_INFO_HUE);
+    return ensureContrast(info, active.panel, active.text, 4.5);
+}
+
+test "running status in the sidebar stays distinct from requests and readable" {
+    for ([_]ThemeColors{ verde_dark_colors, verde_light_colors, verde_legacy_colors }) |palette_colors| {
+        const running = sidebarRunningFor(palette_colors);
+        try std.testing.expect(contrastRatio(running, palette_colors.panel) >= 4.5);
+        try std.testing.expect(hueDistance(hueDegrees(running).?, hueDegrees(palette_colors.warning).?) >= STATUS_HUE_MIN_SEPARATION);
+    }
+}
+
 fn hueDistance(a: f32, b: f32) f32 {
     const d = @abs(a - b);
     return @min(d, 360.0 - d);
