@@ -1830,7 +1830,8 @@ fn companionProvider(state: *runtime.AppState) ?runtime.Provider {
 /// "Default (<short model name>)" for `provider`, or null when no concrete
 /// model can be named (the provider's own "default" alias with no label).
 fn resolvedDefaultModelLabel(state: *runtime.AppState, provider: runtime.Provider, provider_name: []const u8, buf: []u8) ?[]const u8 {
-    var ref: []const u8 = builtinDefaultModel(provider) orelse return null;
+    // Codex's default is whatever this host's live model/list marked default (or listed first).
+    var ref: []const u8 = if (provider == .codex) state.cachedDefaultModelRefForProvider(.codex) else builtinDefaultModel(provider) orelse return null;
     if (std.meta.stringToEnum(app_config.ChatProvider, @tagName(provider))) |config_provider| {
         if (state.app_config.remembered_models[@backingInt(config_provider)]) |entry| {
             if (entry.model.len > 0) ref = entry.model;

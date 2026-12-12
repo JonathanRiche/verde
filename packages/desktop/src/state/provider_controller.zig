@@ -2992,3 +2992,24 @@ test "known model label names built-in models the live catalog omits" {
     try std.testing.expect(knownModelLabel(.claude, &live, "mystery") == null);
     try std.testing.expect(knownModelLabel(.custom_acp, &.{}, "agent") == null);
 }
+
+test "codex default follows the host's live catalog and never names an unlisted model" {
+    const Stub = struct {
+        codex_model_options: std.ArrayList(ModelOption) = .empty,
+        provider_controller: struct { custom_acp_model_options: std.ArrayList(ModelOption) = .empty } = .{},
+        pub fn opencodeModelOptionsSnapshot(_: @This()) []const ModelOption {
+            return &.{};
+        }
+        pub fn codexModelOptionsSnapshot(self: @This()) []const ModelOption {
+            return if (self.codex_model_options.items.len > 0) self.codex_model_options.items else CODEX_MODEL_OPTIONS[0..];
+        }
+    };
+    var stub: Stub = .{};
+    defer stub.codex_model_options.deinit(std.testing.allocator);
+    // Discovery unavailable: fall back to the static default.
+    try std.testing.expectEqualStrings(DEFAULT_CODEX_MODEL, cachedDefaultModelRefForProvider(stub, .codex));
+    // A host whose catalog lacks gpt-6.3-astra gets its own first (default-promoted) entry.
+    try stub.codex_model_options.append(std.testing.allocator, .{ .label = "GPT-6.2 Astra", .value = "gpt-6.2-astra" });
+    try stub.codex_model_options.append(std.testing.allocator, .{ .label = "GPT-6.2 Sol", .value = "gpt-6.2-sol" });
+    try std.testing.expectEqualStrings("gpt-6.2-astra", cachedDefaultModelRefForProvider(stub, .codex));
+}

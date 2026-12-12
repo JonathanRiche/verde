@@ -13,7 +13,7 @@ const log = std.log.scoped(.native_shell);
 
 fn defaultModelRef(self: anytype, provider: Provider) [:0]const u8 {
     return switch (provider) {
-        .codex => provider_models.DEFAULT_CODEX_MODEL,
+        .codex => self.cachedDefaultModelRefForProvider(.codex),
         .opencode => self.cachedDefaultModelRefForProvider(.opencode),
         .claude => provider_models.DEFAULT_CLAUDE_MODEL,
         .cursor => provider_models.DEFAULT_CURSOR_MODEL,
