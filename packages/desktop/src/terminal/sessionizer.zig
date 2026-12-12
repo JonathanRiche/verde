@@ -25208,25 +25208,77 @@ fn rewindMaybeRetention(daemon: *Daemon, service: *StoreService, store: checkpoi
 /// Acceptance staging (store lock held): after a rewind the store, not the
 /// client, decides which provider session the turn resumes, and the chat's
 /// previous rewind can no longer be undone once this turn is accepted.
+/// Also drops any client-supplied `provider_thread_id` that belongs to a
+/// different provider (for example after a companion brain switch when a
+/// remote/mobile client has not yet cleared its cached session id).
 fn rewindStageProviderThread(daemon: *Daemon, arena: std.mem.Allocator, conn: zqlite.Conn, turn: *ChatTurn, provider: []const u8) !?[]const u8 {
     const requested: ?[]const u8 = if (turn.request.provider_thread_id) |id| try arena.dupe(u8, id) else null;
     const decision = turn_rewind.authoritativeProviderThread(arena, conn, turn.workspace_id, turn.local_thread_id, provider) catch |err| {
         log.warn("rewind provider session lookup failed turn_id={s} err={s}", .{ turn.turn_id, @errorName(err) });
         return requested;
     };
-    const stored = switch (decision) {
-        .keep => return requested,
-        .use => |value| value,
+    const stored: ?[]const u8 = switch (decision) {
+        .keep => blk: {
+            const id = requested orelse return null;
+            if (id.len == 0) return requested;
+            if (!isStaleCrossProviderSession(conn, turn.workspace_id, turn.local_thread_id, provider, id)) return requested;
+            log.info("chat turn drops stale cross-provider session id turn_id={s} provider={s}", .{ turn.turn_id, provider });
+            break :blk null;
+        },
+        .use => |value| blk: {
+            const same = if (value == null or requested == null) value == null and requested == null else std.mem.eql(u8, value.?, requested.?);
+            if (same) return requested;
+            log.info("chat turn resumes the stored provider session after a rewind turn_id={s}", .{turn.turn_id});
+            break :blk value;
+        },
     };
-    const same = if (stored == null or requested == null) stored == null and requested == null else std.mem.eql(u8, stored.?, requested.?);
-    if (same) return requested;
-    log.info("chat turn resumes the stored provider session after a rewind turn_id={s}", .{turn.turn_id});
     const owned: ?[]u8 = if (stored) |value| try daemon.allocator.dupe(u8, value) else null;
     lockTurn(turn);
     defer turn.mutex.unlock();
     if (turn.request.provider_thread_id) |old| daemon.allocator.free(old);
     turn.request.provider_thread_id = owned;
     return stored;
+}
+
+/// Returns true when a client-supplied `provider_thread_id` cannot belong to
+/// `provider` on this thread: the thread is switching providers, a companion
+/// brain switch cleared the stored session with a pending handoff, or an
+/// earlier turn on this thread recorded that same session id under another
+/// provider (which also self-heals threads poisoned before this guard).
+fn isStaleCrossProviderSession(
+    conn: zqlite.Conn,
+    workspace_id: []const u8,
+    local_thread_id: []const u8,
+    provider: []const u8,
+    requested: []const u8,
+) bool {
+    if (conn.row(
+        "select t.provider, t.provider_thread_id from threads t join workspaces w on w.id = t.workspace_id where w.workspace_id = ?1 and t.local_thread_id = ?2",
+        .{ workspace_id, local_thread_id },
+    ) catch null) |row| {
+        defer row.deinit();
+        if (!std.mem.eql(u8, providerNameFromCode(row.int(0)), provider)) return true;
+        const stored_id = row.nullableText(1);
+        if (stored_id == null or stored_id.?.len == 0) {
+            if (std.mem.eql(u8, workspace_id, companions.HOME_WORKSPACE_ID)) {
+                if (conn.row(
+                    "select 1 from companion_handoffs h join companions c on c.id = h.companion_id where c.thread_id = ?1 limit 1",
+                    .{local_thread_id},
+                ) catch null) |handoff| {
+                    handoff.deinit();
+                    return true;
+                }
+            }
+        }
+    }
+    if (conn.row(
+        "select 1 from chat_turns where workspace_id = ?1 and local_thread_id = ?2 and provider_thread_id = ?3 and provider != ?4 limit 1",
+        .{ workspace_id, local_thread_id, requested, provider },
+    ) catch null) |prior| {
+        prior.deinit();
+        return true;
+    }
+    return false;
 }
 
 /// After acceptance: name the Claude prompt so a rewind can fork before it,
@@ -40681,6 +40733,78 @@ test "companion completed push is not suppressed by hidden or sibling companion 
     }
     try H.commitTurn(&daemon, allocator, root, "turn-former-crew-after-rotate", "ws-work", "active-crew", "Active Crew", .completed, "Former crew done.", null);
     try std.testing.expect((try H.outboxRow(&daemon, arena, "turn-former-crew-after-rotate:completed")) != null);
+}
+
+test "stale cross-provider session id is dropped after brain switch and self-heals poisoned threads" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    const db_path = try std.fs.path.join(allocator, &.{ root, "verde.sqlite3" });
+    defer allocator.free(db_path);
+
+    var store = try daemon_store.Store.init(allocator, db_path);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Create a companion on Codex with an active Codex session.
+    const created = try companions.create(&store, std.testing.io, arena, root, .{
+        .name = "Juniper",
+        .provider = "codex",
+        .model = "gpt-5",
+    }, 1_000);
+    const ws_id = companions.HOME_WORKSPACE_ID;
+    const thread_id = created.companion.thread_id;
+    _ = try store.acceptTurn(.{
+        .mutation = .{ .request_key = "turn:codex-1:accept", .client_id = "daemon" },
+        .turn_id = "codex-1",
+        .workspace = .{ .workspace_id = ws_id, .label = "Companions", .path = root },
+        .thread = .{
+            .local_thread_id = thread_id,
+            .title = "Juniper",
+            .provider = "codex",
+            .harness = "local_cli",
+            .provider_thread_id = "01a241df-codex",
+        },
+        .started_at_ms = 1_100,
+        .provider = "codex",
+        .harness = "local_cli",
+        .provider_thread_id = "01a241df-codex",
+        .user_message = .{ .message_id = "u1", .role = "user", .author = "You", .body = "hi", .created_at_ms = 1_100, .updated_at_ms = 1_100 },
+    });
+
+    // 1. Same-provider resume is kept.
+    try std.testing.expect(!isStaleCrossProviderSession(store.conn, ws_id, thread_id, "codex", "01a241df-codex"));
+    // 2. Switching provider in place rejects the old provider's session id.
+    try std.testing.expect(isStaleCrossProviderSession(store.conn, ws_id, thread_id, "claude", "01a241df-codex"));
+
+    // 3. After a brain switch (setThreadBrain clears provider_thread_id + records handoff),
+    //    a stale client sending Codex's session id for Claude is dropped.
+    _ = try store.setThreadBrain(ws_id, thread_id, "claude", "claude-opus-4-6");
+    try companions.recordHandoff(store.conn, created.companion.id, "Codex", "Claude", "brief", 2_000);
+    try std.testing.expect(isStaleCrossProviderSession(store.conn, ws_id, thread_id, "claude", "01a241df-codex"));
+    // Even an arbitrary non-empty stale id is dropped while the brain handoff is pending.
+    try std.testing.expect(isStaleCrossProviderSession(store.conn, ws_id, thread_id, "claude", "stale-unrecorded-id"));
+
+    // 4. Self-heal: if a prior failed turn already poisoned `threads` with provider=claude
+    //    and provider_thread_id="01a241df-codex" (and deleted the handoff), `chat_turns`
+    //    still proves "01a241df-codex" belonged to codex, so it is dropped.
+    try store.conn.exec("delete from companion_handoffs where companion_id = ?1", .{created.companion.id});
+    try store.conn.exec(
+        "update threads set provider_thread_id = ?1 where local_thread_id = ?2",
+        .{ "01a241df-codex", thread_id },
+    );
+    try std.testing.expect(isStaleCrossProviderSession(store.conn, ws_id, thread_id, "claude", "01a241df-codex"));
+
+    // 5. Once Claude starts its own session, resuming Claude's session id is allowed.
+    try store.conn.exec(
+        "update threads set provider_thread_id = ?1 where local_thread_id = ?2",
+        .{ "claude-session-1", thread_id },
+    );
+    try std.testing.expect(!isStaleCrossProviderSession(store.conn, ws_id, thread_id, "claude", "claude-session-1"));
 }
 
 test "providerSyncMessagesAlloc strips verde_orchestration suffix and preserves saved system rows" {
