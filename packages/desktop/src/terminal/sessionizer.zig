@@ -8397,11 +8397,12 @@ pub const Daemon = struct {
             try s.objectField("result");
             if (std.mem.eql(u8, method, "chat.tasks.blocked")) {
                 if (!accepting) return error.InvalidState;
-                const task = jsonString(params.object.get("task_id") orelse .null) orelse return error.InvalidParams;
+                const requested_task = jsonString(params.object.get("task_id") orelse .null) orelse return error.InvalidParams;
                 const reason = jsonString(params.object.get("reason") orelse .null) orelse return error.InvalidParams;
                 if (reason.len == 0 or reason.len > 16384) return error.InvalidParams;
                 var attention_arena: std.heap.ArenaAllocator = .init(self.allocator);
                 defer attention_arena.deinit();
+                const task = try resolveReportTurnId(self, svc, attention_arena.allocator(), requested_task);
                 const Reported = struct { payload: push.Payload, delegated: bool };
                 const reported = blk: {
                     lockDaemon(self);
@@ -8467,12 +8468,13 @@ pub const Daemon = struct {
                 // An explicit progress report from a delegated chat to the
                 // parent that asked for its work; the task stays open.
                 if (!accepting) return error.InvalidState;
-                const task = jsonString(params.object.get("task_id") orelse .null) orelse return error.InvalidParams;
+                const requested_task = jsonString(params.object.get("task_id") orelse .null) orelse return error.InvalidParams;
                 const summary = std.mem.trim(u8, jsonString(params.object.get("summary") orelse .null) orelse return error.InvalidParams, &std.ascii.whitespace);
                 if (summary.len == 0 or summary.len > 16384) return error.InvalidParams;
                 var milestone_arena: std.heap.ArenaAllocator = .init(self.allocator);
                 defer milestone_arena.deinit();
                 const marena = milestone_arena.allocator();
+                const task = try resolveReportTurnId(self, svc, marena, requested_task);
                 const Owner = struct { delegated: bool, workspace_id: []const u8, thread_id: []const u8 };
                 const owner = blk: {
                     lockDaemon(self);
@@ -11751,6 +11753,36 @@ pub const Daemon = struct {
         return null;
     }
 
+    /// Daemon lock held. Agents keep the turn_id from their original prompt
+    /// across a Verde restart, so report tools may name a turn that the new
+    /// daemon swept to `interrupted` and auto-resumed as `auto-resume:<id>`
+    /// (possibly repeatedly). Follow that chain to the live successor.
+    fn findAutoResumedSuccessorLocked(self: *Daemon, arena: std.mem.Allocator, turn_id: []const u8) !?*ChatTurn {
+        var current = turn_id;
+        var depth: usize = 0;
+        while (depth < 4) : (depth += 1) {
+            current = try std.fmt.allocPrint(arena, AUTO_RESUME_TURN_PREFIX ++ "{s}", .{current});
+            if (self.findChatTurn(current)) |turn| return turn;
+        }
+        return null;
+    }
+
+    /// Daemon lock held. The running turn currently serving a chat, ignoring
+    /// child-notification turns so a crew report lands on the chat's own turn.
+    fn findRunningThreadTurnLocked(self: *Daemon, workspace_id: []const u8, local_thread_id: []const u8) ?*ChatTurn {
+        var fallback: ?*ChatTurn = null;
+        for (self.chat_turns.items) |turn| {
+            if (!std.mem.eql(u8, turn.workspace_id, workspace_id) or !std.mem.eql(u8, turn.local_thread_id, local_thread_id)) continue;
+            if (turn.status != .running) continue;
+            if (std.mem.startsWith(u8, turn.turn_id, "child-event:") or std.mem.startsWith(u8, turn.turn_id, "remote-child-event:")) {
+                if (fallback == null) fallback = turn;
+                continue;
+            }
+            return turn;
+        }
+        return fallback;
+    }
+
     fn requiredSession(self: *Daemon, id_value: std.json.Value, params: std.json.Value) !*PtySession {
         _ = id_value;
         if (params != .object) return error.InvalidParams;
@@ -13480,6 +13512,32 @@ fn startRecoveredTurns(daemon: *Daemon, svc: *StoreService) !void {
         defer daemon.mutex.unlock();
         turn.worker_thread = try std.Thread.spawn(.{}, chatTurnThread, .{ daemon, turn });
     }
+}
+
+/// Maps a report tool's `task_id` to the in-memory turn that should carry
+/// it. A turn id from before a Verde restart resolves to its auto-resumed
+/// successor, else to the chat's current running turn; an unknown id is
+/// returned unchanged so callers keep their ResourceNotFound answer.
+fn resolveReportTurnId(daemon: *Daemon, svc: *StoreService, arena: std.mem.Allocator, task: []const u8) ![]const u8 {
+    {
+        lockDaemon(daemon);
+        defer daemon.mutex.unlock();
+        if (daemon.findChatTurn(task) != null) return task;
+        if (try daemon.findAutoResumedSuccessorLocked(arena, task)) |turn| return try arena.dupe(u8, turn.turn_id);
+    }
+    const Owner = struct { workspace_id: []const u8, thread_id: []const u8 };
+    const owner: Owner = blk: {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        const row = (svc.store.conn.row("select workspace_id, local_thread_id from chat_turns where turn_id = ?1", .{task}) catch null) orelse return task;
+        defer row.deinit();
+        break :blk .{ .workspace_id = try arena.dupe(u8, row.text(0)), .thread_id = try arena.dupe(u8, row.text(1)) };
+    };
+    lockDaemon(daemon);
+    defer daemon.mutex.unlock();
+    const turn = daemon.findRunningThreadTurnLocked(owner.workspace_id, owner.thread_id) orelse return task;
+    log.info("report tool turn_id resolved to the chat's live turn requested={s} resolved={s}", .{ task, turn.turn_id });
+    return try arena.dupe(u8, turn.turn_id);
 }
 
 const MAX_AUTO_RESUME_ATTEMPTS: i64 = 2;
@@ -28819,6 +28877,18 @@ fn providerFailureReasonForError(
     };
 }
 
+/// Readable text for provider errors whose name alone would not tell the
+/// user what to do; everything else keeps its error name.
+fn providerErrorText(err: anyerror) []const u8 {
+    if (err == error.CodexThreadActiveWriter) return "Another Codex process still has this thread open, so Verde can't resume it. Close that Codex session (or restart Verde to clear a leftover one), then send again.";
+    return @errorName(err);
+}
+
+test "codex writer conflicts explain how to recover" {
+    try std.testing.expect(std.mem.indexOf(u8, providerErrorText(error.CodexThreadActiveWriter), "Codex") != null);
+    try std.testing.expectEqualStrings("CodexRpcFailed", providerErrorText(error.CodexRpcFailed));
+}
+
 fn providerFailureMessage(reason: ProviderFailureReason) []const u8 {
     return switch (reason) {
         .provider_unavailable => "The provider is unavailable on this runtime.",
@@ -29296,7 +29366,7 @@ fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
                 const reason = providerFailureReasonForError(turn.request.provider, err);
                 turn.failure_reason = reason;
                 if (turn.error_message == null) {
-                    const message = if (reason) |typed| providerFailureMessage(typed) else @errorName(err);
+                    const message = if (reason) |typed| providerFailureMessage(typed) else providerErrorText(err);
                     turn.error_message = allocator.dupe(u8, message) catch null;
                 }
                 const message = turn.error_message orelse @errorName(err);
@@ -36970,6 +37040,52 @@ fn testPrRpc(daemon: *Daemon, arena: std.mem.Allocator, method: []const u8, para
 fn testPrErrorCode(reply: std.json.Value) []const u8 {
     const err = reply.object.get("error") orelse return "";
     return err.object.get("code").?.string;
+}
+
+test "report tools accept a turn id from before a Verde restart" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.init(allocator);
+    defer daemon.deinit();
+    try attachTestStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const conn = daemon.store_service.?.store.conn;
+
+    // The previous daemon swept both turns to interrupted; the agent's
+    // conversation still carries their ids after auto-resume.
+    try conn.execNoArgs(
+        \\insert into chat_turns(turn_id,workspace_id,local_thread_id,status,started_at_ms,provider) values
+        \\('pre-restart','ws-a','local-thread','interrupted',1,'codex'),
+        \\('older-turn','ws-b','local-thread','interrupted',1,'codex')
+    );
+    _ = try appendTestChatTurn(&daemon, allocator, "auto-resume:pre-restart", "ws-a", "/tmp", "A", "continue", .running, 10);
+    // ws-b was not auto-resumed; the user started a new turn instead.
+    _ = try appendTestChatTurn(&daemon, allocator, "fresh-turn", "ws-b", "/tmp", "B", "new work", .running, 11);
+
+    const milestone = try testPrRpc(&daemon, arena, "chat.tasks.milestone", .{ .task_id = "pre-restart", .summary = "phase one done" });
+    try std.testing.expectEqualStrings("", testPrErrorCode(milestone));
+    try std.testing.expectEqualStrings("ws-a", milestone.object.get("result").?.object.get("workspace_id").?.string);
+
+    const later = try testPrRpc(&daemon, arena, "chat.tasks.milestone", .{ .task_id = "older-turn", .summary = "still going" });
+    try std.testing.expectEqualStrings("", testPrErrorCode(later));
+    try std.testing.expectEqualStrings("ws-b", later.object.get("result").?.object.get("workspace_id").?.string);
+
+    const blocked = try testPrRpc(&daemon, arena, "chat.tasks.blocked", .{ .task_id = "pre-restart", .reason = "need a decision" });
+    try std.testing.expectEqualStrings("", testPrErrorCode(blocked));
+    {
+        lockDaemon(&daemon);
+        defer daemon.mutex.unlock();
+        const resumed = daemon.findChatTurn("auto-resume:pre-restart").?;
+        try std.testing.expectEqualStrings("need a decision", resumed.blocked_reason.?);
+    }
+
+    try std.testing.expectError(error.ResourceNotFound, testPrRpc(&daemon, arena, "chat.tasks.milestone", .{ .task_id = "never-existed", .summary = "x" }));
 }
 
 test "pull request status, merge guard rails and gh failures run end to end against a scripted gh" {

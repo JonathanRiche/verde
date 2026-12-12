@@ -3,6 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const provider_diagnostics = @import("diagnostics.zig");
+const codex_orphans = @import("codex_orphans.zig");
 const platform_process = @import("../platform/process.zig");
 const platform_runtime = @import("platform_runtime");
 const process_env = @import("../platform/env.zig");
@@ -1077,6 +1078,18 @@ pub const Client = struct {
         var canonical_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const canonical_executable = canonicalExecutablePath(executable, &canonical_buf);
 
+        // A Verde that died without stopping its server leaves it holding
+        // Codex thread-writer locks; clear those before the first launch.
+        reapOrphanedServersOnce(self.allocator);
+        // Tag the server with its owner so a later Verde can tell an orphan
+        // from another live instance's server.
+        var owner_buffer: [48]u8 = undefined;
+        if (codex_orphans.ownerMarker(&owner_buffer)) |marker| {
+            env_map.put(codex_orphans.OWNER_ENV, marker) catch |err| {
+                runtime_log.diagnostic("codex.spawnWebSocketServer owner marker failed: {s}", .{@errorName(err)});
+            };
+        }
+
         var argv = [_][]const u8{
             executable,
             "app-server",
@@ -1397,7 +1410,18 @@ pub const Client = struct {
         if (self.loaded_threads.contains(thread_id)) return;
 
         const service_tier: ?provider_types.ServiceTier = if (wait.request) |req| req.service_tier else null;
-        const payload = try self.callThreadResumeAlloc(thread_id, service_tier, wait);
+        const payload = self.callThreadResumeAlloc(thread_id, service_tier, wait) catch |err| switch (err) {
+            // Usually an app-server orphaned by an earlier Verde still owns
+            // the thread. Reap it and retry once; otherwise the thread is
+            // open in another Codex (a terminal session, say) and the
+            // readable error tells the user what to close.
+            error.CodexThreadActiveWriter => blk: {
+                if (codex_orphans.reapOrphans(self.allocator) == 0) return err;
+                runtime_log.diagnostic("codex thread/resume retry after reaping an orphaned app-server", .{});
+                break :blk try self.callThreadResumeAlloc(thread_id, service_tier, wait);
+            },
+            else => return err,
+        };
         defer self.allocator.free(payload);
 
         // Codex persists a thread's MCP policy snapshot. Refresh after resume
@@ -2073,6 +2097,7 @@ pub const Client = struct {
                 if (getOptionalObjectInteger(rpc_error, "code")) |code| {
                     if (code == OVERLOAD_ERROR_CODE) return error.ServerOverloaded;
                 }
+                if (isActiveWriterConflict(getOptionalObjectString(rpc_error, "message"))) return error.CodexThreadActiveWriter;
                 return error.CodexRpcFailed;
             }
 
@@ -2237,6 +2262,22 @@ pub const Client = struct {
         }
     }
 };
+
+/// Codex refuses to open a thread another live process is writing:
+/// "thread-store conflict: thread <id> already has an active writer".
+fn isActiveWriterConflict(message: ?[]const u8) bool {
+    const text = message orelse return false;
+    return std.mem.indexOf(u8, text, "already has an active writer") != null;
+}
+
+var orphan_reap_once = std.atomic.Value(bool).init(false);
+
+/// Runs the orphan sweep at most once per process, before its first launch.
+fn reapOrphanedServersOnce(allocator: std.mem.Allocator) void {
+    if (orphan_reap_once.swap(true, .acq_rel)) return;
+    const reaped = codex_orphans.reapOrphans(allocator);
+    if (reaped > 0) runtime_log.diagnostic("codex reaped {d} orphaned app-server(s) before launch", .{reaped});
+}
 
 pub fn shutdownOwnedServer() void {
     shared_server_state.mutex.lock();
