@@ -51,6 +51,10 @@ const RPC_WAIT: ReadWait = .{ .idle_timeout_ms = RPC_IDLE_TIMEOUT_MS };
 /// Poll interval while waiting for `codex app-server` after spawn (100ms × attempts).
 const MAX_CONNECT_WAIT_ATTEMPTS = 120;
 const MAX_PROTOCOL_INIT_ATTEMPTS = 8;
+/// How long a resume waits for a leftover app-server to finish its turn and
+/// release the thread before giving up with a readable conflict.
+const ORPHAN_TURN_WAIT_MS: u64 = 20 * 60 * 1000;
+const ORPHAN_POLL_MS: u64 = 3_000;
 const JSON_RPC_METHOD_NOT_FOUND: i64 = -32601;
 
 const ServerRequestKind = enum {
@@ -1418,11 +1422,7 @@ pub const Client = struct {
             // the thread. Reap it and retry once; otherwise the thread is
             // open in another Codex (a terminal session, say) and the
             // readable error tells the user what to close.
-            error.CodexThreadActiveWriter => blk: {
-                if (codex_orphans.reapOrphans(self.allocator) == 0) return err;
-                lifecycle_log.info("thread/resume retry after reaping an orphaned app-server", .{});
-                break :blk try self.callThreadResumeAlloc(thread_id, service_tier, wait);
-            },
+            error.CodexThreadActiveWriter => try self.resumeAfterOrphanAlloc(thread_id, service_tier, wait),
             else => return err,
         };
         defer self.allocator.free(payload);
@@ -1446,6 +1446,51 @@ pub const Client = struct {
         defer self.allocator.free(reload_payload);
 
         try self.rememberLoadedThread(thread_id);
+    }
+
+    /// Another process holds the thread's writer lock. An idle server left
+    /// by an earlier Verde is reaped and the resume retried at once. One still
+    /// finishing a turn is left alone (its work lands in this thread's
+    /// history), and the resume waits for its lock to drop. Anything else is
+    /// a real Codex session the user has open, so the conflict is returned.
+    fn resumeAfterOrphanAlloc(
+        self: *Client,
+        thread_id: []const u8,
+        service_tier: ?provider_types.ServiceTier,
+        wait: ReadWait,
+    ) ![]u8 {
+        var announced = false;
+        var waited_ms: u64 = 0;
+        while (true) {
+            const reap = codex_orphans.reapOrphans(self.allocator);
+            if (reap.reaped == 0 and reap.busy == 0) return error.CodexThreadActiveWriter;
+            if (reap.busy > 0) {
+                if (waited_ms >= ORPHAN_TURN_WAIT_MS) return error.CodexThreadActiveWriter;
+                if (!announced) {
+                    announced = true;
+                    lifecycle_log.info("thread/resume waiting for a busy orphaned app-server to release the thread", .{});
+                    if (wait.request) |request| if (request.on_stream_event) |on_event| on_event(request.stream_context, .{ .message = .{
+                        .title = "Waiting for Codex",
+                        .body = "A Codex process left over from before Verde restarted is still finishing this chat's last reply. Verde will continue here once it's done.",
+                    } });
+                }
+                var slept: u64 = 0;
+                while (slept < ORPHAN_POLL_MS) : (slept += 250) {
+                    if (readWaitShouldStop(wait)) return error.CodexTurnInterrupted;
+                    sleepMs(250);
+                }
+                waited_ms += ORPHAN_POLL_MS;
+            }
+            if (self.callThreadResumeAlloc(thread_id, service_tier, wait)) |payload| {
+                lifecycle_log.info("thread/resume succeeded after an orphaned app-server released the thread", .{});
+                // The leftover that just finished is idle now; clear it.
+                if (reap.busy > 0) _ = codex_orphans.reapOrphans(self.allocator);
+                return payload;
+            } else |err| switch (err) {
+                error.CodexThreadActiveWriter => continue,
+                else => return err,
+            }
+        }
     }
 
     fn rememberLoadedThread(self: *Client, thread_id: []const u8) !void {
@@ -2278,8 +2323,8 @@ var orphan_reap_once = std.atomic.Value(bool).init(false);
 /// Runs the orphan sweep at most once per process, before its first launch.
 fn reapOrphanedServersOnce(allocator: std.mem.Allocator) void {
     if (orphan_reap_once.swap(true, .acq_rel)) return;
-    const reaped = codex_orphans.reapOrphans(allocator);
-    if (reaped > 0) lifecycle_log.info("reaped {d} orphaned app-server(s) before launch", .{reaped});
+    const reap = codex_orphans.reapOrphans(allocator);
+    if (reap.reaped > 0 or reap.busy > 0) lifecycle_log.info("before launch: reaped {d} idle orphaned app-server(s), kept {d} busy", .{ reap.reaped, reap.busy });
 }
 
 pub fn shutdownOwnedServer() void {

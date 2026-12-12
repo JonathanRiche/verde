@@ -85,19 +85,28 @@ fn isVerdeAppServerArgs(args: []const []const u8, marked: bool) bool {
     return marked or args.len == 3;
 }
 
-/// Terminates every orphaned Verde-owned app-server and waits for it to exit
-/// so its thread-writer locks are released. Returns how many were reaped.
-pub fn reapOrphans(allocator: std.mem.Allocator) usize {
-    if (builtin.os.tag != .linux) return 0;
+pub const ReapResult = struct {
+    reaped: usize = 0,
+    /// Orphans left running because they still hold a Codex thread-writer
+    /// lock, i.e. they are finishing a turn nobody is watching. Their work
+    /// lands in the thread history, so Verde waits rather than killing it.
+    busy: usize = 0,
+};
+
+/// Terminates every idle orphaned Verde-owned app-server and waits for it to
+/// exit. Orphans still mid-turn are counted as busy and left alone.
+pub fn reapOrphans(allocator: std.mem.Allocator) ReapResult {
+    if (builtin.os.tag != .linux) return .{};
     const self_pid: u32 = @intCast(std.c.getpid());
     const self_identity: ?Identity = if (processStartTime(self_pid)) |start| .{ .pid = self_pid, .start_time = start } else null;
     const self_session = processSessionId(self_pid);
 
     var threaded = std.Io.Threaded.init_single_threaded;
     const io = threaded.io();
-    var proc_dir = std.Io.Dir.openDirAbsolute(io, "/proc", .{ .iterate = true }) catch return 0;
+    var proc_dir = std.Io.Dir.openDirAbsolute(io, "/proc", .{ .iterate = true }) catch return .{};
     defer proc_dir.close(io);
 
+    var result: ReapResult = .{};
     var victims: std.ArrayList(u32) = .empty;
     defer victims.deinit(allocator);
     var iterator = proc_dir.iterate();
@@ -105,10 +114,58 @@ pub fn reapOrphans(allocator: std.mem.Allocator) usize {
         const pid = std.fmt.parseInt(u32, entry.name, 10) catch continue;
         if (pid == self_pid) continue;
         if (!candidateIsOrphan(allocator, pid, self_identity, self_session)) continue;
+        if (holdsThreadWriterLock(allocator, pid)) {
+            log.debug("keeping busy orphaned codex app-server pid={d} until its turn finishes", .{pid});
+            result.busy += 1;
+            continue;
+        }
         victims.append(allocator, pid) catch break;
     }
     for (victims.items) |pid| terminateAndWait(pid);
-    return victims.items.len;
+    result.reaped = victims.items.len;
+    return result;
+}
+
+/// True while `pid` holds a lock on a Codex `thread-writer-locks/<id>.lock`
+/// file. Codex takes it when a thread is loaded for writing and drops it when
+/// the turn ends, so an idle orphan holds none.
+fn holdsThreadWriterLock(allocator: std.mem.Allocator, pid: u32) bool {
+    var path_buf: [64]u8 = undefined;
+    var threaded = std.Io.Threaded.init_single_threaded;
+    const io = threaded.io();
+    const fd_path = std.fmt.bufPrint(&path_buf, "/proc/{d}/fd", .{pid}) catch return false;
+    var fd_dir = std.Io.Dir.openDirAbsolute(io, fd_path, .{ .iterate = true }) catch return false;
+    defer fd_dir.close(io);
+    var iterator = fd_dir.iterate();
+    while (iterator.next(io) catch null) |entry| {
+        var link_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var link_path_buf: [96]u8 = undefined;
+        const link_path = std.fmt.bufPrintSentinel(&link_path_buf, "/proc/{d}/fd/{s}", .{ pid, entry.name }, 0) catch continue;
+        const len = std.c.readlink(link_path.ptr, &link_buf, link_buf.len);
+        if (len <= 0) continue;
+        if (!isThreadWriterLockPath(link_buf[0..@intCast(len)])) continue;
+        var info_path_buf: [96]u8 = undefined;
+        const info_path = std.fmt.bufPrint(&info_path_buf, "/proc/{d}/fdinfo/{s}", .{ pid, entry.name }) catch continue;
+        const info = readProcFileAlloc(allocator, info_path) orelse continue;
+        defer allocator.free(info);
+        if (fdinfoHasLock(info)) return true;
+    }
+    return false;
+}
+
+pub fn isThreadWriterLockPath(path: []const u8) bool {
+    const dir = "/thread-writer-locks/";
+    const index = std.mem.lastIndexOf(u8, path, dir) orelse return false;
+    const name = path[index + dir.len ..];
+    return std.mem.endsWith(u8, name, ".lock") and name.len > ".lock".len and name[0] != '.';
+}
+
+pub fn fdinfoHasLock(info: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, info, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "lock:")) return true;
+    }
+    return false;
 }
 
 fn candidateIsOrphan(allocator: std.mem.Allocator, pid: u32, self_identity: ?Identity, self_session: ?u32) bool {
@@ -124,7 +181,7 @@ fn candidateIsOrphan(allocator: std.mem.Allocator, pid: u32, self_identity: ?Ide
     const candidate = parseCandidate(cmdline, environ, processSessionId(pid), &args_storage) orelse return false;
     const verdict = classify(candidate, self_identity, self_session, ownerAlive, sessionLeaderAlive);
     if (verdict == .reap) {
-        log.info("orphaned codex app-server found pid={d} marked={}", .{ pid, candidate.owner != null });
+        log.debug("orphaned codex app-server found pid={d} marked={}", .{ pid, candidate.owner != null });
     }
     return verdict == .reap;
 }
@@ -339,6 +396,35 @@ test "proc bytes parse into an app-server candidate with its owner marker" {
     try std.testing.expect(unmarked.owner == null);
     try std.testing.expect(parseCandidate("/usr/bin/codex\x00resume\x00", "", 6, &storage) == null);
     try std.testing.expect(parseCandidate("", "", 6, &storage) == null);
+}
+
+test "only an active lock on a thread writer file marks an orphan busy" {
+    try std.testing.expect(isThreadWriterLockPath("/home/u/.codex/thread-writer-locks/01a2677f-4ba7.lock"));
+    try std.testing.expect(!isThreadWriterLockPath("/home/u/.codex/thread-writer-locks/.coordination.lock"));
+    try std.testing.expect(!isThreadWriterLockPath("/home/u/.codex/state_5.sqlite"));
+    try std.testing.expect(!isThreadWriterLockPath("/home/u/.codex/thread-writer-locks/notes.txt"));
+    try std.testing.expect(fdinfoHasLock("pos:\t0\nflags:\t02100002\nmnt_id:\t54\nino:\t10470011\nlock:\t1: FLOCK  ADVISORY  WRITE 1844372 00:36:10470011 0 EOF\n"));
+    try std.testing.expect(!fdinfoHasLock("pos:\t0\nflags:\t02100002\nmnt_id:\t54\nino:\t10470011\n"));
+}
+
+extern "c" fn flock(fd: std.posix.fd_t, operation: c_int) c_int;
+const LOCK_EX: c_int = 2;
+const LOCK_UN: c_int = 8;
+
+test "a held flock is visible to the busy check" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "thread-writer-locks");
+    var file = try tmp.dir.createFile(std.testing.io, "thread-writer-locks/01a2-test.lock", .{});
+    defer file.close(std.testing.io);
+    const self_pid: u32 = @intCast(std.c.getpid());
+    try std.testing.expect(!holdsThreadWriterLock(allocator, self_pid));
+    if (flock(file.handle, LOCK_EX) != 0) return error.SkipZigTest;
+    try std.testing.expect(holdsThreadWriterLock(allocator, self_pid));
+    _ = flock(file.handle, LOCK_UN);
+    try std.testing.expect(!holdsThreadWriterLock(allocator, self_pid));
 }
 
 test "this process is its own live owner" {

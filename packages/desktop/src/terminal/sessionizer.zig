@@ -28900,7 +28900,7 @@ fn providerFailureReasonForError(
 /// Readable text for provider errors whose name alone would not tell the
 /// user what to do; everything else keeps its error name.
 fn providerErrorText(err: anyerror) []const u8 {
-    if (err == error.CodexThreadActiveWriter) return "Another Codex process still has this thread open, so Verde can't resume it. Close that Codex session (or restart Verde to clear a leftover one), then send again.";
+    if (err == error.CodexThreadActiveWriter) return "Another Codex process still has this thread open, so Verde can't resume it: a Codex session you have open, or one left over from before a restart that is still finishing. Close it or let it finish, then send again.";
     return @errorName(err);
 }
 
