@@ -5566,7 +5566,7 @@ fn tryPatchToggledCardLayout(
     // only a reset can rebuild it; a card inside an expanded run's header row
     // still patches (with the header re-added below).
     if (item.orchestration_collapsed) return false;
-    const header_updates = expandedOrchestrationHeaderUpdates(state, messages, item.message_index);
+    const header_updates = expandedOrchestrationHeaderUpdates(state, messages, item.message_index, orchestrationKeepsReplies(state, thread));
     if (header_updates != item.orchestration_updates) return false;
     // Mirror the build loop's measurement exactly so patched and rebuilt
     // geometry can never disagree.
@@ -5679,7 +5679,7 @@ fn ensureTranscriptLayout(
         // Superseded orchestration exchanges fold into one summary row. The
         // span check runs before hidden-row skipping so folded rows (hidden
         // or not) all belong to the summary item.
-        if (orchestrationRunEndingAt(thread.messages.items, before)) |run| {
+        if (orchestrationRunEndingAt(thread.messages.items, before, orchestrationKeepsReplies(state, thread))) |run| {
             if (!state.isCardExpanded(orchestrationRunKey(thread.messages.items[run.start].body))) {
                 const height = orchestrationSummaryRowHeight();
                 const committed_height = thread.transcript_layout_committed_height + height + theme.scaledUi(12.0);
@@ -5726,7 +5726,7 @@ fn ensureTranscriptLayout(
             transcriptCommittedMessageHeight(state, message_index, message, width);
         // An expanded run keeps its summary row as a header above its first
         // notification so it can be folded again.
-        const orchestration_updates = expandedOrchestrationHeaderUpdates(state, thread.messages.items, message_index);
+        const orchestration_updates = expandedOrchestrationHeaderUpdates(state, thread.messages.items, message_index, orchestrationKeepsReplies(state, thread));
         if (orchestration_updates > 0) height += orchestrationHeaderHeight();
         height += companion_transcript.rowExtrasHeight(state, thread, message_index, group_end);
         const committed_height = thread.transcript_layout_committed_height + height + theme.scaledUi(12.0);
@@ -8239,6 +8239,11 @@ fn childNotificationBatchHeight(
 // exchanges. All but the last exchange of a run fold into one summary row in
 // the transcript layout (presentation only; stored messages are untouched).
 // System-role steers inside a human turn are not exchanges.
+//
+// A companion's replies are written for the human (mobile shows every one),
+// so in a companion thread an exchange with a visible reply is never folded:
+// it ends the run before it like the run's last exchange does. Exchanges
+// whose reply is quiet (`<no_reply/>`) or tool rows only still fold.
 
 /// The folded part of a run: messages [start, end), where `end` begins the
 /// run's last exchange, which always renders normally.
@@ -8253,6 +8258,30 @@ fn orchestrationNotificationCount(message: app_state.ChatMessage) u32 {
     if (message.role != .user) return 0;
     const batch = childNotificationBatch(.user, message.body) orelse return 0;
     return @intCast(@min(batch.count, std.math.maxInt(u32)));
+}
+
+/// Notifications in the exchange at `index` when it may fold, else 0.
+fn foldableExchangeCount(messages: []const app_state.ChatMessage, index: usize, keep_replies: bool) u32 {
+    const count = orchestrationNotificationCount(messages[index]);
+    if (count == 0 or (keep_replies and exchangeHasVisibleReply(messages, index))) return 0;
+    return count;
+}
+
+/// True when the exchange starting at `index` holds assistant text the human
+/// reads: anything but a quiet `<no_reply/>` reply.
+fn exchangeHasVisibleReply(messages: []const app_state.ChatMessage, index: usize) bool {
+    const end = nextUserMessageIndex(messages, index) orelse messages.len;
+    for (messages[index + 1 .. end]) |message| {
+        if (message.role != .assistant) continue;
+        const text = quiet_markers.stripAssistantQuietMarker(message.body, false);
+        if (std.mem.trim(u8, text, " \t\r\n").len != 0) return true;
+    }
+    return false;
+}
+
+/// Companion threads keep every visible reply out of folded runs.
+fn orchestrationKeepsReplies(state: *app_state.AppState, thread: *const chat_types.ChatThread) bool {
+    return companion_transcript.companionForThread(state, thread) != null;
 }
 
 fn previousUserMessageIndex(messages: []const app_state.ChatMessage, index: usize) ?usize {
@@ -8281,18 +8310,20 @@ const MIN_FOLDED_ORCHESTRATION_EXCHANGES: usize = 2;
 /// has at least `MIN_FOLDED_ORCHESTRATION_EXCHANGES` exchanges, returns that
 /// folded part. The layout builds
 /// newest-first, so this is asked once per exchange boundary.
-fn orchestrationRunEndingAt(messages: []const app_state.ChatMessage, boundary: usize) ?OrchestrationRun {
+fn orchestrationRunEndingAt(messages: []const app_state.ChatMessage, boundary: usize, keep_replies: bool) ?OrchestrationRun {
     if (boundary == 0 or boundary >= messages.len) return null;
     if (orchestrationNotificationCount(messages[boundary]) == 0) return null;
-    if (nextUserMessageIndex(messages, boundary)) |next| {
-        if (orchestrationNotificationCount(messages[next]) > 0) return null;
+    if (!(keep_replies and exchangeHasVisibleReply(messages, boundary))) {
+        if (nextUserMessageIndex(messages, boundary)) |next| {
+            if (orchestrationNotificationCount(messages[next]) > 0) return null;
+        }
     }
     var start = previousUserMessageIndex(messages, boundary) orelse return null;
-    var updates = orchestrationNotificationCount(messages[start]);
+    var updates = foldableExchangeCount(messages, start, keep_replies);
     if (updates == 0) return null;
     var exchanges: usize = 1;
     while (previousUserMessageIndex(messages, start)) |previous| {
-        const count = orchestrationNotificationCount(messages[previous]);
+        const count = foldableExchangeCount(messages, previous, keep_replies);
         if (count == 0) break;
         start = previous;
         updates +|= count;
@@ -8304,12 +8335,12 @@ fn orchestrationRunEndingAt(messages: []const app_state.ChatMessage, boundary: u
 
 /// When `index` is the first notification of a run whose folded part meets
 /// `MIN_FOLDED_ORCHESTRATION_EXCHANGES`, returns that run's folded part (used for the expanded header).
-fn orchestrationRunStartingAt(messages: []const app_state.ChatMessage, index: usize) ?OrchestrationRun {
+fn orchestrationRunStartingAt(messages: []const app_state.ChatMessage, index: usize, keep_replies: bool) ?OrchestrationRun {
     if (index >= messages.len) return null;
-    var updates = orchestrationNotificationCount(messages[index]);
+    var updates = foldableExchangeCount(messages, index, keep_replies);
     if (updates == 0) return null;
     if (previousUserMessageIndex(messages, index)) |previous| {
-        if (orchestrationNotificationCount(messages[previous]) > 0) return null;
+        if (foldableExchangeCount(messages, previous, keep_replies) > 0) return null;
     }
     var last = index;
     var exchanges: usize = 0;
@@ -8319,6 +8350,8 @@ fn orchestrationRunStartingAt(messages: []const app_state.ChatMessage, index: us
         if (count == 0) break;
         exchanges += 1;
         run = .{ .start = index, .end = next, .updates = updates };
+        // A kept reply ends the run as its visible last exchange.
+        if (keep_replies and exchangeHasVisibleReply(messages, next)) break;
         updates +|= count;
         last = next;
     }
@@ -8351,8 +8384,8 @@ fn orchestrationHeaderOffset(item: chat_types.TranscriptLayoutItem) f32 {
 
 /// Update count for the header row of an expanded run starting at `index`,
 /// or 0 when that row carries no header.
-fn expandedOrchestrationHeaderUpdates(state: *app_state.AppState, messages: []const app_state.ChatMessage, index: usize) u32 {
-    const run = orchestrationRunStartingAt(messages, index) orelse return 0;
+fn expandedOrchestrationHeaderUpdates(state: *app_state.AppState, messages: []const app_state.ChatMessage, index: usize, keep_replies: bool) u32 {
+    const run = orchestrationRunStartingAt(messages, index, keep_replies) orelse return 0;
     if (!state.isCardExpanded(orchestrationRunKey(messages[index].body))) return 0;
     return run.updates;
 }
@@ -14442,28 +14475,28 @@ test "orchestration runs fold every exchange but the last" {
         msg(.assistant, "ack"), // 14
     };
 
-    const run = orchestrationRunEndingAt(&messages, 9).?;
+    const run = orchestrationRunEndingAt(&messages, 9, false).?;
     try std.testing.expectEqual(@as(usize, 2), run.start);
     try std.testing.expectEqual(@as(usize, 9), run.end);
     try std.testing.expectEqual(@as(u32, 4), run.updates);
     // Only the last exchange's boundary folds; inner boundaries do not.
-    try std.testing.expect(orchestrationRunEndingAt(&messages, 7) == null);
-    try std.testing.expect(orchestrationRunEndingAt(&messages, 5) == null);
+    try std.testing.expect(orchestrationRunEndingAt(&messages, 7, false) == null);
+    try std.testing.expect(orchestrationRunEndingAt(&messages, 5, false) == null);
     // The first exchange of a run follows a human turn, not an exchange.
-    try std.testing.expect(orchestrationRunEndingAt(&messages, 2) == null);
+    try std.testing.expect(orchestrationRunEndingAt(&messages, 2, false) == null);
     // Human turns and a run of one exchange are never folded.
-    try std.testing.expect(orchestrationRunEndingAt(&messages, 11) == null);
-    try std.testing.expect(orchestrationRunEndingAt(&messages, 13) == null);
-    try std.testing.expect(orchestrationRunEndingAt(&messages, 10) == null);
+    try std.testing.expect(orchestrationRunEndingAt(&messages, 11, false) == null);
+    try std.testing.expect(orchestrationRunEndingAt(&messages, 13, false) == null);
+    try std.testing.expect(orchestrationRunEndingAt(&messages, 10, false) == null);
 
     // The expanded header sits on the run's first notification only.
-    const header = orchestrationRunStartingAt(&messages, 2).?;
+    const header = orchestrationRunStartingAt(&messages, 2, false).?;
     try std.testing.expectEqual(run.start, header.start);
     try std.testing.expectEqual(run.end, header.end);
     try std.testing.expectEqual(run.updates, header.updates);
-    try std.testing.expect(orchestrationRunStartingAt(&messages, 5) == null);
-    try std.testing.expect(orchestrationRunStartingAt(&messages, 13) == null);
-    try std.testing.expect(orchestrationRunStartingAt(&messages, 0) == null);
+    try std.testing.expect(orchestrationRunStartingAt(&messages, 5, false) == null);
+    try std.testing.expect(orchestrationRunStartingAt(&messages, 13, false) == null);
+    try std.testing.expect(orchestrationRunStartingAt(&messages, 0, false) == null);
 
     // System-role steers inside a human turn are not exchanges.
     const steered = [_]app_state.ChatMessage{
@@ -14474,8 +14507,58 @@ test "orchestration runs fold every exchange but the last" {
         msg(.user, n3),
         msg(.assistant, "ack"),
     };
-    try std.testing.expect(orchestrationRunEndingAt(&steered, 4) == null);
-    try std.testing.expect(orchestrationRunStartingAt(&steered, 4) == null);
+    try std.testing.expect(orchestrationRunEndingAt(&steered, 4, false) == null);
+    try std.testing.expect(orchestrationRunStartingAt(&steered, 4, false) == null);
+}
+
+test "companion threads never fold a reply the human reads" {
+    const n1 = comptime testChildEnvelope("c1", "r1");
+    const n2 = comptime testChildEnvelope("c2", "r2");
+    const msg = struct {
+        fn make(role: app_state.ChatRole, body: [:0]const u8) app_state.ChatMessage {
+            return .{ .role = role, .author = "", .body = body };
+        }
+    }.make;
+    // The 21:42 shape: notifications, Juniper's reply to one of them, more
+    // notifications after it.
+    const messages = [_]app_state.ChatMessage{
+        msg(.user, "human"), // 0
+        msg(.assistant, "Good, the window's back."), // 1
+        msg(.user, n1), // 2  quiet exchange
+        msg(.assistant, "<no_reply/>"), // 3
+        msg(.user, n2), // 4  tool-only exchange
+        msg(.system, "tool"), // 5
+        msg(.user, n1), // 6  exchange with a reply for the human
+        msg(.assistant, "The Codex orchestrator is working again."), // 7
+        msg(.user, n2), // 8
+        msg(.user, n1), // 9
+        msg(.user, n2), // 10 last of run
+    };
+
+    // Orchestrator chats keep folding everything but the last exchange.
+    const folded = orchestrationRunEndingAt(&messages, 10, false).?;
+    try std.testing.expectEqual(@as(usize, 2), folded.start);
+    try std.testing.expectEqual(@as(u32, 5), folded.updates);
+
+    // Companion threads fold only around the reply: the quiet and tool-only
+    // exchanges before it, and the bare notifications after it.
+    const before = orchestrationRunEndingAt(&messages, 6, true).?;
+    try std.testing.expectEqual(@as(usize, 2), before.start);
+    try std.testing.expectEqual(@as(usize, 6), before.end);
+    try std.testing.expectEqual(@as(u32, 2), before.updates);
+    const after = orchestrationRunEndingAt(&messages, 10, true).?;
+    try std.testing.expectEqual(@as(usize, 8), after.start);
+    try std.testing.expectEqual(@as(u32, 2), after.updates);
+    try std.testing.expect(orchestrationRunEndingAt(&messages, 8, true) == null);
+
+    // The expanded headers agree with the folds.
+    const head_before = orchestrationRunStartingAt(&messages, 2, true).?;
+    try std.testing.expectEqual(before.end, head_before.end);
+    try std.testing.expectEqual(before.updates, head_before.updates);
+    const head_after = orchestrationRunStartingAt(&messages, 8, true).?;
+    try std.testing.expectEqual(after.end, head_after.end);
+    try std.testing.expectEqual(after.updates, head_after.updates);
+    try std.testing.expect(orchestrationRunStartingAt(&messages, 6, true) == null);
 }
 
 const CursorBenchFixture = struct {
