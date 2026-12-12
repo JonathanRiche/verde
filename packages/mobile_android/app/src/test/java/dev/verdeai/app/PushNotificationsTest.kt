@@ -46,6 +46,23 @@ class PushNotificationsTest {
         assertEquals(NotificationIntents.REPLY_KEY, reply.remoteInputs.single().resultKey)
     }
 
+    @Test fun quickAnswersAreDistinctRequireUnlockAndRespectHiddenContent() {
+        val push = model(kind = "input_needed", actions = listOf("open")).copy(question_id = "card", quick_answers = listOf(
+            dev.verdeai.core.PushQuickAnswer("go", "yes", "Yes"),
+            dev.verdeai.core.PushQuickAnswer("go", "no", "No"),
+        ))
+        val notifier = PushNotifier(context)
+        val notification = notifier.build(push, hideContent = false)
+        assertEquals(listOf("Yes", "No"), notification.actions.map { it.title })
+        assertTrue(notification.actions.all { it.isAuthenticationRequired })
+        assertNotEquals(notification.actions[0].actionIntent, notification.actions[1].actionIntent)
+        assertNull(notification.publicVersion!!.actions)
+        assertNull(notifier.build(push, hideContent = true).actions)
+        val parsed = notification.actions.map { NotificationIntents.parse(shadowOf(it.actionIntent).savedIntent)!! }
+        assertEquals(listOf(QuestionChoice("card", "go", "yes"), QuestionChoice("card", "go", "no")), parsed.map { it.choice })
+        assertTrue(parsed.all { it.verb == NotificationVerb.Answer && it.threadId == "th" && it.turnId == "tu" })
+    }
+
     @Test fun hiddenContentShowsOnlyTheEventKind() {
         val notification = PushNotifier(context).build(model(kind = "completed", channel = "completed", actions = listOf("open")), hideContent = true)
         assertEquals(PushChannels.COMPLETED, notification.channelId)

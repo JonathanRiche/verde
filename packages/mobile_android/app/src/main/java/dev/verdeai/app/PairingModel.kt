@@ -52,6 +52,7 @@ internal class PairingModel(private val createHost: suspend () -> CoreHost) : Vi
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mutableState = MutableStateFlow(PairingState())
     val state = mutableState.asStateFlow()
+    val questions = QuestionInbox(scope)
     // Deliberately not SavedStateHandle/rememberSaveable: pair material dies with the process.
     var link by mutableStateOf("")
     var manualHost by mutableStateOf("")
@@ -72,6 +73,7 @@ internal class PairingModel(private val createHost: suspend () -> CoreHost) : Vi
         scope.launch {
             try {
                 val core = host.await()
+                launch { questions.follow(core) }
                 launch { core.hosts.collect { query ->
                     mutableState.update { it.copy(host=query?.data?.items?.firstOrNull()) }
                 } }

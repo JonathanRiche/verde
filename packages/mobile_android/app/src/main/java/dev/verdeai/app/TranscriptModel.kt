@@ -124,6 +124,9 @@ internal data class TranscriptState(
     val fatal: Boolean = false,
     /** Failed (never delivered) messages the user removed from view (S19). */
     val removed: Set<String> = emptySet(),
+    val inbox: QuestionInbox? = null,
+    val openQuestions: List<ChatQuestionCard> = emptyList(),
+    val resolvedQuestions: List<ChatQuestionCard> = emptyList(),
 ) {
     /** A send failed: its message row shows the error, Retry and Remove (S19), not the chat banner. */
     val sendFailed get() = thread?.rows?.any { it.role == "user" && it.delivery == "failed" && it.id !in removed } == true
@@ -244,6 +247,9 @@ internal class TranscriptModel(
                 browse = scopedBrowse(browse.value, id?.let(hosts::currentCoreOrNull)?.hosts?.value?.data?.items?.firstOrNull()),
                 thread = seeded.thread,
                 composer = seeded.composer,
+                inbox = null,
+                openQuestions = emptyList(),
+                resolvedQuestions = emptyList(),
                 focusError = null,
                 fatal = false,
             )
@@ -253,6 +259,19 @@ internal class TranscriptModel(
         if (host == null) { mutableState.update { it.copy(fatal=true) }; return@coroutineScope }
         core = host
         connected.value = host
+        val inbox = hosts.pairing(id)?.questions
+        if (inbox != null) {
+            mutableState.update { it.copy(inbox = inbox) }
+            launch {
+                inbox.forms.map { forms -> forms.map { it.card }.filter { it.workspace_id == workspaceId && it.thread_id == threadId } }
+                    .distinctUntilChanged().collect { pending -> mutableState.update { it.copy(openQuestions = pending) } }
+            }
+            launch {
+                inbox.followThread(host, workspaceId, threadId, visible) { history ->
+                    mutableState.update { it.copy(resolvedQuestions = history) }
+                }
+            }
+        }
         launch {
             threadViews(
                 host.views,

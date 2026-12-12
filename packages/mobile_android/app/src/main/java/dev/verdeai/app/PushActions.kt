@@ -118,11 +118,26 @@ internal suspend fun <T : Any> CoreHost.awaitView(selector: String, timeoutMs: L
 private fun threadOf(value: JsonElement): ChatThreadView? = CoreJson.decodeFromJsonElement<ThreadQuery>(value).data
 private fun composerOf(value: JsonElement): ChatComposerView? = CoreJson.decodeFromJsonElement<ComposerQuery>(value).data
 
+/** Revalidate the exact notified turn and card after unlock. Never answer a replacement question. */
+internal fun quickAnswer(action: NotificationAction, cards: List<ChatQuestionCard>): QuestionResponse? {
+    val choice = action.choice ?: return null
+    val card = cards.singleOrNull {
+        it.id == choice.cardId && it.status == "open" && it.thread_id == action.threadId &&
+            it.workspace_id == action.workspaceId && it.turn_id == action.turnId
+    } ?: return null
+    val question = card.questions.singleOrNull() ?: return null
+    if (question.id != choice.questionId) return null
+    if (question.kind != "single" && question.kind != "yes_no") return null
+    return QuestionDraft(listOf(choice.optionId)).answer(question)
+}
+
 internal enum class ActionOutcome(val message: String?) {
     Opened(null),
     Approved("Approved"),
     Denied("Denied"),
     AlreadyAnswered("This approval was already answered."),
+    Answered("Answer sent"),
+    QuestionClosed("This question is no longer waiting."),
     ReplySent("Reply sent"),
     ReplyQueued("Reply queued"),
     Stopped("Stopping the agent"),
@@ -171,6 +186,15 @@ internal class NotificationActionRunner(
         } catch (e: CancellationException) { throw e } catch (_: Exception) { return ActionOutcome.Failed }
         return when (action.verb) {
             NotificationVerb.Approve, NotificationVerb.Deny -> approve(core, action, ws, thread)
+            NotificationVerb.Answer -> {
+                val inbox = hosts.pairing(hostId)?.questions
+                val choice = action.choice ?: return ActionOutcome.Failed
+                val cards = questionList(core, thread) ?: return ActionOutcome.Unreachable
+                val answer = quickAnswer(action, cards) ?: return ActionOutcome.QuestionClosed.also { inbox?.reload() }
+                val resolved = answerQuestion(core, choice.cardId, listOf(answer))
+                inbox?.reload()
+                if (resolved == null) ActionOutcome.Failed else ActionOutcome.Answered
+            }
             NotificationVerb.Reply -> reply(core, ws, thread, action.reply ?: return ActionOutcome.Failed)
             NotificationVerb.Stop -> stop(core, ws, thread)
             NotificationVerb.Open -> ActionOutcome.Opened
@@ -271,6 +295,7 @@ internal class NotificationActionsModel(
         val thread = model.thread_id ?: return
         val turn = model.turn_id ?: return
         val core = withTimeoutOrNull(5_000) { hosts.core(host) } ?: return
+        if (model.question_id != null) hosts.pairing(host)?.questions?.reload()
         try {
             core.send { n, w -> EventPushReceived(now_ms = n, wall_time_ms = w, workspace_id = ws, thread_id = thread, turn_id = turn, kind = model.kind) }
         } catch (e: CancellationException) { throw e } catch (_: Exception) { }

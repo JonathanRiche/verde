@@ -1,0 +1,117 @@
+package dev.verdeai.app
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.unit.dp
+import dev.verdeai.core.*
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+
+private val sample = CoreJson.decodeFromString<ChatQuestionCard>("""{
+    "id":"card","workspace_id":"w","thread_id":"t","turn_id":"u","status":"open","title":"Release plan",
+    "questions":[
+        {"id":"go","kind":"yes_no","question":"Start the internal test today?",
+         "options":[{"id":"yes","label":"Yes","recommended":true,"description":"Invite the release team."},{"id":"no","label":"No"}]},
+        {"id":"platform","kind":"multi","question":"Which builds should we include?","allow_other":true,
+         "default":["android"],"options":[{"id":"android","label":"Android"},{"id":"ios","label":"iOS"}]}
+    ]
+}""")
+
+class QuestionLogicTest {
+    @Test fun otherIsExclusiveForSingleAndAdditiveForMulti() {
+        val single = sample.questions.first().copy(kind = "single", allow_other = true)
+        val other = QuestionDraft().choose(single, "yes").edit(single, "  Later  ")
+        assertEquals(QuestionResponse("go", emptyList(), other = "Later"), other.answer(single))
+        assertEquals(QuestionResponse("go", listOf("no")), other.choose(single, "no").answer(single))
+        val multi = sample.questions.last()
+        val draft = QuestionDraft(multi.default).choose(multi, "ios").choose(multi, "android").edit(multi, "Desktop")
+        assertEquals(QuestionResponse("platform", listOf("ios"), "Desktop"), draft.answer(multi))
+    }
+
+    @Test fun historyAnchorsToItsTurnEvenWhenLaterChatsExist() {
+        val rows = listOf(ChatRow("intro", "user", body = "Prompt", message_id = "turn:u:user"),
+            ChatRow("call", "system", body = "", message_id = "turn:u:msg:1", tool = ChatTool("1", "tool", "done", title = "ask_user")),
+            ChatRow("later", "user", body = "Next", message_id = "turn:v:user"))
+        assertEquals("call", questionAnchor(sample, rows))
+        assertEquals("intro", questionAnchor(sample, rows.take(1)))
+    }
+
+    @Test fun textValidatesUtf8LimitAndWhitespace() {
+        val text = ChatQuestion("why", "Why?", "text")
+        assertNull(QuestionDraft(input = "  ").answer(text))
+        assertNull(QuestionDraft(input = "é".repeat(801)).answer(text))
+        assertEquals("Ready", QuestionDraft(input = " Ready ").answer(text)?.text)
+    }
+
+    @Test fun remoteResolutionRetiresDraftAndRefreshKeepsUnsentChanges() {
+        val form = QuestionForm(sample, mapOf("go" to QuestionDraft(listOf("yes"))))
+        assertEquals(listOf(form), reconcileQuestions(listOf(form), listOf(sample)))
+        assertEquals(emptyList<QuestionForm>(), reconcileQuestions(listOf(form), listOf(sample.copy(status = "resolved"))))
+    }
+
+    @Test fun notificationIsBoundToTheOpenCardAndOption() {
+        val action = NotificationAction(NotificationVerb.Answer, "host", "w", "t", "u", "tag", 1, choice = QuestionChoice("card", "go", "no"))
+        val card = sample.copy(questions = sample.questions.take(1))
+        assertEquals(QuestionResponse("go", listOf("no")), quickAnswer(action, listOf(card)))
+        for (stale in listOf(sample, card.copy(status = "resolved"), card.copy(id = "new"), card.copy(turn_id = "v"),
+            card.copy(thread_id = "v"), card.copy(workspace_id = "v"), sample.copy(questions = sample.questions.takeLast(1)))) {
+            assertNull(quickAnswer(action, listOf(stale)))
+        }
+        assertNull(quickAnswer(action.copy(choice = QuestionChoice("card", "go", "other")), listOf(card)))
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], qualifiers = "w412dp-h870dp-night-xhdpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class QuestionCardTest {
+    @get:Rule val compose = createComposeRule()
+
+    @Test fun readOnlyDeviceCannotSubmit() {
+        compose.setContent {
+            VerdeTheme { QuestionCard(sample, emptyMap(), false, false, { _, _ -> fail() }, writable = false) { fail() } }
+        }
+        compose.onNodeWithText("Yes").assertIsNotEnabled()
+        compose.onNodeWithText("Submit").assertDoesNotExist()
+        compose.onNodeWithText("This device has read-only access.").assertExists()
+    }
+
+    @Test fun groupedFormRequiresExplicitChoiceAndCollapsesAfterSubmit() {
+        var result: List<QuestionResponse>? = null
+        compose.setContent {
+            VerdeTheme {
+                Surface(Modifier.fillMaxSize()) {
+                    Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
+                        val drafts = remember { mutableStateMapOf<String, QuestionDraft>() }
+                        var card by remember { mutableStateOf(sample) }
+                        QuestionCard(card, drafts, false, false, { id, value -> drafts[id] = value }) { answers ->
+                            result = answers
+                            card = sample.copy(status = "resolved", answers = answers)
+                        }
+                    }
+                }
+            }
+        }
+        compose.onNodeWithText("Recommended").assertExists()
+        compose.onNodeWithText("Submit").assertIsNotEnabled()
+        compose.onNodeWithText("Android").assertIsOn()
+        compose.onNodeWithText("Yes").performClick()
+        compose.onNodeWithText("iOS").performClick()
+        compose.onNodeWithText("Other…").performTextInput("Desktop")
+        compose.onNodeWithText("Submit").performScrollTo().performClick()
+        compose.onNodeWithText("✓ Release plan · Yes · Android, iOS, Desktop").assertExists()
+        compose.onNodeWithText("Submit").assertDoesNotExist()
+        assertEquals(listOf(QuestionResponse("go", listOf("yes")), QuestionResponse("platform", listOf("android", "ios"), "Desktop")), result)
+    }
+}

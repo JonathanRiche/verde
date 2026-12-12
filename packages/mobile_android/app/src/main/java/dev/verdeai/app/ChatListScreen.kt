@@ -114,6 +114,12 @@ internal fun ChatListScreen(
     val multi = paired.size > 1
     val visible = visibleDevices(state.devices, filter)
     val sections = remember(state, filter, hidden, hiddenByHost, query) { mergedSections(state, filter, hidden, query, hiddenByHost) }
+    val questions = visible.flatMap { device ->
+        device.questions.filter { card ->
+            (!filter.scoped || filter.wsId == card.workspace_id) &&
+                (card.title.contains(query.trim(), ignoreCase = true) || card.questions.any { it.question.contains(query.trim(), ignoreCase = true) })
+        }.map { device to it }
+    }
     val now = rememberListNow(sections.running.isNotEmpty())
     val colorIndex = state.devices.mapIndexed { i, d -> d.hostId to i }.toMap()
     val scope = workspaceFilterLabel(state, filter)
@@ -168,10 +174,23 @@ internal fun ChatListScreen(
                 val showDevice = multi && filter.device == null && !filter.scoped
                 fun section(title: String, rows: List<ListRow>) {
                     if (rows.isEmpty()) return
-                    item(key = "section:$title") { VerdeSection(title) }
+                    if (title != "Needs you" || questions.isEmpty()) item(key = "section:$title") { VerdeSection(title) }
                     items(rows, key = { "$title:${it.key}" }) { row ->
                         ListChatRow(row, now, showWorkspace = !filter.scoped, showDevice = showDevice,
                             mark = colorIndex[row.hostId] ?: 0, selected = selected == row.key) { actions.onOpenChat(row) }
+                    }
+                }
+                if (questions.isNotEmpty()) {
+                    item(key = "section:questions") { VerdeSection("Needs you · ${questions.size + sections.needs.size}") }
+                    items(questions, key = { (device, card) -> "question:${device.hostId}:${card.id}" }) { (device, card) ->
+                        device.inbox?.let { inbox ->
+                            Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+                                val workspace = device.workspaces?.items?.find { it.workspace_id == card.workspace_id }?.label
+                                val source = listOfNotNull(device.label.takeIf { showDevice }, workspace).joinToString(" · ")
+                                if (source.isNotBlank()) Text(source, color = VerdeColors.Muted, style = MaterialTheme.typography.labelSmall)
+                                InboxQuestion(inbox, card)
+                            }
+                        }
                     }
                 }
                 section("Needs you", sections.needs)
@@ -182,7 +201,7 @@ internal fun ChatListScreen(
                     item(key = "placeholder:${d.hostId}") { PlaceholderRow(d.label, colorIndex[d.hostId] ?: 0) }
                 }
                 val anyData = visible.any { it.hasData }
-                if (anyData && sections.all.isEmpty()) item(key = "empty") {
+                if (anyData && sections.all.isEmpty() && questions.isEmpty()) item(key = "empty") {
                     Text(when {
                         query.isNotBlank() -> "No chats match “${query.trim()}”."
                         filter.scoped -> "No chats in ${scope ?: "this workspace"} yet."

@@ -55,7 +55,7 @@ internal object PushChannels {
 }
 
 internal enum class NotificationVerb(val wire: String) {
-    Open("open"), Approve("approve"), Deny("deny"), Reply("reply"), Stop("stop");
+    Open("open"), Approve("approve"), Deny("deny"), Reply("reply"), Stop("stop"), Answer("answer");
     companion object { fun of(wire: String?) = entries.find { it.wire == wire } }
 }
 
@@ -77,6 +77,7 @@ internal data class NotificationAction(
      * on [threadId].
      */
     val companionId: String? = null,
+    val choice: QuestionChoice? = null,
 ) {
     val hasThread get() = hostId != null && workspaceId != null && threadId != null
 }
@@ -104,6 +105,8 @@ internal object NotificationTags {
     }
 }
 
+internal data class QuestionChoice(val cardId: String, val questionId: String, val optionId: String)
+
 internal object NotificationIntents {
     const val ACTION = "dev.verdeai.app.action.NOTIFICATION"
     const val REPLY_KEY = "verde_reply"
@@ -115,6 +118,19 @@ internal object NotificationIntents {
     private const val TAG = "tag"
     private const val ID = "notification_id"
     private const val COMPANION = "companion_id"
+
+    private const val CARD = "card_id"
+    private const val QUESTION = "question_id"
+    private const val OPTION = "option_id"
+
+    fun answerIntent(intent: Intent, choice: QuestionChoice): Intent = intent.apply {
+        putExtra(CARD, choice.cardId)
+        putExtra(QUESTION, choice.questionId)
+        putExtra(OPTION, choice.optionId)
+        // Extras don't participate in PendingIntent identity. Never retarget an old
+        // button to a different card or option when a thread's notification changes.
+        identifier = java.util.UUID.randomUUID().toString()
+    }
 
     /** Targets the non-exported [NotificationActionActivity], so no other app can forge an action. */
     fun intent(context: Context, verb: NotificationVerb, host: String?, workspace: String?, thread: String?,
@@ -144,10 +160,15 @@ internal object NotificationIntents {
         val reply = RemoteInput.getResultsFromIntent(intent)?.getCharSequence(REPLY_KEY)?.toString()
             ?.trim()?.take(MAX_REPLY)?.takeIf { it.isNotEmpty() }
         if (verb == NotificationVerb.Reply && reply == null) return null
+        val choice = if (verb != NotificationVerb.Answer) null else QuestionChoice(
+            intent.getStringExtra(CARD)?.takeIf { it.isNotBlank() } ?: return null,
+            intent.getStringExtra(QUESTION)?.takeIf { it.isNotBlank() } ?: return null,
+            intent.getStringExtra(OPTION)?.takeIf { it.isNotBlank() } ?: return null,
+        )
         return NotificationAction(verb, intent.getStringExtra(HOST), intent.getStringExtra(WORKSPACE), intent.getStringExtra(THREAD),
             intent.getStringExtra(TURN), intent.getStringExtra(TAG) ?: NotificationTags.GENERIC,
             intent.getIntExtra(ID, NotificationTags.PUSH_ID), reply,
-            intent.getStringExtra(COMPANION)?.takeIf { it.isNotBlank() })
+            intent.getStringExtra(COMPANION)?.takeIf { it.isNotBlank() }, choice)
     }
 
     private const val MAX_REPLY = 16 * 1024
@@ -207,7 +228,16 @@ internal class PushNotifier(private val context: Context) {
             builder.addAction(NotificationCompat.Action.Builder(0, "Deny",
                 NotificationIntents.pending(context, intent(NotificationVerb.Deny))).setAuthenticationRequired(true).build())
         }
-        if (thread && "reply" in model.actions) {
+        if (thread && model.turn_id != null && model.question_id != null && model.opened &&
+            model.kind == "input_needed" && !model.update_required && !hideContent) {
+            for (answer in model.quick_answers.orEmpty().take(3)) {
+                val choice = QuestionChoice(model.question_id, answer.id, answer.option_id)
+                val action = NotificationIntents.answerIntent(intent(NotificationVerb.Answer), choice)
+                builder.addAction(NotificationCompat.Action.Builder(0, answer.label, NotificationIntents.pending(context, action))
+                    .setAuthenticationRequired(true).build())
+            }
+        }
+        if (thread && model.question_id == null && "reply" in model.actions) {
             val input = RemoteInput.Builder(NotificationIntents.REPLY_KEY).setLabel("Reply").build()
             builder.addAction(NotificationCompat.Action.Builder(0, "Reply",
                 NotificationIntents.pending(context, intent(NotificationVerb.Reply), mutable = true))

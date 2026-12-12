@@ -27,6 +27,8 @@ internal data class DeviceProjection(
     val cachedAtMs: Long? = null,
     val synced: Boolean = false,
     val companions: CompanionView? = null,
+    val questions: List<ChatQuestionCard> = emptyList(),
+    val inbox: QuestionInbox? = null,
 ) {
     val view get() = row?.view
     val hasData get() = workspaces != null && (synced || cachedAtMs != null || workspaces.items.isNotEmpty())
@@ -92,7 +94,7 @@ internal class AllDevicesModel(
                         val known = current.devices.find { it.hostId == row.saved.id }
                         // A sign-out, removal, or revocation retires that device's rows and companions at once.
                         if (known == null || row.view?.auth_state in HostsModel.WIPED) DeviceProjection(row.saved.id, row.saved.label, row)
-                        else if (row.view?.auth_state == "repair_required" || row.view?.trust_proposal != null) known.copy(label = row.saved.label, row = row, companions = null)
+                        else if (row.view?.auth_state == "repair_required" || row.view?.trust_proposal != null) known.copy(label = row.saved.label, row = row, companions = null, questions = emptyList())
                         else known.copy(label = row.saved.label, row = row)
                     })
                 }
@@ -132,6 +134,13 @@ internal class AllDevicesModel(
         if (core.shared.value.attention == null || core.shared.value.workspaces == null) {
             launch { try { core.refreshShared() } catch (e: CancellationException) { throw e } catch (_: Exception) { } }
         }
+        hosts.pairing(id)?.questions?.let { inbox ->
+            launch {
+                inbox.forms.map { forms -> forms.map { it.card } }.distinctUntilChanged().collect { cards ->
+                    update(id) { it.copy(questions = cards, inbox = inbox) }
+                }
+            }
+        }
         // Observe this host's companion projection and trigger companion_refresh on ready/reconnect.
         launch {
             try {
@@ -147,7 +156,7 @@ internal class AllDevicesModel(
                 val revoked = view != null && (view.auth_state in REVOKED_COMPANION_AUTH || view.trust_proposal != null)
                 if (revoked) {
                     wasReady = false
-                    update(id) { it.copy(companions = null) }
+                    update(id) { it.copy(companions = null, questions = emptyList()) }
                     CompanionThreads.update(id, emptyList())
                     return@collect
                 }
@@ -174,7 +183,7 @@ internal class AllDevicesModel(
         val view = try { CoreJson.decodeFromJsonElement<CompanionQuery>(elem).data } catch (_: Exception) { null } ?: return
         val currentDevice = state.value.devices.find { it.hostId == id }
         if (currentDevice != null && isCompanionHostRevoked(currentDevice)) {
-            update(id) { it.copy(companions = null) }
+            update(id) { it.copy(companions = null, questions = emptyList()) }
             CompanionThreads.update(id, emptyList())
             return
         }
@@ -194,12 +203,12 @@ internal class AllDevicesModel(
         val workspaces = snap.workspaces?.data
         val attention = snap.attention?.data
         if (view?.auth_state in HostsModel.WIPED) {
-            update(id) { it.copy(workspaces = null, attention = null, companions = null, cachedAtMs = null, synced = false) }
+            update(id) { it.copy(workspaces = null, attention = null, companions = null, questions = emptyList(), cachedAtMs = null, synced = false) }
             CompanionThreads.update(id, emptyList())
             return
         }
         if (view?.auth_state == "repair_required" || view?.trust_proposal != null) {
-            update(id) { it.copy(companions = null) }
+            update(id) { it.copy(companions = null, questions = emptyList()) }
             CompanionThreads.update(id, emptyList())
         }
         update(id) { p ->
