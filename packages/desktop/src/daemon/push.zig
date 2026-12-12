@@ -179,13 +179,14 @@ fn quickAnswers(arena: std.mem.Allocator, questions: std.json.Value) !?[]const s
 }
 
 /// Read the owning companion's preferences even after a crew question has
-/// escalated. Keep the original chat as the tap destination.
+/// escalated. Only accept cards already projected onto their human destination.
 pub fn enqueueQuestion(conn: zqlite.Conn, arena: std.mem.Allocator, io: std.Io, runtime_id: []const u8, card: @import("chat_questions.zig").Card, now_ms: i64, local_minute: ?u16) !void {
     const companions = @import("companions.zig");
     const direct = try companions.idForThread(conn, arena, card.workspace_id, card.thread_id);
-    const companion_id = direct orelse
-        if (try @import("chat_questions.zig").crewOwner(conn, arena, card.workspace_id, card.thread_id)) |parent| parent.id else null;
-    if (companion_id) |id| {
+    if (card.companion_id) |expected| {
+        if (!std.mem.eql(u8, direct orelse return, expected)) return;
+    }
+    if (direct) |id| {
         const settings = try @import("companion_decisions.zig").getSettings(conn, arena, id, null);
         if (!settings.reminders_enabled or !settings.push_reminders_enabled or settings.inQuietHours(local_minute)) return;
     }
@@ -197,7 +198,7 @@ pub fn enqueueQuestion(conn: zqlite.Conn, arena: std.mem.Allocator, io: std.Io, 
         .question_id = card.id,
         .kind = "input_needed",
         .title = card.title,
-        .snippet = card.questions.array.items[0].object.get("question").?.string,
+        .snippet = card.ask orelse card.questions.array.items[0].object.get("question").?.string,
         .quick_answers = try quickAnswers(arena, card.questions),
     };
     // Preserve normal fair-queue priority for direct companion alerts only.
@@ -416,6 +417,33 @@ pub fn next(conn: zqlite.Conn, arena: std.mem.Allocator, now_ms: i64) !?Delivery
     return nextScheduled(conn, arena, now_ms, &stateless);
 }
 
+// Older daemons queued raw local and remote blockers. A sealed payload
+// cannot be rewritten, but its durable task key identifies the private item.
+// Approval requests have separate kinds and must always pass through.
+fn stillActionable(conn: zqlite.Conn, arena: std.mem.Allocator, kind: []const u8, key: []const u8, now_ms: i64) !bool {
+    if (std.mem.eql(u8, kind, "blocked")) return false;
+    if (!std.mem.eql(u8, kind, "input_needed")) return true;
+    const prefix = "question:";
+    if (std.mem.startsWith(u8, key, prefix) and @import("companion_decisions.zig").validDecisionId(key[prefix.len..]))
+        return questionStillOpen(conn, arena, key[prefix.len..], now_ms);
+    const suffix = ":input_needed";
+    if (!std.mem.endsWith(u8, key, suffix)) return true;
+    const task = key[0 .. key.len - suffix.len];
+    if (std.mem.startsWith(u8, task, "child-event:") or std.mem.startsWith(u8, task, "remote-child-event:")) return false;
+    var row = (try conn.row("select 1 from chat_tasks where task_id=?", .{task})) orelse return true;
+    row.deinit();
+    return false;
+}
+
+fn questionStillOpen(conn: zqlite.Conn, arena: std.mem.Allocator, id: []const u8, now_ms: i64) !bool {
+    const decisions = @import("companion_decisions.zig");
+    var row = (try conn.row("select origin_kind,companion_id from companion_decisions where id=?", .{id})) orelse return false;
+    defer row.deinit();
+    if (std.mem.eql(u8, row.text(0), "question")) return @import("chat_questions.zig").needsHuman(conn, arena, id, now_ms);
+    const decision = (try decisions.findDecision(conn, arena, row.text(1), null, id)) orelse return false;
+    return decision.isActive() and !decision.isSnoozedAt(now_ms) and decision.delegated_at_ms == null and !try decisions.isStaleCrew(conn, arena, decision);
+}
+
 /// Fair priority dequeue: serves direct companion pushes (`priority > 0`) ahead
 /// of ordinary/crew pushes (`priority = 0`), while guaranteeing one ordinary
 /// slot after `MAX_CONSECUTIVE_PRIORITY` consecutive priority deliveries when
@@ -431,6 +459,18 @@ pub fn nextScheduled(conn: zqlite.Conn, arena: std.mem.Allocator, now_ms: i64, s
         if (row.int(5) <= now_ms - MAX_PENDING_AGE_MS) {
             row.deinit();
             try expirePending(conn, now_ms);
+            continue;
+        }
+        // A retry may outlive the originating turn, its link or an answer.
+        // Keep the dedupe key but discard the stale encrypted notification.
+        const active = stillActionable(conn, arena, row.text(3), row.text(4), now_ms) catch |err| {
+            row.deinit();
+            return err;
+        };
+        if (!active) {
+            const id = row.int(0);
+            row.deinit();
+            try complete(conn, id, 200, now_ms);
             continue;
         }
         defer row.deinit();
@@ -943,6 +983,59 @@ test "push outbox separately seals each structured question in one turn" {
     try enqueueQuestion(store.conn, a, std.testing.io, "runtime", card, 3000, 12 * 60);
     const direct = (try next(store.conn, a, 3000)).?;
     try std.testing.expectEqual(PRIORITY_DIRECT_COMPANION, direct.priority);
+    try complete(store.conn, direct.id, 200, 3000);
+
+    // A stale retry must not alert after the user has delegated. The current
+    // companion receives the handoff in its own wait, without starting a turn.
+    const forms = @import("chat_questions.zig");
+    try store.conn.exec("insert into chat_turns(turn_id,workspace_id,local_thread_id,status,started_at_ms,provider,user_message_id) values('direct',?,?,'running',1,'codex','context')", .{ companions.HOME_WORKSPACE_ID, companion.thread_id });
+    const raw = try std.json.Stringify.valueAlloc(a, .{
+        .thread_id = companion.thread_id,
+        .turn_id = "direct",
+        .title = "Plan",
+        .ask = "Start today?",
+        .why = "We need a date.",
+        .questions = .{.{ .id = "go", .kind = "yes_no", .question = "Start?" }},
+    }, .{});
+    var params = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+    const form = (try forms.create(store.conn, a, params, 3001)).entry.card;
+    try std.testing.expectEqualStrings("context", form.context_message_id.?);
+    try std.testing.expectEqualStrings(companion.id, form.companion_id.?);
+    try enqueueQuestion(store.conn, a, std.testing.io, "runtime", form, 3001, 12 * 60);
+    const attempt = (try next(store.conn, a, 3001)).?;
+    const contents = try seal.open(a, key.secret_key, attempt.ciphertext);
+    const alert = try std.json.parseFromSliceLeaky(Payload, a, contents, .{});
+    try std.testing.expectEqualStrings("Start today?", alert.snippet);
+    try std.testing.expectEqualStrings(companion.thread_id, alert.thread_id);
+    try complete(store.conn, attempt.id, 503, 3001);
+    try params.object.put(a, "id", .{ .string = form.id });
+    try params.object.put(a, "action", .{ .string = "delegate" });
+    _ = try forms.answer(store.conn, a, params, null, 3002);
+    const waiting = try forms.get(store.conn, a, params);
+    try std.testing.expectEqualStrings("delegated", waiting.card.status);
+    try std.testing.expect(!try forms.claimDelivery(store.conn, waiting, 3003));
+    try std.testing.expect(try next(store.conn, a, 100000) == null);
+    try std.testing.expectEqual(0, (try forms.list(store.conn, a, null)).len);
+
+    // Simulate old sealed local/remote blockers alongside protected approvals
+    // and an ordinary unlinked chat that is still waiting for its user.
+    try @import("chat_links.zig").createTask(store.conn, "crew", "ws", "child", "verde", 1);
+    for ([_][]const u8{ "input_needed", "blocked", "approval_pending", "waiting_approval", "input_needed" }, 0..) |kind, i| {
+        try enqueueAttention(store.conn, a, std.testing.io, .{
+            .runtime_id = "runtime",
+            .turn_id = if (i == 4) "ordinary" else "crew",
+            .kind = kind,
+            .title = "Attention",
+        }, 100001);
+    }
+    for ([_][]const u8{ "approval_pending", "waiting_approval", "input_needed" }) |kind| {
+        const event = (try next(store.conn, a, 100001)).?;
+        const clear = try seal.open(a, key.secret_key, event.ciphertext);
+        const notice = try std.json.parseFromSliceLeaky(Payload, a, clear, .{});
+        try std.testing.expectEqualStrings(kind, notice.kind);
+        try complete(store.conn, event.id, 200, 100001);
+    }
+    try std.testing.expect(try next(store.conn, a, 100001) == null);
 }
 
 test "push question actions require a complete single-choice form and fit the relay budget" {
