@@ -38,42 +38,112 @@ pub const StopAction = union(enum) {
     close,
     question: Control,
     history,
-    card: struct { index: usize, action: composer_mentions.CardAction },
-    /// Local in-place dismiss for `.blocked` cards that have no daemon dismiss RPC.
-    dismiss_blocked: usize,
+    details: u64,
+    disposition: struct { card: u64, action: questions.Action },
+    card: struct { index: usize, key: u64, action: composer_mentions.CardAction },
+    approval: struct { index: usize, key: u64, allow: bool },
     /// Open an inbox chat (`companion_controller.inbox` index).
-    inbox: usize,
+    inbox: struct { index: usize, key: u64 },
 };
 
 const Stop = struct { rect: palette.Rect, action: StopAction };
 
-const MAX_DISMISSED_BLOCKED: usize = 32;
-var dismissed_blocked_ids: [MAX_DISMISSED_BLOCKED][96]u8 = undefined;
-var dismissed_blocked_lens: [MAX_DISMISSED_BLOCKED]usize = @as([MAX_DISMISSED_BLOCKED]usize, @splat(0));
-var dismissed_blocked_count: usize = 0;
+const features = @import("../daemon/features.zig");
+const chat_controller = @import("../state/chat_controller.zig");
+var tab_visible = false;
 
-fn isBlockedDismissed(id: []const u8) bool {
-    if (id.len == 0) return false;
-    for (0..dismissed_blocked_count) |i| {
-        if (std.mem.eql(u8, dismissed_blocked_ids[i][0..dismissed_blocked_lens[i]], id)) return true;
-    }
-    return false;
+fn visibleCard(card: *const composer_mentions.Card) bool {
+    return switch (card.kind) {
+        .blocked, .budget, .other => false,
+        .decision => !features.current().questions,
+        else => true,
+    };
 }
 
-fn dismissBlockedId(id: []const u8) void {
-    if (id.len == 0 or isBlockedDismissed(id)) return;
-    const slot = if (dismissed_blocked_count < MAX_DISMISSED_BLOCKED) blk: {
-        const idx = dismissed_blocked_count;
-        dismissed_blocked_count += 1;
-        break :blk idx;
-    } else 0;
-    const n = @min(id.len, dismissed_blocked_ids[slot].len);
-    @memcpy(dismissed_blocked_ids[slot][0..n], id[0..n]);
-    dismissed_blocked_lens[slot] = n;
+fn showInbox(row: *const companion_controller.ChatRow) bool {
+    if (row.attention != .approval) return false;
+    for (composer_mentions.cards()) |*card| {
+        if (card.kind == .approval and card.workspace_id.eql(row.workspace_id.slice()) and card.thread_id.eql(row.thread_id.slice())) return false;
+    }
+    return true;
+}
+
+/// Count exactly the local items offered by the shared lists. The roster
+/// count can include legacy decisions and remains authoritative only remotely.
+pub fn humanCount(state: *runtime.AppState, owner: ?[]const u8) usize {
+    var count: usize = 0;
+    for (state.questions.open()) |c| {
+        if (owner) |id| if (!c.belongsTo(id)) continue;
+        count += 1;
+    }
+    if (!state.isCompanionEnabled()) return count;
+    for (composer_mentions.cards()) |*card| {
+        if (!visibleCard(card)) continue;
+        if (owner) |id| if (!card.companion_id.eql(id)) continue;
+        count += 1;
+    }
+    if (owner == null) count += otherChatCount(&state.companion_controller);
+    return count;
+}
+
+/// The owner-specific inspector uses the same cards, drafts, and action
+/// dispatch as Needs you. The focused transcript yields its form to this tab.
+pub fn renderCompanionTab(state: *runtime.AppState, body: palette.Rect, owner: []const u8) void {
+    if (isOpen() or body.w <= 0 or body.h <= 0) return;
+    const key = std.hash.Wyhash.hash(2, owner);
+    if (view.tab_key != key) {
+        view = .{ .tab_key = key };
+        text.reset();
+        field_drag = false;
+    }
+    tab_visible = true;
+    view.rect = body;
+    view.body_rect = body;
+    text.beginFrame(body);
+    prepareStops(state);
+    const pad = theme.scaledUi(6);
+    const x = body.x + pad;
+    const w = @max(body.w - pad * 2, 1);
+    var y = body.y + pad - view.scroll_y;
+    var block: u32 = 10000;
+    for (state.questions.open()) |c| if (c.belongsTo(owner)) {
+        y = questionCard(state, c, x, y, w, body, &block);
+    };
+    const name = state.companion_controller.identity.name.slice();
+    for (composer_mentions.cards(), 0..) |*card, index| {
+        if (!visibleCard(card) or !card.companion_id.eql(owner)) continue;
+        y = renderCard(state, x, y, w, index, card, name, body);
+    }
+    if (view.stop_count == 0) y = lines(state, x, y, w, if (composer_mentions.cardsLoaded()) "Nothing needs you right now." else "Loading…", true, body, &block);
+    finishBody(state, body, y);
+}
+
+pub fn tabActive() bool {
+    return tab_visible and !isOpen();
+}
+pub fn tabFocused() bool {
+    return tabActive() and (view.focus != null or text.surface_clicked or text.menu != null);
+}
+pub fn focusTab(state: *runtime.AppState, backwards: bool) bool {
+    if (!tabActive() or view.stop_count == 0) return false;
+    setFocus(state, view.stops[if (backwards) view.stop_count - 1 else 0].action, true);
+    return true;
+}
+
+fn leaveTab(state: *runtime.AppState) void {
+    setFocus(state, null, false);
+    text.reset();
+    const companion = &state.companion_controller;
+    for (companion.main_stops[0..companion.main_stop_count]) |stop| if (stop.action == .full_tab) {
+        companion.main_focus = stop;
+        companion.main_focus_visible = true;
+        break;
+    };
 }
 
 const View = struct {
     inline_key: ?u64 = null,
+    tab_key: ?u64 = null,
     expanded: bool = false,
     rect: palette.Rect = .{},
     body_rect: palette.Rect = .{},
@@ -100,6 +170,7 @@ pub fn isOpen() bool {
 pub fn openNeedsYouList(state: *runtime.AppState) void {
     if (!state.isCompanionEnabled() and state.questions.open().len == 0) return;
     inline_visible = false;
+    tab_visible = false;
     composer_mentions.setNeedsListOpen(true);
     const companion = &state.companion_controller;
     if (companion.visibility == .sidecar_open and companion.expanded) {
@@ -140,6 +211,7 @@ fn nowMs() i64 {
 /// rect: collects finished companion requests, then draws the list if open.
 pub fn render(state: *runtime.AppState, rect: palette.Rect) void {
     composer_mentions.poll(state);
+    if (state.isCompanionEnabled() and features.current().questions) composer_mentions.refreshCards(state, nowMs());
     if (!isOpen()) {
         if (!inline_visible and view.inline_key != null) {
             view = .{};
@@ -172,11 +244,11 @@ pub fn render(state: *runtime.AppState, rect: palette.Rect) void {
     // Header: title, count, close — shares the desktop panel header baseline.
     const header_h = @round(theme.scaledUi(theme.ui.HEADER_H));
     const title_font = theme.scaledUi(theme.ui.FONT_TITLE);
-    const cards = composer_mentions.cards();
-    const other = otherChatCount(companion);
+    const cards = if (state.isCompanionEnabled()) composer_mentions.cards() else &.{};
+    const other = if (state.isCompanionEnabled()) otherChatCount(companion) else 0;
     var visible_cards: usize = 0;
     for (cards) |*card| {
-        if (card.kind == .blocked and isBlockedDismissed(card.id.slice())) continue;
+        if (!visibleCard(card)) continue;
         visible_cards += 1;
     }
     const total = visible_cards + other + state.questions.open().len;
@@ -213,25 +285,25 @@ pub fn render(state: *runtime.AppState, rect: palette.Rect) void {
     for (roster.items(), 0..) |*entry, roster_index| {
         var count: usize = 0;
         for (cards) |*card| {
-            if (card.kind == .blocked and isBlockedDismissed(card.id.slice())) continue;
+            if (!visibleCard(card)) continue;
             if (card.companion_id.eql(entry.id.slice())) count += 1;
         }
         if (count == 0) continue;
         y = groupHeader(state, column_x, y, column_w, entry.name.slice(), count, roster_index, body);
         for (cards, 0..) |*card, index| {
-            if (card.kind == .blocked and isBlockedDismissed(card.id.slice())) {
+            if (!visibleCard(card)) {
                 grouped[index] = true;
                 continue;
             }
             if (!card.companion_id.eql(entry.id.slice())) continue;
             grouped[index] = true;
-            y = renderCard(state, column_x, y, column_w, index, card, entry.name.slice(), mx, my, body);
+            y = renderCard(state, column_x, y, column_w, index, card, entry.name.slice(), body);
         }
         y += theme.scaledUi(10.0);
     }
     var ungrouped: usize = 0;
     for (cards, 0..) |*card, index| {
-        if (card.kind == .blocked and isBlockedDismissed(card.id.slice())) {
+        if (!visibleCard(card)) {
             grouped[index] = true;
             continue;
         }
@@ -240,15 +312,15 @@ pub fn render(state: *runtime.AppState, rect: palette.Rect) void {
     if (ungrouped > 0) {
         y = groupHeader(state, column_x, y, column_w, "Other companions", ungrouped, null, body);
         for (cards, 0..) |*card, index| if (!grouped[index]) {
-            y = renderCard(state, column_x, y, column_w, index, card, "Companion", mx, my, body);
+            y = renderCard(state, column_x, y, column_w, index, card, "Companion", body);
         };
         y += theme.scaledUi(10.0);
     }
     if (other > 0) {
         y = groupHeader(state, column_x, y, column_w, "Other chats", other, null, body);
         for (companion.inbox[0..companion.inbox_count], 0..) |*row, index| {
-            if (!needsUser(row.attention)) continue;
-            y = renderInboxRow(state, column_x, y, column_w, index, row, mx, my, body);
+            if (!showInbox(row)) continue;
+            y = renderInboxRow(state, column_x, y, column_w, index, row, body);
         }
     }
     finishBody(state, body, y);
@@ -258,7 +330,7 @@ fn finishBody(state: *runtime.AppState, body: palette.Rect, y: f32) void {
     if (view.focus != null and focusedStop() == null) setFocus(state, null, false);
     const content_h = y + view.scroll_y - body.y + theme.scaledUi(16.0);
     view.max_scroll = @max(content_h - body.h, 0.0);
-    if (view.max_scroll > 0 and view.inline_key != null) {
+    if (view.max_scroll > 0 and (view.inline_key != null or tab_visible)) {
         const thumb = @min(body.h, @max(theme.scaledUi(16), body.h * body.h / content_h));
         const width = theme.scaledUi(3);
         roundedClipped(state, .{ .x = body.x + body.w - 2 * width, .y = body.y + (body.h - thumb) * view.scroll_y / view.max_scroll, .w = width, .h = thumb }, color(theme.COLOR_TEXT_MUTED), width / 2, body);
@@ -277,14 +349,10 @@ fn finishBody(state: *runtime.AppState, body: palette.Rect, y: f32) void {
     text.drawMenu(state);
 }
 
-fn needsUser(attention: companion_controller.Attention) bool {
-    return attention == .approval or attention == .blocked;
-}
-
 fn otherChatCount(companion: *const companion_controller) usize {
     var count: usize = 0;
     for (companion.inbox[0..companion.inbox_count]) |row| {
-        if (needsUser(row.attention)) count += 1;
+        if (showInbox(&row)) count += 1;
     }
     return count;
 }
@@ -316,112 +384,84 @@ fn kindLabel(kind: composer_mentions.CardKind) []const u8 {
     };
 }
 
-/// One card: kind · title, a body line, an optional detail line, then its
-/// buttons. Returns the y below it.
-fn renderCard(state: *runtime.AppState, x: f32, y: f32, w: f32, index: usize, card: *const composer_mentions.Card, name: []const u8, mx: f32, my: f32, clip: palette.Rect) f32 {
-    const arena = state.palette_frame_text_arena.allocator();
-    const pad = theme.scaledUi(14.0);
-    const title_font = theme.scaledUi(12.5);
-    const body_font = theme.scaledUi(14.0);
-    const meta_font = theme.scaledUi(12.0);
-    const button_h = theme.scaledUi(28.0);
-    const title = switch (card.kind) {
-        .workspace_request => std.fmt.allocPrint(arena, "{s} wants a new workspace", .{name}) catch "",
-        else => std.fmt.allocPrint(arena, "{s}{s}{s}", .{ kindLabel(card.kind), if (card.title.len > 0) " · " else "", card.title.slice() }) catch "",
-    };
-    const body_text = switch (card.kind) {
-        .workspace_request => std.fmt.allocPrint(arena, "Access {s}?", .{if (card.workspace_label.len > 0) card.workspace_label.slice() else card.workspace_id.slice()}) catch "",
-        .budget => std.fmt.allocPrint(arena, "{d}/{d} background turns used today{s}", .{ card.used, card.limit, if (card.paused) " · routines paused" else "" }) catch "",
+// A refresh or an earlier click can replace the card at the same index.
+fn cardKey(card: *const composer_mentions.Card) u64 {
+    var hash = std.hash.Wyhash.init(@backingInt(card.kind));
+    inline for (.{ "id", "companion_id", "turn_id", "call_id", "request_id", "schedule_id", "decision_id", "title", "summary", "reason", "prompt", "schedule", "workspace_label" }) |field| {
+        const value = @field(card, field).slice();
+        hash.update(std.mem.asBytes(&value.len));
+        hash.update(value);
+    }
+    return hash.final();
+}
+
+/// Protected provider approvals and account requests retain their original
+/// RPCs. Details always opens the owner, including for a crew approval.
+fn renderCard(state: *runtime.AppState, x: f32, top: f32, w: f32, index: usize, card: *const composer_mentions.Card, name: []const u8, clip: palette.Rect) f32 {
+    // Use the same measured, selectable layout on narrow and wide surfaces.
+    const gap = theme.scaledUi(6);
+    var block = cardBlock(index);
+    const title = if (card.kind == .workspace_request and card.title.len == 0) print(state, "{s} wants a new workspace", .{name}) else print(state, "{s}{s}{s}", .{ kindLabel(card.kind), if (card.title.len > 0) " · " else "", card.title.slice() });
+    var y = lines(state, x, top, w, title, true, clip, &block) + gap;
+    const ask = switch (card.kind) {
+        .workspace_request => print(state, "Allow access to {s}?", .{card.workspace_label.slice()}),
         .routine_proposal => if (card.prompt.len > 0) card.prompt.slice() else card.summary.slice(),
+        .self_change => "Allow this change?",
         else => card.summary.slice(),
     };
-    const meta = switch (card.kind) {
-        .workspace_request, .self_change, .decision => card.reason.slice(),
+    y = lines(state, x, y, w, ask, false, clip, &block) + gap;
+    const why = switch (card.kind) {
+        .approval => "The provider needs your approval before it can continue.",
         .routine_proposal => card.schedule.slice(),
-        else => "",
+        else => card.reason.slice(),
     };
-    const body_w = @max(w - pad * 2.0, theme.scaledUi(80.0));
-    var body_lines: [4][]const u8 = undefined;
-    const body_line_count = wrapLines(body_text, body_w, body_font, &body_lines);
-    var meta_lines: [3][]const u8 = undefined;
-    const meta_line_count = if (meta.len > 0) wrapLines(meta, body_w, meta_font, &meta_lines) else 0;
-    const body_h = @as(f32, @floatFromInt(@max(body_line_count, 1))) * body_font * 1.4;
-    const meta_h = if (meta_line_count > 0) @as(f32, @floatFromInt(meta_line_count)) * meta_font * 1.4 + theme.scaledUi(2.0) else 0.0;
-    const h = pad * 2.0 + title_font * 1.4 + theme.scaledUi(4.0) + body_h + meta_h + theme.scaledUi(10.0) + button_h;
-    const rect = snap(.{ .x = x, .y = y, .w = w, .h = h });
-    const tone = switch (card.kind) {
-        .approval, .workspace_request, .budget, .routine_proposal, .self_change, .decision => theme.warning(),
-        .blocked => theme.danger(),
-        .other => theme.accent(),
-    };
-    if (rect.y + rect.h > clip.y and rect.y < clip.y + clip.h) {
-        state.palette_overlay_batch.panel(state.allocator, rect, color(theme.mix(theme.background(), theme.COLOR_WHITE, 0.04)), color(theme.mix(theme.background(), tone, 0.45)), theme.scaledUi(10.0), @max(@round(theme.scaledUi(1.0)), 1.0)) catch {};
-        const dot = theme.scaledUi(7.0);
-        var line_y = rect.y + pad;
-        roundedClipped(state, .{ .x = rect.x + pad, .y = line_y + (title_font * 1.4 - dot) * 0.5, .w = dot, .h = dot }, color(tone), dot * 0.5, clip);
-        const inner_x = rect.x + pad + dot + theme.scaledUi(8.0);
-        const inner_w = rect.x + rect.w - pad - inner_x;
-        const block = cardBlock(index);
-        selectableLabel(state, block, .{ .x = inner_x, .y = line_y, .w = inner_w, .h = title_font * 1.4 }, title, color(theme.COLOR_TEXT_MUTED), title_font, intersect(rect, clip));
-        line_y += title_font * 1.4 + theme.scaledUi(4.0);
-        if (body_line_count == 0) {
-            line_y += body_font * 1.4;
-        } else {
-            for (body_lines[0..body_line_count], 0..) |line, li| {
-                selectableLabel(state, block + 1 + @as(u32, @intCast(li)), .{ .x = rect.x + pad, .y = line_y, .w = body_w, .h = body_font * 1.4 }, line, color(theme.COLOR_WHITE), body_font, intersect(rect, clip));
-                line_y += body_font * 1.4;
-            }
-        }
-        if (meta_line_count > 0) {
-            line_y += theme.scaledUi(2.0);
-            for (meta_lines[0..meta_line_count], 0..) |line, mi| {
-                selectableLabel(state, block + 5 + @as(u32, @intCast(mi)), .{ .x = rect.x + pad, .y = line_y, .w = body_w, .h = meta_font * 1.4 }, line, color(theme.COLOR_TEXT_SUBTLE), meta_font, intersect(rect, clip));
-                line_y += meta_font * 1.4;
-            }
-        }
-    }
-    // Buttons register even off screen so Tab can reach (and scroll to) them.
-    var bx = rect.x + pad;
-    const by = rect.y + rect.h - pad - button_h;
+    if (why.len > 0) y = lines(state, x, y, w, print(state, "Why · {s}", .{why}), true, clip, &block) + gap;
+    var actions = Actions.init(state, x, y, w, clip);
+    const key = cardKey(card);
     for (composer_mentions.cardActions(card.kind), 0..) |action, position| {
-        const label = if (action == .add) std.fmt.allocPrint(arena, "Add to {s}'s workspaces", .{name}) catch action.label() else action.label();
-        const bw = textWidth(theme.scaledUi(13.0), label) + theme.scaledUi(24.0);
-        button(state, snap(.{ .x = bx, .y = by, .w = bw, .h = button_h }), label, .{ .card = .{ .index = index, .action = action } }, position == 0 and action != .open, mx, my, clip);
-        bx += bw + theme.scaledUi(8.0);
+        if (action == .open) continue;
+        if (card.kind == .approval and (card.turn_id.len == 0 or card.call_id.len == 0)) continue;
+        const label = if (action == .add) print(state, "Add to {s}'s workspaces", .{name}) else action.label();
+        actions.add(label, .{ .card = .{ .index = index, .key = key, .action = action } }, position == 0);
     }
-    if (card.kind == .blocked) {
-        const dismiss_w = textWidth(theme.scaledUi(13.0), "Dismiss") + theme.scaledUi(24.0);
-        button(state, snap(.{ .x = bx, .y = by, .w = dismiss_w, .h = button_h }), "Dismiss", .{ .dismiss_blocked = index }, false, mx, my, clip);
-    }
-    return y + h + theme.scaledUi(8.0);
+    actions.add("View details", .{ .card = .{ .index = index, .key = key, .action = .open } }, false);
+    return actions.bottom();
 }
 
-fn renderInboxRow(state: *runtime.AppState, x: f32, y: f32, w: f32, index: usize, row: *const companion_controller.ChatRow, mx: f32, my: f32, clip: palette.Rect) f32 {
-    const h = theme.scaledUi(52.0);
-    const rect = snap(.{ .x = x, .y = y, .w = w, .h = h });
-    const font = theme.scaledUi(14.0);
-    const meta_font = theme.scaledUi(12.0);
-    const button_h = theme.scaledUi(28.0);
-    const button_w = textWidth(theme.scaledUi(13.0), "Open") + theme.scaledUi(24.0);
-    if (rect.y + rect.h > clip.y and rect.y < clip.y + clip.h) {
-        state.palette_overlay_batch.panel(state.allocator, rect, color(theme.mix(theme.background(), theme.COLOR_WHITE, 0.04)), color(theme.borderMuted()), theme.scaledUi(10.0), @max(@round(theme.scaledUi(1.0)), 1.0)) catch {};
-        const text_w = rect.w - theme.scaledUi(28.0) - button_w - theme.scaledUi(12.0);
-        selectableLabel(state, inboxBlock(index), .{ .x = rect.x + theme.scaledUi(14.0), .y = rect.y + theme.scaledUi(7.0), .w = text_w, .h = font * 1.4 }, row.title.slice(), color(theme.COLOR_WHITE), font, intersect(rect, clip));
-        const meta = std.fmt.allocPrint(state.palette_frame_text_arena.allocator(), "{s}{s}{s}", .{ row.attention.label(), if (row.detail.slice().len > 0) " · " else "", row.detail.slice() }) catch row.attention.label();
-        selectableLabel(state, inboxBlock(index) + 1, .{ .x = rect.x + theme.scaledUi(14.0), .y = rect.y + theme.scaledUi(7.0) + font * 1.4, .w = text_w, .h = meta_font * 1.4 }, meta, color(theme.COLOR_TEXT_MUTED), meta_font, intersect(rect, clip));
-    }
-    button(state, snap(.{ .x = rect.x + rect.w - theme.scaledUi(14.0) - button_w, .y = rect.y + (h - button_h) * 0.5, .w = button_w, .h = button_h }), "Open", .{ .inbox = index }, false, mx, my, clip);
-    return y + h + theme.scaledUi(8.0);
+const ApprovalInfo = struct { key: u64, title: []const u8, body: []const u8 };
+
+fn approvalInfo(state: *runtime.AppState, row: *const companion_controller.ChatRow) ?ApprovalInfo {
+    const thread = state.threadByLocalId(row.workspace_id.slice(), row.thread_id.slice()) orelse return null;
+    const send = thread.send_state;
+    if (!send.mutex.tryLock()) return null;
+    defer send.mutex.unlock();
+    const key = chat_controller.approvalKeyLocked(thread) orelse return null;
+    const approval = send.pending_approval.?;
+    const arena = state.palette_frame_text_arena.allocator();
+    return .{ .key = key, .title = arena.dupe(u8, approval.title) catch return null, .body = arena.dupe(u8, approval.body) catch return null };
 }
 
-/// A button: drawn when visible, always a stop (click target and Tab stop
-/// come from the same registration).
+fn renderInboxRow(state: *runtime.AppState, x: f32, top: f32, w: f32, index: usize, row: *const companion_controller.ChatRow, clip: palette.Rect) f32 {
+    // The ordinary chat inbox contains live provider approvals only.
+    const gap = theme.scaledUi(6);
+    var block = inboxBlock(index);
+    const approval = approvalInfo(state, row) orelse return top;
+    var y = lines(state, x, top, w, print(state, "{s} · {s}", .{ row.title.slice(), approval.title }), true, clip, &block) + gap;
+    y = lines(state, x, y, w, approval.body, false, clip, &block) + gap;
+    y = lines(state, x, y, w, "The provider needs your approval before it can continue.", true, clip, &block) + gap;
+    var actions = Actions.init(state, x, y, w, clip);
+    actions.add("Approve", .{ .approval = .{ .index = index, .key = approval.key, .allow = true } }, true);
+    actions.add("Deny", .{ .approval = .{ .index = index, .key = approval.key, .allow = false } }, false);
+    actions.add("View details", .{ .inbox = .{ .index = index, .key = approval.key } }, false);
+    return actions.bottom();
+}
+
 // Keep unclipped keyboard stops alive until the next frame, including
 // controls in long global lists and newly expanded Other fields.
 fn prepareStops(state: *runtime.AppState) void {
-    var capacity: usize = BASE_STOPS;
+    var capacity: usize = BASE_STOPS + 4 * composer_mentions.cards().len;
     for (state.questions.open()) |c| {
-        capacity += 1;
+        capacity += 5;
         for (c.questions) |q| capacity += q.options.len + 2;
     }
     view.stops = state.palette_frame_text_arena.allocator().alloc(Stop, capacity) catch &.{};
@@ -437,6 +477,7 @@ fn button(state: *runtime.AppState, rect: palette.Rect, label: []const u8, actio
     const hovered = contains(intersect(rect, clip), mx, my);
     const danger = switch (action) {
         .card => |card| card.action == .deny,
+        .approval => |a| !a.allow,
         else => false,
     };
     const base = theme.mix(theme.background(), theme.COLOR_WHITE, 0.08);
@@ -493,18 +534,42 @@ fn run(state: *runtime.AppState, action: StopAction) void {
     switch (action) {
         .close => close(state),
         .question => |control| activate(state, control),
+        .details => |key| if (state.questions.find(key)) |c| {
+            showDetails(state, c);
+        },
+        .disposition => |d| if (state.questions.find(d.card)) |c| {
+            state.questions.act(state.storage.pref_path, c, d.action);
+        },
+        .card => |control| {
+            const cards = composer_mentions.cards();
+            if (control.index >= cards.len or cardKey(&cards[control.index]) != control.key) {
+                return state.setSidebarNotice("This request changed. Review the current request.");
+            }
+            if (control.action == .open) return showCompanion(state, cards[control.index].companion_id.slice(), null, null);
+            composer_mentions.runCardAction(state, control.index, control.action);
+        },
         .history => {
             view.expanded = !view.expanded;
             view.scroll_y = 0;
         },
-        .card => |card| composer_mentions.runCardAction(state, card.index, card.action),
-        .dismiss_blocked => |index| {
-            const cards = composer_mentions.cards();
-            if (index < cards.len) dismissBlockedId(cards[index].id.slice());
+        .approval => |a| {
+            const panel = &state.companion_controller;
+            if (a.index >= panel.inbox_count) return;
+            const row = &panel.inbox[a.index];
+            const thread = state.threadByLocalId(row.workspace_id.slice(), row.thread_id.slice()) orelse return unavailable(state);
+            if (!chat_controller.resolveReviewedApproval(state, thread, if (a.allow) .approve else .deny, a.key)) state.setSidebarNotice("This approval changed. Review the current request.");
         },
-        .inbox => |index| {
-            composer_mentions.setNeedsListOpen(false);
-            state.openCompanionChatRow(true, index);
+        .inbox => |item| {
+            const panel = &state.companion_controller;
+            if (item.index >= panel.inbox_count) return unavailable(state);
+            const row = &panel.inbox[item.index];
+            const current = approvalInfo(state, row) orelse return unavailable(state);
+            if (item.key != current.key) return unavailable(state);
+            if (companion_ui.crewOwnerFor(state, row.workspace_id.slice(), row.thread_id.slice())) |owner| {
+                return showCompanion(state, state.companion_roster.entries[owner.index].id.slice(), null, null);
+            }
+            close(state);
+            state.openCompanionChatRow(true, item.index);
         },
     }
     state.markDirty();
@@ -517,7 +582,7 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button_index:
     if (text.ownsPointer()) return text.handleMouseButton(state, x, y, button_index, down, clicks) or true;
     if (!down) field_drag = false;
     if (!contains(view.rect, x, y)) {
-        if (down and inline_visible and (view.focus != null or text.surface_clicked)) {
+        if (down and (inline_visible or tab_visible) and (view.focus != null or text.surface_clicked)) {
             setFocus(state, null, false);
             text.reset();
         }
@@ -579,6 +644,7 @@ pub fn systemCursorAt(x: f32, y: f32) ?palette.platform.CursorShape {
 /// focused one, Escape closes. Other keys (shortcuts) pass through.
 pub fn handleKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEvent) bool {
     if (!active() or !event.down) return false;
+    if (tab_visible and !tabFocused()) return false;
     if (inline_visible and view.focus == null and text.menu == null) {
         if (text.handleKey(state, event)) return true;
         if (event.key != .tab or state.prefix_armed or state.companion_composer.focused or state.terminal_controller.focused or
@@ -602,7 +668,9 @@ pub fn handleKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEv
     if (questionShortcut(state, event)) return true;
     switch (event.key) {
         .escape => {
-            if (inline_visible) {
+            if (tab_visible) {
+                leaveTab(state);
+            } else if (inline_visible) {
                 setFocus(state, null, false);
                 text.reset();
                 state.requestComposerFocus();
@@ -613,6 +681,10 @@ pub fn handleKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEv
             if (view.stop_count == 0) return true;
             const backwards = event.key == .up or event.key == .left or (event.key == .tab and event.mod.shift);
             const count = view.stop_count;
+            if (tab_visible and event.key == .tab and focusedIndex() == @as(?usize, if (backwards) 0 else count - 1)) {
+                leaveTab(state);
+                return true;
+            }
             const next = if (focusedIndex()) |index| (if (backwards) (index + count - 1) % count else (index + 1) % count) else if (backwards) count - 1 else 0;
             setFocus(state, view.stops[next].action, true);
             return true;
@@ -643,16 +715,17 @@ var field_drag = false;
 
 pub fn beginFrame() void {
     inline_visible = false;
+    tab_visible = false;
 }
 
 fn active() bool {
-    return isOpen() or inline_visible;
+    return isOpen() or inline_visible or tab_visible;
 }
 
 /// The same controls and selection layer serve the focused chat and the
 /// full list. Only one of those surfaces is interactive in a frame.
 pub fn renderInline(state: *runtime.AppState, bounds: palette.Rect) f32 {
-    if (isOpen() or bounds.w < theme.scaledUi(120)) return 0;
+    if (isOpen() or bounds.w < theme.scaledUi(120) or companion_ui.sharedTabShown(state)) return 0;
     const thread = state.currentThread().local_thread_id;
     const history = state.questions.history(thread);
     var first: ?u64 = null;
@@ -755,12 +828,71 @@ fn controlButton(state: *runtime.AppState, r: palette.Rect, label: []const u8, a
     button(state, r, label, action, primary, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y, clip);
 }
 
+/// A wrapping row keeps the actions in visual and keyboard order even
+/// in the narrow companion inspector.
+const Actions = struct {
+    state: *runtime.AppState,
+    clip: palette.Rect,
+    left: f32,
+    width: f32,
+    x: f32,
+    y: f32,
+
+    fn init(state: *runtime.AppState, x: f32, y: f32, w: f32, clip: palette.Rect) Actions {
+        return .{ .state = state, .clip = clip, .left = x, .width = w, .x = x, .y = y };
+    }
+    fn add(self: *Actions, label: []const u8, action: StopAction, primary: bool) void {
+        const gap = theme.scaledUi(8);
+        const height = theme.scaledUi(30);
+        const bw = @min(self.width, textWidth(theme.scaledUi(theme.ui.FONT_BODY), label) + theme.scaledUi(22));
+        if (self.x > self.left and self.x + bw > self.left + self.width) {
+            self.x = self.left;
+            self.y += height + gap;
+        }
+        controlButton(self.state, snap(.{ .x = self.x, .y = self.y, .w = bw, .h = height }), label, action, primary, self.clip);
+        self.x += bw + gap;
+    }
+    fn bottom(self: Actions) f32 {
+        return self.y + theme.scaledUi(44);
+    }
+};
+
+fn showDetails(state: *runtime.AppState, c: questions.Card) void {
+    if (c.companion_id) |id| return showCompanion(state, id, c.context_message_id, c.companion_thread_id);
+    // A companion-owned card must never fall back to a crew chat.
+    if (c.companion_thread_id) |thread| {
+        const index = state.companion_roster.indexForThread(c.workspace_id, thread) orelse return unavailable(state);
+        return showCompanion(state, state.companion_roster.entries[index].id.slice(), c.context_message_id, thread);
+    }
+    const where = state.projectThreadIndexByLocalId(c.workspace_id, c.thread_id) orelse return unavailable(state);
+    close(state);
+    if (c.context_message_id) |id| @import("companion_transcript.zig").requestReveal(c.workspace_id, c.thread_id, id);
+    state.selectThreadForProject(where.project_index, where.thread_index);
+}
+
+fn unavailable(state: *runtime.AppState) void {
+    state.setSidebarNotice("That conversation is no longer available.");
+    state.questions.next_ms = 0;
+}
+
+fn showCompanion(state: *runtime.AppState, id: []const u8, message: ?[]const u8, thread: ?[]const u8) void {
+    const index = state.companion_roster.indexForId(id) orelse return unavailable(state);
+    const entry = &state.companion_roster.entries[index];
+    if (entry.is_remote or (thread != null and !entry.thread_id.eql(thread.?))) return unavailable(state);
+    if (message) |mid| if (mid.len > 0) {
+        @import("companion_transcript.zig").requestReveal(entry.home_workspace_id.slice(), entry.thread_id.slice(), mid);
+    };
+    close(state);
+    setFocus(state, null, false);
+    companion_ui.openFullView(state, index, null);
+}
+
 fn chatTitle(state: *runtime.AppState, c: questions.Card) []const u8 {
     for (state.project_controller.projects.items) |*project| {
         if (!std.mem.eql(u8, project.id, c.workspace_id)) continue;
         for (project.threads.items) |*thread| if (std.mem.eql(u8, thread.local_thread_id, c.thread_id)) return thread.title;
     }
-    return c.thread_id;
+    return "Chat";
 }
 
 fn questionCard(state: *runtime.AppState, c: questions.Card, x: f32, top: f32, w: f32, clip: palette.Rect, block: *u32) f32 {
@@ -768,12 +900,17 @@ fn questionCard(state: *runtime.AppState, c: questions.Card, x: f32, top: f32, w
     const gap = theme.scaledUi(6);
     const height = theme.scaledUi(30);
     const key = c.key();
-    const title = if (isOpen()) print(state, "{s}  ·  {s}", .{ c.title, chatTitle(state, c) }) else c.title;
-    var y = lines(state, x, top, w, title, true, clip, block) + gap;
+    const title = if (isOpen()) print(state, "{s}  ·  {s}", .{ c.title, c.companion_name orelse chatTitle(state, c) }) else c.title;
+    var y = lines(state, x, top, w, title, false, clip, block) + gap;
+    const ask = c.ask orelse "";
+    if (ask.len > 0 and !std.mem.eql(u8, ask, c.title)) y = lines(state, x, y, w, ask, false, clip, block) + gap;
+    if (c.why) |why| if (why.len > 0) {
+        y = lines(state, x, y, w, print(state, "Why · {s}", .{why}), true, clip, block) + gap;
+    };
     if (c.status == .resolved) return lines(state, x, y, w, summary(state, c), false, clip, block) + 2 * gap;
     const ds = state.questions.draftsFor(state.allocator, c) catch return y;
     for (c.questions, ds, 0..) |q, *d, i| {
-        y = lines(state, x, y, w, q.question, false, clip, block) + gap;
+        if (!std.mem.eql(u8, q.question, ask) and !std.mem.eql(u8, q.question, c.title)) y = lines(state, x, y, w, q.question, false, clip, block) + gap;
         const multi = q.kind == .multi;
         if (multi) y = lines(state, x, y, w, "Select all that apply", true, clip, block) + gap;
         const other = q.allow_other and q.kind != .text;
@@ -803,13 +940,25 @@ fn questionCard(state: *runtime.AppState, c: questions.Card, x: f32, top: f32, w
     }
     if (state.questions.incomplete == key) y = lines(state, x, y, w, "Please answer each question before sending.", false, clip, block) + gap;
     if (state.questions.failed == key) y = lines(state, x, y, w, "Could not send. Your answers are saved here. Try again.", false, clip, block) + gap;
-    const send = palette.Rect{ .x = x, .y = y, .w = @min(w, theme.scaledUi(116)), .h = height };
-    controlButton(state, send, if (state.questions.busy(key)) "Sending…" else if (state.questions.sending != null) "Please wait" else "Send answer", .{ .question = .{ .card = key, .kind = .send } }, true, clip);
-    if (w > theme.scaledUi(320)) {
-        const hint = if (isOpen()) "1–9 to choose · Enter to send" else "Tab to focus · 1–9 to choose · Enter to send";
-        queueLabel(state, .{ .x = x + send.w + gap * 2, .y = y + gap, .w = w - send.w - gap * 2, .h = height }, hint, color(theme.COLOR_TEXT_MUTED), theme.scaledUi(12), clip);
+    var actions = Actions.init(state, x, y, w, clip);
+    actions.add(if (state.questions.busy(key)) "Sending…" else if (state.questions.sending != null) "Please wait" else "Submit", .{ .question = .{ .card = key, .kind = .send } }, true);
+    for ([_]questions.Action{ .delegate, .snooze, .dismiss }) |action| {
+        if (!c.offers(action)) continue;
+        const label = switch (action) {
+            .delegate => print(state, "Let {s} decide", .{c.companion_name orelse "companion"}),
+            .snooze => "Snooze",
+            .dismiss => "Dismiss",
+        };
+        actions.add(label, .{ .disposition = .{ .card = key, .action = action } }, false);
     }
-    return y + height + gap * 3;
+    actions.add("View details", .{ .details = key }, false);
+    y = actions.bottom();
+    if (w > theme.scaledUi(320) and !tab_visible) {
+        const hint = if (isOpen()) "Tab to focus · Enter to submit" else "Tab to focus · Enter to submit · Esc to return";
+        queueLabel(state, .{ .x = x, .y = y - gap, .w = w, .h = height }, hint, color(theme.COLOR_TEXT_MUTED), theme.scaledUi(12), clip);
+        y += height;
+    }
+    return y;
 }
 
 fn measurePrefix(font: f32, value: []const u8, end: usize) f32 {
@@ -850,7 +999,13 @@ fn setFocus(state: *runtime.AppState, action: ?StopAction, keyboard: bool) void 
         text.surface_clicked = false;
         text.anchor = null;
         text.focus = null;
-        if (inline_visible) state.blurPaletteComposer();
+        if (inline_visible or tab_visible) state.blurPaletteComposer();
+        if (tab_visible) {
+            state.blurCompanionComposer();
+            state.companion_controller.main_focus = null;
+            state.companion_controller.main_focus_visible = false;
+            state.companion_controller.conversation_focused = false;
+        }
     }
     state.markDirty();
 }
@@ -912,6 +1067,7 @@ fn questionShortcut(state: *runtime.AppState, event: *const palette.event.KeyEve
     if (focus_action != .question) return false;
     const control = focus_action.question;
     const card = state.questions.find(control.card) orelse return false;
+    if (control.question >= card.questions.len) return false;
     const q = card.questions[control.question];
     if (event.key == .@"return" or event.key == .kp_enter) {
         if (event.repeat or view.focus == null) return true;
@@ -998,11 +1154,11 @@ fn intersect(a: palette.Rect, b: palette.Rect) palette.Rect {
 /// Stable selection blocks: four per card (title, body, detail) and per
 /// inbox row (title, detail), keyed by list position.
 fn cardBlock(index: usize) u32 {
-    return @as(u32, @intCast(index)) * 8 + 1;
+    return 1000000 + @as(u32, @intCast(index)) * 512;
 }
 
 fn inboxBlock(index: usize) u32 {
-    return 1024 + @as(u32, @intCast(index)) * 4;
+    return 2000000 + @as(u32, @intCast(index)) * 512;
 }
 
 fn wrapLines(value: []const u8, max_w: f32, font: f32, out: [][]const u8) usize {
@@ -1100,7 +1256,7 @@ test "Needs-you list groups cards by companion and its buttons dispatch the card
     try testing.expect(isOpen());
     // Close, then Juniper's cards (approval: 3 buttons, request: 3), then
     // Otto's routine (2), in roster order. Budget cards never show (R4).
-    try testing.expectEqual(@as(usize, 1 + 3 + 3 + 2), view.stop_count);
+    try testing.expectEqual(@as(usize, 1 + 3 + 4 + 3), view.stop_count);
     try testing.expect(view.stops[0].action == .close);
     const first = view.stops[1].action.card;
     try testing.expectEqual(@as(usize, 0), first.index);
@@ -1185,7 +1341,7 @@ test "Needs-you card text is selectable and copies through one line layout" {
     const rect: palette.Rect = .{ .x = 260, .y = 0, .w = 1000, .h = 900 };
     render(&state, rect);
     // Title and body lines are recorded where they are drawn.
-    try testing.expectEqual(@as(usize, 2), text.line_count);
+    try testing.expectEqual(@as(usize, 3), text.line_count);
     const body = text.lines[1];
     try testing.expectEqualStrings("Run mise run headless-test", body.value());
     const box = body.box();
@@ -1210,7 +1366,7 @@ test "Needs-you card text is selectable and copies through one line layout" {
     try testing.expect(handleKeyDown(&state, &select_all));
     const all = (try text.selectedTextAlloc(allocator)) orelse return error.TestExpectedEqual;
     defer allocator.free(all);
-    try testing.expectEqualStrings("Approval · Fix CI flake\nRun mise run headless-test", all);
+    try testing.expectEqualStrings("Approval · Fix CI flake\nRun mise run headless-test\nWhy · The provider needs your approval before it can continue.", all);
 
     // Right-click opens Copy / Select all; Escape closes the menu, then clears, then closes the list.
     try testing.expect(handleMouseButton(&state, box.x + 2.0, box.y + 2.0, 3, true, 1));
@@ -1225,7 +1381,7 @@ test "Needs-you card text is selectable and copies through one line layout" {
     try testing.expect(!isOpen());
 }
 
-test "Needs-you clips scrolled card hits below the fixed header and dismisses blocked cards" {
+test "Needs-you hides crew blockers and clips scrolled approval controls below the header" {
     const storage_mod = @import("../state/storage.zig");
     const app_config = @import("../app/config.zig");
     const allocator = testing.allocator;
@@ -1242,8 +1398,6 @@ test "Needs-you clips scrolled card hits below the fixed header and dismisses bl
     }
     composer_mentions.reset();
     defer composer_mentions.reset();
-    dismissed_blocked_count = 0;
-    defer dismissed_blocked_count = 0;
     composer_mentions.captureRequests(true);
 
     const roster = &state.companion_roster;
@@ -1252,14 +1406,14 @@ test "Needs-you clips scrolled card hits below the fixed header and dismisses bl
     roster.entries[0].id.set("cmp_j");
     roster.entries[0].name.set("Juniper");
     composer_mentions.applyCardsJson(allocator,
-        \\{"cards":[{"kind":"blocked","id":"blk_1","companion_id":"cmp_j","title":"Routine paused","summary":"Command failed after 3 attempts with a very long error message that should wrap onto multiple lines cleanly without clipping silently."}]}
+        \\{"cards":[{"kind":"blocked","id":"blk_1","companion_id":"cmp_j","title":"Private blocker","summary":"private"},{"kind":"approval","id":"ap","turn_id":"t","call_id":"c","companion_id":"cmp_j","title":"Confirm","summary":"Command failed after 3 attempts with a very long error message that should wrap onto multiple lines cleanly without clipping silently."}]}
     );
     openNeedsYouList(&state);
     const rect: palette.Rect = .{ .x = 260, .y = 0, .w = 500, .h = 260 };
     render(&state, rect);
-    // Close + Open + Dismiss for the blocked card.
-    try testing.expectEqual(@as(usize, 3), view.stop_count);
-    try testing.expect(view.stops[2].action == .dismiss_blocked);
+    try testing.expectEqual(@as(usize, 4), view.stop_count);
+    try testing.expect(view.stops[3].action.card.action == .open);
+    for (text.lines[0..text.line_count]) |*line| try testing.expect(std.mem.indexOf(u8, line.value(), "Private blocker") == null);
     // Scroll the card's buttons up behind the fixed 64px header: pointer & click
     // on the header region must NOT hit the scrolled-under card button.
     view.scroll_y = view.stops[1].rect.y - rect.y - 20.0;
@@ -1267,13 +1421,13 @@ test "Needs-you clips scrolled card hits below the fixed header and dismisses bl
     const hidden_btn = view.stops[1].rect;
     try testing.expect(hidden_btn.y < view.body_rect.y);
     try testing.expectEqual(@as(?palette.platform.CursorShape, .default), systemCursorAt(hidden_btn.x + 2.0, rect.y + 20.0));
-    // Scroll back and click Dismiss: blocked card hides immediately.
-    view.scroll_y = 0.0;
-    render(&state, rect);
-    const dismiss_btn = view.stops[2].rect;
-    try testing.expect(handleMouseButton(&state, dismiss_btn.x + 2.0, dismiss_btn.y + 2.0, 1, true, 1));
-    render(&state, rect);
-    try testing.expectEqual(@as(usize, 1), view.stop_count);
+    const stale = view.stops[1].action;
+    composer_mentions.applyCardsJson(allocator,
+        \\{"cards":[{"kind":"approval","id":"ap","turn_id":"t","call_id":"replacement","companion_id":"cmp_j","title":"Confirm","summary":"Another command"}]}
+    );
+    run(&state, stale);
+    try testing.expectEqual(@as(usize, 1), composer_mentions.capturedRequests().len); // list read only
+    close(&state);
 }
 
 test "desktop questions share drafts, keyboard selection and Other with Needs you when companions are off" {
@@ -1335,4 +1489,93 @@ test "desktop questions share drafts, keyboard selection and Other with Needs yo
     var resolved = card;
     resolved.answers = &.{.{ .id = "color", .other = "Orange" }};
     try testing.expectEqualStrings("Which color?  Orange", summary(&state, resolved));
+}
+
+test "desktop questions filter companion tabs and badge without exposing crew blockers or duplicate decisions" {
+    const storage_mod = @import("../state/storage.zig");
+    const app_config = @import("../app/config.zig");
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, app_config.AppConfig{ .companion_enabled = true }, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    composer_mentions.reset();
+    defer composer_mentions.reset();
+    composer_mentions.captureRequests(true);
+
+    const roster = &state.companion_roster;
+    roster.loaded = true;
+    roster.count = 1;
+    roster.entries[0].id.set("cmp_j");
+    roster.entries[0].name.set("Juniper");
+    _ = features.publish(.{ .known = true, .store = true, .questions = true });
+    defer features.resetForTesting();
+    defer {
+        view = .{};
+        beginFrame();
+        text.reset();
+    }
+    composer_mentions.applyCardsJson(allocator,
+        \\{"cards":[{"kind":"blocked","id":"blk","companion_id":"cmp_j","summary":"private"},{"kind":"decision","id":"dec","companion_id":"cmp_j","summary":"old decision"},{"kind":"approval","id":"ap","turn_id":"t","call_id":"c","companion_id":"cmp_j","title":"Allow command?","summary":"Run tests"}]}
+    );
+    try testing.expectEqual(@as(usize, 1), composer_mentions.cards().len);
+    const card = questions.Card{
+        .id = "dec",
+        .thread_id = "home",
+        .workspace_id = "ws",
+        .turn_id = "turn",
+        .title = "Delivery",
+        .ask = "Which day?",
+        .why = "A date is required.",
+        .status = .open,
+        .actions = &.{ "snooze", "dismiss", "delegate" },
+        .companion_id = "cmp_j",
+        .companion_name = "Juniper",
+        .companion_thread_id = "home",
+        .questions = &.{.{ .id = "answer", .question = "Which day?", .kind = .text }},
+    };
+    var other = card;
+    other.id = "other";
+    other.companion_id = "other";
+    other.title = "Not Juniper";
+    try state.questions.installTestCards("home", &.{ card, other });
+    roster.entries[0].needs_you = 5;
+    try testing.expectEqual(@as(usize, 3), companion_ui.sidebarNeedsYouTotal(&state));
+    try testing.expectEqual(@as(usize, 2), companion_ui.sidebarCompanion(&state, 0).needs_you);
+    try testing.expectEqual(@as(usize, 2), companion_ui.fullNeedsYouCount(&state));
+    const body = palette.Rect{ .x = 0, .y = 0, .w = 300, .h = 950 };
+    beginFrame();
+    renderCompanionTab(&state, body, "cmp_j");
+    try testing.expectEqual(@as(usize, 9), view.stop_count);
+    try testing.expect(view.stops[0].action.question.kind == .field);
+    try testing.expect(view.stops[1].action.question.kind == .send);
+    try testing.expectEqual(questions.Action.delegate, view.stops[2].action.disposition.action);
+    try testing.expectEqual(questions.Action.snooze, view.stops[3].action.disposition.action);
+    try testing.expectEqual(questions.Action.dismiss, view.stops[4].action.disposition.action);
+    try testing.expectEqual(card.key(), view.stops[5].action.details);
+    try testing.expect(view.stops[6].action.card.action == .approve);
+    var asks: usize = 0;
+    var whys: usize = 0;
+    for (text.lines[0..text.line_count]) |*line| {
+        if (std.mem.eql(u8, line.value(), "Which day?")) asks += 1;
+        if (std.mem.indexOf(u8, line.value(), "A date is required.") != null) whys += 1;
+        for ([_][]const u8{ "Not Juniper", "private", "old decision" }) |hidden| try testing.expect(std.mem.indexOf(u8, line.value(), hidden) == null);
+    }
+    try testing.expectEqual(@as(usize, 1), asks);
+    try testing.expectEqual(@as(usize, 1), whys);
+    try testing.expect(focusTab(&state, false));
+    try testing.expect(handleTextInput(&state, "Friday"));
+    try testing.expect(handleKeyDown(&state, &.{ .key = .tab, .down = true }));
+    try testing.expect(view.focus.?.question.kind == .send);
+    openNeedsYouList(&state);
+    defer close(&state);
+    render(&state, body);
+    try testing.expectEqualStrings("Friday", state.questions.drafts.get(card.key()).?[0].field.value());
 }

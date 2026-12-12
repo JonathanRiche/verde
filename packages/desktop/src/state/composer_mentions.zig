@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const loop_wakeup = @import("loop_wakeup");
+const features = @import("../daemon/features.zig");
 const daemon_client = @import("../daemon/client.zig");
 const companion_roster = @import("companion_roster.zig");
 const companion_controller = @import("companion_controller.zig");
@@ -436,26 +437,15 @@ pub fn runCardAction(state: anytype, card_index: usize, action: CardAction) void
     if (card_index >= session.card_count) return;
     const card = session.cards[card_index];
     if (action == .open) {
-        if (card.workspace_id.len > 0 and card.thread_id.len > 0) {
-            if (state.projectThreadIndexByLocalId(card.workspace_id.slice(), card.thread_id.slice())) |resolved| {
+        // Crew ids address the approval RPC only. Human-facing details
+        // always belong to the local owner, never its worker.
+        if (state.companion_roster.indexForId(card.companion_id.slice())) |index| {
+            if (!state.companion_roster.entries[index].is_remote and state.openCompanionMainView(index)) {
                 session.needs_open = false;
-                state.selectThreadForProject(resolved.project_index, resolved.thread_index);
-                state.markDirty();
                 return;
             }
         }
-        if (card.kind == .decision) {
-            if (state.companion_roster.indexForId(card.companion_id.slice())) |roster_index| {
-                const entry = &state.companion_roster.entries[roster_index];
-                if (state.projectThreadIndexByLocalId(entry.home_workspace_id.slice(), entry.thread_id.slice())) |resolved| {
-                    session.needs_open = false;
-                    state.selectThreadForProject(resolved.project_index, resolved.thread_index);
-                    state.markDirty();
-                    return;
-                }
-            }
-        }
-        state.setSidebarNotice("That chat is no longer available.");
+        state.setSidebarNotice("That companion is no longer available.");
         return;
     }
     const page = std.heap.page_allocator;
@@ -496,7 +486,9 @@ pub fn cardsLoaded() bool {
 pub fn refreshCards(state: anytype, now_ms: i64) void {
     if (session.needs_in_flight) return;
     const revision = state.companion_roster.revision;
-    const due = !session.cards_loaded or revision != session.cards_revision or now_ms - session.cards_fetched_ms >= NEEDS_REFRESH_MS;
+    const elapsed = now_ms - session.cards_fetched_ms;
+    const due = revision != session.cards_revision or elapsed >= NEEDS_REFRESH_MS or
+        (!session.cards_loaded and (session.cards_fetched_ms == 0 or elapsed >= 2000));
     if (!due) return;
     session.cards_revision = revision;
     session.cards_fetched_ms = now_ms;
@@ -510,14 +502,15 @@ pub fn applyCardsJson(allocator: std.mem.Allocator, json: []const u8) void {
     if (parsed.value != .object) return;
     session.card_count = 0;
     session.cards_loaded = true;
+    session.extras_revision +%= 1;
     const list = parsed.value.object.get("cards") orelse return;
     if (list != .array) return;
     for (list.array.items) |item| {
         if (item != .object or session.card_count == MAX_CARDS) continue;
         const object = item.object;
         var card: Card = .{ .kind = std.meta.stringToEnum(CardKind, jsonString(object, "kind")) orelse .other };
-        // R4: no daily budget UI on desktop.
-        if (card.kind == .budget) continue;
+        // Hidden items must not crowd live approvals out of the bounded list.
+        if (card.kind == .budget or card.kind == .blocked or (card.kind == .decision and features.current().questions)) continue;
         inline for (.{ "id", "companion_id", "title", "summary", "workspace_id", "thread_id", "turn_id", "call_id", "schedule_id", "request_id", "decision_id", "workspace_label", "reason", "waiting_on", "relevance", "schedule", "prompt" }) |field| {
             @field(card, field).set(jsonString(object, field));
         }
@@ -528,7 +521,6 @@ pub fn applyCardsJson(allocator: std.mem.Allocator, json: []const u8) void {
         session.cards[session.card_count] = card;
         session.card_count += 1;
     }
-    session.extras_revision +%= 1;
 }
 
 fn jsonString(object: std.json.ObjectMap, key: []const u8) []const u8 {
@@ -1316,9 +1308,8 @@ test "Needs-you card actions map to their daemon requests" {
         \\ {"kind":"self_change","id":"sc_1","companion_id":"cmp_o","title":"Otto wants to become Autonomous","reason":"routines"}
         \\]}
     );
-    // Budget cards are dropped (R4).
-    try std.testing.expectEqual(@as(usize, 5), cards().len);
-    for (cards()) |card| try std.testing.expect(card.kind != .budget);
+    try std.testing.expectEqual(@as(usize, 4), cards().len);
+    for (cards()) |card| try std.testing.expect(card.kind != .budget and card.kind != .blocked);
     const Expect = struct { card: usize, action: CardAction, method: ?[]const u8, json: []const u8 = "" };
     const cases = [_]Expect{
         .{ .card = 0, .action = .approve, .method = METHOD_APPROVE, .json = "{\"turn_id\":\"turn_9\",\"call_id\":\"call_3\",\"decision\":\"approve\"}" },
@@ -1329,10 +1320,8 @@ test "Needs-you card actions map to their daemon requests" {
         .{ .card = 2, .action = .allow_once, .method = METHOD_ACCESS_RESOLVE, .json = "{\"id\":\"cmp_j\",\"request_id\":\"req_1\",\"action\":\"allow_once\"}" },
         .{ .card = 2, .action = .add, .method = METHOD_ACCESS_RESOLVE, .json = "{\"id\":\"cmp_j\",\"request_id\":\"req_1\",\"action\":\"add\"}" },
         .{ .card = 2, .action = .deny, .method = METHOD_ACCESS_RESOLVE, .json = "{\"id\":\"cmp_j\",\"request_id\":\"req_1\",\"action\":\"deny\"}" },
-        .{ .card = 3, .action = .open, .method = null },
-        .{ .card = 3, .action = .approve, .method = null },
-        .{ .card = 4, .action = .approve, .method = METHOD_SELF_CHANGE_RESOLVE, .json = "{\"id\":\"cmp_o\",\"request_id\":\"sc_1\",\"approve\":true}" },
-        .{ .card = 4, .action = .deny, .method = METHOD_SELF_CHANGE_RESOLVE, .json = "{\"id\":\"cmp_o\",\"request_id\":\"sc_1\",\"approve\":false}" },
+        .{ .card = 3, .action = .approve, .method = METHOD_SELF_CHANGE_RESOLVE, .json = "{\"id\":\"cmp_o\",\"request_id\":\"sc_1\",\"approve\":true}" },
+        .{ .card = 3, .action = .deny, .method = METHOD_SELF_CHANGE_RESOLVE, .json = "{\"id\":\"cmp_o\",\"request_id\":\"sc_1\",\"approve\":false}" },
     };
     for (cases) |case| {
         const request = try cardRequestAlloc(allocator, &cards()[case.card], case.action);

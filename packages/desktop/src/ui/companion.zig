@@ -12,6 +12,8 @@ const live_voice = @import("../state/live_voice_controller.zig");
 const companion_roster = @import("../state/companion_roster.zig");
 const provider_models = @import("../state/provider_models.zig");
 const runtime = @import("runtime.zig");
+const needs_view = @import("needs_you_view.zig");
+const daemon_features = @import("../daemon/features.zig");
 const theme = @import("theme.zig");
 const text_measure = @import("text_measure.zig");
 const context_menu = @import("context_menu.zig");
@@ -245,6 +247,7 @@ fn refreshAfterAction(state: *runtime.AppState) void {
 /// Routes pointer buttons only when the visible Companion surface is hit.
 pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, down: bool, clicks: u8) bool {
     if (!state.isCompanionEnabled()) return false;
+    if (needs_view.tabActive() and state.companion_controller.menu == .none and needs_view.handleMouseButton(state, x, y, button, down, clicks)) return true;
     const result = state.companion_controller.handlePointerButton(x, y, button, down);
     if (button == 1 and !down) {
         if (state.companion_controller.endDockPress()) |was_click| {
@@ -482,6 +485,7 @@ pub fn handleTextShortcut(state: *runtime.AppState, event: *const palette.event.
 pub fn handleMouseMotion(state: *runtime.AppState, x: f32, y: f32, dragging: bool) bool {
     if (!state.isCompanionEnabled()) return false;
     const companion = &state.companion_controller;
+    if (needs_view.tabActive() and companion.menu == .none and needs_view.handleMouseMotion(state, x, y, dragging)) return true;
     if (name_dragging) {
         name_field.moveTo(nameOffsetAt(x), true);
         state.markDirty();
@@ -533,6 +537,7 @@ pub fn handleMouseMotion(state: *runtime.AppState, x: f32, y: f32, dragging: boo
 pub fn handleWheel(state: *runtime.AppState, x: f32, y: f32, wheel_y: f32) bool {
     if (!state.isCompanionEnabled()) return false;
     const companion = &state.companion_controller;
+    if (needs_view.tabActive() and companion.menu == .none and needs_view.handleWheel(state, x, y, wheel_y)) return true;
     _ = companion.hitAt(x, y) orelse return false;
     if (wheel_y == 0.0) return true;
     const delta = -wheel_y * companionScaled(32.0);
@@ -594,6 +599,7 @@ pub fn handleEscapeKey(state: *runtime.AppState, down: bool) bool {
 }
 
 pub fn ownsEscapeKey(state: *const runtime.AppState) bool {
+    if (needs_view.tabFocused() and state.companion_controller.menu == .none) return false;
     return state.isCompanionEnabled() and state.companion_controller.ownsEscapeKey();
 }
 
@@ -614,6 +620,7 @@ pub fn systemCursorAt(state: *runtime.AppState, x: f32, y: f32) ?palette.platfor
     const companion = &state.companion_controller;
     if (companion.dock_press) |press| if (press.dragged) return .grabbing;
     if (companion.text_dragging or name_dragging) return .text;
+    if (needs_view.tabActive() and companion.menu == .none) if (needs_view.systemCursorAt(x, y)) |cursor| return cursor;
     const action = companion.hitAt(x, y) orelse return null;
     return switch (action) {
         .menu_dismiss, .live_pill, .sheet_backdrop, .sheet_body => .default,
@@ -1108,6 +1115,7 @@ pub fn remoteNeedsYouElsewhere(state: *const runtime.AppState) ?RemoteNeedsYou {
 
 /// Needs-you cards for the active companion: its own count plus chats anywhere.
 pub fn fullNeedsYouCount(state: *runtime.AppState) usize {
+    if (sharedOwner(state)) |owner| return needs_view.humanCount(state, owner);
     const own: usize = if (state.companion_roster.activeConst()) |active| active.needs_you else 0;
     return @max(@max(own, state.companion_controller.card_count), dockNeedsYouCount(state));
 }
@@ -1363,7 +1371,7 @@ fn dockStatus(state: *runtime.AppState) DockStatus {
 fn crewNeedsYouCount(companion: *const controller) usize {
     var count: usize = 0;
     for (companion.crew[0..companion.crew_count]) |row| {
-        if (row.attention == .approval or row.attention == .blocked) count += 1;
+        if (row.attention == .approval) count += 1;
     }
     return count;
 }
@@ -1436,6 +1444,7 @@ fn renderDockTooltip(state: *runtime.AppState, geometry: Geometry) void {
 
 fn dockNeedsYouCount(state: *runtime.AppState) usize {
     const companion = &state.companion_controller;
+    if (daemon_features.current().questions) return needs_view.humanCount(state, null);
     return companion.inboxNeedsYouCount() + @as(usize, if (companion.presentation.has_approval) 1 else 0) + crewNeedsYouCount(companion);
 }
 
@@ -1466,7 +1475,7 @@ pub fn sidebarCompanion(state: *runtime.AppState, index: usize) SidebarCompanion
     const entry = &roster.entries[@min(index, companion_roster.MAX_UNIFIED_COMPANIONS - 1)];
     const active = index == roster.active_index;
     var needs: usize = entry.needs_you;
-    if (active and !entry.is_remote) needs = @max(needs, dockNeedsYouCount(state) -| state.companion_controller.inboxNeedsYouCount());
+    if (!entry.is_remote and daemon_features.current().questions) needs = needs_view.humanCount(state, entry.id.slice()) else if (active and !entry.is_remote) needs = @max(needs, dockNeedsYouCount(state) -| state.companion_controller.inboxNeedsYouCount());
     return .{
         .name = entry.name.slice(),
         .id = entry.id.slice(),
@@ -1511,6 +1520,7 @@ fn crewWorkspaceCount(companion: *const controller) usize {
 /// The sidebar "Needs you" total: every companion's cards plus chats
 /// anywhere that need the user.
 pub fn sidebarNeedsYouTotal(state: *runtime.AppState) usize {
+    if (daemon_features.current().questions) return needs_view.humanCount(state, null);
     var total: usize = state.questions.open().len + state.companion_controller.inboxNeedsYouCount();
     for (0..state.companion_roster.count) |index| total += sidebarCompanion(state, index).needs_you;
     return total;
@@ -1537,8 +1547,8 @@ fn indexVisual(state: *runtime.AppState, index: usize, needs_you: usize) control
         switch (row.attention) {
             .running => running = true,
             .failed => failed = true,
-            .approval, .blocked => waiting = true,
-            .done, .idle => {},
+            .approval => waiting = true,
+            .blocked, .done, .idle => {},
         }
     }
     const pose: controller.Pose = if (waiting) .approval else if (failed) .paused else if (running) .working else .idle;
@@ -3790,7 +3800,7 @@ pub fn paneTopReserve(state: *const runtime.AppState, panes: palette.Rect) f32 {
 /// the main view is not showing. The single 56px center header stays active
 /// even when the right inspector is closed or switched to workspace tools.
 fn mainViewGeometry(state: *runtime.AppState) ?Geometry {
-    if (!state.companionMainViewActive()) return null;
+    if (!state.companionMainViewActive() or needs_view.isOpen()) return null;
     const area = inspector_body;
     const has_inspector = state.isSidePanelOpen() and state.companion_controller.inspector_page == .companion and area.w > 0.0 and area.h > 0.0;
     const header_area = main_header_rect;
@@ -3919,6 +3929,20 @@ fn renderMainView(state: *runtime.AppState, geometry: Geometry) void {
 // enough, a right panel with Needs you · Activity · Crew · Routines ·
 // Memory · ⚙︎ tabs beside the conversation.
 
+fn sharedOwner(state: *runtime.AppState) ?[]const u8 {
+    if (!daemon_features.current().questions or !state.isCompanionEnabled()) return null;
+    const owner = state.companion_roster.activeConst() orelse return null;
+    if (owner.is_remote) return null;
+    return owner.id.slice();
+}
+
+pub fn sharedTabShown(state: *runtime.AppState) bool {
+    if (state.companion_controller.full_tab != .needs_you or sharedOwner(state) == null) return false;
+    if (state.companionMainViewActive() and state.isSidePanelOpen() and state.companion_controller.inspector_page == .companion) return true;
+    const panel = &state.companion_controller;
+    return panel.visibility == .sidecar_open and panel.expanded and computeGeometry(state, panel.frame_width, panel.frame_height).right_panel.w > 0;
+}
+
 fn routinesTabShown(state: *const runtime.AppState, geometry: Geometry) bool {
     return geometry.right_panel.w > 0.0 and state.companion_controller.full_tab == .routines;
 }
@@ -3935,6 +3959,7 @@ fn registerFullViewHits(state: *runtime.AppState, geometry: Geometry) void {
     if (geometry.right_panel.w <= 0.0) return;
     for (geometry.tabs, 0..) |rect, index| companion.addIndexedHit(rect, .full_tab, index);
     addMainStop(companion, geometry.tabs[@backingInt(companion.full_tab)], .full_tab, 0);
+    if (companion.full_tab == .needs_you and sharedOwner(state) != null) return;
     const layout = fullTabLayout(state, geometry);
     switch (companion.full_tab) {
         .needs_you, .routines => {
@@ -3983,7 +4008,9 @@ fn mainFocusStop(companion: *const controller) ?controller.SheetStop {
 pub fn handleMainViewKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEvent) bool {
     if (!state.isCompanionEnabled() or !event.down) return false;
     const companion = &state.companion_controller;
-    if (companion.menu != .none or companion.main_stop_count == 0) return false;
+    if (companion.menu != .none or needs_view.isOpen()) return false;
+    if (needs_view.tabFocused()) return needs_view.handleKeyDown(state, event);
+    if (companion.main_stop_count == 0) return false;
     if (event.mod.primary() or event.mod.alt) return false;
     const main_view = state.companionMainViewActive() or (companion.visibility == .sidecar_open and companion.expanded);
     if (!main_view) return false;
@@ -4001,6 +4028,7 @@ pub fn handleMainViewKeyDown(state: *runtime.AppState, event: *const palette.eve
     switch (event.key) {
         .tab => {
             const count = companion.main_stop_count;
+            if ((if (event.mod.shift) current == 0 else current + 1 == count) and needs_view.focusTab(state, event.mod.shift)) return true;
             const next = if (event.mod.shift) (current + count - 1) % count else (current + 1) % count;
             companion.main_focus = companion.main_stops[next];
             if (companion.full_tab == .rules and rules_panel.isControl(companion.main_stops[next].action)) {
@@ -4146,16 +4174,16 @@ fn cardButtons(state: *runtime.AppState, card: *const controller.NeedsCard, out:
         },
         .approval => blk: {
             if (card.turn_id.slice().len == 0) {
-                out[0] = "Open";
+                out[0] = "View details";
                 break :blk 1;
             }
             out[0] = "Approve";
             out[1] = "Deny";
-            out[2] = "Open";
+            out[2] = "View details";
             break :blk 3;
         },
         .blocked => blk: {
-            out[0] = "Open";
+            out[0] = "View details";
             out[1] = "Dismiss";
             break :blk 2;
         },
@@ -4165,7 +4193,7 @@ fn cardButtons(state: *runtime.AppState, card: *const controller.NeedsCard, out:
             break :blk 2;
         },
         .decision => blk: {
-            out[0] = "Open";
+            out[0] = "View details";
             out[1] = "Snooze";
             out[2] = "Dismiss";
             break :blk 3;
@@ -4551,6 +4579,10 @@ fn renderRightPanel(state: *runtime.AppState, geometry: Geometry) void {
         }
     }
     const body = geometry.tab_body;
+    if (companion.full_tab == .needs_you) if (sharedOwner(state)) |owner| {
+        needs_view.renderCompanionTab(state, body, owner);
+        return;
+    };
     const layout = fullTabLayout(state, geometry);
     const name = companion.identity.name.slice();
     switch (companion.full_tab) {

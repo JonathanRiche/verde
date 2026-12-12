@@ -691,7 +691,7 @@ fn renderApproval(state: *runtime.AppState, extra: Extra, extra_index: usize, re
     const actions = [_]struct { kind: companion_chat_bits.HitKind, label: []const u8 }{
         .{ .kind = .approve, .label = "Approve" },
         .{ .kind = .deny, .label = "Deny" },
-        .{ .kind = .open_chat, .label = "Open" },
+        .{ .kind = .open_chat, .label = "View details" },
     };
     var button_rects: [actions.len]palette.Rect = undefined;
     for (actions, 0..) |action, index| {
@@ -755,7 +755,7 @@ pub fn activate(state: *runtime.AppState, kind: companion_chat_bits.HitKind, ind
             composer_mentions.undoRemember(state, state.companion_roster.entries[companionIndex(state)].id.slice(), remembered.memory_id);
         },
         .approve, .deny, .open_chat => {
-            if (index >= cache.count or cache.extras[index].kind != .approval) return;
+            if (cache.revision != composer_mentions.extrasRevision() or index >= cache.count or cache.extras[index].kind != .approval) return;
             const action: composer_mentions.CardAction = switch (kind) {
                 .approve => .approve,
                 .deny => .deny,
@@ -1596,8 +1596,8 @@ test "old blocked crew cards stay on their historical turns across fresh prompts
         try testing.expect(extra.anchor < trailingStart(untimed_tail.len));
     }
     try testing.expectEqual(@as(f32, 0.0), blockHeight(out[0..count], trailingStart(untimed_tail.len), std.math.maxInt(usize)));
-    // Needs you still carries all 3 blocked cards for direct action.
-    try testing.expectEqual(@as(usize, 3), composer_mentions.cards().len);
+    // The crew stays in history without leaking any private blockers to Needs you.
+    try testing.expectEqual(@as(usize, 0), composer_mentions.cards().len);
 
     // After reload (fresh prompts + CodexRpcFailed have timestamps) AND a live
     // status update plus a genuine NEW crew chat opened during the fresh prompt:

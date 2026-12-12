@@ -29,15 +29,32 @@ pub const Answer = struct {
     other: ?String = null,
     text: ?String = null,
 };
+pub const Action = enum { snooze, dismiss, delegate };
+pub const Status = enum { open, resolved, snoozed, dismissed, delegated };
+
 pub const Card = struct {
     id: String,
     thread_id: String,
     workspace_id: String,
     turn_id: String,
     title: String,
-    status: enum { open, resolved },
+    status: Status,
+    ask: ?String = null,
+    why: ?String = null,
+    companion_id: ?String = null,
+    companion_name: ?String = null,
+    companion_thread_id: ?String = null,
+    context_message_id: ?String = null,
+    actions: []const String = &.{},
     questions: []const Question,
     answers: ?[]const Answer = null,
+
+    pub fn belongsTo(self: Card, id: String) bool {
+        return std.mem.eql(u8, self.companion_id orelse return false, id);
+    }
+    pub fn offers(self: Card, action: Action) bool {
+        return self.status == .open and includes(self.actions, @tagName(action));
+    }
 
     pub fn key(self: Card) u64 {
         return std.hash.Wyhash.hash(0, self.id);
@@ -166,6 +183,29 @@ pub const State = struct {
         };
     }
 
+    pub fn act(self: *State, path: String, c: Card, action: Action) void {
+        if (self.sending != null or !c.offers(action)) return;
+        self.incomplete = null;
+        self.failed = null;
+        const j = Job.create(path, c.thread_id) catch {
+            self.failed = c.key();
+            return;
+        };
+        j.key = c.key();
+        j.action = action;
+        j.payload = actionPayload(j.arena.allocator(), c.id, action) catch {
+            j.destroy();
+            self.failed = c.key();
+            return;
+        };
+        j.start() catch {
+            j.destroy();
+            self.failed = c.key();
+            return;
+        };
+        self.sending = j;
+    }
+
     fn startAnswer(self: *State, path: String, c: Card) !*Job {
         const j = try self.prepareAnswer(path, c);
         errdefer j.destroy();
@@ -208,6 +248,7 @@ pub const State = struct {
             if (j.success) {
                 if (self.snapshot) |old| old.release();
                 self.snapshot = j;
+                if (j.global.len > 0) self.next_ms = @min(self.next_ms, now + 5000);
                 var it = self.drafts.iterator();
                 while (it.next()) |e| if (self.find(e.key_ptr.*) == null) {
                     freeDrafts(state.allocator, e.value_ptr.*);
@@ -226,7 +267,9 @@ pub const State = struct {
         self.requested_thread = key;
         self.retry_ms = now + 500;
         self.revision = revision;
-        self.next_ms = now + 30000;
+        // Turn completion and unlinking can invalidate cards independently
+        // of companion changes. Recheck while the human inbox is nonempty.
+        self.next_ms = now + @as(u64, if (self.open().len > 0) 5000 else 30000);
         const j = Job.create(state.storage.pref_path, thread) catch return changed;
         j.start() catch {
             j.destroy();
@@ -236,6 +279,18 @@ pub const State = struct {
         return changed;
     }
 };
+
+fn expectedStatus(action: ?Action) Status {
+    return switch (action orelse return .resolved) {
+        .dismiss => .dismissed,
+        .snooze => .snoozed,
+        .delegate => .delegated,
+    };
+}
+
+fn actionPayload(a: Allocator, id: String, action: Action) !String {
+    return std.json.Stringify.valueAlloc(a, .{ .id = id, .answers = @as([]const Answer, &.{}), .action = @tagName(action) }, .{});
+}
 
 fn encode(a: Allocator, id: String, answers: []const Answer) !String {
     return std.json.Stringify.valueAlloc(a, .{ .id = id, .answers = answers }, .{ .emit_null_optional_fields = false });
@@ -247,6 +302,7 @@ const Job = struct {
     thread_id: String = "",
     key: ?u64 = null,
     payload: ?String = null,
+    action: ?Action = null,
     global: []const Card = &.{},
     history: []const Card = &.{},
     resolved: ?Card = null,
@@ -275,6 +331,10 @@ const Job = struct {
         for (self.history) |other| if (other.key() != c.key()) {
             try updated.append(a, other);
         };
+        if (c.status != .resolved) {
+            self.history = updated.items;
+            return;
+        }
         // The independent answer worker releases its arena after this call.
         const bytes = try std.json.Stringify.valueAlloc(a, c, .{});
         try updated.append(a, try std.json.parseFromSliceLeaky(Card, a, bytes, .{}));
@@ -305,13 +365,20 @@ const Job = struct {
         if (self.payload) |bytes| {
             const result = try self.call(Card, "chat.question.answer", bytes);
             self.resolved = result;
-            self.success = result.status == .resolved and result.key() == self.key;
+            self.success = result.status == expectedStatus(self.action) and result.key() == self.key;
             return;
         }
-        self.global = (try self.call(List, "chat.question.list", "{}")).items;
+        const items = (try self.call(List, "chat.question.list", "{}")).items;
+        var open: std.ArrayList(Card) = .empty;
+        for (items) |c| if (c.status == .open) {
+            try open.append(a, c);
+        };
+        self.global = open.items;
         if (self.thread_id.len != 0) {
             const params = try std.json.Stringify.valueAlloc(a, .{ .thread_id = self.thread_id }, .{});
-            self.history = (try self.call(List, "chat.question.list", params)).items;
+            // A stale focused thread must not keep already-answered cards
+            // in the global list.
+            if (self.call(List, "chat.question.list", params)) |list| self.history = list.items else |_| {}
         }
         self.success = true;
     }
@@ -365,4 +432,37 @@ test "desktop questions encode complete grouped answers by stable IDs" {
     try t.expectEqualStrings(
         \\{"id":"card","answers":[{"id":"go","selected":["yes"]},{"id":"color","selected":["r","b"],"other":"Green"},{"id":"name","selected":[],"text":"Brook"}]}
     , job.payload.?);
+}
+
+test "desktop questions action replies retire the card without fabricating an answer" {
+    const t = std.testing;
+    const a = t.allocator;
+    const parsed = try std.json.parseFromSlice(Card, a,
+        \\{"id":"dec","thread_id":"home","workspace_id":"ws","turn_id":"t","title":"Review the plan","ask":"Which day?","why":"We need to schedule delivery.","companion_id":"cmp","companion_name":"Mia","companion_thread_id":"home","context_message_id":"m","actions":["delegate","snooze","dismiss"],"questions":[{"id":"answer","kind":"text","question":"Which day?"}],"status":"open"}
+    , .{});
+    defer parsed.deinit();
+    const card = parsed.value;
+    try t.expect(card.belongsTo("cmp"));
+    try t.expect(!card.belongsTo("other"));
+    for ([_]Action{ .snooze, .dismiss, .delegate }, [_]Status{ .snoozed, .dismissed, .delegated }) |action, status| {
+        try t.expect(card.offers(action));
+        try t.expectEqual(status, expectedStatus(action));
+        const bytes = try actionPayload(a, card.id, action);
+        defer a.free(bytes);
+        const request = try std.json.parseFromSlice(struct { id: String, answers: []const Answer, action: Action }, a, bytes, .{});
+        defer request.deinit();
+        try t.expectEqual(action, request.value.action);
+        try t.expectEqualStrings("dec", request.value.id);
+        try t.expectEqual(@as(usize, 0), request.value.answers.len);
+        var state = State{};
+        defer state.deinit(a);
+        try state.installTestCards("home", &.{card});
+        state.snapshot.?.history = &.{card};
+        var reply = card;
+        reply.status = status;
+        try state.snapshot.?.resolve(reply);
+        try t.expectEqual(@as(usize, 0), state.open().len);
+        try t.expectEqual(@as(usize, 0), state.history("home").len);
+        try t.expect(!reply.offers(action));
+    }
 }

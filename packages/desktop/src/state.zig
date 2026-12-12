@@ -14160,6 +14160,7 @@ pub const AppState = struct {
                     if (item != .object or panel.card_count == panel.cards.len) continue;
                     const object = item.object;
                     var card: companion_controller.NeedsCard = .{ .kind = std.meta.stringToEnum(companion_controller.CardKind, jsonString(object, "kind")) orelse .other };
+                    if (card.kind == .blocked or (card.kind == .decision and daemon_features.current().questions)) continue;
                     card.id.set(jsonString(object, "id"));
                     card.companion_id.set(jsonString(object, "companion_id"));
                     card.title.set(jsonString(object, "title"));
@@ -14291,7 +14292,7 @@ pub const AppState = struct {
                 _ = self.companion_sync.enqueue(.turn_approve, .{ .turn_id = card.turn_id.slice(), .call_id = card.call_id.slice(), .decision = if (choice == 0) "approve" else "deny" });
                 self.companion_sync.requestRead(.needs_you, companion_id);
             } else self.openCompanionCardChat(card),
-            .blocked => self.openCompanionCardChat(card),
+            .blocked => {},
             .other => {},
         }
         self.companion_sync.pump(self.storage.pref_path, self.companion_roster.loaded, unixTimestampMs());
@@ -14299,30 +14300,10 @@ pub const AppState = struct {
     }
 
     fn openCompanionCardChat(self: *AppState, card: companion_controller.NeedsCard) void {
-        const panel = &self.companion_controller;
-        switch (card.kind) {
-            .approval, .blocked, .decision => {
-                if (card.ref.slice().len > 0 and card.ref2.slice().len > 0) {
-                    if (self.projectThreadIndexByLocalId(card.ref.slice(), card.ref2.slice())) |resolved| {
-                        self.selectThreadForProject(resolved.project_index, resolved.thread_index);
-                        panel.collapse();
-                        self.blurCompanionComposer();
-                        self.markDirty();
-                        return;
-                    }
-                }
-                if (card.kind == .decision) {
-                    // Companion-originated decision: stay in the companion chat and focus composer.
-                    _ = self.companion_composer.handleInput(self.allocator, .{ .focus = true }) catch {};
-                    self.markDirty();
-                    return;
-                }
-                panel.ui_error = "That chat is no longer available.";
-                return self.markDirty();
-            },
-            else => {},
+        if (self.companion_roster.indexForId(card.companion_id.slice())) |idx| {
+            if (!self.companion_roster.entries[idx].is_remote and self.openCompanionMainView(idx)) return;
         }
-        self.markDirty();
+        self.setSidebarNotice("That companion is no longer available.");
     }
 
     fn noteCompanionFailure(self: *AppState, mutation: companion_sync_mod.Mutation, message: []const u8) void {
@@ -15084,7 +15065,7 @@ pub const AppState = struct {
                     if (!row.workspace_id.set(child_workspace) or !row.thread_id.set(entry.local_thread_id)) continue;
                     row.title.set(if (entry.title.len > 0) entry.title else "Untitled chat");
                     row.provider.set(entry.provider);
-                    row.detail.set(firstLine(entry.summary));
+                    if (row.attention != .blocked) row.detail.set(firstLine(entry.summary));
                     // Links have no finished-at time; the last update stands in.
                     row.updated_at_ms = entry.updated_at_ms;
                     rows[count] = row;

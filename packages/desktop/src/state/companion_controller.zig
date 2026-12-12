@@ -1843,7 +1843,7 @@ pub fn refreshPosture(self: *Self) void {
     var crew_needs_you = false;
     for (self.crew[0..self.crew_count]) |row| switch (row.attention) {
         .running => crew_running = true,
-        .approval, .blocked => crew_needs_you = true,
+        .approval => crew_needs_you = true,
         else => {},
     };
     self.run_phase = if (self.presentation.working or crew_running) .working else .idle;
@@ -1925,11 +1925,11 @@ pub fn setCrew(self: *Self, next: []const ChatRow) void {
     self.refreshPosture();
 }
 
-/// Approval, input, or a failure: rows the crew list surfaces first.
+/// Only a protected approval interrupts the user. Other crew status stays in Crew.
 pub fn crewRowNeedsYou(row: *const ChatRow) bool {
     return switch (row.attention) {
-        .approval, .blocked, .failed => true,
-        .running, .done, .idle => false,
+        .approval => true,
+        .blocked, .failed, .running, .done, .idle => false,
     };
 }
 
@@ -1983,7 +1983,8 @@ pub fn crewRowTidied(self: *const Self, row: *const ChatRow, now_ms: i64) bool {
 pub fn crewSummary(self: *const Self) CrewSummary {
     var summary: CrewSummary = .{ .total = self.crew_count };
     for (self.crew[0..self.crew_count]) |*row| switch (row.attention) {
-        .approval, .blocked, .failed => summary.needs_you += 1,
+        .approval => summary.needs_you += 1,
+        .blocked, .failed => summary.idle += 1,
         .running => summary.running += 1,
         .done => summary.done += 1,
         .idle => summary.idle += 1,
@@ -2517,19 +2518,19 @@ test "crew list starts collapsed, opens on a new need, and a manual collapse sti
     companion.setCrew(&rows);
     companion.setCrew(&rows);
     try std.testing.expect(!companion.crew_list_open);
-    // A different row failing is a new need and re-opens it.
+    // A failure or blocker stays private and does not open the crew list.
     rows[1].attention = .failed;
     companion.setCrew(&rows);
-    try std.testing.expect(companion.crew_list_open);
-    // Clearing the needs and raising one again counts as new too.
-    companion.toggleCrewList();
+    try std.testing.expect(!companion.crew_list_open);
     rows[0].attention = .running;
     rows[1].attention = .done;
     companion.setCrew(&rows);
     try std.testing.expect(!companion.crew_list_open);
     rows[0].attention = .blocked;
     companion.setCrew(&rows);
-    try std.testing.expect(companion.crew_list_open);
+    try std.testing.expect(!companion.crew_list_open);
+    try std.testing.expect(!companion.needs_approval);
+    try std.testing.expectEqual(@as(usize, 0), companion.crewSummary().needs_you);
 }
 
 test "crew open list leads with running and needs-you rows and folds done rows" {

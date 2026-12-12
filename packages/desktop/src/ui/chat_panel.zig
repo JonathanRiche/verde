@@ -2446,10 +2446,9 @@ fn renderLinkedChatRow(
     var age_buf: [16]u8 = undefined;
     const age = linkedChatAgeLabel(&age_buf, entry.updated_at_ms);
     var meta_buf: [512]u8 = undefined;
-    // Children append their last result (or blocker) so the drawer doubles
-    // as an orchestration overview: task (title), state, and latest outcome.
+    // Crew blockers are private to their owning companion.
     var summary_buf: [320]u8 = undefined;
-    const summary = linkedChatSummarySnippet(&summary_buf, entry.summary);
+    const summary = if (entry.status == .blocked) "" else linkedChatSummarySnippet(&summary_buf, entry.summary);
     const meta_raw = if (entry.is_parent)
         (if (std.meta.stringToEnum(app_state.Provider, entry.provider)) |provider| runtime.providerLabel(provider) else entry.provider)
     else if (age.len > 0 and summary.len > 0)
@@ -8049,6 +8048,8 @@ fn childNotificationDefaultExpanded(status: linked_chats.Status) bool {
 }
 
 fn childNotificationView(state: ?*app_state.AppState, key: ?u64, notification: ChildNotification) ChildNotificationView {
+    // Older transcripts can still contain unreviewed worker requests.
+    if (notification.status == .blocked) return .{ .text = "", .expanded = false, .default_expanded = false };
     const trimmed = std.mem.trim(u8, notification.body, "\n\r\t ");
     const default_expanded = childNotificationDefaultExpanded(notification.status);
     const stored = if (state) |app| (if (key) |card_key| app.isCardExpandedDefault(card_key, default_expanded) else default_expanded) else default_expanded;

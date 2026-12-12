@@ -1060,11 +1060,15 @@ test "real addressed control seams roll back missing daemon prerequisites" {
     try std.testing.expect(thread.send_state.control_error_message != null);
     fake.reject_approval = false;
     fake.approval_mutation = .replace;
+    const reviewed = approvalKeyLocked(&thread).?;
     try std.testing.expect(!resolveThreadPendingApproval(&fake, &thread, .approve));
     try std.testing.expectEqualStrings("new-call", thread.send_state.pending_approval.?.call_id);
     try std.testing.expect(thread.send_state.approval_decision == null);
     try std.testing.expect(thread.send_state.control_error_message != null);
     fake.approval_mutation = .clear;
+    // A stale Needs you control must not dispatch to the replacement call.
+    try std.testing.expect(!resolveReviewedApproval(&fake, &thread, .approve, reviewed));
+    try std.testing.expectEqualStrings("new-call", thread.send_state.pending_approval.?.call_id);
     try std.testing.expect(!resolveThreadPendingApproval(&fake, &thread, .approve));
     try std.testing.expect(thread.send_state.pending_approval == null);
     try std.testing.expect(thread.send_state.control_error_message != null);
@@ -9708,8 +9712,31 @@ fn liveProjectIndexForThread(self: anytype, target: *const ChatThread) ?usize {
 }
 
 fn resolveThreadPendingApproval(self: anytype, thread: *ChatThread, decision: provider_types.ApprovalDecision) bool {
+    return resolveReviewedApproval(self, thread, decision, null);
+}
+
+/// Bind a Needs you button to the exact request the user reviewed. An
+/// approval can be replaced while the pointer or keyboard is still down.
+pub fn approvalKeyLocked(thread: *const ChatThread) ?u64 {
+    const send = thread.send_state;
+    const approval = send.pending_approval orelse return null;
+    if (send.status != .pending or send.approval_decision != null) return null;
+    var hash = std.hash.Wyhash.init(@bitCast(send.started_at_ms));
+    hash.update(thread.local_thread_id);
+    hash.update(send.daemon_turn_id orelse "");
+    hash.update(approval.call_id);
+    hash.update(approval.title);
+    hash.update(approval.body);
+    return hash.final();
+}
+
+pub fn resolveReviewedApproval(self: anytype, thread: *ChatThread, decision: provider_types.ApprovalDecision, expected: ?u64) bool {
     const send_state = thread.send_state;
     send_state.mutex.lock();
+    if (expected != null and approvalKeyLocked(thread) != expected) {
+        send_state.mutex.unlock();
+        return false;
+    }
     const remote_runtime = send_state.daemon_owned and threadUsesRemoteRuntime(thread);
     const addressed_started_at_ms = send_state.started_at_ms;
     const daemon_turn_id = if (send_state.daemon_owned and send_state.daemon_turn_id != null)
