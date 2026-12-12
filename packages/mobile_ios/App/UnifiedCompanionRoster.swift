@@ -14,7 +14,7 @@ private let revokedCompanionErrorCodes: Set<String> = [
     "repair_required", "runtime_changed", "access_revoked", "permission_denied", "unauthorized",
 ]
 
-struct CompanionIdentity: Hashable, Sendable {
+struct CompanionIdentity: Hashable, Sendable, Codable {
     let hostID: String
     let companionID: String
 }

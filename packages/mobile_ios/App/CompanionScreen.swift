@@ -460,6 +460,8 @@ private struct CompanionHeader: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.sidebarToggle) private var sidebarToggle
     @Environment(\.companionNavBarHidden) private var navBarHidden
+    @Environment(\.companionEntry) private var shortcuts
+    @Environment(\.adaptive) private var adaptive
 
     /// Give the status its own line at accessibility sizes, before it can truncate beside controls.
     private var nameLayout: AnyLayout {
@@ -527,7 +529,10 @@ private struct CompanionHeader: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if model.schedules.supported {
+            if !adaptive.slotVisible, !live.active, let shortcuts, let favorite = shortcuts.favorite,
+               favorite.hostID != browse.hostID || favorite.row.id != entry.id {
+                CompanionShortcutButton(entry: shortcuts, target: favorite)
+            } else if model.schedules.supported {
                 let scheduledCount = model.schedules.enabledCount
                 Button(action: showScheduled) {
                     HStack(spacing: 2) {

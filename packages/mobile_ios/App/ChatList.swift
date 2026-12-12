@@ -515,12 +515,15 @@ struct ChatListView: View {
                 .hoverEffect()
                 .accessibilityLabel(searching ? "Close search" : "Search chats")
                 .accessibilityIdentifier("chat-list-search")
-                companionButton
+                if companionEntry?.showsDock(in: adaptive) != true { companionButton }
                 moreMenu(slices: slices, paired: paired, current: current, multi: multi)
             }
             HStack(spacing: 6) {
                 workspaceMenu(slices: slices, current: current, multi: multi)
                 Spacer(minLength: 4)
+            }
+            if let companionEntry, companionEntry.showsDock(in: adaptive) {
+                CompanionDock(entry: companionEntry)
             }
         }
         .padding(.leading, chatListInset).padding(.trailing, chatListInset - iconButtonSlack)
@@ -651,6 +654,9 @@ struct ChatListView: View {
 
     private func moreMenu(slices: [DeviceSlice], paired: [String], current: ChatListFilter, multi: Bool) -> some View {
         Menu {
+            if let companionEntry {
+                Button(action: companionEntry.openRoster) { Label("Companions", systemImage: "person.2") }
+            }
             Button { chooseDevice(.history, current: current, slices: slices) } label: { Label("All chats", systemImage: "clock") }
             Button { chooseDevice(.newTerminal, current: current, slices: slices) } label: { Label("New terminal", systemImage: "terminal") }
             if !multi {

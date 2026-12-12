@@ -424,6 +424,7 @@ struct ThreadActions: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.adaptive) private var adaptive
     @Environment(\.openNewChat) private var openNewChat
+    @Environment(\.companionEntry) private var companionEntry
     var body: some View {
         let writable = !manage.busy && canWrite(manage.browse.state.host)
         Menu {
@@ -431,12 +432,15 @@ struct ThreadActions: View {
                 Button(action: openNewChat) { Label("New chat", systemImage: "square.and.pencil") }
                 Divider()
             }
+            if let companionEntry {
+                Button(action: companionEntry.openRoster) { Label("Companions", systemImage: "person.2") }
+            }
             if let git, !adaptive.inlineGit { Section { GitMenuItems(model: git) }.disabled(git.busy) }
             Button("Rename chat") { name = title; rename = true }.disabled(!writable)
             Button("Sync chat") { Task { await manage.thread("sync", workspace: workspace, thread: thread) } }.disabled(!writable)
             Button("Close chat", role: .destructive) { close = true }.disabled(!writable)
         } label: { Image(systemName: "ellipsis").frame(width: 44, height: 44) }
-        .accessibilityLabel("Chat actions").disabled(!writable && openNewChat == nil)
+        .accessibilityLabel("Chat actions").disabled(!writable && openNewChat == nil && companionEntry == nil)
         .alert("Rename chat", isPresented: $rename) {
             TextField("Title", text: $name)
             Button("Cancel", role: .cancel) {}

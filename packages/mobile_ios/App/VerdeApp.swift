@@ -81,6 +81,7 @@ struct RootView: View {
     @AppStorage("chatList.device") private var filterDevice = ""
     @AppStorage("chatList.workspaceHost") private var filterWorkspaceHost = ""
     @AppStorage("chatList.workspaceID") private var filterWorkspaceID = ""
+    @AppStorage(CompanionShortcuts.key) private var shortcutData = Data()
     @State private var listQuery = ""
     @State private var listSearching = false
     /// The width the shell has; drives the layout from outside its geometry reader too.
@@ -338,7 +339,26 @@ struct RootView: View {
         guard companion.available || roster.anySupported || !roster.entries.isEmpty || display.selected != nil else { return nil }
         return CompanionHeaderEntry(model: companion, voice: companionVoice, live: live,
                                     open: { openSidebarCompanion() }, settings: { companionSettings = true },
-                                    roster: roster, sidebarDisplay: display)
+                                    roster: roster, sidebarDisplay: display, shortcuts: .read(shortcutData),
+                                    openShortcut: openShortcut, openRoster: openRoster)
+    }
+
+    private func openRoster() {
+        guard let anchor = hosts.active ?? hosts.rows.first?.saved.id else { return }
+        companionSurface.flushActiveDraft()
+        navigation.openCompanionsList(host: anchor)
+    }
+
+    private func openShortcut(_ id: CompanionIdentity) {
+        // Re-resolve at tap time. An offline favorite can never fall through to another host.
+        guard let target = unifiedRoster.find(hostID: id.hostID, companionID: id.companionID),
+              target.available else {
+            hosts.retry(id.hostID)
+            openRoster()
+            return
+        }
+        companionSurface.panel = nil
+        openCompanionDirect(hostID: target.hostID, companionID: target.row.id, fromList: true)
     }
 
     /// Sidebar companion entry rule:
@@ -353,8 +373,7 @@ struct RootView: View {
         case .directOpen(let hostID, let companionID):
             openCompanionDirect(hostID: hostID, companionID: companionID)
         case .openList:
-            guard let anchor = hosts.active ?? hosts.rows.first?.saved.id else { return }
-            navigation.openCompanionsList(host: anchor)
+            openRoster()
         case .openEmptyOrCreate:
             companionCreateInitialHost = hosts.active ?? hosts.rows.first?.saved.id
             companionCreating = true

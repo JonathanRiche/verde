@@ -18,6 +18,9 @@ struct CompanionHeaderEntry {
     let settings: () -> Void
     var roster: UnifiedCompanionRoster = .empty
     var sidebarDisplay: SidebarCompanionDisplay? = nil
+    var shortcuts = CompanionShortcuts()
+    var openShortcut: (CompanionIdentity) -> Void = { _ in }
+    var openRoster: () -> Void = {}
 }
 
 private struct CompanionEntryKey: EnvironmentKey { static let defaultValue: CompanionHeaderEntry? = nil }
@@ -46,9 +49,7 @@ struct RootCompanionToolbar: ViewModifier {
     func body(content: Content) -> some View { content }
 }
 
-/// The companion's one entry (mobile navigation v2): the avatar in the chat list's header. Under
-/// 700 points the list is hidden behind pushed screens, so their bars carry the same avatar; from
-/// 700 the list column is always beside them and their bars leave it out.
+/// The list owns the shortcut while visible. Otherwise the chat header takes over.
 struct CompanionHeaderButton: View {
     /// The chat on screen; the avatar stays off the companion's own conversation.
     var workspace: String? = nil
@@ -59,8 +60,17 @@ struct CompanionHeaderButton: View {
     @Environment(\.adaptive) private var adaptive
 
     var body: some View {
-        if let entry, inList || !adaptive.tier.docked, let active = displayFace(entry), !ownChat(entry.model) {
-            CompanionHeaderFace(entry: entry, active: active)
+        if let entry, inList || !adaptive.slotVisible {
+            if let favorite = entry.favorite, !entry.live.active {
+                CompanionShortcutButton(entry: entry, target: favorite)
+            } else if entry.shortcuts.favorite != nil && !entry.live.active {
+                Button(action: entry.openRoster) {
+                    Image(systemName: "star.slash").frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .accessibilityLabel("Favorite unavailable. Show companions")
+            } else if let active = displayFace(entry), !ownChat(entry.model) {
+                CompanionHeaderFace(entry: entry, active: active)
+            }
         }
     }
 

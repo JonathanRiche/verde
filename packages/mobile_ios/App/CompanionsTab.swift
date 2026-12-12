@@ -329,6 +329,9 @@ struct UnifiedCompanionsListScreen: View {
                 .padding(.leading, sidebarToggle != nil ? 4 : 16).padding(.trailing, 8).padding(.vertical, 4)
             }
             List {
+                if !roster.entries.isEmpty {
+                    CompanionQuickAccess(roster: roster)
+                }
                 if roster.entries.isEmpty && roster.anyLoading {
                     HStack { Spacer(); ProgressView("Loading companions…"); Spacer() }.padding(.vertical, 24)
                         .listRowBackground(VerdeTheme.background)
