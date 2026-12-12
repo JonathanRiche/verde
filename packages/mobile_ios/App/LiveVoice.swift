@@ -125,6 +125,14 @@ final class LiveVoice {
         })
     }
 
+    #if targetEnvironment(simulator)
+    /// Render the connected controls in simulator tests without a provider or audio session.
+    func simulateMutedCall() {
+        phase = .live
+        setMuted(true)
+    }
+    #endif
+
     // MARK: Lifecycle
 
     /// S46: Connecting shows in the same transaction as the tap, and a stale dictation notice

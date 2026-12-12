@@ -34,19 +34,61 @@ enum LiveBarBase: Sendable {
     case companionScreen
 }
 
-/// The call window and the main window share the same scene coordinates.
-struct LiveTranscriptFrame: PreferenceKey {
-    static let defaultValue: CGRect? = nil
-    static func reduce(value: inout CGRect?, nextValue: () -> CGRect?) {
-        if let frame = nextValue() { value = frame }
+/// Measure after UIKit attaches and places the hosting view. SwiftUI's global origin can
+/// still be relative to the centre of a detached hosting view during the first layout.
+struct LiveWindowFrame: UIViewRepresentable {
+    let report: (CGRect) -> Void
+
+    func makeUIView(context: Context) -> Marker { Marker() }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: Marker, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions(by: .zero)
+    }
+
+    func updateUIView(_ view: Marker, context: Context) {
+        view.report = report
+        view.measureAfterLayout()
+    }
+
+    final class Marker: UIView {
+        var report: ((CGRect) -> Void)?
+        private var scheduled = false
+
+        override func didMoveToWindow() { super.didMoveToWindow(); measureAfterLayout() }
+        override func layoutSubviews() { super.layoutSubviews(); measureAfterLayout() }
+        override var center: CGPoint {
+            didSet { if center != oldValue { measureAfterLayout() } }
+        }
+
+        func measureAfterLayout() {
+            guard !scheduled, window != nil else { return }
+            scheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                scheduled = false
+                guard let window = self.window else { return }
+                report?(convert(bounds, to: window))
+            }
+        }
+    }
+}
+
+private struct LiveTranscriptAnchor: View {
+    @Environment(LivePillState.self) private var pill: LivePillState?
+
+    var body: some View {
+        if let pill {
+            LiveWindowFrame { frame in
+                if pill.transcriptFrame != frame { pill.transcriptFrame = frame }
+            }
+            .allowsHitTesting(false)
+        }
     }
 }
 
 extension View {
     func liveTranscriptAnchor() -> some View {
-        background(GeometryReader { proxy in
-            Color.clear.preference(key: LiveTranscriptFrame.self, value: proxy.frame(in: .global))
-        })
+        background(LiveTranscriptAnchor())
     }
 }
 
@@ -59,25 +101,20 @@ struct LiveCallBarContent: View {
     /// The bar's frame in its window, for touch routing only.
     let onFrame: (CGRect) -> Void
 
-    private enum Space: Hashable { case window }
-
     var body: some View {
         // Read the anchor in the observed body, including when it arrives after the call starts.
         let pane = live.active ? pill.transcriptFrame : nil
         Group {
             if let pane {
-                // The transcript already excludes the safe area and composer. Use its window
-                // coordinates directly: a newly attached hosting view can have a transient global origin.
-                GeometryReader { _ in
-                    if !pane.isNull && pane.height >= 60 {
-                        bar(in: pane)
-                            .frame(width: pane.width, height: pane.height, alignment: .top)
-                            .clipped()
-                            .position(x: pane.midX, y: pane.midY)
-                    }
+                // Keep the origin fixed at the window's top corner even on the first layout.
+                if !pane.isNull && pane.height >= 60 {
+                    bar(in: pane)
+                        .frame(width: pane.width, height: pane.height, alignment: .top)
+                        .clipped()
+                        .offset(x: pane.minX, y: pane.minY)
+                        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
+                        .ignoresSafeArea()
                 }
-                .coordinateSpace(name: Space.window)
-                .ignoresSafeArea()
             } else {
                 bar(in: nil)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -113,12 +150,9 @@ struct LiveCallBarContent: View {
             }
         }
         .padding(.top, 4)
-        .background(GeometryReader { proxy in
-            let frame = pane == nil ? proxy.frame(in: .global) : proxy.frame(in: .named(Space.window))
-            Color.clear.onChange(of: frame, initial: true) { _, rect in
-                onFrame(pane.map { rect.intersection($0) } ?? rect)
-            }
-        })
+        .background(LiveWindowFrame { rect in
+            onFrame(pane.map { rect.intersection($0) } ?? rect)
+        }.allowsHitTesting(false))
     }
 }
 
@@ -262,7 +296,7 @@ struct LiveCallBar: UIViewRepresentable {
         var covered = true
         var prepare: ((LiveBarTarget) -> LiveBarBase)?
         var present: ((LiveBarTarget, LiveBarBase) -> Void)?
-        private var bar: LiveCallBarWindow?
+        private(set) var bar: LiveCallBarWindow?
         private var controller: UIHostingController<LiveCallBarContent>?
         private var settle: Task<Void, Never>?
 
@@ -275,13 +309,14 @@ struct LiveCallBar: UIViewRepresentable {
                     controller.rootView = content
                 } else {
                     let overlay = LiveCallBarWindow(windowScene: scene)
-                    overlay.frame = host.frame
+                    overlay.frame = scene.coordinateSpace.bounds
                     // Above the app window and everything it presents; the lock shield is higher.
                     overlay.windowLevel = .normal + 1
                     overlay.backgroundColor = .clear
                     overlay.accessibilityViewIsModal = false
                     let controller = UIHostingController(rootView: content)
                     overlay.rootViewController = controller
+                    controller.view.frame = overlay.bounds
                     controller.view.backgroundColor = .clear
                     bar = overlay
                     self.controller = controller

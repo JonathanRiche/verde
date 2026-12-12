@@ -382,7 +382,7 @@ struct CompanionSheet: View {
                 LiveVoiceFullView(live: live, name: active.name) { pill.expanded = false }
             } else {
                 conversationArea(active)
-                    .onPreferenceChange(LiveTranscriptFrame.self) { pill.transcriptFrame = $0 }
+                    .environment(pill)
                     .onDisappear { pill.transcriptFrame = nil }
             }
         }

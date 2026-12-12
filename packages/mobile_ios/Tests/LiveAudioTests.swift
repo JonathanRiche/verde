@@ -1,4 +1,5 @@
 import AVFoundation
+import SwiftUI
 import UIKit
 import XCTest
 @testable import VerdeApp
@@ -364,6 +365,80 @@ final class LiveAudioTeardownTests: XCTestCase {
         }
         await harness.close()
     }
+
+    #if targetEnvironment(simulator)
+    func testRenderedMutedPillStaysInWindowAcrossStartsAndCaptionToggles() async throws {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
+            throw XCTSkip("No window scene in the test host.")
+        }
+        let harness = ChatHarness()
+        try await harness.launch()
+        let companion = CompanionModel(browse: harness.browse)
+        let live = LiveVoice(companion: companion, speech: CompanionVoice())
+        let pill = LivePillState()
+        let window = UIWindow(windowScene: scene)
+        let root = UIHostingController(rootView: VStack(spacing: 0) {
+            Text("Juniper").frame(height: 104)
+            Color.clear.liveTranscriptAnchor()
+            Text("Composer").frame(height: 64)
+        }.environment(pill))
+        window.rootViewController = root
+        window.makeKeyAndVisible()
+        let anchor = LiveCallBar.Anchor()
+        root.view.addSubview(anchor)
+        defer {
+            anchor.tearDown()
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        anchor.covered = false
+        anchor.content = LiveCallBarContent(live: live, companion: companion, pill: pill, open: { _ in },
+                                            onFrame: { [weak anchor] frame in anchor?.barMoved(frame) })
+
+        // Read UIKit's actual descendant bounds, independently of the touch rectangle or SwiftUI preferences.
+        func marker(in view: UIView) -> UIView? {
+            if view is LiveWindowFrame.Marker { return view }
+            for child in view.subviews {
+                if let found = marker(in: child) { return found }
+            }
+            return nil
+        }
+
+        try await waitUntil("transcript attached") { pill.transcriptFrame?.isEmpty == false }
+        let pane = try XCTUnwrap(pill.transcriptFrame)
+        XCTAssertEqual(pane.minY, window.safeAreaInsets.top + 104, accuracy: 1)
+        for start in 0..<4 {
+            pill.captionsShown = start.isMultiple(of: 2)
+            live.simulateMutedCall()
+            anchor.call = true
+            anchor.refresh()
+            let overlay = try XCTUnwrap(anchor.bar)
+            for step in 0..<3 {
+                if step > 0 { pill.captionsShown.toggle() }
+                let captions = pill.captionsShown
+                try await waitUntil("start \(start), captions \(captions)") {
+                    !overlay.touchRect.isEmpty && (overlay.touchRect.height > 80) == captions
+                }
+                overlay.layoutIfNeeded()
+                let view = try XCTUnwrap(marker(in: overlay))
+                let frame = view.convert(view.bounds, to: overlay)
+                XCTAssertEqual(frame.minY, pane.minY, accuracy: 1)
+                XCTAssertEqual(frame.midX, pane.midX, accuracy: 1)
+                XCTAssertEqual(frame.width, min(444, pane.width), accuracy: 1)
+                XCTAssertEqual(frame.height > 80, captions)
+                XCTAssertGreaterThanOrEqual(frame.height, 56)
+                XCTAssertLessThanOrEqual(frame.maxY, pane.maxY)
+                XCTAssertTrue(overlay.bounds.insetBy(dx: -1, dy: -1).contains(frame))
+                XCTAssertTrue(window.isKeyWindow)
+            }
+            live.end()
+            anchor.call = false
+            anchor.refresh()
+            XCTAssertTrue(overlay.isHidden)
+        }
+        await harness.close()
+    }
+    #endif
 
     func testPhoneAndTabletContentKeepsItsGeometryThroughCallAndCaptionChanges() async throws {
         guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
