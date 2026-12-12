@@ -9,6 +9,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -167,6 +168,45 @@ class AllDevicesTest {
         assertFalse(exists(hasTestTag("bottom-tab-Home")))
     }
 
+    @Test fun oneReviewStaysAboveDoneAndTheSheetSwitchesThePreview() {
+        val state = DevicesState(listOf(device("lightning", "Lightning", LIGHTNING_DATA),
+            device("sls", "SLS", SLS_DATA)), loaded = true)
+        val activity = mergedSections(state, ListFilter(), emptySet())
+        val reviews = ChatReviews(RuntimeEnvironment.getApplication())
+        reviews.observe(activity.recent.map { it.copy(state = ChatState.Unread) }, setOf("lightning", "sls"))
+        var opened: ListRow? = null
+        compose.setContent {
+            VerdeTheme {
+                ChatListScreen(state, ListFilter(), {}, androidx.compose.foundation.lazy.rememberLazyListState(),
+                    "", {}, false, {}, ChatListActions({ opened = it }, {}, {}, { _, _ -> }, { _, _ -> }, { _, _ -> },
+                        {}, {}, {}, {}, {}, null), reviews = reviews, activity = activity)
+            }
+        }
+        val oldest = row("sls", "s2")
+        val other = row("lightning", "l2")
+        compose.onNode(other).assertDoesNotExist()
+        compose.onNode(oldest).performClick()
+        assertEquals("s2", opened?.threadId)
+        assertTrue(compose.onNode(oldest).fetchSemanticsNode().boundsInRoot.bottom <=
+            compose.onNodeWithTag("done-toggle").fetchSemanticsNode().boundsInRoot.top)
+        compose.onNodeWithTag("review-count").performClick()
+        // The bottom sheet owns a separate window. Activate the displayed row in that window.
+        compose.onNode(other).assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick) { it() }
+        assertEquals("l2", opened?.threadId)
+        compose.onNode(oldest).assertDoesNotExist()
+        compose.onNodeWithTag("review-check-lightning/$WS_VERDE/l2").performClick()
+        compose.onNode(oldest).assertExists()
+        compose.onNode(other).assertDoesNotExist()
+        compose.onNodeWithText("Undo").performClick()
+        compose.onNode(other).assertExists()
+        compose.onNodeWithTag("done-toggle").performClick()
+        compose.onNode(oldest).assertDoesNotExist()
+        compose.onNode(other).assertExists()
+        compose.onNodeWithTag("review-check-lightning/$WS_VERDE/l2").performClick()
+        compose.onNode(oldest).assertExists()
+        compose.onNode(other).assertExists()
+    }
+
     @Test fun oneDeviceHidesTheDeviceChip() {
         launch(listOf(LIGHTNING))
         await { exists(row("lightning", "l1")) }
@@ -254,10 +294,12 @@ class AllDevicesTest {
             back = LocalOnBackPressedDispatcherOwner.current!!.onBackPressedDispatcher
             Box(Modifier.requiredWidth(width.dp)) { VerdeApp(hosts, browse, UiClock(now = { NOW }, ticking = false), cache = cache) }
         }
-        await { exists(row("sls", "s2")) }
+        await { exists(hasTestTag("done-toggle")) }
+        assertFalse(exists(row("sls", "s2")))
         compose.onNodeWithTag(WORKSPACE_CHIP).performClick()
         compose.onNodeWithTag("ws-option-sls-$WS_RICHE").performClick()
         await { !exists(row("lightning", "l1")) }
+        compose.onNodeWithTag("done-toggle").performClick()
         compose.onNode(hasTestTag(rowTag("sls", WS_RICHE, "s2"))).performClick()
         await { cores.getValue("sls").focused.contains("s2") }
         compose.onNodeWithContentDescription("Back").assertExists()

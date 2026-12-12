@@ -102,6 +102,7 @@ class RunningThreadOpenBenchmarkTest {
         launch()
         val mirage = cores["mirage"]!!
 
+        compose.onNodeWithTag("done-toggle").performClick()
         // Open a Lightning thread first so the Fold split pane is actively showing Lightning
         // while the sidebar stays on All devices / All workspaces.
         compose.onNode(listRow("lightning", "ws_lightning", LIGHTNING_THREAD), useUnmergedTree = true).performClick()

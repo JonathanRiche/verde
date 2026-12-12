@@ -117,6 +117,11 @@ class MultiHostSwitchTest {
         node.config.getOrNull(SemanticsProperties.TestTag)?.startsWith("list-row-$host/") == true
     }
     private fun listRow(host: String, title: String) = rowsOn(host) and hasContentDescription(title, substring = true)
+    private fun expandDone() {
+        await { exists(hasTestTag("done-toggle")) }
+        compose.onNodeWithTag("done-toggle").performClick()
+    }
+
     private fun count(matcher: SemanticsMatcher) = compose.onAllNodes(matcher, useUnmergedTree = true).fetchSemanticsNodes().size
     private fun exists(matcher: SemanticsMatcher) = count(matcher) > 0
 
@@ -242,6 +247,7 @@ class MultiHostSwitchTest {
         // Cached SLS chat appears before live v2 finishes, and Home Recent isn't wiped by empty AttentionView.
         await { browse.state.value.hostId == "sls" && visibleChatTitles(browse.state.value) == listOf("SLS Chat v1") }
         assertNull("Cached view must not publish an empty unsynced attention overlay", browse.state.value.attention)
+        expandDone()
         // The merged list shows SLS's cached row under SLS (Lightning's rows stay alongside, as designed).
         await { exists(listRow("sls", "SLS Chat v1")) }
         assertNoCrossHostRows()
@@ -262,6 +268,7 @@ class MultiHostSwitchTest {
             core.setDataset(hostDataset(core.saved.id, version = 1))
         }
         await { browse.state.value.hostId == "lightning" && browse.state.value.hasSynced }
+        expandDone()
         await { exists(listRow("lightning", "Lightning Chat v1")) }
 
         val observedOnSls = CopyOnWriteArrayList<BrowseState>()
@@ -328,6 +335,7 @@ class MultiHostSwitchTest {
         }
         // Connected empty host (0 workspaces) renders accurate empty state rather than infinite spinner.
         await { browse.state.value.hostId == "lightning" && browse.state.value.hasSynced }
+        expandDone()
         // In the merged list an empty, synced host adds no rows and no loading line.
         await { exists(listRow("sls", "SLS Chat")) }
         assertFalse(exists(rowsOn("lightning")))
@@ -372,6 +380,7 @@ class MultiHostSwitchTest {
             core.setDataset(hostDataset(core.saved.id, version = 1))
         }
         await { browse.state.value.hostId == "lightning" && browse.state.value.hasSynced && cores["sls"]?.synced == true }
+        expandDone()
         await { exists(listRow("lightning", "Lightning Chat v1")) && exists(listRow("sls", "SLS Chat v1")) }
 
         // One search over every device's chats.
@@ -417,6 +426,7 @@ class MultiHostSwitchTest {
         // Wait for ready (not a sample): auto-wake may send one redundant retry off a mid-recovery snapshot.
         await { browse.state.value.host?.connection == "ready" }
         assertNull(browse.state.value.host?.error)
+        expandDone()
         await { exists(listRow("sls", "SLS Chat v2")) }
         assertNoCrossHostRows()
 
@@ -550,6 +560,7 @@ class MultiHostSwitchTest {
         signals.foreground.value = true
         await { hosts.state.value.rows.find { it.saved.id == "lightning" }?.view?.connection == "ready" }
         await { hosts.state.value.rows.find { it.saved.id == "sls" }?.view?.connection == "ready" }
+        expandDone()
         await { exists(listRow("sls", "SLS Chat v2")) && exists(listRow("lightning", "Lightning Chat v2")) }
     }
 
@@ -565,6 +576,7 @@ class MultiHostSwitchTest {
         }
         await { browse.state.value.hostId == "lightning" && browse.state.value.hasSynced && cores["sls"]?.synced == true }
 
+        expandDone()
         // Open SLS thread directly from All-devices list while active host is Lightning.
         // First focus fails transiently (reproducing stalled "Loading conversation…" / "Loading…");
         // refreshing/re-syncing SLS recovers BOTH transcript rows and composer on target host SLS without duplicate sends.

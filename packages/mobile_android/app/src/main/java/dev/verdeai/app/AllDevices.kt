@@ -294,7 +294,7 @@ internal data class ListRow(
 internal data class ListSections(
     val needs: List<ListRow> = emptyList(),
     val running: List<ListRow> = emptyList(),
-    /** Recent under All workspaces; every chat of the workspace when one is chosen. */
+    /** Settled chats, including those still awaiting review. */
     val recent: List<ListRow> = emptyList(),
     val archived: Int = 0,
 ) {
@@ -305,7 +305,7 @@ private val byRecency = compareByDescending<ListRow> { it.lastActivityMs ?: Long
     .thenBy { it.device }.thenBy { it.workspaceId }.thenBy { it.threadId }
 
 /** One device's sections from its own projection: the core's attention lists, or its thread states as a fallback. */
-internal fun deviceSections(device: DeviceProjection, wsId: String?, hidden: Set<String>, stale: Boolean, recentLimit: Int = 8,
+internal fun deviceSections(device: DeviceProjection, wsId: String?, hidden: Set<String>, stale: Boolean,
     hiddenByHost: Set<String> = emptySet()): ListSections {
     val items = device.workspaces?.items.orEmpty()
     val labels = workspaceLabels(items)
@@ -338,9 +338,11 @@ internal fun deviceSections(device: DeviceProjection, wsId: String?, hidden: Set
             .map { row(it.workspace_id, it.thread_id, it.title, it.status, it.last_activity_at_ms, ChatState.Running) }.once()
     } else {
         val live = items.filter { it.open }.flatMap { it.threads }.filter { !it.archived && listed(it) && inScope(it.workspace_id, it.thread_id) }
-        needs = live.filter { chatState(it.state) in setOf(ChatState.NeedsYou, ChatState.Failed) }
+        // Older cached summaries omit state. Keep their live work out of Done.
+        fun projected(t: ThreadSummary) = if (t.state == null && activeTurn(t.status)) ChatState.Running else chatState(t.state)
+        needs = live.filter { projected(it) in setOf(ChatState.NeedsYou, ChatState.Failed) }
             .map { row(it.workspace_id, it.thread_id, it.title, it.status, it.last_activity_at_ms, chatState(it.state)) }.once()
-        running = live.filter { chatState(it.state) == ChatState.Running }
+        running = live.filter { projected(it) == ChatState.Running }
             .map { row(it.workspace_id, it.thread_id, it.title, it.status, it.last_activity_at_ms, ChatState.Running) }.once()
     }
     if (wsId != null) {
@@ -350,12 +352,15 @@ internal fun deviceSections(device: DeviceProjection, wsId: String?, hidden: Set
         val chats = current.map { row(it.workspace_id, it.thread_id, it.title, it.status, it.last_activity_at_ms, chatState(it.state)) }.once()
         return ListSections(needs, running, chats, archived.size)
     }
-    val recent = (attention?.recent?.filter { inScope(it.workspace_id, it.thread_id) && (it.workspace_id in openIds || threads[it.workspace_id to it.thread_id] == null) }
-        ?.map { row(it.workspace_id, it.thread_id, it.title, it.status, it.last_activity_at_ms, chatState(it.state)) }
-        ?: recentThreads(device.workspaces, limit = recentLimit * 2, hidden = deviceHidden)
-            .map { row(it.workspace_id, it.thread_id, it.title, it.status, it.last_activity_at_ms, chatState(it.state)) })
-        .once().take(recentLimit)
-    return ListSections(needs, running, recent)
+    // Recent is capped in the core. Keep the full unread projection and use the catalog to
+    // retain viewed results even when a burst of completions pushes them out of Recent.
+    val attentionRows = (attention?.unread_chats.orEmpty() + attention?.recent.orEmpty())
+        .filter { inScope(it.workspace_id, it.thread_id) && (it.workspace_id in openIds || threads[it.workspace_id to it.thread_id] == null) }
+        .map { row(it.workspace_id, it.thread_id, it.title, it.status, it.last_activity_at_ms, chatState(it.state)) }
+    val catalog = items.filter { it.open && it.workspace_id != COMPANIONS_WORKSPACE_ID }.flatMap { it.threads }
+        .filter { !it.archived && listed(it) && it.thread_id !in deviceHidden }
+        .map { row(it.workspace_id, it.thread_id, it.title, it.status, it.last_activity_at_ms, chatState(it.state)) }
+    return ListSections(needs, running, (attentionRows + catalog).once())
 }
 
 /** Every visible device's sections, merged by recency. Same-named workspaces stay separate rows. */
@@ -370,11 +375,10 @@ internal fun mergedSections(state: DevicesState, filter: ListFilter, hidden: Set
     fun List<ListRow>.matching() = if (q.isEmpty()) this else filter {
         it.title.contains(q, ignoreCase = true) || it.workspaceLabel.contains(q, ignoreCase = true) || it.device.contains(q, ignoreCase = true)
     }
-    val recentCap = if (filter.scoped) Int.MAX_VALUE else 16
     return ListSections(
         parts.flatMap { it.needs }.sortedWith(byRecency).matching(),
         parts.flatMap { it.running }.sortedWith(byRecency).matching(),
-        parts.flatMap { it.recent }.sortedWith(byRecency).take(recentCap).matching(),
+        parts.flatMap { it.recent }.sortedWith(byRecency).matching(),
         parts.sumOf { it.archived },
     )
 }

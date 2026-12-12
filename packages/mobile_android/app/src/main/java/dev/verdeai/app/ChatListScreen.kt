@@ -22,6 +22,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -87,7 +88,7 @@ internal class ChatListActions(
 
 /**
  * The one chat list (Home, Workspaces and the sidebar in one): a context header with the device and
- * workspace filters, search, the companion and ⋯; then Needs you · Running · Recent (or Chats).
+ * workspace filters, search, the companion and ⋯; then Needs you · Active · To review · Done.
  * [selected] marks the open chat beside it on wide windows.
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -110,11 +111,22 @@ internal fun ChatListScreen(
     hiddenByHost: Set<String> = emptySet(),
     modifier: Modifier = Modifier,
     pinRow: (@Composable () -> Unit)? = null,
+    reviews: ChatReviews,
+    activity: ListSections,
 ) {
     val paired = pairedDevices(state.devices)
     val multi = paired.size > 1
     val visible = visibleDevices(state.devices, filter)
-    val sections = remember(state, filter, hidden, hiddenByHost, query) { mergedSections(state, filter, hidden, query, hiddenByHost) }
+    val sections = if (filter == ListFilter() && query.isBlank()) activity else
+        remember(state, filter, hidden, hiddenByHost, query) { mergedSections(state, filter, hidden, query, hiddenByHost) }
+    val pending = reviews.pendingRows(sections.recent)
+    val preview = pending.firstOrNull { it.reviewKey == reviews.preferred } ?: pending.firstOrNull()
+    var doneOpen by rememberSaveable(filter) { mutableStateOf(false) }
+    var showReviews by rememberSaveable(filter) { mutableStateOf(false) }
+    var undo by remember(filter) { mutableStateOf<Pair<ListRow, ReviewStamp>?>(null) }
+    LaunchedEffect(undo) {
+        if (undo != null) { delay(5000); undo = null }
+    }
     val questions = visible.flatMap { device ->
         device.questions.filter { card ->
             (!filter.scoped || filter.wsId == card.workspace_id) &&
@@ -199,8 +211,38 @@ internal fun ChatListScreen(
                 }
                 section("Needs you", needs)
                 section("Failed", failures)
-                section("Running", sections.running)
-                section(if (filter.scoped) "Chats" else "Recent", sections.recent)
+                section("Active", sections.running)
+                if (searching) {
+                    section("Chats", sections.recent)
+                } else if (sections.recent.isNotEmpty()) {
+                    if (preview != null) item(key = "review:${preview.key}") {
+                        val stamp = reviews.pending(preview)
+                        Row(Modifier.fillMaxWidth().background(VerdeColors.AccentWash).padding(end = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.weight(1f)) {
+                                ListChatRow(preview, now, !filter.scoped, showDevice, colorIndex[preview.hostId] ?: 0,
+                                    selected == preview.key, review = true) { actions.onOpenChat(preview) }
+                            }
+                            IconButton(onClick = {
+                                if (stamp != null) {
+                                    reviews.reviewed(preview, stamp)
+                                    undo = preview to stamp
+                                }
+                            }, modifier = Modifier.named("Mark reviewed: ${preview.title}").pointerHoverIcon(PointerIcon.Hand)
+                                .testTag("review-check-${preview.key}")) {
+                                Icon(Icons.Filled.Check, null, tint = VerdeColors.Accent)
+                            }
+                        }
+                    }
+                    item(key = "done-header") {
+                        DoneHeader(doneOpen, { doneOpen = !doneOpen }, pending.size, { showReviews = true },
+                            undo?.let { (row, stamp) -> { reviews.undo(row, stamp); undo = null } })
+                    }
+                    if (doneOpen) items(sections.recent.filter { reviews.pending(it) == null }, key = { "done:${it.key}" }) { row ->
+                        ListChatRow(row, now, !filter.scoped, showDevice, colorIndex[row.hostId] ?: 0,
+                            selected == row.key) { actions.onOpenChat(row) }
+                    }
+                }
                 // A cold device's place: placeholder rows tagged with it, while the others render.
                 visible.filter { !it.hasData && deviceStatus(it, state.networkAvailable) == DeviceStatus.Loading }.forEach { d ->
                     item(key = "placeholder:${d.hostId}") { PlaceholderRow(d.label, colorIndex[d.hostId] ?: 0) }
@@ -228,6 +270,45 @@ internal fun ChatListScreen(
                 Spacer(Modifier.width(6.dp))
                 Text(if (scope != null) "New chat in $scope" else "New chat", maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
+        }
+    }
+    if (showReviews) {
+        ModalBottomSheet(dragHandle = { TopModalDragHandle() }, onDismissRequest = { showReviews = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = VerdeColors.Panel) {
+            LiveOverModal()
+            Row(Modifier.fillMaxWidth().padding(horizontal = LIST_CONTENT_INSET), verticalAlignment = Alignment.CenterVertically) {
+                Text("To review", Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+                IconButton(onClick = { showReviews = false }, modifier = Modifier.named("Close").pointerHoverIcon(PointerIcon.Hand)) {
+                    Icon(Icons.Filled.Close, null)
+                }
+            }
+            LazyColumn {
+                items(pending, key = { it.key }) { row ->
+                    ListChatRow(row, now, !filter.scoped, multi && filter.device == null && !filter.scoped,
+                        colorIndex[row.hostId] ?: 0, row.key == preview?.key) {
+                        reviews.prefer(row)
+                        showReviews = false
+                        actions.onOpenChat(row)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DoneHeader(expanded: Boolean, onToggle: () -> Unit, count: Int, onReview: () -> Unit, onUndo: (() -> Unit)?) {
+    Row(Modifier.fillMaxWidth().padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.weight(1f).heightIn(min = 48.dp).clickable(role = Role.Button, onClick = onToggle)
+            .pointerHoverIcon(PointerIcon.Hand).testTag("done-toggle").nameOnly("Done", state = if (expanded) "Expanded" else "Collapsed")
+            .padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.rotate(if (expanded) 90f else 0f), tint = VerdeColors.Muted)
+            Text("Done", style = MaterialTheme.typography.labelLarge, color = VerdeColors.Muted)
+        }
+        if (onUndo != null) TextButton(onClick = onUndo, modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)) { Text("Undo") }
+        if (count > 0) TextButton(onClick = onReview, modifier = Modifier.testTag("review-count").pointerHoverIcon(PointerIcon.Hand)) {
+            Text("$count to review", Modifier.background(VerdeColors.AccentWash, CircleShape).padding(horizontal = 10.dp, vertical = 6.dp),
+                color = VerdeColors.AccentHi)
         }
     }
 }
@@ -462,7 +543,7 @@ private fun PlaceholderRow(device: String, mark: Int) {
 /** Title, then "workspace · device · state · time" (each dropped when the filter already says it). */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ListChatRow(row: ListRow, now: Long, showWorkspace: Boolean, showDevice: Boolean, mark: Int, selected: Boolean, onOpen: () -> Unit) {
+private fun ListChatRow(row: ListRow, now: Long, showWorkspace: Boolean, showDevice: Boolean, mark: Int, selected: Boolean, review: Boolean = false, onOpen: () -> Unit) {
     @Suppress("DEPRECATION") val clipboard = LocalClipboardManager.current
     var menu by remember(row.key) { mutableStateOf(false) }
     val state = row.orchestration.takeIf { it.isNotBlank() } ?: chatStateLabel(row.state, row.status)
@@ -470,7 +551,7 @@ private fun ListChatRow(row: ListRow, now: Long, showWorkspace: Boolean, showDev
         row.lastActivityMs?.let { agoLabel(it, now) }, "offline".takeIf { row.stale })
     Box {
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 1.dp).clip(RoundedCornerShape(8.dp))
-            .background(if (selected) VerdeColors.AccentWash else VerdeColors.Panel)
+            .background(if (selected) VerdeColors.AccentWash else if (review) androidx.compose.ui.graphics.Color.Transparent else VerdeColors.Panel)
             .combinedClickable(onClick = onOpen, onLongClickLabel = "Chat actions", onLongClick = { menu = true })
             .pointerHoverIcon(PointerIcon.Hand).testTag(listRowTag(row))
             .nameOnly(listOfNotNull(row.title, *parts.filterNotNull().toTypedArray()).joinToString(", "), selected = selected)

@@ -431,6 +431,18 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     // Companion conversations stay behind the companion: chat lists leave them out across all hosts.
     val companionThreads = remember(companionState.companions) { companionThreadIds(companionState.companions) }
     val unifiedCompanionThreadKeys = remember(unifiedRoster) { unifiedRoster.companionThreadKeys() }
+    // Observe every host even while a phone is showing a chat instead of the list.
+    val reviews = remember(context) { ChatReviews(context) }
+    val activity = remember(devices, companionThreads, unifiedCompanionThreadKeys) {
+        mergedSections(devices, ListFilter(), companionThreads, hiddenByHost = unifiedCompanionThreadKeys)
+    }
+    LaunchedEffect(devices, activity) {
+        if (devices.loaded) {
+            val paired = pairedDevices(devices.devices)
+            val live = paired.filter { it.synced && it.attention?.loading != true }.map { it.hostId }.toSet()
+            reviews.observe(activity.all.filter { it.hostId in live }, paired.map { it.hostId }.toSet())
+        }
+    }
     // Live's call bar stays up until the call is ended (or a failed one closed), floating over the
     // top of every screen. Dialogs, sheets (the companion's too) and menus are windows over all that:
     // LiveOverModal and LiveOverMenu keep the bar on top of them.
@@ -669,8 +681,8 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             name = favorite.entry.displayName, character = favorite.entry.avatar,
             pose = avatarStateOf(favorite.available, favorite.needsYou > 0, working),
             count = favorite.needsYou, running = working, chip = BubbleChip(null) {},
-            talk = bubbleTalk.takeIf { ownsVoice && !sidebarDisplay.showPicker },
-            live = bubbleLive.takeIf { ownsVoice && !sidebarDisplay.showPicker },
+            talk = bubbleTalk.takeIf { ownsVoice && favorite.available },
+            live = bubbleLive.takeIf { ownsVoice && favorite.available },
             opened = favoriteOpen, onToggle = { openPin(favorite) }, favoriteHost = favorite.hostLabel,
         )
     } else CompanionDockState(
@@ -724,7 +736,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         onNewTerminal = { onDevice("New terminal on which device?") { h -> workspaceOn(h)?.let { openOn(h, Routes.newTerminal(it)) } } },
         onSettings = settings,
         // Every companion across connected devices, full size, from ⋯.
-        onCompanions = if (unifiedRoster.anySupported || unifiedRoster.entries.isNotEmpty() || unifiedRoster.anyLoading || companionState.available)
+        onCompanions = if (quickAccess.pins.isNotEmpty() || unifiedRoster.anySupported || unifiedRoster.entries.isNotEmpty() || unifiedRoster.anyLoading || companionState.available)
             ::openRoster else null,
     )
     val docked = tier.docked
@@ -739,7 +751,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         }
         ChatListScreen(devices, filter, { savedFilter = it }, listScroll, listQuery, { listQuery = it }, listSearching, { listSearching = it },
             listActions, companion = listAvatar, selected = selectedKey, onCollapse = onCollapse, hidden = companionThreads,
-            hiddenByHost = unifiedCompanionThreadKeys, modifier = modifier,
+            hiddenByHost = unifiedCompanionThreadKeys, modifier = modifier, reviews = reviews, activity = activity,
             pinRow = if (showPins) ({ CompanionPinRow(pins, quickAccess.favorite, ::openPin, ::openRoster) }) else null)
     }
     // A6-2: when no control has focus (a tap on the transcript, a closed dialog), the shell itself
