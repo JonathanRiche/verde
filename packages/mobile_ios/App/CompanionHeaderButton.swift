@@ -62,7 +62,13 @@ struct CompanionHeaderButton: View {
     var body: some View {
         if let entry, inList || !adaptive.slotVisible {
             if let favorite = entry.favorite, !entry.live.active {
-                CompanionShortcutButton(entry: entry, target: favorite)
+                // Only the active host's selected companion owns the Live and hold-to-talk hooks.
+                if favorite.available, favorite.hostID == entry.model.browse.hostID,
+                   favorite.row.id == entry.model.active?.id {
+                    CompanionHeaderFace(entry: entry, active: favorite.row, favorite: favorite)
+                } else {
+                    CompanionShortcutButton(entry: entry, target: favorite)
+                }
             } else if entry.shortcuts.favorite != nil && !entry.live.active {
                 Button(action: entry.openRoster) {
                     Image(systemName: "star.slash").frame(width: 44, height: 44).contentShape(Rectangle())
@@ -97,6 +103,11 @@ struct CompanionHeaderButton: View {
 private struct CompanionHeaderFace: View {
     let entry: CompanionHeaderEntry
     let active: CompanionRow
+    var favorite: UnifiedCompanionEntry? = nil
+
+    private func open() {
+        if let favorite { entry.openShortcut(favorite.identity) } else { entry.open() }
+    }
     @State private var press: PressIntent?
     @State private var pressStart = Date()
     @State private var holdTask: Task<Void, Never>?
@@ -106,9 +117,9 @@ private struct CompanionHeaderFace: View {
     private static let diameter: CGFloat = 40
 
     var body: some View {
-        let showPicker = entry.sidebarDisplay?.showPicker ?? (entry.roster.totalCount >= 2)
+        let showPicker = favorite == nil && (entry.sidebarDisplay?.showPicker ?? (entry.roster.totalCount >= 2))
         let rosterCount = showPicker ? entry.roster.totalCount : (entry.sidebarDisplay?.selected != nil ? 1 : entry.roster.totalCount)
-        let badge = rosterCount > 0 ? max(entry.roster.totalNeedsYou, entry.model.badgeCount) : entry.model.badgeCount
+        let badge = favorite?.needsYou ?? (rosterCount > 0 ? max(entry.roster.totalNeedsYou, entry.model.badgeCount) : entry.model.badgeCount)
         let failed = entry.model.failedCount
         let label = showPicker
             ? (badge > 0 ? "Companions, \(rosterCount) companions, \(badge) needs you" : "Companions, \(rosterCount) companions")
@@ -116,6 +127,12 @@ private struct CompanionHeaderFace: View {
         let hint = entry.live.active ? "Ends the live conversation."
             : (showPicker ? "Shows all \(rosterCount) companions." : "Opens your companion. Touch and hold to talk, or use the Talk live action.")
         face
+            .overlay(alignment: .bottomTrailing) {
+                if favorite != nil {
+                    Image(systemName: "star.fill").font(.system(size: 11)).foregroundStyle(VerdeTheme.accent)
+                        .padding(2).background(VerdeTheme.panel, in: Circle())
+                }
+            }
             .overlay(alignment: .topTrailing) { badgeView(badge, failed: failed, rosterCount: rosterCount) }
             .frame(width: 44, height: 44)
             .contentShape(Rectangle())
@@ -123,14 +140,20 @@ private struct CompanionHeaderFace: View {
                 .onChanged { value in changed(value) }
                 .onEnded { value in ended(value) })
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(label)
+            .accessibilityLabel(favorite.map { "Open \($0.row.name) on \($0.hostLabel)" } ?? label)
             .accessibilityValue(accessibilityValue)
             .accessibilityHint(hint)
             .accessibilityAddTraits(.isButton)
-            .accessibilityAction { if entry.live.active { entry.live.end() } else { entry.open() } }
+            .accessibilityAction { activate() }
             .accessibilityAction(named: entry.live.active ? "End live conversation" : "Talk live") { entry.live.toggle() }
             .accessibilityAction(named: "Settings") { entry.settings() }
-            .accessibilityIdentifier("companion-header")
+            .accessibilityIdentifier(favorite == nil ? "companion-header" : "companion-favorite")
+            .focusable()
+            .onKeyPress(keys: [.return, .space]) { _ in activate(); return .handled }
+    }
+
+    private func activate() {
+        if entry.live.active { entry.live.end() } else { open() }
     }
 
     private var accessibilityValue: String {
@@ -224,7 +247,7 @@ private struct CompanionHeaderFace: View {
             Task { @MainActor in
                 if let text = await entry.voice.finish() {
                     entry.voice.pendingPrompt = text
-                    entry.open()
+                    open()
                 }
             }
         case .undecided: tapped()
@@ -249,7 +272,7 @@ private struct CompanionHeaderFace: View {
             try? await Task.sleep(for: .milliseconds(Int(PressRules.doubleTapWindow * 1000)))
             guard !Task.isCancelled else { return }
             tapTask = nil
-            entry.open()
+            open()
         }
     }
 }

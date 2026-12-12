@@ -140,6 +140,23 @@ func isHostOnlineForCompanions(_ input: UnifiedCompanionHostInput) -> Bool {
     return true
 }
 
+extension CompanionShortcuts {
+    /// Keep offline and refreshing hosts. Only a confirmed removal clears a shortcut.
+    func reconciled(with hosts: [UnifiedCompanionHostInput]) -> Self {
+        func keep(_ id: CompanionIdentity) -> Bool {
+            guard let input = hosts.first(where: { $0.hostID == id.hostID }) else { return false }
+            if let auth = input.host?.auth_state, revokedCompanionAuthStates.contains(auth) { return false }
+            guard input.status == .online, isHostOnlineForCompanions(input), let view = input.view,
+                  view.loaded, !view.loading, !view.saving, view.errorCode == nil else { return true }
+            return view.list.companions.contains { $0.id == id.companionID }
+        }
+        var next = self
+        if let favorite, !keep(favorite) { next.favorite = nil }
+        next.pins = pins.filter(keep)
+        return next
+    }
+}
+
 func buildUnifiedCompanionRoster(
     hosts: [UnifiedCompanionHostInput],
     activeHostID: String?,

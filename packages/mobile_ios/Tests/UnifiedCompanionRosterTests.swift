@@ -87,6 +87,20 @@ final class UnifiedCompanionRosterTests: XCTestCase {
         )
     }
 
+    func testOfflineFavoritesSurviveButConfirmedDeletionDoesNotPromoteAnotherPin() {
+        let first = CompanionIdentity(hostID: "a", companionID: "juniper")
+        let second = CompanionIdentity(hostID: "b", companionID: "juniper")
+        var shortcuts = CompanionShortcuts()
+        shortcuts.toggleFavorite(first)
+        shortcuts.togglePin(second)
+        let other = hostInput(id: "b", label: "Studio", companions: [companionRow(id: "juniper", name: "Juniper")])
+        let offline = hostInput(id: "a", label: "Laptop", status: .offline)
+        XCTAssertEqual(shortcuts.reconciled(with: [offline, other]), shortcuts)
+        let removed = shortcuts.reconciled(with: [hostInput(id: "a", label: "Laptop"), other])
+        XCTAssertNil(removed.favorite)
+        XCTAssertEqual(removed.pins, [second])
+    }
+
     func testZeroCompanionsAcrossConnectedHostsUsesEmptyCreateFlow() {
         let roster = buildUnifiedCompanionRoster(hosts: [
             hostInput(id: "h1", label: "Lightning", companions: []),

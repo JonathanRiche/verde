@@ -217,6 +217,9 @@ struct RootView: View {
             .onChange(of: sidebarCompanionDisplay.retained, initial: true) { _, next in
                 companionSurface.retainedSidebarCompanion = next
             }
+            .onChange(of: reconciledShortcuts, initial: true) { _, next in
+                if next != CompanionShortcuts.read(shortcutData) { shortcutData = next.data }
+            }
             // A removed device resets the filter to All and drops its routes (no stale screens).
             .onChange(of: hostIDs) { _, ids in hostsChanged(ids) }
             // A scoped workspace its device no longer lists resets the scope.
@@ -331,6 +334,12 @@ struct RootView: View {
         let roster = unifiedRoster
         guard companion.available || roster.anySupported || !roster.entries.isEmpty else { return nil }
         return CompanionLauncher(model: companion, open: { openSidebarCompanion() }, create: { companionCreating = true })
+    }
+
+    private var reconciledShortcuts: CompanionShortcuts {
+        let stored = CompanionShortcuts.read(shortcutData)
+        guard !hosts.loading, !stored.ordered.isEmpty else { return stored }
+        return stored.reconciled(with: unifiedHostInputs)
     }
 
     /// The list header's avatar (and, under 700 points, the pushed screens' bars).
