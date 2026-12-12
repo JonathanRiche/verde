@@ -542,7 +542,8 @@ fn mainInner(init: std.process.Init) !void {
             u64,
             @divTrunc(loop_start_ns, std.time.ns_per_ms),
         ) orelse if (loop_start_ns < 0) 0 else std.math.maxInt(u64);
-        const runtime_needs_render = state.pollRuntimeService(runtime_now_ms);
+        const runtime_changed = state.pollRuntimeService(runtime_now_ms);
+        const runtime_needs_render = state.questions.poll(&state, runtime_now_ms) or runtime_changed;
         if (state.settings_controller.update_exit_requested and closePreflightPassed(&state)) {
             _ = state.consumeUpdateExitRequest();
             running = false;
@@ -2457,6 +2458,7 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 syncWindowTextInput(window, state);
                 return true;
             }
+            if (@import("ui/needs_you_view.zig").handleTextInput(state, text_input)) return true;
             if (state.routeCompanionComposerTextInput(text_input)) {
                 syncWindowTextInput(window, state);
                 return true;
@@ -3005,6 +3007,7 @@ fn syncWindowTextInput(window: *palette.platform.Window, state: *AppState) void 
         state.browser_controller.address_focused or
         state.palette_modal_text_focus != .none or
         side_panel_ui.wantsTextInput(state) or
+        @import("ui/needs_you_view.zig").wantsTextInput() or
         agent_prompt_popover_ui.wantsTextInput() or
         file_viewer_ui.wantsTextInput(state) or
         (state.isBrowserPaneFocused() and !macosNativeBrowserShouldOwnKeyboard(state));

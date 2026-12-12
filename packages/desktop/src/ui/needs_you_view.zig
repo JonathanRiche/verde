@@ -30,12 +30,14 @@ const profiler = @import("../runtime/profiler.zig");
 /// Between the workspace panes (and their popovers) and the Companion
 /// surface (`layout.COMPANION_Z` = 1550); modals and toasts stay above.
 pub const VIEW_Z: i32 = 1500;
-const MAX_STOPS: usize = 128;
+const BASE_STOPS: usize = 128;
 const PAD_CSS: f32 = 28.0;
 const CARD_W_MAX_CSS: f32 = 760.0;
 
 pub const StopAction = union(enum) {
     close,
+    question: Control,
+    history,
     card: struct { index: usize, action: composer_mentions.CardAction },
     /// Local in-place dismiss for `.blocked` cards that have no daemon dismiss RPC.
     dismiss_blocked: usize,
@@ -71,11 +73,13 @@ fn dismissBlockedId(id: []const u8) void {
 }
 
 const View = struct {
+    inline_key: ?u64 = null,
+    expanded: bool = false,
     rect: palette.Rect = .{},
     body_rect: palette.Rect = .{},
     scroll_y: f32 = 0.0,
     max_scroll: f32 = 0.0,
-    stops: [MAX_STOPS]Stop = undefined,
+    stops: []Stop = &.{},
     stop_count: usize = 0,
     /// Keyboard focus by identity, so a re-render keeps it on the same button.
     focus: ?StopAction = null,
@@ -94,7 +98,8 @@ pub fn isOpen() bool {
 
 /// Sidebar "Needs you" row: the full-width list in the main area.
 pub fn openNeedsYouList(state: *runtime.AppState) void {
-    if (!state.isCompanionEnabled()) return;
+    if (!state.isCompanionEnabled() and state.questions.open().len == 0) return;
+    inline_visible = false;
     composer_mentions.setNeedsListOpen(true);
     const companion = &state.companion_controller;
     if (companion.visibility == .sidecar_open and companion.expanded) {
@@ -102,11 +107,12 @@ pub fn openNeedsYouList(state: *runtime.AppState) void {
         state.blurCompanionComposer();
     }
     state.blurPaletteComposer();
+    setFocus(state, null, false);
     view = .{};
     text.reset();
     view.project_index = state.project_controller.selected_index;
     view.thread_index = currentThreadIndex(state);
-    composer_mentions.refreshCards(state, nowMs());
+    if (state.isCompanionEnabled()) composer_mentions.refreshCards(state, nowMs());
     state.markDirty();
 }
 
@@ -114,8 +120,7 @@ pub fn close(state: *runtime.AppState) void {
     if (!isOpen()) return;
     text.reset();
     composer_mentions.setNeedsListOpen(false);
-    view.focus = null;
-    state.markDirty();
+    setFocus(state, null, false);
 }
 
 fn currentThreadIndex(state: *runtime.AppState) ?usize {
@@ -135,16 +140,23 @@ fn nowMs() i64 {
 /// rect: collects finished companion requests, then draws the list if open.
 pub fn render(state: *runtime.AppState, rect: palette.Rect) void {
     composer_mentions.poll(state);
-    view.stop_count = 0;
-    if (!isOpen()) return;
+    if (!isOpen()) {
+        if (!inline_visible and view.inline_key != null) {
+            view = .{};
+            text.reset();
+            field_drag = false;
+        }
+        return;
+    }
+    prepareStops(state);
     const companion = &state.companion_controller;
-    if (!state.isCompanionEnabled() or (companion.visibility == .sidecar_open and companion.expanded) or
+    if ((companion.visibility == .sidecar_open and companion.expanded) or
         state.project_controller.selected_index != view.project_index or !std.meta.eql(currentThreadIndex(state), view.thread_index))
     {
         composer_mentions.setNeedsListOpen(false);
         return;
     }
-    composer_mentions.refreshCards(state, nowMs());
+    if (state.isCompanionEnabled()) composer_mentions.refreshCards(state, nowMs());
     view.rect = rect;
     text.beginFrame(rect);
     const previous_z = state.palette_overlay_batch.setZIndex(VIEW_Z);
@@ -167,14 +179,14 @@ pub fn render(state: *runtime.AppState, rect: palette.Rect) void {
         if (card.kind == .blocked and isBlockedDismissed(card.id.slice())) continue;
         visible_cards += 1;
     }
-    const total = visible_cards + other;
+    const total = visible_cards + other + state.questions.open().len;
     const sub_font = theme.scaledUi(theme.ui.FONT_META);
     const title_h = title_font * 1.3;
     const sub_h = sub_font * 1.3;
     const title_y = rect.y + @max((header_h - title_h - sub_h) * 0.5, theme.scaledUi(4.0));
     queueLabel(state, .{ .x = column_x, .y = title_y, .w = column_w, .h = title_h }, "Needs you", color(theme.COLOR_WHITE), title_font, rect);
     var sub_buf: [96]u8 = undefined;
-    const subtitle = if (!composer_mentions.cardsLoaded() and total == 0)
+    const subtitle = if (state.isCompanionEnabled() and !composer_mentions.cardsLoaded() and total == 0)
         "Loading…"
     else if (total == 0)
         "Nothing needs you right now."
@@ -191,6 +203,11 @@ pub fn render(state: *runtime.AppState, rect: palette.Rect) void {
     const body: palette.Rect = .{ .x = rect.x, .y = rect.y + header_h, .w = rect.w, .h = @max(rect.h - header_h, 0.0) };
     view.body_rect = body;
     var y = body.y + theme.scaledUi(16.0) - view.scroll_y;
+    if (state.questions.open().len > 0) {
+        y = groupHeader(state, column_x, y, column_w, "Questions", state.questions.open().len, null, body);
+        var block: u32 = 10000;
+        for (state.questions.open()) |c| y = questionCard(state, c, column_x, y, column_w, body, &block);
+    }
     const roster = &state.companion_roster;
     var grouped: [composer_mentions.MAX_CARDS]bool = @as([composer_mentions.MAX_CARDS]bool, @splat(false));
     for (roster.items(), 0..) |*entry, roster_index| {
@@ -234,8 +251,18 @@ pub fn render(state: *runtime.AppState, rect: palette.Rect) void {
             y = renderInboxRow(state, column_x, y, column_w, index, row, mx, my, body);
         }
     }
+    finishBody(state, body, y);
+}
+
+fn finishBody(state: *runtime.AppState, body: palette.Rect, y: f32) void {
+    if (view.focus != null and focusedStop() == null) setFocus(state, null, false);
     const content_h = y + view.scroll_y - body.y + theme.scaledUi(16.0);
     view.max_scroll = @max(content_h - body.h, 0.0);
+    if (view.max_scroll > 0 and view.inline_key != null) {
+        const thumb = @min(body.h, @max(theme.scaledUi(16), body.h * body.h / content_h));
+        const width = theme.scaledUi(3);
+        roundedClipped(state, .{ .x = body.x + body.w - 2 * width, .y = body.y + (body.h - thumb) * view.scroll_y / view.max_scroll, .w = width, .h = thumb }, color(theme.COLOR_TEXT_MUTED), width / 2, body);
+    }
     view.scroll_y = std.math.clamp(view.scroll_y, 0.0, view.max_scroll);
     if (view.scroll_to_focus) {
         view.scroll_to_focus = false;
@@ -389,8 +416,20 @@ fn renderInboxRow(state: *runtime.AppState, x: f32, y: f32, w: f32, index: usize
 
 /// A button: drawn when visible, always a stop (click target and Tab stop
 /// come from the same registration).
+// Keep unclipped keyboard stops alive until the next frame, including
+// controls in long global lists and newly expanded Other fields.
+fn prepareStops(state: *runtime.AppState) void {
+    var capacity: usize = BASE_STOPS;
+    for (state.questions.open()) |c| {
+        capacity += 1;
+        for (c.questions) |q| capacity += q.options.len + 2;
+    }
+    view.stops = state.palette_frame_text_arena.allocator().alloc(Stop, capacity) catch &.{};
+    view.stop_count = 0;
+}
+
 fn button(state: *runtime.AppState, rect: palette.Rect, label: []const u8, action: StopAction, primary: bool, mx: f32, my: f32, clip: palette.Rect) void {
-    if (view.stop_count < MAX_STOPS) {
+    if (view.stop_count < view.stops.len) {
         view.stops[view.stop_count] = .{ .rect = rect, .action = action };
         view.stop_count += 1;
     }
@@ -418,6 +457,7 @@ fn button(state: *runtime.AppState, rect: palette.Rect, label: []const u8, actio
 fn drawFocusRing(state: *runtime.AppState) void {
     if (!view.focus_visible) return;
     const stop = focusedStop() orelse return;
+    if (stop.action != .close and intersect(stop.rect, view.body_rect).h + 0.1 < stop.rect.h) return;
     const ring_w = theme.ui.focusRingWidth();
     const gap = theme.ui.focusRingGap();
     const ring = theme.ui.focusRingRect(stop.rect, gap);
@@ -452,6 +492,11 @@ fn stopHitClip(action: StopAction) palette.Rect {
 fn run(state: *runtime.AppState, action: StopAction) void {
     switch (action) {
         .close => close(state),
+        .question => |control| activate(state, control),
+        .history => {
+            view.expanded = !view.expanded;
+            view.scroll_y = 0;
+        },
         .card => |card| composer_mentions.runCardAction(state, card.index, card.action),
         .dismiss_blocked => |index| {
             const cards = composer_mentions.cards();
@@ -467,29 +512,42 @@ fn run(state: *runtime.AppState, action: StopAction) void {
 
 /// Clicks inside the open list never reach the panes beneath it.
 pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button_index: u8, down: bool, clicks: u8) bool {
-    if (!isOpen()) return false;
+    if (!active()) return false;
     // The text menu and a running drag own the pointer wherever it is.
     if (text.ownsPointer()) return text.handleMouseButton(state, x, y, button_index, down, clicks) or true;
-    if (!contains(view.rect, x, y)) return false;
+    if (!down) field_drag = false;
+    if (!contains(view.rect, x, y)) {
+        if (down and inline_visible and (view.focus != null or text.surface_clicked)) {
+            setFocus(state, null, false);
+            text.reset();
+        }
+        return false;
+    }
     if (down and button_index == 1) for (view.stops[0..view.stop_count]) |stop| {
         if (!contains(intersect(stop.rect, stopHitClip(stop.action)), x, y)) continue;
-        view.focus = stop.action;
-        view.focus_visible = false;
+        setFocus(state, stop.action, false);
+        if (wantsTextInput()) fieldMouse(state, stop.rect, x, clicks, false);
         run(state, stop.action);
         return true;
     };
+    if (down) setFocus(state, null, false);
     _ = text.handleMouseButton(state, x, y, button_index, down, clicks);
     return true;
 }
 
 /// Extends a text drag (auto-scrolling past the body edge).
 pub fn handleMouseMotion(state: *runtime.AppState, x: f32, y: f32, left_down: bool) bool {
-    if (!isOpen()) return false;
+    if (!active()) return false;
     // A release another surface consumed still ends the drag.
+    if (!left_down) field_drag = false;
+    if (field_drag) if (focusedStop()) |stop| {
+        fieldMouse(state, stop.rect, x, 1, true);
+        return true;
+    };
     if (!left_down) text.dragging = false;
     if (!text.dragging) return false;
     // Dragging past the body edge scrolls the list.
-    const body_top = view.rect.y + theme.scaledUi(64.0);
+    const body_top = view.body_rect.y;
     const body_bottom = view.rect.y + view.rect.h;
     if (y < body_top) {
         view.scroll_y = @max(view.scroll_y - (body_top - y) * 0.5, 0.0);
@@ -500,18 +558,18 @@ pub fn handleMouseMotion(state: *runtime.AppState, x: f32, y: f32, left_down: bo
 }
 
 pub fn handleWheel(state: *runtime.AppState, x: f32, y: f32, wheel_y: f32) bool {
-    if (!isOpen() or !contains(view.rect, x, y)) return false;
+    if (!active() or !contains(view.rect, x, y)) return false;
     view.scroll_y = std.math.clamp(view.scroll_y - wheel_y * theme.scaledUi(48.0), 0.0, view.max_scroll);
     state.markDirty();
     return true;
 }
 
 pub fn systemCursorAt(x: f32, y: f32) ?palette.platform.CursorShape {
-    if (!isOpen()) return null;
+    if (!active()) return null;
     if (text.menu != null or text.dragging) if (text.systemCursorAt(x, y)) |cursor| return cursor;
     if (!contains(view.rect, x, y)) return null;
     for (view.stops[0..view.stop_count]) |stop| {
-        if (contains(intersect(stop.rect, stopHitClip(stop.action)), x, y)) return .pointer;
+        if (contains(intersect(stop.rect, stopHitClip(stop.action)), x, y)) return if (stop.action == .question and stop.action.question.kind == .field) .text else .pointer;
     }
     if (text.systemCursorAt(x, y)) |cursor| return cursor;
     return .default;
@@ -520,12 +578,35 @@ pub fn systemCursorAt(x: f32, y: f32) ?palette.platform.CursorShape {
 /// Tab/Shift+Tab and arrows move between buttons, Enter/Space run the
 /// focused one, Escape closes. Other keys (shortcuts) pass through.
 pub fn handleKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEvent) bool {
-    if (!isOpen() or !event.down) return false;
+    if (!active() or !event.down) return false;
+    if (inline_visible and view.focus == null and text.menu == null) {
+        if (text.handleKey(state, event)) return true;
+        if (event.key != .tab or state.prefix_armed or state.companion_composer.focused or state.terminal_controller.focused or
+            @import("sidebar.zig").hasKeyboardFocus() or @import("workspace_strip.zig").hasKeyboardFocus() or
+            state.composer_controller.model_picker.isOpen() or state.composer_controller.directory_picker.isOpen() or
+            state.composer_controller.runtime_picker.isOpen()) return false;
+    }
+    if (currentField(state)) |f| {
+        const result = f.handleKeyWithClipboard(state, event.key, event.mod) catch return true;
+        switch (result) {
+            .changed, .moved => {
+                state.markDirty();
+                return true;
+            },
+            else => {},
+        }
+        if (event.key == .space) return true;
+    }
     if (text.handleKey(state, event)) return true;
     if (event.mod.primary() or event.mod.alt) return false;
+    if (questionShortcut(state, event)) return true;
     switch (event.key) {
         .escape => {
-            close(state);
+            if (inline_visible) {
+                setFocus(state, null, false);
+                text.reset();
+                state.requestComposerFocus();
+            } else close(state);
             return true;
         },
         .tab, .up, .down, .left, .right => {
@@ -533,20 +614,345 @@ pub fn handleKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEv
             const backwards = event.key == .up or event.key == .left or (event.key == .tab and event.mod.shift);
             const count = view.stop_count;
             const next = if (focusedIndex()) |index| (if (backwards) (index + count - 1) % count else (index + 1) % count) else if (backwards) count - 1 else 0;
-            view.focus = view.stops[next].action;
-            view.focus_visible = true;
-            view.scroll_to_focus = true;
-            state.markDirty();
+            setFocus(state, view.stops[next].action, true);
             return true;
         },
         .@"return", .kp_enter, .space => {
             if (event.repeat) return true;
             const stop = focusedStop() orelse return true;
             run(state, stop.action);
+            if (event.key == .space) state.prefix_swallow_text_input = true;
             return true;
         },
-        else => return false,
+        else => return isOpen() or view.focus != null,
     }
+}
+
+const questions = @import("../state/questions.zig");
+const edit = @import("text_edit.zig");
+
+const Control = struct {
+    card: u64,
+    question: usize = 0,
+    kind: enum { choice, field, send },
+    option: usize = 0,
+};
+
+var inline_visible = false;
+var field_drag = false;
+
+pub fn beginFrame() void {
+    inline_visible = false;
+}
+
+fn active() bool {
+    return isOpen() or inline_visible;
+}
+
+/// The same controls and selection layer serve the focused chat and the
+/// full list. Only one of those surfaces is interactive in a frame.
+pub fn renderInline(state: *runtime.AppState, bounds: palette.Rect) f32 {
+    if (isOpen() or bounds.w < theme.scaledUi(120)) return 0;
+    const thread = state.currentThread().local_thread_id;
+    const history = state.questions.history(thread);
+    var first: ?u64 = null;
+    for (state.questions.open()) |card| {
+        if (std.mem.eql(u8, card.thread_id, thread)) {
+            first = card.key();
+            break;
+        }
+    }
+    var count: usize = 0;
+    var latest: ?questions.Card = null;
+    for (history) |c| if (c.status == .resolved) {
+        latest = c;
+        count += 1;
+    };
+    if (first == null and count == 0) return 0;
+    const identity = first orelse std.hash.Wyhash.hash(1, thread);
+    if (view.inline_key != identity) {
+        if (view.inline_key != null and view.focus != null and first == null) state.requestComposerFocus();
+        view = .{ .inline_key = identity };
+        text.reset();
+        field_drag = false;
+    }
+    inline_visible = true;
+    prepareStops(state);
+    const compact = first == null and !view.expanded;
+    const h = @min(bounds.h * 0.58, theme.scaledUi(if (compact) 46 else 320));
+    const rect = palette.Rect{ .x = bounds.x, .y = bounds.y + bounds.h - h, .w = bounds.w, .h = h };
+    view.rect = rect;
+    view.body_rect = rect;
+    text.beginFrame(rect);
+    const pad = theme.scaledUi(10);
+    roundedClipped(state, rect, color(theme.mix(theme.background(), theme.COLOR_WHITE, 0.055)), pad, rect);
+    const x = rect.x + pad;
+    const w = rect.w - 2 * pad;
+    var y = rect.y + pad - view.scroll_y;
+    var block: u32 = 10000;
+    for (state.questions.open()) |c| {
+        if (std.mem.eql(u8, c.thread_id, thread)) y = questionCard(state, c, x, y, w, rect, &block);
+    }
+    if (count > 0) {
+        const label = if (view.expanded) "Hide answers" else print(state, "Answered · {d}  ›", .{count});
+        const r = palette.Rect{ .x = x, .y = y, .w = @min(w, theme.scaledUi(132)), .h = theme.scaledUi(26) };
+        controlButton(state, r, label, .history, false, rect);
+        if (compact) {
+            if (latest) |c| {
+                const sx = x + r.w + pad;
+                selectableLabel(state, block, .{ .x = sx, .y = y + theme.scaledUi(4), .w = @max(x + w - sx, 0), .h = r.h }, summary(state, c), color(theme.COLOR_WHITE), theme.scaledUi(13), rect);
+            }
+        }
+        y += r.h + pad;
+        if (view.expanded) for (history) |c| {
+            if (c.status == .resolved) y = questionCard(state, c, x, y, w, rect, &block);
+        };
+    }
+    finishBody(state, rect, y - theme.scaledUi(16));
+    return h;
+}
+
+fn print(state: *runtime.AppState, comptime fmt: []const u8, args: anytype) []const u8 {
+    return state.palette_frame_text_arena.allocator().print(fmt, args) catch "";
+}
+
+fn summary(state: *runtime.AppState, c: questions.Card) []const u8 {
+    const a = state.palette_frame_text_arena.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    for (c.answers orelse &.{}) |ans| {
+        for (c.questions) |q| {
+            if (!std.mem.eql(u8, q.id, ans.id)) continue;
+            if (out.items.len > 0) out.appendSlice(a, "  ·  ") catch return c.title;
+            out.appendSlice(a, q.question) catch return c.title;
+            for (q.options) |opt| if (questions.includes(ans.selected, opt.id)) {
+                out.appendSlice(a, "  ") catch return c.title;
+                out.appendSlice(a, opt.label) catch return c.title;
+            };
+            if (ans.other orelse ans.text) |value| {
+                out.appendSlice(a, "  ") catch return c.title;
+                out.appendSlice(a, value) catch return c.title;
+            }
+        }
+    }
+    return if (out.items.len > 0) out.items else c.title;
+}
+
+fn lines(state: *runtime.AppState, x: f32, y: f32, w: f32, value: []const u8, muted: bool, clip: palette.Rect, block: *u32) f32 {
+    const font = theme.scaledUi(if (muted) 12 else 14);
+    const h = font * 1.45;
+    var wrapped: [128][]const u8 = undefined;
+    const n = wrapLines(value, w, font, &wrapped);
+    var top = y;
+    for (wrapped[0..n]) |line| {
+        selectableLabel(state, block.*, .{ .x = x, .y = top, .w = w, .h = h }, line, color(if (muted) theme.COLOR_TEXT_MUTED else theme.COLOR_WHITE), font, clip);
+        block.* += 1;
+        top += h;
+    }
+    return top;
+}
+
+fn controlButton(state: *runtime.AppState, r: palette.Rect, label: []const u8, action: StopAction, primary: bool, clip: palette.Rect) void {
+    button(state, r, label, action, primary, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y, clip);
+}
+
+fn chatTitle(state: *runtime.AppState, c: questions.Card) []const u8 {
+    for (state.project_controller.projects.items) |*project| {
+        if (!std.mem.eql(u8, project.id, c.workspace_id)) continue;
+        for (project.threads.items) |*thread| if (std.mem.eql(u8, thread.local_thread_id, c.thread_id)) return thread.title;
+    }
+    return c.thread_id;
+}
+
+fn questionCard(state: *runtime.AppState, c: questions.Card, x: f32, top: f32, w: f32, clip: palette.Rect, block: *u32) f32 {
+    // Question text stays selectable alongside numbered toggle buttons.
+    const gap = theme.scaledUi(6);
+    const height = theme.scaledUi(30);
+    const key = c.key();
+    const title = if (isOpen()) print(state, "{s}  ·  {s}", .{ c.title, chatTitle(state, c) }) else c.title;
+    var y = lines(state, x, top, w, title, true, clip, block) + gap;
+    if (c.status == .resolved) return lines(state, x, y, w, summary(state, c), false, clip, block) + 2 * gap;
+    const ds = state.questions.draftsFor(state.allocator, c) catch return y;
+    for (c.questions, ds, 0..) |q, *d, i| {
+        y = lines(state, x, y, w, q.question, false, clip, block) + gap;
+        const multi = q.kind == .multi;
+        if (multi) y = lines(state, x, y, w, "Select all that apply", true, clip, block) + gap;
+        const other = q.allow_other and q.kind != .text;
+        for (0..q.options.len + @as(usize, @intFromBool(other))) |n| {
+            const opt = if (n < q.options.len) q.options[n] else questions.Option{ .id = "", .label = "Other" };
+            const chosen = if (n < q.options.len) d.selected[n] else d.other;
+            const btn = palette.Rect{ .x = x, .y = y, .w = theme.scaledUi(50), .h = height };
+            const action = Control{ .card = key, .question = i, .kind = .choice, .option = n };
+            const marker = if (multi) (if (chosen) "☑" else "☐") else (if (chosen) "●" else "○");
+            const shortcut = if (n == q.options.len) "O" else print(state, "{d}", .{(n + 1) % 10});
+            controlButton(state, btn, print(state, "{s} {s}", .{ shortcut, marker }), .{ .question = action }, chosen, clip);
+            const left = x + btn.w + gap * 2;
+            const width = @max(x + w - left, 1);
+            const label = if (opt.recommended) print(state, "{s}  ·  Recommended", .{opt.label}) else opt.label;
+            y = lines(state, left, y + gap * 0.5, width, label, false, clip, block);
+            if (opt.description) |desc| y = lines(state, left, y, width, desc, true, clip, block);
+            y = @max(y, btn.y + height) + gap;
+        }
+        if (q.kind == .text or d.other) {
+            const action = Control{ .card = key, .question = i, .kind = .field };
+            const r = palette.Rect{ .x = x, .y = y, .w = w, .h = height };
+            controlButton(state, r, "", .{ .question = action }, false, clip);
+            renderField(state, r, &d.field, action, clip);
+            y += height + gap;
+        }
+        y += gap;
+    }
+    if (state.questions.incomplete == key) y = lines(state, x, y, w, "Please answer each question before sending.", false, clip, block) + gap;
+    if (state.questions.failed == key) y = lines(state, x, y, w, "Could not send. Your answers are saved here. Try again.", false, clip, block) + gap;
+    const send = palette.Rect{ .x = x, .y = y, .w = @min(w, theme.scaledUi(116)), .h = height };
+    controlButton(state, send, if (state.questions.busy(key)) "Sending…" else if (state.questions.sending != null) "Please wait" else "Send answer", .{ .question = .{ .card = key, .kind = .send } }, true, clip);
+    if (w > theme.scaledUi(320)) {
+        const hint = if (isOpen()) "1–9 to choose · Enter to send" else "Tab to focus · 1–9 to choose · Enter to send";
+        queueLabel(state, .{ .x = x + send.w + gap * 2, .y = y + gap, .w = w - send.w - gap * 2, .h = height }, hint, color(theme.COLOR_TEXT_MUTED), theme.scaledUi(12), clip);
+    }
+    return y + height + gap * 3;
+}
+
+fn measurePrefix(font: f32, value: []const u8, end: usize) f32 {
+    return textWidth(font, value[0..end]);
+}
+
+fn fieldOrigin(r: palette.Rect, f: *edit.Field, font: f32) f32 {
+    const pad = theme.scaledUi(8);
+    return r.x + pad - @max(measurePrefix(font, f.value(), f.cursor) - r.w + 2 * pad, 0);
+}
+
+fn renderField(state: *runtime.AppState, r: palette.Rect, f: *edit.Field, action: Control, clip: palette.Rect) void {
+    // Use the same measured, horizontally scrolled origin for clicks and paint.
+    if (r.y + r.h <= clip.y or r.y >= clip.y + clip.h) return;
+    const font = theme.scaledUi(14);
+    const box = intersect(r, clip);
+    const x = fieldOrigin(r, f, font);
+    const y = r.y + (r.h - font * 1.4) * 0.5;
+    const bytes = f.value();
+    const focused = view.focus != null and view.focus.? == .question and std.meta.eql(view.focus.?.question, action);
+    if (focused) {
+        if (f.selection()) |sel| {
+            const start = measurePrefix(font, bytes, sel.start);
+            roundedClipped(state, .{ .x = x + start, .y = y, .w = measurePrefix(font, bytes, sel.end) - start, .h = font * 1.4 }, color(theme.mix(theme.background(), theme.accent(), 0.55)), 0, box);
+        }
+        roundedClipped(state, .{ .x = x + measurePrefix(font, bytes, f.cursor), .y = y, .w = theme.ui.hairlineWidth(), .h = font * 1.4 }, color(theme.COLOR_WHITE), 0, box);
+    }
+    queueLabel(state, .{ .x = x, .y = y, .w = r.x + r.w - x, .h = font * 1.4 }, if (bytes.len == 0) "Type your answer" else bytes, color(if (bytes.len == 0) theme.COLOR_TEXT_MUTED else theme.COLOR_WHITE), font, box);
+}
+
+fn setFocus(state: *runtime.AppState, action: ?StopAction, keyboard: bool) void {
+    if (currentField(state)) |f| f.anchor = null;
+    field_drag = false;
+    view.focus = action;
+    view.focus_visible = keyboard;
+    view.scroll_to_focus = keyboard;
+    if (action != null) {
+        text.surface_clicked = false;
+        text.anchor = null;
+        text.focus = null;
+        if (inline_visible) state.blurPaletteComposer();
+    }
+    state.markDirty();
+}
+
+fn currentField(state: *runtime.AppState) ?*edit.Field {
+    const a = view.focus orelse return null;
+    if (a != .question or a.question.kind != .field) return null;
+    const ds = state.questions.drafts.get(a.question.card) orelse return null;
+    if (a.question.question >= ds.len) return null;
+    return &ds[a.question.question].field;
+}
+
+fn fieldMouse(state: *runtime.AppState, r: palette.Rect, x: f32, clicks: u8, drag: bool) void {
+    const f = currentField(state) orelse return;
+    const font = theme.scaledUi(14);
+    const offset = edit.offsetAtX(f.value(), x - fieldOrigin(r, f, font), font, measurePrefix);
+    if (clicks >= 3) f.selectAll() else if (clicks == 2) f.selectWordAt(offset) else f.moveTo(offset, drag);
+    field_drag = clicks < 2;
+    state.markDirty();
+}
+
+pub fn wantsTextInput() bool {
+    if (!active()) return false;
+    const a = view.focus orelse return false;
+    return a == .question and a.question.kind == .field;
+}
+
+pub fn handleTextInput(state: *runtime.AppState, bytes: []const u8) bool {
+    if (!active()) return false;
+    if (currentField(state)) |f| {
+        _ = f.insert(state.allocator, bytes) catch return true;
+        state.markDirty();
+        return true;
+    }
+    return isOpen() or view.focus != null;
+}
+
+fn activate(state: *runtime.AppState, control: Control) void {
+    const c = state.questions.find(control.card) orelse return;
+    if (state.questions.busy(control.card)) return;
+    const ds = state.questions.drafts.get(control.card) orelse return;
+    switch (control.kind) {
+        .choice => {
+            const d = &ds[control.question];
+            const q = c.questions[control.question];
+            d.choose(q, control.option);
+            if (control.option == q.options.len and d.other) {
+                setFocus(state, .{ .question = .{ .card = c.key(), .question = control.question, .kind = .field } }, view.focus_visible);
+                view.scroll_to_focus = true;
+            }
+        },
+        .send => state.questions.submit(state.storage.pref_path, c),
+        .field => {},
+    }
+}
+
+fn questionShortcut(state: *runtime.AppState, event: *const palette.event.KeyEvent) bool {
+    const focus_action = view.focus orelse if (isOpen() and view.stop_count > 1) view.stops[1].action else return false;
+    if (focus_action != .question) return false;
+    const control = focus_action.question;
+    const card = state.questions.find(control.card) orelse return false;
+    const q = card.questions[control.question];
+    if (event.key == .@"return" or event.key == .kp_enter) {
+        if (event.repeat or view.focus == null) return true;
+        // Enter activates an unselected focused choice. Once selected,
+        // Enter advances or submits, while Space can still toggle it.
+        if (control.kind == .choice) {
+            const ds = state.questions.drafts.get(control.card) orelse return true;
+            const d = ds[control.question];
+            const selected = if (control.option < d.selected.len) d.selected[control.option] else d.other;
+            if (!selected) {
+                run(state, focus_action);
+                return true;
+            }
+        }
+        if (control.kind != .send and control.question + 1 < card.questions.len) {
+            for (view.stops[0..view.stop_count]) |s| {
+                if (s.action == .question and s.action.question.card == control.card and s.action.question.question == control.question + 1) {
+                    setFocus(state, s.action, true);
+                    return true;
+                }
+            }
+        }
+        const send = StopAction{ .question = .{ .card = control.card, .kind = .send } };
+        run(state, send);
+        if (state.questions.incomplete == null) setFocus(state, send, true) else view.scroll_to_focus = true;
+        return true;
+    }
+    if (control.kind == .field and view.focus != null) return false;
+    const key = @backingInt(event.key);
+    const number: usize = switch (event.key) {
+        .@"1", .@"2", .@"3", .@"4", .@"5", .@"6", .@"7", .@"8", .@"9" => key - @backingInt(palette.event.Keycode.@"1"),
+        .@"0" => 9,
+        .o => if (q.allow_other) q.options.len else return false,
+        else => return false,
+    };
+    if (event.repeat or number >= q.options.len + @as(usize, @intFromBool(q.allow_other))) return true;
+    const action = StopAction{ .question = .{ .card = control.card, .question = control.question, .kind = .choice, .option = number } };
+    setFocus(state, action, true);
+    run(state, action);
+    state.prefix_swallow_text_input = true;
+    return true;
 }
 
 // ---- drawing helpers ---------------------------------------------------------------
@@ -868,4 +1274,65 @@ test "Needs-you clips scrolled card hits below the fixed header and dismisses bl
     try testing.expect(handleMouseButton(&state, dismiss_btn.x + 2.0, dismiss_btn.y + 2.0, 1, true, 1));
     render(&state, rect);
     try testing.expectEqual(@as(usize, 1), view.stop_count);
+}
+
+test "desktop questions share drafts, keyboard selection and Other with Needs you when companions are off" {
+    const storage_mod = @import("../state/storage.zig");
+    const app_config = @import("../app/config.zig");
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, app_config.AppConfig{ .companion_enabled = false }, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    composer_mentions.reset();
+    defer composer_mentions.reset();
+    defer {
+        view = .{};
+        inline_visible = false;
+        text.reset();
+    }
+    if (state.project_controller.projects.items.len == 0) try state.project_controller.projects.append(allocator, try @import("../state.zig").Project.init(allocator, "ws", "Fixture", "/tmp/fixture", 0));
+    const thread = state.currentThread().local_thread_id;
+    const card = questions.Card{
+        .id = "ask",
+        .thread_id = thread,
+        .workspace_id = "ws",
+        .turn_id = "turn",
+        .title = "Pick a color",
+        .status = .open,
+        .questions = &.{.{ .id = "color", .question = "Which color?", .kind = .single, .allow_other = true, .options = &.{ .{ .id = "b", .label = "Blue", .recommended = true }, .{ .id = "g", .label = "Green" } } }},
+    };
+    try state.questions.installTestCards(thread, &.{card});
+    try testing.expectEqual(@as(usize, 1), companion_ui.sidebarNeedsYouTotal(&state));
+    const bounds = palette.Rect{ .x = 0, .y = 0, .w = 700, .h = 600 };
+    try testing.expect(renderInline(&state, bounds) > 0);
+    try testing.expect(handleKeyDown(&state, &.{ .key = .tab, .down = true }));
+    try testing.expect(handleKeyDown(&state, &.{ .key = .@"2", .down = true }));
+    const ds = state.questions.drafts.get(card.key()).?;
+    try testing.expect(ds[0].selected[1]);
+    openNeedsYouList(&state);
+    defer close(&state);
+    render(&state, bounds);
+    try testing.expect(isOpen());
+    try testing.expect(handleKeyDown(&state, &.{ .key = .o, .down = true }));
+    try testing.expect(ds[0].other and !ds[0].selected[1]);
+    render(&state, bounds);
+    try testing.expect(wantsTextInput());
+    try testing.expect(handleKeyDown(&state, &.{ .key = .@"return", .down = true }));
+    try testing.expectEqual(card.key(), state.questions.incomplete.?);
+    try testing.expect(handleTextInput(&state, "Orange"));
+    try testing.expectEqualStrings("Orange", ds[0].field.value());
+    close(&state);
+    try testing.expect(renderInline(&state, bounds) > 0);
+    try testing.expectEqualStrings("Orange", state.questions.drafts.get(card.key()).?[0].field.value());
+    var resolved = card;
+    resolved.answers = &.{.{ .id = "color", .other = "Orange" }};
+    try testing.expectEqualStrings("Which color?  Orange", summary(&state, resolved));
 }

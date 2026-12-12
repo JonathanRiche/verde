@@ -1511,7 +1511,7 @@ fn crewWorkspaceCount(companion: *const controller) usize {
 /// The sidebar "Needs you" total: every companion's cards plus chats
 /// anywhere that need the user.
 pub fn sidebarNeedsYouTotal(state: *runtime.AppState) usize {
-    var total: usize = state.companion_controller.inboxNeedsYouCount();
+    var total: usize = state.questions.open().len + state.companion_controller.inboxNeedsYouCount();
     for (0..state.companion_roster.count) |index| total += sidebarCompanion(state, index).needs_you;
     return total;
 }

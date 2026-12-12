@@ -96,6 +96,7 @@ test {
     _ = @import("ui/reaction_picker.zig");
     _ = @import("ui/companion_chat_bits.zig");
     _ = @import("ui/needs_you_view.zig");
+    _ = @import("state/questions.zig");
     _ = @import("ui/companion_transcript.zig");
     _ = @import("ui/companion_change_detail.zig");
     _ = @import("state/companion_changes.zig");

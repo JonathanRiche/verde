@@ -5205,6 +5205,7 @@ pub const AppState = struct {
     /// Arrow-key selection among the filtered cheat-sheet rows; Enter runs it.
     prefix_help_selected: usize,
     composer_controller: ComposerControllerState,
+    questions: @import("state/questions.zig").State = .{},
     companion_controller: companion_controller,
     /// Machine-wide Companion roster, mirrored from the daemon's `companion.list`.
     companion_roster: companion_roster_mod = .{},
@@ -18738,6 +18739,7 @@ pub const AppState = struct {
 
     pub fn deinit(self: *AppState) void {
         runtime_log.diagnostic("AppState.deinit begin", .{});
+        self.questions.deinit(self.allocator);
         self.pairing_approvals.deinit();
         self.folder_browser.deinit(self.allocator);
         self.settings_controller.provider_setup.deinit(self.allocator);

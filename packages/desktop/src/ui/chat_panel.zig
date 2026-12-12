@@ -4922,8 +4922,14 @@ const TranscriptBatchStart = struct {
 };
 
 // Transcript switch region; the shell is queued separately and remains opaque.
-fn renderTranscript(state: *app_state.AppState, rect: palette.Rect, lane: TranscriptLane, pane_id: ?app_state.WorkspacePaneId) void {
+fn renderTranscript(state: *app_state.AppState, bounds: palette.Rect, lane: TranscriptLane, pane_id: ?app_state.WorkspacePaneId) void {
     const active_geometry = paneOwnsActiveChatState(state, pane_id);
+    // Reserve the bottom of the focused transcript for the shared answer form.
+    var rect = bounds;
+    if (active_geometry and !state.currentThread().isSubagentView()) {
+        const column = chatContentColumn(bounds.x, bounds.w);
+        rect.h -= @import("needs_you_view.zig").renderInline(state, .{ .x = column.x, .y = bounds.y, .w = column.w, .h = bounds.h });
+    }
     const normal_options: TranscriptRenderOptions = .{
         .pane_id = pane_id,
         .active_geometry = active_geometry,

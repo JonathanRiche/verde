@@ -2606,7 +2606,7 @@ fn renderPaletteExpandedSidebar(state: *runtime.AppState, rect: palette.Rect) vo
     const header_h = theme.scaledUi(32.0);
     const search_h = theme.scaledUi(30.0);
     const search_top = if (has_top_strip) rect.y + theme.scaledUi(10.0) else header_top + header_h + theme.scaledUi(8.0);
-    const companions_h = if (state.companionSidebarEntryVisible()) companionsSectionHeight(state) else 0.0;
+    const companions_h = companionsSectionHeight(state);
     const companions_top = search_top + search_h + theme.scaledUi(8.0);
     // The top bar's workspace pill (and its popover: All workspaces, New
     // workspace) owns switching, so the rail drops its own switcher row and
@@ -3123,6 +3123,7 @@ fn companionsSectionHeight(state: *runtime.AppState) f32 {
     const rows: f32 = if (state.companion_controller.sidebar_collapsed) 0.0 else @floatFromInt(@max(companion_ui.sidebarCompanionCount(state), 1));
     // The "Needs you" row shows while something needs the user or the view is open.
     const needs_row: f32 = if (companion_ui.sidebarNeedsYouTotal(state) > 0 or @import("needs_you_view.zig").isOpen()) row else 0.0;
+    if (!state.companionSidebarEntryVisible()) return if (state.questions.open().len > 0 or @import("needs_you_view.zig").isOpen()) row else 0;
     return needs_row + theme.scaledUi(SIDEBAR_COMPANION_CAPTION_H_CSS) + rows * row;
 }
 
@@ -3171,6 +3172,7 @@ fn renderCompanionsSection(state: *runtime.AppState, rect: palette.Rect, clip: p
         y += row_h;
     }
 
+    if (!state.companionSidebarEntryVisible()) return;
     const count = companion_ui.sidebarCompanionCount(state);
     // COMPANIONS caption with fold chevron, companion count (not device count), and "+".
     const caption_h = theme.scaledUi(SIDEBAR_COMPANION_CAPTION_H_CSS);

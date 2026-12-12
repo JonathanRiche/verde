@@ -239,6 +239,7 @@ fn rectContainsModalPoint(rect: palette.Rect, x: f32, y: f32) bool {
 /// Lays out the root window and routes to the main UI regions.
 pub fn renderRoot(state: *runtime.AppState, width: f32, height: f32) void {
     state.resetUiDebugFrame();
+    needs_you_view.beginFrame();
     // Keep companion window dimensions current before panes lay out composers
     // so the composer's outside footer strip clears any floating corner dock.
     state.companion_controller.frame_width = width;
