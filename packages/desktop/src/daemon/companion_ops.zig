@@ -104,7 +104,7 @@ pub const CrewEntry = struct {
     /// Present only for remote crew chats (absent for local rows).
     runtime_id: ?[]const u8 = null,
     host_label: ?[]const u8 = null,
-    /// Latest task summary (for blocked cards); not on the wire.
+    /// Remote approval fallback text; not on the wire.
     summary: []const u8 = "",
     /// Latest turn id / approval json for remote needs-you cards; not on the wire.
     turn_id: ?[]const u8 = null,
@@ -163,7 +163,6 @@ pub fn crewList(conn: zqlite.Conn, arena: std.mem.Allocator, approvals: []const 
     var rows = try conn.rows(
         \\select c.id, l.workspace_id, l.local_thread_id, coalesce(t.title,''),
         \\ (select k.status from chat_tasks k where k.workspace_id=l.workspace_id and k.local_thread_id=l.local_thread_id order by k.created_at_ms desc, k.rowid desc limit 1),
-        \\ (select k.summary from chat_tasks k where k.workspace_id=l.workspace_id and k.local_thread_id=l.local_thread_id order by k.created_at_ms desc, k.rowid desc limit 1),
         \\ (select k.updated_at_ms from chat_tasks k where k.workspace_id=l.workspace_id and k.local_thread_id=l.local_thread_id order by k.created_at_ms desc, k.rowid desc limit 1),
         \\ coalesce(
         \\  (select min(k.created_at_ms) from chat_tasks k where k.workspace_id=l.workspace_id and k.local_thread_id=l.local_thread_id and k.created_at_ms>0),
@@ -188,9 +187,8 @@ pub fn crewList(conn: zqlite.Conn, arena: std.mem.Allocator, approvals: []const 
             .title = try arena.dupe(u8, row.text(3)),
             .status = status,
             .attention = attentionFor(status),
-            .created_at_ms = row.nullableInt(7) orelse 0,
-            .updated_at_ms = row.nullableInt(6) orelse 0,
-            .summary = if (row.nullableText(5)) |value| try arena.dupe(u8, value) else "",
+            .created_at_ms = row.nullableInt(6) orelse 0,
+            .updated_at_ms = row.nullableInt(5) orelse 0,
         });
     }
     if (rows.err) |err| return err;
@@ -421,6 +419,12 @@ pub fn needsYou(conn: zqlite.Conn, arena: std.mem.Allocator, view: View, compani
         const effective_now_ms: i64 = if (view.now_ms > 0) view.now_ms else @intCast(@divTrunc(std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).nanoseconds, std.time.ns_per_ms));
         const active_decisions = companion_decisions.activeForNeedsYou(conn, arena, companion_id, null, effective_now_ms) catch &.{};
         for (active_decisions) |decision| {
+            // Legacy clients use this address for navigation. Keep the
+            // waiting crew target solely in the decision ledger.
+            const owner: ?Companion = if (std.mem.eql(u8, decision.origin_kind, "crew"))
+                (try companions.find(conn, arena, decision.companion_id)) orelse continue
+            else
+                null;
             const ws_label: ?[]const u8 = if (decision.workspace_label.len > 0) decision.workspace_label else null;
             const summary_text = if (decision.question.len > 0) decision.question else decision.title;
             const reason_text: ?[]const u8 = if (decision.waiting_on.len > 0 and decision.relevance.len > 0)
@@ -438,13 +442,13 @@ pub fn needsYou(conn: zqlite.Conn, arena: std.mem.Allocator, view: View, compani
                 .title = decision.title,
                 .summary = clip(summary_text, MAX_SUMMARY_BYTES),
                 .created_at_ms = decision.updated_at_ms,
-                .workspace_id = decision.workspace_id,
-                .thread_id = decision.thread_id,
-                .turn_id = decision.turn_id,
+                .workspace_id = if (owner) |c| c.workspace_id else decision.workspace_id,
+                .thread_id = if (owner) |c| c.thread_id else decision.thread_id,
+                .turn_id = if (owner != null) null else decision.turn_id,
                 .workspace_label = ws_label,
                 .reason = reason_text,
-                .runtime_id = decision.runtime_id,
-                .host_label = decision.runtime_id,
+                .runtime_id = if (owner != null) null else decision.runtime_id,
+                .host_label = if (owner != null) null else decision.runtime_id,
                 .decision_id = decision.id,
                 .waiting_on = if (decision.waiting_on.len > 0) decision.waiting_on else null,
                 .relevance = if (decision.relevance.len > 0) decision.relevance else null,
@@ -456,68 +460,29 @@ pub fn needsYou(conn: zqlite.Conn, arena: std.mem.Allocator, view: View, compani
         }
     }
 
-    // Blocked, failed, approval-waiting, unreachable, or revoked crew chats.
+    // Crew status belongs to the orchestrator. Only remote provider approvals
+    // need a card here. Explicit human decisions are listed separately above.
     for (try crewList(conn, arena, view.approvals)) |entry| {
-        if (!wanted(companion_id, entry.companion_id)) continue;
-        // Avoid duplicate Needs-you cards when a durable pending decision already
-        // tracks this crew chat (including while that decision is snoozed).
-        if (std.mem.eql(u8, entry.status, "blocked") and (companion_decisions.hasTrackedCrewDecision(conn, entry.companion_id, entry.workspace_id, entry.thread_id) catch false)) {
-            continue;
-        }
-        if (entry.runtime_id) |rid| {
-            const hlabel = entry.host_label orelse rid;
-            const chat_title = if (entry.title.len > 0) entry.title else "A crew chat";
-            if (std.mem.eql(u8, entry.status, "waiting_approval")) {
-                const details = remote_hosts_store.extractApprovalDetails(arena, entry.approval_json);
-                const cid = if (details) |d| d.call_id else "";
-                const tid = entry.turn_id orelse "";
-                try cards.append(arena, .{
-                    .kind = "approval",
-                    .id = try std.fmt.allocPrint(arena, "approval:{s}:{s}", .{ tid, cid }),
-                    .companion_id = entry.companion_id,
-                    .title = try std.fmt.allocPrint(arena, "{s} on {s}", .{ if (details) |d| d.title else chat_title, hlabel }),
-                    .summary = clip(if (details) |d| (if (d.message.len > 0) d.message else entry.summary) else entry.summary, MAX_SUMMARY_BYTES),
-                    .created_at_ms = entry.updated_at_ms,
-                    .workspace_id = entry.workspace_id,
-                    .thread_id = entry.thread_id,
-                    .turn_id = entry.turn_id,
-                    .call_id = if (cid.len > 0) cid else null,
-                    .runtime_id = rid,
-                    .host_label = hlabel,
-                });
-                continue;
-            }
-            if (std.mem.eql(u8, entry.status, "blocked") or
-                std.mem.eql(u8, entry.status, "failed") or
-                std.mem.eql(u8, entry.status, "unreachable") or
-                std.mem.eql(u8, entry.status, "access_revoked"))
-            {
-                try cards.append(arena, .{
-                    .kind = if (std.mem.eql(u8, entry.status, "unreachable")) "unreachable" else if (std.mem.eql(u8, entry.status, "access_revoked")) "access_revoked" else "blocked",
-                    .id = try std.fmt.allocPrint(arena, "remote:{s}:{s}:{s}", .{ rid, entry.workspace_id, entry.thread_id }),
-                    .companion_id = entry.companion_id,
-                    .title = try std.fmt.allocPrint(arena, "{s} on {s} is {s}", .{ chat_title, hlabel, entry.status }),
-                    .summary = clip(entry.summary, MAX_SUMMARY_BYTES),
-                    .created_at_ms = entry.updated_at_ms,
-                    .workspace_id = entry.workspace_id,
-                    .thread_id = entry.thread_id,
-                    .turn_id = entry.turn_id,
-                    .runtime_id = rid,
-                    .host_label = hlabel,
-                });
-            }
-            continue;
-        }
-        if (!std.mem.eql(u8, entry.status, "blocked") and !std.mem.eql(u8, entry.status, "failed")) continue;
+        const rid = entry.runtime_id orelse continue;
+        if (!wanted(companion_id, entry.companion_id) or !std.mem.eql(u8, entry.status, "waiting_approval")) continue;
+        const hlabel = entry.host_label orelse rid;
+        const chat_title = if (entry.title.len > 0) entry.title else "A crew chat";
+        const details = remote_hosts_store.extractApprovalDetails(arena, entry.approval_json);
+        const cid = if (details) |d| d.call_id else "";
+        const tid = entry.turn_id orelse "";
         try cards.append(arena, .{
-            .kind = "blocked",
-            .id = try std.fmt.allocPrint(arena, "blocked:{s}:{s}", .{ entry.workspace_id, entry.thread_id }),
+            .kind = "approval",
+            .id = try std.fmt.allocPrint(arena, "approval:{s}:{s}", .{ tid, cid }),
             .companion_id = entry.companion_id,
-            .title = try std.fmt.allocPrint(arena, "{s} is {s}", .{ if (entry.title.len > 0) entry.title else "A crew chat", entry.status }),
-            .summary = clip(entry.summary, MAX_SUMMARY_BYTES),
+            .title = try std.fmt.allocPrint(arena, "{s} on {s}", .{ if (details) |d| d.title else chat_title, hlabel }),
+            .summary = clip(if (details) |d| (if (d.message.len > 0) d.message else entry.summary) else entry.summary, MAX_SUMMARY_BYTES),
             .created_at_ms = entry.updated_at_ms,
             .workspace_id = entry.workspace_id,
             .thread_id = entry.thread_id,
+            .turn_id = entry.turn_id,
+            .call_id = if (cid.len > 0) cid else null,
+            .runtime_id = rid,
+            .host_label = hlabel,
         });
     }
 

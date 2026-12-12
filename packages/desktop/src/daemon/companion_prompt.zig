@@ -407,6 +407,10 @@ fn writeRulesAndCommitments(w: *std.Io.Writer, context: ContextText, include_rul
     if (decisions.len > 0) try w.print("{s}\n", .{decisions});
 }
 
+pub const CREW_BLOCKER_GUIDANCE =
+    \\Keep crew blockers private. Resolve them with send_chat_message when authorized. Only if the human must decide, rewrite the issue in plain language and call record_decision with title, ask, why, origin_kind="crew", workspace_id, thread_id and turn_id from the report (also runtime_id for remote work). Make the choice and its consequences clear without opening another chat. Never quote the raw report, ask again in prose, escalate on timeout, or substitute a decision for a provider approval. For an existing form use answer_question instead.
+;
+
 /// The session-start block. The tool list itself comes from the Verde MCP
 /// server's schemas; only behavior they do not carry is spelled out here.
 pub fn sessionStartAlloc(allocator: std.mem.Allocator, inputs: Inputs) ![]u8 {
@@ -485,13 +489,13 @@ pub fn sessionStartAlloc(allocator: std.mem.Allocator, inputs: Inputs) ![]u8 {
         \\- When a crew update or worker ping changes nothing the user needs to know or act on right now, handle any needed tool calls and reply with ONLY `<no_reply/>` to stay quiet.
         \\- Unlink obsolete or replaced failed crew chats with clear_linked_chats so Needs you stays clean.
         \\- When a crew chat reports back with a real milestone, verify what actually shipped vs. what is still open and tell the user plainly.
-        \\- When a chat needs approval or input, tell the user exactly which chat and what it needs.
+        \\- {s}
         \\- To close panes the user asks about, inspect list_panes and call close_pane; clear_linked_chats only unlinks.
         \\- If the user asks what happened while they were away, summarize by workspace: what finished, what is still
         \\  running, and what needs them, newest first.
         \\{s}
         \\{s}
-    , .{ autonomyClause(companion.autonomy), TOOL_DISCOVERY_LINE });
+    , .{ CREW_BLOCKER_GUIDANCE, autonomyClause(companion.autonomy), TOOL_DISCOVERY_LINE });
     const orders = std.mem.trim(u8, companion.orders, " \t\r\n");
     if (orders.len > 0) try w.print("\nStanding orders from the user (always follow these):\n{s}", .{orders});
     if (std.mem.eql(u8, companion.setup_state, "pending")) try w.print(companions.ONBOARDING_NOTE, .{companion.name});
@@ -1184,6 +1188,7 @@ test "companion prompt: remote hosts note appears only when paired hosts exist a
     try std.testing.expect(std.mem.indexOf(u8, none_hosts, "list_hosts") == null);
     // Advisory delegation/link guidance: regular crew threads for tasks, direct
     // unlinked consultation for sibling companions by default.
+    try std.testing.expect(std.mem.indexOf(u8, without_hosts, CREW_BLOCKER_GUIDANCE) != null);
     try std.testing.expect(std.mem.indexOf(u8, without_hosts, "Use regular workspace crew threads for delegated tasks") != null);
     try std.testing.expect(std.mem.indexOf(u8, without_hosts, "without linking it as crew by default") != null);
 }

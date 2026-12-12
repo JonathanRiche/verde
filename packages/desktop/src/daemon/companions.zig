@@ -1884,7 +1884,7 @@ test "companion R2: selected scope blocks opens, then allow once, add, or deny" 
     try std.testing.expect((try ops.accessBlock(conn, arena, HOME_WORKSPACE_ID, a.thread_id, "ws-b")) == null);
 }
 
-test "companion R2: crew index, approval and blocked cards, and ask prompts" {
+test "companion R2: crew index, approval cards and private blockers, and ask prompts" {
     var env: TestEnv = undefined;
     try env.init();
     defer env.deinit();
@@ -1928,16 +1928,29 @@ test "companion R2: crew index, approval and blocked cards, and ask prompts" {
     };
     const view: ops.View = .{ .day = "2026-12-02", .approvals = &approvals };
     const cards = try ops.needsYou(conn, arena, view, null);
-    try std.testing.expectEqual(@as(usize, 3), cards.len);
+    try std.testing.expectEqual(@as(usize, 2), cards.len);
     try std.testing.expectEqualStrings("approval", cards[0].kind);
     try std.testing.expectEqualStrings("call-2", cards[0].call_id.?);
     try std.testing.expectEqualStrings("approval", cards[1].kind);
-    try std.testing.expectEqualStrings("blocked", cards[2].kind);
-    try std.testing.expectEqualStrings("Needs a token", cards[2].summary);
+    try std.testing.expect(std.mem.indexOf(u8, crew_json, "Needs a token") == null);
     try std.testing.expectEqualStrings("approval", (try ops.crewList(conn, arena, &approvals))[1].attention);
     var decorated = (try find(conn, arena, a.id)).?;
     try ops.decorate(conn, arena, &decorated, view);
-    try std.testing.expectEqual(@as(i64, 3), decorated.needs_you);
+    try std.testing.expectEqual(@as(i64, 2), decorated.needs_you);
+
+    _ = try companion_decisions.createDecision(conn, arena, a.id, .{
+        .title = "Choose an account",
+        .question = "Which account should I use?",
+        .origin_kind = "crew",
+        .workspace_id = "ws",
+        .thread_id = "child-2",
+        .turn_id = "t3",
+    }, 10);
+    const escalated = try ops.needsYou(conn, arena, .{ .day = view.day }, a.id);
+    try std.testing.expectEqual(@as(usize, 1), escalated.len);
+    try std.testing.expectEqualStrings(HOME_WORKSPACE_ID, escalated[0].workspace_id.?);
+    try std.testing.expectEqualStrings(a.thread_id, escalated[0].thread_id.?);
+    try std.testing.expect(escalated[0].turn_id == null);
 
     const asked = try ops.askPromptAlloc(conn, arena, "  Can you review this?  ", "ws", "child-1");
     try std.testing.expectEqualStrings("(from ws/child-1) Can you review this?\n\n[context: workspace_id=ws thread_id=child-1]", asked.prompt);
@@ -1954,6 +1967,57 @@ test "companion R2: crew index, approval and blocked cards, and ask prompts" {
     try std.testing.expectEqualStrings("blocked", recovered_crew[0].status);
     try std.testing.expectEqual(@as(i64, 2), recovered_crew[0].created_at_ms);
     try std.testing.expectEqual(@as(i64, 5000), recovered_crew[0].updated_at_ms);
+}
+
+test "companion R2: remote blockers are private but provider approvals remain actionable" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const conn = env.store.conn;
+    const arena = env.arena();
+    const owner = (try env.create(.{ .name = "Juniper" })).companion;
+    const view: ops.View = .{ .day = "2026-12-02" };
+    try remote_hosts_store.initialize(conn);
+    _ = try remote_hosts_store.upsertRemoteLink(conn, arena, .{
+        .parent_workspace_id = HOME_WORKSPACE_ID,
+        .parent_thread_id = owner.thread_id,
+        .companion_id = owner.id,
+        .runtime_id = "host",
+        .host_label = "Laptop",
+        .workspace_id = "ws",
+        .local_thread_id = "crew",
+        .title = "Release",
+        .provider = "codex",
+        .now_ms = 1,
+    });
+    _ = try remote_hosts_store.insertSendingTask(conn, .{
+        .turn_id = "remote-task",
+        .runtime_id = "host",
+        .instance_id = "instance",
+        .profile_id = "profile",
+        .host_label = "Laptop",
+        .workspace_id = "ws",
+        .local_thread_id = "crew",
+        .title = "Release",
+        .parent_workspace_id = HOME_WORKSPACE_ID,
+        .parent_thread_id = owner.thread_id,
+        .companion_id = owner.id,
+        .now_ms = 2,
+    });
+    _ = try remote_hosts_store.transitionTask(conn, .{ .turn_id = "remote-task", .state = .blocked, .summary = "private", .now_ms = 3 });
+    try std.testing.expectEqual(@as(usize, 0), (try ops.needsYou(conn, arena, view, owner.id)).len);
+    _ = try remote_hosts_store.transitionTask(conn, .{
+        .turn_id = "remote-task",
+        .state = .waiting_approval,
+        .summary = "Approval",
+        .approval_json = "{\"call_id\":\"protected\",\"body\":\"Publish?\"}",
+        .now_ms = 4,
+    });
+    const cards = try ops.needsYou(conn, arena, view, owner.id);
+    try std.testing.expectEqual(@as(usize, 1), cards.len);
+    try std.testing.expectEqualStrings("approval", cards[0].kind);
+    try std.testing.expectEqualStrings("protected", cards[0].call_id.?);
+    try std.testing.expectEqualStrings("host", cards[0].runtime_id.?);
 }
 
 test "companion R3: effort and speed are saved, migrated, and applied to the thread" {
