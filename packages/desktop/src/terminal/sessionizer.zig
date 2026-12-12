@@ -10960,10 +10960,10 @@ pub const Daemon = struct {
     /// Read-only dynamic model catalog so detached clients (web/CLI) can
     /// mirror the desktop composer pickers. Runs unlocked (see
     /// methodRunsUnlocked): provider discovery may block on the OpenCode
-    /// server, cursor-agent CLI, or Claude bridge. Unreachable providers and
-    /// Codex (static catalog only) return provider_unavailable; clients fall
-    /// back to their static tables. Passing `include_static: true` (used by
-    /// MCP `list_models`) falls back to Verde's built-in catalog and allows
+    /// server, Codex app-server, cursor-agent CLI, or Claude bridge.
+    /// Unreachable providers return provider_unavailable; clients fall back
+    /// to their static tables. Passing `include_static: true` (used by MCP
+    /// `list_models`) falls back to Verde's built-in catalog and allows
     /// omitting `provider` to list all providers at once.
     fn providerModelsListResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
         if (params != .object) return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "params must be an object");
@@ -15299,7 +15299,7 @@ fn toolCallStatusNameFromCode(code: i64) []const u8 {
 }
 
 fn reasoningEffortNameFromCode(code: i64) []const u8 {
-    const names = [_][]const u8{ "low", "medium", "high", "xhigh", "max", "minimal" };
+    const names = [_][]const u8{ "low", "medium", "high", "xhigh", "max", "minimal", "ultra", "persistent" };
     if (code < 0 or code >= names.len) return "medium";
     return names[@intCast(code)];
 }
@@ -15307,6 +15307,8 @@ fn reasoningEffortNameFromCode(code: i64) []const u8 {
 test "minimal reasoning effort survives stored thread projection" {
     try std.testing.expectEqualStrings("minimal", reasoningEffortNameFromCode(5));
     try std.testing.expectEqualStrings("max", reasoningEffortNameFromCode(4));
+    try std.testing.expectEqualStrings("ultra", reasoningEffortNameFromCode(6));
+    try std.testing.expectEqualStrings("persistent", reasoningEffortNameFromCode(7));
 }
 
 fn fastModeNameFromCode(code: i64) []const u8 {
@@ -31448,6 +31450,7 @@ fn staticProviderModelsResponse(allocator: std.mem.Allocator, id_value: std.json
             .reasoning_supported = opt.reasoning_supported,
             .cursor_fast_supported = opt.cursor_fast_supported,
             .claude_effort_values = opt.claude_effort_values,
+            .codex_effort_values = opt.codex_effort_values,
         });
     }
     return try okValueResponse(allocator, id_value, .{
