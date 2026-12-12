@@ -708,7 +708,7 @@ pub const ChatThread = struct {
             if (task.status == .running) return .background;
         }
         if (self.completion_pending) return .done;
-        return if (self.send_state.status == .failed) .@"error" else .idle;
+        return if (self.send_state.status == .failed or self.send_state.last_turn_failed) .@"error" else .idle;
     }
 
     /// Unix ms when the in-flight send began, or null when no send is pending
@@ -965,6 +965,8 @@ pub const SendState = struct {
     mutex: Mutex = .{},
     condition: Condition = .{},
     status: SendStatus = .idle,
+    /// The worker status returns to idle as soon as the UI consumes a failure.
+    last_turn_failed: bool = false,
     started_at_ms: i64 = 0,
     result: ?SendResultPayload = null,
     error_message: ?[]u8 = null,

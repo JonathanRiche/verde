@@ -5173,6 +5173,7 @@ pub const AppState = struct {
     /// Sidebar list scope: true lists every open workspace (default); false
     /// lists only the selected workspace. Never changes the canvas.
     sidebar_all_workspaces: bool = true,
+    sidebar_reviews: @import("state/sidebar_reviews.zig").Queue = .{},
     /// GUI-local pinned sidebar items (`"<workspace_id>\t<local_thread_id>"`),
     /// kept in user-pinned order irrespective of thread activity or completion.
     sidebar_pinned_threads: std.ArrayList([]u8) = .empty,
@@ -5707,6 +5708,9 @@ pub const AppState = struct {
         state.restoreDaemonChatTurnsOnLaunch();
         state.loadSidebarScope();
         state.loadSidebarPins();
+        state.sidebar_reviews.load(allocator, storage.pref_path) catch |err| {
+            log.warn("failed to load sidebar reviews: {s}", .{@errorName(err)});
+        };
         state.loadCursorModelOptionsDiskCache() catch |err| {
             log.warn("failed to load Cursor model cache: {s}", .{@errorName(err)});
             state.clearCursorModelOptions();
@@ -8368,7 +8372,6 @@ pub const AppState = struct {
     /// round trip per palette open; nothing is held between opens.
     pub fn refreshPaletteHistory(self: *AppState) void {
         self.clearPaletteHistory();
-        self.clearSidebarPins();
         const started_ms = platform_runtime.unixTimestampMs();
         self.palette_history = self.storage.loadThreadHistory(self.allocator, PALETTE_HISTORY_LIMIT) catch |err| blk: {
             log.warn("palette history query failed: {s}", .{@errorName(err)});
@@ -11818,6 +11821,38 @@ pub const AppState = struct {
         return entry[workspace_id.len] == '\t' and
             std.mem.eql(u8, entry[0..workspace_id.len], workspace_id) and
             std.mem.eql(u8, entry[workspace_id.len + 1 ..], local_thread_id);
+    }
+
+    /// A review survives focus, including when a new daemon projection replaces the thread.
+    pub fn sidebarReviewAt(self: *const AppState, pi: usize, ti: usize) i64 {
+        if (pi >= self.project_controller.projects.items.len) return 0;
+        const project = &self.project_controller.projects.items[pi];
+        if (ti >= project.threads.items.len) return 0;
+        return self.sidebar_reviews.get(project.id, project.threads.items[ti].local_thread_id);
+    }
+
+    pub fn noteSidebarReview(self: *AppState, pi: usize, ti: usize, at: i64) void {
+        const project = &self.project_controller.projects.items[pi];
+        const thread = &project.threads.items[ti];
+        if (isCompanionsWorkspace(project) or thread.isSubagentView() or thread.archived) return;
+        self.sidebar_reviews.put(self.allocator, project.id, thread.local_thread_id, at) catch return;
+        self.saveSidebarReviews();
+    }
+
+    pub fn markSidebarReviewed(self: *AppState, pi: usize, ti: usize, at: i64) void {
+        if (at <= 0 or self.sidebarReviewAt(pi, ti) != at) return;
+        const project = &self.project_controller.projects.items[pi];
+        const thread = &project.threads.items[ti];
+        if (!self.sidebar_reviews.remove(self.allocator, project.id, thread.local_thread_id, at)) return;
+        if (thread.completion_pending and thread.completed_at_ms <= at) _ = self.clearChatCompletion(pi, ti);
+        self.saveSidebarReviews();
+    }
+
+    fn saveSidebarReviews(self: *AppState) void {
+        self.markDirty();
+        self.sidebar_reviews.save(self.allocator, self.storage.pref_path) catch |err| {
+            log.warn("failed to save sidebar reviews: {s}", .{@errorName(err)});
+        };
     }
 
     pub fn isSidebarThreadPinned(self: *const AppState, workspace_id: []const u8, local_thread_id: []const u8) bool {
@@ -18726,6 +18761,7 @@ pub const AppState = struct {
         self.settings_controller.provider_setup.deinit(self.allocator);
         self.clearPaletteHistory();
         self.clearSidebarPins();
+        defer self.sidebar_reviews.deinit(self.allocator);
         self.clearTiledWebThreads();
         self.clearPendingMovedThreadTiles();
         // Shutdown durability and worker settlement may take time. Remove the

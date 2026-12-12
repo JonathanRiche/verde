@@ -1346,6 +1346,16 @@ test "acceptance keeps the optimistic clear, retains message id, and restores re
         dirty_marks: usize = 0,
         composer_resets: usize = 0,
 
+        review_at: i64 = 42,
+
+        pub fn sidebarReviewAt(self: *@This(), _: usize, _: usize) i64 {
+            return self.review_at;
+        }
+
+        pub fn markSidebarReviewed(self: *@This(), _: usize, _: usize, at: i64) void {
+            if (at == self.review_at) self.review_at = 0;
+        }
+
         pub fn projectThreadIndexByLocalId(self: *@This(), workspace_id: []const u8, local_thread_id: []const u8) ?ProjectThreadIndex {
             return projectThreadIndexByLocalIdImpl(self, workspace_id, local_thread_id);
         }
@@ -1483,6 +1493,7 @@ test "acceptance keeps the optimistic clear, retains message id, and restores re
     try armThread(&state.chat_controller, thread);
     try std.testing.expect(commitAcceptanceDispatch(&state, accepted));
     accepted.destroy(allocator);
+    try std.testing.expectEqual(0, state.review_at);
     try std.testing.expectEqualStrings("", thread.currentDraft());
     try std.testing.expectEqualStrings("gui-msg:test:turn", thread.messages.items[0].message_id.?);
     try std.testing.expectEqual(@as(usize, 1), state.composer_resets);
@@ -1498,6 +1509,7 @@ test "acceptance keeps the optimistic clear, retains message id, and restores re
     thread.send_state.daemon_owned = false;
     thread.send_state.mutex.unlock();
     state.chat_controller.finishSend();
+    state.review_at = 43;
     thread.setDraft("second prompt");
     try thread.setDraftImage(allocator, "/tmp/retry.png", "image/png", 23);
     try thread.messages.append(allocator, .{
@@ -1516,6 +1528,7 @@ test "acceptance keeps the optimistic clear, retains message id, and restores re
     rejected.snapshot.last_activity_at = thread.last_activity_at;
     try std.testing.expect(commitAcceptanceDispatch(&state, rejected));
     rejected.destroy(allocator);
+    try std.testing.expectEqual(43, state.review_at);
     try std.testing.expectEqualStrings("second prompt", thread.currentDraft());
     try std.testing.expectEqual(@as(usize, 1), thread.draftImageCount());
     try std.testing.expectEqualStrings("/tmp/retry.png", thread.draft_image.?.path);
@@ -3706,6 +3719,9 @@ pub fn commitAcceptanceDispatch(self: anytype, dispatch: *AcceptanceDispatch) bo
     switch (dispatch.outcome) {
         .accepted => {
             issue_turn_accepted = true;
+            if (comptime @hasDecl(std.meta.Child(@TypeOf(self)), "markSidebarReviewed")) {
+                self.markSidebarReviewed(resolved.project_index, resolved.thread_index, self.sidebarReviewAt(resolved.project_index, resolved.thread_index));
+            }
             if (dispatch.runtime_id == null) thread.lockRuntimeRoute();
             // M4-P4: retain the acceptance-staged client id on the user row
             // so the persistence flush carries the identity instead of
@@ -3841,6 +3857,11 @@ fn beginSendForThreadWithReadyDaemonImages(
         }
     }
 
+    if (comptime @hasDecl(std.meta.Child(@TypeOf(self)), "markSidebarReviewed")) {
+        if (self.projectThreadIndexByLocalId(project_id, thread.local_thread_id)) |target| {
+            self.markSidebarReviewed(project_index, target.thread_index, self.sidebarReviewAt(project_index, target.thread_index));
+        }
+    }
     armSendStateForDaemonTurn(self, thread, turn_id, false);
 }
 
@@ -6800,7 +6821,10 @@ pub fn pollThreadSend(self: anytype, project_index: usize, thread_index: usize, 
         },
         else => {},
     }
-    if (next_status != .idle) clearControlFailureLocked(send_state);
+    if (next_status != .idle) {
+        send_state.last_turn_failed = next_status == .failed;
+        clearControlFailureLocked(send_state);
+    }
     send_state.mutex.unlock();
 
     if (next_status != .idle) {
@@ -8380,20 +8404,23 @@ pub fn noteChatCompletion(self: anytype, project_index: usize, thread_index: usi
         .cursor, .fx, .antigravity, .grok, .custom_acp => self.invalidateProviderSlashCatalog(),
         .codex, .opencode, .claude, .pi, .muse => {},
     }
+    if (project_index >= self.project_controller.projects.items.len) return;
+    // Reading and reviewing are separate. Focus can acknowledge the daemon
+    // notification immediately, even while the user is still drafting a reply.
+    const completed_at_ms = unixTimestampMs();
+    self.noteSidebarReview(project_index, thread_index, completed_at_ms);
     if (self.isChatThreadFocused(project_index, thread_index)) {
         // Focused-clear: storage clear drops the daemon-written row (or a
         // legacy GUI row) within one poll cycle. The daemon-owned path never
         // set the local pending flag, so arm it to pass clearChatCompletion's
         // pending gate (which keeps ordinary focus routes storage-free).
         if (daemon_owned_completion) {
-            armFocusedDaemonCompletion(thread, unixTimestampMs());
+            armFocusedDaemonCompletion(thread, completed_at_ms);
         }
         _ = self.clearChatCompletion(project_index, thread_index);
         return;
     }
-    if (project_index >= self.project_controller.projects.items.len) return;
     const project = &self.project_controller.projects.items[project_index];
-    const completed_at_ms = unixTimestampMs();
     thread.completion_pending = true;
     thread.completed_at_ms = completed_at_ms;
     if (!daemon_owned_completion) {
