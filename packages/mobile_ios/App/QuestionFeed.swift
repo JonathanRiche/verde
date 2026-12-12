@@ -99,6 +99,7 @@ final class QuestionFeed {
         while !Task.isCancelled && session.questionsReady && (self === session.questions || inbox === session.questions) {
             let before = generation
             let revision = session.questionRevision
+            let started = Date()
             if let list = try? await session.listQuestions(thread: thread),
                !Task.isCancelled, session.questionsReady, before == generation, revision == session.questionRevision {
                 let next = list.filter { card in
@@ -114,6 +115,11 @@ final class QuestionFeed {
                         for transcript in transcripts { transcript.feed?.retire(retired) }
                     }
                     failed.formIntersection(active)
+                    // Only a whole-host read can retire delivered notices. A notice delivered after
+                    // this read began may be for a question the read did not see yet.
+                    if let host = session.row?.host_id {
+                        QuestionNotices.remove(host: host, deliveredBefore: started) { !active.contains($0) }
+                    }
                 }
                 if cards != next { cards = next }
                 if let action = session.questionAction, action.thread == thread, action.workspace == workspace {
@@ -141,6 +147,10 @@ final class QuestionFeed {
             let result = try? await session.answerQuestion(card, answers: answers, action: action)
             guard inbox.sending.remove(card.id) != nil else { return }
             if let result {
+                if let host = session.row?.host_id {
+                    let closed = result.id
+                    QuestionNotices.remove(host: host) { $0 == closed }
+                }
                 inbox.finish(result, history: false)
                 for transcript in inbox.transcripts { transcript.feed?.finish(result, history: true) }
             } else { inbox.failed.insert(card.id) }

@@ -132,6 +132,43 @@ func presentationOptions(for target: PushTarget?, visible: [String]) -> UNNotifi
     return [.banner, .list, .sound]
 }
 
+/// Delivered "Needs you" notices (`input_needed` with a `question_id`) whose question closed
+/// elsewhere, like Android's `cancelClosedQuestions`. Their quick answers would be rejected.
+enum QuestionNotices {
+    struct Delivered {
+        let identifier: String
+        let userInfo: [AnyHashable: Any]
+        let date: Date
+    }
+
+    /// Identifiers of `host`'s question notices that `isClosed` retires. Other hosts, other kinds
+    /// and notices delivered at or after `deliveredBefore` (newer than the read) stay.
+    static func closed(_ delivered: [Delivered], host: String, deliveredBefore: Date = .distantFuture,
+                       isClosed: (String) -> Bool) -> [String] {
+        delivered.compactMap { notice in
+            guard notice.date < deliveredBefore,
+                  let route = notice.userInfo[PushUserInfo.root] as? [String: Any],
+                  (route[PushUserInfo.host] as? String) == host,
+                  (route[PushUserInfo.kind] as? String) == "input_needed",
+                  let question = route[PushUserInfo.question] as? String, !question.isEmpty,
+                  isClosed(question) else { return nil }
+            return notice.identifier
+        }
+    }
+
+    /// Removes `host`'s delivered question notices whose question `isClosed` reports closed.
+    static func remove(host: String, deliveredBefore: Date = .distantFuture,
+                       isClosed: @escaping @Sendable (String) -> Bool) {
+        UNUserNotificationCenter.current().getDeliveredNotifications { notifications in
+            let delivered = notifications.map {
+                Delivered(identifier: $0.request.identifier, userInfo: $0.request.content.userInfo, date: $0.date)
+            }
+            let ids = closed(delivered, host: host, deliveredBefore: deliveredBefore, isClosed: isClosed)
+            if !ids.isEmpty { UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids) }
+        }
+    }
+}
+
 final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
     static let shared = NotificationDelegate()
 
