@@ -7,88 +7,188 @@ const companions = @import("companions.zig");
 const form = @import("question_form.zig");
 const Value = std.json.Value;
 const Allocator = std.mem.Allocator;
+const String = []const u8;
+const HOME = companions.HOME_WORKSPACE_ID;
 
 pub const Card = struct {
-    id: []const u8,
-    thread_id: []const u8,
-    workspace_id: []const u8,
-    turn_id: []const u8,
-    title: []const u8,
-    status: []const u8,
+    id: String,
+    thread_id: String,
+    workspace_id: String,
+    turn_id: String,
+    title: String,
+    status: String,
     questions: Value,
     answers: ?Value = null,
+    ask: ?String = null,
+    why: ?String = null,
+    companion_id: ?String = null,
+    companion_name: ?String = null,
+    companion_thread_id: ?String = null,
+    context_message_id: ?String = null,
+    actions: ?[]const String = null,
 };
+
+// Structured decisions use topic_key for the respondent. Never clear the owner
+// or change the original target on escalation. Only the wire card is projected.
+const Route = enum { human, crew, escalated, delegated };
 
 pub const Entry = struct {
     card: Card,
-    // Empty means the human is the respondent, including after escalation.
-    companion_id: []const u8,
+    source_thread: String,
+    route: Route,
+    snoozed_until_ms: i64,
+    delivery_due_ms: ?i64,
+    notify: bool = false,
+
+    fn human(self: Entry) bool {
+        return self.route == .human or self.route == .escalated;
+    }
 };
 
-// The turn ledger is authoritative, including after cancellation or deletion.
-// Only resolved forms outlive a terminal turn.
+// Keep closed history, but reject open forms if the requesting chat has moved
+// on, the workspace changed, or the turn was cancelled, archived or removed.
 const select =
-    \\select d.id,d.thread_id,t.workspace_id,d.turn_id,d.title,d.status,d.question,d.resolution_answer,d.companion_id
-    \\from companion_decisions d join chat_turns t on t.turn_id=d.turn_id and t.local_thread_id=d.thread_id
-    \\where d.origin_kind='question' and (d.status='resolved' or (d.status='open' and t.status='running'))
+    \\select d.id,d.thread_id,d.workspace_id,d.turn_id,d.title,d.status,d.question,d.resolution_answer,d.companion_id,
+    \\ d.topic_key,d.waiting_on,d.relevance,d.source_message_id,coalesce(d.snoozed_until_ms,0),c.name,c.thread_id,
+    \\ case when d.continuation_state='pending' then coalesce(d.continuation_next_retry_at_ms,0) end
+    \\from companion_decisions d join chat_turns t on t.turn_id=d.turn_id and t.local_thread_id=d.thread_id and t.workspace_id=d.workspace_id
+    \\join workspaces w on w.workspace_id=d.workspace_id join threads h on h.workspace_id=w.id and h.local_thread_id=d.thread_id
+    \\left join companions c on c.id=d.companion_id
+    \\where d.origin_kind='question' and (d.status in ('resolved','dismissed') or
+    \\ (d.status='open' and t.status='running' and h.archived=0 and w.archived=0
+    \\ and not exists(select 1 from chat_turn_recovery r where r.turn_id=t.turn_id and r.cancelled=1)
+    \\ and not exists(select 1 from chat_turns n where n.workspace_id=t.workspace_id and n.local_thread_id=t.local_thread_id
+    \\   and (n.started_at_ms>t.started_at_ms or (n.started_at_ms=t.started_at_ms and n.rowid>t.rowid)))))
 ;
 
-fn decode(arena: Allocator, bytes: []const u8) !Value {
+fn decode(arena: Allocator, bytes: String) !Value {
     return std.json.parseFromSliceLeaky(Value, arena, bytes, .{ .allocate = .alloc_always });
 }
 
-fn read(arena: Allocator, row: anytype) !Entry {
+fn read(conn: zqlite.Conn, arena: Allocator, row: anytype) !?Entry {
+    const thread = try arena.dupe(u8, row.text(1));
+    const workspace = row.text(2);
+    const owner = row.text(8);
+    // Older rows used an empty owner to indicate human delivery. Never infer
+    // explicit escalation for these when the target is a crew thread.
+    const route = std.meta.stringToEnum(Route, row.text(9)) orelse if (owner.len > 0) Route.crew else Route.human;
+    const crew = !std.mem.eql(u8, workspace, HOME) and owner.len > 0;
+    const open = std.mem.eql(u8, row.text(5), "open");
+    if (owner.len > 0) {
+        const current = row.nullableText(15) orelse return null;
+        if (crew) {
+            const parent = (try crewOwner(conn, arena, workspace, thread)) orelse return null;
+            if (!std.mem.eql(u8, owner, parent.id)) return null;
+        } else if (!std.mem.eql(u8, thread, current)) return null;
+    } else if (open and row.text(9).len == 0 and try hasLink(conn, workspace, thread)) return null;
+
+    const questions = try decode(arena, row.text(6));
+    const ask = if (row.text(10).len > 0) try arena.dupe(u8, row.text(10)) else questions.array.items[0].object.get("question").?.string;
+    // A companion may rewrite the user-facing prompt without changing option
+    // ids or the validation contract of the waiting tool.
+    if (crew and questions.array.items.len == 1 and row.text(10).len > 0)
+        try questions.array.items[0].object.put(arena, "question", .{ .string = ask });
+    const companion_thread = if (row.nullableText(15)) |id| try arena.dupe(u8, id) else null;
+    var card: Card = .{
+        .id = try arena.dupe(u8, row.text(0)),
+        .thread_id = companion_thread orelse thread,
+        .workspace_id = if (companion_thread != null) HOME else try arena.dupe(u8, workspace),
+        .turn_id = try arena.dupe(u8, row.text(3)),
+        .title = try arena.dupe(u8, row.text(4)),
+        .status = try arena.dupe(u8, row.text(5)),
+        .questions = questions,
+        .answers = if (row.nullableText(7)) |bytes| try decode(arena, bytes) else null,
+        .ask = ask,
+        .why = if (row.text(11).len > 0) try arena.dupe(u8, row.text(11)) else "Your answer is needed to continue this task.",
+        .companion_id = if (owner.len > 0) try arena.dupe(u8, owner) else null,
+        .companion_name = if (row.nullableText(14)) |name| try arena.dupe(u8, name) else null,
+        .companion_thread_id = companion_thread,
+        .context_message_id = if (row.nullableText(12)) |id| try arena.dupe(u8, id) else null,
+    };
+    if (open and (route == .human or route == .escalated))
+        card.actions = if (companion_thread != null) &.{ "snooze", "dismiss", "delegate" } else &.{ "snooze", "dismiss" };
     return .{
-        .companion_id = try arena.dupe(u8, row.text(8)),
-        .card = .{
-            .id = try arena.dupe(u8, row.text(0)),
-            .thread_id = try arena.dupe(u8, row.text(1)),
-            .workspace_id = try arena.dupe(u8, row.text(2)),
-            .turn_id = try arena.dupe(u8, row.text(3)),
-            .title = try arena.dupe(u8, row.text(4)),
-            .status = try arena.dupe(u8, row.text(5)),
-            .questions = try decode(arena, row.text(6)),
-            .answers = if (row.nullableText(7)) |bytes| try decode(arena, bytes) else null,
-        },
+        .card = card,
+        .source_thread = thread,
+        .route = route,
+        .snoozed_until_ms = row.int(13),
+        .delivery_due_ms = row.nullableInt(16),
     };
 }
 
-pub fn list(conn: zqlite.Conn, arena: Allocator, thread: ?[]const u8) ![]Card {
+pub fn list(conn: zqlite.Conn, arena: Allocator, thread: ?String) ![]Card {
+    const now = @import("platform_runtime").unixTimestampMs();
     var rows = if (thread) |id|
-        try conn.rows(select ++ " and d.thread_id=? and (d.companion_id='' or d.status='resolved') order by d.rowid", .{id})
+        try conn.rows(select ++ " and coalesce(c.thread_id,d.thread_id)=? and d.status in ('open','resolved') order by d.rowid", .{id})
     else
-        try conn.rows(select ++ " and d.status='open' and d.companion_id='' order by d.rowid desc", .{});
+        try conn.rows(select ++ " and d.status='open' order by d.rowid desc", .{});
     defer rows.deinit();
     var cards: std.ArrayList(Card) = .empty;
-    while (rows.next()) |row| try cards.append(arena, (try read(arena, row)).card);
+    while (rows.next()) |row| {
+        const entry = (try read(conn, arena, row)) orelse continue;
+        if (entry.human() and entry.snoozed_until_ms <= now) try cards.append(arena, entry.card);
+    }
     if (rows.err) |err| return err;
     return cards.items;
 }
 
-fn find(conn: zqlite.Conn, arena: Allocator, id: []const u8) !Entry {
+fn find(conn: zqlite.Conn, arena: Allocator, id: String) !Entry {
     var row = (try conn.row(select ++ " and d.id=?", .{id})) orelse return error.ResourceNotFound;
     defer row.deinit();
-    return read(arena, row);
+    return (try read(conn, arena, row)) orelse error.ResourceNotFound;
 }
 
-pub fn required(params: Value, key: []const u8) ![]const u8 {
+/// Recheck a queued notification immediately before sealed delivery.
+pub fn needsHuman(conn: zqlite.Conn, arena: Allocator, id: String, now: i64) !bool {
+    const entry = find(conn, arena, id) catch |err| switch (err) {
+        error.ResourceNotFound => return false,
+        else => return err,
+    };
+    return entry.human() and entry.snoozed_until_ms <= now and std.mem.eql(u8, entry.card.status, "open");
+}
+
+pub fn required(params: Value, key: String) !String {
     const v = params.object.get(key) orelse return error.InvalidParams;
     if (v != .string or v.string.len == 0) return error.InvalidParams;
     return v.string;
 }
 
+fn text(params: Value, key: String, limit: usize) !?String {
+    if ((params.object.get(key) orelse .null) == .null) return null;
+    const value = std.mem.trim(u8, try required(params, key), &std.ascii.whitespace);
+    if (value.len == 0 or value.len > limit or std.mem.indexOfAny(u8, value, "\r\n\x00") != null) return error.InvalidParams;
+    return value;
+}
+
 pub fn get(conn: zqlite.Conn, arena: Allocator, params: Value) !Entry {
-    const entry = try find(conn, arena, try required(params, "id"));
-    if (!std.mem.eql(u8, entry.card.thread_id, try required(params, "thread_id")) or
+    var entry = try find(conn, arena, try required(params, "id"));
+    if (!std.mem.eql(u8, entry.source_thread, try required(params, "thread_id")) or
         !std.mem.eql(u8, entry.card.turn_id, try required(params, "turn_id"))) return error.ResourceNotFound;
+    // A directly asking companion is already waiting in this call. Returning
+    // delegation to that same turn avoids waiting for a second idle turn.
+    if (entry.route == .delegated and entry.card.answers == null and std.mem.eql(u8, entry.source_thread, entry.card.thread_id)) entry.card.status = "delegated";
     return entry;
 }
 
-/// Follow visible delegation across workspaces, including a crew member's
-/// own workers. When two different companions share a worker, neither can
-/// decide unilaterally. The question goes to the human.
-pub fn crewOwner(conn: zqlite.Conn, arena: Allocator, workspace: []const u8, thread: []const u8) !?struct { id: []const u8, thread_id: []const u8 } {
-    if (std.mem.eql(u8, workspace, companions.HOME_WORKSPACE_ID)) return null;
+fn hasLink(conn: zqlite.Conn, workspace: String, thread: String) !bool {
+    var row = (try conn.row("select 1 from chat_links where workspace_id=? and local_thread_id=? limit 1", .{ workspace, thread })) orelse return false;
+    row.deinit();
+    return true;
+}
+
+const Owner = struct { id: String, thread_id: String };
+
+/// Follow visible delegation across workspaces. Fail closed when ownership
+/// is ambiguous rather than forwarding a private crew form to a human.
+pub fn crewOwner(conn: zqlite.Conn, arena: Allocator, workspace: String, thread: String) !?Owner {
+    return resolveOwner(conn, arena, workspace, thread) catch |err| switch (err) {
+        error.InvalidState => null,
+        else => return err,
+    };
+}
+
+fn resolveOwner(conn: zqlite.Conn, arena: Allocator, workspace: String, thread: String) !?Owner {
+    if (std.mem.eql(u8, workspace, HOME)) return null;
     var row = (try conn.row(
         \\with recursive ancestors(ws,id) as (
         \\  select ?1,?2
@@ -96,24 +196,26 @@ pub fn crewOwner(conn: zqlite.Conn, arena: Allocator, workspace: []const u8, thr
         \\  from chat_links l join ancestors a on l.workspace_id=a.ws and l.local_thread_id=a.id
         \\  where l.hidden=0 and a.ws<>?3
         \\)
-        \\select min(c.id),min(c.thread_id) from ancestors a join companions c on c.thread_id=a.id
-        \\where a.ws=?3 having count(*)=1
-    , .{ workspace, thread, companions.HOME_WORKSPACE_ID })) orelse return null;
+        \\select min(c.id),min(c.thread_id),count(*) from ancestors a join companions c on c.thread_id=a.id
+        \\where a.ws=?3 having count(*)>0
+    , .{ workspace, thread, HOME })) orelse return null;
     defer row.deinit();
+    if (row.int(2) != 1) return error.InvalidState;
     return .{ .id = try arena.dupe(u8, row.text(0)), .thread_id = try arena.dupe(u8, row.text(1)) };
 }
 
 pub const Created = struct {
     entry: Entry,
     inserted: bool,
-    companion_thread: ?[]const u8 = null,
+    companion_thread: ?String = null,
 };
 
 pub fn create(conn: zqlite.Conn, arena: Allocator, params: Value, now: i64) !Created {
     const thread = try required(params, "thread_id");
     const turn = try required(params, "turn_id");
-    const title = std.mem.trim(u8, try required(params, "title"), &std.ascii.whitespace);
-    if (title.len == 0 or title.len > decisions.MAX_TITLE_BYTES or std.mem.indexOfAny(u8, title, "\r\n\x00") != null) return error.InvalidParams;
+    const title = try text(params, "title", decisions.MAX_TITLE_BYTES) orelse return error.InvalidParams;
+    const ask = try text(params, "ask", decisions.MAX_QUESTION_BYTES) orelse "";
+    const why = try text(params, "why", decisions.MAX_QUESTION_BYTES) orelse "";
     const workspace = blk: {
         var row = (try conn.row("select workspace_id from chat_turns where turn_id=? and local_thread_id=? and status='running'", .{ turn, thread })) orelse return error.ResourceNotFound;
         defer row.deinit();
@@ -121,63 +223,117 @@ pub fn create(conn: zqlite.Conn, arena: Allocator, params: Value, now: i64) !Cre
     };
     const questions = try form.normalize(arena, params);
     const encoded = try std.json.Stringify.valueAlloc(arena, questions, .{});
-    if (try conn.row(select ++ " and d.thread_id=? and d.turn_id=? and d.status='open' and d.title=? and d.question=?", .{ thread, turn, title, encoded })) |row| {
+    if (try conn.row(select ++ " and d.thread_id=? and d.turn_id=? and d.status='open' and d.question=?", .{ thread, turn, encoded })) |row| {
         defer row.deinit();
-        return .{ .entry = try read(arena, row), .inserted = false };
+        return .{ .entry = (try read(conn, arena, row)) orelse return error.ResourceNotFound, .inserted = false };
     }
-    const owner = try crewOwner(conn, arena, workspace, thread);
+    const owner = try resolveOwner(conn, arena, workspace, thread);
+    const direct = try companions.idForThread(conn, arena, workspace, thread);
+    if (owner == null and direct == null and try hasLink(conn, workspace, thread)) {
+        // A detached delegated task cannot implicitly become a human request.
+        if (try conn.row("select 1 from chat_tasks where task_id=?", .{turn})) |row| {
+            row.deinit();
+            return error.InvalidState;
+        }
+    }
     const id = try decisions.mintId(arena);
+    const route: Route = if (owner != null) .crew else .human;
     try conn.exec(
-        \\insert into companion_decisions(id,companion_id,origin_kind,title,question,workspace_id,thread_id,turn_id,blocking,created_at_ms,updated_at_ms)
-        \\values (?,?,'question',?,?,?,?,?,1,?,?)
-    , .{ id, if (owner) |parent| parent.id else "", title, encoded, workspace, thread, turn, now, now });
+        \\insert into companion_decisions(id,companion_id,origin_kind,title,question,workspace_id,thread_id,turn_id,blocking,created_at_ms,updated_at_ms,
+        \\ topic_key,waiting_on,relevance,continuation_state,source_message_id)
+        \\values (?,?,'question',?,?,?,?,?,1,?,?,?,?,?,?,(select user_message_id from chat_turns where turn_id=? and ?='human'))
+    , .{ id, if (owner) |parent| parent.id else direct orelse "", title, encoded, workspace, thread, turn, now, now, @tagName(route), ask, why, if (owner != null) "pending" else "none", turn, @tagName(route) });
     return .{ .entry = try find(conn, arena, id), .inserted = true, .companion_thread = if (owner) |parent| parent.thread_id else null };
 }
 
-/// A companion can finish or lose its crew link without calling answer_question.
-/// The waiting tool's next poll hands the still-open form to the human.
-pub fn needsFallback(conn: zqlite.Conn, arena: Allocator, entry: Entry) !bool {
-    if (entry.companion_id.len == 0 or entry.card.answers != null) return false;
-    const parent = (try crewOwner(conn, arena, entry.card.workspace_id, entry.card.thread_id)) orelse return true;
-    if (!std.mem.eql(u8, parent.id, entry.companion_id)) return true;
-    var row = (try conn.row(
-        "select 1 from chat_turns where workspace_id=? and local_thread_id=? and status in ('accepted','running','waiting_approval') limit 1",
-        .{ companions.HOME_WORKSPACE_ID, parent.thread_id },
-    )) orelse return true;
-    row.deinit();
-    return false;
+/// A deferred wake stays private. A paced MCP poll can retry admission after
+/// the owning companion becomes available, with the same delivery identity.
+pub fn claimDelivery(conn: zqlite.Conn, entry: Entry, now: i64) !bool {
+    if (entry.human() or entry.card.answers != null or (entry.delivery_due_ms orelse return false) > now) return false;
+    try conn.exec(
+        \\update companion_decisions set continuation_next_retry_at_ms=? where id=? and status='open'
+        \\and topic_key=? and continuation_state='pending' and coalesce(continuation_next_retry_at_ms,0)<=?
+    , .{ now + 30_000, entry.card.id, @tagName(entry.route), now });
+    return conn.changes() == 1;
 }
 
-pub fn escalate(conn: zqlite.Conn, entry: Entry, now: i64) !void {
-    try conn.exec("update companion_decisions set companion_id='',updated_at_ms=? where id=? and status='open' and companion_id=? and companion_id<>''", .{ now, entry.card.id, entry.companion_id });
-    if (conn.changes() != 1) return error.InvalidState;
-}
-
-pub fn answer(conn: zqlite.Conn, arena: Allocator, params: Value, caller: ?[]const u8, now: i64) !Entry {
-    const entry = try find(conn, arena, try required(params, "id"));
-    if (!std.mem.eql(u8, entry.companion_id, caller orelse "")) return error.AccessDenied;
-    if (caller) |id| {
-        const owner = (try crewOwner(conn, arena, entry.card.workspace_id, entry.card.thread_id)) orelse return error.AccessDenied;
-        if (!std.mem.eql(u8, owner.id, id)) return error.AccessDenied;
-    }
-    const escalate_value = params.object.get("escalate") orelse Value{ .bool = false };
-    if (escalate_value != .bool) return error.InvalidParams;
-    if (escalate_value.bool) {
-        if (caller == null or (params.object.get("answers") orelse .null) != .null) return error.InvalidParams;
-        try escalate(conn, entry, now);
+pub fn finishDelivery(conn: zqlite.Conn, entry: Entry, turn_id: ?String, now: i64) !void {
+    if (turn_id) |turn| {
+        try conn.exec(
+            \\update companion_decisions set continuation_state='dispatched',continuation_next_retry_at_ms=null,
+            \\source_message_id=coalesce((select user_message_id from chat_turns where turn_id=?),source_message_id)
+            \\where id=? and topic_key=? and continuation_state='pending'
+        , .{ turn, entry.card.id, @tagName(entry.route) });
     } else {
-        const answers = params.object.get("answers") orelse return error.InvalidParams;
-        try form.validateAnswers(arena, entry.card.questions, answers);
-        for (answers.array.items) |*answer_item| {
-            if (!answer_item.object.contains("selected")) try answer_item.object.put(arena, "selected", .{ .array = .init(arena) });
-        }
-        const encoded = try std.json.Stringify.valueAlloc(arena, answers, .{});
-        if (entry.card.answers) |previous| {
-            if (std.mem.eql(u8, encoded, try std.json.Stringify.valueAlloc(arena, previous, .{}))) return entry;
-            return error.InvalidState;
-        }
-        try conn.exec("update companion_decisions set status='resolved',resolution_answer=?,resolved_at_ms=?,updated_at_ms=? where id=? and status='open' and companion_id=?", .{ encoded, now, now, entry.card.id, entry.companion_id });
-        if (conn.changes() != 1) return error.InvalidState;
+        try conn.exec("update companion_decisions set continuation_next_retry_at_ms=? where id=? and topic_key=? and continuation_state='pending'", .{ now + 5_000, entry.card.id, @tagName(entry.route) });
     }
-    return find(conn, arena, entry.card.id);
+}
+
+pub fn answer(conn: zqlite.Conn, arena: Allocator, params: Value, caller: ?String, now: i64) !Entry {
+    const entry = try find(conn, arena, try required(params, "id"));
+    const card = entry.card;
+    if (caller) |id| {
+        if (entry.human() or !std.mem.eql(u8, card.companion_id orelse return error.AccessDenied, id)) return error.AccessDenied;
+    } else if (!entry.human()) return error.AccessDenied;
+    if (entry.snoozed_until_ms > now or std.mem.eql(u8, card.status, "dismissed")) return error.InvalidState;
+    const escalate = params.object.get("escalate") orelse Value{ .bool = false };
+    if (escalate != .bool) return error.InvalidParams;
+    const answers = params.object.get("answers") orelse Value.null;
+    const action = try text(params, "action", 16);
+    if (escalate.bool) {
+        if (caller == null or answers != .null or action != null or entry.route != .crew) return error.InvalidParams;
+        const title = try text(params, "title", decisions.MAX_TITLE_BYTES) orelse card.title;
+        const ask = try text(params, "ask", decisions.MAX_QUESTION_BYTES) orelse card.ask.?;
+        const why = try text(params, "why", decisions.MAX_QUESTION_BYTES) orelse card.why.?;
+        try conn.exec(
+            \\update companion_decisions set topic_key='escalated',title=?,waiting_on=?,relevance=?,updated_at_ms=?,continuation_state='none'
+            \\where id=? and status='open' and companion_id=?
+        , .{ title, ask, why, now, card.id, caller.? });
+        if (conn.changes() != 1) return error.InvalidState;
+        var result = try find(conn, arena, card.id);
+        result.notify = true;
+        return result;
+    }
+    if (action) |name| {
+        if (caller != null or (answers != .null and (answers != .array or answers.array.items.len != 0))) return error.InvalidParams;
+        const allowed = card.actions orelse return error.InvalidState;
+        for (allowed) |candidate| {
+            if (std.mem.eql(u8, candidate, name)) break;
+        } else return error.InvalidParams;
+        const status: String = if (std.mem.eql(u8, name, "snooze")) blk: {
+            try conn.exec("update companion_decisions set snoozed_until_ms=?,updated_at_ms=? where id=? and status='open'", .{ now + decisions.DEFAULT_SNOOZE_MS, now, card.id });
+            break :blk "snoozed";
+        } else if (std.mem.eql(u8, name, "dismiss")) blk: {
+            try conn.exec("update companion_decisions set status='dismissed',resolved_at_ms=?,updated_at_ms=? where id=? and status='open'", .{ now, now, card.id });
+            break :blk "dismissed";
+        } else blk: {
+            try conn.exec(
+                \\update companion_decisions set topic_key='delegated',updated_at_ms=?,continuation_state=case when workspace_id=? then 'none' else 'pending' end,continuation_next_retry_at_ms=null
+                \\where id=? and status='open' and companion_id<>''
+            , .{ now, HOME, card.id });
+            break :blk "delegated";
+        };
+        if (conn.changes() != 1) return error.InvalidState;
+        // Only the action response carries the transient status. The original
+        // tool remains open through snoozing or a handoff to the companion.
+        var result = try find(conn, arena, card.id);
+        result.card.status = status;
+        result.card.actions = null;
+        return result;
+    }
+    try form.validateAnswers(arena, card.questions, answers);
+    for (answers.array.items) |*item| {
+        if (!item.object.contains("selected")) try item.object.put(arena, "selected", .{ .array = .init(arena) });
+    }
+    const encoded = try std.json.Stringify.valueAlloc(arena, answers, .{});
+    if (card.answers) |previous| {
+        if (std.mem.eql(u8, encoded, try std.json.Stringify.valueAlloc(arena, previous, .{}))) return entry;
+        return error.InvalidState;
+    }
+    try conn.exec(
+        \\update companion_decisions set status='resolved',resolution_answer=?,resolved_at_ms=?,updated_at_ms=?,continuation_state='none'
+        \\where id=? and status='open'
+    , .{ encoded, now, now, card.id });
+    if (conn.changes() != 1) return error.InvalidState;
+    return find(conn, arena, card.id);
 }
