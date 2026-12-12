@@ -229,6 +229,7 @@ pub fn main(init: std.process.Init) !void {
 
     const scenario = currentEnviron().getAlloc(allocator, "VERDE_IT_SCENARIO") catch null;
     defer if (scenario) |value| allocator.free(value);
+    if (scenario) |value| if (std.mem.eql(u8, value, "questions")) return runQuestionScenario(allocator, io);
     if (scenario) |value| if (std.mem.eql(u8, value, "upgrade")) {
         if (posix_pty_supported) {
             try runDaemonUpgradeDeferredScenario(allocator, io);
@@ -316,6 +317,7 @@ pub fn main(init: std.process.Init) !void {
     // including both the legacy handshake and modern stateless lifecycle.
     // Self-gates POSIX-only (bounded pipe reads use std.posix.poll).
     try runChatMcpToolLayerScenario(allocator, io);
+    try runQuestionScenario(allocator, io);
     try runChatOrchestrationScenario(allocator, io);
     try runCrewEventsScenario(allocator, io);
     try runChatSubagentOpenScenario(allocator, io); // A-18
@@ -12929,4 +12931,78 @@ fn runCompanionMcpReactionScenario(allocator: std.mem.Allocator, io: std.Io) !vo
     }
 
     std.debug.print("headless-daemon-it: companion MCP reaction scenario ok\n", .{});
+}
+
+/// Exercise the actual stdio MCP process against the isolated daemon. Keep
+/// the stub turn alive on its independent approval gate until both clients
+/// have observed the result, without racing a fixed-duration provider delay.
+fn runQuestionScenario(allocator: std.mem.Allocator, io: std.Io) !void {
+    if (comptime !posix_pty_supported) return;
+    const pref = try makePrefPath(allocator, "question");
+    defer allocator.free(pref);
+    defer std.Io.Dir.cwd().deleteTree(io, pref) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, pref);
+    var isolation = try EndpointIsolation.install(allocator, pref);
+    defer isolation.deinit(allocator);
+    const exe = try std.process.executablePathAlloc(io, allocator);
+    defer allocator.free(exe);
+    var daemon = try spawnIsolatedDaemonWithEnv(allocator, io, exe, pref, .{ .store_dir = pref, .chat_stub = true });
+    defer daemon.kill(io);
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var transport: sessionizer.HeadlessTransport = .{ .allocator = arena, .pref_path = pref };
+    var client = sessionizer.headlessClient(arena, &transport);
+    var registered = try client.call(headless.registry.METHOD_DAEMON_CLIENT_REGISTER, .{ .persistent = false });
+    const client_id = (try client.decodeClientRegister(&registered)).client_id;
+    var workspace = try client.call(headless.store.METHOD_WORKSPACE_UPSERT, headless.store.WorkspaceUpsertRequest{
+        .mutation = .{ .request_key = "question-ws", .client_id = client_id },
+        .workspace = .{ .workspace_id = "forms", .label = "Forms", .path = pref },
+    });
+    if (!workspace.response.isOk()) return error.QuestionWorkspace;
+    var mcp = try spawnMcpChild(allocator, io, exe, pref);
+    defer mcp.kill(io);
+    var reader: McpChildReader = .{};
+    defer reader.deinit(arena);
+    for ([_][]const u8{ "codex", "claude" }, 1..) |provider, n| {
+        var thread = try client.call(headless.store.METHOD_CHAT_THREAD_UPSERT, headless.store.ThreadUpsertRequest{
+            .mutation = .{ .request_key = provider, .client_id = client_id },
+            .workspace_id = "forms",
+            .thread = .{ .local_thread_id = provider, .title = provider, .provider = provider, .harness = "local_cli" },
+        });
+        if (!thread.response.isOk()) return error.QuestionThread;
+        var turn = try client.call("chat.turn.start", .{ .turn_id = provider, .workspace_id = "forms", .local_thread_id = provider, .project_path = pref, .thread_title = provider, .provider = provider, .harness = "local_cli", .prompt = "orchestration approval" });
+        if (!turn.response.isOk()) return error.QuestionTurn;
+        const choices = .{ .{ .id = "a", .label = "A" }, .{ .id = "b", .label = "B" } };
+        const request = try mcpToolCallRequestAlloc(arena, @intCast(n), "ask_user", .{
+            .turn_id = provider,
+            .thread_id = provider,
+            .title = "Pick",
+            .questions = .{
+                .{ .id = "one", .kind = "single", .question = "Pick one", .options = choices },
+                .{ .id = "many", .kind = "multi", .question = "Pick several", .options = choices, .allow_other = true },
+            },
+        });
+        try mcpChildWriteLine(io, &mcp, request);
+        const id = for (0..100) |_| {
+            const list = try client.call("chat.question.list", struct {}{});
+            const result = list.response.result orelse return error.QuestionList;
+            const items = result.object.get("items").?.array.items;
+            if (items.len == 1) break items[0].object.get("id").?.string;
+            try std.Io.sleep(io, .fromMilliseconds(25), .awake);
+        } else return error.QuestionTimeout;
+        const answers = .{ .{ .id = "one", .selected = .{"b"} }, .{ .id = "many", .selected = .{ "a", "b" }, .other = "C" } };
+        var submitted = try client.call("chat.question.answer", .{ .id = id, .answers = answers });
+        if (!submitted.response.isOk()) return error.QuestionSubmit;
+        const line = try reader.readLineAlloc(arena, &mcp, MCP_CHILD_READ_TIMEOUT_MS);
+        const tool = try mcpToolTextFromResponseAlloc(arena, try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}));
+        const envelope = try std.json.parseFromSliceLeaky(std.json.Value, arena, tool.text, .{});
+        const card = envelope.object.get("result") orelse return error.QuestionResult;
+        const received = card.object.get("answers") orelse return error.QuestionAnswers;
+        if (tool.is_error or !std.mem.eql(u8, card.object.get("id").?.string, id) or !std.mem.eql(u8, try std.json.Stringify.valueAlloc(arena, received, .{}), try std.json.Stringify.valueAlloc(arena, answers, .{}))) return error.QuestionMismatch;
+        var approved = try client.call("chat.turn.approve", .{ .turn_id = provider, .call_id = "orch-approval", .decision = "approve" });
+        if (!approved.response.isOk()) return error.QuestionApprove;
+        try waitChatTurnTerminal(io, &client, provider, true);
+    }
+    std.debug.print("headless-daemon-it: structured MCP question scenarios ok (stub turns)\n", .{});
 }
