@@ -85,6 +85,26 @@ final class ChatListTests: XCTestCase {
         return [lightning, sls]
     }
 
+    func testOnlyCheckedReviewsMoveIntoDone() {
+        let list = mergeChatList(twoDevices, filter: ChatListFilter(), recentLimit: 10)
+        let newest = list.recent[0].id, oldest = list.recent[1].id
+        var review = ChatReview()
+        review.observe([.init(id: newest, activity: 500, state: .unread),
+                        .init(id: oldest, activity: 100, state: .unread)])
+        var finished = FinishedChats(list.recent, review: review)
+        XCTAssertEqual(finished.preview?.id, oldest)
+        XCTAssertTrue(finished.done.isEmpty)
+        review.prefer(newest)
+        finished = FinishedChats(list.recent, review: review)
+        XCTAssertEqual(finished.preview?.id, newest)
+        XCTAssertEqual(finished.pending.count, 2)
+        XCTAssertTrue(finished.done.isEmpty)
+        review.finish(newest, revision: 500)
+        finished = FinishedChats(list.recent, review: review)
+        XCTAssertEqual(finished.preview?.id, oldest)
+        XCTAssertEqual(finished.done.map(\.id), [newest])
+    }
+
     func testReviewBeyondRecentLimitReturnsFromCatalogOnlyOnItsOwnHost() {
         let catalog = workspace("ws", "Verde", path: "/verde", threads: [
             thread("ws", "old", "Outside recent", at: 50),

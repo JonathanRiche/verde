@@ -217,6 +217,19 @@ struct MergedChatList {
     var isEmpty: Bool { needs.isEmpty && running.isEmpty && recent.isEmpty && terminals.isEmpty }
 }
 
+/// The Done list excludes every pending result. The count opens the other reviews.
+struct FinishedChats {
+    let pending: [ChatListEntry]
+    let done: [ChatListEntry]
+    let preview: ChatListEntry?
+
+    init(_ settled: [ChatListEntry], review: ChatReview) {
+        pending = settled.filter { review.pending[$0.id] != nil }.sorted { review.precedes($0.id, $1.id) }
+        done = settled.filter { review.pending[$0.id] == nil }
+        preview = pending.first { $0.id == review.preferred } ?? pending.first
+    }
+}
+
 /// The core's live state per thread in one workspace (C11), from the device's attention set.
 func attentionStates(_ attention: AttentionView?, workspace: String) -> [String: AttentionChatState] {
     guard let attention else { return [:] }
@@ -922,8 +935,8 @@ struct ChatListView: View {
                                                 showWorkspace: Bool, showDevice: Bool, now: Int64) -> some View {
         let failed = entries.filter { coreChatState($0.thread.state) == .failed }
         let settled = entries.filter { coreChatState($0.thread.state) != .failed }
-        let pending = settled.filter { review.pending[$0.id] != nil }.sorted { review.precedes($0.id, $1.id) }
-        let preview = pending.first { $0.id == review.preferred } ?? pending.first
+        let finished = FinishedChats(settled, review: review)
+        let preview = finished.preview
         if !failed.isEmpty {
             TitledSection("Failed") {
                 ForEach(failed) { row($0, showWorkspace: showWorkspace, showDevice: showDevice, now: now) }
@@ -956,16 +969,19 @@ struct ChatListView: View {
                     }
                     .listRowBackground(VerdeTheme.accent.opacity(0.09))
                 }
-                doneHeader(pending.count)
+                doneHeader(finished.pending.count)
                 if showDone {
-                    ForEach(settled.filter { $0.id != preview?.id }) {
+                    if finished.done.isEmpty {
+                        Text("No reviewed chats yet.").foregroundStyle(VerdeTheme.muted).textSelection(.enabled)
+                    }
+                    ForEach(finished.done) {
                         row($0, showWorkspace: showWorkspace, showDevice: showDevice, now: now)
                     }
                 }
             }
             .accessibleSheet(isPresented: $showReviews) {
                 NavigationStack {
-                    List(pending) { item in
+                    List(finished.pending) { item in
                         ChatListRow(entry: item, now: now, showWorkspace: showWorkspace, showDevice: showDevice,
                                     selected: item.id == preview?.id) {
                             var latest = ChatReview.read(reviewData)
