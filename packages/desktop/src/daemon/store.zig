@@ -9,6 +9,7 @@ const zqlite = @import("zqlite");
 const headless = @import("headless");
 
 const background_tasks = @import("../chat/background_tasks.zig");
+const chat_threads = @import("../chat/threads.zig");
 const db_types = @import("../db/types.zig");
 const schema = @import("../db/schema.zig");
 const access_store = @import("access_store.zig");
@@ -572,6 +573,8 @@ pub const Store = struct {
             \\create index if not exists interrupted_turn_resumes_state_idx
             \\    on interrupted_turn_resumes(state, interrupted_at_ms);
         ) catch |err| return mapOpenError(err);
+
+        backfillThreadTitles(allocator, conn) catch |err| return mapOpenError(err);
 
         return .{
             .allocator = allocator,
@@ -6606,6 +6609,32 @@ const MessageFingerprintUpdate = struct {
     fingerprint: [FINGERPRINT_LEN]u8,
 };
 
+/// Repair older clients' draft labels from the opening user message only.
+/// Run before serving snapshots and publish the batch as one store revision.
+fn backfillThreadTitles(allocator: std.mem.Allocator, conn: zqlite.Conn) !void {
+    try conn.execNoArgs("begin immediate");
+    errdefer conn.rollback();
+    var last_id: i64 = 0;
+    var changed = false;
+    while (try conn.row(
+        "select t.id, (select m.body from messages m where m.thread_id = t.id and m.role = 0 " ++
+            "order by m.sort_index limit 1) from threads t where t.id > ?1 " ++
+            "and t.title in ('New Chat', 'New chat', 'New thread', '') order by t.id limit 1",
+        .{last_id},
+    )) |row| {
+        defer row.deinit();
+        last_id = row.int(0);
+        const prompt = row.nullableText(1) orelse continue;
+        const title = try chat_threads.makeThreadTitle(allocator, if (std.mem.trim(u8, prompt, &std.ascii.whitespace).len == 0) "Image" else prompt);
+        defer allocator.free(title);
+        if (chat_threads.isPlaceholderThreadTitle(title)) continue;
+        try conn.exec("update threads set title = ?1 where id = ?2", .{ title, last_id });
+        changed = true;
+    }
+    if (changed) try conn.execNoArgs("update store_state set store_revision = store_revision + 1 where id = 1");
+    try conn.commit();
+}
+
 fn migrateLegacyFingerprints(allocator: std.mem.Allocator, conn: zqlite.Conn) !u64 {
     const marker = (try conn.row(
         "select fingerprints_migrated from store_state where id = 1",
@@ -8445,6 +8474,21 @@ test "daemon turn titles commit the first prompt and preserve later manual renam
         },
     });
     try std.testing.expect(try store.threadTitleEquals(workspace.workspace_id, "thread-historical-title", "New Chat"));
+
+    _ = try store.upsertThread(.{
+        .mutation = testHeader("empty-draft", null),
+        .workspace_id = workspace.workspace_id,
+        .thread = testThread("empty", "New chat"),
+    });
+    const before = try store.storeRevision();
+    var reopened = try Store.init(std.testing.allocator, db_path);
+    defer reopened.deinit();
+    try std.testing.expect(try reopened.threadTitleEquals(workspace.workspace_id, "thread-historical-title", "Original prompt"));
+    try std.testing.expect(try reopened.threadTitleEquals(workspace.workspace_id, "thread-title", "My Manual Title"));
+    try std.testing.expect(try reopened.threadTitleEquals(workspace.workspace_id, "empty", "New chat"));
+    try std.testing.expectEqual(before + 1, try reopened.storeRevision());
+    try backfillThreadTitles(std.testing.allocator, reopened.conn);
+    try std.testing.expectEqual(before + 1, try reopened.storeRevision());
 }
 
 test "two Store connections race one turn acceptance idempotently" {

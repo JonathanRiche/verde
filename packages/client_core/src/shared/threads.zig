@@ -135,6 +135,8 @@ pub fn makeThreadTitle(allocator: std.mem.Allocator, prompt: []const u8) ![:0]co
         count += 1;
     }
 
+    // The byte limit can split a multibyte character.
+    while (count > 0 and !std.unicode.utf8ValidateSlice(compact[0..count])) count -= 1;
     while (count > 0 and compact[count - 1] == ' ') {
         count -= 1;
     }
@@ -268,6 +270,13 @@ pub fn makeGeneratedThreadDescription(allocator: std.mem.Allocator, response: []
 pub fn sanitizeEnum(comptime Enum: type, value: *Enum, fallback: Enum) void {
     const raw = @as(*u8, @ptrCast(value)).*;
     value.* = std.enums.fromInt(Enum, raw) orelse fallback;
+}
+
+test "prompt title truncation preserves complete UTF-8 characters" {
+    const prefix = "12345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345";
+    const title = try makeThreadTitle(std.testing.allocator, prefix ++ "🎮");
+    defer std.testing.allocator.free(title);
+    try std.testing.expectEqualStrings(prefix, title);
 }
 
 test "generated thread title strips response framing" {

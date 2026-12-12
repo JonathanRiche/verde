@@ -28700,7 +28700,15 @@ fn createChatTurnFromParamsWithFallback(
     errdefer allocator.free(prompt);
     const provider_thread_id = try optionalDupe(allocator, params, "provider_thread_id");
     errdefer if (provider_thread_id) |value| allocator.free(value);
-    const thread_title = try requiredDupe(allocator, params, "thread_title");
+    // Remote clients can echo the draft label. Stage a usable title even
+    // when model titling is disabled or fails, and use the same value for
+    // the generated title's compare-and-set.
+    const requested_title = jsonString(params.object.get("thread_title") orelse .null) orelse return error.InvalidParams;
+    const thread_title = if (chat_threads.isPlaceholderThreadTitle(requested_title) or requested_title.len == 0) blk: {
+        const fallback = try chat_threads.makeThreadTitle(allocator, titlePrompt(prompt));
+        defer allocator.free(fallback);
+        break :blk try allocator.dupe(u8, fallback);
+    } else try allocator.dupe(u8, requested_title);
     errdefer allocator.free(thread_title);
     const model_ref = try optionalDupe(allocator, params, "model_ref");
     errdefer if (model_ref) |value| allocator.free(value);
@@ -28995,6 +29003,34 @@ fn providerFailureMessage(reason: ProviderFailureReason) []const u8 {
     };
 }
 
+fn titlePrompt(prompt: []const u8) []const u8 {
+    return if (std.mem.trim(u8, prompt, &std.ascii.whitespace).len > 0) prompt else "Image";
+}
+
+test "daemon turn titles stage mobile placeholders as replaceable prompt titles" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testStoreDbPath(&tmp);
+    defer allocator.free(path);
+    var daemon = Daemon.init(allocator);
+    defer daemon.deinit();
+    try attachTestStoreService(&daemon, path);
+    defer detachTestStoreService(&daemon);
+    var params = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\{"turn_id":"mobile:first","workspace_id":"games","local_thread_id":"game","project_path":".","provider":"codex","prompt":"Build   a game","thread_title":"New Chat","message_id":"first"}
+    , .{});
+    defer params.deinit();
+    const turn = try createChatTurnFromParams(allocator, params.value, null, null);
+    defer turn.deinit(allocator);
+    try std.testing.expectEqual(AcceptanceOwnership.owned, try stageAcceptedChatTurn(&daemon, turn));
+    var fallback: ?[:0]const u8 = null;
+    defer if (fallback) |value| allocator.free(value);
+    const expected = automaticChatTurnExpectedTitle(allocator, turn, &fallback).?;
+    try std.testing.expectEqualStrings("Build a game", expected);
+    try std.testing.expect(automaticChatTurnTitleStoreEligible(&daemon, turn, expected));
+}
+
 /// The first-prompt fallback an automatic title may replace, or null when the
 /// turn's requested title is already a real (generated or manual) title.
 /// Caller owns `fallback_out`.
@@ -29003,11 +29039,7 @@ fn automaticChatTurnExpectedTitle(
     turn: *const ChatTurn,
     fallback_out: *?[:0]const u8,
 ) ?[]const u8 {
-    const fallback_prompt = if (std.mem.trim(u8, turn.request.prompt, &std.ascii.whitespace).len > 0)
-        turn.request.prompt
-    else
-        "Image";
-    const fallback_title = chat_threads.makeThreadTitle(allocator, fallback_prompt) catch |err| {
+    const fallback_title = chat_threads.makeThreadTitle(allocator, titlePrompt(turn.request.prompt)) catch |err| {
         log.warn("automatic chat fallback title failed err={s}", .{@errorName(err)});
         return null;
     };
