@@ -122,6 +122,7 @@ struct LivePill: View {
     let appearance: CompanionAppearance
     let name: String
     @Binding var captionsShown: Bool
+    let roomForCaptions: Bool
     let expand: () -> Void
     let openSettings: () -> Void
 
@@ -170,7 +171,7 @@ struct LivePill: View {
             .background(VerdeTheme.alternate, in: Capsule())
             .overlay(Capsule().stroke(VerdeTheme.border))
             .shadow(color: .black.opacity(0.25), radius: 8, y: 4)
-            if captionsShown && live.phase != .connecting {
+            if roomForCaptions && captionsShown && live.phase != .connecting {
                 LiveCaptionsCard(live: live, name: name)
                     .contentShape(Rectangle())
                     .onTapGesture(perform: expand)
@@ -280,7 +281,7 @@ private struct LiveCaptionsCard: View {
                 Text("\(name): \(live.assistantCaption)").font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.text).lineLimit(2)
             }
         }
-        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
         .padding(.horizontal, 14).padding(.vertical, 10)
         .background(VerdeTheme.alternate, in: RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(VerdeTheme.border))

@@ -582,7 +582,7 @@ internal fun CompanionConversation(model: TranscriptModel, active: CompanionEntr
         banner?.takeUnless { it.slim }?.let { card ->
             BannerCard(card, onRetry = { if (state.thread?.error != null) model.retry() else onRetry() }, onHosts = onHosts)
         }
-        Box(Modifier.weight(1f).fillMaxWidth().clipToBounds().topEdgeFade(VerdeColors.Background, bottom = true)) {
+        Box(Modifier.weight(1f).fillMaxWidth().liveBarAnchor().clipToBounds().topEdgeFade(VerdeColors.Background, bottom = true)) {
             when (transcriptPlaceholder(state)) {
                 null -> TranscriptList(items, state, context, CompactTranscriptRenderers, spacing = 4.dp,
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp), jump = jump)

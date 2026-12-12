@@ -382,6 +382,8 @@ struct CompanionSheet: View {
                 LiveVoiceFullView(live: live, name: active.name) { pill.expanded = false }
             } else {
                 conversationArea(active)
+                    .onPreferenceChange(LiveTranscriptFrame.self) { pill.transcriptFrame = $0 }
+                    .onDisappear { pill.transcriptFrame = nil }
             }
         }
     }
@@ -782,6 +784,7 @@ struct CompanionStarter: View {
                     SuggestionList(enabled: !busy) { send($0) }
                 }.padding(14)
             }
+            .liveTranscriptAnchor()
             if let notice = voice.notice, !voice.listening {
                 Text(notice).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.warning)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14)

@@ -523,6 +523,17 @@ class CompanionDockNavigationTest {
         assertEquals("Live voice unavailable: update verde on Lightning", companionLiveButtonDescription(LiveButtonState.Unsupported, "Juniper", "Lightning"))
     }
 
+    private fun companionFrames() = listOf("companion-tabs", COMPOSER_FIELD).map {
+        compose.onNodeWithTag(it).fetchSemanticsNode().boundsInRoot
+    }
+
+    private fun assertFloatingCall(before: List<androidx.compose.ui.geometry.Rect>) {
+        compose.waitForIdle()
+        assertEquals(before, companionFrames())
+        val pill = compose.onNodeWithTag(LIVE_PILL).fetchSemanticsNode().boundsInRoot
+        assertTrue(pill.top >= before.first().bottom && pill.bottom <= before.last().top)
+    }
+
     @Test fun liveVoiceButtonStartEndPermissionAndUnavailableStatesOnFold() {
         val app = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.app.Application>()
         val shadowApp = shadowOf(app)
@@ -556,12 +567,14 @@ class CompanionDockNavigationTest {
 
         // Grant mic permission: tapping Live starts a session wired to Juniper on Lightning (not SLS), then tapping again ends it.
         shadowApp.grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+        val beforeCall = companionFrames()
         compose.onNodeWithTag(COMPANION_LIVE_BUTTON).performClick()
         await {
             lightning.events.any { it is EventVoiceSessionCreate && it.companion_id == JUNIPER } &&
                 compose.onAllNodes(hasTestTag(COMPANION_LIVE_BUTTON) and hasText("Connecting…")).fetchSemanticsNodes().isNotEmpty()
         }
         assertFalse(sls.events.any { it is EventVoiceSessionCreate })
+        assertFloatingCall(beforeCall)
         compose.onNodeWithTag(COMPANION_LIVE_BUTTON).performClick()
         await { compose.onAllNodes(hasTestTag(COMPANION_LIVE_BUTTON) and hasText("Live")).fetchSemanticsNodes().isNotEmpty() }
 
@@ -611,8 +624,10 @@ class CompanionDockNavigationTest {
 
         // Granted permission -> start -> end on phone width.
         shadowApp.grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+        val beforeCall = companionFrames()
         compose.onNodeWithTag(COMPANION_LIVE_BUTTON).performClick()
         await { lightning.events.any { it is EventVoiceSessionCreate && it.companion_id == JUNIPER } }
+        assertFloatingCall(beforeCall)
         compose.onNodeWithTag(COMPANION_LIVE_BUTTON).assert(hasText("Connecting…")).performClick()
         await { compose.onAllNodes(hasTestTag(COMPANION_LIVE_BUTTON) and hasText("Live")).fetchSemanticsNodes().isNotEmpty() }
 

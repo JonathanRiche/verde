@@ -6,6 +6,7 @@ import UIKit
 @MainActor @Observable
 final class LivePillState {
     var captionsShown = true
+    var transcriptFrame: CGRect?
     /// The Companion sheet shows the full Live view instead of the conversation.
     var expanded = false
     /// Asks an open Companion sheet to close its own sheets (and then open voice settings).
@@ -33,6 +34,22 @@ enum LiveBarBase: Sendable {
     case companionScreen
 }
 
+/// The call window and the main window share the same scene coordinates.
+struct LiveTranscriptFrame: PreferenceKey {
+    static let defaultValue: CGRect? = nil
+    static func reduce(value: inout CGRect?, nextValue: () -> CGRect?) {
+        if let frame = nextValue() { value = frame }
+    }
+}
+
+extension View {
+    func liveTranscriptAnchor() -> some View {
+        background(GeometryReader { proxy in
+            Color.clear.preference(key: LiveTranscriptFrame.self, value: proxy.frame(in: .global))
+        })
+    }
+}
+
 /// The call bar: the pill and captions while a call connects or runs, or why it stopped.
 struct LiveCallBarContent: View {
     let live: LiveVoice
@@ -43,29 +60,17 @@ struct LiveCallBarContent: View {
     let onFrame: (CGRect) -> Void
 
     var body: some View {
-        let entry = companion.active
-        VStack(spacing: 0) {
-            VStack(spacing: 0) {
-                if live.active {
-                    LivePill(live: live, appearance: entry?.appearance ?? CompanionAppearance(), name: entry?.name ?? "Companion",
-                             captionsShown: $pill.captionsShown, expand: { open(.fullView) },
-                             openSettings: { open(.voiceSettings) })
-                } else if live.failure != nil, live.failureNeedsSetup {
-                    LiveSetupCard(setup: { live.dismissFailure(); open(.voiceSettings) }, close: { live.dismissFailure() })
-                        .shadow(color: .black.opacity(0.2), radius: 8, y: 4)
-                        .padding(.horizontal, 12)
-                } else if let failure = live.failure {
-                    LiveFailureBar(message: failure, needsSetup: live.failureNeedsSetup, retry: { Task { await live.start() } },
-                                   setup: { live.dismissFailure(); open(.voiceSettings) }, close: { live.dismissFailure() })
-                }
+        GeometryReader { proxy in
+            let safe = proxy.frame(in: .global)
+            let pane = live.active ? pill.transcriptFrame?.intersection(safe) ?? safe : safe
+            if !pane.isNull && pane.height >= 60 {
+                bar(in: pane)
+                    .frame(width: pane.width, height: pane.height, alignment: .top)
+                    .clipped()
+                    .offset(x: pane.minX - safe.minX, y: pane.minY - safe.minY)
+                    .onDisappear { onFrame(.null) }
             }
-            .padding(.top, 4)
-            .background(GeometryReader { proxy in
-                Color.clear.onChange(of: proxy.frame(in: .global), initial: true) { _, frame in onFrame(frame) }
-            })
-            Spacer(minLength: 0)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .ignoresSafeArea(.keyboard)
         .preferredColorScheme(AppearanceSettings.shared.scheme)
         .tint(VerdeTheme.accent)
@@ -74,6 +79,28 @@ struct LiveCallBarContent: View {
         .onChange(of: live.failure) { _, failure in
             if let failure { UIAccessibility.post(notification: .announcement, argument: "Live voice stopped. \(failure)") }
         }
+    }
+
+    private func bar(in pane: CGRect) -> some View {
+        let entry = companion.active
+        return VStack(spacing: 0) {
+            if live.active {
+                LivePill(live: live, appearance: entry?.appearance ?? CompanionAppearance(), name: entry?.name ?? "Companion",
+                         captionsShown: $pill.captionsShown, roomForCaptions: pane.height >= 130, expand: { open(.fullView) },
+                         openSettings: { open(.voiceSettings) })
+            } else if live.failure != nil, live.failureNeedsSetup {
+                LiveSetupCard(setup: { live.dismissFailure(); open(.voiceSettings) }, close: { live.dismissFailure() })
+                    .shadow(color: .black.opacity(0.2), radius: 8, y: 4)
+                    .padding(.horizontal, 12)
+            } else if let failure = live.failure {
+                LiveFailureBar(message: failure, needsSetup: live.failureNeedsSetup, retry: { Task { await live.start() } },
+                               setup: { live.dismissFailure(); open(.voiceSettings) }, close: { live.dismissFailure() })
+            }
+        }
+        .padding(.top, 4)
+        .background(GeometryReader { proxy in
+            Color.clear.onChange(of: proxy.frame(in: .global), initial: true) { _, frame in onFrame(frame.intersection(pane)) }
+        })
     }
 }
 

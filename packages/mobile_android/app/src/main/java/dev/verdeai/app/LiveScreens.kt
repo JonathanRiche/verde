@@ -26,6 +26,8 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
@@ -89,8 +91,8 @@ internal fun permissionLiveUi(ui: LiveUi, awaitingPermission: Boolean): LiveUi =
 internal class LiveBarHost(private val content: State<@Composable (top: Dp) -> Unit>) {
     /** Bottom edge of the docked bar on screen, px (0 until laid out). */
     var bottom by mutableIntStateOf(0)
-    /** Total height of the docked bar including the status bar inset, px (0 until laid out). */
-    var height by mutableIntStateOf(0)
+    /** The visible companion pane, excluding its header, tabs and composer. */
+    var anchor by mutableStateOf<State<Rect?>?>(null)
     /** The screen's top inset (status bar, cutout), px. */
     var statusTop by mutableIntStateOf(0)
     /** The view whose window holds the docked bar; it gets no second one. */
@@ -101,6 +103,18 @@ internal class LiveBarHost(private val content: State<@Composable (top: Dp) -> U
 }
 
 internal val LocalLiveBar = compositionLocalOf<LiveBarHost?> { null }
+
+/** Measure the available overlay area without changing the underlying layout. */
+@Composable
+internal fun Modifier.liveBarAnchor(): Modifier {
+    val host = LocalLiveBar.current ?: return this
+    val bounds = remember { mutableStateOf<Rect?>(null) }
+    DisposableEffect(host) {
+        host.anchor = bounds
+        onDispose { if (host.anchor === bounds) host.anchor = null }
+    }
+    return onGloballyPositioned { bounds.value = it.boundsInRoot() }
+}
 
 /**
  * Call first inside a dialog's or sheet's content. Each of those is its own window over the app, so
@@ -325,10 +339,10 @@ internal fun LiveCallBar(ui: LiveUi, input: () -> Float, output: () -> Float, ch
     val top = if (statusBarHeight != null) Modifier.padding(top = statusBarHeight)
         else Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
     Column(modifier.fillMaxWidth().then(top).testTag(LIVE_CALL_BAR)) {
-        Box(Modifier.fillMaxWidth().padding(vertical = 6.dp), contentAlignment = Alignment.Center) {
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(vertical = 6.dp), contentAlignment = Alignment.Center) {
             // A failed call explains itself in the companion sheet's card (S9), never in a second,
             // red banner over it (r5: it flashed above the needs-setup card for a frame).
-            if (ui.active) LivePill(ui, input(), output(), character, name, captionsShown, onExpand, onSettings, onCaptions, onMute, onEnd,
+            if (ui.active) LivePill(ui, input(), output(), character, name, captionsShown && maxHeight >= 120.dp, onExpand, onSettings, onCaptions, onMute, onEnd,
                 compactCaptions = true)
         }
     }
@@ -341,12 +355,22 @@ internal fun LiveCallBar(ui: LiveUi, input: () -> Float, output: () -> Float, ch
  */
 @Composable
 internal fun LiveShellBar(host: LiveBarHost, statusTop: Int) {
-    DisposableEffect(host) { onDispose { host.height = 0; host.bottom = 0 } }
-    Box(Modifier.fillMaxWidth().onGloballyPositioned {
-        host.height = it.size.height
+    DisposableEffect(host) { onDispose { host.bottom = 0 } }
+    val pane = host.anchor?.value
+    val density = LocalDensity.current
+    val top = maxOf(statusTop.toFloat(), pane?.top ?: 0f)
+    val placement = with(density) {
+        if (pane == null) Modifier else {
+            val available = (pane.bottom - top).toDp()
+            // A landscape keyboard can leave no room even for the controls.
+            if (available < 64.dp || pane.isEmpty) return
+            Modifier.absolutePadding(left = pane.left.toDp()).width(pane.width.toDp()).heightIn(max = available)
+        }
+    }
+    Box(Modifier.padding(top = with(density) { top.toDp() }).then(placement).onGloballyPositioned {
         host.bottom = (it.positionOnScreen().y + it.size.height).roundToInt()
     }) {
-        host.Bar(with(LocalDensity.current) { statusTop.toDp() })
+        host.Bar(0.dp)
     }
 }
 
@@ -409,8 +433,8 @@ private fun LiveDots(ui: LiveUi, level: Float, speaking: Boolean, modifier: Modi
 }
 
 /**
- * Under the pill: the newest two spoken lines. [compact] gives each line one row and always takes two
- * rows, so the docked call bar (and the screen under it) doesn't jump as lines come and go.
+ * Under the pill: the newest two spoken lines. [compact] gives each line one row and reserves two
+ * rows during speech. Idle status only needs one.
  */
 @Composable
 private fun LiveCaptionsCard(ui: LiveUi, name: String, compact: Boolean, modifier: Modifier) {
@@ -427,7 +451,7 @@ private fun LiveCaptionsCard(ui: LiveUi, name: String, compact: Boolean, modifie
             Text("${if (caption.user) "You" else name}: ${caption.text}", style = MaterialTheme.typography.bodySmall,
                 color = if (caption.user) VerdeColors.Muted else VerdeColors.Text, maxLines = if (compact) 1 else 2, overflow = TextOverflow.Ellipsis)
         }
-        if (compact) repeat(2 - maxOf(lines.size, 1)) { Text("", style = MaterialTheme.typography.bodySmall) }
+        if (compact && lines.size == 1) Text("", style = MaterialTheme.typography.bodySmall)
     }
 }
 

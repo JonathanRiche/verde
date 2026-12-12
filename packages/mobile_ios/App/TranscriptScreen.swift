@@ -223,6 +223,9 @@ struct TranscriptBody: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background {
+                    if compactComposer != nil { Color.clear.liveTranscriptAnchor() }
+                }
                 // The quiet reconnect capsule floats over the transcript (its text has no time in it).
                 .overlay(alignment: .top) {
                     if let banner = transcriptBanner(state, nowMs(Date()), sendError: model.input.view?.error, sendNotice: model.input.notice),

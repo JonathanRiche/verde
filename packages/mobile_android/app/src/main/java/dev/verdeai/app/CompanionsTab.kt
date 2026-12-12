@@ -472,14 +472,8 @@ internal fun CompanionScreen(
     val host = browse.host
     val online = hostMatches && host?.phase == "ready" && browse.networkAvailable
     val hostLabel = hostLabelOverride ?: browse.row?.saved?.label ?: host?.label
-    val liveBar = LocalLiveBar.current
-    val headerTop = if (liveBar != null && liveBar.height > 0) {
-        Modifier.padding(top = with(androidx.compose.ui.platform.LocalDensity.current) { liveBar.height.toDp() })
-    } else {
-        Modifier.statusBarsPadding()
-    }
     if (hostRevoked || hostMissing) {
-        Column(Modifier.fillMaxSize().then(headerTop).padding(24.dp).testTag("companion-host-unavailable"), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.fillMaxSize().statusBarsPadding().padding(24.dp).testTag("companion-host-unavailable"), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 LocalSidebarToggle.current?.let { SidebarToggleButton(it) }
                 if (LocalBackVisible.current != false) IconButton(onClick = onBack, modifier = Modifier.named("Back")) {
@@ -497,7 +491,7 @@ internal fun CompanionScreen(
         return
     }
     if (entry == null) {
-        Column(Modifier.fillMaxSize().then(headerTop).padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.fillMaxSize().statusBarsPadding().padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 LocalSidebarToggle.current?.let { SidebarToggleButton(it) }
                 if (LocalBackVisible.current != false) IconButton(onClick = onBack, modifier = Modifier.named("Back")) {
@@ -549,7 +543,7 @@ internal fun CompanionScreen(
     var confirmDelete by rememberSaveable { mutableStateOf(false) }
     fun label(ws: String) = workspaces.find { it.workspace_id == ws }?.label ?: "Workspace"
     Column(Modifier.fillMaxSize().testTag(COMPANION_SCREEN)) {
-        Row(Modifier.fillMaxWidth().then(headerTop).heightIn(min = 52.dp).padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically,
+        Row(Modifier.fillMaxWidth().statusBarsPadding().heightIn(min = 52.dp).padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             val sidebarToggle = LocalSidebarToggle.current
             sidebarToggle?.let { SidebarToggleButton(it) }
@@ -624,7 +618,8 @@ internal fun CompanionScreen(
                 }
             }
         }
-        Box(Modifier.weight(1f).fillMaxWidth()) {
+        val hasTranscript = tab == CompanionTab.Chat && transcript != null && !(isActive && liveUi?.active == true && liveExpanded)
+        Box(Modifier.weight(1f).fillMaxWidth().then(if (hasTranscript) Modifier else Modifier.liveBarAnchor())) {
             when (tab) {
                 CompanionTab.Chat -> Column(Modifier.fillMaxSize()) {
                     // Crew pills, Remembered chips and cards sit among the messages, at their time.
