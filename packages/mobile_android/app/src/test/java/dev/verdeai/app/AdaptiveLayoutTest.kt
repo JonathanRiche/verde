@@ -472,10 +472,10 @@ class AdaptiveLayoutTest {
                 }
             }
         }
-        for (tag in listOf(AGENTS_BAR_TITLE, AGENTS_BAR_ACTION)) {
-            val results = mutableListOf<TextLayoutResult>()
-            compose.onNodeWithTag(tag, useUnmergedTree = true).fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action?.invoke(results)
-            assertEquals(tag, 1, results.single().lineCount)
-        }
+        val results = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithTag(AGENTS_BAR_TITLE, useUnmergedTree = true).fetchSemanticsNode()
+            .config[SemanticsActions.GetTextLayoutResult].action?.invoke(results)
+        assertEquals(1, results.single().lineCount)
+        compose.onNodeWithTag(AGENTS_BAR_ACTION).assertHasClickAction().assertWidthIsEqualTo(48.dp)
     }
 }

@@ -2031,6 +2031,14 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 syncWindowTextInput(window, state);
                 return true;
             }
+            // The agents popover owns navigation keys only; typing still
+            // reaches the composer underneath it.
+            if (chat_panel_ui.handleAgentsPopoverKeyDown(state, key_event)) {
+                transient_keys.capture(key_event);
+                if (key_event.key == .space) state.prefix_swallow_text_input = true;
+                syncWindowTextInput(window, state);
+                return true;
+            }
             if (key_event.key == .escape and ui_layout.companionOwnsEscapeKey(state)) {
                 _ = ui_layout.handleCompanionEscapeKey(state, true);
                 syncWindowTextInput(window, state);

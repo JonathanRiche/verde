@@ -234,7 +234,7 @@ struct TranscriptBody: View {
                     }
                 }
                 if let agents = state.thread?.orchestration, agents.waiting_count > 0, let onAgents {
-                    AgentsWaitingBar(agents: agents, open: onAgents)
+                    AgentsWaitingBar(agents: agents, view: state.thread, open: onAgents)
                 }
                 if let accessory { accessory }
                 ChatComposer(model: model.input, availableHeight: geometry.size.height, availableWidth: geometry.size.width, compact: compactComposer)

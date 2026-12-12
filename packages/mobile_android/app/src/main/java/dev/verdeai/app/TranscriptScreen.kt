@@ -424,7 +424,7 @@ internal fun TranscriptScreen(
         }
         if (lower != null) Spacer(Modifier.height(lower.first))
         Column(if (lower != null) Modifier.fillMaxWidth().height(lower.second) else Modifier.fillMaxWidth()) {
-        state.thread?.orchestration?.let { AgentsWaitingBar(it) { agentsOpen = true } }
+        state.thread?.orchestration?.let { AgentsWaitingBar(it, state.thread) { agentsOpen = true } }
         // U1: running background commands stay in view above the composer.
         state.thread?.background_tasks?.takeIf { it.isNotEmpty() }?.let { tasks -> RunningTasksBar(tasks) { jump.target = it } }
         Box(Modifier.fillMaxWidth().keyboardRegion(headerEntry, newestFocus)) {

@@ -669,6 +669,8 @@ pub fn resetTranscriptHitCache() void {
     transcript_hit_count = 0;
     linked_chat_hit_count = 0;
     linked_chat_scroll_hit_count = 0;
+    agents_popover.rect = .{};
+    agents_popover.item_count = 0;
     followup_pin_hit_count = 0;
     background_task_pin_hit_count = 0;
     usage_action_hit_count = 0;
@@ -1049,6 +1051,7 @@ pub fn renderWorkspaceAtForPaneWithReserveAndTranscriptLayoutWidth(
         );
     }
 
+    var agents_capsule: palette.Rect = .{};
     if (show_agents_bar) {
         const bar_rect = snapRect(.{
             .x = composer_rect.x,
@@ -1056,7 +1059,10 @@ pub fn renderWorkspaceAtForPaneWithReserveAndTranscriptLayoutWidth(
             .w = composer_rect.w,
             .h = theme.scaledUi(AGENTS_BAR_HEIGHT_CSS),
         });
-        renderAgentsBar(state, bar_rect, &agents_bar, pane_id);
+        agents_capsule = renderAgentsBar(state, bar_rect, &agents_bar, pane_id);
+    } else if (agents_popover.thread_key == threadKey(state.currentThread().local_thread_id)) {
+        // Its capsule went away (dismissed, or the agents settled).
+        closeAgentsPopover();
     }
 
     // The pin sits above the composer and any draft-image attachments, in the
@@ -1120,6 +1126,10 @@ pub fn renderWorkspaceAtForPaneWithReserveAndTranscriptLayoutWidth(
     } else if (live_composer) {
         daemon_banner_hits = .{};
     }
+    // Above every card in the composer stack, so nothing paints over it.
+    if (show_agents_bar and agents_popover.thread_key == threadKey(state.currentThread().local_thread_id)) {
+        renderAgentsPopover(state, agents_capsule, composer_rect, &agents_bar, pane_id);
+    }
     if (terminal_height > 0.0) {
         terminal_panel.renderDockAt(state, .{
             .x = rect.x,
@@ -1155,7 +1165,7 @@ const LinkedChatsLayout = struct {
     overlay_width: f32 = 0.0,
 };
 
-const LinkedChatHitKind = enum { toggle, open, subagent_open, hide, clear_done, agents_view, agents_dismiss };
+const LinkedChatHitKind = enum { toggle, open, subagent_open, hide, clear_done, agents_view, agents_dismiss, agents_toggle };
 
 const LINKED_ID_CAPACITY: usize = 192;
 
@@ -1246,11 +1256,34 @@ pub fn linkedChatsWantsPointerAt(x: f32, y: f32) bool {
 /// or hide every finished row. Runs before pane/transcript routing because
 /// the drawer lives inside the pane rectangle.
 pub fn handleLinkedChatsMouseButton(state: *app_state.AppState, x: f32, y: f32, down: bool) bool {
-    const hit = linkedChatHitAt(x, y) orelse return false;
+    const hit = linkedChatHitAt(x, y) orelse {
+        // The open agents popover swallows clicks on its own chrome; a press
+        // anywhere else closes it and still reaches whatever is underneath.
+        if (!agentsPopoverOpen()) return false;
+        if (rectContains(agents_popover.rect, x, y)) return true;
+        if (down) {
+            closeAgentsPopover();
+            state.markDirty();
+        }
+        return false;
+    };
     if (!down) return true;
     const source_pane = hit.pane_id orelse if (findTranscriptHit(x, y)) |transcript| transcript.pane_id else null;
     if (source_pane) |pane_id| _ = state.focusCurrentProjectWorkspacePane(pane_id);
+    runLinkedChatHit(state, hit);
+    return true;
+}
+
+/// Runs one linked-chats action, from a click or the agents popover's keys.
+fn runLinkedChatHit(state: *app_state.AppState, hit: *const LinkedChatHit) void {
+    // Any action other than the capsule toggle itself closes the popover.
+    if (hit.kind != .agents_toggle) closeAgentsPopover();
     switch (hit.kind) {
+        .agents_toggle => {
+            const key = threadKey(hit.parent_id.slice());
+            if (agents_popover.thread_key == key) closeAgentsPopover() else agents_popover = .{ .thread_key = key };
+            state.markDirty();
+        },
         .toggle => {
             if (state.linked_chats.find(hit.workspace_id.slice(), hit.parent_id.slice())) |parent| {
                 if (parent.narrow) {
@@ -1260,7 +1293,7 @@ pub fn handleLinkedChatsMouseButton(state: *app_state.AppState, x: f32, y: f32, 
             }
         },
         .subagent_open => {
-            const index = std.fmt.parseInt(usize, hit.link_id.slice(), 10) catch return true;
+            const index = std.fmt.parseInt(usize, hit.link_id.slice(), 10) catch return;
             _ = state.openSubagent(state.project_controller.selected_index, .{
                 .parent_local_thread_id = hit.parent_id.slice(),
                 .tool_call_id = if (hit.local_thread_id.len > 0) hit.local_thread_id.slice() else null,
@@ -1284,18 +1317,19 @@ pub fn handleLinkedChatsMouseButton(state: *app_state.AppState, x: f32, y: f32, 
         },
         .agents_dismiss => {
             // link_id carries the spawn signature the bar was showing.
-            const signature = std.fmt.parseInt(u64, hit.link_id.slice(), 10) catch return true;
+            const signature = std.fmt.parseInt(u64, hit.link_id.slice(), 10) catch return;
             const memory = agentBarMemory(threadKey(hit.parent_id.slice()), unixTimestampMs());
             memory.dismissed_signature = signature;
             memory.done_at_ms = 0;
         },
     }
-    return true;
 }
 
 /// Scrolls an overflowing drawer list; the transcript must not move while the
 /// pointer is over the drawer.
 pub fn handleLinkedChatsWheel(state: *app_state.AppState, x: f32, y: f32, wheel_y: f32) bool {
+    // The transcript under the agents popover must not scroll.
+    if (agentsPopoverOpen() and rectContains(agents_popover.rect, x, y)) return true;
     var index = linked_chat_scroll_hit_count;
     while (index > 0) {
         index -= 1;
@@ -1359,6 +1393,8 @@ const TurnAgent = struct {
     workspace_id: LinkedBoundedId = .{},
     local_thread_id: LinkedBoundedId = .{},
     updated_at_ms: i64 = 0,
+    /// Provider whose logo stands for this agent; null draws only its status.
+    provider: ?app_state.Provider = null,
 };
 
 pub const AgentActivity = struct {
@@ -1472,6 +1508,7 @@ fn collectTurnAgentsLocked(
                 .status = subagentEntryStatus(event.*),
                 .message_index = thread.messages.items.len + index,
                 .updated_at_ms = event.updated_at_ms orelse 0,
+                .provider = thread.provider,
             };
             if (event.tool_call_id) |id| {
                 _ = agent.tool_call_id.set(id);
@@ -1502,7 +1539,12 @@ fn collectTurnAgentsLocked(
         const counted = entry.status.isActive() or
             (entry.status.isFinished() and entry.updated_at_ms >= settled_since);
         if (!counted) continue;
-        var agent: TurnAgent = .{ .kind = .linked, .status = entry.status, .updated_at_ms = entry.updated_at_ms };
+        var agent: TurnAgent = .{
+            .kind = .linked,
+            .status = entry.status,
+            .updated_at_ms = entry.updated_at_ms,
+            .provider = std.meta.stringToEnum(app_state.Provider, entry.provider),
+        };
         _ = agent.identity.set(entry.link_id);
         _ = agent.local_thread_id.set(entry.local_thread_id);
         _ = agent.workspace_id.set(if (entry.workspace_id.len > 0) entry.workspace_id else project_id);
@@ -1710,13 +1752,23 @@ fn streamQuietLocked(send_state: *const chat_types.SendState, now_ms: i64) bool 
 }
 
 // ---------------------------------------------------------------------------
-// Agents bar: pinned above the composer while the turn waits on agents, so
-// the wait is visible without the side panel or scrolling. Dismissable; it
-// returns when a new agent starts or one needs input, and clears itself a
-// few seconds after the last agent settles.
+// Agents toolbar: a small capsule centred above the composer while the turn
+// waits on agents. Its agents segment stacks the agents' provider logos, each
+// in a status ring, then a count and the turn's elapsed time; clicking it
+// opens a popover listing every agent (click one to open it). Later tools
+// join as further segments split by dividers. Dismissable; it returns when a
+// new agent starts or one needs input, and clears itself a few seconds after
+// the last agent settles.
 
-const AGENTS_BAR_HEIGHT_CSS: f32 = 40.0;
-const AGENTS_BAR_CHIP_MAX_W_CSS: f32 = 170.0;
+const AGENTS_BAR_HEIGHT_CSS: f32 = 32.0;
+const AGENTS_AVATAR_CSS: f32 = 20.0;
+const AGENTS_AVATAR_LOGO_CSS: f32 = 12.0;
+/// How far each stacked avatar tucks under the one before it.
+const AGENTS_AVATAR_OVERLAP_CSS: f32 = 6.0;
+const AGENTS_AVATAR_MAX: usize = 3;
+const AGENTS_POPOVER_W_CSS: f32 = 380.0;
+const AGENTS_POPOVER_ROW_CSS: f32 = 30.0;
+const AGENTS_POPOVER_MAX_ROWS: usize = 8;
 
 const AgentsBar = struct {
     mode: AgentBarMode,
@@ -1734,6 +1786,88 @@ const AgentsBar = struct {
         return self.elapsed_buf[0..self.elapsed_len];
     }
 };
+
+/// The open agents popover: the thread whose capsule owns it, the keyboard
+/// highlight, and the last drawn frame's panel rect and actions (agent rows,
+/// then the Agents panel link), so keys act on exactly what is visible.
+const AgentsPopover = struct {
+    thread_key: u64 = 0,
+    highlight: ?usize = null,
+    /// The highlight came from the keyboard, so it draws the focus ring.
+    keyboard: bool = false,
+    rect: palette.Rect = .{},
+    items: [AGENTS_POPOVER_MAX_ROWS + 1]LinkedChatHit = undefined,
+    item_count: usize = 0,
+};
+
+var agents_popover: AgentsPopover = .{};
+
+/// True while an agents popover is on screen; it then owns arrows, Enter,
+/// Space and Escape.
+pub fn agentsPopoverOpen() bool {
+    return agents_popover.thread_key != 0 and agents_popover.item_count > 0;
+}
+
+fn closeAgentsPopover() void {
+    agents_popover.thread_key = 0;
+    agents_popover.highlight = null;
+    agents_popover.keyboard = false;
+}
+
+const AgentsPopoverKey = enum { pass, handled, activate };
+
+/// Popover key logic without app state: Up/Down/Home/End move the
+/// highlight, Enter/Space activate it, Escape closes, Tab closes and passes
+/// on. Other keys (typing into the composer) pass through.
+fn agentsPopoverKey(event: *const palette.event.KeyEvent) AgentsPopoverKey {
+    const count = agents_popover.item_count;
+    if (count == 0) return .pass;
+    switch (event.key) {
+        .escape => {
+            if (event.down) closeAgentsPopover();
+            return .handled;
+        },
+        .tab => {
+            if (event.down) closeAgentsPopover();
+            return .pass;
+        },
+        .up, .down, .home, .end => {
+            if (!event.down) return .handled;
+            const current = agents_popover.highlight;
+            agents_popover.highlight = switch (event.key) {
+                .home => 0,
+                .end => count - 1,
+                .up => if (current) |i| (@min(i, count - 1) + count - 1) % count else count - 1,
+                else => if (current) |i| (@min(i, count - 1) + 1) % count else 0,
+            };
+            agents_popover.keyboard = true;
+            return .handled;
+        },
+        .@"return", .space => {
+            const index = agents_popover.highlight orelse return .pass;
+            if (!event.down) return .handled;
+            return if (index < count) .activate else .handled;
+        },
+        else => return .pass,
+    }
+}
+
+/// Routes a key to the open agents popover; false lets it continue.
+pub fn handleAgentsPopoverKeyDown(state: *app_state.AppState, event: *const palette.event.KeyEvent) bool {
+    if (!agentsPopoverOpen()) return false;
+    const outcome = agentsPopoverKey(event);
+    state.markDirty();
+    switch (outcome) {
+        .pass => return false,
+        .handled => return true,
+        .activate => {
+            const hit = agents_popover.items[agents_popover.highlight.?];
+            if (hit.pane_id) |pane_id| _ = state.focusCurrentProjectWorkspacePane(pane_id);
+            runLinkedChatHit(state, &hit);
+            return true;
+        },
+    }
+}
 
 fn turnAgentBefore(_: void, left: TurnAgent, right: TurnAgent) bool {
     // Live work first (most urgent first), then the most recently settled.
@@ -1773,6 +1907,7 @@ fn agentsBarFor(state: *app_state.AppState, live_composer: bool, out: *AgentsBar
     return true;
 }
 
+/// Full sentence for the popover header ("Waiting on 2 agents · 0:42").
 fn agentsBarHeadline(buf: []u8, bar: *const AgentsBar) []const u8 {
     const activity = bar.activity;
     const elapsed = bar.elapsed();
@@ -1793,115 +1928,292 @@ fn agentsBarHeadline(buf: []u8, bar: *const AgentsBar) []const u8 {
     return std.fmt.bufPrint(buf, "{d} of {d} agents done{s}{s}", .{ activity.finished, activity.total, sep, elapsed }) catch "Waiting on agents";
 }
 
-fn renderAgentsBar(state: *app_state.AppState, rect: palette.Rect, bar: *const AgentsBar, pane_id: ?app_state.WorkspacePaneId) void {
-    // Region: pinned agents bar — status dot and headline, one chip per agent
-    // (click opens it), then View (Agents panel) and dismiss on the right.
-    const project_id = selectedProjectId(state) orelse return;
+/// Short capsule count: "3 working", "1 needs you", "All 3 done".
+fn agentsCapsuleLabel(buf: []u8, bar: *const AgentsBar) []const u8 {
+    const activity = bar.activity;
+    if (bar.mode == .all_done) {
+        if (bar.done_failed > 0) return std.fmt.bufPrint(buf, "{d} failed", .{bar.done_failed}) catch "Failed";
+        if (bar.done_total <= 1) return "Done";
+        return std.fmt.bufPrint(buf, "All {d} done", .{bar.done_total}) catch "Done";
+    }
+    if (activity.attention > 0) {
+        return std.fmt.bufPrint(buf, "{d} need{s} you", .{ activity.attention, if (activity.attention == 1) "s" else "" }) catch "Needs you";
+    }
+    return std.fmt.bufPrint(buf, "{d} working", .{activity.active}) catch "Working";
+}
+
+/// Row status words: "Working" for live agents, as the mobile apps say it.
+fn agentRowStatusLabel(status: linked_chats.Status) []const u8 {
+    return if (status == .running) "Working" else status.label();
+}
+
+/// Avatar ring: accent while working (breathing), warning while it needs
+/// you, and the shared done / failed roles once settled. The badge mark
+/// carries the state too, so colour is never the only cue.
+fn agentAvatarRingColor(state: *app_state.AppState, status: linked_chats.Status) [4]f32 {
+    return switch (status) {
+        .running => theme.withAlpha(theme.accent(), @intFromFloat(140.0 + linkedChatStatusPulse(state, status) * 115.0)),
+        .waiting_approval, .blocked, .lost, .unreachable_state => theme.warning(),
+        .completed => theme.withAlpha(theme.statusSuccess(), 150),
+        .failed, .aborted, .interrupted, .access_revoked => theme.statusFailed(),
+        .idle, .unknown => theme.COLOR_TEXT_SUBTLE,
+    };
+}
+
+/// One round agent avatar in `r`: a `cutout` ring separating it from the
+/// avatar it overlaps, the provider logo inside a status ring, and a small
+/// status badge (check, cross, waiting dot) once it is not simply working.
+fn queueAgentAvatar(state: *app_state.AppState, r: palette.Rect, agent: *const TurnAgent, cutout: [4]f32, clip: palette.Rect) void {
+    const ring_w = @max(@round(theme.scaledUi(1.5)), 1.0);
+    const sep = @max(@round(theme.scaledUi(2.0)), 1.0);
+    const outer = snapRect(.{ .x = r.x - sep, .y = r.y - sep, .w = r.w + sep * 2.0, .h = r.h + sep * 2.0 });
+    queueRoundedClipped(state, outer, paletteColor(cutout), outer.w * 0.5, clip);
+    queuePanel(state, r, paletteColor(theme.COLOR_PANEL_ALT), paletteColor(agentAvatarRingColor(state, agent.status)), r.w * 0.5, ring_w);
+    const logo = theme.scaledUi(AGENTS_AVATAR_LOGO_CSS) * (r.w / theme.scaledUi(AGENTS_AVATAR_CSS));
+    const slot = palette.Rect{ .x = r.x + (r.w - logo) * 0.5, .y = r.y + (r.h - logo) * 0.5, .w = logo, .h = logo };
+    var drew_logo = false;
+    if (agent.provider) |provider| {
+        if (state.providerLogoTexture(provider)) |cached| {
+            const fit = utils.snapImageRectToPixels(utils.imageRectContain(cached.width, cached.height, slot.x, slot.y, slot.w, slot.h));
+            queueProviderLogo(state, .{ .x = fit.x, .y = fit.y, .w = fit.w, .h = fit.h }, cached, provider, clip);
+            drew_logo = true;
+        }
+    }
+    const cx = r.x + r.w * 0.5;
+    const cy = r.y + r.h * 0.5;
+    // Without a logo the status mark itself fills the avatar.
+    if (!drew_logo) queueLinkedChatStatusDot(state, cx - theme.scaledUi(4.0), cy, agent.status, clip);
+    if (agent.status == .running or !drew_logo) return;
+    const badge = theme.scaledUi(11.0);
+    const bx = r.x + r.w - badge * 0.35;
+    const by = r.y + r.h - badge * 0.35;
+    queueRoundedClipped(state, snapRect(.{ .x = bx - badge * 0.5, .y = by - badge * 0.5, .w = badge, .h = badge }), paletteColor(cutout), badge * 0.5, clip);
+    queueLinkedChatStatusDot(state, bx - theme.scaledUi(4.0), by, agent.status, clip);
+}
+
+/// Bold `.ui_bold` chrome label (capsule count, popover headline).
+fn queueBoldChromeLabel(state: *app_state.AppState, rect: palette.Rect, value: []const u8, color: palette.Color, font_size: f32, clip: ?palette.Rect) void {
+    state.palette_overlay_batch.roleText(state.allocator, snapRect(rect), stableText(state, value), color, font_size, .ui_bold, null, clip) catch {};
+}
+
+/// Soft drop shadow under a floating surface.
+fn queueFloatingShadow(state: *app_state.AppState, rect: palette.Rect, radius: f32) void {
+    const spread = theme.scaledUi(3.0);
+    queueRounded(state, .{ .x = rect.x - spread, .y = rect.y - spread + theme.scaledUi(2.0), .w = rect.w + spread * 2.0, .h = rect.h + spread * 2.0 }, paletteColor(.{ 0.0, 0.0, 0.0, 0.28 }), radius + spread);
+}
+
+/// Draws the capsule centred in `rect` (the composer-wide strip) and returns
+/// its rect, which anchors the popover.
+fn renderAgentsBar(state: *app_state.AppState, rect: palette.Rect, bar: *const AgentsBar, pane_id: ?app_state.WorkspacePaneId) palette.Rect {
+    // Region: agents toolbar capsule — agents segment (stacked provider
+    // avatars, count, elapsed; click toggles the popover), divider, dismiss.
+    const project_id = selectedProjectId(state) orelse return .{};
     const parent_id = state.currentThread().local_thread_id;
+    const popover_open = agents_popover.thread_key == threadKey(parent_id);
     const mouse_x = state.transcript_controller.palette_mouse_x;
     const mouse_y = state.transcript_controller.palette_mouse_y;
-    const done = bar.mode == .all_done;
-    const tone = if (done)
-        (if (bar.done_failed > 0) theme.statusFailed() else theme.statusSuccess())
-    else
-        agentActivityColor(bar.activity);
-    queuePanel(
-        state,
-        rect,
-        paletteColor(theme.mix(theme.background(), tone, 0.07)),
-        paletteColor(theme.withAlpha(tone, 110)),
-        theme.scaledUi(10.0),
-        @max(theme.scaledUi(1.0), 1.0),
-    );
-    const pad = theme.scaledUi(12.0);
-    const cy = rect.y + rect.h * 0.5;
-    // Shared status marks: check / cross once every agent settled, the
-    // waiting mark while this turn waits on its agents, else the most urgent
-    // agent's own mark (an approval wait is a waiting dot too).
-    if (done) {
-        queueLinkedChatStatusDot(state, rect.x + pad, cy, if (bar.done_failed > 0) .failed else .completed, rect);
-    } else if (bar.quiet and bar.activity.attention == 0 and bar.activity.waiting()) {
-        queueWaitingStatusMark(state, rect.x + pad, cy, rect);
-    } else {
-        queueLinkedChatStatusDot(state, rect.x + pad, cy, bar.activity.urgent, rect);
-    }
+    const hairline = @max(@round(theme.scaledUi(1.0)), 1.0);
 
-    // Right controls, laid out right to left: dismiss, then View.
-    const control = theme.scaledUi(24.0);
-    const close_rect = snapRect(.{ .x = rect.x + rect.w - theme.scaledUi(8.0) - control, .y = cy - control * 0.5, .w = control, .h = control });
+    const avatar = theme.scaledUi(AGENTS_AVATAR_CSS);
+    const avatar_step = avatar - theme.scaledUi(AGENTS_AVATAR_OVERLAP_CSS);
+    const avatar_count = @min(bar.count, AGENTS_AVATAR_MAX);
+    const avatars_w = if (avatar_count == 0) 0.0 else avatar + avatar_step * @as(f32, @floatFromInt(avatar_count - 1));
+    const label_font = theme.scaledUi(12.5);
+    const meta_font = theme.scaledUi(12.0);
+    var more_buf: [16]u8 = undefined;
+    const more = if (bar.count > AGENTS_AVATAR_MAX) (std.fmt.bufPrint(&more_buf, "+{d}", .{bar.count - AGENTS_AVATAR_MAX}) catch "") else "";
+    var label_buf: [64]u8 = undefined;
+    const label_raw = agentsCapsuleLabel(&label_buf, bar);
+    const elapsed = bar.elapsed();
+
+    const inset = theme.scaledUi(3.0);
+    const control = rect.h - inset * 2.0;
+    const seg_pad_l = theme.scaledUi(4.0);
+    const seg_pad_r = theme.scaledUi(10.0);
+    const gap = theme.scaledUi(8.0);
+    const divider_gap = theme.scaledUi(4.0);
+    const more_w = if (more.len > 0) theme.scaledUi(4.0) + chromeLabelWidth(meta_font, more) else 0.0;
+    const elapsed_w = if (elapsed.len > 0) theme.scaledUi(6.0) + chromeLabelWidth(meta_font, elapsed) else 0.0;
+    const fixed_w = inset * 2.0 + divider_gap * 2.0 + hairline + control;
+    const seg_base_w = seg_pad_l + avatars_w + more_w + gap + elapsed_w + seg_pad_r;
+    // Never wider than the composer: the count truncates first.
+    const label_max = @max(@min(text_measure.textWidth(.ui_bold, label_font, label_raw), rect.w - fixed_w - seg_base_w), 0.0);
+    var label_trunc: [96]u8 = undefined;
+    const label = truncateRoleLabel(&label_trunc, label_raw, label_max, label_font, .ui_bold);
+    const label_w = text_measure.textWidth(.ui_bold, label_font, label);
+    const seg_w = seg_base_w + label_w;
+    const capsule_w = @min(seg_w + fixed_w, rect.w);
+    const capsule = snapRect(.{ .x = rect.x + (rect.w - capsule_w) * 0.5, .y = rect.y, .w = capsule_w, .h = rect.h });
+    const cy = capsule.y + capsule.h * 0.5;
+
+    const fill = theme.COLOR_PANEL;
+    queueFloatingShadow(state, capsule, capsule.h * 0.5);
+    queuePanel(state, capsule, paletteColor(fill), paletteColor(theme.border()), capsule.h * 0.5, hairline);
+
+    // Agents segment.
+    const seg = snapRect(.{ .x = capsule.x + inset, .y = capsule.y + inset, .w = seg_w, .h = control });
+    const seg_hover = rectContains(seg, mouse_x, mouse_y);
+    const seg_tint: u8 = if (popover_open) 26 else if (seg_hover) 18 else 0;
+    const seg_fill = if (seg_tint > 0) theme.mix(fill, theme.COLOR_WHITE, @as(f32, @floatFromInt(seg_tint)) / 255.0) else fill;
+    if (seg_tint > 0) queueRounded(state, seg, paletteColor(seg_fill), control * 0.5);
+    var x = seg.x + seg_pad_l;
+    for (bar.agents[0..avatar_count]) |*agent| {
+        queueAgentAvatar(state, snapRect(.{ .x = x, .y = cy - avatar * 0.5, .w = avatar, .h = avatar }), agent, seg_fill, capsule);
+        x += avatar_step;
+    }
+    x = seg.x + seg_pad_l + avatars_w;
+    if (more.len > 0) {
+        x += theme.scaledUi(4.0);
+        const w = chromeLabelWidth(meta_font, more);
+        queueChromeLabel(state, .{ .x = x, .y = cy - meta_font * 0.7, .w = w, .h = meta_font * 1.4 }, more, paletteColor(theme.COLOR_TEXT_MUTED), meta_font, capsule);
+        x += w;
+    }
+    x += gap;
+    const label_color = if (bar.mode == .all_done and bar.done_failed > 0)
+        theme.statusFailed()
+    else if (bar.mode == .working and bar.activity.attention > 0)
+        theme.warning()
+    else
+        theme.COLOR_WHITE;
+    queueBoldChromeLabel(state, .{ .x = x, .y = cy - label_font * 0.7, .w = label_w, .h = label_font * 1.4 }, label, paletteColor(label_color), label_font, capsule);
+    x += label_w;
+    if (elapsed.len > 0) {
+        x += theme.scaledUi(6.0);
+        queueChromeLabel(state, .{ .x = x, .y = cy - meta_font * 0.7, .w = elapsed_w, .h = meta_font * 1.4 }, elapsed, paletteColor(theme.COLOR_TEXT_SUBTLE), meta_font, capsule);
+    }
+    appendLinkedChatHit(pane_id, seg, .agents_toggle, project_id, parent_id, "", "");
+
+    // Divider, then dismiss.
+    const divider_x = seg.x + seg.w + divider_gap;
+    const divider_h = theme.scaledUi(16.0);
+    queueRect(state, snapRect(.{ .x = divider_x, .y = cy - divider_h * 0.5, .w = hairline, .h = divider_h }), paletteColor(theme.border()));
+    const close_rect = snapRect(.{ .x = divider_x + hairline + divider_gap, .y = capsule.y + inset, .w = control, .h = control });
     const close_hover = rectContains(close_rect, mouse_x, mouse_y);
-    if (close_hover) queueRounded(state, close_rect, paletteColor(theme.withAlpha(theme.COLOR_WHITE, 22)), theme.scaledUi(6.0));
+    if (close_hover) queueRounded(state, close_rect, paletteColor(theme.withAlpha(theme.COLOR_WHITE, 22)), control * 0.5);
     const close_icon = theme.scaledUi(11.0);
     queueIconText(state, .{
         .x = close_rect.x + (close_rect.w - close_icon) * 0.5,
         .y = close_rect.y + (close_rect.h - close_icon) * 0.5,
         .w = close_icon,
         .h = close_icon,
-    }, NF_COD_CLOSE, paletteColor(if (close_hover) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), close_icon, rect);
+    }, NF_COD_CLOSE, paletteColor(if (close_hover) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), close_icon, capsule);
     var signature_buf: [24]u8 = undefined;
     const signature_text = std.fmt.bufPrint(&signature_buf, "{d}", .{bar.activity.spawn_signature}) catch "0";
     appendLinkedChatHit(pane_id, close_rect, .agents_dismiss, project_id, parent_id, signature_text, "");
+    return capsule;
+}
 
-    const view_font = theme.scaledUi(12.0);
-    const view_label = "View";
-    const view_w = chromeLabelWidth(view_font, view_label) + theme.scaledUi(18.0);
-    const view_rect = snapRect(.{ .x = close_rect.x - theme.scaledUi(6.0) - view_w, .y = cy - control * 0.5, .w = view_w, .h = control });
-    const view_hover = rectContains(view_rect, mouse_x, mouse_y);
-    queueRounded(state, view_rect, paletteColor(theme.withAlpha(theme.COLOR_WHITE, if (view_hover) 28 else 14)), control * 0.5);
-    queueCenteredChromeLabel(state, view_rect, view_label, paletteColor(if (view_hover) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), view_font, rect);
-    appendLinkedChatHit(pane_id, view_rect, .agents_view, project_id, parent_id, "", "");
+/// Registers a popover action both as a click target and as a keyboard item.
+fn appendAgentsPopoverItem(
+    pane_id: ?app_state.WorkspacePaneId,
+    rect: palette.Rect,
+    kind: LinkedChatHitKind,
+    workspace_id: []const u8,
+    parent_id: []const u8,
+    link_id: []const u8,
+    local_thread_id: []const u8,
+) void {
+    const before = linked_chat_hit_count;
+    appendLinkedChatHit(pane_id, rect, kind, workspace_id, parent_id, link_id, local_thread_id);
+    if (linked_chat_hit_count == before or agents_popover.item_count >= agents_popover.items.len) return;
+    agents_popover.items[agents_popover.item_count] = linked_chat_hits[linked_chat_hit_count - 1];
+    agents_popover.item_count += 1;
+}
 
-    const headline_font = theme.scaledUi(13.0);
-    var headline_buf: [128]u8 = undefined;
-    const headline_raw = agentsBarHeadline(&headline_buf, bar);
-    const text_x = rect.x + pad + theme.scaledUi(16.0);
-    const controls_left = view_rect.x - theme.scaledUi(10.0);
-    var headline_trunc: [160]u8 = undefined;
-    const headline = truncateUiLabel(&headline_trunc, headline_raw, @max(controls_left - text_x, 0.0), headline_font);
-    const headline_w = chromeLabelWidth(headline_font, headline);
-    queueChromeLabel(state, .{ .x = text_x, .y = cy - headline_font * 0.7, .w = headline_w, .h = headline_font * 1.4 }, headline, paletteColor(theme.COLOR_WHITE), headline_font, rect);
-    // Settled agents keep their chips (check / cross marks), mirroring the
-    // waiting banner, so the done state still names who finished.
+/// Row fill for a popover item: hover or keyboard highlight; the keyboard
+/// highlight also draws the accent focus ring.
+fn queueAgentsPopoverItemFill(state: *app_state.AppState, rect: palette.Rect, index: usize, hover: bool) void {
+    const focused = agents_popover.keyboard and agents_popover.highlight == index;
+    if (!focused and !hover) return;
+    const radius = theme.scaledUi(7.0);
+    const tint = paletteColor(theme.withAlpha(theme.COLOR_WHITE, 18));
+    if (focused) {
+        queuePanel(state, rect, tint, paletteColor(theme.accent()), radius, @max(@round(theme.scaledUi(1.5)), 1.0));
+    } else queueRounded(state, rect, tint, radius);
+}
 
-    // Agent chips fill what is left; overflow collapses into "+N".
-    const chip_font = theme.scaledUi(12.0);
-    const chip_h = theme.scaledUi(24.0);
-    const chip_pad = theme.scaledUi(9.0);
-    const chip_dot_slot = theme.scaledUi(14.0);
-    const chip_gap = theme.scaledUi(6.0);
-    const more_reserve = chromeLabelWidth(chip_font, "+00") + chip_gap;
-    var x = text_x + headline_w + theme.scaledUi(14.0);
-    var shown: usize = 0;
-    for (bar.agents[0..bar.count], 0..) |*agent, index| {
-        const remaining_after = bar.count - index - 1;
-        const limit = controls_left - (if (remaining_after > 0) more_reserve else 0.0);
-        const title_max = @min(theme.scaledUi(AGENTS_BAR_CHIP_MAX_W_CSS) - chip_pad * 2.0 - chip_dot_slot, limit - x - chip_pad * 2.0 - chip_dot_slot);
-        if (title_max < theme.scaledUi(40.0)) break;
+fn renderAgentsPopover(state: *app_state.AppState, capsule: palette.Rect, bounds: palette.Rect, bar: *const AgentsBar, pane_id: ?app_state.WorkspacePaneId) void {
+    // Region: agents popover above the capsule — headline, one row per agent
+    // (click opens that chat or subagent), then the Agents panel link.
+    const project_id = selectedProjectId(state) orelse return;
+    const parent_id = state.currentThread().local_thread_id;
+    const mouse_x = state.transcript_controller.palette_mouse_x;
+    const mouse_y = state.transcript_controller.palette_mouse_y;
+    const hairline = @max(@round(theme.scaledUi(1.0)), 1.0);
+    const pad = theme.scaledUi(6.0);
+    const row_h = theme.scaledUi(AGENTS_POPOVER_ROW_CSS);
+    const rows = @min(bar.count, AGENTS_POPOVER_MAX_ROWS);
+    const w = @min(theme.scaledUi(AGENTS_POPOVER_W_CSS), bounds.w);
+    // Top pad, headline, separator pad, rows, separator pad, footer, bottom pad.
+    const h = pad * 3.0 + row_h * @as(f32, @floatFromInt(rows + 2));
+    const panel_x = theme.clampf(capsule.x + capsule.w * 0.5 - w * 0.5, bounds.x, bounds.x + bounds.w - w);
+    const panel_rect = snapRect(.{ .x = panel_x, .y = capsule.y - theme.scaledUi(6.0) - h, .w = w, .h = h });
+    const radius = theme.scaledUi(10.0);
+    queueFloatingShadow(state, panel_rect, radius);
+    queuePanel(state, panel_rect, paletteColor(theme.COLOR_PANEL), paletteColor(theme.border()), radius, hairline);
+    agents_popover.rect = panel_rect;
+    agents_popover.item_count = 0;
+
+    const inner_x = panel_rect.x + pad;
+    const inner_w = panel_rect.w - pad * 2.0;
+    const text_pad = theme.scaledUi(8.0);
+    var y = panel_rect.y + pad;
+
+    // Headline.
+    const head_font = theme.scaledUi(12.0);
+    var head_buf: [128]u8 = undefined;
+    var head_trunc: [160]u8 = undefined;
+    const headline = truncateRoleLabel(&head_trunc, agentsBarHeadline(&head_buf, bar), inner_w - text_pad * 2.0, head_font, .ui_bold);
+    queueBoldChromeLabel(state, .{ .x = inner_x + text_pad, .y = y + row_h * 0.5 - head_font * 0.7, .w = inner_w - text_pad * 2.0, .h = head_font * 1.4 }, headline, paletteColor(theme.COLOR_WHITE), head_font, panel_rect);
+    y += row_h;
+    queueRect(state, snapRect(.{ .x = inner_x, .y = y + pad * 0.5, .w = inner_w, .h = hairline }), paletteColor(theme.borderMuted()));
+    y += pad;
+
+    // Agent rows.
+    const row_font = theme.scaledUi(12.5);
+    const status_font = theme.scaledUi(11.5);
+    const row_avatar = theme.scaledUi(18.0);
+    for (bar.agents[0..rows], 0..) |*agent, index| {
+        const row = snapRect(.{ .x = inner_x, .y = y, .w = inner_w, .h = row_h });
+        const hover = rectContains(row, mouse_x, mouse_y);
+        queueAgentsPopoverItemFill(state, row, index, hover);
+        const ry = row.y + row.h * 0.5;
+        queueAgentAvatar(state, snapRect(.{ .x = row.x + text_pad, .y = ry - row_avatar * 0.5, .w = row_avatar, .h = row_avatar }), agent, theme.COLOR_PANEL, panel_rect);
+        const status_text = agentRowStatusLabel(agent.status);
+        const status_w = chromeLabelWidth(status_font, status_text);
+        const status_color = if (agent.status.isActive()) agentAvatarRingColor(state, agent.status) else if (agent.status == .completed) theme.COLOR_TEXT_SUBTLE else theme.statusFailed();
+        queueChromeLabel(state, .{ .x = row.x + row.w - text_pad - status_w, .y = ry - status_font * 0.7, .w = status_w, .h = status_font * 1.4 }, status_text, paletteColor(status_color), status_font, panel_rect);
+        const title_x = row.x + text_pad + row_avatar + theme.scaledUi(9.0);
         var title_buf: [256]u8 = undefined;
-        const title = truncateUiLabel(&title_buf, agent.title.slice(), title_max, chip_font);
-        const chip_w = chip_pad * 2.0 + chip_dot_slot + chromeLabelWidth(chip_font, title);
-        const chip = snapRect(.{ .x = x, .y = cy - chip_h * 0.5, .w = chip_w, .h = chip_h });
-        const hover = rectContains(chip, mouse_x, mouse_y);
-        queueRounded(state, chip, paletteColor(theme.withAlpha(theme.COLOR_WHITE, if (hover) 26 else 10)), chip_h * 0.5);
-        queueLinkedChatStatusDot(state, chip.x + chip_pad - theme.scaledUi(2.0), cy, agent.status, rect);
-        const title_color = if (agent.status.isFinished()) theme.COLOR_TEXT_MUTED else theme.COLOR_WHITE;
-        queueChromeLabel(state, .{ .x = chip.x + chip_pad + chip_dot_slot, .y = cy - chip_font * 0.7, .w = chip_w - chip_pad * 2.0 - chip_dot_slot, .h = chip_font * 1.4 }, title, paletteColor(if (hover) theme.COLOR_WHITE else title_color), chip_font, rect);
+        const title = truncateUiLabel(&title_buf, agent.title.slice(), row.x + row.w - text_pad - status_w - theme.scaledUi(10.0) - title_x, row_font);
+        const title_color = if (agent.status.isFinished() and !hover) theme.COLOR_TEXT_MUTED else theme.COLOR_WHITE;
+        queueChromeLabel(state, .{ .x = title_x, .y = ry - row_font * 0.7, .w = chromeLabelWidth(row_font, title), .h = row_font * 1.4 }, title, paletteColor(title_color), row_font, panel_rect);
         switch (agent.kind) {
             .subagent => {
                 var index_buf: [32]u8 = undefined;
-                const index_text = std.fmt.bufPrint(&index_buf, "{d}", .{agent.message_index}) catch continue;
-                appendLinkedChatHit(pane_id, chip, .subagent_open, project_id, parent_id, index_text, agent.tool_call_id.slice());
+                const index_text = std.fmt.bufPrint(&index_buf, "{d}", .{agent.message_index}) catch "0";
+                appendAgentsPopoverItem(pane_id, row, .subagent_open, project_id, parent_id, index_text, agent.tool_call_id.slice());
             },
-            .linked => appendLinkedChatHit(pane_id, chip, .open, agent.workspace_id.slice(), parent_id, agent.identity.slice(), agent.local_thread_id.slice()),
+            .linked => appendAgentsPopoverItem(pane_id, row, .open, agent.workspace_id.slice(), parent_id, agent.identity.slice(), agent.local_thread_id.slice()),
         }
-        x += chip_w + chip_gap;
-        shown += 1;
+        y += row_h;
     }
-    if (shown < bar.count) {
-        var more_buf: [16]u8 = undefined;
-        const more = std.fmt.bufPrint(&more_buf, "+{d}", .{bar.count - shown}) catch "+";
-        queueChromeLabel(state, .{ .x = x, .y = cy - chip_font * 0.7, .w = chromeLabelWidth(chip_font, more), .h = chip_font * 1.4 }, more, paletteColor(theme.COLOR_TEXT_MUTED), chip_font, rect);
-    }
+
+    // Footer: the full Agents panel (also where any overflow lives).
+    queueRect(state, snapRect(.{ .x = inner_x, .y = y + pad * 0.5, .w = inner_w, .h = hairline }), paletteColor(theme.borderMuted()));
+    y += pad;
+    const footer = snapRect(.{ .x = inner_x, .y = y, .w = inner_w, .h = row_h });
+    const footer_hover = rectContains(footer, mouse_x, mouse_y);
+    queueAgentsPopoverItemFill(state, footer, rows, footer_hover);
+    const foot_font = theme.scaledUi(12.0);
+    var view_buf: [48]u8 = undefined;
+    const view_label = if (bar.count > rows) (std.fmt.bufPrint(&view_buf, "Open Agents panel (+{d} more)", .{bar.count - rows}) catch "Open Agents panel") else "Open Agents panel";
+    const fy = footer.y + footer.h * 0.5;
+    queueChromeLabel(state, .{ .x = footer.x + text_pad, .y = fy - foot_font * 0.7, .w = chromeLabelWidth(foot_font, view_label), .h = foot_font * 1.4 }, view_label, paletteColor(theme.accent()), foot_font, panel_rect);
+    const hint = "Esc to close";
+    const hint_w = chromeLabelWidth(foot_font, hint);
+    queueChromeLabel(state, .{ .x = footer.x + footer.w - text_pad - hint_w, .y = fy - foot_font * 0.7, .w = hint_w, .h = foot_font * 1.4 }, hint, paletteColor(theme.COLOR_TEXT_SUBTLE), foot_font, panel_rect);
+    appendAgentsPopoverItem(pane_id, footer, .agents_view, project_id, parent_id, "", "");
 }
 
 fn testTurnAgent(identity: []const u8, status: linked_chats.Status) TurnAgent {
@@ -3493,6 +3805,7 @@ pub const TranscriptCursor = enum { none, link, text };
 /// Link pointer and text I-beam for the transcript row under the pointer,
 /// resolved in one pass (one row lookup, one parsed view).
 pub fn transcriptCursorAt(state: *app_state.AppState, x: f32, y: f32) TranscriptCursor {
+    if (agentsPopoverOpen() and rectContains(agents_popover.rect, x, y)) return .none;
     const result = transcriptBodyHitAt(state, x, y, .cursor);
     if (result.link != null) return .link;
     if (result.point != null) return .text;
@@ -14712,6 +15025,109 @@ test "companion chat renders one live status and names streamed and completed re
     try std.testing.expectEqualStrings("1 agent working", agentsBarHeadline(&buf, &bar));
     bar.quiet = true;
     try std.testing.expectEqualStrings("Waiting on 1 agent", agentsBarHeadline(&buf, &bar));
+}
+
+test "agents capsule counts working, needs-you and settled agents" {
+    var buf: [64]u8 = undefined;
+    var bar: AgentsBar = undefined;
+    bar.mode = .working;
+    bar.elapsed_len = 0;
+    bar.quiet = false;
+    bar.activity = .{ .active = 3, .total = 3 };
+    try std.testing.expectEqualStrings("3 working", agentsCapsuleLabel(&buf, &bar));
+    bar.activity = .{ .active = 2, .total = 2, .attention = 1 };
+    try std.testing.expectEqualStrings("1 needs you", agentsCapsuleLabel(&buf, &bar));
+    bar.activity = .{ .active = 2, .total = 2, .attention = 2 };
+    try std.testing.expectEqualStrings("2 need you", agentsCapsuleLabel(&buf, &bar));
+    bar.mode = .all_done;
+    bar.done_total = 3;
+    bar.done_failed = 0;
+    try std.testing.expectEqualStrings("All 3 done", agentsCapsuleLabel(&buf, &bar));
+    bar.done_total = 1;
+    try std.testing.expectEqualStrings("Done", agentsCapsuleLabel(&buf, &bar));
+    bar.done_failed = 1;
+    try std.testing.expectEqualStrings("1 failed", agentsCapsuleLabel(&buf, &bar));
+    try std.testing.expectEqualStrings("Working", agentRowStatusLabel(.running));
+    try std.testing.expectEqualStrings("Needs approval", agentRowStatusLabel(.waiting_approval));
+}
+
+test "agents capsule centres a compact pill and its popover lists every agent" {
+    const allocator = std.testing.allocator;
+    var fixture = try CursorBenchFixture.init(allocator, 0, 0);
+    defer fixture.deinit(allocator);
+    const state = fixture.state;
+    defer agents_popover = .{};
+    const hasText = struct {
+        fn check(batch: *const palette.RenderBatch, needle: []const u8) bool {
+            for (batch.commands.items) |command| {
+                if (command.kind == .text and std.mem.indexOf(u8, command.text, needle) != null) return true;
+            }
+            return false;
+        }
+    }.check;
+    var bar: AgentsBar = undefined;
+    bar.mode = .working;
+    bar.elapsed_len = 0;
+    bar.quiet = false;
+    bar.count = 4;
+    const titles = [_][]const u8{ "Clean up uncommitted work", "Mobile answered rows", "Explore icons", "Fourth helper" };
+    for (titles, 0..) |title, index| {
+        var agent = testTurnAgent(title, .running);
+        _ = agent.title.set(title);
+        _ = agent.local_thread_id.set(title);
+        _ = agent.workspace_id.set("ws");
+        agent.provider = .claude;
+        bar.agents[index] = agent;
+    }
+    bar.activity = AgentActivity.summarize(bar.agents[0..bar.count]);
+
+    resetTranscriptHitCache();
+    const strip = palette.Rect{ .x = 100.0, .y = 400.0, .w = 800.0, .h = theme.scaledUi(AGENTS_BAR_HEIGHT_CSS) };
+    const capsule = renderAgentsBar(state, strip, &bar, null);
+    // Compact and centred, not a full-width strip.
+    try std.testing.expect(capsule.w > 0.0 and capsule.w < strip.w * 0.5);
+    try std.testing.expectApproxEqAbs(strip.x + strip.w * 0.5, capsule.x + capsule.w * 0.5, 1.0);
+    try std.testing.expect(hasText(&state.palette_overlay_batch, "4 working"));
+    try std.testing.expect(hasText(&state.palette_overlay_batch, "+1"));
+    // No agent titles until the popover opens.
+    try std.testing.expect(!hasText(&state.palette_overlay_batch, "Fourth helper"));
+
+    const toggle = linkedChatHitAt(capsule.x + theme.scaledUi(12.0), capsule.y + capsule.h * 0.5).?;
+    try std.testing.expectEqual(LinkedChatHitKind.agents_toggle, toggle.kind);
+    runLinkedChatHit(state, toggle);
+    try std.testing.expectEqual(threadKey(state.currentThread().local_thread_id), agents_popover.thread_key);
+
+    renderAgentsPopover(state, capsule, strip, &bar, null);
+    try std.testing.expect(agentsPopoverOpen());
+    try std.testing.expectEqual(@as(usize, 5), agents_popover.item_count);
+    try std.testing.expect(hasText(&state.palette_overlay_batch, "Fourth helper"));
+    try std.testing.expect(hasText(&state.palette_overlay_batch, "Open Agents panel"));
+    try std.testing.expect(agents_popover.rect.y + agents_popover.rect.h <= capsule.y);
+    try std.testing.expectEqual(LinkedChatHitKind.open, agents_popover.items[0].kind);
+    try std.testing.expectEqual(LinkedChatHitKind.agents_view, agents_popover.items[4].kind);
+
+    // A click outside closes it without being consumed.
+    try std.testing.expect(!handleLinkedChatsMouseButton(state, strip.x + 2.0, strip.y - 300.0, true));
+    try std.testing.expect(agents_popover.thread_key == 0);
+}
+
+test "agents popover keys move the highlight and Escape closes it" {
+    defer agents_popover = .{};
+    agents_popover = .{ .thread_key = threadKey("parent") };
+    try std.testing.expect(!agentsPopoverOpen());
+    agents_popover.item_count = 3;
+    try std.testing.expect(agentsPopoverOpen());
+    // Typing passes through to the composer; Enter does too until a row is highlighted.
+    try std.testing.expectEqual(AgentsPopoverKey.pass, agentsPopoverKey(&.{ .key = .character, .codepoint = 'a' }));
+    try std.testing.expectEqual(AgentsPopoverKey.pass, agentsPopoverKey(&.{ .key = .@"return" }));
+    try std.testing.expectEqual(AgentsPopoverKey.handled, agentsPopoverKey(&.{ .key = .down }));
+    try std.testing.expectEqual(@as(?usize, 0), agents_popover.highlight);
+    try std.testing.expect(agents_popover.keyboard);
+    try std.testing.expectEqual(AgentsPopoverKey.handled, agentsPopoverKey(&.{ .key = .up }));
+    try std.testing.expectEqual(@as(?usize, 2), agents_popover.highlight);
+    try std.testing.expectEqual(AgentsPopoverKey.activate, agentsPopoverKey(&.{ .key = .space }));
+    try std.testing.expectEqual(AgentsPopoverKey.handled, agentsPopoverKey(&.{ .key = .escape }));
+    try std.testing.expect(!agentsPopoverOpen());
 }
 
 fn firstPendingRowHit(pending_index: ?usize) ?PendingRowHit {

@@ -5,7 +5,21 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.text.font.FontWeight
+import dev.verdeai.core.ChatThreadView
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.focus.FocusDirection
@@ -26,21 +40,97 @@ import dev.verdeai.core.ChatSubagent
 internal const val AGENTS_BAR_TITLE = "agents-bar-title"
 internal const val AGENTS_BAR_ACTION = "agents-bar-action"
 
+internal data class AgentAvatar(val id: String, val provider: String?, val warning: Boolean)
+internal data class AgentSignature(val ids: List<String>, val approvals: Long) {
+    // Finishing work can only shrink a dismissed set.
+    fun covers(next: AgentSignature) = approvals >= next.approvals && ids.containsAll(next.ids)
+}
+
+internal fun ChatOrchestration.avatars(provider: String?) =
+    links.filter { it.needs_you || it.status == "running" }.sortedByDescending { it.needs_you }
+        .map { AgentAvatar("link:" + it.link_id, it.provider, it.needs_you) } +
+        subagents.filter { it.status == "running" }.map { AgentAvatar("row:" + it.row_id, provider, false) }
+
+internal fun ChatOrchestration.agentLabel(spoken: Boolean = false): String {
+    val n = if (needs_you) approval_count else working_count.takeIf { it > 0 } ?: waiting_count
+    val noun = if (!spoken) "" else if (n == 1L) " agent" else " agents"
+    return "$n$noun " + when {
+        !needs_you -> "working"
+        n != 1L -> "need you"
+        else -> "needs you"
+    }
+}
+
+internal fun agentTime(ms: Long): String {
+    val seconds = ms.coerceAtLeast(0) / 1000
+    val minutes = seconds / 60
+    val prefix = if (minutes < 60) "$minutes" else "${minutes / 60}:" + (minutes % 60).toString().padStart(2, '0')
+    return prefix + ":" + (seconds % 60).toString().padStart(2, '0')
+}
+
+internal object AgentDismissals {
+    val signatures = mutableStateMapOf<Pair<String, String>, AgentSignature>()
+}
+
+private fun Modifier.agentButton(action: () -> Unit) = onPreviewKeyEvent {
+    if (it.key != Key.Spacebar) false else {
+        if (it.type == KeyEventType.KeyUp) action()
+        true
+    }
+}.clickable(role = Role.Button, onClick = action)
+
 @Composable
-internal fun AgentsWaitingBar(agents: ChatOrchestration, open: () -> Unit) {
-    if (agents.waiting_count == 0L) return
-    Surface(onClick = open, modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-        color = VerdeColors.Panel, shape = MaterialTheme.shapes.small) {
-        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(12.dp)
-            .semantics { liveRegion = LiveRegionMode.Polite }) {
-            // Single lines with ellipsis: a narrow chat must never wrap these one letter per line.
-            Column(Modifier.weight(1f).widthIn(min = 48.dp)) {
-                Text(agents.title, color = if (agents.needs_you) VerdeColors.Warning else VerdeColors.Accent, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis, modifier = Modifier.testTag(AGENTS_BAR_TITLE))
-                Text(agents.summary, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+internal fun AgentsWaitingBar(agents: ChatOrchestration, view: ChatThreadView? = null, open: () -> Unit) {
+    val key = view?.thread?.let { it.workspace_id to it.thread_id } ?: ("" to "")
+    val avatars = agents.avatars(view?.thread?.provider)
+    val signature = AgentSignature(avatars.map { it.id }.sorted(), agents.approval_count)
+    val dismissed = AgentDismissals.signatures[key]
+    val hidden = agents.waiting_count == 0L || dismissed?.covers(signature) == true
+    if (dismissed != null) SideEffect {
+        if (hidden && agents.waiting_count > 0) AgentDismissals.signatures[key] = signature
+        else AgentDismissals.signatures.remove(key)
+    }
+    if (hidden) return
+    val time = view?.turn?.takeIf { activeTurn(it.status) }?.let { turn ->
+        val now = rememberNow(true)
+        val start = turn.started_at_ms ?: remember(turn.turn_id, turn.elapsed_ms) { now - turn.elapsed_ms }
+        agentTime(now - start)
+    }
+    val description = agents.agentLabel(true) + (time?.let { ", $it" } ?: "") +
+        if (agents.needs_you) ". Review agents" else ". Show agents"
+    val panel = VerdeColors.Panel
+    val outline = VerdeColors.Border
+    Box(Modifier.fillMaxWidth().padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
+        Row(Modifier.height(48.dp).drawBehind {
+            val inset = 4.dp.toPx()
+            val bounds = size.copy(height = size.height - inset * 2)
+            val radius = CornerRadius(bounds.height / 2)
+            drawRoundRect(panel, Offset(0f, inset), bounds, radius)
+            drawRoundRect(outline, Offset(0f, inset), bounds, radius, style = Stroke(1.dp.toPx()))
+        }, verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.weight(1f, fill = false).height(48.dp).widthIn(min = 48.dp)
+                .agentButton(open).semantics { liveRegion = LiveRegionMode.Polite; contentDescription = description }
+                .padding(horizontal = 10.dp), horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                if (avatars.isNotEmpty()) Row(horizontalArrangement = Arrangement.spacedBy((-11).dp)) {
+                    avatars.take(3).forEach { avatar ->
+                        Box(Modifier.size(26.dp).background(panel, CircleShape).padding(2.dp)
+                            .background(VerdeColors.PanelAlt, CircleShape)
+                            .border(1.5.dp, if (avatar.warning) VerdeColors.Warning else VerdeColors.Accent, CircleShape),
+                            contentAlignment = Alignment.Center) { ProviderGlyph(avatar.provider, Modifier.size(13.dp)) }
+                    }
+                }
+                if (avatars.size > 3) Text("+${avatars.size - 3}", color = VerdeColors.Muted, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                Text(agents.agentLabel(), color = if (agents.needs_you) VerdeColors.Warning else VerdeColors.Text,
+                    fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, false).testTag(AGENTS_BAR_TITLE))
+                if (time != null) Text(time, style = MaterialTheme.typography.labelMedium, color = VerdeColors.Subtle, maxLines = 1)
             }
-            Text(if (agents.needs_you) "Review agents" else "View agents", color = VerdeColors.Accent, maxLines = 1, softWrap = false,
-                modifier = Modifier.padding(start = 8.dp).testTag(AGENTS_BAR_ACTION))
+            Box(Modifier.size(1.dp, 16.dp).background(outline))
+            Box(Modifier.size(48.dp).testTag(AGENTS_BAR_ACTION).agentButton { AgentDismissals.signatures[key] = signature },
+                contentAlignment = Alignment.Center) {
+                Icon(painterResource(R.drawable.ic_close), "Dismiss agents", Modifier.size(16.dp), tint = VerdeColors.Subtle)
+            }
         }
     }
 }
@@ -72,7 +162,10 @@ internal fun AgentsPanel(agents: ChatOrchestration?, close: () -> Unit, open: (C
                     .named("${agent.title}, ${agent.status_label}, ${agent.provider}. Open child chat"),
                     shape = MaterialTheme.shapes.small, color = VerdeColors.Panel) {
                     Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(agent.title, style = MaterialTheme.typography.titleSmall)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            ProviderGlyph(agent.provider)
+                            Text(agent.title, style = MaterialTheme.typography.titleSmall)
+                        }
                         Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
                             Text(agent.status_label, color = when { agent.needs_you -> VerdeColors.Warning; agent.status == "failed" -> VerdeColors.Danger; agent.status in listOf("aborted", "interrupted", "idle") -> VerdeColors.Muted; else -> VerdeColors.Accent },
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
