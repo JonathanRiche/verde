@@ -92,7 +92,7 @@ pub const Thread = struct {
     tail_sent_ms: i64 = 0,
     @"error": ?h.LocalError = null,
 };
-pub const QuestionAnswer = struct { id: []const u8, answers: []const wire.QuestionResponse };
+pub const QuestionAnswer = struct { id: []const u8, answers: []const wire.QuestionResponse, action: ?[]const u8 = null };
 const QuestionResult = struct { intent: []const u8, json: []const u8 };
 pub const State = struct { questions: []const QuestionResult = &.{}, orchestration: []const @import("orchestration.zig").Parent = &.{}, threads: []Thread = &.{}, requests: []const Request = &.{}, client_id: ?[]const u8 = null, generation: u64 = 0, instance_id: ?[]const u8 = null, history: wire.HistoryView = .{ .query = "", .items = &.{}, .next_cursor = null, .loading = false, .@"error" = null }, history_epoch: u64 = 0, history_restarts: u8 = 0, history_workspace: []const u8 = "", history_cursors: []const []const u8 = &.{}, held: bool = false, watch_pending: ?PendingWatch = null, focus_pending: ?PendingWatch = null };
 /// A `chat_watch` for a thread sync does not list yet (see `attachPendingWatch`).
@@ -610,6 +610,9 @@ fn questionIntent(tx: *h.Transaction, tag: []const u8, event: V) E!void {
         return call(tx, 0, .question_list, "chat.question.list", .{ .thread_id = thread.string }, false, id);
     }
     const params = try h.decode(QuestionAnswer, tx.allocator(), event);
+    if (params.action) |action| {
+        if (params.answers.len != 0 or !(eq(action, "snooze") or eq(action, "dismiss") or eq(action, "delegate"))) return reject(tx, id, "invalid_params");
+    }
     const bytes = std.json.Stringify.valueAlloc(tx.allocator(), params, .{ .emit_null_optional_fields = false }) catch |e| return h.mapError(e);
     try call(tx, 0, .question_answer, "chat.question.answer", try h.parse(tx.allocator(), bytes), true, id);
 }

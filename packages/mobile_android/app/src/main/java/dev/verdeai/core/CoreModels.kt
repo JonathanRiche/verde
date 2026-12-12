@@ -530,6 +530,7 @@ data class EventQuestionAnswer(
     val `intent_id`: String,
     val `id`: String,
     val `answers`: List<QuestionResponse>,
+    val `action`: String? = null,
 ) : Event()
 
 @Serializable

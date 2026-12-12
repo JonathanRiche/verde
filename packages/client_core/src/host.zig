@@ -1012,7 +1012,7 @@ fn receiptField(context: []const u8, key: []const u8, top: bool) bool {
         if (eq(context, "trust_decision")) break :blk "proposal_id accept";
         if (eq(context, "retry_connection")) break :blk "";
         if (eq(context, "question_list")) break :blk "thread_id";
-        if (eq(context, "question_answer")) break :blk "id answers";
+        if (eq(context, "question_answer")) break :blk "id answers action";
         if (eq(context, "answers")) break :blk "id selected other text";
         if (eq(context, "chat_watch")) break :blk "workspace_id thread_id on";
         if (eq(context, "chat_react")) break :blk "workspace_id thread_id message_id emoji on";

@@ -886,8 +886,9 @@ fn crewListed(tx: *h.Transaction, result: rpc.Result) E!void {
     const wire_links = p.get(result.value orelse .null, "links");
     if (wire_links != .array or wire_links.array.items.len > MAX_LINKS) return invalidCrew(tx, id);
     for (wire_links.array.items) |row| {
-        const link = std.json.parseFromValueLeaky(Link, a, row, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return invalidCrew(tx, id);
+        var link = std.json.parseFromValueLeaky(Link, a, row, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return invalidCrew(tx, id);
         if (link.local_thread_id.len == 0 or link.workspace_id.len == 0 or p.s(row, "status").len == 0) return invalidCrew(tx, id);
+        @import("orchestration.zig").projectLink(&link);
         try add(Link, a, &links, link);
     }
     s.view.crew.links = links;

@@ -66,7 +66,7 @@ pub const MemoryView = struct {
 };
 /// One needs-you card. `kind` is `approval`, `routine_proposal`, `workspace_request`,
 /// `self_change` (R5: the companion asks to raise its own autonomy or routines setting;
-/// resolve with `companion_self_change_resolve`), `blocked` or newer; `id` is the card's own id (else its approval,
+/// resolve with `companion_self_change_resolve`), or newer; `id` is the card's own id (else its approval,
 /// request or schedule id). `detail_json` is the daemon's whole card as JSON text,
 /// for fields this model does not name.
 pub const NeedsYouCard = struct {
@@ -515,15 +515,23 @@ fn activityRead(tx: *h.Transaction, r: rpc.Result) E!void {
     for (rows) |row| {
         if (events.len >= MAX_ACTIVITY_EVENTS) break;
         if (row != .object) continue;
+        const kind = p.s(row, "kind");
+        const outcome = p.s(row, "outcome");
+        // Old activity logs can contain the full private result. Keep only
+        // a generic update with its timestamp for before_ms pagination.
+        if (eq(kind, "crew_result") and (eq(outcome, "blocked") or eq(outcome, "failed"))) {
+            try add(ActivityEvent, a, &events, .{ .ts_ms = p.num(p.get(row, "ts_ms")) orelse 0, .kind = kind, .summary = "Crew update" });
+            continue;
+        }
         try add(ActivityEvent, a, &events, .{
             .ts_ms = p.num(p.get(row, "ts_ms")) orelse 0,
-            .kind = p.s(row, "kind"),
+            .kind = kind,
             .summary = p.s(row, "summary"),
             .thread_id = p.s(row, "thread_id"),
             .workspace_id = p.s(row, "workspace_id"),
             .routine_id = p.s(row, "routine_id"),
             .approval_id = p.s(row, "approval_id"),
-            .outcome = p.s(row, "outcome"),
+            .outcome = outcome,
         });
     }
     ps.activity.events = events;
@@ -568,10 +576,14 @@ fn needsRead(tx: *h.Transaction, r: rpc.Result) E!void {
     const v = r.value orelse .null;
     if (p.get(v, "cards") != .array) return unreadable(tx, id, &ps.needs_you.@"error");
     var cards: []const NeedsYouCard = &.{};
+    const questions = for (tx.state.rpc.runtime_capabilities) |cap| {
+        if (eq(cap, @import("headless").protocol.CHAT_QUESTIONS_CAPABILITY)) break true;
+    } else false;
     for (p.rows(p.get(v, "cards"))) |row| {
         if (cards.len >= MAX_CARDS) break;
         const kind = p.s(row, "kind");
-        if (kind.len == 0) continue;
+        // Filter before serializing detail_json, including on older daemons.
+        if (kind.len == 0 or eq(kind, "blocked") or (questions and eq(kind, "decision"))) continue;
         const approval = p.s(row, "approval_id");
         const request = p.s(row, "request_id");
         const schedule = p.s(row, "schedule_id");
@@ -620,13 +632,15 @@ fn crewRead(tx: *h.Transaction, r: rpc.Result) E!void {
         const thread_id = p.s(row, "thread_id");
         if (companion_id.len == 0 or workspace_id.len == 0 or thread_id.len == 0) continue;
         const attention = p.get(row, "attention");
+        const status = p.s(row, "status");
+        const blocked = eq(status, "blocked");
         try add(CrewEntry, a, &crew, .{
             .companion_id = companion_id,
             .workspace_id = workspace_id,
             .thread_id = thread_id,
             .title = p.s(row, "title"),
-            .status = p.s(row, "status"),
-            .attention = if (attention == .string) attention.string else if (attention == .bool and attention.bool) "needs_you" else "",
+            .status = if (blocked) "running" else status,
+            .attention = if (blocked or eq(p.s(row, "attention"), "blocked")) "" else if (attention == .string) attention.string else if (attention == .bool and attention.bool) "needs_you" else "",
             .updated_at_ms = p.num(p.get(row, "updated_at_ms")) orelse 0,
         });
     }

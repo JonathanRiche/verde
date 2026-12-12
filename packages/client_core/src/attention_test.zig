@@ -119,11 +119,11 @@ test "push open dedupes against recently shown keys and exports through the C AB
     const a = arena.allocator();
     const device = seal.KeyPair.generateDeterministic(hex("5555555555555555555555555555555555555555555555555555555555555555"));
     const keys = [_]push.OpenKey{.{ .host_id = "home", .record_base64 = try record(a, device, runtime_id) }};
-    const envelope = try seal.seal(a, std.testing.io, device.public_key, try daemonPayload(a, "input_needed", runtime_id, "Which branch?"));
-    const first = try push.open(a, try request(a, envelope, &keys, &.{"home:turn-0:input_needed"}));
+    const envelope = try seal.seal(a, std.testing.io, device.public_key, try daemonPayload(a, "completed", runtime_id, "Ready"));
+    const first = try push.open(a, try request(a, envelope, &keys, &.{"home:turn-0:completed"}));
     try expect(!first.duplicate);
-    try eql("blocked", first.attention.?);
-    try eql("Needs input: Which branch?", first.body);
+    try eql("unread", first.attention.?);
+    try eql("Ready", first.body);
     const again = try request(a, envelope, &keys, &.{ "x", first.dedupe_key.? });
     try expect((try push.open(a, again)).duplicate);
 
@@ -133,7 +133,7 @@ test "push open dedupes against recently shown keys and exports through the C AB
     const decoded = try std.json.parseFromSlice(push.Notification, std.testing.allocator, out.ptr.?[0..out.len], .{});
     defer decoded.deinit();
     try expect(decoded.value.duplicate and decoded.value.opened);
-    try eql("home:turn-1:input_needed", decoded.value.dedupe_key.?);
+    try eql("home:turn-1:completed", decoded.value.dedupe_key.?);
     var bad: root.Buf = .{};
     try expect(root.vcPushOpen(null, 1, &bad) == 1 and bad.ptr == null);
 }
@@ -145,6 +145,8 @@ test "attention transitions follow notify.ts advanceAttention" {
     try expect(attention.notificationStatus("waiting_approval", false) == .waiting);
     try expect(attention.notificationStatus("running", true) == .waiting);
     try expect(attention.notificationStatus("failed", false) == .@"error");
+    try expect(attention.notificationStatus("blocked", false) == .working);
+    try expect(attention.notificationStatus("blocked", true) == .waiting);
     try expect(attention.notificationStatus("aborted", false) == .idle);
     try expect(attention.notificationStatus("accepted", false) == .working);
     try expect(attention.notificationStatus("completed", false) == .done);
@@ -170,8 +172,8 @@ test "attention transitions follow notify.ts advanceAttention" {
     try expect(!r.raised and r.entry.attention == .unread and r.entry.since_ms == 5);
     try expect(attention.advance(entry("a", .done, .unread), entry("b", .working, null), false).entry.attention == null);
     try expect(attention.advance(entry("a", .done, .unread), entry("a", .idle, null), false).entry.attention == null);
-    // Blocked (push-only) survives its own running turn, not a new one.
-    try expect(attention.advance(entry("a", .working, .blocked), entry("a", .working, null), false).entry.attention == .blocked);
+    // Legacy blocked flags expire even during the same turn.
+    try expect(attention.advance(entry("a", .working, .blocked), entry("a", .working, null), false).entry.attention == null);
     try expect(attention.advance(entry("a", .working, .blocked), entry("b", .working, null), false).entry.attention == null);
     // A new turn already settled between polls still counts as observed work.
     r = attention.advance(entry("a", .done, null), entry("b", .done, null), false);
@@ -474,7 +476,7 @@ test "one chat classifier: needs you > running > failed > unread > idle, each ch
     try eql("running", try chatState(&f, "workspaces", "t"));
     try eql("running", try chatState(&f, "home", "t"));
     try expect(listLen(v, "recent") == 1);
-    // Crew approvals and input requests count once per chat; hidden and failed links do not.
+    // Only a protected crew approval belongs in Needs you.
     try scene(&f, .{ .kind = .failed, .links = &.{
         .{ .link_id = "l1", .workspace_id = "ws", .local_thread_id = "t2", .status = "blocked" },
         .{ .link_id = "l2", .workspace_id = "ws", .local_thread_id = "t", .status = "waiting_approval" },
@@ -482,13 +484,16 @@ test "one chat classifier: needs you > running > failed > unread > idle, each ch
         .{ .link_id = "l4", .workspace_id = "ws", .local_thread_id = "t4", .status = "failed" },
     } });
     v = try attentionView(&f);
-    try expect(p.uint(p.get(v, "needs_you")).? == 2 and p.uint(p.get(v, "failed_count")).? == 0 and listLen(v, "recent") == 0);
+    try expect(p.uint(p.get(v, "needs_you")).? == 1 and p.uint(p.get(v, "failed_count")).? == 0 and listLen(v, "recent") == 1);
     const needs = p.rows(p.get(v, "needs"));
     try eql("t", p.s(needs[0], "thread_id"));
     try eql("needs_approval", p.s(needs[0], "kind"));
-    try eql("t2", p.s(needs[1], "thread_id"));
-    try eql("blocked", p.s(needs[1], "kind"));
-    try eql("needs_you", try chatState(&f, "workspaces", "t2"));
+    try eql("idle", try chatState(&f, "workspaces", "t2"));
+    try scene(&f, .{ .kind = .failed, .links = &.{
+        .{ .link_id = "l1", .workspace_id = "ws", .local_thread_id = "t", .status = "failed" },
+    } });
+    v = try attentionView(&f);
+    try expect(listLen(v, "items") == 0 and listLen(v, "failed") == 0);
 }
 
 test "push open passes the companion avatar through and degrades unknown values" {
@@ -553,4 +558,49 @@ test "structured question push opens its form without offering an unstructured r
     try eql("yes", model.quick_answers.?[0].option_id);
     try eql("home:second:question", model.dedupe_key.?);
     try eql("blocked", model.attention.?);
+}
+
+test "private blocker and stale crew pushes never return text, navigation or quick responses" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const device = seal.KeyPair.generateDeterministic(hex("5555555555555555555555555555555555555555555555555555555555555555"));
+    const keys = [_]push.OpenKey{.{ .host_id = "home", .record_base64 = try record(a, device, runtime_id) }};
+    for ([_][]const u8{
+        try daemonPayload(a, "input_needed", runtime_id, "private reason"),
+        try h.encode(a, .{ .runtime_id = runtime_id, .kind = "input_needed", .workspace_id = "ws", .thread_id = "child", .question_id = "old", .snippet = "private reason", .companion = .{ .id = "cmp", .crew = true } }),
+        try h.encode(a, .{ .runtime_id = runtime_id, .kind = "failed", .snippet = "private reason", .companion = .{ .id = "cmp", .crew = true } }),
+    }) |raw| {
+        const envelope = try seal.seal(a, std.testing.io, device.public_key, raw);
+        const model = try push.open(a, try request(a, envelope, &keys, &.{}));
+        try expect(model.duplicate and !model.opened);
+        try expect(model.question_id == null and model.quick_answers == null and model.thread_id == null);
+        try eql(push.GENERIC_BODY, model.body);
+    }
+}
+
+test "old blocked entries are discarded on load" {
+    var f = try Fixture.init(&.{"chat:read"});
+    defer f.deinit();
+    try scene(&f, .{});
+    const batch = try f.event("push_received", .{ .workspace_id = "ws", .thread_id = "other", .turn_id = "turn", .kind = "input_needed" });
+    try expect(count(batch, "notify") == 0);
+    const get = find(batch, "secure_store_get", "/home/attention").?;
+    const loaded = try f.answer(get,
+        \\{"version":1,"entries":[{"workspace_id":"ws","thread_id":"unlinked","turn_id":"stale","attention":"blocked","status":"working","since_ms":1}]}
+    );
+    try expect(find(loaded, "secure_store_put", "/home/attention") != null);
+    const view = try attentionView(&f);
+    try expect(listLen(view, "items") == 0 and listLen(view, "needs") == 0);
+}
+
+test "input pushes do not duplicate cards or overwrite approvals before sync" {
+    var f = try Fixture.init(&.{"chat:read"});
+    defer f.deinit();
+    _ = try f.event("push_received", .{ .workspace_id = "ws", .thread_id = "t2", .turn_id = "turn", .kind = "approval_pending" });
+    _ = try f.event("push_received", .{ .workspace_id = "ws", .thread_id = "t2", .turn_id = "turn", .kind = "input_needed" });
+    _ = try f.event("push_received", .{ .workspace_id = "ws", .thread_id = "other", .turn_id = "", .kind = "input_needed" });
+    const needs = p.rows(p.get(try attentionView(&f), "needs"));
+    try expect(needs.len == 1);
+    try eql("needs_approval", p.s(needs[0], "kind"));
 }

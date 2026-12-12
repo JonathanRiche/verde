@@ -18,7 +18,7 @@ pub const AttachmentInput = struct { local_id: []const u8, name: []const u8, mim
 pub const QuestionResponse = struct { id: []const u8, selected: []const []const u8, other: ?[]const u8 = null, text: ?[]const u8 = null };
 pub const Event = union(enum) {
     question_list: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, thread_id: ?[]const u8 = null },
-    question_answer: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, id: []const u8, answers: []const QuestionResponse },
+    question_answer: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, id: []const u8, answers: []const QuestionResponse, action: ?[]const u8 = null },
     sign_out: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, host_id: []const u8 },
     forget_host: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, host_id: []const u8 },
     start: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, foreground: bool, network_available: bool },

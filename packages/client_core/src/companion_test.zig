@@ -1008,3 +1008,43 @@ test "voice status crew refresh preserves turn and remote host identity across f
     try eql("failed", (try f.receipt(missing)).state);
     try eql("invalid_response", p.s(p.get(p.get(try f.view(), "crew"), "error"), "code"));
 }
+
+test "private blockers and duplicate decisions stay off human panels without hiding approvals" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loadedR2(&f);
+    f.host.state.rpc.runtime_capabilities = &.{"chat.questions.v1"};
+    _ = try f.intent("companion_needs_you_refresh", .{});
+    _ = try f.reply("companion.needs_you.list",
+        \\{"cards":[{"kind":"blocked","summary":"private reason"},{"kind":"decision","id":"dup"},{"kind":"approval","approval_id":"protected","call_id":"call"}]}
+    );
+    const cards = p.rows(p.get(try f.panel("companion_needs_you"), "cards"));
+    try expect(cards.len == 1);
+    try eql("protected", p.s(cards[0], "id"));
+    try eql("call", p.s(cards[0], "call_id"));
+    _ = try f.intent("companion_crew_index_refresh", .{});
+    _ = try f.reply("companion.crew.list",
+        \\{"crew":[{"companion_id":"cmp_a","workspace_id":"ws","thread_id":"child","status":"blocked","attention":true}]}
+    );
+    const row = p.rows(p.get(try f.panel("companion_crew_index"), "crew"))[0];
+    try eql("running", p.s(row, "status"));
+    try eql("", p.s(row, "attention"));
+    _ = try f.intent("companion_crew_refresh", .{ .workspace_id = "verde-companions", .thread_id = "ta" });
+    _ = try f.reply("chat.links.list",
+        \\{"links":[{"workspace_id":"ws","local_thread_id":"child","status":"blocked","summary":"private reason"}]}
+    );
+    const link = p.rows(p.get(p.get(try f.view(), "crew"), "links"))[0];
+    try eql("running", p.s(link, "status"));
+    try eql("", p.s(link, "summary"));
+    _ = try f.intent("companion_activity_refresh", .{ .id = "cmp_a" });
+    _ = try f.reply("companion.activity.list",
+        \\{"events":[{"kind":"crew_result","ts_ms":10,"thread_id":"child","summary":"private blocker","outcome":"blocked"},{"kind":"crew_result","ts_ms":9,"thread_id":"child","summary":"private failure","outcome":"failed"}]}
+    );
+    const events = p.rows(p.get(try f.panel("companion_activity"), "events"));
+    try expect(events.len == 2 and p.num(p.get(events[1], "ts_ms")).? == 9);
+    for (events) |event| {
+        try eql("Crew update", p.s(event, "summary"));
+        try eql("", p.s(event, "thread_id"));
+        try eql("", p.s(event, "outcome"));
+    }
+}

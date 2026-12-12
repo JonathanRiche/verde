@@ -45,7 +45,7 @@ pub const Notification = struct {
     opened: bool,
     update_required: bool,
     /// invalid_envelope, envelope_too_large, unsupported_version,
-    /// authentication_failed, no_key or invalid_payload; null when opened.
+    /// authentication_failed, no_key, superseded or invalid_payload; null when opened.
     @"error": ?[]const u8,
     host_id: ?[]const u8,
     workspace_id: ?[]const u8,
@@ -207,6 +207,17 @@ fn notification(a: A, host_id: []const u8, runtime_id: []const u8, plaintext: []
             if (item.id.len == 0 or item.id.len > 64 or item.option_id.len == 0 or item.option_id.len > 64 or item.label.len == 0 or item.label.len > 160) return error.InvalidPayload;
         }
     }
+    // Delayed legacy alerts can contain raw blocker text and point at a
+    // private child. Suppress them before exposing content or navigation.
+    const companion = try companionOf(a, plaintext);
+    const crew = if (companion) |c| c.crew else false;
+    if ((h.eq(kind.name, "input_needed") and (payload.question_id == null or crew)) or
+        (crew and h.eq(kind.name, "failed")))
+    {
+        var suppressed = generic("superseded");
+        suppressed.duplicate = true;
+        return suppressed;
+    }
     const snippet = try clean(a, payload.snippet, MAX_SNIPPET, true);
     const title = try clean(a, payload.title, MAX_TITLE, false);
     const body = if (h.eq(kind.name, "completed") and snippet.len > 0) snippet else if (snippet.len > 0 and !h.eq(kind.name, "aborted") and !h.eq(kind.name, "other")) try std.fmt.allocPrint(a, "{s}: {s}", .{ kind.label, snippet }) else kind.label;
@@ -214,7 +225,7 @@ fn notification(a: A, host_id: []const u8, runtime_id: []const u8, plaintext: []
     var actions: std.ArrayList([]const u8) = .empty;
     try actions.append(a, "open");
     if (has_thread and payload.turn_id.len > 0 and h.eq(kind.name, "approval_pending")) try actions.appendSlice(a, &.{ "approve", "deny" });
-    if (has_thread and payload.question_id == null and (h.eq(kind.name, "completed") or h.eq(kind.name, "input_needed"))) try actions.append(a, "reply");
+    if (has_thread and h.eq(kind.name, "completed")) try actions.append(a, "reply");
     const dedupe: ?[]const u8 = if (payload.question_id) |id|
         try dedupeKey(a, host_id, id, "question")
     else if (payload.turn_id.len > 0 and !h.eq(kind.name, "test")) try dedupeKey(a, host_id, payload.turn_id, kind.name) else null;
@@ -242,7 +253,7 @@ fn notification(a: A, host_id: []const u8, runtime_id: []const u8, plaintext: []
         .actions = try actions.toOwnedSlice(a),
         .dedupe_key = dedupe,
         .duplicate = duplicate,
-        .companion = try companionOf(a, plaintext),
+        .companion = companion,
     };
 }
 

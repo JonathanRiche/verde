@@ -981,14 +981,16 @@ test "orchestration projects hidden cross-workspace agents and stable activity o
     const result = try f.value(.{ .links = .{
         .{ .link_id = "a", .local_thread_id = "working", .status = "running", .updated_at_ms = 10 },
         .{ .link_id = "b", .workspace_id = "elsewhere", .local_thread_id = "approval", .status = "waiting_approval", .updated_at_ms = 20 },
-        .{ .link_id = "c", .local_thread_id = "input", .status = "blocked", .updated_at_ms = 20 },
+        .{ .link_id = "c", .local_thread_id = "input", .status = "blocked", .summary = "private reason", .updated_at_ms = 20 },
         .{ .link_id = "d", .local_thread_id = "done", .status = "completed", .updated_at_ms = 5 },
         .{ .link_id = "hidden", .local_thread_id = "hidden", .status = "running", .hidden = true },
     } });
     const v = try agents.project(f.a(), result, ws, &.{});
     try expect(v.links.len == 4 and v.waiting_count == 3 and v.needs_you);
     try eql("Waiting on 3 agents", v.title);
-    try eql("1 working · 1 needs approval · 1 needs input", v.summary);
+    try eql("2 working · 1 needs approval", v.summary);
+    try expect(v.input_count == 0 and !v.links[1].needs_you);
+    try eql("", v.links[1].summary);
     try eql("b", v.links[0].link_id);
     try eql("elsewhere", v.links[0].workspace_id);
     try eql(ws, v.links[1].workspace_id);
@@ -3435,5 +3437,39 @@ test "chat questions support independent inbox and thread reads and one-shot ans
     f.host.state.auth.credential.?.scopes = &.{"chat:read"};
     _ = try f.event("question_answer", .{ .intent_id = "read-only", .id = "card", .answers = answer.answers });
     try eql("insufficient_scope", f.host.state.receipts[5].operation.@"error".?.code);
+    try std.testing.expectError(error.MissingRequest, f.find("chat.question.answer"));
+}
+
+test "question actions use empty answers and retain the companion card and terminal status" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.host.state.rpc.runtime_capabilities = &.{"chat.questions.v1"};
+    for ([_][]const u8{ "snooze", "dismiss", "delegate" }, [_][]const u8{ "snoozed", "dismissed", "delegated" }, 0..) |action, status, i| {
+        const event = .{ .intent_id = action, .id = "card", .answers = [_]wire.QuestionResponse{}, .action = action };
+        _ = try f.event("question_answer", event);
+        const params = try f.params("chat.question.answer");
+        try eql("card", p.s(params, "id"));
+        try eql(action, p.s(params, "action"));
+        try expect(p.get(params, "answers") == .array and p.rows(p.get(params, "answers")).len == 0);
+        try f.reply("chat.question.answer", .{
+            .id = "card",
+            .status = status,
+            .companion_id = "companion",
+            .thread_id = "parent",
+            .ask = "Proceed?",
+            .why = "Work waits",
+            .questions = .{.{ .id = "answer", .kind = "text" }},
+        });
+        try eql("succeeded", f.host.state.receipts[i].operation.state);
+        const selector = try f.a().print("questions:{s}", .{action});
+        const result = p.get(try h.parse(f.a(), try f.host.query(selector, f.a())), "data");
+        try eql(status, p.s(result, "status"));
+        try eql("parent", p.s(result, "thread_id"));
+        try eql("Work waits", p.s(result, "why"));
+        _ = try f.event("question_answer", event);
+        try std.testing.expectError(error.MissingRequest, f.find("chat.question.answer"));
+    }
+    _ = try f.event("question_answer", .{ .intent_id = "bad", .id = "card", .answers = [_]wire.QuestionResponse{}, .action = "approve" });
+    try eql("invalid_params", f.host.state.receipts[3].operation.@"error".?.code);
     try std.testing.expectError(error.MissingRequest, f.find("chat.question.answer"));
 }

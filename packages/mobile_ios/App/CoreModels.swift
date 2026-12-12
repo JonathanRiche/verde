@@ -2494,6 +2494,7 @@ struct EventQuestionAnswer: Codable {
     var `intent_id`: String
     var `id`: String
     var `answers`: [QuestionResponse]
+    var `action`: String? = nil
 }
 
 extension EventQuestionAnswer {
@@ -2504,6 +2505,7 @@ extension EventQuestionAnswer {
         case `intent_id`
         case `id`
         case `answers`
+        case `action`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -2515,6 +2517,9 @@ extension EventQuestionAnswer {
         self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
         self.`id` = try c.decode(String.self, forKey: .`id`)
         self.`answers` = try c.decode([QuestionResponse].self, forKey: .`answers`)
+        if !c.contains(.`action`) { self.`action` = nil } else {
+        self.`action` = try c.decodeIfPresent(String.self, forKey: .`action`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -2524,6 +2529,7 @@ extension EventQuestionAnswer {
         try c.encode(self.`intent_id`, forKey: .`intent_id`)
         try c.encode(self.`id`, forKey: .`id`)
         try c.encode(self.`answers`, forKey: .`answers`)
+        try c.encode(self.`action`, forKey: .`action`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
         try tag.encode("question_answer", forKey: .type)
     }

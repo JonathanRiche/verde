@@ -44,11 +44,10 @@ pub const State = struct {
 
 /// `attention` selector item; `kind` is the attention kind.
 pub const Item = struct { workspace_id: []const u8, thread_id: []const u8, turn_id: ?[]const u8, kind: Kind, status: Status, since_ms: i64, title: []const u8, deep_link: []const u8 };
-/// One chat that needs the user: `needs_approval` (its turn waits for an approval) or `blocked`
-/// (it asked for input).
+/// Provider approvals appear here. Human input comes from chat.question.list.
 pub const Need = struct { workspace_id: []const u8, thread_id: []const u8, kind: Kind, title: []const u8, deep_link: []const u8 };
 /// A chat's single state, by fixed precedence needs_you > running > failed > unread > idle:
-/// `needs_you` its turn waits for an approval or input (also via the companion crew); `running` a
+/// `needs_you` its turn waits for an approval (also via the companion crew); `running` a
 /// live turn; `failed` its latest turn failed and this device has not opened it since; `unread` it
 /// finished and this device has not opened it since; `idle` anything else.
 pub const ChatState = enum { needs_you, running, failed, unread, idle };
@@ -79,7 +78,7 @@ pub fn notificationStatus(turn_status: []const u8, approval: bool) Status {
     if (approval or eq(turn_status, "waiting_approval")) return .waiting;
     if (eq(turn_status, "failed") or eq(turn_status, "interrupted")) return .@"error";
     if (eq(turn_status, "aborted")) return .idle;
-    for ([_][]const u8{ "working", "running", "accepted", "waiting" }) |s| if (eq(turn_status, s)) return .working;
+    for ([_][]const u8{ "working", "running", "accepted", "waiting", "blocked" }) |s| if (eq(turn_status, s)) return .working;
     return .done;
 }
 fn kindFor(status: Status) Kind {
@@ -108,8 +107,7 @@ pub fn advance(before: ?Entry, observed: Entry, focused: bool) struct { entry: E
         const new_turn = observed.turn_id.len > 0 and !eq(observed.turn_id, b.turn_id);
         break :blk if (new_turn and observed.status != .working and observed.status != .idle) .working else b.status;
     } else null;
-    const keep_blocked = next.attention == .blocked and observed.status == .working and before != null and eq(before.?.turn_id, observed.turn_id);
-    if (focused or ((observed.status == .working or observed.status == .idle) and !keep_blocked)) next.attention = null;
+    if (focused or next.attention == .blocked or observed.status == .working or observed.status == .idle) next.attention = null;
     const needs = if (previous) |b| (b == .working and (observed.status == .done or observed.status == .waiting or observed.status == .@"error")) or
         (b == .waiting and (observed.status == .done or observed.status == .@"error")) else false;
     if (needs and !focused) {
@@ -207,6 +205,26 @@ pub fn pump(tx: *h.Transaction) E!void {
     if (s.dirty and s.save_id == null) try save(tx);
 }
 
+/// A failed child reports to its owner. Check at read time too, because the
+/// link can arrive after the turn or a restored attention record.
+fn visibleKind(state: *const h.State, entry: Entry) ?Kind {
+    const kind = entry.attention orelse return null;
+    if (kind == .blocked) return null;
+    if (kind != .failed) return kind;
+    for (state.companion.view.crew.links) |link| {
+        if (eq(link.workspace_id, entry.workspace_id) and eq(link.local_thread_id, entry.thread_id)) return null;
+    }
+    for (state.companion.panels.crew_index.crew) |link| {
+        if (eq(link.workspace_id, entry.workspace_id) and eq(link.thread_id, entry.thread_id)) return null;
+    }
+    for (state.chat.orchestration) |parent| {
+        for (parent.view.links) |link| {
+            if (eq(link.workspace_id, entry.workspace_id) and eq(link.local_thread_id, entry.thread_id)) return null;
+        }
+    }
+    return kind;
+}
+
 fn step(tx: *h.Transaction) E!void {
     const a = tx.allocator();
     const s = &tx.state.attention;
@@ -221,7 +239,8 @@ fn step(tx: *h.Transaction) E!void {
         var observed = observe(tx, t.workspace_id, thread_id);
         // A consumed turn leaves the snapshot; keep attributing to the last turn.
         if (observed.turn_id.len == 0 and before != null) observed.turn_id = before.?.turn_id;
-        const result = advance(before, observed, focusedOn(tx, t.workspace_id, thread_id));
+        var result = advance(before, observed, focusedOn(tx, t.workspace_id, thread_id));
+        result.entry.attention = visibleKind(&tx.state, result.entry);
         try next.append(a, result.entry);
         if (before == null or !same(before.?, result.entry)) changed = true;
         if (result.raised) try notify(tx, result.entry, t);
@@ -246,11 +265,12 @@ fn notify(tx: *h.Transaction, entry: Entry, t: Thread) E!void {
     const body = switch (kind) {
         .needs_approval => "Needs approval",
         .failed => "Turn failed",
-        .blocked => "Needs input",
+        .blocked => return,
         .unread => try std.fmt.allocPrint(a, "Reply ready in {s}", .{t.label}),
     };
     const actions: []const []const u8 = switch (kind) {
-        .unread, .blocked => &.{ "open", "reply" },
+        .unread => &.{ "open", "reply" },
+        .blocked => return,
         .needs_approval => &.{ "open", "approve", "deny" },
         .failed => &.{"open"},
     };
@@ -297,6 +317,12 @@ pub fn complete(tx: *h.Transaction, pending: h.Pending, event: V) E!bool {
     var merged: std.ArrayList(Entry) = .empty;
     try merged.appendSlice(a, s.entries);
     for (record.entries) |e| {
+        // Older clients persisted input_needed by turn. It can outlive both
+        // the card and its link. Discard even before a complete sync arrives.
+        if (e.attention == .blocked) {
+            s.dirty = true;
+            continue;
+        }
         if (merged.items.len >= MAX_ENTRIES) break;
         if (e.workspace_id.len == 0 or e.thread_id.len == 0 or find(merged.items, e.workspace_id, e.thread_id) != null) continue;
         try merged.append(a, e);
@@ -333,13 +359,15 @@ fn clearFocused(tx: *h.Transaction) void {
 
 /// A decrypted push forwarded by the platform (`vc_push_open` output).
 /// Records the attention without waiting for sync and suppresses a duplicate
-/// in-app `notify`. `blocked` (input_needed) is only observable this way.
+/// in-app `notify`. Input pushes only refresh the platform's question list.
+/// They must never replace a pending approval or seed another thread badge.
 pub fn received(tx: *h.Transaction, event: V) E!void {
+    if (eq(p.s(event, "kind"), "input_needed")) return;
     const r = try h.decode(struct { workspace_id: []const u8, thread_id: []const u8, turn_id: []const u8, kind: []const u8 }, tx.allocator(), event);
     for ([_][]const u8{ r.workspace_id, r.thread_id, r.turn_id, r.kind }) |text| if (text.len == 0 or text.len > 256) return error.InvalidArgument;
     const s = &tx.state.attention;
     if (tx.state.auth.removal.wiping or tx.state.auth.credential == null) return;
-    const status: Status, const kind: ?Kind = if (eq(r.kind, "completed")) .{ .done, .unread } else if (eq(r.kind, "failed")) .{ .@"error", .failed } else if (eq(r.kind, "approval_pending")) .{ .waiting, .needs_approval } else if (eq(r.kind, "input_needed")) .{ .working, .blocked } else if (eq(r.kind, "aborted")) .{ .idle, null } else return;
+    const status: Status, const kind: ?Kind = if (eq(r.kind, "completed")) .{ .done, .unread } else if (eq(r.kind, "failed")) .{ .@"error", .failed } else if (eq(r.kind, "approval_pending")) .{ .waiting, .needs_approval } else if (eq(r.kind, "aborted")) .{ .idle, null } else return;
     const focused = focusedOn(tx, r.workspace_id, r.thread_id);
     const entry: Entry = .{ .workspace_id = r.workspace_id, .thread_id = r.thread_id, .turn_id = r.turn_id, .status = status, .attention = if (focused) null else kind, .since_ms = tx.state.wall_time_ms };
     if (kind) |k| try remember(tx, try push.dedupeKey(tx.allocator(), tx.state.config.host_id, r.turn_id, pushKind(k)));
@@ -372,7 +400,7 @@ fn newer(_: void, l: Item, r: Item) bool {
 pub fn view(a: A, state: *const h.State) E!View {
     var items: std.ArrayList(Item) = .empty;
     for (state.attention.entries) |e| {
-        const kind = e.attention orelse continue;
+        const kind = visibleKind(state, e) orelse continue;
         const title = titleOf(state, e.workspace_id, e.thread_id);
         try items.append(a, .{ .workspace_id = e.workspace_id, .thread_id = e.thread_id, .turn_id = if (e.turn_id.len > 0) e.turn_id else null, .kind = kind, .status = e.status, .since_ms = e.since_ms, .title = if (title.len > 0) title else "Chat", .deep_link = try push.deepLink(a, state.config.host_id, e.workspace_id, e.thread_id) });
     }
@@ -383,19 +411,18 @@ pub fn view(a: A, state: *const h.State) E!View {
 }
 
 /// The one chat classifier every list, badge and row uses (see `ChatState`). `kind` is why a
-/// `needs_you` chat waits (approval or input).
+/// `needs_you` chat waits for approval.
 pub fn classify(state: *const h.State, ws: []const u8, thread_id: []const u8) struct { state: ChatState, kind: ?Kind = null, status: []const u8 = "" } {
     const turn = current(state, ws, thread_id);
-    const entry: ?Kind = if (find(state.attention.entries, ws, thread_id)) |i| state.attention.entries[i].attention else null;
+    const entry = if (find(state.attention.entries, ws, thread_id)) |i| visibleKind(state, state.attention.entries[i]) else null;
     if (turn.approval or eq(turn.status, "waiting_approval")) return .{ .state = .needs_you, .kind = .needs_approval, .status = turn.status };
-    if (entry == .blocked or entry == .needs_approval) return .{ .state = .needs_you, .kind = entry, .status = turn.status };
+    if (entry == .needs_approval) return .{ .state = .needs_you, .kind = entry, .status = turn.status };
     for (state.companion.view.crew.links) |link| {
         if (link.hidden or !eq(link.workspace_id, ws) or !eq(link.local_thread_id, thread_id)) continue;
         if (eq(link.status, "waiting_approval")) return .{ .state = .needs_you, .kind = .needs_approval, .status = turn.status };
-        if (eq(link.status, "blocked")) return .{ .state = .needs_you, .kind = .blocked, .status = turn.status };
     }
     const agents = @import("orchestration.zig").view(state, ws, thread_id);
-    if (agents.needs_you) return .{ .state = .needs_you, .kind = if (agents.approval_count > 0) .needs_approval else .blocked, .status = turn.status };
+    if (agents.approval_count > 0) return .{ .state = .needs_you, .kind = .needs_approval, .status = turn.status };
     if (agents.waiting_count > 0) return .{ .state = .running, .status = turn.status };
     if (turn.status.len > 0 and activeStatus(turn.status)) return .{ .state = .running, .status = turn.status };
     if (entry == .failed) return .{ .state = .failed, .status = turn.status };
@@ -459,19 +486,20 @@ fn classifyAll(a: A, state: *const h.State, out: *View) E!void {
     }
     // Attention for chats sync has not listed (a push), and crew chats outside the listing.
     for (state.attention.entries) |e| {
-        const kind = e.attention orelse continue;
+        const kind = visibleKind(state, e) orelse continue;
         if (listedThread(state, e.workspace_id, e.thread_id)) continue;
         const title = titleOf(state, e.workspace_id, e.thread_id);
         switch (kind) {
-            .needs_approval, .blocked => try Add.need(a, state, &needs, e.workspace_id, e.thread_id, kind, title),
+            .blocked => continue,
+            .needs_approval => try Add.need(a, state, &needs, e.workspace_id, e.thread_id, kind, title),
             .failed => try Add.chat(a, state, &failed, e.workspace_id, e.thread_id, .failed, "", title, null),
             .unread => try Add.chat(a, state, &unread, e.workspace_id, e.thread_id, .unread, "", title, null),
         }
     }
     for (state.companion.view.crew.links) |link| {
         if (link.hidden or listedThread(state, link.workspace_id, link.local_thread_id)) continue;
-        const kind: Kind = if (eq(link.status, "waiting_approval")) .needs_approval else if (eq(link.status, "blocked")) .blocked else continue;
-        try Add.need(a, state, &needs, link.workspace_id, link.local_thread_id, kind, link.title);
+        if (!eq(link.status, "waiting_approval")) continue;
+        try Add.need(a, state, &needs, link.workspace_id, link.local_thread_id, .needs_approval, link.title);
     }
     std.mem.sort(Chat, recent.items, {}, recentFirst);
     out.needs = needs.items;
@@ -591,7 +619,7 @@ fn mark(a: A, state: *const h.State, pane: *V) E!bool {
     try pane.object.put(a, "needs_you", .{ .bool = c.state == .needs_you });
     try pane.object.put(a, "state", .{ .string = @tagName(c.state) });
     const i = find(state.attention.entries, p.s(pane.*, "workspace_id"), p.s(pane.*, "thread_id")) orelse return false;
-    const kind = state.attention.entries[i].attention orelse return false;
+    const kind = visibleKind(state, state.attention.entries[i]) orelse return false;
     try pane.object.put(a, "attention", .{ .bool = true });
     try pane.object.put(a, "attention_kind", .{ .string = @tagName(kind) });
     return true;

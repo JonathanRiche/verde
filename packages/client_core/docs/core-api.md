@@ -245,8 +245,8 @@ Optional values below may be null. These are new local names, not RPC names.
 | `turn_cancel` | `workspace_id,thread_id,turn_id`; cancellation is pending until daemon state confirms. |
 | `followup_submit` | `workspace_id,thread_id,draft_revision,kind:queue|steer|interrupt,voice?:bool`; stable receipt before dispatch. `voice` is persisted on the follow-up (`Followup.voice`) and adds the voice note when it starts a new turn (`queue`, or a steer that falls back to the next turn); `chat.turn.steer` has no note parameter, so an inline steer is sent without it. `interrupt` immediately sends `chat.turn.cancel {turn_id,followup_pending:true}` (a stop with a pending follow-up is not a user stop) and, as soon as the turn is terminal (any status), dispatches the follow-up exactly like `queue` after completion (same next turn ID, persisted record, attachments and voice flag). If the cancel fails outright the follow-up becomes `queue`. Images force `steer` to `queue` but may `interrupt`. |
 | `followup_retry` / `followup_pull_back` / `followup_cancel` | `workspace_id,thread_id,followup_id`; enforce delivery state, not just UI button state. |
-| `question_list` | Optional `thread_id` filters to one thread including resolved cards. Omit it to fetch all open human questions. Requires `chat.questions.v1` and `chat:read`. After success query `questions:<intent_id>` for `data.items`. |
-| `question_answer` | Card `id` and `answers:[{id,selected:[string],other?,text?}]`. Requires `chat.questions.v1` and `chat:write`. After success query `questions:<intent_id>` for the card in `data`. Both question intents share a memory-only cache of the eight most recent successful responses. Refresh the list if a reply has expired. |
+| `question_list` | Optional `thread_id` filters to one thread including resolved cards. Omit it to fetch all open human questions and companion decisions. Cards may include `ask`, `why`, `companion_id`, `companion_name`, `companion_thread_id`, `context_message_id` and `actions`. Open companion context for details. Requires `chat.questions.v1` and `chat:read`. After success query `questions:<intent_id>` for `data.items`. |
+| `question_answer` | Send the card `id` and `answers:[{id,selected:[string],other?,text?}]`. For an advertised action send `answers:[]` and `action` set to `snooze`, `dismiss` or `delegate`. Requires `chat.questions.v1` and `chat:write`. After success query `questions:<intent_id>` for the card in `data`. Remove `resolved`, `snoozed`, `dismissed` and `delegated` cards from open lists. Both question intents share a memory-only cache of the eight most recent successful responses. Refresh the list if a reply has expired. |
 | `approval_decide` | `workspace_id,thread_id,turn_id,call_id,decision:approve|deny`; explicit current approval only. |
 | `shell_prepare` / `shell_confirm` | `workspace_id,thread_id,command` / `confirmation_id,accept`; confirmation is bound to exact command, cwd, host and thread. |
 | `slash_search` / `slash_run` | `workspace_id,thread_id,query` / `workspace_id,thread_id,command,args`; use daemon catalogs. |
@@ -272,7 +272,7 @@ Optional values below may be null. These are new local names, not RPC names.
 | `companion_set_active` | `id`; `companion.set_active`, then `active_id` from the answer. Needs `chat:write`. |
 | `companion_activity_refresh` | `id,limit?(1..500, default 50),before_ms?`; `companion.activity.list` into `companion_activity` (a `before_ms` page is appended; `has_more` when a page was full). Needs `chat:read`. |
 | `companion_memory_refresh` | `id`; `companion.memory.read` into `companion_memory`. Needs `chat:read`. |
-| `companion_needs_you_refresh` | `id?` (absent = all companions); `companion.needs_you.list` into `companion_needs_you`. Needs `chat:read`. |
+| `companion_needs_you_refresh` | `id?` (absent = all companions). Reads `companion.needs_you.list` into `companion_needs_you`. The core excludes private blockers and, with `chat.questions.v1`, decisions already served by `question_list`. Needs `chat:read`. |
 | `companion_crew_index_refresh` | No extra fields; `companion.crew.list` into `companion_crew_index`. Needs `chat:read`. |
 | `companion_memory_write` | `id,file(soul|user|memory|topics/<[a-z0-9_-]{1,64}>),body(≤ 64 KB)`; `companion.memory.write`, then re-reads a loaded memory panel. Needs `chat:write`. |
 | `companion_memory_undo` | `id,memory_id`; `companion.memory.undo`. Needs `chat:write`. |
@@ -364,7 +364,7 @@ Supporting shapes:
 - `Workspace`: `{workspace_id,label,path,open,panes:[Pane],threads:[ThreadSummary],icon_index:0..15,color_index:0..7,icon_custom,color_custom,recency_ms?,recency_rank}`. Identity slots are the daemon row's `icon_index`/`color_index` overrides when present and in range (`*_custom: true`), otherwise the FNV-1a id hash (`h % 16`, `(h >> 8) % 8`); see docs/workspace-switcher-sidebar.md.
 - `Pane`: `{id,workspace_id,kind:chat|terminal|browser,title,thread_id?,
   terminal_id?,status,attention,attention_kind?,started_at_ms?,can_stop}`.
-  `attention_kind` is `unread|needs_approval|blocked|failed` (K-17). Browser is a
+  `attention_kind` is `unread|needs_approval|failed` (K-17). Browser is a
   placeholder only. Never synthesize a working terminal from a missing session.
 - `ThreadSummary`: `{workspace_id,thread_id,title,provider,model?,cwd?,open,
   archived,last_activity_at_ms?,status,history_bucket}`. Normalize the existing
@@ -746,4 +746,7 @@ counts, and the shared waiting title/summary. Hidden links are excluded; childre
 activity then link ID. While foreground and connected, open chats refresh through `chat.links.list`
 at desktop's cadence (2.5 seconds active, 6 seconds settled, 20 seconds empty), with at most four
 reads in flight. Home and workspace thread/pane rows expose `orchestration_subtitle`; a linked
-child awaiting approval or input makes its parent `needs_you` in the C11 classifier.
+child awaiting provider approval makes its parent `needs_you` in the C11 classifier.
+Private child blockers appear as ongoing work with no summary. Only explicit human questions
+appear in `question_list`. Older activity logs can contain private text. The core replaces
+blocked and failed crew results with a generic update and keeps the timestamp for pagination.

@@ -76,18 +76,22 @@ decrypt or payload problem instead returns a displayable `PushNotification`:
 |---|---|
 | `opened` | the envelope authenticated and the payload was valid |
 | `update_required` | the envelope version is newer than this build |
-| `error` | `null`, `no_key`, `authentication_failed`, `unsupported_version`, `invalid_envelope`, `envelope_too_large`, `invalid_payload` |
+| `error` | `null`, `no_key`, `authentication_failed`, `unsupported_version`, `invalid_envelope`, `envelope_too_large`, `invalid_payload`, `superseded` |
 | `host_id`, `workspace_id`, `thread_id`, `turn_id` | target, null when unopened |
 | `kind` | daemon kind, or `generic` |
 | `attention` | `unread`, `needs_approval`, `blocked`, `failed` or null |
 | `channel` | `attention` (approval, input, failure) or `completed` |
 | `title`, `body` | display text (title ≤120, snippet ≤200 code points, controls removed) |
 | `deep_link` | `verde://open?host_id=…&workspace_id=…&thread_id=…` (percent-encoded) |
-| `actions` | `open`, plus `approve`/`deny` (approval) or `reply` (completed, unstructured input needed) |
+| `actions` | `open`, plus `approve`/`deny` (approval) or `reply` (completed) |
 | `dedupe_key` | `<host_id>:<turn_id>:<kind>`, or `<host_id>:<question_id>:question` for structured cards |
 | `question_id` | Card ID for structured `input_needed` alerts |
 | `quick_answers` | Up to three buttons for a single prompt of kind `single` or `yes_no`. Each has a prompt `id`, `option_id` and `label`. Submit the chosen option with `question_answer` after checking the current card. Always offer opening the full form. |
-| `duplicate` | `dedupe_key` is in `recent`; the platform should suppress it |
+| `duplicate` | Suppress the alert when the key is in `recent` or the alert is `superseded` |
+
+The core strips content and navigation from delayed `input_needed` pushes without
+a card ID and from input or failure alerts marked as crew. These return
+`superseded` with `duplicate:true`. Escalated cards target the companion.
 
 When the envelope cannot be opened, the result is the generic
 `verde` / `A verde chat needs attention` model that deep-links to `verde://open`.
@@ -116,8 +120,11 @@ It ports `notify.ts`:
   observations counts as having been working. Attention is kept while the
   status is unchanged, and cleared on new work, on idle, or when the thread is
   in view.
-- `blocked` (input needed) is only known from push and is kept while its turn
-  is still running.
+- `blocked` appears only in notification metadata. The core discards old
+  persisted `blocked` entries on load. Clients refresh the open question list
+  on input alerts so a closed card leaves no second badge.
+- Known linked child failures stay with the owner. A provider approval still
+  appears in Needs you even when it comes from a linked child.
 
 A thread is in view when it is the focused thread (`focus` or `thread_open`)
 and the host is in the foreground. Attention is not raised for that thread and
@@ -132,7 +139,8 @@ not show both a local and a remote notice. In-memory IDs are bounded to 64.
 
 `push_received {workspace_id, thread_id, turn_id, kind}` tells the core about a
 push the platform opened while the host is loaded. It updates attention
-without emitting another `notify`.
+without emitting another `notify`. The core ignores `input_needed` here to
+preserve any pending provider approval.
 
 Queries:
 

@@ -111,6 +111,15 @@ fn ensure(tx: *h.Transaction, ws: []const u8, id: []const u8) h.ApiError!void {
     try add(Parent, tx.allocator(), &tx.state.chat.orchestration, .{ .workspace_id = ws, .thread_id = id });
 }
 
+/// A child waiting on its owner is still active. Its private reason and
+/// status must not become a human request in either native client.
+pub fn projectLink(link: anytype) void {
+    if (eq(link.status, "blocked")) {
+        link.status = "running";
+        link.summary = "";
+    } else if (eq(link.status, "failed")) link.summary = "";
+}
+
 pub fn project(a: std.mem.Allocator, result: std.json.Value, ws: []const u8, catalog: []const std.json.Value) h.ApiError!m.Orchestration {
     var out: m.Orchestration = .{ .loaded = true };
     for (p.rows(p.get(result, "links"))) |row| {
@@ -122,12 +131,12 @@ pub fn project(a: std.mem.Allocator, result: std.json.Value, ws: []const u8, cat
         for (catalog) |item| {
             if (eq(p.s(item, "workspace_id"), link.workspace_id) and eq(p.s(item, "local_thread_id"), link.local_thread_id)) link.model = p.s(item, "model_ref");
         }
-        link.needs_you = eq(link.status, "waiting_approval") or eq(link.status, "blocked");
+        projectLink(&link);
+        link.needs_you = eq(link.status, "waiting_approval");
         link.status_label = label(link.status);
         if (eq(link.status, "running") or link.needs_you) out.waiting_count += 1;
         if (eq(link.status, "running")) out.working_count += 1;
         if (eq(link.status, "waiting_approval")) out.approval_count += 1;
-        if (eq(link.status, "blocked")) out.input_count += 1;
         try add(m.LinkedAgent, a, &out.links, link);
     }
     std.mem.sort(m.LinkedAgent, @constCast(out.links), {}, newer);
@@ -147,12 +156,11 @@ pub fn countRunningSubagents(a: std.mem.Allocator, out: *m.Orchestration) h.ApiE
     try describe(a, out);
 }
 fn describe(a: std.mem.Allocator, out: *m.Orchestration) h.ApiError!void {
-    out.needs_you = out.approval_count + out.input_count > 0;
+    out.needs_you = out.approval_count > 0;
     if (out.waiting_count > 0) out.title = try std.fmt.allocPrint(a, "Waiting on {d} agent{s}", .{ out.waiting_count, if (out.waiting_count == 1) "" else "s" });
     var parts: std.ArrayList([]const u8) = .empty;
     if (out.working_count > 0) try parts.append(a, try std.fmt.allocPrint(a, "{d} working", .{out.working_count}));
     if (out.approval_count > 0) try parts.append(a, try std.fmt.allocPrint(a, "{d} needs approval", .{out.approval_count}));
-    if (out.input_count > 0) try parts.append(a, try std.fmt.allocPrint(a, "{d} needs input", .{out.input_count}));
     out.summary = try std.mem.join(a, " · ", parts.items);
 }
 fn newer(_: void, l: m.LinkedAgent, r: m.LinkedAgent) bool {
@@ -161,9 +169,8 @@ fn newer(_: void, l: m.LinkedAgent, r: m.LinkedAgent) bool {
 }
 /// Display label for a linked chat or subagent status.
 pub fn label(status: []const u8) []const u8 {
-    if (eq(status, "running")) return "Working";
+    if (eq(status, "running") or eq(status, "blocked")) return "Working";
     if (eq(status, "waiting_approval")) return "Needs approval";
-    if (eq(status, "blocked")) return "Needs input";
     if (eq(status, "completed")) return "Done";
     if (eq(status, "failed")) return "Failed";
     if (eq(status, "aborted")) return "Stopped";
