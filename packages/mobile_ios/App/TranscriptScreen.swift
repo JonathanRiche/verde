@@ -215,7 +215,7 @@ struct TranscriptBody: View {
                     OfflineStrip(text: offline, retry: retryAll)
                 }
                 ZStack {
-                    if model.questions.cards.isEmpty, let placeholder = transcriptPlaceholder(state) {
+                    if !model.questions.cards.contains(where: \.open), let placeholder = transcriptPlaceholder(state) {
                         PlaceholderView(kind: placeholder, retry: retryAll)
                     } else {
                         TranscriptList(model: model, page: state.thread?.page, approval: state.thread?.approval, turn: state.turn,
@@ -435,7 +435,7 @@ private struct TranscriptList: View {
 
     /// Changes whenever the bottom of the transcript grows (new row, streaming delta, turn state).
     private func tailKey(_ items: [TranscriptItem]) -> String {
-        transcriptTailKey(items) + model.questions.cards.map { "|" + $0.id + $0.status }.joined()
+        transcriptTailKey(items) + model.questions.cards.filter(\.open).map { "|" + $0.id + $0.status }.joined()
     }
 
     private var wantsLatest: Bool { !atBottom && !follow && !model.items.isEmpty }
@@ -507,6 +507,7 @@ private struct TranscriptList: View {
         let windows: [(from: Int64?, until: Int64?)?] = extras == nil ? [] : transcriptInsertWindows(items.map(transcriptItemTime))
         // R8: the running turn's tool rows fold into the live status row (finished turns keep their group).
         let live: Set<String> = liveStatus == nil ? [] : liveToolItemIDs(items, turnActive: turn.map { activeTurn($0.status) } ?? false)
+        let answers = resolvedQuestionsByItem(model.questions.cards, items: items, hidden: live)
         ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
             if case .working(let running, let waiting) = item, let liveStatus {
                 let question = model.questions.cards.first { $0.open && $0.turn_id == running.turn_id }
@@ -532,6 +533,13 @@ private struct TranscriptList: View {
                     }
                     .onDisappear { if case .approval = item { cardVisible = false } }
             }
+            if let cards = answers[item.id], let session = model.browse.session {
+                ForEach(cards) { card in
+                    QuestionCardView(card: card, session: session, feed: model.questions)
+                        .frame(maxWidth: transcriptTextWidth).frame(maxWidth: .infinity)
+                        .id("question:" + card.id)
+                }
+            }
             // Chips stay where their tool call happened, even when its row is folded into the live status.
             if let extras {
                 let window = index < windows.count ? windows[index] : nil
@@ -541,7 +549,7 @@ private struct TranscriptList: View {
             }
         }
         if let session = model.browse.session {
-            ForEach(model.questions.cards) { card in
+            ForEach(model.questions.cards.filter(\.open)) { card in
                 QuestionCardView(card: card, session: session, feed: model.questions) {
                     if let message = card.contextMessage, model.reveal(messageID: message) { return }
                     if let row = items.last(where: { if case .message = $0 { return true }; return false }) {

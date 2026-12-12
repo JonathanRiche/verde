@@ -96,6 +96,45 @@ struct UserQuestionCard: Decodable, Identifiable, Equatable {
     }
 }
 
+/// The question feed covers the entire thread, while the transcript may only contain one page.
+/// Index rendered messages and groups so an off-page answer cannot fall through to the live tail.
+func resolvedQuestionsByItem(_ cards: [UserQuestionCard], items: [TranscriptItem],
+                             hidden: Set<String> = []) -> [String: [UserQuestionCard]] {
+    guard cards.contains(where: { $0.status == "resolved" }) else { return [:] }
+    var sources: [String: String] = [:]
+    var prompts: [String: String] = [:]
+    var asks: [(message: String, item: String)] = []
+    for item in items where !hidden.contains(item.id) {
+        let rows: [ChatRow]
+        switch item {
+        case .message(let row), .tool(let row): rows = [row]
+        case .toolGroup(let group, _): rows = group
+        default: continue
+        }
+        for row in rows {
+            let message = row.message_id ?? row.id
+            sources[row.id] = item.id
+            sources[message] = item.id
+            if row.role == "user" { prompts[message] = item.id }
+            if row.tool?.title?.contains("ask_user") == true { asks.append((message, item.id)) }
+        }
+    }
+    var result: [String: [UserQuestionCard]] = [:]
+    for card in cards where card.status == "resolved" {
+        let anchor: String?
+        if let source = card.contextMessage {
+            anchor = sources[source]
+        } else {
+            guard !card.turn_id.isEmpty else { continue }
+            let turn = "turn:" + card.turn_id + ":"
+            anchor = asks.last { $0.message.hasPrefix(turn) }?.item
+                ?? prompts[turn + "user"] ?? prompts[card.turn_id + ":user"]
+        }
+        if let anchor { result[anchor, default: []].append(card) }
+    }
+    return result
+}
+
 /// Only explicit defaults start selected. A recommendation is a hint, never consent.
 struct QuestionDraft {
     struct Field {

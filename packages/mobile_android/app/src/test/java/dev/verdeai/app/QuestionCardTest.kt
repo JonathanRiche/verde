@@ -64,6 +64,26 @@ class QuestionLogicTest {
         assertEquals("intro", questionAnchor(sample, rows.take(1)))
     }
 
+    @Test fun resolvedHistoryRequiresARenderedSourceAndNeverFollowsANewReply() {
+        val history = (1..4).map { sample.copy(id = "old$it", status = "resolved", context_message_id = "source$it") }
+        val prompt = TranscriptItem.Message(ChatRow("new", "user", body = "Hello", message_id = "v:user"))
+        val reply = TranscriptItem.Message(ChatRow("reply", "assistant", body = "Hi", message_id = "turn:v:msg:1"))
+        val latest = listOf(prompt, reply)
+        fun keys(items: List<TranscriptItem>, cards: List<ChatQuestionCard>) =
+            mergeInlineAt(items, questionInlines(items, cards) { TranscriptItem.Extra(it.id) {} }).map { it.key }
+        assertEquals(listOf("r:new", "r:reply"), keys(latest, history))
+        assertEquals(listOf("r:new", "r:reply", "card"), keys(latest, history + sample))
+        val source = TranscriptItem.Message(ChatRow("original", "assistant", body = "Question", message_id = "source2"))
+        assertEquals(listOf("r:original", "old2", "r:new", "r:reply"), keys(listOf(source) + latest, history))
+        val ask = ChatRow("ask", "system", body = "", message_id = "turn:u:msg:1",
+            tool = ChatTool("1", "tool", "done", title = "ask_user"))
+        val group = TranscriptItem.ToolGroup(listOf(ask), subagent = false)
+        val resolved = sample.copy(status = "resolved")
+        assertEquals(listOf(group.key, "card", "r:new", "r:reply"), keys(listOf(group) + latest, listOf(resolved)))
+        assertEquals(listOf("r:new", "r:reply"), keys(latest, listOf(resolved.copy(turn_id = "v", context_message_id = "hidden"))))
+        assertEquals(listOf("r:reply"), keys(listOf(reply), listOf(resolved.copy(turn_id = "v"))))
+    }
+
     @Test fun textValidatesUtf8LimitAndWhitespace() {
         val text = ChatQuestion("why", "Why?", "text")
         assertNull(QuestionDraft(input = "  ").answer(text))

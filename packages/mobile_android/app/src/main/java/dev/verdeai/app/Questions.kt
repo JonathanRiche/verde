@@ -216,12 +216,39 @@ internal class QuestionInbox(private val scope: CoroutineScope) {
 
 /** Committed rows carry the turn prefix even if the provider's tool text is hidden or grouped. */
 internal fun questionAnchor(card: ChatQuestionCard, rows: List<ChatRow>): String? {
-    card.context_message_id?.let { id -> replySourceRow(id, rows)?.let { return it.id } }
+    card.context_message_id?.takeIf { it.isNotBlank() }?.let { id ->
+        val source = replySourceRow(id, rows)
+        if (source != null || card.status == "resolved") return source?.id
+    }
+    if (card.turn_id.isBlank()) return null
     val prefix = "turn:${card.turn_id}:"
     val turn = rows.filter { row ->
         val id = row.message_id ?: row.id
         id.startsWith(prefix) || id == "${card.turn_id}:user"
     }
     return (turn.lastOrNull { it.tool?.title?.contains("ask_user") == true }
-        ?: turn.firstOrNull { it.role == "user" } ?: turn.firstOrNull())?.id
+        ?: turn.firstOrNull { it.role == "user" }
+        ?: turn.firstOrNull()?.takeIf { card.status == "open" })?.id
+}
+
+/** History spans the whole chat. Only open forms may use mergeInlineAt's unanchored tail. */
+internal fun questionInlines(items: List<TranscriptItem>, cards: List<ChatQuestionCard>,
+    render: (ChatQuestionCard) -> TranscriptItem): List<InlineAt> {
+    if (cards.isEmpty()) return emptyList()
+    // Use the rendered rows: a source in the raw page can be filtered out or folded into live status.
+    val visible = items.flatMap { item ->
+        when (item) {
+            is TranscriptItem.Message -> listOf(item.row)
+            is TranscriptItem.Tool -> listOf(item.row)
+            is TranscriptItem.ToolGroup -> item.rows
+            else -> emptyList()
+        }
+    }
+    return cards.mapNotNull { card ->
+        when (card.status) {
+            "open" -> InlineAt(render(card))
+            "resolved" -> questionAnchor(card, visible)?.let { InlineAt(render(card), afterRowId = it) }
+            else -> null
+        }
+    }
 }

@@ -148,7 +148,7 @@ internal fun transcriptPlaceholder(state: TranscriptState): TranscriptPlaceholde
     val unreachable = host?.connection_notice == true && host.connection in setOf("failed", "reconnecting", "offline")
     val syncError = state.browse.workspaces?.error != null || state.browse.home?.error != null
     return when {
-        state.openQuestions.isNotEmpty() || state.resolvedQuestions.isNotEmpty() -> null
+        state.openQuestions.isNotEmpty() -> null
         thread != null && thread.rows.isNotEmpty() -> null
         thread?.page?.loading == true -> TranscriptPlaceholder.Loading
         thread?.error != null -> TranscriptPlaceholder.Error
@@ -504,9 +504,8 @@ internal fun TranscriptList(items: List<TranscriptItem>, state: TranscriptState,
     val reversed = remember(items, state.inbox, state.openQuestions, state.resolvedQuestions) {
         val inbox = state.inbox ?: return@remember items.asReversed()
         val cards = (state.resolvedQuestions + state.openQuestions).distinctBy { it.id }
-        val extras = cards.map { card ->
-            val anchor = if (card.status == "resolved") questionAnchor(card, state.thread?.rows.orEmpty()) else null
-            InlineAt(TranscriptItem.Extra("question:${card.id}") { InboxQuestion(inbox, card) }, afterRowId = anchor)
+        val extras = questionInlines(items, cards) { card ->
+            TranscriptItem.Extra("question:${card.id}") { InboxQuestion(inbox, card) }
         }
         mergeInlineAt(items, extras).asReversed()
     }

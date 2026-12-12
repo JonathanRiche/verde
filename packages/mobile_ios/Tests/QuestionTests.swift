@@ -57,6 +57,29 @@ final class QuestionTests: XCTestCase {
         XCTAssertEqual(QuestionContext(card)?.thread, "owner")
     }
 
+    func testAnswersStayWithLoadedSourcesAcrossPagingAndNewReplies() throws {
+        let history = (1...4).map { index in
+            UserQuestionCard(id: "old" + String(index), thread_id: "th", workspace_id: "ws",
+                             turn_id: "new", title: "Decision", status: "resolved", questions: [], answers: [],
+                             context_message_id: "source" + String(index))
+        }
+        let prompt = TranscriptItem.message(ChatRow(id: "new", role: "user", body: "Hello", message_id: "new:user"))
+        let reply = TranscriptItem.message(ChatRow(id: "reply", role: "assistant", body: "Hi", message_id: "turn:new:msg:1"))
+        let source = TranscriptItem.message(ChatRow(id: "original", role: "assistant", body: "Question", message_id: "source2"))
+        XCTAssertTrue(resolvedQuestionsByItem(history, items: [prompt, reply]).isEmpty)
+        let loaded = resolvedQuestionsByItem(history, items: [source, prompt, reply])
+        XCTAssertEqual(loaded, [source.id: [history[1]]])
+        XCTAssertTrue(resolvedQuestionsByItem(history, items: [source], hidden: [source.id]).isEmpty)
+        let open = try decode(yesNo)
+        let answered = try decode(yesNo, answers: "[]")
+        let ask = ChatRow(id: "ask", role: "system", body: "",
+                          tool: ChatTool(id: "1", kind: "tool", status: "done", title: "ask_user"), message_id: "turn:turn:msg:1")
+        let group = TranscriptItem.toolGroup([ask], subagent: false)
+        let user = TranscriptItem.message(ChatRow(id: "user", role: "user", body: "Question", message_id: "turn:user"))
+        XCTAssertEqual(resolvedQuestionsByItem([open, answered], items: [user, group, reply]), [group.id: [answered]])
+        XCTAssertEqual(resolvedQuestionsByItem([answered], items: [user, reply]), [user.id: [answered]])
+    }
+
     func testExplicitDefaultAndExclusiveOther() throws {
         let card = try decode(choice + "," + yesNo)
         var draft = QuestionDraft(card)
