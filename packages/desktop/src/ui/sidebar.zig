@@ -411,6 +411,7 @@ const TooltipOffer = struct {
     /// Left edge for `tooltip.queueBeside` (e.g. just past the rail).
     beside_x: ?f32 = null,
 };
+var focused_tooltip: ?TooltipOffer = null;
 var tooltip_offers: [64]TooltipOffer = undefined;
 var tooltip_offer_count: usize = 0;
 
@@ -932,15 +933,27 @@ fn offerTooltipPlaced(state: *runtime.AppState, target: palette.Rect, label: []c
     tooltip_offer_count += 1;
 }
 
+/// A keyboard-focused control can explain its badge even without a pointer.
+pub fn offerFocusedTooltip(state: *runtime.AppState, target: palette.Rect, label: []const u8, avoid: []const palette.Rect) void {
+    const stable = stablePaletteText(state, label) catch return;
+    var offer: TooltipOffer = .{ .target = target, .label = stable, .avoid_count = @min(avoid.len, MAX_TOOLTIP_AVOID) };
+    @memcpy(offer.avoid[0..offer.avoid_count], avoid[0..offer.avoid_count]);
+    focused_tooltip = offer;
+}
+
 /// Hands every offered target to the shared tooltip helper, which owns the
 /// ~500ms hover delay. Menus and modals above the rail suppress tooltips.
 fn flushTooltips(state: *runtime.AppState) void {
     defer tooltip_offer_count = 0;
-    const suppressed = state.sidebar_context_menu_open or
-        state.palette_modal_hits.items.len > 0 or
-        pane_row_drag.active or
-        !state.transcript_controller.palette_mouse_in_workspace;
-    if (suppressed) return;
+    defer focused_tooltip = null;
+    if (state.sidebar_context_menu_open or state.palette_modal_hits.items.len > 0 or pane_row_drag.active) return;
+    if (focused_tooltip) |*offer| {
+        const window = @import("host.zig").window() orelse return;
+        const size = window.pixelSize();
+        tooltip.renderAvoiding(state, .{ .x = 0, .y = 0, .w = @floatFromInt(size.width), .h = @floatFromInt(size.height) }, offer.target, offer.label, offer.avoid[0..offer.avoid_count]);
+        return;
+    }
+    if (!state.transcript_controller.palette_mouse_in_workspace) return;
     for (tooltip_offers[0..tooltip_offer_count]) |*offer| {
         if (offer.beside_x) |x| {
             tooltip.queueBeside(state, offer.target, offer.label, offer.avoid[0..offer.avoid_count], x);

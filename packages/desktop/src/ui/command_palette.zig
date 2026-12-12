@@ -106,6 +106,9 @@ const STATIC_COMMANDS = [_]Command{
     .{ .id = "companion.new", .title = "New companion\xE2\x80\xA6", .keywords = "companion create agent orchestrator cubby look", .run = runNewCompanion, .enabled = canCreateCompanion },
     .{ .id = "companion.open", .title = "Open companions", .keywords = "companion panel orchestrator crew", .run = runOpenCompanions, .enabled = companionCommandsShown },
     .{ .id = "thread.new", .title = "New chat", .keywords = "thread conversation start", .section = .threads, .keybind = .new_thread, .run = runNewChat, .enabled = hasProjects },
+    .{ .id = "thread.to_review", .title = "To review", .keywords = "chats unread finished results filter", .section = .threads, .run = openReviewSearch, .enabled = hasProjects, .keeps_open = true },
+    .{ .id = "thread.needs_input", .title = "Needs input", .keywords = "chats approval waiting filter", .section = .threads, .run = openNeedsInputSearch, .enabled = hasProjects, .keeps_open = true },
+    .{ .id = "thread.failed", .title = "Failed chats", .keywords = "error filter", .section = .threads, .run = openFailedSearch, .enabled = hasProjects, .keeps_open = true },
     .{ .id = "thread.new_from_issue", .title = "Start from GitHub issue\xE2\x80\xA6", .keywords = "github issue gh ticket bug task work start", .section = .threads, .keybind = .start_from_issue, .run = runStartFromIssue, .enabled = hasProjects, .keeps_open = true },
     .{ .id = "thread.choose_model", .title = "Choose chat model", .keywords = "provider initial picker", .section = .threads, .keybind = .chat_model_picker, .run = runChooseChatModel, .enabled = hasFocusedGuiChat },
     .{ .id = "thread.run_config", .title = "Configure reasoning and run settings", .keywords = "effort speed access permissions", .section = .threads, .keybind = .chat_run_config, .run = runChatRunConfig, .enabled = hasFocusedGuiChat },
@@ -255,11 +258,12 @@ var reveal_selected: bool = false;
 var last_query: [256]u8 = undefined;
 var last_query_len: usize = 0;
 var last_scope: ?usize = null;
+var last_activity_filter: ?command_controller.ActivityFilter = null;
 var last_mode: command_controller.PaletteMode = .commands;
 
 /// Action submenu geometry (Tab on a thread row).
-const MAX_ACTIONS: usize = 6;
-const ThreadAction = enum { open_new, replace, open_tui, sync, handoff, archive, issue_new_chat, issue_attach, issue_open_github, issue_copy_link };
+const MAX_ACTIONS: usize = 7;
+const ThreadAction = enum { open_new, replace, open_tui, sync, handoff, archive, mark_reviewed, issue_new_chat, issue_attach, issue_open_github, issue_copy_link };
 const ThreadOpenIntent = enum { new_pane, replace };
 var action_rects: [MAX_ACTIONS]palette.Rect = undefined;
 var action_kinds: [MAX_ACTIONS]ThreadAction = undefined;
@@ -422,6 +426,13 @@ pub fn handleKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEv
     if (issueMode(state)) return handleIssueKeyDown(state, event);
     const primary = event.mod.primary();
     switch (event.key) {
+        .backspace => {
+            if (state.command_controller.activity_filter == null or state.command_controller.action_menu_open or state.commandPaletteQuery().len != 0) return false;
+            state.command_controller.activity_filter = null;
+            state.command_controller.scope_project = null;
+            state.markDirty();
+            return true;
+        },
         .escape => {
             if (state.command_controller.action_menu_open) {
                 state.command_controller.action_menu_open = false;
@@ -605,6 +616,7 @@ pub fn runActionRow(state: *runtime.AppState, action_index: usize) void {
             openThread(state, tr, .replace);
             state.beginHandoffFromFocusedPane();
         },
+        .mark_reviewed => state.markSidebarReviewed(tr.project, tr.thread, state.sidebarReviewAt(tr.project, tr.thread)),
         .archive => {
             state.archiveThreadAtIndex(tr.project, tr.thread);
             state.command_controller.selected = 0;
@@ -694,7 +706,7 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) void {
     };
     // Only a scoped history view has a scope line; the global view needs no
     // caption (it was plain, non-interactive "All workspaces" text).
-    const scope_h = if (state.command_controller.scope_project != null) theme.scaledUi(22.0) else theme.scaledUi(4.0);
+    const scope_h = if (state.command_controller.scope_project != null or state.command_controller.activity_filter != null) theme.scaledUi(22.0) else theme.scaledUi(4.0);
     const list_top = input_rect.y + input_rect.h + scope_h + theme.scaledUi(4.0);
     const footer_h = theme.scaledUi(FOOTER_H_CSS);
     list_rect = .{
@@ -916,12 +928,14 @@ fn rebuildResults(state: *runtime.AppState) void {
     const query_changed = query.len != last_query_len or
         !std.mem.eql(u8, last_query[0..last_query_len], query) or
         !scopeEq(last_scope, state.command_controller.scope_project) or
+        last_activity_filter != state.command_controller.activity_filter or
         last_mode != state.command_controller.mode;
     if (query_changed) {
         const n = @min(query.len, last_query.len);
         @memcpy(last_query[0..n], query[0..n]);
         last_query_len = n;
         last_scope = state.command_controller.scope_project;
+        last_activity_filter = state.command_controller.activity_filter;
         last_mode = state.command_controller.mode;
         state.command_controller.selected = 0;
         state.command_controller.action_menu_open = false;
@@ -941,6 +955,8 @@ fn rebuildResults(state: *runtime.AppState) void {
         buildIssueRows(state, query);
     } else if (switcherMode(state)) {
         buildWorkspaceSwitcher(state, query);
+    } else if (state.command_controller.activity_filter) |filter| {
+        buildActivityResults(state, filter, query);
     } else if (state.command_controller.scope_project) |pi| {
         buildScopedHistory(state, pi, query);
     } else if (query.len == 0) {
@@ -949,6 +965,49 @@ fn rebuildResults(state: *runtime.AppState) void {
         buildRanked(state, query);
     }
     clampSelection(state);
+}
+
+/// The sidebar count and the searchable command open the same scoped queue.
+pub fn openReviewSearch(state: *runtime.AppState) void {
+    openActivitySearch(state, .review);
+}
+
+fn openNeedsInputSearch(state: *runtime.AppState) void {
+    openActivitySearch(state, .needs_input);
+}
+
+fn openFailedSearch(state: *runtime.AppState) void {
+    openActivitySearch(state, .failed);
+}
+
+fn openActivitySearch(state: *runtime.AppState, filter: command_controller.ActivityFilter) void {
+    const pi = state.sidebarProjectIndex();
+    const scope = if (state.sidebar_all_workspaces or pi >= state.project_controller.projects.items.len) null else pi;
+    if (!state.command_controller.open) state.openCommandPalette(scope) else state.command_controller.begin(scope);
+    state.command_controller.activity_filter = filter;
+    state.modal_text_selection_anchor = null;
+    scroll_y = 0;
+    state.markDirty();
+}
+
+fn buildActivityResults(state: *runtime.AppState, filter: command_controller.ActivityFilter, query: []const u8) void {
+    for (state.project_controller.projects.items, 0..) |*project, pi| {
+        if (!listedWorkspace(project)) continue;
+        if (state.command_controller.scope_project) |scope| if (scope != pi) continue;
+        for (project.threads.items, 0..) |*thread, ti| {
+            if (thread.archived or thread.isSubagentView()) continue;
+            const matches = switch (filter) {
+                .review => sidebar.sidebarReviewEligible(state, pi, ti),
+                .needs_input => thread.activityStatusForUi() == .waiting,
+                .failed => thread.activityStatusForUi() == .@"error",
+            };
+            if (!matches) continue;
+            if (query.len != 0 and fuzzy_match.indexOfIgnoreCase(project.label, query) == null and
+                matchThread(thread, state.paletteThreadDescription(thread.local_thread_id), query) == null) continue;
+            appendResult(.{ .thread = .{ .project = pi, .thread = ti } });
+            if (result_count >= result_cap) return;
+        }
+    }
 }
 
 /// Empty-query global view: recent threads, then the command table, then
@@ -1372,6 +1431,7 @@ fn computeActionMenuLayout(state: *runtime.AppState) void {
     const can_sync = thread.provider_thread_id != null and !pending;
     const in_tui = state.threadIsOpenInTui(tr.project, tr.thread);
 
+    if (sidebar.sidebarReviewEligible(state, tr.project, tr.thread)) appendAction(.mark_reviewed, "Mark reviewed", true);
     appendAction(.open_new, "Open in new pane", true);
     appendAction(.replace, "Replace current pane", true);
     appendAction(.open_tui, if (in_tui) "Open as chat" else "Open in TUI", in_tui or can_sync);
@@ -2189,6 +2249,16 @@ fn renderSearchField(state: *runtime.AppState) void {
 fn renderScopeLine(state: *runtime.AppState) void {
     var buf: [128]u8 = undefined;
     const label = blk: {
+        if (state.command_controller.activity_filter) |filter| {
+            const scope = if (state.command_controller.scope_project) |pi|
+                if (pi < state.project_controller.projects.items.len) state.project_controller.projects.items[pi].label else "Workspace"
+            else
+                "All workspaces";
+            break :blk std.fmt.bufPrint(&buf, "{s}  ·  {s}  ·  Backspace clears filter{s}", .{
+                filter.label(), scope,
+                if (state.command_controller.scope_project != null) "  ·  Ctrl+Shift+P for all" else "",
+            }) catch filter.label();
+        }
         if (state.command_controller.scope_project) |pi| {
             if (pi < state.project_controller.projects.items.len) {
                 break :blk std.fmt.bufPrint(&buf, "{s} - history  (Ctrl+Shift+P for all)", .{state.project_controller.projects.items[pi].label}) catch "history";
@@ -3931,4 +4001,70 @@ test "empty-query palette excludes Companions chats from Recent and never buries
     try std.testing.expect(saw_real_recent);
     try std.testing.expect(saw_workspace);
     result_count = 0;
+}
+
+test "sidebar review filters preserve pins and separate reading from review" {
+    const storage_mod = @import("../state/storage.zig");
+    const companion_roster = @import("../state/companion_roster.zig");
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, @import("../app/config.zig").AppConfig{ .companion_enabled = true }, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    for (state.project_controller.projects.items) |*project| project.deinit(allocator);
+    state.project_controller.projects.clearRetainingCapacity();
+    try state.project_controller.projects.append(allocator, try runtime.Project.init(allocator, companion_roster.HOME_WORKSPACE_ID, "Companions", "/tmp/companions", 0));
+    try state.project_controller.projects.append(allocator, try runtime.Project.init(allocator, "ws_verde", "verde", "/tmp/verde", 0));
+    try state.project_controller.projects.append(allocator, try runtime.Project.init(allocator, "ws_cloud", "cloud", "/tmp/cloud", 0));
+    state.project_controller.projects.items[0].threads.items[0].committed = true;
+    state.project_controller.projects.items[0].threads.items[0].last_activity_at = 9_999_999;
+    state.project_controller.projects.items[1].threads.items[0].committed = true;
+    state.project_controller.projects.items[1].threads.items[0].last_activity_at = 1_000;
+    state.project_controller.selected_index = 1;
+
+    const project = &state.project_controller.projects.items[1];
+    const id = project.threads.items[0].local_thread_id;
+    state.noteSidebarReview(1, 0, 42);
+    state.noteSidebarReview(2, 0, 43);
+    state.setSidebarThreadPinned(project.id, id, true);
+    state.sidebar_all_workspaces = true;
+    openReviewSearch(&state);
+    defer state.closeCommandPalette();
+    try std.testing.expect(state.isSidebarThreadPinned(project.id, id));
+    rebuildResults(&state);
+    try std.testing.expectEqual(@as(usize, 1), result_count);
+    try std.testing.expectEqual(@as(usize, 2), results[0].ref.thread.project);
+    state.setSidebarThreadPinned(project.id, id, false);
+    state.sidebar_all_workspaces = false;
+    openReviewSearch(&state);
+    rebuildResults(&state);
+    try std.testing.expectEqual(@as(usize, 1), result_count);
+    try std.testing.expectEqual(@as(usize, 1), results[0].ref.thread.project);
+    state.command_controller.scope_project = null;
+    @memcpy(state.command_controller.query_storage[0..6], "cloud" ++ "\x00");
+    rebuildResults(&state);
+    try std.testing.expectEqual(@as(usize, 1), result_count);
+    try std.testing.expectEqual(@as(usize, 2), results[0].ref.thread.project);
+    try std.testing.expectEqual(@as(i64, 43), state.sidebarReviewAt(2, 0));
+    state.markSidebarReviewed(2, 0, 43);
+    rebuildResults(&state);
+    try std.testing.expectEqual(@as(usize, 0), result_count);
+    project.threads.items[0].send_state.last_turn_failed = true;
+    openFailedSearch(&state);
+    rebuildResults(&state);
+    try std.testing.expectEqual(@as(usize, 1), result_count);
+    try std.testing.expectEqual(@as(usize, 1), results[0].ref.thread.project);
+    project.threads.items[0].send_state.last_turn_failed = false;
+    try std.testing.expect(handleKeyDown(&state, &.{ .key = .backspace }));
+    try std.testing.expect(state.command_controller.activity_filter == null);
+    openNeedsInputSearch(&state);
+    rebuildResults(&state);
+    try std.testing.expectEqual(@as(usize, 0), result_count);
 }

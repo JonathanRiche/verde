@@ -417,17 +417,30 @@ pub fn renderBesideSidebar(state: *runtime.AppState, strip: palette.Rect, sideba
         }
         sidebar.queueSidebarToggleGlyph(state, toggle_rect, sidebar_open, toggle_hovered or toggle_focused, strip);
         const background = if (!sidebar_open and has_projects) backgroundActivityPip(state, project_index) else null;
-        if (background) |bg| queueCountBadge(state, toggle_rect, strip, bg.working + bg.waiting, bg.pip.color);
+        const reviews = if (!sidebar_open) hiddenReviewCount(state) else 0;
+        if (background) |bg| {
+            queueCountBadge(state, toggle_rect, strip, bg.working + bg.waiting, bg.pip.color);
+        } else if (reviews > 0) {
+            const d = @round(theme.scaledUi(8.0));
+            const dot: palette.Rect = .{ .x = @round(toggle_rect.x + toggle_rect.w - d), .y = @round(toggle_rect.y), .w = d, .h = d };
+            queueRoundedRectClipped(state, dot, paletteColor(theme.accent()), d * 0.5, strip);
+        }
         addHit(toggle_rect, .sidebar_toggle, project_index, 0);
         const toggle_tip = sidebar.shortcutTooltip(state, if (sidebar_open) "Hide sidebar" else "Show sidebar", "toggle_sidebar_hidden");
-        const tip = if (background) |bg| blk: {
+        const activity_tip = if (background) |bg| blk: {
             var activity_buf: [64]u8 = undefined;
             const activity = backgroundActivityLabel(&activity_buf, bg.working, bg.waiting);
             break :blk std.fmt.allocPrint(arena, "{s} · {s}", .{ toggle_tip, activity }) catch toggle_tip;
         } else toggle_tip;
+        const tip = if (reviews == 0) activity_tip else std.fmt.allocPrint(arena, "{s} · {d} to review {s}", .{
+            activity_tip, reviews, if (state.sidebar_all_workspaces) "across workspaces" else "here",
+        }) catch activity_tip;
         if (layout) |active_layout| {
             const avoid = [_]palette.Rect{ toggle_rect, paneTitleBand(active_layout, strip) };
-            sidebar.offerTooltipAvoiding(state, toggle_rect, tip, &avoid);
+            if (toggle_focused and reviews > 0)
+                sidebar.offerFocusedTooltip(state, toggle_rect, tip, &avoid)
+            else
+                sidebar.offerTooltipAvoiding(state, toggle_rect, tip, &avoid);
         } else {
             offerStripTooltip(state, toggle_rect, tip);
         }
@@ -1326,6 +1339,20 @@ fn tabActivityPip(state: *runtime.AppState, project_index: usize, layout: *const
     return best;
 }
 
+/// Review scope follows the sidebar, including chats with no pane.
+fn hiddenReviewCount(state: *runtime.AppState) usize {
+    if (state.sidebar_reviews.entries.count() == 0) return 0;
+    const selected = state.sidebarProjectIndex();
+    var count: usize = 0;
+    for (state.project_controller.projects.items, 0..) |*project, pi| {
+        if (!state.sidebar_all_workspaces and selected != pi) continue;
+        for (project.threads.items, 0..) |_, ti| {
+            if (sidebar.sidebarReviewEligible(state, pi, ti)) count += 1;
+        }
+    }
+    return count;
+}
+
 /// Strongest live pip outside the current workspace, plus how many panes
 /// there are working vs waiting (the toggle tooltip names them).
 const BackgroundPip = struct { project_index: usize, pip: sidebar.PanePip, working: usize = 0, waiting: usize = 0 };
@@ -1763,6 +1790,38 @@ fn fullTestState(allocator: std.mem.Allocator, storage: *storage_mod.Storage) !r
     };
     state.project_controller.selected_index = 0;
     return state;
+}
+
+test "sidebar toggle counts only reviewable chats in scope and keeps focused completions" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try fullTestState(allocator, &storage);
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    state.sidebar_collapsed = true;
+
+    state.window_input_focus = true;
+    const thread = &state.project_controller.projects.items[0].threads.items[0];
+    thread.committed = true;
+    try std.testing.expect(state.isChatThreadFocused(0, 0));
+    state.noteChatCompletion(0, 0, thread, false);
+    try std.testing.expect(!thread.completion_pending);
+    try std.testing.expectEqual(1, hiddenReviewCount(&state));
+    try state.project_controller.projects.append(allocator, try runtime.Project.init(allocator, "other", "Other", "/tmp/other", 0));
+    state.noteSidebarReview(1, 0, 20);
+    state.sidebar_all_workspaces = true;
+    try std.testing.expectEqual(2, hiddenReviewCount(&state));
+    state.sidebar_all_workspaces = false;
+    try std.testing.expectEqual(1, hiddenReviewCount(&state));
+    state.markSidebarReviewed(0, 0, state.sidebarReviewAt(0, 0));
+    try std.testing.expectEqual(0, hiddenReviewCount(&state));
 }
 
 test "workspace strip tabs follow tiles: a split tile is one tab and activation focuses its pane" {

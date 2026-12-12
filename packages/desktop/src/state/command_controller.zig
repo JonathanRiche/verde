@@ -274,7 +274,22 @@ pub const PaletteMode = enum {
 /// move between choices.
 pub const IssueFocus = enum { list, filters, repos, refresh, retry, settings };
 
+pub const ActivityFilter = enum {
+    review,
+    needs_input,
+    failed,
+
+    pub fn label(self: ActivityFilter) []const u8 {
+        return switch (self) {
+            .review => "To review",
+            .needs_input => "Needs input",
+            .failed => "Failed",
+        };
+    }
+};
+
 pub const State = struct {
+    activity_filter: ?ActivityFilter = null,
     open: bool = false,
     mode: PaletteMode = .commands,
     scope_project: ?usize = null,
@@ -296,6 +311,7 @@ pub const State = struct {
         self.open = true;
         self.mode = .commands;
         self.scope_project = scope_project;
+        self.activity_filter = null;
         self.query_storage[0] = 0;
         self.cursor = 0;
         self.selected = 0;
