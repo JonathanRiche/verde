@@ -7534,6 +7534,8 @@ fn testState(allocator: std.mem.Allocator, state: *runtime.AppState) !void {
     state.composer_controller.toolbar_overlay_valid = false;
     state.composer_controller.input_bounds_valid = false;
     state.provider_controller = .{};
+    state.codex_model_options = .empty;
+    state.questions = .{};
     state.allocator = allocator;
     state.app_config = .{ .companion_enabled = true, .workspace_tabs = .disabled };
     state.sidebar_hidden = true;
@@ -7570,6 +7572,8 @@ fn countHits(state: *const runtime.AppState, action: controller.HitAction) usize
 }
 
 fn deinitTestState(allocator: std.mem.Allocator, state: *runtime.AppState) void {
+    state.questions.deinit(allocator);
+    state.codex_model_options.deinit(allocator);
     for (state.project_controller.projects.items) |*project| project.deinit(allocator);
     state.project_controller.projects.deinit(allocator);
     state.companion_composer.deinit(allocator);
