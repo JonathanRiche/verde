@@ -6,9 +6,12 @@ import { COMPANIONS_WORKSPACE_ID, companionBrainFromPane, diffPatch, type Compan
 import {
   ATTENTION_DOT, ATTENTION_LABEL, MEMORY_MAX_BYTES, activityLabel, answerApproval, crewByWorkspace, fetchActivity,
   crewStartedAt, fetchMemory, fetchNeeds, fetchRoutines, nextUp, relativeTime, rememberedFromMessage, resolveSelfChange, selfToolChip, rememberedEntries, stripMemoryMarkers, undoMemory, updateDecision, resolveAccess, resolveRoutine, runRoutine, setRoutineEnabled,
+  visibleNeeds,
   writeMemory, type ActivityEvent, type CrewEntry, type MemoryFile, type NeedsCard, type R2Read, type Routine,
 } from '../lib/companion_r2'
 import { call, companion } from '../lib/companion_state'
+import { questions } from '../lib/question_state'
+import { companionQuestions, type QuestionCard } from '../lib/questions'
 import { store } from '../lib/store'
 import type { LivePane, Message } from '../lib/types'
 import { providerLabel } from '../lib/web_actions'
@@ -21,6 +24,7 @@ import { Icon } from './Icons'
 import { RuleChipView, RulesTab, revealRule, useCompanionRules } from './CompanionRules'
 import { ChangeChip } from './CompanionChangeDetail'
 import { extraChangeChip } from '../lib/companion_change'
+import { QuestionCardView, questionSource } from './QuestionCard'
 
 /// The full companion view (Revision R2.2, mockup section 4): header with
 /// scope and brain in ⋯; the companion's conversation in the normal
@@ -173,6 +177,11 @@ function CompanionView(props: { companion: Companion }) {
   )
   const routineList = () => (routines()?.status === 'ok' ? (routines() as { value: Routine[] }).value : [])
   const needsCards = createMemo(() => companionNeeds(row(), crew(), needs()))
+  const questionCards = createMemo(() => companionQuestions(questions.cards(), row()))
+  // "View details" on this companion's card shows its conversation.
+  createEffect(on(questions.detailsRequest, (request) => {
+    if (request?.companion_id === row().id && !wide()) setTab('chat')
+  }, { defer: true }))
   // Crew cards sit in the transcript at the time each crew chat started.
   const [activity] = createResource(
     () => (store.connected() ? { id: row().id, crew: crew().length, rev: store.companionsRevision() } : null),
@@ -212,7 +221,7 @@ function CompanionView(props: { companion: Companion }) {
   ))
   const tabs = (): Array<{ id: RailTab; label: string; count?: number }> => [
     ...(wide() ? [] : [{ id: 'chat' as const, label: 'Chat' }]),
-    { id: 'needs', label: 'Needs you', count: needsCards().length },
+    { id: 'needs', label: 'Needs you', count: needsCards().length + questionCards().length },
     { id: 'activity', label: 'Activity' },
     { id: 'crew', label: 'Crew' },
     { id: 'routines', label: 'Routines' },
@@ -250,7 +259,7 @@ function CompanionView(props: { companion: Companion }) {
             <div id="companion-rail-panel" role="tabpanel" class="min-h-0 flex-1 overflow-y-auto p-3 scrollbar-thin">
               <Switch>
                 <Match when={tab() === 'needs'}>
-                  <NeedsList cards={needsCards()} unsupported={needs()?.status === 'unsupported'} onChanged={() => { void refetchNeeds(); void companion.refresh() }} />
+                  <NeedsList questions={questionCards()} cards={needsCards()} unsupported={needs()?.status === 'unsupported'} onChanged={() => { void refetchNeeds(); void companion.refresh() }} />
                   <Show when={wide()}>
                     <CrewByWorkspace crew={crew()} />
                     <NextUp routine={nextUp(routineList())} companion={row()} onChanged={() => void refetchRoutines()} />
@@ -719,18 +728,24 @@ function approvalCards(filter: (workspace_id: string, thread_id: string) => bool
 function companionNeeds(row: Companion, crew: CrewEntry[], result: R2Read<NeedsCard[]> | undefined): NeedsCard[] {
   const mine = (workspace_id: string, thread_id: string) =>
     (thread_id === row.thread_id) || crew.some((entry) => entry.workspace_id === workspace_id && entry.thread_id === thread_id)
-  const daemon = result?.status === 'ok' ? result.value : []
+  const daemon = visibleNeeds(result?.status === 'ok' ? result.value : [], questions.supported() === true)
   const approvals = approvalCards(mine).filter((card) =>
     !daemon.some((other) => other.kind === 'approval' && other.thread_id === card.thread_id && other.workspace_id === card.workspace_id))
   return [...daemon, ...approvals]
 }
 
-function NeedsList(props: { cards: NeedsCard[]; unsupported?: boolean; onChanged: () => void; showOwner?: boolean }) {
+function NeedsList(props: { questions: QuestionCard[]; cards: NeedsCard[]; unsupported?: boolean; onChanged: () => void; showOwner?: boolean }) {
   return (
     <div class="flex flex-col gap-2">
-      <For each={props.cards} fallback={<p class="py-6 text-center text-[12.5px] text-[var(--text-muted)]">Nothing needs you right now.</p>}>
+      <For each={props.questions}>
+        {(card) => <QuestionCardView card={card} source={props.showOwner ? questionSource(card) : undefined} details />}
+      </For>
+      <For each={props.cards}>
         {(card) => <NeedsCardView card={card} onChanged={props.onChanged} showOwner={props.showOwner} />}
       </For>
+      <Show when={props.questions.length === 0 && props.cards.length === 0}>
+        <p class="py-6 text-center text-[12.5px] text-[var(--text-muted)]">Nothing needs you right now.</p>
+      </Show>
       <Show when={props.unsupported}>
         <p class="text-[11.5px] text-[var(--text-subtle)]">Workspace requests and routine proposals need a newer Verde.</p>
       </Show>
@@ -758,7 +773,7 @@ function NeedsCardView(props: { card: NeedsCard; onChanged: () => void; showOwne
     }
     openChat()
   }
-  const tone = () => (props.card.kind === 'blocked' ? 'var(--danger)' : 'var(--warning)')
+  const tone = () => 'var(--warning)'
   const name = () => owner()?.name ?? 'Your companion'
   return (
     <section class="rounded-[10px] border bg-[var(--chat-black)] p-2.5 text-[12.5px]" style={{ 'border-color': `color-mix(in srgb, ${tone()} 55%, var(--border-muted))` }} aria-label={props.card.title || props.card.kind}>
@@ -780,7 +795,6 @@ function NeedsCardView(props: { card: NeedsCard; onChanged: () => void; showOwne
             <Show when={props.card.workspace_id}><span class="rounded-[5px] bg-[var(--panel-alt)] px-1.5 text-[11px] text-[var(--text-muted)]">▤ {workspaceLabel(props.card.workspace_id)}</span></Show>
             <span class="min-w-0 truncate">{props.card.title}</span>
           </Match>
-          <Match when={props.card.kind === 'blocked'}><span>{name()} is blocked</span></Match>
         </Switch>
       </div>
       <Show when={props.card.kind === 'workspace_request'} fallback={
@@ -818,9 +832,6 @@ function NeedsCardView(props: { card: NeedsCard; onChanged: () => void; showOwne
             <button type="button" class={BUTTON} disabled={action.busy()} onClick={() => void action.run(() => updateDecision(call, props.card.companion_id, props.card.decision_id || props.card.key, 'snooze', 2 * 60 * 60 * 1000), 'Could not snooze').then(done)}>Snooze 2h</button>
             <button type="button" class={DANGER} disabled={action.busy()} onClick={() => void action.run(() => updateDecision(call, props.card.companion_id, props.card.decision_id || props.card.key, 'dismiss'), 'Could not dismiss').then(done)}>Dismiss</button>
           </Match>
-          <Match when={props.card.kind === 'blocked' && props.card.thread_id}>
-            <button type="button" class={BUTTON} onClick={openChat}>Open</button>
-          </Match>
         </Switch>
       </div>
     </section>
@@ -829,13 +840,14 @@ function NeedsCardView(props: { card: NeedsCard; onChanged: () => void; showOwne
 
 /// The sidebar's "Needs you": every companion's cards plus other approvals.
 function NeedsYouView() {
+  void questions.refresh()
   const [needs, { refetch }] = createResource(
     () => (store.connected() ? { rev: store.companionsRevision(), approvals: store.needsYou().length } : null),
     () => fetchNeeds(call),
   )
   const cards = createMemo(() => {
     const result = needs()
-    const daemon = result?.status === 'ok' ? result.value : []
+    const daemon = visibleNeeds(result?.status === 'ok' ? result.value : [], questions.supported() === true)
     const approvals = approvalCards(() => true).filter((card) =>
       !daemon.some((other) => other.kind === 'approval' && other.thread_id === card.thread_id && other.workspace_id === card.workspace_id))
     return [...daemon, ...approvals]
@@ -851,7 +863,7 @@ function NeedsYouView() {
       </header>
       <div class="min-h-0 flex-1 overflow-y-auto p-4 scrollbar-thin">
         <div class="mx-auto max-w-[720px]">
-          <NeedsList cards={cards()} unsupported={needs()?.status === 'unsupported'} onChanged={() => { void refetch(); void companion.refresh() }} showOwner />
+          <NeedsList questions={questions.cards()} cards={cards()} unsupported={needs()?.status === 'unsupported'} onChanged={() => { void refetch(); void companion.refresh() }} showOwner />
         </div>
       </div>
     </div>

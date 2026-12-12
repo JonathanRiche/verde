@@ -5596,6 +5596,7 @@ export function createAppStore() {
     turnActivity,
     /// Local daemon RPC for workspace-scoped views (Changes, Files).
     workspaceCall: interactiveCall,
+    chatTitle,
     attachmentsFor,
     uploadingAttachmentsFor,
     attachFiles,

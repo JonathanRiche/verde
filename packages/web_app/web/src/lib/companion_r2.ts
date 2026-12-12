@@ -256,7 +256,9 @@ export async function askCompanion(call: Call, id: string, text: string, context
 
 // ---- Needs you --------------------------------------------------------------------
 
-export type NeedsKind = 'approval' | 'routine_proposal' | 'workspace_request' | 'self_change' | 'decision' | 'blocked'
+/// Crew blockers stay private to the owning companion (no `blocked` card);
+/// a parser drops any an older daemon still lists.
+export type NeedsKind = 'approval' | 'routine_proposal' | 'workspace_request' | 'self_change' | 'decision'
 
 export interface NeedsCard {
   kind: NeedsKind
@@ -278,7 +280,7 @@ export interface NeedsCard {
   call_id: string
 }
 
-const NEEDS_KINDS: readonly NeedsKind[] = ['approval', 'routine_proposal', 'workspace_request', 'self_change', 'decision', 'blocked']
+const NEEDS_KINDS: readonly NeedsKind[] = ['approval', 'routine_proposal', 'workspace_request', 'self_change', 'decision']
 
 export function parseNeedsCards(result: unknown): NeedsCard[] {
   const root = record(result)
@@ -315,6 +317,12 @@ export function parseNeedsCards(result: unknown): NeedsCard[] {
   }
   return out
 }
+
+/// With structured questions (`chat.questions.v1`) the daemon projects each
+/// human decision into `chat.question.list`, so its legacy `decision` card
+/// would be a duplicate (Android `visibleCard`, iOS Needs you).
+export const visibleNeeds = (cards: readonly NeedsCard[], structured: boolean): NeedsCard[] =>
+  cards.filter((card) => !(structured && card.kind === 'decision'))
 
 export const fetchNeeds = (call: Call, id?: string) =>
   read(call, 'companion.needs_you.list', id ? { id } : {}, parseNeedsCards)

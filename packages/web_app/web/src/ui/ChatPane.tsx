@@ -9,6 +9,7 @@ import { clipboardImageFiles, store } from '../lib/store'
 import { type Attachment, type LivePane, type Message, isSubagentThreadId } from '../lib/types'
 import { effortLabel, effortOptionsIn, modelOptionsFor, modelSupportsFast, variantOptionsIn } from '../lib/models'
 import type { ModelOption } from '../lib/models'
+import { QuestionDock } from './QuestionCard'
 import { handleFileCitationClick, openFileViewer } from './FileViewer'
 import { Icon, ProviderGlyph, Spinner, ZoomButton } from './Icons'
 import { ComposerRouting } from './ComposerRouting'
@@ -502,6 +503,7 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
           </Show>
         </div>
       </div>
+      <QuestionDock pane={props.pane} active={focused()} />
       <ApprovalCard pane={props.pane} />
       <Show when={!subagent()}><ComposerFollowup pane={props.pane} /></Show>
       <Show when={!subagent()} fallback={<SubagentComposerBanner />}>

@@ -10,6 +10,7 @@ import {
 } from '../lib/companion'
 import { registerCompanionOpener } from '../lib/companion_nav'
 import { call, companion } from '../lib/companion_state'
+import { questions } from '../lib/question_state'
 import { companionPrefs } from '../lib/companion_prefs'
 import {
   COLOR_SWATCHES, COMPANION_LOOKS, CUBBY_SHAPES, DEFAULT_LOOK, DEFAULT_SHAPE, LOOK_LABELS, SHAPE_LABELS,
@@ -160,7 +161,9 @@ const [sectionOpen, setSectionOpen] = createSignal(true)
 /// row of its own. Hidden with the "Show Companions in sidebar" pref.
 export function CompanionsSidebarSection() {
   const companions = () => companion.companions()
-  const needsTotal = () => needsYouTotal(store.needsYou().length, companions())
+  // Open questions include human decisions (also counted in a companion's
+  // `needs_you`), so take the larger total rather than double-counting.
+  const needsTotal = () => Math.max(needsYouTotal(store.needsYou().length, companions()), store.needsYou().length + questions.cards().length)
   const selected = (id: string) => companion.mainView() === 'companion' && companion.active()?.id === id
   const go = (run: () => void) => {
     store.setDrawerOpen(false)
