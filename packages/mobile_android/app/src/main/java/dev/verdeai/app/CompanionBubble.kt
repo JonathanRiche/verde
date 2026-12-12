@@ -362,7 +362,8 @@ internal class CompanionDockState(val name: String, val character: AvatarSpec, v
     /** The sidebar row's tap: the companion's full-screen chat (Companions > name). Null keeps [onToggle]. */
     val onOpenChat: (() -> Unit)? = null,
     /** Unified companion roster count across authorized connected hosts (counts companions, not devices). */
-    val rosterCount: Int = 0)
+    val rosterCount: Int = 0,
+    val favoriteHost: String? = null)
 
 /** Moss in the permanent sidebar instead of floating over content: tap to open, plus talk and Live. */
 @Composable
@@ -533,7 +534,9 @@ internal fun CompanionHeaderButton(state: CompanionDockState) {
         .clearAndSetSemantics {
             testTag = COMPANION_HEADER
             role = Role.Button
-            contentDescription = if (state.rosterCount >= 2) {
+            contentDescription = if (state.favoriteHost != null) {
+                "Favorite, " + bubbleDescription(state.name, state.count, state.failed) + " on ${state.favoriteHost}"
+            } else if (state.rosterCount >= 2) {
                 buildString {
                     append("Companions, ${state.rosterCount} companions")
                     if (state.count > 0) append(", ${needsLabel(state.count)}")
@@ -561,6 +564,7 @@ internal fun CompanionHeaderButton(state: CompanionDockState) {
                 CompanionAvatar(state.character, if (talking) CompanionState.Working else state.pose, size = 30.dp, badges = false)
             }
         }
+        if (state.favoriteHost != null) FavoriteStar(Modifier.align(Alignment.BottomEnd))
         if (state.count > 0) NeedsBadge(state.count, Modifier.align(Alignment.TopEnd))
         else if (state.rosterCount >= 2) Box(
             Modifier.align(Alignment.TopEnd).background(VerdeColors.Accent, CircleShape).padding(horizontal = 5.dp, vertical = 1.dp)
@@ -745,7 +749,7 @@ private fun CompanionBubble(prefs: BubblePrefs, name: String, character: AvatarS
 }
 
 @Composable
-private fun NeedsBadge(count: Int, modifier: Modifier = Modifier) {
+internal fun NeedsBadge(count: Int, modifier: Modifier = Modifier) {
     Box(modifier.defaultMinSize(minWidth = 18.dp, minHeight = 18.dp)
         .background(VerdeColors.Danger, CircleShape).border(1.5.dp, VerdeColors.Background, CircleShape)
         .padding(horizontal = 4.dp), contentAlignment = Alignment.Center) {

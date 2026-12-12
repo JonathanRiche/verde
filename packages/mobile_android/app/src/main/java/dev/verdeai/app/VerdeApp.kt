@@ -206,6 +206,9 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     val unifiedRoster = remember(devices, hostsState.active, companionState, needsCards) {
         buildUnifiedCompanionRoster(devices, hostsState.active, companionState, needsCards)
     }
+    val quickAccess = remember(context) { CompanionQuickAccess(context) }
+    LaunchedEffect(devices) { quickAccess.reconcile(devices) }
+    val favorite = quickAccess.favorite?.let { unifiedRoster.find(it.hostId, it.companionId) }
     var retainedCompanion by remember { mutableStateOf<RetainedSidebarCompanion?>(null) }
     LocalPushControls.current?.let { push ->
         val link by push.links.collectAsState()
@@ -331,6 +334,17 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             is SidebarCompanionAction.OpenLoading -> {
                 if (route != Routes.COMPANIONS) nav.navigate(Routes.COMPANIONS) { launchSingleTop = true }
             }
+        }
+    }
+    fun openRoster() {
+        if (route != Routes.COMPANIONS) nav.navigate(Routes.COMPANIONS) { launchSingleTop = true }
+    }
+    fun openPin(item: UnifiedCompanionEntry) {
+        if (!item.available) {
+            devicesModel.retry(item.hostId)
+            openRoster()
+        } else if (routeCompanionHost != item.hostId || routeCompanionId != item.entry.id) {
+            openCompanionTarget(item.hostId, item.entry.id)
         }
     }
     /** Direct open for the active companion (Live call bar / failure recovery). */
@@ -512,6 +526,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             roster = unifiedRoster,
             onOpenTarget = { hostId, id -> openCompanionTarget(hostId, id) },
             canCreateMore = canCreateMore,
+            quickAccess = quickAccess,
         )
     }
     var ambiguousFile by remember { mutableStateOf<FileCitationResolution.Ambiguous?>(null) }
@@ -608,7 +623,9 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         val ws = a.getString("ws"); val th = a.getString("thread")
         if (ws != null && th != null) chatKey(ws, th) else null } else null
     // The avatar: in the list's header, and in the top bar of whatever a phone shows instead of the list.
-    val headerShown = avatarUp && !tier.docked && !topLevel && route != null && !onCompanionThread && !onCompanionScreen && !hostsState.loading
+    val favoriteOpen = favorite != null && routeCompanionHost == favorite.hostId && routeCompanionId == favorite.entry.id
+    val headerShown = avatarUp && panes.sidebar == SidebarMode.Hidden && (!topLevel || tier.docked) && route != null &&
+        !onCompanionThread && (!onCompanionScreen || (favorite != null && !favoriteOpen)) && !hostsState.loading
     val listAvatarShown = avatarUp && !hostsState.loading
     val selectedSidebarEntry = sidebarDisplay.selected
     val companionCharacter = selectedSidebarEntry?.entry?.avatar ?: AvatarSpec()
@@ -642,7 +659,21 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         is SidebarCompanionAction.DirectOpen -> onCompanionScreen && routeCompanionHost == act.hostId && routeCompanionId == act.companionId
         else -> route == Routes.COMPANIONS
     }
-    fun avatarState() = CompanionDockState(
+    // A pinned face is never a proxy for another companion's voice, live call or notification.
+    val pins = quickAccess.pins.mapNotNull { unifiedRoster.find(it.hostId, it.companionId) }
+    val showPins = listAvatarShown && pins.isNotEmpty() && (tier.docked || quickAccess.showOnPhone)
+    fun avatarState() = if (favorite != null) {
+        val ownsVoice = favorite.hostId == browseState.hostId && companionActive?.id == favorite.entry.id && !onCompanionScreen
+        val working = ownsVoice && companionNow.isWorking
+        CompanionDockState(
+            name = favorite.entry.displayName, character = favorite.entry.avatar,
+            pose = avatarStateOf(favorite.available, favorite.needsYou > 0, working),
+            count = favorite.needsYou, running = working, chip = BubbleChip(null) {},
+            talk = bubbleTalk.takeIf { ownsVoice && !sidebarDisplay.showPicker },
+            live = bubbleLive.takeIf { ownsVoice && !sidebarDisplay.showPicker },
+            opened = favoriteOpen, onToggle = { openPin(favorite) }, favoriteHost = favorite.hostLabel,
+        )
+    } else CompanionDockState(
         name = companionName,
         character = companionCharacter,
         pose = companionPoseNow,
@@ -657,7 +688,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         rosterCount = if (sidebarDisplay.showPicker) unifiedRoster.entries.size else if (selectedSidebarEntry != null) 1 else 0,
     )
     val headerState = if (headerShown && sidebarDisplay.showAvatar) avatarState() else null
-    val listAvatar = if (listAvatarShown && sidebarDisplay.showAvatar) avatarState() else null
+    val listAvatar = if (listAvatarShown && !showPins && sidebarDisplay.showAvatar) avatarState() else null
     // ---- The list's actions, each routed to the device that owns it ----
     val paired = pairedDevices(devices.devices)
     /** Runs [action] on the device the filter names, the only device, or the one the user picks. */
@@ -694,7 +725,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         onSettings = settings,
         // Every companion across connected devices, full size, from ⋯.
         onCompanions = if (unifiedRoster.anySupported || unifiedRoster.entries.isNotEmpty() || unifiedRoster.anyLoading || companionState.available)
-            ({ if (route != Routes.COMPANIONS) nav.navigate(Routes.COMPANIONS) { launchSingleTop = true } }) else null,
+            ::openRoster else null,
     )
     val docked = tier.docked
     val selectedKey = if (onThreadRoute && docked) entry?.arguments?.let { a ->
@@ -708,7 +739,8 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         }
         ChatListScreen(devices, filter, { savedFilter = it }, listScroll, listQuery, { listQuery = it }, listSearching, { listSearching = it },
             listActions, companion = listAvatar, selected = selectedKey, onCollapse = onCollapse, hidden = companionThreads,
-            hiddenByHost = unifiedCompanionThreadKeys, modifier = modifier)
+            hiddenByHost = unifiedCompanionThreadKeys, modifier = modifier,
+            pinRow = if (showPins) ({ CompanionPinRow(pins, quickAccess.favorite, ::openPin, ::openRoster) }) else null)
     }
     // A6-2: when no control has focus (a tap on the transcript, a closed dialog), the shell itself
     // holds it, so a stray Space or Enter does nothing instead of giving the first control (Back,

@@ -277,6 +277,31 @@ class CompanionDockNavigationTest {
         ),
     )
 
+    @Test fun favoriteOpensDirectlyOnCoverAndPinnedRowSurvivesUnfold() {
+        val restoration = StateRestorationTester(compose)
+        width = 412.dp
+        launch(restoration, companionsByHost = twoHostCompanions)
+        await { compose.onAllNodes(avatar and hasContentDescription("2 companions", substring = true)).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNode(avatar).performClick()
+        compose.onNodeWithContentDescription("Quick access").performClick()
+        compose.onNodeWithContentDescription("Make Juniper on Studio favorite").performClick()
+        compose.onNodeWithContentDescription("Pin Astra on Studio").performClick()
+        compose.onNodeWithText("Save").performClick()
+        backPress()
+        compose.onNode(avatar and hasContentDescription("Favorite", substring = true)).performClick()
+        assertFullSizeCompanion("Juniper")
+        width = null
+        restoration.emulateSavedInstanceStateRestore()
+        await { exists("companion-pins") }
+        compose.onNode(avatar).assertDoesNotExist()
+        compose.onNodeWithContentDescription("Open Astra on Studio").performClick()
+        assertFullSizeCompanion("Astra")
+        compose.onNodeWithContentDescription("Open Juniper on Studio").performClick()
+        assertFullSizeCompanion("Juniper")
+        compose.onNodeWithContentDescription("All companions").performClick()
+        await { exists(COMPANIONS_TAB_SCREEN) }
+    }
+
     @Test fun moreCompanionsOpensTheFullSizeRosterAndANameOpensItsChat() {
         launch(companionsByHost = twoHostCompanions)
         compose.onNodeWithTag(LIST_MORE).performClick()

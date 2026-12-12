@@ -109,6 +109,7 @@ internal fun ChatListScreen(
     hidden: Set<String> = emptySet(),
     hiddenByHost: Set<String> = emptySet(),
     modifier: Modifier = Modifier,
+    pinRow: (@Composable () -> Unit)? = null,
 ) {
     val paired = pairedDevices(state.devices)
     val multi = paired.size > 1
@@ -150,6 +151,7 @@ internal fun ChatListScreen(
             }
         }
         if (paired.isNotEmpty()) WorkspaceMenu(state, filter, onFilter, scope, colorIndex, actions)
+        pinRow?.invoke()
         if (searching) OutlinedTextField(query, onQuery, singleLine = true, placeholder = { Text("Search chats") },
             leadingIcon = { Icon(Icons.Filled.Search, null) },
             modifier = Modifier.fillMaxWidth().padding(horizontal = LIST_CONTENT_INSET, vertical = 4.dp).testTag("list-search"))
@@ -504,6 +506,8 @@ internal fun DetailPlaceholder() {
         if (toggle != null) {
             Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 SidebarToggleButton(toggle)
+                Spacer(Modifier.weight(1f))
+                LocalCompanionHeader.current?.let { CompanionHeaderButton(it) }
             }
         }
         Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {

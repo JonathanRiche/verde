@@ -299,6 +299,7 @@ internal fun CompanionsTabScreen(
     roster: UnifiedCompanionRoster? = null,
     onOpenTarget: ((hostId: String, companionId: String) -> Unit)? = null,
     canCreateMore: Boolean = cards.size < MAX_COMPANIONS,
+    quickAccess: CompanionQuickAccess? = null,
 ) {
     val status = if (roster != null) {
         when {
@@ -316,6 +317,7 @@ internal fun CompanionsTabScreen(
             sidebarToggle?.let { SidebarToggleButton(it) }
             back?.let { IconButton(onClick = it, modifier = Modifier.named("Back")) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = VerdeColors.Accent) } }
             Text("Companions", Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            if (quickAccess != null && roster != null && roster.entries.isNotEmpty()) QuickAccessEditor(roster, quickAccess)
             IconButton(onClick = onSettings, modifier = Modifier.named("Companion settings")) { Icon(Icons.Filled.Settings, null, tint = VerdeColors.Subtle) }
         }
         when (status) {
@@ -562,6 +564,7 @@ internal fun CompanionScreen(
                 setupNote(entry)?.let { Text(it, Modifier.testTag("companion-setup-note"), style = MaterialTheme.typography.labelSmall, color = VerdeColors.Accent, maxLines = 1,
                     overflow = TextOverflow.Ellipsis) }
             }
+            LocalCompanionHeader.current?.takeIf { it.favoriteHost != null }?.let { CompanionHeaderButton(it) }
             if (live != null) {
                 val liveState = companionLiveButtonState(liveUi, liveStarting && isActive, liveSupported, online, isActive)
                 CompanionLiveButton(liveState, entry.displayName, hostLabel, onClick = {
