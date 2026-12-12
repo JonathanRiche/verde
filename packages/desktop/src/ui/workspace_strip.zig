@@ -434,10 +434,15 @@ pub fn renderBesideSidebar(state: *runtime.AppState, strip: palette.Rect, sideba
         x += btn_w + gap;
     }
 
-    // Workspace switcher pill: always names the active context workspace whose
-    // tabs are displayed in the strip so switching works directly with the
-    // sidebar closed without duplicating an "All workspaces" label.
-    const switcher_label: []const u8 = if (context_index) |ctx|
+    // Workspace switcher pill: reflects the open sidebar's scope ("All
+    // workspaces" or the scoped workspace) because the top bar owns switching
+    // while visible; when the sidebar is closed it names the active context
+    // workspace whose tabs are displayed in the strip.
+    const switcher_scope: ?usize = if (!state.isSidebarHidden() and state.sidebar_all_workspaces)
+        null
+    else
+        context_index;
+    const switcher_label: []const u8 = if (switcher_scope) |ctx|
         state.project_controller.projects.items[ctx].label
     else if (state.sidebar_all_workspaces)
         "All workspaces"
@@ -445,16 +450,24 @@ pub fn renderBesideSidebar(state: *runtime.AppState, strip: palette.Rect, sideba
         "Workspaces";
     const switcher_min_w = theme.scaledUi(if (narrow) 76.0 else 92.0);
     const switcher_max_w = theme.scaledUi(if (narrow) 124.0 else 168.0);
-    const switcher_text_w = runtime.paletteUiTextPrefixWidth(switcher_label, font_size, switcher_label.len);
-    const chevron_slot = theme.scaledUi(14.0);
+    // Size for both labels the pill can show in this scope so toggling the
+    // sidebar never moves the switcher or the controls after it.
+    const switcher_text_w = @max(
+        text_measure.textWidth(.ui_bold, font_size, switcher_label),
+        if (state.sidebar_all_workspaces and context_index != null)
+            text_measure.textWidth(.ui_bold, font_size, if (switcher_scope == null) state.project_controller.projects.items[context_index.?].label else "All workspaces")
+        else
+            0.0,
+    );
+    const switcher_chev_w = text_measure.textWidth(.icon, theme.scaledUi(12.0), NF_COD_CHEVRON_DOWN);
     const switcher_w = theme.clampf(
-        theme.scaledUi(8.0) + icon_slot + theme.scaledUi(6.0) + switcher_text_w + theme.scaledUi(6.0) + chevron_slot + theme.scaledUi(6.0),
+        theme.scaledUi(7.0) * 2.0 + theme.scaledUi(16.0) + theme.scaledUi(6.0) + switcher_text_w + theme.scaledUi(4.0) + switcher_chev_w + theme.scaledUi(2.0),
         switcher_min_w,
         switcher_max_w,
     );
     const switcher_rect = tabRect(strip, x, switcher_w);
     workspace_switcher_anchor = switcher_rect;
-    renderWorkspaceSwitcherButton(state, switcher_rect, strip, context_index, switcher_label, hovered_hit == strip_hit_count);
+    renderWorkspaceSwitcherButton(state, switcher_rect, strip, switcher_scope, switcher_label, hovered_hit == strip_hit_count);
     addHit(switcher_rect, .workspace_switcher, project_index, 0);
     offerStripTooltip(state, switcher_rect, "Switch workspace (Alt+1..9)");
     x += switcher_w + sep_gap;
@@ -723,7 +736,7 @@ fn renderIconChip(state: *runtime.AppState, rect: palette.Rect, strip: palette.R
     }
 }
 
-fn renderWorkspaceSwitcherButton(state: *runtime.AppState, rect: palette.Rect, strip: palette.Rect, context_index: ?usize, label: []const u8, hovered: bool) void {
+fn renderWorkspaceSwitcherButton(state: *runtime.AppState, rect: palette.Rect, strip: palette.Rect, scope_index: ?usize, label: []const u8, hovered: bool) void {
     const snapped = theme.ui.snapEdges(rect);
     const open = state.command_controller.open and state.command_controller.mode == .workspaces;
     const radius = theme.scaledUi(TAB_RADIUS_UI);
@@ -734,7 +747,7 @@ fn renderWorkspaceSwitcherButton(state: *runtime.AppState, rect: palette.Rect, s
     const cy = snapped.y + snapped.h * 0.5;
     const chip_sz = theme.scaledUi(16.0);
     const pad = theme.scaledUi(7.0);
-    const project: ?*const runtime.Project = if (context_index) |ctx|
+    const project: ?*const runtime.Project = if (scope_index) |ctx|
         &state.project_controller.projects.items[ctx]
     else
         null;
@@ -754,7 +767,7 @@ fn renderWorkspaceSwitcherButton(state: *runtime.AppState, rect: palette.Rect, s
     const text_x = snapped.x + pad + chip_sz + theme.scaledUi(6.0);
     const text_w = @max(chev_x - theme.scaledUi(4.0) - text_x, 0.0);
     var buf: [LABEL_BUFFER_LEN]u8 = undefined;
-    const shown = truncatedLabel(&buf, label, text_w, font_size);
+    const shown = ellipsize(&buf, label, text_w, font_size, .ui_bold);
     const line_h = font_size * LINE_HEIGHT_FACTOR;
     const stable = state.palette_frame_text_arena.allocator().dupe(u8, shown) catch shown;
     state.palette_overlay_batch.roleText(state.allocator, .{
@@ -2343,4 +2356,83 @@ test "top-bar companion button follows the sidebar's selected companion and tabs
     for (strip_hits[0..strip_hit_count]) |hit| {
         if (hit.kind == .tab) try std.testing.expect(hit.rect.x >= closed_first_tab_x - 0.5);
     }
+}
+
+test "top-bar workspace switcher pill shows All workspaces when open sidebar is in all-workspaces scope" {
+    const allocator = std.testing.allocator;
+    const workspace_identity = @import("workspace_identity.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, app_config.AppConfig{}, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer {
+        clearKeyboardFocus(&state);
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+
+    for (state.project_controller.projects.items) |*project| project.deinit(allocator);
+    state.project_controller.projects.clearRetainingCapacity();
+    try state.project_controller.projects.append(allocator, try runtime.Project.init(allocator, "ws_alpha", "Alpha", "/tmp/alpha", 0));
+    try state.project_controller.projects.append(allocator, try runtime.Project.init(allocator, "ws_beta", "Beta", "/tmp/beta", 0));
+    state.project_controller.selected_index = 0;
+
+    const switcherHasText = struct {
+        fn check(s: *const runtime.AppState, needle: []const u8) bool {
+            const anchor = workspaceSwitcherAnchor();
+            for (s.palette_overlay_batch.commands.items) |command| {
+                if (command.kind != .text) continue;
+                const cx = command.rect.x + command.rect.w * 0.5;
+                const cy = command.rect.y + command.rect.h * 0.5;
+                if (!rectContains(anchor, cx, cy)) continue;
+                if (std.mem.eql(u8, command.text, needle)) return true;
+            }
+            return false;
+        }
+    }.check;
+
+    const strip: palette.Rect = .{ .x = 0.0, .y = 0.0, .w = 1280.0, .h = height() };
+
+    // Sidebar open + All workspaces scope: pill shows "All workspaces" and its grid glyph.
+    state.setSidebarHidden(false);
+    state.showAllWorkspacesInSidebar();
+    state.palette_overlay_batch.clear();
+    render(&state, strip);
+    try std.testing.expect(switcherHasText(&state, "All workspaces"));
+    try std.testing.expect(switcherHasText(&state, workspace_identity.ALL_WORKSPACES_GLYPH));
+    try std.testing.expect(!switcherHasText(&state, "Alpha"));
+
+    // Selecting a specific workspace scopes the pill to that workspace.
+    try std.testing.expect(state.selectProjectScoped(1));
+    state.palette_overlay_batch.clear();
+    render(&state, strip);
+    try std.testing.expect(switcherHasText(&state, "Beta"));
+    try std.testing.expect(!switcherHasText(&state, "All workspaces"));
+    try std.testing.expect(!switcherHasText(&state, workspace_identity.ALL_WORKSPACES_GLYPH));
+
+    // Switching back to All workspaces restores the label and glyph while keeping Beta's tabs.
+    state.showAllWorkspacesInSidebar();
+    state.palette_overlay_batch.clear();
+    render(&state, strip);
+    try std.testing.expect(switcherHasText(&state, "All workspaces"));
+    try std.testing.expect(switcherHasText(&state, workspace_identity.ALL_WORKSPACES_GLYPH));
+    try std.testing.expect(!switcherHasText(&state, "Beta"));
+    var saw_beta_tab = false;
+    for (strip_hits[0..strip_hit_count]) |hit| {
+        if (hit.kind == .tab and hit.project_index == 1) saw_beta_tab = true;
+    }
+    try std.testing.expect(saw_beta_tab);
+
+    // Closing the sidebar switches the pill back to naming the active workspace whose tabs are shown.
+    state.setSidebarHidden(true);
+    state.palette_overlay_batch.clear();
+    render(&state, strip);
+    try std.testing.expect(switcherHasText(&state, "Beta"));
+    try std.testing.expect(!switcherHasText(&state, "All workspaces"));
 }
