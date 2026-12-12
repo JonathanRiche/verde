@@ -39,7 +39,55 @@ struct UserQuestionCard: Decodable, Identifiable, Equatable {
     let questions: [Prompt]
     let answers: [Answer]?
 
+    var ask: String?
+    var why: String?
+    var companion_id: String?
+    var companion_name: String?
+    var companion_thread_id: String?
+    var context_message_id: String?
+    var actions: [String]?
+
     var open: Bool { status == "open" }
+    var companionID: String? { nonempty(companion_id) }
+    var companionName: String? { nonempty(companion_name) }
+    var contextThread: String { nonempty(companion_thread_id) ?? thread_id }
+    var contextMessage: String? { nonempty(context_message_id) }
+    var request: String? { nonempty(ask) }
+    var explanation: String? { nonempty(why) }
+    var heading: String { nonempty(title) ?? "Your input is needed" }
+
+    private func nonempty(_ text: String?) -> String? {
+        guard let value = text?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+        return value
+    }
+
+    enum Action: String, CaseIterable {
+        case snooze, dismiss, delegate
+        var status: String {
+            switch self {
+            case .snooze: return "snoozed"
+            case .dismiss: return "dismissed"
+            case .delegate: return "delegated"
+            }
+        }
+        func label(companion: String?) -> String {
+            switch self {
+            case .snooze: return "Snooze"
+            case .dismiss: return "Dismiss"
+            case .delegate: return "Let " + (companion ?? "your companion") + " decide"
+            }
+        }
+    }
+
+    var supportedActions: [Action] {
+        guard open else { return [] }
+        return Action.allCases.filter { actions?.contains($0.rawValue) == true }
+    }
+
+    func accepts(_ result: Self, action: Action?) -> Bool {
+        result.id == id && result.workspace_id == workspace_id && result.thread_id == thread_id &&
+            result.turn_id == turn_id && result.status == (action?.status ?? "resolved")
+    }
 
     func summary(for prompt: Prompt) -> String {
         guard let answer = answers?.first(where: { $0.id == prompt.id }) else { return "Closed" }
@@ -115,5 +163,20 @@ struct QuickAnswer: Equatable, Sendable {
               ["single", "yes_no"].contains(prompt.kind),
               prompt.options.contains(where: { $0.id == optionID }) else { return nil }
         return .init(id: prompt.id, selected: [optionID])
+    }
+}
+
+/// A details hand-off is scoped to a paired session and never carries child chat content.
+struct QuestionContext: Equatable {
+    let thread: String
+    let workspace: String
+    let message: String
+    let nonce = UUID()
+
+    init?(_ card: UserQuestionCard) {
+        guard let message = card.contextMessage else { return nil }
+        self.message = message
+        thread = card.contextThread
+        workspace = card.workspace_id
     }
 }

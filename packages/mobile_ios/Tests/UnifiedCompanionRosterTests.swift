@@ -119,6 +119,16 @@ final class UnifiedCompanionRosterTests: XCTestCase {
         XCTAssertEqual(roster.action, .directOpen(hostID: "lightning", companionID: "cmp_j"))
     }
 
+    func testHumanInboxOverridesStaleAggregateOnlyForItsHost() {
+        let row = companionRow(id: "juniper", name: "Juniper", needsYou: 5)
+        var first = hostInput(id: "a", label: "First", companions: [row])
+        let second = hostInput(id: "b", label: "Second", companions: [row])
+        first.humanNeeds = ["juniper": 1]
+        XCTAssertEqual(buildUnifiedCompanionRoster(hosts: [first, second], activeHostID: "a").entries.map(\.needsYou), [1, 5])
+        first.humanNeeds = [:]
+        XCTAssertEqual(buildUnifiedCompanionRoster(hosts: [first], activeHostID: "a").totalNeedsYou, 0)
+    }
+
     func testTwoCompanionsOnSameHostOpensUnifiedSelectableList() {
         let roster = buildUnifiedCompanionRoster(hosts: [
             hostInput(id: "lightning", label: "Lightning", companions: [

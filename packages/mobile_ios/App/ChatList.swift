@@ -71,6 +71,19 @@ struct DeviceSlice {
     /// The device's companion chats, kept out of the list.
     var hidden: Set<String> = []
     var questions: [UserQuestionCard] = []
+
+    var structured: Bool { state.host?.capabilities.contains("chat.questions.v1") == true }
+
+    /// On structured hosts the question inbox owns input requests. A stale blocked
+    /// projection must never resurrect a private child wait. Approvals stay separate.
+    func requiresApproval(workspace: String, thread: String, status: String) -> Bool {
+        if let attention = state.attention {
+            return attention.needs.contains {
+                $0.workspace_id == workspace && $0.thread_id == thread && $0.kind == .needs_approval
+            }
+        }
+        return status == "waiting_approval"
+    }
 }
 
 /// How one device is doing, for its own slim status line. No status ever empties another device.
@@ -241,7 +254,15 @@ func mergeChatList(_ slices: [DeviceSlice], filter: ChatListFilter, recentLimit:
         }
         func bucket(_ thread: ThreadSummary) {
             switch coreChatState(thread.state) {
-            case .needs_you, .failed: out.needs.append(entry(thread))
+            case .needs_you:
+                if !slice.structured || slice.requiresApproval(workspace: thread.workspace_id, thread: thread.thread_id, status: thread.status) {
+                    out.needs.append(entry(thread))
+                } else {
+                    var idle = thread
+                    idle.state = AttentionChatState.idle.rawValue
+                    out.recent.append(entry(idle))
+                }
+            case .failed: out.recent.append(entry(thread))
             case .running: out.running.append(entry(thread, running: true))
             case .unread, .idle: out.recent.append(entry(thread))
             }
@@ -258,7 +279,8 @@ func mergeChatList(_ slices: [DeviceSlice], filter: ChatListFilter, recentLimit:
                                  model: nil, cwd: nil, open: true, archived: false, last_activity_at_ms: nil,
                                  status: "blocked", history_bucket: "")
             thread.state = AttentionChatState.needs_you.rawValue
-            thread.status = "blocked"
+            let approval = slice.requiresApproval(workspace: card.workspace_id, thread: card.thread_id, status: thread.status)
+            thread.status = approval ? "waiting_approval" : "blocked"
             var row = entry(thread)
             row.questions = questionsByThread[card.thread_id] ?? []
             out.needs.append(row)
@@ -277,7 +299,7 @@ func mergeChatList(_ slices: [DeviceSlice], filter: ChatListFilter, recentLimit:
         } else {
             if slice.state.attention != nil {
                 let sections = homeSections(slice.state, limit: 500, hidden: slice.hidden)
-                out.needs += sections.needs.filter { !asking.contains($0.thread_id) }.map { entry($0) }
+                for thread in sections.needs where !asking.contains(thread.thread_id) { bucket(thread) }
                 out.running += sections.running.filter { !asking.contains($0.thread_id) }.map { entry($0, running: true) }
                 out.recent += sections.recent.filter { !asking.contains($0.thread_id) }.map { entry($0) }
             } else {
@@ -348,14 +370,20 @@ func workspaceMenuGroups(_ slices: [DeviceSlice], device: String?) -> [DeviceWor
         let all = listedWorkspaces(slice.state.workspaces?.items ?? [])
         let ordered = switcherWorkspaces(all)
         func choice(_ workspace: Workspace) -> WorkspaceChoice {
-            let needs: Int
+            var threads = Set(slice.questions.filter { $0.open && $0.workspace_id == workspace.workspace_id }.map(\.thread_id))
             if let attention = slice.state.attention {
-                needs = Set(attention.needs.filter { $0.workspace_id == workspace.workspace_id && !slice.hidden.contains($0.thread_id) }.map(\.thread_id)).count
+                threads.formUnion(attention.needs.filter {
+                    $0.workspace_id == workspace.workspace_id && !slice.hidden.contains($0.thread_id) &&
+                        (!slice.structured || $0.kind == .needs_approval)
+                }.map(\.thread_id))
             } else {
-                needs = workspace.threads.filter { coreChatState($0.state) == .needs_you && !slice.hidden.contains($0.thread_id) }.count
+                threads.formUnion(workspace.threads.filter {
+                    coreChatState($0.state) == .needs_you && !slice.hidden.contains($0.thread_id) &&
+                        (!slice.structured || $0.status == "waiting_approval")
+                }.map(\.thread_id))
             }
             return WorkspaceChoice(ref: WorkspaceRef(host: slice.id, workspace: workspace.workspace_id),
-                                   label: workspaceDisplayLabel(workspace, among: all), needs: needs, open: workspace.open)
+                                   label: workspaceDisplayLabel(workspace, among: all), needs: threads.count, open: workspace.open)
         }
         return DeviceWorkspaces(id: slice.id, label: slice.label, status: status,
                                 open: ordered.filter(\.open).map(choice), closed: ordered.filter { !$0.open }.map(choice))
@@ -429,6 +457,7 @@ struct ChatListView: View {
     let actions: ChatListActions
     @Environment(\.adaptive) private var adaptive
     @Environment(\.companionEntry) private var companionEntry
+    @Environment(\.openQuestionDetails) private var openQuestionDetails
     @Environment(\.companionLauncher) private var launcher
     @State private var devicePurpose: DevicePurpose?
     @State private var showArchived = false
@@ -457,13 +486,6 @@ struct ChatListView: View {
             newChatBar(current: current, slices: slices, paired: paired, multi: multi)
         }
         .background(VerdeTheme.background)
-        .background {
-            ForEach(visible, id: \.id) { slice in
-                if let session = browse.hosts.session(slice.id) {
-                    QuestionWatcher(session: session, feed: session.questions)
-                }
-            }
-        }
         .overlay(alignment: .top) { reconnectCapsule(visible) }
         .confirmationDialog(devicePurpose?.title ?? "", isPresented: Binding(get: { devicePurpose != nil }, set: { if !$0 { devicePurpose = nil } }),
                             titleVisibility: .visible, presenting: devicePurpose) { purpose in
@@ -799,11 +821,17 @@ struct ChatListView: View {
             if !merged.needs.isEmpty {
                 TitledSection("Needs you") {
                     ForEach(merged.needs) { entry in
-                        row(entry, showWorkspace: showWorkspace, showDevice: showDevice, now: now)
+                        if entry.questions.isEmpty || entry.thread.status == "waiting_approval" {
+                            row(entry, showWorkspace: showWorkspace, showDevice: showDevice, now: now)
+                        }
                         if let session = browse.hosts.session(entry.host) {
                             ForEach(entry.questions) { card in
-                                QuestionCardView(card: card, session: session, feed: session.questions)
-                                    .buttonStyle(.borderless)
+                                let source = chatPlaceLabel(workspace: card.companionID == nil ? entry.workspaceLabel : nil,
+                                                            device: showDevice ? entry.deviceLabel : nil)
+                                QuestionCardView(card: card, session: session, feed: session.questions, source: source) {
+                                    openQuestionDetails(entry.host, card)
+                                }
+                                .buttonStyle(.borderless)
                             }
                         }
                     }

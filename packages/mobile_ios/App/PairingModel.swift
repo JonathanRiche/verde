@@ -35,6 +35,7 @@ final class PairingModel {
     let questions = QuestionFeed()
     var questionRevision = 0
     var questionAction: QuickAnswer?
+    var questionContext: QuestionContext?
     let store: CoreViewStore
     private(set) var host: CoreHost?
     private let makeHost: (CoreViewStore) throws -> CoreHost

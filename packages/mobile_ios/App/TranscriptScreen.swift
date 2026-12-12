@@ -411,6 +411,7 @@ private struct TranscriptList: View {
     var background: [ChatBackgroundTask] = []
 
     @State private var position: String?
+    @State private var initialScrollComplete = false
     @State private var atBottom = true
     /// The reader wants the newest output. iOS 18 tracks it from scroll phases so late row
     /// measurements can be followed; iOS 17 mirrors `atBottom`.
@@ -439,6 +440,8 @@ private struct TranscriptList: View {
     var body: some View {
         ScrollViewReader { proxy in
             GeometryReader { outer in list(proxy: proxy, outer: outer) }
+                .onChange(of: model.browse.session?.questionContext, initial: true) { _, _ in revealQuestionContext() }
+                .onChange(of: model.items.count) { _, _ in revealQuestionContext() }
                 // Reply: a quote's source message, scrolled into the middle.
                 .onChange(of: model.revealRequest) { _, request in
                     guard let request else { return }
@@ -456,6 +459,14 @@ private struct TranscriptList: View {
             try? await Task.sleep(for: .milliseconds(250))
             if !Task.isCancelled && wantsLatest { showLatest = true }
         }
+    }
+
+    private func revealQuestionContext() {
+        guard initialScrollComplete, let session = model.browse.session, let context = session.questionContext,
+              model.threadID == context.thread, model.workspaceID == context.workspace,
+              !model.items.isEmpty else { return }
+        session.questionContext = nil
+        _ = model.reveal(messageID: context.message)
     }
 
     /// The background bar's measured height: the room kept under the last row so the bar, which
@@ -528,9 +539,15 @@ private struct TranscriptList: View {
         }
         if let session = model.browse.session {
             ForEach(model.questions.cards) { card in
-                QuestionCardView(card: card, session: session, feed: model.questions)
-                    .frame(maxWidth: transcriptTextWidth).frame(maxWidth: .infinity)
-                    .id("question:" + card.id)
+                QuestionCardView(card: card, session: session, feed: model.questions) {
+                    if let message = card.contextMessage, model.reveal(messageID: message) { return }
+                    if let row = items.last(where: { if case .message = $0 { return true }; return false }) {
+                        follow = false
+                        proxy?.scrollTo(row.id, anchor: .center)
+                    }
+                }
+                .frame(maxWidth: transcriptTextWidth).frame(maxWidth: .infinity)
+                .id("question:" + card.id)
             }
         }
         // The background bar's room sits above the bottom marker, so "scroll to the bottom" leaves
@@ -604,6 +621,9 @@ private struct TranscriptList: View {
                             try? await Task.sleep(for: .milliseconds(30))
                             if let saved { proxy.scrollTo(saved, anchor: .top) } else { proxy.scrollTo(bottomID, anchor: .bottom) }
                         }
+                        guard !Task.isCancelled else { return }
+                        initialScrollComplete = true
+                        revealQuestionContext()
                     }
                     // A resize reflows every row; keep the reader on the row they were reading.
                     .onChange(of: outer.size.width) {

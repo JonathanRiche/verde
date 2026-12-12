@@ -343,6 +343,7 @@ final class HostsModel {
                     cache?.clear(id)
                     session.questions.reset()
                     session.questionAction = nil
+                    session.questionContext = nil
                 }
             } else if state == "paired" {
                 cleared.remove(id)

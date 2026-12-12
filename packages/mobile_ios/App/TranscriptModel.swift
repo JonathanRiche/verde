@@ -429,7 +429,7 @@ final class TranscriptModel: DiffRenderSource {
         if focusError != nil { focusError = nil }
         if fatal { fatal = false }
         approvals.reset()
-        questions.reset()
+        questions.bind(to: session)
         // A missing session surfaces through `BrowseState.fatal`.
         guard let session else { return }
         if let existingHost = session.host {

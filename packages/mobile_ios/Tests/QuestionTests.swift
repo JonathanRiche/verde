@@ -13,6 +13,48 @@ final class QuestionTests: XCTestCase {
         return try JSONDecoder().decode(UserQuestionCard.self, from: Data(json.utf8))
     }
 
+    func testCompanionDecisionAndActions() throws {
+        let json = """
+        {"id":"decision","workspace_id":"home","thread_id":"owner","turn_id":"t",
+         "title":"Release","ask":"Ship today?","why":"The build passed.","status":"open",
+         "companion_id":"juniper","companion_name":" Juniper ","companion_thread_id":"owner","context_message_id":"m",
+         "actions":["delegate","dismiss","snooze","delegate","unknown"],
+         "questions":[{"id":"answer","kind":"text","question":"Ship today?","options":[]}]}
+        """
+        let card = try JSONDecoder().decode(UserQuestionCard.self, from: Data(json.utf8))
+        XCTAssertEqual(card.request, "Ship today?")
+        XCTAssertEqual(card.explanation, "The build passed.")
+        XCTAssertEqual(card.supportedActions, [.snooze, .dismiss, .delegate])
+        XCTAssertEqual(card.supportedActions.map { $0.label(companion: card.companionName) },
+                       ["Snooze", "Dismiss", "Let Juniper decide"])
+        let context = try XCTUnwrap(QuestionContext(card))
+        XCTAssertEqual(context.thread, "owner")
+        XCTAssertEqual(context.workspace, "home")
+        XCTAssertEqual(context.message, "m")
+        var draft = QuestionDraft(card)
+        draft.fields["answer"]?.text = "Ship it"
+        XCTAssertEqual(draft.answers(for: card), [.init(id: "answer", selected: [], text: "Ship it")])
+        for action in card.supportedActions {
+            let reply = json.replacingOccurrences(of: "open", with: action.status)
+            let closed = try JSONDecoder().decode(UserQuestionCard.self, from: Data(reply.utf8))
+            XCTAssertTrue(card.accepts(closed, action: action))
+            XCTAssertFalse(card.accepts(closed, action: nil))
+            XCTAssertTrue(closed.supportedActions.isEmpty)
+            XCTAssertNil(draft.answers(for: closed))
+            let unrelated = try JSONDecoder().decode(UserQuestionCard.self, from: Data(reply.replacingOccurrences(of: "home", with: "elsewhere").utf8))
+            XCTAssertFalse(card.accepts(unrelated, action: action))
+        }
+    }
+
+    func testDetailsPreferOwnerAndLegacyQuestionsOfferNoActions() throws {
+        var card = try decode(yesNo)
+        XCTAssertTrue(card.supportedActions.isEmpty)
+        XCTAssertNil(QuestionContext(card))
+        card.companion_thread_id = "owner"
+        card.context_message_id = "context"
+        XCTAssertEqual(QuestionContext(card)?.thread, "owner")
+    }
+
     func testExplicitDefaultAndExclusiveOther() throws {
         let card = try decode(choice + "," + yesNo)
         var draft = QuestionDraft(card)

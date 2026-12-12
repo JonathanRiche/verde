@@ -1,6 +1,29 @@
 import SwiftUI
 
-/// Runs only while the corresponding list or chat is on screen.
+private struct QuestionDetailsKey: EnvironmentKey {
+    static let defaultValue: (String, UserQuestionCard) -> Void = { _, _ in }
+}
+
+extension EnvironmentValues {
+    var openQuestionDetails: (String, UserQuestionCard) -> Void {
+        get { self[QuestionDetailsKey.self] }
+        set { self[QuestionDetailsKey.self] = newValue }
+    }
+}
+
+/// The global feed stays mounted while navigating between lists and companion chats.
+struct QuestionInboxes: View {
+    let hosts: HostsModel
+
+    var body: some View {
+        ForEach(hosts.rows, id: \.saved.id) { row in
+            if let session = hosts.session(row.saved.id) {
+                QuestionWatcher(session: session, feed: session.questions)
+            }
+        }
+    }
+}
+
 struct QuestionWatcher: View {
     let session: PairingModel
     let feed: QuestionFeed
@@ -18,7 +41,11 @@ struct QuestionWatcher: View {
         Color.clear.frame(width: 0, height: 0)
             .task(id: Key(session: ObjectIdentifier(session), feed: ObjectIdentifier(feed),
                           ready: session.questionsReady, revision: session.questionRevision)) {
-                if session.row?.auth_state != "paired" { feed.reset(); return }
+                if session.row?.auth_state != "paired" || isCompanionHostRevoked(session.row) ||
+                    (session.row?.phase == "ready" && !session.supportsQuestions) {
+                    feed.reset()
+                    return
+                }
                 await feed.watch(session, workspace: workspace, thread: thread)
             }
     }
@@ -28,10 +55,15 @@ struct QuestionCardView: View {
     let card: UserQuestionCard
     let session: PairingModel
     let feed: QuestionFeed
+    let source: String?
+    let details: (() -> Void)?
     @State private var draft: QuestionDraft
     @State private var expanded = false
 
-    init(card: UserQuestionCard, session: PairingModel, feed: QuestionFeed) {
+    init(card: UserQuestionCard, session: PairingModel, feed: QuestionFeed,
+         source: String? = nil, details: (() -> Void)? = nil) {
+        self.source = source
+        self.details = details
         self.card = card
         self.session = session
         self.feed = feed
@@ -58,28 +90,62 @@ struct QuestionCardView: View {
         }
     }
 
+    private var actions: some View {
+        ForEach(card.supportedActions, id: \.rawValue) { action in
+            Button(action.label(companion: card.companionName)) {
+                feed.submit(card, action: action, session: session)
+            }
+            .buttonStyle(TonalButtonStyle(fullWidth: false))
+        }
+    }
+
     private var form: some View {
         let answers = draft.answers(for: card)
-        let sending = feed.sending.contains(card.id)
+        let sending = session.questions.sending.contains(card.id)
+        let canSend = session.questionsReady && session.row?.scopes.contains("chat:write") == true
         return VStack(alignment: .leading, spacing: 12) {
-            Label(card.title, systemImage: "questionmark.bubble")
+            if let origin = rowSubtitle([card.companionName, source]) {
+                Text(origin).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted).textSelection(.enabled)
+            }
+            Label(card.heading, systemImage: "questionmark.bubble")
                 .font(VerdeTheme.ui(16, bold: true)).foregroundStyle(VerdeTheme.warning)
                 .textSelection(.enabled).accessibilityAddTraits(.isHeader)
+            if let ask = card.request, ask != card.heading {
+                Text(ask).font(VerdeTheme.ui(15)).textSelection(.enabled)
+            }
+            if let why = card.explanation {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Why").font(VerdeTheme.ui(12, bold: true))
+                    Text(why).font(VerdeTheme.ui(14)).textSelection(.enabled)
+                }
+                .foregroundStyle(VerdeTheme.muted)
+            }
             ForEach(card.questions) { prompt in
-                QuestionField(prompt: prompt, field: Binding(
+                QuestionField(prompt: prompt, showPrompt: prompt.question != card.request && prompt.question != card.heading, field: Binding(
                     get: { draft.fields[prompt.id] ?? .init(selected: prompt.initialSelection) },
                     set: { draft.fields[prompt.id] = $0 }
                 ))
             }
-            if feed.failed.contains(card.id) {
-                Text("Couldn’t confirm your answer. Check the choices and try again.")
+            if session.questions.failed.contains(card.id) {
+                Text("Couldn’t confirm the change. Check the request and try again.")
                     .foregroundStyle(VerdeTheme.danger).textSelection(.enabled)
             }
             Button(sending ? "Sending…" : "Submit") {
                 if let answers { feed.submit(card, answers: answers, session: session) }
             }
             .buttonStyle(PrimaryButtonStyle())
-            .disabled(answers == nil || !session.questionsReady || session.row?.scopes.contains("chat:write") != true)
+            .disabled(answers == nil || !canSend)
+            if !card.supportedActions.isEmpty {
+                ViewThatFits(in: .horizontal) {
+                    HStack { actions.fixedSize(horizontal: true, vertical: false) }
+                    VStack(alignment: .leading) { actions }
+                }
+                .disabled(!canSend)
+            }
+            if let details {
+                Button("View details", action: details)
+                    .font(VerdeTheme.ui(14)).buttonStyle(.borderless).frame(minHeight: 44)
+            }
         }
         .disabled(sending)
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
@@ -91,11 +157,12 @@ struct QuestionCardView: View {
 
 private struct QuestionField: View {
     let prompt: UserQuestionCard.Prompt
+    let showPrompt: Bool
     @Binding var field: QuestionDraft.Field
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(prompt.question).font(VerdeTheme.ui(15, bold: true)).textSelection(.enabled)
+            if showPrompt { Text(prompt.question).font(VerdeTheme.ui(15, bold: true)).textSelection(.enabled) }
             if prompt.multiple {
                 Text("Select all that apply").font(VerdeTheme.ui(13)).foregroundStyle(VerdeTheme.muted)
             }

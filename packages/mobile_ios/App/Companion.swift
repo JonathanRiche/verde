@@ -1028,6 +1028,12 @@ func companionSetupNote(name: String) -> String { "Setting up · \(name) is gett
 extension CompanionNeedsYouCard: Identifiable {
     /// Unknown kinds from a newer host show as plain "open the chat" cards.
     var cardKind: CompanionCardKind? { CompanionCardKind(rawValue: kind) }
+    /// Raw crew blockers are private. With structured questions, the global inbox
+    /// supplies decisions. Provider approvals keep their original authorization flow.
+    func visibleToHuman(structured: Bool) -> Bool {
+        cardKind != .blocked && kind != "failed" && !(structured && cardKind == .decision)
+    }
+
     /// A stable key for lists: the daemon's id, else the request it answers.
     var cardKey: String { [kind, id, turn_id, call_id, schedule_id, request_id].joined(separator: "|") }
 }

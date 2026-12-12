@@ -92,7 +92,9 @@ final class CompanionModel {
 
     var needsYou: [NeedsYouItem] {
         let state = browse.state
-        return needsYouItems(attention: state.attention, home: state.home, workspaces: state.workspaces)
+        let items = needsYouItems(attention: state.attention, home: state.home, workspaces: state.workspaces)
+        if browse.session?.supportsQuestions == true { return items.filter { $0.reason == needReason(.needs_approval) } }
+        return items
     }
 
     /// B1: unseen failures (the core's, C11): listed beside what needs you, never in the badge.
@@ -127,17 +129,18 @@ final class CompanionModel {
         let provider = threadSummary?.provider ?? active?.provider ?? ""
         return companionBrainName(provider: provider, models: [], model: threadSummary?.model ?? active?.model)
     }
-    /// Every badge (bubble, header avatar, docked row, sheet) is the core's one "needs you" count (C8).
-    /// With several paired devices it adds each other device's own core count (mobile navigation
-    /// v2: the companion's "Needs you" covers every device); one device reads its own alone.
-    var badgeCount: Int { needsYouBadge(attention: browse.state.attention, items: needsYou) + otherDevicesNeedYou }
-
-    private var otherDevicesNeedYou: Int {
-        guard browse.pinnedHost == nil, browse.hosts.rows.count > 1 else { return 0 }
+    /// Use each device's own inbox and count approvals separately from questions.
+    var badgeCount: Int {
         var total = 0
-        for row in browse.hosts.rows where row.saved.id != browse.hostID {
-            let state = browse.pinned(row.saved.id).state
-            if deviceStatus(state) != .unpaired { total += Int(state.attention?.needs_you ?? 0) }
+        for host in browse.hosts.rows where browse.pinnedHost == nil || browse.pinnedHost == host.saved.id {
+            let state = browse.pinned(host.saved.id).state
+            guard deviceStatus(state) != .unpaired, let session = browse.hosts.session(host.saved.id) else { continue }
+            if session.supportsQuestions {
+                total += session.questions.cards.count
+                total += state.attention?.needs.filter { $0.kind == .needs_approval }.count ?? 0
+            } else {
+                total += Int(state.attention?.needs_you ?? 0)
+            }
         }
         return total
     }
@@ -458,7 +461,16 @@ final class CompanionModel {
 
     /// Needs-you cards for `id` from the loaded panel.
     func needsYouCards(for id: String) -> [CompanionNeedsYouCard] {
-        (needsYouView?.cards ?? []).filter { $0.companion_id == id || ($0.companion_id.isEmpty && needsYouView?.companion_id == id) }
+        let panel = needsYouView
+        let structured = browse.session?.supportsQuestions == true
+        return (panel?.cards ?? []).filter {
+            $0.visibleToHuman(structured: structured) &&
+                ($0.companion_id == id || ($0.companion_id.isEmpty && panel?.companion_id == id))
+        }
+    }
+
+    func questions(for id: String) -> [UserQuestionCard] {
+        browse.session?.questions.cards.filter { $0.open && $0.companionID == id } ?? []
     }
 
     @ObservationIgnored private var crewIndexRequested: String?
@@ -594,12 +606,19 @@ final class CompanionModel {
     func needsYou(for row: CompanionRow) -> [NeedsYouItem] {
         var threads = Set(crewEntries(for: row).map(\.thread_id))
         if !row.thread_id.isEmpty { threads.insert(row.thread_id) }
-        return needsYou.filter { threads.contains($0.threadID) }
+        return needsYou.filter { threads.contains($0.threadID) && $0.reason == needReason(.needs_approval) }
     }
 
     /// A card's state, status line and counts.
     func cardInfo(for row: CompanionRow) -> CompanionCardInfo {
-        companionCardInfo(row: row, crew: crewEntries(for: row), ownStatus: threadStatus(row.thread_id), needs: needsYou(for: row),
+        var current = row
+        let waiting = needsYou(for: row)
+        if browse.session?.supportsQuestions == true {
+            let cards = needsYouCards(for: row.id)
+            let approvals = max(waiting.count, cards.filter { $0.cardKind == .approval }.count)
+            current.needs_you = questions(for: row.id).count + approvals + cards.filter { $0.cardKind != .approval }.count
+        }
+        return companionCardInfo(row: current, crew: crewEntries(for: row), ownStatus: threadStatus(row.thread_id), needs: waiting,
                           connected: browse.state.networkAvailable && browse.state.host?.phase == "ready", labels: workspaceLabels)
     }
 
@@ -738,4 +757,22 @@ func companionWatchSteps(current: CompanionWatchTarget?, next: CompanionWatchTar
 /// core's focus, so it never needs to take focus back from another screen.
 enum ChatWatchClaim {
     static var watched: String?
+}
+
+extension PairingModel {
+    var companionHumanNeeds: [String: Int]? {
+        guard supportsQuestions else { return nil }
+        var counts: [String: Int] = [:]
+        for card in questions.cards {
+            if let owner = card.companionID { counts[owner, default: 0] += 1 }
+        }
+        if let bytes = store.snapshots["companion_needs_you"],
+           let panel = (try? JSONDecoder().decode(CompanionPanelQuery<CompanionNeedsYouView>.self, from: bytes))?.data {
+            for card in panel.cards where card.visibleToHuman(structured: true) {
+                let owner = card.companion_id.isEmpty ? (panel.companion_id ?? "") : card.companion_id
+                counts[owner, default: 0] += 1
+            }
+        }
+        return counts
+    }
 }

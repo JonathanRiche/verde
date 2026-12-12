@@ -2,6 +2,18 @@ import XCTest
 @testable import VerdeApp
 
 final class CompanionDecisionTests: XCTestCase {
+    func testStructuredInboxSuppressesDuplicatesAndPrivateWaitsButPreservesApprovals() {
+        let decision = CompanionNeedsYouCard(kind: "decision")
+        XCTAssertFalse(decision.visibleToHuman(structured: true))
+        XCTAssertTrue(decision.visibleToHuman(structured: false))
+        for structured in [true, false] {
+            XCTAssertFalse(CompanionNeedsYouCard(kind: "blocked").visibleToHuman(structured: structured))
+            XCTAssertFalse(CompanionNeedsYouCard(kind: "failed").visibleToHuman(structured: structured))
+            XCTAssertTrue(CompanionNeedsYouCard(kind: "approval").visibleToHuman(structured: structured))
+            XCTAssertTrue(CompanionNeedsYouCard(kind: "workspace_request").visibleToHuman(structured: structured))
+        }
+    }
+
     func testDecisionCardTitleAndActions() {
         let withThread = CompanionNeedsYouCard(
             kind: "decision",

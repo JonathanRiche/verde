@@ -678,11 +678,22 @@ struct CompanionMainScreen: View {
     /// Approvals, workspace requests and routine proposals, each with its actions.
     private func needs(_ row: CompanionRow) -> some View {
         let cards = model.needsYouCards(for: row.id)
+        let questions = model.questions(for: row.id)
         let loaded = model.needsYouView?.loaded == true
         let chats = model.needsYou(for: row)
         return List {
-            if cards.isEmpty && (loaded || chats.isEmpty) {
+            if questions.isEmpty && cards.isEmpty && (loaded || chats.isEmpty) {
                 Text(model.needsYouView?.loading == true ? "Loading…" : "Nothing from \(row.name) needs you.").foregroundStyle(VerdeTheme.muted)
+            }
+            if let session = browse.session {
+                ForEach(questions) { card in
+                    QuestionCardView(card: card, session: session, feed: session.questions) {
+                        session.questionContext = QuestionContext(card)
+                        tab = .chat
+                    }
+                    .buttonStyle(.borderless)
+                    .listRowSeparator(.hidden)
+                }
             }
             ForEach(cards, id: \.cardKey) { card in
                 CompanionNeedsYouCardView(card: card, name: row.name, model: model, open: open, report: { error = $0 })
@@ -697,7 +708,10 @@ struct CompanionMainScreen: View {
             }
         }
         .listStyle(.plain).scrollContentBackground(.hidden)
-        .refreshable { _ = await model.perform(.needsYouRefresh, ["id": .string(row.id)]) }
+        .refreshable {
+            browse.session?.questionRevision += 1
+            _ = await model.perform(.needsYouRefresh, ["id": .string(row.id)])
+        }
     }
 
     /// The activity log, newest first, with older pages on demand.

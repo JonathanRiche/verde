@@ -589,11 +589,13 @@ private struct CompanionSummary: View {
     @Binding var expanded: CompanionPanel?
     var openOnDevice: ((HostRoute) -> Void)? = nil
 
+    @Environment(\.openQuestionDetails) private var openQuestionDetails
+
     /// The needs list: every paired device's rows, tagged "workspace · Device", or the main
     /// device's own with one device.
     private func needsRows() -> [SummaryRow] {
         if let across = model.needsAcrossDevices, openOnDevice != nil {
-            return across.map { entry in
+            return across.filter { $0.questions.isEmpty || $0.thread.status == "waiting_approval" }.map { entry in
                 SummaryRow(id: entry.host + "/" + entry.thread.workspace_id + "/" + entry.thread.thread_id, color: VerdeTheme.warning,
                            title: entry.thread.title.isEmpty ? "Untitled chat" : entry.thread.title,
                            detail: chatPlaceLabel(workspace: entry.workspaceLabel, device: entry.deviceLabel) ?? entry.deviceLabel,
@@ -632,8 +634,8 @@ private struct CompanionSummary: View {
                         }
                         Spacer(minLength: 0)
                     }
-                    if expanded == .needs && !needs.isEmpty {
-                        list(needs)
+                    if expanded == .needs && needsText != nil {
+                        list(needs, includeQuestions: true)
                     } else if expanded == .failed && !failed.isEmpty {
                         list(failed.map { item in
                             SummaryRow(id: item.id, color: VerdeTheme.danger, title: item.title,
@@ -681,9 +683,22 @@ private struct CompanionSummary: View {
     }
 
     /// About four rows tall, then scrolls.
-    private func list(_ rows: [SummaryRow]) -> some View {
+    private func list(_ rows: [SummaryRow], includeQuestions: Bool = false) -> some View {
         ScrollView {
             LazyVStack(spacing: 0) {
+                if includeQuestions {
+                    ForEach(model.browse.hosts.rows, id: \.saved.id) { host in
+                        if let session = model.browse.hosts.session(host.saved.id),
+                           model.browse.pinnedHost == nil || model.browse.pinnedHost == host.saved.id {
+                            ForEach(session.questions.cards) { card in
+                                QuestionCardView(card: card, session: session, feed: session.questions, source: host.saved.label) {
+                                    openQuestionDetails(host.saved.id, card)
+                                }
+                                .padding(.vertical, 4)
+                            }
+                        }
+                    }
+                }
                 ForEach(rows) { row in
                     Button {
                         if let host = row.host, let openOnDevice { openOnDevice(HostRoute(host: host, route: row.route)) } else { open(row.route) }
@@ -704,7 +719,7 @@ private struct CompanionSummary: View {
                 }
             }
         }
-        .frame(maxHeight: 180)
+        .frame(maxHeight: includeQuestions ? 300 : 180)
         .scrollBounceBehavior(.basedOnSize)
     }
 }

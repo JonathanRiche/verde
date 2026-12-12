@@ -179,6 +179,8 @@ struct RootView: View {
                     sidebarCollapsed = false
                 }
             }) : nil)
+            .background { QuestionInboxes(hosts: hosts) }
+            .environment(\.openQuestionDetails, openQuestionDetails)
             .environment(\.openNewChat, openNewChatAction)
             .environment(\.companionLauncher, companionLauncher)
             .environment(\.companionEntry, companionEntry)
@@ -262,7 +264,8 @@ struct RootView: View {
                 networkAvailable: pinned.state.networkAvailable,
                 view: compView,
                 workspaces: pinned.state.workspaces?.items ?? [],
-                status: deviceStatus(pinned.state)
+                status: deviceStatus(pinned.state),
+                humanNeeds: session?.companionHumanNeeds
             )
         }
     }
@@ -373,6 +376,19 @@ struct RootView: View {
             navigation.openCompanionTarget(host: hostID, companionID: companionID)
         } else {
             navigation.openCompanion(host: hostID, companionID: companionID)
+        }
+    }
+
+    /// Use the owner from the host's human-facing projection, even on another device.
+    private func openQuestionDetails(hostID: String, card: UserQuestionCard) {
+        guard let session = hosts.session(hostID), !isCompanionHostRevoked(session.row) else { return }
+        session.questionContext = QuestionContext(card)
+        companionSurface.panel = nil
+        if let owner = card.companionID {
+            openCompanionDirect(hostID: hostID, companionID: owner, fromList: true)
+        } else {
+            let target = HostRoute(host: hostID, route: .thread(workspace: card.workspace_id, thread: card.contextThread))
+            if path.last != target { openRoute(target) }
         }
     }
 

@@ -62,6 +62,9 @@ struct UnifiedCompanionHostInput {
     let view: CompanionViewState?
     let workspaces: [Workspace]
     let status: DeviceStatus
+    /// When present, use the visible cards instead of the older aggregate that
+    /// can include private blockers and decisions answered on another surface.
+    var humanNeeds: [String: Int]? = nil
 }
 
 struct OfflineCompanionHost: Identifiable, Equatable {
@@ -232,6 +235,7 @@ func buildUnifiedCompanionRoster(
             let dedupeKey = CompanionIdentity(hostID: canonical, companionID: raw.id)
             guard seen.insert(dedupeKey).inserted else { continue }
             var row = raw
+            if let counts = input.humanNeeds { row.needs_you = counts[row.id] ?? 0 }
             if row.workspace_id.isEmpty, !row.thread_id.isEmpty,
                let ws = input.workspaces.first(where: { $0.threads.contains(where: { $0.thread_id == row.thread_id }) })?.workspace_id {
                 row.workspace_id = ws

@@ -47,6 +47,24 @@ final class ChatListTests: XCTestCase {
         XCTAssertEqual(list.running.map(\.host), ["B"])
     }
 
+    func testStructuredInboxDropsBlockedAndFailedRowsAndKeepsProviderApproval() {
+        let ws = workspace("ws", "Project", path: "/project")
+        var needs = attention(needs: [("ws", "child"), ("ws", "protected")])
+        needs.needs[1].kind = .needs_approval
+        needs.failed = [AttentionChat(workspace_id: "ws", thread_id: "failed", title: "Failed", deep_link: "", state: .failed)]
+        let base = device("A", "One", index: 0, workspaces: [ws], attention: needs)
+        var state = base.state
+        state.row?.view?.capabilities = ["chat.questions.v1"]
+        var slice = DeviceSlice(id: base.id, label: base.label, index: base.index, state: state)
+        slice.questions = [UserQuestionCard(id: "card", thread_id: "protected", workspace_id: "ws", turn_id: "turn",
+                                            title: "Choose", status: "open", questions: [], answers: nil)]
+        let merged = mergeChatList([slice], filter: ChatListFilter(), recentLimit: 10)
+        XCTAssertEqual(merged.needs.map(\.thread.thread_id), ["protected"])
+        XCTAssertEqual(merged.needs.first?.thread.status, "waiting_approval")
+        XCTAssertEqual(merged.needs.first?.questions.first?.id, "card")
+        XCTAssertEqual(workspaceMenuGroups([slice], device: nil).first?.open.first?.needs, 1)
+    }
+
     private func attention(needs: [(String, String)] = [], running: [(String, String)] = [], recent: [(String, String)] = []) -> AttentionView {
         AttentionView(items: [], count: 0, loading: false,
                       needs: needs.map { AttentionNeed(workspace_id: $0.0, thread_id: $0.1, kind: .blocked, title: $0.1, deep_link: "") },

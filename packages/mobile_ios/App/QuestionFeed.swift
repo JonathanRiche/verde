@@ -5,10 +5,12 @@ private struct QuestionResult<T: Decodable>: Decodable { let data: T }
 private struct QuestionList: Decodable { let items: [UserQuestionCard] }
 
 extension PairingModel {
+    var supportsQuestions: Bool { row?.capabilities.contains("chat.questions.v1") == true }
+
     var questionsReady: Bool {
         guard let row else { return false }
         return row.auth_state == "paired" && row.phase == "ready" && row.lifecycle == .foreground
-            && row.capabilities.contains("chat.questions.v1") && row.scopes.contains("chat:read")
+            && supportsQuestions && row.scopes.contains("chat:read")
     }
 
     /// Read only the result keyed by this operation, including when list and answer overlap.
@@ -41,13 +43,14 @@ extension PairingModel {
         return result.items
     }
 
-    func answerQuestion(_ card: UserQuestionCard, answers: [UserQuestionCard.Answer]) async throws -> UserQuestionCard {
+    func answerQuestion(_ card: UserQuestionCard, answers: [UserQuestionCard.Answer],
+                        action: UserQuestionCard.Action?) async throws -> UserQuestionCard {
         let intent = UUID().uuidString
-        let event = EventQuestionAnswer(now_ms: 0, wall_time_ms: 0, intent_id: intent, id: card.id,
+        var event = EventQuestionAnswer(now_ms: 0, wall_time_ms: 0, intent_id: intent, id: card.id,
             answers: answers.map { QuestionResponse(id: $0.id, selected: $0.selected ?? [], other: $0.other, text: $0.text) })
+        event.action = action?.rawValue
         let result: UserQuestionCard = try await questionResult(.question_answer(event), intent: intent)
-        guard result.id == card.id, result.thread_id == card.thread_id, result.workspace_id == card.workspace_id,
-              result.turn_id == card.turn_id, result.status == "resolved" else { throw CoreBridgeError.invalidOutput }
+        guard card.accepts(result, action: action) else { throw CoreBridgeError.invalidOutput }
         return result
     }
 }
@@ -60,7 +63,30 @@ final class QuestionFeed {
     private(set) var failed: Set<String> = []
     @ObservationIgnored private var generation = 0
 
+    // The host owns submission state for every surface. Keep only weak links to its
+    // transcript feeds so answers also retire cards in cached companion chats.
+    private struct Transcript {
+        weak var feed: QuestionFeed?
+    }
+    @ObservationIgnored private var transcripts: [Transcript] = []
+
+    @ObservationIgnored private weak var inbox: QuestionFeed?
+
+    /// The transcript model and its SwiftUI watcher can attach in either order.
+    func bind(to session: PairingModel?) {
+        guard let hostFeed = session?.questions else { reset(); return }
+        guard self !== hostFeed, inbox !== hostFeed else { return }
+        reset()
+        inbox = hostFeed
+        hostFeed.transcripts.removeAll { $0.feed == nil }
+        hostFeed.transcripts.append(Transcript(feed: self))
+    }
+
     func reset() {
+        inbox?.transcripts.removeAll { $0.feed == nil || $0.feed === self }
+        inbox = nil
+        for transcript in transcripts { transcript.feed?.reset() }
+        transcripts.removeAll()
         generation += 1
         cards = []
         sending = []
@@ -68,18 +94,28 @@ final class QuestionFeed {
     }
 
     func watch(_ session: PairingModel, workspace: String? = nil, thread: String? = nil) async {
-        while !Task.isCancelled && session.questionsReady {
+        guard !Task.isCancelled else { return }
+        bind(to: session)
+        while !Task.isCancelled && session.questionsReady && (self === session.questions || inbox === session.questions) {
             let before = generation
+            let revision = session.questionRevision
             if let list = try? await session.listQuestions(thread: thread),
-               !Task.isCancelled, session.questionsReady, before == generation {
+               !Task.isCancelled, session.questionsReady, before == generation, revision == session.questionRevision {
                 let next = list.filter { card in
-                    if let thread { return card.thread_id == thread && card.workspace_id == workspace }
+                    if let thread {
+                        return (card.open || card.status == "resolved") && card.contextThread == thread && card.workspace_id == workspace
+                    }
                     return card.open
                 }
-                if cards != next {
-                    cards = next
-                    failed.formIntersection(next.filter(\.open).map(\.id))
+                if thread == nil {
+                    let active = Set(next.map(\.id))
+                    let retired = Set(cards.map(\.id)).subtracting(active)
+                    if !retired.isEmpty {
+                        for transcript in transcripts { transcript.feed?.retire(retired) }
+                    }
+                    failed.formIntersection(active)
                 }
+                if cards != next { cards = next }
                 if let action = session.questionAction, action.thread == thread, action.workspace == workspace {
                     session.questionAction = nil
                     if let card = next.first(where: { $0.id == action.cardID }), let answer = action.answer(for: card) {
@@ -89,23 +125,41 @@ final class QuestionFeed {
             }
             // The core exposes a snapshot, not a subscription. Push and local answers also
             // invalidate this task immediately. SwiftUI cancels it when the surface disappears.
-            do { try await Task.sleep(for: .seconds(thread == nil ? 20 : 8)) } catch { return }
+            do { try await Task.sleep(for: .seconds(thread == nil && cards.isEmpty ? 20 : 8)) } catch { return }
         }
     }
 
-    func submit(_ card: UserQuestionCard, answers: [UserQuestionCard.Answer], session: PairingModel) {
+    func submit(_ card: UserQuestionCard, answers: [UserQuestionCard.Answer] = [],
+                action: UserQuestionCard.Action? = nil, session: PairingModel) {
+        let inbox = session.questions
         guard session.questionsReady, session.row?.scopes.contains("chat:write") == true,
-              card.open, cards.contains(card), sending.insert(card.id).inserted else { return }
-        failed.remove(card.id)
+              (self === inbox || self.inbox === inbox), card.open, cards.contains(card),
+              action.map({ card.supportedActions.contains($0) && answers.isEmpty }) ?? !answers.isEmpty,
+              inbox.sending.insert(card.id).inserted else { return }
+        inbox.failed.remove(card.id)
         Task {
-            let result = try? await session.answerQuestion(card, answers: answers)
-            guard sending.remove(card.id) != nil else { return }
-            generation += 1
+            let result = try? await session.answerQuestion(card, answers: answers, action: action)
+            guard inbox.sending.remove(card.id) != nil else { return }
             if let result {
-                if self === session.questions { cards.removeAll { $0.id == card.id } }
-                else if let index = cards.firstIndex(of: card) { cards[index] = result }
-            } else { failed.insert(card.id) }
+                inbox.finish(result, history: false)
+                for transcript in inbox.transcripts { transcript.feed?.finish(result, history: true) }
+            } else { inbox.failed.insert(card.id) }
+            // A failed or timed-out operation only refreshes the authoritative lists.
             session.questionRevision += 1
         }
+    }
+
+    /// A fresh inbox can retire a moved or unlinked request even while its
+    /// transcript is cached. Keep resolved history and invalidate older reads.
+    private func retire(_ ids: Set<String>) {
+        generation += 1
+        cards.removeAll { $0.open && ids.contains($0.id) }
+    }
+
+    private func finish(_ result: UserQuestionCard, history: Bool) {
+        generation += 1
+        guard let index = cards.firstIndex(where: { $0.id == result.id }) else { return }
+        if history && result.status == "resolved" { cards[index] = result }
+        else { cards.remove(at: index) }
     }
 }
