@@ -9,6 +9,9 @@ const platform_runtime = @import("platform_runtime");
 const process_env = @import("../platform/env.zig");
 const provider_types = @import("types.zig");
 const runtime_log = @import("../runtime/log.zig");
+// runtime_log is a no-op in the daemon; lifecycle lines that explain a
+// stuck thread must reach the daemon's stderr log.
+const lifecycle_log = std.log.scoped(.codex);
 
 const OVERLOAD_ERROR_CODE = -32001;
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -1116,7 +1119,7 @@ pub const Client = struct {
             return err;
         };
 
-        runtime_log.trace("codex.spawnWebSocketServer started pid={d}", .{child.processId() orelse 0});
+        lifecycle_log.info("owned app-server started pid={d}", .{child.processId() orelse 0});
         shared_server_state.child = child;
         shared_server_state.owns_child = true;
         shared_server_state.generation +%= 1;
@@ -1417,7 +1420,7 @@ pub const Client = struct {
             // readable error tells the user what to close.
             error.CodexThreadActiveWriter => blk: {
                 if (codex_orphans.reapOrphans(self.allocator) == 0) return err;
-                runtime_log.diagnostic("codex thread/resume retry after reaping an orphaned app-server", .{});
+                lifecycle_log.info("thread/resume retry after reaping an orphaned app-server", .{});
                 break :blk try self.callThreadResumeAlloc(thread_id, service_tier, wait);
             },
             else => return err,
@@ -2276,7 +2279,7 @@ var orphan_reap_once = std.atomic.Value(bool).init(false);
 fn reapOrphanedServersOnce(allocator: std.mem.Allocator) void {
     if (orphan_reap_once.swap(true, .acq_rel)) return;
     const reaped = codex_orphans.reapOrphans(allocator);
-    if (reaped > 0) runtime_log.diagnostic("codex reaped {d} orphaned app-server(s) before launch", .{reaped});
+    if (reaped > 0) lifecycle_log.info("reaped {d} orphaned app-server(s) before launch", .{reaped});
 }
 
 pub fn shutdownOwnedServer() void {
@@ -2470,7 +2473,7 @@ fn stopOwnedServerLocked() void {
     shared_server_state.generation +%= 1;
     if (shared_server_state.child) |*child| {
         if (shared_server_state.owns_child) {
-            runtime_log.diagnostic("codex.stopOwnedServer stopping pid={d}", .{child.processId() orelse 0});
+            lifecycle_log.info("stopping owned app-server pid={d}", .{child.processId() orelse 0});
             var threaded = std.Io.Threaded.init_single_threaded;
             child.kill(threaded.io());
         }

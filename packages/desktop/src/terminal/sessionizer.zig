@@ -13532,11 +13532,21 @@ fn resolveReportTurnId(daemon: *Daemon, svc: *StoreService, arena: std.mem.Alloc
     {
         lockDaemon(daemon);
         defer daemon.mutex.unlock();
-        if (daemon.findChatTurn(task) != null) return task;
-        if (try daemon.findAutoResumedSuccessorLocked(arena, task)) |turn| return try arena.dupe(u8, turn.turn_id);
+        // A finished original or successor falls through to the chat's
+        // running turn below; only a running match is used as-is.
+        if (daemon.findChatTurn(task)) |turn| {
+            if (turn.status == .running) return task;
+        } else if (try daemon.findAutoResumedSuccessorLocked(arena, task)) |turn| {
+            if (turn.status == .running) return try arena.dupe(u8, turn.turn_id);
+        }
     }
     const Owner = struct { workspace_id: []const u8, thread_id: []const u8 };
     const owner: Owner = blk: {
+        {
+            lockDaemon(daemon);
+            defer daemon.mutex.unlock();
+            if (daemon.findChatTurn(task)) |turn| break :blk .{ .workspace_id = try arena.dupe(u8, turn.workspace_id), .thread_id = try arena.dupe(u8, turn.local_thread_id) };
+        }
         lockStoreService(svc);
         defer svc.mutex.unlock();
         const row = (svc.store.conn.row("select workspace_id, local_thread_id from chat_turns where turn_id = ?1", .{task}) catch null) orelse return task;
@@ -37103,6 +37113,18 @@ test "report tools accept a turn id from before a Verde restart" {
         const resumed = daemon.findChatTurn("auto-resume:pre-restart").?;
         try std.testing.expectEqualStrings("need a decision", resumed.blocked_reason.?);
     }
+
+    // Once the successor finishes, a newer running turn on that chat takes
+    // the report instead of answering InvalidState.
+    {
+        lockDaemon(&daemon);
+        defer daemon.mutex.unlock();
+        daemon.findChatTurn("auto-resume:pre-restart").?.status = .completed;
+    }
+    _ = try appendTestChatTurn(&daemon, allocator, "next-turn", "ws-a", "/tmp", "A", "more", .running, 12);
+    const after_finish = try testPrRpc(&daemon, arena, "chat.tasks.milestone", .{ .task_id = "pre-restart", .summary = "phase two done" });
+    try std.testing.expectEqualStrings("", testPrErrorCode(after_finish));
+    try std.testing.expectEqualStrings("ws-a", after_finish.object.get("result").?.object.get("workspace_id").?.string);
 
     try std.testing.expectError(error.ResourceNotFound, testPrRpc(&daemon, arena, "chat.tasks.milestone", .{ .task_id = "never-existed", .summary = "x" }));
 }

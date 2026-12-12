@@ -7,7 +7,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const runtime_log = @import("../runtime/log.zig");
+// The daemon never initializes runtime_log, so reaps go through std.log.
+const log = std.log.scoped(.codex_orphans);
 
 /// Environment marker naming the Verde process that spawned an app-server,
 /// as `<pid>:<starttime>` so a recycled pid never looks like the owner.
@@ -17,6 +18,7 @@ const OWNER_CAPACITY = 48;
 const TERM_GRACE_MS: u64 = 3_000;
 const KILL_GRACE_MS: u64 = 1_000;
 const POLL_MS: u64 = 50;
+const MAX_PROC_FILE_BYTES = 256 * 1024;
 
 pub const Identity = struct {
     pid: u32,
@@ -113,34 +115,38 @@ fn candidateIsOrphan(allocator: std.mem.Allocator, pid: u32, self_identity: ?Ide
     var path_buf: [64]u8 = undefined;
     const cmdline = readProcFileAlloc(allocator, std.fmt.bufPrint(&path_buf, "/proc/{d}/cmdline", .{pid}) catch return false) orelse return false;
     defer allocator.free(cmdline);
-    var args_storage: [8][]const u8 = undefined;
-    var count: usize = 0;
-    var parts = std.mem.splitScalar(u8, std.mem.trimEnd(u8, cmdline, "\x00"), 0);
-    _ = parts.next() orelse return false; // argv[0]
-    while (parts.next()) |part| {
-        if (count == args_storage.len) return false;
-        args_storage[count] = part;
-        count += 1;
-    }
     // Cheap prefilter before reading the environment.
-    if (count < 3 or !std.mem.eql(u8, args_storage[0], "app-server")) return false;
+    var args_storage: [8][]const u8 = undefined;
+    _ = parseCandidate(cmdline, "", null, &args_storage) orelse return false;
 
     const environ = readProcFileAlloc(allocator, std.fmt.bufPrint(&path_buf, "/proc/{d}/environ", .{pid}) catch return false) orelse return false;
     defer allocator.free(environ);
+    const candidate = parseCandidate(cmdline, environ, processSessionId(pid), &args_storage) orelse return false;
+    const verdict = classify(candidate, self_identity, self_session, ownerAlive, sessionLeaderAlive);
+    if (verdict == .reap) {
+        log.info("orphaned codex app-server found pid={d} marked={}", .{ pid, candidate.owner != null });
+    }
+    return verdict == .reap;
+}
+
+/// Builds a candidate from raw NUL-separated `/proc/<pid>/cmdline` and
+/// `environ` bytes; null when it is not an `app-server` invocation at all.
+pub fn parseCandidate(cmdline: []const u8, environ: []const u8, session_id: ?u32, args_storage: *[8][]const u8) ?Candidate {
+    var count: usize = 0;
+    var parts = std.mem.splitScalar(u8, std.mem.trimEnd(u8, cmdline, "\x00"), 0);
+    _ = parts.next() orelse return null; // argv[0]
+    while (parts.next()) |part| {
+        if (count == args_storage.len) return null;
+        args_storage[count] = part;
+        count += 1;
+    }
+    if (count < 3 or !std.mem.eql(u8, args_storage[0], "app-server")) return null;
     var owner: ?Identity = null;
     var vars = std.mem.splitScalar(u8, environ, 0);
     while (vars.next()) |entry| {
         if (std.mem.startsWith(u8, entry, OWNER_ENV ++ "=")) owner = parseOwner(entry[OWNER_ENV.len + 1 ..]);
     }
-    const verdict = classify(.{
-        .args = args_storage[0..count],
-        .owner = owner,
-        .session_id = processSessionId(pid),
-    }, self_identity, self_session, ownerAlive, sessionLeaderAlive);
-    if (verdict == .reap) {
-        runtime_log.diagnostic("codex orphaned app-server found pid={d} marked={}", .{ pid, owner != null });
-    }
-    return verdict == .reap;
+    return .{ .args = args_storage[0..count], .owner = owner, .session_id = session_id };
 }
 
 fn ownerAlive(owner: Identity) bool {
@@ -156,7 +162,7 @@ fn sessionLeaderAlive(sid: u32) bool {
 
 fn terminateAndWait(pid: u32) void {
     const native: std.posix.pid_t = @intCast(pid);
-    runtime_log.diagnostic("codex reaping orphaned app-server pid={d}", .{pid});
+    log.info("reaping orphaned codex app-server pid={d}", .{pid});
     // Verde spawns the server as its own process-group leader; signal the
     // group so `codex-code-mode-host` and friends go with it.
     std.posix.kill(-native, .TERM) catch std.posix.kill(native, .TERM) catch return;
@@ -231,10 +237,34 @@ fn readProcFile(path: []const u8, buffer: []u8) ?[]const u8 {
     return buffer[0..len];
 }
 
+/// procfs reports size 0, so size-driven whole-file reads return nothing;
+/// read in a loop until EOF instead.
 fn readProcFileAlloc(allocator: std.mem.Allocator, path: []const u8) ?[]u8 {
     var threaded = std.Io.Threaded.init_single_threaded;
     const io = threaded.io();
-    return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(256 * 1024)) catch null;
+    const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return null;
+    defer file.close(io);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var chunk: [4096]u8 = undefined;
+    while (out.items.len < MAX_PROC_FILE_BYTES) {
+        const len = file.readStreaming(io, &.{&chunk}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => {
+                out.deinit(allocator);
+                return null;
+            },
+        };
+        if (len == 0) break;
+        out.appendSlice(allocator, chunk[0..len]) catch {
+            out.deinit(allocator);
+            return null;
+        };
+    }
+    return out.toOwnedSlice(allocator) catch {
+        out.deinit(allocator);
+        return null;
+    };
 }
 
 fn testAlwaysAlive(_: Identity) bool {
@@ -284,6 +314,31 @@ test "proc stat parsing tolerates spaces and parentheses in the command name" {
     try std.testing.expectEqual(@as(u64, 987654), parsed.start_time);
     try std.testing.expectEqual(@as(?Identity, .{ .pid = 12, .start_time = 34 }), parseOwner("12:34"));
     try std.testing.expect(parseOwner("garbage") == null);
+}
+
+test "proc files with a zero reported size are read in full" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const cmdline = readProcFileAlloc(allocator, "/proc/self/cmdline").?;
+    defer allocator.free(cmdline);
+    try std.testing.expect(cmdline.len > 0);
+    const environ = readProcFileAlloc(allocator, "/proc/self/environ").?;
+    defer allocator.free(environ);
+    try std.testing.expect(environ.len > 0 or std.c.environ[0] == null);
+}
+
+test "proc bytes parse into an app-server candidate with its owner marker" {
+    var storage: [8][]const u8 = undefined;
+    const cmdline = "/home/u/.local/bin/codex\x00app-server\x00--listen\x00ws://127.0.0.1:47403\x00";
+    const environ = "PATH=/usr/bin\x00" ++ OWNER_ENV ++ "=6:71191760\x00HOME=/home/u\x00";
+    const marked = parseCandidate(cmdline, environ, 6, &storage).?;
+    try std.testing.expectEqual(@as(usize, 3), marked.args.len);
+    try std.testing.expectEqualStrings("ws://127.0.0.1:47403", marked.args[2]);
+    try std.testing.expectEqual(@as(?Identity, .{ .pid = 6, .start_time = 71191760 }), marked.owner);
+    const unmarked = parseCandidate(cmdline, "PATH=/usr/bin\x00", 6, &storage).?;
+    try std.testing.expect(unmarked.owner == null);
+    try std.testing.expect(parseCandidate("/usr/bin/codex\x00resume\x00", "", 6, &storage) == null);
+    try std.testing.expect(parseCandidate("", "", 6, &storage) == null);
 }
 
 test "this process is its own live owner" {
