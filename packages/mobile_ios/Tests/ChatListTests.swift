@@ -85,6 +85,24 @@ final class ChatListTests: XCTestCase {
         return [lightning, sls]
     }
 
+    func testReviewBeyondRecentLimitReturnsFromCatalogOnlyOnItsOwnHost() {
+        let catalog = workspace("ws", "Verde", path: "/verde", threads: [
+            thread("ws", "old", "Outside recent", at: 50),
+            thread("ws", "new", "Latest", at: 90)])
+        var live = attention(recent: [("ws", "new")])
+        live.unread_chats = [AttentionChat(workspace_id: "ws", thread_id: "old", title: "Outside recent",
+                                          deep_link: "", state: .unread, last_activity_at_ms: 50)]
+        let one = device("one", "Laptop", index: 0, workspaces: [catalog], attention: live)
+        let two = device("two", "Studio", index: 1, workspaces: [catalog], attention: attention())
+        var review = ChatReview()
+        review.observe(reviewUpdates(one))
+        let list = mergeChatList([one, two], filter: ChatListFilter(), recentLimit: .max, review: review)
+        XCTAssertEqual(list.recent.map(\.thread.thread_id), ["new", "old"])
+        XCTAssertEqual(list.recent.map(\.host), ["one", "one"])
+        let other = mergeChatList([one, two], filter: ChatListFilter(device: "two"), recentLimit: .max, review: review)
+        XCTAssertTrue(other.recent.isEmpty)
+    }
+
     func testAllDevicesMergesEachDevicesOwnRowsWithTheirIdentity() {
         let merged = mergeChatList(twoDevices, filter: ChatListFilter(), recentLimit: 10)
         XCTAssertEqual(merged.needs.map(\.id), [ChatListID(host: "lightning", workspace: "lw", thread: "c2")])

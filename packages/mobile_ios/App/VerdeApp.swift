@@ -181,6 +181,7 @@ struct RootView: View {
                 }
             }) : nil)
             .background { QuestionInboxes(hosts: hosts) }
+            .background { ChatReviewObserver(browse: browse) }
             .environment(\.openQuestionDetails, openQuestionDetails)
             .environment(\.openNewChat, openNewChatAction)
             .environment(\.companionLauncher, companionLauncher)

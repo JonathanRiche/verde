@@ -168,7 +168,7 @@ func deviceColor(_ index: Int) -> Color {
 
 // MARK: - Merged rows
 
-struct ChatListID: Hashable {
+struct ChatListID: Hashable, Codable {
     let host: String
     let workspace: String
     let thread: String
@@ -231,7 +231,8 @@ func attentionStates(_ attention: AttentionView?, workspace: String) -> [String:
 /// Merges each visible device's own sections. Needs you, Running and Recent merge by recency,
 /// ties keeping catalog (device) order; Recent is capped on the merged list only. A device's rows
 /// come only from its own slice, so a late or slow response can never touch another device's rows.
-func mergeChatList(_ slices: [DeviceSlice], filter: ChatListFilter, recentLimit: Int, query: String = "") -> MergedChatList {
+func mergeChatList(_ slices: [DeviceSlice], filter: ChatListFilter, recentLimit: Int, query: String = "",
+                   review: ChatReview = ChatReview()) -> MergedChatList {
     var out = MergedChatList()
     for slice in slices {
         if let device = filter.device, device != slice.id { continue }
@@ -302,6 +303,17 @@ func mergeChatList(_ slices: [DeviceSlice], filter: ChatListFilter, recentLimit:
                 for thread in sections.needs where !asking.contains(thread.thread_id) { bucket(thread) }
                 out.running += sections.running.filter { !asking.contains($0.thread_id) }.map { entry($0, running: true) }
                 out.recent += sections.recent.filter { !asking.contains($0.thread_id) }.map { entry($0) }
+                // The core's Recent projection is capped. A pending review may outlive it.
+                let pending = Set(review.pending.keys.filter { $0.host == slice.id })
+                if !pending.isEmpty {
+                    let visible = Set((out.running + out.needs + out.recent).map(\.id))
+                    for workspace in all where workspace.open {
+                        for thread in workspace.threads where !thread.archived && listed(thread) && !slice.hidden.contains(thread.thread_id) {
+                            let id = ChatListID(host: slice.id, workspace: workspace.workspace_id, thread: thread.thread_id)
+                            if pending.contains(id), !visible.contains(id) { out.recent.append(entry(thread)) }
+                        }
+                    }
+                }
             } else {
                 // A cached projection has no attention set: the catalog's own chat states (C11).
                 for thread in all.filter(\.open).flatMap(\.threads)
@@ -461,6 +473,11 @@ struct ChatListView: View {
     @Environment(\.companionLauncher) private var launcher
     @State private var devicePurpose: DevicePurpose?
     @State private var showArchived = false
+    @State private var showDone = false
+    @State private var showReviews = false
+    @State private var undoReview: ChatListID?
+    @State private var undoRevision: Int64 = 0
+    @AppStorage(ChatReview.key) private var reviewData = Data()
     @FocusState private var searchFocused: Bool
 
     private var slices: [DeviceSlice] { deviceSlices(browse) }
@@ -471,7 +488,8 @@ struct ChatListView: View {
         let current = effectiveChatListFilter(filter, paired: paired)
         let multi = paired.count > 1
         let visible = slices.filter { paired.contains($0.id) && (current.device == nil || current.device == $0.id) }
-        let merged = mergeChatList(slices, filter: current, recentLimit: adaptive.tier.wide ? 12 : 10, query: searching ? query : "")
+        let review = ChatReview.read(reviewData)
+        let merged = mergeChatList(slices, filter: current, recentLimit: .max, query: searching ? query : "", review: review)
         VStack(spacing: 0) {
             header(slices: slices, paired: paired, current: current, multi: multi)
             statusLines(visible)
@@ -481,7 +499,7 @@ struct ChatListView: View {
             }
             TimelineView(.periodic(from: .now, by: relativeTimeRefresh)) { context in
                 let now = Int64(context.date.timeIntervalSince1970 * 1000)
-                list(merged, visible: visible, current: current, multi: multi, now: now, paired: paired)
+                list(merged, review: review, visible: visible, current: current, multi: multi, now: now, paired: paired)
             }
             newChatBar(current: current, slices: slices, paired: paired, multi: multi)
         }
@@ -494,7 +512,12 @@ struct ChatListView: View {
             }
             Button("Cancel", role: .cancel) {}
         }
-        .onChange(of: current.workspace) { _, _ in showArchived = false }
+        .onChange(of: current) { _, _ in
+            showArchived = false
+            showDone = false
+            showReviews = false
+            undoReview = nil
+        }
     }
 
     // MARK: Header
@@ -811,7 +834,7 @@ struct ChatListView: View {
 
     // MARK: List
 
-    private func list(_ merged: MergedChatList, visible: [DeviceSlice], current: ChatListFilter, multi: Bool, now: Int64,
+    private func list(_ merged: MergedChatList, review: ChatReview, visible: [DeviceSlice], current: ChatListFilter, multi: Bool, now: Int64,
                       paired: [String]) -> some View {
         let showDevice = multi && current.device == nil
         let showWorkspace = current.workspace == nil
@@ -844,7 +867,7 @@ struct ChatListView: View {
                 }
             }
             if !merged.running.isEmpty || (!merged.terminals.isEmpty && current.workspace == nil) {
-                TitledSection("Running") {
+                TitledSection("Active") {
                     ForEach(merged.running) { row($0, showWorkspace: showWorkspace, showDevice: showDevice, now: now) }
                     if current.workspace == nil {
                         ForEach(merged.terminals) { terminalRow($0, showWorkspace: showWorkspace, showDevice: showDevice) }
@@ -852,9 +875,7 @@ struct ChatListView: View {
                 }
             }
             if !merged.recent.isEmpty {
-                TitledSection(current.workspace == nil ? "Recent" : "Chats") {
-                    ForEach(merged.recent) { row($0, showWorkspace: showWorkspace, showDevice: showDevice, now: now) }
-                }
+                finishedSections(merged.recent, review: review, showWorkspace: showWorkspace, showDevice: showDevice, now: now)
             }
             ForEach(placeholders, id: \.id) { slice in
                 Section {
@@ -897,9 +918,125 @@ struct ChatListView: View {
         .refreshable { await refresh(visible) }
     }
 
+    @ViewBuilder private func finishedSections(_ entries: [ChatListEntry], review: ChatReview,
+                                                showWorkspace: Bool, showDevice: Bool, now: Int64) -> some View {
+        let failed = entries.filter { coreChatState($0.thread.state) == .failed }
+        let settled = entries.filter { coreChatState($0.thread.state) != .failed }
+        let pending = settled.filter { review.pending[$0.id] != nil }.sorted { review.precedes($0.id, $1.id) }
+        let preview = pending.first { $0.id == review.preferred } ?? pending.first
+        if !failed.isEmpty {
+            TitledSection("Failed") {
+                ForEach(failed) { row($0, showWorkspace: showWorkspace, showDevice: showDevice, now: now) }
+            }
+        }
+        if searching {
+            if !settled.isEmpty {
+                TitledSection("Chats") {
+                    ForEach(settled) { row($0, showWorkspace: showWorkspace, showDevice: showDevice, now: now) }
+                }
+            }
+        } else if !settled.isEmpty {
+            Section {
+                if let preview, let revision = review.pending[preview.id] {
+                    HStack(spacing: 4) {
+                        row(preview, showWorkspace: showWorkspace, showDevice: showDevice, now: now)
+                        Button {
+                            var latest = ChatReview.read(reviewData)
+                            latest.finish(preview.id, revision: revision)
+                            reviewData = latest.data
+                            undoReview = preview.id
+                            undoRevision = revision
+                        } label: {
+                            Image(systemName: "checkmark").frame(width: 44, height: 44).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless)
+                        .hoverEffect()
+                        .accessibilityLabel("Mark \(preview.thread.title) reviewed")
+                        .accessibilityIdentifier("review-check")
+                    }
+                    .listRowBackground(VerdeTheme.accent.opacity(0.09))
+                }
+                doneHeader(pending.count)
+                if showDone {
+                    ForEach(settled.filter { $0.id != preview?.id }) {
+                        row($0, showWorkspace: showWorkspace, showDevice: showDevice, now: now)
+                    }
+                }
+            }
+            .accessibleSheet(isPresented: $showReviews) {
+                NavigationStack {
+                    List(pending) { item in
+                        ChatListRow(entry: item, now: now, showWorkspace: showWorkspace, showDevice: showDevice,
+                                    selected: item.id == preview?.id) {
+                            var latest = ChatReview.read(reviewData)
+                            latest.prefer(item.id)
+                            reviewData = latest.data
+                            showReviews = false
+                            actions.open(item.route)
+                        }
+                    }
+                    .navigationTitle("To review")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Close") { showReviews = false }.keyboardShortcut(.cancelAction)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func doneHeader(_ count: Int) -> some View {
+        HStack(spacing: 6) {
+            Button { showDone.toggle() } label: {
+                HStack {
+                    Image(systemName: showDone ? "chevron.down" : "chevron.right").font(.caption)
+                    Text("Done")
+                }
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+            }
+            .foregroundStyle(VerdeTheme.muted)
+            .accessibilityValue(showDone ? "expanded" : "collapsed")
+            if let id = undoReview {
+                Button("Undo") {
+                    var latest = ChatReview.read(reviewData)
+                    latest.undo(id, revision: undoRevision)
+                    reviewData = latest.data
+                    undoReview = nil
+                }
+                .frame(minWidth: 44, minHeight: 44)
+                .task(id: id) {
+                    try? await Task.sleep(for: .seconds(5))
+                    if !Task.isCancelled { undoReview = nil }
+                }
+            }
+            if count > 0 {
+                Button { showReviews = true } label: {
+                    Text("\(count) to review").font(VerdeTheme.ui(13, bold: true))
+                        .padding(.horizontal, 10).frame(minHeight: 32)
+                        .background(VerdeTheme.accent.opacity(0.14), in: Capsule())
+                        .frame(minHeight: 44).contentShape(Rectangle())
+                }
+                .accessibilityHint("Shows pending reviews on this device.")
+                .accessibilityIdentifier("review-count")
+            }
+        }
+        .buttonStyle(.borderless)
+        .tint(VerdeTheme.accent)
+        .listRowBackground(Color.clear)
+    }
+
     private func row(_ entry: ChatListEntry, showWorkspace: Bool, showDevice: Bool, now: Int64) -> some View {
         ChatListRow(entry: entry, now: now, showWorkspace: showWorkspace, showDevice: showDevice,
-                    selected: adaptive.tier.docked && selected == entry.route) { actions.open(entry.route) }
+                    selected: adaptive.tier.docked && selected == entry.route) {
+            var latest = ChatReview.read(reviewData)
+            if latest.pending[entry.id] != nil {
+                latest.prefer(entry.id)
+                reviewData = latest.data
+            }
+            actions.open(entry.route)
+        }
     }
 
     private func terminalRow(_ terminal: ChatListTerminal, showWorkspace: Bool, showDevice: Bool) -> some View {
