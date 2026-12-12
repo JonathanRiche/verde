@@ -30,6 +30,7 @@ internal data class UnifiedCompanionEntry(
     val needsYou: Int,
     val workspaces: List<Workspace> = emptyList(),
     val status: DeviceStatus = DeviceStatus.Online,
+    val questions: List<ChatQuestionCard>? = null,
 ) {
     val identity: CompanionIdentity get() = CompanionIdentity(hostId, entry.id)
     val key: String get() = "$hostId:${entry.id}"
@@ -110,6 +111,7 @@ internal fun buildUnifiedCompanionRoster(
     state: DevicesState,
     activeHostId: String?,
     activeHostCompanion: CompanionUiState? = null,
+    activeNeeds: dev.verdeai.core.CompanionNeedsYouView? = null,
 ): UnifiedCompanionRoster {
     val revoked = LinkedHashSet<String>()
     val candidates = mutableListOf<DeviceProjection>()
@@ -182,6 +184,10 @@ internal fun buildUnifiedCompanionRoster(
             if (!seenIds.add(canonical to raw.id)) continue
             val normalized = raw.copy(workspace_id = companionWorkspaceId(raw, workspaces))
             val isActiveOnHost = normalized.id == view.active_id
+            val questions = if (device.view.supportsQuestions()) companionQuestions(device.questions, normalized) else null
+            val cards = activeNeeds.takeIf { device.hostId == activeHostId && activeHostCompanion?.hostId == device.hostId }
+            val count = if (questions != null) questions.size + companionNeeds(cards, normalized.id, true).size
+                else normalized.needs_you.toInt().coerceAtLeast(0)
             entries.add(
                 UnifiedCompanionEntry(
                     hostId = device.hostId,
@@ -190,7 +196,8 @@ internal fun buildUnifiedCompanionRoster(
                     entry = normalized,
                     available = online,
                     activeOnHost = isActiveOnHost,
-                    needsYou = normalized.needs_you.toInt().coerceAtLeast(0),
+                    needsYou = count,
+                    questions = questions,
                     workspaces = workspaces,
                     status = status,
                 ),

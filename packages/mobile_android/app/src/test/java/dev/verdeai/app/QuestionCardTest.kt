@@ -39,6 +39,23 @@ class QuestionLogicTest {
         assertEquals(QuestionResponse("platform", listOf("ios"), "Desktop"), draft.answer(multi))
     }
 
+    @Test fun companionCardsKeepApprovalsAndRemovePrivateDuplicateOrStaleRequests() {
+        val owner = CompanionEntry("juniper", "Juniper", thread_id = "owner")
+        val card = sample.copy(companion_id = "juniper", thread_id = "child", companion_thread_id = "owner", context_message_id = "context")
+        val cards = listOf(card, card.copy(companion_id = "other"), card.copy(status = "delegated"), card.copy(companion_thread_id = "old"))
+        assertEquals(listOf(card), companionQuestions(cards, owner))
+        assertFalse(card.belongsTo("w", "child"))
+        assertTrue(card.belongsTo("w", "owner"))
+        assertEquals("row", questionAnchor(card, listOf(ChatRow("row", "assistant", body = "Context", message_id = "context"))))
+        val legacy = CompanionNeedsYouView(loaded = true, cards = listOf("approval", "decision", "blocked").map {
+            CompanionNeedsYouCard(it, it, owner.id)
+        })
+        assertEquals(listOf("approval"), companionNeeds(legacy, owner.id, true).map { it.kind })
+        assertEquals(listOf("approval", "decision"), companionNeeds(legacy, owner.id, false).map { it.kind })
+        assertFalse(ChildStatus.Blocked.needsYou)
+        assertTrue(ChildStatus.WaitingApproval.needsYou)
+    }
+
     @Test fun historyAnchorsToItsTurnEvenWhenLaterChatsExist() {
         val rows = listOf(ChatRow("intro", "user", body = "Prompt", message_id = "turn:u:user"),
             ChatRow("call", "system", body = "", message_id = "turn:u:msg:1", tool = ChatTool("1", "tool", "done", title = "ask_user")),
@@ -77,6 +94,22 @@ class QuestionLogicTest {
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class QuestionCardTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun actionsUseTheHostAllowlistAndNeverSubmitDraftText() {
+        val card = sample.copy(actions = listOf("delegate", "dismiss", "unknown"), companion_name = "Juniper")
+        val actions = mutableListOf<QuestionAction>()
+        compose.setContent {
+            VerdeTheme {
+                QuestionCard(card, emptyMap(), false, false, { _, _ -> }, onAction = { actions.add(it) }) { fail() }
+            }
+        }
+        compose.onNodeWithText("Snooze").assertDoesNotExist()
+        compose.onNodeWithText("unknown").assertDoesNotExist()
+        compose.onNodeWithText("Submit").assertIsNotEnabled()
+        compose.onNodeWithText("Let Juniper decide").performClick()
+        compose.onNodeWithText("Dismiss").performClick()
+        assertEquals(listOf(QuestionAction.Delegate, QuestionAction.Dismiss), actions)
+    }
 
     @Test fun readOnlyDeviceCannotSubmit() {
         compose.setContent {

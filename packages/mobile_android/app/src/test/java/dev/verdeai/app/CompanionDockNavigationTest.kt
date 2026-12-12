@@ -86,6 +86,7 @@ class CompanionDockNavigationTest {
         requireFocusBeforeThread: Boolean = false,
         companionsByHost: Map<String, List<CompanionEntry>>? = null,
         catalogByHost: Map<String, Triple<String, String, String>> = emptyMap(),
+        question: ChatQuestionCard? = null,
     ) {
         val store = Store()
         store.values[HostsModel.CATALOG_KEY] = CoreJson.encodeToString(HostCatalog(savedHosts, activeHost))
@@ -107,6 +108,7 @@ class CompanionDockNavigationTest {
                             activeCompanionId = initial.firstOrNull { it.id == activeCompanionId }?.id ?: initial.firstOrNull()?.id.orEmpty(),
                             requireFocusBeforeThread = requireFocusBeforeThread,
                             initialCompanions = initial,
+                            question = question,
                             defaultProvider = cat?.first ?: "codex",
                             defaultModel = cat?.second ?: "gpt-5",
                             defaultModelLabel = cat?.third ?: "GPT-5",
@@ -149,6 +151,37 @@ class CompanionDockNavigationTest {
     private fun backPress() {
         compose.runOnUiThread { back.onBackPressed() }
         compose.waitForIdle()
+    }
+
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Config(sdk = [35], qualifiers = "w412dp-h870dp-night-xhdpi")
+    @Test fun questionDetailsOpenTheCompanionAndOneAnswerClearsBothLists() {
+        val card = ChatQuestionCard("decision", COMPANIONS_WS, JUNIPER_THREAD, "turn", "Preview audience", "open",
+            listOf(ChatQuestion("answer", "Private crew blocker", "text")),
+            ask = "Who should receive the first preview?", why = "I need the audience to prepare the invitations.",
+            companion_id = JUNIPER, companion_name = "Juniper", companion_thread_id = JUNIPER_THREAD,
+            actions = listOf("snooze", "dismiss", "delegate"))
+        launch(activeCompanionId = JUNIPER, question = card)
+        await { compose.onAllNodesWithText(card.title).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Private crew blocker").assertDoesNotExist()
+        compose.onNodeWithText(card.ask!!).assertExists()
+        compose.onNodeWithText(card.why!!).assertExists()
+        compose.onNodeWithText("View details").performClick()
+        assertFullSizeCompanion("Juniper")
+        compose.onNodeWithTag("companion-tab-Needs").performClick()
+        compose.onNodeWithText("Let Juniper decide").assertExists()
+        compose.onNodeWithText("Your answer").performTextInput("The design team")
+        compose.onNodeWithText("View details").performClick()
+        compose.onNodeWithTag("companion-tab-Chat").assertIsSelected()
+        compose.onNodeWithTag("companion-tab-Needs").performClick()
+        compose.onNodeWithText("The design team").assertExists()
+        compose.onNodeWithText("Submit").performClick()
+        await { compose.onAllNodesWithText("Nothing needs you right now.").fetchSemanticsNodes().isNotEmpty() }
+        backPress()
+        compose.onNodeWithText(card.title).assertDoesNotExist()
+        val answer = core.events.filterIsInstance<EventQuestionAnswer>().single()
+        assertEquals(listOf(QuestionResponse("answer", emptyList(), text = "The design team")), answer.answers)
+        assertTrue(core.events.filterIsInstance<EventFocus>().all { it.thread_id == null || it.thread_id == JUNIPER_THREAD })
     }
 
     @Test fun theAvatarOpensTheFullSizeCompanionInTheDetailPaneOfAnUnfoldedFold() {
@@ -1023,6 +1056,7 @@ class CompanionDockNavigationTest {
             CompanionEntry(JUNIPER, "Juniper", thread_id = JUNIPER_THREAD, workspace_id = COMPANIONS_WS),
             CompanionEntry(ASTRA, "Astra", thread_id = ASTRA_THREAD, workspace_id = COMPANIONS_WS),
         ),
+        private var question: ChatQuestionCard? = null,
         private val defaultProvider: String = "codex",
         private val defaultModel: String = "gpt-5",
         private val defaultModelLabel: String = "GPT-5",
@@ -1037,7 +1071,9 @@ class CompanionDockNavigationTest {
         @Volatile private var focusedThread: String? = null
         private val extraRows = CopyOnWriteArrayList<ChatRow>()
         @Volatile private var row = HostView(saved.id, saved.label, null, null, null, "idle", Lifecycle.background, "paired", "empty",
-            emptyList(), emptyList(), null, null, false, null)
+            if (question != null) listOf("chat.questions.v1") else emptyList(),
+            if (question != null) listOf("chat:read", "chat:write") else emptyList(), null, null, false, null)
+        private val replies = mutableMapOf<String, String>()
         @Volatile private var synced = false
         private val drafts = ConcurrentHashMap<String, String>()
         private val threadSelectors = ConcurrentHashMap<String, Pair<String, String>>()
@@ -1050,6 +1086,18 @@ class CompanionDockNavigationTest {
             events.add(decoded)
             val effects = mutableListOf<Effect>()
             when (decoded) {
+                is EventQuestionList -> {
+                    val items = listOfNotNull(question?.takeIf { it.status == "open" || decoded.thread_id == it.thread_id })
+                    replies[decoded.intent_id] = CoreJson.encodeToString(mapOf("items" to items))
+                    operations[decoded.intent_id] = Operation(decoded.intent_id, "succeeded", null)
+                }
+                is EventQuestionAnswer -> {
+                    val card = checkNotNull(question)
+                    check(decoded.id == card.id && card.status == "open")
+                    question = card.copy(status = "resolved", answers = decoded.answers)
+                    replies[decoded.intent_id] = CoreJson.encodeToString(question)
+                    operations[decoded.intent_id] = Operation(decoded.intent_id, "succeeded", null)
+                }
                 is EventForeground -> {
                     row = row.copy(lifecycle = Lifecycle.foreground)
                     if (row.phase != "ready") { row = row.copy(phase = "connecting", sync_state = "loading"); effects.add(EffectSetTimer("t${sequence++}", "1", "sync", 10, "test")) }
@@ -1111,6 +1159,7 @@ class CompanionDockNavigationTest {
             return CoreJson.encodeToString(EffectBatch(1, "1", effects)).encodeToByteArray()
         }
         override fun query(host: Long, selector: String): ByteArray = when {
+            selector.startsWith("questions:") -> """{"data":${replies.getValue(selector.removePrefix("questions:"))}}"""
             selector.startsWith("thread:") -> companionThread(selector)
             selector.startsWith("composer:") -> composer(selector)
             selector == "operations" -> CoreJson.encodeToString(OperationsQuery(1, "1", OperationsView(operations.values.toList()), null))

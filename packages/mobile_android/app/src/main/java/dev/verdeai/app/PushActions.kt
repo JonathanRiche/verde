@@ -122,7 +122,7 @@ private fun composerOf(value: JsonElement): ChatComposerView? = CoreJson.decodeF
 internal fun quickAnswer(action: NotificationAction, cards: List<ChatQuestionCard>): QuestionResponse? {
     val choice = action.choice ?: return null
     val card = cards.singleOrNull {
-        it.id == choice.cardId && it.status == "open" && it.thread_id == action.threadId &&
+        it.id == choice.cardId && it.status == "open" && it.contextThread == action.threadId &&
             it.workspace_id == action.workspaceId && it.turn_id == action.turnId
     } ?: return null
     val question = card.questions.singleOrNull() ?: return null
@@ -191,9 +191,7 @@ internal class NotificationActionRunner(
                 val choice = action.choice ?: return ActionOutcome.Failed
                 val cards = questionList(core, thread) ?: return ActionOutcome.Unreachable
                 val answer = quickAnswer(action, cards) ?: return ActionOutcome.QuestionClosed.also { inbox?.reload() }
-                val resolved = answerQuestion(core, choice.cardId, listOf(answer))
-                inbox?.reload()
-                if (resolved == null) ActionOutcome.Failed else ActionOutcome.Answered
+                if (inbox?.send(core, choice.cardId, listOf(answer)) == true) ActionOutcome.Answered else ActionOutcome.Failed
             }
             NotificationVerb.Reply -> reply(core, ws, thread, action.reply ?: return ActionOutcome.Failed)
             NotificationVerb.Stop -> stop(core, ws, thread)
@@ -279,6 +277,17 @@ internal class NotificationActionsModel(
     init {
         push.forward = forward
         scope.launch {
+            combine(hosts.state, hosts.sessionVersions) { state, _ ->
+                state.rows.filter { it.view?.auth_state == "paired" }.associate { it.saved.id to hosts.pairing(it.saved.id)?.questions }
+            }.distinctUntilChanged().collectLatest { sessions ->
+                coroutineScope {
+                    for ((id, inbox) in sessions) launch {
+                        inbox?.openIds?.filterNotNull()?.collect { open -> push.notifier.cancelClosedQuestions(id, open) }
+                    }
+                }
+            }
+        }
+        scope.launch {
             for (action in push.actions.actions) {
                 if (action.verb != NotificationVerb.Open) push.notifier.cancel(action.tag, action.notificationId)
                 launch {
@@ -295,7 +304,7 @@ internal class NotificationActionsModel(
         val thread = model.thread_id ?: return
         val turn = model.turn_id ?: return
         val core = withTimeoutOrNull(5_000) { hosts.core(host) } ?: return
-        if (model.question_id != null) hosts.pairing(host)?.questions?.reload()
+        if (model.question_id != null) hosts.pairing(host)?.questions?.onPush()
         try {
             core.send { n, w -> EventPushReceived(now_ms = n, wall_time_ms = w, workspace_id = ws, thread_id = thread, turn_id = turn, kind = model.kind) }
         } catch (e: CancellationException) { throw e } catch (_: Exception) { }

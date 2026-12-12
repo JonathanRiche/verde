@@ -566,6 +566,15 @@ internal fun TranscriptList(items: List<TranscriptItem>, state: TranscriptState,
             anchored = true
         }
     }
+    val context = state.inbox?.context?.collectAsState()?.value
+    LaunchedEffect(context, state.thread?.rows?.size, state.thread?.page?.loading) {
+        val card = context?.takeIf { it.belongsTo(state.workspaceId, state.threadId) } ?: return@LaunchedEffect
+        val thread = state.thread ?: return@LaunchedEffect
+        if (thread.page.loading && thread.rows.isEmpty()) return@LaunchedEffect
+        val target = questionAnchor(card, thread.rows) ?: thread.rows.lastOrNull { it.role == "assistant" || it.role == "user" }?.id
+        if (target != null) jump?.target = target
+        state.inbox?.context?.compareAndSet(card, null)
+    }
     // Reply: a quote's source message, through the same scroll-and-outline as a task jump.
     LaunchedEffect(ctx.model.revealRequest) {
         val id = ctx.model.revealRequest ?: return@LaunchedEffect

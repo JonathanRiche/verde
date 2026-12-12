@@ -202,8 +202,9 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     LaunchedEffect(browseState.hostId) { if (actionHost != browseState.hostId) { setThreadAction(null); actionHost = browseState.hostId } }
     // D-14: a notification opens its thread once its host is the selected one, like a list row.
     val companionState by companion.state.collectAsState()
-    val unifiedRoster = remember(devices, hostsState.active, companionState) {
-        buildUnifiedCompanionRoster(devices, hostsState.active, companionState)
+    val needsCards by companion.needsYouCards.collectAsState()
+    val unifiedRoster = remember(devices, hostsState.active, companionState, needsCards) {
+        buildUnifiedCompanionRoster(devices, hostsState.active, companionState, needsCards)
     }
     var retainedCompanion by remember { mutableStateOf<RetainedSidebarCompanion?>(null) }
     LocalPushControls.current?.let { push ->
@@ -484,7 +485,6 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     var companionRoutines by rememberSaveable { mutableStateOf(false) }
     val companionOnline = browseState.host?.phase == "ready" && browseState.networkAvailable
     val crewIndex by companion.crewIndex.collectAsState()
-    val needsCards by companion.needsYouCards.collectAsState()
     val companionsTab: @Composable () -> Unit = {
         LaunchedEffect(companionState.available) { if (companionState.available) { companion.refreshCrewIndex(); companion.refreshNeedsYou(null) } }
         val pairedList = pairedDevices(devices.devices)
@@ -570,6 +570,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             hostMissing = hostMissing,
             showHostLabel = pairedDevices(devices.devices).size > 1,
             fallbackEntry = unifiedRoster.find(targetHost, id)?.entry,
+            device = hostProjection,
         )
     }
     val workspaceNames = remember(browseState.workspaces?.items) { workspaceLabels(browseState.workspaces?.items.orEmpty()) }
@@ -583,7 +584,19 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         val name = owner?.let { workspaceLabels(it.workspaces?.items.orEmpty())[ws] } ?: workspaceNames[ws]
         listOfNotNull(name, owner?.label?.takeIf { pairedDevices(devices.devices).size > 1 }).joinToString(" · ").ifEmpty { null }
     }
-    CompositionLocalProvider(LocalHiddenThreads provides companionThreads, LocalWorkspaceLabels provides workspaceNames,
+    val questionDetails: (QuestionInbox, ChatQuestionCard) -> Unit = details@{ inbox, card ->
+        val device = devices.devices.find { it.inbox === inbox && card in it.questions } ?: return@details
+        val host = device.hostId
+        val owner = card.companionId ?: unifiedRoster.findByThread(host, card.workspace_id, card.contextThread)?.entry?.id
+        inbox.context.value = card
+        if (owner != null) {
+            if (routeCompanionHost != host || routeCompanionId != owner) openCompanionTarget(host, owner)
+        } else if (!onThreadRoute || contentHost != host || entry?.arguments?.getString("thread") != card.contextThread ||
+            entry?.arguments?.getString("ws") != card.workspace_id) {
+            openOn(host, Routes.thread(card.workspace_id, card.contextThread, host))
+        }
+    }
+    CompositionLocalProvider(LocalQuestionDetails provides questionDetails, LocalHiddenThreads provides companionThreads, LocalWorkspaceLabels provides workspaceNames,
         LocalCompanionDirectory provides companionDirectory, LocalChatContext provides chatContext) {
     // The optional bubble floats only over the phone list, never over the keyboard or a dialog.
     val topLevel = route == Routes.HOME
@@ -770,7 +783,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
                 // The overlay is the last content control. Insets are already consumed, so its
                 // screen position stays unchanged.
                 if (companionState.available) CompanionBubbleLayer(bubbleShown, bubbleChip, companionName, companionCharacter, companionPoseNow,
-                    companionNow.pulse.needsYou, companionNow.isWorking, bubbleTalk, bubbleLive, failed = companionNow.failed,
+                    sidebarNeedsCount, companionNow.isWorking, bubbleTalk, bubbleLive, failed = companionNow.failed,
                     windowPadding = padding,
                     focusModifier = Modifier.focusRequester(bubbleFocus),
                     onOpen = ::openActiveCompanion)

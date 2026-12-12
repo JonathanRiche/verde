@@ -82,7 +82,6 @@ internal data class NotificationAction(
     val hasThread get() = hostId != null && workspaceId != null && threadId != null
 }
 
-/** Stable notification identities: one per thread (newest event wins), one for generic notices. */
 /**
  * The chat on screen while verde is resumed, as its [NotificationTags.thread] tag; null otherwise.
  * The daemon pushes to every registered phone, so a push for this chat is dropped here (iOS parity).
@@ -97,8 +96,12 @@ internal object NotificationTags {
     const val GENERIC = "verde:generic"
     fun thread(host: String, workspace: String, thread: String) = "verde:t:" + listOf(host, workspace, thread).joinToString("\u001f")
     fun running(host: String, workspace: String, thread: String) = "verde:r:" + listOf(host, workspace, thread).joinToString("\u001f")
+    // Questions can coexist with each other and with a protected approval on the same thread.
+    fun questionPrefix(host: String) = "verde:q:$host\u001f"
     fun of(model: PushNotification): String {
         val host = model.host_id
+        if (host != null && model.question_id != null && model.kind == "input_needed")
+            return questionPrefix(host) + model.question_id
         val ws = model.workspace_id
         val thread = model.thread_id
         return if (host != null && ws != null && thread != null) thread(host, ws, thread) else GENERIC
@@ -258,7 +261,7 @@ internal class PushNotifier(private val context: Context) {
         // Any attention event for a thread supersedes its "still running" notice.
         if (host != null && ws != null && thread != null) cancelRunning(host, ws, thread)
         // Already looking at this chat: the live view shows the result, so no alert.
-        if (VisibleThread.tag != null && NotificationTags.of(model) == VisibleThread.tag) return
+        if (host != null && ws != null && thread != null && NotificationTags.thread(host, ws, thread) == VisibleThread.tag) return
         manager.notify(NotificationTags.of(model), NotificationTags.PUSH_ID, build(model, hideContent))
     }
 
@@ -306,6 +309,16 @@ internal class PushNotifier(private val context: Context) {
         val system = context.getSystemService(NotificationManager::class.java) ?: return
         system.activeNotifications.filter { it.id == NotificationTags.RUNNING_ID && it.tag?.startsWith("verde:r:") == true }
             .forEach { manager.cancel(it.tag, it.id) }
+    }
+
+    fun cancelClosedQuestions(host: String, open: Set<String>) {
+        val system = context.getSystemService(NotificationManager::class.java) ?: return
+        val prefix = NotificationTags.questionPrefix(host)
+        for (notice in system.activeNotifications) {
+            val tag = notice.tag ?: continue
+            if (notice.id == NotificationTags.PUSH_ID && tag.startsWith(prefix) && tag.removePrefix(prefix) !in open)
+                manager.cancel(tag, notice.id)
+        }
     }
 
     fun cancel(tag: String, id: Int) = manager.cancel(tag, id)
@@ -369,6 +382,10 @@ internal class PushReceiver(
             opened.dedupe_key?.let { key -> saveRecent((recent + key).takeLast(MAX_RECENT)) }
             opened
         }
+        // Older hosts can still deliver a crew blocker. Only the projected question
+        // belongs in the shade. Provider approvals keep their separate action path.
+        if (model.kind == "input_needed" && model.question_id == null &&
+            (model.companion?.crew == true || PushCompanions.of(model)?.crew != null)) return null
         show(model, hideContent())
         if (model.opened) forward(model)
         return model

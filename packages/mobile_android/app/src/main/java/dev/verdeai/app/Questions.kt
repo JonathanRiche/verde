@@ -18,7 +18,31 @@ internal data class ChatQuestionCard(
     val status: String,
     val questions: List<ChatQuestion>,
     val answers: List<QuestionResponse>? = null,
-)
+    val ask: String? = null,
+    val why: String? = null,
+    val companion_id: String? = null,
+    val companion_name: String? = null,
+    val companion_thread_id: String? = null,
+    val context_message_id: String? = null,
+    val actions: List<String>? = null,
+) {
+    val companionId get() = companion_id?.takeIf { it.isNotBlank() }
+    val contextThread get() = companion_thread_id?.takeIf { it.isNotBlank() } ?: thread_id
+    fun belongsTo(workspace: String, thread: String) = workspace_id == workspace && contextThread == thread
+    fun supports(action: QuestionAction) = action.wire in actions.orEmpty()
+}
+
+internal enum class QuestionAction(val wire: String, val result: String) {
+    Snooze("snooze", "snoozed"), Dismiss("dismiss", "dismissed"), Delegate("delegate", "delegated");
+
+    fun label(name: String?): String = when (this) {
+        Snooze -> "Snooze"
+        Dismiss -> "Dismiss"
+        Delegate -> "Let ${name?.takeIf { it.isNotBlank() } ?: "my companion"} decide"
+    }
+}
+
+internal fun HostView?.supportsQuestions() = "chat.questions.v1" in this?.capabilities.orEmpty()
 
 @Serializable
 internal data class ChatQuestion(
@@ -55,13 +79,15 @@ internal suspend fun questionList(host: CoreHost, threadId: String? = null): Lis
     } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
 }
 
-internal suspend fun answerQuestion(host: CoreHost, id: String, answers: List<QuestionResponse>): ChatQuestionCard? {
+internal suspend fun answerQuestion(host: CoreHost, id: String, answers: List<QuestionResponse>,
+                                    action: QuestionAction? = null): ChatQuestionCard? {
+    if ((action == null) != answers.isNotEmpty()) return null
     val intent = UUID.randomUUID().toString()
     return try {
-        host.send { n, w -> EventQuestionAnswer(now_ms = n, wall_time_ms = w, intent_id = intent, id = id, answers = answers) }
+        host.send { n, w -> EventQuestionAnswer(now_ms = n, wall_time_ms = w, intent_id = intent, id = id, answers = answers, action = action?.wire) }
         if (withTimeoutOrNull(30_000) { awaitOperation(host, intent) }?.state != "succeeded") return null
         val data = host.query("questions:$intent").jsonObject["data"] ?: return null
-        CoreJson.decodeFromJsonElement<ChatQuestionCard>(data).takeIf { it.id == id && it.status == "resolved" }
+        CoreJson.decodeFromJsonElement<ChatQuestionCard>(data).takeIf { it.id == id && it.status == (action?.result ?: "resolved") }
     } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
 }
 
@@ -69,7 +95,7 @@ private fun canKeepQuestions(view: HostView?) = view?.auth_state == "paired" && 
     "chat:read" in view.scopes
 
 private fun canReadQuestions(view: HostView?) = canKeepQuestions(view) && hostReady(view) &&
-    view?.lifecycle == Lifecycle.foreground && "chat.questions.v1" in view.capabilities
+    view?.lifecycle == Lifecycle.foreground && view.supportsQuestions()
 
 internal fun reconcileQuestions(forms: List<QuestionForm>, cards: List<ChatQuestionCard>) =
     cards.filter { it.status == "open" }.map { card -> forms.find { it.card == card } ?: QuestionForm(card) }
@@ -83,21 +109,43 @@ internal class QuestionInbox(private val scope: CoroutineScope) {
     val writable = mutableWritable.asStateFlow()
     private var core: CoreHost? = null
     private var generation = 0
+    private val inFlight = mutableSetOf<String>()
+    // A detail request belongs to this host and the projected conversation only.
+    val context = MutableStateFlow<ChatQuestionCard?>(null)
+    // Only a successful global read can retire shade notifications after a cold start.
+    private val mutableOpenIds = MutableStateFlow<Set<String>?>(null)
+    val openIds = mutableOpenIds.asStateFlow()
 
     fun reload() { refresh.trySend(Unit) }
+
+    fun onPush() {
+        // A poll that began before this push cannot retire its notification.
+        generation++
+        mutableOpenIds.value = null
+        reload()
+    }
 
     suspend fun follow(host: CoreHost) {
         host.hosts.map { it?.data?.items?.firstOrNull() }.distinctUntilChanged().collectLatest { view ->
             core = null
+            mutableOpenIds.value = null
             mutableWritable.value = "chat:write" in view?.scopes.orEmpty()
-            if (!canKeepQuestions(view)) mutableForms.value = emptyList()
+            if (!canKeepQuestions(view)) {
+                mutableForms.value = emptyList()
+                context.value = null
+            }
             if (!canReadQuestions(view)) return@collectLatest
             core = host
             // No question change stream. Serialize reads and stop on background, disconnect or wipe.
             while (currentCoroutineContext().isActive) {
                 val before = generation
                 val cards = questionList(host)
-                if (cards != null && generation == before) mutableForms.update { reconcileQuestions(it, cards) }
+                if (cards != null && generation == before) {
+                    mutableForms.update { reconcileQuestions(it, cards) }
+                    val ids = forms.value.mapTo(mutableSetOf()) { it.card.id }
+                    mutableOpenIds.value = ids
+                    context.update { request -> request?.takeIf { it.id in ids } }
+                }
                 val busy = forms.value.isNotEmpty() || host.home.value?.data?.items.orEmpty().any { it.can_stop }
                 withTimeoutOrNull(if (busy) 3_000L else 10_000L) { refresh.receive() }
             }
@@ -110,18 +158,36 @@ internal class QuestionInbox(private val scope: CoroutineScope) {
         } }
     }
 
-    fun submit(card: ChatQuestionCard, answers: List<QuestionResponse>) {
-        val form = forms.value.find { it.card == card && !it.sending } ?: return
+    fun submit(card: ChatQuestionCard, answers: List<QuestionResponse>, action: QuestionAction? = null) {
+        if (action != null && !card.supports(action)) return
+        if (forms.value.none { it.card == card && !it.sending }) return
         val host = core?.takeIf { writable.value }
-        mutableForms.update { it.map { f -> if (f == form) form.copy(sending = host != null, failed = host == null) else f } }
-        if (host == null) return
-        scope.launch {
-            val resolved = answerQuestion(host, card.id, answers)
+        if (host == null) {
+            mutableForms.update { forms -> forms.map { if (it.card == card) it.copy(failed = true) else it } }
+            return
+        }
+        scope.launch { send(host, card.id, answers, action) }
+    }
+
+    /** Notification taps and inline forms share the same single submission and removal path. */
+    suspend fun send(host: CoreHost, id: String, answers: List<QuestionResponse>, action: QuestionAction? = null): Boolean {
+        if (!inFlight.add(id)) return false
+        mutableForms.update { forms -> forms.map { if (it.card.id == id) it.copy(sending = true, failed = false) else it } }
+        var succeeded = false
+        try {
+            succeeded = answerQuestion(host, id, answers, action) != null
+            return succeeded
+        } finally {
+            inFlight.remove(id)
             generation++
+            if (succeeded) {
+                mutableOpenIds.update { it?.minus(id) }
+                context.update { request -> request?.takeUnless { it.id == id } }
+            }
             mutableForms.update { forms -> forms.mapNotNull {
                 when {
-                    it.card != card -> it
-                    resolved != null -> null
+                    it.card.id != id -> it
+                    succeeded -> null
                     else -> it.copy(sending = false, failed = true)
                 }
             } }
@@ -134,14 +200,14 @@ internal class QuestionInbox(private val scope: CoroutineScope) {
                              publish: (List<ChatQuestionCard>) -> Unit) {
         combine(host.hosts, visible, forms) { query, shown, list ->
             if (!shown || !canReadQuestions(query?.data?.items?.firstOrNull())) null
-            else list.map { it.card }.filter { it.workspace_id == workspace && it.thread_id == thread }
+            else list.map { it.card }.filter { it.belongsTo(workspace, thread) }
         }.distinctUntilChanged().collectLatest { pending ->
             if (pending == null) {
                 if (!canKeepQuestions(host.hosts.value?.data?.items?.firstOrNull())) publish(emptyList())
                 return@collectLatest
             }
             val cards = questionList(host, thread) ?: return@collectLatest
-            val matching = cards.filter { it.workspace_id == workspace && it.thread_id == thread }
+            val matching = cards.filter { it.belongsTo(workspace, thread) }
             publish(matching.filter { it.status == "resolved" })
             if (matching.any { it.status == "open" && it !in pending }) reload()
         }
@@ -150,6 +216,7 @@ internal class QuestionInbox(private val scope: CoroutineScope) {
 
 /** Committed rows carry the turn prefix even if the provider's tool text is hidden or grouped. */
 internal fun questionAnchor(card: ChatQuestionCard, rows: List<ChatRow>): String? {
+    card.context_message_id?.let { id -> replySourceRow(id, rows)?.let { return it.id } }
     val prefix = "turn:${card.turn_id}:"
     val turn = rows.filter { row ->
         val id = row.message_id ?: row.id

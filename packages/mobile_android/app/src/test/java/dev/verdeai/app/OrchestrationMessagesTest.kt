@@ -1,5 +1,9 @@
 package dev.verdeai.app
 
+import dev.verdeai.core.ChatPage
+import dev.verdeai.core.ChatRow
+import dev.verdeai.core.ChatThreadView
+import dev.verdeai.core.ThreadSummary
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -51,6 +55,19 @@ class OrchestrationMessagesTest {
         assertEquals("please rebase", parentSteerBody("assistant", wrapped))
         assertNull(parentSteerBody("user", "plain prompt"))
         assertNull(parentSteerBody("user", "<verde_parent_message from_thread=\"p\">no newline"))
+    }
+
+    @Test fun privateChildBlockersStayOutOfTheTranscriptEvenInMixedBatches() {
+        val blocker = notice("Private request", status = "blocked")
+        val approval = notice("Review change", status = "waiting_approval", child = "other")
+        val view = ChatThreadView(
+            thread = ThreadSummary(COMPANIONS_WORKSPACE_ID, "owner", "Juniper", "codex", "gpt-5", "", true, false, 100L, "idle", "Today"),
+            rows = listOf(ChatRow("one", "system", body = blocker), ChatRow("two", "user", body = "$blocker\n\n$approval")),
+            page = ChatPage(false, null, false), turn = null, approval = null, usage = null, stale = false, error = null,
+        )
+        val visible = transcriptItems(view).single() as TranscriptItem.ChildNotice
+        assertEquals(listOf(ChildStatus.WaitingApproval), visible.notifications.map { it.status })
+        assertEquals("Review change", visible.notifications.single().reply)
     }
 
     @Test fun batchedNotificationsParseInOrder() {

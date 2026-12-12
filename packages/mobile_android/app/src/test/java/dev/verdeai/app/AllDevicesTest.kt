@@ -118,6 +118,15 @@ class AllDevicesTest {
         assertEquals(listOf(WS_VERDE, WS_RICHE), menuWorkspaces(state.devices[1], open = true).map { it.first.workspace_id }.sorted().reversed())
     }
 
+    @Test fun workspaceCountIncludesOpenQuestionsAndDropsClearedApprovalRows() {
+        val device = device("lightning", "Lightning", LIGHTNING_DATA)
+        val card = ChatQuestionCard("card", WS_VERDE, "l2", "turn", "Choose a date", "open", emptyList())
+        fun count(d: DeviceProjection) = menuWorkspaces(d, open = true).single { it.first.workspace_id == WS_VERDE }.second
+        val withQuestion = device.copy(questions = listOf(card))
+        assertEquals(2, count(withQuestion))
+        assertEquals(1, count(withQuestion.copy(attention = AttentionView(emptyList(), 0, false))))
+    }
+
     @Test fun aRemovedDeviceResetsTheFilterAndOneDeviceNeedsNoDeviceFilter() {
         val both = listOf(device("lightning", "Lightning", LIGHTNING_DATA), device("sls", "SLS", SLS_DATA))
         val chosen = ListFilter(device = "sls", wsHost = "sls", wsId = WS_RICHE)

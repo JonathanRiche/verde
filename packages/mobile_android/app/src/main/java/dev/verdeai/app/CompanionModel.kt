@@ -219,7 +219,7 @@ internal fun scopeLabel(entry: CompanionEntry): String = when {
 
 /** Daemon link status → the shared orchestration status; unknown values read as idle. */
 internal fun crewStatus(link: CompanionLink): ChildStatus = ChildStatus.parse(link.status) ?: ChildStatus.Idle
-internal val ChildStatus.needsYou get() = this == ChildStatus.WaitingApproval || this == ChildStatus.Blocked || this == ChildStatus.Failed
+internal val ChildStatus.needsYou get() = this == ChildStatus.WaitingApproval
 internal val ChildStatus.running get() = this == ChildStatus.Running
 
 /** Shown crew: hidden links dropped; needs-you first, then running, then most recent. */

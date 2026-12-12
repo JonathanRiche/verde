@@ -26,7 +26,13 @@ class QuestionTransportTest {
                 }
                 is EventQuestionAnswer -> {
                     check(request.id == card.id)
-                    card = card.copy(status = "resolved", answers = request.answers)
+                    val status = when (request.action) {
+                        "delegate" -> "delegated"
+                        "snooze" -> "snoozed"
+                        "dismiss" -> "dismissed"
+                        else -> "resolved"
+                    }
+                    card = card.copy(status = status, answers = request.answers)
                     replies[request.intent_id] = CoreJson.encodeToString(card)
                 }
                 is EventShutdown -> return CoreJson.encodeToString(EffectBatch(1, "1", emptyList())).encodeToByteArray()
@@ -70,6 +76,16 @@ class QuestionTransportTest {
                 assertEquals(emptyList<ChatQuestionCard>(), questionList(host))
                 assertEquals(listOf(result), questionList(host, "t"))
                 assertEquals(1, bridge.requests.count { it is EventQuestionAnswer })
+                for (action in QuestionAction.entries) {
+                    bridge.card = bridge.card.copy(status = "open", answers = null, actions = listOf(action.wire))
+                    val closed = answerQuestion(host, bridge.card.id, emptyList(), action)
+                    assertEquals(action.result, closed?.status)
+                    val event = bridge.requests.last() as EventQuestionAnswer
+                    assertEquals(action.wire, event.action)
+                    assertTrue(event.answers.isEmpty())
+                    assertTrue(questionList(host)!!.isEmpty())
+                }
+                assertNull(answerQuestion(host, bridge.card.id, answers, QuestionAction.Delegate))
             }
         } finally { host.close() }
     }

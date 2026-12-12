@@ -117,9 +117,11 @@ internal fun ChatListScreen(
     val questions = visible.flatMap { device ->
         device.questions.filter { card ->
             (!filter.scoped || filter.wsId == card.workspace_id) &&
-                (card.title.contains(query.trim(), ignoreCase = true) || card.questions.any { it.question.contains(query.trim(), ignoreCase = true) })
+                (listOfNotNull(card.title, card.ask, card.why, card.companion_name).any { it.contains(query.trim(), ignoreCase = true) } ||
+                    (card.ask.isNullOrBlank() && card.questions.any { it.question.contains(query.trim(), ignoreCase = true) }))
         }.map { device to it }
     }
+    val (failures, needs) = sections.needs.partition { it.state == ChatState.Failed }
     val now = rememberListNow(sections.running.isNotEmpty())
     val colorIndex = state.devices.mapIndexed { i, d -> d.hostId to i }.toMap()
     val scope = workspaceFilterLabel(state, filter)
@@ -181,7 +183,7 @@ internal fun ChatListScreen(
                     }
                 }
                 if (questions.isNotEmpty()) {
-                    item(key = "section:questions") { VerdeSection("Needs you · ${questions.size + sections.needs.size}") }
+                    item(key = "section:questions") { VerdeSection("Needs you · ${questions.size + needs.size}") }
                     items(questions, key = { (device, card) -> "question:${device.hostId}:${card.id}" }) { (device, card) ->
                         device.inbox?.let { inbox ->
                             Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
@@ -193,7 +195,8 @@ internal fun ChatListScreen(
                         }
                     }
                 }
-                section("Needs you", sections.needs)
+                section("Needs you", needs)
+                section("Failed", failures)
                 section("Running", sections.running)
                 section(if (filter.scoped) "Chats" else "Recent", sections.recent)
                 // A cold device's place: placeholder rows tagged with it, while the others render.

@@ -45,6 +45,18 @@ class PushReceiverTest {
         assertEquals(result, forwarded.single())
     }
 
+    @Test fun privateCrewBlockerIsSuppressedButProviderApprovalStillArrives() = runBlocking {
+        val crew = dev.verdeai.core.PushCompanion("juniper", crew = true)
+        reply = { model().copy(kind = "input_needed", companion = crew) }
+        assertNull(receiver().handle(mapOf("ciphertext" to "AYUg")))
+        assertTrue(shown.isEmpty())
+        assertTrue(forwarded.isEmpty())
+        reply = { model(dedupe = "approval").copy(companion = crew) }
+        receiver().handle(mapOf("ciphertext" to "AYUg"))
+        assertEquals("approval_pending", shown.single().first.kind)
+        assertEquals("approval_pending", forwarded.single().kind)
+    }
+
     @Test fun duplicatesAreDropped() = runBlocking {
         reply = { model(duplicate = true) }
         assertNull(receiver().handle(mapOf("ciphertext" to "AYUg")))

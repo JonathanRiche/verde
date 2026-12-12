@@ -63,6 +63,17 @@ class PushNotificationsTest {
         assertTrue(parsed.all { it.verb == NotificationVerb.Answer && it.threadId == "th" && it.turnId == "tu" })
     }
 
+    @Test fun retiringAQuestionPreservesOtherHostsOtherQuestionsAndProtectedApprovals() {
+        val system = context.getSystemService(android.app.NotificationManager::class.java)
+        val notifier = PushNotifier(context)
+        val card = model(kind = "input_needed", actions = listOf("open")).copy(question_id = "card")
+        val keep = listOf(card.copy(host_id = "b"), card.copy(question_id = "another"), model())
+        (keep + card).forEach { notifier.show(it, hideContent = false) }
+        assertEquals(4, system.activeNotifications.size)
+        notifier.cancelClosedQuestions("a", setOf("another"))
+        assertEquals(keep.map(NotificationTags::of).toSet(), system.activeNotifications.map { it.tag }.toSet())
+    }
+
     @Test fun hiddenContentShowsOnlyTheEventKind() {
         val notification = PushNotifier(context).build(model(kind = "completed", channel = "completed", actions = listOf("open")), hideContent = true)
         assertEquals(PushChannels.COMPLETED, notification.channelId)

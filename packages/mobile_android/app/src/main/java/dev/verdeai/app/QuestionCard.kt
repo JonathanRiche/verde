@@ -18,6 +18,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.verdeai.core.*
 
+internal val LocalQuestionDetails = staticCompositionLocalOf<((QuestionInbox, ChatQuestionCard) -> Unit)?> { null }
+
 private const val MAX_INPUT_BYTES = 1600
 
 internal data class QuestionDraft(
@@ -61,6 +63,7 @@ private fun ResolvedQuestion(card: ChatQuestionCard) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun QuestionCard(
     card: ChatQuestionCard,
@@ -69,6 +72,8 @@ internal fun QuestionCard(
     failed: Boolean,
     edit: (String, QuestionDraft) -> Unit,
     writable: Boolean = true,
+    details: (() -> Unit)? = null,
+    onAction: (QuestionAction) -> Unit = {},
     submit: (List<QuestionResponse>) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -81,16 +86,28 @@ internal fun QuestionCard(
     Column(Modifier.fillMaxWidth().border(1.dp, colors.tertiary, shape)
         .background(VerdeColors.Assistant, shape).padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SelectionContainer {
-            Text(card.title.ifBlank { "Needs your input" }, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                style = MaterialTheme.typography.titleMedium)
+            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                card.companion_name?.takeIf { it.isNotBlank() }?.let {
+                    Text(it, color = colors.primary, style = MaterialTheme.typography.labelLarge)
+                }
+                Text(card.title.ifBlank { "Needs your input" }, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    style = MaterialTheme.typography.titleMedium)
+                card.ask?.takeIf { it.isNotBlank() && it != card.title }?.let { Text(it, style = MaterialTheme.typography.bodyLarge) }
+                card.why?.takeIf { it.isNotBlank() }?.let {
+                    Text("Why this matters", style = MaterialTheme.typography.labelMedium, color = colors.tertiary)
+                    Text(it, style = MaterialTheme.typography.bodyMedium, color = VerdeColors.Muted)
+                }
+            }
         }
         for ((index, q) in card.questions.withIndex()) {
             if (index > 0) HorizontalDivider(color = VerdeColors.Border)
             val current = draft(q)
             val multi = q.kind == "multi"
-            SelectionContainer {
+            // A rewritten ask replaces the lone prompt, which may contain the original crew wording.
+            val showPrompt = card.ask.isNullOrBlank() || (card.questions.size > 1 && q.question != card.ask)
+            if (showPrompt || multi) SelectionContainer {
                 Column {
-                    Text(q.question, style = MaterialTheme.typography.bodyLarge)
+                    if (showPrompt) Text(q.question, style = MaterialTheme.typography.bodyLarge)
                     if (multi) Text("Select all that apply", style = MaterialTheme.typography.labelMedium, color = VerdeColors.Muted)
                 }
             }
@@ -138,8 +155,23 @@ internal fun QuestionCard(
             Text("Couldn’t confirm your answer. Check the chat before trying again.", color = colors.error)
         }
         if (!writable) SelectionContainer { Text("This device has read-only access.", color = VerdeColors.Muted) }
-        else Button({ submit(answers) }, Modifier.align(Alignment.End).heightIn(min = 48.dp),
-            enabled = ready, shape = MaterialTheme.shapes.small) { Text(if (sending) "Sending…" else "Submit") }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            if (details != null) TextButton(details, enabled = !sending) { Text("View details") }
+            Spacer(Modifier.weight(1f))
+            if (writable) Button({ submit(answers) }, Modifier.heightIn(min = 48.dp),
+                enabled = ready, shape = MaterialTheme.shapes.small) { Text(if (sending) "Sending…" else "Submit") }
+        }
+        val actions = QuestionAction.entries.filter(card::supports)
+        if (writable && actions.isNotEmpty()) {
+            HorizontalDivider(color = VerdeColors.Border)
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                actions.forEach { action ->
+                    TextButton({ onAction(action) }, enabled = enabled, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                        Text(action.label(card.companion_name))
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -149,7 +181,10 @@ internal fun InboxQuestion(inbox: QuestionInbox, card: ChatQuestionCard) {
     val forms by inbox.forms.collectAsState()
     val writable by inbox.writable.collectAsState()
     val form = forms.find { it.card == card } ?: return
+    val open = LocalQuestionDetails.current
     QuestionCard(card, form.drafts, form.sending, form.failed,
         edit = { id, draft -> inbox.edit(card, id, draft) },
+        details = open?.let { show -> { show(inbox, card) } },
+        onAction = { action -> inbox.submit(card, emptyList(), action) },
         submit = { answers -> inbox.submit(card, answers) }, writable = writable)
 }

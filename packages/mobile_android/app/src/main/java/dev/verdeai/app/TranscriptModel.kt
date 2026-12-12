@@ -263,7 +263,7 @@ internal class TranscriptModel(
         if (inbox != null) {
             mutableState.update { it.copy(inbox = inbox) }
             launch {
-                inbox.forms.map { forms -> forms.map { it.card }.filter { it.workspace_id == workspaceId && it.thread_id == threadId } }
+                inbox.forms.map { forms -> forms.map { it.card }.filter { it.belongsTo(workspaceId, threadId) } }
                     .distinctUntilChanged().collect { pending -> mutableState.update { it.copy(openQuestions = pending) } }
             }
             launch {

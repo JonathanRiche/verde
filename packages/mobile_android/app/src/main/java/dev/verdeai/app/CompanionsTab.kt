@@ -114,7 +114,17 @@ internal fun selfChipsIn(items: List<TranscriptItem>): List<SelfChip> = items.fl
 }
 
 /** R4: the daily budget has no UI on Android; its needs-you cards are not shown either. */
-internal fun visibleCard(card: CompanionNeedsYouCard): Boolean = card.kind != "budget"
+internal fun visibleCard(card: CompanionNeedsYouCard, structured: Boolean = false): Boolean =
+    card.kind != "budget" && card.kind != "blocked" && !(structured && card.kind == "decision")
+
+internal fun companionQuestions(cards: List<ChatQuestionCard>, entry: CompanionEntry) = cards.filter {
+    it.status == "open" && it.companionId == entry.id &&
+        (entry.thread_id.isBlank() || it.contextThread == entry.thread_id)
+}
+
+internal fun companionNeeds(cards: CompanionNeedsYouView?, id: String, structured: Boolean): List<CompanionNeedsYouCard> =
+    cards?.takeIf { it.companion_id == id || it.companion_id == null }?.cards.orEmpty()
+        .filter { (it.companion_id == id || it.companion_id.isEmpty()) && visibleCard(it, structured) }
 
 /** One companion's crew from the all-companion index, newest first. */
 internal fun crewOf(index: CompanionCrewIndexView?, companionId: String): List<CompanionCrewEntry> =
@@ -207,7 +217,8 @@ internal fun unifiedCompanionCards(
 ): List<CompanionCardData> {
     val activeHostCards = if (activeHostId != null && activeState.hostId == activeHostId) {
         companionCards(activeState, activeSnapshot, roster.entries.firstOrNull { it.hostId == activeHostId }?.workspaces.orEmpty(),
-            online = roster.entries.firstOrNull { it.hostId == activeHostId }?.available != false, index = index, cards = cards)
+            online = roster.entries.firstOrNull { it.hostId == activeHostId }?.available != false, index = index, cards = cards,
+            questions = roster.entries.filter { it.hostId == activeHostId }.mapNotNull { it.questions }.takeIf { it.isNotEmpty() }?.flatten())
             .associateBy { it.entry.id }
     } else emptyMap()
     return roster.entries.map { item ->
@@ -222,7 +233,7 @@ internal fun unifiedCompanionCards(
             )
         } else {
             val scopeText = companionScopeText(item.entry, item.workspaces)
-            val baseStatus = setupNote(item.entry) ?: companionStatusLine(
+            val baseStatus = setupNote(item.entry) ?: item.questions?.firstOrNull()?.title ?: companionStatusLine(
                 if (item.needsYou > 0) needsLabel(item.needsYou) else null,
                 emptyList(),
                 scopeText,
@@ -247,17 +258,20 @@ internal fun unifiedCompanionCards(
 }
 
 internal fun companionCards(state: CompanionUiState, snapshot: CompanionSnapshot, workspaces: List<Workspace>, online: Boolean,
-    index: CompanionCrewIndexView? = null, cards: CompanionNeedsYouView? = null): List<CompanionCardData> {
+    index: CompanionCrewIndexView? = null, cards: CompanionNeedsYouView? = null,
+    questions: List<ChatQuestionCard>? = null): List<CompanionCardData> {
     val active = state.active
     val label = { ws: String -> workspaces.find { it.workspace_id == ws }?.label ?: "a workspace" }
     return state.companions.orEmpty().map { entry ->
         val isActive = entry.id == active?.id
         val crew = crewRows(index, entry.id, if (isActive) snapshot.crew else null)
-        // R4: budget cards aren't shown, so they aren't counted when the cards are known.
-        val counted = if (cards?.loaded == true && cards.companion_id == null) cards.cards.count { it.companion_id == entry.id && visibleCard(it) } else entry.needs_you.toInt()
-        val needs = maxOf(counted, if (isActive && index == null) snapshot.pulse.needsYou else 0)
-        val needsTitle = cards?.cards.orEmpty().firstOrNull { it.companion_id == entry.id && visibleCard(it) }?.let { it.title.ifBlank { it.summary } }?.ifBlank { null }
-            ?: crew.firstOrNull { it.status.needsYou }?.title
+        val myQuestions = companionQuestions(questions.orEmpty(), entry)
+        val myCards = companionNeeds(cards, entry.id, questions != null)
+        val counted = if (cards?.loaded == true && cards.companion_id == null) myCards.size else entry.needs_you.toInt()
+        val needs = if (questions != null) myQuestions.size + myCards.size
+            else maxOf(counted, if (isActive && index == null) snapshot.pulse.needsYou else 0)
+        val needsTitle = myCards.firstOrNull()?.let { it.title.ifBlank { it.summary } }?.ifBlank { null }
+            ?: crew.firstOrNull { it.status == ChildStatus.WaitingApproval }?.title
             ?: if (isActive && snapshot.asking) snapshot.needs.firstOrNull()?.title?.ifBlank { null } else null
         val working = crew.filter { it.status.running }.map { label(it.workspaceId) }
         val done = crew.firstOrNull()?.takeIf { it.status == ChildStatus.Completed }?.title
@@ -269,7 +283,7 @@ internal fun companionCards(state: CompanionUiState, snapshot: CompanionSnapshot
             else -> CompanionState.Idle
         }
         CompanionCardData(entry, isActive, avatarState,
-            setupNote(entry) ?: companionStatusLine(if (needs > 0) needsTitle ?: needsLabel(needs) else null, working, companionScopeText(entry, workspaces), done), needs)
+            setupNote(entry) ?: myQuestions.firstOrNull()?.title ?: companionStatusLine(if (needs > 0) needsTitle ?: needsLabel(needs) else null, working, companionScopeText(entry, workspaces), done), needs)
     }
 }
 
@@ -430,6 +444,7 @@ internal fun CompanionScreen(
     hostMissing: Boolean = false,
     showHostLabel: Boolean = false,
     fallbackEntry: CompanionEntry? = null,
+    device: DeviceProjection? = null,
 ) {
     val state by companion.state.collectAsState()
     val index by companion.crewIndex.collectAsState()
@@ -503,9 +518,10 @@ internal fun CompanionScreen(
     val isActive = state.active?.id == id
     val crew = crewRows(index, id, if (isActive) snapshot.crew else null)
     val working = crew.count { it.status.running }
-    val myCards = cards?.takeIf { it.companion_id == id || it.companion_id == null }?.cards.orEmpty()
-        .filter { (it.companion_id == id || it.companion_id.isEmpty()) && visibleCard(it) }
-    val needs = if (cards?.loaded == true) myCards.size else entry.needs_you.toInt()
+    val structured = (device?.view ?: host.takeIf { hostMatches }).supportsQuestions()
+    val questions = companionQuestions(device?.questions.orEmpty(), entry)
+    val myCards = companionNeeds(cards.takeIf { hostMatches }, id, structured)
+    val needs = if (structured || cards?.loaded == true) questions.size + myCards.size else entry.needs_you.toInt()
     val pose = when {
         !online -> CompanionState.Blocked
         needs > 0 -> CompanionState.Waiting
@@ -513,6 +529,10 @@ internal fun CompanionScreen(
         else -> CompanionState.Idle
     }
     var tab by rememberSaveable(id) { mutableStateOf(CompanionTab.Chat) }
+    val details = device?.inbox?.context?.collectAsState()?.value
+    LaunchedEffect(details, id) {
+        if (details?.companionId == id) tab = CompanionTab.Chat
+    }
     // R9: an older host refuses both rules and commitments; the Rules tab then disappears.
     val rulesView by companion.rules.collectAsState()
     val commitmentsView by companion.commitments.collectAsState()
@@ -636,7 +656,8 @@ internal fun CompanionScreen(
                         }
                     }
                 }
-                CompanionTab.Needs -> NeedsTab(companion, entry, myCards, cards, if (isActive) snapshot else null, ::label, onOpenChat, onRoutines)
+                CompanionTab.Needs -> NeedsTab(companion, entry, myCards, cards, if (isActive) snapshot else null, ::label,
+                    onOpenChat, questions, device?.inbox, structured)
                 CompanionTab.Activity -> ActivityTab(companion, entry, if (isActive) snapshot.activity else emptyList(), ::label, onOpenChat)
                 CompanionTab.Routines -> RoutinesTab(companion, entry, onRoutines)
                 CompanionTab.Memory -> MemoryTab(companion, entry)
@@ -712,16 +733,17 @@ private fun LinkRow(title: String, where: String, color: androidx.compose.ui.gra
     }
 }
 
-/** Needs you: the daemon's cards (approvals, routine proposals, workspace requests, budget, blocked) with their actions. */
+/** Shared human questions and the companion's protected requests. */
 @Composable
 private fun NeedsTab(companion: CompanionModel, entry: CompanionEntry, cards: List<CompanionNeedsYouCard>, view: CompanionNeedsYouView?,
-    snapshot: CompanionSnapshot?, label: (String) -> String, onOpenChat: (String, String) -> Unit, onRoutines: () -> Unit) {
+    snapshot: CompanionSnapshot?, label: (String) -> String, onOpenChat: (String, String) -> Unit,
+    questions: List<ChatQuestionCard>, inbox: QuestionInbox?, structured: Boolean) {
     val state by companion.state.collectAsState()
     val enabled = state.canEdit
-    if (view == null || view.error != null && !view.loaded) {
+    if (!structured && questions.isEmpty() && (view == null || view.error != null && !view.loaded)) {
         // Older hosts: what the active companion's crew and the machine's attention say.
         val needs = snapshot?.needs.orEmpty()
-        val crew = snapshot?.crew.orEmpty().filter { crewStatus(it).needsYou }
+        val crew = snapshot?.crew.orEmpty().filter { crewStatus(it) == ChildStatus.WaitingApproval }
         if (needs.isEmpty() && crew.isEmpty()) return Note("Nothing needs you right now.")
         LazyColumn(Modifier.fillMaxSize().testTag("companion-needs")) {
             items(needs, key = { "p:" + it.id }) { pane ->
@@ -735,8 +757,9 @@ private fun NeedsTab(companion: CompanionModel, entry: CompanionEntry, cards: Li
         }
         return
     }
-    if (cards.isEmpty()) return Note(if (view.loading && !view.loaded) "Loading…" else "Nothing needs you right now.")
+    if (cards.isEmpty() && questions.isEmpty()) return Note(if (view?.loading == true && !view.loaded) "Loading…" else "Nothing needs you right now.")
     LazyColumn(Modifier.fillMaxSize().testTag("companion-needs"), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (inbox != null) items(questions, key = { "question:" + it.id }) { card -> InboxQuestion(inbox, card) }
         items(cards, key = { it.kind + ":" + it.id }) { card ->
             NeedsCard(card, entry, label, enabled, onOpenChat,
                 onRoutine = { approve -> companion.resolveRoutine(entry.id, card.schedule_id, approve) },
@@ -1041,7 +1064,7 @@ internal fun rememberedIn(items: List<TranscriptItem>): List<Remembered> = items
 
 /** Cards that belong inline in the conversation (everything but this thread's own approval, which the transcript shows). */
 internal fun inlineCards(cards: List<CompanionNeedsYouCard>, ownThreadId: String): List<CompanionNeedsYouCard> =
-    cards.filter(::visibleCard).filterNot { it.kind == "approval" && it.thread_id == ownThreadId }
+    cards.filter { visibleCard(it) }.filterNot { it.kind == "approval" && it.thread_id == ownThreadId }
 
 /** Builds the companion conversation's inline items for [entry]. */
 @Composable

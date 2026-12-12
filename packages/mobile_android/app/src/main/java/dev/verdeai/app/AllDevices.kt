@@ -394,8 +394,11 @@ internal fun visibleDevices(devices: List<DeviceProjection>, filter: ListFilter)
 /** A device's open (or closed) workspaces for the workspace menu, newest first, with their needs-you counts. */
 internal fun menuWorkspaces(device: DeviceProjection, open: Boolean): List<Pair<Workspace, Int>> {
     val needs = device.attention?.needs?.groupingBy { it.workspace_id }?.eachCount()
+    val questions = device.questions.groupingBy { it.workspace_id }.eachCount()
     return switcherWorkspaces(device.workspaces?.items.orEmpty()).filter { it.open == open }.map { ws ->
-        ws to (needs?.get(ws.workspace_id) ?: ws.threads.count { !it.archived && chatState(it.state) == ChatState.NeedsYou })
+        val approvals = needs?.get(ws.workspace_id) ?: if (needs != null) 0
+            else ws.threads.count { !it.archived && chatState(it.state) == ChatState.NeedsYou }
+        ws to (approvals + (questions[ws.workspace_id] ?: 0))
     }
 }
 

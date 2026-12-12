@@ -237,7 +237,9 @@ internal fun transcriptItems(view: ChatThreadView): List<TranscriptItem> {
         flushTasks()
         childNotifications(row.role, row.body)?.let {
             flush()
-            out.add(TranscriptItem.ChildNotice(row, it))
+            // A child blocker is for the orchestrator. Only its explicit human question is shown.
+            val visible = it.filterNot { notice -> notice.status == ChildStatus.Blocked }
+            if (visible.isNotEmpty()) out.add(TranscriptItem.ChildNotice(row, visible))
             return@forEachIndexed
         }
         if (row.role == "assistant") {
