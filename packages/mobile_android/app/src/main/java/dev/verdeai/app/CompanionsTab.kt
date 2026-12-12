@@ -317,7 +317,7 @@ internal fun CompanionsTabScreen(
             sidebarToggle?.let { SidebarToggleButton(it) }
             back?.let { IconButton(onClick = it, modifier = Modifier.named("Back")) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = VerdeColors.Accent) } }
             Text("Companions", Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-            if (quickAccess != null && roster != null && roster.entries.isNotEmpty()) QuickAccessEditor(roster, quickAccess)
+            if (quickAccess != null && roster != null && (roster.entries.isNotEmpty() || quickAccess.pins.isNotEmpty())) QuickAccessEditor(roster, quickAccess)
             IconButton(onClick = onSettings, modifier = Modifier.named("Companion settings")) { Icon(Icons.Filled.Settings, null, tint = VerdeColors.Subtle) }
         }
         when (status) {

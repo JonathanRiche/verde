@@ -77,13 +77,27 @@ internal fun QuickAccessEditor(roster: UnifiedCompanionRoster, access: Companion
     var pins by rememberSaveable { mutableStateOf(access.extras.map { it.routeKey }) }
     var star by rememberSaveable { mutableStateOf(access.favorite?.routeKey) }
     var phone by rememberSaveable { mutableStateOf(access.showOnPhone) }
-    AlertDialog(onDismissRequest = { open = false }, title = { Text("Quick access") },
+    AlertDialog(onDismissRequest = { open = false }, title = { LiveOverModal(); Text("Quick access") },
         text = {
             Column {
                 androidx.compose.foundation.text.selection.SelectionContainer {
                     Text("Star a favorite for the header. Pin up to two more for the wide sidebar.")
                 }
                 LazyColumn(Modifier.weight(1f, fill = false)) {
+                    // A powered-off host may have no roster on cold start. Keep its shortcuts removable.
+                    val missing = access.pins.filter { pin ->
+                        (pin.routeKey == star || pin.routeKey in pins) && roster.find(pin.hostId, pin.companionId) == null
+                    }
+                    items(missing, key = { it.routeKey }) { pin ->
+                        val host = roster.offlineHosts.find { it.hostId == pin.hostId }?.label
+                        val kind = if (pin.routeKey == star) "favorite" else "pin"
+                        TextButton(onClick = {
+                            if (star == pin.routeKey) star = null
+                            pins = pins - pin.routeKey
+                        }, modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)) {
+                            Text("Remove unavailable $kind" + (host?.let { " on $it" } ?: ""))
+                        }
+                    }
                     items(roster.entries, key = { it.identity.routeKey }) { item ->
                         val id = item.identity.routeKey
                         val starred = id == star
@@ -133,17 +147,19 @@ internal fun QuickAccessEditor(roster: UnifiedCompanionRoster, access: Companion
 @Composable
 internal fun CompanionPinRow(pins: List<UnifiedCompanionEntry>, favorite: CompanionIdentity?, onOpen: (UnifiedCompanionEntry) -> Unit, onAll: () -> Unit) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp).testTag("companion-pins")) {
-        @Composable fun button(name: String, label: String, onClick: () -> Unit, face: @Composable () -> Unit) {
+        @Composable fun button(name: String, label: String, onClick: () -> Unit, host: String? = null, face: @Composable () -> Unit) {
             Column(Modifier.weight(1f).heightIn(min = 56.dp).clickable(role = Role.Button, onClick = onClick)
                 .pointerHoverIcon(PointerIcon.Hand).nameOnly(label).padding(vertical = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Box(Modifier.size(36.dp), contentAlignment = Alignment.Center) { face() }
                 Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
+                if (host != null) Text(host, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.labelSmall, color = VerdeColors.Muted)
             }
         }
         for (item in pins) {
             val name = item.entry.displayName
             val duplicate = pins.count { it.entry.displayName == name } > 1
-            button(if (duplicate) "$name · ${item.hostLabel}" else name, "Open $name on ${item.hostLabel}", { onOpen(item) }) {
+            button(name, "Open $name on ${item.hostLabel}", { onOpen(item) }, item.hostLabel.takeIf { duplicate }) {
                 Box {
                     CompanionAvatar(item.entry.avatar, avatarStateOf(item.available, item.needsYou > 0, false), size = 34.dp, badges = false)
                     if (item.identity == favorite) FavoriteStar(Modifier.align(Alignment.BottomEnd))
