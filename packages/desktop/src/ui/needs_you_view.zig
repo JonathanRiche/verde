@@ -114,7 +114,25 @@ pub fn renderCompanionTab(state: *runtime.AppState, body: palette.Rect, owner: [
         if (!visibleCard(card) or !card.companion_id.eql(owner)) continue;
         y = renderCard(state, x, y, w, index, card, name, body);
     }
-    if (view.stop_count == 0) y = lines(state, x, y, w, if (composer_mentions.cardsLoaded()) "Nothing needs you right now." else "Loading…", true, body, &block);
+    // Answered questions leave the pinned strip; this chat's stay here.
+    const history: []const questions.Card = if (state.project_controller.projects.items.len == 0 or state.currentProject().threads.items.len == 0)
+        &.{}
+    else
+        state.questions.history(state.currentThread().local_thread_id);
+    var answered: usize = 0;
+    for (history) |c| {
+        if (c.status == .resolved) answered += 1;
+    }
+    if (answered > 0) {
+        const label = if (view.expanded) "Hide answers" else print(state, "Answered · {d}  ›", .{answered});
+        const r = palette.Rect{ .x = x, .y = y, .w = @min(w, theme.scaledUi(132)), .h = theme.scaledUi(26) };
+        controlButton(state, r, label, .history, false, body);
+        y += r.h + pad;
+        if (view.expanded) for (history) |c| {
+            if (c.status == .resolved) y = questionCard(state, c, x, y, w, body, &block);
+        };
+    }
+    if (view.stop_count == 0 and answered == 0) y = lines(state, x, y, w, if (composer_mentions.cardsLoaded()) "Nothing needs you right now." else "Loading…", true, body, &block);
     finishBody(state, body, y);
 }
 
@@ -713,6 +731,38 @@ const Control = struct {
 var inline_visible = false;
 var field_drag = false;
 
+/// How long the pinned strip keeps "Answered · N" after the thread's last
+/// open question is answered. Like Android and iOS, answered questions do not
+/// stay pinned above the composer; they stay in the chat's Needs you tab.
+const ANSWERED_STRIP_MS: i64 = 8_000;
+var answered_seen: struct {
+    thread: u64 = 0,
+    open: ?u64 = null,
+    until_ms: i64 = 0,
+} = .{};
+
+/// Milliseconds until the brief "Answered" strip must hide, so the main loop
+/// wakes for it without polling.
+pub fn answeredStripWakeMs() ?i64 {
+    if (answered_seen.until_ms == 0) return null;
+    const left = answered_seen.until_ms - nowMs();
+    return if (left > 0) left else null;
+}
+
+/// Whether the pinned strip shows when the thread has no open question:
+/// right after one is answered here, or while the reader keeps answers open.
+fn answeredStripVisible(thread_key: u64, first: ?u64, answered: usize, now_ms: i64, expanded: bool) bool {
+    if (answered_seen.thread != thread_key) {
+        answered_seen = .{ .thread = thread_key };
+    } else if (answered_seen.open != null and first == null and answered > 0) {
+        answered_seen.until_ms = now_ms + ANSWERED_STRIP_MS;
+    }
+    answered_seen.open = first;
+    if (first != null) return true;
+    if (answered == 0) return false;
+    return expanded or now_ms < answered_seen.until_ms;
+}
+
 pub fn beginFrame() void {
     inline_visible = false;
     tab_visible = false;
@@ -741,8 +791,10 @@ pub fn renderInline(state: *runtime.AppState, bounds: palette.Rect) f32 {
         latest = c;
         count += 1;
     };
-    if (first == null and count == 0) return 0;
-    const identity = first orelse std.hash.Wyhash.hash(1, thread);
+    const thread_key = std.hash.Wyhash.hash(1, thread);
+    const expanded = view.expanded and view.inline_key == thread_key;
+    if (!answeredStripVisible(thread_key, first, count, nowMs(), expanded)) return 0;
+    const identity = first orelse thread_key;
     if (view.inline_key != identity) {
         if (view.inline_key != null and view.focus != null and first == null) state.requestComposerFocus();
         view = .{ .inline_key = identity };
@@ -1578,4 +1630,24 @@ test "desktop questions filter companion tabs and badge without exposing crew bl
     defer close(&state);
     render(&state, body);
     try testing.expectEqualStrings("Friday", state.questions.drafts.get(card.key()).?[0].field.value());
+}
+
+test "answered questions leave the pinned strip after a short time" {
+    answered_seen = .{};
+    defer answered_seen = .{};
+    const thread: u64 = 7;
+    // Opening a chat whose questions were answered earlier: nothing pinned.
+    try std.testing.expect(!answeredStripVisible(thread, null, 4, 1_000, false));
+    // An open question pins the strip.
+    try std.testing.expect(answeredStripVisible(thread, 42, 4, 2_000, false));
+    // Answering it keeps "Answered" briefly, then it drops out.
+    try std.testing.expect(answeredStripVisible(thread, null, 5, 3_000, false));
+    try std.testing.expect(answeredStripVisible(thread, null, 5, 3_000 + ANSWERED_STRIP_MS - 1, false));
+    try std.testing.expect(!answeredStripVisible(thread, null, 5, 3_000 + ANSWERED_STRIP_MS, false));
+    // Expanded answers stay until the reader hides them.
+    try std.testing.expect(answeredStripVisible(thread, null, 5, 99_000, true));
+    // Switching chats never carries the window over.
+    try std.testing.expect(answeredStripVisible(thread, 42, 5, 100_000, false));
+    try std.testing.expect(!answeredStripVisible(8, null, 5, 100_001, false));
+    try std.testing.expect(!answeredStripVisible(thread, null, 5, 100_002, false));
 }

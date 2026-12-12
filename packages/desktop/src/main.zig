@@ -24,6 +24,7 @@ const stb_image = @import("media/stb_image.zig");
 const utils = @import("utils.zig");
 const ui_layout = @import("ui/layout.zig");
 const companion_ui = @import("ui/companion.zig");
+const needs_you_view = @import("ui/needs_you_view.zig");
 const companion_art = @import("ui/companion_art.zig");
 const onboarding_ui = @import("ui/onboarding_modal.zig");
 const workspace_panes_ui = @import("ui/workspace_panes.zig");
@@ -1887,6 +1888,10 @@ fn eventWaitBaseTimeoutMs(state: *AppState) c_int {
     // A held notice toast needs exactly one wake at its fade start; cap the
     // idle wait on that instead of pumping frames through the hold.
     if (state.noticeToastWakeMs()) |wake_ms| {
+        return @intCast(@min(@as(i64, base), @max(wake_ms, 1)));
+    }
+    // The brief "Answered" strip above the composer hides on a timer.
+    if (needs_you_view.answeredStripWakeMs()) |wake_ms| {
         return @intCast(@min(@as(i64, base), @max(wake_ms, 1)));
     }
     return base;
