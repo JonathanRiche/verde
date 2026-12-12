@@ -32,27 +32,43 @@ final class ChatReviewPresentationTests: XCTestCase {
         })
         defaults.set(review.data, forKey: ChatReview.key)
 
+        // Check the persisted fixture against the actual catalog before mounting the list.
+        let saved = ChatReview.read(try XCTUnwrap(defaults.data(forKey: ChatReview.key)))
+        let merged = mergeChatList(deviceSlices(harness.browse), filter: ChatListFilter(), recentLimit: .max, review: saved)
+        let finished = FinishedChats(merged.recent, review: saved)
+        XCTAssertEqual(finished.pending.count, 2, "Fixture IDs must match both settled chats")
+
+        var mountedCount: Int?
+        var activate: (() -> Void)?
+        var actions = ChatListActions(open: { _ in XCTFail("The count opened a chat") },
+                                      settings: {}, manageDevices: {}, pair: {})
+        actions.reviewCountAppeared = { count, action in
+            mountedCount = count
+            activate = action
+        }
         let root = UIHostingController(rootView: NavigationStack {
             ChatListView(browse: harness.browse, filter: .constant(ChatListFilter()), query: .constant(""),
-                         searching: .constant(false), selected: nil,
-                         actions: ChatListActions(open: { _ in XCTFail("The count opened a chat") },
-                                                  settings: {}, manageDevices: {}, pair: {}))
+                         searching: .constant(false), selected: nil, actions: actions)
         }.defaultAppStorage(defaults).presentationAccessibilityRoot())
         let window = UIWindow(windowScene: scene)
         window.rootViewController = root
         window.makeKeyAndVisible()
         defer {
+            activate = nil
             root.dismiss(animated: false)
             window.isHidden = true
             window.rootViewController = nil
         }
 
-        try await waitUntil("review count button") {
-            root.viewIfLoaded?.window === window && self.countButton(in: root.view) != nil
+        // Capture the exact action supplied to the count button only once SwiftUI has
+        // mounted it in the collapsed Done row. Never set the presentation state directly.
+        try await waitUntil("mounted review count in the chat list") {
+            root.viewIfLoaded?.window === window && mountedCount != nil
         }
-        let count = try XCTUnwrap(countButton(in: root.view))
+        guard let activate else { return } // waitUntil already failed if the button never appeared.
+        XCTAssertEqual(mountedCount, 2)
         XCTAssertNil(root.presentedViewController)
-        XCTAssertTrue(count.accessibilityActivate())
+        activate()
         // The action can fire even if a lazy Section drops the presentation. Check the
         // actual sheet's window and rendered rows, independently of the SwiftUI binding.
         try await waitUntil("To review sheet with both chats") {
@@ -64,31 +80,5 @@ final class ChatReviewPresentationTests: XCTestCase {
     private func hasPickerRows(in view: UIView) -> Bool {
         if let list = view as? UICollectionView, list.visibleCells.count == 2 { return true }
         return view.subviews.contains { hasPickerRows(in: $0) }
-    }
-
-    /// SwiftUI buttons can be virtual accessibility elements inside a native list cell.
-    private func countButton(in root: UIView) -> NSObject? {
-        var visited = Set<ObjectIdentifier>()
-        func find(_ node: NSObject) -> NSObject? {
-            guard visited.insert(ObjectIdentifier(node)).inserted else { return nil }
-            if (node as? UIAccessibilityIdentification)?.accessibilityIdentifier == "review-count" { return node }
-            if node.accessibilityTraits.contains(.button), node.accessibilityLabel == "2 to review" { return node }
-            if let view = node as? UIView {
-                for child in view.subviews {
-                    if let match = find(child) { return match }
-                }
-            }
-            for case let child as NSObject in node.accessibilityElements ?? [] {
-                if let match = find(child) { return match }
-            }
-            let count = node.accessibilityElementCount()
-            if count > 0 && count != NSNotFound {
-                for index in 0..<count {
-                    if let child = node.accessibilityElement(at: index) as? NSObject, let match = find(child) { return match }
-                }
-            }
-            return nil
-        }
-        return find(root)
     }
 }

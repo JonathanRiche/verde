@@ -442,6 +442,10 @@ struct ChatListActions {
     var pair: () -> Void
     /// Hides the list column (700 points and up); nil when the list is the stack's root.
     var hideList: (() -> Void)? = nil
+    #if DEBUG
+    /// Hosted tests cannot reliably enumerate virtual SwiftUI buttons inside List cells.
+    var reviewCountAppeared: ((Int, @escaping () -> Void) -> Void)? = nil
+    #endif
 }
 
 /// What a device choice is for when the list spans several devices.
@@ -1036,7 +1040,8 @@ struct ChatListView: View {
                 }
             }
             if count > 0 {
-                Button { showReviews = true } label: {
+                let openReviews = { showReviews = true }
+                Button(action: openReviews) {
                     Text("\(count) to review").font(VerdeTheme.ui(13, bold: true))
                         .padding(.horizontal, 10).frame(minHeight: 32)
                         .background(VerdeTheme.accent.opacity(0.14), in: Capsule())
@@ -1044,6 +1049,9 @@ struct ChatListView: View {
                 }
                 .accessibilityHint("Shows pending reviews on this device.")
                 .accessibilityIdentifier("review-count")
+                #if DEBUG
+                .onAppear { actions.reviewCountAppeared?(count, openReviews) }
+                #endif
             }
         }
         .buttonStyle(.borderless)
