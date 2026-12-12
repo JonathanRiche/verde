@@ -67,8 +67,13 @@ final class QuestionTests: XCTestCase {
         let reply = TranscriptItem.message(ChatRow(id: "reply", role: "assistant", body: "Hi", message_id: "turn:new:msg:1"))
         let source = TranscriptItem.message(ChatRow(id: "original", role: "assistant", body: "Question", message_id: "source2"))
         XCTAssertTrue(resolvedQuestionsByItem(history, items: [prompt, reply]).isEmpty)
-        let loaded = resolvedQuestionsByItem(history, items: [source, prompt, reply])
-        XCTAssertEqual(loaded, [source.id: [history[1]]])
+        var items = [source, prompt, reply]
+        for index in 1...3 {
+            items.append(.message(ChatRow(id: "prompt-\(index)", role: "user", body: "Ordinary message", message_id: "next-\(index):user")))
+            items.append(.message(ChatRow(id: "reply-\(index)", role: "assistant", body: "Juniper reply", message_id: "turn:next-\(index):msg:1")))
+            XCTAssertEqual(resolvedQuestionsByItem(history, items: items), [source.id: [history[1]]])
+            XCTAssertTrue(resolvedQuestionsByItem(history, items: Array(items.dropFirst())).isEmpty)
+        }
         XCTAssertTrue(resolvedQuestionsByItem(history, items: [source], hidden: [source.id]).isEmpty)
         let open = try decode(yesNo)
         let answered = try decode(yesNo, answers: "[]")

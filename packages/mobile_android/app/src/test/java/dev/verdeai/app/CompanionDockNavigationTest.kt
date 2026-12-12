@@ -87,6 +87,7 @@ class CompanionDockNavigationTest {
         companionsByHost: Map<String, List<CompanionEntry>>? = null,
         catalogByHost: Map<String, Triple<String, String, String>> = emptyMap(),
         question: ChatQuestionCard? = null,
+        history: List<ChatQuestionCard> = emptyList(),
     ) {
         val store = Store()
         store.values[HostsModel.CATALOG_KEY] = CoreJson.encodeToString(HostCatalog(savedHosts, activeHost))
@@ -108,7 +109,7 @@ class CompanionDockNavigationTest {
                             activeCompanionId = initial.firstOrNull { it.id == activeCompanionId }?.id ?: initial.firstOrNull()?.id.orEmpty(),
                             requireFocusBeforeThread = requireFocusBeforeThread,
                             initialCompanions = initial,
-                            question = question,
+                            question = question, history = history,
                             defaultProvider = cat?.first ?: "codex",
                             defaultModel = cat?.second ?: "gpt-5",
                             defaultModelLabel = cat?.third ?: "GPT-5",
@@ -182,6 +183,36 @@ class CompanionDockNavigationTest {
         val answer = core.events.filterIsInstance<EventQuestionAnswer>().single()
         assertEquals(listOf(QuestionResponse("answer", emptyList(), text = "The design team")), answer.answers)
         assertTrue(core.events.filterIsInstance<EventFocus>().all { it.thread_id == null || it.thread_id == JUNIPER_THREAD })
+    }
+
+    @Test fun answeredDecisionsNeverBecomeAFooterAsJuniperReplies() {
+        val anchored = ChatQuestionCard("answered", COMPANIONS_WS, JUNIPER_THREAD, "old", "Loaded decision", "resolved",
+            listOf(ChatQuestion("answer", "Continue?", "text")), answers = listOf(QuestionResponse("answer", emptyList(), text = "Yes")),
+            companion_id = JUNIPER, context_message_id = "rich-assistant")
+        val older = (1..4).map { anchored.copy(id = "old-$it", title = "Older decision $it", context_message_id = "off-page-$it") }
+        launch(activeCompanionId = JUNIPER, history = older + anchored)
+        compose.onNode(avatar).performClick()
+        assertFullSizeCompanion("Juniper")
+        // The loaded answer proves the thread history reached the actual reverse-layout transcript.
+        val loaded = "✓ Loaded decision · Yes"
+        await { compose.onAllNodesWithText(loaded).fetchSemanticsNodes().isNotEmpty() }
+        repeat(3) { index ->
+            val prompt = "Ordinary message $index"
+            compose.onNodeWithTag(COMPOSER_FIELD).performTextInput(prompt)
+            flushDraftDebounce()
+            await { core.events.any { it is EventDraftSet && it.text == prompt } }
+            compose.onNodeWithTag(COMPOSER_SEND).performClick()
+            await {
+                val sent = compose.onAllNodesWithText(prompt, substring = true).fetchSemanticsNodes()
+                    .firstOrNull { it.boundsInRoot.height > 0 } ?: return@await false
+                core.events.count { it is EventSend } == index + 1 &&
+                    compose.onAllNodesWithText("Reply from Juniper on Studio", substring = true).fetchSemanticsNodes()
+                        .any { it.boundsInRoot.top >= sent.boundsInRoot.bottom && it.boundsInRoot.height > 0 }
+            }
+            compose.onAllNodesWithText("Older decision", substring = true).assertCountEquals(0)
+            val sentTop = compose.onNodeWithText(prompt, substring = true).fetchSemanticsNode().boundsInRoot.top
+            assertTrue(compose.onAllNodesWithText(loaded).fetchSemanticsNodes().all { it.boundsInRoot.bottom <= sentTop })
+        }
     }
 
     @Test fun theAvatarOpensTheFullSizeCompanionInTheDetailPaneOfAnUnfoldedFold() {
@@ -1072,6 +1103,7 @@ class CompanionDockNavigationTest {
             CompanionEntry(ASTRA, "Astra", thread_id = ASTRA_THREAD, workspace_id = COMPANIONS_WS),
         ),
         private var question: ChatQuestionCard? = null,
+        private val history: List<ChatQuestionCard> = emptyList(),
         private val defaultProvider: String = "codex",
         private val defaultModel: String = "gpt-5",
         private val defaultModelLabel: String = "GPT-5",
@@ -1086,8 +1118,8 @@ class CompanionDockNavigationTest {
         @Volatile private var focusedThread: String? = null
         private val extraRows = CopyOnWriteArrayList<ChatRow>()
         @Volatile private var row = HostView(saved.id, saved.label, null, null, null, "idle", Lifecycle.background, "paired", "empty",
-            if (question != null) listOf("chat.questions.v1") else emptyList(),
-            if (question != null) listOf("chat:read", "chat:write") else emptyList(), null, null, false, null)
+            if (question != null || history.isNotEmpty()) listOf("chat.questions.v1") else emptyList(),
+            if (question != null || history.isNotEmpty()) listOf("chat:read", "chat:write") else emptyList(), null, null, false, null)
         private val replies = mutableMapOf<String, String>()
         @Volatile private var synced = false
         private val drafts = ConcurrentHashMap<String, String>()
@@ -1102,7 +1134,8 @@ class CompanionDockNavigationTest {
             val effects = mutableListOf<Effect>()
             when (decoded) {
                 is EventQuestionList -> {
-                    val items = listOfNotNull(question?.takeIf { it.status == "open" || decoded.thread_id == it.thread_id })
+                    val items = listOfNotNull(question?.takeIf { it.status == "open" || decoded.thread_id == it.thread_id }) +
+                        history.filter { decoded.thread_id == it.thread_id }
                     replies[decoded.intent_id] = CoreJson.encodeToString(mapOf("items" to items))
                     operations[decoded.intent_id] = Operation(decoded.intent_id, "succeeded", null)
                 }
