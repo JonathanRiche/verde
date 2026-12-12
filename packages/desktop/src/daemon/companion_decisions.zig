@@ -169,6 +169,7 @@ pub fn initialize(conn: zqlite.Conn) !void {
     if (!try hasColumn(conn, "companion_decisions", "continuation_next_retry_at_ms")) {
         try conn.execNoArgs("alter table companion_decisions add column continuation_next_retry_at_ms integer");
     }
+    try conn.execNoArgs("create index if not exists companion_questions_idx on companion_decisions(thread_id,turn_id,status) where origin_kind='question'");
     try conn.execNoArgs("create index if not exists companion_decisions_continuation_idx on companion_decisions(status, continuation_state, continuation_next_retry_at_ms)");
     // Normalize pre-migration dispatched rows so retry sweeps never treat them as pending.
     try conn.execNoArgs("update companion_decisions set continuation_state='dispatched' where status='resolved' and continuation_dispatched_at_ms is not null and continuation_state='none'");
@@ -393,7 +394,7 @@ pub fn validDecisionId(id: []const u8) bool {
     return true;
 }
 
-fn mintId(arena: std.mem.Allocator) ![]const u8 {
+pub fn mintId(arena: std.mem.Allocator) ![]const u8 {
     var bytes: [8]u8 = undefined;
     std.Io.Threaded.global_single_threaded.io().random(&bytes);
     return std.fmt.allocPrint(arena, "dec_{s}", .{std.fmt.bytesToHex(bytes, .lower)});
@@ -411,7 +412,9 @@ const DECISION_COLUMNS =
     "d.continuation_turn_id,d.continuation_state,d.continuation_attempts,d.continuation_last_error," ++
     "d.continuation_next_retry_at_ms,d.created_at_ms,d.updated_at_ms,d.resolved_at_ms,coalesce(w.label,'')";
 
-const DECISION_FROM = " from companion_decisions d left join workspaces w on w.workspace_id=d.workspace_id ";
+// Structured forms share this ledger but must never enter free-text resolution,
+// reminder prompts, or continuation dispatch. Their original turn polls for answers.
+const DECISION_FROM = " from companion_decisions d left join workspaces w on w.workspace_id=d.workspace_id where d.origin_kind<>'question' and ";
 
 fn readDecision(arena: std.mem.Allocator, row: anytype) !Decision {
     return .{
@@ -530,7 +533,7 @@ pub fn setSettings(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []
 pub fn findDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []const u8, user_scope_raw: ?[]const u8, id: []const u8) !?Decision {
     const user_scope = try normalizeUserScope(user_scope_raw);
     var row = (try conn.row(
-        "select " ++ DECISION_COLUMNS ++ DECISION_FROM ++ "where d.companion_id=? and d.user_scope=? and d.id=?",
+        "select " ++ DECISION_COLUMNS ++ DECISION_FROM ++ "d.companion_id=? and d.user_scope=? and d.id=?",
         .{ companion_id, user_scope, id },
     )) orelse return null;
     defer row.deinit();
@@ -542,7 +545,7 @@ pub fn listDecisions(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: 
     var out: std.ArrayList(Decision) = .empty;
     var rows = try conn.rows(
         "select " ++ DECISION_COLUMNS ++ DECISION_FROM ++
-            "where d.companion_id=? and d.user_scope=? " ++
+            "d.companion_id=? and d.user_scope=? " ++
             "and (? or d.status in ('open','clarifying')) " ++
             "and (? or d.snoozed_until_ms is null or d.snoozed_until_ms <= ?) " ++
             "and (? is null or d.workspace_id=?) " ++
@@ -573,7 +576,7 @@ pub fn activeForNeedsYou(conn: zqlite.Conn, arena: std.mem.Allocator, companion_
     var out: std.ArrayList(Decision) = .empty;
     var rows = try conn.rows(
         "select " ++ DECISION_COLUMNS ++ DECISION_FROM ++
-            "where d.user_scope=? and (? is null or d.companion_id=?) " ++
+            "d.user_scope=? and (? is null or d.companion_id=?) " ++
             "and d.status in ('open','clarifying') " ++
             "and (d.snoozed_until_ms is null or d.snoozed_until_ms <= ?) " ++
             "order by d.blocking desc, d.updated_at_ms desc, d.rowid desc",
@@ -589,7 +592,7 @@ pub fn activeForNeedsYou(conn: zqlite.Conn, arena: std.mem.Allocator, companion_
 /// chat, so `companion_ops.needsYou` suppresses a duplicate synthetic `blocked` card.
 pub fn hasTrackedCrewDecision(conn: zqlite.Conn, companion_id: []const u8, workspace_id: []const u8, thread_id: []const u8) !bool {
     var row = (try conn.row(
-        "select 1 from companion_decisions where companion_id=? and workspace_id=? and thread_id=? and status in ('open','clarifying') limit 1",
+        "select 1 from companion_decisions where origin_kind<>'question' and companion_id=? and workspace_id=? and thread_id=? and status in ('open','clarifying') limit 1",
         .{ companion_id, workspace_id, thread_id },
     )) orelse return false;
     row.deinit();
@@ -616,7 +619,7 @@ pub fn createDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id:
 
     // Dedupe 1: exact normalized title + question while active.
     if (try conn.row(
-        "select id from companion_decisions where companion_id=? and user_scope=? and status in ('open','clarifying') and lower(title)=lower(?) and lower(question)=lower(?) limit 1",
+        "select id from companion_decisions where origin_kind<>'question' and companion_id=? and user_scope=? and status in ('open','clarifying') and lower(title)=lower(?) and lower(question)=lower(?) limit 1",
         .{ companion_id, user_scope, title, question },
     )) |row| {
         defer row.deinit();
@@ -631,7 +634,7 @@ pub fn createDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id:
     // Dedupe 2: same waiting crew chat + same topic_key (or same origin_kind='crew' on that chat).
     if (workspace_id != null and thread_id != null) {
         if (try conn.row(
-            "select id from companion_decisions where companion_id=? and user_scope=? and status in ('open','clarifying') " ++
+            "select id from companion_decisions where origin_kind<>'question' and companion_id=? and user_scope=? and status in ('open','clarifying') " ++
                 "and workspace_id=? and thread_id=? and coalesce(runtime_id,'')=coalesce(?,'') " ++
                 "and ((?<>'' and lower(topic_key)=lower(?)) or (origin_kind='crew' and ?='crew')) limit 1",
             .{ companion_id, user_scope, workspace_id.?, thread_id.?, runtime_id, topic_key, topic_key, origin_kind },
@@ -648,7 +651,7 @@ pub fn createDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id:
 
     {
         var count_row = (try conn.row(
-            "select count(*) from companion_decisions where companion_id=? and user_scope=? and status in ('open','clarifying')",
+            "select count(*) from companion_decisions where origin_kind<>'question' and companion_id=? and user_scope=? and status in ('open','clarifying')",
             .{ companion_id, user_scope },
         )).?;
         defer count_row.deinit();
@@ -897,7 +900,7 @@ pub fn listPendingContinuations(conn: zqlite.Conn, arena: std.mem.Allocator, now
     var out: std.ArrayList(Decision) = .empty;
     var rows = try conn.rows(
         "select " ++ DECISION_COLUMNS ++ DECISION_FROM ++
-            "where d.status='resolved' and d.continuation_state='pending' and d.continuation_dispatched_at_ms is null " ++
+            "d.status='resolved' and d.continuation_state='pending' and d.continuation_dispatched_at_ms is null " ++
             "and coalesce(d.continuation_next_retry_at_ms, 0) <= ? " ++
             "order by coalesce(d.continuation_next_retry_at_ms, 0) asc, coalesce(d.resolved_at_ms, d.updated_at_ms) asc, d.rowid asc limit ?",
         .{ now_ms, if (limit == 0) @as(i64, -1) else @as(i64, @intCast(limit)) },

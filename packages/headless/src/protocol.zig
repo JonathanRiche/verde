@@ -416,6 +416,7 @@ pub const RUNTIME_CAPABILITY_NAMES = RUNTIME_CAPABILITY_NAMES_BASE ++
         PEER_INTRODUCE_CAPABILITY,
         COMPANION_DECISIONS_CAPABILITY,
         CHAT_INTERRUPTED_RESUME_CAPABILITY,
+        CHAT_QUESTIONS_CAPABILITY,
     };
 
 // Mobile capability names. Advertising a name promises the feature works;
@@ -461,6 +462,8 @@ pub const DEVICE_CLIENT_INFO_CAPABILITY: []const u8 = "device.client_info.v1";
 /// Owner-authorized peer host introductions orchestrated by a trusted mobile
 /// device (`peer.introduce.status|grant|accept`); store-backed.
 pub const PEER_INTRODUCE_CAPABILITY: []const u8 = "peer.introduce.v1";
+/// Structured questions answered in the requesting turn.
+pub const CHAT_QUESTIONS_CAPABILITY: []const u8 = "chat.questions.v1";
 /// Auto-resuming chats whose turns were interrupted by a daemon restart
 /// (`chat.turns.resumeInterrupted`); store-backed.
 pub const CHAT_INTERRUPTED_RESUME_CAPABILITY: []const u8 = "chat.interrupted_resume.v1";

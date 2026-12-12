@@ -18,6 +18,7 @@ pub const Feature = enum {
     pr_checks,
     usage,
     remote_hosts,
+    questions,
     interrupted_resume,
 
     pub fn capabilityName(self: Feature) []const u8 {
@@ -27,6 +28,7 @@ pub const Feature = enum {
             .pr_checks => protocol.PR_CHECKS_CAPABILITY,
             .usage => protocol.PROVIDERS_USAGE_CAPABILITY,
             .remote_hosts => protocol.COMPANION_REMOTE_HOSTS_CAPABILITY,
+            .questions => protocol.CHAT_QUESTIONS_CAPABILITY,
             .interrupted_resume => protocol.CHAT_INTERRUPTED_RESUME_CAPABILITY,
         };
     }
@@ -58,6 +60,7 @@ pub const Availability = struct {
     pr_checks: bool = false,
     usage: bool = false,
     remote_hosts: bool = false,
+    questions: bool = false,
     interrupted_resume: bool = false,
 
     pub fn fromRuntimeCapabilities(names: []const []const u8) Availability {
@@ -70,6 +73,7 @@ pub const Availability = struct {
             .pr_checks = contains(names, Feature.pr_checks.capabilityName()),
             .usage = contains(names, Feature.usage.capabilityName()),
             .remote_hosts = contains(names, Feature.remote_hosts.capabilityName()),
+            .questions = contains(names, Feature.questions.capabilityName()),
             .interrupted_resume = contains(names, Feature.interrupted_resume.capabilityName()),
         };
     }
@@ -83,6 +87,7 @@ pub const Availability = struct {
             .pr_checks => self.pr_checks,
             .usage => self.usage,
             .remote_hosts => self.remote_hosts,
+            .questions => self.questions,
             .interrupted_resume => self.interrupted_resume,
         };
     }
@@ -92,8 +97,8 @@ pub const Availability = struct {
         return if (self.allows(feature)) null else UPDATE_NEEDED_REASON;
     }
 
-    fn pack(self: Availability) u8 {
-        var bits: u8 = 0;
+    fn pack(self: Availability) u16 {
+        var bits: u16 = 0;
         if (self.known) bits |= 1 << 0;
         if (self.store) bits |= 1 << 1;
         if (self.rewind) bits |= 1 << 2;
@@ -101,11 +106,12 @@ pub const Availability = struct {
         if (self.pr_checks) bits |= 1 << 4;
         if (self.usage) bits |= 1 << 5;
         if (self.remote_hosts) bits |= 1 << 6;
+        if (self.questions) bits |= 1 << 8;
         if (self.interrupted_resume) bits |= 1 << 7;
         return bits;
     }
 
-    fn unpack(bits: u8) Availability {
+    fn unpack(bits: u16) Availability {
         return .{
             .known = bits & (1 << 0) != 0,
             .store = bits & (1 << 1) != 0,
@@ -114,6 +120,7 @@ pub const Availability = struct {
             .pr_checks = bits & (1 << 4) != 0,
             .usage = bits & (1 << 5) != 0,
             .remote_hosts = bits & (1 << 6) != 0,
+            .questions = bits & (1 << 8) != 0,
             .interrupted_resume = bits & (1 << 7) != 0,
         };
     }
@@ -127,7 +134,7 @@ pub fn isUnknownMethodCode(code: ?[]const u8) bool {
         std.mem.eql(u8, value, "unsupported");
 }
 
-var published: std.atomic.Value(u8) = .init(0);
+var published: std.atomic.Value(u16) = .init(0);
 
 /// Called by the change-cursor loop after reading `core.capabilities`.
 /// Returns true when the snapshot changed (the frame should redraw).
