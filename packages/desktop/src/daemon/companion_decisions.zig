@@ -59,7 +59,7 @@ pub const DEFAULT_MIN_INTERVENING_TURNS: i64 = 2;
 
 /// Concise persona bullets explaining the pending-decision lifecycle.
 pub const PERSONA_TOOLS_NOTE =
-    \\- Pending decisions: ask_user already tracks a structured form. For decisions requested in prose, use `record_decision` (include title, question, waiting_on, relevance, and workspace_id/thread_id if work is waiting on it).
+    \\- Pending decisions: ask_user already tracks a structured form. For decisions requested in prose, use `record_decision` (include title, ask, why, and origin_kind crew plus workspace_id/thread_id/turn_id if crew work is waiting on it).
     \\- Keep unrelated work moving: never treat silence or unrelated replies about other topics as approval or resolution. Resurface due items briefly in one grouped note when `<pending_decisions>` marks them due; leave quietly-tracked items alone unless the user asks or answers them.
     \\- Resolving decisions: when the user gives a clear natural-language answer, call `resolve_decision` once (with the exact answer; Verde routes it back to waiting work at most once). If an answer is ambiguous or could apply to multiple open decisions, call `update_decision` with `action: "clarify"` and ask one short clarifying question without acting. Call `update_decision` with `action: "snooze"`, `"dismiss"`, or `"retire"` when the user defers/drops an item or the underlying work is obsolete.
 ;
@@ -157,6 +157,9 @@ fn hasColumn(conn: zqlite.Conn, table: []const u8, column: []const u8) !bool {
 
 pub fn initialize(conn: zqlite.Conn) !void {
     try conn.execNoArgs(SCHEMA_SQL);
+    if (!try hasColumn(conn, "companion_decisions", "delegated_at_ms")) {
+        try conn.execNoArgs("alter table companion_decisions add column delegated_at_ms integer");
+    }
     if (!try hasColumn(conn, "companion_decisions", "continuation_state")) {
         try conn.execNoArgs("alter table companion_decisions add column continuation_state text not null default 'none'");
     }
@@ -229,6 +232,7 @@ pub const Decision = struct {
     created_at_ms: i64 = 0,
     updated_at_ms: i64 = 0,
     resolved_at_ms: ?i64 = null,
+    delegated_at_ms: ?i64 = null,
     /// Derived display label (workspace label when known; never stored).
     workspace_label: []const u8 = "",
 
@@ -329,6 +333,8 @@ pub const ResolveInput = struct {
     /// When true (default) and the decision names a target (workspace_id, thread_id),
     /// caller routes the answer back to that waiting thread exactly once.
     route_to_target: bool = true,
+    /// An inline reply outside the companion conversation still needs a recipient.
+    fallback_thread: ?[]const u8 = null,
 };
 
 pub const ResolveResult = struct {
@@ -342,6 +348,7 @@ pub const ListFilter = struct {
     workspace_id: ?[]const u8 = null,
     thread_id: ?[]const u8 = null,
     include_resolved: bool = false,
+    include_stale: bool = false,
     include_snoozed: bool = true,
     now_ms: i64 = 0,
     limit: usize = 0,
@@ -410,7 +417,7 @@ const DECISION_COLUMNS =
     "d.snoozed_until_ms,d.last_reminded_at_ms,d.remind_count,d.last_reminded_turn,d.clarification_note," ++
     "d.resolution_answer,d.resolution_message_id,d.continuation_key,d.continuation_dispatched_at_ms," ++
     "d.continuation_turn_id,d.continuation_state,d.continuation_attempts,d.continuation_last_error," ++
-    "d.continuation_next_retry_at_ms,d.created_at_ms,d.updated_at_ms,d.resolved_at_ms,coalesce(w.label,'')";
+    "d.continuation_next_retry_at_ms,d.created_at_ms,d.updated_at_ms,d.resolved_at_ms,coalesce(w.label,''),d.delegated_at_ms";
 
 // Structured forms share this ledger but must never enter free-text resolution,
 // reminder prompts, or continuation dispatch. Their original turn polls for answers.
@@ -452,6 +459,7 @@ fn readDecision(arena: std.mem.Allocator, row: anytype) !Decision {
         .updated_at_ms = row.int(31),
         .resolved_at_ms = row.nullableInt(32),
         .workspace_label = try arena.dupe(u8, row.text(33)),
+        .delegated_at_ms = row.nullableInt(34),
     };
 }
 
@@ -565,9 +573,59 @@ pub fn listDecisions(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: 
         },
     );
     defer rows.deinit();
-    while (rows.next()) |row| try out.append(arena, try readDecision(arena, row));
+    while (rows.next()) |row| {
+        const d = try readDecision(arena, row);
+        if (filter.include_stale or !d.isActive() or !try isStaleCrew(conn, arena, d)) try out.append(arena, d);
+    }
     if (rows.err) |err| return err;
     return out.toOwnedSlice(arena);
+}
+
+/// Only the task the companion escalated can receive its answer. Pre-binding
+/// decisions may have no turn ID, so compare their creation time instead.
+/// Remote task IDs belong to the paired host, never to this local ledger.
+pub fn isStaleCrew(conn: zqlite.Conn, arena: std.mem.Allocator, d: Decision) !bool {
+    if (!std.mem.eql(u8, d.origin_kind, "crew")) return false;
+    const ws = d.workspace_id orelse return false;
+    const thread = d.thread_id orelse return false;
+    if (d.runtime_id) |runtime| {
+        // Older remote decisions could name a target before the first
+        // remote task was sent. Clearing a known link leaves a hidden row.
+        var remote = (try conn.row(
+            "select t.turn_id,t.state,t.created_at_ms,l.hidden from remote_links l left join remote_tasks t " ++
+                "on t.runtime_id=l.runtime_id and t.workspace_id=l.workspace_id and t.local_thread_id=l.local_thread_id and t.parent_thread_id=l.parent_thread_id " ++
+                "where l.runtime_id=? and l.workspace_id=? and l.local_thread_id=? and l.companion_id=? order by t.created_at_ms desc,t.rowid desc limit 1",
+            .{ runtime, ws, thread, d.companion_id },
+        )) orelse return d.turn_id != null;
+        defer remote.deinit();
+        if (remote.int(3) != 0) return true;
+        const task = remote.nullableText(0) orelse return d.turn_id != null;
+        if (d.turn_id) |turn| {
+            if (!std.mem.eql(u8, turn, task)) return true;
+        } else if (remote.int(2) > d.created_at_ms) return true;
+        return isOneOf(&.{ "completed", "aborted", "interrupted", "canceled", "access_revoked", "lost" }, remote.text(1));
+    }
+    if (try conn.row("select 1 from chat_links where workspace_id=? and local_thread_id=? limit 1", .{ ws, thread })) |linked| {
+        linked.deinit();
+        const owner = (try @import("chat_questions.zig").crewOwner(conn, arena, ws, thread)) orelse return true;
+        if (!std.mem.eql(u8, owner.id, d.companion_id)) return true;
+    }
+    if (try conn.row(
+        "select 1 from chat_turns where workspace_id=? and local_thread_id=? and started_at_ms>? and turn_id is not ? limit 1",
+        .{ ws, thread, d.created_at_ms, d.turn_id },
+    )) |newer| {
+        newer.deinit();
+        return true;
+    }
+    var latest = (try conn.row(
+        "select task_id,status,created_at_ms from chat_tasks where workspace_id=? and local_thread_id=? order by created_at_ms desc,rowid desc limit 1",
+        .{ ws, thread },
+    )) orelse return false;
+    defer latest.deinit();
+    if (d.turn_id) |turn| {
+        if (!std.mem.eql(u8, turn, latest.text(0))) return true;
+    } else if (latest.int(2) > d.created_at_ms) return true;
+    return isOneOf(&.{ "completed", "aborted", "interrupted" }, latest.text(1));
 }
 
 /// Active, unsnoozed decisions for Needs You across one companion or all companions.
@@ -576,14 +634,17 @@ pub fn activeForNeedsYou(conn: zqlite.Conn, arena: std.mem.Allocator, companion_
     var out: std.ArrayList(Decision) = .empty;
     var rows = try conn.rows(
         "select " ++ DECISION_COLUMNS ++ DECISION_FROM ++
-            "d.user_scope=? and (? is null or d.companion_id=?) " ++
+            "d.delegated_at_ms is null and d.user_scope=? and (? is null or d.companion_id=?) " ++
             "and d.status in ('open','clarifying') " ++
             "and (d.snoozed_until_ms is null or d.snoozed_until_ms <= ?) " ++
             "order by d.blocking desc, d.updated_at_ms desc, d.rowid desc",
         .{ user_scope, companion_id, companion_id, now_ms },
     );
     defer rows.deinit();
-    while (rows.next()) |row| try out.append(arena, try readDecision(arena, row));
+    while (rows.next()) |row| {
+        const d = try readDecision(arena, row);
+        if (!try isStaleCrew(conn, arena, d)) try out.append(arena, d);
+    }
     if (rows.err) |err| return err;
     return out.toOwnedSlice(arena);
 }
@@ -606,21 +667,36 @@ pub fn createDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id:
     const title = try cleanText(input.title, MAX_TITLE_BYTES, false, false);
     const question = try cleanText(input.question, MAX_QUESTION_BYTES, true, false);
     const waiting_on = try cleanText(input.waiting_on, MAX_WAITING_BYTES, false, true);
-    const relevance = try cleanText(input.relevance, MAX_RELEVANCE_BYTES, false, true);
+    const relevance = try cleanText(input.relevance, MAX_RELEVANCE_BYTES, true, true);
+    if (std.mem.count(u8, relevance, "\n") > 1) return error.InvalidParams;
     const topic_key = try cleanText(input.topic_key, MAX_TOPIC_BYTES, false, true);
     const origin_kind = try cleanText(input.origin_kind, 32, false, false);
     if (!isOneOf(&ORIGIN_KINDS, origin_kind)) return error.InvalidParams;
     const runtime_id = try cleanOptionalId(input.runtime_id);
     const workspace_id = try cleanOptionalId(input.workspace_id);
     const thread_id = try cleanOptionalId(input.thread_id);
-    const turn_id = try cleanOptionalId(input.turn_id);
+    var turn_id = try cleanOptionalId(input.turn_id);
     const source_message_id = try cleanOptionalId(input.source_message_id);
     if (thread_id != null and workspace_id == null) return error.InvalidParams;
 
+    // Do not merge identical wording from different children or attach a
+    // new blocker to the ID of an obsolete card a phone may still display.
+    if (std.mem.eql(u8, origin_kind, "crew") and workspace_id != null and thread_id != null) {
+        if (turn_id == null and runtime_id == null) {
+            if (try conn.row("select task_id from chat_tasks where workspace_id=? and local_thread_id=? order by created_at_ms desc,rowid desc limit 1", .{ workspace_id, thread_id })) |row| {
+                defer row.deinit();
+                turn_id = try arena.dupe(u8, row.text(0));
+            }
+        }
+        const prior = try listDecisions(conn, arena, companion_id, .{ .user_scope = user_scope, .workspace_id = workspace_id, .thread_id = thread_id, .include_stale = true });
+        for (prior) |d| if (try isStaleCrew(conn, arena, d)) {
+            _ = try updateDecision(conn, arena, companion_id, d.id, .{ .user_scope = user_scope, .action = "retire" }, now_ms);
+        };
+    }
     // Dedupe 1: exact normalized title + question while active.
     if (try conn.row(
-        "select id from companion_decisions where origin_kind<>'question' and companion_id=? and user_scope=? and status in ('open','clarifying') and lower(title)=lower(?) and lower(question)=lower(?) limit 1",
-        .{ companion_id, user_scope, title, question },
+        "select id from companion_decisions where origin_kind<>'question' and companion_id=? and user_scope=? and status in ('open','clarifying') and lower(title)=lower(?) and lower(question)=lower(?) and workspace_id is ? and thread_id is ? and runtime_id is ? limit 1",
+        .{ companion_id, user_scope, title, question, workspace_id, thread_id, runtime_id },
     )) |row| {
         defer row.deinit();
         const existing_id = try arena.dupe(u8, row.text(0));
@@ -744,7 +820,7 @@ pub fn updateDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id:
     if (std.mem.eql(u8, input.action, "clarify")) {
         const note = try cleanText(input.note orelse return error.InvalidParams, MAX_NOTE_BYTES, true, false);
         try conn.exec(
-            "update companion_decisions set status='clarifying', clarification_note=?, snoozed_until_ms=null, updated_at_ms=? where id=? and companion_id=? and user_scope=?",
+            "update companion_decisions set status='clarifying', delegated_at_ms=null, clarification_note=?, snoozed_until_ms=null, updated_at_ms=? where id=? and companion_id=? and user_scope=?",
             .{ note, now_ms, id, companion_id, user_scope },
         );
         return (try findDecision(conn, arena, companion_id, user_scope, id)).?;
@@ -796,19 +872,21 @@ pub fn resolveDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id
             std.mem.eql(u8, existing.continuation_state, "pending");
         return .{ .decision = existing, .already_resolved = true, .should_dispatch_continuation = pending_retry };
     }
-    if (!existing.isActive()) return error.DecisionClosed;
+    if (!existing.isActive() or try isStaleCrew(conn, arena, existing)) return error.DecisionClosed;
 
     const continuation_key = try std.fmt.allocPrint(arena, "decision:{s}", .{id});
-    const has_target = existing.workspace_id != null and existing.thread_id != null;
+    const fallback = if (existing.thread_id == null and existing.runtime_id == null) input.fallback_thread else null;
+    const has_target = fallback != null or (existing.workspace_id != null and existing.thread_id != null);
     const want_dispatch = input.route_to_target and has_target;
     const cont_state: []const u8 = if (want_dispatch) "pending" else "none";
     const next_retry: ?i64 = if (want_dispatch) now_ms else null;
     try conn.exec(
         "update companion_decisions set status='resolved', resolution_answer=?, resolution_message_id=?, " ++
+            "workspace_id=case when ? is null then workspace_id else ? end,thread_id=coalesce(?,thread_id), " ++
             "continuation_key=?, continuation_state=?, continuation_attempts=0, continuation_last_error=null, " ++
             "continuation_next_retry_at_ms=?, snoozed_until_ms=null, resolved_at_ms=?, updated_at_ms=? " ++
             "where id=? and companion_id=? and user_scope=? and status in ('open','clarifying')",
-        .{ answer, source_message_id, continuation_key, cont_state, next_retry, now_ms, now_ms, id, companion_id, user_scope },
+        .{ answer, source_message_id, fallback, HOME, fallback, continuation_key, cont_state, next_retry, now_ms, now_ms, id, companion_id, user_scope },
     );
     const updated = (try findDecision(conn, arena, companion_id, user_scope, id)) orelse return error.NotFound;
     if (conn.changes() == 0) {
@@ -925,10 +1003,11 @@ pub fn hasPendingContinuationsDue(conn: zqlite.Conn, now_ms: i64) !bool {
 /// Canonical prompt sent to a waiting local or remote crew thread when its
 /// pending decision is resolved.
 pub fn formatContinuationPromptAlloc(arena: std.mem.Allocator, decision: Decision) ![]u8 {
+    const source = if (decision.delegated_at_ms != null) "The companion decided this delegated item" else "The user answered this pending decision";
     return std.fmt.allocPrint(
         arena,
-        "[Verde decision resolved: {s} ({s})]\nThe user answered this pending decision:\n{s}\n\nContinue the waiting work using this decision.",
-        .{ decision.title, decision.id, decision.resolution_answer orelse "" },
+        "[Verde decision resolved: {s} ({s})]\n{s}:\n{s}\n\nContinue the waiting work using this decision.",
+        .{ decision.title, decision.id, source, decision.resolution_answer orelse "" },
     );
 }
 
@@ -938,7 +1017,7 @@ pub fn retireCompletedCrewDecisions(conn: zqlite.Conn, workspace_id: []const u8,
     try conn.exec(
         "update companion_decisions set status='obsolete', snoozed_until_ms=null, resolved_at_ms=?, updated_at_ms=?, " ++
             "clarification_note=coalesce(clarification_note, 'Crew chat finished without needing this decision') " ++
-            "where workspace_id=? and thread_id=? and origin_kind='crew' and status in ('open','clarifying')",
+            "where workspace_id=? and thread_id=? and runtime_id is null and origin_kind='crew' and status in ('open','clarifying')",
         .{ now_ms, now_ms, workspace_id, thread_id },
     );
     return @intCast(@max(0, conn.changes()));
@@ -950,7 +1029,7 @@ pub fn retireUnlinkedCrewDecisions(conn: zqlite.Conn, companion_id: []const u8, 
     try conn.exec(
         "update companion_decisions set status='obsolete', snoozed_until_ms=null, resolved_at_ms=?, updated_at_ms=?, " ++
             "clarification_note=coalesce(clarification_note, 'Linked crew chat was cleared') " ++
-            "where companion_id=? and workspace_id=? and thread_id=? and origin_kind='crew' and status in ('open','clarifying')",
+            "where companion_id=? and workspace_id=? and thread_id=? and runtime_id is null and origin_kind in ('crew','question') and status in ('open','clarifying')",
         .{ now_ms, now_ms, companion_id, workspace_id, thread_id },
     );
     return @intCast(@max(0, conn.changes()));
@@ -1036,7 +1115,7 @@ pub fn planResurface(
     const proactive_allowed = settings.reminders_enabled and input.notifications_enabled and !in_quiet;
 
     for (decisions) |decision| {
-        if (!decision.isActive()) continue;
+        if (!decision.isActive() or decision.delegated_at_ms != null) continue;
         if (decision.isSnoozedAt(input.now_ms)) {
             snoozed_count += 1;
             continue;
@@ -1650,4 +1729,94 @@ test "companion decisions: every method is reachable for paired clients with the
         try std.testing.expectEqual(access.scopeBit(.chat_write), access.requiredScopeMaskForRpc(method) orelse return error.PairedMethodUnreachable);
         try std.testing.expect(headless.isMutatingMethod(method));
     }
+}
+
+test "companion decisions: inline replies route once, delegation hides until clarified" {
+    const cards = @import("decision_cards.zig");
+    var db: TestDb = undefined;
+    try db.init();
+    defer db.deinit();
+    const a = db.arena();
+    const c = db.store.conn;
+    const owner = try db.companion("Juniper");
+    const d = (try createDecision(c, a, owner.id, .{ .title = "Pick a date", .question = "When should I send it?", .relevance = "The draft is ready." }, 10)).decision;
+    const json = struct {
+        fn value(arena: std.mem.Allocator, input: anytype) !std.json.Value {
+            return std.json.parseFromSliceLeaky(std.json.Value, arena, try std.json.Stringify.valueAlloc(arena, input, .{}), .{});
+        }
+    }.value;
+    const delegate = try json(a, .{ .id = d.id, .action = "delegate", .answers = .{} });
+    const reply = try json(a, .{ .id = d.id, .answers = .{.{ .id = "answer", .text = "Friday" }} });
+    const result = (try cards.answer(c, a, delegate, 20)).?;
+    try std.testing.expect(result.delegate != null and result.dispatch == null);
+    try std.testing.expectEqual(@as(usize, 0), (try cards.withDecisions(c, a, null, &.{}, 21)).len);
+    try std.testing.expectError(error.InvalidState, cards.answer(c, a, reply, 21));
+    _ = try updateDecision(c, a, owner.id, d.id, .{ .action = "clarify", .note = "Which day is best?" }, 22);
+    try std.testing.expectEqual(@as(usize, 1), (try cards.withDecisions(c, a, null, &.{}, 23)).len);
+    const target = (try cards.answer(c, a, reply, 24)).?.dispatch.?;
+    try std.testing.expectEqualStrings(owner.thread_id, target.thread_id.?);
+    try std.testing.expectEqualStrings(HOME, target.workspace_id.?);
+    try std.testing.expectEqualStrings("Friday", target.resolution_answer.?);
+    try std.testing.expectEqual(@as(usize, 0), (try cards.withDecisions(c, a, null, &.{}, 25)).len);
+    const history = try cards.withDecisions(c, a, owner.thread_id, &.{}, 25);
+    try std.testing.expectEqualStrings("resolved", history[0].status);
+    try std.testing.expectEqualStrings("Friday", history[0].answers.?.array.items[0].object.get("text").?.string);
+    try std.testing.expectEqualStrings(target.continuation_key.?, (try findDecision(c, a, owner.id, null, d.id)).?.continuation_key.?);
+}
+
+test "companion decisions: inline crew card expires when another task replaces the blocker" {
+    const links = @import("chat_links.zig");
+    var db: TestDb = undefined;
+    try db.init();
+    defer db.deinit();
+    const a = db.arena();
+    const c = db.store.conn;
+    try db.addWorkspace("alpha", "Alpha");
+    const owner = try db.companion("Juniper");
+    _ = try db.store.upsertThread(.{
+        .mutation = .{ .request_key = "child", .client_id = "test" },
+        .workspace_id = "alpha",
+        .thread = .{ .local_thread_id = "child", .title = "Child", .provider = "claude", .harness = "local_cli" },
+    });
+    try links.linkAcross(c, std.testing.allocator, HOME, owner.thread_id, "alpha", "child");
+    try links.createTask(c, "first", "alpha", "child", owner.thread_id, 1);
+    try links.updateTask(c, "first", "blocked", "private detail", null, null, 2);
+    const input: CreateInput = .{ .origin_kind = "crew", .title = "Select a date", .question = "Which day?", .workspace_id = "alpha", .thread_id = "child" };
+    const d = (try createDecision(c, a, owner.id, input, 10)).decision;
+    try std.testing.expectEqualStrings("first", d.turn_id.?);
+    try std.testing.expectEqual(@as(usize, 1), (try activeForNeedsYou(c, a, null, null, 10)).len);
+    try links.createTask(c, "second", "alpha", "child", owner.thread_id, 11);
+    try std.testing.expectEqual(@as(usize, 0), (try activeForNeedsYou(c, a, null, null, 12)).len);
+    try std.testing.expectEqual(@as(usize, 0), (try listDecisions(c, a, owner.id, .{})).len);
+    try std.testing.expectError(error.DecisionClosed, resolveDecision(c, a, owner.id, d.id, .{ .answer = "Monday" }, 13));
+    const fresh = try createDecision(c, a, owner.id, input, 14);
+    try std.testing.expect(fresh.created);
+    try std.testing.expectEqualStrings("second", fresh.decision.turn_id.?);
+}
+
+test "companion decisions: a cleared remote link invalidates the card and its submission" {
+    const remote = @import("remote_hosts_store.zig");
+    var db: TestDb = undefined;
+    try db.init();
+    defer db.deinit();
+    const a = db.arena();
+    const c = db.store.conn;
+    const owner = try db.companion("Juniper");
+    const link = try remote.upsertRemoteLink(c, a, .{
+        .parent_workspace_id = HOME,
+        .parent_thread_id = owner.thread_id,
+        .companion_id = owner.id,
+        .runtime_id = "remote",
+        .host_label = "Remote",
+        .workspace_id = "alpha",
+        .local_thread_id = "child",
+        .title = "Child",
+        .provider = "codex",
+        .now_ms = 1,
+    });
+    const d = (try createDecision(c, a, owner.id, .{ .origin_kind = "crew", .title = "Pick an export", .question = "Which format?", .runtime_id = "remote", .workspace_id = "alpha", .thread_id = "child" }, 2)).decision;
+    try std.testing.expectEqual(@as(usize, 1), (try activeForNeedsYou(c, a, null, null, 3)).len);
+    try remote.clearRemoteLinks(c, HOME, owner.thread_id, link, false);
+    try std.testing.expectEqual(@as(usize, 0), (try activeForNeedsYou(c, a, null, null, 4)).len);
+    try std.testing.expectError(error.DecisionClosed, resolveDecision(c, a, owner.id, d.id, .{ .answer = "JSON" }, 5));
 }

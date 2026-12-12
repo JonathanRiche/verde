@@ -59,6 +59,7 @@ const message_reactions = @import("../daemon/message_reactions.zig");
 const message_replies = @import("../daemon/message_replies.zig");
 const companion_rules = @import("../daemon/companion_rules.zig");
 const chat_questions = @import("../daemon/chat_questions.zig");
+const decision_cards = @import("../daemon/decision_cards.zig");
 const companion_decisions = @import("../daemon/companion_decisions.zig");
 const companion_changes = @import("../daemon/companion_changes.zig");
 const remote_hosts = @import("../daemon/remote_hosts.zig");
@@ -21002,7 +21003,8 @@ fn questionResponse(daemon: *Daemon, id: std.json.Value, method: []const u8, par
         const items = blk: {
             lockStoreService(svc);
             defer svc.mutex.unlock();
-            break :blk try chat_questions.list(conn, arena, thread);
+            const forms = try chat_questions.list(conn, arena, thread);
+            break :blk try decision_cards.withDecisions(conn, arena, thread, forms, nowMs());
         };
         return okValueResponseOmitNull(allocator, id, .{ .items = items });
     }
@@ -21013,6 +21015,10 @@ fn questionResponse(daemon: *Daemon, id: std.json.Value, method: []const u8, par
         (try verifyCompanionCaller(svc, arena, try chat_questions.required(params, "caller_token")) orelse return error.AccessDenied).id
     else
         null;
+
+    if (answering and caller == null) {
+        if (try humanDecisionResponse(daemon, svc, arena, id, params)) |response| return response;
+    }
 
     var deliver = false;
     const entry = blk: {
@@ -21987,6 +21993,38 @@ fn localMinuteOfDay(now_ms: i64) ?u16 {
     return @as(u16, local.hour) * 60 + @as(u16, local.minute);
 }
 
+/// Validate the complete submission and claim the decision under the store
+/// mutex. Continuations and companion turns acquire their own locks.
+fn humanDecisionResponse(daemon: *Daemon, svc: *StoreService, arena: std.mem.Allocator, id: std.json.Value, params: std.json.Value) !?[]u8 {
+    const conn = svc.store.conn;
+    const now = nowMs();
+    const result = blk: {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        const result = (try decision_cards.answer(conn, arena, params, now)) orelse return null;
+        _ = companions.touch(conn) catch {};
+        publishCompanionsChange(daemon, svc, result.card.companion_id.?);
+        if (result.delegate != null) syncCompanionThreadPrefs(daemon, svc, companions.HOME_WORKSPACE_ID, result.card.thread_id);
+        break :blk result;
+    };
+    if (result.dispatch) |decision| {
+        noteDecisionContinuationPending(daemon);
+        _ = dispatchDecisionContinuationOne(daemon, arena, svc, decision);
+    }
+    if (result.delegate) |prompt| {
+        const key = try arena.print("decision-delegated:{s}:{d}", .{ result.card.id, now });
+        const outcome = deliverThreadPrompt(daemon, arena, svc, companions.HOME_WORKSPACE_ID, result.card.thread_id, key, prompt, null) catch ThreadPromptDelivery.deferred;
+        if (outcome == .deferred) {
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            try conn.exec("update companion_decisions set delegated_at_ms=null where id=? and delegated_at_ms=? and status in ('open','clarifying')", .{ result.card.id, now });
+            publishCompanionsChange(daemon, svc, result.card.companion_id.?);
+            return error.InvalidState;
+        }
+    }
+    return try okValueResponseOmitNull(daemon.allocator, id, result.card);
+}
+
 fn companionDecisionsResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u8, params: std.json.Value) ![]u8 {
     const allocator = daemon.allocator;
     const mutating = isAnyOf(&companion_decisions.MUTATING_METHODS, method);
@@ -22120,9 +22158,9 @@ fn companionDecisionsResponse(daemon: *Daemon, id_value: std.json.Value, method:
         const created = companion_decisions.createDecision(conn, arena, companion.id, .{
             .user_scope = str(object, "user_scope"),
             .title = str(object, "title") orelse return try companionDecisionsErrorResponse(allocator, id_value, error.InvalidParams),
-            .question = str(object, "question") orelse return try companionDecisionsErrorResponse(allocator, id_value, error.InvalidParams),
+            .question = str(object, "ask") orelse str(object, "question") orelse return try companionDecisionsErrorResponse(allocator, id_value, error.InvalidParams),
             .waiting_on = str(object, "waiting_on") orelse "",
-            .relevance = str(object, "relevance") orelse "",
+            .relevance = str(object, "why") orelse str(object, "relevance") orelse "",
             .topic_key = str(object, "topic_key") orelse "",
             .origin_kind = str(object, "origin_kind") orelse "companion",
             .runtime_id = str(object, "runtime_id"),
@@ -22144,7 +22182,7 @@ fn companionDecisionsResponse(daemon: *Daemon, id_value: std.json.Value, method:
                 .outcome = "open",
             });
             // Blocking decisions enqueue a sealed push alert when reminders & push are enabled and outside quiet hours.
-            if (created.decision.blocking) {
+            if (created.decision.blocking and !try companion_decisions.isStaleCrew(conn, arena, created.decision)) {
                 const settings = companion_decisions.getSettings(conn, arena, companion.id, str(object, "user_scope")) catch companion_decisions.Settings{ .companion_id = companion.id };
                 if (settings.reminders_enabled and settings.push_reminders_enabled and !settings.inQuietHours(localMinuteOfDay(now))) {
                     var threaded: std.Io.Threaded = .init(allocator, .{});
@@ -22152,8 +22190,9 @@ fn companionDecisionsResponse(daemon: *Daemon, id_value: std.json.Value, method:
                     const runtime_id = daemon.runtime_id;
                     enqueueAttentionPush(conn, arena, threaded.io(), .{
                         .runtime_id = runtime_id,
-                        .workspace_id = created.decision.workspace_id orelse companions.HOME_WORKSPACE_ID,
-                        .thread_id = created.decision.thread_id orelse companion.thread_id,
+                        .workspace_id = companions.HOME_WORKSPACE_ID,
+                        .thread_id = companion.thread_id,
+                        .question_id = created.decision.id,
                         .turn_id = created.decision.id,
                         .kind = "input_needed",
                         .title = created.decision.title,
@@ -38203,9 +38242,9 @@ test "companion decisions end-to-end: Needs you dedupe, restart persistence, sno
         const created_a = try H.ok(try testPrRpc(&daemon, arena, companion_decisions.METHOD_CREATE, .{
             .caller_token = token,
             .title = "Cut Alpha Play internal build",
-            .question = "Publish Alpha v1.4 to Play internal testing now?",
+            .ask = "Publish Alpha v1.4 to Play internal testing now?",
             .waiting_on = "Alpha Release Crew paused before upload",
-            .relevance = "Play review takes 2 hours",
+            .why = "Play review takes 2 hours",
             .topic_key = "alpha-release",
             .origin_kind = "crew",
             .workspace_id = "ws-alpha",
@@ -38214,6 +38253,13 @@ test "companion decisions end-to-end: Needs you dedupe, restart persistence, sno
         }));
         try std.testing.expect(created_a.get("created").?.bool);
         decision_a_id = try arena.dupe(u8, created_a.get("decision").?.object.get("id").?.string);
+
+        const inbox = (try H.ok(try testPrRpc(&daemon, arena, "chat.question.list", .{ .thread_id = juniper_thread }))).get("items").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), inbox.len);
+        try std.testing.expectEqualStrings(juniper_thread, inbox[0].object.get("thread_id").?.string);
+        try std.testing.expectEqualStrings("Publish Alpha v1.4 to Play internal testing now?", inbox[0].object.get("ask").?.string);
+        try std.testing.expectEqualStrings("Play review takes 2 hours", inbox[0].object.get("why").?.string);
+        try std.testing.expectEqualStrings(decision_a_id, inbox[0].object.get("id").?.string);
 
         // Needs you shows ONE `decision` card for crew-alpha — NO duplicate synthetic `blocked` card!
         const needs_a = (try H.ok(try testPrRpc(&daemon, arena, companion_ops.METHOD_NEEDS_YOU_LIST, .{ .id = juniper_id }))).get("cards").?.array.items;

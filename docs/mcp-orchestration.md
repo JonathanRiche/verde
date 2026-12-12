@@ -78,7 +78,9 @@ question. The following form asks for a format and optional extras.
 {
   "thread_id": "thread-1",
   "turn_id": "turn-1",
-  "title": "Export settings",
+  "title": "Choose an export format",
+  "ask": "How should I prepare the export?",
+  "why": "The reporting tool needs the format and extra fields before it can generate the file.",
   "questions": [
     {
       "id": "format", "kind": "single", "question": "Which format?",
@@ -118,7 +120,9 @@ enough for a human response.
 Crew forms go first to the owning companion. Call `answer_question` with
 the companion's `caller_token`, card `id` and `answers` only within previously
 granted authority. For a human decision, pass `escalate: true` in place of
-`answers`. The same card then appears in Needs you. Avoid duplicating the
+`answers` and supply a short `title`, plain-language `ask` and one or two
+sentences of `why`. Only an explicit escalation puts a crew question in
+Needs you. A timeout or idle companion keeps it private. Avoid duplicating the
 form with `record_decision`. A structured answer never grants a provider
 tool approval.
 
@@ -126,6 +130,22 @@ Clients check `chat.questions.v1` before calling `chat.question.list`.
 Omit `thread_id` for open human questions across chats, or supply it for
 thread history including resolved cards. Submit `{id, answers}` through
 `chat.question.answer`. Creation and waiting use local daemon calls.
+
+A bare crew blocker stays with the companion. Resolve it privately when
+possible. If the person needs to decide, rewrite it with `record_decision`
+using `title`, `ask`, `why`, `origin_kind: "crew"`, and the waiting
+`workspace_id`, `thread_id` and `turn_id` (also `runtime_id` for a remote
+target). Never paste logs or a child report into these fields. Legacy
+`question` and `relevance` are accepted as aliases. The person can reply to
+the text prompt with ID `answer`. Verde routes it through the existing
+decision continuation once. View details uses the companion conversation
+and `context_message_id`. Unlinking or replacing a task retires its request.
+
+For actions advertised by a card, submit `{id, answers: [], action}`.
+`snooze` hides the card for two hours. `dismiss` ends a request without
+consent. `delegate` asks the companion to decide within its existing
+authority. Refresh the list after any action. Provider approvals continue
+to use their own protected controls.
 
 ## Remote companion children (paired hosts)
 
@@ -143,8 +163,8 @@ Remote turns are persisted in A's `remote_tasks` / `remote_links` /
 lock-free when no remote tasks are active, and yields priority to foreground
 tool calls). Completion, failure, cancellation, blocked reports, and pending approvals
 deliver into the companion's parent thread through the same `deliverThreadPrompt`
-outbox as local children, naming the host in the notification, Crew entry, and
-Needs-you card. Forwarding `chat.turn.approve`, `chat.turn.cancel`,
+outbox as local children. Blocker details stay in the companion’s private
+queue. Protected approvals retain their host-specific controls. Forwarding `chat.turn.approve`, `chat.turn.cancel`,
 `chat.turn.tail`, and `chat.tasks.get` by `turn_id` lets both the user (via a
 Needs-you card) and the owning companion answer approvals or stop a remote turn.
 See [Companion Access to Paired Remote Hosts](companion-remote-hosts.md).

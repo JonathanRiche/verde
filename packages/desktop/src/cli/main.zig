@@ -5522,16 +5522,21 @@ fn mcpToolsList(allocator: std.mem.Allocator, out: output.Output, id_value: std.
     try writeMcpTypedTool(&s, "present_chat", "Present an existing durable chat thread in the desktop GUI without changing focus. Use this to recover a headless or deferred open_chat result.", &CHAT_PRESENT_MCP_INPUTS);
     try writeMcpTypedTool(&s, "set_chat_draft", "Stage or append a composer draft without sending it. Address either a live pane_id or a durable local_thread_id.", &CHAT_DRAFT_SET_MCP_INPUTS);
     try writeMcpTypedTool(&s, "get_chat_draft", "Read a staged composer draft without sending it. Address either a live pane_id or a durable local_thread_id.", &CHAT_DRAFT_GET_MCP_INPUTS);
-    try writeMcpTypedTool(&s, "ask_user", "Wait for a structured decision in your current Verde chat. Crew questions go to the owning companion first. Use the same form and IDs to retry an interrupted wait. Only resolved answers authorize continuation.", &.{
+    try writeMcpTypedTool(&s, "ask_user", "Wait for a structured decision in your current Verde chat. Supply title, ask and why in plain language. Crew questions go to the owning companion first. Use the same form and IDs to retry an interrupted wait. Only resolved answers authorize continuation. Dismissal never grants permission.", &.{
         .{ .name = "thread_id", .type_name = "string", .description = "Your Verde local thread id.", .required = true },
         .{ .name = "turn_id", .type_name = "string", .description = "Your current Verde turn id.", .required = true },
         .{ .name = "title", .type_name = "string", .description = "Short decision title (160 bytes maximum).", .required = true },
+        .{ .name = "ask", .type_name = "string", .description = "Plain-English request for the person answering. Avoid internal status or tool output." },
+        .{ .name = "why", .type_name = "string", .description = "One or two short sentences explaining why their answer is needed (400 bytes maximum)." },
         .{ .name = "questions", .type_name = "array", .form_items = .question, .description = "One to five questions with unique IDs. Defaults are suggestions only.", .required = true },
     });
-    try writeMcpTypedTool(&s, "answer_question", "Owning companion only. Answer a crew form within your authority or escalate it to the human. Never infer consent from silence.", &.{
+    try writeMcpTypedTool(&s, "answer_question", "Owning companion only. Answer a crew form within your authority or escalate it to the human with a rewritten title, ask and why. Never infer consent from silence.", &.{
         .{ .name = "caller_token", .type_name = "string", .description = "Your companion caller token.", .required = true },
         .{ .name = "id", .type_name = "string", .description = "Decision ID from the crew question.", .required = true },
         .{ .name = "answers", .type_name = "array", .form_items = .answer, .description = "One answer per question with its ID, selected option IDs and optional other, or text." },
+        .{ .name = "title", .type_name = "string", .description = "Human-facing action title when escalating." },
+        .{ .name = "ask", .type_name = "string", .description = "Plain-English request for the person answering. Avoid internal status or tool output." },
+        .{ .name = "why", .type_name = "string", .description = "One or two short sentences explaining why their answer is needed (400 bytes maximum)." },
         .{ .name = "escalate", .type_name = "boolean", .description = "True to ask the human instead of supplying answers." },
     });
     try writeMcpTypedTool(&s, "report_chat_blocked", "Report a concrete blocker, then yield. Delegated chats notify their orchestrating parent; top-level chats notify the user. A follow-up chat turn resumes work. When blocked only by a busy shared resource (a held lease or a conflicting build/process), pass waiting_for_resources and Verde starts a follow-up turn in this chat once they are free. Use your current Verde turn_id.", &.{
@@ -6218,10 +6223,12 @@ fn writeMcpCompanionR9Tools(s: *std.json.Stringify) !void {
         .{ .name = "workspace_id", .type_name = "string", .description = "Optional workspace it is about." },
         .{ .name = "thread_id", .type_name = "string", .description = "Optional chat it is about." },
     });
-    try writeMcpTypedTool(s, "record_decision", "Companions only: durably record a real decision waiting on the user (never for normal FYIs), so it survives parallel work, restarts, and compaction and appears in Needs you.", &.{
+    try writeMcpTypedTool(s, "record_decision", "Companions only: escalate a human-required decision to Needs you with title, ask and why. Rewrite crew blockers in plain language. Include origin_kind crew and the waiting workspace_id, thread_id and turn_id. Never paste a blocker log.", &.{
         COMPANION_CALLER_INPUT,
         .{ .name = "title", .type_name = "string", .description = "Short actionable decision title (at most 160 bytes).", .required = true },
-        .{ .name = "question", .type_name = "string", .description = "Exact decision or options waiting on the user (at most 800 bytes).", .required = true },
+        .{ .name = "ask", .type_name = "string", .description = "Plain-English request for the person answering. Avoid internal status or tool output." },
+        .{ .name = "why", .type_name = "string", .description = "One or two short sentences explaining why their answer is needed (400 bytes maximum)." },
+        .{ .name = "question", .type_name = "string", .description = "Legacy alias for ask. Supply ask or question (at most 800 bytes)." },
         .{ .name = "waiting_on", .type_name = "string", .description = "What work is paused or waiting on this decision (at most 400 bytes)." },
         .{ .name = "relevance", .type_name = "string", .description = "Why it matters, urgency, or deadline context (at most 400 bytes)." },
         .{ .name = "topic_key", .type_name = "string", .description = "Short topic slug for grouping related decisions (at most 120 bytes)." },
@@ -6397,6 +6404,20 @@ fn mcpBrowserThreadForCall(arguments: std.json.Value, workspace: []const u8) ?[]
     return mcp_browser_sticky_thread[0..mcp_browser_sticky_thread_len];
 }
 
+/// Forward only the human-facing fields. Absent overrides must not erase
+/// the form's original wording when a companion escalates it unchanged.
+fn questionCopy(a: std.mem.Allocator, arguments: std.json.Value) !std.json.ObjectMap {
+    var copy: std.json.ObjectMap = .empty;
+    errdefer copy.deinit(a);
+    for ([_][]const u8{ "title", "ask", "why" }) |key| {
+        if (arguments.object.get(key)) |value| {
+            if (value != .string) return error.InvalidParams;
+            try copy.put(a, key, value);
+        }
+    }
+    return copy;
+}
+
 /// The MCP request remains in flight. Release the daemon connection and its
 /// request arena between reads so human think time cannot park IPC workers.
 /// Cancellation/turn deletion makes get return a terminal error.
@@ -6409,16 +6430,16 @@ fn mcpAskUser(
 ) !void {
     const thread = mcpArgString(arguments, "thread_id") orelse return mcpError(allocator, out, id_value, -32602, "ask_user requires thread_id");
     const turn = mcpArgString(arguments, "turn_id") orelse return mcpError(allocator, out, id_value, -32602, "ask_user requires turn_id");
-    const title = mcpArgString(arguments, "title") orelse return mcpError(allocator, out, id_value, -32602, "ask_user requires title");
+    _ = mcpArgString(arguments, "title") orelse return mcpError(allocator, out, id_value, -32602, "ask_user requires title");
     const questions = arguments.object.get("questions") orelse .null;
     if (questions != .array or questions.array.items.len == 0 or questions.array.items.len > 5)
         return mcpError(allocator, out, id_value, -32602, "ask_user requires one to five questions");
-    var response = chatDaemonCallEnvelopeAlloc(allocator, io, "chat.question.create", .{
-        .thread_id = thread,
-        .turn_id = turn,
-        .title = title,
-        .questions = questions,
-    }) catch |err| return mcpChatDaemonError(allocator, out, id_value, err);
+    var params = questionCopy(allocator, arguments) catch return mcpError(allocator, out, id_value, -32602, "title, ask and why must be text");
+    defer params.deinit(allocator);
+    try params.put(allocator, "thread_id", .{ .string = thread });
+    try params.put(allocator, "turn_id", .{ .string = turn });
+    try params.put(allocator, "questions", questions);
+    var response = chatDaemonCallEnvelopeAlloc(allocator, io, "chat.question.create", std.json.Value{ .object = params }) catch |err| return mcpChatDaemonError(allocator, out, id_value, err);
     var delay: i64 = 300;
     while (true) {
         const current = response;
@@ -6623,10 +6644,12 @@ fn mcpToolsCall(
         const answers = arguments.object.get("answers");
         const escalate = mcpArgBool(arguments, "escalate") orelse false;
         if (token.len == 0 or escalate == (answers != null)) return mcpError(allocator, out, id_value, -32602, "Supply either answers or escalate=true");
-        const response = (if (escalate)
-            chatDaemonCallEnvelopeAlloc(allocator, io, "chat.question.answer", .{ .id = id, .caller_token = token, .escalate = true })
-        else
-            chatDaemonCallEnvelopeAlloc(allocator, io, "chat.question.answer", .{ .id = id, .caller_token = token, .answers = answers.? })) catch |err| return mcpChatDaemonError(allocator, out, id_value, err);
+        var fields = questionCopy(allocator, arguments) catch return mcpError(allocator, out, id_value, -32602, "title, ask and why must be text");
+        defer fields.deinit(allocator);
+        try fields.put(allocator, "id", .{ .string = id });
+        try fields.put(allocator, "caller_token", .{ .string = token });
+        if (escalate) try fields.put(allocator, "escalate", .{ .bool = true }) else try fields.put(allocator, "answers", answers.?);
+        const response = chatDaemonCallEnvelopeAlloc(allocator, io, "chat.question.answer", std.json.Value{ .object = fields }) catch |err| return mcpChatDaemonError(allocator, out, id_value, err);
         defer allocator.free(response);
         return mcpToolTextResult(allocator, out, id_value, response, tool_name);
     }
@@ -11548,6 +11571,7 @@ test "MCP ask_user exposes typed questions and companion answers" {
         if (!ask and !std.mem.eql(u8, name, "answer_question")) continue;
         const schema = tool.object.get("inputSchema").?.object;
         const inputs = schema.get("properties").?.object;
+        try std.testing.expect(inputs.contains("title") and inputs.contains("ask") and inputs.contains("why"));
         const array = inputs.get(if (ask) "questions" else "answers").?.object;
         const items = array.get("items").?.object;
         try std.testing.expectEqualStrings("id", items.get("required").?.array.items[0].string);
