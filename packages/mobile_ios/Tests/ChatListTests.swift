@@ -37,10 +37,10 @@ final class ChatListTests: XCTestCase {
 
     func testQuestionPromotesOnlyItsOwnDeviceAndDoesNotDuplicateRunningChat() {
         let ws = workspace("ws", "Project", path: "/project", threads: [thread("ws", "th", "Work", at: 1, state: "running")])
-        var asking = device("A", "One", 0, workspaces: [ws])
+        var asking = device("A", "One", index: 0, workspaces: [ws])
         asking.questions = [UserQuestionCard(id: "card", thread_id: "th", workspace_id: "ws", turn_id: "turn",
                                              title: "Choose color", status: "open", questions: [], answers: nil)]
-        let other = device("B", "Two", 1, workspaces: [ws])
+        let other = device("B", "Two", index: 1, workspaces: [ws])
         let list = mergeChatList([asking, other], filter: ChatListFilter(), recentLimit: 10)
         XCTAssertEqual(list.needs.map(\.host), ["A"])
         XCTAssertEqual(list.needs.first?.questions.first?.id, "card")
