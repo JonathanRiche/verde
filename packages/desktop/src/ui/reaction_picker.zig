@@ -22,6 +22,41 @@ const companion_roster = @import("../state/companion_roster.zig");
 /// Strip height under a message that has reactions (CSS px, gap included).
 pub const STRIP_H_CSS: f32 = 34.0;
 const CHIP_H_CSS: f32 = 26.0;
+const CHIP_FONT_CSS: f32 = 13.0;
+const CHIP_PAD_CSS: f32 = 8.0;
+const CHIP_AVATAR_CSS: f32 = 16.0;
+const CHIP_AVATAR_GAP_CSS: f32 = 4.0;
+
+/// Horizontal layout of one reaction chip, relative to its left edge.
+/// `unit` is one CSS pixel at the current UI scale.
+const ChipLayout = struct {
+    width: f32,
+    /// x offset and size of the avatar square, when the chip shows one.
+    avatar: ?struct { x: f32, w: f32 },
+    label_x: f32,
+};
+
+fn chipLayout(label_w: f32, has_avatar: bool, unit: f32) ChipLayout {
+    const pad = CHIP_PAD_CSS * unit;
+    if (!has_avatar) return .{ .width = pad + label_w + pad, .avatar = null, .label_x = pad };
+    const avatar = CHIP_AVATAR_CSS * unit;
+    const label_x = pad + avatar + CHIP_AVATAR_GAP_CSS * unit;
+    return .{ .width = label_x + label_w + pad, .avatar = .{ .x = pad, .w = avatar }, .label_x = label_x };
+}
+
+/// The emoji, plus the count only when more than one reacted (as on mobile).
+fn chipLabel(arena: std.mem.Allocator, emoji: []const u8, count: u32) []const u8 {
+    if (count <= 1) return emoji;
+    return std.fmt.allocPrint(arena, "{s} {d}", .{ emoji, count }) catch emoji;
+}
+
+/// Roster index of the reaction's first companion reactor that has an avatar.
+fn firstCompanionReactor(state: *runtime.AppState, reaction: anytype) ?usize {
+    for (reaction.reactors[0..reaction.reactor_count]) |*reactor| {
+        if (state.companion_roster.indexForId(reactor.companion_id.slice())) |index| return index;
+    }
+    return null;
+}
 const MAX_SLOTS: usize = 128;
 pub const PICKER_Z: i32 = 190;
 
@@ -97,16 +132,19 @@ pub fn stripHeight(message_id: ?[]const u8) f32 {
 pub fn renderStrip(state: *runtime.AppState, rect: palette.Rect, workspace_id: []const u8, thread_id: []const u8, message_id: []const u8, align_right: bool, clip: palette.Rect, live: bool) void {
     const reactions = message_reactions.get(message_id);
     if (reactions.count == 0) return;
-    const font = theme.scaledUi(13.0);
+    const font = theme.scaledUi(CHIP_FONT_CSS);
     const chip_h = theme.scaledUi(CHIP_H_CSS);
-    const avatar = theme.scaledUi(16.0);
+    const unit = theme.scaledUi(1.0);
     const gap = theme.scaledUi(6.0);
     const arena = state.palette_frame_text_arena.allocator();
     var widths: [message_reactions.MAX_PER_MESSAGE + 1]f32 = undefined;
+    var labels: [message_reactions.MAX_PER_MESSAGE][]const u8 = undefined;
+    var avatars: [message_reactions.MAX_PER_MESSAGE]?usize = undefined;
     var total: f32 = 0.0;
     for (reactions.slice(), 0..) |*reaction, index| {
-        const label = std.fmt.allocPrint(arena, "{s} {d}", .{ reaction.emoji.slice(), reaction.count }) catch "";
-        widths[index] = textWidth(font, label) + theme.scaledUi(18.0) + @as(f32, @floatFromInt(@min(reaction.reactor_count, 2))) * (avatar - theme.scaledUi(4.0));
+        labels[index] = chipLabel(arena, reaction.emoji.slice(), reaction.count);
+        avatars[index] = firstCompanionReactor(state, reaction);
+        widths[index] = chipLayout(textWidth(font, labels[index]), avatars[index] != null, unit).width;
         total += widths[index] + gap;
     }
     const add_w = chip_h + theme.scaledUi(6.0);
@@ -134,16 +172,15 @@ pub fn renderStrip(state: *runtime.AppState, rect: palette.Rect, workspace_id: [
             } else {
                 state.palette_overlay_batch.roundedRectClipped(state.allocator, chip, color(fill), chip_h * 0.5, clip) catch {};
             }
-            var cx = chip.x + theme.scaledUi(9.0);
-            // Companion reactors by avatar, then the emoji and count.
-            for (reaction.reactors[0..@min(reaction.reactor_count, 2)]) |*reactor| {
-                if (state.companion_roster.indexForId(reactor.companion_id.slice())) |companion_index| {
-                    companion_ui.drawChipAvatar(state, state.companion_roster.entries[companion_index].appearance(), .{ .x = cx, .y = chip.y + (chip_h - avatar) * 0.5, .w = avatar, .h = avatar }, clip);
-                }
-                cx += avatar - theme.scaledUi(4.0);
+            // Like Android: the first companion reactor's avatar, a gap,
+            // then the emoji (and the count once more than one reacted).
+            const layout = chipLayout(textWidth(font, labels[index]), avatars[index] != null, unit);
+            if (avatars[index]) |companion_index| {
+                const avatar = layout.avatar.?;
+                companion_ui.drawChipAvatar(state, state.companion_roster.entries[companion_index].appearance(), snap(.{ .x = chip.x + avatar.x, .y = chip.y + (chip_h - avatar.w) * 0.5, .w = avatar.w, .h = avatar.w }), clip);
             }
-            const label = std.fmt.allocPrint(arena, "{s} {d}", .{ reaction.emoji.slice(), reaction.count }) catch "";
-            queueLabel(state, .{ .x = cx, .y = chip.y + (chip_h - font * 1.4) * 0.5, .w = chip.x + chip.w - cx, .h = font * 1.4 }, label, if (reaction.mine) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED, font, clip);
+            const lx = chip.x + layout.label_x;
+            queueLabel(state, .{ .x = lx, .y = chip.y + (chip_h - font * 1.4) * 0.5, .w = chip.x + chip.w - lx, .h = font * 1.4 }, labels[index], if (reaction.mine) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED, font, clip);
         }
         x += widths[index] + gap;
     }
@@ -406,4 +443,25 @@ test "reaction chips toggle mine, the add button opens the picker, picking sends
     var escape: palette.event.KeyEvent = .{ .key = .escape };
     try testing.expect(handleKeyDown(&state, &escape));
     try testing.expect(!isOpen());
+}
+
+test "reaction chips keep the avatar clear of the emoji at 1x and HiDPI" {
+    for ([_]f32{ 1.0, 1.25, 2.0 }) |unit| {
+        const label_w = 15.0 * unit;
+        const with = chipLayout(label_w, true, unit);
+        const avatar = with.avatar.?;
+        // The emoji starts after the avatar plus a real gap, never inside it.
+        try std.testing.expect(with.label_x >= avatar.x + avatar.w + CHIP_AVATAR_GAP_CSS * unit - 0.001);
+        try std.testing.expectApproxEqAbs(CHIP_AVATAR_CSS * unit, avatar.w, 0.001);
+        // The chip fits padding, avatar, gap, label and padding.
+        try std.testing.expectApproxEqAbs(with.label_x + label_w + CHIP_PAD_CSS * unit, with.width, 0.001);
+        const without = chipLayout(label_w, false, unit);
+        try std.testing.expect(without.avatar == null);
+        try std.testing.expectApproxEqAbs(CHIP_PAD_CSS * unit, without.label_x, 0.001);
+        try std.testing.expect(with.width - without.width >= (CHIP_AVATAR_CSS + CHIP_AVATAR_GAP_CSS) * unit - 0.001);
+    }
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualStrings("\u{1F44D}", chipLabel(arena.allocator(), "\u{1F44D}", 1));
+    try std.testing.expectEqualStrings("\u{1F44D} 3", chipLabel(arena.allocator(), "\u{1F44D}", 3));
 }
