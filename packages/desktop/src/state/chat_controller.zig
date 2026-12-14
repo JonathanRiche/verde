@@ -7046,9 +7046,36 @@ pub fn adoptDaemonTranscriptIdentities(self: anytype, project_index: usize, thre
 /// the workspace id, so retries can reach archived threads and archived
 /// workspaces where no live project index exists.
 fn adoptDaemonTranscriptIdentitiesByWorkspaceId(self: anytype, workspace_id: []const u8, thread: *ChatThread) AdoptionOutcome {
+    if (adoptionTailLimit(thread.persisted_message_offset, thread.messages.items.len)) |limit| {
+        if (readAdoptionTranscript(self, workspace_id, thread, limit)) |outcome| return outcome;
+    }
+    return readAdoptionTranscript(self, workspace_id, thread, null) orelse .incomplete;
+}
+
+fn adoptionTailLimit(offset: usize, loaded: usize) ?u32 {
+    // chat.thread.get clamps last_n to 500. Leave room for committed rows
+    // that didn't reach the live projection before the terminal tick.
+    if (offset == 0 or loaded >= 500) return null;
+    return @intCast(@min(loaded + 8, 500));
+}
+
+fn adoptionTailCoversProjection(thread: *const ChatThread, rows: []const std.json.Value, limit: u32) bool {
+    if (rows.len < limit) return true; // The entire transcript fit.
+    // Sort indices can have gaps. Cover every row the alignment pass can
+    // visit, and keep a shared identity for the separate suffix hydrator.
+    if (rows[0] != .object) return false;
+    const first = jsonValueU64(rows[0].object.get("sort_index") orelse .null) orelse return false;
+    if (first > thread.persisted_message_offset) return false;
+    return thread.messages.items.len == 0 or storeIndexAfterNewestLiveIdentity(thread, rows) != null;
+}
+
+/// Null requests a fresh full read before any projection mutation. RPC and
+/// alignment failures retain the existing deferred retry path.
+fn readAdoptionTranscript(self: anytype, workspace_id: []const u8, thread: *ChatThread, last_n: ?u32) ?AdoptionOutcome {
     const response = daemon_client.requestAlloc(self.allocator, self.storage.pref_path, "chat.thread.get", .{
         .workspace_id = workspace_id,
         .local_thread_id = thread.local_thread_id,
+        .last_n = last_n,
     }, 6) catch |err| {
         log.warn("failed to fetch durable thread for identity adoption: {s}", .{@errorName(err)});
         return .incomplete;
@@ -7067,6 +7094,9 @@ fn adoptDaemonTranscriptIdentitiesByWorkspaceId(self: anytype, workspace_id: []c
     if (thread_value != .object) return .incomplete;
     const messages_value = thread_value.object.get("messages") orelse return .incomplete;
     if (messages_value != .array) return .incomplete;
+    if (last_n) |limit| {
+        if (!adoptionTailCoversProjection(thread, messages_value.array.items, limit)) return null;
+    }
     return adoptTranscriptIdentitiesFromStoreMessages(self, thread, messages_value.array.items);
 }
 
@@ -8103,6 +8133,47 @@ test "M4-P5 amendment: incomplete adoption retries to a single identity set" {
     try std.testing.expect(adoption_retry_pending.get(key) == null);
 }
 
+test "terminal adoption sizes the tail only for partial projections within the daemon cap" {
+    try std.testing.expect(adoptionTailLimit(0, 48) == null);
+    try std.testing.expectEqual(@as(?u32, 56), adoptionTailLimit(1052, 48));
+    try std.testing.expectEqual(@as(?u32, 500), adoptionTailLimit(600, 499));
+    try std.testing.expect(adoptionTailLimit(600, 500) == null);
+    try std.testing.expect(adoptionTailLimit(600, 501) == null);
+}
+
+test "terminal adoption falls back when the tail misses history or a shared identity" {
+    const allocator = std.testing.allocator;
+    var thread = try ChatThread.init(allocator, "Tail coverage");
+    defer thread.deinit(allocator);
+    thread.persisted_message_offset = 20;
+    var parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        allocator,
+        \\[{"sort_index":19,"message_id":"prior"},
+        \\ {"sort_index":20,"message_id":"first"},
+        \\ {"sort_index":23,"message_id":"shared"},
+        \\ {"sort_index":24,"message_id":"new"}]
+    ,
+        .{},
+    );
+    defer parsed.deinit();
+    const rows = parsed.value.array.items;
+    // A rowless projection has no earlier identity to search for.
+    try std.testing.expect(adoptionTailCoversProjection(&thread, rows, 4));
+    try thread.messages.append(allocator, .{
+        .role = .user,
+        .author = try allocator.dupeSentinel(u8, "You", 0),
+        .body = try allocator.dupeSentinel(u8, "ask", 0),
+        .message_id = try allocator.dupe(u8, "shared"),
+    });
+    try std.testing.expect(adoptionTailCoversProjection(&thread, rows[1..], 3));
+    // A long suffix from a second client displaced the first loaded row.
+    try std.testing.expect(!adoptionTailCoversProjection(&thread, rows[2..], 2));
+    // Even with the offset covered, a missing anchor needs the full read.
+    try std.testing.expect(!adoptionTailCoversProjection(&thread, rows[0..2], 2));
+    try std.testing.expect(adoptionTailCoversProjection(&thread, rows[0..2], 3));
+}
+
 test "terminal adoption hydrates the committed suffix of a bounded transcript" {
     const allocator = std.testing.allocator;
     const AdoptState = struct {
@@ -8229,6 +8300,7 @@ test "terminal adoption never re-appends shown history across durable sort-index
 
     // The mobile-originated turn is the only new durable suffix: it lands
     // once, in order, after the newest shown row, and nothing shown repeats.
+    try std.testing.expect(adoptionTailCoversProjection(&thread, store_rows, @intCast(store_rows.len)));
     try std.testing.expectEqual(
         AdoptionOutcome.complete,
         adoptTranscriptIdentitiesFromStoreMessages(&state, &thread, store_rows),
