@@ -30,3 +30,28 @@ Admin commands also include `disable SLUG --reason phishing`, `enable SLUG` and 
 ## Infrastructure
 
 `alchemy.run.ts` defines production resources. Deployment and destruction require explicit human approval. Keep `LINKS_ADMIN_TOKEN`, `LINKS_IP_HASH_SALT`, optional `LINKS_REPORT_WEBHOOK_URL` and Alchemy credentials out of source control. `ALCHEMY_STATE_TOKEN` enables Cloudflare state. Wildcard DNS requires separate approval, `VERDE_LINKS_MANAGE_DNS=1` and `LINKS_ZONE_ID`. Email routing and public launch setup are separate.
+
+### Production (stage `prod`)
+
+First deployed 2026-12-15 to the account that owns `verdeai.link`:
+
+| Resource | Name |
+| --- | --- |
+| Worker | `verde-links-links-prod` |
+| R2 bucket | `verde-links-links-content-prod` |
+| D1 database | `verde-links-links-db-prod` |
+
+The Worker has the `free/` 2-day lifecycle rule on its bucket, the hourly cron `17 * * * *`, custom domains `verdeai.link` and `www.verdeai.link`, and the route `*.verdeai.link/*`.
+
+- **Secrets** live outside the repo in `~/.config/verde-links/production.env` (0600) on the deploying machine. The file holds `LINKS_ADMIN_TOKEN`, `LINKS_IP_HASH_SALT` and `ALCHEMY_PASSWORD`.
+- **Alchemy state** is local in `packages/links/.alchemy/` (gitignored) on that machine until `ALCHEMY_STATE_TOKEN` is set up.
+- **Credentials.** The machine's Cloudflare login is an Alchemy **v2** OAuth profile (`~/.alchemy/profiles/default`), which this package's Alchemy 0.93 cannot read. `scripts/with-cloudflare-profile.sh` refreshes the profile with the v2 CLI and passes the short-lived access token to one command, without printing it.
+
+```sh
+export ALCHEMY_V2_CLI=/path/to/alchemy@2/bin/cli.js   # any alchemy 2.x install
+scripts/with-cloudflare-profile.sh bun scripts/preflight.ts      # read-only: zone, routes, domains, conflicts
+scripts/with-cloudflare-profile.sh bunx alchemy deploy --stage prod --env-file ~/.config/verde-links/production.env
+scripts/with-cloudflare-profile.sh bun scripts/verify-deploy.ts  # read-only: resource names, lifecycle, cron, routes
+```
+
+That OAuth profile has no DNS scope. The wildcard `*.verdeai.link` record (proxied `AAAA 100::`) must be created in the dashboard or with a DNS-capable token; `VERDE_LINKS_MANAGE_DNS=1` will fail with the OAuth profile.
