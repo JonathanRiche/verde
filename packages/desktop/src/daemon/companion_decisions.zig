@@ -350,6 +350,7 @@ pub const ListFilter = struct {
     include_resolved: bool = false,
     include_stale: bool = false,
     include_snoozed: bool = true,
+    include_timed_out_questions: bool = false,
     now_ms: i64 = 0,
     limit: usize = 0,
 };
@@ -419,8 +420,10 @@ const DECISION_COLUMNS =
     "d.continuation_turn_id,d.continuation_state,d.continuation_attempts,d.continuation_last_error," ++
     "d.continuation_next_retry_at_ms,d.created_at_ms,d.updated_at_ms,d.resolved_at_ms,coalesce(w.label,''),d.delegated_at_ms";
 
-// Structured forms share this ledger but must never enter free-text resolution,
-// reminder prompts, or continuation dispatch. Their original turn polls for answers.
+// Structured forms share this ledger. Live waiting forms are polled by their
+// original turn and excluded here; timed-out forms are surfaced explicitly for
+// continuation dispatch, `<pending_decisions>`, and companion resolution.
+const DECISION_ALL_FROM = " from companion_decisions d left join workspaces w on w.workspace_id=d.workspace_id where ";
 const DECISION_FROM = " from companion_decisions d left join workspaces w on w.workspace_id=d.workspace_id where d.origin_kind<>'question' and ";
 
 fn readDecision(arena: std.mem.Allocator, row: anytype) !Decision {
@@ -548,6 +551,72 @@ pub fn findDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: [
     return try readDecision(arena, row);
 }
 
+/// Reads any decision row regardless of `origin_kind`, used by the durable
+/// continuation outbox so resolved `ask_user` forms route identically to prose
+/// decisions.
+pub fn findDecisionRow(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []const u8, user_scope_raw: ?[]const u8, id: []const u8) !?Decision {
+    const user_scope = try normalizeUserScope(user_scope_raw);
+    var row = (try conn.row(
+        "select " ++ DECISION_COLUMNS ++ DECISION_ALL_FROM ++ "d.companion_id=? and d.user_scope=? and d.id=?",
+        .{ companion_id, user_scope, id },
+    )) orelse return null;
+    defer row.deinit();
+    return try readDecision(arena, row);
+}
+
+fn questionPromptText(arena: std.mem.Allocator, raw_json: []const u8, waiting_on: []const u8) ![]const u8 {
+    if (waiting_on.len > 0) return waiting_on;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, raw_json, .{}) catch return raw_json;
+    if (parsed == .array and parsed.array.items.len > 0 and parsed.array.items[0] == .object) {
+        if (parsed.array.items[0].object.get("question")) |v| {
+            if (v == .string and v.string.len > 0) return try arena.dupe(u8, v.string);
+        }
+    }
+    return raw_json;
+}
+
+fn projectTimedOutQuestion(arena: std.mem.Allocator, d: Decision) !Decision {
+    var out = d;
+    out.question = try questionPromptText(arena, d.question, d.waiting_on);
+    out.waiting_on = "";
+    out.topic_key = "";
+    return out;
+}
+
+fn timedOutQuestionOwned(conn: zqlite.Conn, arena: std.mem.Allocator, d: Decision, companion_id: []const u8, companion_thread: []const u8) !bool {
+    const ws = d.workspace_id orelse return false;
+    const thread = d.thread_id orelse return false;
+    if (std.mem.eql(u8, ws, HOME)) return std.mem.eql(u8, thread, companion_thread);
+    const parent = (try @import("chat_questions.zig").crewOwner(conn, arena, ws, thread)) orelse return false;
+    return std.mem.eql(u8, parent.id, companion_id);
+}
+
+fn findTimedOutQuestionDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []const u8, user_scope: []const u8, id: []const u8) !?Decision {
+    var row = (try conn.row(
+        "select " ++ DECISION_COLUMNS ++ ",c.thread_id " ++
+            "from companion_decisions d " ++
+            "join chat_turns t on t.turn_id=d.turn_id and t.local_thread_id=d.thread_id and t.workspace_id=d.workspace_id " ++
+            "join workspaces w on w.workspace_id=d.workspace_id " ++
+            "join threads h on h.workspace_id=w.id and h.local_thread_id=d.thread_id " ++
+            "join companions c on c.id=d.companion_id " ++
+            "where d.origin_kind='question' and d.companion_id=? and d.user_scope=? and d.id=? " ++
+            "and d.topic_key in ('human','escalated') " ++
+            "and t.status not in ('running','waiting_approval','aborted') " ++
+            "and (d.status<>'open' or (h.archived=0 and w.archived=0 and not exists(select 1 from chat_turn_recovery r where r.turn_id=t.turn_id and r.cancelled=1)))",
+        .{ companion_id, user_scope, id },
+    )) orelse return null;
+    defer row.deinit();
+    const d = try readDecision(arena, row);
+    const companion_thread = try arena.dupe(u8, row.text(35));
+    if (d.isActive() and !try timedOutQuestionOwned(conn, arena, d, companion_id, companion_thread)) return null;
+    return try projectTimedOutQuestion(arena, d);
+}
+
+fn findDecisionForCompanion(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []const u8, user_scope: []const u8, id: []const u8) !?Decision {
+    if (try findDecision(conn, arena, companion_id, user_scope, id)) |d| return d;
+    return findTimedOutQuestionDecision(conn, arena, companion_id, user_scope, id);
+}
+
 pub fn listDecisions(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []const u8, filter: ListFilter) ![]Decision {
     const user_scope = try normalizeUserScope(filter.user_scope);
     var out: std.ArrayList(Decision) = .empty;
@@ -578,6 +647,46 @@ pub fn listDecisions(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: 
         if (filter.include_stale or !d.isActive() or !try isStaleCrew(conn, arena, d)) try out.append(arena, d);
     }
     if (rows.err) |err| return err;
+    if (filter.include_timed_out_questions and (filter.limit == 0 or out.items.len < filter.limit)) {
+        const remaining: i64 = if (filter.limit == 0) -1 else @intCast(filter.limit - out.items.len);
+        var qrows = try conn.rows(
+            "select " ++ DECISION_COLUMNS ++ ",c.thread_id " ++
+                "from companion_decisions d " ++
+                "join chat_turns t on t.turn_id=d.turn_id and t.local_thread_id=d.thread_id and t.workspace_id=d.workspace_id " ++
+                "join workspaces w on w.workspace_id=d.workspace_id " ++
+                "join threads h on h.workspace_id=w.id and h.local_thread_id=d.thread_id " ++
+                "join companions c on c.id=d.companion_id " ++
+                "where d.origin_kind='question' and d.companion_id=? and d.user_scope=? " ++
+                "and d.topic_key in ('human','escalated') " ++
+                "and t.status not in ('running','waiting_approval','aborted') " ++
+                "and (? or d.status='open') " ++
+                "and (d.status<>'open' or (h.archived=0 and w.archived=0 and not exists(select 1 from chat_turn_recovery r where r.turn_id=t.turn_id and r.cancelled=1))) " ++
+                "and (? or d.snoozed_until_ms is null or d.snoozed_until_ms <= ?) " ++
+                "and (? is null or d.workspace_id=?) " ++
+                "and (? is null or d.thread_id=?) " ++
+                "order by case when d.status='open' then 0 else 1 end, d.updated_at_ms desc, d.rowid desc limit ?",
+            .{
+                companion_id,
+                user_scope,
+                @as(i64, @intFromBool(filter.include_resolved)),
+                @as(i64, @intFromBool(filter.include_snoozed)),
+                filter.now_ms,
+                filter.workspace_id,
+                filter.workspace_id,
+                filter.thread_id,
+                filter.thread_id,
+                remaining,
+            },
+        );
+        defer qrows.deinit();
+        while (qrows.next()) |qrow| {
+            const d = try readDecision(arena, qrow);
+            const companion_thread = try arena.dupe(u8, qrow.text(35));
+            if (d.isActive() and !try timedOutQuestionOwned(conn, arena, d, companion_id, companion_thread)) continue;
+            try out.append(arena, try projectTimedOutQuestion(arena, d));
+        }
+        if (qrows.err) |err| return err;
+    }
     return out.toOwnedSlice(arena);
 }
 
@@ -764,7 +873,8 @@ pub fn createDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id:
 /// Mutates an active decision: snooze, unsnooze, dismiss, clarify, retire/obsolete, edit, mark_reminded.
 pub fn updateDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []const u8, id: []const u8, input: UpdateInput, now_ms: i64) !Decision {
     const user_scope = try normalizeUserScope(input.user_scope);
-    const current = (try findDecision(conn, arena, companion_id, user_scope, id)) orelse return error.NotFound;
+    const current = (try findDecisionForCompanion(conn, arena, companion_id, user_scope, id)) orelse return error.NotFound;
+    const is_question = std.mem.eql(u8, current.origin_kind, "question");
 
     if (std.mem.eql(u8, input.action, "dismiss")) {
         if (!current.isActive()) {
@@ -775,7 +885,7 @@ pub fn updateDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id:
             "update companion_decisions set status='dismissed', snoozed_until_ms=null, resolved_at_ms=?, updated_at_ms=? where id=? and companion_id=? and user_scope=?",
             .{ now_ms, now_ms, id, companion_id, user_scope },
         );
-        return (try findDecision(conn, arena, companion_id, user_scope, id)).?;
+        return (try findDecisionForCompanion(conn, arena, companion_id, user_scope, id)).?;
     }
 
     if (std.mem.eql(u8, input.action, "retire") or std.mem.eql(u8, input.action, "obsolete")) {
@@ -788,7 +898,7 @@ pub fn updateDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id:
             "update companion_decisions set status='obsolete', snoozed_until_ms=null, clarification_note=coalesce(?,clarification_note), resolved_at_ms=?, updated_at_ms=? where id=? and companion_id=? and user_scope=?",
             .{ note, now_ms, now_ms, id, companion_id, user_scope },
         );
-        return (try findDecision(conn, arena, companion_id, user_scope, id)).?;
+        return (try findDecisionForCompanion(conn, arena, companion_id, user_scope, id)).?;
     }
 
     if (!current.isActive()) return error.DecisionClosed;
@@ -806,7 +916,7 @@ pub fn updateDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id:
             "update companion_decisions set snoozed_until_ms=?, updated_at_ms=? where id=? and companion_id=? and user_scope=?",
             .{ until, now_ms, id, companion_id, user_scope },
         );
-        return (try findDecision(conn, arena, companion_id, user_scope, id)).?;
+        return (try findDecisionForCompanion(conn, arena, companion_id, user_scope, id)).?;
     }
 
     if (std.mem.eql(u8, input.action, "unsnooze")) {
@@ -814,16 +924,18 @@ pub fn updateDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id:
             "update companion_decisions set snoozed_until_ms=null, updated_at_ms=? where id=? and companion_id=? and user_scope=?",
             .{ now_ms, id, companion_id, user_scope },
         );
-        return (try findDecision(conn, arena, companion_id, user_scope, id)).?;
+        return (try findDecisionForCompanion(conn, arena, companion_id, user_scope, id)).?;
     }
 
     if (std.mem.eql(u8, input.action, "clarify")) {
         const note = try cleanText(input.note orelse return error.InvalidParams, MAX_NOTE_BYTES, true, false);
+        // Keep structured forms in status='open' so their interactive card remains answerable.
+        const next_status: []const u8 = if (is_question) "open" else "clarifying";
         try conn.exec(
-            "update companion_decisions set status='clarifying', delegated_at_ms=null, clarification_note=?, snoozed_until_ms=null, updated_at_ms=? where id=? and companion_id=? and user_scope=?",
-            .{ note, now_ms, id, companion_id, user_scope },
+            "update companion_decisions set status=?, delegated_at_ms=null, clarification_note=?, snoozed_until_ms=null, updated_at_ms=? where id=? and companion_id=? and user_scope=?",
+            .{ next_status, note, now_ms, id, companion_id, user_scope },
         );
-        return (try findDecision(conn, arena, companion_id, user_scope, id)).?;
+        return (try findDecisionForCompanion(conn, arena, companion_id, user_scope, id)).?;
     }
 
     if (std.mem.eql(u8, input.action, "mark_reminded")) {
@@ -832,21 +944,30 @@ pub fn updateDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id:
             "update companion_decisions set last_reminded_at_ms=?, remind_count=remind_count+1, last_reminded_turn=?, updated_at_ms=? where id=? and companion_id=? and user_scope=?",
             .{ now_ms, turn, now_ms, id, companion_id, user_scope },
         );
-        return (try findDecision(conn, arena, companion_id, user_scope, id)).?;
+        return (try findDecisionForCompanion(conn, arena, companion_id, user_scope, id)).?;
     }
 
     if (std.mem.eql(u8, input.action, "edit")) {
         const title = if (input.title) |v| try cleanText(v, MAX_TITLE_BYTES, false, false) else current.title;
-        const question = if (input.question) |v| try cleanText(v, MAX_QUESTION_BYTES, true, false) else current.question;
-        const waiting_on = if (input.waiting_on) |v| try cleanText(v, MAX_WAITING_BYTES, false, true) else current.waiting_on;
         const relevance = if (input.relevance) |v| try cleanText(v, MAX_RELEVANCE_BYTES, false, true) else current.relevance;
-        const topic_key = if (input.topic_key) |v| try cleanText(v, MAX_TOPIC_BYTES, false, true) else current.topic_key;
         const blocking = input.blocking orelse current.blocking;
-        try conn.exec(
-            "update companion_decisions set title=?,question=?,waiting_on=?,relevance=?,topic_key=?,blocking=?,updated_at_ms=? where id=? and companion_id=? and user_scope=?",
-            .{ title, question, waiting_on, relevance, topic_key, @as(i64, @intFromBool(blocking)), now_ms, id, companion_id, user_scope },
-        );
-        return (try findDecision(conn, arena, companion_id, user_scope, id)).?;
+        if (is_question) {
+            // Preserve the structured form JSON (`question`) and routing tag (`topic_key`).
+            const ask = if (input.question) |v| try cleanText(v, MAX_QUESTION_BYTES, true, false) else if (input.waiting_on) |v| try cleanText(v, MAX_WAITING_BYTES, false, true) else current.question;
+            try conn.exec(
+                "update companion_decisions set title=?,waiting_on=?,relevance=?,blocking=?,updated_at_ms=? where id=? and companion_id=? and user_scope=?",
+                .{ title, ask, relevance, @as(i64, @intFromBool(blocking)), now_ms, id, companion_id, user_scope },
+            );
+        } else {
+            const question = if (input.question) |v| try cleanText(v, MAX_QUESTION_BYTES, true, false) else current.question;
+            const waiting_on = if (input.waiting_on) |v| try cleanText(v, MAX_WAITING_BYTES, false, true) else current.waiting_on;
+            const topic_key = if (input.topic_key) |v| try cleanText(v, MAX_TOPIC_BYTES, false, true) else current.topic_key;
+            try conn.exec(
+                "update companion_decisions set title=?,question=?,waiting_on=?,relevance=?,topic_key=?,blocking=?,updated_at_ms=? where id=? and companion_id=? and user_scope=?",
+                .{ title, question, waiting_on, relevance, topic_key, @as(i64, @intFromBool(blocking)), now_ms, id, companion_id, user_scope },
+            );
+        }
+        return (try findDecisionForCompanion(conn, arena, companion_id, user_scope, id)).?;
     }
 
     return error.InvalidParams;
@@ -863,9 +984,12 @@ pub fn resolveDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id
     const answer = try cleanText(input.answer, MAX_ANSWER_BYTES, true, false);
     const source_message_id = try cleanOptionalId(input.source_message_id);
 
-    const existing = (try findDecision(conn, arena, companion_id, user_scope, id)) orelse return error.NotFound;
+    const existing = (try findDecisionForCompanion(conn, arena, companion_id, user_scope, id)) orelse return error.NotFound;
+    const is_question = std.mem.eql(u8, existing.origin_kind, "question");
+    const direct_companion_question = is_question and std.mem.eql(u8, existing.workspace_id orelse "", HOME);
     if (std.mem.eql(u8, existing.status, "resolved")) {
         const pending_retry = input.route_to_target and
+            !direct_companion_question and
             existing.workspace_id != null and
             existing.thread_id != null and
             existing.continuation_dispatched_at_ms == null and
@@ -877,7 +1001,7 @@ pub fn resolveDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id
     const continuation_key = try std.fmt.allocPrint(arena, "decision:{s}", .{id});
     const fallback = if (existing.thread_id == null and existing.runtime_id == null) input.fallback_thread else null;
     const has_target = fallback != null or (existing.workspace_id != null and existing.thread_id != null);
-    const want_dispatch = input.route_to_target and has_target;
+    const want_dispatch = input.route_to_target and has_target and !direct_companion_question;
     const cont_state: []const u8 = if (want_dispatch) "pending" else "none";
     const next_retry: ?i64 = if (want_dispatch) now_ms else null;
     try conn.exec(
@@ -888,9 +1012,10 @@ pub fn resolveDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id
             "where id=? and companion_id=? and user_scope=? and status in ('open','clarifying')",
         .{ answer, source_message_id, fallback, HOME, fallback, continuation_key, cont_state, next_retry, now_ms, now_ms, id, companion_id, user_scope },
     );
-    const updated = (try findDecision(conn, arena, companion_id, user_scope, id)) orelse return error.NotFound;
+    const updated = (try findDecisionForCompanion(conn, arena, companion_id, user_scope, id)) orelse return error.NotFound;
     if (conn.changes() == 0) {
         const pending_retry = input.route_to_target and
+            !direct_companion_question and
             updated.workspace_id != null and
             updated.thread_id != null and
             updated.continuation_dispatched_at_ms == null and
@@ -977,7 +1102,7 @@ pub fn markContinuationFailed(conn: zqlite.Conn, companion_id: []const u8, user_
 pub fn listPendingContinuations(conn: zqlite.Conn, arena: std.mem.Allocator, now_ms: i64, limit: usize) ![]Decision {
     var out: std.ArrayList(Decision) = .empty;
     var rows = try conn.rows(
-        "select " ++ DECISION_COLUMNS ++ DECISION_FROM ++
+        "select " ++ DECISION_COLUMNS ++ DECISION_ALL_FROM ++
             "d.status='resolved' and d.continuation_state='pending' and d.continuation_dispatched_at_ms is null " ++
             "and coalesce(d.continuation_next_retry_at_ms, 0) <= ? " ++
             "order by coalesce(d.continuation_next_retry_at_ms, 0) asc, coalesce(d.resolved_at_ms, d.updated_at_ms) asc, d.rowid asc limit ?",
@@ -992,22 +1117,82 @@ pub fn listPendingContinuations(conn: zqlite.Conn, arena: std.mem.Allocator, now
 /// Fast due-check for the daemon scheduler thread.
 pub fn hasPendingContinuationsDue(conn: zqlite.Conn, now_ms: i64) !bool {
     var row = (try conn.row(
-        "select 1 from companion_decisions where status='resolved' and continuation_state='pending' " ++
-            "and continuation_dispatched_at_ms is null and coalesce(continuation_next_retry_at_ms, 0) <= ? limit 1",
+        "select 1 from companion_decisions where ((status='resolved' and continuation_dispatched_at_ms is null) or (status='open' and origin_kind='question')) " ++
+            "and continuation_state='pending' and coalesce(continuation_next_retry_at_ms, 0) <= ? limit 1",
         .{now_ms},
     )) orelse return false;
     row.deinit();
     return true;
 }
 
-/// Canonical prompt sent to a waiting local or remote crew thread when its
+fn formatQuestionAnswersAlloc(arena: std.mem.Allocator, questions_json: []const u8, answers_json: []const u8) !?[]u8 {
+    const qs = std.json.parseFromSliceLeaky(std.json.Value, arena, questions_json, .{}) catch return null;
+    const ans = std.json.parseFromSliceLeaky(std.json.Value, arena, answers_json, .{}) catch return null;
+    if (qs != .array or ans != .array or ans.array.items.len == 0) return null;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    for (qs.array.items) |q| {
+        if (q != .object) continue;
+        const qid = if (q.object.get("id")) |v| (if (v == .string) v.string else continue) else continue;
+        const qtext = if (q.object.get("question")) |v| (if (v == .string and v.string.len > 0) v.string else qid) else qid;
+        const answer = for (ans.array.items) |item| {
+            if (item == .object) {
+                if (item.object.get("id")) |v| if (v == .string and std.mem.eql(u8, v.string, qid)) break item;
+            }
+        } else continue;
+        try w.print("- {s} ({s}): ", .{ qtext, qid });
+        var first = true;
+        if (answer.object.get("selected")) |sel| if (sel == .array) {
+            const opts: []const std.json.Value = if (q.object.get("options")) |o| (if (o == .array) o.array.items else &.{}) else &.{};
+            for (sel.array.items) |sid_val| {
+                if (sid_val != .string) continue;
+                const sid = sid_val.string;
+                const label = for (opts) |opt| {
+                    if (opt == .object) {
+                        if (opt.object.get("id")) |ov| if (ov == .string and std.mem.eql(u8, ov.string, sid)) {
+                            if (opt.object.get("label")) |lv| if (lv == .string and lv.string.len > 0) break lv.string;
+                        };
+                    }
+                } else sid;
+                if (!first) try w.writeAll(", ");
+                first = false;
+                if (std.mem.eql(u8, label, sid)) {
+                    try w.writeAll(label);
+                } else {
+                    try w.print("{s} [{s}]", .{ label, sid });
+                }
+            }
+        };
+        if (answer.object.get("other")) |other| if (other == .string and other.string.len > 0) {
+            if (!first) try w.writeAll(", ");
+            first = false;
+            try w.print("Other: {s}", .{other.string});
+        };
+        if (answer.object.get("text")) |txt| if (txt == .string and txt.string.len > 0) {
+            if (!first) try w.writeAll(", ");
+            first = false;
+            try w.writeAll(txt.string);
+        };
+        try w.writeAll("\n");
+    }
+    const written = std.mem.trimEnd(u8, out.written(), "\n");
+    if (written.len == 0) return null;
+    return try arena.dupe(u8, written);
+}
+
+/// Canonical prompt sent to a waiting local or remote thread when its
 /// pending decision is resolved.
 pub fn formatContinuationPromptAlloc(arena: std.mem.Allocator, decision: Decision) ![]u8 {
     const source = if (decision.delegated_at_ms != null) "The companion decided this delegated item" else "The user answered this pending decision";
+    const raw = decision.resolution_answer orelse "";
+    const formatted = if (std.mem.eql(u8, decision.origin_kind, "question"))
+        (try formatQuestionAnswersAlloc(arena, decision.question, raw)) orelse raw
+    else
+        raw;
     return std.fmt.allocPrint(
         arena,
         "[Verde decision resolved: {s} ({s})]\n{s}:\n{s}\n\nContinue the waiting work using this decision.",
-        .{ decision.title, decision.id, source, decision.resolution_answer orelse "" },
+        .{ decision.title, decision.id, source, formatted },
     );
 }
 
@@ -1234,6 +1419,7 @@ pub fn promptBlockForTurnAlloc(
         .user_scope = DEFAULT_USER_SCOPE,
         .include_resolved = false,
         .include_snoozed = true,
+        .include_timed_out_questions = true,
         .now_ms = input.now_ms,
         .limit = MAX_OPEN_DECISIONS,
     });

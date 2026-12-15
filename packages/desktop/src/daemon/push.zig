@@ -1011,7 +1011,7 @@ test "push outbox separately seals each structured question in one turn" {
     try params.object.put(a, "id", .{ .string = form.id });
     try params.object.put(a, "action", .{ .string = "delegate" });
     _ = try forms.answer(store.conn, a, params, null, 3002);
-    const waiting = try forms.get(store.conn, a, params);
+    const waiting = try forms.get(store.conn, a, params, 3002);
     try std.testing.expectEqualStrings("delegated", waiting.card.status);
     try std.testing.expect(!try forms.claimDelivery(store.conn, waiting, 3003));
     try std.testing.expect(try next(store.conn, a, 100000) == null);

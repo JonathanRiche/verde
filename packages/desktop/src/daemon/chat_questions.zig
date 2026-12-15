@@ -35,39 +35,60 @@ const Route = enum { human, crew, escalated, delegated };
 pub const Entry = struct {
     card: Card,
     source_thread: String,
+    source_workspace: String,
     route: Route,
     snoozed_until_ms: i64,
     delivery_due_ms: ?i64,
+    turn_running: bool = false,
     notify: bool = false,
+    dispatch_continuation: bool = false,
 
     fn human(self: Entry) bool {
         return self.route == .human or self.route == .escalated;
     }
 };
 
-// Keep closed history, but reject open forms if the requesting chat has moved
-// on, the workspace changed, or the turn was cancelled, archived or removed.
+// Keep closed history and open forms even after their originating turn finishes
+// (e.g. an MCP tool timeout) until answered, dismissed, or retired. Only an
+// explicitly aborted/cancelled turn, archived thread/workspace, or cleared crew
+// link hides an open form.
 const select =
     \\select d.id,d.thread_id,d.workspace_id,d.turn_id,d.title,d.status,d.question,d.resolution_answer,d.companion_id,
     \\ d.topic_key,d.waiting_on,d.relevance,d.source_message_id,coalesce(d.snoozed_until_ms,0),c.name,c.thread_id,
-    \\ case when d.continuation_state='pending' then coalesce(d.continuation_next_retry_at_ms,0) end
+    \\ case when d.continuation_state='pending' then coalesce(d.continuation_next_retry_at_ms,0) end,
+    \\ t.status
     \\from companion_decisions d join chat_turns t on t.turn_id=d.turn_id and t.local_thread_id=d.thread_id and t.workspace_id=d.workspace_id
     \\join workspaces w on w.workspace_id=d.workspace_id join threads h on h.workspace_id=w.id and h.local_thread_id=d.thread_id
     \\left join companions c on c.id=d.companion_id
     \\where d.origin_kind='question' and (d.status in ('resolved','dismissed') or
-    \\ (d.status='open' and t.status='running' and h.archived=0 and w.archived=0
-    \\ and not exists(select 1 from chat_turn_recovery r where r.turn_id=t.turn_id and r.cancelled=1)
-    \\ and not exists(select 1 from chat_turns n where n.workspace_id=t.workspace_id and n.local_thread_id=t.local_thread_id
-    \\   and (n.started_at_ms>t.started_at_ms or (n.started_at_ms=t.started_at_ms and n.rowid>t.rowid)))))
+    \\ (d.status='open' and t.status<>'aborted' and h.archived=0 and w.archived=0
+    \\ and not exists(select 1 from chat_turn_recovery r where r.turn_id=t.turn_id and r.cancelled=1)))
 ;
 
 fn decode(arena: Allocator, bytes: String) !Value {
     return std.json.parseFromSliceLeaky(Value, arena, bytes, .{ .allocate = .alloc_always });
 }
 
+fn decodeAnswers(arena: Allocator, questions: Value, raw: String) !Value {
+    if (decode(arena, raw)) |parsed| {
+        if (parsed == .array) return parsed;
+    } else |_| {}
+    // Prose resolution via `resolve_decision` stores plain text.
+    const qid: String = if (questions == .array and questions.array.items.len > 0 and questions.array.items[0] == .object)
+        if (questions.array.items[0].object.get("id")) |v| (if (v == .string) v.string else "answer") else "answer"
+    else
+        "answer";
+    const encoded = try std.json.Stringify.valueAlloc(arena, .{.{
+        .id = qid,
+        .selected = @as([]const String, &.{}),
+        .text = raw,
+    }}, .{});
+    return decode(arena, encoded);
+}
+
 fn read(conn: zqlite.Conn, arena: Allocator, row: anytype) !?Entry {
     const thread = try arena.dupe(u8, row.text(1));
-    const workspace = row.text(2);
+    const workspace = try arena.dupe(u8, row.text(2));
     const owner = row.text(8);
     // Older rows used an empty owner to indicate human delivery. Never infer
     // explicit escalation for these when the target is a crew thread.
@@ -89,15 +110,17 @@ fn read(conn: zqlite.Conn, arena: Allocator, row: anytype) !?Entry {
     if (crew and questions.array.items.len == 1 and row.text(10).len > 0)
         try questions.array.items[0].object.put(arena, "question", .{ .string = ask });
     const companion_thread = if (row.nullableText(15)) |id| try arena.dupe(u8, id) else null;
+    const turn_status = row.text(17);
+    const turn_running = std.mem.eql(u8, turn_status, "running") or std.mem.eql(u8, turn_status, "waiting_approval");
     var card: Card = .{
         .id = try arena.dupe(u8, row.text(0)),
         .thread_id = companion_thread orelse thread,
-        .workspace_id = if (companion_thread != null) HOME else try arena.dupe(u8, workspace),
+        .workspace_id = if (companion_thread != null) HOME else workspace,
         .turn_id = try arena.dupe(u8, row.text(3)),
         .title = try arena.dupe(u8, row.text(4)),
         .status = try arena.dupe(u8, row.text(5)),
         .questions = questions,
-        .answers = if (row.nullableText(7)) |bytes| try decode(arena, bytes) else null,
+        .answers = if (row.nullableText(7)) |bytes| try decodeAnswers(arena, questions, bytes) else null,
         .ask = ask,
         .why = if (row.text(11).len > 0) try arena.dupe(u8, row.text(11)) else "Your answer is needed to continue this task.",
         .companion_id = if (owner.len > 0) try arena.dupe(u8, owner) else null,
@@ -110,9 +133,11 @@ fn read(conn: zqlite.Conn, arena: Allocator, row: anytype) !?Entry {
     return .{
         .card = card,
         .source_thread = thread,
+        .source_workspace = workspace,
         .route = route,
         .snoozed_until_ms = row.int(13),
         .delivery_due_ms = row.nullableInt(16),
+        .turn_running = turn_running,
     };
 }
 
@@ -160,10 +185,21 @@ fn text(params: Value, key: String, limit: usize) !?String {
     return value;
 }
 
-pub fn get(conn: zqlite.Conn, arena: Allocator, params: Value) !Entry {
+pub fn get(conn: zqlite.Conn, arena: Allocator, params: Value, now: i64) !Entry {
     var entry = try find(conn, arena, try required(params, "id"));
     if (!std.mem.eql(u8, entry.source_thread, try required(params, "thread_id")) or
         !std.mem.eql(u8, entry.card.turn_id, try required(params, "turn_id"))) return error.ResourceNotFound;
+    // Stop an orphaned MCP ask_user poll once its originating turn is no longer
+    // active, while keeping the open decision visible for the user to answer.
+    if (std.mem.eql(u8, entry.card.status, "open") and !entry.turn_running) return error.ResourceNotFound;
+    // Record that the waiting ask_user call picked up a resolved answer in-turn
+    // so turn completion does not dispatch a duplicate continuation.
+    if (std.mem.eql(u8, entry.card.status, "resolved") and entry.turn_running) {
+        try conn.exec(
+            \\update companion_decisions set continuation_state='dispatched',continuation_dispatched_at_ms=?,continuation_turn_id=?
+            \\where id=? and status='resolved' and continuation_state='none' and continuation_dispatched_at_ms is null
+        , .{ now, entry.card.turn_id, entry.card.id });
+    }
     // A directly asking companion is already waiting in this call. Returning
     // delegation to that same turn avoids waiting for a second idle turn.
     if (entry.route == .delegated and entry.card.answers == null and std.mem.eql(u8, entry.source_thread, entry.card.thread_id)) entry.card.status = "delegated";
@@ -269,6 +305,39 @@ pub fn finishDelivery(conn: zqlite.Conn, entry: Entry, turn_id: ?String, now: i6
     }
 }
 
+pub fn listDuePendingDeliveries(conn: zqlite.Conn, arena: Allocator, now: i64, limit: usize) ![]Entry {
+    var rows = try conn.rows(
+        select ++ " and d.status='open' and d.continuation_state='pending' and coalesce(d.continuation_next_retry_at_ms,0)<=? order by coalesce(d.continuation_next_retry_at_ms,0) asc, d.rowid asc limit ?",
+        .{ now, if (limit == 0) @as(i64, -1) else @as(i64, @intCast(limit)) },
+    );
+    defer rows.deinit();
+    var entries: std.ArrayList(Entry) = .empty;
+    while (rows.next()) |row| {
+        const entry = (try read(conn, arena, row)) orelse continue;
+        if (!entry.human() and entry.card.answers == null) try entries.append(arena, entry);
+    }
+    if (rows.err) |err| return err;
+    return entries.items;
+}
+
+/// If a turn finishes after a question was resolved while it was running, but
+/// the waiting ask_user tool never read the answer (e.g. MCP client timed out
+/// right before the user clicked Submit), queue a durable continuation.
+pub fn promoteUnclaimedResolvedForTurn(conn: zqlite.Conn, turn_id: String, now: i64) !bool {
+    try conn.exec(
+        \\update companion_decisions
+        \\set continuation_key='decision:' || id,
+        \\    continuation_state='pending',
+        \\    continuation_attempts=0,
+        \\    continuation_last_error=null,
+        \\    continuation_next_retry_at_ms=?,
+        \\    updated_at_ms=?
+        \\where origin_kind='question' and turn_id=? and status='resolved'
+        \\  and continuation_state='none' and continuation_dispatched_at_ms is null
+    , .{ now, now, turn_id });
+    return conn.changes() > 0;
+}
+
 pub fn answer(conn: zqlite.Conn, arena: Allocator, params: Value, caller: ?String, now: i64) !Entry {
     const entry = try find(conn, arena, try required(params, "id"));
     const card = entry.card;
@@ -307,10 +376,12 @@ pub fn answer(conn: zqlite.Conn, arena: Allocator, params: Value, caller: ?Strin
             try conn.exec("update companion_decisions set status='dismissed',resolved_at_ms=?,updated_at_ms=? where id=? and status='open'", .{ now, now, card.id });
             break :blk "dismissed";
         } else blk: {
+            const direct_running = entry.turn_running and std.mem.eql(u8, entry.source_workspace, HOME);
             try conn.exec(
-                \\update companion_decisions set topic_key='delegated',updated_at_ms=?,continuation_state=case when workspace_id=? then 'none' else 'pending' end,continuation_next_retry_at_ms=null
+                \\update companion_decisions set topic_key='delegated',delegated_at_ms=?,updated_at_ms=?,
+                \\ continuation_state=?,continuation_next_retry_at_ms=null
                 \\where id=? and status='open' and companion_id<>''
-            , .{ now, HOME, card.id });
+            , .{ now, now, if (direct_running) "none" else "pending", card.id });
             break :blk "delegated";
         };
         if (conn.changes() != 1) return error.InvalidState;
@@ -330,10 +401,31 @@ pub fn answer(conn: zqlite.Conn, arena: Allocator, params: Value, caller: ?Strin
         if (std.mem.eql(u8, encoded, try std.json.Stringify.valueAlloc(arena, previous, .{}))) return entry;
         return error.InvalidState;
     }
-    try conn.exec(
-        \\update companion_decisions set status='resolved',resolution_answer=?,resolved_at_ms=?,updated_at_ms=?,continuation_state='none'
-        \\where id=? and status='open'
-    , .{ encoded, now, now, card.id });
+    const direct_companion_caller = caller != null and std.mem.eql(u8, entry.source_workspace, HOME);
+    const need_continuation = !entry.turn_running and !direct_companion_caller;
+    if (need_continuation) {
+        const continuation_key = try std.fmt.allocPrint(arena, "decision:{s}", .{card.id});
+        try conn.exec(
+            \\update companion_decisions set status='resolved',resolution_answer=?,resolved_at_ms=?,updated_at_ms=?,
+            \\ snoozed_until_ms=null,continuation_key=?,continuation_state='pending',continuation_attempts=0,
+            \\ continuation_last_error=null,continuation_next_retry_at_ms=?
+            \\where id=? and status='open'
+        , .{ encoded, now, now, continuation_key, now, card.id });
+    } else if (direct_companion_caller) {
+        try conn.exec(
+            \\update companion_decisions set status='resolved',resolution_answer=?,resolved_at_ms=?,updated_at_ms=?,
+            \\ snoozed_until_ms=null,continuation_state='dispatched',continuation_dispatched_at_ms=?
+            \\where id=? and status='open'
+        , .{ encoded, now, now, now, card.id });
+    } else {
+        try conn.exec(
+            \\update companion_decisions set status='resolved',resolution_answer=?,resolved_at_ms=?,updated_at_ms=?,
+            \\ snoozed_until_ms=null,continuation_state='none'
+            \\where id=? and status='open'
+        , .{ encoded, now, now, card.id });
+    }
     if (conn.changes() != 1) return error.InvalidState;
-    return find(conn, arena, card.id);
+    var result = try find(conn, arena, card.id);
+    result.dispatch_continuation = need_continuation;
+    return result;
 }
