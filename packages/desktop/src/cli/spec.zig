@@ -9,6 +9,7 @@ pub const top_level_commands = [_][]const u8{
     "version",
     "update",
     "capabilities",
+    "share",
     "open",
     "herdr",
     "runtime",
@@ -26,6 +27,8 @@ pub const top_level_commands = [_][]const u8{
     "lease",
     "completion",
 };
+
+pub const share_commands = [_][]const u8{ "list", "delete" };
 
 pub const theme_commands = [_][]const u8{
     "import",
@@ -260,6 +263,9 @@ pub const live_capabilities = [_][]const u8{
 
 /// Stable chat-tool names exposed by the stdio MCP bridge.
 pub const mcp_chat_tools = [_][]const u8{
+    "publish_link",
+    "unpublish_link",
+    "list_links",
     "list_hosts",
     "list_models",
     "get_client_info",
@@ -429,6 +435,7 @@ pub const all_flags = [_][]const u8{
     "--chord",
     "--target",
     "--title",
+    "--include-hidden",
     "--body",
     "--status",
     "--progress",

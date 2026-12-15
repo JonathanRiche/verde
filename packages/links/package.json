@@ -1,0 +1,23 @@
+{
+  "name": "verde-links",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --local",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "deploy": "alchemy deploy",
+    "destroy": "alchemy destroy",
+    "admin": "bun scripts/admin.ts",
+    "smoke": "bash scripts/smoke.sh"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "^0.23.0",
+    "@cloudflare/workers-types": "^4.20260420.1",
+    "@types/node": "^24",
+    "alchemy": "^0.93.4",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.0",
+    "wrangler": "^4.173.1"
+  }
+}

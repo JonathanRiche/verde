@@ -1,0 +1,45 @@
+import { origin, type Env, type Link } from '../env'
+
+export const lookup = (env: Env, slug: string) =>
+  env.DB.prepare('SELECT * FROM links WHERE slug=?').bind(slug).first<Link>()
+
+const cacheKey = (env: Env, slug: string) => origin(env, slug) + '/.verde/link'
+export const invalidate = (env: Env, slug: string) => caches.default.delete(cacheKey(env, slug))
+
+export async function cachedLink(env: Env, slug: string) {
+  const key = cacheKey(env, slug)
+  const hit = await caches.default.match(key)
+  if (hit) return hit.json<Link>()
+  const link = await lookup(env, slug)
+  if (link?.status === 'active' && link.expires_at > Date.now()) {
+    await caches.default.put(
+      key,
+      Response.json(link, { headers: { 'Cache-Control': 'public, max-age=30' } }),
+    )
+  }
+  return link
+}
+
+// Place directly after the conditional update in a D1 batch.
+export function audit(
+  env: Env,
+  actor: string,
+  action: string,
+  target: string,
+  detail: string | null = null,
+) {
+  return env.DB.prepare(
+    `INSERT INTO audit_log(at,actor,action,target,detail)
+    SELECT ?,?,?,?,? WHERE changes()>0`,
+  ).bind(Date.now(), actor, action, target, detail)
+}
+
+export async function removeObjects(env: Env, link: Link) {
+  await invalidate(env, link.slug)
+  for (;;) {
+    const page = await env.BUCKET.list({ prefix: link.storage_prefix, limit: 1000 })
+    if (page.objects.length) await env.BUCKET.delete(page.objects.map((o) => o.key))
+    if (!page.truncated) break
+  }
+  await env.DB.prepare('DELETE FROM files WHERE slug=?').bind(link.slug).run()
+}

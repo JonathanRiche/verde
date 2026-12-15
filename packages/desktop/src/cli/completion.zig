@@ -56,6 +56,7 @@ fn writePowerShell(w: *std.Io.Writer) !void {
     try writePowerShellRoute(w, "", &spec.top_level_commands);
     try writePowerShellRoute(w, "completion", &spec.shells);
     try writePowerShellRoute(w, "state", &spec.state_commands);
+    try writePowerShellRoute(w, "share", &spec.share_commands);
     try writePowerShellRoute(w, "theme", &spec.theme_commands);
     try writePowerShellRoute(w, "herdr", &spec.herdr_commands);
     try writePowerShellRoute(w, "runtime", &spec.runtime_commands);
@@ -149,6 +150,8 @@ fn writeBash(w: *std.Io.Writer) !void {
     try writeWords(w, &spec.shells);
     try w.writeAll("\"\n  local state=\"");
     try writeWords(w, &spec.state_commands);
+    try w.writeAll("\"\n  local share=\"");
+    try writeWords(w, &spec.share_commands);
     try w.writeAll("\"\n  local theme=\"");
     try writeWords(w, &spec.theme_commands);
     try w.writeAll("\"\n  local herdr=\"");
@@ -314,6 +317,7 @@ fn writeBash(w: *std.Io.Writer) !void {
         \\          *) COMPREPLY=( $(compgen -W "$json_flags" -- "$cur") ) ;;
         \\        esac
         \\        ;;
+        \\      share) COMPREPLY=( $(compgen -W "--title --include-hidden --json" -- "$cur") ) ;;
         \\      theme)
         \\        case "$sub" in
         \\          import) COMPREPLY=( $(compgen -W "--dry-run --json" -- "$cur") ) ;;
@@ -445,6 +449,7 @@ fn writeBash(w: *std.Io.Writer) !void {
         \\    1:*) COMPREPLY=( $(compgen -W "$top --help -h" -- "$cur") ) ;;
         \\    2:completion:*) COMPREPLY=( $(compgen -W "$shells" -- "$cur") ) ;;
         \\    2:state:*) COMPREPLY=( $(compgen -W "$state" -- "$cur") ) ;;
+        \\    2:share:*) COMPREPLY=( $(compgen -W "$share" -- "$cur") ) ;;
         \\    2:theme:*) COMPREPLY=( $(compgen -W "$theme" -- "$cur") ) ;;
         \\    2:herdr:*) COMPREPLY=( $(compgen -W "$herdr" -- "$cur") ) ;;
         \\    2:runtime:*) COMPREPLY=( $(compgen -W "$runtime" -- "$cur") ) ;;
@@ -493,6 +498,8 @@ fn writeZsh(w: *std.Io.Writer) !void {
     try writeWords(w, &spec.shells);
     try w.writeAll("\"\n  local state=\"");
     try writeWords(w, &spec.state_commands);
+    try w.writeAll("\"\n  local share=\"");
+    try writeWords(w, &spec.share_commands);
     try w.writeAll("\"\n  local theme=\"");
     try writeWords(w, &spec.theme_commands);
     try w.writeAll("\"\n  local herdr=\"");
@@ -658,6 +665,7 @@ fn writeZsh(w: *std.Io.Writer) !void {
         \\          *) compadd -- ${(s: :)json_flags} ;;
         \\        esac
         \\        ;;
+        \\      share) compadd -- --title --include-hidden --json ;;
         \\      theme)
         \\        case "$sub" in
         \\          import) compadd -- --dry-run --json ;;
@@ -789,6 +797,7 @@ fn writeZsh(w: *std.Io.Writer) !void {
         \\    2:*) compadd -- ${(s: :)top} --help -h ;;
         \\    3:completion:*) compadd -- ${(s: :)shells} ;;
         \\    3:state:*) compadd -- ${(s: :)state} ;;
+        \\    3:share:*) compadd -- ${(s: :)share} ;;
         \\    3:theme:*) compadd -- ${(s: :)theme} ;;
         \\    3:herdr:*) compadd -- ${(s: :)herdr} ;;
         \\    3:runtime:*) compadd -- ${(s: :)runtime} ;;
@@ -845,6 +854,8 @@ fn writeFish(w: *std.Io.Writer) !void {
     try writeWords(w, &spec.shells);
     try w.writeAll("'\ncomplete -c verde -n '__verde_complete_after state' -a '");
     try writeWords(w, &spec.state_commands);
+    try w.writeAll("'\ncomplete -c verde -n '__verde_complete_after share' -a '");
+    try writeWords(w, &spec.share_commands);
     try w.writeAll("'\ncomplete -c verde -n '__verde_complete_after theme' -a '");
     try writeWords(w, &spec.theme_commands);
     try w.writeAll("'\ncomplete -c verde -n '__verde_complete_after herdr' -a '");
@@ -945,6 +956,8 @@ fn writeFish(w: *std.Io.Writer) !void {
         \\complete -c verde -l weekdays -r -d 'Days for --daily, such as mon-fri'
         \\complete -c verde -l parent-thread-id -r -d 'Parent chat that hears results'
         \\complete -c verde -l parent-workspace -r -d 'Workspace of the parent chat'
+        \\complete -c verde -n '__fish_seen_subcommand_from share' -l title -r -d 'Link title'
+        \\complete -c verde -n '__fish_seen_subcommand_from share' -l include-hidden -d 'Include permitted hidden paths'
         \\complete -c verde -l disabled -d 'Create the scheduled task disabled'
         \\complete -c verde -s h -l help -d 'Show help'
         \\

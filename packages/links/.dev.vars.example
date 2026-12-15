@@ -1,0 +1,3 @@
+ADMIN_TOKEN=local-admin-only
+IP_HASH_SALT=local-salt-only
+REPORT_WEBHOOK_URL=""

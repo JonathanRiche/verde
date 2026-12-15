@@ -1,0 +1,454 @@
+import { beforeEach, expect, it } from 'vitest'
+import {
+  applyD1Migrations,
+  createExecutionContext,
+  createScheduledController,
+  type D1Migration,
+} from 'cloudflare:test'
+import { env as bindings } from 'cloudflare:workers'
+import worker from '../src'
+import { defaults, type Env } from '../src/env'
+import { hex, utf8 } from '../src/lib/ip'
+import { encodePath } from '../src/lib/paths'
+import { day } from '../src/lib/time'
+
+const base = 'http://localhost:8787'
+const admin = 'test-admin'
+const token = (byte: number) =>
+  'vld_' +
+  btoa(String.fromCharCode(byte).repeat(32)).slice(0, -1).replaceAll('+', '-').replaceAll('/', '_')
+const owner = token(1)
+let env: Env
+beforeEach(async () => {
+  const local = bindings as Env & { MIGRATIONS: D1Migration[] }
+  env = { ...local }
+  await applyD1Migrations(env.DB, local.MIGRATIONS)
+  await env.DB.batch(
+    ['files', 'links', 'devices', 'reports', 'audit_log'].map((table) =>
+      env.DB.prepare('DELETE FROM ' + table),
+    ),
+  )
+})
+
+function send(
+  url: string,
+  method = 'GET',
+  body?: string,
+  auth = owner,
+  ip = '192.0.2.1',
+  type = 'application/json',
+) {
+  const headers: Record<string, string> = {
+    Authorization: 'Bearer ' + auth,
+    'CF-Connecting-IP': ip,
+    'Content-Type': type,
+  }
+  if (body !== undefined) headers['Content-Length'] = String(utf8.encode(body).length)
+  return worker.fetch(new Request(url, { method, body, headers }), env, createExecutionContext())
+}
+const api = (path: string, method = 'GET', body?: unknown, auth = owner, ip?: string) =>
+  send(base + '/api/v1' + path, method, JSON.stringify(body), auth, ip)
+const hash = async (s: string) => hex(await crypto.subtle.digest('SHA-256', utf8.encode(s)))
+const asset = async (path: string, s: string) => ({
+  path,
+  size: utf8.encode(s).length,
+  sha256: await hash(s),
+})
+type Pending = { slug: string; url: string; upload_base: string; missing: string[] }
+async function expectJson<T>(res: Response, status = 200) {
+  const body = await res.json<T>()
+  expect(res.status, JSON.stringify(body)).toBe(status)
+  return body
+}
+async function pending(files: Record<string, string>, kind = 'site', title?: string) {
+  const manifest = await Promise.all(Object.entries(files).map(([p, s]) => asset(p, s)))
+  const link = await expectJson<Pending>(
+    await api('/links', 'POST', { kind, files: manifest, title }),
+    201,
+  )
+  expect(link.missing).toEqual(Object.keys(files))
+  return link
+}
+const finish = (link: Pending) => api('/links/' + link.slug + '/finalize', 'POST')
+async function uploaded(files: Record<string, string>, kind = 'site', title?: string) {
+  const link = await pending(files, kind, title)
+  for (const [path, s] of Object.entries(files)) {
+    expect(await expectJson(await send(link.upload_base + encodePath(path), 'PUT', s))).toEqual({
+      path,
+      size: utf8.encode(s).length,
+    })
+  }
+  return link
+}
+async function publish(files: Record<string, string>, kind = 'site', title?: string) {
+  const link = await uploaded(files, kind, title)
+  expect(await expectJson(await finish(link))).toMatchObject({
+    status: 'active',
+    kind,
+    slug: link.slug,
+    url: link.url,
+    plan: 'free',
+    file_count: Object.keys(files).length,
+  })
+  return link
+}
+
+it('routes apex, www and unknown hosts separately', async () => {
+  for (const [key, value] of Object.entries(defaults)) expect(env[key as keyof Env]).toBe(value)
+  expect(await expectJson(await api('/health'))).toEqual({ ok: true })
+  expect((await send('http://www.localhost:8787/terms?q=1')).headers.get('Location')).toBe(
+    base + '/terms?q=1',
+  )
+  expect((await send('http://admin.localhost:8787/')).status).toBe(404)
+  expect((await api('/links', 'GET', undefined, 'invalid')).status).toBe(401)
+  expect(await (await send(base + '/report?link=%22%3E%3Cscript%3E')).text()).toContain(
+    '&quot;&gt;&lt;script&gt;',
+  )
+})
+
+it('publishes a site, injects a closed badge, resolves directories and custom errors', async () => {
+  const link = await publish(
+    {
+      'index.html': '<body>Hi</body>',
+      'a/index.html': 'Child',
+      'a.js': 'hello',
+      'page.html': 'Page',
+      '404.html': 'Oops',
+    },
+    'site',
+    '<script>bad</script>',
+  )
+  const res = await send(link.url)
+  expect(res.headers.get('Content-Security-Policy')).toBe(
+    "form-action 'none'; connect-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'",
+  )
+  expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff')
+  expect(res.headers.get('X-Robots-Tag')).toBe('noindex, nofollow')
+  expect(res.headers.get('Cache-Control')).toBe('public, max-age=60')
+  const html = await res.text()
+  expect(html).toContain('shadowrootmode="closed"')
+  expect(html).toContain('&lt;script&gt;bad')
+  expect(html).toContain(base + '/report?link=' + link.slug)
+  expect(html).toContain('</verde-badge></body>')
+  expect((await send(link.url + 'a')).status).toBe(301)
+  expect(await (await send(link.url + 'a/')).text()).toContain('Child')
+  expect(await (await send(link.url + 'page')).text()).toContain('Page')
+  expect((await send(link.url + 'a.js')).headers.get('Content-Type')).toMatch(/^text\/javascript/)
+  const missing = await send(link.url + 'missing')
+  expect(missing.status).toBe(404)
+  expect(await missing.text()).toContain('Oops')
+  expect(await (await send(link.url + 'api/v1/health')).text()).toContain('Oops')
+  expect(await expectJson(await api('/links'))).toMatchObject({ links: [{ slug: link.slug }] })
+  expect(await expectJson(await api('/links/' + link.slug))).toMatchObject({ status: 'active' })
+  expect((await send(link.upload_base + 'a.js', 'PUT', 'hello')).status).toBe(409)
+})
+
+it('rejects wrong checksums, lengths, and missing files, permits retry', async () => {
+  const link = await pending({ 'a.txt': 'ok' })
+  expect((await send(link.url)).status).toBe(404)
+  expect((await finish(link)).status).toBe(409)
+  for (const [path, s] of [
+    ['b.txt', 'ok'],
+    ['a.txt', 'nope'],
+    ['a.txt', 'no'],
+  ]) {
+    expect(await expectJson(await send(link.upload_base + path, 'PUT', s), 400)).toMatchObject({
+      error: { code: 'invalid_request' },
+    })
+  }
+  for (let i = 0; i < 2; i++)
+    expect((await send(link.upload_base + 'a.txt', 'PUT', 'ok')).status).toBe(200)
+  expect((await finish(link)).status).toBe(200)
+})
+
+it.each([
+  ['x.png', '<img '],
+  ['x.svg', '<img '],
+  ['x.webm', '<video '],
+  ['x.mp3', '<audio '],
+  ['x.pdf', '<iframe '],
+  ['x.json', '<pre '],
+  ['x.md', '<pre '],
+  ['x.ts', '<pre '],
+  ['x.zip', ''],
+  ['x.unknown', ''],
+])('previews or downloads %s', async (name, tag) => {
+  const link = await publish({ [name]: 'data' }, 'file')
+  const html = await (await send(link.url)).text()
+  expect(html).toContain('SHA-256')
+  if (tag) expect(html).toContain(tag)
+  else expect(html).not.toMatch(/<(iframe|pre|img|video|audio) /)
+  const raw = await send(link.url + name)
+  expect(raw.headers.get('Content-Security-Policy')).toBe(
+    name === 'x.pdf'
+      ? "frame-ancestors 'self'"
+      : "sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'",
+  )
+  expect(raw.headers.has('Content-Disposition')).toBe(name === 'x.zip')
+  expect(new TextDecoder().decode(await raw.arrayBuffer())).toBe('data')
+  expect((await send(link.url + name + '?download=1')).headers.get('Content-Disposition')).toMatch(
+    /^attachment/,
+  )
+})
+
+it('escapes filenames, titles and preview text, and caps previews', async () => {
+  const name = '<img onerror="bad"> #?.txt'
+  const link = await publish({ [name]: '<script>alert(1)</script>' }, 'file', '"><svg onload=bad>')
+  const html = await (await send(link.url)).text()
+  expect(html).not.toMatch(/<(img|svg|script)/)
+  expect(html).toContain('&lt;img onerror=&quot;bad&quot;&gt;')
+  expect(html).toContain('&lt;script&gt;')
+  expect(html).toContain('&lt;svg onload=bad&gt;')
+  env.TEXT_PREVIEW_BYTES = '2'
+  expect(await (await send(link.url)).text()).not.toContain('<pre ')
+})
+
+it('lists only immediate children and safely encodes names', async () => {
+  const link = await publish({ 'sub/<foo>.txt': 'abc', 'b.txt': 'b' })
+  const root = await (await send(link.url)).text()
+  expect(root).toContain('href="/sub/"')
+  expect(root).not.toContain('foo%3E.txt')
+  const sub = await (await send(link.url + 'sub/')).text()
+  expect(sub).toContain('href="/sub/%3Cfoo%3E.txt"')
+  expect(sub).toContain('&lt;foo&gt;')
+})
+
+it('uses a single root HTML file and appends a badge to fragments', async () => {
+  const link = await publish({ 'report.html': 'Hello' })
+  expect(await (await send(link.url)).text()).toMatch(/Hello.*Shared with Verde/s)
+})
+
+it.each([
+  '',
+  '../a',
+  'a/./b',
+  'a//b',
+  'a/',
+  '/etc',
+  'a\\b',
+  'a\u0000b',
+  'a\u001fb',
+  '.env',
+  'sub/.git/a',
+  'a'.repeat(513),
+])('rejects invalid path %j', async (path) => {
+  expect((await api('/links', 'POST', { kind: 'file', files: [await asset(path, '')] })).status).toBe(
+    400,
+  )
+})
+it('rejects case collisions and permits .well-known and empty uploads', async () => {
+  expect(
+    (await api('/links', 'POST', { kind: 'site', files: [await asset('A', ''), await asset('a', '')] }))
+      .status,
+  ).toBe(400)
+  await publish({ '.well-known/example': '' })
+})
+
+it.each(['setup.EXE', 'a.msi', 'x.dmg', 'test.apk', 'file.iso'])('blocks %s', async (path) => {
+  expect(
+    await expectJson(await api('/links', 'POST', { kind: 'site', files: [await asset(path, '')] }), 422),
+  ).toMatchObject({ error: { code: 'content_policy' } })
+})
+it.each([
+  '<INPUT TYPE=PASSWORD>',
+  "<input Type = 'passWord'>",
+  '<input autocomplete="current-password">',
+])('rejects %s at finalize', async (html) => {
+  const link = await uploaded({ 'form.html': html })
+  expect(await expectJson(await finish(link), 422)).toMatchObject({ error: { code: 'content_policy' } })
+  expect((await send(link.url)).status).toBe(404)
+})
+
+it('applies the free-tier CSP to SVG and XML documents served from a site', async () => {
+  const link = await publish({
+    'index.html': '<body>Hi</body>',
+    'login.svg': '<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><form></form></foreignObject></svg>',
+    'page.xml': '<html xmlns="http://www.w3.org/1999/xhtml"><form></form></html>',
+  })
+  for (const path of ['login.svg', 'page.xml']) {
+    const res = await send(link.url + path)
+    expect(res.status).toBe(200)
+    expect(res.headers.get('Content-Security-Policy')).toContain("form-action 'none'")
+    expect(res.headers.get('Content-Security-Policy')).toContain("connect-src 'self'")
+  }
+})
+
+it('refuses HTML the finalize scan would not cover instead of skipping it', async () => {
+  env.SCAN_BYTES = '8'
+  const big = { kind: 'site', files: [await asset('index.html', '<p>padding</p>')] }
+  expect(await expectJson(await api('/links', 'POST', big), 422)).toMatchObject({
+    error: { code: 'content_policy' },
+  })
+  env.SCAN_BYTES = defaults.SCAN_BYTES
+  env.SCAN_FILES = '1'
+  const many = { kind: 'site', files: [await asset('a.html', 'a'), await asset('b.html', 'b')] }
+  expect(await expectJson(await api('/links', 'POST', many), 422)).toMatchObject({
+    error: { code: 'content_policy' },
+  })
+})
+
+it('normalizes NFD paths from the client to NFC for manifest, upload and serving', async () => {
+  const nfd = 'cafe\u0301.txt'
+  const link = await expectJson<Pending>(
+    await api('/links', 'POST', { kind: 'file', files: [await asset(nfd, 'hi')] }),
+    201,
+  )
+  expect(link.missing).toEqual(['caf\u00e9.txt'])
+  expect((await send(link.upload_base + encodePath(nfd), 'PUT', 'hi')).status).toBe(200)
+  expect((await finish(link)).status).toBe(200)
+  expect(await (await send(link.url + encodePath(nfd))).text()).toBe('hi')
+  expect(await (await send(link.url + encodePath('caf\u00e9.txt'))).text()).toBe('hi')
+})
+
+it('limits device count atomically and does not refund deletes', async () => {
+  env.DEVICE_LINKS = '1'
+  const data = { kind: 'file', files: [await asset('x', 'x')] }
+  const responses = await Promise.all([api('/links', 'POST', data), api('/links', 'POST', data)])
+  expect(responses.map((r) => r.status).sort()).toEqual([201, 429])
+  const { slug } = await responses.find((r) => r.status === 201)!.json<Pending>()
+  expect((await api('/links/' + slug, 'DELETE')).status).toBe(200)
+  expect((await api('/links', 'POST', data)).status).toBe(429)
+  await env.DB.prepare('UPDATE links SET created_at=created_at-?')
+    .bind(day + 1)
+    .run()
+  await pending({ x: 'x' })
+})
+
+it('limits device bytes, IP counts, link size, file size and file count', async () => {
+  const data = { kind: 'site', files: [await asset('a', 'aa'), await asset('b', 'bb')] }
+  for (const field of ['MAX_FILES', 'MAX_FILE_BYTES', 'MAX_LINK_BYTES'] as const) {
+    env[field] = field === 'MAX_LINK_BYTES' ? '3' : '1'
+    expect((await api('/links', 'POST', data)).status).toBe(413)
+    env[field] = defaults[field]
+  }
+  env.DEVICE_BYTES = '5'
+  await pending({ a: 'aa' })
+  expect(await expectJson(await api('/links', 'POST', data), 429)).toMatchObject({
+    error: { code: 'quota_exceeded' },
+  })
+  env.IP_LINKS = '1'
+  expect((await api('/links', 'POST', data, token(2))).status).toBe(429)
+})
+
+it('groups IPv6 by /64, limits new devices, and stores only hashes', async () => {
+  env.IP_NEW_DEVICES = '1'
+  expect((await api('/links', 'GET', undefined, owner, '2001:db8::1')).status).toBe(200)
+  expect((await api('/links', 'GET', undefined, token(2), '2001:db8:0:0:1::2')).status).toBe(429)
+  expect((await api('/links', 'GET', undefined, token(2), '2001:db8:0:1::2')).status).toBe(200)
+  const row = await env.DB.prepare('SELECT * FROM devices ORDER BY created_at LIMIT 1').first()
+  expect(row?.id).toBe('dev_' + (await hash('\x01'.repeat(32))).slice(0, 32))
+  expect(row?.created_ip_hash).toMatch(/^[0-9a-f]{32}$/)
+})
+
+it('requires the owner to delete and clears cached content and storage', async () => {
+  const link = await publish({ x: 'hi' })
+  await (await send(link.url)).text()
+  const path = '/links/' + link.slug
+  expect((await api(path, 'DELETE', undefined, token(2))).status).toBe(403)
+  expect((await api(path, 'DELETE')).status).toBe(200)
+  expect((await send(link.url)).status).toBe(410)
+  expect(await env.BUCKET.head('free/' + link.slug + '/x')).toBeNull()
+})
+
+it('requires admin auth, disables, restores and blocks a device', async () => {
+  const link = await publish({ x: 'x' })
+  const path = '/admin/links/' + link.slug
+  expect((await api(path + '/disable', 'POST', { reason: 'spam' })).status).toBe(401)
+  expect((await api(path + '/disable', 'POST', { reason: 'spam' }, admin)).status).toBe(200)
+  expect((await send(link.url)).status).toBe(451)
+  expect((await api(path + '/enable', 'POST', {}, admin)).status).toBe(200)
+  expect((await send(link.url)).status).toBe(200)
+  const id = await env.DB.prepare('SELECT id FROM devices').first('id')
+  expect((await api('/admin/devices/' + id + '/block', 'POST', {}, admin)).status).toBe(200)
+  expect((await send(link.url)).status).toBe(451)
+  expect(await expectJson(await api('/links'), 403)).toMatchObject({ error: { code: 'blocked' } })
+})
+
+it('deduplicates JSON and form reports and disables after three distinct reporters', async () => {
+  const link = await publish({ x: 'x' })
+  for (const ip of ['192.0.2.1', '192.0.2.1', '192.0.2.2']) {
+    expect((await api('/reports', 'POST', { link: link.url, reason: 'spam' }, '', ip)).status).toBe(202)
+  }
+  expect((await send(link.url)).status).toBe(200)
+  const res = await send(
+    base + '/api/v1/reports',
+    'POST',
+    'reason=spam&link=' + link.slug,
+    '',
+    '192.0.2.3',
+    'application/x-www-form-urlencoded',
+  )
+  expect(res.status).toBe(303)
+  expect((await send(link.url)).status).toBe(451)
+  const queue = await expectJson<{ reports: unknown[] }>(
+    await api('/admin/reports?status=open', 'GET', undefined, admin),
+  )
+  expect(queue.reports).toHaveLength(3)
+  expect(
+    await env.DB.prepare(
+      "SELECT action FROM audit_log WHERE actor='system:reports' ORDER BY id DESC",
+    ).first('action'),
+  ).toBe('disable')
+})
+
+it('enforces exact expiry and cron removes expired and abandoned objects then purges history', async () => {
+  const link = await publish({ x: 'hi' })
+  await api('/reports', 'POST', { link: link.slug, reason: 'spam' })
+  await env.DB.prepare('UPDATE links SET expires_at=?').bind(Date.now()).run()
+  expect((await send(link.url)).status).toBe(410)
+  expect((await api('/links/' + link.slug)).status).toBe(410)
+  const stale = await uploaded({ y: 'hi' })
+  await env.DB.prepare('UPDATE links SET created_at=created_at-3600001 WHERE slug=?')
+    .bind(stale.slug)
+    .run()
+  const cron = (scheduledTime: number) =>
+    worker.scheduled(createScheduledController({ scheduledTime }), env)
+  await cron(Date.now())
+  expect(await env.BUCKET.head('free/' + link.slug + '/x')).toBeNull()
+  expect(await env.BUCKET.head('free/' + stale.slug + '/y')).toBeNull()
+  expect(
+    await env.DB.prepare('SELECT status FROM links WHERE slug=?').bind(link.slug).first('status'),
+  ).toBe('expired')
+  expect(await env.DB.prepare('SELECT * FROM files').first()).toBeNull()
+  await cron(Date.now() + 32 * day)
+  expect(await env.DB.prepare('SELECT * FROM links').first()).toBeNull()
+  expect(await env.DB.prepare('SELECT * FROM reports').first()).toBeNull()
+})
+
+it('persists all 1000 files in a single manifest and clamps the requested lifetime', async () => {
+  const file = await asset('x', 'x')
+  const files = Array.from({ length: 1000 }, (_, i) => ({ ...file, path: 'assets/' + i + '.txt' }))
+  const link = await expectJson<Pending & { expires_at: string }>(
+    await api('/links', 'POST', { kind: 'site', files, ttl_seconds: 999999 }),
+    201,
+  )
+  expect(link.missing).toHaveLength(1000)
+  expect(link.expires_at).toHaveLength(20)
+  expect(Date.parse(link.expires_at)).toBeLessThanOrEqual(Date.now() + day)
+  expect(Date.parse(link.expires_at)).toBeGreaterThan(Date.now() + day - 10000)
+  expect(
+    await env.DB.prepare('SELECT count(*) FROM files WHERE slug=?').bind(link.slug).first('count(*)'),
+  ).toBe(1000)
+  expect((await finish(link)).status).toBe(409)
+})
+
+it('bounds content cache age by the remaining lifetime', async () => {
+  env.MAX_TTL_SECONDS = '15'
+  const link = await publish({ 'a.htm': 'hello' })
+  const res = await send(link.url)
+  const age = Number(res.headers.get('Cache-Control')?.split('max-age=')[1])
+  expect(age).toBeGreaterThanOrEqual(0)
+  expect(age).toBeLessThanOrEqual(15)
+  expect(await res.text()).toContain('hello')
+})
+
+it('does not let an admin reactivate a still pending link by disabling and enabling it', async () => {
+  const link = await pending({ 'a.html': 'hello' })
+  for (const action of ['disable', 'enable']) {
+    expect(
+      (await api('/admin/links/' + link.slug + '/' + action, 'POST', { reason: 'review' }, admin))
+        .status,
+    ).toBe(409)
+  }
+  expect((await send(link.url)).status).toBe(404)
+})

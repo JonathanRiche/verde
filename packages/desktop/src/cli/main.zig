@@ -9,6 +9,7 @@ const completion = @import("completion.zig");
 const output = @import("output.zig");
 const runtime_profiles_cli = @import("runtime_profiles.zig");
 const lease_run = @import("lease_run.zig");
+const links = @import("links.zig");
 const bug_report = @import("bug_report.zig");
 const workspace_process_poll = @import("workspace_process_poll.zig");
 const herdr = @import("../workspace/herdr.zig");
@@ -77,6 +78,10 @@ fn dispatchArgs(allocator: std.mem.Allocator, io: std.Io, argv: []const []const 
     }
     if (std.mem.eql(u8, parsed.command, "version") or std.mem.eql(u8, parsed.command, "--version")) {
         try printVersion(allocator, out, parsed.json);
+        return .handled;
+    }
+    if (std.mem.eql(u8, parsed.command, "share")) {
+        try handleShare(allocator, out, parsed.rest, parsed.json);
         return .handled;
     }
     if (std.mem.eql(u8, parsed.command, "update")) {
@@ -210,6 +215,9 @@ fn printHelp(out: output.Output) !void {
         \\  verde version [--json]        Print version metadata
         \\  verde update [--json]         Install the latest Verde release
         \\  verde capabilities [--json]   Print CLI capability metadata
+        \\  verde share <path> [--title <text>] [--include-hidden] [--json]
+        \\  verde share list [--json]
+        \\  verde share delete <slug> [--json]
         \\  verde open <url>              Open a URL in this Verde workspace's browser pane
         \\  verde herdr <command>         Open or inspect Herdr-backed Verde workspaces
         \\  verde runtime <command>       Manage runtime profiles and workspace defaults
@@ -421,6 +429,99 @@ fn reportUpdateError(allocator: std.mem.Allocator, out: output.Output, json: boo
     }
 }
 
+fn linksClient(arena: std.mem.Allocator, io: std.Io) !links.Client {
+    return .{
+        .arena = arena,
+        .io = io,
+        .data_dir = try prefPath(arena),
+        .base = getenvSlice("VERDE_LINKS_URL") orelse "https://verdeai.link",
+        .version = VERSION,
+    };
+}
+
+const share_usage =
+    \\  verde share <path> [--title <text>] [--include-hidden] [--json]
+    \\  verde share list [--json]
+    \\  verde share delete <slug> [--json]
+    \\  Anyone with the URL can access published content for 24 hours.
+    \\
+;
+
+fn shareOperation(argv: []const []const u8) !links.Operation {
+    if (argv.len == 0 or argv[0].len == 0 or argv[0][0] == '-') return error.ExpectedSharePath;
+    const list = std.mem.eql(u8, argv[0], "list");
+    const delete = std.mem.eql(u8, argv[0], "delete");
+    if (delete and argv.len < 2) return error.ExpectedShareSlug;
+    var op: links.Operation = .{ .publish = .{ .path = argv[0] } };
+    var i: usize = if (delete) 2 else 1;
+    while (i < argv.len) : (i += 1) {
+        if (std.mem.eql(u8, argv[i], "--json")) continue;
+        if (list or delete) return error.InvalidShareArguments;
+        if (std.mem.eql(u8, argv[i], "--include-hidden")) {
+            op.publish.include_hidden = true;
+        } else if (std.mem.eql(u8, argv[i], "--title") and i + 1 < argv.len) {
+            i += 1;
+            op.publish.title = argv[i];
+        } else return error.InvalidShareArguments;
+    }
+    if (list) return .list;
+    if (delete) return .{ .delete = argv[1] };
+    return op;
+}
+
+test "Verde Links share command arguments" {
+    const op = try shareOperation(&.{ "./site", "--title", "Demo", "--json", "--include-hidden" });
+    try std.testing.expectEqualStrings("./site", op.publish.path);
+    try std.testing.expectEqualStrings("Demo", op.publish.title.?);
+    try std.testing.expect(op.publish.include_hidden);
+    try std.testing.expect((try shareOperation(&.{ "list", "--json" })) == .list);
+    try std.testing.expectEqualStrings("k7m2q9xw4t", (try shareOperation(&.{ "delete", "k7m2q9xw4t" })).delete);
+    try std.testing.expectError(error.InvalidShareArguments, shareOperation(&.{ "site", "--title" }));
+    try std.testing.expectError(error.InvalidShareArguments, shareOperation(&.{ "list", "site" }));
+}
+
+fn handleShare(allocator: std.mem.Allocator, out: output.Output, argv: []const []const u8, json: bool) !void {
+    if (args.hasFlag(argv, "--help") or args.hasFlag(argv, "-h")) return out.stdout("{s}", .{share_usage});
+    const op = shareOperation(argv) catch |err| {
+        if (json) try out.jsonValue(allocator, .{ .@"error" = .{ .message = @errorName(err) } }) else try out.stderr("{s}", .{share_usage});
+        std.process.exit(2);
+    };
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var client = try linksClient(a, out.io);
+    const result = client.run(op) catch |err| {
+        const message = client.detail orelse links.errorMessage(err) orelse @errorName(err);
+        if (json) try out.jsonValue(a, .{ .@"error" = .{ .message = message } }) else try out.stderr("verde share: {s}\n", .{message});
+        std.process.exit(1);
+    };
+    if (json) return out.jsonValue(a, result);
+    switch (op) {
+        .delete => |slug| try out.stdout("Unpublished {s}\n", .{slug}),
+        .publish => try printLink(a, out, result),
+        .list => {
+            const items = result.object.get("links") orelse return error.InvalidLinksResponse;
+            if (items != .array) return error.InvalidLinksResponse;
+            if (items.array.items.len == 0) try out.stdout("No active links.\n", .{});
+            for (items.array.items) |item| try printLink(a, out, item);
+        },
+    }
+}
+
+fn printLink(arena: std.mem.Allocator, out: output.Output, value: std.json.Value) !void {
+    const link = try std.json.parseFromValueLeaky(struct {
+        url: []const u8,
+        expires_at: []const u8,
+        file_count: usize,
+        total_bytes: usize,
+        skipped: []const struct { path: []const u8, reason: []const u8 } = &.{},
+    }, arena, value, .{ .ignore_unknown_fields = true });
+    try out.stdout("{s}\nExpires {s} · {d} file{s} · {d} bytes\n", .{
+        link.url, link.expires_at, link.file_count, if (link.file_count == 1) "" else "s", link.total_bytes,
+    });
+    for (link.skipped) |item| try out.stdout("Skipped {s} ({s})\n", .{ item.path, item.reason });
+}
+
 fn printCapabilities(allocator: std.mem.Allocator, out: output.Output, json: bool) !void {
     const caps = .{
         .app = "verde",
@@ -428,6 +529,7 @@ fn printCapabilities(allocator: std.mem.Allocator, out: output.Output, json: boo
         .protocol_version = 2,
         .cli = .{
             .update = true,
+            .share = spec.share_commands[0..],
             .state = spec.state_commands[0..],
             .herdr = spec.herdr_commands[0..],
             .runtime = spec.runtime_commands[0..],
@@ -459,6 +561,7 @@ fn printCapabilities(allocator: std.mem.Allocator, out: output.Output, json: boo
         \\verde CLI capabilities
         \\  protocol: 2
         \\  update: yes
+        \\  share: <path>, list, delete
         \\  state: path, workspaces, panes, threads, transcript
         \\  herdr: open, handoff, unlink, status
         \\  runtime: path, list, add-ssh, remove, default
@@ -5584,6 +5687,15 @@ fn mcpToolsList(allocator: std.mem.Allocator, out: output.Output, id_value: std.
     try writeMcpTypedTool(&s, "runtime_pair_status", "Pairing progress for a profile from pair_runtime: exchanging, awaiting_confirmation (the user must click Trust and pair), paired, failed, or unknown_profile.", &.{
         .{ .name = "profile_id", .type_name = "string", .description = "profile_id returned by pair_runtime.", .required = true },
     });
+    try writeMcpTypedTool(&s, "publish_link", "Publish a file or static directory. Content becomes publicly accessible to anyone with the URL for 24 hours. Only publish what the user asked you to share.", &.{
+        .{ .name = "path", .type_name = "string", .description = "Absolute path or path relative to the default workspace.", .required = true },
+        .{ .name = "title", .type_name = "string", .description = "Optional title of up to 120 characters." },
+        .{ .name = "include_hidden", .type_name = "boolean", .description = "Include permitted hidden paths. Secret-like files are always excluded." },
+    });
+    try writeMcpTypedTool(&s, "unpublish_link", "Unpublish a Verde Link owned by this device.", &.{
+        .{ .name = "slug", .type_name = "string", .description = "Link slug returned by publish_link.", .required = true },
+    });
+    try writeMcpTypedTool(&s, "list_links", "List active Verde Links owned by this device.", &.{});
     try writeMcpTypedTool(&s, "check_command", "Classify a command and return structured local conflicts before starting it. Build/test leases are scoped to the exact command and working directory on this machine; different build/test commands and work on other connected devices do not conflict.", &.{
         .{ .name = "command", .type_name = "string", .description = "Command that may be started.", .required = true },
         .{ .name = "cwd", .type_name = "string", .description = "Optional working directory where the command will run; defaults to the workspace root." },
@@ -6460,6 +6572,46 @@ fn mcpAskUser(
     }
 }
 
+fn mcpLinks(
+    allocator: std.mem.Allocator,
+    out: output.Output,
+    id: std.json.Value,
+    name: []const u8,
+    arguments: std.json.Value,
+    default_workspace: ?[]const u8,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const op: links.Operation = if (std.mem.eql(u8, name, "publish_link")) blk: {
+        var p = std.json.parseFromValueLeaky(@FieldType(links.Operation, "publish"), a, arguments, .{}) catch
+            return mcpError(a, out, id, -32602, "publish_link requires path and accepts title and include_hidden");
+        if (p.path.len == 0) return mcpError(a, out, id, -32602, "publish_link requires a nonempty path");
+        if (!std.fs.path.isAbsolute(p.path)) {
+            // The default selector can be an opaque ID even when a path is available.
+            const workspace = getenvSlice("VERDE_WORKSPACE_PATH") orelse default_workspace orelse
+                return mcpError(a, out, id, -32602, "No default workspace path. Supply an absolute path.");
+            if (std.fs.path.isAbsolute(workspace)) p.path = try std.fs.path.join(a, &.{ workspace, p.path });
+        }
+        break :blk .{ .publish = p };
+    } else if (std.mem.eql(u8, name, "unpublish_link")) blk: {
+        const p = std.json.parseFromValueLeaky(struct { slug: []const u8 }, a, arguments, .{}) catch
+            return mcpError(a, out, id, -32602, "unpublish_link requires slug");
+        break :blk .{ .delete = p.slug };
+    } else blk: {
+        if (arguments != .null and (arguments != .object or arguments.object.count() != 0))
+            return mcpError(a, out, id, -32602, "list_links takes no arguments");
+        break :blk .list;
+    };
+    var client = try linksClient(a, out.io);
+    const result = client.run(op) catch |err| return mcpError(a, out, id, -32000, client.detail orelse links.errorMessage(err) orelse @errorName(err));
+    const text = try std.json.Stringify.valueAlloc(a, result, .{});
+    try out.jsonValue(a, .{ .jsonrpc = "2.0", .id = id, .result = .{
+        .structuredContent = result,
+        .content = .{.{ .type = "text", .text = text }},
+    } });
+}
+
 fn mcpToolsCall(
     allocator: std.mem.Allocator,
     out: output.Output,
@@ -6473,6 +6625,8 @@ fn mcpToolsCall(
     const tool_name = jsonString(params.object.get("name") orelse .null) orelse
         return try mcpError(allocator, out, id_value, -32602, "tools/call requires name");
     const arguments = params.object.get("arguments") orelse .null;
+    if (std.mem.eql(u8, tool_name, "publish_link") or std.mem.eql(u8, tool_name, "unpublish_link") or std.mem.eql(u8, tool_name, "list_links"))
+        return mcpLinks(allocator, out, id_value, tool_name, arguments, default_workspace);
     const workspace = if (browser_arguments.fields(tool_name)) |allowed|
         browser_arguments.workspace(arguments, allowed, default_workspace) catch |err| {
             const message = try std.fmt.allocPrint(allocator, "{s}: browser tools accept workspace or workspace_id (matching aliases only). Supply an explicit workspace when no agent workspace is configured. Use script, not code, with an outer return for JavaScript results; unknown arguments are rejected.", .{@errorName(err)});

@@ -1,0 +1,26 @@
+{
+  "name": "verde-links-local",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-04-28",
+  "workers_dev": false,
+  "d1_databases": [{ "binding": "DB", "database_name": "links-db", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "migrations" }],
+  "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "links-content" }],
+  "triggers": { "crons": ["17 * * * *"] },
+  "vars": {
+    "ROOT_DOMAIN": "localhost:8787",
+    "PUBLIC_SCHEME": "http",
+    "MAX_TTL_SECONDS": "86400",
+    "MAX_FILE_BYTES": "26214400",
+    "MAX_LINK_BYTES": "52428800",
+    "MAX_FILES": "1000",
+    "DEVICE_LINKS": "20",
+    "DEVICE_BYTES": "262144000",
+    "IP_LINKS": "60",
+    "IP_NEW_DEVICES": "5",
+    "PENDING_TTL_SECONDS": "3600",
+    "TEXT_PREVIEW_BYTES": "1048576",
+    "SCAN_BYTES": "2097152",
+    "SCAN_FILES": "200",
+    "REPORT_AUTO_DISABLE_THRESHOLD": "3"
+  }
+}

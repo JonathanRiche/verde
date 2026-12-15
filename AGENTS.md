@@ -67,6 +67,7 @@ Read the relevant file before working on that subsystem, including changes from 
 - [Palette renderer and crisp UI chrome](packages/palette/AGENTS.md)
 - [Web client and gateway](packages/web_app/AGENTS.md)
 - [Website](packages/website/AGENTS.md)
+- [Verde Links](packages/links/AGENTS.md)
 - [Tree-sitter package](packages/zig_treesitter/AGENTS.md)
 - [Browser inspector](packages/browser_extensions/inspector/AGENTS.md)
 - [Mobile client core](packages/client_core/AGENTS.md)

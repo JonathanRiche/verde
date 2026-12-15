@@ -10,6 +10,7 @@ test {
     _ = @import("utils.zig");
     _ = @import("cli/main.zig");
     _ = @import("cli/bug_report.zig");
+    _ = @import("cli/links.zig");
     _ = @import("bug_report/redact.zig");
     _ = @import("bug_report/evidence.zig");
     _ = @import("bug_report/brief.zig");
