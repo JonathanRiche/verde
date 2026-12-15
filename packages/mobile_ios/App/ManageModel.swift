@@ -179,14 +179,14 @@ final class ManageModel {
 
     /// Wait only for a mutation's durable management job; searches publish through browse.
     @discardableResult
-    func run(_ event: (String) -> Event, mutation: Bool = false) async -> ManageJob? {
+    func run(_ event: (String) -> Event, mutation: Bool = false, timeout: Duration = .seconds(30)) async -> ManageJob? {
         guard !busy, let host, hostID == browse.hostID else { return nil }
         busy = true; notice = nil
         defer { busy = false }
         let id = UUID().uuidString
         do {
             try await host.send(event(id))
-            let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+            let deadline = ContinuousClock.now.advanced(by: timeout)
             repeat {
                 await refresh()
                 guard hostID == browse.hostID else { return nil }
@@ -203,6 +203,13 @@ final class ManageModel {
             notice = "Still waiting for the host. Refresh to check before retrying."
         } catch { notice = "The host is unavailable. Refresh before retrying." }
         return nil
+    }
+
+    func openLink(_ slug: String) async -> OpenedLink? {
+        let job = await run({ id in
+            .links_open(EventLinksOpen(now_ms: 0, wall_time_ms: 0, intent_id: id, slug: slug))
+        }, mutation: true, timeout: .seconds(145))
+        return job?.opened_link
     }
 
     func select(_ workspace: String, _ selection: ChatSelection = ChatSelection()) async {

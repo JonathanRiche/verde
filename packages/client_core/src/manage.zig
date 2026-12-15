@@ -18,6 +18,13 @@ const eq = h.eq;
 const add = c.append;
 
 pub const Busy = rpc.Busy;
+pub const OpenedLink = struct {
+    workspace_id: []const u8,
+    local_thread_id: []const u8,
+    path: []const u8,
+    url: []const u8,
+    file_count: u32,
+};
 /// One management intent. `kind` is the intent tag; `thread_id` is set up front
 /// for `thread_create` so the platform can navigate once `state` succeeds;
 /// `workspace_create` sets `workspace_id` to the host's id when it succeeds.
@@ -27,6 +34,7 @@ pub const Job = struct {
     state: []const u8 = "pending",
     workspace_id: ?[]const u8 = null,
     thread_id: ?[]const u8 = null,
+    opened_link: ?OpenedLink = null,
     busy: ?Busy = null,
     @"error": ?h.LocalError = null,
 };
@@ -59,7 +67,7 @@ pub const View = struct {
     can_create_threads: bool,
 };
 
-const Step = enum { register, snapshot, workspace_create, workspace_upsert, thread_upsert, thread_get, thread_mutate, close, done };
+const Step = enum { register, snapshot, links_open, workspace_create, workspace_upsert, thread_upsert, thread_get, thread_mutate, close, done };
 const Task = struct {
     job: Job,
     step: Step = .register,
@@ -91,7 +99,7 @@ pub const State = struct {
 
 const MAX_TASKS = 16;
 const MAX_LABEL = 256;
-const tags = [_][]const u8{ "thread_rename", "thread_close", "thread_sync", "thread_create", "new_chat_select", "workspace_create", "workspace_rename", "workspace_identity", "workspace_archive", "workspace_close", "directory_list" };
+const tags = [_][]const u8{ "thread_rename", "thread_close", "thread_sync", "thread_create", "new_chat_select", "links_open", "workspace_create", "workspace_rename", "workspace_identity", "workspace_archive", "workspace_close", "directory_list" };
 const providers = [_][2][]const u8{ .{ "codex", "Codex" }, .{ "claude", "Claude" }, .{ "opencode", "OpenCode" }, .{ "cursor", "Cursor" }, .{ "pi", "Pi" }, .{ "fx", "FX" }, .{ "grok", "Grok" }, .{ "antigravity", "Antigravity" }, .{ "muse", "Muse" } };
 
 pub fn owns(tag: []const u8) bool {
@@ -110,6 +118,8 @@ pub fn validate(a: A, tag: []const u8, event: V) E!void {
     } else if (eq(tag, "new_chat_select")) {
         _ = try h.decode(struct { workspace_id: []const u8 }, a, event);
         _ = try h.decode(Selected, a, event);
+    } else if (eq(tag, "links_open")) {
+        _ = try h.decode(struct { slug: []const u8 }, a, event);
     } else if (eq(tag, "workspace_create")) {
         _ = try h.decode(struct { path: []const u8, label: ?[]const u8 = null }, a, event);
     } else if (eq(tag, "workspace_rename")) {
@@ -130,6 +140,7 @@ pub fn receiptFields(context: []const u8) ?[]const u8 {
     if (eq(context, "thread_close") or eq(context, "thread_sync")) return "workspace_id thread_id";
     if (eq(context, "thread_create")) return "workspace_id provider model effort access speed";
     if (eq(context, "new_chat_select")) return "workspace_id provider model effort access speed";
+    if (eq(context, "links_open")) return "slug";
     if (eq(context, "workspace_create")) return "path label";
     if (eq(context, "workspace_rename")) return "workspace_id label";
     if (eq(context, "workspace_identity")) return "workspace_id icon_index color_index";
@@ -291,6 +302,23 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
     }
     if (eq(tag, "thread_create")) {
         try createThread(tx, job, event);
+        return true;
+    }
+    if (eq(tag, "links_open")) {
+        const slug = p.s(event, "slug");
+        if (slug.len != 10 or std.mem.findNone(u8, slug, "abcdefghijkmnpqrstuvwxyz23456789") != null) {
+            try fail(tx, job, "invalid_slug", "Invalid Verde link.");
+            return true;
+        }
+        if (!scoped(&tx.state, "chat:write") or !scoped(&tx.state, "repository:write")) {
+            try fail(tx, job, "insufficient_scope", "This device may not add folders and start chats on that computer.");
+            return true;
+        }
+        // The daemon owns creation of both records. Never retry an uncertain download.
+        const i = try begin(tx, job);
+        const task = &tx.state.manage.tasks[i];
+        task.step = .links_open;
+        task.rpc_id = try rpc.request(tx, "links.open", .{ .slug = slug }, .{ .intent_id = "@manage", .timeout_ms = 135_000 });
         return true;
     }
     if (eq(tag, "workspace_create")) {
@@ -550,7 +578,7 @@ fn advance(tx: *h.Transaction, i: usize) E!void {
         .thread_upsert => t.rpc_id = try rpc.request(tx, "chat.thread.upsert", .{ .workspace_id = t.job.workspace_id.?, .thread = t.thread.?, .mutation = .{ .client_id = tx.state.chat.client_id.?, .request_key = try requestKey(tx, t) } }, .{ .intent_id = "@manage" }),
         .close => t.rpc_id = try rpc.request(tx, "workspace.close", .{ .workspace_id = t.job.workspace_id.? }, .{ .intent_id = "@manage" }),
         // `.snapshot` sends the rewritten metadata itself.
-        .workspace_upsert, .done => {},
+        .links_open, .workspace_upsert, .done => {},
     }
 }
 fn firstStep(t: *const Task) Step {
@@ -638,6 +666,14 @@ fn step(tx: *h.Transaction, i: usize, result: rpc.Result) E!void {
     t.rpc_id = null;
     if (result.@"error") |e| {
         const code = e.rpc_code orelse "";
+        if (t.step == .links_open) {
+            var err = e;
+            err.message = if (eq(code, "unknown_method") or eq(code, "method_not_found") or eq(code, "forbidden"))
+                "Update Verde on your computer to open links"
+            else
+                result.remote_message orelse e.message;
+            return finish(tx, i, err);
+        }
         if (t.step == .workspace_upsert and eq(code, "conflict") and firstStep(t) == .snapshot and t.attempts < 2 and online(tx)) {
             // A concurrent edit moved the store revision: re-read and retry once more.
             t.attempts += 1;
@@ -697,6 +733,19 @@ fn step(tx: *h.Transaction, i: usize, result: rpc.Result) E!void {
             if (t.label) |title| t.thread.?.title = title;
             t.step = .thread_mutate;
             try advance(tx, i);
+        },
+        .links_open => {
+            const invalid = failure("invalid_link_result", "The computer did not return a chat. Check your workspaces before trying again.");
+            const opened = h.decode(OpenedLink, tx.allocator(), v) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                return finish(tx, i, invalid);
+            };
+            if (opened.workspace_id.len == 0 or opened.local_thread_id.len == 0) return finish(tx, i, invalid);
+            t.job.opened_link = opened;
+            t.job.workspace_id = opened.workspace_id;
+            t.job.thread_id = opened.local_thread_id;
+            finish(tx, i, null);
+            try sync.refresh(tx);
         },
         .workspace_create => {
             const id = p.s(v, "workspace_id");

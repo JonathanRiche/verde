@@ -115,6 +115,7 @@ pub const types = .{
     .{ "AttentionView", attention.View },
     .{ "AttentionQuery", wire.Query(attention.View) },
     .{ "ManageBusy", manage.Busy },
+    .{ "OpenedLink", manage.OpenedLink },
     .{ "ManageJob", manage.Job },
     .{ "ManageDirectoryEntry", manage.DirectoryEntry },
     .{ "ManageDirectory", manage.Directory },

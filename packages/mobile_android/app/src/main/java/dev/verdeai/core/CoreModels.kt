@@ -1212,6 +1212,16 @@ data class EventNewChatSelect(
 ) : Event()
 
 @Serializable
+@SerialName("links_open")
+data class EventLinksOpen(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `slug`: String,
+) : Event()
+
+@Serializable
 @SerialName("workspace_create")
 data class EventWorkspaceCreate(
     val `api_version`: Long = 1,
@@ -2699,12 +2709,22 @@ data class ManageBusy(
 )
 
 @Serializable
+data class OpenedLink(
+    val `workspace_id`: String,
+    val `local_thread_id`: String,
+    val `path`: String,
+    val `url`: String,
+    val `file_count`: Long,
+)
+
+@Serializable
 data class ManageJob(
     val `intent_id`: String,
     val `kind`: String,
     val `state`: String = "pending",
     val `workspace_id`: String? = null,
     val `thread_id`: String? = null,
+    val `opened_link`: OpenedLink? = null,
     val `busy`: ManageBusy? = null,
     val `error`: LocalError? = null,
 )

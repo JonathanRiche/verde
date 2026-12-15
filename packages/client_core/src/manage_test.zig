@@ -317,3 +317,54 @@ test "rename and reopen rewrite full metadata at the read revision and retry con
     try f.replyJson("core.snapshot", snapshot);
     try f.expectFailed(gone, "workspace_unavailable");
 }
+
+test "links_open sends only the validated slug and returns the daemon's workspace and chat" {
+    var f = try Fixture.init(all_scopes, &.{});
+    defer f.deinit();
+    const id = try f.intent("links_open", .{ .slug = "k7m2q9xw4t", .origin = "https://other.invalid" });
+    const params = try f.params("links.open");
+    try expect(params.object.count() == 1);
+    try eql("k7m2q9xw4t", p.s(params, "slug"));
+    try expect((try f.find("links.open")).mutation);
+    try f.reply("links.open", .{ .workspace_id = "ws-link", .local_thread_id = "new-chat", .path = "/data/link", .url = "https://k7m2q9xw4t.verdeai.link/", .file_count = 6 });
+    const job = try f.job(id);
+    try eql("succeeded", p.s(job, "state"));
+    try eql("ws-link", p.s(job, "workspace_id"));
+    try eql("new-chat", p.s(job, "thread_id"));
+    try expect(p.get(p.get(job, "opened_link"), "file_count").integer == 6);
+    try expect(f.pending("workspace.create") == 0 and f.pending("chat.turn.start") == 0);
+}
+
+test "links_open rejects invalid slugs, missing scope and incomplete results" {
+    var f = try Fixture.init(all_scopes, &.{});
+    defer f.deinit();
+    for ([_][]const u8{ "", "k7m2q9xw4", "k7m2q9xw4tt", "K7m2q9xw4t", "k7m2q9xw4l", "k7m2q9xw41" }) |slug| {
+        try f.expectFailed(try f.intent("links_open", .{ .slug = slug }), "invalid_slug");
+    }
+    try expect(f.pending("links.open") == 0);
+    const id = try f.intent("links_open", .{ .slug = "k7m2q9xw4t" });
+    try f.reply("links.open", .{ .workspace_id = "missing-chat" });
+    try f.expectFailed(id, "invalid_link_result");
+
+    var limited = try Fixture.init(&.{"repository:write"}, &.{});
+    defer limited.deinit();
+    try limited.expectFailed(try limited.intent("links_open", .{ .slug = "k7m2q9xw4t" }), "insufficient_scope");
+    try expect(limited.pending("links.open") == 0);
+
+    var chat_only = try Fixture.init(&.{"chat:write"}, &.{});
+    defer chat_only.deinit();
+    try chat_only.expectFailed(try chat_only.intent("links_open", .{ .slug = "k7m2q9xw4t" }), "insufficient_scope");
+    try expect(chat_only.pending("links.open") == 0);
+}
+
+test "links_open gives an update hint for older hosts and preserves daemon messages" {
+    var f = try Fixture.init(all_scopes, &.{});
+    defer f.deinit();
+    for ([_][]const u8{ "unknown_method", "method_not_found", "forbidden", "not_found" }) |code| {
+        const id = try f.intent("links_open", .{ .slug = "k7m2q9xw4t" });
+        try f.reject("links.open", code, null);
+        const job = try f.job(id);
+        try eql("failed", p.s(job, "state"));
+        try eql(if (h.eq(code, "not_found")) "rejected" else "Update Verde on your computer to open links", p.s(p.get(job, "error"), "message"));
+    }
+}

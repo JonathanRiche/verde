@@ -101,9 +101,8 @@ internal class ManageModel(
         try { CoreJson.decodeFromJsonElement<ManageQuery>(it).data } catch (_: Exception) { null }
     }
 
-    private fun send(build: (Long, Long, String) -> Event): String {
+    private fun send(host: CoreHost? = core, build: (Long, Long, String) -> Event): String {
         val id = UUID.randomUUID().toString()
-        val host = core
         if (host == null) { refuse(id); return id }
         scope.launch {
             try { host.send { n, w -> build(n, w, id) } }
@@ -161,6 +160,10 @@ internal class ManageModel(
     }
     fun syncThread(workspaceId: String, threadId: String) = send { n, w, id ->
         EventThreadSync(now_ms=n, wall_time_ms=w, intent_id=id, workspace_id=workspaceId, thread_id=threadId)
+    }
+
+    fun openLink(hostId: String, slug: String) = send(hosts.currentCoreOrNull(hostId)) { n, w, id ->
+        EventLinksOpen(now_ms = n, wall_time_ms = w, intent_id = id, slug = slug)
     }
 
     fun createWorkspace(path: String, label: String?) = send { n, w, id ->

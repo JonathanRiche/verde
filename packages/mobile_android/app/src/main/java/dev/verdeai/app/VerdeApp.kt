@@ -162,6 +162,10 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         val now = hosts.state.value
         if (now.active == host && now.pairing == null) open(route, host) else hosts.select(host) { open(route, host) }
     }
+    fun pairDevice() {
+        val unpaired = hostsState.rows.firstOrNull { it.view?.auth_state == "unpaired" }
+        if (unpaired != null) { hosts.showPairing(unpaired.saved.id); open(Routes.HOSTS) } else addingDevice = true
+    }
     LaunchedEffect(hostsState.active) {
         val active = hostsState.active
         val curRoute = nav.currentDestination?.route
@@ -724,10 +728,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         onFiles = { h, ws -> openOn(h, Routes.files(ws)) },
         onWorkspace = { h, ws -> openOn(h, Routes.workspace(ws)) },
         onNewWorkspace = { onDevice("New workspace on which device?") { h -> openOn(h, ManageRoutes.ADD_WORKSPACE) } },
-        onPairDevice = {
-            val unpaired = hostsState.rows.firstOrNull { it.view?.auth_state == "unpaired" }
-            if (unpaired != null) { hosts.showPairing(unpaired.saved.id); open(Routes.HOSTS) } else addingDevice = true
-        },
+        onPairDevice = ::pairDevice,
         onManageDevices = { open(Routes.HOSTS) },
         onHistory = {
             val host = filter.wsHost ?: filter.device ?: hostsState.active ?: paired.firstOrNull()?.hostId
@@ -864,6 +865,16 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             },
             onDismiss = { ambiguousFile = null },
         )
+    }
+    hostsState.openLinkSlug?.let { slug ->
+        key(slug) {
+            OpenLinkSheet(slug, hostsState, manage, onDismiss = { hosts.showOpenLink(null) },
+                onPair = { hosts.showOpenLink(null); pairDevice() },
+                onOpened = { host, link ->
+                    hosts.showOpenLink(null)
+                    openOn(host, Routes.thread(link.workspace_id, link.local_thread_id, host))
+                })
+        }
     }
     if (addingDevice) AddHostDialog(onAdd = { hosts.add(it); open(Routes.HOSTS) }, onDismiss = { addingDevice = false })
     }

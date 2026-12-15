@@ -1,6 +1,7 @@
 package dev.verdeai.app
 
 import android.os.Looper
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
@@ -564,6 +565,29 @@ class MultiHostSwitchTest {
         await { exists(listRow("sls", "SLS Chat v2")) && exists(listRow("lightning", "Lightning Chat v2")) }
     }
 
+    @Test fun openLinkWaitsForConfirmationAndOpensTheChatOnThePickedHost() {
+        launch { core ->
+            core.syncDelayMs = 15
+            core.setDataset(hostDataset(core.saved.id, version = 1))
+            core.enableThread = true
+        }
+        await { browse.state.value.hasSynced && cores["sls"]?.synced == true }
+        compose.runOnUiThread { hosts.showOpenLink("k7m2q9xw4t") }
+        await { exists(hasText("Open on Lightning")) }
+        compose.onNodeWithText("Computer · Lightning").performSemanticsAction(SemanticsActions.OnClick) { it() }
+        await { exists(hasText("SLS")) }
+        compose.onNodeWithText("SLS").performSemanticsAction(SemanticsActions.OnClick) { it() }
+        assertTrue(cores.values.all { core -> core.events.none { it is EventLinksOpen } })
+        compose.onNodeWithText("Open on SLS").performSemanticsAction(SemanticsActions.OnClick) { it() }
+        await { exists(hasText("SLS transcript body", substring = true)) }
+        assertEquals("sls", hosts.state.value.active)
+        assertNull(hosts.state.value.openLinkSlug)
+        assertTrue(cores["lightning"]!!.events.none { it is EventLinksOpen })
+        val events = cores["sls"]!!.events
+        assertEquals("k7m2q9xw4t", events.filterIsInstance<EventLinksOpen>().single().slug)
+        assertTrue(events.filterIsInstance<EventFocus>().any { it.workspace_id == "sls-ws" && it.thread_id == "sls-thread-1" })
+    }
+
     @Test fun remoteSlsThreadRecoversTranscriptAndComposerAfterHostSwitchAndInitialFocusFailure() {
         launch { core ->
             core.syncDelayMs = 15
@@ -720,6 +744,7 @@ class MultiHostSwitchTest {
         @Volatile var enableThread = false
         @Volatile var failFirstFocus = false
         @Volatile var focusCount = 0
+        @Volatile private var linkJob: ManageJob? = null
         @Volatile private var focusedKey: Pair<String, String>? = null
         @Volatile private var operations = mutableListOf<Operation>()
         private var network = true
@@ -847,6 +872,11 @@ class MultiHostSwitchTest {
                         timer("refresh", refreshDelayMs)
                     }
                 }
+                is EventLinksOpen -> {
+                    val result = OpenedLink("${saved.id}-ws", "${saved.id}-thread-1", "/data/link", "https://${decoded.slug}.verdeai.link/", 6)
+                    linkJob = ManageJob(decoded.intent_id, "links_open", "succeeded", opened_link = result)
+                    changed.add("manage")
+                }
                 is EventFocus -> {
                     val wsId = decoded.workspace_id
                     val thId = decoded.thread_id
@@ -884,6 +914,10 @@ class MultiHostSwitchTest {
             selector == "attention" -> CoreJson.encodeToString(
                 if (synced) AttentionQuery(1, "$sequence", dataset.attention.copy(loading = loading), null)
                 else AttentionQuery(1, "$sequence", AttentionView(emptyList(), 0, loading), null)
+            )
+            selector == "manage" && linkJob != null -> CoreJson.encodeToString(
+                ManageQuery(1, "$sequence", ManageView(listOfNotNull(linkJob), ManageDirectory(),
+                    ManageNewChat(selection = ChatSelection(), catalogs = ChatCatalogs()), true, true), null)
             )
             selector == "operations" -> CoreJson.encodeToString(
                 OperationsQuery(1, "$sequence", OperationsView(operations.toList()), null)

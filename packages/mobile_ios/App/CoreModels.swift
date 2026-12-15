@@ -2105,6 +2105,7 @@ enum Event: Codable {
     case `thread_sync`(EventThreadSync)
     case `thread_create`(EventThreadCreate)
     case `new_chat_select`(EventNewChatSelect)
+    case `links_open`(EventLinksOpen)
     case `workspace_create`(EventWorkspaceCreate)
     case `workspace_rename`(EventWorkspaceRename)
     case `workspace_identity`(EventWorkspaceIdentity)
@@ -2238,6 +2239,7 @@ enum Event: Codable {
         case "thread_sync": self = .`thread_sync`(try EventThreadSync(from: decoder))
         case "thread_create": self = .`thread_create`(try EventThreadCreate(from: decoder))
         case "new_chat_select": self = .`new_chat_select`(try EventNewChatSelect(from: decoder))
+        case "links_open": self = .`links_open`(try EventLinksOpen(from: decoder))
         case "workspace_create": self = .`workspace_create`(try EventWorkspaceCreate(from: decoder))
         case "workspace_rename": self = .`workspace_rename`(try EventWorkspaceRename(from: decoder))
         case "workspace_identity": self = .`workspace_identity`(try EventWorkspaceIdentity(from: decoder))
@@ -2372,6 +2374,7 @@ enum Event: Codable {
         case .`thread_sync`(let value): try value.encode(to: encoder)
         case .`thread_create`(let value): try value.encode(to: encoder)
         case .`new_chat_select`(let value): try value.encode(to: encoder)
+        case .`links_open`(let value): try value.encode(to: encoder)
         case .`workspace_create`(let value): try value.encode(to: encoder)
         case .`workspace_rename`(let value): try value.encode(to: encoder)
         case .`workspace_identity`(let value): try value.encode(to: encoder)
@@ -5139,6 +5142,44 @@ extension EventNewChatSelect {
         try c.encode(self.`speed`, forKey: .`speed`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
         try tag.encode("new_chat_select", forKey: .type)
+    }
+}
+
+struct EventLinksOpen: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `slug`: String
+}
+
+extension EventLinksOpen {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `slug`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`slug` = try c.decode(String.self, forKey: .`slug`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`slug`, forKey: .`slug`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("links_open", forKey: .type)
     }
 }
 
@@ -11028,12 +11069,47 @@ extension ManageBusy {
     }
 }
 
+struct OpenedLink: Codable {
+    var `workspace_id`: String
+    var `local_thread_id`: String
+    var `path`: String
+    var `url`: String
+    var `file_count`: UInt32
+}
+
+extension OpenedLink {
+    private enum CodingKeys: String, CodingKey {
+        case `workspace_id`
+        case `local_thread_id`
+        case `path`
+        case `url`
+        case `file_count`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        self.`local_thread_id` = try c.decode(String.self, forKey: .`local_thread_id`)
+        self.`path` = try c.decode(String.self, forKey: .`path`)
+        self.`url` = try c.decode(String.self, forKey: .`url`)
+        self.`file_count` = try c.decode(UInt32.self, forKey: .`file_count`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`local_thread_id`, forKey: .`local_thread_id`)
+        try c.encode(self.`path`, forKey: .`path`)
+        try c.encode(self.`url`, forKey: .`url`)
+        try c.encode(self.`file_count`, forKey: .`file_count`)
+    }
+}
+
 struct ManageJob: Codable {
     var `intent_id`: String
     var `kind`: String
     var `state`: String = "pending"
     var `workspace_id`: String? = nil
     var `thread_id`: String? = nil
+    var `opened_link`: OpenedLink? = nil
     var `busy`: ManageBusy? = nil
     var `error`: LocalError? = nil
 }
@@ -11045,6 +11121,7 @@ extension ManageJob {
         case `state`
         case `workspace_id`
         case `thread_id`
+        case `opened_link`
         case `busy`
         case `error`
     }
@@ -11061,6 +11138,9 @@ extension ManageJob {
         if !c.contains(.`thread_id`) { self.`thread_id` = nil } else {
         self.`thread_id` = try c.decodeIfPresent(String.self, forKey: .`thread_id`)
         }
+        if !c.contains(.`opened_link`) { self.`opened_link` = nil } else {
+        self.`opened_link` = try c.decodeIfPresent(OpenedLink.self, forKey: .`opened_link`)
+        }
         if !c.contains(.`busy`) { self.`busy` = nil } else {
         self.`busy` = try c.decodeIfPresent(ManageBusy.self, forKey: .`busy`)
         }
@@ -11075,6 +11155,7 @@ extension ManageJob {
         try c.encode(self.`state`, forKey: .`state`)
         try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
         try c.encode(self.`thread_id`, forKey: .`thread_id`)
+        try c.encode(self.`opened_link`, forKey: .`opened_link`)
         try c.encode(self.`busy`, forKey: .`busy`)
         try c.encode(self.`error`, forKey: .`error`)
     }

@@ -22,6 +22,7 @@ internal data class HostRow(val saved: SavedHost, val view: HostView? = null,
 internal data class HostsState(val rows: List<HostRow> = emptyList(), val active: String? = null,
     val loading: Boolean = true, val busy: Boolean = false, val error: String? = null,
     val pairing: String? = null,
+    val openLinkSlug: String? = null,
     val peerLinks: Map<String, List<PeerLinkSummary>> = emptyMap())
 
 /** Owns platform host identities/selection only; every protocol action belongs to its core. */
@@ -303,6 +304,7 @@ internal class HostsModel(private val store: SecureStore,
             }
         }
     }
+    fun showOpenLink(slug: String?) { mutableState.update { it.copy(openLinkSlug = slug) } }
     fun showPairing(id: String?) { mutableState.update { it.copy(pairing=id) } }
     fun receiveLink(link: String) {
         if (state.value.loading) { pendingLink=link; return }

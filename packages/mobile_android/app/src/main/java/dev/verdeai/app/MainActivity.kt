@@ -55,7 +55,7 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch { observeClientInfo(app.signals.foreground, hosts) { clientInfoRecord(app, app.appLock.state.value.settings.enabled,
             app.push.notifier.allowed(), app.push.registrar.state.value.asked) } }
         ConnectionDiagnostics.observe(lifecycleScope, app.signals, browse)
-        consumePairIntent(intent)
+        consumeLinkIntent(intent)
         val auth = AndroidDeviceAuth(this)
         setContent { VerdeApp(hosts, browse, lock = AppLockControls(lock, auth), push = push, cache = cache) }
     }
@@ -96,12 +96,16 @@ class MainActivity : ComponentActivity() {
     }
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        consumePairIntent(intent)
+        consumeLinkIntent(intent)
     }
-    private fun consumePairIntent(incoming: Intent) {
+    private fun consumeLinkIntent(incoming: Intent) {
         val link = takePairLink(incoming)
         intent = Intent(this, MainActivity::class.java)
-        link?.let(hosts::receiveLink)
+        if (link == null) return
+        val uri = android.net.Uri.parse(link)
+        if (uri.scheme == "verde" && uri.host == "links") {
+            verdeLinkSlug(uri)?.let(hosts::showOpenLink)
+        } else hosts.receiveLink(link)
     }
 }
 

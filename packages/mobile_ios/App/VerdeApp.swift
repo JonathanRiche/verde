@@ -104,6 +104,8 @@ struct RootView: View {
     @State private var devicesSheet = false
     /// Names a new device before its pairing sheet.
     @State private var addingDevice = false
+    @State private var openLink: PendingVerdeLink?
+    @State private var pairAfterLink = false
     private var companionSurface: CompanionSurfaceState { navigation.companionSurface }
     @State private var companionSettings = false
     /// The New companion sheet and its preferred initial Home machine.
@@ -682,6 +684,17 @@ struct RootView: View {
     /// Deep link (`verde://open?host_id=...&companion_id=...`) targeting a known companion opens directly
     /// on its authoritative home host without falling back to another host on revocation or unknown host.
     func openDeepLink(_ url: URL) -> Bool {
+        if url.scheme == "verde", url.host == "links" {
+            if let slug = verdeLinkSlug(url) {
+                settings = false
+                devicesSheet = false
+                companionSettings = false
+                companionCreating = false
+                hosts.showPairing(nil)
+                openLink = PendingVerdeLink(id: slug)
+            }
+            return true
+        }
         guard let deep = parseVerdeOpenURL(url) else { return false }
         guard let hostRow = hosts.row(deep.hostID), !isCompanionHostRevoked(hostRow.view) else { return true }
         let roster = unifiedRoster
@@ -728,6 +741,18 @@ struct RootView: View {
             if let session = hosts.session(sheet.id) {
                 PairingView(model: session) { hosts.showPairing(nil) }
             }
+        }
+        .accessibleSheet(item: $openLink, onDismiss: {
+            if pairAfterLink { pairAfterLink = false; pairDevice() }
+        }) { link in
+            OpenLinkSheet(slug: link.id, hosts: hosts, browse: browse, pair: {
+                pairAfterLink = true
+                openLink = nil
+            }, opened: { host, result in
+                openLink = nil
+                navigation.path = [HostRoute(host: host, route: .thread(workspace: result.workspace_id, thread: result.local_thread_id))]
+            })
+            .preferredColorScheme(appearance.resolvedScheme)
         }
         .presentationAccessibilityRoot(covered: lock.covered)
     }

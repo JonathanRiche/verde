@@ -235,7 +235,7 @@ fn receive(tx: *host.Transaction, call: Call, event: V) host.ApiError!void {
             return;
         }
         try finish(tx, call, null, rpcError(remote));
-        if (std.mem.startsWith(u8, call.method, "git.changes.pr_")) @constCast(&tx.state.rpc.results[tx.state.rpc.results.len - 1]).remote_message = try displayMessage(tx.allocator(), remote.message);
+        if (eq(u8, call.method, "links.open") or std.mem.startsWith(u8, call.method, "git.changes.pr_")) @constCast(&tx.state.rpc.results[tx.state.rpc.results.len - 1]).remote_message = try displayMessage(tx.allocator(), remote.message);
         if (eq(u8, remote.code, "workspace_busy")) @constCast(&tx.state.rpc.results[tx.state.rpc.results.len - 1]).busy = busyData(remote.data);
         if (eq(u8, call.method, "chat.turn.steer") and eq(u8, remote.code, "invalid_state")) {
             inline for (.{ "provider does not support daemon steering", "turn cannot accept steering now", "provider thread is not ready", "Codex active turn is not ready" }) |message| {
