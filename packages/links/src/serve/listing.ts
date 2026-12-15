@@ -1,6 +1,7 @@
 import type { Env, Link } from '../env'
 import { encodePath } from '../lib/paths'
-import { escape, page } from '../pages'
+import { escape } from '../lib/html'
+import { page } from '../pages'
 
 export function listing(env: Env, link: Link, prefix: string, paths: string[]) {
   const entries = new Set(paths.map((path) => path.slice(prefix.length).replace(/\/.*$/, '/')))

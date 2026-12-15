@@ -10,6 +10,7 @@ const statuses = {
   rate_limited: 429,
   quota_exceeded: 429,
   blocked: 403,
+  disabled: 451,
   internal: 500,
 }
 

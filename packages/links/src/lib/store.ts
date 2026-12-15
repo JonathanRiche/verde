@@ -1,4 +1,5 @@
 import { origin, type Env, type Link } from '../env'
+import { validSlug } from './slug'
 
 export const lookup = (env: Env, slug: string) =>
   env.DB.prepare('SELECT * FROM links WHERE slug=?').bind(slug).first<Link>()
@@ -6,7 +7,17 @@ export const lookup = (env: Env, slug: string) =>
 const cacheKey = (env: Env, slug: string) => origin(env, slug) + '/.verde/link'
 export const invalidate = (env: Env, slug: string) => caches.default.delete(cacheKey(env, slug))
 
-export async function cachedLink(env: Env, slug: string) {
+export async function publicLink(env: Env, slug: string): Promise<Link | 404 | 410 | 451> {
+  if (!validSlug(slug)) return 404
+  const link = await cachedLink(env, slug)
+  if (!link || link.status === 'pending') return 404
+  if (link.status === 'deleted' || link.status === 'expired' || link.expires_at <= Date.now())
+    return 410
+  if (link.status === 'disabled') return 451
+  return link.status === 'active' ? link : 404
+}
+
+async function cachedLink(env: Env, slug: string) {
   const key = cacheKey(env, slug)
   const hit = await caches.default.match(key)
   if (hit) return hit.json<Link>()

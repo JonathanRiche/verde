@@ -44,6 +44,7 @@ export interface Link {
   expires_at: number
   activated_at: number | null
   plan: string
+  hide_badge: number
 }
 
 export interface Asset {

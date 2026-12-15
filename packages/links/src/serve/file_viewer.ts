@@ -1,7 +1,8 @@
 import { limit, type Env, type Link, type Asset } from '../env'
 import { encodePath } from '../lib/paths'
 import { iso } from '../lib/time'
-import { escape, page, errorPage } from '../pages'
+import { escape } from '../lib/html'
+import { page, errorPage } from '../pages'
 
 export async function viewer(env: Env, link: Link, file: Asset) {
   const url = '/' + escape(encodePath(file.path))

@@ -127,6 +127,14 @@ it('publishes a site, injects a closed badge, resolves directories and custom er
   expect(res.headers.get('Cache-Control')).toBe('public, max-age=60')
   const html = await res.text()
   expect(html).toContain('shadowrootmode="closed"')
+  expect(html).not.toContain('<script')
+  expect(html).toContain('type="checkbox" id="collapse"')
+  expect(html).toContain('label for="collapse"')
+  expect(html).toContain('prefers-color-scheme: dark')
+  expect(html).toContain('title="expires in ')
+  expect(html).toContain('https://openverde.ai/?ref=verde-links')
+  expect(html).toContain(base + '/open/' + link.slug)
+  expect(html.match(/target="_top" rel="noopener"/g)).toHaveLength(3)
   expect(html).toContain('&lt;script&gt;bad')
   expect(html).toContain(base + '/report?link=' + link.slug)
   expect(html).toContain('</verde-badge></body>')
@@ -176,6 +184,7 @@ it.each([
   const link = await publish({ [name]: 'data' }, 'file')
   const html = await (await send(link.url)).text()
   expect(html).toContain('SHA-256')
+  expect(html).toContain('<verde-badge>')
   if (tag) expect(html).toContain(tag)
   else expect(html).not.toMatch(/<(iframe|pre|img|video|audio) /)
   const raw = await send(link.url + name)
@@ -195,7 +204,8 @@ it('escapes filenames, titles and preview text, and caps previews', async () => 
   const name = '<img onerror="bad"> #?.txt'
   const link = await publish({ [name]: '<script>alert(1)</script>' }, 'file', '"><svg onload=bad>')
   const html = await (await send(link.url)).text()
-  expect(html).not.toMatch(/<(img|svg|script)/)
+  // Our own logo is the only markup allowed; nothing user-supplied may become a tag.
+  expect(html.replaceAll(/<svg class="logo"[^>]*>/g, '')).not.toMatch(/<(img|svg|script)/)
   expect(html).toContain('&lt;img onerror=&quot;bad&quot;&gt;')
   expect(html).toContain('&lt;script&gt;')
   expect(html).toContain('&lt;svg onload=bad&gt;')
@@ -206,6 +216,7 @@ it('escapes filenames, titles and preview text, and caps previews', async () => 
 it('lists only immediate children and safely encodes names', async () => {
   const link = await publish({ 'sub/<foo>.txt': 'abc', 'b.txt': 'b' })
   const root = await (await send(link.url)).text()
+  expect(root).toContain('<verde-badge>')
   expect(root).toContain('href="/sub/"')
   expect(root).not.toContain('foo%3E.txt')
   const sub = await (await send(link.url + 'sub/')).text()
@@ -451,4 +462,132 @@ it('does not let an admin reactivate a still pending link by disabling and enabl
     ).toBe(409)
   }
   expect((await send(link.url)).status).toBe(404)
+})
+
+const anonymous = (path: string, agent = 'Desktop') =>
+  worker.fetch(
+    new Request(base + path, { headers: { 'User-Agent': agent } }),
+    env,
+    createExecutionContext(),
+  )
+
+it.each([
+  ['free', 1, true],
+  ['account', 0, true],
+  ['account', 1, false],
+] as const)('renders branding for plan %s with hide_badge=%i as %s', async (plan, hide, full) => {
+  const link = await publish({ 'index.html': '<body>Hi</body>' })
+  await env.DB.prepare('UPDATE links SET plan=?, hide_badge=? WHERE slug=?')
+    .bind(plan, hide, link.slug)
+    .run()
+  const html = await (await send(link.url)).text()
+  expect(html).toContain(base + '/report?link=' + link.slug)
+  expect(html.includes('Shared with Verde')).toBe(full)
+  expect(html.includes('/open/' + link.slug)).toBe(full)
+  expect(html.match(/<a /g)).toHaveLength(full ? 3 : 1)
+})
+
+it('opens a public link from a script-free desktop or phone landing page', async () => {
+  const { slug } = await publish({ 'a.txt': 'hello' }, 'file', '"><script>bad</script>')
+  const path = '/open/' + slug
+  const res = await anonymous(path + '?slug=other&extra=1')
+  expect(res.status).toBe(200)
+  expect(res.headers.get('Content-Security-Policy')).toContain("default-src 'none'")
+  expect(res.headers.get('X-Robots-Tag')).toContain('noindex')
+  const html = await res.text()
+  expect(html).toContain('&quot;&gt;&lt;script&gt;bad&lt;/script&gt;')
+  expect(html).not.toContain('<script')
+  expect(html).toContain(slug + '.localhost:8787 · file · 1 file · 5 B · expires in')
+  expect(html).toContain('href="verde://links/open?slug=' + slug + '">Open in Verde</a>')
+  expect(html).not.toContain('paired computer')
+  expect(html).toContain('Nothing runs automatically')
+  expect(html).toContain('mailto:abuse@verdeai.link')
+  expect(html).toContain('curl -fsSL https://openverde.ai/install.sh | sh')
+  expect(html).toContain('irm https://openverde.ai/install.ps1 | iex')
+  expect(html.match(/https:\/\/openverde.ai\/#install/g)).toHaveLength(3)
+  expect(html.match(/https:\/\/openverde.ai\/#mobile/g)).toHaveLength(2)
+  for (const agent of ['iPhone', 'iPad', 'Android']) {
+    const mobile = await (await anonymous(path, agent)).text()
+    expect(mobile).toContain('Open in the Verde app')
+    expect(mobile).toContain('the app sends it to your paired computer')
+  }
+  const bad = await anonymous(path + '%22%3E%3Cscript%3E')
+  expect(bad.status).toBe(404)
+  expect(await bad.text()).not.toContain('verde://')
+})
+
+it('returns only public manifest fields and downloads site HTML byte for byte', async () => {
+  const path = 'a b/café #?.html'
+  const body = '<body>Verde 🍃</body>\r\n'
+  const { slug, url } = await publish({ [path]: body, 'index.html': 'Hi' }, 'site', 'Example')
+  const route = '/api/v1/links/' + slug
+  expect((await anonymous(route)).status).toBe(401)
+  const { expires_at } = await expectJson<{ expires_at: string }>(await api('/links/' + slug))
+  const res = await anonymous(route + '/manifest')
+  expect(res.headers.get('Cache-Control')).toBe('public, max-age=30')
+  const download_url = url + 'a%20b/caf%C3%A9%20%23%3F.html?download=1'
+  expect(await expectJson(res)).toEqual({
+    slug,
+    url,
+    title: 'Example',
+    kind: 'site',
+    expires_at,
+    file_count: 2,
+    total_bytes: utf8.encode(body).length + 2,
+    files: [
+      { ...(await asset(path, body)), content_type: 'text/html', download_url },
+      {
+        ...(await asset('index.html', 'Hi')),
+        content_type: 'text/html',
+        download_url: url + 'index.html?download=1',
+      },
+    ],
+  })
+  const raw = await send(download_url)
+  expect(raw.status).toBe(200)
+  expect(raw.headers.get('Content-Disposition')).toMatch(/^attachment/)
+  expect(raw.headers.get('Content-Security-Policy')).toContain('sandbox')
+  const bytes = await raw.arrayBuffer()
+  expect(new TextDecoder().decode(bytes)).not.toContain('verde-badge')
+  expect(hex(await crypto.subtle.digest('SHA-256', bytes))).toBe(await hash(body))
+  for (const prefix of ['', 'a%20b/']) {
+    const directory = await send(url + prefix + '?download=1')
+    expect(directory.headers.has('Content-Disposition')).toBe(false)
+    expect(await directory.text()).toContain('<verde-badge>')
+  }
+})
+
+it('uses the same public access rules for landing pages and manifests', async () => {
+  async function check(slug: string, status: number, code: string) {
+    expect((await anonymous('/open/' + slug)).status).toBe(status)
+    const res = await anonymous('/api/v1/links/' + slug + '/manifest')
+    expect(await expectJson(res, status)).toMatchObject({ error: { code } })
+  }
+  await check('abcdefghij', 404, 'not_found')
+  const link = await uploaded({ x: 'x' })
+  await check(link.slug, 404, 'not_found')
+  expect((await finish(link)).status).toBe(200)
+  await api('/admin/links/' + link.slug + '/disable', 'POST', { reason: 'spam' }, admin)
+  await check(link.slug, 451, 'disabled')
+  await api('/links/' + link.slug, 'DELETE')
+  await check(link.slug, 410, 'gone')
+  const expired = await publish({ y: 'y' })
+  await env.DB.prepare('UPDATE links SET expires_at=? WHERE slug=?')
+    .bind(Date.now(), expired.slug)
+    .run()
+  await check(expired.slug, 410, 'gone')
+})
+
+it('uses the real Verde mark in the badge, the /open page and page headers', async () => {
+  const mark = 'M155 18.46 297.5 100.73v164.54L155 347.54'
+  const link = await publish({ 'index.html': '<body>Hi</body>', 'notes.txt': 'n' })
+  const site = await (await send(link.url)).text()
+  expect(site.split(mark).length - 1).toBe(2) // badge brand + collapsed state
+  expect(site).not.toContain('class="leaf"')
+  const open = await (await send(base + '/open/' + link.slug)).text()
+  expect(open).toContain(mark)
+  expect(open).toContain('aria-hidden="true"')
+  expect(open).not.toMatch(/<script/i)
+  const listing = await (await send(link.url + 'missing-dir/')).text()
+  expect(listing).toContain(mark)
 })

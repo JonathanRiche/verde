@@ -1,8 +1,9 @@
-import { limit, origin, reportUrl, type Env, type Link } from '../env'
+import { limit, origin, reportUrl, type Asset, type Env, type Link } from '../env'
 import { explainLimit, manifest } from '../lib/limits'
+import { encodePath } from '../lib/paths'
 import { newSlug } from '../lib/slug'
 import { day, iso } from '../lib/time'
-import { audit, lookup, removeObjects } from '../lib/store'
+import { audit, lookup, publicLink, removeObjects } from '../lib/store'
 import { scan } from '../lib/scan'
 import { authenticate } from './auth'
 import { fail, json } from './errors'
@@ -23,6 +24,27 @@ function details(env: Env, link: Link) {
     report_url: reportUrl(env, slug),
     plan,
   }
+}
+
+export async function publicManifest(env: Env, slug: string) {
+  const link = await publicLink(env, slug)
+  if (link === 404) fail('not_found', 'Unknown link.')
+  if (link === 410) fail('gone', 'Link no longer available.')
+  if (link === 451) fail('disabled', 'This link was removed.')
+  const { url, title, kind, expires_at, file_count, total_bytes } = details(env, link)
+  const rows = await env.DB.prepare(
+    'SELECT path,size,sha256,content_type FROM files WHERE slug=? ORDER BY path',
+  )
+    .bind(slug)
+    .all<Asset>()
+  const files = rows.results.map((file) => ({
+    ...file,
+    download_url: url + encodePath(file.path) + '?download=1',
+  }))
+  return Response.json(
+    { slug, url, title, kind, expires_at, file_count, total_bytes, files },
+    { headers: { 'Cache-Control': 'public, max-age=30' } },
+  )
 }
 
 async function create(req: Request, env: Env, id: string, ip: string) {

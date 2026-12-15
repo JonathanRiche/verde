@@ -5,8 +5,14 @@ const html =
 const sandbox =
   "sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'"
 
-export function headers(link?: Link, type = 'text/html', raw = false) {
-  const age = link ? Math.max(0, Math.min(60, Math.floor((link.expires_at - Date.now()) / 1000))) : 0
+export function headers(
+  link?: Link,
+  type = 'text/html',
+  mode: 'page' | 'raw' | 'download' = 'page',
+) {
+  const age = link
+    ? Math.max(0, Math.min(60, Math.floor((link.expires_at - Date.now()) / 1000)))
+    : 0
   const result = new Headers({
     'Content-Type': type + (type.startsWith('text/') ? '; charset=utf-8' : ''),
     'X-Content-Type-Options': 'nosniff',
@@ -16,7 +22,8 @@ export function headers(link?: Link, type = 'text/html', raw = false) {
       'camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), hid=()',
     'Cache-Control': link ? 'public, max-age=' + age : 'no-store',
   })
-  if (raw && link?.kind === 'file')
+  if (mode === 'download') result.set('Content-Security-Policy', sandbox)
+  else if (mode === 'raw' && link?.kind === 'file')
     result.set(
       'Content-Security-Policy',
       type === 'application/pdf' ? "frame-ancestors 'self'" : sandbox,

@@ -1,7 +1,7 @@
 import { origin, type Link, type Env, type Asset } from '../env'
 import { archive } from '../lib/mime'
 import { decodePath, encodePath, validPath } from '../lib/paths'
-import { cachedLink } from '../lib/store'
+import { publicLink } from '../lib/store'
 import { errorPage } from '../pages'
 import { headers } from './headers'
 import { badge } from './badge'
@@ -11,7 +11,7 @@ import { viewer } from './file_viewer'
 async function raw(env: Env, link: Link, file: Asset, status: number, download: boolean) {
   const obj = await env.BUCKET.get(link.storage_prefix + file.path)
   if (!obj) return errorPage(env, 404, link.slug)
-  const h = headers(link, file.content_type, true)
+  const h = headers(link, file.content_type, download ? 'download' : 'raw')
   if (download || archive(file.path)) {
     const name = encodeURIComponent(file.path.split('/').pop()!).replace(
       /['()*]/g,
@@ -20,35 +20,32 @@ async function raw(env: Env, link: Link, file: Asset, status: number, download: 
     h.set('Content-Disposition', `attachment; filename*=UTF-8''${name}`)
   }
   const response = new Response(obj.body, { status, headers: h })
-  return link.kind === 'site' && file.content_type === 'text/html'
+  return !download && link.kind === 'site' && file.content_type === 'text/html'
     ? badge(response, env, link)
     : response
 }
 
 export async function serve(env: Env, slug: string, url: URL) {
-  const link = await cachedLink(env, slug)
-  if (!link || link.status === 'pending') return errorPage(env, 404, slug)
-  if (link.status === 'deleted' || link.status === 'expired' || link.expires_at <= Date.now())
-    return errorPage(env, 410, slug)
-  if (link.status === 'disabled') return errorPage(env, 451, slug)
+  const link = await publicLink(env, slug)
+  if (typeof link === 'number') return errorPage(env, link, slug)
+  const download = url.searchParams.get('download') === '1'
   const path = decodePath(url.pathname.slice(1))
-  if (path === null || (path && !validPath(path.replace(/\/$/, '')))) return errorPage(env, 404, slug)
+  if (path === null || (path && !validPath(path.replace(/\/$/, ''))))
+    return errorPage(env, 404, slug)
   const find = (name: string) =>
     env.DB.prepare('SELECT * FROM files WHERE slug=? AND path=?').bind(slug, name).first<Asset>()
   if (link.kind === 'file') {
     if (path && path !== link.primary_path) return errorPage(env, 404, slug)
     const file = await find(link.primary_path!)
     if (!file) return errorPage(env, 404, slug)
-    return path
-      ? raw(env, link, file, 200, url.searchParams.get('download') === '1')
-      : viewer(env, link, file)
+    return path ? raw(env, link, file, 200, download) : viewer(env, link, file)
   }
   const directory = !path || path.endsWith('/')
   const prefix = directory ? path : path + '/'
   const file = directory
     ? await find(path ? prefix + 'index.html' : (link.primary_path ?? 'index.html'))
     : ((await find(path)) ?? (await find(path + '.html')))
-  if (file) return raw(env, link, file, 200, false)
+  if (file) return raw(env, link, file, 200, !directory && download)
   const children = await env.DB.prepare(
     'SELECT path FROM files WHERE slug=? AND substr(path,1,length(?2))=?2',
   )
