@@ -80,6 +80,10 @@ fn dispatchArgs(allocator: std.mem.Allocator, io: std.Io, argv: []const []const 
         try printVersion(allocator, out, parsed.json);
         return .handled;
     }
+    if (std.mem.eql(u8, parsed.command, "links")) {
+        try handleLinks(allocator, out, parsed.rest, parsed.json);
+        return .handled;
+    }
     if (std.mem.eql(u8, parsed.command, "share")) {
         try handleShare(allocator, out, parsed.rest, parsed.json);
         return .handled;
@@ -218,6 +222,7 @@ fn printHelp(out: output.Output) !void {
         \\  verde share <path> [--title <text>] [--include-hidden] [--json]
         \\  verde share list [--json]
         \\  verde share delete <slug> [--json]
+        \\  verde links open <url|slug> [--json]
         \\  verde open <url>              Open a URL in this Verde workspace's browser pane
         \\  verde herdr <command>         Open or inspect Herdr-backed Verde workspaces
         \\  verde runtime <command>       Manage runtime profiles and workspace defaults
@@ -480,6 +485,64 @@ test "Verde Links share command arguments" {
     try std.testing.expectError(error.InvalidShareArguments, shareOperation(&.{ "list", "site" }));
 }
 
+const links_usage = "Usage: verde links open <verde://links/open?slug=… | https://<slug>.verdeai.link/… | slug> [--json]\n";
+
+fn linkFailure(out: output.Output, a: std.mem.Allocator, json: bool, message: []const u8, status: u8) !void {
+    if (json) try out.jsonValue(a, .{ .@"error" = .{ .message = message } }) else try out.stderr("verde links open: {s}\n", .{message});
+    std.process.exit(status);
+}
+
+fn linkGuiRunning(a: std.mem.Allocator) bool {
+    const response = sendLiveRequestAllocWithTimeout(a, "status", .{}, 1, 750) catch return false;
+    defer a.free(response);
+    return liveResponseOk(a, response);
+}
+
+fn handleLinks(allocator: std.mem.Allocator, out: output.Output, argv: []const []const u8, json: bool) !void {
+    if (args.hasFlag(argv, "--help") or args.hasFlag(argv, "-h")) return out.stdout("{s}", .{links_usage});
+    if (argv.len != (if (json) @as(usize, 3) else 2) or !std.mem.eql(u8, argv[0], "open"))
+        return linkFailure(out, allocator, json, links_usage, 2);
+    const input = args.positional(argv, 1) orelse return linkFailure(out, allocator, json, links_usage, 2);
+    const pair = std.mem.startsWith(u8, input, "verde://pair?");
+    const slug = if (pair) "" else @import("../links_common.zig").parseSlug(input) catch
+        return linkFailure(out, allocator, json, "Expected a Verde Link URL or ten-character slug.", 2);
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pref = try prefPath(a);
+    const gui = linkGuiRunning(allocator);
+    const launching = !gui and (pair or !(try daemonStatusJsonAlloc(a, pref)).running);
+    if (launching or (!gui and getenvSlice("VERDE_URL_FROM_APP") != null)) {
+        if (getenvSlice("VERDE_URL_FROM_APP") == null) try launchVerdeAppDetached(a, try platform_runtime.executablePathAlloc(a));
+        const deadline = daemon_client.monotonicNowMs() + 15_000;
+        while (!linkGuiRunning(allocator)) {
+            if (presentationRemainingMs(deadline) == null) return linkFailure(out, a, json, "Verde did not finish launching.", 1);
+            sleepChatPresentationRetry(out.io, deadline);
+        }
+    }
+    if (pair) return handleRuntimePair(allocator, out, out.io, &.{ "pair", "--link", input });
+    // Never retry this mutation on an ambiguous transport failure. Each
+    // successful request deliberately creates a different workspace.
+    const raw = daemon_client.requestAllocWithTimeout(a, pref, "links.open", .{ .slug = slug }, 1, 135_000) catch |err|
+        return linkFailure(out, a, json, try a.print("Could not reach the Verde daemon ({s}).", .{@errorName(err)}), 1);
+    const response = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+    if (response.object.get("error")) |failure|
+        return linkFailure(out, a, json, jsonString(failure.object.get("message") orelse .null) orelse "Could not open the link.", 1);
+    const result = response.object.get("result") orelse return error.InvalidLinksResponse;
+    if (gui or launching or linkGuiRunning(allocator)) {
+        const shown = chatPresentStoredThreadAlloc(allocator, out.io, .{
+            .workspace_id = result.object.get("workspace_id").?.string,
+            .local_thread_id = result.object.get("local_thread_id").?.string,
+            .focus = true,
+        }) catch null;
+        defer if (shown) |value| allocator.free(value.envelope);
+        if (shown == null or !shown.?.live or !liveResponseOk(allocator, shown.?.envelope))
+            try out.stderr("Workspace created. Open the new chat from Verde's sidebar.\n", .{});
+    }
+    if (json) return out.jsonValue(a, result);
+    try out.stdout("Opened {s} in {s} ({d} files)\n", .{ result.object.get("url").?.string, result.object.get("path").?.string, result.object.get("file_count").?.integer });
+}
+
 fn handleShare(allocator: std.mem.Allocator, out: output.Output, argv: []const []const u8, json: bool) !void {
     if (args.hasFlag(argv, "--help") or args.hasFlag(argv, "-h")) return out.stdout("{s}", .{share_usage});
     const op = shareOperation(argv) catch |err| {
@@ -529,6 +592,7 @@ fn printCapabilities(allocator: std.mem.Allocator, out: output.Output, json: boo
         .protocol_version = 2,
         .cli = .{
             .update = true,
+            .links = spec.links_commands[0..],
             .share = spec.share_commands[0..],
             .state = spec.state_commands[0..],
             .herdr = spec.herdr_commands[0..],
@@ -562,6 +626,7 @@ fn printCapabilities(allocator: std.mem.Allocator, out: output.Output, json: boo
         \\  protocol: 2
         \\  update: yes
         \\  share: <path>, list, delete
+        \\  links: open
         \\  state: path, workspaces, panes, threads, transcript
         \\  herdr: open, handoff, unlink, status
         \\  runtime: path, list, add-ssh, remove, default
@@ -8523,6 +8588,7 @@ fn chatThreadEnvelopeStoreRevision(value: std.json.Value) ?i64 {
 }
 
 const ChatPresentArgs = struct {
+    focus: bool = false,
     workspace_id: []const u8,
     local_thread_id: []const u8,
     target_pane_id: ?u32 = null,
@@ -8584,7 +8650,7 @@ fn chatPresentStoredThreadAlloc(allocator: std.mem.Allocator, io: std.Io, reques
             .store_revision = store_revision,
             .target_pane_id = request.target_pane_id,
             .axis = request.axis,
-            .focus = false,
+            .focus = request.focus,
         }, 1, presentationTransportTimeoutMs(remaining_ms)) catch {
             ambiguous = true;
             sleepChatPresentationRetry(io, deadline_ms);

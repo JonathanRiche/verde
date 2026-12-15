@@ -505,6 +505,7 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     // config.commit.set is owner-only, like config.ui.set and
     // config.favoriteModel.set: shared settings are not paired-device RPCs.
 
+    .{ .method = "links.open", .scope_mask = REPOSITORY_WRITE | CHAT_WRITE },
     .{ .method = "workspace.create", .scope_mask = REPOSITORY_WRITE },
     .{ .method = "workspace.close", .scope_mask = REPOSITORY_WRITE },
     .{ .method = "workspace.upsert", .scope_mask = REPOSITORY_WRITE },
@@ -1106,6 +1107,16 @@ test "pair exchange and WebSocket ticket DTOs have stable object shapes" {
     );
     defer std.testing.allocator.free(ticket_request);
     try std.testing.expectEqualStrings("{\"access_protocol_version\":1}", ticket_request);
+}
+
+test "links.open requires both repository:write and chat:write" {
+    const required = requiredScopeMaskForRpc("links.open").?;
+    const repository = scopeBit(.repository_write);
+    const chat = scopeBit(.chat_write);
+    try std.testing.expectEqual(repository | chat, required);
+    try std.testing.expect(!scopeMaskContains(repository, required));
+    try std.testing.expect(!scopeMaskContains(chat, required));
+    try std.testing.expect(scopeMaskContains(repository | chat, required));
 }
 
 test "paired RPC scope policy is exact and fails closed" {

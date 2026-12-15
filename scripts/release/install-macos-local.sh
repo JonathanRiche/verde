@@ -112,6 +112,15 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <string>verde</string>
   <key>CFBundleIdentifier</key>
   <string>com.verde.native</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>com.verde.native</string>
+      <key>CFBundleURLSchemes</key>
+      <array><string>verde</string></array>
+    </dict>
+  </array>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>

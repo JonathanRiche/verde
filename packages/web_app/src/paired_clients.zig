@@ -11,7 +11,8 @@ pub const GATEWAY_ACTOR_FIELD = "_gateway_actor";
 
 /// Mutating chat RPCs that receive the gateway-authenticated device actor stamp.
 pub fn isActorStampedChatMethod(method: []const u8) bool {
-    return std.mem.eql(u8, method, "chat.turn.start") or
+    return std.mem.eql(u8, method, "links.open") or
+        std.mem.eql(u8, method, "chat.turn.start") or
         std.mem.eql(u8, method, "chat.thread.upsert") or
         std.mem.eql(u8, method, "chat.subagent.open") or
         std.mem.eql(u8, method, "chat.question.answer") or

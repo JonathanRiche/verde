@@ -167,6 +167,16 @@ Categories=Development;
 StartupNotify=false
 StartupWMClass=com.verde.native
 EOF
+cat > "$PREFIX/share/applications/verde-url-handler.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Open in Verde
+NoDisplay=true
+Exec=$(desktop_exec_arg "$PREFIX/bin/verde") links open %u
+Icon=verde
+Terminal=false
+MimeType=x-scheme-handler/verde;
+EOF
 if [[ -e "$SCRIPT_DIR/share/verde/VERSION" ]]; then
   install -m 644 "$SCRIPT_DIR/share/verde/VERSION" "$PREFIX/share/verde/VERSION"
 fi
@@ -185,6 +195,9 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
 fi
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database -q "$PREFIX/share/applications" >/dev/null 2>&1 || true
+fi
+if command -v xdg-mime >/dev/null 2>&1; then
+  xdg-mime default verde-url-handler.desktop x-scheme-handler/verde || true
 fi
 if command -v xdg-desktop-menu >/dev/null 2>&1; then
   xdg-desktop-menu forceupdate >/dev/null 2>&1 || true

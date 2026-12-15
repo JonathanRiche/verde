@@ -199,6 +199,8 @@ const WindowFrame = struct {
     h: c_int,
 };
 
+extern fn verde_macos_install_url_handler() void;
+
 pub fn main(init: std.process.Init) void {
     mainInner(init) catch |err| {
         runtime_log.diagnostic("fatal startup error: {s}", .{@errorName(err)});
@@ -245,6 +247,8 @@ fn mainInner(init: std.process.Init) !void {
     // SIGINT/SIGTERM in the thread mask, and a blocked mask survives fork and
     // exec, so terminals and the daemon would inherit it.
     installTerminationSignalHandlers();
+    // App.init finishes launching AppKit and may deliver the initial URL.
+    if (builtin.os.tag == .macos) verde_macos_install_url_handler();
     const app = try palette.platform.App.init(allocator, .{
         .app_id = desktopAppId(),
         .environ = init.minimal.environ,

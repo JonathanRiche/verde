@@ -57,6 +57,7 @@ fn writePowerShell(w: *std.Io.Writer) !void {
     try writePowerShellRoute(w, "completion", &spec.shells);
     try writePowerShellRoute(w, "state", &spec.state_commands);
     try writePowerShellRoute(w, "share", &spec.share_commands);
+    try writePowerShellRoute(w, "links", &spec.links_commands);
     try writePowerShellRoute(w, "theme", &spec.theme_commands);
     try writePowerShellRoute(w, "herdr", &spec.herdr_commands);
     try writePowerShellRoute(w, "runtime", &spec.runtime_commands);
@@ -152,6 +153,8 @@ fn writeBash(w: *std.Io.Writer) !void {
     try writeWords(w, &spec.state_commands);
     try w.writeAll("\"\n  local share=\"");
     try writeWords(w, &spec.share_commands);
+    try w.writeAll("\"\n  local links=\"");
+    try writeWords(w, &spec.links_commands);
     try w.writeAll("\"\n  local theme=\"");
     try writeWords(w, &spec.theme_commands);
     try w.writeAll("\"\n  local herdr=\"");
@@ -318,6 +321,7 @@ fn writeBash(w: *std.Io.Writer) !void {
         \\        esac
         \\        ;;
         \\      share) COMPREPLY=( $(compgen -W "--title --include-hidden --json" -- "$cur") ) ;;
+        \\      links) COMPREPLY=( $(compgen -W "--json" -- "$cur") ) ;;
         \\      theme)
         \\        case "$sub" in
         \\          import) COMPREPLY=( $(compgen -W "--dry-run --json" -- "$cur") ) ;;
@@ -450,6 +454,7 @@ fn writeBash(w: *std.Io.Writer) !void {
         \\    2:completion:*) COMPREPLY=( $(compgen -W "$shells" -- "$cur") ) ;;
         \\    2:state:*) COMPREPLY=( $(compgen -W "$state" -- "$cur") ) ;;
         \\    2:share:*) COMPREPLY=( $(compgen -W "$share" -- "$cur") ) ;;
+        \\    2:links:*) COMPREPLY=( $(compgen -W "$links" -- "$cur") ) ;;
         \\    2:theme:*) COMPREPLY=( $(compgen -W "$theme" -- "$cur") ) ;;
         \\    2:herdr:*) COMPREPLY=( $(compgen -W "$herdr" -- "$cur") ) ;;
         \\    2:runtime:*) COMPREPLY=( $(compgen -W "$runtime" -- "$cur") ) ;;
@@ -500,6 +505,8 @@ fn writeZsh(w: *std.Io.Writer) !void {
     try writeWords(w, &spec.state_commands);
     try w.writeAll("\"\n  local share=\"");
     try writeWords(w, &spec.share_commands);
+    try w.writeAll("\"\n  local links=\"");
+    try writeWords(w, &spec.links_commands);
     try w.writeAll("\"\n  local theme=\"");
     try writeWords(w, &spec.theme_commands);
     try w.writeAll("\"\n  local herdr=\"");
@@ -666,6 +673,7 @@ fn writeZsh(w: *std.Io.Writer) !void {
         \\        esac
         \\        ;;
         \\      share) compadd -- --title --include-hidden --json ;;
+        \\      links) compadd -- --json ;;
         \\      theme)
         \\        case "$sub" in
         \\          import) compadd -- --dry-run --json ;;
@@ -798,6 +806,7 @@ fn writeZsh(w: *std.Io.Writer) !void {
         \\    3:completion:*) compadd -- ${(s: :)shells} ;;
         \\    3:state:*) compadd -- ${(s: :)state} ;;
         \\    3:share:*) compadd -- ${(s: :)share} ;;
+        \\    3:links:*) compadd -- ${(s: :)links} ;;
         \\    3:theme:*) compadd -- ${(s: :)theme} ;;
         \\    3:herdr:*) compadd -- ${(s: :)herdr} ;;
         \\    3:runtime:*) compadd -- ${(s: :)runtime} ;;
@@ -856,6 +865,8 @@ fn writeFish(w: *std.Io.Writer) !void {
     try writeWords(w, &spec.state_commands);
     try w.writeAll("'\ncomplete -c verde -n '__verde_complete_after share' -a '");
     try writeWords(w, &spec.share_commands);
+    try w.writeAll("'\ncomplete -c verde -n '__verde_complete_after links' -a '");
+    try writeWords(w, &spec.links_commands);
     try w.writeAll("'\ncomplete -c verde -n '__verde_complete_after theme' -a '");
     try writeWords(w, &spec.theme_commands);
     try w.writeAll("'\ncomplete -c verde -n '__verde_complete_after herdr' -a '");

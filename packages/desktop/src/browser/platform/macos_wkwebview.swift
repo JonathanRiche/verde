@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import Foundation
 import WebKit
 
@@ -602,4 +603,38 @@ public func verde_macos_webview_pop_event(_ handle: UnsafeMutableRawPointer?, _ 
 @_cdecl("verde_macos_webview_free_string")
 public func verde_macos_webview_free_string(_ value: UnsafeMutablePointer<CChar>?) {
     free(value)
+}
+
+// Palette owns the NSApplication delegate. Register for Get URL directly so
+// cold-start events and subsequent clicks use the same CLI validation.
+private final class VerdeURLHandler: NSObject {
+    static let shared = VerdeURLHandler()
+
+    @objc func openURL(_ event: NSAppleEventDescriptor, withReplyEvent reply: NSAppleEventDescriptor) {
+        guard let value = event.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?.stringValue,
+              value.hasPrefix("verde://"),
+              let executable = Bundle.main.executableURL else { return }
+        let process = Process()
+        process.executableURL = executable.deletingLastPathComponent().appendingPathComponent("verde")
+        process.arguments = ["links", "open", value]
+        var environment = ProcessInfo.processInfo.environment
+        environment["VERDE_URL_FROM_APP"] = "1"
+        process.environment = environment
+        process.standardOutput = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            NSLog("Could not start the Verde URL handler")
+        }
+    }
+}
+
+@_cdecl("verde_macos_install_url_handler")
+public func verde_macos_install_url_handler() {
+    _ = NSApplication.shared
+    NSAppleEventManager.shared().setEventHandler(
+        VerdeURLHandler.shared,
+        andSelector: #selector(VerdeURLHandler.openURL(_:withReplyEvent:)),
+        forEventClass: AEEventClass(kInternetEventClass),
+        andEventID: AEEventID(kAEGetURL))
 }

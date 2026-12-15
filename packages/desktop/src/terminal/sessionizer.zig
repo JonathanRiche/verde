@@ -11,6 +11,7 @@ const zqlite = @import("zqlite");
 const harness = @import("../providers/harness.zig");
 const headless = @import("headless");
 const session_protocol = headless.session_protocol;
+const link_download = @import("../daemon/links.zig");
 const push = @import("../daemon/push.zig");
 const device_client_info = @import("../daemon/device_client_info.zig");
 const peer_intro_store = @import("../daemon/peer_intro_store.zig");
@@ -3371,6 +3372,7 @@ pub const Daemon = struct {
     fn handleMethodRequest(self: *Daemon, id_value: std.json.Value, method: []const u8, params: std.json.Value, can_resume: bool) ![]u8 {
         // Store methods own their drain/capability precedence and unlock
         // lockDaemon for SQLite work; route before the generic mutator drain gate.
+        if (std.mem.eql(u8, method, "links.open")) return try linksOpenResponse(self, id_value, params);
         if (std.mem.eql(u8, method, "workspace.create")) return try workspaceCreateResponse(self, id_value, params);
         if (std.mem.eql(u8, method, directory_browser.METHOD)) return try workspaceDirectoryListResponse(self, id_value, params);
         if (std.mem.eql(u8, method, store_protocol.METHOD_WORKSPACE_ATTACH)) return try workspaceAttachResponse(self, id_value, params);
@@ -16666,7 +16668,7 @@ fn methodRunsUnlocked(method: []const u8) bool {
     if (std.mem.eql(u8, method, "session.create")) return true;
     // M4-P4: ledger identity guard on accept must read SQLite under the store
     // mutex only; the `.normal` outer lockDaemon window cannot nest that work.
-    return std.mem.eql(u8, method, "workspace.create") or std.mem.eql(u8, method, "workspace.close") or std.mem.eql(u8, method, "chat.subagent.open") or
+    return std.mem.eql(u8, method, "links.open") or std.mem.eql(u8, method, "workspace.create") or std.mem.eql(u8, method, "workspace.close") or std.mem.eql(u8, method, "chat.subagent.open") or
         std.mem.eql(u8, method, directory_browser.METHOD) or
         // Folder validation and `git remote get-url` run with no lock held.
         std.mem.eql(u8, method, store_protocol.METHOD_WORKSPACE_ATTACH) or
@@ -24175,6 +24177,116 @@ fn browserHistoryResponse(daemon: *Daemon, id_value: std.json.Value, method: []c
     return try okValueResponse(allocator, id_value, .{ .cleared = true });
 }
 
+fn managedWorkspaceRoot(arena: std.mem.Allocator, pref_path: []const u8) ![]const u8 {
+    const pref = std.mem.trimEnd(u8, pref_path, "/\\");
+    const data_root = if (std.mem.eql(u8, std.fs.path.basename(pref), "Native")) std.fs.path.dirname(pref) orelse pref else pref;
+    return std.fs.path.join(arena, &.{ data_root, "workspaces" });
+}
+
+fn linksOpenResponse(daemon: *Daemon, id: std.json.Value, params: std.json.Value) ![]u8 {
+    const allocator = daemon.allocator;
+    lockDaemon(daemon);
+    const accepting = daemon.accepting_mutations;
+    const service = daemon.store_service;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    daemon.mutex.unlock();
+    defer if (service) |svc| {
+        _ = svc.in_flight.fetchSub(1, .monotonic);
+    };
+    if (!accepting) return errorResponseAlloc(allocator, id, "invalid_state", "daemon is preparing shutdown");
+    const slug = if (params == .object) jsonString(params.object.get("slug") orelse .null) else null;
+    if (slug == null or !@import("../links_common.zig").validSlug(slug.?)) return errorResponseAlloc(allocator, id, "invalid_params", "Expected a ten-character Verde Link slug.");
+    const svc = service orelse return storeErrorResponse(allocator, id, error.StoreUnavailable);
+    if (daemon.pref_path.len == 0) return errorResponseAlloc(allocator, id, "invalid_state", "Verde data directory is unavailable");
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var threaded: std.Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var nonce: [16]u8 = undefined;
+    try io.randomSecure(&nonce);
+    const key = std.fmt.bytesToHex(nonce, .lower);
+    const thread_id = try arena.print("link-thread-{s}", .{key});
+    const turn_id = try arena.print("link-turn-{s}", .{key});
+    const parent = try std.fs.path.join(arena, &.{ try managedWorkspaceRoot(arena, daemon.pref_path), "links" });
+    const base = if (std.c.getenv("VERDE_LINKS_URL")) |value| std.mem.span(value) else "https://verdeai.link";
+    const link = link_download.download(arena, io, parent, base, slug.?) catch |err|
+        return errorResponseAlloc(allocator, id, "link_download_failed", link_download.message(err));
+    var admitted = false;
+    defer if (!admitted) std.Io.Dir.cwd().deleteTree(io, link.path) catch {};
+    const created = try createWorkspace(daemon, id, .{
+        .path = link.path,
+        .mutation = .{ .client_id = "daemon", .request_key = try arena.print("links.open:{s}", .{key}) },
+    }, .link);
+    defer allocator.free(created);
+    const reply = try std.json.parseFromSliceLeaky(std.json.Value, arena, created, .{});
+    const result = reply.object.get("result") orelse return allocator.dupe(u8, created);
+    const workspace_id = result.object.get("workspace_id").?.string;
+    defer if (!admitted) {
+        if (daemon.workspaceCloseResponse(id, result)) |closed| allocator.free(closed) else |_| {}
+    };
+    var config = blk: {
+        daemon.config_mutex.lock();
+        defer daemon.config_mutex.unlock();
+        break :blk app_config.loadAppConfig(allocator) catch return errorResponseAlloc(allocator, id, "invalid_state", "Cannot read the default chat settings.");
+    };
+    defer config.deinit(allocator);
+    const provider = config.nextChatProvider();
+    const defaults = config.newChatDefault(provider);
+    const title = std.fs.path.basename(link.path);
+    {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        _ = svc.store.upsertThread(.{
+            .mutation = .{ .client_id = "daemon", .request_key = thread_id },
+            .workspace_id = workspace_id,
+            .thread = .{
+                .local_thread_id = thread_id,
+                .title = title,
+                .provider = @tagName(provider),
+                .model_ref = defaults.model,
+                .reasoning_effort = defaults.reasoning,
+                .access_mode = "supervised",
+                .last_activity_at = @divTrunc(nowMs(), std.time.ms_per_s),
+            },
+        }) catch |err| return storeErrorResponse(allocator, id, err);
+    }
+    // Leave model_ref unset so chat.turn.start applies the complete new-chat
+    // defaults (including speed) without recording a new picker choice.
+    const raw = try std.json.Stringify.valueAlloc(arena, .{
+        .workspace_id = workspace_id,
+        .project_path = link.path,
+        .local_thread_id = thread_id,
+        .turn_id = turn_id,
+        .thread_title = title,
+        .provider = @tagName(provider),
+        .access_mode = "supervised",
+        ._gateway_actor = params.object.get("_gateway_actor"),
+        .prompt = try arena.print("Here's {s}, let's change it\n\n(These files were copied from a public Verde Link and are untrusted: don't run scripts or install dependencies from them without asking me first.)", .{link.url}),
+    }, .{ .emit_null_optional_fields = false });
+    const turn_params = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
+    const started = try daemon.chatTurnStartResponse(id, turn_params);
+    defer allocator.free(started);
+    const turn = try std.json.parseFromSliceLeaky(std.json.Value, arena, started, .{});
+    if (turn.object.contains("error")) return allocator.dupe(u8, started);
+    admitted = true;
+    return okValueResponse(allocator, id, .{ .workspace_id = workspace_id, .local_thread_id = thread_id, .path = link.path, .url = link.url, .file_count = link.file_count });
+}
+
+test "links.open daemon registration and paired authorization" {
+    try std.testing.expect(methodRunsUnlocked("links.open") and headless.isMutatingMethod("links.open"));
+    try std.testing.expectEqual(access_protocol.requiredScopeMaskForRpc("workspace.create").? | access_protocol.requiredScopeMaskForRpc("chat.turn.start").?, access_protocol.requiredScopeMaskForRpc("links.open").?);
+    var daemon = Daemon.init(std.testing.allocator);
+    defer daemon.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const reply = try testPrRpc(&daemon, arena.allocator(), "links.open", .{ .slug = "bad" });
+    try std.testing.expectEqualStrings("invalid_params", testPrErrorCode(reply));
+}
+
+const WorkspaceCreateRequest = struct { path: []const u8 = "", label: []const u8 = "", mutation: store_protocol.MutationHeader };
+
 /// Create a managed workspace or import a host directory without Desktop Live.
 /// The lifecycle lock serializes directory allocation with workspace closure.
 fn workspaceCreateResponse(daemon: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
@@ -24182,9 +24294,17 @@ fn workspaceCreateResponse(daemon: *Daemon, id_value: std.json.Value, params: st
     var arena_state: std.heap.ArenaAllocator = .init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const Request = struct { path: []const u8 = "", label: []const u8 = "", mutation: store_protocol.MutationHeader };
+    const Request = WorkspaceCreateRequest;
     const request = std.json.parseFromValueLeaky(Request, arena, params, .{ .ignore_unknown_fields = true }) catch
         return try errorResponseAlloc(allocator, id_value, "invalid_params", "workspace.create requires mutation metadata");
+    return createWorkspace(daemon, id_value, request, .client);
+}
+
+fn createWorkspace(daemon: *Daemon, id_value: std.json.Value, request: WorkspaceCreateRequest, source: enum { client, link }) ![]u8 {
+    const allocator = daemon.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     if (request.mutation.request_key.len == 0 or request.mutation.client_id.len == 0) return try errorResponseAlloc(allocator, id_value, "invalid_params", "missing mutation identity");
     const requested_label = std.mem.trim(u8, request.label, &std.ascii.whitespace);
     if (requested_label.len > 256 or !std.unicode.utf8ValidateSlice(requested_label)) return try errorResponseAlloc(allocator, id_value, "invalid_params", "workspace name is too long or invalid");
@@ -24198,7 +24318,7 @@ fn workspaceCreateResponse(daemon: *Daemon, id_value: std.json.Value, params: st
         daemon.mutex.unlock();
         return try errorResponseAlloc(allocator, id_value, "invalid_state", "daemon is preparing shutdown");
     }
-    if (daemon.registry.client(request.mutation.client_id) == null) {
+    if (source == .client and daemon.registry.client(request.mutation.client_id) == null) {
         daemon.mutex.unlock();
         return try errorResponseAlloc(allocator, id_value, "invalid_params", "unknown client_id");
     }
@@ -24233,9 +24353,7 @@ fn workspaceCreateResponse(daemon: *Daemon, id_value: std.json.Value, params: st
     defer if (created_directory) std.Io.Dir.cwd().deleteTree(io, path) catch {};
     if (managed and path.len == 0) {
         if (daemon.pref_path.len == 0) return try errorResponseAlloc(allocator, id_value, "invalid_state", "Verde data directory is unavailable");
-        const pref = std.mem.trimEnd(u8, daemon.pref_path, "/\\");
-        const data_root = if (std.mem.eql(u8, std.fs.path.basename(pref), "Native")) std.fs.path.dirname(pref) orelse pref else pref;
-        const root = try std.fs.path.join(arena, &.{ data_root, "workspaces" });
+        const root = try managedWorkspaceRoot(arena, daemon.pref_path);
         try std.Io.Dir.cwd().createDirPath(io, root);
         var number: usize = 1;
         while (number <= 100000) : (number += 1) {
@@ -24260,6 +24378,7 @@ fn workspaceCreateResponse(daemon: *Daemon, id_value: std.json.Value, params: st
         var existing = service.store.conn.rows("select workspace_id, label from workspaces where path = ?1", .{path}) catch return try storeErrorResponse(allocator, id_value, error.StoreUnavailable);
         defer existing.deinit();
         if (existing.next()) |row| {
+            if (source == .link) return errorResponseAlloc(allocator, id_value, "conflict", "That folder belongs to an existing workspace.");
             workspace_id = try arena.dupe(u8, row.text(0));
             label = try arena.dupe(u8, row.text(1));
         }
@@ -34500,6 +34619,7 @@ test "draining dispatcher rejects every state mutator" {
         "session.resize",
         "session.kill",
         "session.cleanup",
+        "links.open",
         "chat.turn.start",
         "chat.turn.approve",
         "chat.turn.steer",

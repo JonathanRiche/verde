@@ -6,6 +6,10 @@ const Dir = std.Io.Dir;
 const Value = std.json.Value;
 const eq = std.mem.eql;
 const MiB = 1024 * 1024;
+const common = @import("../links_common.zig");
+const validatePath = common.validatePath;
+const encodePath = common.encodePath;
+const validSlug = common.validSlug;
 const secret_name = "device.secret";
 
 pub const Operation = union(enum) {
@@ -23,33 +27,6 @@ fn secretLike(name: []const u8) bool {
         if (std.ascii.endsWithIgnoreCase(name, suffix)) return true;
     return std.ascii.endsWithIgnoreCase(name, ".json") and
         (std.ascii.startsWithIgnoreCase(name, "credentials") or std.ascii.startsWithIgnoreCase(name, "service-account"));
-}
-
-fn validatePath(path: []const u8) !void {
-    if (path.len > 512 or !std.unicode.utf8ValidateSlice(path)) return error.InvalidLinkPath;
-    var parts = std.mem.splitScalar(u8, path, '/');
-    while (parts.next()) |part| {
-        if (part.len == 0 or (part[0] == '.' and !eq(u8, part, ".well-known"))) return error.InvalidLinkPath;
-    }
-    for (path, 0..) |c, i| {
-        if (c == '\\' or c < 32 or c == 127 or (c == 0xc2 and path[i + 1] < 0xa0)) return error.InvalidLinkPath;
-    }
-}
-
-fn encodePath(arena: Allocator, path: []const u8) ![]const u8 {
-    const hex = "0123456789ABCDEF";
-    const buf = try arena.alloc(u8, path.len * 3);
-    var n: usize = 0;
-    for (path) |c| {
-        if (std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "-._~/", c) != null) {
-            buf[n] = c;
-            n += 1;
-        } else {
-            buf[n..][0..3].* = .{ '%', hex[c >> 4], hex[c & 15] };
-            n += 3;
-        }
-    }
-    return buf[0..n];
 }
 
 const Entry = struct { path: []const u8, size: usize, sha256: []const u8 };
@@ -196,12 +173,6 @@ fn serverError(arena: Allocator, status: std.http.Status, body: []const u8) ![]c
     return arena.print("{s}: {s}", .{ e.code, e.message });
 }
 
-fn validSlug(slug: []const u8) bool {
-    if (slug.len != 10) return false;
-    for (slug) |c| if (std.mem.indexOfScalar(u8, "abcdefghijkmnpqrstuvwxyz23456789", c) == null) return false;
-    return true;
-}
-
 /// Human-readable text for errors the client detects before or without a server reply.
 pub fn errorMessage(err: anyerror) ?[]const u8 {
     return switch (err) {
@@ -243,12 +214,7 @@ pub const Client = struct {
         self.detail = null;
         const arena = self.arena;
         const base = std.mem.trimEnd(u8, self.base, "/");
-        const uri = try std.Uri.parse(base);
-        var host_buf: [256]u8 = undefined;
-        const host = try (uri.host orelse return error.InvalidLinksURL).toRaw(&host_buf);
-        const local = std.ascii.eqlIgnoreCase(host, "localhost") or eq(u8, host, "127.0.0.1") or eq(u8, host, "[::1]");
-        if (uri.user != null or uri.password != null or uri.query != null or uri.fragment != null or
-            !(eq(u8, uri.scheme, "https") or (eq(u8, uri.scheme, "http") and local))) return error.InvalidLinksURL;
+        try common.validateBase(base);
 
         var snapshot: Snapshot = .{ .arena = arena, .io = self.io, .include_hidden = false };
         switch (op) {
@@ -322,23 +288,7 @@ const Api = struct {
             },
             .extra_headers = &.{.{ .name = "X-Verde-Client", .value = self.agent }},
         };
-        const Result = union(enum) {
-            fetch: std.http.Client.FetchError!std.http.Client.FetchResult,
-            timeout: std.Io.Cancelable!void,
-        };
-        var buffer: [2]Result = undefined;
-        const io = self.http.io;
-        var select = std.Io.Select(Result).init(io, &buffer);
-        defer select.cancelDiscard();
-        try select.concurrent(.fetch, std.http.Client.fetch, .{ self.http, options });
-        select.async(.timeout, std.Io.sleep, .{ io, std.Io.Duration.fromSeconds(60), .awake });
-        const response = switch (try select.await()) {
-            .fetch => |r| try r,
-            .timeout => |t| {
-                try t;
-                return error.LinksRequestTimedOut;
-            },
-        };
+        const response = try common.fetch(self.http, options, 60_000);
         const arena = self.client.arena;
         if (response.status.class() != .success) {
             self.client.detail = try serverError(arena, response.status, writer.buffered());

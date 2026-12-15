@@ -210,5 +210,15 @@ Categories=Development;
 StartupNotify=false
 StartupWMClass=com.verde.native
 EOF
+cat > "$PACKAGE_ROOT/share/applications/verde-url-handler.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Open in Verde
+NoDisplay=true
+Exec=verde links open %u
+Icon=verde
+Terminal=false
+MimeType=x-scheme-handler/verde;
+EOF
 
 tar -C "$WORK_DIR" -czf "$OUTPUT_DIR/verde-${VERSION}-linux-${ARCH}.tar.gz" "$(basename "$PACKAGE_ROOT")"

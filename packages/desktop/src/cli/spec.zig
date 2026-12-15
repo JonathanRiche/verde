@@ -10,6 +10,7 @@ pub const top_level_commands = [_][]const u8{
     "update",
     "capabilities",
     "share",
+    "links",
     "open",
     "herdr",
     "runtime",
@@ -28,6 +29,7 @@ pub const top_level_commands = [_][]const u8{
     "completion",
 };
 
+pub const links_commands = [_][]const u8{"open"};
 pub const share_commands = [_][]const u8{ "list", "delete" };
 
 pub const theme_commands = [_][]const u8{

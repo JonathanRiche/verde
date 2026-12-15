@@ -101,3 +101,6 @@ int verde_macos_webview_pop_event(void *handle, int *kind, char **payload) {
 void verde_macos_webview_free_string(char *value) {
     free(value);
 }
+
+void verde_macos_install_url_handler(void) {
+}

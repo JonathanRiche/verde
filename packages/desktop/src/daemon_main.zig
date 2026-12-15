@@ -2262,6 +2262,7 @@ test {
     _ = @import("daemon/peer_intro_store.zig");
     _ = @import("daemon/peer_intro.zig");
     _ = @import("daemon/schedules.zig");
+    _ = @import("daemon/links.zig");
     _ = @import("daemon/voice.zig");
     _ = @import("daemon/attachment_store.zig");
     _ = @import("chat/image_type.zig");
