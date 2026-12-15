@@ -3927,6 +3927,7 @@ const UnixSession = struct {
             if (kill_response) |response| allocator.free(response);
         }
         var attached_existing_session = false;
+        var program_resumed = false;
         if (options.revive_policy == .attach_only or options.revive_policy == .manual) {
             const inspect_response = try daemon_client.requestAlloc(allocator, pref_path, "session.inspect", .{ .id = session_id }, 1);
             defer allocator.free(inspect_response);
@@ -3950,12 +3951,13 @@ const UnixSession = struct {
             }, 1);
             defer allocator.free(create_response);
             try ensureSessionResponseOk(allocator, create_response);
+            program_resumed = sessionResultBool(allocator, create_response, "program_resumed") catch false;
             attached_existing_session = !(sessionResultBool(allocator, create_response, "created") catch true);
         }
         if (attached_existing_session) {
             if (options.restored_modes) |modes| self.applyRestoredTerminalModes(modes);
         }
-        self.daemon_session_recreated = daemonSessionNeedsLaunchFallback(
+        self.daemon_session_recreated = !program_resumed and daemonSessionNeedsLaunchFallback(
             options.revive_policy,
             attached_existing_session,
         );

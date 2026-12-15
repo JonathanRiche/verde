@@ -1,9 +1,8 @@
 //! OSC 7501 Program Status Protocol (rev 0.4) observer for daemon-owned PTYs.
 //!
-//! The pinned libghostty-vt predates upstream's `program_status` OSC parser,
-//! and the daemon never runs a VT engine, so the session daemon pre-scans raw
-//! PTY output here. Bytes are only observed, never altered: the GUI/web VT
-//! still receives the full stream and ignores the unknown OSC as before.
+//! The daemon runs no VT engine, so it pre-scans raw PTY output here.
+//! The GUI/web VT receives the unaltered stream and includes upstream's
+//! libghostty-vt program_status parser.
 //!
 //! Spec: https://www.superlogical.com/rex/docs/build/program-status
 const std = @import("std");

@@ -27,6 +27,7 @@ pub const Control = enum(u8) {
     ui_font_inc,
     terminal_font_dec,
     terminal_font_inc,
+    terminal_program_resume,
     workspace_pane_gap_dec,
     workspace_pane_gap_inc,
     workspace_panes_per_view_dec,
@@ -291,6 +292,7 @@ const SettingsLayout = struct {
     terminal_card: palette.Rect,
     terminal_font_dec: palette.Rect,
     terminal_font_inc: palette.Rect,
+    terminal_program_resume: palette.Rect,
     terminal_hint_y: f32,
     browser_card: palette.Rect,
     links_verde_browser: palette.Rect,
@@ -540,7 +542,7 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) SettingsLayo
         m.row_gap + m.row_h +
         m.row_gap + labeled;
     const commit_h = m.card_pad * 2.0 + m.title_h + m.row_gap + labeled + m.row_gap + labeled;
-    const terminal_h = m.card_pad * 2.0 + m.title_h + m.row_gap + m.row_h;
+    const terminal_h = m.card_pad * 2.0 + m.title_h + (m.row_gap + m.row_h) * 2.0;
     const browser_h = m.card_pad * 2.0 + m.title_h + m.row_gap +
         labeled * 4.0 + m.row_gap * 3.0;
     const workspace_h = m.card_pad * 2.0 + m.title_h + m.row_gap +
@@ -1075,6 +1077,12 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) SettingsLayo
         .terminal_card = terminal_card,
         .terminal_font_dec = terminal_stepper.dec,
         .terminal_font_inc = terminal_stepper.inc,
+        .terminal_program_resume = .{
+            .x = terminal_card.x + m.card_pad,
+            .y = terminal_font_y + m.row_h + m.row_gap,
+            .w = content_w - m.card_pad * 2.0,
+            .h = m.row_h,
+        },
         .terminal_hint_y = terminal_hint_y,
         .browser_card = browser_card,
         .links_verde_browser = links_verde_browser,
@@ -1690,6 +1698,7 @@ pub fn registerHits(state: *runtime.AppState, width: f32, height: f32, sink_queu
     if (category == .terminal) {
         queueControlHit(state, layout.terminal_font_dec, layout.body_clip, .terminal_font_dec, queue_hit);
         queueControlHit(state, layout.terminal_font_inc, layout.body_clip, .terminal_font_inc, queue_hit);
+        queueControlHit(state, layout.terminal_program_resume, layout.body_clip, .terminal_program_resume, queue_hit);
     }
     if (category == .browser) {
         queueControlHit(state, layout.links_verde_browser, layout.body_clip, .links_verde_browser, queue_hit);
@@ -1993,6 +2002,7 @@ pub fn render(state: *runtime.AppState, width: f32, height: f32) void {
         drawCard(state, layout.terminal_card, layout.body_clip);
         drawCardTitle(state, layout.terminal_card, "Terminal", layout.body_clip);
         drawStepperRow(state, layout.terminal_card, m, layout.terminal_font_dec.y, "Font size", "", state.settings_controller.draft.terminal_font_size, app_config.MIN_TERMINAL_FONT_SIZE, app_config.MAX_TERMINAL_FONT_SIZE, .terminal_font_dec, .terminal_font_inc, layout.terminal_font_dec, layout.terminal_font_inc, layout.body_clip);
+        drawSwitchRow(state, layout.terminal_program_resume, "Resume local programs after restart", state.settings_controller.draft.terminal_program_resume, isControlHovered(state, .terminal_program_resume), layout.body_clip);
     } else if (category == .browser) {
         drawCard(state, layout.browser_card, layout.body_clip);
         drawCardTitle(state, layout.browser_card, "Browser", layout.body_clip);
@@ -2409,6 +2419,7 @@ pub fn applyControl(state: *runtime.AppState, control_index: usize) void {
         .ui_font_inc => state.settings_controller.draft.font_size = theme.clampf(state.settings_controller.draft.font_size + 1.0, app_config.MIN_FONT_SIZE, app_config.MAX_FONT_SIZE),
         .terminal_font_dec => state.settings_controller.draft.terminal_font_size = theme.clampf(state.settings_controller.draft.terminal_font_size - 1.0, app_config.MIN_TERMINAL_FONT_SIZE, app_config.MAX_TERMINAL_FONT_SIZE),
         .terminal_font_inc => state.settings_controller.draft.terminal_font_size = theme.clampf(state.settings_controller.draft.terminal_font_size + 1.0, app_config.MIN_TERMINAL_FONT_SIZE, app_config.MAX_TERMINAL_FONT_SIZE),
+        .terminal_program_resume => state.settings_controller.draft.terminal_program_resume = !state.settings_controller.draft.terminal_program_resume,
         .workspace_pane_gap_dec => state.settings_controller.draft.workspace_pane_gap = theme.clampf(state.settings_controller.draft.workspace_pane_gap - 1.0, app_config.MIN_WORKSPACE_PANE_GAP, app_config.MAX_WORKSPACE_PANE_GAP),
         .workspace_pane_gap_inc => state.settings_controller.draft.workspace_pane_gap = theme.clampf(state.settings_controller.draft.workspace_pane_gap + 1.0, app_config.MIN_WORKSPACE_PANE_GAP, app_config.MAX_WORKSPACE_PANE_GAP),
         .workspace_panes_per_view_dec => {

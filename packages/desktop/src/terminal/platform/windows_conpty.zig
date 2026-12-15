@@ -711,6 +711,7 @@ fn conptyStartupInfo(attribute_list: ProcThreadAttributeList) StartupInfoEx {
 }
 
 fn addChildEnvironment(env_map: *std.process.Environ.Map, identity: anytype) !void {
+    _ = env_map.swapRemove("OSC7577_TOKEN");
     try env_map.put("TERM", "xterm-256color");
     try env_map.put("COLORTERM", "truecolor");
     try env_map.put("TERM_PROGRAM", "ghostty");

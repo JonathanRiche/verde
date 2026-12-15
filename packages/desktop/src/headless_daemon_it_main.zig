@@ -229,6 +229,10 @@ pub fn main(init: std.process.Init) !void {
 
     const scenario = currentEnviron().getAlloc(allocator, "VERDE_IT_SCENARIO") catch null;
     defer if (scenario) |value| allocator.free(value);
+    if (scenario) |value| if (std.mem.eql(u8, value, "program_resume")) {
+        if (builtin.os.tag == .linux) try runProgramResumeScenario(allocator, io);
+        return;
+    };
     if (scenario) |value| if (std.mem.eql(u8, value, "questions")) return runQuestionScenario(allocator, io);
     if (scenario) |value| if (std.mem.eql(u8, value, "upgrade")) {
         if (posix_pty_supported) {
@@ -273,6 +277,7 @@ pub fn main(init: std.process.Init) !void {
         try runChatTranscriptGapAdoptionScenario(allocator, io);
         return;
     };
+    if (builtin.os.tag == .linux) try runProgramResumeScenario(allocator, io);
     if (posix_pty_supported) try runConnectUnlinkLogoutScenario(allocator, io);
 
     // Transport tier first so a Windows subset exits cleanly without PTY work.
@@ -523,6 +528,7 @@ const IsolatedDaemonOptions = struct {
     /// When true, chat workers complete with canned events (no provider I/O).
     chat_stub: bool = false,
     auto_resume: ?bool = null,
+    resume_config: ?[]const u8 = null,
     serve: bool = false,
     /// When set with `store_dir`, maps to `VERDE_SESSION_DAEMON_CHAT_COMMIT_FAULT`
     /// (MAJOR-3 bounded-retry IT: `fail_once`).
@@ -593,6 +599,27 @@ fn spawnIsolatedDaemonWithOptions(
 ) !std.process.Child {
     var env_map = try std.process.Environ.createMap(currentEnviron(), allocator);
     defer env_map.deinit();
+
+    if (options.resume_config) |config| {
+        // Nothing from the developer's account or provider environment.
+        env_map.clearRetainingCapacity();
+        try env_map.put("VERDE_CONFIG", config);
+        try env_map.put("HOME", pref_path);
+        try env_map.put("PATH", "/usr/bin:/bin");
+        try env_map.put("SHELL", "/bin/bash");
+        try env_map.put("LANG", "C.UTF-8");
+        try env_map.put("XDG_RUNTIME_DIR", pref_path);
+        try env_map.put("OSC7577_TOKEN", "inherited-must-be-removed");
+        const home = try std.fs.path.join(allocator, &.{ pref_path, ".codex" });
+        defer allocator.free(home);
+        try env_map.put("CODEX_HOME", home);
+        try env_map.put("CODEX_API_KEY", "dummy");
+        try env_map.put("OPENAI_API_KEY", "dummy");
+        try env_map.put("OPENAI_BASE_URL", "http://127.0.0.1:1/v1");
+        try env_map.put("HTTPS_PROXY", "http://127.0.0.1:1");
+        try env_map.put("HTTP_PROXY", "http://127.0.0.1:1");
+        try env_map.put("NO_PROXY", "localhost,127.0.0.1");
+    }
 
     // Always set a safety-net idle so a crashed IT cannot leak a permanent daemon.
     // Per-test tighter overrides still win when provided.
@@ -13005,4 +13032,198 @@ fn runQuestionScenario(allocator: std.mem.Allocator, io: std.Io) !void {
         try waitChatTurnTerminal(io, &client, provider, true);
     }
     std.debug.print("headless-daemon-it: structured MCP question scenarios ok (stub turns)\n", .{});
+}
+
+const resume_store = @import("terminal/program_resume_session.zig");
+
+fn resumeCreate(client: *headless.Client, id: []const u8, cwd: []const u8, command: []const []const u8, expected: bool) !void {
+    var created = try client.call("session.create", .{
+        .id = id,
+        .project_id = "test-project",
+        .cwd = cwd,
+        .workspace_path = cwd,
+        .command = command,
+        .cols = 120,
+        .rows = 38,
+    });
+    defer created.deinit();
+    if (!created.response.isOk()) return error.SessionCreateFailed;
+    const result = created.response.result orelse return error.MissingResult;
+    const resumed = result.object.get("program_resumed") orelse std.json.Value{ .bool = false };
+    if (resumed.bool != expected) return error.UnexpectedResume;
+}
+
+fn resumeWaitText(client: *headless.Client, io: std.Io, id: []const u8, marker: []const u8) !void {
+    const deadline = sessionizer.monotonicNowMs() + 12000;
+    while (sessionizer.monotonicNowMs() < deadline) {
+        var reply = try client.call("session.tail", .{ .id = id, .offset = 0, .max_bytes = 65536 });
+        defer reply.deinit();
+        const result = reply.response.result orelse return error.SessionTailFailed;
+        if (result.object.get("text")) |text| {
+            if (text == .string and std.mem.indexOf(u8, text.string, marker) != null) return;
+        }
+        try std.Io.sleep(io, .fromMilliseconds(40), .awake);
+    }
+    return error.ResumeMarkerTimeout;
+}
+
+fn resumeRead(a: std.mem.Allocator, io: std.Io, pref: []const u8, id: []const u8) !resume_store.Stored {
+    const path = try std.fs.path.join(a, &.{ pref, "program-resume", &resume_store.fileName(id) });
+    const deadline = sessionizer.monotonicNowMs() + 12000;
+    while (sessionizer.monotonicNowMs() < deadline) {
+        const data = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(65536)) catch |err| switch (err) {
+            error.FileNotFound => {
+                try std.Io.sleep(io, .fromMilliseconds(40), .awake);
+                continue;
+            },
+            else => return err,
+        };
+        return std.json.parseFromSliceLeaky(resume_store.Stored, a, data, .{});
+    }
+    return error.ResumeRecordTimeout;
+}
+
+fn resumeShutdown(client: *headless.Client, io: std.Io, child: *std.process.Child) !void {
+    var reply = try client.call("daemon.prepareShutdown", .{ .interrupt_turns = true, .stop_live_work = true });
+    defer reply.deinit();
+    if (!reply.response.isOk()) return error.ResumeShutdownRefused;
+    const term = try waitChildBounded(child, io, 10000);
+    if (term != .exited or term.exited != 0) return error.ResumeShutdownFailed;
+}
+
+fn runProgramResumeScenario(allocator: std.mem.Allocator, io: std.Io) !void {
+    if (builtin.os.tag != .linux or std.c.geteuid() == 0) return;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pref = try makePrefPath(a, "resume");
+    defer std.Io.Dir.cwd().deleteTree(io, pref) catch {};
+    const project = try std.fs.path.join(a, &.{ pref, "project" });
+    try std.Io.Dir.cwd().createDirPath(io, project);
+    var isolation = try EndpointIsolation.install(allocator, pref);
+    defer isolation.deinit(allocator);
+    const exe = try std.process.executablePathAlloc(io, a);
+    const config = try std.fs.path.join(a, &.{ pref, "verde.json" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config, .data = "{}" });
+    const options: IsolatedDaemonOptions = .{ .resume_config = config };
+    var child = try spawnIsolatedDaemonWithOptions(allocator, io, exe, pref, options);
+    defer if (child.id != null) child.kill(io);
+    var transport: sessionizer.HeadlessTransport = .{ .allocator = allocator, .pref_path = pref };
+    var client = sessionizer.headlessClient(allocator, &transport);
+    try resumeCreate(&client, "off", pref, &.{ "/bin/sh", "-c", "test -z \"${OSC7577_TOKEN+x}\" && echo NO-TOKEN; exec sleep 60" }, false);
+    try resumeWaitText(&client, io, "off", "NO-TOKEN");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config, .data =
+        \\{"terminal":{"program_resume":true}}
+    });
+    const reporter =
+        \\set -eu
+        \\test "${#OSC7577_TOKEN}" = 64
+        \\arg=$(printf %s 'printf "RESUMED-%s\\n" "$PWD"; exec sleep 60' | base64 -w0)
+        \\cwd=$(printf %s "$1" | base64 -w0)
+        \\body="pid=$$:time=$(date +%s):argv=L2Jpbi9zaA==,LWM=,$arg:cwd=$cwd"
+        \\mac=$(printf '%s:%s' "$body" "$OSC7577_TOKEN$2" | sha256sum)
+        \\printf '\033]7577;%s:mac=%s\007READY\n' "$body" "${mac%% *}"
+        \\exec sleep 60
+    ;
+    try resumeCreate(&client, "bad", pref, &.{ "/bin/sh", "-c", reporter, "report", project, "wrong" }, false);
+    try resumeWaitText(&client, io, "bad", "READY");
+    try resumeCreate(&client, "good", pref, &.{ "/bin/sh", "-c", reporter, "report", project, "" }, false);
+    _ = try resumeRead(a, io, pref, "good");
+    try resumeCreate(&client, "closed", pref, &.{ "/bin/sh", "-c", reporter, "report", project, "" }, false);
+    _ = try resumeRead(a, io, pref, "closed");
+    {
+        var killed = try client.call("session.kill", .{ .id = "closed" });
+        defer killed.deinit();
+        if (!killed.response.isOk()) return error.SessionKillFailed;
+    }
+    try resumeCreate(&client, "good", pref, &.{"/bin/cat"}, false);
+
+    const live = std.mem.eql(u8, currentEnviron().getAlloc(a, "VERDE_LIVE_7577_E2E") catch "", "1");
+    const original = if (live) blk: {
+        const codex = try currentEnviron().getAlloc(a, "VERDE_7577_CODEX");
+        if (!std.fs.path.isAbsolute(codex)) return error.RequireAbsoluteCodexPath;
+        const home = try std.fs.path.join(a, &.{ pref, ".codex" });
+        try std.Io.Dir.cwd().createDirPath(io, home);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ home, "auth.json" }), .data =
+            \\{"OPENAI_API_KEY":"sk-dummy"}
+        });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ home, "config.toml" }), .data = try a.print(
+            \\check_for_update_on_startup = false
+            \\openai_base_url = "http://127.0.0.1:1/v1"
+            \\[projects."{s}"]
+            \\trust_level = "trusted"
+        , .{project}) });
+        try resumeCreate(&client, "codex", project, &.{ codex, "--no-daemon" }, false);
+        try codexLocalCommand(&client, io, "!pwd");
+        const first = try resumeRead(a, io, pref, "codex");
+        if (first.record.argv.len < 3 or !std.mem.eql(u8, first.record.argv[1], "resume") or
+            !std.mem.eql(u8, first.record.cwd orelse "", project)) return error.UnexpectedCodexRecord;
+        break :blk first;
+    } else null;
+
+    try resumeShutdown(&client, io, &child);
+    child = try spawnIsolatedDaemonWithOptions(allocator, io, exe, pref, options);
+    try resumeCreate(&client, "closed", pref, &.{"/bin/cat"}, false);
+    try resumeCreate(&client, "bad", pref, &.{"/bin/cat"}, false);
+    try resumeCreate(&client, "good", pref, &.{"/bin/cat"}, true);
+    try resumeWaitText(&client, io, "good", try a.print("RESUMED-{s}", .{project}));
+    try resumeWaitText(&client, io, "good", "[Verde] Resuming:");
+    if (original) |first| {
+        try resumeCreate(&client, "codex", pref, &.{"/bin/cat"}, true);
+        const next = try resumeRead(a, io, pref, "codex");
+        const pid = next.record.pid;
+        if (pid == first.record.pid) return error.CodexPidUnchanged;
+        // Also verify what Codex would resume on the *next* restart.
+        if (next.record.argv.len != first.record.argv.len) return error.CodexReportChanged;
+        for (first.record.argv, next.record.argv) |before, after| {
+            if (!std.mem.eql(u8, before, after)) return error.CodexReportChanged;
+        }
+        const proc = try a.print("/proc/{d}", .{pid});
+        // procfs reports size zero even for a nonempty command line.
+        const fd = try std.posix.openat(std.posix.AT.FDCWD, try a.print("{s}/cmdline", .{proc}), .{ .ACCMODE = .RDONLY }, 0);
+        defer _ = std.c.close(fd);
+        var cmdline: [8192]u8 = undefined;
+        const count = std.c.read(fd, &cmdline, cmdline.len);
+        if (count <= 0) return error.CodexCmdlineUnavailable;
+        const expected = try std.mem.joinZ(a, "\x00", first.record.argv);
+        if (!std.mem.eql(u8, cmdline[0..@intCast(count)], expected[0 .. expected.len + 1])) return error.CodexArgvMismatch;
+        if (!std.mem.eql(u8, next.record.cwd orelse "", project)) return error.CodexCwdMismatch;
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const len = std.Io.Dir.cwd().readLink(io, try a.print("{s}/cwd", .{proc}), &buf) catch |err| switch (err) {
+            // Hardened Codex builds restrict /proc/pid/cwd even for the same
+            // user. Check both its fresh signed cwd and a local shell command.
+            error.AccessDenied, error.PermissionDenied => 0,
+            else => return err,
+        };
+        if (len != 0) {
+            if (!std.mem.eql(u8, buf[0..len], project)) return error.CodexCwdMismatch;
+        } else {
+            try codexLocalCommand(&client, io, "!pwd > .verde-cwd-check");
+            const marker = try a.print("{s}/.verde-cwd-check", .{project});
+            const deadline = sessionizer.monotonicNowMs() + 12000;
+            while (sessionizer.monotonicNowMs() < deadline) {
+                const pwd = std.Io.Dir.cwd().readFileAlloc(io, marker, a, .limited(4096)) catch |err| switch (err) {
+                    error.FileNotFound => "",
+                    else => return err,
+                };
+                if (std.mem.eql(u8, std.mem.trimEnd(u8, pwd, "\r\n"), project)) break;
+                try std.Io.sleep(io, .fromMilliseconds(50), .awake);
+            } else return error.CodexPwdMismatch;
+        }
+        std.debug.print("OSC 7577 live Codex PASS pid {d} -> {d}, /proc argv, {s} cwd, same session and argv re-reported\n", .{ first.record.pid, pid, if (len != 0) "/proc" else "pwd" });
+    }
+    try resumeShutdown(&client, io, &child);
+    std.debug.print("headless-daemon-it: program_resume ok (disabled, bad MAC, duplicate, restart, cwd, notice)\n", .{});
+}
+
+fn codexLocalCommand(client: *headless.Client, io: std.Io, command: []const u8) !void {
+    // Ignore early CLI warnings and wait for the interactive composer.
+    try resumeWaitText(client, io, "codex", "Ask Codex");
+    for ([_][]const u8{ command, "\r" }, 0..) |input, i| {
+        var written = try client.call("session.write", .{ .id = "codex", .text = input });
+        defer written.deinit();
+        if (!written.response.isOk()) return error.SessionWriteFailed;
+        if (i == 0) try resumeWaitText(client, io, "codex", "Shell mode");
+        try std.Io.sleep(io, .fromMilliseconds(300), .awake);
+    }
 }

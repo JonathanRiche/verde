@@ -2236,6 +2236,8 @@ test "signal watcher recognizes only an accepted prepare-shutdown result" {
 test {
     _ = sessionizer;
     _ = @import("terminal/program_status.zig");
+    _ = @import("terminal/program_resume.zig");
+    _ = @import("terminal/program_resume_session.zig");
     _ = @import("compile_tests/windows_conpty.zig");
     _ = @import("daemon/client.zig");
     _ = @import("daemon/features.zig");

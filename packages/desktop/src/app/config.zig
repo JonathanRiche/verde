@@ -395,6 +395,7 @@ pub const InstalledTheme = struct {
 pub const AppConfig = struct {
     font_size: f32 = theme.DEFAULT_FONT_SIZE,
     terminal_font_size: f32 = DEFAULT_TERMINAL_FONT_SIZE,
+    terminal_program_resume: bool = false,
     workspace_pane_gap: f32 = DEFAULT_WORKSPACE_PANE_GAP,
     workspace_panes_per_view: u8 = DEFAULT_WORKSPACE_PANES_PER_VIEW,
     workspace_split_default_pane: WorkspaceSplitDefaultPane = .chat,
@@ -933,6 +934,7 @@ fn writeBrowserSection(allocator: std.mem.Allocator, object: *std.json.ObjectMap
 fn writeTerminalSection(allocator: std.mem.Allocator, object: *std.json.ObjectMap, config: *const AppConfig) !void {
     const terminal_object = try objectSection(allocator, object, "terminal");
 
+    try terminal_object.put(allocator, "program_resume", .{ .bool = config.terminal_program_resume });
     try terminal_object.put(allocator, "font_size", .{ .float = config.terminal_font_size });
 
     var profiles = std.json.Array.init(allocator);
@@ -1830,6 +1832,13 @@ fn applyTerminalOverrides(allocator: std.mem.Allocator, config: *AppConfig, term
         return;
     }
 
+    if (terminal_value.object.get("program_resume")) |value| {
+        if (value == .bool) {
+            config.terminal_program_resume = value.bool;
+        } else {
+            log.warn("terminal.program_resume must be a boolean when provided", .{});
+        }
+    }
     if (terminal_value.object.get("font_size")) |font_size_value| {
         switch (font_size_value) {
             .integer => |value| applyTerminalFontSize(config, @floatFromInt(value)),

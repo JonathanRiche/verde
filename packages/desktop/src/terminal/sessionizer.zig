@@ -94,6 +94,7 @@ const send_runner = @import("../chat/send_runner.zig");
 const transcript_apply = @import("../chat/transcript_apply.zig");
 const windows_conpty = @import("platform/windows_conpty.zig");
 const program_status = @import("program_status.zig");
+const resume_session = @import("program_resume_session.zig");
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
@@ -1109,6 +1110,7 @@ pub const CreateOptions = struct {
     dock_id: u32 = 0,
     pane_id: u32 = 0,
     pref_path: []const u8 = "",
+    resume_pref: ?[]const u8 = null,
 };
 
 /// Loads the daemon's raw MCP bearer token for inheritance by Verde-owned
@@ -1132,6 +1134,8 @@ const ChildIdentity = struct {
     sessionizer_endpoint: [:0]u8,
     cli_path: [:0]u8,
     mcp_token: ?[:0]u8,
+    resume_token: ?[:0]const u8 = null,
+    launch: ?*const resume_session.Launch = null,
 
     fn init(allocator: std.mem.Allocator, options: CreateOptions) !ChildIdentity {
         const session_id = try allocator.dupeSentinel(u8, options.session_id, 0);
@@ -1357,6 +1361,10 @@ const PosixPtyBackend = if (builtin.os.tag == .windows) struct {} else struct {
     }
 
     fn childExec(cwd: [:0]const u8, command: []const [:0]u8, identity: ChildIdentity) noreturn {
+        if (unsetenv("OSC7577_TOKEN") != 0) std.c._exit(127);
+        if (identity.resume_token) |token| {
+            if (setenv("OSC7577_TOKEN", token.ptr, 1) != 0) std.c._exit(127);
+        }
         if (std.c.chdir(cwd.ptr) != 0) std.c._exit(127);
         process_env.applyAugmentedPathToCurrentProcess(std.heap.page_allocator) catch {};
         const term = childTermEnvValue();
@@ -1385,6 +1393,7 @@ const PosixPtyBackend = if (builtin.os.tag == .windows) struct {} else struct {
             _ = setenv("LANG", lang.ptr, 1);
         }
 
+        if (identity.launch) |launch| launch.supervise();
         var argv: [64:null]?[*:0]const u8 = @splat(null);
         const count = @min(command.len, argv.len - 1);
         for (command[0..count], 0..) |arg, index| argv[index] = arg.ptr;
@@ -1460,6 +1469,8 @@ const PtySession = struct {
     /// OSC 7501 Program Status reports seen in this PTY's output; the drain
     /// thread publishes them to the pane's surface (see `program_status.zig`).
     program_status: program_status.Pane = .{},
+    program_resume: ?*resume_session.Pane = null,
+    program_resumed: bool = false,
     /// The exit-time clear of this session's live surface was collected.
     surface_exit_cleared: bool = false,
     created_at_ms: i64,
@@ -1483,8 +1494,39 @@ const PtySession = struct {
         const command_label = try commandLabel(allocator, original_command);
         errdefer allocator.free(command_label);
 
-        const identity = try ChildIdentity.init(allocator, options);
+        var identity = try ChildIdentity.init(allocator, options);
         defer identity.deinit(allocator);
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+        var pane: ?*resume_session.Pane = null;
+        errdefer if (pane) |active| {
+            active.deinit(allocator);
+            allocator.destroy(active);
+        };
+        var ring: std.ArrayList(u8) = .empty;
+        errdefer ring.deinit(allocator);
+        // The normal command keeps stack.folders' additions. A reported argv
+        // is already complete and must reach execve without any rewriting.
+        var launch: ?resume_session.Launch = null;
+        if (resume_session.supported and options.resume_pref != null) setup: {
+            const active = try allocator.create(resume_session.Pane);
+            active.* = resume_session.Pane.init(options.resume_pref.?) catch |err| {
+                allocator.destroy(active);
+                log.warn("program resume unavailable: {s}", .{@errorName(err)});
+                break :setup;
+            };
+            pane = active;
+            identity.resume_token = try scratch.allocator().dupeSentinel(u8, &active.token, 0);
+            launch = active.load(scratch.allocator(), options.session_id, options.project_id, cwd, @divFloor(nowMs(), 1000)) catch |err| blk: {
+                log.warn("program resume skipped: {s}", .{@errorName(err)});
+                active.clear(options.session_id);
+                break :blk null;
+            };
+            if (launch) |*saved| {
+                try ring.appendSlice(allocator, saved.notice);
+                identity.launch = saved;
+            }
+        }
         var backend = try PtyBackend.create(allocator, cwd, command, identity, options.cols, options.rows);
         errdefer backend.deinit(allocator);
 
@@ -1501,7 +1543,12 @@ const PtySession = struct {
         const label = try allocator.dupe(u8, if (options.label.len > 0) options.label else command_label);
         errdefer allocator.free(label);
 
+        if (identity.launch != null) pane.?.clear(session_id);
         self.* = .{
+            .program_resume = pane,
+            .program_resumed = identity.launch != null,
+            .output_ring = ring,
+            .output_total = ring.items.len,
             .session_id = session_id,
             .project_id = project_id,
             .project_path = project_path,
@@ -1520,7 +1567,16 @@ const PtySession = struct {
         return self;
     }
 
+    fn closeResume(self: *PtySession, allocator: std.mem.Allocator, preserve: bool) void {
+        const pane = self.program_resume orelse return;
+        if (!preserve) pane.clear(self.session_id);
+        pane.deinit(allocator);
+        allocator.destroy(pane);
+        self.program_resume = null;
+    }
+
     pub fn deinit(self: *PtySession, allocator: std.mem.Allocator) void {
+        self.closeResume(allocator, true);
         self.backend.deinit(allocator);
         allocator.free(self.session_id);
         allocator.free(self.project_id);
@@ -1711,6 +1767,9 @@ const PtySession = struct {
             if (result.bytes > 0) {
                 try self.appendOutput(allocator, buffer[0..result.bytes]);
                 read_total += result.bytes;
+                if (resume_session.supported) {
+                    if (self.program_resume) |pane| pane.observe(allocator, buffer[0..result.bytes], @divFloor(nowMs(), 1000), self);
+                }
                 // Managed processes have no pane surface to report to.
                 if (!isManagedSessionId(self.session_id) and
                     self.program_status.observe(allocator, buffer[0..result.bytes]))
@@ -3099,6 +3158,7 @@ pub const Daemon = struct {
 
     fn removeAt(self: *Daemon, index: usize) void {
         const session = self.sessions.orderedRemove(index);
+        session.closeResume(self.allocator, self.shutdown_requested or self.changes_draining.load(.acquire));
         self.publishSessionChange(session);
         self.queueSurfaceExitClear(session);
         session.deinit(self.allocator);
@@ -3228,7 +3288,14 @@ pub const Daemon = struct {
         }
         try self.resolveWorkspaceAliasParam(parsed.arena.allocator(), method, params);
 
-        const response = self.handleMethodRequest(id_value, method, params) catch |err| switch (err) {
+        // Remote transports require a target. Only untargeted local socket
+        // creates can opt in. Config I/O precedes the normal mutation lock.
+        const creating = std.mem.eql(u8, method, "session.create");
+        const can_resume = creating and resume_session.supported and !parsed.value.object.contains("target") and
+            params == .object and !params.object.contains("client_id") and !params.object.contains("_gateway_actor") and self.resumeEnabled();
+        if (creating) lockDaemon(self);
+        defer if (creating) self.mutex.unlock();
+        const response = self.handleMethodRequest(id_value, method, params, can_resume) catch |err| switch (err) {
             error.SessionNotFound => try errorResponseAlloc(self.allocator, id_value, "resource_not_found", "session not found"),
             error.ResponseTooLarge => try errorResponseAlloc(self.allocator, id_value, "response_too_large", "response exceeds transport limit"),
             else => return err,
@@ -3301,7 +3368,7 @@ pub const Daemon = struct {
         return null;
     }
 
-    fn handleMethodRequest(self: *Daemon, id_value: std.json.Value, method: []const u8, params: std.json.Value) ![]u8 {
+    fn handleMethodRequest(self: *Daemon, id_value: std.json.Value, method: []const u8, params: std.json.Value, can_resume: bool) ![]u8 {
         // Store methods own their drain/capability precedence and unlock
         // lockDaemon for SQLite work; route before the generic mutator drain gate.
         if (std.mem.eql(u8, method, "workspace.create")) return try workspaceCreateResponse(self, id_value, params);
@@ -3353,7 +3420,7 @@ pub const Daemon = struct {
         }
         if (std.mem.eql(u8, method, "session.list")) return try self.listResponse(id_value);
         if (std.mem.eql(u8, method, "session.inspect")) return try self.inspectResponse(id_value, params);
-        if (std.mem.eql(u8, method, "session.create")) return try self.createResponse(id_value, params);
+        if (std.mem.eql(u8, method, "session.create")) return try self.createResponse(id_value, params, can_resume);
         if (std.mem.eql(u8, method, "session.attach")) return try self.attachResponse(id_value, params);
         if (std.mem.eql(u8, method, "session.detach")) return try self.detachResponse(id_value, params);
         if (std.mem.eql(u8, method, "session.write")) return try self.writeResponse(id_value, params);
@@ -7964,6 +8031,7 @@ pub const Daemon = struct {
         var sessions: usize = 0;
         for (self.sessions.items) |session| {
             if (!session.running) continue;
+            session.closeResume(self.allocator, true);
             _ = session.requestTermination(.hangup, "daemon.shutdown", now_ms);
             self.noteSessionExitInRegistry(session, "daemon.shutdown", now_ms);
             sessions += 1;
@@ -8122,7 +8190,15 @@ pub const Daemon = struct {
         return try writer.toOwnedSlice();
     }
 
-    fn createResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+    fn resumeEnabled(self: *Daemon) bool {
+        self.config_mutex.lock();
+        defer self.config_mutex.unlock();
+        var config = app_config.loadAppConfig(self.allocator) catch return false;
+        defer config.deinit(self.allocator);
+        return config.terminal_program_resume;
+    }
+
+    fn createResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value, can_resume: bool) ![]u8 {
         if (params != .object) return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "params must be an object");
         const session_id = jsonString(params.object.get("id") orelse .null) orelse
             return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "missing id");
@@ -8154,7 +8230,9 @@ pub const Daemon = struct {
             if (client.closed) return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "client_id is closed");
             break :blk client_id;
         } else null;
+        const enabled = resume_session.supported and resume_session.eligible(!can_resume, isManagedSessionId(session_id), std.c.geteuid(), if (command.len != 0) command[0] else defaultInteractiveShell());
         const session = try PtySession.create(self.allocator, .{
+            .resume_pref = if (enabled) self.pref_path else null,
             .session_id = session_id,
             .project_id = jsonString(params.object.get("workspace_id") orelse params.object.get("project_id") orelse .null) orelse "",
             .project_path = jsonString(params.object.get("workspace_path") orelse params.object.get("project_path") orelse .null) orelse "",
@@ -8348,10 +8426,13 @@ pub const Daemon = struct {
             return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "missing id");
 
         lockDaemon(self);
-        const hung_up: ?bool = if (self.find(wanted_id)) |session|
-            session.requestTermination(.hangup, "session.kill", nowMs())
-        else
-            null;
+        const preserve = jsonBool(params.object.get("preserve_program_resume") orelse .null) orelse false;
+        const hung_up: ?bool = if (self.find(wanted_id)) |session| blk: {
+            if (!preserve and session.program_resume == null) resume_session.forget(self.pref_path, wanted_id);
+            session.closeResume(self.allocator, preserve);
+            break :blk session.requestTermination(.hangup, "session.kill", nowMs());
+        } else null;
+        if (!preserve and hung_up == null) resume_session.forget(self.pref_path, wanted_id);
         self.mutex.unlock();
         const signaled = hung_up orelse return try errorResponseAlloc(self.allocator, id_value, "not_found", wanted_id);
 
@@ -8738,6 +8819,7 @@ pub const Daemon = struct {
         lockDaemon(self);
         for (self.sessions.items) |session| {
             if (!std.mem.eql(u8, session.registry_workspace_id orelse session.project_id, workspace_id)) continue;
+            session.closeResume(self.allocator, false);
             if (session.running and session.requestTermination(.hangup, "workspace closed", nowMs())) self.noteSessionExitInRegistry(session, "workspace closed", nowMs());
         }
         if (self.registry.workspace(workspace_id)) |workspace| {
@@ -16576,6 +16658,7 @@ fn connectBootstrapResponse(
 const ServerRequestClass = enum { slow_registry, store_snapshot_replace, store, unlocked_method, normal };
 
 fn methodRunsUnlocked(method: []const u8) bool {
+    if (std.mem.eql(u8, method, "session.create")) return true;
     // M4-P4: ledger identity guard on accept must read SQLite under the store
     // mutex only; the `.normal` outer lockDaemon window cannot nest that work.
     return std.mem.eql(u8, method, "workspace.create") or std.mem.eql(u8, method, "workspace.close") or std.mem.eql(u8, method, "chat.subagent.open") or
@@ -17009,6 +17092,12 @@ fn drainSessionsThread(context: DrainThreadContext) void {
         // in-memory phase-2 sizes.
         _ = daemon.registry.reap(daemon.allocator, now_ms);
         daemon.pollSessions();
+        if (resume_session.supported and !daemon.shutdown_requested and !daemon.changes_draining.load(.acquire) and !context.stop_requested.load(.acquire)) {
+            const now = monotonicNowMs();
+            for (daemon.sessions.items) |session| {
+                if (session.program_resume) |pane| pane.tick(session.session_id, now);
+            }
+        }
         // OSC 7501 changes are snapshotted under the lock (before reaping can
         // free an exited session) and written to the store after unlocking.
         var program_status_arena: std.heap.ArenaAllocator = .init(daemon.allocator);
@@ -17642,6 +17731,10 @@ fn okSessionResponse(allocator: std.mem.Allocator, id_value: std.json.Value, ses
     try s.beginObject();
     try s.objectField("created");
     try s.write(created);
+    if (created and session.program_resumed) {
+        try s.objectField("program_resumed");
+        try s.write(true);
+    }
     try s.objectField("session");
     try writeSessionSummary(&s, session);
     try s.endObject();

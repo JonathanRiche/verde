@@ -1032,7 +1032,7 @@ fn killRunningSessions(allocator: std.mem.Allocator, pref_path: []const u8) usiz
         const id = jsonString(session.object.get("id") orelse .null) orelse continue;
         // session.kill waits for the shell to exit (escalating to SIGKILL),
         // so it gets a longer deadline than an ordinary request.
-        const kill = requestAllocWithTimeout(allocator, pref_path, "session.kill", .{ .id = id }, 0, SESSION_KILL_REQUEST_TIMEOUT_MS) catch continue;
+        const kill = requestAllocWithTimeout(allocator, pref_path, "session.kill", .{ .id = id, .preserve_program_resume = true }, 0, SESSION_KILL_REQUEST_TIMEOUT_MS) catch continue;
         defer allocator.free(kill);
         if (responseIsOk(allocator, kill)) ended += 1;
     }
