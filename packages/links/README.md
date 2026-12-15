@@ -54,4 +54,4 @@ scripts/with-cloudflare-profile.sh bunx alchemy deploy --stage prod --env-file ~
 scripts/with-cloudflare-profile.sh bun scripts/verify-deploy.ts  # read-only: resource names, lifecycle, cron, routes
 ```
 
-That OAuth profile has no DNS scope. The wildcard `*.verdeai.link` record (proxied `AAAA 100::`) must be created in the dashboard or with a DNS-capable token; `VERDE_LINKS_MANAGE_DNS=1` will fail with the OAuth profile.
+The wildcard `*.verdeai.link` record (proxied `AAAA 100::`) is managed by Alchemy when `VERDE_LINKS_MANAGE_DNS=1` and `LINKS_ZONE_ID` are set; the production env file sets both. It is declared before the Worker and uses `delete: false`, so it never removes records. The OAuth profile needs the `dns.read` and `dns.write` scopes. Alchemy's default Basic scopes don't include them. In `alchemy@2.0.0-beta.79`, `alchemy profile edit --reconfigure cloudflare` fails with "Auth provider 'cloudflare' is not registered". The scopes were added on 2026-12-15 by running Alchemy's own `Cloudflare/Auth/OAuthClient` flow directly (browser consent).
