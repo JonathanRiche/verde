@@ -130,6 +130,13 @@ tasks.withType<Test>().configureEach {
     systemProperty("verde.core.fixtures", coreDirectory.dir("src/fixtures").asFile.absolutePath)
     systemProperty("robolectric.dependency.repo.url", "https://maven-central.storage-download.googleapis.com/maven2")
     systemProperty("robolectric.dependency.repo.id", "google-maven-central")
+    // CI logs are the only record of a failure there; print whole stacks, causes included.
+    testLogging {
+        events("failed")
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+        showCauses = true
+        showStackTraces = true
+    }
 }
 
 dependencies {
