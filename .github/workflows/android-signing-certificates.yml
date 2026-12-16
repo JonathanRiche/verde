@@ -1,0 +1,25 @@
+name: Android signing certificates
+
+# Prints the Play app signing fingerprint for assetlinks.json without building or uploading.
+on:
+  workflow_dispatch:
+    inputs:
+      version_code:
+        description: A version code already uploaded to Play
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  report:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: Report signing certificates
+        env:
+          PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          VERSION_CODE: ${{ inputs.version_code }}
+        run: bash packages/mobile_android/scripts/signing-certificates.sh "$VERSION_CODE"
