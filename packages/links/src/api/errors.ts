@@ -5,6 +5,8 @@ const statuses = {
   not_found: 404,
   conflict: 409,
   gone: 410,
+  // A free link past MAX_LIFETIME_SECONDS keeps serving until it expires but can't be updated.
+  lifetime_exceeded: 410,
   too_large: 413,
   content_policy: 422,
   name_not_allowed: 422,

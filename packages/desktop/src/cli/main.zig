@@ -451,7 +451,8 @@ const share_usage =
     \\  Anyone with the URL can access published content for 24 hours.
     \\  The URL is <name>-<random>.verdeai.link. Without --name it comes from the title or the
     \\  folder or file name; --name "" gives an unnamed link.
-    \\  --update replaces the files of a live link from this device, keeping its URL and expiry.
+    \\  --update replaces the files of a live link from this device, keeping its URL. Each update
+    \\  refreshes the 24-hour expiry, up to 7 days after the link was first published.
     \\  --update-last updates the live link last shared from the same path, or publishes a new one.
     \\  At a terminal, sharing a path again offers to update its live link.
     \\
@@ -585,7 +586,7 @@ fn handleShare(allocator: std.mem.Allocator, out: output.Output, argv: []const [
         // Offer to update the live link this path was last shared to instead of minting another URL.
         const previous = client.run(.{ .previous = op.publish.path }) catch .null;
         if (previous != .null) if (jsonString(previous.object.get("url") orelse .null)) |url| {
-            try out.stdout("{s} is already shared at {s}\nUpdate that link in place (same URL and expiry)? [Y/n] ", .{ op.publish.path, url });
+            try out.stdout("{s} is already shared at {s}\nUpdate that link in place (same URL, expiry refreshed)? [Y/n] ", .{ op.publish.path, url });
             var read_buffer: [64]u8 = undefined;
             var reader = std.Io.File.stdin().readerStreaming(out.io, &read_buffer);
             const answer = std.mem.trim(u8, (reader.interface.takeDelimiter('\n') catch null) orelse "", " \t\r");
@@ -604,6 +605,10 @@ fn handleShare(allocator: std.mem.Allocator, out: output.Output, argv: []const [
         .publish => {
             if (result.object.get("updated") != null) try out.stdout("Updated in place:\n", .{});
             try printLink(a, out, result);
+            if (jsonString(result.object.get("previous_expires_at") orelse .null)) |was|
+                try out.stdout("Expiry refreshed (was {s}); updates can extend it until {s}\n", .{
+                    was, jsonString(result.object.get("max_expires_at") orelse .null) orelse "the lifetime limit",
+                });
             if (result.object.get("previous")) |previous| if (jsonString(previous.object.get("url") orelse .null)) |url|
                 try out.stderr("Note: this path was already shared at {s}. Use --update-last to update a link in place.\n", .{url});
         },
@@ -5804,7 +5809,7 @@ fn mcpToolsList(allocator: std.mem.Allocator, out: output.Output, id_value: std.
         .{ .name = "name", .type_name = "string", .description = "Optional URL name: the link becomes <name>-<random>.verdeai.link. Defaults to the title or folder/file name; pass \"\" for an unnamed link. Names impersonating brands or login/account pages are refused." },
         .{ .name = "include_hidden", .type_name = "boolean", .description = "Include permitted hidden paths. Secret-like files are always excluded." },
     });
-    try writeMcpTypedTool(&s, "update_link", "Replace the files of a live Verde Link this device published, keeping its URL and its original expiry. Use this, not publish_link, when the user asks you to edit, fix or change a page or file that was already shared: re-publish the edited path to the existing slug. Visitors see the old version until the new one has fully uploaded. Fails if the link expired or was unpublished; then publish_link a new one and give the user the new URL.", &.{
+    try writeMcpTypedTool(&s, "update_link", "Replace the files of a live Verde Link this device published, keeping its URL. Use this, not publish_link, when the user asks you to edit, fix or change a page or file that was already shared: re-publish the edited path to the existing slug. Visitors see the old version until the new one has fully uploaded. Each update refreshes the link's 24-hour expiry, up to 7 days after it was first published; the result has the new expires_at, previous_expires_at and max_expires_at, so tell the user the new expiry. Fails if the link expired, was unpublished or reached its 7-day limit; then publish_link a new one and give the user the new URL.", &.{
         .{ .name = "slug", .type_name = "string", .description = "Slug or URL of the live link, as returned by publish_link or list_links.", .required = true },
         .{ .name = "path", .type_name = "string", .description = "Absolute path or path relative to the default workspace.", .required = true },
         .{ .name = "title", .type_name = "string", .description = "Optional new title of up to 120 characters; omit it to keep the current title." },

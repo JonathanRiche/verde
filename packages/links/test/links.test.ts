@@ -752,7 +752,7 @@ const finishUpdate = (update: Update, auth = owner) =>
 const objectKeys = async (slug: string) =>
   (await env.BUCKET.list({ prefix: 'free/' + slug + '/' })).objects.map((o) => o.key)
 
-it('updates a live link in place for its owner without moving the expiry', async () => {
+it('updates a live link in place for its owner', async () => {
   const link = await publish({ 'index.html': '<h1>v1</h1>', 'old.css': 'a{}' }, 'site', 'First')
   const before = await expectJson<{ expires_at: string; version: number }>(await api('/links/' + link.slug))
   expect(before.version).toBe(1)
@@ -771,15 +771,16 @@ it('updates a live link in place for its owner without moving the expiry', async
   // Nothing changes for visitors until the new version is finalized.
   expect(await (await send(link.url)).text()).toContain('<h1>v1</h1>')
   expect((await send(link.url + 'app.js')).status).toBe(404)
-  const done = await expectJson(await finishUpdate(update))
+  const done = await expectJson<{ expires_at: string; previous_expires_at: string }>(await finishUpdate(update))
   expect(done).toMatchObject({
     slug: link.slug,
     status: 'active',
     title: 'First',
     file_count: 2,
     version: 2,
-    expires_at: before.expires_at,
+    previous_expires_at: before.expires_at,
   })
+  expect(Date.parse(done.expires_at)).toBeGreaterThanOrEqual(Date.parse(before.expires_at))
   const page = await send(link.url)
   expect(await page.text()).toContain('<h1>v2</h1>')
   expect(page.headers.get('ETag')).toContain('-v2-')
@@ -848,4 +849,45 @@ it('lets only the owner update a live link and runs the publish checks', async (
     .bind(Date.now() - 1, link.slug)
     .run()
   expect((await startUpdate(link.slug, files)).status).toBe(410)
+})
+
+it('refreshes the expiry on update, capped at the lifetime limit from first publish', async () => {
+  const link = await publish({ 'index.html': 'v1' })
+  const files = { 'index.html': 'v2' }
+  const hour = 3600_000
+  const age = async (created: number, expires: number) =>
+    env.DB.prepare('UPDATE links SET created_at=?, expires_at=? WHERE slug=?')
+      .bind(created, expires, link.slug)
+      .run()
+  const update = async () => {
+    const started = await expectJson<Update & { refreshed_expires_at: string; max_expires_at: string }>(
+      await startUpdate(link.slug, files),
+      201,
+    )
+    await uploadUpdate(started, files)
+    const done = await expectJson<{ expires_at: string; previous_expires_at: string; max_expires_at: string }>(
+      await finishUpdate(started),
+    )
+    expect(done.max_expires_at).toBe(started.max_expires_at)
+    return { started, done }
+  }
+  // Published 20 hours ago: an update moves the expiry to a fresh 24 hours from now.
+  const created = Date.now() - 20 * hour
+  await age(created, created + day)
+  const { started, done } = await update()
+  expect(started.expires_at).toBe(new Date(created + day).toISOString().replace(/\.\d+Z$/, 'Z'))
+  expect(done.previous_expires_at).toBe(started.expires_at)
+  expect(Date.parse(done.expires_at)).toBeGreaterThan(Date.now() + day - 10_000)
+  expect(Date.parse(done.expires_at)).toBeLessThanOrEqual(Date.now() + day)
+  expect(Date.parse(done.max_expires_at)).toBe(Math.floor((created + 7 * day) / 1000) * 1000)
+  // Six and a half days in, the refresh stops at seven days after the first publish.
+  const old = Date.now() - 6.5 * day
+  await age(old, Date.now() + hour)
+  expect(Date.parse((await update()).done.expires_at)).toBe(Math.floor((old + 7 * day) / 1000) * 1000)
+  // Past the limit the link keeps serving until it expires, but can't be updated.
+  await age(Date.now() - 7 * day - 1, Date.now() + hour)
+  const refused = await startUpdate(link.slug, files)
+  expect(refused.status).toBe(410)
+  expect((await refused.json<{ error: { code: string } }>()).error.code).toBe('lifetime_exceeded')
+  expect((await send(link.url)).status).toBe(200)
 })

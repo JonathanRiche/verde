@@ -33,11 +33,11 @@ URLs are `<name>-<8 random>.verdeai.link` (or 10 random characters when unnamed)
 
 ## Updating a link in place
 
-The device that published an active link can replace its files and keep the slug, the URL and the original expiry. Updating never extends free hosting. The flow is in `src/api/updates.ts`:
+The device that published an active link can replace its files and keep the slug and the URL. Each update refreshes the expiry to 24 hours from finalize (the publish lifetime). It is capped at `MAX_LIFETIME_SECONDS` (7 days) after the first publish, and never moves earlier. A link past that limit keeps serving until it expires, but further updates get `410 lifetime_exceeded`. The flow is in `src/api/updates.ts`:
 
-1. `POST /api/v1/links/<slug>/updates` takes the publish manifest (`kind`, `files`, optional `title`). It runs the same file, size, extension and name checks as a fresh publish. It returns `201` with `update_id`, `version`, `upload_base` and `missing`.
+1. `POST /api/v1/links/<slug>/updates` takes the publish manifest (`kind`, `files`, optional `title`). It runs the same file, size, extension and name checks as a fresh publish. It returns `201` with `update_id`, `version`, `upload_base` and `missing`, plus `expires_at` (unchanged until finalize), `refreshed_expires_at` and `max_expires_at`.
 2. `PUT <upload_base><path>` uploads each file. The body is checked against the declared size and SHA-256.
-3. `POST /api/v1/links/<slug>/updates/<update_id>/finalize` makes the new version live.
+3. `POST /api/v1/links/<slug>/updates/<update_id>/finalize` makes the new version live. It returns the link details with the new `expires_at`, plus `previous_expires_at` and `max_expires_at`.
 
 Rules:
 
@@ -45,6 +45,8 @@ Rules:
 - Each link allows `MAX_UPDATES` updates (default 50). Daily device byte quotas count the new size in place of the old one.
 - An omitted `title` keeps the current one.
 - Starting a new update replaces an unfinished one, and the replaced update's id then gets `409`.
+
+Every update uploads all files afresh, so no object is older than its version. The bucket's two-day lifecycle rule on `free/` therefore never removes a live link's files, even for a link kept up to seven days.
 
 Versions live under `<root>.v<n>-<update_id>/` in R2, and a staged update's manifest under `<root>.update/`. Path segments can't start with a dot (except `.well-known`), so neither prefix can collide with user files.
 

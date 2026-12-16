@@ -13,6 +13,8 @@ export const defaults = {
   SCAN_FILES: '200',
   REPORT_AUTO_DISABLE_THRESHOLD: '3',
   MAX_UPDATES: '50',
+  // Hard cap on a free link's lifetime from its first publish; updates refresh expiry up to it.
+  MAX_LIFETIME_SECONDS: '604800',
 }
 
 export interface Env extends Record<keyof typeof defaults, string> {

@@ -8,7 +8,7 @@ import { scan } from '../lib/scan'
 import { authenticate } from './auth'
 import { fail, json } from './errors'
 import { upload } from './uploads'
-import { createUpdate, finalizeUpdate, uploadUpdate, validUpdateId } from './updates'
+import { createUpdate, finalizeUpdate, lifetimeEnd, uploadUpdate, validUpdateId } from './updates'
 
 function details(env: Env, link: Link) {
   const { slug, status, kind, title, file_count, total_bytes, plan } = link
@@ -179,7 +179,11 @@ export async function links(req: Request, env: Env, path: string) {
   if (update !== undefined) {
     if (!validUpdateId(update)) fail('not_found', 'Unknown update.')
     if (updateAction === 'finalize' && method === 'POST')
-      return Response.json(details(env, await finalizeUpdate(env, link, update)))
+      return Response.json({
+        ...details(env, await finalizeUpdate(env, link, update)),
+        previous_expires_at: iso(link.expires_at),
+        max_expires_at: iso(lifetimeEnd(env, link)),
+      })
     if (updateFile !== undefined && method === 'PUT')
       return uploadUpdate(req, env, link, update, updateFile)
     fail('not_found', 'Unknown endpoint.')

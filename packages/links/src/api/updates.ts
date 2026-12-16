@@ -1,6 +1,8 @@
 // In-place updates: the owning device replaces a live link's files under the same slug.
 // A staged version uploads to its own prefix and goes live in one D1 batch at finalize.
-// The expiry never moves, so updating cannot extend free hosting.
+// Finalize refreshes the expiry to now + the lifetime (24h), never past MAX_LIFETIME_SECONDS
+// (7 days) after the first publish. Every version is uploaded afresh, so no R2 object outlives
+// the bucket's two-day lifecycle rule while its link is still live.
 import { limit, origin, type Asset, type Env, type Link } from '../env'
 import { manifest } from '../lib/limits'
 import { decodePath } from '../lib/paths'
@@ -18,6 +20,7 @@ interface Staged {
   title: string | null
   primary: string | null
   total: number
+  ttl: number
   assets: Asset[]
 }
 
@@ -30,7 +33,13 @@ function updateId() {
   return Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('')
 }
 
-async function deviceBytes(env: Env, device: string) {
+/** Bytes the device published in the last day, with this link counted at its new size. */
+async function deviceBytes(env: Env, link: Link, total: number) {
+  const own = link.created_at > Date.now() - day ? link.total_bytes : 0
+  return (await todaysBytes(env, link.device_id)) - own + total
+}
+
+async function todaysBytes(env: Env, device: string) {
   return (
     (await env.DB.prepare(
       'SELECT coalesce(sum(total_bytes),0) AS used FROM links WHERE device_id=? AND created_at>?',
@@ -48,6 +57,14 @@ async function removePrefix(env: Env, prefix: string) {
   }
 }
 
+/** The latest expiry a free link can reach: MAX_LIFETIME_SECONDS after its first publish. */
+export const lifetimeEnd = (env: Env, link: Link) =>
+  link.created_at + limit(env, 'MAX_LIFETIME_SECONDS') * 1000
+
+/** The expiry a finalize at `now` would set: refreshed, capped by the lifetime, never earlier. */
+export const refreshedExpiry = (env: Env, link: Link, ttl: number, now: number) =>
+  Math.max(link.expires_at, Math.min(now + ttl * 1000, lifetimeEnd(env, link)))
+
 function updatable(link: Link) {
   if (link.status === 'disabled') fail('disabled', 'This link was removed.')
   if (link.status !== 'active') fail('conflict', 'Finish publishing the link before updating it.')
@@ -57,12 +74,14 @@ export async function createUpdate(req: Request, env: Env, link: Link) {
   updatable(link)
   const body = await json(req)
   // The same file, size and name checks as a fresh publish. The slug, and so any name, stays.
-  const { kind, title, assets, total, primary } = manifest(body, env)
+  const { kind, title, assets, total, primary, ttl } = manifest(body, env)
   const version = linkVersion(link) + 1
   const updates = limit(env, 'MAX_UPDATES')
   if (version - 1 > updates)
     fail('quota_exceeded', `Free links can be updated ${updates} times. Publish a new link instead.`)
-  if ((await deviceBytes(env, link.device_id)) - link.total_bytes + total > limit(env, 'DEVICE_BYTES'))
+  if (Date.now() >= lifetimeEnd(env, link))
+    fail('lifetime_exceeded', `Free links can be kept for ${limit(env, 'MAX_LIFETIME_SECONDS') / 86400} days. Publish a new link instead.`)
+  if ((await deviceBytes(env, link, total)) > limit(env, 'DEVICE_BYTES'))
     fail('quota_exceeded', 'Daily upload quota exceeded.')
   const id = updateId()
   const staged: Staged = {
@@ -75,6 +94,7 @@ export async function createUpdate(req: Request, env: Env, link: Link) {
     title: 'title' in body ? title : link.title,
     primary,
     total,
+    ttl,
     assets,
   }
   // One staged update per link: a new one replaces any unfinished one.
@@ -88,7 +108,10 @@ export async function createUpdate(req: Request, env: Env, link: Link) {
       status: link.status,
       kind,
       version,
+      // Unchanged until finalize, which refreshes it (see refreshed_expires_at).
       expires_at: iso(link.expires_at),
+      refreshed_expires_at: iso(refreshedExpiry(env, link, ttl, Date.now())),
+      max_expires_at: iso(lifetimeEnd(env, link)),
       update_id: id,
       upload_base: `${origin(env)}/api/v1/links/${link.slug}/updates/${id}/files/`,
       missing: assets.map((f) => f.path),
@@ -150,10 +173,12 @@ export async function finalizeUpdate(env: Env, link: Link, id: string) {
   const statements = [
     db
       .prepare(
-        `UPDATE links SET storage_prefix=?2,kind=?3,title=?4,primary_path=?5,file_count=?6,total_bytes=?7
-      WHERE slug=?1 AND storage_prefix=?8 AND status='active' AND expires_at>?9
+        `UPDATE links SET storage_prefix=?2,kind=?3,title=?4,primary_path=?5,file_count=?6,total_bytes=?7,
+        expires_at=max(expires_at,min(?9+?12,created_at+?13))
+      WHERE slug=?1 AND storage_prefix=?8 AND status='active' AND expires_at>?9 AND created_at+?13>?9
       AND (SELECT coalesce(sum(l.total_bytes),0) FROM links l
-           WHERE l.device_id=links.device_id AND l.created_at>?10) - total_bytes + ?7 <= ?11
+           WHERE l.device_id=links.device_id AND l.created_at>?10)
+        - (CASE WHEN created_at>?10 THEN total_bytes ELSE 0 END) + ?7 <= ?11
       RETURNING *`,
       )
       .bind(
@@ -168,6 +193,8 @@ export async function finalizeUpdate(env: Env, link: Link, id: string) {
         now,
         now - day,
         limit(env, 'DEVICE_BYTES'),
+        update.ttl * 1000,
+        limit(env, 'MAX_LIFETIME_SECONDS') * 1000,
       ),
     audit(env, link.device_id, 'update', link.slug, 'v' + update.version),
     db.prepare(`DELETE FROM files WHERE slug=?1 AND ${live}`).bind(link.slug, update.prefix),
@@ -190,6 +217,8 @@ export async function finalizeUpdate(env: Env, link: Link, id: string) {
       fail('conflict', 'The link changed after this update started.')
     if (current.expires_at <= now || current.status !== 'active')
       fail('gone', 'Link no longer available.')
+    if (now >= lifetimeEnd(env, current))
+      fail('lifetime_exceeded', 'This link reached its lifetime limit. Publish a new link instead.')
     fail('quota_exceeded', 'Daily upload quota exceeded.')
   }
   // The new version is live. Retire the replaced one and drop cached link metadata.
