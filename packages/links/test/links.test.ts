@@ -126,7 +126,7 @@ it('publishes a site, injects a closed badge, resolves directories and custom er
   )
   expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff')
   expect(res.headers.get('X-Robots-Tag')).toBe('noindex, nofollow')
-  expect(res.headers.get('Cache-Control')).toBe('public, max-age=60')
+  expect(res.headers.get('Cache-Control')).toBe('public, no-cache')
   const html = await res.text()
   expect(html).toContain('shadowrootmode="closed"')
   expect(html).not.toContain('<script')
@@ -445,14 +445,23 @@ it('persists all 1000 files in a single manifest and clamps the requested lifeti
   expect((await finish(link)).status).toBe(409)
 })
 
-it('bounds content cache age by the remaining lifetime', async () => {
-  env.MAX_TTL_SECONDS = '15'
+it('revalidates content with an ETag so updates show on the next load', async () => {
   const link = await publish({ 'a.htm': 'hello' })
   const res = await send(link.url)
-  const age = Number(res.headers.get('Cache-Control')?.split('max-age=')[1])
-  expect(age).toBeGreaterThanOrEqual(0)
-  expect(age).toBeLessThanOrEqual(15)
+  expect(res.headers.get('Cache-Control')).toBe('public, no-cache')
+  const etag = res.headers.get('ETag')!
+  expect(etag).toMatch(/^W\/"[0-9a-f]{32}-v1-site-free-0-24h"$/)
+  const download = await send(link.url + 'a.htm?download=1')
+  expect(download.headers.get('ETag')).toMatch(/^W\/"[0-9a-f]{32}-v1-site-free-0"$/)
   expect(await res.text()).toContain('hello')
+  const again = await worker.fetch(
+    new Request(link.url, { headers: { 'If-None-Match': `"other", ${etag}` } }),
+    env,
+    createExecutionContext(),
+  )
+  expect(again.status).toBe(304)
+  expect(again.headers.get('ETag')).toBe(etag)
+  expect(await again.text()).toBe('')
 })
 
 it('does not let an admin reactivate a still pending link by disabling and enabling it', async () => {
@@ -571,6 +580,7 @@ it('returns only public manifest fields and downloads site HTML byte for byte', 
     expires_at,
     file_count: 2,
     total_bytes: utf8.encode(body).length + 2,
+    version: 1,
     files: [
       { ...(await asset(path, body)), content_type: 'text/html', download_url },
       {
@@ -721,4 +731,121 @@ it('keeps publishing compatible with clients released before named links', async
     expect(result.status, String(title)).toBe('active')
     expect(String(result.slug)).toMatch(releasedClientSlug)
   }
+})
+
+type Update = Pending & { update_id: string; version: number; expires_at: string }
+async function startUpdate(
+  slug: string,
+  files: Record<string, string>,
+  extra: Record<string, unknown> = {},
+  auth = owner,
+) {
+  const manifest = await Promise.all(Object.entries(files).map(([p, s]) => asset(p, s)))
+  return api('/links/' + slug + '/updates', 'POST', { kind: 'site', files: manifest, ...extra }, auth)
+}
+async function uploadUpdate(update: Update, files: Record<string, string>) {
+  for (const [path, s] of Object.entries(files))
+    await expectJson(await send(update.upload_base + encodePath(path), 'PUT', s))
+}
+const finishUpdate = (update: Update, auth = owner) =>
+  api(`/links/${update.slug}/updates/${update.update_id}/finalize`, 'POST', undefined, auth)
+const objectKeys = async (slug: string) =>
+  (await env.BUCKET.list({ prefix: 'free/' + slug + '/' })).objects.map((o) => o.key)
+
+it('updates a live link in place for its owner without moving the expiry', async () => {
+  const link = await publish({ 'index.html': '<h1>v1</h1>', 'old.css': 'a{}' }, 'site', 'First')
+  const before = await expectJson<{ expires_at: string; version: number }>(await api('/links/' + link.slug))
+  expect(before.version).toBe(1)
+  const v2 = { 'index.html': '<h1>v2</h1>', 'app.js': 'console.log(2)' }
+  const update = await expectJson<Update>(await startUpdate(link.slug, v2), 201)
+  expect(update).toMatchObject({
+    slug: link.slug,
+    url: link.url,
+    version: 2,
+    expires_at: before.expires_at,
+    missing: ['index.html', 'app.js'],
+  })
+  expect(update.update_id).toMatch(/^[a-km-np-z2-9]{12}$/)
+  expect(update.upload_base).toBe(`${base}/api/v1/links/${link.slug}/updates/${update.update_id}/files/`)
+  await uploadUpdate(update, v2)
+  // Nothing changes for visitors until the new version is finalized.
+  expect(await (await send(link.url)).text()).toContain('<h1>v1</h1>')
+  expect((await send(link.url + 'app.js')).status).toBe(404)
+  const done = await expectJson(await finishUpdate(update))
+  expect(done).toMatchObject({
+    slug: link.slug,
+    status: 'active',
+    title: 'First',
+    file_count: 2,
+    version: 2,
+    expires_at: before.expires_at,
+  })
+  const page = await send(link.url)
+  expect(await page.text()).toContain('<h1>v2</h1>')
+  expect(page.headers.get('ETag')).toContain('-v2-')
+  expect(await (await send(link.url + 'app.js')).text()).toBe('console.log(2)')
+  expect((await send(link.url + 'old.css')).status).toBe(404)
+  const manifest = await expectJson<{ version: number; files: unknown[] }>(
+    await anonymous(`/api/v1/links/${link.slug}/manifest`),
+  )
+  expect(manifest.version).toBe(2)
+  expect(manifest.files).toHaveLength(2)
+  // The replaced version and the staged manifest are gone; only version 2 remains.
+  const keys = await objectKeys(link.slug)
+  expect(keys.sort()).toEqual(
+    ['app.js', 'index.html'].map((p) => `free/${link.slug}/.v2-${update.update_id}/${p}`).sort(),
+  )
+  // A later update can retitle the link and replace version 2 the same way.
+  const v3 = await expectJson<Update>(await startUpdate(link.slug, { 'a.txt': 'three' }, { kind: 'file', title: 'Third' }), 201)
+  await uploadUpdate(v3, { 'a.txt': 'three' })
+  expect(await expectJson(await finishUpdate(v3))).toMatchObject({ version: 3, kind: 'file', title: 'Third' })
+  expect(await (await send(link.url + 'a.txt')).text()).toBe('three')
+  expect((await objectKeys(link.slug)).every((k) => k.includes(`.v3-${v3.update_id}/`))).toBe(true)
+  // Deleting the link removes every version.
+  await expectJson(await api('/links/' + link.slug, 'DELETE'))
+  expect(await objectKeys(link.slug)).toEqual([])
+})
+
+it('lets only the owner update a live link and runs the publish checks', async () => {
+  const link = await publish({ 'index.html': '<h1>v1</h1>' })
+  const files = { 'index.html': '<h1>v2</h1>' }
+  expect((await startUpdate(link.slug, files, {}, token(2))).status).toBe(403)
+  const named = await startUpdate(link.slug, files, { name: 'PayPal Login' })
+  expect(named.status).toBe(422)
+  expect((await named.json<{ error: { code: string } }>()).error.code).toBe('name_not_allowed')
+  expect((await startUpdate(link.slug, { '../x.html': 'x' })).status).toBe(400)
+  expect((await startUpdate(link.slug, { 'setup.exe': 'x' }, { kind: 'file' })).status).toBe(422)
+
+  const update = await expectJson<Update>(await startUpdate(link.slug, files), 201)
+  expect((await finishUpdate(update, token(2))).status).toBe(403)
+  expect((await finishUpdate(update)).status).toBe(409) // nothing uploaded yet
+  // A newer update replaces an unfinished one.
+  const newer = await expectJson<Update>(await startUpdate(link.slug, files), 201)
+  const stale = await send(update.upload_base + 'index.html', 'PUT', files['index.html'])
+  expect(stale.status).toBe(409)
+  await uploadUpdate(newer, files)
+  expect((await finishUpdate(update)).status).toBe(409)
+  expect((await send(base + `/api/v1/links/${link.slug}/updates/not-an-id/finalize`, 'POST')).status).toBe(404)
+
+  const phishing = { 'index.html': '<form><input type="password"></form>' }
+  const bad = await expectJson<Update>(await startUpdate(link.slug, phishing), 201)
+  await uploadUpdate(bad, phishing)
+  expect((await finishUpdate(bad)).status).toBe(422)
+  expect(await (await send(link.url)).text()).toContain('<h1>v1</h1>')
+
+  env.MAX_UPDATES = '1'
+  const first = await expectJson<Update>(await startUpdate(link.slug, files), 201)
+  await uploadUpdate(first, files)
+  await expectJson(await finishUpdate(first))
+  expect((await startUpdate(link.slug, files)).status).toBe(429)
+  env.MAX_UPDATES = '50'
+
+  const draft = await pending({ 'a.html': 'draft' })
+  expect((await startUpdate(draft.slug, files)).status).toBe(409)
+  await env.DB.prepare("UPDATE links SET status='disabled' WHERE slug=?").bind(link.slug).run()
+  expect((await startUpdate(link.slug, files)).status).toBe(451)
+  await env.DB.prepare("UPDATE links SET status='active', expires_at=? WHERE slug=?")
+    .bind(Date.now() - 1, link.slug)
+    .run()
+  expect((await startUpdate(link.slug, files)).status).toBe(410)
 })

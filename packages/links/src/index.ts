@@ -17,7 +17,7 @@ async function route(req: Request, env: Env, ctx: ExecutionContext) {
   const read = req.method === 'GET' || req.method === 'HEAD'
   if (url.host !== root) {
     const slug = slugFromHost(url.host, root)
-    return slug && read ? serve(env, slug, url) : errorPage(env, 404)
+    return slug && read ? serve(env, slug, url, req.headers.get('If-None-Match')) : errorPage(env, 404)
   }
   const known = read ? wellKnown(url.pathname) : null
   if (known) return known

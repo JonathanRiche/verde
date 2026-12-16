@@ -45,10 +45,18 @@ export function audit(
   ).bind(Date.now(), actor, action, target, detail)
 }
 
+// Updated links keep each version under '<root>.v<n>-<id>/' and a staged update's manifest
+// under '<root>.update/'. User paths never start with '.v' or '.update' (only '.well-known').
+const versioned = /\.v(\d+)-[a-z0-9]+\/$/
+export const rootPrefix = (link: Pick<Link, 'storage_prefix'>) =>
+  link.storage_prefix.replace(versioned, '')
+export const linkVersion = (link: Pick<Link, 'storage_prefix'>) =>
+  Number(versioned.exec(link.storage_prefix)?.[1] ?? 1)
+
 export async function removeObjects(env: Env, link: Link) {
   await invalidate(env, link.slug)
   for (;;) {
-    const page = await env.BUCKET.list({ prefix: link.storage_prefix, limit: 1000 })
+    const page = await env.BUCKET.list({ prefix: rootPrefix(link), limit: 1000 })
     if (page.objects.length) await env.BUCKET.delete(page.objects.map((o) => o.key))
     if (!page.truncated) break
   }

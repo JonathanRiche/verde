@@ -7,8 +7,13 @@ export async function scan(env: Env, link: Link) {
   )
     .bind(link.slug, link.primary_path)
     .all<{ path: string }>()
-  for (const { path } of files.results) {
-    const obj = await env.BUCKET.get(link.storage_prefix + path)
+  await scanPages(env, link.storage_prefix, files.results.map((f) => f.path))
+}
+
+/** Refuses password fields in the given HTML pages, stored under prefix. */
+export async function scanPages(env: Env, prefix: string, paths: string[]) {
+  for (const path of paths) {
+    const obj = await env.BUCKET.get(prefix + path)
     if (!obj) fail('conflict', 'Missing upload.')
     let rejected = false
     const scan = new HTMLRewriter().on('input', {

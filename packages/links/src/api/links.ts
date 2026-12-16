@@ -3,11 +3,12 @@ import { explainLimit, manifest } from '../lib/limits'
 import { encodePath } from '../lib/paths'
 import { newSlug } from '../lib/slug'
 import { day, iso } from '../lib/time'
-import { audit, lookup, publicLink, removeObjects } from '../lib/store'
+import { audit, linkVersion, lookup, publicLink, removeObjects } from '../lib/store'
 import { scan } from '../lib/scan'
 import { authenticate } from './auth'
 import { fail, json } from './errors'
 import { upload } from './uploads'
+import { createUpdate, finalizeUpdate, uploadUpdate, validUpdateId } from './updates'
 
 function details(env: Env, link: Link) {
   const { slug, status, kind, title, file_count, total_bytes, plan } = link
@@ -23,6 +24,7 @@ function details(env: Env, link: Link) {
     expires_at: iso(link.expires_at),
     report_url: reportUrl(env, slug),
     plan,
+    version: linkVersion(link),
   }
 }
 
@@ -42,7 +44,7 @@ export async function publicManifest(env: Env, slug: string) {
     download_url: url + encodePath(file.path) + '?download=1',
   }))
   return Response.json(
-    { slug, url, title, kind, expires_at, file_count, total_bytes, files },
+    { slug, url, title, kind, expires_at, file_count, total_bytes, version: linkVersion(link), files },
     { headers: { 'Cache-Control': 'public, max-age=30' } },
   )
 }
@@ -153,9 +155,12 @@ export async function links(req: Request, env: Env, path: string) {
       return Response.json({ links: rows.results.map((row) => details(env, row)) })
     }
   }
-  const route = /^\/links\/([^/]+)(?:\/(finalize|files\/(.*)))?$/.exec(path)
+  const route =
+    /^\/links\/([^/]+)(?:\/(finalize|files\/(.*)|updates(?:\/([^/]+)(?:\/(finalize|files\/(.*)))?)?))?$/.exec(
+      path,
+    )
   if (!route) fail('not_found', 'Unknown endpoint.')
-  const [, slug, action, file] = route
+  const [, slug, action, file, update, updateAction, updateFile] = route
   const link = await lookup(env, slug)
   if (!link) fail('not_found', 'Unknown link.')
   if (link.device_id !== id) fail('forbidden', 'Owner required.')
@@ -169,6 +174,15 @@ export async function links(req: Request, env: Env, path: string) {
     ])
     await removeObjects(env, link)
     return Response.json({ ok: true })
+  }
+  if (action === 'updates' && !update && method === 'POST') return createUpdate(req, env, link)
+  if (update !== undefined) {
+    if (!validUpdateId(update)) fail('not_found', 'Unknown update.')
+    if (updateAction === 'finalize' && method === 'POST')
+      return Response.json(details(env, await finalizeUpdate(env, link, update)))
+    if (updateFile !== undefined && method === 'PUT')
+      return uploadUpdate(req, env, link, update, updateFile)
+    fail('not_found', 'Unknown endpoint.')
   }
   if (link.status !== 'pending') fail('conflict', 'Link is immutable.')
   if (action === 'finalize' && method === 'POST') return finalize(env, link)

@@ -31,6 +31,27 @@ Admin commands also include `disable SLUG --reason phishing`, `enable SLUG` and 
 
 URLs are `<name>-<8 random>.verdeai.link` (or 10 random characters when unnamed). `POST /api/v1/links` accepts `name` (explicit, refused with `422 name_not_allowed` when it breaks the policy), `name_hint` (automatic: blocked words are dropped); `name: ""` or neither field means unnamed. A `title` alone never names a link: clients released before named links accept only ten-character slugs (see the compatibility test), and responses must stay backward-compatible with installed clients. The brand, term, reserved and domain-word lists live in `src/lib/names.ts`.
 
+## Updating a link in place
+
+The device that published an active link can replace its files and keep the slug, the URL and the original expiry. Updating never extends free hosting. The flow is in `src/api/updates.ts`:
+
+1. `POST /api/v1/links/<slug>/updates` takes the publish manifest (`kind`, `files`, optional `title`). It runs the same file, size, extension and name checks as a fresh publish. It returns `201` with `update_id`, `version`, `upload_base` and `missing`.
+2. `PUT <upload_base><path>` uploads each file. The body is checked against the declared size and SHA-256.
+3. `POST /api/v1/links/<slug>/updates/<update_id>/finalize` makes the new version live.
+
+Rules:
+
+- Other devices get `403`. Expired links get `410`, disabled links `451`, and links still being published `409`.
+- Each link allows `MAX_UPDATES` updates (default 50). Daily device byte quotas count the new size in place of the old one.
+- An omitted `title` keeps the current one.
+- Starting a new update replaces an unfinished one, and the replaced update's id then gets `409`.
+
+Versions live under `<root>.v<n>-<update_id>/` in R2, and a staged update's manifest under `<root>.update/`. Path segments can't start with a dot (except `.well-known`), so neither prefix can collide with user files.
+
+Finalize scans the staged HTML. It then swaps the link's storage prefix and its file rows in one D1 batch, and deletes the replaced objects. Nothing changes for visitors until that batch commits. Serving reads the prefix together with each file row, so both always name the same version.
+
+Link details and the public manifest include `version`. Clients ignore unknown fields, so older clients are unaffected. Content is served `Cache-Control: public, no-cache` with a weak `ETag` (version, plan and badge state; for HTML pages also the badge's remaining-time text). An update therefore shows on the next load. In production, Cloudflare strips the ETag from inline HTML pages, so those are simply refetched; other files revalidate with `304`.
+
 ## Infrastructure
 
 `alchemy.run.ts` defines production resources. Deployment and destruction require explicit human approval. Keep `LINKS_ADMIN_TOKEN`, `LINKS_IP_HASH_SALT`, optional `LINKS_REPORT_WEBHOOK_URL` and Alchemy credentials out of source control. `ALCHEMY_STATE_TOKEN` enables Cloudflare state. Wildcard DNS requires separate approval, `VERDE_LINKS_MANAGE_DNS=1` and `LINKS_ZONE_ID`. Email routing and public launch setup are separate.

@@ -12,6 +12,7 @@ export const defaults = {
   SCAN_BYTES: '2097152',
   SCAN_FILES: '200',
   REPORT_AUTO_DISABLE_THRESHOLD: '3',
+  MAX_UPDATES: '50',
 }
 
 export interface Env extends Record<keyof typeof defaults, string> {

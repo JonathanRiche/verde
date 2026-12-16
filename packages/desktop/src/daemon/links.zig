@@ -176,7 +176,7 @@ pub fn download(arena: Allocator, io: std.Io, parent_path: []const u8, raw_base:
     return .{ .path = try parent.realPathFileAlloc(io, name, arena), .url = manifest.url, .file_count = manifest.file_count };
 }
 test "links.open slug and origin" {
-    for ([_][]const u8{ "k7m2q9xw4t", "verde://links/open?slug=k7m2q9xw4t", "https://k7m2q9xw4t.verdeai.link/a?q" }) |good|
+    for ([_][]const u8{ "k7m2q9xw4t", "verde://links/open?slug=k7m2q9xw4t", "https://k7m2q9xw4t.verdeai.link/a?q", "https://verdeai.link/open/k7m2q9xw4t", "https://verdeai.link/open/k7m2q9xw4t?x#y" }) |good|
         try std.testing.expectEqualStrings("k7m2q9xw4t", try common.parseSlug(good));
     for ([_][]const u8{ "my-portfolio-k3x9q2ab", "verde://links/open?slug=my-portfolio-k3x9q2ab", "https://my-portfolio-k3x9q2ab.verdeai.link/" }) |good|
         try std.testing.expectEqualStrings("my-portfolio-k3x9q2ab", try common.parseSlug(good));
@@ -185,7 +185,7 @@ test "links.open slug and origin" {
     for ([_][]const u8{ "", "-a", "a-", "A", "a/b", "a.b", "a b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }) |slug| try std.testing.expect(!common.safeServerSlug(slug));
     for ([_][]const u8{ "my-portfolio", "my-portfolio-k3x9q2a0", "My-site-k3x9q2ab", "-site-k3x9q2ab", "my--site-k3x9q2ab", "a.b-k3x9q2ab", "https://evil.example/x-k3x9q2ab.verdeai.link", "https://my-site-k3x9q2ab.verdeai.link@evil/" }) |bad|
         try std.testing.expectError(error.InvalidLinkSlug, common.parseSlug(bad));
-    for ([_][]const u8{ "k7m2q9xw4", "k7m2q9xw4o", "K7m2q9xw4t", "verde://links/open?slug=k7m2q9xw4t&origin=https://evil", "verde://other/open?slug=k7m2q9xw4t", "https://k7m2q9xw4t.verdeai.link.evil/", "https://k7m2q9xw4t.verdeai.link@evil/" }) |bad|
+    for ([_][]const u8{ "k7m2q9xw4", "k7m2q9xw4o", "K7m2q9xw4t", "verde://links/open?slug=k7m2q9xw4t&origin=https://evil", "verde://other/open?slug=k7m2q9xw4t", "https://k7m2q9xw4t.verdeai.link.evil/", "https://k7m2q9xw4t.verdeai.link@evil/", "https://verdeai.link/open/", "https://verdeai.link/open/k7m2q9xw4", "https://verdeai.link.evil/open/k7m2q9xw4t", "http://verdeai.link/open/k7m2q9xw4t" }) |bad|
         try std.testing.expectError(error.InvalidLinkSlug, common.parseSlug(bad));
 }
 

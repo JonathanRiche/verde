@@ -302,7 +302,7 @@ fn writeBash(w: *std.Io.Writer) !void {
         \\    --mode) COMPREPLY=( $(compgen -W "$inspector_mode_values" -- "$cur") ); return 0 ;;
         \\    --key) COMPREPLY=( $(compgen -W "$terminal_key_values" -- "$cur") ); return 0 ;;
         \\    --profile) COMPREPLY=( $(compgen -W "local" -- "$cur") ); return 0 ;;
-        \\    --workspace|--herdr-workspace|--project|--thread|--id|--pane|--first|--second|--ratio|--path|--url|--text|--key|--chord|--target|--script|--json-payload|--prompt|--call|--name|--model|--reasoning-variant|--lines|--command|--label|--cwd|--local-dir|--host|--user|--ssh-port|--gateway-port|--expected-runtime-id|--at|--in|--every|--daily|--weekdays|--parent-thread-id|--parent-workspace) return 0 ;;
+        \\    --workspace|--herdr-workspace|--project|--thread|--id|--pane|--first|--second|--ratio|--path|--url|--text|--key|--chord|--target|--script|--json-payload|--prompt|--call|--name|--model|--reasoning-variant|--lines|--command|--label|--cwd|--local-dir|--host|--user|--ssh-port|--gateway-port|--expected-runtime-id|--at|--in|--every|--daily|--weekdays|--parent-thread-id|--parent-workspace|--update) return 0 ;;
         \\  esac
         \\
         \\  if [[ "$cur" == -* ]]; then
@@ -320,7 +320,7 @@ fn writeBash(w: *std.Io.Writer) !void {
         \\          *) COMPREPLY=( $(compgen -W "$json_flags" -- "$cur") ) ;;
         \\        esac
         \\        ;;
-        \\      share) COMPREPLY=( $(compgen -W "--name --title --include-hidden --json" -- "$cur") ) ;;
+        \\      share) COMPREPLY=( $(compgen -W "--name --title --include-hidden --update --update-last --json" -- "$cur") ) ;;
         \\      links) COMPREPLY=( $(compgen -W "--json" -- "$cur") ) ;;
         \\      theme)
         \\        case "$sub" in
@@ -654,7 +654,7 @@ fn writeZsh(w: *std.Io.Writer) !void {
         \\    --mode) compadd -- ${(s: :)inspector_mode_values}; return ;;
         \\    --key) compadd -- ${(s: :)terminal_key_values}; return ;;
         \\    --profile) compadd -- local; return ;;
-        \\    --workspace|--herdr-workspace|--project|--thread|--id|--pane|--first|--second|--ratio|--path|--url|--text|--key|--chord|--target|--script|--json-payload|--prompt|--call|--name|--model|--reasoning-variant|--lines|--command|--label|--cwd|--local-dir|--host|--user|--ssh-port|--gateway-port|--expected-runtime-id|--at|--in|--every|--daily|--weekdays|--parent-thread-id|--parent-workspace) return ;;
+        \\    --workspace|--herdr-workspace|--project|--thread|--id|--pane|--first|--second|--ratio|--path|--url|--text|--key|--chord|--target|--script|--json-payload|--prompt|--call|--name|--model|--reasoning-variant|--lines|--command|--label|--cwd|--local-dir|--host|--user|--ssh-port|--gateway-port|--expected-runtime-id|--at|--in|--every|--daily|--weekdays|--parent-thread-id|--parent-workspace|--update) return ;;
         \\  esac
         \\
         \\  if [[ "$cur" == -* ]]; then
@@ -672,7 +672,7 @@ fn writeZsh(w: *std.Io.Writer) !void {
         \\          *) compadd -- ${(s: :)json_flags} ;;
         \\        esac
         \\        ;;
-        \\      share) compadd -- --name --title --include-hidden --json ;;
+        \\      share) compadd -- --name --title --include-hidden --update --update-last --json ;;
         \\      links) compadd -- --json ;;
         \\      theme)
         \\        case "$sub" in

@@ -219,7 +219,7 @@ fn printHelp(out: output.Output) !void {
         \\  verde version [--json]        Print version metadata
         \\  verde update [--json]         Install the latest Verde release
         \\  verde capabilities [--json]   Print CLI capability metadata
-        \\  verde share <path> [--name <name>] [--title <text>] [--include-hidden] [--json]
+        \\  verde share <path> [--name <name>] [--title <text>] [--include-hidden] [--update <slug|url> | --update-last] [--json]
         \\  verde share list [--json]
         \\  verde share delete <slug> [--json]
         \\  verde links open <url|slug> [--json]
@@ -445,12 +445,15 @@ fn linksClient(arena: std.mem.Allocator, io: std.Io) !links.Client {
 }
 
 const share_usage =
-    \\  verde share <path> [--name <name>] [--title <text>] [--include-hidden] [--json]
+    \\  verde share <path> [--name <name>] [--title <text>] [--include-hidden] [--update <slug|url> | --update-last] [--json]
     \\  verde share list [--json]
     \\  verde share delete <slug> [--json]
     \\  Anyone with the URL can access published content for 24 hours.
     \\  The URL is <name>-<random>.verdeai.link. Without --name it comes from the title or the
     \\  folder or file name; --name "" gives an unnamed link.
+    \\  --update replaces the files of a live link from this device, keeping its URL and expiry.
+    \\  --update-last updates the live link last shared from the same path, or publishes a new one.
+    \\  At a terminal, sharing a path again offers to update its live link.
     \\
 ;
 
@@ -472,8 +475,16 @@ fn shareOperation(argv: []const []const u8) !links.Operation {
         } else if (std.mem.eql(u8, argv[i], "--name") and i + 1 < argv.len) {
             i += 1;
             op.publish.name = argv[i];
+        } else if (std.mem.eql(u8, argv[i], "--update") and i + 1 < argv.len) {
+            i += 1;
+            op.publish.update = argv[i];
+        } else if (std.mem.eql(u8, argv[i], "--update-last")) {
+            op.publish.update_last = true;
         } else return error.InvalidShareArguments;
     }
+    // A name picks a new URL, which an update cannot change.
+    if (!list and !delete and (op.publish.update != null or op.publish.update_last) and
+        (op.publish.name != null or (op.publish.update != null and op.publish.update_last))) return error.InvalidShareArguments;
     if (list) return .list;
     if (delete) return .{ .delete = argv[1] };
     return op;
@@ -492,6 +503,12 @@ test "Verde Links share command arguments" {
     try std.testing.expectEqualStrings("k7m2q9xw4t", (try shareOperation(&.{ "delete", "k7m2q9xw4t" })).delete);
     try std.testing.expectError(error.InvalidShareArguments, shareOperation(&.{ "site", "--title" }));
     try std.testing.expectError(error.InvalidShareArguments, shareOperation(&.{ "list", "site" }));
+    const update = try shareOperation(&.{ "./site", "--update", "https://my-site-k3x9q2ab.verdeai.link/", "--title", "New" });
+    try std.testing.expectEqualStrings("https://my-site-k3x9q2ab.verdeai.link/", update.publish.update.?);
+    try std.testing.expect((try shareOperation(&.{ "./site", "--update-last" })).publish.update_last);
+    try std.testing.expectError(error.InvalidShareArguments, shareOperation(&.{ "site", "--update" }));
+    try std.testing.expectError(error.InvalidShareArguments, shareOperation(&.{ "site", "--update", "k7m2q9xw4t", "--name", "x" }));
+    try std.testing.expectError(error.InvalidShareArguments, shareOperation(&.{ "site", "--update", "k7m2q9xw4t", "--update-last" }));
 }
 
 const links_usage = "Usage: verde links open <verde://links/open?slug=… | https://<slug>.verdeai.link/… | slug> [--json]\n";
@@ -554,7 +571,7 @@ fn handleLinks(allocator: std.mem.Allocator, out: output.Output, argv: []const [
 
 fn handleShare(allocator: std.mem.Allocator, out: output.Output, argv: []const []const u8, json: bool) !void {
     if (args.hasFlag(argv, "--help") or args.hasFlag(argv, "-h")) return out.stdout("{s}", .{share_usage});
-    const op = shareOperation(argv) catch |err| {
+    const parsed_op = shareOperation(argv) catch |err| {
         if (json) try out.jsonValue(allocator, .{ .@"error" = .{ .message = @errorName(err) } }) else try out.stderr("{s}", .{share_usage});
         std.process.exit(2);
     };
@@ -562,6 +579,20 @@ fn handleShare(allocator: std.mem.Allocator, out: output.Output, argv: []const [
     defer arena.deinit();
     const a = arena.allocator();
     var client = try linksClient(a, out.io);
+    var op = parsed_op;
+    const interactive = !json and (std.Io.File.stdin().isTty(out.io) catch false);
+    if (interactive and op == .publish and op.publish.update == null and !op.publish.update_last and op.publish.name == null) {
+        // Offer to update the live link this path was last shared to instead of minting another URL.
+        const previous = client.run(.{ .previous = op.publish.path }) catch .null;
+        if (previous != .null) if (jsonString(previous.object.get("url") orelse .null)) |url| {
+            try out.stdout("{s} is already shared at {s}\nUpdate that link in place (same URL and expiry)? [Y/n] ", .{ op.publish.path, url });
+            var read_buffer: [64]u8 = undefined;
+            var reader = std.Io.File.stdin().readerStreaming(out.io, &read_buffer);
+            const answer = std.mem.trim(u8, (reader.interface.takeDelimiter('\n') catch null) orelse "", " \t\r");
+            if (answer.len == 0 or std.ascii.eqlIgnoreCase(answer, "y") or std.ascii.eqlIgnoreCase(answer, "yes"))
+                op.publish.update_last = true;
+        };
+    }
     const result = client.run(op) catch |err| {
         const message = client.detail orelse links.errorMessage(err) orelse @errorName(err);
         if (json) try out.jsonValue(a, .{ .@"error" = .{ .message = message } }) else try out.stderr("verde share: {s}\n", .{message});
@@ -570,7 +601,13 @@ fn handleShare(allocator: std.mem.Allocator, out: output.Output, argv: []const [
     if (json) return out.jsonValue(a, result);
     switch (op) {
         .delete => |slug| try out.stdout("Unpublished {s}\n", .{slug}),
-        .publish => try printLink(a, out, result),
+        .publish => {
+            if (result.object.get("updated") != null) try out.stdout("Updated in place:\n", .{});
+            try printLink(a, out, result);
+            if (result.object.get("previous")) |previous| if (jsonString(previous.object.get("url") orelse .null)) |url|
+                try out.stderr("Note: this path was already shared at {s}. Use --update-last to update a link in place.\n", .{url});
+        },
+        .previous => {},
         .list => {
             const items = result.object.get("links") orelse return error.InvalidLinksResponse;
             if (items != .array) return error.InvalidLinksResponse;
@@ -5761,10 +5798,16 @@ fn mcpToolsList(allocator: std.mem.Allocator, out: output.Output, id_value: std.
     try writeMcpTypedTool(&s, "runtime_pair_status", "Pairing progress for a profile from pair_runtime: exchanging, awaiting_confirmation (the user must click Trust and pair), paired, failed, or unknown_profile.", &.{
         .{ .name = "profile_id", .type_name = "string", .description = "profile_id returned by pair_runtime.", .required = true },
     });
-    try writeMcpTypedTool(&s, "publish_link", "Publish a file or static directory. Content becomes publicly accessible to anyone with the URL for 24 hours. Only publish what the user asked you to share.", &.{
+    try writeMcpTypedTool(&s, "publish_link", "Publish a file or static directory as a NEW Verde Link with a new URL. Content becomes publicly accessible to anyone with the URL for 24 hours. Only publish what the user asked you to share. When the user asks for changes to a page or file already shared in this conversation, call update_link with that link's slug instead, so the URL they sent stays the same. The result includes previous when this path already has a live link.", &.{
         .{ .name = "path", .type_name = "string", .description = "Absolute path or path relative to the default workspace.", .required = true },
         .{ .name = "title", .type_name = "string", .description = "Optional title of up to 120 characters." },
         .{ .name = "name", .type_name = "string", .description = "Optional URL name: the link becomes <name>-<random>.verdeai.link. Defaults to the title or folder/file name; pass \"\" for an unnamed link. Names impersonating brands or login/account pages are refused." },
+        .{ .name = "include_hidden", .type_name = "boolean", .description = "Include permitted hidden paths. Secret-like files are always excluded." },
+    });
+    try writeMcpTypedTool(&s, "update_link", "Replace the files of a live Verde Link this device published, keeping its URL and its original expiry. Use this, not publish_link, when the user asks you to edit, fix or change a page or file that was already shared: re-publish the edited path to the existing slug. Visitors see the old version until the new one has fully uploaded. Fails if the link expired or was unpublished; then publish_link a new one and give the user the new URL.", &.{
+        .{ .name = "slug", .type_name = "string", .description = "Slug or URL of the live link, as returned by publish_link or list_links.", .required = true },
+        .{ .name = "path", .type_name = "string", .description = "Absolute path or path relative to the default workspace.", .required = true },
+        .{ .name = "title", .type_name = "string", .description = "Optional new title of up to 120 characters; omit it to keep the current title." },
         .{ .name = "include_hidden", .type_name = "boolean", .description = "Include permitted hidden paths. Secret-like files are always excluded." },
     });
     try writeMcpTypedTool(&s, "unpublish_link", "Unpublish a Verde Link owned by this device.", &.{
@@ -6659,9 +6702,17 @@ fn mcpLinks(
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const op: links.Operation = if (std.mem.eql(u8, name, "publish_link")) blk: {
-        var p = std.json.parseFromValueLeaky(@FieldType(links.Operation, "publish"), a, arguments, .{}) catch
-            return mcpError(a, out, id, -32602, "publish_link requires path and accepts name, title and include_hidden");
+    const op: links.Operation = if (std.mem.eql(u8, name, "publish_link") or std.mem.eql(u8, name, "update_link")) blk: {
+        const update = std.mem.eql(u8, name, "update_link");
+        var p: @FieldType(links.Operation, "publish") = if (update) up: {
+            const u = std.json.parseFromValueLeaky(struct { slug: []const u8, path: []const u8, title: ?[]const u8 = null, include_hidden: bool = false }, a, arguments, .{}) catch
+                return mcpError(a, out, id, -32602, "update_link requires slug and path and accepts title and include_hidden");
+            break :up .{ .path = u.path, .update = u.slug, .title = u.title, .include_hidden = u.include_hidden };
+        } else new: {
+            const n = std.json.parseFromValueLeaky(struct { path: []const u8, title: ?[]const u8 = null, name: ?[]const u8 = null, include_hidden: bool = false }, a, arguments, .{}) catch
+                return mcpError(a, out, id, -32602, "publish_link requires path and accepts name, title and include_hidden");
+            break :new .{ .path = n.path, .title = n.title, .name = n.name, .include_hidden = n.include_hidden };
+        };
         if (p.path.len == 0) return mcpError(a, out, id, -32602, "publish_link requires a nonempty path");
         if (!std.fs.path.isAbsolute(p.path)) {
             // The default selector can be an opaque ID even when a path is available.
@@ -6701,7 +6752,7 @@ fn mcpToolsCall(
     const tool_name = jsonString(params.object.get("name") orelse .null) orelse
         return try mcpError(allocator, out, id_value, -32602, "tools/call requires name");
     const arguments = params.object.get("arguments") orelse .null;
-    if (std.mem.eql(u8, tool_name, "publish_link") or std.mem.eql(u8, tool_name, "unpublish_link") or std.mem.eql(u8, tool_name, "list_links"))
+    if (std.mem.eql(u8, tool_name, "publish_link") or std.mem.eql(u8, tool_name, "update_link") or std.mem.eql(u8, tool_name, "unpublish_link") or std.mem.eql(u8, tool_name, "list_links"))
         return mcpLinks(allocator, out, id_value, tool_name, arguments, default_workspace);
     const workspace = if (browser_arguments.fields(tool_name)) |allowed|
         browser_arguments.workspace(arguments, allowed, default_workspace) catch |err| {

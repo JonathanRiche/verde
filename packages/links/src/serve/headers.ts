@@ -10,9 +10,6 @@ export function headers(
   type = 'text/html',
   mode: 'page' | 'raw' | 'download' = 'page',
 ) {
-  const age = link
-    ? Math.max(0, Math.min(60, Math.floor((link.expires_at - Date.now()) / 1000)))
-    : 0
   const result = new Headers({
     'Content-Type': type + (type.startsWith('text/') ? '; charset=utf-8' : ''),
     'X-Content-Type-Options': 'nosniff',
@@ -20,7 +17,8 @@ export function headers(
     'Referrer-Policy': 'strict-origin-when-cross-origin',
     'Permissions-Policy':
       'camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), hid=()',
-    'Cache-Control': link ? 'public, max-age=' + age : 'no-store',
+    // Links can be updated in place: caches must revalidate (cheap with the ETag) before reuse.
+    'Cache-Control': link ? 'public, no-cache' : 'no-store',
   })
   if (mode === 'download') result.set('Content-Security-Policy', sandbox)
   else if (mode === 'raw' && link?.kind === 'file')

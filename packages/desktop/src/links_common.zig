@@ -94,6 +94,12 @@ pub fn parseSlug(input: []const u8) ![]const u8 {
     if (validSlug(input)) return input;
     const deep = "verde://links/open?slug=";
     if (std.mem.startsWith(u8, input, deep) and validSlug(input[deep.len..])) return input[deep.len..];
+    const page = "https://verdeai.link/open/";
+    if (std.mem.startsWith(u8, input, page)) {
+        const rest = input[page.len..];
+        const slug = rest[0 .. std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len];
+        if (validSlug(slug)) return slug;
+    }
     if (std.mem.startsWith(u8, input, "https://")) {
         var parts = std.mem.splitScalar(u8, input["https://".len..], '/');
         const host = parts.first();

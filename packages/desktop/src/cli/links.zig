@@ -13,10 +13,69 @@ const validSlug = common.validSlug;
 const secret_name = "device.secret";
 
 pub const Operation = union(enum) {
-    publish: struct { path: []const u8, title: ?[]const u8 = null, name: ?[]const u8 = null, include_hidden: bool = false },
+    publish: struct {
+        path: []const u8,
+        title: ?[]const u8 = null,
+        name: ?[]const u8 = null,
+        include_hidden: bool = false,
+        /// Replace the files of this live link (slug or URL) instead of publishing a new one.
+        update: ?[]const u8 = null,
+        /// Update the live link last published from the same path, else publish a new one.
+        update_last: bool = false,
+    },
     list,
     delete: []const u8,
+    /// The live link last published from this path by this device, or null.
+    previous: []const u8,
 };
+
+/// Server-issued id of a staged update: twelve characters of the slug alphabet.
+fn validUpdateId(id: []const u8) bool {
+    if (id.len != 12) return false;
+    for (id) |c| if (std.mem.indexOfScalar(u8, "abcdefghijkmnpqrstuvwxyz23456789", c) == null) return false;
+    return true;
+}
+
+// Which link each path was last published to, so a re-share can update it in place.
+const records_name = "published.json";
+const Record = struct { path: []const u8, slug: []const u8 };
+const max_records = 50;
+
+fn loadRecords(arena: Allocator, io: std.Io, data_dir: []const u8) ![]const Record {
+    const path = try std.fs.path.join(arena, &.{ data_dir, "links", records_name });
+    const bytes = Dir.cwd().readFileAlloc(io, path, arena, .limited(256 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => return &.{},
+        else => return err,
+    };
+    return std.json.parseFromSliceLeaky([]const Record, arena, bytes, .{ .ignore_unknown_fields = true }) catch &.{};
+}
+
+fn lastPublished(arena: Allocator, io: std.Io, data_dir: []const u8, real: []const u8) !?[]const u8 {
+    for (try loadRecords(arena, io, data_dir)) |record|
+        if (eq(u8, record.path, real) and common.safeServerSlug(record.slug)) return record.slug;
+    return null;
+}
+
+fn rememberPublished(arena: Allocator, io: std.Io, data_dir: []const u8, real: []const u8, slug: []const u8) !void {
+    var records: std.ArrayList(Record) = .empty;
+    try records.append(arena, .{ .path = real, .slug = slug });
+    for (try loadRecords(arena, io, data_dir)) |record| {
+        if (records.items.len >= max_records) break;
+        if (!eq(u8, record.path, real)) try records.append(arena, record);
+    }
+    const encoded = try std.json.Stringify.valueAlloc(arena, records.items, .{});
+    const path = try std.fs.path.join(arena, &.{ data_dir, "links" });
+    try Dir.cwd().createDirPath(io, path);
+    var dir = try Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    var atomic = try dir.createFileAtomic(io, records_name, .{
+        .replace = true,
+        .permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600),
+    });
+    defer atomic.deinit(io);
+    try atomic.file.writeStreamingAll(io, encoded);
+    try atomic.replace(io);
+}
 
 fn secretLike(name: []const u8) bool {
     for ([_][]const u8{ ".env", ".npmrc", ".netrc", ".pypirc", secret_name }) |exact|
@@ -188,7 +247,7 @@ pub fn errorMessage(err: anyerror) ?[]const u8 {
         error.FileChanged => "A file changed while it was being read; try again.",
         error.TitleExceeds120Characters => "Titles are limited to 120 characters.",
         error.NameExceeds120Characters => "Names are limited to 120 characters.",
-        error.InvalidLinkSlug => "That isn't a valid link slug.",
+        error.InvalidLinkSlug => "That isn't a valid link slug or Verde Link URL.",
         error.InvalidLinksURL => "VERDE_LINKS_URL must be https, or http for localhost.",
         error.LinksRequestTimedOut => "The Verde Links server didn't respond in time.",
         error.InsecureDeviceSecretPermissions => "The Verde Links device secret is readable by other users; fix its permissions (0600).",
@@ -222,11 +281,13 @@ pub const Client = struct {
             .publish => |p| {
                 if (p.title) |title| if (try std.unicode.utf8CountCodepoints(title) > 120) return error.TitleExceeds120Characters;
                 if (p.name) |name| if (try std.unicode.utf8CountCodepoints(name) > 120) return error.NameExceeds120Characters;
+                if (p.update) |target| _ = try common.parseSlug(target);
                 snapshot.include_hidden = p.include_hidden;
                 try snapshot.collect(p.path);
             },
             .delete => |slug| if (!validSlug(slug)) return error.InvalidLinkSlug,
             .list => {},
+            .previous => {},
         }
         var auth = try deviceToken(arena, self.io, self.data_dir);
         defer std.crypto.secureZero(u8, &auth);
@@ -245,13 +306,31 @@ pub const Client = struct {
         switch (op) {
             .list => return api.request(.GET, api.root, null),
             .delete => |slug| return api.request(.DELETE, try arena.print("{s}/{s}", .{ api.root, slug }), null),
+            .previous => |path| {
+                const real = Dir.cwd().realPathFileAlloc(self.io, path, arena) catch return .null;
+                const slug = try lastPublished(arena, self.io, self.data_dir, real) orelse return .null;
+                return api.live(slug);
+            },
             .publish => |p| {
+                const real = Dir.cwd().realPathFileAlloc(self.io, p.path, arena) catch null;
+                var previous = if (real) |r| try lastPublished(arena, self.io, self.data_dir, r) else null;
+                const target = if (p.update) |u| try common.parseSlug(u) else if (p.update_last) previous else null;
+                if (target) |slug| {
+                    if (api.update(slug, p.title, &snapshot)) |result| {
+                        if (real) |r| rememberPublished(arena, self.io, self.data_dir, r, slug) catch {};
+                        return result;
+                    } else |err| {
+                        // --update-last publishes afresh once the remembered link has expired or was deleted.
+                        if (p.update != null or err != error.LinksRequestFailed or
+                            (api.status != .gone and api.status != .not_found)) return err;
+                        self.detail = null;
+                        previous = null;
+                    }
+                }
                 // The server owns the naming policy: an explicit name is checked strictly, while the
                 // automatic hint (title, else folder or file name) only has blocked words dropped.
-                const hint: ?[]const u8 = if (p.name != null) null else p.title orelse blk: {
-                    const real = Dir.cwd().realPathFileAlloc(self.io, p.path, arena) catch break :blk null;
-                    break :blk std.fs.path.basename(real);
-                };
+                const hint: ?[]const u8 = if (p.name != null) null else p.title orelse
+                    if (real) |r| std.fs.path.basename(r) else null;
                 const manifest = try std.json.Stringify.valueAlloc(arena, .{
                     .kind = if (snapshot.site) "site" else "file",
                     .title = p.title,
@@ -270,6 +349,12 @@ pub const Client = struct {
                 }
                 var result = try api.request(.POST, try arena.print("{s}/finalize", .{link}), "");
                 try result.object.put(arena, "skipped", .{ .array = snapshot.skipped.toManaged(arena) });
+                // A live link from the same path means the caller probably meant to update it.
+                if (previous) |old| if (!eq(u8, old, slug.string)) {
+                    const live = api.live(old) catch .null;
+                    if (live != .null) try result.object.put(arena, "previous", live);
+                };
+                if (real) |r| rememberPublished(arena, self.io, self.data_dir, r, slug.string) catch {};
                 return result;
             },
         }
@@ -283,6 +368,41 @@ const Api = struct {
     agent: []const u8,
     root: []const u8,
     buffer: []u8,
+    status: std.http.Status = .ok,
+
+    /// Replace a live link's files: stage, upload everything, then switch versions atomically.
+    fn update(self: *Api, slug: []const u8, title: ?[]const u8, snapshot: *Snapshot) !Value {
+        const arena = self.client.arena;
+        // An omitted title keeps the current one; the slug, and so any name, never changes.
+        const manifest = try std.json.Stringify.valueAlloc(arena, .{
+            .kind = if (snapshot.site) "site" else "file",
+            .title = title,
+            .files = snapshot.files.items,
+        }, .{ .emit_null_optional_fields = false });
+        const link = try arena.print("{s}/{s}", .{ self.root, slug });
+        const started = try self.request(.POST, try arena.print("{s}/updates", .{link}), manifest);
+        const id = started.object.get("update_id") orelse return error.InvalidLinksResponse;
+        if (id != .string or !validUpdateId(id.string)) return error.InvalidLinksResponse;
+        const staged = try arena.print("{s}/updates/{s}", .{ link, id.string });
+        for (snapshot.files.items, snapshot.bodies.items) |entry, bytes|
+            _ = try self.request(.PUT, try arena.print("{s}/files/{s}", .{ staged, try encodePath(arena, entry.path) }), bytes);
+        var result = try self.request(.POST, try arena.print("{s}/finalize", .{staged}), "");
+        try result.object.put(arena, "updated", .{ .bool = true });
+        try result.object.put(arena, "skipped", .{ .array = snapshot.skipped.toManaged(arena) });
+        return result;
+    }
+
+    /// The owner's view of a link if it is still active, else null.
+    fn live(self: *Api, slug: []const u8) !Value {
+        if (!common.safeServerSlug(slug)) return .null;
+        const link = self.request(.GET, try self.client.arena.print("{s}/{s}", .{ self.root, slug }), null) catch |err| {
+            if (err != error.LinksRequestFailed) return err;
+            self.client.detail = null;
+            return .null;
+        };
+        const status = link.object.get("status") orelse return .null;
+        return if (status == .string and eq(u8, status.string, "active")) link else .null;
+    }
 
     fn request(self: *Api, method: std.http.Method, url: []const u8, body: ?[]const u8) !Value {
         var writer: std.Io.Writer = .fixed(self.buffer);
@@ -299,6 +419,7 @@ const Api = struct {
             .extra_headers = &.{.{ .name = "X-Verde-Client", .value = self.agent }},
         };
         const response = try common.fetch(self.http, options, 60_000);
+        self.status = response.status;
         const arena = self.client.arena;
         if (response.status.class() != .success) {
             self.client.detail = try serverError(arena, response.status, writer.buffered());
@@ -477,6 +598,91 @@ test "Verde Links loopback create upload finalize list delete" {
         const deleted = try client.run(.{ .delete = "k7m2q9xw4t" });
         try t.expect(deleted.object.get("ok").?.bool);
     }
+    switch (try select.await()) {
+        .served => |r| try r,
+        .timeout => return error.FixtureTimeout,
+    }
+}
+
+const Step = struct { method: std.http.Method, target: []const u8, status: std.http.Status = .ok, reply: []const u8 };
+
+fn serveSteps(listener: *std.Io.net.Server, io: std.Io, steps: []const Step) !void {
+    const t = std.testing;
+    for (steps, 0..) |step, i| {
+        const stream = try listener.accept(io);
+        defer stream.close(io);
+        var rbuf: [8192]u8 = undefined;
+        var wbuf: [1024]u8 = undefined;
+        var reader = stream.reader(io, &rbuf);
+        var writer = stream.writer(io, &wbuf);
+        var server: std.http.Server = .init(&reader.interface, &writer.interface);
+        var req = try server.receiveHead();
+        try t.expectEqualStrings(step.target, req.head.target);
+        try t.expectEqual(step.method, req.head.method);
+        var buf: [1024]u8 = undefined;
+        const body = if (req.head.content_length != null) try req.readerExpectNone(&buf).allocRemaining(t.allocator, .limited(2048)) else "";
+        defer if (body.len > 0) t.allocator.free(body);
+        if (i == 0) {
+            // An update sends the manifest without naming fields: the slug never changes.
+            var parsed = try std.json.parseFromSlice(struct { kind: []const u8, title: []const u8, files: []Entry }, t.allocator, body, .{});
+            defer parsed.deinit();
+            try t.expectEqualStrings("New title", parsed.value.title);
+            try t.expectEqual(1, parsed.value.files.len);
+        }
+        try req.respond(step.reply, .{ .status = step.status, .keep_alive = false });
+    }
+}
+
+test "Verde Links updates a live link in place and falls back once it is gone" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var threaded: std.Io.Threaded = .init(t.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.createDir(io, "site", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "site/index.html", .data = "abc" });
+    const site = try a.print("{s}/site", .{root});
+    try rememberPublished(a, io, root, site, "k7m2q9xw4t");
+    try t.expectEqualStrings("k7m2q9xw4t", (try lastPublished(a, io, root, site)).?);
+    try t.expect(try lastPublished(a, io, root, root) == null);
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    var client = Client{ .io = io, .arena = a, .data_dir = root, .version = "test", .base = try a.print("http://127.0.0.1:{d}", .{listener.socket.address.getPort()}) };
+    const old = "/api/v1/links/k7m2q9xw4t";
+    const fresh = "/api/v1/links/k8m2q9xw4t";
+    const steps = [_]Step{
+        .{ .method = .POST, .target = old ++ "/updates", .status = .created, .reply = "{\"update_id\":\"abcdefghijkm\",\"version\":2,\"future\":1}" },
+        .{ .method = .PUT, .target = old ++ "/updates/abcdefghijkm/files/index.html", .reply = "{}" },
+        .{ .method = .POST, .target = old ++ "/updates/abcdefghijkm/finalize", .reply = "{\"status\":\"active\",\"version\":2}" },
+        .{ .method = .POST, .target = old ++ "/updates", .status = .gone, .reply = "{\"error\":{\"code\":\"gone\",\"message\":\"Link no longer available.\"}}" },
+        .{ .method = .POST, .target = "/api/v1/links", .status = .created, .reply = "{\"slug\":\"k8m2q9xw4t\"}" },
+        .{ .method = .PUT, .target = fresh ++ "/files/index.html", .reply = "{}" },
+        .{ .method = .POST, .target = fresh ++ "/finalize", .reply = "{\"status\":\"active\"}" },
+        .{ .method = .GET, .target = fresh, .reply = "{\"status\":\"active\",\"url\":\"https://k8m2q9xw4t.verdeai.link/\"}" },
+    };
+    const Result = union(enum) { served: anyerror!void, timeout: std.Io.Cancelable!void };
+    var buffer: [2]Result = undefined;
+    var select = std.Io.Select(Result).init(io, &buffer);
+    defer select.cancelDiscard();
+    try select.concurrent(.served, serveSteps, .{ &listener, io, &steps });
+    select.async(.timeout, std.Io.sleep, .{ io, std.Io.Duration.fromSeconds(8), .awake });
+    const updated = try client.run(.{ .publish = .{ .path = site, .title = "New title", .update_last = true } });
+    try t.expect(updated.object.get("updated").?.bool);
+    try t.expectEqual(2, updated.object.get("version").?.integer);
+    // The remembered link has expired: --update-last publishes a new one and remembers it.
+    const published = try client.run(.{ .publish = .{ .path = site, .title = "New title", .update_last = true } });
+    try t.expect(published.object.get("updated") == null);
+    try t.expect(published.object.get("previous") == null);
+    try t.expectEqualStrings("k8m2q9xw4t", (try lastPublished(a, io, root, site)).?);
+    const previous = try client.run(.{ .previous = site });
+    try t.expectEqualStrings("https://k8m2q9xw4t.verdeai.link/", previous.object.get("url").?.string);
+    try t.expectError(error.InvalidLinkSlug, client.run(.{ .publish = .{ .path = site, .update = "not a slug" } }));
     switch (try select.await()) {
         .served => |r| try r,
         .timeout => return error.FixtureTimeout,
