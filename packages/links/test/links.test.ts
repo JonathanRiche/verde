@@ -538,7 +538,7 @@ it('serves verified app link files for the phone apps on the apex only', async (
   expect(statement.relation).toEqual(['delegate_permission/common.handle_all_urls'])
   expect(statement.target.namespace).toBe('android_app')
   expect(statement.target.package_name).toBe('dev.verdeai.app')
-  expect(statement.target.sha256_cert_fingerprints.length).toBeGreaterThan(0)
+  expect(statement.target.sha256_cert_fingerprints).toHaveLength(2)
   for (const print of statement.target.sha256_cert_fingerprints)
     expect(print).toMatch(/^(?:[0-9A-F]{2}:){31}[0-9A-F]{2}$/)
   const apple = await anonymous('/.well-known/apple-app-site-association')

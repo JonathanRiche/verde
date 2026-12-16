@@ -10,10 +10,10 @@ const openPaths = '/open/*'
 // key (builds installed from Play) and the upload key (builds sideloaded from the CI bundle).
 export const androidCertificates = [
   // Play app signing key.
-  '',
+  '13:E0:4D:F7:6A:10:8E:6D:F2:60:76:02:66:9D:0F:F1:F7:E2:68:D3:1D:4A:FF:22:B1:74:9D:9E:AA:EC:8F:B7',
   // Upload key, CN=Verde Android Upload.
   '14:E5:CC:42:9C:07:C5:F4:F0:7C:50:0F:EE:19:DA:0C:F1:4E:CC:B4:55:E7:3F:95:FD:32:39:C0:AB:00:6D:38',
-].filter(Boolean)
+]
 
 const json = (body: unknown) =>
   new Response(JSON.stringify(body), {
