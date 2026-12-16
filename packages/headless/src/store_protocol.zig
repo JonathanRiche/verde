@@ -487,6 +487,8 @@ pub const Thread = struct {
     title: []const u8,
     archived: bool = false,
     committed: bool = true,
+    pinned: ?bool = null,
+    pinned_at_ms: ?i64 = null,
     /// Unix seconds since the last chat activity.
     last_activity_at: ?i64 = null,
     provider_thread_id: ?[]const u8 = null,
@@ -895,6 +897,8 @@ pub const ThreadListItem = struct {
     sort_index: usize = 0,
     archived: bool = false,
     committed: bool = true,
+    pinned: bool = false,
+    pinned_at_ms: ?i64 = null,
     /// Unix seconds since the last chat activity.
     last_activity_at: ?i64 = null,
     provider_thread_id: ?[]const u8 = null,

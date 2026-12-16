@@ -1216,7 +1216,7 @@ fn summary(a: A, t: *const Thread, wall: i64) E!p.ThreadSummary {
     const seen = activityMs(t);
     const timestamp = if (host) |ms| @max(ms, seen orelse ms) else seen;
     const age = @as(i128, wall) - @as(i128, timestamp orelse 0);
-    return .{ .workspace_id = try a.dupe(u8, t.workspace_id), .thread_id = t.id, .title = t.metadata.title, .provider = t.saved.selection.provider orelse t.metadata.provider, .model = t.saved.selection.model orelse t.metadata.model_ref, .cwd = t.cwd, .open = true, .archived = t.metadata.archived, .last_activity_at_ms = timestamp, .status = if (t.turn) |turn| turn.status else "idle", .history_bucket = if (age < 86400000) "Today" else if (age < 604800000) "This week" else "Older" };
+    return .{ .workspace_id = try a.dupe(u8, t.workspace_id), .thread_id = t.id, .title = t.metadata.title, .provider = t.saved.selection.provider orelse t.metadata.provider, .model = t.saved.selection.model orelse t.metadata.model_ref, .cwd = t.cwd, .open = true, .archived = t.metadata.archived, .pinned = t.metadata.pinned orelse false, .pinned_at_ms = t.metadata.pinned_at_ms, .last_activity_at_ms = timestamp, .status = if (t.turn) |turn| turn.status else "idle", .history_bucket = if (age < 86400000) "Today" else if (age < 604800000) "This week" else "Older" };
 }
 fn messageRow(a: A, message: store.Message, fallback: []const u8, delivery: []const u8) E!m.Row {
     var images: []const m.Attachment = &.{};

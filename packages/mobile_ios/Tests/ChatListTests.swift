@@ -4,10 +4,12 @@ import XCTest
 /// Mobile navigation v2: the merged chat list's rules across devices (pure, no hosts or cores).
 final class ChatListTests: XCTestCase {
     private func thread(_ workspace: String, _ id: String, _ title: String, at: Int64?, state: String? = nil,
-                        archived: Bool = false) -> ThreadSummary {
+                        archived: Bool = false, pinned: Bool = false, pinnedAt: Int64? = nil) -> ThreadSummary {
         var made = ThreadSummary(workspace_id: workspace, thread_id: id, title: title, provider: "codex", model: nil, cwd: nil,
                                  open: true, archived: archived, last_activity_at_ms: at, status: "", history_bucket: "")
         made.state = state
+        made.pinned = pinned
+        made.pinned_at_ms = pinnedAt
         return made
     }
 
@@ -291,6 +293,28 @@ final class ChatListTests: XCTestCase {
         XCTAssertNotEqual(a, b, "Same ids on two devices are two routes")
         XCTAssertEqual(adaptivePath([a], opening: b, docked: true), [b])
         XCTAssertEqual(adaptivePath([a], opening: b, docked: false), [a, b])
+    }
+
+    func testPinnedChatsAppearInPinnedSectionInPinOrderAndHideWhenEmpty() {
+        let unpinned = mergeChatList(twoDevices, filter: ChatListFilter(), recentLimit: 10)
+        XCTAssertTrue(unpinned.pinned.isEmpty, "Pinned section hides when nothing is pinned")
+
+        let ws = workspace("lw", "verde", path: "/srv/verde", threads: [
+            thread("lw", "p2", "Pinned second", at: 900, state: "running", pinned: true, pinnedAt: 200),
+            thread("lw", "p1", "Pinned first", at: 100, state: "idle", pinned: true, pinnedAt: 100),
+            thread("lw", "r1", "Running unpinned", at: 800, state: "running"),
+            thread("lw", "d1", "Done unpinned", at: 700, state: "idle"),
+        ])
+        let att = attention(running: [("lw", "p2"), ("lw", "r1")], recent: [("lw", "d1")])
+        let slice = device("lightning", "Lightning", index: 0, workspaces: [ws], attention: att)
+        let merged = mergeChatList([slice], filter: ChatListFilter(), recentLimit: 10)
+        XCTAssertEqual(merged.pinned.map(\.thread.thread_id), ["p1", "p2"], "Pinned order is oldest-pinned first")
+        XCTAssertEqual(merged.running.map(\.thread.thread_id), ["r1"], "Pinned running chat is not duplicated in Active")
+        XCTAssertEqual(merged.recent.map(\.thread.thread_id), ["d1"], "Pinned idle chat is not duplicated in Done")
+        XCTAssertEqual(merged.pinned.first { $0.thread.thread_id == "p2" }?.thread.state, "running")
+
+        let filtered = mergeChatList([slice], filter: ChatListFilter(), recentLimit: 10, query: "second")
+        XCTAssertEqual(filtered.pinned.map(\.thread.thread_id), ["p2"])
     }
 }
 

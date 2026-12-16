@@ -321,6 +321,50 @@ class AllDevicesTest {
         compose.onNodeWithTag(WORKSPACE_CHIP).assertContentDescriptionEquals("Workspace filter: richetech · SLS")
     }
 
+    @Test fun pinnedSectionOrdersByPinTimeHidesWhenEmptyAndLongPressTogglesPin() {
+        val ws = Workspace(
+            workspace_id = WS_VERDE, label = "verde", path = "/srv/verde", open = true, panes = emptyList(),
+            threads = listOf(
+                ThreadSummary(WS_VERDE, "p2", "Pinned second", "codex", null, null, open = true, archived = false,
+                    pinned = true, pinned_at_ms = 200L, last_activity_at_ms = NOW - 10_000, status = "running",
+                    history_bucket = "Today", state = "running"),
+                ThreadSummary(WS_VERDE, "p1", "Pinned first", "codex", null, null, open = true, archived = false,
+                    pinned = true, pinned_at_ms = 100L, last_activity_at_ms = NOW - 60_000, status = "idle",
+                    history_bucket = "Today", state = "idle"),
+                ThreadSummary(WS_VERDE, "r1", "Active unpinned", "codex", null, null, open = true, archived = false,
+                    last_activity_at_ms = NOW - 20_000, status = "running", history_bucket = "Today", state = "running"),
+            ),
+        )
+        val device = DeviceProjection(
+            hostId = "lightning", label = "Lightning",
+            row = HostRow(SavedHost("lightning", "Lightning"), hostView("lightning", "Lightning", "ready")),
+            workspaces = WorkspacesView(listOf(ws), false, false, null, HistoryView("", emptyList(), null, false, null)),
+            attention = AttentionView(
+                items = emptyList(),
+                count = 0L,
+                loading = false,
+                needs = emptyList(),
+                running = listOf(
+                    AttentionChat(WS_VERDE, "p2", "Pinned second", "", AttentionChatState.running, "running", NOW - 10_000),
+                    AttentionChat(WS_VERDE, "r1", "Active unpinned", "", AttentionChatState.running, "running", NOW - 20_000),
+                ),
+                unread_chats = emptyList(), failed = emptyList(), recent = emptyList(),
+            ),
+        )
+        val sections = mergedSections(DevicesState(listOf(device), loaded = true), ListFilter(), emptySet())
+        assertEquals(listOf("p1", "p2"), sections.pinned.map { it.threadId })
+        assertEquals(listOf("r1"), sections.running.map { it.threadId })
+        assertTrue(sections.recent.isEmpty())
+
+        // Regular phone UI: Pinned section hidden when no pins, long-press Pin dispatches EventThreadPin.
+        launch()
+        await { exists(row("lightning", "l1")) }
+        compose.onNodeWithText("Pinned").assertDoesNotExist()
+        compose.onNode(hasTestTag(rowTag("lightning", WS_VERDE, "l1"))).performTouchInput { longClick() }
+        compose.onNodeWithTag("chat-action-pin-lightning/$WS_VERDE/l1").assertExists().performClick()
+        await { cores.getValue("lightning").events.any { it is EventThreadPin && it.thread_id == "l1" && it.pinned } }
+    }
+
     private fun pressBack() {
         compose.runOnUiThread { back.onBackPressed() }
         compose.waitForIdle()

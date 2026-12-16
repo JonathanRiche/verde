@@ -888,6 +888,10 @@ fn overlayCurrentThreadEdits(
 ) !void {
     if (!std.mem.eql(u8, current.title, baseline.title)) remote.title = current.title;
     if (current.archived != baseline.archived) remote.archived = current.archived;
+    if (current.pinned != baseline.pinned) {
+        remote.pinned = current.pinned;
+        remote.pinned_at_ms = current.pinned_at_ms;
+    }
     if (!baseline.committed and current.committed and !remote.committed) {
         // A close-time spool may contain the first durable action for a draft
         // while SQLite still holds its revision-paired uncommitted baseline.
@@ -11857,6 +11861,16 @@ pub const AppState = struct {
 
     pub fn isSidebarThreadPinned(self: *const AppState, workspace_id: []const u8, local_thread_id: []const u8) bool {
         if (workspace_id.len == 0 or local_thread_id.len == 0) return false;
+        for (self.project_controller.projects.items) |*project| {
+            if (!std.mem.eql(u8, project.id, workspace_id)) continue;
+            for (project.threads.items) |*thread| {
+                if (std.mem.eql(u8, thread.local_thread_id, local_thread_id)) {
+                    if (thread.pinned) return true;
+                    break;
+                }
+            }
+            break;
+        }
         for (self.sidebar_pinned_threads.items) |entry| {
             if (sidebarPinKeyMatches(entry, workspace_id, local_thread_id)) return true;
         }
@@ -11865,9 +11879,27 @@ pub const AppState = struct {
 
     pub fn setSidebarThreadPinned(self: *AppState, workspace_id: []const u8, local_thread_id: []const u8, pinned: bool) void {
         if (workspace_id.len == 0 or local_thread_id.len == 0) return;
+        const now_ms: ?i64 = if (pinned) @intCast(std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds()) else null;
+        var thread_changed = false;
+        for (self.project_controller.projects.items) |*project| {
+            if (!std.mem.eql(u8, project.id, workspace_id)) continue;
+            for (project.threads.items) |*thread| {
+                if (!std.mem.eql(u8, thread.local_thread_id, local_thread_id)) continue;
+                if (thread.pinned != pinned) {
+                    thread.pinned = pinned;
+                    thread.pinned_at_ms = now_ms;
+                    thread_changed = true;
+                }
+                break;
+            }
+            break;
+        }
         for (self.sidebar_pinned_threads.items, 0..) |entry, idx| {
             if (!sidebarPinKeyMatches(entry, workspace_id, local_thread_id)) continue;
-            if (pinned) return;
+            if (pinned) {
+                if (thread_changed) self.markDirty();
+                return;
+            }
             self.allocator.free(entry);
             _ = self.sidebar_pinned_threads.orderedRemove(idx);
             self.markDirty();
@@ -11876,7 +11908,10 @@ pub const AppState = struct {
             };
             return;
         }
-        if (!pinned) return;
+        if (!pinned) {
+            if (thread_changed) self.markDirty();
+            return;
+        }
         const key = std.fmt.allocPrint(self.allocator, "{s}\t{s}", .{ workspace_id, local_thread_id }) catch return;
         self.sidebar_pinned_threads.append(self.allocator, key) catch {
             self.allocator.free(key);

@@ -2490,7 +2490,11 @@ pub fn collectActivityRows(state: *runtime.AppState, all_scope: bool, out: []Act
             }
             if (count >= out.len or thread.isSubagentView() or thread.archived) continue;
             const pin_order = sidebarPinIndex(state, project.id, thread.local_thread_id);
-            const is_pinned = pin_order != null;
+            const is_pinned = thread.pinned or pin_order != null;
+            const resolved_pin_order: usize = pin_order orelse if (thread.pinned_at_ms) |ms|
+                (std.math.cast(usize, ms) orelse std.math.maxInt(usize))
+            else
+                std.math.maxInt(usize);
             const activity = thread.activityStatusForUi();
             const status = chatSurfaceStatusForUi(thread);
             const agent_activity = chatAgentActivity(state, project, thread);
@@ -2525,7 +2529,7 @@ pub fn collectActivityRows(state: *runtime.AppState, all_scope: bool, out: []Act
                 .chat_background = chat_background,
                 .has_agent_wait = has_agent_wait,
                 .pinned = is_pinned,
-                .pin_order = pin_order orelse 0,
+                .pin_order = resolved_pin_order,
                 .sort_ms = sort_ms,
             };
             count += 1;

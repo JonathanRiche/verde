@@ -2676,16 +2676,18 @@ pub const Store = struct {
                 null,
                 null,
                 store_revision,
+                false,
+                null,
             );
         } else {
             const lookup_stmt = try self.conn.prepare(
-                "select id, provider_thread_id from threads where workspace_id = ?1 and local_thread_id = ?2",
+                "select id, provider_thread_id, pinned, pinned_at_ms from threads where workspace_id = ?1 and local_thread_id = ?2",
             );
             defer lookup_stmt.deinit();
             const update_stmt = try self.conn.prepare(
-                "update threads set sort_index = ?1, title = ?2, archived = ?3, committed = ?4, last_activity_at = ?5, provider_thread_id = ?6, model_ref = ?7, reasoning_effort = ?8, reasoning_variant = ?9, fast_mode = ?10, access_mode = ?11, provider = ?12, harness = ?13, tui_dock_id = ?14, draft = ?15, draft_image_path = ?16, draft_image_mime = ?17, draft_image_byte_size = ?18, draft_images_json = ?19, cwd = ?20, profile_id = ?21, runtime_id = ?22, repository_id = ?23, repository_cwd = ?24 where id = ?25 and " ++
-                    "(sort_index, title, archived, committed, last_activity_at, provider_thread_id, model_ref, reasoning_effort, reasoning_variant, fast_mode, access_mode, provider, harness, tui_dock_id, draft, draft_image_path, draft_image_mime, draft_image_byte_size, draft_images_json, cwd, profile_id, runtime_id, repository_id, repository_cwd) is not " ++
-                    "(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+                "update threads set sort_index = ?1, title = ?2, archived = ?3, committed = ?4, last_activity_at = ?5, provider_thread_id = ?6, model_ref = ?7, reasoning_effort = ?8, reasoning_variant = ?9, fast_mode = ?10, access_mode = ?11, provider = ?12, harness = ?13, tui_dock_id = ?14, draft = ?15, draft_image_path = ?16, draft_image_mime = ?17, draft_image_byte_size = ?18, draft_images_json = ?19, cwd = ?20, profile_id = ?21, runtime_id = ?22, repository_id = ?23, repository_cwd = ?24, pinned = ?25, pinned_at_ms = ?26 where id = ?27 and " ++
+                    "(sort_index, title, archived, committed, last_activity_at, provider_thread_id, model_ref, reasoning_effort, reasoning_variant, fast_mode, access_mode, provider, harness, tui_dock_id, draft, draft_image_path, draft_image_mime, draft_image_byte_size, draft_images_json, cwd, profile_id, runtime_id, repository_id, repository_cwd, pinned, pinned_at_ms) is not " ++
+                    "(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
             );
             defer update_stmt.deinit();
             for (workspace.threads, 0..) |thread, thread_index| {
@@ -2768,6 +2770,8 @@ pub const Store = struct {
     ) !void {
         var existing_thread_id: ?i64 = null;
         var provider_thread_matches = false;
+        var existing_pinned = false;
+        var existing_pinned_at_ms: ?i64 = null;
         if (thread.local_thread_id.len != 0) {
             try lookup_stmt.reset();
             try lookup_stmt.clearBindings();
@@ -2776,10 +2780,13 @@ pub const Store = struct {
                 const row: zqlite.Row = .{ .stmt = lookup_stmt };
                 existing_thread_id = row.int(0);
                 provider_thread_matches = optionalBytesEqual(row.nullableText(1), thread.provider_thread_id);
+                existing_pinned = row.int(2) != 0;
+                existing_pinned_at_ms = row.nullableInt(3);
             }
             try lookup_stmt.reset();
         }
         if (existing_thread_id == null) {
+            const next_pinned = thread.pinned orelse false;
             try self.insertThread(
                 workspace_row_id,
                 @as(i64, @intCast(thread_index)),
@@ -2808,6 +2815,8 @@ pub const Store = struct {
                 thread.repository_id,
                 thread.repository_cwd,
                 store_revision,
+                next_pinned,
+                if (next_pinned) thread.pinned_at_ms else null,
             );
             return;
         }
@@ -2826,6 +2835,13 @@ pub const Store = struct {
         else
             try self.providerThreadIdForClientWrite(thread_row_id, thread.provider_thread_id);
         defer if (provider_thread.owned) self.allocator.free(provider_thread.value.?);
+        const next_pinned = if (thread.pinned) |value| value else existing_pinned;
+        const next_pinned_at_ms: ?i64 = if (!next_pinned)
+            null
+        else if (thread.pinned != null)
+            thread.pinned_at_ms orelse existing_pinned_at_ms
+        else
+            existing_pinned_at_ms;
         try update_stmt.reset();
         try update_stmt.clearBindings();
         try update_stmt.bind(.{
@@ -2853,6 +2869,8 @@ pub const Store = struct {
             thread.runtime_id,
             thread.repository_id,
             thread.repository_cwd,
+            boolToInt(next_pinned),
+            next_pinned_at_ms,
             thread_row_id,
         });
         try update_stmt.stepToCompletion();
@@ -3245,7 +3263,9 @@ pub const Store = struct {
             \\    profile_id text,
             \\    runtime_id text,
             \\    repository_id text,
-            \\    repository_cwd text
+            \\    repository_cwd text,
+            \\    pinned integer not null default 0,
+            \\    pinned_at_ms integer
             \\);
             \\create temp table if not exists preserved_workspaces (
             \\    workspace_id text not null,
@@ -3347,7 +3367,8 @@ pub const Store = struct {
             \\       t.last_activity_at, t.provider_thread_id, t.model_ref, t.reasoning_effort,
             \\       t.reasoning_variant, t.fast_mode, t.access_mode, t.provider, t.harness, t.tui_dock_id,
             \\       t.draft, t.draft_image_path, t.draft_image_mime, t.draft_image_byte_size,
-            \\       t.draft_images_json, t.cwd, t.profile_id, t.runtime_id, t.repository_id, t.repository_cwd
+            \\       t.draft_images_json, t.cwd, t.profile_id, t.runtime_id, t.repository_id, t.repository_cwd,
+            \\       t.pinned, t.pinned_at_ms
             \\from threads t join workspaces w on w.id = t.workspace_id
             \\where t.local_thread_id is not null and (
             \\    t.committed != 0
@@ -3577,7 +3598,7 @@ pub const Store = struct {
             \\                     last_activity_at, provider_thread_id, model_ref, reasoning_effort,
             \\                     reasoning_variant, fast_mode, access_mode, provider, harness, tui_dock_id,
             \\                     draft, draft_image_path, draft_image_mime, draft_image_byte_size, draft_images_json, cwd,
-            \\                     profile_id, runtime_id, repository_id, repository_cwd)
+            \\                     profile_id, runtime_id, repository_id, repository_cwd, pinned, pinned_at_ms)
             \\select w.id,
             \\       (select coalesce(max(t2.sort_index) + 1, 0) from threads t2 where t2.workspace_id = w.id)
             \\           + (row_number() over (partition by p.workspace_key order by p.sort_index) - 1),
@@ -3585,7 +3606,7 @@ pub const Store = struct {
             \\       p.provider_thread_id, p.model_ref, p.reasoning_effort, p.reasoning_variant,
             \\       p.fast_mode, p.access_mode, p.provider, p.harness, p.tui_dock_id,
             \\       p.draft, p.draft_image_path, p.draft_image_mime, p.draft_image_byte_size, p.draft_images_json, p.cwd,
-            \\       p.profile_id, p.runtime_id, p.repository_id, p.repository_cwd
+            \\       p.profile_id, p.runtime_id, p.repository_id, p.repository_cwd, p.pinned, p.pinned_at_ms
             \\from temp.preserved_chat_threads p
             \\join workspaces w on w.workspace_id = p.workspace_key
             \\where not exists (
@@ -4362,9 +4383,9 @@ pub const Store = struct {
         const fast_code = if (thread.fast_mode) |value| try fastModeCode(value) else null;
         const access_code = if (thread.access_mode) |value| try accessModeCode(value) else null;
 
-        const existing_thread: ?struct { id: i64, open: bool, preserve_legacy_route: bool } = blk: {
+        const existing_thread: ?struct { id: i64, open: bool, preserve_legacy_route: bool, pinned: bool, pinned_at_ms: ?i64 } = blk: {
             const row = (try self.conn.row(
-                "select id, open, committed, profile_id, runtime_id, repository_id, repository_cwd from threads where workspace_id = ?1 and local_thread_id = ?2",
+                "select id, open, committed, profile_id, runtime_id, repository_id, repository_cwd, pinned, pinned_at_ms from threads where workspace_id = ?1 and local_thread_id = ?2",
                 .{ workspace_id, thread.local_thread_id },
             )) orelse break :blk null;
             defer row.deinit();
@@ -4379,6 +4400,8 @@ pub const Store = struct {
                     row.nullableText(6),
                     thread,
                 ),
+                .pinned = row.int(7) != 0,
+                .pinned_at_ms = row.nullableInt(8),
             };
         };
         if (existing_thread) |found| {
@@ -4395,8 +4418,15 @@ pub const Store = struct {
             const runtime_id: ?[]const u8 = if (found.preserve_legacy_route) null else thread.runtime_id;
             const repository_id: ?[]const u8 = if (found.preserve_legacy_route) null else thread.repository_id;
             const repository_cwd: ?[]const u8 = if (found.preserve_legacy_route) null else thread.repository_cwd;
+            const next_pinned = if (thread.pinned) |value| value else found.pinned;
+            const next_pinned_at_ms: ?i64 = if (!next_pinned)
+                null
+            else if (thread.pinned != null)
+                thread.pinned_at_ms orelse found.pinned_at_ms
+            else
+                found.pinned_at_ms;
             try self.conn.exec(
-                "update threads set title = ?1, archived = ?2, committed = ?3, last_activity_at = ?4, provider_thread_id = ?5, model_ref = ?6, reasoning_effort = ?7, reasoning_variant = ?8, fast_mode = ?9, access_mode = ?10, provider = ?11, harness = ?12, tui_dock_id = ?13, draft = ?14, draft_image_path = ?15, draft_image_mime = ?16, draft_image_byte_size = ?17, draft_images_json = ?18, cwd = ?19, profile_id = ?20, runtime_id = ?21, repository_id = ?22, repository_cwd = ?23 where id = ?24",
+                "update threads set title = ?1, archived = ?2, committed = ?3, last_activity_at = ?4, provider_thread_id = ?5, model_ref = ?6, reasoning_effort = ?7, reasoning_variant = ?8, fast_mode = ?9, access_mode = ?10, provider = ?11, harness = ?12, tui_dock_id = ?13, draft = ?14, draft_image_path = ?15, draft_image_mime = ?16, draft_image_byte_size = ?17, draft_images_json = ?18, cwd = ?19, profile_id = ?20, runtime_id = ?21, repository_id = ?22, repository_cwd = ?23, pinned = ?24, pinned_at_ms = ?25 where id = ?26",
                 .{
                     thread.title,
                     boolToInt(thread.archived),
@@ -4421,6 +4451,8 @@ pub const Store = struct {
                     runtime_id,
                     repository_id,
                     repository_cwd,
+                    boolToInt(next_pinned),
+                    next_pinned_at_ms,
                     found.id,
                 },
             );
@@ -4429,6 +4461,7 @@ pub const Store = struct {
             return;
         }
 
+        const next_pinned = thread.pinned orelse false;
         try self.insertThread(
             workspace_id,
             null,
@@ -4457,6 +4490,8 @@ pub const Store = struct {
             thread.repository_id,
             thread.repository_cwd,
             null,
+            next_pinned,
+            if (next_pinned) thread.pinned_at_ms else null,
         );
     }
 
@@ -5557,9 +5592,12 @@ pub const Store = struct {
                 null,
                 null,
                 store_revision,
+                false,
+                null,
             );
         } else {
             for (workspace.threads, 0..) |thread, thread_index| {
+                const next_pinned = thread.pinned orelse false;
                 try self.insertThread(
                     workspace_row_id,
                     @as(i64, @intCast(thread_index)),
@@ -5588,6 +5626,8 @@ pub const Store = struct {
                     thread.repository_id,
                     thread.repository_cwd,
                     store_revision,
+                    next_pinned,
+                    if (next_pinned) thread.pinned_at_ms else null,
                 );
             }
         }
@@ -5623,6 +5663,8 @@ pub const Store = struct {
         repository_id: ?[]const u8,
         repository_cwd: ?[]const u8,
         store_revision: ?i64,
+        pinned: bool,
+        pinned_at_ms: ?i64,
     ) !void {
         const provider_code = try providerCode(provider);
         const harness_code = try harnessCode(harness);
@@ -5634,8 +5676,8 @@ pub const Store = struct {
         defer if (draft_images_json) |value| self.allocator.free(value);
 
         try self.conn.exec(
-            "insert into threads (workspace_id, sort_index, title, archived, committed, local_thread_id, last_activity_at, provider_thread_id, model_ref, reasoning_effort, reasoning_variant, fast_mode, access_mode, provider, harness, tui_dock_id, draft, draft_image_path, draft_image_mime, draft_image_byte_size, draft_images_json, cwd, profile_id, runtime_id, repository_id, repository_cwd) " ++
-                "values (?1, coalesce(?2, (select coalesce(max(sort_index) + 1, 0) from threads where workspace_id = ?1)), ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
+            "insert into threads (workspace_id, sort_index, title, archived, committed, local_thread_id, last_activity_at, provider_thread_id, model_ref, reasoning_effort, reasoning_variant, fast_mode, access_mode, provider, harness, tui_dock_id, draft, draft_image_path, draft_image_mime, draft_image_byte_size, draft_images_json, cwd, profile_id, runtime_id, repository_id, repository_cwd, pinned, pinned_at_ms) " ++
+                "values (?1, coalesce(?2, (select coalesce(max(sort_index) + 1, 0) from threads where workspace_id = ?1)), ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
             .{
                 workspace_row_id,
                 sort_index,
@@ -5663,6 +5705,8 @@ pub const Store = struct {
                 runtime_id,
                 repository_id,
                 repository_cwd,
+                boolToInt(pinned),
+                pinned_at_ms,
             },
         );
         const thread_row_id = self.conn.lastInsertedRowId();

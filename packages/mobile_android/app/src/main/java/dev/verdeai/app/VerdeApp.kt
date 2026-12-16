@@ -739,6 +739,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         // Every companion across connected devices, full size, from ⋯.
         onCompanions = if (quickAccess.pins.isNotEmpty() || unifiedRoster.anySupported || unifiedRoster.entries.isNotEmpty() || unifiedRoster.anyLoading || companionState.available)
             ::openRoster else null,
+        onPinChat = { row, pinned -> manage.pinThread(row.hostId, row.workspaceId, row.threadId, pinned) },
     )
     val docked = tier.docked
     val selectedKey = if (onThreadRoute && docked) entry?.arguments?.let { a ->

@@ -346,6 +346,8 @@ pub const ChatThread = struct {
     title: [:0]const u8,
     archived: bool = false,
     committed: bool = false,
+    pinned: bool = false,
+    pinned_at_ms: ?i64 = null,
     local_thread_id: [:0]const u8,
     last_activity_at: i64 = 0,
     provider_thread_id: ?[:0]const u8 = null,

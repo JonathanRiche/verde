@@ -371,3 +371,35 @@ test "links_open gives an update hint for older hosts and preserves daemon messa
         try eql(if (h.eq(code, "not_found")) "rejected" else "Update Verde on your computer to open links", p.s(p.get(job, "error"), "message"));
     }
 }
+
+test "thread_pin toggles pinned state via chat.thread.upsert and retries conflicts" {
+    var f = try Fixture.init(&.{"chat:write"}, &.{});
+    defer f.deinit();
+    const pin_id = try f.intent("thread_pin", .{ .workspace_id = "ws-1", .thread_id = "t-1", .pinned = true });
+    try f.reply("daemon.client.register", .{ .client_id = "c-1" });
+    try f.reply("chat.thread.get", .{
+        .store_revision = 4,
+        .thread = .{ .local_thread_id = "t-1", .title = "Pinned chat", .provider = "codex", .pinned = false },
+    });
+    const upsert1 = try f.params("chat.thread.upsert");
+    try expect(p.yes(p.get(p.get(upsert1, "thread"), "pinned")));
+    try expect(p.num(p.get(p.get(upsert1, "thread"), "pinned_at_ms")) != null);
+    try f.reject("chat.thread.upsert", "conflict", "stale revision");
+    try f.reply("chat.thread.get", .{
+        .store_revision = 5,
+        .thread = .{ .local_thread_id = "t-1", .title = "Pinned chat", .provider = "codex", .pinned = false },
+    });
+    try f.reply("chat.thread.upsert", .{ .store_revision = 6, .applied = true });
+    try eql("succeeded", p.s(try f.job(pin_id), "state"));
+
+    const unpin_id = try f.intent("thread_pin", .{ .workspace_id = "ws-1", .thread_id = "t-1", .pinned = false });
+    try f.reply("chat.thread.get", .{
+        .store_revision = 6,
+        .thread = .{ .local_thread_id = "t-1", .title = "Pinned chat", .provider = "codex", .pinned = true, .pinned_at_ms = 1000 },
+    });
+    const upsert2 = try f.params("chat.thread.upsert");
+    try expect(!p.yes(p.get(p.get(upsert2, "thread"), "pinned")));
+    try expect(p.get(p.get(upsert2, "thread"), "pinned_at_ms") == .null);
+    try f.reply("chat.thread.upsert", .{ .store_revision = 7, .applied = true });
+    try eql("succeeded", p.s(try f.job(unpin_id), "state"));
+}

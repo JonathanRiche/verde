@@ -207,6 +207,7 @@ struct ChatListTerminal: Identifiable {
 
 struct MergedChatList {
     var needs: [ChatListEntry] = []
+    var pinned: [ChatListEntry] = []
     var running: [ChatListEntry] = []
     /// "Recent" on the merged list; "Chats" in a workspace scope.
     var recent: [ChatListEntry] = []
@@ -214,7 +215,7 @@ struct MergedChatList {
     var archived: [ChatListEntry] = []
     /// Running terminals (merged list) or all of the workspace's terminals (scope).
     var terminals: [ChatListTerminal] = []
-    var isEmpty: Bool { needs.isEmpty && running.isEmpty && recent.isEmpty && terminals.isEmpty }
+    var isEmpty: Bool { needs.isEmpty && pinned.isEmpty && running.isEmpty && recent.isEmpty && terminals.isEmpty }
 }
 
 /// The Done list excludes every pending result. The count opens the other reviews.
@@ -272,7 +273,13 @@ func mergeChatList(_ slices: [DeviceSlice], filter: ChatListFilter, recentLimit:
             ChatListTerminal(host: slice.id, deviceLabel: slice.label, deviceIndex: slice.index, pane: pane,
                              workspaceLabel: labels[pane.workspace_id] ?? pane.workspace_id, offline: offline)
         }
+        var pinnedIDs: Set<ChatListID> = []
         func bucket(_ thread: ThreadSummary) {
+            if thread.pinned {
+                let row = entry(thread, running: coreChatState(thread.state) == .running)
+                if pinnedIDs.insert(row.id).inserted { out.pinned.append(row) }
+                return
+            }
             switch coreChatState(thread.state) {
             case .needs_you:
                 if !slice.structured || slice.requiresApproval(workspace: thread.workspace_id, thread: thread.thread_id, status: thread.status) {
@@ -320,16 +327,25 @@ func mergeChatList(_ slices: [DeviceSlice], filter: ChatListFilter, recentLimit:
             if slice.state.attention != nil {
                 let sections = homeSections(slice.state, limit: 500, hidden: slice.hidden)
                 for thread in sections.needs where !asking.contains(thread.thread_id) { bucket(thread) }
-                out.running += sections.running.filter { !asking.contains($0.thread_id) }.map { entry($0, running: true) }
-                out.recent += sections.recent.filter { !asking.contains($0.thread_id) }.map { entry($0) }
-                // The core's Recent projection is capped. A pending review may outlive it.
+                for thread in sections.running where !asking.contains(thread.thread_id) {
+                    if thread.pinned { bucket(thread) } else { out.running.append(entry(thread, running: true)) }
+                }
+                for thread in sections.recent where !asking.contains(thread.thread_id) {
+                    if thread.pinned { bucket(thread) } else { out.recent.append(entry(thread)) }
+                }
+                // Pinned chats and pending reviews may outlive the core's capped Recent projection.
                 let pending = Set(review.pending.keys.filter { $0.host == slice.id })
-                if !pending.isEmpty {
-                    let visible = Set((out.running + out.needs + out.recent).map(\.id))
-                    for workspace in all where workspace.open {
-                        for thread in workspace.threads where !thread.archived && listed(thread) && !slice.hidden.contains(thread.thread_id) {
-                            let id = ChatListID(host: slice.id, workspace: workspace.workspace_id, thread: thread.thread_id)
-                            if pending.contains(id), !visible.contains(id) { out.recent.append(entry(thread)) }
+                let visible = Set((out.running + out.needs + out.recent + out.pinned).map(\.id))
+                for workspace in all where workspace.open {
+                    let live = attentionStates(slice.state.attention, workspace: workspace.workspace_id)
+                    for thread in workspace.threads where !thread.archived && listed(thread) && !slice.hidden.contains(thread.thread_id) && !asking.contains(thread.thread_id) {
+                        var current = thread
+                        if let state = live[thread.thread_id] { current.state = state.rawValue }
+                        let id = ChatListID(host: slice.id, workspace: workspace.workspace_id, thread: thread.thread_id)
+                        if current.pinned {
+                            if !visible.contains(id) { bucket(current) }
+                        } else if pending.contains(id), !visible.contains(id) {
+                            out.recent.append(entry(current))
                         }
                     }
                 }
@@ -350,12 +366,23 @@ func mergeChatList(_ slices: [DeviceSlice], filter: ChatListFilter, recentLimit:
             || entry.workspaceLabel.localizedCaseInsensitiveContains(needle) || entry.deviceLabel.localizedCaseInsensitiveContains(needle)
     }
     out.needs = byRecency(out.needs.filter(keep))
+    out.pinned = byPinOrder(out.pinned.filter(keep))
     out.running = byRecency(out.running.filter(keep))
     out.archived = byRecency(out.archived.filter(keep))
     let recent = byRecency(out.recent.filter(keep))
     out.recent = filter.workspace == nil ? Array(recent.prefix(max(0, recentLimit))) : recent
     out.terminals = out.terminals.filter { needle.isEmpty || $0.pane.title.localizedCaseInsensitiveContains(needle) }
     return out
+}
+
+/// Oldest pinned first (matching desktop's pin order); un-timestamped rows fall back to recency.
+private func byPinOrder(_ entries: [ChatListEntry]) -> [ChatListEntry] {
+    entries.enumerated().sorted { a, b in
+        let l = a.element.thread.pinned_at_ms ?? .max, r = b.element.thread.pinned_at_ms ?? .max
+        if l != r { return l < r }
+        let al = a.element.thread.last_activity_at_ms ?? .min, ar = b.element.thread.last_activity_at_ms ?? .min
+        return al != ar ? al > ar : a.offset < b.offset
+    }.map(\.element)
 }
 
 /// Newest activity first; untimed rows keep their place after the timed ones (stable).
@@ -442,6 +469,7 @@ struct ChatListActions {
     var pair: () -> Void
     /// Hides the list column (700 points and up); nil when the list is the stack's root.
     var hideList: (() -> Void)? = nil
+    var pin: ((ChatListEntry, Bool) -> Void)? = nil
     #if DEBUG
     /// Hosted tests cannot reliably enumerate virtual SwiftUI buttons inside List cells.
     var reviewCountAppeared: ((Int, @escaping () -> Void) -> Void)? = nil
@@ -894,6 +922,11 @@ struct ChatListView: View {
                     }
                 }
             }
+            if !merged.pinned.isEmpty {
+                TitledSection("Pinned") {
+                    ForEach(merged.pinned) { row($0, showWorkspace: showWorkspace, showDevice: showDevice, now: now) }
+                }
+            }
             if !merged.running.isEmpty || (!merged.terminals.isEmpty && current.workspace == nil) {
                 TitledSection("Active") {
                     ForEach(merged.running) { row($0, showWorkspace: showWorkspace, showDevice: showDevice, now: now) }
@@ -1061,7 +1094,8 @@ struct ChatListView: View {
 
     private func row(_ entry: ChatListEntry, showWorkspace: Bool, showDevice: Bool, now: Int64) -> some View {
         ChatListRow(entry: entry, now: now, showWorkspace: showWorkspace, showDevice: showDevice,
-                    selected: adaptive.tier.docked && selected == entry.route) {
+                    selected: adaptive.tier.docked && selected == entry.route,
+                    onPin: actions.pin.map { fn in { next in fn(entry, next) } }) {
             var latest = ChatReview.read(reviewData)
             if latest.pending[entry.id] != nil {
                 latest.prefer(entry.id)
@@ -1202,6 +1236,7 @@ private struct ChatListRow: View {
     let showWorkspace: Bool
     let showDevice: Bool
     let selected: Bool
+    var onPin: ((Bool) -> Void)? = nil
     let open: () -> Void
 
     var body: some View {
@@ -1225,6 +1260,13 @@ private struct ChatListRow: View {
                     }
                 }
                 Spacer(minLength: 4)
+                if entry.thread.pinned {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(VerdeTheme.muted)
+                        .accessibilityHidden(true)
+                        .accessibilityIdentifier("pin-indicator")
+                }
                 if let state {
                     StatusPip(active: state == .working, attention: state == .attention, failed: state == .failed)
                 }
@@ -1239,12 +1281,26 @@ private struct ChatListRow: View {
         .listRowBackground(selected ? VerdeTheme.accent.opacity(0.19) : Color.clear)
         .contextMenu {
             Button(action: open) { Label("Open", systemImage: "arrow.forward") }
+            if let onPin {
+                Button { onPin(!entry.thread.pinned) } label: {
+                    Label(entry.thread.pinned ? "Unpin" : "Pin", systemImage: entry.thread.pinned ? "pin.slash" : "pin")
+                }
+                .disabled(entry.offline)
+            }
             // Copied text goes to the pasteboard only; it is never logged.
             Button { UIPasteboard.general.string = entry.thread.title } label: { Label("Copy title", systemImage: "doc.on.doc") }
         }
+        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+            if let onPin, !entry.offline {
+                Button { onPin(!entry.thread.pinned) } label: {
+                    Label(entry.thread.pinned ? "Unpin" : "Pin", systemImage: entry.thread.pinned ? "pin.slash.fill" : "pin.fill")
+                }
+                .tint(VerdeTheme.accent)
+            }
+        }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
-        .accessibilityValue(core == .unread ? "Unread" : "")
+        .accessibilityValue([entry.thread.pinned ? "Pinned" : nil, core == .unread ? "Unread" : nil].compactMap { $0 }.joined(separator: ", "))
         .accessibilityIdentifier("chat-row")
     }
 

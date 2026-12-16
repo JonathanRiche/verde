@@ -155,6 +155,9 @@ internal class ManageModel(
     fun renameThread(workspaceId: String, threadId: String, title: String) = send { n, w, id ->
         EventThreadRename(now_ms=n, wall_time_ms=w, intent_id=id, workspace_id=workspaceId, thread_id=threadId, title=title.trim())
     }
+    fun pinThread(hostId: String, workspaceId: String, threadId: String, pinned: Boolean) = send(hosts.currentCoreOrNull(hostId)) { n, w, id ->
+        EventThreadPin(now_ms=n, wall_time_ms=w, intent_id=id, workspace_id=workspaceId, thread_id=threadId, pinned=pinned)
+    }
     fun closeThread(workspaceId: String, threadId: String) = send { n, w, id ->
         EventThreadClose(now_ms=n, wall_time_ms=w, intent_id=id, workspace_id=workspaceId, thread_id=threadId)
     }

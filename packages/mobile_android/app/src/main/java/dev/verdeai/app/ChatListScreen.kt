@@ -84,6 +84,7 @@ internal class ChatListActions(
     val onSettings: (() -> Unit)?,
     /** ⋯ > Companions: every companion, full size (null before the host has companions). */
     val onCompanions: (() -> Unit)? = null,
+    val onPinChat: ((ListRow, Boolean) -> Unit)? = null,
 )
 
 /**
@@ -193,7 +194,8 @@ internal fun ChatListScreen(
                     if (title != "Needs you" || questions.isEmpty()) item(key = "section:$title") { VerdeSection(title) }
                     items(rows, key = { "$title:${it.key}" }) { row ->
                         ListChatRow(row, now, showWorkspace = !filter.scoped, showDevice = showDevice,
-                            mark = colorIndex[row.hostId] ?: 0, selected = selected == row.key) { actions.onOpenChat(row) }
+                            mark = colorIndex[row.hostId] ?: 0, selected = selected == row.key,
+                            onPin = actions.onPinChat?.let { fn -> { next -> fn(row, next) } }) { actions.onOpenChat(row) }
                     }
                 }
                 if (questions.isNotEmpty()) {
@@ -211,6 +213,7 @@ internal fun ChatListScreen(
                 }
                 section("Needs you", needs)
                 section("Failed", failures)
+                section("Pinned", sections.pinned)
                 section("Active", sections.running)
                 if (searching) {
                     section("Chats", sections.recent)
@@ -221,7 +224,8 @@ internal fun ChatListScreen(
                             verticalAlignment = Alignment.CenterVertically) {
                             Box(Modifier.weight(1f)) {
                                 ListChatRow(preview, now, !filter.scoped, showDevice, colorIndex[preview.hostId] ?: 0,
-                                    selected == preview.key, review = true) { actions.onOpenChat(preview) }
+                                    selected == preview.key, review = true,
+                                    onPin = actions.onPinChat?.let { fn -> { next -> fn(preview, next) } }) { actions.onOpenChat(preview) }
                             }
                             IconButton(onClick = {
                                 if (stamp != null) {
@@ -240,7 +244,8 @@ internal fun ChatListScreen(
                     }
                     if (doneOpen) items(sections.recent.filter { reviews.pending(it) == null }, key = { "done:${it.key}" }) { row ->
                         ListChatRow(row, now, !filter.scoped, showDevice, colorIndex[row.hostId] ?: 0,
-                            selected == row.key) { actions.onOpenChat(row) }
+                            selected == row.key,
+                            onPin = actions.onPinChat?.let { fn -> { next -> fn(row, next) } }) { actions.onOpenChat(row) }
                     }
                 }
                 // A cold device's place: placeholder rows tagged with it, while the others render.
@@ -541,40 +546,83 @@ private fun PlaceholderRow(device: String, mark: Int) {
 }
 
 /** Title, then "workspace · device · state · time" (each dropped when the filter already says it). */
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
-private fun ListChatRow(row: ListRow, now: Long, showWorkspace: Boolean, showDevice: Boolean, mark: Int, selected: Boolean, review: Boolean = false, onOpen: () -> Unit) {
+private fun ListChatRow(row: ListRow, now: Long, showWorkspace: Boolean, showDevice: Boolean, mark: Int, selected: Boolean,
+    review: Boolean = false, onPin: ((Boolean) -> Unit)? = null, onOpen: () -> Unit) {
     @Suppress("DEPRECATION") val clipboard = LocalClipboardManager.current
     var menu by remember(row.key) { mutableStateOf(false) }
     val state = row.orchestration.takeIf { it.isNotBlank() } ?: chatStateLabel(row.state, row.status)
     val parts = listOf(row.workspaceLabel.takeIf { showWorkspace }, row.device.takeIf { showDevice }, state,
         row.lastActivityMs?.let { agoLabel(it, now) }, "offline".takeIf { row.stale })
-    Box {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 1.dp).clip(RoundedCornerShape(8.dp))
-            .background(if (selected) VerdeColors.AccentWash else if (review) androidx.compose.ui.graphics.Color.Transparent else VerdeColors.Panel)
-            .combinedClickable(onClick = onOpen, onLongClickLabel = "Chat actions", onLongClick = { menu = true })
-            .pointerHoverIcon(PointerIcon.Hand).testTag(listRowTag(row))
-            .nameOnly(listOfNotNull(row.title, *parts.filterNotNull().toTypedArray()).joinToString(", "), selected = selected)
-            .alpha(if (row.stale) .55f else 1f)
-            .heightIn(min = 56.dp).padding(horizontal = 8.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            ProviderGlyph(row.provider, Modifier.size(20.dp))
-            Column(Modifier.weight(1f)) {
-                Text(row.title.ifBlank { "Untitled chat" }, maxLines = if (selected) 2 else 1, overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.bodyLarge, fontWeight = if (row.state == ChatState.Unread) FontWeight.SemiBold else FontWeight.Normal)
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                    if (showDevice) DeviceMark(mark, 7.dp)
-                    Text(stateLine(parts, state, row.state.rowState()), style = MaterialTheme.typography.bodySmall, color = VerdeColors.Muted,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+    val content: @Composable () -> Unit = {
+        Box {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 1.dp).clip(RoundedCornerShape(8.dp))
+                .background(if (selected) VerdeColors.AccentWash else if (review) androidx.compose.ui.graphics.Color.Transparent else VerdeColors.Panel)
+                .combinedClickable(onClick = onOpen, onLongClickLabel = "Chat actions", onLongClick = { menu = true })
+                .pointerHoverIcon(PointerIcon.Hand).testTag(listRowTag(row))
+                .nameOnly(listOfNotNull(row.title, "pinned".takeIf { row.pinned }, *parts.filterNotNull().toTypedArray()).joinToString(", "), selected = selected)
+                .alpha(if (row.stale) .55f else 1f)
+                .heightIn(min = 56.dp).padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                ProviderGlyph(row.provider, Modifier.size(20.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(row.title.ifBlank { "Untitled chat" }, maxLines = if (selected) 2 else 1, overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodyLarge, fontWeight = if (row.state == ChatState.Unread) FontWeight.SemiBold else FontWeight.Normal)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        if (showDevice) DeviceMark(mark, 7.dp)
+                        Text(stateLine(parts, state, row.state.rowState()), style = MaterialTheme.typography.bodySmall, color = VerdeColors.Muted,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
+                if (row.pinned) {
+                    Icon(painterResource(R.drawable.ic_pin), null, Modifier.size(13.dp).testTag("pin-indicator-${row.key}"), tint = VerdeColors.Muted)
+                }
+                if (row.state != ChatState.Running) StateMark(row.state)
             }
-            if (row.state != ChatState.Running) StateMark(row.state)
+            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                LiveOverMenu()
+                DropdownMenuItem(text = { Text("Open chat") }, onClick = { menu = false; onOpen() })
+                if (onPin != null) {
+                    DropdownMenuItem(
+                        text = { Text(if (row.pinned) "Unpin" else "Pin") },
+                        leadingIcon = { Icon(painterResource(R.drawable.ic_pin), null, Modifier.size(18.dp)) },
+                        enabled = !row.stale,
+                        modifier = Modifier.testTag("chat-action-pin-${row.key}"),
+                        onClick = { menu = false; onPin(!row.pinned) },
+                    )
+                }
+                DropdownMenuItem(text = { Text("Copy title") }, onClick = { menu = false; clipboard.setText(AnnotatedString(row.title)) })
+            }
         }
-        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            LiveOverMenu()
-            DropdownMenuItem(text = { Text("Open chat") }, onClick = { menu = false; onOpen() })
-            DropdownMenuItem(text = { Text("Copy title") }, onClick = { menu = false; clipboard.setText(AnnotatedString(row.title)) })
-        }
+    }
+    if (onPin != null && !row.stale) {
+        val dismissState = rememberSwipeToDismissBoxState(
+            confirmValueChange = { value ->
+                if (value == SwipeToDismissBoxValue.StartToEnd) onPin(!row.pinned)
+                false
+            },
+        )
+        SwipeToDismissBox(
+            state = dismissState,
+            enableDismissFromStartToEnd = true,
+            enableDismissFromEndToStart = false,
+            backgroundContent = {
+                Row(
+                    Modifier.fillMaxSize().padding(horizontal = 8.dp, vertical = 1.dp)
+                        .clip(RoundedCornerShape(8.dp)).background(VerdeColors.AccentWash)
+                        .padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(painterResource(R.drawable.ic_pin), null, Modifier.size(16.dp), tint = VerdeColors.Accent)
+                    Text(if (row.pinned) "Unpin" else "Pin", style = MaterialTheme.typography.labelLarge, color = VerdeColors.Accent)
+                }
+            },
+            content = { content() },
+        )
+    } else {
+        content()
     }
 }
 

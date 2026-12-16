@@ -47,6 +47,8 @@ pub const ThreadSummary = struct {
     /// (the chat screen's own summary).
     state: ?[]const u8 = null,
     orchestration_subtitle: []const u8 = "",
+    pinned: bool = false,
+    pinned_at_ms: ?i64 = null,
 };
 pub const Workspace = struct {
     workspace_id: []const u8,
@@ -190,7 +192,7 @@ fn summary(ws: []const u8, t: V, turns: V, now: i64, activity: []const ActivityS
         ms = @max(ms orelse stamp.at_ms, stamp.at_ms);
     };
     const age = @as(i128, now) - @as(i128, ms orelse 0);
-    return .{ .workspace_id = ws, .thread_id = s(t, "local_thread_id"), .title = fallback(s(t, "title"), "Chat"), .provider = fallback(s(t, "provider"), "opencode"), .model = nullable(get(t, "model_ref")), .cwd = nullable(get(t, "cwd")), .open = !eqFalse(get(t, "open")), .archived = yes(get(t, "archived")), .committed = !eqFalse(get(t, "committed")), .last_activity_at_ms = ms, .status = fallback(s(turnFor(turns, ws, s(t, "local_thread_id")), "status"), "idle"), .history_bucket = if (age < 86_400_000) "Today" else if (age < 604_800_000) "This week" else "Older" };
+    return .{ .workspace_id = ws, .thread_id = s(t, "local_thread_id"), .title = fallback(s(t, "title"), "Chat"), .provider = fallback(s(t, "provider"), "opencode"), .model = nullable(get(t, "model_ref")), .cwd = nullable(get(t, "cwd")), .open = !eqFalse(get(t, "open")), .archived = yes(get(t, "archived")), .pinned = yes(get(t, "pinned")), .pinned_at_ms = num(get(t, "pinned_at_ms")), .committed = !eqFalse(get(t, "committed")), .last_activity_at_ms = ms, .status = fallback(s(turnFor(turns, ws, s(t, "local_thread_id")), "status"), "idle"), .history_bucket = if (age < 86_400_000) "Today" else if (age < 604_800_000) "This week" else "Older" };
 }
 fn eqFalse(v: V) bool {
     return v == .bool and !v.bool;

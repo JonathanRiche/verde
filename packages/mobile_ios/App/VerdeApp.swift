@@ -245,7 +245,17 @@ struct RootView: View {
         ChatListView(browse: browse, filter: filterBinding, query: $listQuery, searching: $listSearching, selected: path.first,
                      actions: ChatListActions(open: { openRoute($0) }, settings: { settings = true },
                                               manageDevices: { devicesSheet = true }, pair: { pairDevice() },
-                                              hideList: column ? { sidebarCollapsed = true } : nil))
+                                              hideList: column ? { sidebarCollapsed = true } : nil,
+                                              pin: { entry, pinned in
+                                                  Task {
+                                                      guard let host = hosts.session(entry.host)?.host else { return }
+                                                      try? await host.send(.thread_pin(EventThreadPin(
+                                                          now_ms: 0, wall_time_ms: 0, intent_id: UUID().uuidString,
+                                                          workspace_id: entry.thread.workspace_id,
+                                                          thread_id: entry.thread.thread_id,
+                                                          pinned: pinned)))
+                                                  }
+                                              }))
     }
 
     /// Re-reads companion rosters across every paired host whenever any host connects or reconnects

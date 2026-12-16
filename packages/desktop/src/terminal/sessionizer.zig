@@ -14496,7 +14496,8 @@ fn loadThreadGetResultBounded(
         \\select t.local_thread_id, t.title, t.archived, t.committed, t.last_activity_at,
         \\       t.provider_thread_id, t.model_ref, t.reasoning_effort, t.reasoning_variant,
         \\       t.fast_mode, t.access_mode, t.provider, t.harness, t.id, t.draft, t.cwd,
-        \\       t.profile_id, t.runtime_id, t.repository_id, t.repository_cwd
+        \\       t.profile_id, t.runtime_id, t.repository_id, t.repository_cwd,
+        \\       t.pinned, t.pinned_at_ms
         \\from threads t
         \\join workspaces w on w.id = t.workspace_id
         \\where w.workspace_id = ?1 and t.local_thread_id = ?2
@@ -14562,6 +14563,8 @@ fn loadThreadGetResultBounded(
     const archived = meta.int(2) != 0;
     const committed = meta.int(3) != 0;
     const last_activity_at = meta.nullableInt(4);
+    const pinned = meta.int(20) != 0;
+    const pinned_at_ms = meta.nullableInt(21);
 
     var messages_list: std.ArrayListUnmanaged(store_protocol.Message) = .empty;
     errdefer {
@@ -14643,6 +14646,8 @@ fn loadThreadGetResultBounded(
             .title = title,
             .archived = archived,
             .committed = committed,
+            .pinned = pinned,
+            .pinned_at_ms = pinned_at_ms,
             .last_activity_at = last_activity_at,
             .provider_thread_id = provider_thread_id,
             .model_ref = model_ref,
@@ -15072,7 +15077,8 @@ fn loadThreadListResult(
         \\       t.provider_thread_id, t.model_ref, t.reasoning_effort, t.reasoning_variant,
         \\       t.fast_mode, t.access_mode, t.provider, t.harness, t.sort_index, t.cwd,
         \\       t.profile_id, t.runtime_id, t.repository_id, t.repository_cwd,
-        \\       w.workspace_id, t.open, coalesce(d.description, '')
+        \\       w.workspace_id, t.open, coalesce(d.description, ''),
+        \\       t.pinned, t.pinned_at_ms
         \\from threads t
         \\join workspaces w on w.id = t.workspace_id
         \\left join thread_descriptions d
@@ -15133,6 +15139,8 @@ fn loadThreadListResult(
             .sort_index = std.math.cast(usize, row.int(13)) orelse 0,
             .archived = row.int(2) != 0,
             .committed = row.int(3) != 0,
+            .pinned = row.int(22) != 0,
+            .pinned_at_ms = row.nullableInt(23),
             .last_activity_at = row.nullableInt(4),
             .provider_thread_id = provider_thread_id,
             .model_ref = model_ref,
@@ -15990,11 +15998,11 @@ fn loadSnapshotContents(
                 \\       fast_mode, access_mode, provider, harness, tui_dock_id, draft,
                 \\       draft_image_path, draft_image_mime, draft_image_byte_size, draft_images_json, cwd,
                 \\       profile_id, runtime_id, repository_id, repository_cwd,
-                \\       message_extent
+                \\       message_extent, pinned, pinned_at_ms
                 \\from threads
                 \\where workspace_id = ?1
                 \\  and (select archived from workspaces where id = ?1) = 0
-                \\  and (open = 1 or exists (
+                \\  and (open = 1 or (pinned = 1 and archived = 0) or exists (
                 \\      select 1 from chat_turns turn
                 \\      join workspaces w on w.workspace_id = turn.workspace_id
                 \\      where w.id = threads.workspace_id
@@ -16018,6 +16026,8 @@ fn loadSnapshotContents(
                         .title = arena.dupe(u8, row.text(2)) catch return error.OutOfMemory,
                         .archived = row.int(3) != 0,
                         .committed = row.int(4) != 0,
+                        .pinned = row.int(26) != 0,
+                        .pinned_at_ms = row.nullableInt(27),
                         .last_activity_at = row.nullableInt(5),
                         .provider_thread_id = dupeOptionalText(arena, row.nullableText(6)) catch return error.OutOfMemory,
                         .model_ref = dupeOptionalText(arena, row.nullableText(7)) catch return error.OutOfMemory,
