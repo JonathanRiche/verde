@@ -4,6 +4,7 @@ const h = @import("host.zig");
 const rpc = @import("rpc.zig");
 const p = @import("projection.zig");
 const chat = @import("chat.zig");
+const manage = @import("manage.zig");
 const expect = std.testing.expect;
 const eql = std.testing.expectEqualStrings;
 const V = std.json.Value;
@@ -336,6 +337,8 @@ test "links_open sends only the validated slug and returns the daemon's workspac
 }
 
 test "links_open rejects invalid slugs, missing scope and incomplete results" {
+    for ([_][]const u8{ "k7m2q9xw4t", "my-portfolio-k3x9q2ab", "a-23456789" }) |slug| try expect(manage.validLinkSlug(slug));
+    for ([_][]const u8{ "my-portfolio", "my-portfolio-k3x9q2a0", "My-site-k3x9q2ab", "-site-k3x9q2ab", "my--site-k3x9q2ab", "a.b-k3x9q2ab", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-k3x9q2ab" }) |slug| try expect(!manage.validLinkSlug(slug));
     var f = try Fixture.init(all_scopes, &.{});
     defer f.deinit();
     for ([_][]const u8{ "", "k7m2q9xw4", "k7m2q9xw4tt", "K7m2q9xw4t", "k7m2q9xw4l", "k7m2q9xw41" }) |slug| {

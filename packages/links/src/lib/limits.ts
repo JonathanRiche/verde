@@ -3,6 +3,19 @@ import { fail, invalid, optionalText } from '../api/errors'
 import { validPath } from './paths'
 import { mime } from './mime'
 import { day } from './time'
+import { automaticName, explicitName } from './names'
+
+/** The link name: an explicit `name` must pass the policy; otherwise one is derived from `name_hint` or the title. */
+function linkName(body: Record<string, unknown>, title: string | null) {
+  const explicit = optionalText(body.name, 120)
+  if (explicit !== null) {
+    const result = explicitName(explicit)
+    if ('problem' in result) fail('name_not_allowed', result.problem)
+    return result.name
+  }
+  const hint = optionalText(body.name_hint, 200) ?? title
+  return hint ? automaticName(hint) : ''
+}
 
 export function manifest(body: Record<string, unknown>, env: Env) {
   const { kind, files, ttl_seconds = limit(env, 'MAX_TTL_SECONDS') } = body
@@ -18,6 +31,7 @@ export function manifest(body: Record<string, unknown>, env: Env) {
     invalid('Invalid lifetime.')
   const ttl = Math.min(ttl_seconds, limit(env, 'MAX_TTL_SECONDS'))
   const title = optionalText(body.title, 120)
+  const name = linkName(body, title)
   let total = 0
   const seen = new Set<string>()
   const assets: Asset[] = files.map((file) => {
@@ -52,7 +66,7 @@ export function manifest(body: Record<string, unknown>, env: Env) {
     kind === 'file'
       ? assets[0].path
       : (roots.find((f) => f.path === 'index.html')?.path ?? (roots.length === 1 ? roots[0].path : null))
-  return { kind, title, assets, total, primary, ttl }
+  return { kind, title, name, assets, total, primary, ttl }
 }
 
 // Only used after the conditional INSERT fails. Deleted links still consume quota.

@@ -30,9 +30,23 @@ pub fn encodePath(arena: Allocator, path: []const u8) ![]const u8 {
     return buf[0..n];
 }
 
+const slug_alphabet = "abcdefghijkmnpqrstuvwxyz23456789";
+/// Longest name part of a named slug; the server enforces the same cap.
+pub const max_name = 40;
+
+fn randomPart(part: []const u8) bool {
+    for (part) |c| if (std.mem.indexOfScalar(u8, slug_alphabet, c) == null) return false;
+    return true;
+}
+
+/// Unnamed slugs are ten random characters; named ones are `<name>-<eight random characters>`
+/// where the name is lowercase ASCII words joined by single hyphens.
 pub fn validSlug(slug: []const u8) bool {
-    if (slug.len != 10) return false;
-    for (slug) |c| if (std.mem.indexOfScalar(u8, "abcdefghijkmnpqrstuvwxyz23456789", c) == null) return false;
+    if (slug.len == 10 and randomPart(slug)) return true;
+    if (slug.len < 10 or slug.len > max_name + 9 or slug[slug.len - 9] != '-' or !randomPart(slug[slug.len - 8 ..])) return false;
+    const name = slug[0 .. slug.len - 9];
+    if (name[0] == '-' or name[name.len - 1] == '-' or std.mem.indexOf(u8, name, "--") != null) return false;
+    for (name) |c| if (!(std.ascii.isDigit(c) or std.ascii.isLower(c) or c == '-')) return false;
     return true;
 }
 
@@ -74,7 +88,8 @@ pub fn parseSlug(input: []const u8) ![]const u8 {
     if (std.mem.startsWith(u8, input, "https://")) {
         var parts = std.mem.splitScalar(u8, input["https://".len..], '/');
         const host = parts.first();
-        if (host.len == 10 + ".verdeai.link".len and eq(u8, host[10..], ".verdeai.link") and validSlug(host[0..10])) return host[0..10];
+        const suffix = ".verdeai.link";
+        if (std.mem.endsWith(u8, host, suffix) and validSlug(host[0 .. host.len - suffix.len])) return host[0 .. host.len - suffix.len];
     }
     return error.InvalidLinkSlug;
 }

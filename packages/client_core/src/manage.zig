@@ -163,6 +163,16 @@ fn receipt(tx: *h.Transaction, id: []const u8, state: []const u8, err: ?h.LocalE
 fn online(tx: *h.Transaction) bool {
     return tx.state.lifecycle == .foreground and tx.state.network_available and tx.state.rpc.phase == .ready and tx.state.rpc.bearer != null and tx.state.rpc.spki_sha256 != null;
 }
+/// Verde Link slugs: ten random characters, or `<name>-<eight random characters>` with a name of
+/// lowercase ASCII words joined by single hyphens (at most 40 bytes). Mirrors the Links server.
+pub fn validLinkSlug(slug: []const u8) bool {
+    const random = "abcdefghijkmnpqrstuvwxyz23456789";
+    if (slug.len == 10 and std.mem.findNone(u8, slug, random) == null) return true;
+    if (slug.len < 10 or slug.len > 49 or slug[slug.len - 9] != '-' or std.mem.findNone(u8, slug[slug.len - 8 ..], random) != null) return false;
+    const name = slug[0 .. slug.len - 9];
+    if (name[0] == '-' or name[name.len - 1] == '-' or std.mem.indexOf(u8, name, "--") != null) return false;
+    return std.mem.findNone(u8, name, "abcdefghijklmnopqrstuvwxyz0123456789-") == null;
+}
 fn scoped(state: *const h.State, name: []const u8) bool {
     const credential = state.auth.credential orelse return false;
     for (credential.scopes) |s| if (eq(s, name)) return true;
@@ -306,7 +316,7 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
     }
     if (eq(tag, "links_open")) {
         const slug = p.s(event, "slug");
-        if (slug.len != 10 or std.mem.findNone(u8, slug, "abcdefghijkmnpqrstuvwxyz23456789") != null) {
+        if (!validLinkSlug(slug)) {
             try fail(tx, job, "invalid_slug", "Invalid Verde link.");
             return true;
         }

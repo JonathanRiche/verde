@@ -25,6 +25,10 @@ class PairIntentTest {
         val slug = "k7m2q9xw4t"
         val route = "verde://links/open"
         assertEquals(slug, verdeLinkSlug(Uri.parse("$route?host_id=other&slug=$slug&origin=https://other.invalid")))
+        assertEquals("my-portfolio-k3x9q2ab", verdeLinkSlug(Uri.parse("$route?slug=my-portfolio-k3x9q2ab")))
+        for (bad in listOf("my-portfolio", "my-portfolio-k3x9q2a0", "My-site-k3x9q2ab", "-site-k3x9q2ab", "my--site-k3x9q2ab", "${"x".repeat(41)}-k3x9q2ab", "my-site-k3x9q2ab%0A")) {
+            assertNull(bad, verdeLinkSlug(Uri.parse("$route?slug=$bad")))
+        }
         for (bad in listOf("", slug.dropLast(1), slug + "x", slug.uppercase(), "k7m2q9xw4l", "k7m2q9xw40", "$slug%0A", "$slug&slug=$slug")) {
             assertNull(verdeLinkSlug(Uri.parse("$route?slug=$bad")))
         }

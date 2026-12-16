@@ -320,7 +320,7 @@ fn writeBash(w: *std.Io.Writer) !void {
         \\          *) COMPREPLY=( $(compgen -W "$json_flags" -- "$cur") ) ;;
         \\        esac
         \\        ;;
-        \\      share) COMPREPLY=( $(compgen -W "--title --include-hidden --json" -- "$cur") ) ;;
+        \\      share) COMPREPLY=( $(compgen -W "--name --title --include-hidden --json" -- "$cur") ) ;;
         \\      links) COMPREPLY=( $(compgen -W "--json" -- "$cur") ) ;;
         \\      theme)
         \\        case "$sub" in
@@ -672,7 +672,7 @@ fn writeZsh(w: *std.Io.Writer) !void {
         \\          *) compadd -- ${(s: :)json_flags} ;;
         \\        esac
         \\        ;;
-        \\      share) compadd -- --title --include-hidden --json ;;
+        \\      share) compadd -- --name --title --include-hidden --json ;;
         \\      links) compadd -- --json ;;
         \\      theme)
         \\        case "$sub" in

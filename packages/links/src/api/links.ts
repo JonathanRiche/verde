@@ -48,12 +48,12 @@ export async function publicManifest(env: Env, slug: string) {
 }
 
 async function create(req: Request, env: Env, id: string, ip: string) {
-  const { kind, title, assets, total, primary, ttl } = manifest(await json(req), env)
+  const { kind, title, name, assets, total, primary, ttl } = manifest(await json(req), env)
   const now = Date.now()
   const expires = Math.floor(now / 1000) * 1000 + ttl * 1000
   const db = env.DB
   for (let attempt = 0; attempt < 5; attempt++) {
-    const slug = newSlug()
+    const slug = newSlug(name)
     const insert = db
       .prepare(
         `INSERT INTO links

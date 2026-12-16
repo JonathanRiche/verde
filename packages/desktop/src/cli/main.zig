@@ -219,7 +219,7 @@ fn printHelp(out: output.Output) !void {
         \\  verde version [--json]        Print version metadata
         \\  verde update [--json]         Install the latest Verde release
         \\  verde capabilities [--json]   Print CLI capability metadata
-        \\  verde share <path> [--title <text>] [--include-hidden] [--json]
+        \\  verde share <path> [--name <name>] [--title <text>] [--include-hidden] [--json]
         \\  verde share list [--json]
         \\  verde share delete <slug> [--json]
         \\  verde links open <url|slug> [--json]
@@ -445,10 +445,12 @@ fn linksClient(arena: std.mem.Allocator, io: std.Io) !links.Client {
 }
 
 const share_usage =
-    \\  verde share <path> [--title <text>] [--include-hidden] [--json]
+    \\  verde share <path> [--name <name>] [--title <text>] [--include-hidden] [--json]
     \\  verde share list [--json]
     \\  verde share delete <slug> [--json]
     \\  Anyone with the URL can access published content for 24 hours.
+    \\  The URL is <name>-<random>.verdeai.link. Without --name it comes from the title or the
+    \\  folder or file name; --name "" gives an unnamed link.
     \\
 ;
 
@@ -467,6 +469,9 @@ fn shareOperation(argv: []const []const u8) !links.Operation {
         } else if (std.mem.eql(u8, argv[i], "--title") and i + 1 < argv.len) {
             i += 1;
             op.publish.title = argv[i];
+        } else if (std.mem.eql(u8, argv[i], "--name") and i + 1 < argv.len) {
+            i += 1;
+            op.publish.name = argv[i];
         } else return error.InvalidShareArguments;
     }
     if (list) return .list;
@@ -475,8 +480,12 @@ fn shareOperation(argv: []const []const u8) !links.Operation {
 }
 
 test "Verde Links share command arguments" {
-    const op = try shareOperation(&.{ "./site", "--title", "Demo", "--json", "--include-hidden" });
+    const op = try shareOperation(&.{ "./site", "--title", "Demo", "--json", "--include-hidden", "--name", "My Portfolio" });
     try std.testing.expectEqualStrings("./site", op.publish.path);
+    try std.testing.expectEqualStrings("My Portfolio", op.publish.name.?);
+    try std.testing.expect((try shareOperation(&.{"./site"})).publish.name == null);
+    try std.testing.expectEqualStrings("my-portfolio-k3x9q2ab", (try shareOperation(&.{ "delete", "my-portfolio-k3x9q2ab" })).delete);
+    try std.testing.expectError(error.InvalidShareArguments, shareOperation(&.{ "site", "--name" }));
     try std.testing.expectEqualStrings("Demo", op.publish.title.?);
     try std.testing.expect(op.publish.include_hidden);
     try std.testing.expect((try shareOperation(&.{ "list", "--json" })) == .list);
@@ -5755,6 +5764,7 @@ fn mcpToolsList(allocator: std.mem.Allocator, out: output.Output, id_value: std.
     try writeMcpTypedTool(&s, "publish_link", "Publish a file or static directory. Content becomes publicly accessible to anyone with the URL for 24 hours. Only publish what the user asked you to share.", &.{
         .{ .name = "path", .type_name = "string", .description = "Absolute path or path relative to the default workspace.", .required = true },
         .{ .name = "title", .type_name = "string", .description = "Optional title of up to 120 characters." },
+        .{ .name = "name", .type_name = "string", .description = "Optional URL name: the link becomes <name>-<random>.verdeai.link. Defaults to the title or folder/file name; pass \"\" for an unnamed link. Names impersonating brands or login/account pages are refused." },
         .{ .name = "include_hidden", .type_name = "boolean", .description = "Include permitted hidden paths. Secret-like files are always excluded." },
     });
     try writeMcpTypedTool(&s, "unpublish_link", "Unpublish a Verde Link owned by this device.", &.{
@@ -6650,7 +6660,7 @@ fn mcpLinks(
     const a = arena.allocator();
     const op: links.Operation = if (std.mem.eql(u8, name, "publish_link")) blk: {
         var p = std.json.parseFromValueLeaky(@FieldType(links.Operation, "publish"), a, arguments, .{}) catch
-            return mcpError(a, out, id, -32602, "publish_link requires path and accepts title and include_hidden");
+            return mcpError(a, out, id, -32602, "publish_link requires path and accepts name, title and include_hidden");
         if (p.path.len == 0) return mcpError(a, out, id, -32602, "publish_link requires a nonempty path");
         if (!std.fs.path.isAbsolute(p.path)) {
             // The default selector can be an opaque ID even when a path is available.

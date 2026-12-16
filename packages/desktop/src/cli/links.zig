@@ -13,7 +13,7 @@ const validSlug = common.validSlug;
 const secret_name = "device.secret";
 
 pub const Operation = union(enum) {
-    publish: struct { path: []const u8, title: ?[]const u8 = null, include_hidden: bool = false },
+    publish: struct { path: []const u8, title: ?[]const u8 = null, name: ?[]const u8 = null, include_hidden: bool = false },
     list,
     delete: []const u8,
 };
@@ -187,6 +187,7 @@ pub fn errorMessage(err: anyerror) ?[]const u8 {
         error.LinkExceeds50MiB => "Free links allow up to 50 MiB in total.",
         error.FileChanged => "A file changed while it was being read; try again.",
         error.TitleExceeds120Characters => "Titles are limited to 120 characters.",
+        error.NameExceeds120Characters => "Names are limited to 120 characters.",
         error.InvalidLinkSlug => "That isn't a valid link slug.",
         error.InvalidLinksURL => "VERDE_LINKS_URL must be https, or http for localhost.",
         error.LinksRequestTimedOut => "The Verde Links server didn't respond in time.",
@@ -220,6 +221,7 @@ pub const Client = struct {
         switch (op) {
             .publish => |p| {
                 if (p.title) |title| if (try std.unicode.utf8CountCodepoints(title) > 120) return error.TitleExceeds120Characters;
+                if (p.name) |name| if (try std.unicode.utf8CountCodepoints(name) > 120) return error.NameExceeds120Characters;
                 snapshot.include_hidden = p.include_hidden;
                 try snapshot.collect(p.path);
             },
@@ -244,9 +246,17 @@ pub const Client = struct {
             .list => return api.request(.GET, api.root, null),
             .delete => |slug| return api.request(.DELETE, try arena.print("{s}/{s}", .{ api.root, slug }), null),
             .publish => |p| {
+                // The server owns the naming policy: an explicit name is checked strictly, while the
+                // automatic hint (title, else folder or file name) only has blocked words dropped.
+                const hint: ?[]const u8 = if (p.name != null) null else p.title orelse blk: {
+                    const real = Dir.cwd().realPathFileAlloc(self.io, p.path, arena) catch break :blk null;
+                    break :blk std.fs.path.basename(real);
+                };
                 const manifest = try std.json.Stringify.valueAlloc(arena, .{
                     .kind = if (snapshot.site) "site" else "file",
                     .title = p.title,
+                    .name = p.name,
+                    .name_hint = hint,
                     .files = snapshot.files.items,
                 }, .{ .emit_null_optional_fields = false });
                 const created = try api.request(.POST, api.root, manifest);
@@ -405,9 +415,11 @@ fn serveFixture(listener: *std.Io.net.Server, io: std.Io, auth: *const Authoriza
             defer t.allocator.free(body);
             try t.expectEqual(length, body.len);
             if (i == 0) {
-                var parsed = try std.json.parseFromSlice(struct { kind: []const u8, files: []Entry }, t.allocator, body, .{});
+                var parsed = try std.json.parseFromSlice(struct { kind: []const u8, name_hint: []const u8, files: []Entry }, t.allocator, body, .{});
                 defer parsed.deinit();
                 try t.expectEqualStrings("site", parsed.value.kind);
+                // Without --name or --title the server derives the name from the shared file or folder.
+                try t.expectEqualStrings("e\u{301} #.htm", parsed.value.name_hint);
                 try t.expectEqual(1, parsed.value.files.len);
                 const entry = parsed.value.files[0];
                 try t.expectEqualStrings("e\u{301} #.htm", entry.path);

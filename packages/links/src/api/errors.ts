@@ -7,6 +7,7 @@ const statuses = {
   gone: 410,
   too_large: 413,
   content_policy: 422,
+  name_not_allowed: 422,
   rate_limited: 429,
   quota_exceeded: 429,
   blocked: 403,

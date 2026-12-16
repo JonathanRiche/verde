@@ -11,6 +11,8 @@ import { defaults, type Env } from '../src/env'
 import { hex, utf8 } from '../src/lib/ip'
 import { encodePath } from '../src/lib/paths'
 import { day } from '../src/lib/time'
+import { automaticName, explicitName, MAX_NAME, nameProblem, normalizeName } from '../src/lib/names'
+import { newSlug, validSlug } from '../src/lib/slug'
 
 const base = 'http://localhost:8787'
 const admin = 'test-admin'
@@ -590,4 +592,70 @@ it('uses the real Verde mark in the badge, the /open page and page headers', asy
   expect(open).not.toMatch(/<script/i)
   const listing = await (await send(link.url + 'missing-dir/')).text()
   expect(listing).toContain(mark)
+})
+
+it('normalizes names and refuses brands, phishing terms, look-alikes and reserved labels', () => {
+  expect(normalizeName('  My Portfolio!! (2026) ')).toBe('my-portfolio-2026')
+  expect(normalizeName('Café Crème_v2')).toBe('cafe-creme-v2')
+  expect(normalizeName("Jonathan's Demo")).toBe('jonathans-demo')
+  expect(normalizeName('Jonathan’s Demo')).toBe('jonathans-demo')
+  expect(normalizeName('раураl')).toBe('l') // Cyrillic look-alikes are dropped; only the Latin l survives
+  expect(normalizeName('a'.repeat(30) + ' ' + 'b'.repeat(30))).toBe('a'.repeat(30))
+  expect(normalizeName('x'.repeat(80))).toHaveLength(MAX_NAME)
+  for (const ok of ['my-portfolio', 'pineapple-cake', 'metadata-viewer', 'purchase-flow', 'docs-site', 'design-system', 'sign-up-form', 'dev-log', 'my-app'])
+    expect(nameProblem(ok), ok).toBe('')
+  for (const bad of [
+    'paypal', 'paypal-com', 'secure-paypal', 'pay-pal-login', 'paypa1', 'g00gle-drive', 'my-gmail-backup', 'apple',
+    'apple-id', 'appleid', 'applelogin', 'chase-alerts', 'login', 'sign-in', 'signin-page', 'verify-now', 'my-account',
+    'secure-files', 'crypto-wallet', 'support-team', 'example-com', 'shop-co-uk', 'www-example', 'http-site', 'www',
+    'admin', 'verde', 'open', 'verdeai-team', 'openverde',
+  ])
+    expect(nameProblem(normalizeName(bad)), bad).not.toBe('')
+  expect(explicitName('PayPal Login')).toHaveProperty('problem')
+  expect(explicitName('My Portfolio')).toEqual({ name: 'my-portfolio' })
+  expect(explicitName('')).toEqual({ name: '' })
+  expect(explicitName('!!!')).toHaveProperty('problem')
+  expect(automaticName('PayPal Login Clone')).toBe('clone')
+  expect(automaticName('notes.md')).toBe('notes')
+  expect(automaticName('example.com')).toBe('example')
+  expect(automaticName('sign in')).toBe('')
+  expect(automaticName('my-docs')).toBe('my-docs')
+})
+
+it('accepts legacy and named slugs only in the issued shapes', () => {
+  for (const ok of ['k7m2q9xw4t', 'my-portfolio-k3x9q2ab', 'a-23456789', 'x'.repeat(MAX_NAME) + '-abcdefgh'])
+    expect(validSlug(ok), ok).toBe(true)
+  for (const bad of ['k7m2q9xw4', 'my-portfolio', 'my-portfolio-k3x9q2a', '-k3x9q2ab', 'my--folio-k3x9q2ab', 'My-site-k3x9q2ab', 'site-k3x9q2a0', 'x'.repeat(MAX_NAME + 1) + '-abcdefgh', 'www'])
+    expect(validSlug(bad), bad).toBe(false)
+  expect(newSlug()).toMatch(/^[a-km-np-z2-9]{10}$/)
+  expect(newSlug('my-site')).toMatch(/^my-site-[a-km-np-z2-9]{8}$/)
+})
+
+it('issues named URLs from name, name_hint or title and serves them', async () => {
+  const manifest = [await asset('index.html', '<!doctype html><p>named</p>')]
+  const create = (body: Record<string, unknown>) => api('/links', 'POST', { kind: 'site', files: manifest, ...body })
+  const explicit = await expectJson<Pending>(await create({ name: 'My Portfolio!', title: 'Ignored Title' }), 201)
+  expect(explicit.slug).toMatch(/^my-portfolio-[a-km-np-z2-9]{8}$/)
+  expect(explicit.url).toBe(`http://${explicit.slug}.localhost:8787/`)
+  const hinted = await expectJson<Pending>(await create({ name_hint: 'pricing-calculator', title: 'Other' }), 201)
+  expect(hinted.slug).toMatch(/^pricing-calculator-[a-km-np-z2-9]{8}$/)
+  const titled = await expectJson<Pending>(await create({ title: 'Secure PayPal Login' }), 201)
+  expect(titled.slug).toMatch(/^[a-km-np-z2-9]{10}$/) // every word was blocked, so the link stays unnamed
+  const unnamed = await expectJson<Pending>(await create({ name: '', title: 'Has a title' }), 201)
+  expect(unnamed.slug).toMatch(/^[a-km-np-z2-9]{10}$/)
+  const plain = await expectJson<Pending>(await create({}), 201)
+  expect(plain.slug).toMatch(/^[a-km-np-z2-9]{10}$/)
+
+  for (const name of ['paypal-login', 'apple-id', 'example-com', 'www', '!!!'])
+    expect((await expectJson<{ error: { code: string } }>(await create({ name }), name === '!!!' ? 422 : 422)).error.code).toBe('name_not_allowed')
+  expect((await expectJson<{ error: { code: string } }>(await create({ name: 'x'.repeat(121) }), 400)).error.code).toBe('invalid_request')
+
+  await send(explicit.upload_base + 'index.html', 'PUT', '<!doctype html><p>named</p>')
+  await expectJson(await finish(explicit))
+  const page = await send(explicit.url)
+  expect(page.status).toBe(200)
+  expect(await page.text()).toContain('named')
+  expect((await send(`${base}/open/${explicit.slug}`)).status).toBe(200)
+  expect((await expectJson<{ slug: string }>(await send(`${base}/api/v1/links/${explicit.slug}/manifest`))).slug).toBe(explicit.slug)
+  expect((await send(`http://${explicit.slug.slice(0, -1)}2.localhost:8787/`)).status).toBe(404)
 })

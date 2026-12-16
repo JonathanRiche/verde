@@ -25,8 +25,11 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 internal fun verdeLinkSlug(uri: Uri): String? {
     if (uri.scheme != "verde" || uri.encodedAuthority != "links" || uri.encodedPath != "/open") return null
-    return uri.getQueryParameters("slug").singleOrNull()?.takeIf { it.matches(Regex("[abcdefghijkmnpqrstuvwxyz23456789]{10}")) }
+    return uri.getQueryParameters("slug").singleOrNull()?.takeIf { it.matches(verdeLinkSlugPattern) }
 }
+
+/** Ten random characters, or `<name>-<eight random characters>`; mirrors the Verde Links server. */
+private val verdeLinkSlugPattern = Regex("""^(?:[a-km-np-z2-9]{10}|(?=.{10,49}\z)[a-z0-9]+(?:-[a-z0-9]+)*-[a-km-np-z2-9]{8})\z""")
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

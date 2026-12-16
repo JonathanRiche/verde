@@ -74,7 +74,11 @@ fn titleSlug(buf: *[96]u8, title: []const u8) []const u8 {
 
 fn fresh(arena: Allocator, io: std.Io, parent: Dir, manifest: Manifest) ![]const u8 {
     var buf: [96]u8 = undefined;
-    const stem = try arena.print("{s}-{s}", .{ titleSlug(&buf, manifest.title orelse ""), manifest.slug });
+    // A named slug already reads like `my-portfolio-k3x9q2ab`; only unnamed ones borrow the title.
+    const stem = if (std.mem.indexOfScalar(u8, manifest.slug, '-') != null)
+        manifest.slug
+    else
+        try arena.print("{s}-{s}", .{ titleSlug(&buf, manifest.title orelse ""), manifest.slug });
     var n: usize = 1;
     while (n <= 100000) : (n += 1) {
         const name = if (n == 1) stem else try arena.print("{s}-{d}", .{ stem, n });
@@ -174,6 +178,11 @@ pub fn download(arena: Allocator, io: std.Io, parent_path: []const u8, raw_base:
 test "links.open slug and origin" {
     for ([_][]const u8{ "k7m2q9xw4t", "verde://links/open?slug=k7m2q9xw4t", "https://k7m2q9xw4t.verdeai.link/a?q" }) |good|
         try std.testing.expectEqualStrings("k7m2q9xw4t", try common.parseSlug(good));
+    for ([_][]const u8{ "my-portfolio-k3x9q2ab", "verde://links/open?slug=my-portfolio-k3x9q2ab", "https://my-portfolio-k3x9q2ab.verdeai.link/" }) |good|
+        try std.testing.expectEqualStrings("my-portfolio-k3x9q2ab", try common.parseSlug(good));
+    try std.testing.expectEqualStrings("a-23456789", try common.parseSlug("a-23456789"));
+    for ([_][]const u8{ "my-portfolio", "my-portfolio-k3x9q2a0", "My-site-k3x9q2ab", "-site-k3x9q2ab", "my--site-k3x9q2ab", "a.b-k3x9q2ab", "https://evil.example/x-k3x9q2ab.verdeai.link", "https://my-site-k3x9q2ab.verdeai.link@evil/" }) |bad|
+        try std.testing.expectError(error.InvalidLinkSlug, common.parseSlug(bad));
     for ([_][]const u8{ "k7m2q9xw4", "k7m2q9xw4o", "K7m2q9xw4t", "verde://links/open?slug=k7m2q9xw4t&origin=https://evil", "verde://other/open?slug=k7m2q9xw4t", "https://k7m2q9xw4t.verdeai.link.evil/", "https://k7m2q9xw4t.verdeai.link@evil/" }) |bad|
         try std.testing.expectError(error.InvalidLinkSlug, common.parseSlug(bad));
 }

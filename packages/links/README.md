@@ -27,6 +27,10 @@ For another port, set `ROOT_DOMAIN` to match, for example `bun run dev -- --port
 
 Admin commands also include `disable SLUG --reason phishing`, `enable SLUG` and `block-device DEVICE_ID`. Supply `VERDE_LINKS_URL` and `ADMIN_TOKEN` in the environment.
 
+## Link names
+
+URLs are `<name>-<8 random>.verdeai.link` (or 10 random characters when unnamed). `POST /api/v1/links` accepts `name` (explicit, refused with `422 name_not_allowed` when it breaks the policy), `name_hint` (automatic: blocked words are dropped), or falls back to `title`; `name: ""` means unnamed. The brand, term, reserved and domain-word lists live in `src/lib/names.ts`.
+
 ## Infrastructure
 
 `alchemy.run.ts` defines production resources. Deployment and destruction require explicit human approval. Keep `LINKS_ADMIN_TOKEN`, `LINKS_IP_HASH_SALT`, optional `LINKS_REPORT_WEBHOOK_URL` and Alchemy credentials out of source control. `ALCHEMY_STATE_TOKEN` enables Cloudflare state. Wildcard DNS requires separate approval, `VERDE_LINKS_MANAGE_DNS=1` and `LINKS_ZONE_ID`. Email routing and public launch setup are separate.
