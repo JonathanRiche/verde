@@ -202,11 +202,31 @@ internal fun ChatListScreen(
                     item(key = "section:questions") { VerdeSection("Needs you · ${questions.size + needs.size}") }
                     items(questions, key = { (device, card) -> "question:${device.hostId}:${card.id}" }) { (device, card) ->
                         device.inbox?.let { inbox ->
-                            Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
-                                val workspace = device.workspaces?.items?.find { it.workspace_id == card.workspace_id }?.label
-                                val source = listOfNotNull(device.label.takeIf { showDevice }, workspace).joinToString(" · ")
-                                if (source.isNotBlank()) Text(source, color = VerdeColors.Muted, style = MaterialTheme.typography.labelSmall)
-                                InboxQuestion(inbox, card)
+                            val workspace = device.workspaces?.items?.find { it.workspace_id == card.workspace_id }?.label
+                            if (onCollapse != null) {
+                                val openDetails = LocalQuestionDetails.current
+                                val selectedQuestion = selected == "${device.hostId}/${card.workspace_id}/${card.contextThread}"
+                                CompactQuestionRow(
+                                    card = card,
+                                    deviceLabel = device.label.takeIf { showDevice },
+                                    workspaceLabel = (card.companion_name?.takeIf { it.isNotBlank() } ?: workspace).takeIf { !filter.scoped || card.companion_id != null },
+                                    mark = colorIndex[device.hostId] ?: 0,
+                                    selected = selectedQuestion,
+                                    onClick = {
+                                        if (openDetails != null) openDetails(inbox, card)
+                                        else actions.onOpenChat(
+                                            ListRow(device.hostId, device.label, card.workspace_id, card.contextThread,
+                                                card.title, null, "blocked", ChatState.NeedsYou, null, workspace ?: card.workspace_id),
+                                        )
+                                    },
+                                    tag = "compact-question-${device.hostId}:${card.id}",
+                                )
+                            } else {
+                                Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+                                    val source = listOfNotNull(device.label.takeIf { showDevice }, workspace).joinToString(" · ")
+                                    if (source.isNotBlank()) Text(source, color = VerdeColors.Muted, style = MaterialTheme.typography.labelSmall)
+                                    InboxQuestion(inbox, card)
+                                }
                             }
                         }
                     }
@@ -542,6 +562,41 @@ private fun PlaceholderRow(device: String, mark: Int) {
             DeviceMark(mark)
             Text(device, style = MaterialTheme.typography.labelSmall, color = VerdeColors.Subtle)
         }
+    }
+}
+
+@Composable
+private fun CompactQuestionRow(
+    card: ChatQuestionCard,
+    deviceLabel: String?,
+    workspaceLabel: String?,
+    mark: Int,
+    selected: Boolean,
+    tag: String,
+    onClick: () -> Unit,
+) {
+    val heading = card.title.ifBlank { card.ask?.ifBlank { null } ?: "Question" }
+    val parts = listOf(workspaceLabel, deviceLabel, "Needs you")
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 1.dp).clip(RoundedCornerShape(8.dp))
+            .background(if (selected) VerdeColors.AccentWash else VerdeColors.Panel)
+            .clickable(role = Role.Button, onClick = onClick)
+            .pointerHoverIcon(PointerIcon.Hand).testTag(tag)
+            .nameOnly(listOfNotNull(heading, *parts.filterNotNull().toTypedArray()).joinToString(", "), selected = selected)
+            .heightIn(min = 56.dp).padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(Modifier.size(8.dp).background(VerdeColors.Warning, CircleShape))
+        Column(Modifier.weight(1f)) {
+            Text(heading, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                if (deviceLabel != null) DeviceMark(mark, 7.dp)
+                Text(stateLine(parts, "Needs you", RowState.NeedsYou), style = MaterialTheme.typography.bodySmall, color = VerdeColors.Muted,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        StateMark(ChatState.NeedsYou)
     }
 }
 

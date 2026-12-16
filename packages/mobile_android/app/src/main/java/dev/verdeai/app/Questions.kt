@@ -122,6 +122,11 @@ internal class QuestionInbox(private val scope: CoroutineScope) {
 
     fun reload() { refresh.trySend(Unit) }
 
+    internal fun seed(cards: List<ChatQuestionCard>, writable: Boolean = true) {
+        mutableWritable.value = writable
+        mutableForms.value = reconcileQuestions(mutableForms.value, cards)
+    }
+
     fun onPush() {
         // A poll that began before this push cannot retire its notification.
         generation++

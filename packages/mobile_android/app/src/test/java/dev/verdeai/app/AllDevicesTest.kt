@@ -365,6 +365,64 @@ class AllDevicesTest {
         await { cores.getValue("lightning").events.any { it is EventThreadPin && it.thread_id == "l1" && it.pinned } }
     }
 
+    @Test fun wideSidebarShowsCompactQuestionRowWhileNarrowPhoneShowsInlineCard() {
+        val card = CoreJson.decodeFromString<ChatQuestionCard>("""{
+            "id":"q-1","workspace_id":"$WS_VERDE","thread_id":"l1","turn_id":"turn-1","status":"open",
+            "title":"Which mobile chat feature is missing?","companion_id":"cmp-1","companion_name":"Juniper",
+            "questions":[{"id":"p-1","kind":"single_choice","question":"Pick one","allow_other":true,
+                "options":[{"id":"a","label":"Pin chats","recommended":true}]}]
+        }""")
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main.immediate)
+        val inbox = QuestionInbox(scope)
+        inbox.seed(listOf(card))
+        val device = DeviceProjection(
+            hostId = "lightning",
+            label = "Lightning",
+            row = HostRow(SavedHost("lightning", "Lightning"), hostView("lightning", "Lightning", "ready")),
+            workspaces = WorkspacesView(LIGHTNING_DATA, false, false, null, HistoryView("", emptyList(), null, false, null)),
+            questions = listOf(card),
+            inbox = inbox,
+        )
+        val state = DevicesState(listOf(device), loaded = true)
+        val actions = ChatListActions(
+            onOpenChat = {}, onRetry = {}, onNewChat = {}, onChanges = { _, _ -> }, onFiles = { _, _ -> },
+            onWorkspace = { _, _ -> }, onNewWorkspace = {}, onPairDevice = {}, onManageDevices = {},
+            onHistory = {}, onNewTerminal = {}, onSettings = null,
+        )
+        var docked by androidx.compose.runtime.mutableStateOf(true)
+        var openedCardId: String? = null
+        compose.setContent {
+            VerdeTheme {
+                androidx.compose.runtime.CompositionLocalProvider(LocalQuestionDetails provides { _, c -> openedCardId = c.id }) {
+                    ChatListScreen(
+                        state = state,
+                        filter = ListFilter(),
+                        onFilter = {},
+                        listState = androidx.compose.foundation.lazy.rememberLazyListState(),
+                        query = "",
+                        onQuery = {},
+                        searching = false,
+                        onSearching = {},
+                        actions = actions,
+                        onCollapse = if (docked) ({}) else null,
+                        reviews = ChatReviews(RuntimeEnvironment.getApplication()),
+                        activity = ListSections(),
+                    )
+                }
+            }
+        }
+        // Wide docked sidebar: compact Needs you row jumps to the card; no inline Submit button.
+        compose.onNodeWithTag("compact-question-lightning:q-1").assertExists().performClick()
+        assertEquals("q-1", openedCardId)
+        compose.onNodeWithText("Submit").assertDoesNotExist()
+
+        // Narrow phone layout: full inline answerable card is shown as before.
+        compose.runOnUiThread { docked = false }
+        compose.waitForIdle()
+        compose.onNodeWithTag("compact-question-lightning:q-1").assertDoesNotExist()
+        compose.onNodeWithText("Submit").assertExists()
+    }
+
     private fun pressBack() {
         compose.runOnUiThread { back.onBackPressed() }
         compose.waitForIdle()

@@ -462,6 +462,10 @@ func chatPlaceLabel(workspace: String?, device: String?) -> String? { rowSubtitl
 
 // MARK: - View
 
+/// In wide two-pane layouts the open chat renders the full answerable card inline; the sidebar
+/// shows a compact "Needs you" jump row instead so two full copies never appear side by side.
+func sidebarShowsInlineQuestionCard(docked: Bool) -> Bool { !docked }
+
 struct ChatListActions {
     var open: (HostRoute) -> Void
     var settings: () -> Void
@@ -911,12 +915,16 @@ struct ChatListView: View {
                         }
                         if let session = browse.hosts.session(entry.host) {
                             ForEach(entry.questions) { card in
-                                let source = chatPlaceLabel(workspace: card.companionID == nil ? entry.workspaceLabel : nil,
-                                                            device: showDevice ? entry.deviceLabel : nil)
-                                QuestionCardView(card: card, session: session, feed: session.questions, source: source) {
-                                    openQuestionDetails(entry.host, card)
+                                if sidebarShowsInlineQuestionCard(docked: adaptive.tier.docked) {
+                                    let source = chatPlaceLabel(workspace: card.companionID == nil ? entry.workspaceLabel : nil,
+                                                                device: showDevice ? entry.deviceLabel : nil)
+                                    QuestionCardView(card: card, session: session, feed: session.questions, source: source) {
+                                        openQuestionDetails(entry.host, card)
+                                    }
+                                    .buttonStyle(.borderless)
+                                } else {
+                                    compactQuestionRow(entry: entry, card: card, showWorkspace: showWorkspace, showDevice: showDevice)
                                 }
-                                .buttonStyle(.borderless)
                             }
                         }
                     }
@@ -1090,6 +1098,43 @@ struct ChatListView: View {
         .buttonStyle(.borderless)
         .tint(VerdeTheme.accent)
         .listRowBackground(Color.clear)
+    }
+
+    private func compactQuestionRow(entry: ChatListEntry, card: UserQuestionCard, showWorkspace: Bool, showDevice: Bool) -> some View {
+        let heading = card.title.isEmpty ? (card.ask?.isEmpty == false ? card.ask! : "Question") : card.title
+        let owner = card.companionName?.isEmpty == false ? card.companionName : (showWorkspace ? entry.workspaceLabel : nil)
+        let detail = chatListSubtitle(workspace: owner, device: showDevice ? entry.deviceLabel : nil,
+                                      state: "Needs you", time: nil, offline: entry.offline)
+        let isSelected = selected == entry.route
+        return Button { openQuestionDetails(entry.host, card) } label: {
+            HStack(spacing: 12) {
+                Circle().fill(VerdeTheme.warning).frame(width: 8, height: 8).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(heading).font(VerdeTheme.ui(15, bold: true)).lineLimit(2)
+                    HStack(spacing: 5) {
+                        if showDevice { DeviceMark(index: entry.deviceIndex) }
+                        Text(styledQuestionSubtitle(detail)).font(VerdeTheme.ui(13)).foregroundStyle(VerdeTheme.muted).lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 4)
+                StatusPip(active: false, attention: true, failed: false)
+            }
+            .padding(.vertical, 2)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .hoverEffect(.highlight)
+        .listRowBackground(isSelected ? VerdeTheme.accent.opacity(0.19) : Color.clear)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityIdentifier("compact-question-row")
+    }
+
+    private func styledQuestionSubtitle(_ detail: String) -> AttributedString {
+        var text = AttributedString(detail)
+        if let range = text.range(of: "Needs you") { text[range].foregroundColor = VerdeTheme.warning }
+        return text
     }
 
     private func row(_ entry: ChatListEntry, showWorkspace: Bool, showDevice: Bool, now: Int64) -> some View {

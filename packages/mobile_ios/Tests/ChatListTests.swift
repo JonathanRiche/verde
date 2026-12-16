@@ -316,6 +316,11 @@ final class ChatListTests: XCTestCase {
         let filtered = mergeChatList([slice], filter: ChatListFilter(), recentLimit: 10, query: "second")
         XCTAssertEqual(filtered.pinned.map(\.thread.thread_id), ["p2"])
     }
+
+    func testWideSidebarUsesCompactQuestionRowWhileNarrowPhoneKeepsInlineCard() {
+        XCTAssertTrue(sidebarShowsInlineQuestionCard(docked: false), "Narrow phone keeps the inline question card")
+        XCTAssertFalse(sidebarShowsInlineQuestionCard(docked: true), "Wide two-pane sidebar uses compact Needs you row")
+    }
 }
 
 /// The companion keeps one conversation model (and so its draft) and its reading position while
