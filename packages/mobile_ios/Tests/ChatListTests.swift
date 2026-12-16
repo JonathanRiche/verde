@@ -315,6 +315,13 @@ final class ChatListTests: XCTestCase {
 
         let filtered = mergeChatList([slice], filter: ChatListFilter(), recentLimit: 10, query: "second")
         XCTAssertEqual(filtered.pinned.map(\.thread.thread_id), ["p2"])
+        XCTAssertEqual(filtered.pinned.first?.canPin, false, "Hosts without chat.pin.v1 hide pin actions")
+
+        var capableState = slice.state
+        capableState.row?.view?.capabilities = ["chat.pin.v1"]
+        let capable = DeviceSlice(id: slice.id, label: slice.label, index: slice.index, state: capableState)
+        let capableMerged = mergeChatList([capable], filter: ChatListFilter(), recentLimit: 10)
+        XCTAssertEqual(capableMerged.pinned.first?.canPin, true, "Hosts advertising chat.pin.v1 enable pin actions")
     }
 
     func testWideSidebarUsesCompactQuestionRowWhileNarrowPhoneKeepsInlineCard() {

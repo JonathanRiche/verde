@@ -73,6 +73,7 @@ struct DeviceSlice {
     var questions: [UserQuestionCard] = []
 
     var structured: Bool { state.host?.capabilities.contains("chat.questions.v1") == true }
+    var canPin: Bool { state.host?.capabilities.contains("chat.pin.v1") == true }
 
     /// On structured hosts the question inbox owns input requests. A stale blocked
     /// projection must never resurrect a private child wait. Approvals stay separate.
@@ -185,6 +186,7 @@ struct ChatListEntry: Identifiable {
     var startedAt: Int64? = nil
     /// The device is offline: the row is cached, dimmed and tagged.
     var offline = false
+    var canPin = false
     var questions: [UserQuestionCard] = []
     var id: ChatListID { ChatListID(host: host, workspace: thread.workspace_id, thread: thread.thread_id) }
     var route: HostRoute { HostRoute(host: host, route: .thread(workspace: thread.workspace_id, thread: thread.thread_id)) }
@@ -267,7 +269,8 @@ func mergeChatList(_ slices: [DeviceSlice], filter: ChatListFilter, recentLimit:
         func entry(_ thread: ThreadSummary, running: Bool = false) -> ChatListEntry {
             let started = running ? panes.first(where: { $0.thread_id == thread.thread_id })?.started_at_ms : nil
             return ChatListEntry(host: slice.id, deviceLabel: slice.label, deviceIndex: slice.index, thread: thread,
-                                 workspaceLabel: labels[thread.workspace_id] ?? thread.workspace_id, startedAt: started, offline: offline)
+                                 workspaceLabel: labels[thread.workspace_id] ?? thread.workspace_id, startedAt: started,
+                                 offline: offline, canPin: slice.canPin)
         }
         func terminal(_ pane: Pane) -> ChatListTerminal {
             ChatListTerminal(host: slice.id, deviceLabel: slice.label, deviceIndex: slice.index, pane: pane,
@@ -1326,7 +1329,7 @@ private struct ChatListRow: View {
         .listRowBackground(selected ? VerdeTheme.accent.opacity(0.19) : Color.clear)
         .contextMenu {
             Button(action: open) { Label("Open", systemImage: "arrow.forward") }
-            if let onPin {
+            if let onPin, entry.canPin {
                 Button { onPin(!entry.thread.pinned) } label: {
                     Label(entry.thread.pinned ? "Unpin" : "Pin", systemImage: entry.thread.pinned ? "pin.slash" : "pin")
                 }
@@ -1336,7 +1339,7 @@ private struct ChatListRow: View {
             Button { UIPasteboard.general.string = entry.thread.title } label: { Label("Copy title", systemImage: "doc.on.doc") }
         }
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
-            if let onPin, !entry.offline {
+            if let onPin, entry.canPin, !entry.offline {
                 Button { onPin(!entry.thread.pinned) } label: {
                     Label(entry.thread.pinned ? "Unpin" : "Pin", systemImage: entry.thread.pinned ? "pin.slash.fill" : "pin.fill")
                 }

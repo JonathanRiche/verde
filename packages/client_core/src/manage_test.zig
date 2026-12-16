@@ -373,7 +373,13 @@ test "links_open gives an update hint for older hosts and preserves daemon messa
 }
 
 test "thread_pin toggles pinned state via chat.thread.upsert and retries conflicts" {
-    var f = try Fixture.init(&.{"chat:write"}, &.{});
+    var unsupported = try Fixture.init(&.{"chat:write"}, &.{});
+    defer unsupported.deinit();
+    const fail_id = try unsupported.intent("thread_pin", .{ .workspace_id = "ws-1", .thread_id = "t-1", .pinned = true });
+    try eql("failed", p.s(try unsupported.job(fail_id), "state"));
+    try eql("unsupported", p.s(p.get(try unsupported.job(fail_id), "error"), "code"));
+
+    var f = try Fixture.init(&.{"chat:write"}, &.{"chat.pin.v1"});
     defer f.deinit();
     const pin_id = try f.intent("thread_pin", .{ .workspace_id = "ws-1", .thread_id = "t-1", .pinned = true });
     try f.reply("daemon.client.register", .{ .client_id = "c-1" });

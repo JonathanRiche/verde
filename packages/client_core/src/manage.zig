@@ -303,6 +303,10 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
             try fail(tx, job, "not_found", "Chat not found.");
             return true;
         }
+        if (eq(tag, "thread_pin") and !capable(&tx.state, "chat.pin.v1")) {
+            try fail(tx, job, "unsupported", "Update Verde on your computer to pin chats.");
+            return true;
+        }
         const label = if (eq(tag, "thread_rename")) cleanLabel(p.s(event, "title")) else null;
         if (eq(tag, "thread_rename") and label == null) {
             try fail(tx, job, "invalid_title", "Use a chat title between 1 and 256 bytes, without line breaks.");

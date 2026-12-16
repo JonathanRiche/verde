@@ -356,10 +356,15 @@ class AllDevicesTest {
         assertEquals(listOf("r1"), sections.running.map { it.threadId })
         assertTrue(sections.recent.isEmpty())
 
-        // Regular phone UI: Pinned section hidden when no pins, long-press Pin dispatches EventThreadPin.
+        // Regular phone UI: Pinned section hidden when no pins, settled row never leaks swipe "Pin" text,
+        // host without chat.pin.v1 hides Pin, and host with chat.pin.v1 dispatches EventThreadPin.
         launch()
-        await { exists(row("lightning", "l1")) }
+        await { exists(row("lightning", "l1")) && exists(row("sls", "s1")) }
         compose.onNodeWithText("Pinned").assertDoesNotExist()
+        compose.onNodeWithText("Pin").assertDoesNotExist()
+        compose.onNode(hasTestTag(rowTag("sls", WS_VERDE, "s1"))).performTouchInput { longClick() }
+        compose.onNodeWithTag("chat-action-pin-sls/$WS_VERDE/s1").assertDoesNotExist()
+        compose.onNodeWithText("Copy title").performClick()
         compose.onNode(hasTestTag(rowTag("lightning", WS_VERDE, "l1"))).performTouchInput { longClick() }
         compose.onNodeWithTag("chat-action-pin-lightning/$WS_VERDE/l1").assertExists().performClick()
         await { cores.getValue("lightning").events.any { it is EventThreadPin && it.thread_id == "l1" && it.pinned } }
@@ -445,7 +450,12 @@ class AllDevicesTest {
         val events = CopyOnWriteArrayList<Event>()
         val focused get() = events.filterIsInstance<EventFocus>().mapNotNull { it.thread_id }
         @Volatile var freed = false
-        @Volatile private var row = hostView(saved.id, saved.label, "idle").copy(lifecycle = Lifecycle.background, sync_state = "empty")
+        @Volatile private var row = hostView(
+            saved.id,
+            saved.label,
+            "idle",
+            capabilities = if (saved.id == "lightning") listOf("chat.pin.v1") else emptyList(),
+        ).copy(lifecycle = Lifecycle.background, sync_state = "empty")
         @Volatile private var synced = false
         private var sequence = 0
         private val data = if (saved.id == "sls") SLS_DATA else LIGHTNING_DATA
@@ -486,9 +496,10 @@ class AllDevicesTest {
         val LIGHTNING = SavedHost("lightning", "Lightning")
         val SLS = SavedHost("sls", "SLS")
 
-        fun hostView(id: String, label: String, phase: String, connection: String = "ready", notice: Boolean = false) =
+        fun hostView(id: String, label: String, phase: String, connection: String = "ready", notice: Boolean = false,
+                     capabilities: List<String> = emptyList()) =
             HostView(id, label, null, null, null, phase, Lifecycle.foreground, "paired", if (phase == "ready") "ready" else "loading",
-                emptyList(), emptyList(), null, null, false, null, connection = connection, connection_notice = notice)
+                capabilities, emptyList(), null, null, false, null, connection = connection, connection_notice = notice)
 
         fun thread(ws: String, id: String, title: String, at: Long, state: String? = null, status: String = "idle") =
             ThreadSummary(ws, id, title, "codex", null, null, open = true, archived = false, last_activity_at_ms = at, status = status,

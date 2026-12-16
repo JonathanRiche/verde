@@ -610,10 +610,11 @@ private fun ListChatRow(row: ListRow, now: Long, showWorkspace: Boolean, showDev
     val state = row.orchestration.takeIf { it.isNotBlank() } ?: chatStateLabel(row.state, row.status)
     val parts = listOf(row.workspaceLabel.takeIf { showWorkspace }, row.device.takeIf { showDevice }, state,
         row.lastActivityMs?.let { agoLabel(it, now) }, "offline".takeIf { row.stale })
+    val canPin = onPin != null && row.canPin
     val content: @Composable () -> Unit = {
-        Box {
+        Box(Modifier.fillMaxWidth().background(VerdeColors.Panel)) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 1.dp).clip(RoundedCornerShape(8.dp))
-                .background(if (selected) VerdeColors.AccentWash else if (review) androidx.compose.ui.graphics.Color.Transparent else VerdeColors.Panel)
+                .background(if (selected || review) VerdeColors.AccentWash else VerdeColors.Panel)
                 .combinedClickable(onClick = onOpen, onLongClickLabel = "Chat actions", onLongClick = { menu = true })
                 .pointerHoverIcon(PointerIcon.Hand).testTag(listRowTag(row))
                 .nameOnly(listOfNotNull(row.title, "pinned".takeIf { row.pinned }, *parts.filterNotNull().toTypedArray()).joinToString(", "), selected = selected)
@@ -638,23 +639,23 @@ private fun ListChatRow(row: ListRow, now: Long, showWorkspace: Boolean, showDev
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 LiveOverMenu()
                 DropdownMenuItem(text = { Text("Open chat") }, onClick = { menu = false; onOpen() })
-                if (onPin != null) {
+                if (canPin) {
                     DropdownMenuItem(
                         text = { Text(if (row.pinned) "Unpin" else "Pin") },
                         leadingIcon = { Icon(painterResource(R.drawable.ic_pin), null, Modifier.size(18.dp)) },
                         enabled = !row.stale,
                         modifier = Modifier.testTag("chat-action-pin-${row.key}"),
-                        onClick = { menu = false; onPin(!row.pinned) },
+                        onClick = { menu = false; onPin!!(!row.pinned) },
                     )
                 }
                 DropdownMenuItem(text = { Text("Copy title") }, onClick = { menu = false; clipboard.setText(AnnotatedString(row.title)) })
             }
         }
     }
-    if (onPin != null && !row.stale) {
+    if (canPin && !row.stale) {
         val dismissState = rememberSwipeToDismissBoxState(
             confirmValueChange = { value ->
-                if (value == SwipeToDismissBoxValue.StartToEnd) onPin(!row.pinned)
+                if (value == SwipeToDismissBoxValue.StartToEnd) onPin!!(!row.pinned)
                 false
             },
         )
@@ -663,15 +664,19 @@ private fun ListChatRow(row: ListRow, now: Long, showWorkspace: Boolean, showDev
             enableDismissFromStartToEnd = true,
             enableDismissFromEndToStart = false,
             backgroundContent = {
-                Row(
-                    Modifier.fillMaxSize().padding(horizontal = 8.dp, vertical = 1.dp)
-                        .clip(RoundedCornerShape(8.dp)).background(VerdeColors.AccentWash)
-                        .padding(horizontal = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Icon(painterResource(R.drawable.ic_pin), null, Modifier.size(16.dp), tint = VerdeColors.Accent)
-                    Text(if (row.pinned) "Unpin" else "Pin", style = MaterialTheme.typography.labelLarge, color = VerdeColors.Accent)
+                if (dismissState.dismissDirection == SwipeToDismissBoxValue.StartToEnd) {
+                    Row(
+                        Modifier.fillMaxSize().padding(horizontal = 8.dp, vertical = 1.dp)
+                            .clip(RoundedCornerShape(8.dp)).background(VerdeColors.AccentWash)
+                            .padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(painterResource(R.drawable.ic_pin), null, Modifier.size(16.dp), tint = VerdeColors.Accent)
+                        Text(if (row.pinned) "Unpin" else "Pin", style = MaterialTheme.typography.labelLarge, color = VerdeColors.Accent)
+                    }
+                } else {
+                    Box(Modifier.fillMaxSize())
                 }
             },
             content = { content() },

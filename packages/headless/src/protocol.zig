@@ -417,6 +417,7 @@ pub const RUNTIME_CAPABILITY_NAMES = RUNTIME_CAPABILITY_NAMES_BASE ++
         COMPANION_DECISIONS_CAPABILITY,
         CHAT_INTERRUPTED_RESUME_CAPABILITY,
         CHAT_QUESTIONS_CAPABILITY,
+        CHAT_PIN_CAPABILITY,
     };
 
 // Mobile capability names. Advertising a name promises the feature works;
@@ -464,6 +465,9 @@ pub const DEVICE_CLIENT_INFO_CAPABILITY: []const u8 = "device.client_info.v1";
 pub const PEER_INTRODUCE_CAPABILITY: []const u8 = "peer.introduce.v1";
 /// Structured questions answered in the requesting turn.
 pub const CHAT_QUESTIONS_CAPABILITY: []const u8 = "chat.questions.v1";
+/// Synced pinned-chat metadata (`pinned`, `pinned_at_ms`) on `chat.thread.upsert`
+/// and read projections (`core.snapshot`, `chat.thread.get`, `chat.thread.list`).
+pub const CHAT_PIN_CAPABILITY: []const u8 = "chat.pin.v1";
 /// Auto-resuming chats whose turns were interrupted by a daemon restart
 /// (`chat.turns.resumeInterrupted`); store-backed.
 pub const CHAT_INTERRUPTED_RESUME_CAPABILITY: []const u8 = "chat.interrupted_resume.v1";

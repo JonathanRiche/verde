@@ -42058,3 +42058,91 @@ test "restart restores original identity, native sessions, pending input and bou
         }
     }
 }
+
+test "chat.thread.upsert pin round-trip persists through get and list and preserves legacy writes" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var threaded: std.Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    const tmp_path = try tmp.dir.realPathFileAlloc(threaded.io(), ".", allocator);
+    defer allocator.free(tmp_path);
+    const db_path = try std.fs.path.join(allocator, &.{ tmp_path, "pin-rt.sqlite" });
+    defer allocator.free(db_path);
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var daemon = Daemon.init(allocator);
+    defer daemon.deinit();
+    try attachTestStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+
+    const ws = "ws-pin";
+    const reg = try testIssueResult(try testPrRpc(&daemon, arena, "daemon.client.register", .{ .persistent = false }));
+    const client_id = reg.get("client_id").?.string;
+    _ = try daemon.store_service.?.store.upsertWorkspace(.{
+        .mutation = .{ .request_key = "ws-pin-create", .client_id = client_id },
+        .workspace = .{ .workspace_id = ws, .label = "Pin", .path = tmp_path },
+    });
+
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.upsert", .{
+        .mutation = .{ .request_key = "pin-1", .client_id = client_id },
+        .workspace_id = ws,
+        .thread = .{
+            .local_thread_id = "t-pin",
+            .title = "Pinned chat",
+            .pinned = true,
+            .pinned_at_ms = @as(i64, 123456),
+        },
+    }));
+
+    const got1 = (try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.get", .{
+        .workspace_id = ws,
+        .local_thread_id = "t-pin",
+    }))).get("thread").?.object;
+    try std.testing.expect(got1.get("pinned").?.bool);
+    try std.testing.expectEqual(@as(i64, 123456), got1.get("pinned_at_ms").?.integer);
+
+    const listed = (try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.list", .{
+        .workspace_id = ws,
+    }))).get("threads").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), listed.len);
+    try std.testing.expect(listed[0].object.get("pinned").?.bool);
+    try std.testing.expectEqual(@as(i64, 123456), listed[0].object.get("pinned_at_ms").?.integer);
+
+    // Legacy client omitting `pinned` must not clear an existing pin.
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.upsert", .{
+        .mutation = .{ .request_key = "pin-legacy", .client_id = client_id },
+        .workspace_id = ws,
+        .thread = .{
+            .local_thread_id = "t-pin",
+            .title = "Renamed by legacy client",
+        },
+    }));
+    const got2 = (try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.get", .{
+        .workspace_id = ws,
+        .local_thread_id = "t-pin",
+    }))).get("thread").?.object;
+    try std.testing.expectEqualStrings("Renamed by legacy client", got2.get("title").?.string);
+    try std.testing.expect(got2.get("pinned").?.bool);
+    try std.testing.expectEqual(@as(i64, 123456), got2.get("pinned_at_ms").?.integer);
+
+    // Explicit unpin clears both pinned and pinned_at_ms.
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.upsert", .{
+        .mutation = .{ .request_key = "pin-clear", .client_id = client_id },
+        .workspace_id = ws,
+        .thread = .{
+            .local_thread_id = "t-pin",
+            .title = "Renamed by legacy client",
+            .pinned = false,
+        },
+    }));
+    const got3 = (try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.get", .{
+        .workspace_id = ws,
+        .local_thread_id = "t-pin",
+    }))).get("thread").?.object;
+    try std.testing.expect(!got3.get("pinned").?.bool);
+    try std.testing.expect(got3.get("pinned_at_ms").? == .null);
+}

@@ -273,6 +273,8 @@ internal fun effectiveFilter(filter: ListFilter, devices: List<DeviceProjection>
 
 // ---- Rows ----
 
+internal fun HostView?.supportsPinning() = "chat.pin.v1" in this?.capabilities.orEmpty()
+
 internal data class ListRow(
     val hostId: String,
     val device: String,
@@ -289,6 +291,7 @@ internal data class ListRow(
     val stale: Boolean = false,
     val pinned: Boolean = false,
     val pinnedAtMs: Long? = null,
+    val canPin: Boolean = false,
 ) {
     val key get() = "$hostId/$workspaceId/$threadId"
 }
@@ -321,12 +324,13 @@ internal fun deviceSections(device: DeviceProjection, wsId: String?, hidden: Set
         val sep = key.indexOf('\u001f')
         if (sep > 0 && key.substring(0, sep) == device.hostId) key.substring(sep + 1) else null
     }
+    val canPin = device.row?.view.supportsPinning()
     fun row(ws: String, id: String, title: String, status: String, at: Long?, state: ChatState): ListRow {
         val known = threads[ws to id]
         return ListRow(device.hostId, device.label, ws, id, title.ifBlank { known?.title.orEmpty() }, known?.provider,
             status.ifEmpty { known?.status.orEmpty() }, state, at ?: known?.last_activity_at_ms,
             labels[ws] ?: items.find { it.workspace_id == ws }?.label ?: ws, known?.orchestration_subtitle.orEmpty(), stale,
-            pinned = known?.pinned == true, pinnedAtMs = known?.pinned_at_ms)
+            pinned = known?.pinned == true, pinnedAtMs = known?.pinned_at_ms, canPin = canPin)
     }
     fun inScope(ws: String, thread: String) = (wsId == null || ws == wsId) && ws != COMPANIONS_WORKSPACE_ID && thread !in deviceHidden
     val seen = HashSet<Pair<String, String>>()
