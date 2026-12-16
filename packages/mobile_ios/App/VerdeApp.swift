@@ -684,7 +684,7 @@ struct RootView: View {
     /// Deep link (`verde://open?host_id=...&companion_id=...`) targeting a known companion opens directly
     /// on its authoritative home host without falling back to another host on revocation or unknown host.
     func openDeepLink(_ url: URL) -> Bool {
-        if url.scheme == "verde", url.host == "links" {
+        if isVerdeLink(url) {
             if let slug = verdeLinkSlug(url) {
                 settings = false
                 devicesSheet = false

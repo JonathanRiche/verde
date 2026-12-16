@@ -100,3 +100,41 @@ jobs:
           releaseFiles: packages/mobile_android/app/build/outputs/bundle/release/app-release.aab
           track: internal
           status: completed
+
+      - name: Report signing certificates
+        # App Links: https://verdeai.link/.well-known/assetlinks.json (packages/links/src/lib/app_links.ts)
+        # must list both fingerprints, or Play installs open Verde Links in the browser.
+        if: github.event_name == 'workflow_dispatch' && inputs.upload
+        continue-on-error: true
+        env:
+          PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          VERSION_CODE: ${{ inputs.version_code || github.run_number }}
+        run: |
+          set -euo pipefail
+          upload=$(keytool -printcert -jarfile packages/mobile_android/app/build/outputs/bundle/release/app-release.aab | sed -n 's/^[[:space:]]*SHA256: //p')
+          key="$RUNNER_TEMP/play.pem"
+          trap 'rm -f "$key"' EXIT
+          jq -r .private_key <<<"$PLAY_SERVICE_ACCOUNT_JSON" > "$key"
+          b64() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+          now=$(date +%s)
+          header=$(printf '{"alg":"RS256","typ":"JWT"}' | b64)
+          claims=$(jq -cn --arg iss "$(jq -r .client_email <<<"$PLAY_SERVICE_ACCOUNT_JSON")" --argjson now "$now" \
+            '{iss:$iss,scope:"https://www.googleapis.com/auth/androidpublisher",aud:"https://oauth2.googleapis.com/token",iat:$now,exp:($now+600)}' | b64)
+          signature=$(printf '%s.%s' "$header" "$claims" | openssl dgst -sha256 -sign "$key" | b64)
+          token=$(curl -fsS https://oauth2.googleapis.com/token \
+            -d grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer -d "assertion=$header.$claims.$signature" | jq -r .access_token)
+          echo "::add-mask::$token"
+          play=""
+          # Play generates the signed APKs a little after the upload is committed.
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            play=$(curl -fsS -H "Authorization: Bearer $token" \
+              "https://androidpublisher.googleapis.com/androidpublisher/v3/applications/dev.verdeai.app/generatedApks/$VERSION_CODE" \
+              | jq -r '[.generatedApks[]?.certificateSha256Hash] | unique | join(" ")') || true
+            [ -n "$play" ] && break
+            sleep 30
+          done
+          {
+            echo "### Signing certificates (SHA-256)"
+            echo "- Upload key: \`$upload\`"
+            echo "- Play app signing key: \`${play:-unavailable}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

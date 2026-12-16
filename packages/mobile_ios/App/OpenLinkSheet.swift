@@ -2,12 +2,26 @@ import SwiftUI
 
 struct PendingVerdeLink: Identifiable { let id: String }
 
+/// `verde://links/open?slug=<slug>` or the Universal Link `https://verdeai.link/open/<slug>`.
+func isVerdeLink(_ url: URL) -> Bool {
+    url.scheme == "verde" && url.host == "links" || url.scheme == "https" && url.host == "verdeai.link"
+}
+
+private let verdeLinkWebRoute = "https://verdeai.link/open/"
+
 func verdeLinkSlug(_ url: URL) -> String? {
-    guard url.absoluteString.hasPrefix("verde://links/open?"),
-          let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return nil }
-    let slugs = items.filter { $0.name == "slug" }
+    let text = url.absoluteString
+    let slug: String?
+    if text.hasPrefix("verde://links/open?") {
+        let slugs = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.filter { $0.name == "slug" } ?? []
+        slug = slugs.count == 1 ? slugs[0].value : nil
+    } else if text.hasPrefix(verdeLinkWebRoute) {
+        slug = String(text.dropFirst(verdeLinkWebRoute.count).prefix { $0 != "?" && $0 != "#" })
+    } else {
+        slug = nil
+    }
     // Ten random characters, or `<name>-<eight random characters>`; mirrors the Verde Links server.
-    guard slugs.count == 1, let slug = slugs.first?.value,
+    guard let slug,
           slug.range(of: #"^(?:[a-km-np-z2-9]{10}|(?=.{10,49}\z)[a-z0-9]+(?:-[a-z0-9]+)*-[a-km-np-z2-9]{8})\z"#, options: .regularExpression) != nil else { return nil }
     return slug
 }

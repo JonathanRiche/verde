@@ -23,9 +23,19 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 
+/** `verde://links/open?slug=<slug>` or the verified App Link `https://verdeai.link/open/<slug>`. */
+internal fun isVerdeLink(uri: Uri): Boolean =
+    uri.scheme == "verde" && uri.host == "links" || uri.scheme == "https" && uri.host == "verdeai.link"
+
 internal fun verdeLinkSlug(uri: Uri): String? {
-    if (uri.scheme != "verde" || uri.encodedAuthority != "links" || uri.encodedPath != "/open") return null
-    return uri.getQueryParameters("slug").singleOrNull()?.takeIf { it.matches(verdeLinkSlugPattern) }
+    val slug = when {
+        uri.scheme == "verde" && uri.encodedAuthority == "links" && uri.encodedPath == "/open" ->
+            uri.getQueryParameters("slug").singleOrNull()
+        uri.scheme == "https" && uri.encodedAuthority == "verdeai.link" ->
+            uri.encodedPath?.takeIf { it.startsWith("/open/") }?.removePrefix("/open/")
+        else -> null
+    }
+    return slug?.takeIf { it.matches(verdeLinkSlugPattern) }
 }
 
 /** Ten random characters, or `<name>-<eight random characters>`; mirrors the Verde Links server. */

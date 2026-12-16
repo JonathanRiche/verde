@@ -508,14 +508,49 @@ it('opens a public link from a script-free desktop or phone landing page', async
   expect(html).toContain('irm https://openverde.ai/install.ps1 | iex')
   expect(html.match(/https:\/\/openverde.ai\/#install/g)).toHaveLength(3)
   expect(html.match(/https:\/\/openverde.ai\/#mobile/g)).toHaveLength(2)
+  expect(html).not.toContain('No Verde app yet?')
   for (const agent of ['iPhone', 'iPad', 'Android']) {
     const mobile = await (await anonymous(path, agent)).text()
     expect(mobile).toContain('Open in the Verde app')
     expect(mobile).toContain('the app sends it to your paired computer')
   }
+  const play = 'https://play.google.com/store/apps/details?id=dev.verdeai.app'
+  const android = await (await anonymous(path, 'Mozilla/5.0 (Linux; Android 16; Pixel Fold)')).text()
+  expect(android).toContain(
+    `href="intent://links/open?slug=${slug}#Intent;scheme=verde;package=dev.verdeai.app;` +
+      `S.browser_fallback_url=${encodeURIComponent(play)};end">Open in the Verde app</a>`,
+  )
+  expect(android).toContain(`No Verde app yet? <a href="${play}">Get it on Google Play</a>`)
+  expect(android).not.toContain('verde://')
+  const iphone = await (await anonymous(path, 'Mozilla/5.0 (iPhone; CPU iPhone OS 26_1 like Mac OS X)')).text()
+  expect(iphone).toContain(`href="verde://links/open?slug=${slug}">Open in the Verde app</a>`)
+  expect(iphone).toContain('No Verde app yet? <a href="https://openverde.ai/#mobile">Get Verde for iPhone</a>')
   const bad = await anonymous(path + '%22%3E%3Cscript%3E')
   expect(bad.status).toBe(404)
   expect(await bad.text()).not.toContain('verde://')
+})
+
+it('serves verified app link files for the phone apps on the apex only', async () => {
+  const links = await anonymous('/.well-known/assetlinks.json')
+  expect(links.status).toBe(200)
+  expect(links.headers.get('Content-Type')).toBe('application/json')
+  const [statement] = await links.json<Array<Record<string, any>>>()
+  expect(statement.relation).toEqual(['delegate_permission/common.handle_all_urls'])
+  expect(statement.target.namespace).toBe('android_app')
+  expect(statement.target.package_name).toBe('dev.verdeai.app')
+  expect(statement.target.sha256_cert_fingerprints.length).toBeGreaterThan(0)
+  for (const print of statement.target.sha256_cert_fingerprints)
+    expect(print).toMatch(/^(?:[0-9A-F]{2}:){31}[0-9A-F]{2}$/)
+  const apple = await anonymous('/.well-known/apple-app-site-association')
+  expect(apple.status).toBe(200)
+  expect(apple.headers.get('Content-Type')).toBe('application/json')
+  const [detail] = (await apple.json<{ applinks: { details: Array<Record<string, any>> } }>()).applinks.details
+  expect(detail.appIDs).toEqual(['38GQPVTPNT.dev.verdeai.app'])
+  expect(detail.components).toEqual([{ '/': '/open/*', comment: 'Open a Verde Link in the app' }])
+  expect(detail.paths).toEqual(['/open/*'])
+  const { url } = await publish({ 'index.html': 'Hi' })
+  expect((await send(url + '.well-known/assetlinks.json')).status).toBe(404)
+  expect((await send(base + '/.well-known/assetlinks.json', 'POST', '{}')).status).toBe(404)
 })
 
 it('returns only public manifest fields and downloads site HTML byte for byte', async () => {

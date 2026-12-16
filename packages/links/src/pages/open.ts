@@ -2,6 +2,7 @@ import { origin, reportUrl, type Env, type Link } from '../env'
 import { escape } from '../lib/html'
 import { logo } from '../lib/logo'
 import { remaining } from '../lib/time'
+import { androidPackage, playStoreUrl } from '../lib/app_links'
 
 const downloads = {
   macOS: 'https://openverde.ai/#install',
@@ -38,11 +39,35 @@ function size(bytes: number) {
   return (bytes / (1024 * 1024)).toFixed(1) + ' MB'
 }
 
-export function openContent(env: Env, link: Link, phone: boolean) {
+export type Platform = 'android' | 'ios' | 'desktop'
+
+export function platform(userAgent: string): Platform {
+  if (/Android/i.test(userAgent)) return 'android'
+  return /iPhone|iPad|iPod/i.test(userAgent) ? 'ios' : 'desktop'
+}
+
+// Android opens the app through an intent URL, or the Play listing when the installed app
+// is missing or predates Verde Links. Elsewhere the verde:// scheme is the in-page route;
+// taps from other pages and apps reach the phone apps as verified https links.
+function appHref(slug: string, on: Platform) {
+  const route = 'links/open?slug=' + encodeURIComponent(slug)
+  if (on !== 'android') return 'verde://' + route
+  const fallback = encodeURIComponent(playStoreUrl)
+  return `intent://${route}#Intent;scheme=verde;package=${androidPackage};S.browser_fallback_url=${fallback};end`
+}
+
+const stores = {
+  android: ['Get it on Google Play', playStoreUrl],
+  ios: ['Get Verde for iPhone', downloads.iPhone],
+} as const
+
+export function openContent(env: Env, link: Link, on: Platform) {
+  const phone = on !== 'desktop'
   const host = new URL(origin(env, link.slug)).host
   const title = link.title || link.primary_path || 'Shared files'
   const count = link.file_count + (link.file_count === 1 ? ' file' : ' files')
-  const href = 'verde://links/open?slug=' + encodeURIComponent(link.slug)
+  const href = appHref(link.slug, on)
+  const store = on === 'desktop' ? '' : stores[on]
   const buttons = Object.entries(downloads)
     .map(([name, url]) => `<a href="${escape(url)}">${escape(name)}</a>`)
     .join('')
@@ -58,6 +83,7 @@ export function openContent(env: Env, link: Link, phone: boolean) {
       <small>${escape(host)} · ${escape(link.kind)} · ${count} · ${size(link.total_bytes)} · expires in ${remaining(link.expires_at)}</small>
     </div></div>
     <a class="button" href="${escape(href)}">${phone ? 'Open in the Verde app' : 'Open in Verde'}</a>
+    ${store ? `<p class="note">No Verde app yet? <a href="${escape(store[1])}">${store[0]}</a></p>` : ''}
     <p class="note">Nothing runs automatically. Review the files before running them.</p>
     <hr>
     <p>Don't have Verde yet?</p>

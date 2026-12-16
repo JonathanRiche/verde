@@ -103,7 +103,7 @@ class MainActivity : ComponentActivity() {
         intent = Intent(this, MainActivity::class.java)
         if (link == null) return
         val uri = android.net.Uri.parse(link)
-        if (uri.scheme == "verde" && uri.host == "links") {
+        if (isVerdeLink(uri)) {
             verdeLinkSlug(uri)?.let(hosts::showOpenLink)
         } else hosts.receiveLink(link)
     }

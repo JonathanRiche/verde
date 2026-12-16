@@ -52,3 +52,26 @@ URL handler, or replace the macOS app bundle with the updated build. Relaunch
 Verde after the old daemon has drained and stopped. Paired access also
 requires the updated `verde-web` gateway. The Windows preview installer
 does not register the URL scheme.
+
+## Phones
+
+The phone apps open `https://verdeai.link/open/<slug>` as a verified link:
+an Android App Link and an iOS Universal Link. The Links Worker serves
+`/.well-known/assetlinks.json` and `/.well-known/apple-app-site-association`
+from [app_links.ts](../packages/links/src/lib/app_links.ts). The Android
+statement lists the Play app signing and upload certificate fingerprints.
+The Android release workflow's job summary reports both. Android verifies
+the domain when the app is installed or updated, so deploy the Worker
+before installing a build. iOS needs the Associated Domains entitlement.
+That entitlement is behind the `ASSOCIATED_DOMAINS` flag in
+[project.yml](../packages/mobile_ios/project.yml).
+
+A browser stays on the same site when a page links to that site. So taps
+from the badge (`<slug>.verdeai.link`) and from other apps reach the
+installed app. The `/open` page itself has its own button for each
+platform:
+
+- Android: an `intent://` URL for the `verde://links` route. Chrome opens
+  the Play listing when the app is missing or too old.
+- iPhone and desktop: `verde://links/open?slug=<slug>`. Phones also get a
+  "No Verde app yet?" link.

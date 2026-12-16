@@ -4,6 +4,7 @@ import { links, publicManifest } from './api/links'
 import { report } from './api/reports'
 import { fail } from './api/errors'
 import { slugFromHost } from './lib/slug'
+import { wellKnown } from './lib/app_links'
 import { apex, errorPage } from './pages'
 import { serve } from './serve/site'
 import { cleanup } from './cron'
@@ -18,6 +19,8 @@ async function route(req: Request, env: Env, ctx: ExecutionContext) {
     const slug = slugFromHost(url.host, root)
     return slug && read ? serve(env, slug, url) : errorPage(env, 404)
   }
+  const known = read ? wellKnown(url.pathname) : null
+  if (known) return known
   if (!url.pathname.startsWith('/api/v1/'))
     return read ? apex(env, url, req.headers.get('User-Agent') ?? '') : errorPage(env, 404)
   const path = url.pathname.slice('/api/v1'.length)

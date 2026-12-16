@@ -54,6 +54,14 @@ targets:
         # portal and the "Verde App Store" profile has been regenerated, or Release signing fails.
         # Without it the extension still decrypts; notifications just keep the app icon.
         # com.apple.developer.usernotifications.communication: true
+        # FLAG ASSOCIATED_DOMAINS (off): Verde Links open in the app as Universal Links
+        # (https://verdeai.link/open/<slug>, served with the apple-app-site-association file).
+        # Uncomment the two lines below only after the App ID dev.verdeai.app has the
+        # "Associated Domains" capability and the "Verde App Store" profile has been regenerated
+        # and stored in IOS_APP_PROFILE_BASE64, or Release signing fails. Without it the
+        # /open page's verde:// button still opens the app.
+        # com.apple.developer.associated-domains:
+        #   - applinks:verdeai.link
     info:
       path: Generated/App-Info.plist
       properties:

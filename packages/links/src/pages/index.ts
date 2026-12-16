@@ -5,7 +5,7 @@ import { escape } from '../lib/html'
 import { logo } from '../lib/logo'
 import { publicLink } from '../lib/store'
 import { badgeMarkup } from '../serve/badge'
-import { openContent, openStyle } from './open'
+import { openContent, openStyle, platform } from './open'
 
 const style = `
 *{box-sizing:border-box}body{color-scheme:dark;margin:0;background:#090c0d;color:#eaf0f2;font:16px/1.6 system-ui,-apple-system,sans-serif;overflow-wrap:anywhere}
@@ -72,8 +72,8 @@ export async function apex(env: Env, url: URL, userAgent: string) {
   if (open) {
     const link = await publicLink(env, open[1])
     if (typeof link === 'number') return errorPage(env, link, open[1])
-    const phone = /iPhone|iPad|Android/i.test(userAgent)
-    return render(env, 'Open in Verde', openContent(env, link, phone), { extraStyle: openStyle })
+    const content = openContent(env, link, platform(userAgent))
+    return render(env, 'Open in Verde', content, { extraStyle: openStyle })
   }
   if (url.pathname === '/')
     return page(

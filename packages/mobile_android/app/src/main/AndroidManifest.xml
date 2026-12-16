@@ -66,6 +66,13 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="https" android:host="verdeai.dev" android:path="/pair" />
             </intent-filter>
+            <!-- Verde Links: verified by https://verdeai.link/.well-known/assetlinks.json. -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="verdeai.link" android:pathPrefix="/open/" />
+            </intent-filter>
         </activity>
         <!-- D-14: every notification tap/action lands here. Not exported, so only our PendingIntents reach it. -->
         <activity android:name=".NotificationActionActivity" android:exported="false"
