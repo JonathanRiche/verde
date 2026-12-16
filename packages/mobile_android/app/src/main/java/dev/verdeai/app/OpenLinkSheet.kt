@@ -19,8 +19,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import dev.verdeai.core.OpenedLink
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** `verde://links/open?slug=<slug>` or the verified App Link `https://verdeai.link/open/<slug>`. */
@@ -67,7 +69,7 @@ internal fun OpenLinkSheet(slug: String, hosts: HostsState, manage: ManageModel,
             }.first { it !is JobOutcome.Pending }
         }
         val link = (result as? JobOutcome.Done)?.job?.opened_link
-        if (link != null) onOpened(host, link)
+        if (link != null) withContext(Dispatchers.Main.immediate) { onOpened(host, link) }
         else {
             error = (result as? JobOutcome.Failed)?.message ?: "Check your workspaces before trying again."
             intent = null
