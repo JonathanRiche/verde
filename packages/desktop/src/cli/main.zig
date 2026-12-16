@@ -6420,6 +6420,7 @@ fn writeMcpCompanionR9Tools(s: *std.json.Stringify) !void {
         .{ .name = "relevance", .type_name = "string", .description = "Why it matters, urgency, or deadline context (at most 400 bytes)." },
         .{ .name = "topic_key", .type_name = "string", .description = "Short topic slug for grouping related decisions (at most 120 bytes)." },
         .{ .name = "origin_kind", .type_name = "string", .enum_values = &.{ "companion", "crew", "routine", "approval" }, .description = "Where the decision originated (default companion)." },
+        .{ .name = "runtime_id", .type_name = "string", .description = "Optional paired remote host runtime_id when the waiting crew thread lives on a remote host." },
         .{ .name = "workspace_id", .type_name = "string", .description = "Optional workspace waiting on this decision." },
         .{ .name = "thread_id", .type_name = "string", .description = "Optional crew/chat thread_id to route the answer back to (requires workspace_id)." },
         .{ .name = "turn_id", .type_name = "string", .description = "Optional originating turn id." },

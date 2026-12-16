@@ -61,7 +61,10 @@ final class QuestionFeed {
     private(set) var cards: [UserQuestionCard] = []
     private(set) var sending: Set<String> = []
     private(set) var failed: Set<String> = []
+    private(set) var recentlyAnswered: Set<String> = []
     @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var watchedWorkspace: String?
+    @ObservationIgnored private var watchedThread: String?
 
     // The host owns submission state for every surface. Keep only weak links to its
     // transcript feeds so answers also retire cards in cached companion chats.
@@ -88,14 +91,19 @@ final class QuestionFeed {
         for transcript in transcripts { transcript.feed?.reset() }
         transcripts.removeAll()
         generation += 1
+        watchedWorkspace = nil
+        watchedThread = nil
         cards = []
         sending = []
         failed = []
+        recentlyAnswered = []
     }
 
     func watch(_ session: PairingModel, workspace: String? = nil, thread: String? = nil) async {
         guard !Task.isCancelled else { return }
         bind(to: session)
+        watchedWorkspace = workspace
+        watchedThread = thread
         while !Task.isCancelled && session.questionsReady && (self === session.questions || inbox === session.questions) {
             let before = generation
             let revision = session.questionRevision
@@ -168,8 +176,13 @@ final class QuestionFeed {
 
     private func finish(_ result: UserQuestionCard, history: Bool) {
         generation += 1
-        guard let index = cards.firstIndex(where: { $0.id == result.id }) else { return }
-        if history && result.status == "resolved" { cards[index] = result }
-        else { cards.remove(at: index) }
+        if history && result.status == "resolved" { recentlyAnswered.insert(result.id) }
+        if let index = cards.firstIndex(where: { $0.id == result.id }) {
+            if history && result.status == "resolved" { cards[index] = result }
+            else { cards.remove(at: index) }
+        } else if history && result.status == "resolved" &&
+                    watchedWorkspace == result.workspace_id && watchedThread == result.contextThread {
+            cards.append(result)
+        }
     }
 }

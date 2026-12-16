@@ -690,6 +690,43 @@ pub fn listDecisions(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: 
     return out.toOwnedSlice(arena);
 }
 
+/// Infers the paired remote host `runtime_id` for a crew `(workspace_id, thread_id)`
+/// when no local thread matches and a unique `remote_links` row owns that target.
+pub fn inferRemoteRuntimeId(
+    conn: zqlite.Conn,
+    arena: std.mem.Allocator,
+    companion_id: []const u8,
+    workspace_id: []const u8,
+    thread_id: []const u8,
+) !?[]const u8 {
+    if (std.mem.eql(u8, workspace_id, HOME)) return null;
+    if (try conn.row(
+        "select 1 from threads t join workspaces w on w.id=t.workspace_id where w.workspace_id=? and t.local_thread_id=? limit 1",
+        .{ workspace_id, thread_id },
+    )) |local| {
+        local.deinit();
+        return null;
+    }
+    var visible = (try conn.row(
+        "select min(runtime_id), count(distinct runtime_id) from remote_links where (?='' or companion_id=?) and workspace_id=? and local_thread_id=? and hidden=0",
+        .{ companion_id, companion_id, workspace_id, thread_id },
+    )) orelse return null;
+    defer visible.deinit();
+    if (visible.int(1) == 1) {
+        if (visible.nullableText(0)) |rid| if (rid.len > 0) return try arena.dupe(u8, rid);
+    }
+    if (visible.int(1) > 1) return null;
+    var any_link = (try conn.row(
+        "select min(runtime_id), count(distinct runtime_id) from remote_links where (?='' or companion_id=?) and workspace_id=? and local_thread_id=?",
+        .{ companion_id, companion_id, workspace_id, thread_id },
+    )) orelse return null;
+    defer any_link.deinit();
+    if (any_link.int(1) == 1) {
+        if (any_link.nullableText(0)) |rid| if (rid.len > 0) return try arena.dupe(u8, rid);
+    }
+    return null;
+}
+
 /// Only the task the companion escalated can receive its answer. Pre-binding
 /// decisions may have no turn ID, so compare their creation time instead.
 /// Remote task IDs belong to the paired host, never to this local ledger.
@@ -712,7 +749,18 @@ pub fn isStaleCrew(conn: zqlite.Conn, arena: std.mem.Allocator, d: Decision) !bo
         if (d.turn_id) |turn| {
             if (!std.mem.eql(u8, turn, task)) return true;
         } else if (remote.int(2) > d.created_at_ms) return true;
-        return isOneOf(&.{ "completed", "aborted", "interrupted", "canceled", "access_revoked", "lost" }, remote.text(1));
+        const state = remote.text(1);
+        if (std.mem.eql(u8, state, "completed")) {
+            // A remote child that called `report_chat_blocked` and yielded
+            // transitions its turn to `completed` while waiting for the human
+            // decision's follow-up turn.
+            if (try conn.row("select 1 from remote_deliveries where task_id=? and status='blocked' limit 1", .{task})) |blk_row| {
+                blk_row.deinit();
+                return false;
+            }
+            return true;
+        }
+        return isOneOf(&.{ "aborted", "interrupted", "canceled", "access_revoked", "lost" }, state);
     }
     if (try conn.row("select 1 from chat_links where workspace_id=? and local_thread_id=? limit 1", .{ ws, thread })) |linked| {
         linked.deinit();
@@ -781,12 +829,15 @@ pub fn createDecision(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id:
     const topic_key = try cleanText(input.topic_key, MAX_TOPIC_BYTES, false, true);
     const origin_kind = try cleanText(input.origin_kind, 32, false, false);
     if (!isOneOf(&ORIGIN_KINDS, origin_kind)) return error.InvalidParams;
-    const runtime_id = try cleanOptionalId(input.runtime_id);
+    var runtime_id = try cleanOptionalId(input.runtime_id);
     const workspace_id = try cleanOptionalId(input.workspace_id);
     const thread_id = try cleanOptionalId(input.thread_id);
     var turn_id = try cleanOptionalId(input.turn_id);
     const source_message_id = try cleanOptionalId(input.source_message_id);
     if (thread_id != null and workspace_id == null) return error.InvalidParams;
+    if (runtime_id == null and workspace_id != null and thread_id != null) {
+        runtime_id = try inferRemoteRuntimeId(conn, arena, companion_id, workspace_id.?, thread_id.?);
+    }
 
     // Do not merge identical wording from different children or attach a
     // new blocker to the ID of an obsolete card a phone may still display.
@@ -1078,6 +1129,32 @@ pub fn scheduleContinuationRetry(conn: zqlite.Conn, companion_id: []const u8, us
             "continuation_next_retry_at_ms=?, updated_at_ms=? " ++
             "where id=? and companion_id=? and user_scope=? and status='resolved' and continuation_state='pending' and continuation_dispatched_at_ms is null",
         .{ next_attempts, bounded, next_retry_ms, now_ms, id, companion_id, user_scope },
+    );
+    return conn.changes() > 0;
+}
+
+/// Keeps a pending continuation queued while its target thread is busy running
+/// another turn, without consuming retry attempts or failing permanently.
+pub fn scheduleContinuationWaitForIdle(conn: zqlite.Conn, companion_id: []const u8, user_scope_raw: ?[]const u8, id: []const u8, err_text: []const u8, now_ms: i64) !bool {
+    const user_scope = try normalizeUserScope(user_scope_raw);
+    const trimmed = std.mem.trim(u8, err_text, " \t\r\n");
+    const bounded = if (trimmed.len > 240) trimmed[0..240] else trimmed;
+    try conn.exec(
+        "update companion_decisions set continuation_last_error=?, continuation_next_retry_at_ms=?, updated_at_ms=? " ++
+            "where id=? and companion_id=? and user_scope=? and status='resolved' and continuation_state='pending' and continuation_dispatched_at_ms is null",
+        .{ bounded, now_ms + 5_000, now_ms, id, companion_id, user_scope },
+    );
+    return conn.changes() > 0;
+}
+
+/// Immediately wakes any pending continuations targeting `(workspace_id, thread_id)`
+/// once that thread finishes a turn, bypassing backoff wait.
+pub fn wakePendingContinuationsForThread(conn: zqlite.Conn, workspace_id: []const u8, thread_id: []const u8) !bool {
+    try conn.exec(
+        "update companion_decisions set continuation_next_retry_at_ms=0 " ++
+            "where status='resolved' and continuation_state='pending' and continuation_dispatched_at_ms is null " ++
+            "and runtime_id is null and workspace_id=? and thread_id=?",
+        .{ workspace_id, thread_id },
     );
     return conn.changes() > 0;
 }
@@ -2005,4 +2082,57 @@ test "companion decisions: a cleared remote link invalidates the card and its su
     try remote.clearRemoteLinks(c, HOME, owner.thread_id, link, false);
     try std.testing.expectEqual(@as(usize, 0), (try activeForNeedsYou(c, a, null, null, 4)).len);
     try std.testing.expectError(error.DecisionClosed, resolveDecision(c, a, owner.id, d.id, .{ .answer = "JSON" }, 5));
+}
+
+test "companion decisions: remote crew infers runtime_id and stays active when blocked turn yields" {
+    const remote = @import("remote_hosts_store.zig");
+    var db: TestDb = undefined;
+    try db.init();
+    defer db.deinit();
+    const a = db.arena();
+    const c = db.store.conn;
+    const owner = try db.companion("Moss");
+    const link = try remote.upsertRemoteLink(c, a, .{
+        .parent_workspace_id = HOME,
+        .parent_thread_id = owner.thread_id,
+        .companion_id = owner.id,
+        .runtime_id = "rt_richetech",
+        .host_label = "richetech",
+        .workspace_id = "ws_remote",
+        .local_thread_id = "remote-thread-1",
+        .title = "Preview theme",
+        .provider = "claude",
+        .now_ms = 10,
+    });
+    // Remote worker reported blocked, then yielded (remote_tasks.state = 'completed').
+    try c.exec(
+        "insert into remote_tasks(turn_id,runtime_id,instance_id,profile_id,host_label,workspace_id,local_thread_id,title,parent_workspace_id,parent_thread_id,companion_id,state,summary,created_at_ms,updated_at_ms) " ++
+            "values('remote-turn-1','rt_richetech','','p','richetech','ws_remote','remote-thread-1','Preview',?,?,?,'completed','Waiting on login',20,25)",
+        .{ HOME, owner.thread_id, owner.id },
+    );
+    try c.exec(
+        "insert into remote_deliveries(task_id,link_id,revision,status,summary,host_label,runtime_id,workspace_id,local_thread_id,title,delivered) " ++
+            "values('remote-turn-1',?,2,'blocked','Need Shopify login','richetech','rt_richetech','ws_remote','remote-thread-1','Preview',1)",
+        .{link},
+    );
+
+    // Omitting runtime_id still infers rt_richetech from remote_links.
+    const created = (try createDecision(c, a, owner.id, .{
+        .origin_kind = "crew",
+        .title = "Approve Shopify login",
+        .question = "Approve device code QQDD-VGCW?",
+        .workspace_id = "ws_remote",
+        .thread_id = "remote-thread-1",
+        .turn_id = "remote-turn-1",
+        .blocking = true,
+    }, 30)).decision;
+    try std.testing.expectEqualStrings("rt_richetech", created.runtime_id.?);
+    try std.testing.expect(!try isStaleCrew(c, a, created));
+    try std.testing.expectEqual(@as(usize, 1), (try activeForNeedsYou(c, a, owner.id, null, 35)).len);
+
+    // Resolving queues a remote continuation instead of failing as a missing local thread.
+    const res = try resolveDecision(c, a, owner.id, created.id, .{ .answer = "Approved" }, 40);
+    try std.testing.expect(res.should_dispatch_continuation);
+    try std.testing.expectEqualStrings("rt_richetech", res.decision.runtime_id.?);
+    try std.testing.expectEqualStrings("pending", res.decision.continuation_state);
 }

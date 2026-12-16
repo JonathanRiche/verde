@@ -501,10 +501,11 @@ internal fun TranscriptList(items: List<TranscriptItem>, state: TranscriptState,
     spacing: Dp = 8.dp, contentPadding: PaddingValues = PaddingValues(horizontal = 12.dp, vertical = 8.dp), jump: TranscriptJump? = null) {
     // Newest first + reverseLayout: index 0 sits at the bottom, so growth of the streaming row
     // and older pages prepended at the top both leave the reading position alone.
-    val reversed = remember(items, state.inbox, state.openQuestions, state.resolvedQuestions) {
+    val reversed = remember(items, state.inbox, state.openQuestions, state.resolvedQuestions, state.recentlyResolvedQuestions) {
         val inbox = state.inbox ?: return@remember items.asReversed()
-        val cards = (state.resolvedQuestions + state.openQuestions).distinctBy { it.id }
-        val extras = questionInlines(items, cards) { card ->
+        val cards = (state.resolvedQuestions + state.recentlyResolvedQuestions + state.openQuestions).distinctBy { it.id }
+        val recentIds = state.recentlyResolvedQuestions.mapTo(HashSet()) { it.id }
+        val extras = questionInlines(items, cards, recentIds) { card ->
             TranscriptItem.Extra("question:${card.id}") { InboxQuestion(inbox, card) }
         }
         mergeInlineAt(items, extras).asReversed()

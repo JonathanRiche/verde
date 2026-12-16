@@ -83,9 +83,9 @@ struct QuestionCardView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
             } label: {
-                Label(card.title + " · " + card.questions.map { card.summary(for: $0) }.joined(separator: " · "),
+                Label(card.title + " · Answered: " + card.questions.map { card.summary(for: $0) }.joined(separator: " · "),
                       systemImage: "checkmark.circle")
-                    .lineLimit(1).font(VerdeTheme.ui(13)).foregroundStyle(VerdeTheme.muted)
+                    .lineLimit(2).font(VerdeTheme.ui(13)).foregroundStyle(VerdeTheme.muted)
             }
         }
     }

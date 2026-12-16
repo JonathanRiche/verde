@@ -549,7 +549,7 @@ private struct TranscriptList: View {
             }
         }
         if let session = model.browse.session {
-            ForEach(model.questions.cards.filter(\.open)) { card in
+            ForEach(tailQuestionCards(model.questions.cards, anchored: answers, recentlyAnswered: model.questions.recentlyAnswered)) { card in
                 QuestionCardView(card: card, session: session, feed: model.questions) {
                     if let message = card.contextMessage, model.reveal(messageID: message) { return }
                     if let row = items.last(where: { if case .message = $0 { return true }; return false }) {

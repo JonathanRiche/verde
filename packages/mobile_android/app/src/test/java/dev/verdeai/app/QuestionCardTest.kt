@@ -82,6 +82,20 @@ class QuestionLogicTest {
         assertEquals(listOf(group.key, "card", "r:new", "r:reply"), keys(listOf(group) + latest, listOf(resolved)))
         assertEquals(listOf("r:new", "r:reply"), keys(latest, listOf(resolved.copy(turn_id = "v", context_message_id = "hidden"))))
         assertEquals(listOf("r:reply"), keys(listOf(reply), listOf(resolved.copy(turn_id = "v"))))
+
+        // Resolved decisions created from a remote/local child notification turn anchor to ChildNotice.
+        val childRow = ChatRow("child-1", "user", body = "[Verde remote child update]\nChat \"Test\" on richetech blocked: Sent privately for review.",
+            message_id = "turn:remote-child-event:r1:comp:2:user")
+        val childNotice = TranscriptItem.ChildNotice(childRow, listOf(ChildNotification("r1", ChildStatus.Blocked, "Sent privately for review.", "Test", "richetech")))
+        val childResolved = sample.copy(id = "dec-child", status = "resolved", context_message_id = childRow.message_id)
+        assertEquals(listOf("r:child-1", "dec-child", "r:new", "r:reply"), keys(listOf(childNotice) + latest, listOf(childResolved)))
+
+        // A card just answered in this session stays visible at the tail even when its original row is off-page.
+        val justAnswered = sample.copy(id = "dec-recent", status = "resolved", context_message_id = "off-page-source")
+        val withRecent = mergeInlineAt(latest, questionInlines(latest, history + justAnswered, recentlyResolvedIds = setOf("dec-recent")) {
+            TranscriptItem.Extra(it.id) {}
+        }).map { it.key }
+        assertEquals(listOf("r:new", "r:reply", "dec-recent"), withRecent)
     }
 
     @Test fun textValidatesUtf8LimitAndWhitespace() {
@@ -163,7 +177,7 @@ class QuestionCardTest {
         compose.onNodeWithText("iOS").performClick()
         compose.onNodeWithText("Other…").performTextInput("Desktop")
         compose.onNodeWithText("Submit").performScrollTo().performClick()
-        compose.onNodeWithText("✓ Release plan · Yes · Android, iOS, Desktop").assertExists()
+        compose.onNodeWithText("✓ Release plan · Answered: Yes · Android, iOS, Desktop").assertExists()
         compose.onNodeWithText("Submit").assertDoesNotExist()
         assertEquals(listOf(QuestionResponse("go", listOf("yes")), QuestionResponse("platform", listOf("android", "ios"), "Desktop")), result)
     }

@@ -127,6 +127,7 @@ internal data class TranscriptState(
     val inbox: QuestionInbox? = null,
     val openQuestions: List<ChatQuestionCard> = emptyList(),
     val resolvedQuestions: List<ChatQuestionCard> = emptyList(),
+    val recentlyResolvedQuestions: List<ChatQuestionCard> = emptyList(),
 ) {
     /** A send failed: its message row shows the error, Retry and Remove (S19), not the chat banner. */
     val sendFailed get() = thread?.rows?.any { it.role == "user" && it.delivery == "failed" && it.id !in removed } == true
@@ -250,6 +251,7 @@ internal class TranscriptModel(
                 inbox = null,
                 openQuestions = emptyList(),
                 resolvedQuestions = emptyList(),
+                recentlyResolvedQuestions = emptyList(),
                 focusError = null,
                 fatal = false,
             )
@@ -265,6 +267,10 @@ internal class TranscriptModel(
             launch {
                 inbox.forms.map { forms -> forms.map { it.card }.filter { it.belongsTo(workspaceId, threadId) } }
                     .distinctUntilChanged().collect { pending -> mutableState.update { it.copy(openQuestions = pending) } }
+            }
+            launch {
+                inbox.recentlyResolved.map { list -> list.filter { it.belongsTo(workspaceId, threadId) } }
+                    .distinctUntilChanged().collect { recent -> mutableState.update { it.copy(recentlyResolvedQuestions = recent) } }
             }
             launch {
                 inbox.followThread(host, workspaceId, threadId, visible) { history ->

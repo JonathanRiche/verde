@@ -83,6 +83,28 @@ final class QuestionTests: XCTestCase {
         let user = TranscriptItem.message(ChatRow(id: "user", role: "user", body: "Question", message_id: "turn:user"))
         XCTAssertEqual(resolvedQuestionsByItem([open, answered], items: [user, group, reply]), [group.id: [answered]])
         XCTAssertEqual(resolvedQuestionsByItem([answered], items: [user, reply]), [user.id: [answered]])
+
+        // Resolved decisions created from a remote/local child notification turn anchor to childNotification.
+        let childRow = ChatRow(id: "child-1", role: "user",
+                               body: "[Verde remote child update]\nChat \"Test\" on richetech blocked: Sent privately for review.",
+                               message_id: "turn:remote-child-event:r1:comp:2:user")
+        let childItem = TranscriptItem.childNotification(childRow, [
+            ChildNotification(childID: "r1", status: .blocked, reply: "Sent privately for review.", title: "Test", hostLabel: "richetech")
+        ])
+        let childResolved = UserQuestionCard(id: "dec-child", thread_id: "th", workspace_id: "ws", turn_id: "r1",
+                                             title: "Approve login", status: "resolved", questions: [], answers: [],
+                                             context_message_id: childRow.message_id)
+        let childAnchored = resolvedQuestionsByItem([childResolved], items: [childItem, prompt, reply])
+        XCTAssertEqual(childAnchored, [childItem.id: [childResolved]])
+
+        // Just-answered off-page cards fall back to the tail, while anchored or historical cards do not duplicate there.
+        let offPageRecent = UserQuestionCard(id: "dec-recent", thread_id: "th", workspace_id: "ws", turn_id: "old",
+                                             title: "Off-page", status: "resolved", questions: [], answers: [],
+                                             context_message_id: "missing")
+        let tail = tailQuestionCards([open, childResolved, offPageRecent, history[0]],
+                                     anchored: childAnchored,
+                                     recentlyAnswered: ["dec-child", "dec-recent"])
+        XCTAssertEqual(tail.map(\.id), [open.id, offPageRecent.id])
     }
 
     func testExplicitDefaultAndExclusiveOther() throws {

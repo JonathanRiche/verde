@@ -194,7 +194,7 @@ class CompanionDockNavigationTest {
         compose.onNode(avatar).performClick()
         assertFullSizeCompanion("Juniper")
         // The loaded answer proves the thread history reached the actual reverse-layout transcript.
-        val loaded = "✓ Loaded decision · Yes"
+        val loaded = "✓ Loaded decision · Answered: Yes"
         await { compose.onAllNodesWithText(loaded).fetchSemanticsNodes().isNotEmpty() }
         repeat(3) { index ->
             val prompt = "Ordinary message $index"

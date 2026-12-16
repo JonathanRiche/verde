@@ -205,7 +205,7 @@ function QuestionField(props: { card: QuestionCard; question: Question; disabled
 /// An answered card, collapsed to one line; expanding shows each question
 /// and its answer (iOS DisclosureGroup, Android `ResolvedQuestion`).
 export function AnsweredQuestion(props: { card: QuestionCard }) {
-  const line = () => `${props.card.title || 'Answered'} · ${answerSummary(props.card) || 'Resolved'}`
+  const line = () => `${props.card.title || 'Answered'} · Answered: ${answerSummary(props.card) || 'Resolved'}`
   return (
     <details class="companion-ui group rounded-[8px] text-[12.5px]">
       <summary class="flex min-h-[28px] cursor-pointer list-none items-center gap-1.5 rounded-[7px] px-1.5 text-[var(--text-muted)] hover:bg-[var(--accent-hover)] [&::-webkit-details-marker]:hidden">
@@ -264,7 +264,7 @@ export function QuestionDock(props: { pane: LivePane; active: boolean }) {
                 {expanded() ? 'Hide answers' : `Answered · ${answered().length} ›`}
               </button>
               <Show when={!expanded() && latest()}>
-                {(card) => <span class={`min-w-0 flex-1 truncate text-[var(--text-muted)] ${TEXT}`}>{answerSummary(card()) || card().title}</span>}
+                {(card) => <span class={`min-w-0 flex-1 truncate text-[var(--text-muted)] ${TEXT}`}>{`Answered: ${answerSummary(card()) || card().title}`}</span>}
               </Show>
             </div>
             <Show when={expanded()}>

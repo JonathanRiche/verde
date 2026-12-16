@@ -115,6 +115,10 @@ internal class QuestionInbox(private val scope: CoroutineScope) {
     // Only a successful global read can retire shade notifications after a cold start.
     private val mutableOpenIds = MutableStateFlow<Set<String>?>(null)
     val openIds = mutableOpenIds.asStateFlow()
+    // Cards resolved locally in this session stay visible right away ("Answered: …") without
+    // waiting for a follow-up history fetch or losing an off-page anchor.
+    private val mutableRecentlyResolved = MutableStateFlow<List<ChatQuestionCard>>(emptyList())
+    val recentlyResolved = mutableRecentlyResolved.asStateFlow()
 
     fun reload() { refresh.trySend(Unit) }
 
@@ -132,6 +136,7 @@ internal class QuestionInbox(private val scope: CoroutineScope) {
             mutableWritable.value = "chat:write" in view?.scopes.orEmpty()
             if (!canKeepQuestions(view)) {
                 mutableForms.value = emptyList()
+                mutableRecentlyResolved.value = emptyList()
                 context.value = null
             }
             if (!canReadQuestions(view)) return@collectLatest
@@ -173,14 +178,18 @@ internal class QuestionInbox(private val scope: CoroutineScope) {
     suspend fun send(host: CoreHost, id: String, answers: List<QuestionResponse>, action: QuestionAction? = null): Boolean {
         if (!inFlight.add(id)) return false
         mutableForms.update { forms -> forms.map { if (it.card.id == id) it.copy(sending = true, failed = false) else it } }
-        var succeeded = false
+        var resolved: ChatQuestionCard? = null
         try {
-            succeeded = answerQuestion(host, id, answers, action) != null
-            return succeeded
+            resolved = answerQuestion(host, id, answers, action)
+            return resolved != null
         } finally {
+            val succeeded = resolved != null
             inFlight.remove(id)
             generation++
             if (succeeded) {
+                resolved?.takeIf { it.status == "resolved" }?.let { card ->
+                    mutableRecentlyResolved.update { prev -> prev.filterNot { it.id == card.id } + card }
+                }
                 mutableOpenIds.update { it?.minus(id) }
                 context.update { request -> request?.takeUnless { it.id == id } }
             }
@@ -231,9 +240,17 @@ internal fun questionAnchor(card: ChatQuestionCard, rows: List<ChatRow>): String
         ?: turn.firstOrNull()?.takeIf { card.status == "open" })?.id
 }
 
-/** History spans the whole chat. Only open forms may use mergeInlineAt's unanchored tail. */
-internal fun questionInlines(items: List<TranscriptItem>, cards: List<ChatQuestionCard>,
-    render: (ChatQuestionCard) -> TranscriptItem): List<InlineAt> {
+/**
+ * History spans the whole chat. Historical resolved cards require a visible anchor (including
+ * child notifications and routines), while cards just answered in this session fall back to the
+ * tail if their anchor is off-page so the user always sees immediate "Answered: …" feedback.
+ */
+internal fun questionInlines(
+    items: List<TranscriptItem>,
+    cards: List<ChatQuestionCard>,
+    recentlyResolvedIds: Set<String> = emptySet(),
+    render: (ChatQuestionCard) -> TranscriptItem,
+): List<InlineAt> {
     if (cards.isEmpty()) return emptyList()
     // Use the rendered rows: a source in the raw page can be filtered out or folded into live status.
     val visible = items.flatMap { item ->
@@ -241,6 +258,14 @@ internal fun questionInlines(items: List<TranscriptItem>, cards: List<ChatQuesti
             is TranscriptItem.Message -> listOf(item.row)
             is TranscriptItem.Tool -> listOf(item.row)
             is TranscriptItem.ToolGroup -> item.rows
+            is TranscriptItem.ChildNotice -> listOf(item.row)
+            is TranscriptItem.Routine -> listOf(item.row)
+            is TranscriptItem.Think -> listOf(item.row)
+            is TranscriptItem.Diff -> listOf(item.row)
+            is TranscriptItem.Notice -> listOf(item.row)
+            is TranscriptItem.Usage -> listOf(item.row)
+            is TranscriptItem.Voice -> item.rows
+            is TranscriptItem.Background -> item.rows
             else -> emptyList()
         }
     }
@@ -248,6 +273,7 @@ internal fun questionInlines(items: List<TranscriptItem>, cards: List<ChatQuesti
         when (card.status) {
             "open" -> InlineAt(render(card))
             "resolved" -> questionAnchor(card, visible)?.let { InlineAt(render(card), afterRowId = it) }
+                ?: if (card.id in recentlyResolvedIds) InlineAt(render(card)) else null
             else -> null
         }
     }

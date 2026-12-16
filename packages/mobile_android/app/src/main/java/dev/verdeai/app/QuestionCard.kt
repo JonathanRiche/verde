@@ -58,8 +58,8 @@ internal fun ChatQuestionCard.summary(): String = questions.mapNotNull { q ->
 @Composable
 private fun ResolvedQuestion(card: ChatQuestionCard) {
     SelectionContainer {
-        Text("✓ ${card.title} · ${card.summary().ifBlank { "Resolved" }}", Modifier.padding(vertical = 6.dp),
-            style = MaterialTheme.typography.bodyMedium, color = VerdeColors.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text("✓ ${card.title} · Answered: ${card.summary().ifBlank { "Resolved" }}", Modifier.padding(vertical = 6.dp),
+            style = MaterialTheme.typography.bodyMedium, color = VerdeColors.Muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
 }
 

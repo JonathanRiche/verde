@@ -822,10 +822,10 @@ pub fn renderInline(state: *runtime.AppState, bounds: palette.Rect) f32 {
         const label = if (view.expanded) "Hide answers" else print(state, "Answered · {d}  ›", .{count});
         const r = palette.Rect{ .x = x, .y = y, .w = @min(w, theme.scaledUi(132)), .h = theme.scaledUi(26) };
         controlButton(state, r, label, .history, false, rect);
-        if (compact) {
+        if (!view.expanded) {
             if (latest) |c| {
                 const sx = x + r.w + pad;
-                selectableLabel(state, block, .{ .x = sx, .y = y + theme.scaledUi(4), .w = @max(x + w - sx, 0), .h = r.h }, summary(state, c), color(theme.COLOR_WHITE), theme.scaledUi(13), rect);
+                selectableLabel(state, block, .{ .x = sx, .y = y + theme.scaledUi(4), .w = @max(x + w - sx, 0), .h = r.h }, print(state, "Answered: {s}", .{summary(state, c)}), color(theme.COLOR_WHITE), theme.scaledUi(13), rect);
             }
         }
         y += r.h + pad;

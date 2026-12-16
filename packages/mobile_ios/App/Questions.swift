@@ -107,8 +107,11 @@ func resolvedQuestionsByItem(_ cards: [UserQuestionCard], items: [TranscriptItem
     for item in items where !hidden.contains(item.id) {
         let rows: [ChatRow]
         switch item {
-        case .message(let row), .tool(let row): rows = [row]
-        case .toolGroup(let group, _): rows = group
+        case .message(let row), .tool(let row), .childNotification(let row, _),
+             .routine(let row), .think(let row), .diff(let row), .notice(let row), .usage(let row, _):
+            rows = [row]
+        case .toolGroup(let group, _), .background(let group):
+            rows = group
         default: continue
         }
         for row in rows {
@@ -133,6 +136,16 @@ func resolvedQuestionsByItem(_ cards: [UserQuestionCard], items: [TranscriptItem
         if let anchor { result[anchor, default: []].append(card) }
     }
     return result
+}
+
+/// Open forms sit at the live tail; cards just answered in this session also stay at the tail
+/// when their anchor row is off-page so the user always sees immediate "Answered: …" feedback.
+func tailQuestionCards(_ cards: [UserQuestionCard], anchored: [String: [UserQuestionCard]],
+                       recentlyAnswered: Set<String>) -> [UserQuestionCard] {
+    let anchoredIDs = Set(anchored.values.flatMap { $0.map(\.id) })
+    return cards.filter { card in
+        card.open || (card.status == "resolved" && recentlyAnswered.contains(card.id) && !anchoredIDs.contains(card.id))
+    }
 }
 
 /// Only explicit defaults start selected. A recommendation is a hint, never consent.

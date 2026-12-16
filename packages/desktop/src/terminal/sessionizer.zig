@@ -29786,6 +29786,20 @@ fn chatTurnCanReclaim(turn: *const ChatTurn) bool {
         (turn.worker_thread == null or turn.worker_exited);
 }
 
+fn wakeDecisionContinuationsForThread(daemon: *Daemon, workspace_id: []const u8, local_thread_id: []const u8) void {
+    lockDaemon(daemon);
+    const service = if (daemon.accepting_mutations) daemon.store_service else null;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    daemon.mutex.unlock();
+    const svc = service orelse return;
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    if (companion_decisions.wakePendingContinuationsForThread(svc.store.conn, workspace_id, local_thread_id) catch false) {
+        noteDecisionContinuationPending(daemon);
+    }
+}
+
 // Answer-ready commits use the same retry policy without releasing the live
 // worker. Consume may hide the turn, but GC must retain it until draining ends.
 fn publishChatTurnDurable(daemon: *Daemon, turn: *ChatTurn, worker_done: bool) void {
@@ -29797,7 +29811,10 @@ fn publishChatTurnDurable(daemon: *Daemon, turn: *ChatTurn, worker_done: bool) v
         daemon.signalTurnEventWaiters();
         // An answer-ready commit dispatched while the worker still drained
         // the provider; the thread only becomes idle now.
-        if (worker_done) dispatchParentDeliveries(daemon);
+        if (worker_done) {
+            wakeDecisionContinuationsForThread(daemon, turn.workspace_id, turn.local_thread_id);
+            dispatchParentDeliveries(daemon);
+        }
         return;
     }
     turn.finished_at_ms = turn.finished_at_ms orelse nowMs();
@@ -29844,6 +29861,7 @@ fn publishChatTurnDurable(daemon: *Daemon, turn: *ChatTurn, worker_done: bool) v
             turn.durability_error = null;
         }
         turn.mutex.unlock();
+        if (worker_done) wakeDecisionContinuationsForThread(daemon, turn.workspace_id, turn.local_thread_id);
         dispatchParentDeliveries(daemon);
         return;
     }
@@ -30273,7 +30291,14 @@ fn dispatchDecisionContinuationOne(
     const routed_prompt = companion_decisions.formatContinuationPromptAlloc(arena, decision) catch return .{ .dispatched = false, .outcome = .deferred, .decision = decision };
     const change_key = if (decision.companion_id.len > 0) decision.companion_id else decision.id;
 
-    if (decision.runtime_id) |host_runtime_id| {
+    const resolved_runtime_id: ?[]const u8 = decision.runtime_id orelse blk: {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        const inferred = (companion_decisions.inferRemoteRuntimeId(svc.store.conn, arena, decision.companion_id, target_ws, target_thread) catch null) orelse break :blk null;
+        svc.store.conn.exec("update companion_decisions set runtime_id=? where id=? and runtime_id is null", .{ inferred, decision.id }) catch {};
+        break :blk inferred;
+    };
+    if (resolved_runtime_id) |host_runtime_id| {
         return dispatchRemoteDecisionContinuationLocked(daemon, arena, svc, decision, host_runtime_id, target_ws, target_thread, identity, routed_prompt, now);
     }
 
@@ -30314,9 +30339,11 @@ fn dispatchDecisionContinuationOne(
     }
 
     var permanent = false;
+    var busy = false;
     var refusal: ?[]const u8 = null;
     const delivery = deliverThreadPromptWithOptions(daemon, arena, svc, target_ws, target_thread, identity, routed_prompt, null, .{
         .permanent = &permanent,
+        .busy = &busy,
         .refusal = &refusal,
     }) catch |err| blk: {
         log.warn("decision continuation delivery deferred id={s}: {s}", .{ decision.id, @errorName(err) });
@@ -30346,6 +30373,13 @@ fn dispatchDecisionContinuationOne(
         },
         .deferred => {
             const reason = refusal orelse "target thread busy or unavailable";
+            if (busy) {
+                _ = companion_decisions.scheduleContinuationWaitForIdle(svc.store.conn, decision.companion_id, decision.user_scope, decision.id, reason, now) catch {};
+                noteDecisionContinuationPending(daemon);
+                publishCompanionsChange(daemon, svc, change_key);
+                const refreshed = (companion_decisions.findDecisionRow(svc.store.conn, arena, decision.companion_id, decision.user_scope, decision.id) catch null) orelse decision;
+                return .{ .dispatched = false, .outcome = .deferred, .decision = refreshed };
+            }
             if (permanent) {
                 _ = companion_decisions.markContinuationFailed(svc.store.conn, decision.companion_id, decision.user_scope, decision.id, reason, now) catch {};
                 publishCompanionsChange(daemon, svc, change_key);
@@ -31387,6 +31421,9 @@ const ThreadPromptOptions = struct {
     /// Set true when a deferral is a definite refusal that no retry can
     /// change (thread or workspace gone, archived, invalid request).
     permanent: ?*bool = null,
+    /// Set when the target thread is currently busy running or finishing another
+    /// turn so callers wait for idle without consuming retry budget or failing.
+    busy: ?*bool = null,
     /// Receives (in the arena) why the daemon refused to start the turn.
     refusal: ?*?[]const u8 = null,
 };
@@ -31424,13 +31461,26 @@ fn deliverThreadPromptWithOptions(
             }
         }
     }
-    if ((stopped and options.honor_stop) or finishing) return .deferred;
-    if (running_id != null and !options.steer) return .deferred;
+    if (stopped and options.honor_stop) return .deferred;
+    if (finishing) {
+        if (options.busy) |busy_flag| busy_flag.* = true;
+        if (options.refusal) |refusal| refusal.* = "target thread is finishing a turn";
+        return .deferred;
+    }
+    if (running_id != null and !options.steer) {
+        if (options.busy) |busy_flag| busy_flag.* = true;
+        if (options.refusal) |refusal| refusal.* = "target thread is running another turn";
+        return .deferred;
+    }
     var response: []u8 = undefined;
     if (running_id) |turn_id| {
         const raw = try std.json.Stringify.valueAlloc(arena, .{ .turn_id = turn_id, .steer_id = identity, .prompt = prompt, .automatic = true }, .{});
         const parsed = try std.json.parseFromSlice(std.json.Value, arena, raw, .{});
-        response = daemon.chatTurnSteerResponse(.{ .integer = 1 }, parsed.value) catch return .deferred;
+        response = daemon.chatTurnSteerResponse(.{ .integer = 1 }, parsed.value) catch {
+            if (options.busy) |busy_flag| busy_flag.* = true;
+            if (options.refusal) |refusal| refusal.* = "target thread is running another turn";
+            return .deferred;
+        };
     } else {
         if (options.task_owner == null) {
             lockDaemon(daemon);
@@ -31439,7 +31489,11 @@ fn deliverThreadPromptWithOptions(
             // wakeups still steer busy providers immediately; user steering
             // never enters this path. A backing-off head is not eligible.
             if (queuedAgentPromptHeadLocked(daemon, workspace_id, local_thread_id)) |head| {
-                if (head.retry_at_ms <= nowMs() and !head.yield_to_automatic) return .deferred;
+                if (head.retry_at_ms <= nowMs() and !head.yield_to_automatic) {
+                    if (options.busy) |busy_flag| busy_flag.* = true;
+                    if (options.refusal) |refusal| refusal.* = "target thread has a queued prompt";
+                    return .deferred;
+                }
             }
         }
         var settings: store_protocol.ThreadGetResult = undefined;
@@ -31518,7 +31572,15 @@ fn deliverThreadPromptWithOptions(
                 if (options.refusal) |refusal| if (message.len != 0) {
                     refusal.* = try arena.dupe(u8, message);
                 };
-                if (options.permanent) |permanent| permanent.* = threadPromptRefusalIsPermanent(code, message);
+                if (running_id != null) {
+                    // Steering an active turn can fail on non-steerable providers
+                    // (e.g. Antigravity) or while the turn is finishing; queue
+                    // and start a fresh turn once the thread is idle.
+                    if (options.busy) |busy_flag| busy_flag.* = true;
+                    if (options.permanent) |permanent| permanent.* = false;
+                } else {
+                    if (options.permanent) |permanent| permanent.* = threadPromptRefusalIsPermanent(code, message);
+                }
             };
         }
         return .deferred;
@@ -39079,6 +39141,74 @@ test "structured ask_user questions survive MCP timeout, resurface in pending_de
     try std.testing.expectEqualStrings("resolved", d7.status);
     try std.testing.expectEqualStrings("dispatched", d7.continuation_state);
     try std.testing.expect(!try chat_questions.promoteUnclaimedResolvedForTurn(store.conn, "t7", 970));
+
+    // 7) Answering a timed-out card while the companion is busy on a non-steerable turn
+    // (e.g. Antigravity) queues without failing or burning retry attempts, then delivers
+    // immediately once the busy turn finishes.
+    try store.conn.exec(
+        "insert into chat_turns(turn_id,workspace_id,local_thread_id,status,started_at_ms,provider) values('t8',?,?,'running',1000,'antigravity')",
+        .{ companions.HOME_WORKSPACE_ID, owner.thread_id },
+    );
+    const card8 = try H.result(try testPrRpc(&daemon, arena, "chat.question.create", .{
+        .thread_id = owner.thread_id,
+        .turn_id = "t8",
+        .title = "Busy companion answer",
+        .questions = .{.{ .id = "ok", .kind = "yes_no", .question = "Proceed when idle?" }},
+    }));
+    const q8_id = try arena.dupe(u8, card8.get("id").?.string);
+    try store.conn.exec("update chat_turns set status='completed', finished_at_ms=1050 where turn_id='t8'", .{});
+
+    const busy_turn = try allocator.create(ChatTurn);
+    busy_turn.* = .{
+        .allocator = allocator,
+        .turn_id = try allocator.dupe(u8, "busy-companion-turn"),
+        .workspace_id = try allocator.dupe(u8, companions.HOME_WORKSPACE_ID),
+        .local_thread_id = try allocator.dupe(u8, owner.thread_id),
+        .request = .{
+            .provider = .antigravity,
+            .harness_kind = .local_cli,
+            .project_path = try allocator.dupe(u8, root),
+            .prompt = try allocator.dupe(u8, "working on something else"),
+            .thread_title = try allocator.dupe(u8, owner.name),
+        },
+        .owned_image_paths = try allocator.alloc([]const u8, 0),
+        .started_at_ms = 1060,
+        .status = .running,
+        .use_stub = false,
+    };
+    {
+        lockDaemon(&daemon);
+        defer daemon.mutex.unlock();
+        try daemon.chat_turns.append(allocator, busy_turn);
+    }
+
+    const ans8 = try H.result(try testPrRpc(&daemon, arena, "chat.question.answer", .{
+        .id = q8_id,
+        .answers = .{.{ .id = "ok", .selected = .{"yes"} }},
+    }));
+    try std.testing.expectEqualStrings("resolved", ans8.get("status").?.string);
+    const d8_busy = (try companion_decisions.findDecisionRow(store.conn, arena, owner.id, null, q8_id)).?;
+    try std.testing.expectEqualStrings("pending", d8_busy.continuation_state);
+    try std.testing.expectEqual(@as(i64, 0), d8_busy.continuation_attempts);
+    try std.testing.expect(d8_busy.continuation_dispatched_at_ms == null);
+
+    // Finish the busy turn -> wake and dispatch delivers the queued continuation immediately, once.
+    {
+        lockTurn(busy_turn);
+        busy_turn.status = .completed;
+        busy_turn.worker_done = true;
+        busy_turn.durability_pending = false;
+        busy_turn.mutex.unlock();
+    }
+    wakeDecisionContinuationsForThread(&daemon, companions.HOME_WORKSPACE_ID, owner.thread_id);
+    dispatchDecisionContinuationsForTest(&daemon);
+    H.waitTurnsDone(&daemon);
+    const d8_done = (try companion_decisions.findDecisionRow(store.conn, arena, owner.id, null, q8_id)).?;
+    try std.testing.expectEqualStrings("dispatched", d8_done.continuation_state);
+    const cont8_id = try std.fmt.allocPrint(arena, "decision:{s}", .{q8_id});
+    var cont8_row = (try store.conn.row("select count(*) from chat_turns where turn_id=? and local_thread_id=?", .{ cont8_id, owner.thread_id })).?;
+    defer cont8_row.deinit();
+    try std.testing.expectEqual(@as(i64, 1), cont8_row.int(0));
 }
 
 test "companion decisions end-to-end: Needs you dedupe, restart persistence, snooze/dismiss, prompt resurfacing, and exactly-once resolve" {
