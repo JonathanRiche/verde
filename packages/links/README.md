@@ -29,7 +29,7 @@ Admin commands also include `disable SLUG --reason phishing`, `enable SLUG` and 
 
 ## Link names
 
-URLs are `<name>-<8 random>.verdeai.link` (or 10 random characters when unnamed). `POST /api/v1/links` accepts `name` (explicit, refused with `422 name_not_allowed` when it breaks the policy), `name_hint` (automatic: blocked words are dropped), or falls back to `title`; `name: ""` means unnamed. The brand, term, reserved and domain-word lists live in `src/lib/names.ts`.
+URLs are `<name>-<8 random>.verdeai.link` (or 10 random characters when unnamed). `POST /api/v1/links` accepts `name` (explicit, refused with `422 name_not_allowed` when it breaks the policy), `name_hint` (automatic: blocked words are dropped); `name: ""` or neither field means unnamed. A `title` alone never names a link: clients released before named links accept only ten-character slugs (see the compatibility test), and responses must stay backward-compatible with installed clients. The brand, term, reserved and domain-word lists live in `src/lib/names.ts`.
 
 ## Infrastructure
 

@@ -80,6 +80,15 @@ pub fn fetch(http: *std.http.Client, options: std.http.Client.FetchOptions, time
     return response;
 }
 
+/// Slugs the server returns are only checked to be a safe DNS label (lowercase letters, digits and
+/// inner hyphens, at most 63 bytes), not a specific shape, so future slug formats keep working in
+/// clients that are already installed. User input still goes through `validSlug`.
+pub fn safeServerSlug(slug: []const u8) bool {
+    if (slug.len == 0 or slug.len > 63 or slug[0] == '-' or slug[slug.len - 1] == '-') return false;
+    for (slug) |c| if (!(std.ascii.isDigit(c) or std.ascii.isLower(c) or c == '-')) return false;
+    return true;
+}
+
 /// Parse only the slug. In particular, a deep link cannot select a server.
 pub fn parseSlug(input: []const u8) ![]const u8 {
     if (validSlug(input)) return input;

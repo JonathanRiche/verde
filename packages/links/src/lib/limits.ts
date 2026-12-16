@@ -5,15 +5,19 @@ import { mime } from './mime'
 import { day } from './time'
 import { automaticName, explicitName } from './names'
 
-/** The link name: an explicit `name` must pass the policy; otherwise one is derived from `name_hint` or the title. */
-function linkName(body: Record<string, unknown>, title: string | null) {
+/**
+ * The link name: an explicit `name` must pass the policy; otherwise one is derived from `name_hint`.
+ * Clients opt in by sending either field. Never derive a name from `title` alone: clients released
+ * before named links accept only ten-character slugs and reject anything else as an invalid response.
+ */
+function linkName(body: Record<string, unknown>) {
   const explicit = optionalText(body.name, 120)
   if (explicit !== null) {
     const result = explicitName(explicit)
     if ('problem' in result) fail('name_not_allowed', result.problem)
     return result.name
   }
-  const hint = optionalText(body.name_hint, 200) ?? title
+  const hint = optionalText(body.name_hint, 200)
   return hint ? automaticName(hint) : ''
 }
 
@@ -31,7 +35,7 @@ export function manifest(body: Record<string, unknown>, env: Env) {
     invalid('Invalid lifetime.')
   const ttl = Math.min(ttl_seconds, limit(env, 'MAX_TTL_SECONDS'))
   const title = optionalText(body.title, 120)
-  const name = linkName(body, title)
+  const name = linkName(body)
   let total = 0
   const seen = new Set<string>()
   const assets: Asset[] = files.map((file) => {

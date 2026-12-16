@@ -631,7 +631,7 @@ it('accepts legacy and named slugs only in the issued shapes', () => {
   expect(newSlug('my-site')).toMatch(/^my-site-[a-km-np-z2-9]{8}$/)
 })
 
-it('issues named URLs from name, name_hint or title and serves them', async () => {
+it('issues named URLs from name or name_hint and serves them', async () => {
   const manifest = [await asset('index.html', '<!doctype html><p>named</p>')]
   const create = (body: Record<string, unknown>) => api('/links', 'POST', { kind: 'site', files: manifest, ...body })
   const explicit = await expectJson<Pending>(await create({ name: 'My Portfolio!', title: 'Ignored Title' }), 201)
@@ -639,8 +639,10 @@ it('issues named URLs from name, name_hint or title and serves them', async () =
   expect(explicit.url).toBe(`http://${explicit.slug}.localhost:8787/`)
   const hinted = await expectJson<Pending>(await create({ name_hint: 'pricing-calculator', title: 'Other' }), 201)
   expect(hinted.slug).toMatch(/^pricing-calculator-[a-km-np-z2-9]{8}$/)
-  const titled = await expectJson<Pending>(await create({ title: 'Secure PayPal Login' }), 201)
-  expect(titled.slug).toMatch(/^[a-km-np-z2-9]{10}$/) // every word was blocked, so the link stays unnamed
+  const blocked = await expectJson<Pending>(await create({ name_hint: 'Secure PayPal Login' }), 201)
+  expect(blocked.slug).toMatch(/^[a-km-np-z2-9]{10}$/) // every word was blocked, so the link stays unnamed
+  const titled = await expectJson<Pending>(await create({ title: 'Juniper demo' }), 201)
+  expect(titled.slug).toMatch(/^[a-km-np-z2-9]{10}$/) // a title alone never names a link (older clients)
   const unnamed = await expectJson<Pending>(await create({ name: '', title: 'Has a title' }), 201)
   expect(unnamed.slug).toMatch(/^[a-km-np-z2-9]{10}$/)
   const plain = await expectJson<Pending>(await create({}), 201)
@@ -658,4 +660,30 @@ it('issues named URLs from name, name_hint or title and serves them', async () =
   expect((await send(`${base}/open/${explicit.slug}`)).status).toBe(200)
   expect((await expectJson<{ slug: string }>(await send(`${base}/api/v1/links/${explicit.slug}/manifest`))).slug).toBe(explicit.slug)
   expect((await send(`http://${explicit.slug.slice(0, -1)}2.localhost:8787/`)).status).toBe(404)
+})
+
+// The response checks of the Zig client released before named links (commit 704ce4d5, cli/links.zig):
+// every response must be a JSON object, and the created slug must be exactly ten random characters.
+const releasedClientSlug = /^[abcdefghijkmnpqrstuvwxyz23456789]{10}$/
+async function releasedClientPublish(files: Record<string, string>, title?: string) {
+  const manifest = await Promise.all(Object.entries(files).map(([p, s]) => asset(p, s)))
+  const body: Record<string, unknown> = { kind: 'site', files: manifest }
+  if (title !== undefined) body.title = title // the released client never sends name or name_hint
+  const created = await (await api('/links', 'POST', body)).json<Record<string, unknown>>()
+  if (typeof created !== 'object' || typeof created.slug !== 'string' || !releasedClientSlug.test(created.slug))
+    throw new Error('InvalidLinksResponse: ' + JSON.stringify(created))
+  const link = base + '/api/v1/links/' + created.slug
+  for (const [path, s] of Object.entries(files)) {
+    const put = await (await send(link + '/files/' + encodePath(path), 'PUT', s)).json()
+    if (typeof put !== 'object' || put === null) throw new Error('InvalidLinksResponse')
+  }
+  return (await send(link + '/finalize', 'POST', '')).json<Record<string, unknown>>()
+}
+
+it('keeps publishing compatible with clients released before named links', async () => {
+  for (const title of [undefined, 'Juniper demo', 'My Portfolio', 'Secure PayPal Login', 'notes.md']) {
+    const result = await releasedClientPublish({ 'index.html': '<!doctype html><p>compat</p>' }, title)
+    expect(result.status, String(title)).toBe('active')
+    expect(String(result.slug)).toMatch(releasedClientSlug)
+  }
 })

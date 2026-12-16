@@ -261,7 +261,7 @@ pub const Client = struct {
                 }, .{ .emit_null_optional_fields = false });
                 const created = try api.request(.POST, api.root, manifest);
                 const slug = created.object.get("slug") orelse return error.InvalidLinksResponse;
-                if (slug != .string or !validSlug(slug.string)) return error.InvalidLinksResponse;
+                if (slug != .string or !common.safeServerSlug(slug.string)) return error.InvalidLinksResponse;
                 // Never forward the bearer to a server-supplied upload host.
                 const link = try arena.print("{s}/{s}", .{ api.root, slug.string });
                 for (snapshot.files.items, snapshot.bodies.items) |entry, bytes| {
@@ -428,7 +428,8 @@ fn serveFixture(listener: *std.Io.net.Server, io: std.Io, auth: *const Authoriza
             } else try t.expectEqualStrings("abc", body);
         }
         try req.respond(switch (i) {
-            0 => "{\"slug\":\"k7m2q9xw4t\",\"missing\":[\"é #.htm\"]}",
+            // Unknown fields must be ignored so server additions never break installed clients.
+            0 => "{\"slug\":\"k7m2q9xw4t\",\"missing\":[\"é #.htm\"],\"name\":\"future\",\"future_field\":{\"nested\":[1,2]}}",
             1 => "{\"path\":\"é #.htm\",\"size\":3}",
             2 => "{\"status\":\"active\"}",
             3 => "{\"links\":[]}",
