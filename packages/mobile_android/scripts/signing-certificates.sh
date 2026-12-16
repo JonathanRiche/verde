@@ -31,8 +31,13 @@ for attempt in 1 2 3 4 5 6 7 8 9 10; do
       hashes=$(jq -r '[.generatedApks[]?.certificateSha256Hash] | unique[]' <<<"$body")
       if [ -n "$hashes" ]; then
         while read -r hash; do
-          # The API may return hex or base64; print colon-separated upper-case hex.
-          if [[ $hash =~ ^[0-9a-fA-F]{64}$ ]]; then hex=$hash; else hex=$(base64 -d <<<"$hash" | od -An -tx1 | tr -d ' \n'); fi
+          # The API may return hex, base64 or base64url; print colon-separated upper-case hex.
+          hex=$(python3 -c 'import base64, binascii, re, sys
+h = sys.argv[1].strip()
+if re.fullmatch(r"(?:[0-9a-fA-F]{2}:?){32}", h): print(h.replace(":", "").lower()); sys.exit()
+raw = base64.urlsafe_b64decode(h.replace("+", "-").replace("/", "_") + "=" * (-len(h) % 4))
+print(binascii.hexlify(raw).decode() if len(raw) == 32 else "")' "$hash")
+          if [ -z "$hex" ]; then echo "Play app signing key (raw): $hash"; continue; fi
           echo "Play app signing key: $(sed 's/../&:/g; s/:$//' <<<"$hex" | tr a-f A-F)"
         done <<<"$hashes"
         exit 0
