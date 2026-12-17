@@ -137,7 +137,7 @@ test('explains a GitHub API failure instead of exiting silently', async () => {
 })
 
 /** Stubs uname/ldconfig/curl so the installer "downloads" a v9.9.9 package whose install-local.sh only writes bin/verde. */
-async function linuxReleaseFixture(root: string) {
+async function linuxReleaseFixture(root: string, pingStub = 'exit 0') {
   const pkg = join(root, 'pkg', 'verde-v9.9.9-linux-x86_64')
   await mkdir(pkg, { recursive: true })
   await writeFile(join(pkg, 'install-local.sh'), 'mkdir -p "$1/bin" && printf "#!/bin/sh\\n" > "$1/bin/verde" && chmod 755 "$1/bin/verde"\n')
@@ -156,6 +156,7 @@ async function linuxReleaseFixture(root: string) {
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
+    --data) printf '%s\\n' "$2" >>"${join(root, 'pings')}"; ${pingStub} ;;
     -H|--retry|--retry-delay) shift 2 ;;
     *) shift ;;
   esac
@@ -232,4 +233,67 @@ test('explains an unset HOME instead of failing on an unbound variable', () => {
   })
   expect(result.exitCode).toBe(1)
   expect(result.stderr.toString()).toBe('verde install: HOME is not set; set HOME to your home directory and retry\n')
+})
+
+async function waitForPings(root: string, count: number) {
+  const deadline = Date.now() + 5_000
+  while (Date.now() < deadline) {
+    const lines = (await readFile(join(root, 'pings'), 'utf8').catch(() => '')).split('\n').filter(Boolean)
+    if (lines.length >= count) return lines
+    await Bun.sleep(25)
+  }
+  throw new Error(`expected ${count} install ping(s)`)
+}
+
+test('sends one anonymous completion ping and reuses the install ID on reinstall', async () => {
+  const root = await tempDir()
+  const bin = await linuxReleaseFixture(root)
+  const env = { PATH: `${bin}:/usr/bin:/bin`, HOME: root, VERDE_INSTALL_PREFIX: join(root, 'p') }
+  const first = Bun.spawnSync(['sh', '-c', installScript], { env, timeout: 20_000 })
+  expect(first.exitCode).toBe(0)
+  expect(first.stdout.toString()).toContain('set VERDE_NO_TELEMETRY=1 or DO_NOT_TRACK=1 to skip.')
+  const [ping] = await waitForPings(root, 1)
+  const params = new URLSearchParams(ping)
+  expect(params.get('id')).toMatch(/^[0-9a-f]{32}$/)
+  expect([params.get('kind'), params.get('os'), params.get('arch'), params.get('version')]).toEqual(['new', 'linux', 'x86_64', '9.9.9'])
+  expect((await readFile(join(root, '.config', 'verde', 'install-id'), 'utf8')).trim()).toBe(params.get('id')!)
+
+  await writeFile(join(root, 'p', 'share', 'verde', 'VERSION'), '9.9.9\n').catch(async () => {
+    await mkdir(join(root, 'p', 'share', 'verde'), { recursive: true })
+    await writeFile(join(root, 'p', 'share', 'verde', 'VERSION'), '9.9.9\n')
+  })
+  const again = Bun.spawnSync(['sh', '-c', installScript], { env: { ...env, VERDE_FORCE_INSTALL: '1' }, timeout: 20_000 })
+  expect(again.exitCode).toBe(0)
+  const second = new URLSearchParams((await waitForPings(root, 2))[1])
+  expect(second.get('id')).toBe(params.get('id'))
+  expect(second.get('kind')).toBe('reinstall')
+})
+
+for (const optOut of [{ VERDE_NO_TELEMETRY: '1' }, { DO_NOT_TRACK: '1' }]) {
+  test(`sends no ping with ${Object.keys(optOut)[0]} set`, async () => {
+    const root = await tempDir()
+    const bin = await linuxReleaseFixture(root)
+    const result = Bun.spawnSync(['sh', '-c', installScript], {
+      env: { PATH: `${bin}:/usr/bin:/bin`, HOME: root, VERDE_INSTALL_PREFIX: join(root, 'p'), ...optOut },
+      timeout: 20_000,
+    })
+    expect(result.exitCode).toBe(0)
+    expect(result.stdout.toString()).not.toContain('anonymous install count')
+    await Bun.sleep(200)
+    expect(await readFile(join(root, 'pings'), 'utf8').catch(() => '')).toBe('')
+  })
+}
+
+test('a hanging or failing ping never delays or fails the install', async () => {
+  const root = await tempDir()
+  const bin = await linuxReleaseFixture(root, 'sleep 5; exit 7')
+  const started = Date.now()
+  const result = Bun.spawnSync(['sh', '-c', installScript], {
+    env: { PATH: `${bin}:/usr/bin:/bin`, HOME: root, VERDE_INSTALL_PREFIX: join(root, 'p') },
+    timeout: 20_000,
+  })
+  expect(result.exitCode).toBe(0)
+  expect(result.stderr.toString()).toBe('')
+  expect(Date.now() - started).toBeLessThan(4_000)
+  await waitForPings(root, 1)
 })

@@ -25,7 +25,7 @@ function Privacy() {
       <article class="term-card privacy-policy">
         <p class="tag">Verde · Privacy</p>
         <h1 class="heading">Privacy policy</h1>
-        <p class="privacy-date">Updated December 10, 2026</p>
+        <p class="privacy-date">Updated December 17, 2026</p>
         <p>This policy describes how Riche Works handles information in the Verde Android companion app (package <code>dev.verdeai.app</code>), its connections to paired Verde hosts, and this website. For privacy questions, contact <a href="mailto:privacy@verdeai.dev">privacy@verdeai.dev</a>. You can also <a href="#data-deletion">request data deletion</a>.</p>
 
         <h2>Your phone, your host, your providers</h2>
@@ -51,6 +51,10 @@ function Privacy() {
 
         <h2>Reporting an AI reply</h2>
         <p>On Android and iOS, Settings lets you send a short excerpt or a description of an AI text or voice reply to Riche Works. You review the text before sending. Leave out credentials and private workspace details. The app does not automatically attach conversation history, audio, account details, a device ID or host information. Riche Works and its email service process the report to investigate issues and improve safety. Cloudflare handles delivery and uses your IP address for rate limiting. We keep a random report reference, content hash and delivery status to avoid duplicate sends, and schedule those records for deletion after 30 days. To request deletion of a report held by Riche Works, use the process below.</p>
+
+        <h2>Install script</h2>
+        <p>When you download <code>verdeai.dev/install.sh</code>, the website counts the request with the approximate country, region and city Cloudflare derives from your IP address, and the kind of client (for example curl). To estimate unique devices, it stores a hash of your IP address and user agent keyed by a random value that changes every day and is deleted after the day ends, so the hash cannot be reversed or linked across days. It does not store your IP address or user agent.</p>
+        <p>After a successful install, the script sends one anonymous message with a random install ID saved in <code>~/.config/verde/install-id</code>, your operating system, CPU architecture, the Verde version, and whether it was a new install, update or reinstall. Set <code>VERDE_NO_TELEMETRY=1</code> or <code>DO_NOT_TRACK=1</code> to skip it. We use these counts only to understand how many people install Verde and on which platforms.</p>
 
         <h2>Optional notifications</h2>
         <p>If you enable notifications, Firebase Cloud Messaging (FCM) uses a Firebase installation ID and a delivery token to route notifications to your app installation. The Verde push relay stores the delivery token and a record needed to route and revoke that registration. The relay and FCM carry encrypted notification payloads. The relay does not decrypt or retain notification content. Turning off notifications asks the app to remove its push registration and revoke the relay registration. Firebase’s own data is subject to <a href="https://firebase.google.com/support/privacy">Firebase’s privacy and retention practices</a>.</p>

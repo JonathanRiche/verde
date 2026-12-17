@@ -311,6 +311,46 @@ make_temp_dir() {
   fi
 }
 
+INSTALL_PING_URL="https://verdeai.dev/api/install-ping"
+
+telemetry_disabled() {
+  case "${'${'}VERDE_NO_TELEMETRY:-}" in ""|0|false|FALSE|no) ;; *) return 0 ;; esac
+  case "${'${'}DO_NOT_TRACK:-}" in ""|0|false|FALSE|no) ;; *) return 0 ;; esac
+  return 1
+}
+
+# A random ID kept on this machine so reinstalls and updates are not counted
+# as new installs. Prints nothing when no ID can be made.
+install_id() {
+  id_dir="${'${'}XDG_CONFIG_HOME:-$HOME/.config}/verde"
+  id_file="$id_dir/install-id"
+  id="$(tr -cd '0-9a-f' 2>/dev/null <"$id_file" | cut -c1-32 || true)"
+  if [ "${'${'}#id}" -ne 32 ]; then
+    id="$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -cd '0-9a-f' || true)"
+    [ "${'${'}#id}" -eq 32 ] || return 0
+    { mkdir -p "$id_dir" && printf '%s\n' "$id" >"$id_file"; } 2>/dev/null || true
+  fi
+  printf '%s\n' "$id"
+}
+
+# One anonymous ping after a successful install: install ID, OS, arch, version
+# and install kind. It runs in the background with a short timeout and every
+# failure is ignored, so it can never slow down or break the install.
+send_install_ping() {
+  telemetry_disabled && return 0
+  id="$(install_id)"
+  [ -n "$id" ] || return 0
+  ping_version="$(printf '%s' "$2" | tr -cd 'A-Za-z0-9._+-' | cut -c1-32)"
+  body="id=$id&kind=$1&os=$platform&arch=$arch&version=$ping_version"
+  say "Sending one anonymous install count (random ID, OS, arch, version); set VERDE_NO_TELEMETRY=1 or DO_NOT_TRACK=1 to skip."
+  if command -v curl >/dev/null 2>&1; then
+    (curl -fsS -m 3 -o /dev/null --data "$body" "$INSTALL_PING_URL" >/dev/null 2>&1 &) 2>/dev/null || true
+  elif command -v wget >/dev/null 2>&1; then
+    (wget -q -T 3 -t 1 -O /dev/null --post-data="$body" "$INSTALL_PING_URL" >/dev/null 2>&1 &) 2>/dev/null || true
+  fi
+  return 0
+}
+
 ${macosInstallCliScript}
 
 os="$(uname -s)"
@@ -363,6 +403,15 @@ fi
 
 if [ "$platform" = "linux" ]; then
   linux_install_wpe_runtime_if_requested
+fi
+
+install_kind="new"
+if [ -n "$installed_version" ]; then
+  if [ "$(normalize_version "$installed_version")" = "$latest_version" ]; then
+    install_kind="reinstall"
+  else
+    install_kind="update"
+  fi
 fi
 
 if [ "${'${'}VERDE_FORCE_INSTALL:-0}" != "1" ] &&
@@ -445,4 +494,6 @@ else
   say "Done. Installed Verde.app into $MACOS_APP_DIR"
   macos_install_cli
 fi
+
+send_install_ping "$install_kind" "$latest_version"
 `

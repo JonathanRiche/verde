@@ -23,6 +23,8 @@ import { Route as IndexRouteImport } from './routes/index'
 import { Route as DocsIndexRouteImport } from './routes/docs/index'
 import { Route as ThemesSlugRouteImport } from './routes/themes/$slug'
 import { Route as DocsSlugRouteImport } from './routes/docs/$slug'
+import { Route as ApiInstallStatsRouteImport } from './routes/api/install-stats'
+import { Route as ApiInstallPingRouteImport } from './routes/api/install-ping'
 
 const SitemapDotxmlRoute = SitemapDotxmlRouteImport.update({
   id: '/sitemap.xml',
@@ -94,6 +96,16 @@ const DocsSlugRoute = DocsSlugRouteImport.update({
   path: '/docs/$slug',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiInstallStatsRoute = ApiInstallStatsRouteImport.update({
+  id: '/api/install-stats',
+  path: '/api/install-stats',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiInstallPingRoute = ApiInstallPingRouteImport.update({
+  id: '/api/install-ping',
+  path: '/api/install-ping',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -107,6 +119,8 @@ export interface FileRoutesByFullPath {
   '/llms.txt': typeof LlmsDottxtRoute
   '/privacy': typeof PrivacyRoute
   '/sitemap.xml': typeof SitemapDotxmlRoute
+  '/api/install-ping': typeof ApiInstallPingRoute
+  '/api/install-stats': typeof ApiInstallStatsRoute
   '/docs/$slug': typeof DocsSlugRoute
   '/themes/$slug': typeof ThemesSlugRoute
   '/docs/': typeof DocsIndexRoute
@@ -123,6 +137,8 @@ export interface FileRoutesByTo {
   '/llms.txt': typeof LlmsDottxtRoute
   '/privacy': typeof PrivacyRoute
   '/sitemap.xml': typeof SitemapDotxmlRoute
+  '/api/install-ping': typeof ApiInstallPingRoute
+  '/api/install-stats': typeof ApiInstallStatsRoute
   '/docs/$slug': typeof DocsSlugRoute
   '/themes/$slug': typeof ThemesSlugRoute
   '/docs': typeof DocsIndexRoute
@@ -140,6 +156,8 @@ export interface FileRoutesById {
   '/llms.txt': typeof LlmsDottxtRoute
   '/privacy': typeof PrivacyRoute
   '/sitemap.xml': typeof SitemapDotxmlRoute
+  '/api/install-ping': typeof ApiInstallPingRoute
+  '/api/install-stats': typeof ApiInstallStatsRoute
   '/docs/$slug': typeof DocsSlugRoute
   '/themes/$slug': typeof ThemesSlugRoute
   '/docs/': typeof DocsIndexRoute
@@ -158,6 +176,8 @@ export interface FileRouteTypes {
     | '/llms.txt'
     | '/privacy'
     | '/sitemap.xml'
+    | '/api/install-ping'
+    | '/api/install-stats'
     | '/docs/$slug'
     | '/themes/$slug'
     | '/docs/'
@@ -174,6 +194,8 @@ export interface FileRouteTypes {
     | '/llms.txt'
     | '/privacy'
     | '/sitemap.xml'
+    | '/api/install-ping'
+    | '/api/install-stats'
     | '/docs/$slug'
     | '/themes/$slug'
     | '/docs'
@@ -190,6 +212,8 @@ export interface FileRouteTypes {
     | '/llms.txt'
     | '/privacy'
     | '/sitemap.xml'
+    | '/api/install-ping'
+    | '/api/install-stats'
     | '/docs/$slug'
     | '/themes/$slug'
     | '/docs/'
@@ -207,6 +231,8 @@ export interface RootRouteChildren {
   LlmsDottxtRoute: typeof LlmsDottxtRoute
   PrivacyRoute: typeof PrivacyRoute
   SitemapDotxmlRoute: typeof SitemapDotxmlRoute
+  ApiInstallPingRoute: typeof ApiInstallPingRoute
+  ApiInstallStatsRoute: typeof ApiInstallStatsRoute
   DocsSlugRoute: typeof DocsSlugRoute
   ThemesSlugRoute: typeof ThemesSlugRoute
   DocsIndexRoute: typeof DocsIndexRoute
@@ -312,6 +338,20 @@ declare module '@tanstack/solid-router' {
       preLoaderRoute: typeof DocsSlugRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/install-stats': {
+      id: '/api/install-stats'
+      path: '/api/install-stats'
+      fullPath: '/api/install-stats'
+      preLoaderRoute: typeof ApiInstallStatsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/install-ping': {
+      id: '/api/install-ping'
+      path: '/api/install-ping'
+      fullPath: '/api/install-ping'
+      preLoaderRoute: typeof ApiInstallPingRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
@@ -327,6 +367,8 @@ const rootRouteChildren: RootRouteChildren = {
   LlmsDottxtRoute: LlmsDottxtRoute,
   PrivacyRoute: PrivacyRoute,
   SitemapDotxmlRoute: SitemapDotxmlRoute,
+  ApiInstallPingRoute: ApiInstallPingRoute,
+  ApiInstallStatsRoute: ApiInstallStatsRoute,
   DocsSlugRoute: DocsSlugRoute,
   ThemesSlugRoute: ThemesSlugRoute,
   DocsIndexRoute: DocsIndexRoute,

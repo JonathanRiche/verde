@@ -29,6 +29,22 @@ process and local Cloudflare bindings. Do not start raw `vite dev`; bypassing
 Alchemy can serve stale built assets or omit required runtime configuration.
 See [`AGENTS.md`](AGENTS.md) for the agent workflow and verification rules.
 
+## Install metrics
+
+`/install.sh` requests and the installer's anonymous completed-install ping
+(`POST /api/install-ping`; opt out with `VERDE_NO_TELEMETRY=1` or
+`DO_NOT_TRACK=1`) are stored in the `verde-website-install-metrics` D1 database
+(`migrations/`, `src/lib/install-metrics.ts`). Raw IPs and user agents are never
+stored. Totals for any window:
+
+```bash
+curl -fsS -H "Authorization: Bearer $INSTALL_STATS_TOKEN" \
+  "https://verdeai.dev/api/install-stats?day=yesterday"   # or ?from=2026-12-01&to=2026-12-08 (UTC, to exclusive)
+```
+
+Deploys need `INSTALL_STATS_TOKEN` and `ALCHEMY_PASSWORD` in `.env`, and the live
+worker is stage `rtg` (`bun run deploy --stage rtg`).
+
 ## Layout
 
 - `src/routes/index.tsx` — the entire homepage (hero, providers, feature rows,
