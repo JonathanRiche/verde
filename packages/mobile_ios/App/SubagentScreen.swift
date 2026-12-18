@@ -42,8 +42,8 @@ struct SubagentScreen: View {
             cwd: "",
             open: false,
             archived: false,
-            status: sub.running ? "running" : "idle",
             last_activity_at_ms: 0,
+            status: sub.running ? "running" : "idle",
             history_bucket: ""
         )
         let synthetic = ChatThreadView(

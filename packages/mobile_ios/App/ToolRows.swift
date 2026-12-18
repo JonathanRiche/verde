@@ -151,6 +151,7 @@ struct ToolCard: View {
         }
     }
 
+    @ViewBuilder
     private var standardToolCard: some View {
         let key = "\(row.id):tool"
         let failed = commandFailed(row)
@@ -348,6 +349,7 @@ struct ToolGroupCard: View {
         }
     }
 
+    @ViewBuilder
     private var groupCard: some View {
         let counts = toolCounts(rows)
         let expanded = disclosure.flag(id, counts.failed > 0)
