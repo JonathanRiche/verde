@@ -1172,6 +1172,18 @@ data class EventThreadPin(
 ) : Event()
 
 @Serializable
+@SerialName("thread_review")
+data class EventThreadReview(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `workspace_id`: String,
+    val `thread_id`: String,
+    val `reviewed_at_ms`: Long? = null,
+) : Event()
+
+@Serializable
 @SerialName("thread_close")
 data class EventThreadClose(
     val `api_version`: Long = 1,
@@ -2525,6 +2537,7 @@ data class ThreadSummary(
     val `orchestration_subtitle`: String = "",
     val `pinned`: Boolean = false,
     val `pinned_at_ms`: Long? = null,
+    val `reviewed_at_ms`: Long? = null,
 )
 
 @Serializable

@@ -2102,6 +2102,7 @@ enum Event: Codable {
     case `push_register`(EventPushRegister)
     case `thread_rename`(EventThreadRename)
     case `thread_pin`(EventThreadPin)
+    case `thread_review`(EventThreadReview)
     case `thread_close`(EventThreadClose)
     case `thread_sync`(EventThreadSync)
     case `thread_create`(EventThreadCreate)
@@ -2237,6 +2238,7 @@ enum Event: Codable {
         case "push_register": self = .`push_register`(try EventPushRegister(from: decoder))
         case "thread_rename": self = .`thread_rename`(try EventThreadRename(from: decoder))
         case "thread_pin": self = .`thread_pin`(try EventThreadPin(from: decoder))
+        case "thread_review": self = .`thread_review`(try EventThreadReview(from: decoder))
         case "thread_close": self = .`thread_close`(try EventThreadClose(from: decoder))
         case "thread_sync": self = .`thread_sync`(try EventThreadSync(from: decoder))
         case "thread_create": self = .`thread_create`(try EventThreadCreate(from: decoder))
@@ -2373,6 +2375,7 @@ enum Event: Codable {
         case .`push_register`(let value): try value.encode(to: encoder)
         case .`thread_rename`(let value): try value.encode(to: encoder)
         case .`thread_pin`(let value): try value.encode(to: encoder)
+        case .`thread_review`(let value): try value.encode(to: encoder)
         case .`thread_close`(let value): try value.encode(to: encoder)
         case .`thread_sync`(let value): try value.encode(to: encoder)
         case .`thread_create`(let value): try value.encode(to: encoder)
@@ -4973,6 +4976,54 @@ extension EventThreadPin {
         try c.encode(self.`pinned`, forKey: .`pinned`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
         try tag.encode("thread_pin", forKey: .type)
+    }
+}
+
+struct EventThreadReview: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `workspace_id`: String
+    var `thread_id`: String
+    var `reviewed_at_ms`: Int64? = nil
+}
+
+extension EventThreadReview {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `workspace_id`
+        case `thread_id`
+        case `reviewed_at_ms`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        self.`thread_id` = try c.decode(String.self, forKey: .`thread_id`)
+        if !c.contains(.`reviewed_at_ms`) { self.`reviewed_at_ms` = nil } else {
+        self.`reviewed_at_ms` = try c.decodeIfPresent(Int64.self, forKey: .`reviewed_at_ms`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`thread_id`, forKey: .`thread_id`)
+        try c.encode(self.`reviewed_at_ms`, forKey: .`reviewed_at_ms`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("thread_review", forKey: .type)
     }
 }
 
@@ -10349,6 +10400,7 @@ struct ThreadSummary: Codable {
     var `orchestration_subtitle`: String = ""
     var `pinned`: Bool = false
     var `pinned_at_ms`: Int64? = nil
+    var `reviewed_at_ms`: Int64? = nil
 }
 
 extension ThreadSummary {
@@ -10369,6 +10421,7 @@ extension ThreadSummary {
         case `orchestration_subtitle`
         case `pinned`
         case `pinned_at_ms`
+        case `reviewed_at_ms`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -10398,6 +10451,9 @@ extension ThreadSummary {
         if !c.contains(.`pinned_at_ms`) { self.`pinned_at_ms` = nil } else {
         self.`pinned_at_ms` = try c.decodeIfPresent(Int64.self, forKey: .`pinned_at_ms`)
         }
+        if !c.contains(.`reviewed_at_ms`) { self.`reviewed_at_ms` = nil } else {
+        self.`reviewed_at_ms` = try c.decodeIfPresent(Int64.self, forKey: .`reviewed_at_ms`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -10417,6 +10473,7 @@ extension ThreadSummary {
         try c.encode(self.`orchestration_subtitle`, forKey: .`orchestration_subtitle`)
         try c.encode(self.`pinned`, forKey: .`pinned`)
         try c.encode(self.`pinned_at_ms`, forKey: .`pinned_at_ms`)
+        try c.encode(self.`reviewed_at_ms`, forKey: .`reviewed_at_ms`)
     }
 }
 

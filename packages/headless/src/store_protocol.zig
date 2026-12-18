@@ -18,6 +18,7 @@ pub const METHOD_WORKSPACE_UPSERT: []const u8 = "workspace.upsert";
 pub const METHOD_CHAT_THREAD_UPSERT: []const u8 = "chat.thread.upsert";
 pub const METHOD_CHAT_THREAD_ARCHIVE_SET: []const u8 = "chat.thread.archive.set";
 pub const METHOD_CHAT_THREAD_CLOSE: []const u8 = "chat.thread.close";
+pub const METHOD_CHAT_THREAD_REVIEW: []const u8 = "chat.thread.review";
 pub const METHOD_CHAT_THREAD_MOVE: []const u8 = "chat.thread.move";
 pub const METHOD_CHAT_DRAFT_SET: []const u8 = "chat.draft.set";
 pub const METHOD_CHAT_MESSAGE_APPEND: []const u8 = "chat.message.append";
@@ -489,6 +490,9 @@ pub const Thread = struct {
     committed: bool = true,
     pinned: ?bool = null,
     pinned_at_ms: ?i64 = null,
+    /// Unix milliseconds when this thread was last acknowledged as reviewed.
+    /// Null preserves existing daemon state on upsert; reads expose the stored value.
+    reviewed_at_ms: ?i64 = null,
     /// Unix seconds since the last chat activity.
     last_activity_at: ?i64 = null,
     provider_thread_id: ?[]const u8 = null,
@@ -614,6 +618,15 @@ pub const ThreadCloseRequest = struct {
     mutation: MutationHeader,
     workspace_id: []const u8,
     local_thread_id: []const u8,
+};
+
+/// Acknowledge a finished thread as reviewed up to `reviewed_at_ms` (Unix ms),
+/// or clear the acknowledgement when `reviewed_at_ms` is null or <= 0 (undo).
+pub const ThreadReviewRequest = struct {
+    mutation: MutationHeader,
+    workspace_id: []const u8,
+    local_thread_id: []const u8,
+    reviewed_at_ms: ?i64 = null,
 };
 
 /// Reassign one idle thread, with its transcript and turn/link records, to
@@ -899,6 +912,7 @@ pub const ThreadListItem = struct {
     committed: bool = true,
     pinned: bool = false,
     pinned_at_ms: ?i64 = null,
+    reviewed_at_ms: ?i64 = null,
     /// Unix seconds since the last chat activity.
     last_activity_at: ?i64 = null,
     provider_thread_id: ?[]const u8 = null,

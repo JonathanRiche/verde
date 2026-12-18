@@ -409,3 +409,28 @@ test "thread_pin toggles pinned state via chat.thread.upsert and retries conflic
     try f.reply("chat.thread.upsert", .{ .store_revision = 7, .applied = true });
     try eql("succeeded", p.s(try f.job(unpin_id), "state"));
 }
+
+test "thread_review gates on chat.review.v1 and sends chat.thread.review ack and undo" {
+    var unsupported = try Fixture.init(&.{"chat:write"}, &.{});
+    defer unsupported.deinit();
+    const fail_id = try unsupported.intent("thread_review", .{ .workspace_id = "ws-1", .thread_id = "t-1", .reviewed_at_ms = 5000 });
+    try eql("failed", p.s(try unsupported.job(fail_id), "state"));
+    try eql("unsupported", p.s(p.get(try unsupported.job(fail_id), "error"), "code"));
+
+    var f = try Fixture.init(&.{"chat:write"}, &.{"chat.review.v1"});
+    defer f.deinit();
+    const ack_id = try f.intent("thread_review", .{ .workspace_id = "ws-1", .thread_id = "t-1", .reviewed_at_ms = 5000 });
+    try f.reply("daemon.client.register", .{ .client_id = "c-1" });
+    const req1 = try f.params("chat.thread.review");
+    try eql("ws-1", p.s(req1, "workspace_id"));
+    try eql("t-1", p.s(req1, "local_thread_id"));
+    try expect(p.num(p.get(req1, "reviewed_at_ms")) == 5000);
+    try f.reply("chat.thread.review", .{ .store_revision = 8, .applied = true });
+    try eql("succeeded", p.s(try f.job(ack_id), "state"));
+
+    const undo_id = try f.intent("thread_review", .{ .workspace_id = "ws-1", .thread_id = "t-1", .reviewed_at_ms = null });
+    const req2 = try f.params("chat.thread.review");
+    try expect(p.get(req2, "reviewed_at_ms") == .null);
+    try f.reply("chat.thread.review", .{ .store_revision = 9, .applied = true });
+    try eql("succeeded", p.s(try f.job(undo_id), "state"));
+}

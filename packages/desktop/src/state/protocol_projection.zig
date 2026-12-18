@@ -67,6 +67,7 @@ pub fn snapshotThreadToPersisted(
         .committed = thread.committed,
         .pinned = thread.pinned orelse false,
         .pinned_at_ms = thread.pinned_at_ms,
+        .reviewed_at_ms = thread.reviewed_at_ms,
         .local_thread_id = thread.local_thread_id,
         .last_activity_at = thread.last_activity_at,
         .provider_thread_id = thread.provider_thread_id,

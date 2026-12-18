@@ -740,6 +740,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         onCompanions = if (quickAccess.pins.isNotEmpty() || unifiedRoster.anySupported || unifiedRoster.entries.isNotEmpty() || unifiedRoster.anyLoading || companionState.available)
             ::openRoster else null,
         onPinChat = { row, pinned -> manage.pinThread(row.hostId, row.workspaceId, row.threadId, pinned) },
+        onReviewChat = { row, reviewedAtMs -> manage.reviewThread(row.hostId, row.workspaceId, row.threadId, reviewedAtMs) },
     )
     val docked = tier.docked
     val selectedKey = if (onThreadRoute && docked) entry?.arguments?.let { a ->

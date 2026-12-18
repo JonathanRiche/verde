@@ -20,7 +20,12 @@ internal data class ReviewStamp(val at: Long, val phase: Phase) {
  * because the core can acknowledge a foreground completion before we ever see it as unread. */
 internal fun reviewTransition(previous: ReviewStamp?, row: ListRow): ReviewStamp? {
     val at = row.lastActivityMs ?: previous?.at ?: 0L
-    if (row.stale || (previous != null && at < previous.at)) return previous
+    if (row.stale) return previous
+    val serverReviewed = row.reviewedAtMs
+    if (row.state in setOf(ChatState.Idle, ChatState.Unread) && serverReviewed != null && serverReviewed >= at) {
+        return ReviewStamp(maxOf(serverReviewed, previous?.at ?: 0L), ReviewStamp.Phase.Reviewed)
+    }
+    if (previous != null && at < previous.at) return previous
     return when (row.state) {
         ChatState.Running -> ReviewStamp(at, ReviewStamp.Phase.Running)
         ChatState.NeedsYou, ChatState.Failed -> previous?.takeIf { it.phase == ReviewStamp.Phase.Reviewed }

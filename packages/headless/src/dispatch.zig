@@ -113,6 +113,7 @@ const MUTATING_METHODS = [_][]const u8{
     "workspace.attach",
     "chat.thread.upsert",
     "chat.thread.close",
+    "chat.thread.review",
     "chat.thread.move",
     "chat.thread.archive.set",
     "provider.thread.sync",

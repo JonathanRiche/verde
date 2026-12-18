@@ -441,6 +441,7 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     .{ .method = "chat.turn.record", .scope_mask = CHAT_WRITE },
     .{ .method = "chat.thread.upsert", .scope_mask = CHAT_WRITE },
     .{ .method = "chat.thread.close", .scope_mask = CHAT_WRITE },
+    .{ .method = "chat.thread.review", .scope_mask = CHAT_WRITE },
     .{ .method = "chat.thread.move", .scope_mask = CHAT_WRITE },
     .{ .method = "chat.thread.archive.set", .scope_mask = CHAT_WRITE },
     .{ .method = "provider.thread.sync", .scope_mask = CHAT_WRITE },

@@ -892,6 +892,9 @@ fn overlayCurrentThreadEdits(
         remote.pinned = current.pinned;
         remote.pinned_at_ms = current.pinned_at_ms;
     }
+    if (current.reviewed_at_ms != baseline.reviewed_at_ms) {
+        remote.reviewed_at_ms = current.reviewed_at_ms;
+    }
     if (!baseline.committed and current.committed and !remote.committed) {
         // A close-time spool may contain the first durable action for a draft
         // while SQLite still holds its revision-paired uncommitted baseline.
@@ -5715,6 +5718,7 @@ pub const AppState = struct {
         state.sidebar_reviews.load(allocator, storage.pref_path) catch |err| {
             log.warn("failed to load sidebar reviews: {s}", .{@errorName(err)});
         };
+        state.migrateLocalSidebarReviewsToDaemon();
         state.loadCursorModelOptionsDiskCache() catch |err| {
             log.warn("failed to load Cursor model cache: {s}", .{@errorName(err)});
             state.clearCursorModelOptions();
@@ -11832,13 +11836,18 @@ pub const AppState = struct {
         if (pi >= self.project_controller.projects.items.len) return 0;
         const project = &self.project_controller.projects.items[pi];
         if (ti >= project.threads.items.len) return 0;
-        return self.sidebar_reviews.get(project.id, project.threads.items[ti].local_thread_id);
+        const thread = &project.threads.items[ti];
+        const at = self.sidebar_reviews.get(project.id, thread.local_thread_id);
+        if (at <= 0) return 0;
+        if (thread.reviewed_at_ms) |reviewed_at| if (reviewed_at >= at) return 0;
+        return at;
     }
 
     pub fn noteSidebarReview(self: *AppState, pi: usize, ti: usize, at: i64) void {
         const project = &self.project_controller.projects.items[pi];
         const thread = &project.threads.items[ti];
         if (isCompanionsWorkspace(project) or thread.isSubagentView() or thread.archived) return;
+        if (thread.reviewed_at_ms) |reviewed_at| if (reviewed_at >= at) return;
         self.sidebar_reviews.put(self.allocator, project.id, thread.local_thread_id, at) catch return;
         self.saveSidebarReviews();
     }
@@ -11848,8 +11857,47 @@ pub const AppState = struct {
         const project = &self.project_controller.projects.items[pi];
         const thread = &project.threads.items[ti];
         if (!self.sidebar_reviews.remove(self.allocator, project.id, thread.local_thread_id, at)) return;
-        if (thread.completion_pending and thread.completed_at_ms <= at) _ = self.clearChatCompletion(pi, ti);
+        const now_ms: i64 = @intCast(std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds());
+        const reviewed_ms = @max(at, @max(now_ms, thread.reviewed_at_ms orelse 0));
+        thread.reviewed_at_ms = reviewed_ms;
+        if (thread.completion_pending and thread.completed_at_ms <= reviewed_ms) _ = self.clearChatCompletion(pi, ti);
+        self.storage.reviewThread(project.id, thread.local_thread_id, reviewed_ms) catch |err| {
+            log.warn("failed to sync thread review ack to daemon: {s}", .{@errorName(err)});
+        };
         self.saveSidebarReviews();
+    }
+
+    /// One-time migration: threads already settled locally on desktop before
+    /// daemon-synced reviews existed get their `reviewed_at_ms` seeded once so
+    /// mobile and desktop agree without turning historical chats into a backlog.
+    fn migrateLocalSidebarReviewsToDaemon(self: *AppState) void {
+        if (self.storage.pref_path.len == 0) return;
+        const marker = "sidebar-reviews-migrated-v1";
+        var threaded: std.Io.Threaded = .init(self.allocator, .{});
+        defer threaded.deinit();
+        const io = threaded.io();
+        var dir = std.Io.Dir.openDirAbsolute(io, self.storage.pref_path, .{}) catch return;
+        defer dir.close(io);
+        if (dir.access(io, marker, .{})) |_| return else |_| {}
+
+        var migrated = false;
+        for (self.project_controller.projects.items) |*project| {
+            if (isCompanionsWorkspace(project) or project.archived) continue;
+            for (project.threads.items) |*thread| {
+                if (thread.isSubagentView() or thread.archived or !thread.committed) continue;
+                if (thread.reviewed_at_ms != null or thread.completion_pending) continue;
+                if (self.sidebar_reviews.get(project.id, thread.local_thread_id) > 0) continue;
+                if (thread.last_activity_at <= 0) continue;
+                const ack_ms = thread.last_activity_at *| std.time.ms_per_s;
+                thread.reviewed_at_ms = ack_ms;
+                self.storage.reviewThread(project.id, thread.local_thread_id, ack_ms) catch {};
+                migrated = true;
+            }
+        }
+        if (migrated) self.markDirty();
+        if (dir.createFile(io, marker, .{ .truncate = true })) |file| {
+            file.close(io);
+        } else |_| {}
     }
 
     fn saveSidebarReviews(self: *AppState) void {

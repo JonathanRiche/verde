@@ -255,6 +255,16 @@ struct RootView: View {
                                                           thread_id: entry.thread.thread_id,
                                                           pinned: pinned)))
                                                   }
+                                              },
+                                              review: { entry, reviewedAtMs in
+                                                  Task {
+                                                      guard let host = hosts.session(entry.host)?.host else { return }
+                                                      try? await host.send(.thread_review(EventThreadReview(
+                                                          now_ms: 0, wall_time_ms: 0, intent_id: UUID().uuidString,
+                                                          workspace_id: entry.thread.workspace_id,
+                                                          thread_id: entry.thread.thread_id,
+                                                          reviewed_at_ms: reviewedAtMs)))
+                                                  }
                                               }))
     }
 

@@ -411,6 +411,7 @@ fn threadSnapshotWithBodies(
         .committed = thread.committed,
         .pinned = thread.pinned,
         .pinned_at_ms = thread.pinned_at_ms,
+        .reviewed_at_ms = thread.reviewed_at_ms,
         .local_thread_id = try allocator.dupe(u8, thread.local_thread_id),
         .last_activity_at = if (thread.last_activity_at == 0) null else thread.last_activity_at,
         .provider_thread_id = try dupeOptionalSlice(allocator, thread.provider_thread_id),
@@ -636,6 +637,7 @@ fn threadToProtocol(allocator: std.mem.Allocator, thread: PersistedThread, index
         .committed = thread.committed,
         .pinned = thread.pinned,
         .pinned_at_ms = thread.pinned_at_ms,
+        .reviewed_at_ms = thread.reviewed_at_ms,
         .last_activity_at = thread.last_activity_at,
         .provider_thread_id = try dupeOptionalSlice(allocator, thread.provider_thread_id),
         .model_ref = try dupeOptionalSlice(allocator, thread.model_ref),
@@ -742,6 +744,7 @@ pub fn buildThreadFromPersisted(allocator: std.mem.Allocator, persisted_thread: 
     thread.committed = persisted_thread.committed;
     thread.pinned = persisted_thread.pinned;
     thread.pinned_at_ms = persisted_thread.pinned_at_ms;
+    thread.reviewed_at_ms = persisted_thread.reviewed_at_ms;
     if (persisted_thread.local_thread_id) |local_thread_id| {
         allocator.free(thread.local_thread_id);
         thread.local_thread_id = try allocator.dupeSentinel(u8, local_thread_id, 0);
@@ -1535,6 +1538,7 @@ fn cloneThreads(
             .committed = thread.committed,
             .pinned = thread.pinned,
             .pinned_at_ms = thread.pinned_at_ms,
+            .reviewed_at_ms = thread.reviewed_at_ms,
             .local_thread_id = try cloneOptionalSlice(allocator, thread.local_thread_id),
             .last_activity_at = thread.last_activity_at,
             .provider_thread_id = try cloneOptionalSlice(allocator, thread.provider_thread_id),

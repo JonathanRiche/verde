@@ -74,6 +74,7 @@ struct DeviceSlice {
 
     var structured: Bool { state.host?.capabilities.contains("chat.questions.v1") == true }
     var canPin: Bool { state.host?.capabilities.contains("chat.pin.v1") == true }
+    var canReview: Bool { state.host?.capabilities.contains("chat.review.v1") == true }
 
     /// On structured hosts the question inbox owns input requests. A stale blocked
     /// projection must never resurrect a private child wait. Approvals stay separate.
@@ -187,6 +188,7 @@ struct ChatListEntry: Identifiable {
     /// The device is offline: the row is cached, dimmed and tagged.
     var offline = false
     var canPin = false
+    var canReview = false
     var questions: [UserQuestionCard] = []
     var id: ChatListID { ChatListID(host: host, workspace: thread.workspace_id, thread: thread.thread_id) }
     var route: HostRoute { HostRoute(host: host, route: .thread(workspace: thread.workspace_id, thread: thread.thread_id)) }
@@ -270,7 +272,7 @@ func mergeChatList(_ slices: [DeviceSlice], filter: ChatListFilter, recentLimit:
             let started = running ? panes.first(where: { $0.thread_id == thread.thread_id })?.started_at_ms : nil
             return ChatListEntry(host: slice.id, deviceLabel: slice.label, deviceIndex: slice.index, thread: thread,
                                  workspaceLabel: labels[thread.workspace_id] ?? thread.workspace_id, startedAt: started,
-                                 offline: offline, canPin: slice.canPin)
+                                 offline: offline, canPin: slice.canPin, canReview: slice.canReview)
         }
         func terminal(_ pane: Pane) -> ChatListTerminal {
             ChatListTerminal(host: slice.id, deviceLabel: slice.label, deviceIndex: slice.index, pane: pane,
@@ -477,6 +479,7 @@ struct ChatListActions {
     /// Hides the list column (700 points and up); nil when the list is the stack's root.
     var hideList: (() -> Void)? = nil
     var pin: ((ChatListEntry, Bool) -> Void)? = nil
+    var review: ((ChatListEntry, Int64?) -> Void)? = nil
     #if DEBUG
     /// Hosted tests cannot reliably enumerate virtual SwiftUI buttons inside List cells.
     var reviewCountAppeared: ((Int, @escaping () -> Void) -> Void)? = nil
@@ -534,6 +537,7 @@ struct ChatListView: View {
     @State private var showDone = false
     @State private var showReviews = false
     @State private var undoReview: ChatListID?
+    @State private var undoEntry: ChatListEntry?
     @State private var undoRevision: Int64 = 0
     @AppStorage(ChatReview.key) private var reviewData = Data()
     @FocusState private var searchFocused: Bool
@@ -1012,7 +1016,9 @@ struct ChatListView: View {
                             latest.finish(preview.id, revision: revision)
                             reviewData = latest.data
                             undoReview = preview.id
+                            undoEntry = preview
                             undoRevision = revision
+                            if preview.canReview { actions.review?(preview, max(revision, now)) }
                         } label: {
                             Image(systemName: "checkmark").frame(width: 44, height: 44).contentShape(Rectangle())
                         }
@@ -1075,7 +1081,9 @@ struct ChatListView: View {
                     var latest = ChatReview.read(reviewData)
                     latest.undo(id, revision: undoRevision)
                     reviewData = latest.data
+                    if let entry = undoEntry, entry.canReview { actions.review?(entry, nil) }
                     undoReview = nil
+                    undoEntry = nil
                 }
                 .frame(minWidth: 44, minHeight: 44)
                 .task(id: id) {

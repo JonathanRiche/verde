@@ -55,4 +55,16 @@ final class ChatReviewTests: XCTestCase {
                         .init(id: second, activity: 6, state: .idle)])
         XCTAssertTrue(review.pending.isEmpty)
     }
+
+    func testDaemonReviewedAtClearsPendingAndReappearsOnNewerActivity() {
+        var review = ChatReview()
+        review.observe([.init(id: first, activity: 100, state: .unread)])
+        XCTAssertEqual(review.pending[first], 100)
+        // Another client acknowledges up to 100 -> clears locally.
+        review.observe([.init(id: first, activity: 100, state: .unread, reviewedAt: 100)])
+        XCTAssertTrue(review.pending.isEmpty)
+        // Newer activity after the ack makes it show up for review again.
+        review.observe([.init(id: first, activity: 200, state: .unread, reviewedAt: 100)])
+        XCTAssertEqual(review.pending[first], 200)
+    }
 }

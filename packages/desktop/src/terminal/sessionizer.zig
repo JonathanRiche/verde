@@ -5549,6 +5549,18 @@ pub const Daemon = struct {
                 break :blk null;
             };
             if (req) |value| decoded_mutation = .{ .thread_close = value };
+        } else if (std.mem.eql(u8, method, store_protocol.METHOD_CHAT_THREAD_REVIEW)) {
+            const req = std.json.parseFromValueLeaky(
+                store_protocol.ThreadReviewRequest,
+                arena,
+                params,
+                .{ .ignore_unknown_fields = true },
+            ) catch |err| blk: {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                decode_failed = true;
+                break :blk null;
+            };
+            if (req) |value| decoded_mutation = .{ .thread_review = value };
         } else if (std.mem.eql(u8, method, store_protocol.METHOD_CHAT_THREAD_MOVE)) {
             const req = std.json.parseFromValueLeaky(
                 store_protocol.ThreadMoveRequest,
@@ -13014,6 +13026,7 @@ fn workspaceAliasResolvingMethod(method: []const u8) bool {
         store_protocol.METHOD_CHAT_THREAD_UPSERT,
         store_protocol.METHOD_CHAT_THREAD_ARCHIVE_SET,
         store_protocol.METHOD_CHAT_THREAD_CLOSE,
+        store_protocol.METHOD_CHAT_THREAD_REVIEW,
         store_protocol.METHOD_CHAT_DRAFT_SET,
         store_protocol.METHOD_CHAT_MESSAGE_APPEND,
         workspace_files_protocol.METHOD_LIST,
@@ -13043,6 +13056,7 @@ fn isStoreMethod(method: []const u8) bool {
         std.mem.eql(u8, method, store_protocol.METHOD_CHAT_THREAD_UPSERT) or
         std.mem.eql(u8, method, store_protocol.METHOD_CHAT_THREAD_ARCHIVE_SET) or
         std.mem.eql(u8, method, store_protocol.METHOD_CHAT_THREAD_CLOSE) or
+        std.mem.eql(u8, method, store_protocol.METHOD_CHAT_THREAD_REVIEW) or
         std.mem.eql(u8, method, store_protocol.METHOD_CHAT_THREAD_MOVE) or
         std.mem.eql(u8, method, store_protocol.METHOD_CHAT_DRAFT_SET) or
         std.mem.eql(u8, method, store_protocol.METHOD_CHAT_MESSAGE_APPEND) or
@@ -13154,6 +13168,7 @@ fn storeMutationCommittedHook(context: *anyopaque, mutation: *const daemon_store
         .thread_upsert => |request| daemon.appendJournalEntry(.chat_thread, request.thread.local_thread_id, request.workspace_id, revision),
         .thread_archive_set => |request| daemon.appendJournalEntry(.chat_thread, request.local_thread_id, request.workspace_id, revision),
         .thread_close => |request| daemon.appendJournalEntry(.chat_thread, request.local_thread_id, request.workspace_id, revision),
+        .thread_review => |request| daemon.appendJournalEntry(.chat_thread, request.local_thread_id, request.workspace_id, revision),
         .thread_move => |request| {
             // Both workspaces change: the thread leaves one list and layout
             // and joins the other, and its turn/completion rows are rekeyed.
@@ -13237,6 +13252,7 @@ fn mutationHeader(mutation: daemon_store.Mutation) store_protocol.MutationHeader
         .workspace_repository_binding_remove => |request| request.mutation,
         .thread_upsert => |request| request.mutation,
         .thread_close => |request| request.mutation,
+        .thread_review => |request| request.mutation,
         .thread_move => |request| request.mutation,
         .thread_archive_set => |request| request.mutation,
         .chat_draft_set => |request| request.mutation,
@@ -14497,7 +14513,7 @@ fn loadThreadGetResultBounded(
         \\       t.provider_thread_id, t.model_ref, t.reasoning_effort, t.reasoning_variant,
         \\       t.fast_mode, t.access_mode, t.provider, t.harness, t.id, t.draft, t.cwd,
         \\       t.profile_id, t.runtime_id, t.repository_id, t.repository_cwd,
-        \\       t.pinned, t.pinned_at_ms
+        \\       t.pinned, t.pinned_at_ms, t.reviewed_at_ms
         \\from threads t
         \\join workspaces w on w.id = t.workspace_id
         \\where w.workspace_id = ?1 and t.local_thread_id = ?2
@@ -14565,6 +14581,7 @@ fn loadThreadGetResultBounded(
     const last_activity_at = meta.nullableInt(4);
     const pinned = meta.int(20) != 0;
     const pinned_at_ms = meta.nullableInt(21);
+    const reviewed_at_ms = meta.nullableInt(22);
 
     var messages_list: std.ArrayListUnmanaged(store_protocol.Message) = .empty;
     errdefer {
@@ -14648,6 +14665,7 @@ fn loadThreadGetResultBounded(
             .committed = committed,
             .pinned = pinned,
             .pinned_at_ms = pinned_at_ms,
+            .reviewed_at_ms = reviewed_at_ms,
             .last_activity_at = last_activity_at,
             .provider_thread_id = provider_thread_id,
             .model_ref = model_ref,
@@ -15078,7 +15096,7 @@ fn loadThreadListResult(
         \\       t.fast_mode, t.access_mode, t.provider, t.harness, t.sort_index, t.cwd,
         \\       t.profile_id, t.runtime_id, t.repository_id, t.repository_cwd,
         \\       w.workspace_id, t.open, coalesce(d.description, ''),
-        \\       t.pinned, t.pinned_at_ms
+        \\       t.pinned, t.pinned_at_ms, t.reviewed_at_ms
         \\from threads t
         \\join workspaces w on w.id = t.workspace_id
         \\left join thread_descriptions d
@@ -15141,6 +15159,7 @@ fn loadThreadListResult(
             .committed = row.int(3) != 0,
             .pinned = row.int(22) != 0,
             .pinned_at_ms = row.nullableInt(23),
+            .reviewed_at_ms = row.nullableInt(24),
             .last_activity_at = row.nullableInt(4),
             .provider_thread_id = provider_thread_id,
             .model_ref = model_ref,
@@ -15998,7 +16017,7 @@ fn loadSnapshotContents(
                 \\       fast_mode, access_mode, provider, harness, tui_dock_id, draft,
                 \\       draft_image_path, draft_image_mime, draft_image_byte_size, draft_images_json, cwd,
                 \\       profile_id, runtime_id, repository_id, repository_cwd,
-                \\       message_extent, pinned, pinned_at_ms
+                \\       message_extent, pinned, pinned_at_ms, reviewed_at_ms
                 \\from threads
                 \\where workspace_id = ?1
                 \\  and (select archived from workspaces where id = ?1) = 0
@@ -16028,6 +16047,7 @@ fn loadSnapshotContents(
                         .committed = row.int(4) != 0,
                         .pinned = row.int(26) != 0,
                         .pinned_at_ms = row.nullableInt(27),
+                        .reviewed_at_ms = row.nullableInt(28),
                         .last_activity_at = row.nullableInt(5),
                         .provider_thread_id = dupeOptionalText(arena, row.nullableText(6)) catch return error.OutOfMemory,
                         .model_ref = dupeOptionalText(arena, row.nullableText(7)) catch return error.OutOfMemory,
@@ -42145,4 +42165,34 @@ test "chat.thread.upsert pin round-trip persists through get and list and preser
     }))).get("thread").?.object;
     try std.testing.expect(!got3.get("pinned").?.bool);
     try std.testing.expect(got3.get("pinned_at_ms").? == .null);
+
+    // Review acknowledgement round-trips through chat.thread.review, get, list, and undo.
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.review", .{
+        .mutation = .{ .request_key = "review-1", .client_id = client_id },
+        .workspace_id = ws,
+        .local_thread_id = "t-pin",
+        .reviewed_at_ms = @as(i64, 555000),
+    }));
+    const rev1 = (try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.get", .{
+        .workspace_id = ws,
+        .local_thread_id = "t-pin",
+    }))).get("thread").?.object;
+    try std.testing.expectEqual(@as(i64, 555000), rev1.get("reviewed_at_ms").?.integer);
+    const rev_list = (try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.list", .{
+        .workspace_id = ws,
+    }))).get("threads").?.array.items;
+    try std.testing.expectEqual(@as(i64, 555000), rev_list[0].object.get("reviewed_at_ms").?.integer);
+
+    // Undo clears reviewed_at_ms back to null.
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.review", .{
+        .mutation = .{ .request_key = "review-undo", .client_id = client_id },
+        .workspace_id = ws,
+        .local_thread_id = "t-pin",
+        .reviewed_at_ms = @as(?i64, null),
+    }));
+    const rev2 = (try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.get", .{
+        .workspace_id = ws,
+        .local_thread_id = "t-pin",
+    }))).get("thread").?.object;
+    try std.testing.expect(rev2.get("reviewed_at_ms").? == .null);
 }

@@ -77,6 +77,7 @@ const Task = struct {
     label: ?[]const u8 = null,
     archived: ?bool = null,
     pinned: ?bool = null,
+    reviewed_at_ms: ?i64 = null,
     thread: ?store.Thread = null,
     revision: ?u64 = null,
     /// `workspace_identity` overrides; null writes an explicit null (automatic).
@@ -100,7 +101,7 @@ pub const State = struct {
 
 const MAX_TASKS = 16;
 const MAX_LABEL = 256;
-const tags = [_][]const u8{ "thread_rename", "thread_pin", "thread_close", "thread_sync", "thread_create", "new_chat_select", "links_open", "workspace_create", "workspace_rename", "workspace_identity", "workspace_archive", "workspace_close", "directory_list" };
+const tags = [_][]const u8{ "thread_rename", "thread_pin", "thread_review", "thread_close", "thread_sync", "thread_create", "new_chat_select", "links_open", "workspace_create", "workspace_rename", "workspace_identity", "workspace_archive", "workspace_close", "directory_list" };
 const providers = [_][2][]const u8{ .{ "codex", "Codex" }, .{ "claude", "Claude" }, .{ "opencode", "OpenCode" }, .{ "cursor", "Cursor" }, .{ "pi", "Pi" }, .{ "fx", "FX" }, .{ "grok", "Grok" }, .{ "antigravity", "Antigravity" }, .{ "muse", "Muse" } };
 
 pub fn owns(tag: []const u8) bool {
@@ -110,10 +111,11 @@ pub fn owns(tag: []const u8) bool {
 
 const Selected = struct { provider: ?[]const u8 = null, model: ?[]const u8 = null, effort: ?[]const u8 = null, access: ?[]const u8 = null, speed: ?[]const u8 = null };
 pub fn validate(a: A, tag: []const u8, event: V) E!void {
-    if (eq(tag, "thread_rename") or eq(tag, "thread_pin") or eq(tag, "thread_close") or eq(tag, "thread_sync")) {
+    if (eq(tag, "thread_rename") or eq(tag, "thread_pin") or eq(tag, "thread_review") or eq(tag, "thread_close") or eq(tag, "thread_sync")) {
         _ = try h.decode(struct { workspace_id: []const u8, thread_id: []const u8 }, a, event);
         if (eq(tag, "thread_rename")) _ = try h.decode(struct { title: []const u8 }, a, event);
         if (eq(tag, "thread_pin")) _ = try h.decode(struct { pinned: bool }, a, event);
+        if (eq(tag, "thread_review")) _ = try h.decode(struct { reviewed_at_ms: ?i64 = null }, a, event);
     } else if (eq(tag, "thread_create")) {
         _ = try h.decode(struct { workspace_id: []const u8, provider: []const u8 }, a, event);
         _ = try h.decode(Selected, a, event);
@@ -140,6 +142,7 @@ pub fn validate(a: A, tag: []const u8, event: V) E!void {
 pub fn receiptFields(context: []const u8) ?[]const u8 {
     if (eq(context, "thread_rename")) return "workspace_id thread_id title";
     if (eq(context, "thread_pin")) return "workspace_id thread_id pinned";
+    if (eq(context, "thread_review")) return "workspace_id thread_id reviewed_at_ms";
     if (eq(context, "thread_close") or eq(context, "thread_sync")) return "workspace_id thread_id";
     if (eq(context, "thread_create")) return "workspace_id provider model effort access speed";
     if (eq(context, "new_chat_select")) return "workspace_id provider model effort access speed";
@@ -297,7 +300,7 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
         try fail(tx, job, "insufficient_scope", "This device may not change workspaces.");
         return true;
     }
-    if (eq(tag, "thread_rename") or eq(tag, "thread_pin") or eq(tag, "thread_close") or eq(tag, "thread_sync")) {
+    if (eq(tag, "thread_rename") or eq(tag, "thread_pin") or eq(tag, "thread_review") or eq(tag, "thread_close") or eq(tag, "thread_sync")) {
         job.thread_id = p.s(event, "thread_id");
         if (ws_id.len == 0 or job.thread_id.?.len == 0) {
             try fail(tx, job, "not_found", "Chat not found.");
@@ -305,6 +308,10 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
         }
         if (eq(tag, "thread_pin") and !capable(&tx.state, "chat.pin.v1")) {
             try fail(tx, job, "unsupported", "Update Verde on your computer to pin chats.");
+            return true;
+        }
+        if (eq(tag, "thread_review") and !capable(&tx.state, "chat.review.v1")) {
+            try fail(tx, job, "unsupported", "Update Verde on your computer to sync reviewed chats.");
             return true;
         }
         const label = if (eq(tag, "thread_rename")) cleanLabel(p.s(event, "title")) else null;
@@ -315,6 +322,7 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
         const i = try begin(tx, job);
         tx.state.manage.tasks[i].label = label;
         if (eq(tag, "thread_pin")) tx.state.manage.tasks[i].pinned = p.yes(p.get(event, "pinned"));
+        if (eq(tag, "thread_review")) tx.state.manage.tasks[i].reviewed_at_ms = p.num(p.get(event, "reviewed_at_ms"));
         try advance(tx, i);
         return true;
     }
@@ -583,6 +591,13 @@ fn advance(tx: *h.Transaction, i: usize) E!void {
                 t.rpc_id = try rpc.request(tx, "chat.thread.upsert", .{ .workspace_id = t.job.workspace_id.?, .thread = t.thread.?, .mutation = mutation }, .{ .intent_id = "@manage" });
             } else if (eq(t.job.kind, "thread_close")) {
                 t.rpc_id = try rpc.request(tx, "chat.thread.close", .{ .workspace_id = t.job.workspace_id.?, .local_thread_id = t.job.thread_id.?, .mutation = mutation }, .{ .intent_id = "@manage" });
+            } else if (eq(t.job.kind, "thread_review")) {
+                t.rpc_id = try rpc.request(tx, "chat.thread.review", .{
+                    .workspace_id = t.job.workspace_id.?,
+                    .local_thread_id = t.job.thread_id.?,
+                    .reviewed_at_ms = t.reviewed_at_ms,
+                    .mutation = .{ .client_id = tx.state.chat.client_id.?, .request_key = try requestKey(tx, t) },
+                }, .{ .intent_id = "@manage" });
             } else {
                 const thread = t.thread.?;
                 if (thread.provider_thread_id == null or (thread.profile_id != null and !eq(thread.profile_id.?, "local"))) return finish(tx, i, failure("unsupported", "Sync requires a saved provider thread on this host."));
@@ -601,6 +616,7 @@ fn advance(tx: *h.Transaction, i: usize) E!void {
 }
 fn firstStep(t: *const Task) Step {
     if (eq(t.job.kind, "thread_create")) return .thread_upsert;
+    if (eq(t.job.kind, "thread_review")) return .thread_mutate;
     if (std.mem.startsWith(u8, t.job.kind, "thread_")) return .thread_get;
     // Rename, identity, archive and reopen rewrite the full metadata read at a revision.
     if (t.archived != null or eq(t.job.kind, "workspace_rename") or eq(t.job.kind, "workspace_identity")) return .snapshot;

@@ -13,6 +13,7 @@ struct ChatReview: Codable, Equatable {
         let id: ChatListID
         let activity: Int64
         let state: AttentionChatState
+        var reviewedAt: Int64? = nil
     }
 
     static func read(_ data: Data) -> Self {
@@ -34,6 +35,11 @@ struct ChatReview: Codable, Equatable {
                 pending[id] = nil
             case .idle, .unread:
                 let completed = running.remove(id) != nil
+                if let serverReviewed = update.reviewedAt, serverReviewed >= update.activity {
+                    reviewed[id] = max(reviewed[id] ?? 0, serverReviewed)
+                    pending[id] = nil
+                    continue
+                }
                 // Never turn a cold catalog of historical idle chats into a review backlog.
                 guard completed || update.state == .unread else { continue }
                 if let last = reviewed[id], last >= update.activity { continue }

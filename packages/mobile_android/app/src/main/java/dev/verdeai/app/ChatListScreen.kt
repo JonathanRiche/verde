@@ -85,6 +85,7 @@ internal class ChatListActions(
     /** ⋯ > Companions: every companion, full size (null before the host has companions). */
     val onCompanions: (() -> Unit)? = null,
     val onPinChat: ((ListRow, Boolean) -> Unit)? = null,
+    val onReviewChat: ((ListRow, Long?) -> Unit)? = null,
 )
 
 /**
@@ -251,6 +252,7 @@ internal fun ChatListScreen(
                                 if (stamp != null) {
                                     reviews.reviewed(preview, stamp)
                                     undo = preview to stamp
+                                    if (preview.canReview) actions.onReviewChat?.invoke(preview, maxOf(stamp.at, now))
                                 }
                             }, modifier = Modifier.named("Mark reviewed: ${preview.title}").pointerHoverIcon(PointerIcon.Hand)
                                 .testTag("review-check-${preview.key}")) {
@@ -260,7 +262,11 @@ internal fun ChatListScreen(
                     }
                     item(key = "done-header") {
                         DoneHeader(doneOpen, { doneOpen = !doneOpen }, pending.size, { showReviews = true },
-                            undo?.let { (row, stamp) -> { reviews.undo(row, stamp); undo = null } })
+                            undo?.let { (row, stamp) -> {
+                                reviews.undo(row, stamp)
+                                if (row.canReview) actions.onReviewChat?.invoke(row, null)
+                                undo = null
+                            } })
                     }
                     if (doneOpen) items(sections.recent.filter { reviews.pending(it) == null }, key = { "done:${it.key}" }) { row ->
                         ListChatRow(row, now, !filter.scoped, showDevice, colorIndex[row.hostId] ?: 0,

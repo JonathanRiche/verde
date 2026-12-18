@@ -148,6 +148,7 @@ pub const Mutation = union(enum) {
     workspace_repository_binding_remove: WorkspaceRepositoryBindingRemoveRequest,
     thread_upsert: store_protocol.ThreadUpsertRequest,
     thread_close: store_protocol.ThreadCloseRequest,
+    thread_review: store_protocol.ThreadReviewRequest,
     thread_move: store_protocol.ThreadMoveRequest,
     thread_archive_set: store_protocol.ThreadArchiveSetRequest,
     chat_draft_set: store_protocol.ChatDraftSetRequest,
@@ -410,6 +411,7 @@ const WORKSPACE_REPOSITORY_BINDING_UPSERT_OPERATION: []const u8 = "workspace.rep
 const WORKSPACE_REPOSITORY_BINDING_REMOVE_OPERATION: []const u8 = "workspace.repository.binding.remove";
 const THREAD_UPSERT_OPERATION = store_protocol.METHOD_CHAT_THREAD_UPSERT;
 const THREAD_CLOSE_OPERATION = store_protocol.METHOD_CHAT_THREAD_CLOSE;
+const THREAD_REVIEW_OPERATION = store_protocol.METHOD_CHAT_THREAD_REVIEW;
 const THREAD_MOVE_OPERATION = store_protocol.METHOD_CHAT_THREAD_MOVE;
 const CHAT_DRAFT_SET_OPERATION = store_protocol.METHOD_CHAT_DRAFT_SET;
 const MESSAGE_APPEND_OPERATION = store_protocol.METHOD_CHAT_MESSAGE_APPEND;
@@ -853,6 +855,7 @@ pub const Store = struct {
             .thread_upsert => |request| self.applyThread(request) catch |err| return mapStoreError(err),
             .thread_archive_set => |request| applied = self.applyThreadArchiveSet(request) catch |err| return mapStoreError(err),
             .thread_close => |request| applied = self.applyThreadClose(request) catch |err| return mapStoreError(err),
+            .thread_review => |request| applied = self.applyThreadReview(request) catch |err| return mapStoreError(err),
             .thread_move => |request| self.applyThreadMove(request) catch |err| return mapStoreError(err),
             .chat_draft_set => |request| self.applyChatDraftSet(request) catch |err| return mapStoreError(err),
             .message_append => |request| self.applyMessageAppend(request, next_revision_sql) catch |err| return mapStoreError(err),
@@ -1487,6 +1490,10 @@ pub const Store = struct {
 
     pub fn closeThread(self: *Self, request: store_protocol.ThreadCloseRequest) StoreError!store_protocol.WriteResult {
         return self.applyMutation(.{ .thread_close = request });
+    }
+
+    pub fn reviewThread(self: *Self, request: store_protocol.ThreadReviewRequest) StoreError!store_protocol.WriteResult {
+        return self.applyMutation(.{ .thread_review = request });
     }
 
     pub fn reorderWorkspaces(self: *Self, request: store_protocol.WorkspaceReorderRequest) StoreError!store_protocol.WriteResult {
@@ -2259,6 +2266,11 @@ pub const Store = struct {
                 .local_thread_id = request.local_thread_id,
                 .close = true,
             }),
+            .thread_review => |request| self.fingerprintValue(.{
+                .workspace_id = request.workspace_id,
+                .local_thread_id = request.local_thread_id,
+                .reviewed_at_ms = request.reviewed_at_ms,
+            }),
             .thread_move => |request| self.fingerprintValue(.{
                 .workspace_id = request.workspace_id,
                 .local_thread_id = request.local_thread_id,
@@ -2678,16 +2690,17 @@ pub const Store = struct {
                 store_revision,
                 false,
                 null,
+                null,
             );
         } else {
             const lookup_stmt = try self.conn.prepare(
-                "select id, provider_thread_id, pinned, pinned_at_ms from threads where workspace_id = ?1 and local_thread_id = ?2",
+                "select id, provider_thread_id, pinned, pinned_at_ms, reviewed_at_ms from threads where workspace_id = ?1 and local_thread_id = ?2",
             );
             defer lookup_stmt.deinit();
             const update_stmt = try self.conn.prepare(
-                "update threads set sort_index = ?1, title = ?2, archived = ?3, committed = ?4, last_activity_at = ?5, provider_thread_id = ?6, model_ref = ?7, reasoning_effort = ?8, reasoning_variant = ?9, fast_mode = ?10, access_mode = ?11, provider = ?12, harness = ?13, tui_dock_id = ?14, draft = ?15, draft_image_path = ?16, draft_image_mime = ?17, draft_image_byte_size = ?18, draft_images_json = ?19, cwd = ?20, profile_id = ?21, runtime_id = ?22, repository_id = ?23, repository_cwd = ?24, pinned = ?25, pinned_at_ms = ?26 where id = ?27 and " ++
-                    "(sort_index, title, archived, committed, last_activity_at, provider_thread_id, model_ref, reasoning_effort, reasoning_variant, fast_mode, access_mode, provider, harness, tui_dock_id, draft, draft_image_path, draft_image_mime, draft_image_byte_size, draft_images_json, cwd, profile_id, runtime_id, repository_id, repository_cwd, pinned, pinned_at_ms) is not " ++
-                    "(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
+                "update threads set sort_index = ?1, title = ?2, archived = ?3, committed = ?4, last_activity_at = ?5, provider_thread_id = ?6, model_ref = ?7, reasoning_effort = ?8, reasoning_variant = ?9, fast_mode = ?10, access_mode = ?11, provider = ?12, harness = ?13, tui_dock_id = ?14, draft = ?15, draft_image_path = ?16, draft_image_mime = ?17, draft_image_byte_size = ?18, draft_images_json = ?19, cwd = ?20, profile_id = ?21, runtime_id = ?22, repository_id = ?23, repository_cwd = ?24, pinned = ?25, pinned_at_ms = ?26, reviewed_at_ms = ?27 where id = ?28 and " ++
+                    "(sort_index, title, archived, committed, last_activity_at, provider_thread_id, model_ref, reasoning_effort, reasoning_variant, fast_mode, access_mode, provider, harness, tui_dock_id, draft, draft_image_path, draft_image_mime, draft_image_byte_size, draft_images_json, cwd, profile_id, runtime_id, repository_id, repository_cwd, pinned, pinned_at_ms, reviewed_at_ms) is not " ++
+                    "(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
             );
             defer update_stmt.deinit();
             for (workspace.threads, 0..) |thread, thread_index| {
@@ -2772,6 +2785,7 @@ pub const Store = struct {
         var provider_thread_matches = false;
         var existing_pinned = false;
         var existing_pinned_at_ms: ?i64 = null;
+        var existing_reviewed_at_ms: ?i64 = null;
         if (thread.local_thread_id.len != 0) {
             try lookup_stmt.reset();
             try lookup_stmt.clearBindings();
@@ -2782,6 +2796,7 @@ pub const Store = struct {
                 provider_thread_matches = optionalBytesEqual(row.nullableText(1), thread.provider_thread_id);
                 existing_pinned = row.int(2) != 0;
                 existing_pinned_at_ms = row.nullableInt(3);
+                existing_reviewed_at_ms = row.nullableInt(4);
             }
             try lookup_stmt.reset();
         }
@@ -2817,6 +2832,7 @@ pub const Store = struct {
                 store_revision,
                 next_pinned,
                 if (next_pinned) thread.pinned_at_ms else null,
+                thread.reviewed_at_ms,
             );
             return;
         }
@@ -2842,6 +2858,10 @@ pub const Store = struct {
             thread.pinned_at_ms orelse existing_pinned_at_ms
         else
             existing_pinned_at_ms;
+        const next_reviewed_at_ms: ?i64 = if (thread.reviewed_at_ms) |incoming|
+            if (incoming > 0) @max(existing_reviewed_at_ms orelse 0, incoming) else existing_reviewed_at_ms
+        else
+            existing_reviewed_at_ms;
         try update_stmt.reset();
         try update_stmt.clearBindings();
         try update_stmt.bind(.{
@@ -2871,6 +2891,7 @@ pub const Store = struct {
             thread.repository_cwd,
             boolToInt(next_pinned),
             next_pinned_at_ms,
+            next_reviewed_at_ms,
             thread_row_id,
         });
         try update_stmt.stepToCompletion();
@@ -3265,7 +3286,8 @@ pub const Store = struct {
             \\    repository_id text,
             \\    repository_cwd text,
             \\    pinned integer not null default 0,
-            \\    pinned_at_ms integer
+            \\    pinned_at_ms integer,
+            \\    reviewed_at_ms integer
             \\);
             \\create temp table if not exists preserved_workspaces (
             \\    workspace_id text not null,
@@ -3368,7 +3390,7 @@ pub const Store = struct {
             \\       t.reasoning_variant, t.fast_mode, t.access_mode, t.provider, t.harness, t.tui_dock_id,
             \\       t.draft, t.draft_image_path, t.draft_image_mime, t.draft_image_byte_size,
             \\       t.draft_images_json, t.cwd, t.profile_id, t.runtime_id, t.repository_id, t.repository_cwd,
-            \\       t.pinned, t.pinned_at_ms
+            \\       t.pinned, t.pinned_at_ms, t.reviewed_at_ms
             \\from threads t join workspaces w on w.id = t.workspace_id
             \\where t.local_thread_id is not null and (
             \\    t.committed != 0
@@ -3598,7 +3620,7 @@ pub const Store = struct {
             \\                     last_activity_at, provider_thread_id, model_ref, reasoning_effort,
             \\                     reasoning_variant, fast_mode, access_mode, provider, harness, tui_dock_id,
             \\                     draft, draft_image_path, draft_image_mime, draft_image_byte_size, draft_images_json, cwd,
-            \\                     profile_id, runtime_id, repository_id, repository_cwd, pinned, pinned_at_ms)
+            \\                     profile_id, runtime_id, repository_id, repository_cwd, pinned, pinned_at_ms, reviewed_at_ms)
             \\select w.id,
             \\       (select coalesce(max(t2.sort_index) + 1, 0) from threads t2 where t2.workspace_id = w.id)
             \\           + (row_number() over (partition by p.workspace_key order by p.sort_index) - 1),
@@ -3606,7 +3628,7 @@ pub const Store = struct {
             \\       p.provider_thread_id, p.model_ref, p.reasoning_effort, p.reasoning_variant,
             \\       p.fast_mode, p.access_mode, p.provider, p.harness, p.tui_dock_id,
             \\       p.draft, p.draft_image_path, p.draft_image_mime, p.draft_image_byte_size, p.draft_images_json, p.cwd,
-            \\       p.profile_id, p.runtime_id, p.repository_id, p.repository_cwd, p.pinned, p.pinned_at_ms
+            \\       p.profile_id, p.runtime_id, p.repository_id, p.repository_cwd, p.pinned, p.pinned_at_ms, p.reviewed_at_ms
             \\from temp.preserved_chat_threads p
             \\join workspaces w on w.workspace_id = p.workspace_key
             \\where not exists (
@@ -4089,6 +4111,35 @@ pub const Store = struct {
         return true;
     }
 
+    fn applyThreadReview(self: *Self, request: store_protocol.ThreadReviewRequest) !bool {
+        const workspace_row = (try self.conn.row(
+            "select id from workspaces where workspace_id = ?1",
+            .{request.workspace_id},
+        )) orelse return error.ResourceNotFound;
+        defer workspace_row.deinit();
+        const workspace_row_id = workspace_row.int(0);
+        const thread_row = (try self.conn.row(
+            "select id, reviewed_at_ms from threads where workspace_id = ?1 and local_thread_id = ?2",
+            .{ workspace_row_id, request.local_thread_id },
+        )) orelse return error.ResourceNotFound;
+        defer thread_row.deinit();
+        const thread_row_id = thread_row.int(0);
+        const existing_reviewed = thread_row.nullableInt(1);
+        const next_reviewed: ?i64 = if (request.reviewed_at_ms) |ms| (if (ms > 0) ms else null) else null;
+        if (existing_reviewed == next_reviewed) return false;
+        try self.conn.exec(
+            "update threads set reviewed_at_ms = ?1 where id = ?2",
+            .{ next_reviewed, thread_row_id },
+        );
+        if (next_reviewed) |reviewed_ms| {
+            try self.conn.exec(
+                "delete from chat_completions where workspace_id = ?1 and local_thread_id = ?2 and completed_at_ms <= ?3",
+                .{ request.workspace_id, request.local_thread_id, reviewed_ms },
+            );
+        }
+        return true;
+    }
+
     /// Reassign an idle thread to another workspace. Messages follow the row
     /// id; text-keyed turn, completion, and task rows are rewritten; orchestration
     /// links are dropped because both link ends must share a workspace. The
@@ -4383,9 +4434,9 @@ pub const Store = struct {
         const fast_code = if (thread.fast_mode) |value| try fastModeCode(value) else null;
         const access_code = if (thread.access_mode) |value| try accessModeCode(value) else null;
 
-        const existing_thread: ?struct { id: i64, open: bool, preserve_legacy_route: bool, pinned: bool, pinned_at_ms: ?i64 } = blk: {
+        const existing_thread: ?struct { id: i64, open: bool, preserve_legacy_route: bool, pinned: bool, pinned_at_ms: ?i64, reviewed_at_ms: ?i64 } = blk: {
             const row = (try self.conn.row(
-                "select id, open, committed, profile_id, runtime_id, repository_id, repository_cwd, pinned, pinned_at_ms from threads where workspace_id = ?1 and local_thread_id = ?2",
+                "select id, open, committed, profile_id, runtime_id, repository_id, repository_cwd, pinned, pinned_at_ms, reviewed_at_ms from threads where workspace_id = ?1 and local_thread_id = ?2",
                 .{ workspace_id, thread.local_thread_id },
             )) orelse break :blk null;
             defer row.deinit();
@@ -4402,6 +4453,7 @@ pub const Store = struct {
                 ),
                 .pinned = row.int(7) != 0,
                 .pinned_at_ms = row.nullableInt(8),
+                .reviewed_at_ms = row.nullableInt(9),
             };
         };
         if (existing_thread) |found| {
@@ -4425,8 +4477,12 @@ pub const Store = struct {
                 thread.pinned_at_ms orelse found.pinned_at_ms
             else
                 found.pinned_at_ms;
+            const next_reviewed_at_ms: ?i64 = if (thread.reviewed_at_ms) |incoming|
+                if (incoming > 0) @max(found.reviewed_at_ms orelse 0, incoming) else found.reviewed_at_ms
+            else
+                found.reviewed_at_ms;
             try self.conn.exec(
-                "update threads set title = ?1, archived = ?2, committed = ?3, last_activity_at = ?4, provider_thread_id = ?5, model_ref = ?6, reasoning_effort = ?7, reasoning_variant = ?8, fast_mode = ?9, access_mode = ?10, provider = ?11, harness = ?12, tui_dock_id = ?13, draft = ?14, draft_image_path = ?15, draft_image_mime = ?16, draft_image_byte_size = ?17, draft_images_json = ?18, cwd = ?19, profile_id = ?20, runtime_id = ?21, repository_id = ?22, repository_cwd = ?23, pinned = ?24, pinned_at_ms = ?25 where id = ?26",
+                "update threads set title = ?1, archived = ?2, committed = ?3, last_activity_at = ?4, provider_thread_id = ?5, model_ref = ?6, reasoning_effort = ?7, reasoning_variant = ?8, fast_mode = ?9, access_mode = ?10, provider = ?11, harness = ?12, tui_dock_id = ?13, draft = ?14, draft_image_path = ?15, draft_image_mime = ?16, draft_image_byte_size = ?17, draft_images_json = ?18, cwd = ?19, profile_id = ?20, runtime_id = ?21, repository_id = ?22, repository_cwd = ?23, pinned = ?24, pinned_at_ms = ?25, reviewed_at_ms = ?26 where id = ?27",
                 .{
                     thread.title,
                     boolToInt(thread.archived),
@@ -4453,6 +4509,7 @@ pub const Store = struct {
                     repository_cwd,
                     boolToInt(next_pinned),
                     next_pinned_at_ms,
+                    next_reviewed_at_ms,
                     found.id,
                 },
             );
@@ -4492,6 +4549,7 @@ pub const Store = struct {
             null,
             next_pinned,
             if (next_pinned) thread.pinned_at_ms else null,
+            thread.reviewed_at_ms,
         );
     }
 
@@ -5594,6 +5652,7 @@ pub const Store = struct {
                 store_revision,
                 false,
                 null,
+                null,
             );
         } else {
             for (workspace.threads, 0..) |thread, thread_index| {
@@ -5628,6 +5687,7 @@ pub const Store = struct {
                     store_revision,
                     next_pinned,
                     if (next_pinned) thread.pinned_at_ms else null,
+                    thread.reviewed_at_ms,
                 );
             }
         }
@@ -5665,6 +5725,7 @@ pub const Store = struct {
         store_revision: ?i64,
         pinned: bool,
         pinned_at_ms: ?i64,
+        reviewed_at_ms: ?i64,
     ) !void {
         const provider_code = try providerCode(provider);
         const harness_code = try harnessCode(harness);
@@ -5676,8 +5737,8 @@ pub const Store = struct {
         defer if (draft_images_json) |value| self.allocator.free(value);
 
         try self.conn.exec(
-            "insert into threads (workspace_id, sort_index, title, archived, committed, local_thread_id, last_activity_at, provider_thread_id, model_ref, reasoning_effort, reasoning_variant, fast_mode, access_mode, provider, harness, tui_dock_id, draft, draft_image_path, draft_image_mime, draft_image_byte_size, draft_images_json, cwd, profile_id, runtime_id, repository_id, repository_cwd, pinned, pinned_at_ms) " ++
-                "values (?1, coalesce(?2, (select coalesce(max(sort_index) + 1, 0) from threads where workspace_id = ?1)), ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
+            "insert into threads (workspace_id, sort_index, title, archived, committed, local_thread_id, last_activity_at, provider_thread_id, model_ref, reasoning_effort, reasoning_variant, fast_mode, access_mode, provider, harness, tui_dock_id, draft, draft_image_path, draft_image_mime, draft_image_byte_size, draft_images_json, cwd, profile_id, runtime_id, repository_id, repository_cwd, pinned, pinned_at_ms, reviewed_at_ms) " ++
+                "values (?1, coalesce(?2, (select coalesce(max(sort_index) + 1, 0) from threads where workspace_id = ?1)), ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
             .{
                 workspace_row_id,
                 sort_index,
@@ -5707,6 +5768,7 @@ pub const Store = struct {
                 repository_cwd,
                 boolToInt(pinned),
                 pinned_at_ms,
+                reviewed_at_ms,
             },
         );
         const thread_row_id = self.conn.lastInsertedRowId();
@@ -5818,6 +5880,7 @@ fn mutationHeader(mutation: Mutation) store_protocol.MutationHeader {
         .workspace_repository_binding_remove => |request| request.mutation,
         .thread_upsert => |request| request.mutation,
         .thread_close => |request| request.mutation,
+        .thread_review => |request| request.mutation,
         .thread_move => |request| request.mutation,
         .thread_archive_set => |request| request.mutation,
         .chat_draft_set => |request| request.mutation,
@@ -5842,6 +5905,7 @@ fn mutationOperation(mutation: Mutation) []const u8 {
         .workspace_repository_binding_remove => WORKSPACE_REPOSITORY_BINDING_REMOVE_OPERATION,
         .thread_upsert => THREAD_UPSERT_OPERATION,
         .thread_close => THREAD_CLOSE_OPERATION,
+        .thread_review => THREAD_REVIEW_OPERATION,
         .thread_move => THREAD_MOVE_OPERATION,
         .thread_archive_set => store_protocol.METHOD_CHAT_THREAD_ARCHIVE_SET,
         .chat_draft_set => CHAT_DRAFT_SET_OPERATION,
@@ -5928,6 +5992,9 @@ fn validateMutation(mutation: Mutation) StoreError!void {
             if (request.workspace_id.len == 0 or request.local_thread_id.len == 0) return error.InvalidParams;
         },
         .thread_close => |request| {
+            if (request.workspace_id.len == 0 or request.local_thread_id.len == 0) return error.InvalidParams;
+        },
+        .thread_review => |request| {
             if (request.workspace_id.len == 0 or request.local_thread_id.len == 0) return error.InvalidParams;
         },
         .thread_move => |request| {

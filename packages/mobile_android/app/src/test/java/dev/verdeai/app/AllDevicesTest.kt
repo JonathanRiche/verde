@@ -428,6 +428,20 @@ class AllDevicesTest {
         compose.onNodeWithText("Submit").assertExists()
     }
 
+    @Test fun daemonReviewedAtClearsPendingReviewAndReappearsOnNewActivity() {
+        val base = ListRow("lightning", "Lightning", WS_VERDE, "t1", "Chat", "codex", "idle", ChatState.Unread, 100L, "verde", canReview = true)
+        val pending = reviewTransition(null, base)
+        assertEquals(ReviewStamp(100L, ReviewStamp.Phase.Pending), pending)
+
+        // Daemon ack from another client clears the pending review immediately.
+        val acked = reviewTransition(pending, base.copy(reviewedAtMs = 100L))
+        assertEquals(ReviewStamp(100L, ReviewStamp.Phase.Reviewed), acked)
+
+        // New activity after the ack brings it back to Pending.
+        val newer = reviewTransition(acked, base.copy(lastActivityMs = 200L, reviewedAtMs = 100L))
+        assertEquals(ReviewStamp(200L, ReviewStamp.Phase.Pending), newer)
+    }
+
     private fun pressBack() {
         compose.runOnUiThread { back.onBackPressed() }
         compose.waitForIdle()

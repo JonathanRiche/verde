@@ -576,6 +576,50 @@ pub const Storage = struct {
         self.noteProjectionObservedRevision(result.store_revision);
     }
 
+    /// Acknowledges a finished thread as reviewed in the daemon so mobile and
+    /// desktop share the same "to review" state.
+    pub fn reviewThread(self: *const Storage, workspace_id: []const u8, local_thread_id: []const u8, reviewed_at_ms: ?i64) !void {
+        try self.ensureGranularMutationAllowed();
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var client_id = try self.ensureStoreClientId();
+        defer self.allocator.free(client_id);
+
+        const Payload = struct { workspace_id: []const u8, local_thread_id: []const u8, reviewed_at_ms: ?i64 };
+        const payload: Payload = .{ .workspace_id = workspace_id, .local_thread_id = local_thread_id, .reviewed_at_ms = reviewed_at_ms };
+        const call = struct {
+            fn run(storage: *const Storage, allocator: std.mem.Allocator, id: []const u8, value: Payload) !headless.store.WriteResult {
+                const request: headless.store.ThreadReviewRequest = .{
+                    .mutation = .{
+                        .request_key = try storage.nextRequestKey(allocator, headless.store.METHOD_CHAT_THREAD_REVIEW),
+                        .expected_store_revision = null,
+                        .client_id = id,
+                    },
+                    .workspace_id = value.workspace_id,
+                    .local_thread_id = value.local_thread_id,
+                    .reviewed_at_ms = value.reviewed_at_ms,
+                };
+                return storage.callStoreMutationAllowConflict(headless.store.METHOD_CHAT_THREAD_REVIEW, request);
+            }
+        }.run;
+
+        self.beginSelfProjectionWrite();
+        defer self.endSelfProjectionWrite();
+        const result = call(self, a, client_id, payload) catch |err| switch (err) {
+            error.UnknownClientId => retry: {
+                self.clearCachedClientId();
+                const retry_id = try self.ensureStoreClientId();
+                self.allocator.free(client_id);
+                client_id = retry_id;
+                break :retry try call(self, a, client_id, payload);
+            },
+            else => return err,
+        };
+        self.noteStoreRevision(result.store_revision);
+        self.noteProjectionObservedRevision(result.store_revision);
+    }
+
     pub const MoveThreadError = error{
         /// The daemon predates `chat.thread.move`; it needs a restart.
         MoveUnsupported,
