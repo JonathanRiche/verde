@@ -789,12 +789,35 @@ pub fn renderInline(state: *runtime.AppState, bounds: palette.Rect) f32 {
     return h;
 }
 
+pub fn isSyntheticQuestionPromptBody(role: anytype, body_raw: []const u8) bool {
+    if (role != .user and role != .system) return false;
+    const body = std.mem.trim(u8, body_raw, " \r\n\t");
+    return std.mem.eql(u8, body, "[Verde] A crew question is ready for your review.") or
+        std.mem.eql(u8, body, "[Verde] The user asked you to decide.");
+}
+
+/// Synthetic companion wake prompts for crew question review/delegation are
+/// internal control messages and must never render as human user bubbles.
+pub fn isSyntheticQuestionPrompt(msg: anytype) bool {
+    if (msg.message_id) |mid| {
+        if (std.mem.endsWith(u8, mid, ":user") and
+            (std.mem.startsWith(u8, mid, "turn:child-event:question:review:") or
+                std.mem.startsWith(u8, mid, "turn:child-event:question:delegate:")))
+        {
+            return true;
+        }
+    }
+    return isSyntheticQuestionPromptBody(msg.role, msg.body);
+}
+
 fn isQuestionToolMessage(msg: anytype) bool {
     if (msg.role != .system) return false;
     return std.mem.indexOf(u8, msg.author, "ask_user") != null or
         std.mem.indexOf(u8, msg.author, "record_decision") != null or
+        std.mem.indexOf(u8, msg.author, "answer_question") != null or
         std.mem.indexOf(u8, msg.body, "ask_user") != null or
-        std.mem.indexOf(u8, msg.body, "record_decision") != null;
+        std.mem.indexOf(u8, msg.body, "record_decision") != null or
+        std.mem.indexOf(u8, msg.body, "answer_question") != null;
 }
 
 fn turnPrefixOf(message_id: []const u8, buf: []u8) ?[]const u8 {
@@ -802,6 +825,19 @@ fn turnPrefixOf(message_id: []const u8, buf: []u8) ?[]const u8 {
     const stem = message_id[0 .. message_id.len - "user".len];
     if (std.mem.startsWith(u8, message_id, "turn:")) return stem;
     return std.fmt.bufPrint(buf, "turn:{s}", .{stem}) catch null;
+}
+
+fn anchorByTurnPrefix(prefix: []const u8, messages: anytype) ?usize {
+    var last_tool: ?usize = null;
+    var last_any: ?usize = null;
+    for (messages, 0..) |msg, index| {
+        if (isSyntheticQuestionPrompt(msg)) continue;
+        const mid = msg.message_id orelse continue;
+        if (!std.mem.startsWith(u8, mid, prefix)) continue;
+        last_any = index;
+        if (isQuestionToolMessage(msg)) last_tool = index;
+    }
+    return last_tool orelse last_any;
 }
 
 /// Transcript message index where a resolved question settles into scroll
@@ -812,43 +848,47 @@ pub fn answeredAnchorIndex(card: questions.Card, messages: anytype) ?usize {
     if (card.context_message_id) |id| {
         if (id.len > 0) {
             for (messages, 0..) |msg, index| {
+                if (isSyntheticQuestionPrompt(msg)) continue;
                 const mid = msg.message_id orelse continue;
                 if (std.mem.eql(u8, mid, id)) return index;
             }
             var prefix_buf: [256]u8 = undefined;
             if (turnPrefixOf(id, &prefix_buf)) |prefix| {
-                var last_tool: ?usize = null;
-                var last_any: ?usize = null;
-                for (messages, 0..) |msg, index| {
-                    const mid = msg.message_id orelse continue;
-                    if (!std.mem.startsWith(u8, mid, prefix)) continue;
-                    last_any = index;
-                    if (isQuestionToolMessage(msg)) last_tool = index;
-                }
-                return last_tool orelse last_any;
+                return anchorByTurnPrefix(prefix, messages);
             }
             return null;
         }
     }
-    if (card.turn_id.len == 0) return null;
-    var prefix_buf: [256]u8 = undefined;
-    var user_buf: [256]u8 = undefined;
-    var turn_user_buf: [256]u8 = undefined;
-    const prefix = std.fmt.bufPrint(&prefix_buf, "turn:{s}:", .{card.turn_id}) catch return null;
-    const user_id = std.fmt.bufPrint(&user_buf, "{s}:user", .{card.turn_id}) catch return null;
-    const turn_user_id = std.fmt.bufPrint(&turn_user_buf, "turn:{s}:user", .{card.turn_id}) catch return null;
-    var last_tool: ?usize = null;
-    var first_user: ?usize = null;
-    for (messages, 0..) |msg, index| {
-        const mid = msg.message_id orelse continue;
-        if (std.mem.startsWith(u8, mid, prefix) and isQuestionToolMessage(msg)) {
-            last_tool = index;
+    if (card.turn_id.len > 0) {
+        var prefix_buf: [256]u8 = undefined;
+        var user_buf: [256]u8 = undefined;
+        var turn_user_buf: [256]u8 = undefined;
+        const prefix = std.fmt.bufPrint(&prefix_buf, "turn:{s}:", .{card.turn_id}) catch null;
+        const user_id = std.fmt.bufPrint(&user_buf, "{s}:user", .{card.turn_id}) catch null;
+        const turn_user_id = std.fmt.bufPrint(&turn_user_buf, "turn:{s}:user", .{card.turn_id}) catch null;
+        var last_tool: ?usize = null;
+        var first_user: ?usize = null;
+        for (messages, 0..) |msg, index| {
+            if (isSyntheticQuestionPrompt(msg)) continue;
+            const mid = msg.message_id orelse continue;
+            if (prefix) |p| if (std.mem.startsWith(u8, mid, p) and isQuestionToolMessage(msg)) {
+                last_tool = index;
+            };
+            if (first_user == null and msg.role == .user) {
+                const match_user = if (user_id) |u| std.mem.eql(u8, mid, u) else false;
+                const match_turn_user = if (turn_user_id) |u| std.mem.eql(u8, mid, u) else false;
+                if (match_user or match_turn_user) first_user = index;
+            }
         }
-        if (first_user == null and msg.role == .user and (std.mem.eql(u8, mid, user_id) or std.mem.eql(u8, mid, turn_user_id))) {
-            first_user = index;
+        if (last_tool orelse first_user) |found| return found;
+    }
+    if (card.companion_thread_id != null and card.id.len > 0) {
+        var review_buf: [256]u8 = undefined;
+        if (std.fmt.bufPrint(&review_buf, "turn:child-event:question:review:{s}:", .{card.id}) catch null) |prefix| {
+            if (anchorByTurnPrefix(prefix, messages)) |found| return found;
         }
     }
-    return last_tool orelse first_user;
+    return null;
 }
 
 /// Compact chosen answer text for the inline transcript row.
@@ -1865,4 +1905,42 @@ test "answered questions settle into transcript history and never stay pinned ab
     // Formatting matches "✓ <title> · Answered: <choice>".
     try testing.expectEqualStrings("✓ Confirm target Mac Mini · Answered: yes it is", answeredLineText(&state, resolved_blocked));
     try testing.expectEqualStrings("✓ Pick a color · Answered: Blue", answeredLineText(&state, resolved_ask));
+
+    // Escalated crew question review turn: synthetic prompt row is hidden (both legacy .user and .system),
+    // and the answered card anchors to MCP Tool answer_question with or without context_message_id.
+    const review_turn = "turn:child-event:question:review:dec_crew_1";
+    const review_fixtures = [_]struct { role: @import("../state/provider_models.zig").ChatRole, author: []const u8, body: []const u8, mid: []const u8 }{
+        .{ .role = .user, .author = "You", .body = "[Verde] A crew question is ready for your review.", .mid = review_turn ++ ":user" },
+        .{ .role = .system, .author = "Think", .body = "Escalating to user", .mid = review_turn ++ ":msg:1" },
+        .{ .role = .system, .author = "Ran command", .body = "Tool:\nMCP Tool answer_question\n", .mid = review_turn ++ ":msg:2" },
+    };
+    const base_idx = thread.messages.items.len;
+    for (review_fixtures) |f| {
+        try thread.messages.append(allocator, .{
+            .role = f.role,
+            .author = try allocator.dupeSentinel(u8, f.author, 0),
+            .body = try allocator.dupeSentinel(u8, f.body, 0),
+            .message_id = try allocator.dupe(u8, f.mid),
+        });
+    }
+    try testing.expect(isSyntheticQuestionPrompt(thread.messages.items[base_idx]));
+    try testing.expect(isSyntheticQuestionPromptBody(.system, "[Verde] A crew question is ready for your review."));
+    try testing.expect(isSyntheticQuestionPromptBody(.user, "[Verde] The user asked you to decide."));
+    try testing.expect(!isSyntheticQuestionPrompt(thread.messages.items[2]));
+    const escalated_with_ctx = questions.Card{
+        .id = "dec_crew_1",
+        .thread_id = thread.local_thread_id,
+        .companion_thread_id = thread.local_thread_id,
+        .workspace_id = "ws",
+        .turn_id = "child-turn-99",
+        .title = "Pick App Store name",
+        .status = .resolved,
+        .context_message_id = review_turn ++ ":user",
+        .questions = &.{.{ .id = "name", .question = "Which name?", .kind = .single }},
+        .answers = &.{.{ .id = "name", .other = "Sigil Remote" }},
+    };
+    try testing.expectEqual(@as(?usize, base_idx + 2), answeredAnchorIndex(escalated_with_ctx, thread.messages.items));
+    var escalated_legacy = escalated_with_ctx;
+    escalated_legacy.context_message_id = null;
+    try testing.expectEqual(@as(?usize, base_idx + 2), answeredAnchorIndex(escalated_legacy, thread.messages.items));
 }

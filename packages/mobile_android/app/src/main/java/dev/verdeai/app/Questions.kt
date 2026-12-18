@@ -230,7 +230,7 @@ internal class QuestionInbox(private val scope: CoroutineScope) {
 
 private fun isQuestionTool(row: ChatRow): Boolean {
     val title = row.tool?.title ?: return false
-    return title.contains("ask_user") || title.contains("record_decision")
+    return title.contains("ask_user") || title.contains("record_decision") || title.contains("answer_question")
 }
 
 private fun turnPrefixOf(messageId: String): String? = when {
@@ -244,23 +244,31 @@ internal fun questionAnchor(card: ChatQuestionCard, rows: List<ChatRow>): String
     card.context_message_id?.takeIf { it.isNotBlank() }?.let { id ->
         val source = replySourceRow(id, rows)
         if (source != null) return source.id
-        // Blocked child notifications are hidden from the transcript, but the companion's same
-        // turn still renders its tool calls (e.g. record_decision) and assistant text.
+        // Blocked child notifications and synthetic review wakes are hidden from the transcript,
+        // but the companion's same turn still renders its tool calls (record_decision / answer_question).
         turnPrefixOf(id)?.let { prefix ->
             val sameTurn = rows.filter { (it.message_id ?: it.id).startsWith(prefix) }
             if (sameTurn.isNotEmpty()) return (sameTurn.lastOrNull(::isQuestionTool) ?: sameTurn.last()).id
         }
         if (card.status == "resolved") return null
     }
-    if (card.turn_id.isBlank()) return null
-    val prefix = "turn:${card.turn_id}:"
-    val turn = rows.filter { row ->
-        val id = row.message_id ?: row.id
-        id.startsWith(prefix) || id == "${card.turn_id}:user"
+    if (card.turn_id.isNotBlank()) {
+        val prefix = "turn:${card.turn_id}:"
+        val turn = rows.filter { row ->
+            val id = row.message_id ?: row.id
+            id.startsWith(prefix) || id == "${card.turn_id}:user"
+        }
+        val found = (turn.lastOrNull(::isQuestionTool)
+            ?: turn.firstOrNull { it.role == "user" }
+            ?: turn.firstOrNull()?.takeIf { card.status == "open" })?.id
+        if (found != null) return found
     }
-    return (turn.lastOrNull(::isQuestionTool)
-        ?: turn.firstOrNull { it.role == "user" }
-        ?: turn.firstOrNull()?.takeIf { card.status == "open" })?.id
+    if (!card.companion_thread_id.isNullOrBlank() && card.id.isNotBlank()) {
+        val reviewPrefix = "turn:child-event:question:review:${card.id}:"
+        val reviewTurn = rows.filter { (it.message_id ?: it.id).startsWith(reviewPrefix) }
+        if (reviewTurn.isNotEmpty()) return (reviewTurn.lastOrNull(::isQuestionTool) ?: reviewTurn.last()).id
+    }
+    return null
 }
 
 /**

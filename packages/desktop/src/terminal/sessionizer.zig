@@ -13862,11 +13862,14 @@ fn stageAcceptedChatTurn(daemon: *Daemon, turn: *ChatTurn) !AcceptanceOwnership 
         break :blk if (title.len == 0) "Agent" else try std.fmt.allocPrint(arena, "Agent \u{00B7} {s}", .{title});
     } else "You";
     const is_companion_acceptance = std.mem.eql(u8, workspace_id, companions.HOME_WORKSPACE_ID);
+    const is_synthetic_question_turn = isSyntheticQuestionReviewTurn(turn_id);
+    const acceptance_role: []const u8 = if (is_synthetic_question_turn) "system" else "user";
+    const acceptance_author: []const u8 = if (is_synthetic_question_turn) "System" else user_author;
     const user_message: store_protocol.Message = turn.acceptance_message_override orelse .{
         .message_id = user_message_id,
-        .role = "user",
-        .author = user_author,
-        .body = if (is_companion_acceptance) try compactCompanionStoredBody(arena, "user", user_author, prompt) else prompt,
+        .role = acceptance_role,
+        .author = acceptance_author,
+        .body = if (is_companion_acceptance) try compactCompanionStoredBody(arena, acceptance_role, acceptance_author, prompt) else prompt,
         .image = if (staged_images.len != 0) staged_images[0] else null,
         .images = staged_images,
         .created_at_ms = started_at_ms,
@@ -14106,12 +14109,15 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
     // still lands the acceptance-keyed user message in the same transaction.
     const raw_messages: []const store_protocol.Message = blk: {
         const uid = user_message_id orelse break :blk applied;
+        const is_synthetic_question_turn = isSyntheticQuestionReviewTurn(turn_id);
+        const prompt_role: []const u8 = if (is_synthetic_question_turn) "system" else "user";
+        const prompt_author: []const u8 = if (is_synthetic_question_turn) "System" else "You";
         var all = try arena.alloc(store_protocol.Message, applied.len + 1);
         all[0] = .{
             .message_id = uid,
-            .role = "user",
-            .author = "You",
-            .body = if (is_companion_thread) try compactCompanionStoredBody(arena, "user", "You", prompt) else prompt,
+            .role = prompt_role,
+            .author = prompt_author,
+            .body = if (is_companion_thread) try compactCompanionStoredBody(arena, prompt_role, prompt_author, prompt) else prompt,
             .created_at_ms = started_at_ms,
             .updated_at_ms = started_at_ms,
         };
@@ -21289,6 +21295,13 @@ fn questionResponse(daemon: *Daemon, id: std.json.Value, method: []const u8, par
         try deliverQuestionPromptToCompanion(daemon, arena, svc, entry);
     }
     return okValueResponseOmitNull(allocator, id, card);
+}
+
+/// Synthetic companion wake turns created for crew question review or
+/// delegation must never be stored as human user messages.
+fn isSyntheticQuestionReviewTurn(turn_id: []const u8) bool {
+    return std.mem.startsWith(u8, turn_id, "child-event:question:review:") or
+        std.mem.startsWith(u8, turn_id, "child-event:question:delegate:");
 }
 
 fn deliverQuestionPromptToCompanion(
@@ -38824,6 +38837,23 @@ test "chat questions: persistence, turn scope, validated answer, companion owner
     try std.testing.expectEqualStrings(owner.name, escalated.get("companion_name").?.string);
     try std.testing.expectEqualStrings(owner.thread_id, escalated.get("thread_id").?.string);
     try std.testing.expectEqualStrings(companions.HOME_WORKSPACE_ID, escalated.get("workspace_id").?.string);
+    // finishDelivery records the review turn's deterministic anchor even before
+    // chat_turns has inserted the turn row, so escalated answers anchor inline.
+    try std.testing.expectEqualStrings("turn:notification:user", escalated.get("context_message_id").?.string);
+    try std.testing.expect(isSyntheticQuestionReviewTurn("child-event:question:review:dec_123"));
+    try std.testing.expect(isSyntheticQuestionReviewTurn("child-event:question:delegate:dec_123"));
+    try std.testing.expect(!isSyntheticQuestionReviewTurn("cli-turn-123"));
+    // Legacy rows whose source_message_id was NULL still project context_message_id
+    // from their review turn in chat_turns.
+    try reopened.conn.exec("update companion_decisions set source_message_id=null where id=?", .{other});
+    const review_turn_id = try std.fmt.allocPrint(arena, "child-event:question:review:{s}", .{other});
+    const review_msg_id = try std.fmt.allocPrint(arena, "turn:{s}:user", .{review_turn_id});
+    try reopened.conn.exec(
+        "insert into chat_turns(turn_id,workspace_id,local_thread_id,status,started_at_ms,provider,user_message_id) values(?,?,?,'completed',35,'codex',?)",
+        .{ review_turn_id, companions.HOME_WORKSPACE_ID, owner.thread_id, review_msg_id },
+    );
+    const listed_owner = try H.result(try testPrRpc(&daemon, arena, "chat.question.list", .{ .thread_id = owner.thread_id }));
+    try std.testing.expectEqualStrings(review_msg_id, listed_owner.get("items").?.array.items[0].object.get("context_message_id").?.string);
     try std.testing.expectEqual(3, escalated.get("actions").?.array.items.len);
     try std.testing.expectEqual(1, try H.count(try testPrRpc(&daemon, arena, "chat.question.list", .{})));
     try std.testing.expectEqual(1, try H.count(try testPrRpc(&daemon, arena, "chat.question.list", .{ .thread_id = owner.thread_id })));

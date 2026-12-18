@@ -112,6 +112,37 @@ class QuestionLogicTest {
         val offPageResolved = sample.copy(id = "dec-recent", status = "resolved", context_message_id = "off-page-source")
         assertEquals(listOf("r:new", "r:reply"), keys(latest, history + offPageResolved))
         assertEquals(listOf("r:new", "r:reply", "card"), keys(latest, history + offPageResolved + sample))
+
+        // Synthetic crew question review/delegate prompts never render as user bubbles (legacy user or new system),
+        // and the escalated answered card anchors inline after the review turn's answer_question tool call.
+        val reviewTurn = "turn:child-event:question:review:dec-crew-1"
+        val synthLegacy = ChatRow("synth-1", "user", author = "You",
+            body = "[Verde] A crew question is ready for your review.", message_id = "$reviewTurn:user")
+        val synthSystem = ChatRow("synth-2", "system", author = "System",
+            body = "[Verde] The user asked you to decide.", message_id = "turn:child-event:question:delegate:dec-crew-1:user")
+        val reviewThink = ChatRow("r-think", "system", author = "Think", body = "Reviewing", message_id = "$reviewTurn:msg:1")
+        val reviewAnswer = ChatRow("r-ans", "system", author = "Ran command", body = "", message_id = "$reviewTurn:msg:2",
+            tool = ChatTool("3", "tool", "done", title = "MCP Tool answer_question"))
+        val view = ChatThreadView(
+            thread = ThreadSummary("ws", "owner", "Moss", "codex", null, "", true, false, null, "idle", "Today"),
+            rows = listOf(synthLegacy, reviewThink, reviewAnswer, synthSystem, prompt.row, reply.row),
+            page = ChatPage(false, null, false),
+            turn = null,
+            approval = null,
+            usage = null,
+            stale = false,
+            error = null,
+        )
+        val rendered = transcriptItems(view)
+        assertTrue(rendered.none { it is TranscriptItem.Message && it.row.id in setOf("synth-1", "synth-2") })
+        assertTrue(rendered.none { it is TranscriptItem.Notice && it.row.id == "synth-2" })
+        val escalatedWithCtx = sample.copy(
+            id = "dec-crew-1", status = "resolved", turn_id = "child-turn-99",
+            companion_thread_id = "owner", context_message_id = "$reviewTurn:user",
+        )
+        val escalatedLegacy = escalatedWithCtx.copy(context_message_id = null)
+        assertEquals(listOf("r:r-think", "r:r-ans", "dec-crew-1", "r:new", "r:reply"), keys(rendered, listOf(escalatedWithCtx)))
+        assertEquals(listOf("r:r-think", "r:r-ans", "dec-crew-1", "r:new", "r:reply"), keys(rendered, listOf(escalatedLegacy)))
     }
 
     @Test fun textValidatesUtf8LimitAndWhitespace() {

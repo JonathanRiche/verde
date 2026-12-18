@@ -128,6 +128,20 @@ internal fun TranscriptItem.showsRow(id: String): Boolean = when (this) {
 
 internal const val DIFF_MARKER = "VERDE_DIFF_V2\n"
 private const val HIDDEN_AUTHOR = "__verde_codex_background_snapshot"
+private val SYNTHETIC_QUESTION_PROMPTS = setOf(
+    "[Verde] A crew question is ready for your review.",
+    "[Verde] The user asked you to decide.",
+)
+
+/** Synthetic companion wake prompts for crew question review/delegation never render as user bubbles. */
+internal fun isSyntheticQuestionPrompt(row: ChatRow): Boolean {
+    val mid = row.message_id ?: row.id
+    if (mid.endsWith(":user") &&
+        (mid.startsWith("turn:child-event:question:review:") || mid.startsWith("turn:child-event:question:delegate:"))) {
+        return true
+    }
+    return (row.role == "user" || row.role == "system") && row.body.trim() in SYNTHETIC_QUESTION_PROMPTS
+}
 
 private fun shellLike(body: String): Boolean {
     val t = body.trimStart()
@@ -254,6 +268,10 @@ internal fun transcriptItems(view: ChatThreadView): List<TranscriptItem> {
     }
     view.rows.forEachIndexed { index, row ->
         if (row.author == HIDDEN_AUTHOR) return@forEachIndexed
+        if (isSyntheticQuestionPrompt(row)) {
+            flush()
+            return@forEachIndexed
+        }
         if (isBackgroundRow(row)) {
             flush()
             tasks.add(row)

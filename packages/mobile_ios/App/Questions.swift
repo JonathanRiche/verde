@@ -98,7 +98,7 @@ struct UserQuestionCard: Decodable, Identifiable, Equatable {
 
 private func isQuestionTool(_ row: ChatRow) -> Bool {
     guard let title = row.tool?.title else { return false }
-    return title.contains("ask_user") || title.contains("record_decision")
+    return title.contains("ask_user") || title.contains("record_decision") || title.contains("answer_question")
 }
 
 private func turnPrefixOf(_ messageID: String) -> String? {
@@ -153,10 +153,23 @@ func resolvedQuestionsByItem(_ cards: [UserQuestionCard], items: [TranscriptItem
                 anchor = nil
             }
         } else {
-            guard !card.turn_id.isEmpty else { continue }
-            let turn = "turn:" + card.turn_id + ":"
-            anchor = asks.last { $0.message.hasPrefix(turn) }?.item
-                ?? prompts[turn + "user"] ?? prompts[card.turn_id + ":user"]
+            let byTurn: String?
+            if !card.turn_id.isEmpty {
+                let turn = "turn:" + card.turn_id + ":"
+                byTurn = asks.last { $0.message.hasPrefix(turn) }?.item
+                    ?? prompts[turn + "user"] ?? prompts[card.turn_id + ":user"]
+            } else {
+                byTurn = nil
+            }
+            if let byTurn {
+                anchor = byTurn
+            } else if let companionThread = card.companion_thread_id, !companionThread.isEmpty, !card.id.isEmpty {
+                let reviewPrefix = "turn:child-event:question:review:\(card.id):"
+                let reviewTurn = rendered.filter { $0.message.hasPrefix(reviewPrefix) }
+                anchor = reviewTurn.last { $0.isTool }?.item ?? reviewTurn.last?.item
+            } else {
+                anchor = nil
+            }
         }
         if let anchor { result[anchor, default: []].append(card) }
     }

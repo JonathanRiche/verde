@@ -54,7 +54,9 @@ pub const Entry = struct {
 // link hides an open form.
 const select =
     \\select d.id,d.thread_id,d.workspace_id,d.turn_id,d.title,d.status,d.question,d.resolution_answer,d.companion_id,
-    \\ d.topic_key,d.waiting_on,d.relevance,d.source_message_id,coalesce(d.snoozed_until_ms,0),c.name,c.thread_id,
+    \\ d.topic_key,d.waiting_on,d.relevance,
+    \\ coalesce(nullif(d.source_message_id,''),(select ct.user_message_id from chat_turns ct where ct.turn_id='child-event:question:review:' || d.id)),
+    \\ coalesce(d.snoozed_until_ms,0),c.name,c.thread_id,
     \\ case when d.continuation_state='pending' then coalesce(d.continuation_next_retry_at_ms,0) end,
     \\ t.status
     \\from companion_decisions d join chat_turns t on t.turn_id=d.turn_id and t.local_thread_id=d.thread_id and t.workspace_id=d.workspace_id
@@ -297,9 +299,9 @@ pub fn finishDelivery(conn: zqlite.Conn, entry: Entry, turn_id: ?String, now: i6
     if (turn_id) |turn| {
         try conn.exec(
             \\update companion_decisions set continuation_state='dispatched',continuation_next_retry_at_ms=null,
-            \\source_message_id=coalesce((select user_message_id from chat_turns where turn_id=?),source_message_id)
+            \\source_message_id=coalesce(nullif(source_message_id,''),(select user_message_id from chat_turns where turn_id=?),'turn:' || ? || ':user')
             \\where id=? and topic_key=? and continuation_state='pending'
-        , .{ turn, entry.card.id, @tagName(entry.route) });
+        , .{ turn, turn, entry.card.id, @tagName(entry.route) });
     } else {
         try conn.exec("update companion_decisions set continuation_next_retry_at_ms=? where id=? and topic_key=? and continuation_state='pending'", .{ now + 5_000, entry.card.id, @tagName(entry.route) });
     }
@@ -355,7 +357,8 @@ pub fn answer(conn: zqlite.Conn, arena: Allocator, params: Value, caller: ?Strin
         const ask = try text(params, "ask", decisions.MAX_QUESTION_BYTES) orelse card.ask.?;
         const why = try text(params, "why", decisions.MAX_QUESTION_BYTES) orelse card.why.?;
         try conn.exec(
-            \\update companion_decisions set topic_key='escalated',title=?,waiting_on=?,relevance=?,updated_at_ms=?,continuation_state='none'
+            \\update companion_decisions set topic_key='escalated',title=?,waiting_on=?,relevance=?,updated_at_ms=?,continuation_state='none',
+            \\source_message_id=coalesce(nullif(source_message_id,''),(select user_message_id from chat_turns where turn_id='child-event:question:review:' || id),'turn:child-event:question:review:' || id || ':user')
             \\where id=? and status='open' and companion_id=?
         , .{ title, ask, why, now, card.id, caller.? });
         if (conn.changes() != 1) return error.InvalidState;

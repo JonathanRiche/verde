@@ -433,6 +433,10 @@ func transcriptItems(_ view: ChatThreadView) -> [TranscriptItem] {
     let lastUsage = view.usage == nil ? -1 : (rows.lastIndex { $0.role == "system" && $0.author == "Usage" } ?? -1)
     for (index, row) in rows.enumerated() {
         if row.author == hiddenAuthor { continue }
+        if isSyntheticQuestionPrompt(row) {
+            flush()
+            continue
+        }
         if isBackgroundRow(row) {
             // Tool runs end here; finished tasks gather into one list, a running one stands alone.
             flushTools()
@@ -519,6 +523,23 @@ func streamTail(_ row: ChatRow, max: Int = 16_000) -> String {
     let tail = scalars[start...]
     if let newline = tail.firstIndex(of: "\n") { return String(scalars[scalars.index(after: newline)...]) }
     return String(tail)
+}
+
+private let syntheticQuestionPrompts: Set<String> = [
+    "[Verde] A crew question is ready for your review.",
+    "[Verde] The user asked you to decide.",
+]
+
+/// Synthetic companion wake prompts for crew question review/delegation are internal control
+/// messages and must never appear as human user bubbles.
+func isSyntheticQuestionPrompt(_ row: ChatRow) -> Bool {
+    let mid = row.message_id ?? row.id
+    if mid.hasSuffix(":user") &&
+        (mid.hasPrefix("turn:child-event:question:review:") || mid.hasPrefix("turn:child-event:question:delegate:")) {
+        return true
+    }
+    guard row.role == "user" || row.role == "system" else { return false }
+    return syntheticQuestionPrompts.contains(row.body.trimmingCharacters(in: .whitespacesAndNewlines))
 }
 
 /// R6: a steer, fenced (from an agent) or stored under a `turn:<t>:steer:<id>` message id.

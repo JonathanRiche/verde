@@ -4166,6 +4166,7 @@ fn transcriptMarkdownMessageSnapshot(state: *app_state.AppState, message_index: 
         const m = thread.messages.items[message_index];
         if (m.role == .system and shouldHideCursorLifecycleSystemEvent(thread, m.author, m.body)) return null;
         if (m.role == .assistant and quiet_markers.isSuppressedQuietAssistant(m.body, false)) return null;
+        if (needs_you_view.isSyntheticQuestionPrompt(m)) return null;
         const kind = transcriptSelectableBodyKind(m.role, m.author, m.body, false, false) orelse return null;
         const body_trim = std.mem.trim(u8, transcriptDisplayBodyIn(state, m.role, m.body), "\n\r\t ");
         const body_rect = transcriptSelectableBodyRect(column, 0.0, 100000.0, m.role, m.author, m.body) orelse return null;
@@ -4181,6 +4182,7 @@ fn transcriptMarkdownMessageSnapshot(state: *app_state.AppState, message_index: 
         const ev = send_state.pending_events.items[pi];
         if (ev.role == .system and shouldSkipPendingTranscriptEvent(thread, ev.author, ev.body)) return null;
         if (ev.role == .assistant and quiet_markers.isSuppressedQuietAssistant(ev.body, false)) return null;
+        if (needs_you_view.isSyntheticQuestionPromptBody(ev.role, ev.body)) return null;
         const kind = transcriptSelectableBodyKind(ev.role, ev.author, ev.body, false, false) orelse return null;
         const body_trim = std.mem.trim(u8, transcriptDisplayBodyIn(state, ev.role, ev.body), "\n\r\t ");
         const body_rect = transcriptSelectableBodyRect(column, 0.0, 100000.0, ev.role, ev.author, ev.body) orelse return null;
@@ -6018,7 +6020,8 @@ fn ensureTranscriptLayout(
             }
         }
         if ((previous.role == .system and shouldHideCursorLifecycleSystemEvent(thread, previous.author, previous.body)) or
-            (previous.role == .assistant and quiet_markers.isSuppressedQuietAssistant(previous.body, false)))
+            (previous.role == .assistant and quiet_markers.isSuppressedQuietAssistant(previous.body, false)) or
+            needs_you_view.isSyntheticQuestionPrompt(previous))
         {
             thread.transcript_layout_first_message_index = previous_index;
             thread.transcript_layout_message_count += 1;
@@ -6699,7 +6702,8 @@ fn transcriptPendingStreamHeight(state: *app_state.AppState, thread: *const app_
     while (pi < send_state.pending_events.items.len) {
         const event = &send_state.pending_events.items[pi];
         if ((event.role == .system and shouldSkipPendingTranscriptEvent(thread, event.author, event.body)) or
-            (event.role == .assistant and quiet_markers.isSuppressedQuietAssistant(event.body, false)))
+            (event.role == .assistant and quiet_markers.isSuppressedQuietAssistant(event.body, false)) or
+            needs_you_view.isSyntheticQuestionPromptBody(event.role, event.body))
         {
             pi += 1;
             continue;
@@ -6864,7 +6868,8 @@ fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_
     while (pi < pending_count) {
         const event = &send_state.pending_events.items[pi];
         if ((event.role == .system and shouldSkipPendingTranscriptEvent(thread, event.author, event.body)) or
-            (event.role == .assistant and quiet_markers.isSuppressedQuietAssistant(event.body, false)))
+            (event.role == .assistant and quiet_markers.isSuppressedQuietAssistant(event.body, false)) or
+            needs_you_view.isSyntheticQuestionPromptBody(event.role, event.body))
         {
             pi += 1;
             continue;

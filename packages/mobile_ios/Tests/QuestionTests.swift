@@ -122,6 +122,44 @@ final class QuestionTests: XCTestCase {
                                                context_message_id: "missing")
         XCTAssertTrue(resolvedQuestionsByItem([offPageResolved], items: [prompt, reply, laterPrompt, laterReply]).isEmpty)
         XCTAssertEqual([open, childResolved, offPageResolved, history[0]].filter(\.open).map(\.id), [open.id])
+
+        // Synthetic crew question review/delegate prompts never render as user bubbles (legacy user or new system),
+        // and escalated answered cards anchor inline after the review turn's answer_question tool row.
+        let reviewTurn = "turn:child-event:question:review:dec-crew-1"
+        let synthLegacy = ChatRow(id: "synth-1", role: "user", author: "You",
+                                  body: "[Verde] A crew question is ready for your review.",
+                                  message_id: "\(reviewTurn):user")
+        let synthSystem = ChatRow(id: "synth-2", role: "system", author: "System",
+                                  body: "[Verde] The user asked you to decide.",
+                                  message_id: "turn:child-event:question:delegate:dec-crew-1:user")
+        let reviewThink = ChatRow(id: "r-think", role: "system", author: "Think", body: "Reviewing",
+                                  message_id: "\(reviewTurn):msg:1")
+        let reviewAnswer = ChatRow(id: "r-ans", role: "system", author: "Ran command", body: "",
+                                   tool: ChatTool(id: "3", kind: "tool", status: "done", title: "MCP Tool answer_question"),
+                                   message_id: "\(reviewTurn):msg:2")
+        let view = ChatThreadView(
+            thread: ThreadSummary(workspace_id: "ws", thread_id: "owner", title: "Moss", provider: "codex", model: nil, cwd: "",
+                                  open: true, archived: false, last_activity_at_ms: nil, status: "idle", history_bucket: "Today"),
+            rows: [synthLegacy, reviewThink, reviewAnswer, synthSystem,
+                   ChatRow(id: "new", role: "user", body: "Hello", message_id: "new:user"),
+                   ChatRow(id: "reply", role: "assistant", body: "Hi", message_id: "turn:new:msg:1")],
+            page: ChatPage(has_older: false, cursor: nil, loading: false),
+            turn: nil, approval: nil, usage: nil, stale: false, error: nil
+        )
+        let rendered = transcriptItems(view)
+        XCTAssertFalse(rendered.contains { $0.id == "r:synth-1" || $0.id == "r:synth-2" })
+        let escalatedWithCtx = UserQuestionCard(id: "dec-crew-1", thread_id: "owner", workspace_id: "ws",
+                                                turn_id: "child-turn-99", title: "Pick App Store name",
+                                                status: "resolved", questions: [], answers: [],
+                                                companion_thread_id: "owner",
+                                                context_message_id: "\(reviewTurn):user")
+        let escalatedLegacy = UserQuestionCard(id: "dec-crew-1", thread_id: "owner", workspace_id: "ws",
+                                               turn_id: "child-turn-99", title: "Pick App Store name",
+                                               status: "resolved", questions: [], answers: [],
+                                               companion_thread_id: "owner",
+                                               context_message_id: nil)
+        XCTAssertEqual(resolvedQuestionsByItem([escalatedWithCtx], items: rendered), ["r:r-ans": [escalatedWithCtx]])
+        XCTAssertEqual(resolvedQuestionsByItem([escalatedLegacy], items: rendered), ["r:r-ans": [escalatedLegacy]])
     }
 
     func testExplicitDefaultAndExclusiveOther() throws {
