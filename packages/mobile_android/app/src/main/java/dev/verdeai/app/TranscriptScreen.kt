@@ -504,8 +504,7 @@ internal fun TranscriptList(items: List<TranscriptItem>, state: TranscriptState,
     val reversed = remember(items, state.inbox, state.openQuestions, state.resolvedQuestions, state.recentlyResolvedQuestions) {
         val inbox = state.inbox ?: return@remember items.asReversed()
         val cards = (state.resolvedQuestions + state.recentlyResolvedQuestions + state.openQuestions).distinctBy { it.id }
-        val recentIds = state.recentlyResolvedQuestions.mapTo(HashSet()) { it.id }
-        val extras = questionInlines(items, cards, recentIds) { card ->
+        val extras = questionInlines(items, cards) { card ->
             TranscriptItem.Extra("question:${card.id}") { InboxQuestion(inbox, card) }
         }
         mergeInlineAt(items, extras).asReversed()

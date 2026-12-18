@@ -891,6 +891,12 @@ pub fn handleWheel(state: *runtime.AppState, x: f32, y: f32, wheel_y: f32) bool 
 
 // ---- drawing helpers ---------------------------------------------------------------
 
+/// Draws a single selectable transcript line backed by this module's text
+/// selection and right-click Copy menu (used by inline answered question rows).
+pub fn drawSelectableLine(state: *runtime.AppState, block: u32, rect: palette.Rect, value: []const u8, value_color: [4]f32, font: f32, clip: palette.Rect) void {
+    selectable(state, block, rect, value, value_color, font, clip);
+}
+
 fn selectable(state: *runtime.AppState, block: u32, rect: palette.Rect, value: []const u8, value_color: [4]f32, font: f32, clip: palette.Rect) void {
     if (rect.y + rect.h <= clip.y or rect.y >= clip.y + clip.h) return;
     text.recordLine(state, block, snap(rect), value, font, intersect(rect, clip));

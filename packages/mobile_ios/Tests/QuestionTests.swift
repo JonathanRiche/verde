@@ -97,14 +97,31 @@ final class QuestionTests: XCTestCase {
         let childAnchored = resolvedQuestionsByItem([childResolved], items: [childItem, prompt, reply])
         XCTAssertEqual(childAnchored, [childItem.id: [childResolved]])
 
-        // Just-answered off-page cards fall back to the tail, while anchored or historical cards do not duplicate there.
-        let offPageRecent = UserQuestionCard(id: "dec-recent", thread_id: "th", workspace_id: "ws", turn_id: "old",
-                                             title: "Off-page", status: "resolved", questions: [], answers: [],
-                                             context_message_id: "missing")
-        let tail = tailQuestionCards([open, childResolved, offPageRecent, history[0]],
-                                     anchored: childAnchored,
-                                     recentlyAnswered: ["dec-child", "dec-recent"])
-        XCTAssertEqual(tail.map(\.id), [open.id, offPageRecent.id])
+        // When a blocked child-event :user row is hidden from the transcript, the resolved decision
+        // anchors to that turn's record_decision toolGroup and stays anchored across later turns.
+        let blockedTurn = "turn:child-event:cli-turn-1:comp-1:2"
+        let think = TranscriptItem.think(ChatRow(id: "think-1", role: "system", body: "Checking", message_id: "\(blockedTurn):msg:1"))
+        let recordCall = ChatRow(id: "rec-1", role: "system", body: "",
+                                 tool: ChatTool(id: "2", kind: "tool", status: "done", title: "MCP Tool record_decision"),
+                                 message_id: "\(blockedTurn):msg:2")
+        let recordGroup = TranscriptItem.toolGroup([recordCall], subagent: false)
+        let blockedResolved = UserQuestionCard(id: "dec-blocked", thread_id: "th", workspace_id: "ws", turn_id: "dec-blocked",
+                                               title: "Confirm host", status: "resolved", questions: [], answers: [],
+                                               context_message_id: "\(blockedTurn):user")
+        XCTAssertEqual(resolvedQuestionsByItem([blockedResolved], items: [think, recordGroup]), [recordGroup.id: [blockedResolved]])
+        let laterPrompt = TranscriptItem.message(ChatRow(id: "later-u", role: "user", body: "Follow-up", message_id: "later:user"))
+        let laterReply = TranscriptItem.message(ChatRow(id: "later-a", role: "assistant", body: "Done", message_id: "turn:later:msg:1"))
+        XCTAssertEqual(
+            resolvedQuestionsByItem([blockedResolved], items: [think, recordGroup, prompt, reply, laterPrompt, laterReply]),
+            [recordGroup.id: [blockedResolved]]
+        )
+
+        // Off-page resolved cards never pin to the live tail; only open cards appear at the tail.
+        let offPageResolved = UserQuestionCard(id: "dec-recent", thread_id: "th", workspace_id: "ws", turn_id: "old",
+                                               title: "Off-page", status: "resolved", questions: [], answers: [],
+                                               context_message_id: "missing")
+        XCTAssertTrue(resolvedQuestionsByItem([offPageResolved], items: [prompt, reply, laterPrompt, laterReply]).isEmpty)
+        XCTAssertEqual([open, childResolved, offPageResolved, history[0]].filter(\.open).map(\.id), [open.id])
     }
 
     func testExplicitDefaultAndExclusiveOther() throws {

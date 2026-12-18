@@ -4,6 +4,7 @@ const std = @import("std");
 const companion_ui = @import("companion.zig");
 const companion_chat_bits = @import("companion_chat_bits.zig");
 const companion_transcript = @import("companion_transcript.zig");
+const needs_you_view = @import("needs_you_view.zig");
 const companion_roster = @import("../state/companion_roster.zig");
 const message_senders = @import("../state/message_senders.zig");
 const message_reactions = @import("../state/message_reactions.zig");
@@ -5240,7 +5241,7 @@ fn renderTranscript(state: *app_state.AppState, bounds: palette.Rect, lane: Tran
     var rect = bounds;
     if (active_geometry and !state.currentThread().isSubagentView()) {
         const column = chatContentColumn(bounds.x, bounds.w);
-        rect.h -= @import("needs_you_view.zig").renderInline(state, .{ .x = column.x, .y = bounds.y, .w = column.w, .h = bounds.h });
+        rect.h -= needs_you_view.renderInline(state, .{ .x = column.x, .y = bounds.y, .w = column.w, .h = bounds.h });
     }
     const normal_options: TranscriptRenderOptions = .{
         .pane_id = pane_id,
@@ -5603,6 +5604,7 @@ fn renderTranscriptContent(state: *app_state.AppState, rect: palette.Rect, lane:
     if (options.register_hits) {
         companion_transcript.refreshData(state, thread);
         renderCompanionTranscriptItems(state, thread, column, scroll_y, content_clip, active_geometry);
+        renderAnsweredQuestionRows(state, thread, column, scroll_y, content_clip);
     }
     // Companion items after the newest row (crew opened since, the latest
     // remember) follow the committed rows like the pending rows below.
@@ -5799,10 +5801,12 @@ fn transcriptLayoutVariantHash(state: *app_state.AppState) u64 {
     // R8: rows gain or lose their reaction strip.
     const reactions_revision = message_reactions.currentRevision();
     hasher.update(std.mem.asBytes(&reactions_revision));
-    // Companion thread items (crew cards, Remembered chips, approvals) add
-    // height after their rows; moving them relayouts.
+    // Companion thread items (crew cards, Remembered chips, approvals) and
+    // answered question rows add height after their anchor rows; moving them relayouts.
     const companion_items = companion_transcript.layoutHash(state);
     hasher.update(std.mem.asBytes(&companion_items));
+    const answered_items = needs_you_view.answeredLayoutHash(state);
+    hasher.update(std.mem.asBytes(&answered_items));
     return hasher.final();
 }
 
@@ -5887,7 +5891,8 @@ fn tryPatchToggledCardLayout(
         toolCallGroupHeight(state, messages, item.message_index, item.group_end, 0, width)
     else
         transcriptCommittedMessageHeight(state, item.message_index, messages[item.message_index], width)) + orchestrationHeaderOffset(item) +
-        companion_transcript.rowExtrasHeight(state, thread, item.message_index, item.group_end);
+        companion_transcript.rowExtrasHeight(state, thread, item.message_index, item.group_end) +
+        needs_you_view.answeredRowsHeight(state, thread, item.message_index, item.group_end);
     const estimate_before = estimatedPartialTranscriptHeight(thread);
     const delta = applyTranscriptRowHeightPatch(items, found, new_height);
     thread.transcript_layout_committed_height += delta;
@@ -5994,7 +5999,7 @@ fn ensureTranscriptLayout(
         // or not) all belong to the summary item.
         if (orchestrationRunEndingAt(thread.messages.items, before, orchestrationKeepsReplies(state, thread))) |run| {
             if (!state.isCardExpanded(orchestrationRunKey(thread.messages.items[run.start].body))) {
-                const height = orchestrationSummaryRowHeight();
+                const height = orchestrationSummaryRowHeight() + needs_you_view.answeredRowsHeight(state, thread, run.start, before);
                 const committed_height = thread.transcript_layout_committed_height + height + theme.scaledUi(12.0);
                 thread.transcript_layout_items.append(state.allocator, .{
                     .message_index = run.start,
@@ -6041,7 +6046,8 @@ fn ensureTranscriptLayout(
         // notification so it can be folded again.
         const orchestration_updates = expandedOrchestrationHeaderUpdates(state, thread.messages.items, message_index, orchestrationKeepsReplies(state, thread));
         if (orchestration_updates > 0) height += orchestrationHeaderHeight();
-        height += companion_transcript.rowExtrasHeight(state, thread, message_index, group_end);
+        height += companion_transcript.rowExtrasHeight(state, thread, message_index, group_end) +
+            needs_you_view.answeredRowsHeight(state, thread, message_index, group_end);
         const committed_height = thread.transcript_layout_committed_height + height + theme.scaledUi(12.0);
         // Store tail-relative, newest-first positions. Extending older history
         // then leaves existing rows untouched and is amortized O(1).
@@ -6320,6 +6326,25 @@ fn renderCompanionTranscriptItems(state: *app_state.AppState, thread: anytype, c
     }
 }
 
+fn renderAnsweredQuestionRows(state: *app_state.AppState, thread: anytype, column: palette.Rect, scroll_y: f32, clip: palette.Rect) void {
+    const items = thread.transcript_layout_items.items;
+    const estimated_height = estimatedPartialTranscriptHeight(thread);
+    var layout_index = oldestVisibleTranscriptLayoutItem(items, scroll_y - estimated_height) orelse return;
+    const visible_bottom = scroll_y + column.h - estimated_height;
+    while (true) {
+        const item = items[layout_index];
+        if (item.top > visible_bottom) break;
+        const answered_h = needs_you_view.answeredRowsHeight(state, thread, item.message_index, item.group_end);
+        if (answered_h > 0.0) {
+            const companion_h = if (item.orchestration_collapsed) 0.0 else companion_transcript.rowExtrasHeight(state, thread, item.message_index, item.group_end);
+            const top_y = column.y - scroll_y + estimated_height + item.top + item.height - companion_h - answered_h;
+            needs_you_view.renderAnsweredRows(state, thread, item.message_index, item.group_end, column, top_y, clip);
+        }
+        if (layout_index == 0) break;
+        layout_index -= 1;
+    }
+}
+
 /// Layout row covering `message_index` (rows are stored newest first).
 fn layoutItemForMessage(items: []const chat_types.TranscriptLayoutItem, message_index: usize) ?usize {
     var low: usize = 0;
@@ -6356,8 +6381,9 @@ fn renderCommittedTranscript(
         if (item.top > visible_bottom) break;
         var content_y = column.y - scroll_y + estimated_height + item.top;
         var item_height = item.height;
-        // Companion thread items take the bottom of the row (drawn after).
+        // Companion thread items and answered question rows take the bottom of the row (drawn after).
         if (!item.orchestration_collapsed) item_height -= companion_transcript.rowExtrasHeight(state, thread, item.message_index, item.group_end);
+        item_height -= needs_you_view.answeredRowsHeight(state, thread, item.message_index, item.group_end);
         const message = thread.messages.items[item.message_index];
         if (item.orchestration_updates > 0) {
             renderOrchestrationSummaryRow(state, column, content_y, item, message.body, clip);

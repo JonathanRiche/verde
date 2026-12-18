@@ -96,6 +96,21 @@ struct UserQuestionCard: Decodable, Identifiable, Equatable {
     }
 }
 
+private func isQuestionTool(_ row: ChatRow) -> Bool {
+    guard let title = row.tool?.title else { return false }
+    return title.contains("ask_user") || title.contains("record_decision")
+}
+
+private func turnPrefixOf(_ messageID: String) -> String? {
+    if messageID.hasPrefix("turn:") && messageID.hasSuffix(":user") {
+        return String(messageID.dropLast("user".count))
+    }
+    if !messageID.hasPrefix("turn:") && messageID.hasSuffix(":user") {
+        return "turn:" + String(messageID.dropLast("user".count))
+    }
+    return nil
+}
+
 /// The question feed covers the entire thread, while the transcript may only contain one page.
 /// Index rendered messages and groups so an off-page answer cannot fall through to the live tail.
 func resolvedQuestionsByItem(_ cards: [UserQuestionCard], items: [TranscriptItem],
@@ -104,6 +119,7 @@ func resolvedQuestionsByItem(_ cards: [UserQuestionCard], items: [TranscriptItem
     var sources: [String: String] = [:]
     var prompts: [String: String] = [:]
     var asks: [(message: String, item: String)] = []
+    var rendered: [(message: String, item: String, isTool: Bool)] = []
     for item in items where !hidden.contains(item.id) {
         let rows: [ChatRow]
         switch item {
@@ -116,17 +132,26 @@ func resolvedQuestionsByItem(_ cards: [UserQuestionCard], items: [TranscriptItem
         }
         for row in rows {
             let message = row.message_id ?? row.id
+            let questionTool = isQuestionTool(row)
             sources[row.id] = item.id
             sources[message] = item.id
+            rendered.append((message, item.id, questionTool))
             if row.role == "user" { prompts[message] = item.id }
-            if row.tool?.title?.contains("ask_user") == true { asks.append((message, item.id)) }
+            if questionTool { asks.append((message, item.id)) }
         }
     }
     var result: [String: [UserQuestionCard]] = [:]
     for card in cards where card.status == "resolved" {
         let anchor: String?
         if let source = card.contextMessage {
-            anchor = sources[source]
+            if let direct = sources[source] {
+                anchor = direct
+            } else if let prefix = turnPrefixOf(source) {
+                let sameTurn = rendered.filter { $0.message.hasPrefix(prefix) }
+                anchor = sameTurn.last { $0.isTool }?.item ?? sameTurn.last?.item
+            } else {
+                anchor = nil
+            }
         } else {
             guard !card.turn_id.isEmpty else { continue }
             let turn = "turn:" + card.turn_id + ":"
@@ -136,16 +161,6 @@ func resolvedQuestionsByItem(_ cards: [UserQuestionCard], items: [TranscriptItem
         if let anchor { result[anchor, default: []].append(card) }
     }
     return result
-}
-
-/// Open forms sit at the live tail; cards just answered in this session also stay at the tail
-/// when their anchor row is off-page so the user always sees immediate "Answered: …" feedback.
-func tailQuestionCards(_ cards: [UserQuestionCard], anchored: [String: [UserQuestionCard]],
-                       recentlyAnswered: Set<String>) -> [UserQuestionCard] {
-    let anchoredIDs = Set(anchored.values.flatMap { $0.map(\.id) })
-    return cards.filter { card in
-        card.open || (card.status == "resolved" && recentlyAnswered.contains(card.id) && !anchoredIDs.contains(card.id))
-    }
 }
 
 /// Only explicit defaults start selected. A recommendation is a hint, never consent.

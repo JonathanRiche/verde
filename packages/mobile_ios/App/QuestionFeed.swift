@@ -61,7 +61,6 @@ final class QuestionFeed {
     private(set) var cards: [UserQuestionCard] = []
     private(set) var sending: Set<String> = []
     private(set) var failed: Set<String> = []
-    private(set) var recentlyAnswered: Set<String> = []
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var watchedWorkspace: String?
     @ObservationIgnored private var watchedThread: String?
@@ -96,7 +95,6 @@ final class QuestionFeed {
         cards = []
         sending = []
         failed = []
-        recentlyAnswered = []
     }
 
     func watch(_ session: PairingModel, workspace: String? = nil, thread: String? = nil) async {
@@ -176,7 +174,6 @@ final class QuestionFeed {
 
     private func finish(_ result: UserQuestionCard, history: Bool) {
         generation += 1
-        if history && result.status == "resolved" { recentlyAnswered.insert(result.id) }
         if let index = cards.firstIndex(where: { $0.id == result.id }) {
             if history && result.status == "resolved" { cards[index] = result }
             else { cards.remove(at: index) }

@@ -1894,10 +1894,6 @@ fn eventWaitBaseTimeoutMs(state: *AppState) c_int {
     if (state.noticeToastWakeMs()) |wake_ms| {
         return @intCast(@min(@as(i64, base), @max(wake_ms, 1)));
     }
-    // The brief "Answered" strip above the composer hides on a timer.
-    if (needs_you_view.answeredStripWakeMs()) |wake_ms| {
-        return @intCast(@min(@as(i64, base), @max(wake_ms, 1)));
-    }
     return base;
 }
 

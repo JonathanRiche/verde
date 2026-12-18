@@ -52,6 +52,10 @@ pub const Card = struct {
     pub fn belongsTo(self: Card, id: String) bool {
         return std.mem.eql(u8, self.companion_id orelse return false, id);
     }
+    pub fn contextThread(self: Card) String {
+        if (self.companion_thread_id) |t| if (t.len > 0) return t;
+        return self.thread_id;
+    }
     pub fn offers(self: Card, action: Action) bool {
         return self.status == .open and includes(self.actions, @tagName(action));
     }
@@ -152,6 +156,14 @@ pub const State = struct {
         if (!@import("builtin").is_test) @compileError("test fixture");
         const job = try Job.create("", thread);
         job.global = cards;
+        self.snapshot = job;
+    }
+
+    pub fn installTestHistory(self: *State, thread: String, cards: []const Card) !void {
+        if (!@import("builtin").is_test) @compileError("test fixture");
+        if (self.snapshot) |old| old.release();
+        const job = try Job.create("", thread);
+        job.history = cards;
         self.snapshot = job;
     }
 
@@ -326,7 +338,7 @@ const Job = struct {
             try pending.append(a, other);
         };
         self.global = pending.items;
-        if (!std.mem.eql(u8, self.thread_id, c.thread_id)) return;
+        if (!std.mem.eql(u8, self.thread_id, c.contextThread())) return;
         var updated: std.ArrayList(Card) = .empty;
         for (self.history) |other| if (other.key() != c.key()) {
             try updated.append(a, other);

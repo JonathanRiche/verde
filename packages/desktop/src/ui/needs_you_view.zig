@@ -731,37 +731,8 @@ const Control = struct {
 var inline_visible = false;
 var field_drag = false;
 
-/// How long the pinned strip keeps "Answered · N" after the thread's last
-/// open question is answered. Like Android and iOS, answered questions do not
-/// stay pinned above the composer; they stay in the chat's Needs you tab.
-const ANSWERED_STRIP_MS: i64 = 8_000;
-var answered_seen: struct {
-    thread: u64 = 0,
-    open: ?u64 = null,
-    until_ms: i64 = 0,
-} = .{};
-
-/// Milliseconds until the brief "Answered" strip must hide, so the main loop
-/// wakes for it without polling.
-pub fn answeredStripWakeMs() ?i64 {
-    if (answered_seen.until_ms == 0) return null;
-    const left = answered_seen.until_ms - nowMs();
-    return if (left > 0) left else null;
-}
-
-/// Whether the pinned strip shows when the thread has no open question:
-/// right after one is answered here, or while the reader keeps answers open.
-fn answeredStripVisible(thread_key: u64, first: ?u64, answered: usize, now_ms: i64, expanded: bool) bool {
-    if (answered_seen.thread != thread_key) {
-        answered_seen = .{ .thread = thread_key };
-    } else if (answered_seen.open != null and first == null and answered > 0) {
-        answered_seen.until_ms = now_ms + ANSWERED_STRIP_MS;
-    }
-    answered_seen.open = first;
-    if (first != null) return true;
-    if (answered == 0) return false;
-    return expanded or now_ms < answered_seen.until_ms;
-}
+const ANSWERED_ROW_H_CSS: f32 = 24.0;
+const ANSWERED_ROW_GAP_CSS: f32 = 6.0;
 
 pub fn beginFrame() void {
     inline_visible = false;
@@ -772,39 +743,35 @@ fn active() bool {
     return isOpen() or inline_visible or tab_visible;
 }
 
-/// The same controls and selection layer serve the focused chat and the
-/// full list. Only one of those surfaces is interactive in a frame.
+/// Only open questions stay pinned above the composer; answered questions
+/// settle into the scrollable transcript at the point they were asked.
 pub fn renderInline(state: *runtime.AppState, bounds: palette.Rect) f32 {
     if (isOpen() or bounds.w < theme.scaledUi(120) or companion_ui.sharedTabShown(state)) return 0;
     const thread = state.currentThread().local_thread_id;
-    const history = state.questions.history(thread);
     var first: ?u64 = null;
     for (state.questions.open()) |card| {
-        if (std.mem.eql(u8, card.thread_id, thread)) {
+        if (std.mem.eql(u8, card.contextThread(), thread)) {
             first = card.key();
             break;
         }
     }
-    var count: usize = 0;
-    var latest: ?questions.Card = null;
-    for (history) |c| if (c.status == .resolved) {
-        latest = c;
-        count += 1;
+    const identity = first orelse {
+        if (view.inline_key != null and view.focus != null) {
+            view = .{};
+            text.reset();
+            field_drag = false;
+            state.requestComposerFocus();
+        }
+        return 0;
     };
-    const thread_key = std.hash.Wyhash.hash(1, thread);
-    const expanded = view.expanded and view.inline_key == thread_key;
-    if (!answeredStripVisible(thread_key, first, count, nowMs(), expanded)) return 0;
-    const identity = first orelse thread_key;
     if (view.inline_key != identity) {
-        if (view.inline_key != null and view.focus != null and first == null) state.requestComposerFocus();
         view = .{ .inline_key = identity };
         text.reset();
         field_drag = false;
     }
     inline_visible = true;
     prepareStops(state);
-    const compact = first == null and !view.expanded;
-    const h = @min(bounds.h * 0.58, theme.scaledUi(if (compact) 46 else 320));
+    const h = @min(bounds.h * 0.58, theme.scaledUi(320));
     const rect = palette.Rect{ .x = bounds.x, .y = bounds.y + bounds.h - h, .w = bounds.w, .h = h };
     view.rect = rect;
     view.body_rect = rect;
@@ -816,25 +783,187 @@ pub fn renderInline(state: *runtime.AppState, bounds: palette.Rect) f32 {
     var y = rect.y + pad - view.scroll_y;
     var block: u32 = 10000;
     for (state.questions.open()) |c| {
-        if (std.mem.eql(u8, c.thread_id, thread)) y = questionCard(state, c, x, y, w, rect, &block);
-    }
-    if (count > 0) {
-        const label = if (view.expanded) "Hide answers" else print(state, "Answered · {d}  ›", .{count});
-        const r = palette.Rect{ .x = x, .y = y, .w = @min(w, theme.scaledUi(132)), .h = theme.scaledUi(26) };
-        controlButton(state, r, label, .history, false, rect);
-        if (!view.expanded) {
-            if (latest) |c| {
-                const sx = x + r.w + pad;
-                selectableLabel(state, block, .{ .x = sx, .y = y + theme.scaledUi(4), .w = @max(x + w - sx, 0), .h = r.h }, print(state, "Answered: {s}", .{summary(state, c)}), color(theme.COLOR_WHITE), theme.scaledUi(13), rect);
-            }
-        }
-        y += r.h + pad;
-        if (view.expanded) for (history) |c| {
-            if (c.status == .resolved) y = questionCard(state, c, x, y, w, rect, &block);
-        };
+        if (std.mem.eql(u8, c.contextThread(), thread)) y = questionCard(state, c, x, y, w, rect, &block);
     }
     finishBody(state, rect, y - theme.scaledUi(16));
     return h;
+}
+
+fn isQuestionToolMessage(msg: anytype) bool {
+    if (msg.role != .system) return false;
+    return std.mem.indexOf(u8, msg.author, "ask_user") != null or
+        std.mem.indexOf(u8, msg.author, "record_decision") != null or
+        std.mem.indexOf(u8, msg.body, "ask_user") != null or
+        std.mem.indexOf(u8, msg.body, "record_decision") != null;
+}
+
+fn turnPrefixOf(message_id: []const u8, buf: []u8) ?[]const u8 {
+    if (!std.mem.endsWith(u8, message_id, ":user")) return null;
+    const stem = message_id[0 .. message_id.len - "user".len];
+    if (std.mem.startsWith(u8, message_id, "turn:")) return stem;
+    return std.fmt.bufPrint(buf, "turn:{s}", .{stem}) catch null;
+}
+
+/// Transcript message index where a resolved question settles into scroll
+/// history. Never falls back to the tail: if the card's turn is not in the
+/// loaded messages, returns null.
+pub fn answeredAnchorIndex(card: questions.Card, messages: anytype) ?usize {
+    if (card.status != .resolved) return null;
+    if (card.context_message_id) |id| {
+        if (id.len > 0) {
+            for (messages, 0..) |msg, index| {
+                const mid = msg.message_id orelse continue;
+                if (std.mem.eql(u8, mid, id)) return index;
+            }
+            var prefix_buf: [256]u8 = undefined;
+            if (turnPrefixOf(id, &prefix_buf)) |prefix| {
+                var last_tool: ?usize = null;
+                var last_any: ?usize = null;
+                for (messages, 0..) |msg, index| {
+                    const mid = msg.message_id orelse continue;
+                    if (!std.mem.startsWith(u8, mid, prefix)) continue;
+                    last_any = index;
+                    if (isQuestionToolMessage(msg)) last_tool = index;
+                }
+                return last_tool orelse last_any;
+            }
+            return null;
+        }
+    }
+    if (card.turn_id.len == 0) return null;
+    var prefix_buf: [256]u8 = undefined;
+    var user_buf: [256]u8 = undefined;
+    var turn_user_buf: [256]u8 = undefined;
+    const prefix = std.fmt.bufPrint(&prefix_buf, "turn:{s}:", .{card.turn_id}) catch return null;
+    const user_id = std.fmt.bufPrint(&user_buf, "{s}:user", .{card.turn_id}) catch return null;
+    const turn_user_id = std.fmt.bufPrint(&turn_user_buf, "turn:{s}:user", .{card.turn_id}) catch return null;
+    var last_tool: ?usize = null;
+    var first_user: ?usize = null;
+    for (messages, 0..) |msg, index| {
+        const mid = msg.message_id orelse continue;
+        if (std.mem.startsWith(u8, mid, prefix) and isQuestionToolMessage(msg)) {
+            last_tool = index;
+        }
+        if (first_user == null and msg.role == .user and (std.mem.eql(u8, mid, user_id) or std.mem.eql(u8, mid, turn_user_id))) {
+            first_user = index;
+        }
+    }
+    return last_tool orelse first_user;
+}
+
+/// Compact chosen answer text for the inline transcript row.
+fn answerSummary(state: *runtime.AppState, c: questions.Card) []const u8 {
+    const a = state.palette_frame_text_arena.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    for (c.questions) |q| {
+        var found: ?questions.Answer = null;
+        for (c.answers orelse &.{}) |ans| {
+            if (std.mem.eql(u8, q.id, ans.id)) {
+                found = ans;
+                break;
+            }
+        }
+        const ans = found orelse continue;
+        var part: std.ArrayList(u8) = .empty;
+        for (ans.selected) |sel_id| {
+            var label_text: []const u8 = sel_id;
+            for (q.options) |opt| {
+                if (std.mem.eql(u8, opt.id, sel_id)) {
+                    label_text = opt.label;
+                    break;
+                }
+            }
+            if (part.items.len > 0) part.appendSlice(a, ", ") catch return "Resolved";
+            part.appendSlice(a, label_text) catch return "Resolved";
+        }
+        if (ans.other) |value| if (value.len > 0) {
+            if (part.items.len > 0) part.appendSlice(a, ", ") catch return "Resolved";
+            part.appendSlice(a, value) catch return "Resolved";
+        };
+        if (ans.text) |value| if (value.len > 0) {
+            if (part.items.len > 0) part.appendSlice(a, ", ") catch return "Resolved";
+            part.appendSlice(a, value) catch return "Resolved";
+        };
+        if (part.items.len == 0) continue;
+        if (out.items.len > 0) out.appendSlice(a, " · ") catch return "Resolved";
+        out.appendSlice(a, part.items) catch return "Resolved";
+    }
+    if (out.items.len == 0) return "Resolved";
+    for (out.items) |*ch| {
+        if (ch.* == '\n' or ch.* == '\r') ch.* = ' ';
+    }
+    return out.items;
+}
+
+pub fn answeredLineText(state: *runtime.AppState, c: questions.Card) []const u8 {
+    const title = if (c.title.len > 0) c.title else "Question";
+    return print(state, "✓ {s} · Answered: {s}", .{ title, answerSummary(state, c) });
+}
+
+/// Folded into the transcript layout variant hash so answering a question
+/// immediately reserves space under its anchor row.
+pub fn answeredLayoutHash(state: *runtime.AppState) u64 {
+    if (state.project_controller.projects.items.len == 0 or state.currentProject().threads.items.len == 0) return 0;
+    const thread = state.currentThread();
+    const history = state.questions.history(thread.local_thread_id);
+    if (history.len == 0) return 0;
+    var hasher = std.hash.Wyhash.init(0xA45E_ED01);
+    var count: usize = 0;
+    for (history) |c| {
+        if (c.status != .resolved) continue;
+        const anchor = answeredAnchorIndex(c, thread.messages.items) orelse continue;
+        count += 1;
+        const k = c.key();
+        hasher.update(std.mem.asBytes(&k));
+        hasher.update(std.mem.asBytes(&anchor));
+    }
+    return if (count == 0) 0 else hasher.final();
+}
+
+/// Height reserved after the transcript row covering `[start, end)` for any
+/// answered questions anchored within that span.
+pub fn answeredRowsHeight(state: *runtime.AppState, thread: anytype, start: usize, end: usize) f32 {
+    const history = state.questions.history(thread.local_thread_id);
+    if (history.len == 0) return 0.0;
+    var count: usize = 0;
+    for (history) |c| {
+        const anchor = answeredAnchorIndex(c, thread.messages.items) orelse continue;
+        if (anchor >= start and anchor < end) count += 1;
+    }
+    if (count == 0) return 0.0;
+    return @as(f32, @floatFromInt(count)) * theme.scaledUi(ANSWERED_ROW_GAP_CSS + ANSWERED_ROW_H_CSS);
+}
+
+/// Renders settled answered question rows at `top_y` for the transcript row
+/// covering `[start, end)`. Text is selectable and copyable via the shared
+/// transcript selection layer.
+pub fn renderAnsweredRows(state: *runtime.AppState, thread: anytype, start: usize, end: usize, column: palette.Rect, top_y: f32, clip: palette.Rect) void {
+    const history = state.questions.history(thread.local_thread_id);
+    if (history.len == 0) return;
+    const companion_transcript = @import("companion_transcript.zig");
+    var y = top_y;
+    var drew = false;
+    const gap = theme.scaledUi(ANSWERED_ROW_GAP_CSS);
+    const row_h = theme.scaledUi(ANSWERED_ROW_H_CSS);
+    const font = theme.scaledUi(13.0);
+    for (history) |c| {
+        const anchor = answeredAnchorIndex(c, thread.messages.items) orelse continue;
+        if (anchor < start or anchor >= end) continue;
+        if (!drew) {
+            companion_transcript.setMenuBounds(clip);
+            drew = true;
+        }
+        y += gap;
+        const rect = snap(.{
+            .x = column.x,
+            .y = y + (row_h - font * 1.4) * 0.5,
+            .w = column.w,
+            .h = font * 1.4,
+        });
+        const block: u32 = 0x4000_0000 | (@as(u32, @truncate(c.key())) & 0x3FFF_FFFF);
+        companion_transcript.drawSelectableLine(state, block, rect, answeredLineText(state, c), theme.COLOR_TEXT_MUTED, font, clip);
+        y += row_h;
+    }
 }
 
 fn print(state: *runtime.AppState, comptime fmt: []const u8, args: anytype) []const u8 {
@@ -1632,22 +1761,108 @@ test "desktop questions filter companion tabs and badge without exposing crew bl
     try testing.expectEqualStrings("Friday", state.questions.drafts.get(card.key()).?[0].field.value());
 }
 
-test "answered questions leave the pinned strip after a short time" {
-    answered_seen = .{};
-    defer answered_seen = .{};
-    const thread: u64 = 7;
-    // Opening a chat whose questions were answered earlier: nothing pinned.
-    try std.testing.expect(!answeredStripVisible(thread, null, 4, 1_000, false));
-    // An open question pins the strip.
-    try std.testing.expect(answeredStripVisible(thread, 42, 4, 2_000, false));
-    // Answering it keeps "Answered" briefly, then it drops out.
-    try std.testing.expect(answeredStripVisible(thread, null, 5, 3_000, false));
-    try std.testing.expect(answeredStripVisible(thread, null, 5, 3_000 + ANSWERED_STRIP_MS - 1, false));
-    try std.testing.expect(!answeredStripVisible(thread, null, 5, 3_000 + ANSWERED_STRIP_MS, false));
-    // Expanded answers stay until the reader hides them.
-    try std.testing.expect(answeredStripVisible(thread, null, 5, 99_000, true));
-    // Switching chats never carries the window over.
-    try std.testing.expect(answeredStripVisible(thread, 42, 5, 100_000, false));
-    try std.testing.expect(!answeredStripVisible(8, null, 5, 100_001, false));
-    try std.testing.expect(!answeredStripVisible(thread, null, 5, 100_002, false));
+test "answered questions settle into transcript history and never stay pinned above the composer" {
+    const storage_mod = @import("../state/storage.zig");
+    const app_config = @import("../app/config.zig");
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, app_config.AppConfig{}, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    defer {
+        view = .{};
+        beginFrame();
+        text.reset();
+    }
+    if (state.project_controller.projects.items.len == 0) try state.project_controller.projects.append(allocator, try @import("../state.zig").Project.init(allocator, "ws", "Fixture", "/tmp/fixture", 0));
+    const thread = state.currentThreadMutable();
+    const bounds = palette.Rect{ .x = 0, .y = 0, .w = 700, .h = 600 };
+
+    // Turn 1: companion decision whose blocked child-event :user row is absent, leaving the record_decision tool row.
+    const blocked_turn = "turn:child-event:cli-turn-1:comp-1:2";
+    const fixtures = [_]struct { role: @import("../state/provider_models.zig").ChatRole, author: []const u8, body: []const u8, mid: []const u8 }{
+        .{ .role = .system, .author = "Think", .body = "Checking host", .mid = blocked_turn ++ ":msg:1" },
+        .{ .role = .system, .author = "MCP Tool record_decision", .body = "Confirm host", .mid = blocked_turn ++ ":msg:2" },
+        // Turn 2: direct ask_user turn.
+        .{ .role = .user, .author = "You", .body = "Next step?", .mid = "turn-2:user" },
+        .{ .role = .system, .author = "MCP Tool ask_user", .body = "Pick a color", .mid = "turn:turn-2:msg:1" },
+        .{ .role = .assistant, .author = "Assistant", .body = "Sounds good.", .mid = "turn:turn-2:msg:2" },
+        // Later turns after both questions were answered.
+        .{ .role = .user, .author = "You", .body = "Now ship it.", .mid = "turn-3:user" },
+        .{ .role = .assistant, .author = "Assistant", .body = "Shipped.", .mid = "turn:turn-3:msg:1" },
+    };
+    for (fixtures) |f| {
+        try thread.messages.append(allocator, .{
+            .role = f.role,
+            .author = try allocator.dupeSentinel(u8, f.author, 0),
+            .body = try allocator.dupeSentinel(u8, f.body, 0),
+            .message_id = try allocator.dupe(u8, f.mid),
+        });
+    }
+
+    const open_card = questions.Card{
+        .id = "dec-blocked",
+        .thread_id = thread.local_thread_id,
+        .workspace_id = "ws",
+        .turn_id = "dec-blocked",
+        .title = "Confirm target Mac Mini",
+        .status = .open,
+        .context_message_id = blocked_turn ++ ":user",
+        .questions = &.{.{ .id = "answer", .question = "Is this the right host?", .kind = .text }},
+    };
+    try state.questions.installTestCards(thread.local_thread_id, &.{open_card});
+    // While open, the card pins above the composer.
+    try testing.expect(renderInline(&state, bounds) > 0);
+
+    // Once answered (no open cards remain), renderInline returns 0 immediately — never pinned!
+    var resolved_blocked = open_card;
+    resolved_blocked.status = .resolved;
+    resolved_blocked.answers = &.{.{ .id = "answer", .text = "yes it is" }};
+    const resolved_ask = questions.Card{
+        .id = "ask-color",
+        .thread_id = thread.local_thread_id,
+        .workspace_id = "ws",
+        .turn_id = "turn-2",
+        .title = "Pick a color",
+        .status = .resolved,
+        .questions = &.{.{ .id = "color", .question = "Which color?", .kind = .single, .options = &.{ .{ .id = "b", .label = "Blue" }, .{ .id = "g", .label = "Green" } } }},
+        .answers = &.{.{ .id = "color", .selected = &.{"b"} }},
+    };
+    const off_page = questions.Card{
+        .id = "off-page",
+        .thread_id = thread.local_thread_id,
+        .workspace_id = "ws",
+        .turn_id = "old",
+        .title = "Old decision",
+        .status = .resolved,
+        .context_message_id = "missing-source",
+        .questions = &.{.{ .id = "answer", .question = "Old?", .kind = .text }},
+        .answers = &.{.{ .id = "answer", .text = "Done" }},
+    };
+    try state.questions.installTestHistory(thread.local_thread_id, &.{ resolved_blocked, resolved_ask, off_page });
+    beginFrame();
+    try testing.expectEqual(@as(f32, 0), renderInline(&state, bounds));
+
+    // Anchoring puts each answered card in scroll history right at its own turn, never on later turns or off-page.
+    try testing.expectEqual(@as(?usize, 1), answeredAnchorIndex(resolved_blocked, thread.messages.items));
+    try testing.expectEqual(@as(?usize, 3), answeredAnchorIndex(resolved_ask, thread.messages.items));
+    try testing.expectEqual(@as(?usize, null), answeredAnchorIndex(off_page, thread.messages.items));
+
+    // Layout reserves space only on each card's anchor row, never on later turns (indices 5..7).
+    try testing.expect(answeredRowsHeight(&state, thread, 0, 2) > 0);
+    try testing.expect(answeredRowsHeight(&state, thread, 3, 4) > 0);
+    try testing.expectEqual(@as(f32, 0), answeredRowsHeight(&state, thread, 4, 5));
+    try testing.expectEqual(@as(f32, 0), answeredRowsHeight(&state, thread, 5, 6));
+    try testing.expectEqual(@as(f32, 0), answeredRowsHeight(&state, thread, 6, 7));
+
+    // Formatting matches "✓ <title> · Answered: <choice>".
+    try testing.expectEqualStrings("✓ Confirm target Mac Mini · Answered: yes it is", answeredLineText(&state, resolved_blocked));
+    try testing.expectEqualStrings("✓ Pick a color · Answered: Blue", answeredLineText(&state, resolved_ask));
 }

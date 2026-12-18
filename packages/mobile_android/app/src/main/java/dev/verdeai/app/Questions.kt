@@ -115,8 +115,8 @@ internal class QuestionInbox(private val scope: CoroutineScope) {
     // Only a successful global read can retire shade notifications after a cold start.
     private val mutableOpenIds = MutableStateFlow<Set<String>?>(null)
     val openIds = mutableOpenIds.asStateFlow()
-    // Cards resolved locally in this session stay visible right away ("Answered: …") without
-    // waiting for a follow-up history fetch or losing an off-page anchor.
+    // Cards resolved locally in this session merge into the thread's resolved list right away
+    // ("Answered: …") at their transcript anchor without waiting for a follow-up history fetch.
     private val mutableRecentlyResolved = MutableStateFlow<List<ChatQuestionCard>>(emptyList())
     val recentlyResolved = mutableRecentlyResolved.asStateFlow()
 
@@ -228,11 +228,29 @@ internal class QuestionInbox(private val scope: CoroutineScope) {
     }
 }
 
+private fun isQuestionTool(row: ChatRow): Boolean {
+    val title = row.tool?.title ?: return false
+    return title.contains("ask_user") || title.contains("record_decision")
+}
+
+private fun turnPrefixOf(messageId: String): String? = when {
+    messageId.startsWith("turn:") && messageId.endsWith(":user") -> messageId.removeSuffix("user")
+    !messageId.startsWith("turn:") && messageId.endsWith(":user") -> "turn:${messageId.removeSuffix("user")}"
+    else -> null
+}
+
 /** Committed rows carry the turn prefix even if the provider's tool text is hidden or grouped. */
 internal fun questionAnchor(card: ChatQuestionCard, rows: List<ChatRow>): String? {
     card.context_message_id?.takeIf { it.isNotBlank() }?.let { id ->
         val source = replySourceRow(id, rows)
-        if (source != null || card.status == "resolved") return source?.id
+        if (source != null) return source.id
+        // Blocked child notifications are hidden from the transcript, but the companion's same
+        // turn still renders its tool calls (e.g. record_decision) and assistant text.
+        turnPrefixOf(id)?.let { prefix ->
+            val sameTurn = rows.filter { (it.message_id ?: it.id).startsWith(prefix) }
+            if (sameTurn.isNotEmpty()) return (sameTurn.lastOrNull(::isQuestionTool) ?: sameTurn.last()).id
+        }
+        if (card.status == "resolved") return null
     }
     if (card.turn_id.isBlank()) return null
     val prefix = "turn:${card.turn_id}:"
@@ -240,20 +258,18 @@ internal fun questionAnchor(card: ChatQuestionCard, rows: List<ChatRow>): String
         val id = row.message_id ?: row.id
         id.startsWith(prefix) || id == "${card.turn_id}:user"
     }
-    return (turn.lastOrNull { it.tool?.title?.contains("ask_user") == true }
+    return (turn.lastOrNull(::isQuestionTool)
         ?: turn.firstOrNull { it.role == "user" }
         ?: turn.firstOrNull()?.takeIf { card.status == "open" })?.id
 }
 
 /**
- * History spans the whole chat. Historical resolved cards require a visible anchor (including
- * child notifications and routines), while cards just answered in this session fall back to the
- * tail if their anchor is off-page so the user always sees immediate "Answered: …" feedback.
+ * History spans the whole chat. Resolved cards always settle into the transcript at their
+ * rendered anchor (never pinned to the live tail); only open cards stay at the tail.
  */
 internal fun questionInlines(
     items: List<TranscriptItem>,
     cards: List<ChatQuestionCard>,
-    recentlyResolvedIds: Set<String> = emptySet(),
     render: (ChatQuestionCard) -> TranscriptItem,
 ): List<InlineAt> {
     if (cards.isEmpty()) return emptyList()
@@ -278,7 +294,6 @@ internal fun questionInlines(
         when (card.status) {
             "open" -> InlineAt(render(card))
             "resolved" -> questionAnchor(card, visible)?.let { InlineAt(render(card), afterRowId = it) }
-                ?: if (card.id in recentlyResolvedIds) InlineAt(render(card)) else null
             else -> null
         }
     }

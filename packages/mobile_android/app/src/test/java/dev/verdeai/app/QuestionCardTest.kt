@@ -90,12 +90,28 @@ class QuestionLogicTest {
         val childResolved = sample.copy(id = "dec-child", status = "resolved", context_message_id = childRow.message_id)
         assertEquals(listOf("r:child-1", "dec-child", "r:new", "r:reply"), keys(listOf(childNotice) + latest, listOf(childResolved)))
 
-        // A card just answered in this session stays visible at the tail even when its original row is off-page.
-        val justAnswered = sample.copy(id = "dec-recent", status = "resolved", context_message_id = "off-page-source")
-        val withRecent = mergeInlineAt(latest, questionInlines(latest, history + justAnswered, recentlyResolvedIds = setOf("dec-recent")) {
-            TranscriptItem.Extra(it.id) {}
-        }).map { it.key }
-        assertEquals(listOf("r:new", "r:reply", "dec-recent"), withRecent)
+        // When a blocked child-event :user row is hidden from the transcript, the resolved decision
+        // anchors to that same turn's record_decision tool group and stays in history across later turns.
+        val blockedTurn = "turn:child-event:cli-turn-1:comp-1:2"
+        val think = TranscriptItem.Think(ChatRow("think-1", "system", body = "Checking", message_id = "$blockedTurn:msg:1"))
+        val recordCall = ChatRow("rec-1", "system", body = "", message_id = "$blockedTurn:msg:2",
+            tool = ChatTool("2", "tool", "done", title = "MCP Tool record_decision"))
+        val recordGroup = TranscriptItem.ToolGroup(listOf(recordCall), subagent = false)
+        val blockedResolved = sample.copy(id = "dec-blocked", status = "resolved", turn_id = "dec-blocked",
+            context_message_id = "$blockedTurn:user")
+        val afterTurn = listOf(think, recordGroup)
+        assertEquals(listOf("r:think-1", recordGroup.key, "dec-blocked"), keys(afterTurn, listOf(blockedResolved)))
+        val laterPrompt = TranscriptItem.Message(ChatRow("later-u", "user", body = "Follow-up", message_id = "later:user"))
+        val laterReply = TranscriptItem.Message(ChatRow("later-a", "assistant", body = "Done", message_id = "turn:later:msg:1"))
+        assertEquals(
+            listOf("r:think-1", recordGroup.key, "dec-blocked", "r:new", "r:reply", "r:later-u", "r:later-a"),
+            keys(afterTurn + latest + listOf(laterPrompt, laterReply), listOf(blockedResolved)),
+        )
+
+        // A resolved card whose original turn has paged off NEVER gets pinned to the tail; only open cards do.
+        val offPageResolved = sample.copy(id = "dec-recent", status = "resolved", context_message_id = "off-page-source")
+        assertEquals(listOf("r:new", "r:reply"), keys(latest, history + offPageResolved))
+        assertEquals(listOf("r:new", "r:reply", "card"), keys(latest, history + offPageResolved + sample))
     }
 
     @Test fun textValidatesUtf8LimitAndWhitespace() {
