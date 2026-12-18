@@ -139,7 +139,11 @@ struct AgentsPanel: View {
     let close: () -> Void
     let open: (ChatLinkedAgent) -> Void
     var workspaces: [Workspace] = []
+    var provider: String? = nil
+    var openSubagent: ((ChatSubagent) -> Void)? = nil
     var body: some View {
+        let links = agents?.links ?? []
+        let subagents = agents?.subagents ?? []
         VStack(spacing: 0) {
             HStack {
                 Text("Agents").font(.headline)
@@ -152,11 +156,11 @@ struct AgentsPanel: View {
                     if agents?.error != nil {
                         Text("Couldn't refresh agents. Reconnect to try again.").textSelection(.enabled)
                     }
-                    if agents?.links.isEmpty != false {
-                        Text(agents?.loaded != true ? "Loading agents…" : "No linked agents yet. Delegated chats will appear here.")
+                    if links.isEmpty && subagents.isEmpty {
+                        Text(agents?.loaded != true ? "Loading agents…" : "No agents yet. Linked chats and subagents will appear here.")
                             .textSelection(.enabled).padding(12)
                     }
-                    ForEach(agents?.links ?? [], id: \.link_id) { agent in
+                    ForEach(links, id: \.link_id) { agent in
                         Button { open(agent) } label: {
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack(spacing: 6) {
@@ -178,10 +182,44 @@ struct AgentsPanel: View {
                             .accessibilityLabel("\(agent.title), \(agent.status_label), \(agent.provider)")
                             .accessibilityHint("Opens child chat. Back returns to the parent.")
                     }
+                    if !subagents.isEmpty {
+                        Text(subagentsHeading(provider))
+                            .font(VerdeTheme.ui(12, bold: true))
+                            .foregroundStyle(VerdeTheme.muted)
+                            .padding(.horizontal, 12)
+                            .padding(.top, links.isEmpty ? 4 : 12)
+                            .accessibilityAddTraits(.isHeader)
+                        ForEach(subagents, id: \.row_id) { agent in
+                            Button { openSubagent?(agent) } label: {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text(agent.title)
+                                        .font(VerdeTheme.ui(14, bold: true))
+                                        .foregroundStyle(VerdeTheme.text)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+                                    Text(agent.status_label).font(VerdeTheme.ui(12))
+                                        .foregroundStyle(agent.status == "failed" ? VerdeTheme.danger : ["aborted", "unknown"].contains(agent.status) ? VerdeTheme.muted : VerdeTheme.accent)
+                                        .padding(.horizontal, 8).padding(.vertical, 4)
+                                        .background(VerdeTheme.alternate, in: Capsule())
+                                    if let updated = agent.updated_at_ms, updated > 0 {
+                                        Text(agoLabel(updated, Int64(Date().timeIntervalSince1970 * 1000)))
+                                    }
+                                }.font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted)
+                                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).padding(12)
+                            }.buttonStyle(.plain)
+                                .accessibilityLabel("\(agent.title), \(agent.status_label)")
+                                .accessibilityHint("Opens subagent transcript. Back returns to the parent.")
+                        }
+                    }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
         }.background(VerdeTheme.panel)
     }
+}
+
+func subagentsHeading(_ provider: String?) -> String {
+    guard let id = provider, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "Subagents" }
+    return "\(providerDisplayName(id)) subagents"
 }
 
 private struct AgentsPanelVisibilityKey: EnvironmentKey {

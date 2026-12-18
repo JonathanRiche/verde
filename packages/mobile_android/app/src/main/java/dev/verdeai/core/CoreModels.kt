@@ -333,6 +333,16 @@ data class ChatSubagent(
 )
 
 @Serializable
+data class ChatSubagentView(
+    val `title`: String = "Subagent",
+    val `status`: String = "unknown",
+    val `status_label`: String = "Unknown",
+    val `running`: Boolean = false,
+    val `rows`: List<ChatRow> = emptyList(),
+    val `found`: Boolean = false,
+)
+
+@Serializable
 data class ChatOrchestration(
     val `links`: List<ChatLinkedAgent> = emptyList(),
     val `loaded`: Boolean = false,
@@ -392,6 +402,14 @@ data class ComposerQuery(
     val `api_version`: Long,
     val `revision`: String,
     val `data`: ChatComposerView?,
+    val `error`: LocalError?,
+)
+
+@Serializable
+data class SubagentQuery(
+    val `api_version`: Long,
+    val `revision`: String,
+    val `data`: ChatSubagentView?,
     val `error`: LocalError?,
 )
 

@@ -152,10 +152,27 @@ internal fun isCommandRow(row: ChatRow): Boolean {
 internal fun isSubagentRow(row: ChatRow): Boolean {
     if (row.tool?.kind == "subagent" || row.author == "Subagent") return true
     if (row.author == "Ran command" || row.author == "Command failed") return false
-    val tool = toolField(row.body, "Tool")
-    if (tool != null && tool.trim().lowercase() in setOf("task", "agent", "subagent", "taskexecute", "spawnagent", "spawn_agent")) return true
+    val tool = toolField(row.body, "Tool")?.trim()?.lowercase()?.removePrefix("run ")?.trim()
+    if (tool != null && tool in setOf("task", "agent", "subagent", "taskexecute", "spawnagent", "spawn_agent", "invoke_subagent")) return true
     if (toolField(row.body, "Input")?.contains("\"subagent_type\"") == true) return true
     return toolField(row.body, "Output")?.contains("<task id=\"") == true
+}
+
+/** Stable ref for opening a subagent view from a transcript row (`subagent:` query). */
+internal fun subagentRef(row: ChatRow): String = row.tool?.id?.takeIf { it.isNotBlank() } ?: row.id
+
+/** Stable ref for opening a subagent view from an Agents panel entry (`subagent:` query). */
+internal fun subagentRef(agent: ChatSubagent): String = agent.tool_call_id?.takeIf { it.isNotBlank() } ?: agent.row_id
+
+/** Human-readable title for a subagent card in the transcript. */
+internal fun subagentDisplayTitle(row: ChatRow): String {
+    val summary = row.tool?.summary?.trim()?.takeIf { it.isNotEmpty() }
+    if (summary != null) return summary
+    val title = row.tool?.title?.trim()?.takeIf { it.isNotEmpty() }
+    if (title != null && title.lowercase().removePrefix("run ").trim() !in setOf("task", "agent", "subagent", "taskexecute", "spawnagent", "spawn_agent", "invoke_subagent")) {
+        return title
+    }
+    return "Subagent"
 }
 
 /** The `Label:\n...` section of a tool body, up to the next blank line. */

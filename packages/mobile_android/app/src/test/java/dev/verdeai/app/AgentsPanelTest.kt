@@ -41,7 +41,7 @@ class AgentsPanelTest {
         compose.onNodeWithText("Explore the repo").assertIsDisplayed()
         compose.onNodeWithText("Fix the bug").assertIsDisplayed()
         compose.onNodeWithText("No agents yet", substring = true).assertDoesNotExist()
-        compose.onNodeWithContentDescription("Explore the repo, Working. Show in transcript").assertHasClickAction().performClick()
+        compose.onNodeWithContentDescription("Explore the repo, Working. Open subagent transcript").assertHasClickAction().performClick()
         compose.runOnIdle { assertEquals(listOf("turn:t:msg:2"), shown) }
     }
 
@@ -57,9 +57,9 @@ class AgentsPanelTest {
         }
         compose.runOnIdle { entry.requestFocus() }
         compose.onRoot().performKeyInput { pressKey(Key.Tab) }
-        compose.onNodeWithContentDescription("Explore the repo, Working. Show in transcript").assertIsFocused()
+        compose.onNodeWithContentDescription("Explore the repo, Working. Open subagent transcript").assertIsFocused()
         compose.onRoot().performKeyInput { pressKey(Key.DirectionDown) }
-        compose.onNodeWithContentDescription("Fix the bug, Done. Show in transcript").assertIsFocused()
+        compose.onNodeWithContentDescription("Fix the bug, Done. Open subagent transcript").assertIsFocused()
         compose.onRoot().performKeyInput { pressKey(Key.Enter) }
         compose.runOnIdle { assertEquals(listOf("saved-1"), shown) }
         compose.onRoot().performKeyInput { pressKey(Key.Escape) }

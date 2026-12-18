@@ -65,6 +65,8 @@ pub const LinkedAgent = struct { link_id: []const u8 = "", workspace_id: []const
 /// stored without one. `status`: running, completed, failed, aborted or unknown. `updated_at_ms`:
 /// the stored row's last update, else its creation; null for live turn rows.
 pub const Subagent = struct { row_id: []const u8 = "", tool_call_id: ?[]const u8 = null, title: []const u8 = "Subagent", status: []const u8 = "unknown", status_label: []const u8 = "Unknown", updated_at_ms: ?i64 = null };
+/// Read-only transcript view of a provider subagent (`subagent:<encoded [ws, thread, ...refs]>`).
+pub const SubagentView = struct { title: []const u8 = "Subagent", status: []const u8 = "unknown", status_label: []const u8 = "Unknown", running: bool = false, rows: []const Row = &.{}, found: bool = false };
 /// `links`: linked child chats from the host (`chat.links.list`). `subagents`: provider subagents
 /// from the transcript, newest first; filled only in the thread view, where running ones count as
 /// waiting (and working) while the turn is active.

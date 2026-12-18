@@ -1455,6 +1455,56 @@ extension ChatSubagent {
     }
 }
 
+struct ChatSubagentView: Codable {
+    var `title`: String = "Subagent"
+    var `status`: String = "unknown"
+    var `status_label`: String = "Unknown"
+    var `running`: Bool = false
+    var `rows`: [ChatRow] = []
+    var `found`: Bool = false
+}
+
+extension ChatSubagentView {
+    private enum CodingKeys: String, CodingKey {
+        case `title`
+        case `status`
+        case `status_label`
+        case `running`
+        case `rows`
+        case `found`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`title`) { self.`title` = "Subagent" } else {
+        self.`title` = try c.decode(String.self, forKey: .`title`)
+        }
+        if !c.contains(.`status`) { self.`status` = "unknown" } else {
+        self.`status` = try c.decode(String.self, forKey: .`status`)
+        }
+        if !c.contains(.`status_label`) { self.`status_label` = "Unknown" } else {
+        self.`status_label` = try c.decode(String.self, forKey: .`status_label`)
+        }
+        if !c.contains(.`running`) { self.`running` = false } else {
+        self.`running` = try c.decode(Bool.self, forKey: .`running`)
+        }
+        if !c.contains(.`rows`) { self.`rows` = [] } else {
+        self.`rows` = try c.decode([ChatRow].self, forKey: .`rows`)
+        }
+        if !c.contains(.`found`) { self.`found` = false } else {
+        self.`found` = try c.decode(Bool.self, forKey: .`found`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`title`, forKey: .`title`)
+        try c.encode(self.`status`, forKey: .`status`)
+        try c.encode(self.`status_label`, forKey: .`status_label`)
+        try c.encode(self.`running`, forKey: .`running`)
+        try c.encode(self.`rows`, forKey: .`rows`)
+        try c.encode(self.`found`, forKey: .`found`)
+    }
+}
+
 struct ChatOrchestration: Codable {
     var `links`: [ChatLinkedAgent] = []
     var `loaded`: Bool = false
@@ -1718,6 +1768,36 @@ extension ComposerQuery {
         self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
         self.`revision` = try c.decode(String.self, forKey: .`revision`)
         self.`data` = try c.decodeIfPresent(ChatComposerView.self, forKey: .`data`)
+        self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`revision`, forKey: .`revision`)
+        try c.encode(self.`data`, forKey: .`data`)
+        try c.encode(self.`error`, forKey: .`error`)
+    }
+}
+
+struct SubagentQuery: Codable {
+    var `api_version`: UInt32
+    var `revision`: String
+    var `data`: ChatSubagentView?
+    var `error`: LocalError?
+}
+
+extension SubagentQuery {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `revision`
+        case `data`
+        case `error`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        self.`revision` = try c.decode(String.self, forKey: .`revision`)
+        self.`data` = try c.decodeIfPresent(ChatSubagentView.self, forKey: .`data`)
         self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
     }
     func encode(to encoder: Encoder) throws {

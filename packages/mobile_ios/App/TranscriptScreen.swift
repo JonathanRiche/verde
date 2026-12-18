@@ -44,6 +44,9 @@ struct TranscriptScreen: View {
             if let model {
                 HStack(spacing: 0) {
                     TranscriptBody(model: model, browse: browse, onHosts: onHosts, onAgents: { agentsOpen = true })
+                        .environment(\.openSubagent, { ref in
+                            openRoute(.subagent(workspace: workspaceID, thread: threadID, refs: [ref]))
+                        })
                     if agentsOpen && adaptive.tier.docked {
                         agentsPanel.frame(width: 280)
                     }
@@ -141,7 +144,10 @@ extension TranscriptScreen {
         AgentsPanel(agents: model?.thread?.orchestration, close: { agentsOpen = false }, open: { agent in
             agentsOpen = false
             openRoute(.thread(workspace: agent.workspace_id, thread: agent.local_thread_id))
-        }, workspaces: browse.state.workspaces?.items ?? [])
+        }, workspaces: browse.state.workspaces?.items ?? [], provider: model?.thread?.thread.provider, openSubagent: { agent in
+            agentsOpen = false
+            openRoute(.subagent(workspace: workspaceID, thread: threadID, refs: [subagentRef(agent)]))
+        })
     }
 
     /// "Ask agent" selections (file/diff viewers) and notification replies arrive as prompts;
@@ -916,7 +922,7 @@ private struct StopBar: View {
 
 // MARK: - Rows
 
-private struct TranscriptRow: View {
+struct TranscriptRow: View {
     let item: TranscriptItem
     let model: TranscriptModel
     let turnStartedAt: Int64?

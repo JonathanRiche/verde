@@ -621,8 +621,12 @@ struct RootView: View {
             if let key = companion.visibleKey() { keys.append(key) }
             return keys
         }
-        guard case .thread(let workspace, let thread) = top.route else { return keys }
-        keys.append([top.host, workspace, thread].joined(separator: "/"))
+        switch top.route {
+        case .thread(let workspace, let thread), .subagent(let workspace, let thread, _):
+            keys.append([top.host, workspace, thread].joined(separator: "/"))
+        default:
+            break
+        }
         return keys
     }
 

@@ -3,7 +3,16 @@ import Observation
 
 /// Encodes the core's revision-1 thread identity exactly like `chat.selectorFor`.
 func chatSelector(_ prefix: String, _ workspaceID: String, _ threadID: String) -> String {
-    let json = (try? JSONSerialization.data(withJSONObject: [workspaceID, threadID], options: [.withoutEscapingSlashes])) ?? Data()
+    encodedSelector(prefix, [workspaceID, threadID])
+}
+
+/// Encodes a `subagent:` selector `[workspaceID, threadID, ...refs]`.
+func subagentSelector(_ workspaceID: String, _ threadID: String, _ refs: [String]) -> String {
+    encodedSelector("subagent", [workspaceID, threadID] + refs)
+}
+
+private func encodedSelector(_ prefix: String, _ parts: [String]) -> String {
+    let json = (try? JSONSerialization.data(withJSONObject: parts, options: [.withoutEscapingSlashes])) ?? Data()
     let hex = Array("0123456789ABCDEF")
     var out = prefix + ":"
     for byte in json {
@@ -292,6 +301,14 @@ final class TranscriptModel: DiffRenderSource {
         let workspaces = browse.state.workspaces?.items ?? []
         return workspaces.first { $0.workspace_id == workspaceID }?.threads.first { $0.thread_id == id }
             ?? workspaces.lazy.flatMap(\.threads).first { $0.thread_id == id }
+    }
+
+    /// Queries the read-only provider subagent transcript view from `client_core`.
+    func querySubagent(refs: [String]) async -> ChatSubagentView? {
+        guard !refs.isEmpty else { return nil }
+        guard let activeHost = host ?? (boundHostID.flatMap { browse.hosts.session($0)?.host }) else { return nil }
+        guard let raw = try? await activeHost.query(subagentSelector(workspaceID, threadID, refs)) else { return nil }
+        return (try? JSONDecoder().decode(SubagentQuery.self, from: raw))?.data
     }
 
     var latestOperations: [CoreOperation] { store?.operations?.data?.items ?? [] }

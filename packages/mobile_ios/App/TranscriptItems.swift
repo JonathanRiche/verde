@@ -92,15 +92,50 @@ func isCommandRow(_ row: ChatRow) -> Bool {
     return row.author == "Ran command" || row.author == "Command failed" || shellLike(row.body)
 }
 
+private let subagentToolNames: Set<String> = [
+    "task", "agent", "subagent", "taskexecute", "spawnagent", "spawn_agent", "invoke_subagent",
+]
+
+private func normalizedSubagentToolName(_ raw: String) -> String {
+    let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if lower.hasPrefix("run ") {
+        return String(lower.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    return lower
+}
+
 func isSubagentRow(_ row: ChatRow) -> Bool {
     if row.tool?.kind == "subagent" || row.author == "Subagent" { return true }
     if row.author == "Ran command" || row.author == "Command failed" { return false }
-    if let tool = toolField(row.body, "Tool"),
-       ["task", "agent", "subagent", "taskexecute", "spawnagent", "spawn_agent"].contains(tool.trimmingCharacters(in: .whitespaces).lowercased()) {
+    if let tool = toolField(row.body, "Tool"), subagentToolNames.contains(normalizedSubagentToolName(tool)) {
         return true
     }
     if toolField(row.body, "Input")?.contains("\"subagent_type\"") == true { return true }
     return toolField(row.body, "Output")?.contains("<task id=\"") == true
+}
+
+/// Stable ref for opening a subagent view from a transcript row (`subagent:` query).
+func subagentRef(_ row: ChatRow) -> String {
+    if let id = row.tool?.id, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return id }
+    return row.id
+}
+
+/// Stable ref for opening a subagent view from an Agents panel entry (`subagent:` query).
+func subagentRef(_ agent: ChatSubagent) -> String {
+    if let id = agent.tool_call_id, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return id }
+    return agent.row_id
+}
+
+/// Human-readable title for a subagent card in the transcript.
+func subagentDisplayTitle(_ row: ChatRow) -> String {
+    if let summary = row.tool?.summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+        return summary
+    }
+    if let title = row.tool?.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty,
+       !subagentToolNames.contains(normalizedSubagentToolName(title)) {
+        return title
+    }
+    return "Subagent"
 }
 
 /// The `Label:\n...` section of a tool body, up to the next blank line.

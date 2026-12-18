@@ -161,6 +161,7 @@ test {
     _ = @import("sync_test.zig");
     _ = @import("terminal_test.zig");
     _ = @import("chat_test.zig");
+    _ = @import("subagent.zig");
     _ = @import("manage_test.zig");
     _ = @import("git_changes_test.zig");
     _ = @import("workspace_explorer_test.zig");

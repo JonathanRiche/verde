@@ -11,6 +11,7 @@ const apply = @import("verde_remote").transcript_apply;
 const wire = @import("wire.zig");
 const tool_body = @import("tool_body.zig");
 const background_rows = @import("background_rows.zig");
+const subagent = @import("subagent.zig");
 const V = std.json.Value;
 const E = h.ApiError;
 const eq = h.eq;
@@ -2260,13 +2261,16 @@ pub fn queryJson(a: A, state: *const h.State, selector: []const u8) E!?[]u8 {
     const composer = std.mem.startsWith(u8, selector, "composer:");
     // `thread_live:` is `thread:` for a client that already holds the transcript: see `liveView`.
     const live = std.mem.startsWith(u8, selector, "thread_live:");
-    const suffix = if (composer) selector[9..] else if (live) selector[12..] else if (std.mem.startsWith(u8, selector, "thread:")) selector[7..] else return null;
+    const is_subagent = std.mem.startsWith(u8, selector, "subagent:");
+    const suffix = if (composer) selector[9..] else if (live) selector[12..] else if (is_subagent) selector[9..] else if (std.mem.startsWith(u8, selector, "thread:")) selector[7..] else return null;
     const decoded = std.Uri.percentDecodeInPlace(try a.dupe(u8, suffix));
     const identity = h.parse(a, decoded) catch |e| {
         if (e == error.OutOfMemory) return e;
         return null;
     };
-    if (identity != .array or identity.array.items.len != 2 or identity.array.items[0] != .string or identity.array.items[1] != .string) return null;
+    const min_len: usize = if (is_subagent) 3 else 2;
+    if (identity != .array or identity.array.items.len < min_len or (!is_subagent and identity.array.items.len != 2)) return null;
+    for (identity.array.items) |item| if (item != .string) return null;
     var selected: ?*const Thread = null;
     var selected_index: usize = 0;
     for (state.chat.threads, 0..) |*t, idx| {
@@ -2324,6 +2328,11 @@ pub fn queryJson(a: A, state: *const h.State, selector: []const u8) E!?[]u8 {
             r.reactions = reactions;
         };
         rows = copy;
+    }
+    if (is_subagent) {
+        const refs = try a.alloc([]const u8, identity.array.items.len - 2);
+        for (identity.array.items[2..], refs) |item, *ref| ref.* = item.string;
+        return try h.encode(a, try subagent.project(a, rows, t.events, active(t), refs));
     }
     var usage_: ?m.Usage = null;
     for (rows) |r| if (eq(r.role, "system")) {
@@ -2427,12 +2436,12 @@ fn subagents(a: A, rows: []const m.Row) E![]const m.Subagent {
     const Entry = struct { item: m.Subagent, identity: ?[]const u8, at: i64, index: usize };
     var out: std.ArrayList(Entry) = .empty;
     next: for (rows, 0..) |row, index| {
-        if (!isSubagentRow(row)) continue;
-        const status = subagentStatus(if (row.tool) |tool| tool.status else "unknown");
+        if (!subagent.isSubagentRow(row)) continue;
+        const status = subagent.normalizeStatus(if (row.tool) |tool| tool.status else "unknown");
         const updated = row.updated_at_ms orelse row.created_at_ms;
         const entry: Entry = .{
             .item = .{ .row_id = row.id, .tool_call_id = if (row.tool) |tool| tool.id else null, .title = try subagentTitle(a, row.body), .status = status, .status_label = @import("orchestration.zig").label(status), .updated_at_ms = updated },
-            .identity = if (row.tool) |tool| tool.id else childSessionId(tool_body.section(row.body, "Output:\n") orelse tool_body.section(row.body, "Input:\n") orelse ""),
+            .identity = if (row.tool) |tool| tool.id else subagent.childSessionId(tool_body.section(row.body, "Output:\n") orelse tool_body.section(row.body, "Input:\n") orelse ""),
             .at = updated orelse if (eq(row.delivery, "streaming")) std.math.maxInt(i64) else 0,
             .index = index,
         };
@@ -2454,25 +2463,6 @@ fn subagents(a: A, rows: []const m.Row) E![]const m.Subagent {
     const items = try a.alloc(m.Subagent, out.items.len);
     for (out.items, items) |entry, *item| item.* = entry.item;
     return items;
-}
-/// Desktop `isSubagentTimelineEntry`: a row with a tool call trusts its kind and author; an older
-/// saved row stored without one is recognized from its body (`looksLikeSubagentCard`).
-fn isSubagentRow(row: m.Row) bool {
-    if (!eq(row.role, "system")) return false;
-    const author = std.ascii.eqlIgnoreCase(std.mem.trim(u8, row.author, " \n\r\t"), "Subagent");
-    if (row.tool) |tool| return author or eq(tool.kind, "subagent");
-    if (author) return true;
-    if (@import("headless").provider_types.isSubagentToolName(tool_body.section(row.body, "Tool:\n") orelse "")) return true;
-    if (std.mem.indexOf(u8, tool_body.section(row.body, "Input:\n") orelse "", "\"subagent_type\"") != null) return true;
-    return std.mem.indexOf(u8, tool_body.section(row.body, "Output:\n") orelse "", "<task id=\"") != null;
-}
-/// Desktop `subagentEntryStatus`.
-fn subagentStatus(tool_status: []const u8) []const u8 {
-    if (eq(tool_status, "pending") or eq(tool_status, "in_progress")) return "running";
-    if (eq(tool_status, "completed")) return "completed";
-    if (eq(tool_status, "failed")) return "failed";
-    if (eq(tool_status, "cancelled")) return "aborted";
-    return "unknown";
 }
 const untitled_subagent = "Subagent";
 /// Desktop `parseSubagentConversation` title: the input's description, else a tool title that is
@@ -2515,16 +2505,6 @@ fn firstLine(text: []const u8) []const u8 {
     }
     return "";
 }
-/// Desktop `openCodeChildSessionId`: an OpenCode child session (`ses_…`) named in a tool section.
-fn childSessionId(text: []const u8) ?[]const u8 {
-    for ([_][]const u8{ "<task id=\"", "\"sessionID\":\"", "\"sessionId\":\"" }) |prefix| {
-        const start = std.mem.indexOf(u8, text, prefix) orelse continue;
-        const rest = text[start + prefix.len ..];
-        const end = std.mem.indexOfAny(u8, rest, "\"<") orelse continue;
-        if (std.mem.startsWith(u8, rest[0..end], "ses_")) return rest[0..end];
-    }
-    return null;
-}
 fn sameTurnView(a: ?m.Turn, b: ?m.Turn) bool {
     if (a == null and b == null) return true;
     if (a == null or b == null) return false;
@@ -2541,6 +2521,7 @@ fn sameThreadView(a: Thread, b: Thread) bool {
         equal(store.Thread, a.metadata, b.metadata) and
         equal([]const m.Row, a.rows, b.rows) and
         equal([]const m.Row, a.overlay, b.overlay) and
+        a.events.len == b.events.len and
         optEq(a.cursor, b.cursor) and
         a.loading == b.loading and a.reconcile == b.reconcile and a.page_refresh == b.page_refresh and
         sameTurnView(a.turn, b.turn) and

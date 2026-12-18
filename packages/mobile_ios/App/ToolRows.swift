@@ -66,6 +66,73 @@ struct CopyIconButton: View {
     }
 }
 
+private struct OpenSubagentKey: EnvironmentKey {
+    static let defaultValue: ((String) -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    var openSubagent: ((String) -> Void)? {
+        get { self[OpenSubagentKey.self] }
+        set { self[OpenSubagentKey.self] = newValue }
+    }
+}
+
+/// Clickable provider subagent card: tapping pushes the subagent's own read-only transcript view.
+struct SubagentRowCard: View {
+    let row: ChatRow
+    let child: Bool
+    let onOpen: () -> Void
+    @Environment(\.compactChat) private var compact
+
+    var body: some View {
+        let title = subagentDisplayTitle(row)
+        let failed = commandFailed(row)
+        let running = commandRunning(row)
+        let statusText = running ? "Running" : failed ? "Failed" : row.tool?.status == "cancelled" ? "Stopped" : "Done"
+        Button(action: onOpen) {
+            HStack(spacing: 10) {
+                Image(systemName: "person.2")
+                    .font(.system(size: 14))
+                    .foregroundStyle(VerdeTheme.accent)
+                    .frame(width: 20)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(VerdeTheme.ui(13, bold: true))
+                        .foregroundStyle(failed ? VerdeTheme.danger : VerdeTheme.text)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    Text("Subagent · \(statusText)")
+                        .font(VerdeTheme.ui(11))
+                        .foregroundStyle(running ? VerdeTheme.accent : failed ? VerdeTheme.danger : VerdeTheme.muted)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                ToolStatusIcon(failed: failed, running: running)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(VerdeTheme.muted)
+            }
+            .padding(.horizontal, compact ? 2 : 12)
+            .padding(.vertical, 8)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(compact || child ? Color.clear : VerdeTheme.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+        .overlay {
+            if !compact && !child {
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(failed ? VerdeTheme.danger.opacity(0.7) : running ? VerdeTheme.accent.opacity(0.55) : VerdeTheme.border)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Subagent: \(title), \(statusText)")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityHint("Opens subagent transcript. Back returns to the parent.")
+    }
+}
+
 /// One tool call. `child` rows sit inside a group as hairline-separated rows; a lone call is a card.
 struct ToolCard: View {
     let row: ChatRow
@@ -74,8 +141,17 @@ struct ToolCard: View {
     /// Highlights a Read's file output in the shared syntax palette (S13).
     var source: HighlightSource? = nil
     @Environment(\.compactChat) private var compact
+    @Environment(\.openSubagent) private var openSubagent
 
     var body: some View {
+        if isSubagentRow(row), let openSubagent {
+            SubagentRowCard(row: row, child: child) { openSubagent(subagentRef(row)) }
+        } else {
+            standardToolCard
+        }
+    }
+
+    private var standardToolCard: some View {
         let key = "\(row.id):tool"
         let failed = commandFailed(row)
         let expanded = disclosure.flag(key, failed)
@@ -262,8 +338,17 @@ struct ToolGroupCard: View {
     let disclosure: DisclosureStore
     var source: HighlightSource? = nil
     @Environment(\.compactChat) private var compact
+    @Environment(\.openSubagent) private var openSubagent
 
     var body: some View {
+        if subagent && rows.count == 1, let openSubagent {
+            SubagentRowCard(row: rows[0], child: false) { openSubagent(subagentRef(rows[0])) }
+        } else {
+            groupCard
+        }
+    }
+
+    private var groupCard: some View {
         let counts = toolCounts(rows)
         let expanded = disclosure.flag(id, counts.failed > 0)
         VStack(alignment: .leading, spacing: 0) {
@@ -278,7 +363,7 @@ struct ToolGroupCard: View {
             if expanded { children }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(compact ? Color.clear : VerdeTheme.assistant, in: RoundedRectangle(cornerRadius: 10))
+        .background(compact ? Color.clear : (subagent ? VerdeTheme.accent.opacity(0.07) : VerdeTheme.assistant), in: RoundedRectangle(cornerRadius: 10))
         .overlay {
             // One outline: the failing child carries the error outline, not the group too.
             if !compact { RoundedRectangle(cornerRadius: 10).stroke(counts.running > 0 && counts.failed == 0 ? VerdeTheme.accent : VerdeTheme.border) }

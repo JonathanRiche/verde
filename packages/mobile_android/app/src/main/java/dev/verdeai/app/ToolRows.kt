@@ -294,7 +294,11 @@ internal fun CopyIconButton(label: String, text: () -> String) {
 
 /** One tool call: a single outlined card on its own, or a flat row inside a group. */
 @Composable
-internal fun ToolRow(row: ChatRow, child: Boolean) {
+internal fun ToolRow(row: ChatRow, child: Boolean, onOpenSubagent: ((String) -> Unit)? = null) {
+    if (isSubagentRow(row) && onOpenSubagent != null) {
+        SubagentRowCard(row, child = child, onClick = { onOpenSubagent(subagentRef(row)) })
+        return
+    }
     val display = remember(row) { toolDisplay(row) }
     val disclosure = rememberDisclosure("tool:" + row.id, commandFailed(row))
     val colors = MaterialTheme.colorScheme
@@ -413,9 +417,72 @@ private fun DiffOutput(text: String) {
     }.padding(horizontal = 10.dp), style = diffTextStyle(), softWrap = false, onTextLayout = { layout = it })
 }
 
+/** Clickable provider subagent row: tapping pushes the subagent's own transcript view. */
+@Composable
+internal fun SubagentRowCard(row: ChatRow, child: Boolean, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val title = remember(row) { subagentDisplayTitle(row) }
+    val failed = commandFailed(row)
+    val running = commandRunning(row)
+    val shape = RoundedCornerShape(10.dp)
+    val borderColor = when {
+        failed -> colors.error
+        running -> colors.primary.copy(alpha = 0.55f)
+        else -> colors.outlineVariant
+    }
+    val fillColor = if (child) Color.Transparent else colors.primary.copy(alpha = 0.07f)
+    val statusText = when {
+        running -> "Running"
+        failed -> "Failed"
+        row.tool?.status == "cancelled" -> "Stopped"
+        else -> "Done"
+    }
+    val frame = if (child) Modifier else Modifier.border(1.dp, borderColor, shape).background(fillColor, shape)
+    Row(
+        Modifier.fillMaxWidth().then(frame).heightIn(min = 48.dp)
+            .clickable(role = Role.Button, onClickLabel = "Open subagent transcript", onClick = onClick)
+            .clearAndSetSemantics {
+                contentDescription = "Subagent: $title, $statusText"
+            }
+            .padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(painterResource(R.drawable.ic_tool_people), contentDescription = null, tint = colors.primary, modifier = Modifier.size(18.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                title,
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                color = if (failed) colors.error else colors.onSurface,
+            )
+            Text(
+                "Subagent \u00b7 $statusText",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (running) colors.primary else if (failed) colors.error else colors.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        ToolStatusIcon(row)
+        Icon(
+            Icons.Filled.KeyboardArrowRight,
+            contentDescription = null,
+            tint = colors.onSurfaceVariant,
+            modifier = Modifier.size(20.dp),
+        )
+    }
+}
+
 /** Two or more tool calls (or subagents): one outline, a summary header, flat child rows. */
 @Composable
 internal fun ToolGroupCard(item: TranscriptItem.ToolGroup, ctx: TranscriptContext) {
+    if (item.subagent && item.rows.size == 1 && ctx.onOpenSubagent != null) {
+        val row = item.rows[0]
+        SubagentRowCard(row, child = false, onClick = { ctx.onOpenSubagent.invoke(subagentRef(row)) })
+        return
+    }
     val counts = remember(item.rows) { toolCounts(item.rows) }
     val disclosure = rememberDisclosure(item.key, counts.failed > 0)
     val tabbing = rememberGroupTab(disclosure.expanded)
@@ -426,8 +493,9 @@ internal fun ToolGroupCard(item: TranscriptItem.ToolGroup, ctx: TranscriptContex
     val shape = RoundedCornerShape(10.dp)
     // Reached from the Agents panel: outlined for a moment, like a background task from its bar.
     val highlighted = LocalTranscriptJump.current?.highlight?.let { id -> item.rows.any { it.id == id } } == true
+    val bg = if (item.subagent) colors.primary.copy(alpha = 0.07f) else colors.surfaceContainerLow
     Column(Modifier.fillMaxWidth().border(if (highlighted) 2.dp else 1.dp, if (highlighted) colors.primary else colors.outlineVariant, shape)
-        .background(colors.surfaceContainerLow, shape).then(tabbing)) {
+        .background(bg, shape).then(tabbing)) {
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).then(disclosure.track)
             .clickable(role = Role.Button, onClickLabel = if (disclosure.expanded) "Collapse" else "Expand") { disclosure.toggle() }
             .clearAndSetSemantics {
@@ -437,7 +505,7 @@ internal fun ToolGroupCard(item: TranscriptItem.ToolGroup, ctx: TranscriptContex
             .padding(start = 12.dp, end = 8.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
-                kinds.forEach { Icon(toolKindPainter(it), contentDescription = null, tint = colors.onSurfaceVariant, modifier = Modifier.size(16.dp)) }
+                kinds.forEach { Icon(toolKindPainter(it), contentDescription = null, tint = if (item.subagent) colors.primary else colors.onSurfaceVariant, modifier = Modifier.size(16.dp)) }
             }
             Text(summary, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium,
                 maxLines = 2, overflow = TextOverflow.Ellipsis,
@@ -449,7 +517,7 @@ internal fun ToolGroupCard(item: TranscriptItem.ToolGroup, ctx: TranscriptContex
             item.rows.forEachIndexed { index, row ->
                 if (index > 0 && !commandFailed(row) && !commandFailed(item.rows[index - 1]))
                     HorizontalDivider(Modifier.padding(horizontal = 8.dp), thickness = 1.dp, color = colors.outlineVariant.copy(alpha = .6f))
-                ToolRow(row, child = true)
+                ToolRow(row, child = true, onOpenSubagent = ctx.onOpenSubagent)
             }
         }
     }

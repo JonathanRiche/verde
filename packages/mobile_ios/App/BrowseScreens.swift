@@ -7,6 +7,7 @@ enum BrowseRoute: Hashable {
     case newChat(String?)
     case addWorkspace
     case thread(workspace: String, thread: String)
+    case subagent(workspace: String, thread: String, refs: [String])
     case terminal(workspace: String, terminal: String)
     /// Each push is a distinct new session request.
     case newTerminal(workspace: String, request: UUID)
@@ -106,7 +107,7 @@ final class AppNavigation {
 func routeWorkspaceID(_ route: BrowseRoute?) -> String? {
     switch route {
     case .workspace(let id)?, .changes(let id)?, .files(let id)?: return id
-    case .thread(let workspace, _)?, .terminal(let workspace, _)?, .newTerminal(let workspace, _)?: return workspace
+    case .thread(let workspace, _)?, .subagent(let workspace, _, _)?, .terminal(let workspace, _)?, .newTerminal(let workspace, _)?: return workspace
     case .patch(let workspace, _, _, _)?, .workspaceFile(let workspace, _, _, _)?: return workspace
     case .newChat(let id)?: return id
     default: return nil
@@ -538,7 +539,7 @@ struct TitledSection<Content: View>: View {
 
 private func isThreadRoute(_ route: BrowseRoute) -> Bool {
     switch route {
-    case .thread, .companion, .companionTarget, .companionsList: return true
+    case .thread, .subagent, .companion, .companionTarget, .companionsList: return true
     default: return false
     }
 }
@@ -583,6 +584,8 @@ struct ContentStack<Root: View>: View {
         case .workspace(let id): WorkspaceScreen(model: model, workspaceID: id, actions: actions)
         case .thread(let workspace, let thread):
             TranscriptScreen(browse: model, workspaceID: workspace, threadID: thread, onHosts: actions.hosts)
+        case .subagent(let workspace, let thread, let refs):
+            SubagentScreen(browse: model, workspaceID: workspace, threadID: thread, refs: refs, onHosts: actions.hosts)
         case .terminal(let workspace, let terminal):
             TerminalScreen(browse: model, workspaceID: workspace, terminalID: terminal)
         case .newTerminal(let workspace, _): TerminalScreen(browse: model, workspaceID: workspace, terminalID: nil)

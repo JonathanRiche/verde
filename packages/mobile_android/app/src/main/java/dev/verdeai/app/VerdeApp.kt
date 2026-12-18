@@ -55,6 +55,7 @@ internal object Routes {
     fun companion(hostId: String, id: String) = "companion/${Uri.encode(hostId)}/${Uri.encode(id)}"
     const val WORKSPACE = "workspace/{ws}"
     const val THREAD = "thread/{ws}/{thread}?host={host}"
+    const val SUBAGENT = "subagent/{ws}/{thread}/{refs}?host={host}"
     const val TERMINAL = "terminal/{ws}/{terminal}"
     const val NEW_TERMINAL = "terminal-new/{ws}"
     /** D-12 viewer; the path is one encoded segment, 0 means "no line", and optional `host` pins the target device. */
@@ -76,6 +77,9 @@ internal object Routes {
     fun workspace(ws: String) = "workspace/${Uri.encode(ws)}"
     fun thread(ws: String, thread: String, host: String? = null) =
         "thread/${Uri.encode(ws)}/${Uri.encode(thread)}" + (host?.takeIf { it.isNotEmpty() }?.let { "?host=${Uri.encode(it)}" }.orEmpty())
+    fun subagent(ws: String, thread: String, refs: List<String>, host: String? = null) =
+        "subagent/${Uri.encode(ws)}/${Uri.encode(thread)}/${Uri.encode(encodeSubagentRefs(refs))}" +
+            (host?.takeIf { it.isNotEmpty() }?.let { "?host=${Uri.encode(it)}" }.orEmpty())
     fun terminal(ws: String, terminal: String) = "terminal/${Uri.encode(ws)}/${Uri.encode(terminal)}"
     fun newTerminal(ws: String) = "terminal-new/${Uri.encode(ws)}"
     fun file(ws: String, citation: FileCitation, host: String? = null) =
@@ -170,7 +174,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         val active = hostsState.active
         val curRoute = nav.currentDestination?.route
         val curCompanionHost = if (curRoute == Routes.COMPANION_ON_HOST) nav.currentBackStackEntry?.arguments?.getString("host") else null
-        val curThreadHost = if (curRoute == Routes.THREAD) nav.currentBackStackEntry?.arguments?.getString("host")?.takeIf { it.isNotEmpty() } else null
+        val curThreadHost = if (curRoute == Routes.THREAD || curRoute == Routes.SUBAGENT) nav.currentBackStackEntry?.arguments?.getString("host")?.takeIf { it.isNotEmpty() } else null
         val openingCompanion = switchingToCompanionHost != null && switchingToCompanionHost == active
         val restoringThread = curThreadHost != null && curThreadHost == active
         if (!openingCompanion && !restoringThread && contentHost != active &&
@@ -958,11 +962,23 @@ private fun Graph(nav: NavHostController, hosts: HostsModel, browse: BrowseModel
         composable(Routes.THREAD, arguments = listOf(navArgument("host") { defaultValue = "" })) { entry ->
             val args = entry.arguments
             val ws = args?.getString("ws").orEmpty()
+            val threadId = args?.getString("thread").orEmpty()
             val expectedHost = args?.getString("host").orEmpty()
-            ThreadRoute(hosts, browse, manage, ws, args?.getString("thread").orEmpty(), showHosts,
+            ThreadRoute(hosts, browse, manage, ws, threadId, showHosts,
                 onCitation = { openCitation(expectedHost.takeIf { h -> h.isNotEmpty() }, ws, it) }, onThreadAction = onThreadAction,
                 onOpenThread = { nav.navigate(Routes.thread(ws, it, expectedHost)) }, onOpenAgent = { childWs, child -> nav.navigate(Routes.thread(childWs, child, expectedHost)) },
+                onOpenSubagent = { ref -> nav.navigate(Routes.subagent(ws, threadId, listOf(ref), expectedHost)) },
                 hostId = expectedHost.takeIf { it.isNotEmpty() }) { nav.popBackStack() }
+        }
+        composable(Routes.SUBAGENT, arguments = listOf(navArgument("host") { defaultValue = "" })) { entry ->
+            val args = entry.arguments
+            val ws = args?.getString("ws").orEmpty()
+            val threadId = args?.getString("thread").orEmpty()
+            val refs = decodeSubagentRefs(args?.getString("refs").orEmpty())
+            val expectedHost = args?.getString("host").orEmpty()
+            SubagentRoute(hosts, browse, ws, threadId, refs, hostId = expectedHost.takeIf { it.isNotEmpty() },
+                onCitation = { openCitation(expectedHost.takeIf { h -> h.isNotEmpty() }, ws, it) },
+                onOpenSubagent = { nestedRefs -> nav.navigate(Routes.subagent(ws, threadId, nestedRefs, expectedHost)) }) { nav.popBackStack() }
         }
         composable(Routes.TERMINAL) { entry ->
             val args = entry.arguments

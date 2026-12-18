@@ -183,7 +183,7 @@ internal fun AgentsPanel(agents: ChatOrchestration?, close: () -> Unit, open: (C
             }
             items(subagents, key = { "subagent:" + it.row_id }) { agent ->
                 Surface(onClick = { showSubagent(agent) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                    .named("${agent.title}, ${agent.status_label}. Show in transcript"),
+                    .named("${agent.title}, ${agent.status_label}. Open subagent transcript"),
                     shape = MaterialTheme.shapes.small, color = VerdeColors.Panel) {
                     Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(agent.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)

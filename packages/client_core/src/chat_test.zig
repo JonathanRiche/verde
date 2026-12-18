@@ -3473,3 +3473,44 @@ test "question actions use empty answers and retain the companion card and termi
     try eql("invalid_params", f.host.state.receipts[3].operation.@"error".?.code);
     try std.testing.expectError(error.MissingRequest, f.find("chat.question.answer"));
 }
+
+test "subagent query streams live transcript and delta from parent turn tail" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try daemonTurn(&f, "sub-turn");
+    try f.tail(.{
+        .status = "running",
+        .events = .{
+            .{
+                .seq = 1,
+                .kind = "tool_call",
+                .payload_json = "{\"call_id\":\"call_sa1\",\"title\":\"Agent\",\"kind\":\"subagent\",\"status\":\"in_progress\",\"input\":\"{\\\"description\\\":\\\"Explore codebase\\\",\\\"prompt\\\":\\\"Find routes\\\"}\"}",
+            },
+            .{
+                .seq = 2,
+                .kind = "tool_call",
+                .payload_json = "{\"call_id\":\"call_sa1\",\"transcript\":\"{\\\"type\\\":\\\"tool_use\\\",\\\"id\\\":\\\"r1\\\",\\\"title\\\":\\\"Read\\\",\\\"kind\\\":\\\"read\\\",\\\"input\\\":\\\"{\\\\\\\"path\\\\\\\":\\\\\\\"src/app.kt\\\\\\\"}\\\"}\\n\"}",
+            },
+            .{
+                .seq = 3,
+                .kind = "tool_call",
+                .payload_json = "{\"call_id\":\"call_sa1\",\"transcript_delta\":\"Checking routes...\"}",
+            },
+        },
+    });
+    const selector = "subagent:%5B%22chat-fixture-ws%22%2C%22chat-fixture-thread%22%2C%22call_sa1%22%5D";
+    const data = p.get(try h.parse(f.a(), try f.host.query(selector, f.a())), "data");
+    try expect(p.yes(p.get(data, "found")));
+    try eql("Explore codebase", p.s(data, "title"));
+    try eql("running", p.s(data, "status"));
+    try eql("Running", p.s(data, "status_label"));
+    try expect(p.yes(p.get(data, "running")));
+    const rows = p.rows(p.get(data, "rows"));
+    try expect(rows.len == 4);
+    try eql("Find routes", p.s(rows[0], "body"));
+    try eql("read", p.s(p.get(rows[1], "tool"), "kind"));
+    try eql("Checking routes...", p.s(rows[2], "body"));
+    try eql("streaming", p.s(rows[2], "delivery"));
+    try eql("This subagent is still running.", p.s(rows[3], "body"));
+}

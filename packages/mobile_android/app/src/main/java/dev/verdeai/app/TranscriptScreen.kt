@@ -79,6 +79,8 @@ internal class TranscriptContext(
     val threads: List<ThreadSummary> = emptyList(),
     /** Opens another chat in this workspace by thread id; null when navigation is unavailable. */
     val onOpenThread: ((String) -> Unit)? = null,
+    /** Opens a provider subagent's read-only transcript view by ref (tool_call_id or row_id). */
+    val onOpenSubagent: ((String) -> Unit)? = null,
     val git: GitChangesModel? = null,
 )
 
@@ -88,7 +90,7 @@ internal class TranscriptContext(
  */
 internal data class TranscriptRenderers(
     val message: @Composable (TranscriptItem.Message, TranscriptContext) -> Unit = { item, ctx -> MessageRow(item.row, ctx) },
-    val tool: @Composable (TranscriptItem.Tool, TranscriptContext) -> Unit = { item, _ -> ToolRow(item.row, child = false) },
+    val tool: @Composable (TranscriptItem.Tool, TranscriptContext) -> Unit = { item, ctx -> ToolRow(item.row, child = false, onOpenSubagent = ctx.onOpenSubagent) },
     val toolGroup: @Composable (TranscriptItem.ToolGroup, TranscriptContext) -> Unit = { item, ctx -> ToolGroupCard(item, ctx) },
     val think: @Composable (TranscriptItem.Think, TranscriptContext) -> Unit = { item, ctx -> ThinkCard(item.row, ctx) },
     val diff: @Composable (TranscriptItem.Diff, TranscriptContext) -> Unit = { item, ctx -> DiffCard(item.row, ctx) },
@@ -167,6 +169,7 @@ internal fun transcriptPlaceholder(state: TranscriptState): TranscriptPlaceholde
 internal fun ThreadRoute(hosts: HostsModel, browse: BrowseModel, manage: ManageModel, workspaceId: String, threadId: String, onHosts: () -> Unit,
                          onCitation: (FileCitation) -> Unit = {}, onThreadAction: (ThreadSummary, String) -> Unit,
                          onOpenThread: ((String) -> Unit)? = null, onOpenAgent: ((String, String) -> Unit)? = null,
+                         onOpenSubagent: ((String) -> Unit)? = null,
                          hostId: String? = null, onBack: () -> Unit) {
     val browseState by browse.state.collectAsState()
     val targetHost = hostId?.takeIf { it.isNotEmpty() } ?: browseState.hostId
@@ -194,7 +197,7 @@ internal fun ThreadRoute(hosts: HostsModel, browse: BrowseModel, manage: ManageM
     LaunchedEffect(model) { CommentHandoff.take(targetHost, workspaceId, threadId)?.let(model.composer::appendComment) }
     TranscriptScreen(model, title, onBack, onHosts, { targetHost?.let(hosts::retry); browse.refresh() }, onCitation,
         canEditThread = manageState.view?.can_create_threads == true, onThreadAction = onThreadAction,
-        gitChanges = git, threads = knownThreads, onOpenThread = onOpenThread, onOpenAgent = onOpenAgent, bottomBar = { m, s -> ChatComposer(m, s) })
+        gitChanges = git, threads = knownThreads, onOpenThread = onOpenThread, onOpenAgent = onOpenAgent, onOpenSubagent = onOpenSubagent, bottomBar = { m, s -> ChatComposer(m, s) })
 }
 
 /** One flexible title slot: subtitles never cost the title its second line. */
@@ -239,6 +242,7 @@ internal fun TranscriptScreen(
     threads: List<ThreadSummary> = emptyList(),
     onOpenThread: ((String) -> Unit)? = null,
     onOpenAgent: ((String, String) -> Unit)? = null,
+    onOpenSubagent: ((String) -> Unit)? = null,
     gitChanges: GitChangesModel? = null,
     /** D-08 swaps in the composer; the default is the stop bar. */
     bottomBar: @Composable (TranscriptModel, TranscriptState) -> Unit = { m, s -> StopBar(m, s) },
@@ -252,7 +256,7 @@ internal fun TranscriptScreen(
         state.thread?.let(::transcriptItems).orEmpty().filterNot { it is TranscriptItem.Message && it.row.id in state.removed }
     }
     val now = rememberNow(state.turn?.started_at_ms != null)
-    val context = TranscriptContext(model, now, onCitation, state.turn?.started_at_ms, threads, onOpenThread, gitChanges)
+    val context = TranscriptContext(model, now, onCitation, state.turn?.started_at_ms, threads, onOpenThread, onOpenSubagent, gitChanges)
     val openDrawer = LocalWorkspaceMenu.current
     val tier = LocalWindowTier.current
     // Kept across a fold or rotation (the activity is recreated).
@@ -438,10 +442,10 @@ internal fun TranscriptScreen(
             agentsOpen = false
             if (onOpenAgent != null) onOpenAgent(agent.workspace_id, agent.local_thread_id) else onOpenThread?.invoke(agent.local_thread_id)
         }
-        // A subagent lives in this transcript: close the panel and scroll to its row, as the running-tasks bar does.
+        // A provider subagent opens its own read-only transcript view (falling back to scroll if unavailable).
         val showSubagent: (ChatSubagent) -> Unit = { agent ->
             agentsOpen = false
-            jump.target = agent.row_id
+            if (onOpenSubagent != null) onOpenSubagent(subagentRef(agent)) else jump.target = agent.row_id
         }
         val provider = state.thread?.thread?.provider
         if (wideAgents) {

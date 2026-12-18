@@ -17,8 +17,15 @@ import kotlinx.serialization.json.put
 import java.util.UUID
 
 /** Encodes the core's revision-1 thread identity exactly like `chat.selectorFor`. */
-internal fun chatSelector(prefix: String, workspaceId: String, threadId: String): String {
-    val json = JsonArray(listOf(JsonPrimitive(workspaceId), JsonPrimitive(threadId))).toString()
+internal fun chatSelector(prefix: String, workspaceId: String, threadId: String): String =
+    encodedSelector(prefix, listOf(workspaceId, threadId))
+
+/** Encodes a `subagent:` selector `[workspaceId, threadId, ...refs]`. */
+internal fun subagentSelector(workspaceId: String, threadId: String, refs: List<String>): String =
+    encodedSelector("subagent", buildList { add(workspaceId); add(threadId); addAll(refs) })
+
+private fun encodedSelector(prefix: String, parts: List<String>): String {
+    val json = JsonArray(parts.map(::JsonPrimitive)).toString()
     val out = StringBuilder(prefix).append(':')
     for (byte in json.encodeToByteArray()) {
         val b = byte.toInt() and 0xFF
@@ -476,6 +483,20 @@ internal class TranscriptModel(
 
     /** The core's newest composer projection, read straight from the host (no collector lag). */
     internal fun latestComposer(): ChatComposerView? = decodeComposer(core?.views?.value?.get(composerSelector))
+
+    /** Queries the read-only provider subagent transcript view from `client_core`. */
+    internal suspend fun querySubagent(refs: List<String>): ChatSubagentView? {
+        if (refs.isEmpty()) return null
+        val host = core ?: connected.filterNotNull().first()
+        return try {
+            val raw = host.query(subagentSelector(workspaceId, threadId, refs))
+            CoreJson.decodeFromJsonElement<SubagentQuery>(raw).data
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     /** R8: adds ([on]) or removes your [emoji] reaction on [row]'s stored message; optimistic in the core. */
     fun react(row: ChatRow, emoji: String, on: Boolean) {
