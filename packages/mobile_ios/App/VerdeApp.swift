@@ -432,6 +432,16 @@ struct RootView: View {
         }
     }
 
+    /// Switches to another companion in place from the companion chat header dropdown.
+    private func switchCompanionDirect(hostID: String, companionID: String) {
+        companionSurface.flushActiveDraft()
+        if let found = unifiedRoster.find(hostID: hostID, companionID: companionID) {
+            companionSurface.retainedSidebarCompanion = RetainedSidebarCompanion(hostID: found.hostID, companionID: found.row.id, entry: found)
+        }
+        if hosts.active != hostID { _ = hosts.select(hostID) }
+        navigation.switchCompanionTarget(host: hostID, companionID: companionID)
+    }
+
     /// Use the owner from the host's human-facing projection, even on another device.
     private func openQuestionDetails(hostID: String, card: UserQuestionCard) {
         guard let session = hosts.session(hostID), !isCompanionHostRevoked(session.row) else { return }
@@ -502,6 +512,8 @@ struct RootView: View {
             path.append(route)
         }, targetHostID: hostID, targetCompanionID: companionID, roster: unifiedRoster, openUnifiedCompanions: {
             navigation.openCompanionsList(host: hostID)
+        }, onSwitchCompanion: { nextHostID, nextCompanionID in
+            switchCompanionDirect(hostID: nextHostID, companionID: nextCompanionID)
         }, onCreatedCompanion: { createdHostID, createdID in
             if let createdID, !createdID.isEmpty {
                 openCompanionDirect(hostID: createdHostID, companionID: createdID)

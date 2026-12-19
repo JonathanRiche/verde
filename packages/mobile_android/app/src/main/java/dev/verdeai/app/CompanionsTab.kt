@@ -20,6 +20,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
@@ -29,9 +30,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -413,6 +417,128 @@ private fun FirstCompanionCreateCard(onCreate: () -> Unit) {
 // ---- Companion screen ----
 
 /**
+ * Companion chat header trigger (avatar, name + chevron, host label) and its switcher dropdown
+ * listing every companion across paired hosts plus "Add new companion".
+ */
+@Composable
+internal fun CompanionHeaderSwitcher(
+    entry: CompanionEntry,
+    pose: CompanionState,
+    hostLabel: String?,
+    showHostLabel: Boolean,
+    switcherItems: List<CompanionSwitcherItem>,
+    addEnabled: Boolean,
+    onSelect: (CompanionSwitcherItem) -> Unit,
+    onAddNew: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var switcherOpen by remember { mutableStateOf(false) }
+    val switcherLabel = buildString {
+        append(entry.displayName)
+        if (showHostLabel && !hostLabel.isNullOrBlank()) append(", $hostLabel")
+        append(". Switch companion")
+    }
+    Box(modifier) {
+        Row(
+            Modifier
+                .heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .clickable(role = Role.Button, onClickLabel = "Switch companion") { switcherOpen = true }
+                .pointerHoverIcon(PointerIcon.Hand)
+                .testTag("companion-switcher-trigger")
+                .named(switcherLabel)
+                .padding(horizontal = 4.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            CompanionAvatar(entry.avatar, pose, size = 30.dp, description = companionAvatarLabel(entry.displayName, entry.avatarLook, pose))
+            Column(Modifier.weight(1f, fill = false)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        entry.displayName + if (entry.lead) " \u2605" else "",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    Icon(
+                        Icons.Filled.KeyboardArrowDown,
+                        contentDescription = null,
+                        tint = VerdeColors.Muted,
+                        modifier = Modifier.size(18.dp).testTag("companion-switcher-chevron"),
+                    )
+                }
+                if (showHostLabel && !hostLabel.isNullOrBlank()) {
+                    Text(
+                        hostLabel,
+                        Modifier.semantics(mergeDescendants = true) {}.testTag("companion-home-host"),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = VerdeColors.Muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                setupNote(entry)?.let { Text(it, Modifier.semantics(mergeDescendants = true) {}.testTag("companion-setup-note"), style = MaterialTheme.typography.labelSmall, color = VerdeColors.Accent, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis) }
+            }
+        }
+        DropdownMenu(
+            expanded = switcherOpen,
+            onDismissRequest = { switcherOpen = false },
+            modifier = Modifier.testTag("companion-switcher-menu"),
+        ) {
+            LiveOverMenu()
+            switcherItems.forEach { item ->
+                DropdownMenuItem(
+                    text = {
+                        Column {
+                            Text(
+                                item.displayName + if (item.lead) " \u2605" else "",
+                                fontWeight = if (item.isCurrent) FontWeight.SemiBold else FontWeight.Normal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (item.subtitle.isNotBlank()) {
+                                Text(
+                                    item.subtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = VerdeColors.Muted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    },
+                    leadingIcon = {
+                        CompanionAvatar(item.avatar, item.avatarState, size = 26.dp, badges = false, still = true)
+                    },
+                    trailingIcon = if (item.isCurrent) ({
+                        Icon(Icons.Filled.Check, contentDescription = "Current companion", tint = VerdeColors.Accent, modifier = Modifier.size(18.dp))
+                    }) else null,
+                    modifier = Modifier.testTag("companion-switcher-item-${item.hostId}-${item.companionId}"),
+                    onClick = {
+                        switcherOpen = false
+                        onSelect(item)
+                    },
+                )
+            }
+            HorizontalDivider()
+            DropdownMenuItem(
+                text = { Text("Add new companion", color = if (addEnabled) VerdeColors.Accent else VerdeColors.Muted) },
+                leadingIcon = { Icon(Icons.Filled.Add, contentDescription = null, tint = if (addEnabled) VerdeColors.Accent else VerdeColors.Muted) },
+                enabled = addEnabled,
+                modifier = Modifier.testTag("companion-switcher-add"),
+                onClick = {
+                    switcherOpen = false
+                    onAddNew()
+                },
+            )
+        }
+    }
+}
+
+/**
  * The full companion screen: back, avatar, name (★ for the lead), ⋯ (Works across, Edit, …); tabs.
  * R3/R4: the "↔ scope" pill shows only with the "Show workspace scope in companion header" pref. Opening it makes this companion the active one, so the bubble, crew and
  * conversation follow it.
@@ -447,6 +573,9 @@ internal fun CompanionScreen(
     showHostLabel: Boolean = false,
     fallbackEntry: CompanionEntry? = null,
     device: DeviceProjection? = null,
+    roster: UnifiedCompanionRoster? = null,
+    onSwitchCompanion: ((hostId: String, companionId: String) -> Unit)? = null,
+    canAddCompanion: Boolean? = null,
 ) {
     val state by companion.state.collectAsState()
     val index by companion.crewIndex.collectAsState()
@@ -543,6 +672,17 @@ internal fun CompanionScreen(
     var menu by remember { mutableStateOf(false) }
     var scoping by rememberSaveable { mutableStateOf(false) }
     var confirmDelete by rememberSaveable { mutableStateOf(false) }
+    val switcherItems = remember(roster, hostId, entry, hostLabel, state.companions, online) {
+        buildCompanionSwitcherItems(
+            roster = roster,
+            currentHostId = hostId,
+            currentEntry = entry,
+            currentHostLabel = hostLabel,
+            fallbackCompanions = state.companions.orEmpty(),
+            currentAvailable = online,
+        )
+    }
+    val addEnabled = onNewCompanion != null && (canAddCompanion ?: (state.canEdit && (state.companions?.size ?: 0) < MAX_COMPANIONS))
     fun label(ws: String) = workspaces.find { it.workspace_id == ws }?.label ?: "Workspace"
     Column(Modifier.fillMaxSize().testTag(COMPANION_SCREEN)) {
         Row(Modifier.fillMaxWidth().statusBarsPadding().heightIn(min = 52.dp).padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically,
@@ -553,17 +693,25 @@ internal fun CompanionScreen(
             if (LocalBackVisible.current != false) IconButton(onClick = onBack, modifier = Modifier.named("Back")) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = VerdeColors.Accent)
             } else if (sidebarToggle == null) Spacer(Modifier.width(4.dp))
-            CompanionAvatar(entry.avatar, pose, size = 30.dp, description = companionAvatarLabel(entry.displayName, entry.avatarLook, pose))
-            Column(Modifier.weight(1f)) {
-                Text(entry.displayName + if (entry.lead) " \u2605" else "", style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (showHostLabel && !hostLabel.isNullOrBlank()) {
-                    Text(hostLabel, Modifier.testTag("companion-home-host"), style = MaterialTheme.typography.labelSmall, color = VerdeColors.Muted, maxLines = 1,
-                        overflow = TextOverflow.Ellipsis)
-                }
-                setupNote(entry)?.let { Text(it, Modifier.testTag("companion-setup-note"), style = MaterialTheme.typography.labelSmall, color = VerdeColors.Accent, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis) }
-            }
+            CompanionHeaderSwitcher(
+                entry = entry,
+                pose = pose,
+                hostLabel = hostLabel,
+                showHostLabel = showHostLabel,
+                switcherItems = switcherItems,
+                addEnabled = addEnabled,
+                onSelect = { item ->
+                    if (!item.isCurrent) {
+                        if (onSwitchCompanion != null) {
+                            onSwitchCompanion(item.hostId, item.companionId)
+                        } else if (item.hostId.isEmpty() || item.hostId == hostId) {
+                            companion.switchTo(item.companionId)
+                        }
+                    }
+                },
+                onAddNew = { onNewCompanion?.invoke() },
+                modifier = Modifier.weight(1f),
+            )
             LocalCompanionHeader.current?.takeIf { it.favoriteHost != null }?.let { CompanionHeaderButton(it) }
             if (live != null) {
                 val liveState = companionLiveButtonState(liveUi, liveStarting && isActive, liveSupported, online, isActive)

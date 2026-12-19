@@ -531,3 +531,94 @@ func resolveSelectedCreateHome(
     }
     return homes.first(where: { $0.canCreate }) ?? homes.first
 }
+
+/// One row in the companion chat header switcher dropdown.
+struct CompanionSwitcherItem: Identifiable, Equatable {
+    let hostID: String
+    let companionID: String
+    let row: CompanionRow
+    let hostLabel: String
+    let available: Bool
+    let isCurrent: Bool
+    let avatarState: CompanionAvatarState
+
+    var id: String { "\(hostID):\(companionID)" }
+    var identity: CompanionIdentity { CompanionIdentity(hostID: hostID, companionID: companionID) }
+
+    var subtitle: String {
+        let trimmed = hostLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty && !available { return "\(trimmed) · Offline" }
+        if !trimmed.isEmpty { return trimmed }
+        return available ? "" : "Offline"
+    }
+}
+
+/// Builds the companion switcher dropdown items across all paired hosts, always marking the current
+/// companion and ensuring the current companion is listed even when the unified roster is empty or
+/// still loading.
+func buildCompanionSwitcherItems(
+    roster: UnifiedCompanionRoster?,
+    currentHostID: String,
+    currentEntry: CompanionRow,
+    currentHostLabel: String?,
+    fallbackCompanions: [CompanionRow] = [],
+    currentAvailable: Bool = true
+) -> [CompanionSwitcherItem] {
+    let rosterEntries = roster?.entries ?? []
+    if !rosterEntries.isEmpty {
+        var items = rosterEntries.map { item -> CompanionSwitcherItem in
+            let current = item.row.id == currentEntry.id &&
+                (currentHostID.isEmpty || item.hostID == currentHostID)
+            let state: CompanionAvatarState
+            if !item.available {
+                state = .blocked
+            } else if item.needsYou > 0 {
+                state = .waiting
+            } else {
+                state = .idle
+            }
+            return CompanionSwitcherItem(
+                hostID: item.hostID,
+                companionID: item.row.id,
+                row: item.row,
+                hostLabel: item.hostLabel,
+                available: item.available,
+                isCurrent: current,
+                avatarState: state
+            )
+        }
+        if !items.contains(where: \.isCurrent) {
+            items.insert(
+                CompanionSwitcherItem(
+                    hostID: currentHostID,
+                    companionID: currentEntry.id,
+                    row: currentEntry,
+                    hostLabel: currentHostLabel ?? "",
+                    available: currentAvailable,
+                    isCurrent: true,
+                    avatarState: currentAvailable ? .idle : .blocked
+                ),
+                at: 0
+            )
+        }
+        return items
+    }
+    let localList: [CompanionRow]
+    if fallbackCompanions.contains(where: { $0.id == currentEntry.id }) {
+        localList = fallbackCompanions
+    } else {
+        localList = [currentEntry] + fallbackCompanions.filter { $0.id != currentEntry.id }
+    }
+    let label = currentHostLabel ?? ""
+    return localList.map { row in
+        CompanionSwitcherItem(
+            hostID: currentHostID,
+            companionID: row.id,
+            row: row,
+            hostLabel: label,
+            available: currentAvailable,
+            isCurrent: row.id == currentEntry.id,
+            avatarState: currentAvailable ? .idle : .blocked
+        )
+    }
+}

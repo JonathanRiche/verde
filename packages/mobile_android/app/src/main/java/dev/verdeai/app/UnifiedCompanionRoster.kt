@@ -412,3 +412,99 @@ internal fun resolveSelectedCreateHome(
     }
     return homes.firstOrNull { it.canCreate } ?: homes.firstOrNull()
 }
+
+/** One row in the companion chat header switcher dropdown. */
+internal data class CompanionSwitcherItem(
+    val hostId: String,
+    val companionId: String,
+    val displayName: String,
+    val lead: Boolean,
+    val hostLabel: String,
+    val avatar: AvatarSpec,
+    val available: Boolean,
+    val isCurrent: Boolean,
+    val avatarState: CompanionState,
+) {
+    val identity: CompanionIdentity get() = CompanionIdentity(hostId, companionId)
+    val subtitle: String
+        get() = when {
+            hostLabel.isNotBlank() && !available -> "$hostLabel \u00b7 Offline"
+            hostLabel.isNotBlank() -> hostLabel
+            !available -> "Offline"
+            else -> ""
+        }
+}
+
+/**
+ * Builds the companion switcher dropdown items across all paired hosts, always marking the current
+ * companion and ensuring the current companion is listed even when the unified roster is empty or
+ * still loading.
+ */
+internal fun buildCompanionSwitcherItems(
+    roster: UnifiedCompanionRoster?,
+    currentHostId: String,
+    currentEntry: CompanionEntry,
+    currentHostLabel: String?,
+    fallbackCompanions: List<CompanionEntry> = emptyList(),
+    currentAvailable: Boolean = true,
+): List<CompanionSwitcherItem> {
+    val rosterEntries = roster?.entries.orEmpty()
+    if (rosterEntries.isNotEmpty()) {
+        val items = rosterEntries.map { item ->
+            val current = item.entry.id == currentEntry.id &&
+                (currentHostId.isEmpty() || item.hostId == currentHostId)
+            val state = when {
+                !item.available -> CompanionState.Blocked
+                item.needsYou > 0 -> CompanionState.Waiting
+                else -> CompanionState.Idle
+            }
+            CompanionSwitcherItem(
+                hostId = item.hostId,
+                companionId = item.entry.id,
+                displayName = item.entry.displayName,
+                lead = item.entry.lead,
+                hostLabel = item.hostLabel,
+                avatar = item.entry.avatar,
+                available = item.available,
+                isCurrent = current,
+                avatarState = state,
+            )
+        }.toMutableList()
+        if (items.none { it.isCurrent }) {
+            items.add(
+                0,
+                CompanionSwitcherItem(
+                    hostId = currentHostId,
+                    companionId = currentEntry.id,
+                    displayName = currentEntry.displayName,
+                    lead = currentEntry.lead,
+                    hostLabel = currentHostLabel.orEmpty(),
+                    avatar = currentEntry.avatar,
+                    available = currentAvailable,
+                    isCurrent = true,
+                    avatarState = if (currentAvailable) CompanionState.Idle else CompanionState.Blocked,
+                ),
+            )
+        }
+        return items
+    }
+    val localList = if (fallbackCompanions.any { it.id == currentEntry.id }) {
+        fallbackCompanions
+    } else {
+        listOf(currentEntry) + fallbackCompanions.filter { it.id != currentEntry.id }
+    }
+    val label = currentHostLabel.orEmpty()
+    return localList.map { entry ->
+        CompanionSwitcherItem(
+            hostId = currentHostId,
+            companionId = entry.id,
+            displayName = entry.displayName,
+            lead = entry.lead,
+            hostLabel = label,
+            avatar = entry.avatar,
+            available = currentAvailable,
+            isCurrent = entry.id == currentEntry.id,
+            avatarState = if (currentAvailable) CompanionState.Idle else CompanionState.Blocked,
+        )
+    }
+}

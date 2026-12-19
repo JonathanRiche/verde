@@ -367,4 +367,76 @@ class UnifiedCompanionRosterTest {
         assertFalse(pinned.canCreate)
         assertNotNull(pinned.unavailableReason)
     }
+
+    @Test
+    fun companionSwitcherListsAllPairedHostsMarksExactCurrentAndHandlesSingleCompanion() {
+        val mossLightning = companion("cmp_m", "Moss", lead = true)
+        val mossSls = companion("cmp_m2", "Moss")
+        val juniperSls = companion("cmp_j", "Juniper", needsYou = 2)
+        val state = DevicesState(
+            devices = listOf(
+                device("lightning", "Lightning", listOf(mossLightning), runtimeId = "rt-l"),
+                device("sls", "SLS", listOf(mossSls, juniperSls), runtimeId = "rt-s"),
+            ),
+            loaded = true,
+        )
+        val roster = buildUnifiedCompanionRoster(state, activeHostId = "lightning")
+        val items = buildCompanionSwitcherItems(
+            roster = roster,
+            currentHostId = "lightning",
+            currentEntry = mossLightning,
+            currentHostLabel = "Lightning",
+        )
+        assertEquals(3, items.size)
+        assertEquals(listOf("lightning:cmp_m", "sls:cmp_m2", "sls:cmp_j"), items.map { "${it.hostId}:${it.companionId}" })
+        assertEquals(listOf("Lightning", "SLS", "SLS"), items.map { it.subtitle })
+        // Only the exact (hostId, companionId) is marked current, even with duplicate names.
+        assertEquals(listOf(true, false, false), items.map { it.isCurrent })
+        assertEquals(CompanionState.Waiting, items[2].avatarState)
+
+        // Single companion still returns that companion marked current.
+        val singleState = DevicesState(
+            devices = listOf(device("lightning", "Lightning", listOf(mossLightning), runtimeId = "rt-l")),
+            loaded = true,
+        )
+        val singleRoster = buildUnifiedCompanionRoster(singleState, activeHostId = "lightning")
+        val singleItems = buildCompanionSwitcherItems(
+            roster = singleRoster,
+            currentHostId = "lightning",
+            currentEntry = mossLightning,
+            currentHostLabel = "Lightning",
+        )
+        assertEquals(1, singleItems.size)
+        assertTrue(singleItems[0].isCurrent)
+        assertEquals("Lightning", singleItems[0].subtitle)
+
+        // Offline companion keeps its host label with "· Offline" and Blocked avatar state.
+        val offlineState = DevicesState(
+            devices = listOf(
+                device("lightning", "Lightning", listOf(mossLightning), runtimeId = "rt-l"),
+                device("sls", "SLS", listOf(juniperSls), runtimeId = "rt-s", phase = "reconnecting", connectionNotice = true, connection = "offline"),
+            ),
+            loaded = true,
+        )
+        val offlineRoster = buildUnifiedCompanionRoster(offlineState, activeHostId = "lightning")
+        val offlineItems = buildCompanionSwitcherItems(
+            roster = offlineRoster,
+            currentHostId = "lightning",
+            currentEntry = mossLightning,
+            currentHostLabel = "Lightning",
+        )
+        assertEquals("SLS \u00b7 Offline", offlineItems[1].subtitle)
+        assertEquals(CompanionState.Blocked, offlineItems[1].avatarState)
+
+        // Null/empty roster still falls back to current host companion.
+        val fallbackItems = buildCompanionSwitcherItems(
+            roster = null,
+            currentHostId = "lightning",
+            currentEntry = mossLightning,
+            currentHostLabel = "Lightning",
+        )
+        assertEquals(1, fallbackItems.size)
+        assertTrue(fallbackItems[0].isCurrent)
+        assertEquals("Moss", fallbackItems[0].displayName)
+    }
 }

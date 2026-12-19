@@ -67,6 +67,18 @@ func companionTargetPath(_ path: [HostRoute], host: String, companionID: String)
     return path + [target]
 }
 
+/// Replaces the top companion route in place when switching from the companion header dropdown,
+/// so Back still returns to the previous non-companion screen.
+func switchCompanionPath(_ path: [HostRoute], host: String, companionID: String) -> [HostRoute] {
+    let target = HostRoute(host: host, route: .companionTarget(companionID))
+    if let last = path.last, isCompanionRoute(last.route) {
+        var next = path
+        next[next.count - 1] = target
+        return next
+    }
+    return companionTargetPath(path, host: host, companionID: companionID)
+}
+
 func companionsListPath(_ path: [HostRoute], host: String) -> [HostRoute] {
     if let index = path.firstIndex(where: { $0.route == .companionsList }) { return Array(path.prefix(through: index)) }
     return path + [HostRoute(host: host, route: .companionsList)]
@@ -92,6 +104,12 @@ final class AppNavigation {
     func openCompanionTarget(host: String, companionID: String) {
         companionSurface.selectedTarget = CompanionIdentity(hostID: host, companionID: companionID)
         let next = companionTargetPath(path, host: host, companionID: companionID)
+        if next != path { path = next }
+    }
+
+    func switchCompanionTarget(host: String, companionID: String) {
+        companionSurface.selectedTarget = CompanionIdentity(hostID: host, companionID: companionID)
+        let next = switchCompanionPath(path, host: host, companionID: companionID)
         if next != path { path = next }
     }
 

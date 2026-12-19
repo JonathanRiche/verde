@@ -456,6 +456,7 @@ struct CompanionMainScreen: View {
     @State private var routinesSheet = false
     @State private var creating = false
     @State private var confirmDelete = false
+    @State private var switcherOpen = false
     @State private var pendingPrompt: String?
     @State private var error: String?
     @State private var editingMemory: CompanionMemoryFile?
@@ -480,12 +481,55 @@ struct CompanionMainScreen: View {
         .toolbar {
             if let row {
                 ToolbarItem(placement: .principal) {
-                    HStack(spacing: 8) {
-                        CompanionAvatar(entry: row, state: model.cardInfo(for: row).state, width: 26, badges: false, decorative: true)
-                        Text(row.name + (row.lead ? " ★" : "")).font(VerdeTheme.ui(16, bold: true)).lineLimit(1)
+                    let online = browse.state.host?.phase == "ready" && browse.state.networkAvailable
+                    let switcherItems = buildCompanionSwitcherItems(
+                        roster: nil,
+                        currentHostID: browse.hostID ?? "",
+                        currentEntry: row,
+                        currentHostLabel: browse.hostLabel,
+                        fallbackCompanions: model.companions,
+                        currentAvailable: online
+                    )
+                    Button {
+                        switcherOpen = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            CompanionAvatar(entry: row, state: model.cardInfo(for: row).state, width: 26, badges: false, decorative: true)
+                            Text(row.name + (row.lead ? " ★" : "")).font(VerdeTheme.ui(16, bold: true)).foregroundStyle(VerdeTheme.text).lineLimit(1)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(VerdeTheme.muted)
+                                .accessibilityHidden(true)
+                        }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
-                    .accessibilityElement(children: .combine)
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(row.name). Switch companion")
                     .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("companion-switcher-trigger")
+                    .popover(isPresented: $switcherOpen, attachmentAnchor: .rect(.bounds), arrowEdge: .top) {
+                        CompanionSwitcherPopover(
+                            items: switcherItems,
+                            canAdd: model.list?.isFull != true,
+                            onSelect: { item in
+                                switcherOpen = false
+                                guard !item.isCurrent else { return }
+                                if let surface {
+                                    surface.flushActiveDraft()
+                                    if !surface.browserPath.isEmpty {
+                                        surface.browserPath[surface.browserPath.count - 1] = item.companionID
+                                    }
+                                }
+                                Task { await model.select(item.companionID) }
+                            },
+                            onAddNew: {
+                                switcherOpen = false
+                                if let create { create() } else { creating = true }
+                            }
+                        )
+                        .presentationCompactAdaptation(.popover)
+                    }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     let online = browse.state.host?.phase == "ready" && browse.state.networkAvailable

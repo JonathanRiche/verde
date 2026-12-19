@@ -325,4 +325,91 @@ final class UnifiedCompanionRosterTests: XCTestCase {
         XCTAssertEqual(pinned?.canCreate, false)
         XCTAssertNotNil(pinned?.unavailableReason)
     }
+
+    func testCompanionSwitcherItemsListAllHostsMarkExactCurrentAndHandleSingleCompanion() {
+        let mossLightning = companionRow(id: "cmp_m", name: "Moss", lead: true)
+        let mossSls = companionRow(id: "cmp_m2", name: "Moss")
+        let juniperSls = companionRow(id: "cmp_j", name: "Juniper", needsYou: 2)
+        let roster = buildUnifiedCompanionRoster(
+            hosts: [
+                hostInput(id: "lightning", label: "Lightning", companions: [mossLightning], runtimeID: "rt-l"),
+                hostInput(id: "sls", label: "SLS", companions: [mossSls, juniperSls], runtimeID: "rt-s"),
+            ],
+            activeHostID: "lightning"
+        )
+        let items = buildCompanionSwitcherItems(
+            roster: roster,
+            currentHostID: "lightning",
+            currentEntry: mossLightning,
+            currentHostLabel: "Lightning"
+        )
+        XCTAssertEqual(items.count, 3)
+        XCTAssertEqual(items.map(\.id), ["lightning:cmp_m", "sls:cmp_m2", "sls:cmp_j"])
+        XCTAssertEqual(items.map(\.subtitle), ["Lightning", "SLS", "SLS"])
+        // Marks only the exact (hostID, companionID) even when display names collide.
+        XCTAssertEqual(items.map(\.isCurrent), [true, false, false])
+        XCTAssertEqual(items[2].avatarState, .waiting)
+
+        // Single companion still produces [current] so the dropdown opens with current + Add new.
+        let singleRoster = buildUnifiedCompanionRoster(
+            hosts: [hostInput(id: "lightning", label: "Lightning", companions: [mossLightning], runtimeID: "rt-l")],
+            activeHostID: "lightning"
+        )
+        let singleItems = buildCompanionSwitcherItems(
+            roster: singleRoster,
+            currentHostID: "lightning",
+            currentEntry: mossLightning,
+            currentHostLabel: "Lightning"
+        )
+        XCTAssertEqual(singleItems.count, 1)
+        XCTAssertTrue(singleItems[0].isCurrent)
+        XCTAssertEqual(singleItems[0].subtitle, "Lightning")
+
+        // Offline companion keeps host label with "· Offline" and blocked avatar state.
+        let offlineRoster = buildUnifiedCompanionRoster(
+            hosts: [
+                hostInput(id: "lightning", label: "Lightning", companions: [mossLightning], runtimeID: "rt-l"),
+                hostInput(id: "sls", label: "SLS", companions: [juniperSls], runtimeID: "rt-s", phase: "reconnecting", connectionNotice: true, connection: "offline", status: .offline),
+            ],
+            activeHostID: "lightning"
+        )
+        let offlineItems = buildCompanionSwitcherItems(
+            roster: offlineRoster,
+            currentHostID: "lightning",
+            currentEntry: mossLightning,
+            currentHostLabel: "Lightning"
+        )
+        XCTAssertEqual(offlineItems[1].subtitle, "SLS · Offline")
+        XCTAssertEqual(offlineItems[1].avatarState, .blocked)
+
+        // Nil roster still falls back to the current companion.
+        let fallbackItems = buildCompanionSwitcherItems(
+            roster: nil,
+            currentHostID: "lightning",
+            currentEntry: mossLightning,
+            currentHostLabel: "Lightning"
+        )
+        XCTAssertEqual(fallbackItems.count, 1)
+        XCTAssertTrue(fallbackItems[0].isCurrent)
+        XCTAssertEqual(fallbackItems[0].row.name, "Moss")
+    }
+
+    func testSwitchCompanionPathReplacesTopCompanionRouteInPlace() {
+        let base: [HostRoute] = [
+            HostRoute(host: "h1", route: .thread(workspace: "ws1", thread: "th1")),
+            HostRoute(host: "h1", route: .companionTarget("cmp_m")),
+        ]
+        let switched = switchCompanionPath(base, host: "h2", companionID: "cmp_j")
+        XCTAssertEqual(switched, [
+            HostRoute(host: "h1", route: .thread(workspace: "ws1", thread: "th1")),
+            HostRoute(host: "h2", route: .companionTarget("cmp_j")),
+        ])
+
+        // Also replaces legacy .companion route in place.
+        let legacy: [HostRoute] = [HostRoute(host: "h1", route: .companion)]
+        XCTAssertEqual(
+            switchCompanionPath(legacy, host: "h2", companionID: "cmp_j"),
+            [HostRoute(host: "h2", route: .companionTarget("cmp_j"))]
+        )
+    }
 }

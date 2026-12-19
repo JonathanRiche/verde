@@ -91,6 +91,15 @@ internal object Routes {
 internal fun androidx.navigation.NavController.openCompanion(id: String) = navigate(Routes.companion(id)) { launchSingleTop = true }
 internal fun androidx.navigation.NavController.openCompanion(hostId: String, id: String) =
     navigate(Routes.companion(hostId, id)) { launchSingleTop = true }
+internal fun androidx.navigation.NavController.switchCompanion(hostId: String, id: String) {
+    val currentRoute = currentDestination?.route
+    navigate(Routes.companion(hostId, id)) {
+        launchSingleTop = true
+        if (currentRoute == Routes.COMPANION || currentRoute == Routes.COMPANION_ON_HOST) {
+            popUpTo(currentRoute) { inclusive = true }
+        }
+    }
+}
 
 /**
  * Whether a detail screen shows its ‹ Back: always on one-pane windows; beside the list only when the
@@ -300,15 +309,18 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         resolveSidebarCompanionSelection(unifiedRoster, devices, retainedCompanion, hostsState.active, companionActive)
     }
     LaunchedEffect(sidebarDisplay.retained) { retainedCompanion = sidebarDisplay.retained }
-    fun openCompanionTarget(hostId: String, companionId: String) {
+    fun openCompanionTarget(hostId: String, companionId: String, replaceCurrent: Boolean = false) {
         companionTranscript?.composer?.flushNow()
         unifiedRoster.find(hostId, companionId)?.let {
             retainedCompanion = RetainedSidebarCompanion(it.hostId, it.entry.id, it)
         }
+        val go = {
+            contentHost = hostId
+            if (replaceCurrent) nav.switchCompanion(hostId, companionId) else nav.openCompanion(hostId, companionId)
+        }
         val now = hosts.state.value
         if (now.active == hostId && now.pairing == null) {
-            contentHost = hostId
-            nav.openCompanion(hostId, companionId)
+            go()
         } else {
             val curRoute = nav.currentDestination?.route
             if (curRoute != null && curRoute !in setOf(Routes.HOME, Routes.COMPANIONS, Routes.COMPANION, Routes.COMPANION_ON_HOST)) {
@@ -316,10 +328,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
                 pendingReturnHost = threadHost ?: contentHost ?: now.active
             }
             switchingToCompanionHost = hostId
-            hosts.select(hostId) {
-                contentHost = hostId
-                nav.openCompanion(hostId, companionId)
-            }
+            hosts.select(hostId) { go() }
         }
     }
     /**
@@ -588,6 +597,9 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
                 hosts.select(targetHost)
             }
         }
+        val canCreateMore = pairedDevices(devices.devices).any { d ->
+            !isCompanionHostRevoked(d) && (d.companions?.companions?.size ?: 0) < MAX_COMPANIONS
+        }
         CompanionScreen(
             id = id,
             companion = companion,
@@ -628,6 +640,9 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             showHostLabel = pairedDevices(devices.devices).size > 1,
             fallbackEntry = unifiedRoster.find(targetHost, id)?.entry,
             device = hostProjection,
+            roster = unifiedRoster,
+            onSwitchCompanion = { nextHost, nextId -> openCompanionTarget(nextHost, nextId, replaceCurrent = true) },
+            canAddCompanion = canCreateMore,
         )
     }
     val workspaceNames = remember(browseState.workspaces?.items) { workspaceLabels(browseState.workspaces?.items.orEmpty()) }
