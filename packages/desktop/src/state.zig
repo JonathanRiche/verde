@@ -19516,11 +19516,6 @@ pub const AppState = struct {
                 runtime_log.trace("tiled web chat project={d} thread={s}", .{ project_index, key });
             }
         }
-        if (added) {
-            self.saveTiledWebThreads() catch |err| {
-                log.warn("failed to persist tiled web threads: {s}", .{@errorName(err)});
-            };
-        }
     }
 
     fn isWebClientThreadId(local_thread_id: []const u8) bool {
