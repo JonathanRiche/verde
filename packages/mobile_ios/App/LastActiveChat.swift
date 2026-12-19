@@ -102,7 +102,7 @@ func buildShareDestinations(
 
     var uniqueEntries: [ChatListEntry] = []
     for entry in rawEntries {
-        let key = "\(entry.host)|\(entry.workspaceID)|\(entry.thread.thread_id)"
+        let key = "\(entry.host)|\(entry.thread.workspace_id)|\(entry.thread.thread_id)"
         if seen.insert(key).inserted {
             uniqueEntries.append(entry)
         }
@@ -117,18 +117,19 @@ func buildShareDestinations(
     let combinedEntries = Array(uniqueEntries.prefix(30))
 
     let recentChats: [ShareDestination] = combinedEntries.map { entry in
+        let wsID = entry.thread.workspace_id
         let matchesLast = lastActive.map { last in
             last.hostID == entry.host &&
-            last.workspaceID == entry.workspaceID &&
+            last.workspaceID == wsID &&
             last.threadID == entry.thread.thread_id
         } ?? false
         let online = hostOnline[entry.host] ?? true
-        let ws = entry.workspaceLabel.isEmpty ? entry.workspaceID : entry.workspaceLabel
+        let ws = entry.workspaceLabel.isEmpty ? wsID : entry.workspaceLabel
         let baseSub = ws.isEmpty ? entry.deviceLabel : "\(ws) · \(entry.deviceLabel)"
         return ShareDestination(
             hostID: entry.host,
             hostLabel: entry.deviceLabel,
-            workspaceID: entry.workspaceID,
+            workspaceID: wsID,
             threadID: entry.thread.thread_id,
             title: entry.thread.title.isEmpty ? "Untitled chat" : entry.thread.title,
             subtitle: online ? baseSub : "\(baseSub) · Offline",
