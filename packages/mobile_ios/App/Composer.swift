@@ -524,19 +524,24 @@ struct ChatComposer: View {
                 ScrollView(.horizontal) {
                     HStack {
                         ForEach(Array(attachments.enumerated()), id: \.element.local_id) { index, item in
-                            let name = composerImageName(index: index, of: attachments.count)
-                            HStack {
+                            let isImage = item.mime.hasPrefix("image/")
+                            let name = isImage
+                                ? composerImageName(index: index, of: attachments.count)
+                                : fileAttachmentDisplayName(name: item.name, mime: item.mime)
+                            HStack(spacing: 6) {
                                 if let data = model.previews[item.local_id], let image = UIImage(data: data) {
                                     Image(uiImage: image).resizable().scaledToFit().frame(width: 44, height: 44).accessibilityHidden(true)
+                                } else if !isImage {
+                                    FileTypeBadge(badge: SharedAttachmentSupport.typeBadge(mime: item.mime, name: name))
                                 }
-                                Text(name).font(VerdeTheme.ui(12))
-                                    .accessibilityLabel(composerImageSpokenName(index: index, of: attachments.count))
+                                Text(name).font(VerdeTheme.ui(12)).lineLimit(1).truncationMode(.middle)
+                                    .accessibilityLabel(isImage ? composerImageSpokenName(index: index, of: attachments.count) : name)
                                 Button { model.detach(item.local_id) } label: {
                                     Image(systemName: "xmark.circle.fill").foregroundStyle(VerdeTheme.muted).minTarget()
                                 }
                                 .buttonStyle(.plain)
                                 // S44: "Remove photo 3 of 16".
-                                .accessibilityLabel("Remove " + composerImageSpokenName(index: index, of: attachments.count).lowercased())
+                                .accessibilityLabel("Remove " + (isImage ? composerImageSpokenName(index: index, of: attachments.count).lowercased() : name))
                                 .disabled(model.busy || model.pending)
                             }
                         }
@@ -1073,18 +1078,42 @@ struct ChatComposer: View {
         model.attachAll(images, skipped: unreadable ? "This image couldn't be opened." : nil)
     }
 
-    /// Picked files, in order, with the same size and type checks as one.
+    /// Picked files, in order: accepts images (re-encoded to JPEG) and PDFs up to 25 MB,
+    /// using the shared extensible `SharedAttachmentSupport` registry.
     @MainActor private func prepareFiles(_ urls: [URL]) {
-        var images: [Data] = []
-        var rejected = false
+        var attachments: [ComposerModel.PickedAttachment] = []
+        var tooLarge = 0
+        var rejected = 0
         for url in urls {
             let access = url.startAccessingSecurityScopedResource()
             defer { if access { url.stopAccessingSecurityScopedResource() } }
-            guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 24 * 1024 * 1024,
-                  let data = try? Data(contentsOf: url), let image = UIImage(data: data), let bytes = composerImage(image) else { rejected = true; continue }
-            images.append(bytes)
+            let rawName = SharedAttachmentSupport.sanitizeFileName(url.lastPathComponent)
+            let utType = try? url.resourceValues(forKeys: [.contentTypeKey]).contentType
+            let kind = SharedAttachmentSupport.classify(
+                mime: utType?.preferredMIMEType,
+                name: rawName,
+                utTypeIdentifier: utType?.identifier
+            )
+            guard let kind else { rejected += 1; continue }
+            let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize
+            if let size, size > SharedAttachmentSupport.maxFileBytes { tooLarge += 1; continue }
+            guard let data = try? Data(contentsOf: url), !data.isEmpty else { rejected += 1; continue }
+            if data.count > SharedAttachmentSupport.maxFileBytes { tooLarge += 1; continue }
+            switch kind {
+            case .image:
+                guard let image = UIImage(data: data), let bytes = composerImage(image) else { rejected += 1; continue }
+                let imgName = rawName.lowercased().hasSuffix(".jpg") || rawName.lowercased().hasSuffix(".jpeg") ? rawName : "Photo.jpg"
+                attachments.append(.init(name: imgName, mime: "image/jpeg", data: bytes))
+            case .pdf:
+                let pdfName = rawName.lowercased().hasSuffix(".pdf") ? rawName : "\(rawName).pdf"
+                attachments.append(.init(name: pdfName, mime: "application/pdf", data: data))
+            }
         }
-        model.attachAll(images, skipped: rejected ? "Only images can be attached from the phone." : nil)
+        let skipped: String?
+        if tooLarge > 0 { skipped = "Files up to 25 MB can be attached." }
+        else if rejected > 0 { skipped = "Only images and PDFs can be attached." }
+        else { skipped = nil }
+        model.attachAttachments(attachments, skipped: skipped)
     }
 }
 

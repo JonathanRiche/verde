@@ -35,14 +35,15 @@ targets:
           VERDE_APS_ENVIRONMENT: development
         Release:
           VERDE_APS_ENVIRONMENT: production
-          CODE_SIGN_STYLE: Manual
+          CODE_SIGN_STYLE: Automatic
           DEVELOPMENT_TEAM: 38GQPVTPNT
-          CODE_SIGN_IDENTITY: Apple Distribution
-          PROVISIONING_PROFILE_SPECIFIER: Verde App Store
     entitlements:
       path: Generated/App.entitlements
       properties:
         aps-environment: $(VERDE_APS_ENVIRONMENT)
+        # Share Extension hands staged files to the main app through this App Group container.
+        com.apple.security.application-groups:
+          - group.dev.verdeai.app
         # The app's own group stays first (the default for new items); only the per-host push
         # keys are written to the group shared with the notification service extension.
         keychain-access-groups:
@@ -66,6 +67,7 @@ targets:
       path: Generated/App-Info.plist
       properties:
         CFBundleDisplayName: verde
+        VerdeAppGroup: group.dev.verdeai.app
         VerdePushRelayURL: $(VERDE_PUSH_RELAY_URL)
         VerdeAPSEnvironment: $(VERDE_APS_ENVIRONMENT)
         VerdeSharedKeychainGroup: $(AppIdentifierPrefix)dev.verdeai.app.shared
@@ -103,6 +105,44 @@ targets:
       - framework: ../client_core/zig-out/lib/VerdeClient.xcframework
         embed: false
       - target: NotificationServiceExtension
+      - target: ShareExtension
+  ShareExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - ShareExtension
+      - Shared/SharedShareQueue.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.verdeai.app.ShareExtension
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        DEAD_CODE_STRIPPING: YES
+      configs:
+        Release:
+          CODE_SIGN_STYLE: Automatic
+          DEVELOPMENT_TEAM: 38GQPVTPNT
+    entitlements:
+      path: Generated/ShareExtension.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.dev.verdeai.app
+    info:
+      path: Generated/ShareExtension-Info.plist
+      properties:
+        CFBundleDisplayName: verde
+        VerdeAppGroup: group.dev.verdeai.app
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule: >-
+              SUBQUERY(extensionItems, $item, SUBQUERY($item.attachments, $att,
+              ANY $att.registeredTypeIdentifiers UTI-CONFORMS-TO "public.image"
+              OR ANY $att.registeredTypeIdentifiers UTI-CONFORMS-TO "com.adobe.pdf"
+              ).@count >= 1).@count >= 1
   NotificationServiceExtension:
     type: app-extension
     platform: iOS
@@ -121,10 +161,8 @@ targets:
         DEAD_CODE_STRIPPING: YES
       configs:
         Release:
-          CODE_SIGN_STYLE: Manual
+          CODE_SIGN_STYLE: Automatic
           DEVELOPMENT_TEAM: 38GQPVTPNT
-          CODE_SIGN_IDENTITY: Apple Distribution
-          PROVISIONING_PROFILE_SPECIFIER: Verde NSE App Store
     # No aps-environment: the extension only reads the shared push keys.
     entitlements:
       path: Generated/NotificationServiceExtension.entitlements

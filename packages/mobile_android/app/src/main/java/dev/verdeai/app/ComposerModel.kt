@@ -586,8 +586,18 @@ internal class ComposerModel(
             val isImage = image.mime.startsWith("image/")
             if (isImage && image.bytes.size > MAX_IMAGE_BYTES) { notice = "This image is too large to attach."; return@action }
             if (image.bytes.size > MAX_FILE_BYTES) { notice = FILE_TOO_LARGE; return@action }
-            val added = AttachmentInput(local_id=(if (isImage) "img-" else "file-") + UUID.randomUUID(), name=image.name, mime=image.mime,
-                byte_size=image.bytes.size.toString(), bytes_base64=Base64.getEncoder().encodeToString(image.bytes))
+            val localId = (if (isImage) "img-" else "file-") + UUID.randomUUID()
+            val b64 = if (image.bytes.size <= AttachmentSupport.INLINE_THRESHOLD_BYTES) {
+                Base64.getEncoder().encodeToString(image.bytes)
+            } else {
+                if (!chat.stageDraftBlob(localId, image.bytes)) {
+                    notice = "Couldn't attach ${image.name}."
+                    return@action
+                }
+                ""
+            }
+            val added = AttachmentInput(local_id = localId, name = image.name, mime = image.mime,
+                byte_size = image.bytes.size.toString(), bytes_base64 = b64)
             val op = setDraft(field.text, existing + added)
             if (op == null || op.state == "failed") return@action fail(op)
             // Only images are previewed; a file's bytes stay with the core alone.
@@ -682,11 +692,11 @@ internal class ComposerModel(
          */
         const val MAX_IMAGE_BYTES = 700 * 1024
         /**
-         * Per file that isn't an image: the core's `MAX_FILE_BYTES` (packages/client_core/src/chat.zig),
-         * whose base64 fits one `draft_set` event. The core also bounds a draft's attachments together.
+         * Per file that isn't an image: matches `chat.MAX_FILE_BYTES` (25 MiB) and the daemon's
+         * `MAX_FILE_ATTACHMENT_BYTES`. Files above 512 KiB stream via `draft_attachment_chunk`.
          */
-        const val MAX_FILE_BYTES = 8 * 1024 * 1024
-        const val FILE_TOO_LARGE = "Files up to 8 MB can be attached."
+        const val MAX_FILE_BYTES = 25 * 1024 * 1024
+        const val FILE_TOO_LARGE = "Files up to 25 MB can be attached."
         private val detached = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     }
 }

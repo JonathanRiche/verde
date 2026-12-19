@@ -17,6 +17,7 @@ const schedules = @import("schedules.zig");
 const message_senders = @import("message_senders.zig");
 const message_reactions = @import("message_reactions.zig");
 const message_replies = @import("message_replies.zig");
+const message_files = @import("message_files.zig");
 const companion_rules = @import("companion_rules.zig");
 const companion_decisions = @import("companion_decisions.zig");
 const companion_changes = @import("companion_changes.zig");
@@ -198,6 +199,7 @@ pub fn initialize(conn: zqlite.Conn) !bool {
     try message_senders.initialize(conn);
     try message_reactions.initialize(conn);
     try message_replies.initialize(conn);
+    try message_files.initialize(conn);
     try companion_rules.initialize(conn);
     try companion_decisions.initialize(conn);
     try companion_changes.initialize(conn);
@@ -293,6 +295,7 @@ fn purgeThread(conn: zqlite.Conn, workspace_id: []const u8, thread_id: []const u
     try message_senders.purgeThread(conn, workspace_id, thread_id);
     try message_reactions.purgeThread(conn, workspace_id, thread_id);
     try message_replies.purgeThread(conn, workspace_id, thread_id);
+    try message_files.purgeThread(conn, workspace_id, thread_id);
     try companion_prompt.purgeThread(conn, workspace_id, thread_id);
     const now_ms: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).nanoseconds, std.time.ns_per_ms));
     try companion_decisions.purgeThread(conn, workspace_id, thread_id, now_ms);

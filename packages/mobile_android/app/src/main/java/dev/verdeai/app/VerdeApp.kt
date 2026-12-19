@@ -396,10 +396,32 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     val shellLifecycle by androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
     val visibleWorkspace = entry?.arguments?.getString("ws")
     val visibleThreadHost = if (route == Routes.THREAD) entry?.arguments?.getString("host")?.takeIf { it.isNotEmpty() } ?: hostsState.active else hostsState.active
-    LaunchedEffect(shellLifecycle, route, visibleThreadHost, visibleWorkspace, openThread) {
+    val lastActivePrefs = remember(context) { LastActiveChatPrefs(context) }
+    var lastActiveChat by remember(context) { mutableStateOf(lastActivePrefs.load()) }
+    val openCompanionId = if (route == Routes.COMPANION || route == Routes.COMPANION_ON_HOST) entry?.arguments?.getString("id") else null
+    val openCompanionHost = if (route == Routes.COMPANION_ON_HOST) entry?.arguments?.getString("host") else hostsState.active
+    LaunchedEffect(shellLifecycle, route, visibleThreadHost, visibleWorkspace, openThread, openCompanionHost, openCompanionId, unifiedRoster) {
         val host = visibleThreadHost
         VisibleThread.tag = if (shellLifecycle.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) && onThreadRoute &&
             host != null && visibleWorkspace != null && openThread != null) NotificationTags.thread(host, visibleWorkspace, openThread) else null
+        if (onThreadRoute && host != null && visibleWorkspace != null && openThread != null) {
+            val rec = LastActiveChatRecord(host, visibleWorkspace, openThread, null)
+            lastActiveChat = rec
+            lastActivePrefs.save(rec)
+        } else if (openCompanionHost != null && !openCompanionId.isNullOrEmpty()) {
+            val matched = unifiedRoster.find(openCompanionHost, openCompanionId)
+            val thread = matched?.entry?.thread_id?.takeIf { it.isNotEmpty() }
+            if (matched != null && thread != null) {
+                val rec = LastActiveChatRecord(
+                    matched.hostId,
+                    matched.entry.workspace_id.ifEmpty { COMPANIONS_WORKSPACE_ID },
+                    thread,
+                    matched.entry.id,
+                )
+                lastActiveChat = rec
+                lastActivePrefs.save(rec)
+            }
+        }
     }
     val mic = rememberMicPermission()
     LaunchedEffect(shellLifecycle) {
@@ -880,6 +902,29 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
                     hosts.showOpenLink(null)
                     openOn(host, Routes.thread(link.workspace_id, link.local_thread_id, host))
                 })
+        }
+    }
+    hostsState.pendingShare?.let { batch ->
+        key(batch.id) {
+            ShareTargetSheet(
+                batch = batch,
+                hosts = hosts,
+                devices = devices,
+                roster = unifiedRoster,
+                lastActive = lastActiveChat,
+                onSent = { dest ->
+                    val rec = LastActiveChatRecord(dest.hostId, dest.workspaceId, dest.threadId, dest.companionId)
+                    lastActiveChat = rec
+                    lastActivePrefs.save(rec)
+                    hosts.showPendingShare(null)
+                    if (dest.companionId != null) {
+                        openCompanionTarget(dest.hostId, dest.companionId)
+                    } else {
+                        openOn(dest.hostId, Routes.thread(dest.workspaceId, dest.threadId, dest.hostId))
+                    }
+                },
+                onDismiss = { hosts.showPendingShare(null) },
+            )
         }
     }
     if (addingDevice) AddHostDialog(onAdd = { hosts.add(it); open(Routes.HOSTS) }, onDismiss = { addingDevice = false })

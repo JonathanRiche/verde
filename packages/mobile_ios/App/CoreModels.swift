@@ -2159,6 +2159,7 @@ enum Event: Codable {
     case `terminal_create`(EventTerminalCreate)
     case `thread_open`(EventThreadOpen)
     case `thread_load_older`(EventThreadLoadOlder)
+    case `draft_attachment_chunk`(EventDraftAttachmentChunk)
     case `draft_set`(EventDraftSet)
     case `composer_select`(EventComposerSelect)
     case `composer_reply`(EventComposerReply)
@@ -2295,6 +2296,7 @@ enum Event: Codable {
         case "terminal_create": self = .`terminal_create`(try EventTerminalCreate(from: decoder))
         case "thread_open": self = .`thread_open`(try EventThreadOpen(from: decoder))
         case "thread_load_older": self = .`thread_load_older`(try EventThreadLoadOlder(from: decoder))
+        case "draft_attachment_chunk": self = .`draft_attachment_chunk`(try EventDraftAttachmentChunk(from: decoder))
         case "draft_set": self = .`draft_set`(try EventDraftSet(from: decoder))
         case "composer_select": self = .`composer_select`(try EventComposerSelect(from: decoder))
         case "composer_reply": self = .`composer_reply`(try EventComposerReply(from: decoder))
@@ -2432,6 +2434,7 @@ enum Event: Codable {
         case .`terminal_create`(let value): try value.encode(to: encoder)
         case .`thread_open`(let value): try value.encode(to: encoder)
         case .`thread_load_older`(let value): try value.encode(to: encoder)
+        case .`draft_attachment_chunk`(let value): try value.encode(to: encoder)
         case .`draft_set`(let value): try value.encode(to: encoder)
         case .`composer_select`(let value): try value.encode(to: encoder)
         case .`composer_reply`(let value): try value.encode(to: encoder)
@@ -3945,6 +3948,48 @@ extension EventThreadLoadOlder {
         try c.encode(self.`thread_id`, forKey: .`thread_id`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
         try tag.encode("thread_load_older", forKey: .type)
+    }
+}
+
+struct EventDraftAttachmentChunk: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `local_id`: String
+    var `offset`: UInt64
+    var `data_base64`: String
+}
+
+extension EventDraftAttachmentChunk {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `local_id`
+        case `offset`
+        case `data_base64`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`local_id` = try c.decode(String.self, forKey: .`local_id`)
+        self.`offset` = try c.decode(UInt64.self, forKey: .`offset`)
+        self.`data_base64` = try c.decode(String.self, forKey: .`data_base64`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`local_id`, forKey: .`local_id`)
+        try c.encode(self.`offset`, forKey: .`offset`)
+        try c.encode(self.`data_base64`, forKey: .`data_base64`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("draft_attachment_chunk", forKey: .type)
     }
 }
 

@@ -122,7 +122,8 @@ class ComposerLabelsTest {
         assertEquals("application/pdf", ImageAttachments.fileMime("Application/PDF", "a.pdf"))
         assertEquals("application/octet-stream", ImageAttachments.fileMime("image/svg+xml", "a.svg"))
         assertEquals("application/octet-stream", ImageAttachments.fileMime("text/plain; charset=utf-8", "a.txt"))
-        assertTrue(ComposerModel.MAX_FILE_BYTES.toLong() * 4 / 3 < 12L * 1024 * 1024)
+        assertEquals(25 * 1024 * 1024, ComposerModel.MAX_FILE_BYTES)
+        assertTrue(AttachmentSupport.STAGE_CHUNK_BYTES.toLong() * 4 / 3 < 12L * 1024 * 1024)
     }
 
     /** S45: the model chip keeps both ends with no space beside the ellipsis ("GPT…Sol"). */

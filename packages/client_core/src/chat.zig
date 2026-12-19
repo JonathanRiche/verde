@@ -325,11 +325,22 @@ fn persist(tx: *h.Transaction, i: usize) E!void {
     t.dirty = true;
     if (!t.loaded or t.storage_id != null) return;
     const storage_key = try key(tx, t);
-    var bytes = try h.encode(tx.allocator(), t.saved);
+    var record = t.saved;
+    const max_persisted_bytes: usize = 256 * 1024;
+    if (try hydrateForPersist(tx, t.saved.inputs, max_persisted_bytes)) |inputs| {
+        record.inputs = inputs;
+    } else {
+        record.inputs = &.{};
+    }
+    if (try hydrateForPersist(tx, t.saved.followup_inputs, max_persisted_bytes)) |inputs| {
+        record.followup_inputs = inputs;
+    } else {
+        record.followup_inputs = &.{};
+    }
+    var bytes = try h.encode(tx.allocator(), record);
     if (bytes.len > h.MAX_INPUT / 2) {
-        // Phone photos outgrow the secure-store record. Keep the text, selection and follow-up;
-        // the images stay in memory for sending, and a restore after the app closes has none.
-        var record = t.saved;
+        // Phone photos/files outgrow the secure-store record. Keep the text, selection and follow-up;
+        // the attachments stay in memory for sending, and a restore after the app closes has none.
         record.inputs = &.{};
         record.followup_inputs = &.{};
         bytes = try h.encode(tx.allocator(), record);
@@ -341,6 +352,25 @@ fn persist(tx: *h.Transaction, i: usize) E!void {
     t.storage_snapshot = t.saved;
     t.storage_revision = t.saved.revision;
     t.dirty = false;
+}
+fn hydrateForPersist(tx: *h.Transaction, inputs: []const wire.AttachmentInput, budget: usize) E!?[]const wire.AttachmentInput {
+    if (inputs.len == 0) return &.{};
+    var total: usize = 0;
+    const out = try tx.allocator().alloc(wire.AttachmentInput, inputs.len);
+    for (inputs, 0..) |input, idx| {
+        out[idx] = input;
+        if (input.bytes_base64.len == 0) {
+            const raw = (try tx.blobBytes(try draftBlobKey(tx.allocator(), input.local_id))) orelse return null;
+            total +|= raw.len;
+            if (total > budget) return null;
+            out[idx].bytes_base64 = try rpc.encodeBase64(tx.allocator(), raw);
+        } else {
+            const size = std.fmt.parseInt(usize, input.byte_size, 10) catch return null;
+            total +|= size;
+            if (total > budget) return null;
+        }
+    }
+    return out;
 }
 fn attachments(a: A, inputs: []const wire.AttachmentInput) E![]const m.Attachment {
     var out: []const m.Attachment = &.{};
@@ -465,10 +495,65 @@ fn beginSend(tx: *h.Transaction, i: usize, intent_id: []const u8, followup: bool
     try add(m.Row, a, &t.overlay, .{ .id = message_id, .role = "user", .body = t.send.?.text, .delivery = "optimistic", .created_at_ms = tx.state.wall_time_ms, .attachments = try attachments(a, t.send.?.inputs), .reply_to = if (t.send.?.reply) |reply| replyRow(t, reply) else null });
     if (needsUpsert(t, t.send.?.settings)) try upsert(tx, i) else try uploadNext(tx, i);
 }
-/// Largest attached file. Its base64 has to fit one `draft_set` event (`h.MAX_HTTP_INPUT`).
-pub const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
-/// Largest draft, all attachments together.
-pub const MAX_DRAFT_ATTACHMENT_BYTES: usize = 12 * 1024 * 1024;
+/// Largest attached file (25 MiB). Bytes live in `Host.blobs` outside the cloned
+/// state, staged either inline in `draft_set` or streamed via `draft_attachment_chunk`.
+pub const MAX_FILE_BYTES: usize = 25 * 1024 * 1024;
+/// Largest aggregate staged draft attachments across all open drafts.
+pub const MAX_DRAFT_ATTACHMENT_BYTES: usize = 100 * 1024 * 1024;
+/// Largest decoded chunk accepted in one `draft_attachment_chunk` call.
+const MAX_DRAFT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+const DRAFT_BLOB_PREFIX = "draft:";
+fn draftBlobKey(a: A, local_id: []const u8) E![]const u8 {
+    return std.fmt.allocPrint(a, "{s}{s}", .{ DRAFT_BLOB_PREFIX, local_id });
+}
+fn isDraftBlobReferenced(state: *const h.State, local_id: []const u8) bool {
+    for (state.chat.threads) |t| {
+        for (t.saved.inputs) |item| if (eq(item.local_id, local_id)) return true;
+        for (t.saved.followup_inputs) |item| if (eq(item.local_id, local_id)) return true;
+        if (t.send) |s| for (s.inputs) |item| if (eq(item.local_id, local_id)) return true;
+    }
+    return false;
+}
+fn dropUnusedDraftBlobs(tx: *h.Transaction, candidates: []const wire.AttachmentInput) E!void {
+    for (candidates) |item| {
+        if (!isDraftBlobReferenced(&tx.state, item.local_id)) {
+            try tx.blob(.{ .drop = try draftBlobKey(tx.allocator(), item.local_id) });
+        }
+    }
+}
+/// Stages raw bytes for a draft attachment into `Host.blobs` in chunks so files
+/// up to 25 MiB never cross FFI as a single giant JSON string or live in cloned state.
+/// Passing `offset == 0` and empty `data_base64` drops any staged bytes for `local_id`.
+pub fn stageAttachmentChunk(tx: *h.Transaction, event: V) E!void {
+    const local_id = try h.string(event, "local_id");
+    if (local_id.len == 0 or local_id.len > 256) return error.InvalidArgument;
+    const offset_raw = try h.integer(event, "offset");
+    if (offset_raw < 0) return error.InvalidArgument;
+    const offset = std.math.cast(usize, offset_raw) orelse return error.InvalidArgument;
+    const data_b64 = try h.string(event, "data_base64");
+    const blob_key = try draftBlobKey(tx.allocator(), local_id);
+    if (offset == 0 and data_b64.len == 0) {
+        try tx.blob(.{ .drop = blob_key });
+        return;
+    }
+    const bytes = try @import("auth.zig").decode64Limit(tx.allocator(), data_b64, MAX_DRAFT_CHUNK_BYTES);
+    if (bytes.len == 0) return error.InvalidArgument;
+    const max_one = @min(tx.state.rpc.limits.max_attachment_bytes, MAX_FILE_BYTES);
+    if (offset == 0) {
+        if (bytes.len > max_one) return error.ResourceLimit;
+        const existing_len = if (try tx.blobBytes(blob_key)) |b| b.len else 0;
+        const total_without = tx.blobPrefixTotalBytes(DRAFT_BLOB_PREFIX) -| existing_len;
+        if (total_without +| bytes.len > MAX_DRAFT_ATTACHMENT_BYTES) return error.ResourceLimit;
+        try tx.blob(.{ .drop = blob_key });
+        try tx.blob(.{ .append = .{ .key = blob_key, .bytes = bytes } });
+    } else {
+        const existing = (try tx.blobBytes(blob_key)) orelse return error.InvalidArgument;
+        if (existing.len != offset) return error.InvalidArgument;
+        if (offset +| bytes.len > max_one) return error.ResourceLimit;
+        if (tx.blobPrefixTotalBytes(DRAFT_BLOB_PREFIX) +| bytes.len > MAX_DRAFT_ATTACHMENT_BYTES) return error.ResourceLimit;
+        try tx.blob(.{ .append = .{ .key = blob_key, .bytes = bytes } });
+    }
+}
 fn isImage(mime: []const u8) bool {
     return std.mem.startsWith(u8, mime, "image/");
 }
@@ -585,7 +670,10 @@ pub fn manifestRouteFor(state: *const h.State, workspace_id: []const u8, runtime
 fn uploadChunk(tx: *h.Transaction, i: usize) E!void {
     const send = &tx.state.chat.threads[i].send.?;
     const input = send.inputs[send.index];
-    const bytes = try @import("auth.zig").decode64Limit(tx.allocator(), input.bytes_base64, tx.state.rpc.limits.max_attachment_bytes);
+    const bytes: []const u8 = if (try tx.blobBytes(try draftBlobKey(tx.allocator(), input.local_id))) |raw|
+        raw
+    else
+        try @import("auth.zig").decode64Limit(tx.allocator(), input.bytes_base64, tx.state.rpc.limits.max_attachment_bytes);
     const item = send.attachments[send.index];
     if (send.offset == bytes.len) {
         try call(tx, i, .commit, "chat.attachment.commit", .{ .attachment_id = item.attachment_id.? }, true, send.intent);
@@ -764,22 +852,45 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
     }
     if (eq(tag, "draft_set")) {
         const inputs = try tx.allocator().dupe(wire.AttachmentInput, try h.decode([]const wire.AttachmentInput, tx.allocator(), p.get(event, "attachments")));
+        if (inputs.len > 16) return error.ResourceLimit;
         var draft_bytes: usize = 0;
         var has_file = false;
+        const max_one = @min(tx.state.rpc.limits.max_attachment_bytes, MAX_FILE_BYTES);
         for (inputs, 0..) |*input, n| {
-            // Empty bytes keep this draft's attachment with the same ID and size, so the platform
-            // never has to hold or resend bytes it cannot read back (restored or pulled-back drafts).
-            if (input.bytes_base64.len == 0) for (t.saved.inputs) |old| {
-                if (eq(old.local_id, input.local_id) and eq(old.byte_size, input.byte_size)) input.* = old;
-            };
-            const bytes = try @import("auth.zig").decode64Limit(tx.allocator(), input.bytes_base64, @min(tx.state.rpc.limits.max_attachment_bytes, MAX_FILE_BYTES));
             const size = std.fmt.parseInt(u64, input.byte_size, 10) catch return error.InvalidArgument;
-            if (size != bytes.len or size > tx.state.rpc.limits.max_attachment_bytes or size == 0 or input.local_id.len == 0 or std.mem.indexOfScalar(u8, input.mime, '/') == null) return error.InvalidArgument;
+            if (size == 0 or size > max_one or input.local_id.len == 0 or std.mem.indexOfScalar(u8, input.mime, '/') == null) return error.InvalidArgument;
             for (inputs[0..n]) |previous| if (eq(previous.local_id, input.local_id)) return error.InvalidArgument;
-            draft_bytes += bytes.len;
+            const blob_key = try draftBlobKey(tx.allocator(), input.local_id);
+            if (input.bytes_base64.len > 0) {
+                const bytes = try @import("auth.zig").decode64Limit(tx.allocator(), input.bytes_base64, max_one);
+                if (size != bytes.len) return error.InvalidArgument;
+                try tx.blob(.{ .drop = blob_key });
+                try tx.blob(.{ .append = .{ .key = blob_key, .bytes = bytes } });
+                // Keep small inline attachments (<= 256 KiB) in `t.saved.inputs` so persisted
+                // drafts survive restart; larger attachments live in `Host.blobs` only.
+                if (bytes.len > 256 * 1024) input.bytes_base64 = "";
+            } else if (try tx.blobBytes(blob_key)) |existing_blob| {
+                if (size != existing_blob.len) return error.InvalidArgument;
+            } else {
+                // Restored small drafts may still hold inline base64 in `t.saved.inputs`.
+                var matched = false;
+                for (t.saved.inputs) |old| {
+                    if (eq(old.local_id, input.local_id) and eq(old.byte_size, input.byte_size) and old.bytes_base64.len > 0) {
+                        const bytes = try @import("auth.zig").decode64Limit(tx.allocator(), old.bytes_base64, max_one);
+                        if (size != bytes.len) return error.InvalidArgument;
+                        try tx.blob(.{ .drop = blob_key });
+                        try tx.blob(.{ .append = .{ .key = blob_key, .bytes = bytes } });
+                        input.* = old;
+                        input.bytes_base64 = "";
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) return error.InvalidArgument;
+            }
+            draft_bytes += @intCast(size);
             if (!isImage(input.mime)) has_file = true;
         }
-        // Every event copies the draft, so its attachments stay bounded together as well as each.
         if (draft_bytes > MAX_DRAFT_ATTACHMENT_BYTES) return error.ResourceLimit;
         if (has_file and !filesSupported(&tx.state)) {
             // An older host stages images only and would refuse the upload at send.
@@ -787,10 +898,12 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
             return true;
         }
         if (t.saved.revision == std.math.maxInt(u64)) return error.ResourceLimit;
+        const previous_inputs = t.saved.inputs;
         t.saved.revision += 1;
         t.saved.text = p.s(event, "text");
         t.saved.inputs = inputs;
         t.edited = true;
+        try dropUnusedDraftBlobs(tx, previous_inputs);
         try add([]const u8, tx.allocator(), &t.storage_intents, id);
         operation(tx, id, "pending", null);
         try persist(tx, i);
@@ -1220,13 +1333,15 @@ fn summary(a: A, t: *const Thread, wall: i64) E!p.ThreadSummary {
     return .{ .workspace_id = try a.dupe(u8, t.workspace_id), .thread_id = t.id, .title = t.metadata.title, .provider = t.saved.selection.provider orelse t.metadata.provider, .model = t.saved.selection.model orelse t.metadata.model_ref, .cwd = t.cwd, .open = true, .archived = t.metadata.archived, .pinned = t.metadata.pinned orelse false, .pinned_at_ms = t.metadata.pinned_at_ms, .reviewed_at_ms = t.metadata.reviewed_at_ms, .last_activity_at_ms = timestamp, .status = if (t.turn) |turn| turn.status else "idle", .history_bucket = if (age < 86400000) "Today" else if (age < 604800000) "This week" else "Older" };
 }
 fn messageRow(a: A, message: store.Message, fallback: []const u8, delivery: []const u8) E!m.Row {
-    var images: []const m.Attachment = &.{};
+    var items: []const m.Attachment = &.{};
     // `index` follows the daemon's order for `chat.attachment.read`: image_path first, then the extra images.
-    for (message.images, 0..) |image, index| try add(m.Attachment, a, &images, .{ .local_id = image.path, .name = baseName(image.path), .mime = image.mime, .byte_size = try decimal(a, image.byte_size), .reference = image.path, .status = "committed", .index = @intCast(index) });
-    if (message.image) |image| if (images.len == 0) {
-        try add(m.Attachment, a, &images, .{ .local_id = image.path, .name = baseName(image.path), .mime = image.mime, .byte_size = try decimal(a, image.byte_size), .reference = image.path, .status = "committed", .index = 0 });
+    for (message.images, 0..) |image, index| try add(m.Attachment, a, &items, .{ .local_id = image.path, .name = baseName(image.path), .mime = image.mime, .byte_size = try decimal(a, image.byte_size), .reference = image.path, .status = "committed", .index = @intCast(index) });
+    if (message.image) |image| if (items.len == 0) {
+        try add(m.Attachment, a, &items, .{ .local_id = image.path, .name = baseName(image.path), .mime = image.mime, .byte_size = try decimal(a, image.byte_size), .reference = image.path, .status = "committed", .index = 0 });
     };
-    return .{ .message_id = if (message.message_id.len > 0) message.message_id else null, .id = if (message.message_id.len > 0) message.message_id else fallback, .role = message.role, .author = message.author, .body = message.body, .delivery = delivery, .created_at_ms = message.created_at_ms, .updated_at_ms = message.updated_at_ms, .attachments = images, .kind = if (message.tool_call_id != null) "tool" else "message", .tool = if (message.tool_call_id) |id| try toolView(a, id, message) else null, .sender = if (message.sender) |s| senderFrom(s.kind, s.companion_id, s.name, s.schedule_id) else null };
+    // Non-image files persisted in `message_files` render as file chips without image read indices.
+    for (message.files) |file| try add(m.Attachment, a, &items, .{ .local_id = file.path, .name = if (file.name.len > 0) file.name else baseName(file.path), .mime = file.mime, .byte_size = try decimal(a, file.byte_size), .reference = file.path, .status = "committed", .index = null });
+    return .{ .message_id = if (message.message_id.len > 0) message.message_id else null, .id = if (message.message_id.len > 0) message.message_id else fallback, .role = message.role, .author = message.author, .body = message.body, .delivery = delivery, .created_at_ms = message.created_at_ms, .updated_at_ms = message.updated_at_ms, .attachments = items, .kind = if (message.tool_call_id != null) "tool" else "message", .tool = if (message.tool_call_id) |id| try toolView(a, id, message) else null, .sender = if (message.sender) |s| senderFrom(s.kind, s.companion_id, s.name, s.schedule_id) else null };
 }
 /// R6 `sender` (`{kind, companion_id, name}`) on a stored message, steer event or the tail's
 /// `user_sender`; null when absent (a human row).
@@ -1910,7 +2025,7 @@ fn receiveResult(tx: *h.Transaction, request: Request, result: V) E!void {
             const input = send.inputs[send.index];
             try add(m.Attachment, tx.allocator(), &send.attachments, .{ .local_id = input.local_id, .name = input.name, .mime = input.mime, .byte_size = input.byte_size, .attachment_id = id, .status = "uploading" });
             send.offset = 0;
-            send.chunk = @min(@as(usize, @intCast(chunk)), @min(@as(usize, 48 * 1024), (tx.state.rpc.limits.max_request_bytes -| 2048) / 4 * 3));
+            send.chunk = @min(@as(usize, @intCast(chunk)), @min(@as(usize, 512 * 1024), (tx.state.rpc.limits.max_request_bytes -| 4096) / 4 * 3));
             if (send.chunk == 0) return error.ResourceLimit;
             if (t.overlay.len > 0) @constCast(&t.overlay[0]).attachments = try sendAttachments(tx.allocator(), send.*);
             try uploadChunk(tx, i);
@@ -1963,6 +2078,7 @@ fn receiveResult(tx: *h.Transaction, request: Request, result: V) E!void {
                 t.saved.revision += 1;
             }
             t.send = null;
+            try dropUnusedDraftBlobs(tx, send.inputs);
             try persist(tx, i);
             try tail(tx, i);
             if (!t.loading) try page(tx, i, false, "");

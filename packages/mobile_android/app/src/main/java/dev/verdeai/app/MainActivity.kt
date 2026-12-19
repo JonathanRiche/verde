@@ -99,8 +99,16 @@ class MainActivity : ComponentActivity() {
         consumeLinkIntent(intent)
     }
     private fun consumeLinkIntent(incoming: Intent) {
+        val share = extractShareIntent(incoming)
         val link = takePairLink(incoming)
         intent = Intent(this, MainActivity::class.java)
+        if (share != null) {
+            lifecycleScope.launch {
+                val batch = stageShareIntent(applicationContext, share)
+                hosts.showPendingShare(batch)
+            }
+            return
+        }
         if (link == null) return
         val uri = android.net.Uri.parse(link)
         if (isVerdeLink(uri)) {

@@ -152,6 +152,16 @@ pub const Attachment = struct {
     attachment_id: ?[]const u8 = null,
 };
 
+/// A non-image file attached to a user message (PDFs and future document/file
+/// types). Returned alongside `Message.images` so transcripts render file chips
+/// without treating them as image inputs.
+pub const MessageFile = struct {
+    path: []const u8,
+    name: []const u8,
+    mime: []const u8,
+    byte_size: usize = 0,
+};
+
 /// Compatibility metadata for a workspace's durable Herdr link.
 pub const HerdrWorkspaceLink = struct {
     remote_alias: []const u8 = "",
@@ -331,9 +341,11 @@ pub const Message = struct {
     /// The passage a user message replies to (`chat.reply_to.v1`). Omitted
     /// when absent.
     reply_to: ?MessageReplyTo = null,
+    /// Non-image files attached to a user message (e.g. PDFs). Omitted when empty.
+    files: []const MessageFile = &.{},
 
     /// Same JSON as the default struct encoding, except that a null `sender`
-    /// or `reply_to` and empty `reactions` are omitted, so message
+    /// or `reply_to` and empty `reactions` or `files` are omitted, so message
     /// fingerprints from before R6 still match.
     pub fn jsonStringify(self: Message, s: anytype) !void {
         try s.beginObject();
@@ -341,7 +353,7 @@ pub const Message = struct {
             const value = @field(self, field_name);
             const skip = if (comptime std.mem.eql(u8, field_name, "sender") or std.mem.eql(u8, field_name, "reply_to"))
                 value == null
-            else if (comptime std.mem.eql(u8, field_name, "reactions"))
+            else if (comptime std.mem.eql(u8, field_name, "reactions") or std.mem.eql(u8, field_name, "files"))
                 value.len == 0
             else if (comptime @typeInfo(field_type) == .optional)
                 value == null and !s.options.emit_null_optional_fields

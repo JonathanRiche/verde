@@ -58,6 +58,7 @@ const caller_token = @import("../daemon/caller_token.zig");
 const agent_prompt_queue = @import("../daemon/agent_prompt_queue.zig");
 const message_reactions = @import("../daemon/message_reactions.zig");
 const message_replies = @import("../daemon/message_replies.zig");
+const message_files = @import("../daemon/message_files.zig");
 const companion_rules = @import("../daemon/companion_rules.zig");
 const chat_questions = @import("../daemon/chat_questions.zig");
 const decision_cards = @import("../daemon/decision_cards.zig");
@@ -1937,6 +1938,11 @@ const ChatTurn = struct {
     /// The passage the user message replies to (`chat.reply_to.v1`); owned.
     /// Stored beside the user row and quoted to the provider, never in the body.
     user_reply_to: ?message_replies.ReplyTo = null,
+    /// Non-image files attached to this turn (`chat.attachments.files.v1`); owned.
+    /// Persisted in `message_files` beside the user row while `file_lines` tells
+    /// the provider where the staged files live on disk.
+    user_files: []const store_protocol.MessageFile = &.{},
+    file_lines: []const []const u8 = &.{},
     /// Gateway-stamped paired device actor + optional display-only `on_behalf_of` (`access.actor.v1`).
     remote_actor: ?RemoteTurnActor = null,
     /// Per-call `link` (contract R7): true links under the proven caller,
@@ -2056,6 +2062,8 @@ const ChatTurn = struct {
         if (self.orchestration_note) |v| allocator.free(v);
         if (self.user_sender) |sender| message_senders.free(allocator, sender);
         if (self.user_reply_to) |reply| message_replies.free(allocator, reply);
+        message_files.freeSlice(allocator, self.user_files);
+        freeStringArray(allocator, self.file_lines);
         if (self.remote_actor) |actor| actor.deinit(allocator);
         allocator.free(self.turn_id);
         allocator.free(self.workspace_id);
@@ -2621,6 +2629,9 @@ const ClaimedAttachments = struct {
     /// Prompt lines ("- name: /staged/path") for claimed files that are not
     /// images; the agent reads those with its own tools.
     file_lines: []const []const u8 = &.{},
+    /// Structured metadata for claimed non-image files persisted in
+    /// `message_files` so transcripts render file chips instead of raw paths.
+    files: []const store_protocol.MessageFile = &.{},
     /// Consumed staged-record ids, retained so a turn-start failure after the
     /// claim can restore the records for a client retry.
     ids: []const []const u8 = &.{},
@@ -2629,6 +2640,7 @@ const ClaimedAttachments = struct {
         freeStringArray(allocator, self.image_paths);
         freeAttachmentArray(allocator, self.images);
         freeStringArray(allocator, self.file_lines);
+        message_files.freeSlice(allocator, self.files);
         freeStringArray(allocator, self.ids);
     }
 };
@@ -10607,10 +10619,10 @@ pub const Daemon = struct {
             break :blk std.math.cast(usize, value.integer) orelse 0;
         };
         const limits: headless.RuntimeLimits = .{};
-        // The portable cap is the smallest per-image size every audited
-        // provider harness ingests; accepting more would defer a
-        // deterministic provider failure past acceptance.
-        const max_declared = @min(limits.max_attachment_bytes, headless.attachment_protocol.MAX_PORTABLE_ATTACHMENT_BYTES);
+        // Images stay under the 16 MiB portable cap every provider harness
+        // accepts inline; non-image files (PDFs, etc.) are read by path and
+        // allow up to 25 MiB.
+        const max_declared = headless.attachment_protocol.maxStagedBytes(is_image, limits.max_attachment_bytes);
         const min_declared: usize = if (is_image) STAGED_ATTACHMENT_MIN_BYTES else 1;
         if (declared < min_declared or declared > max_declared)
             return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "attachment byte_size out of range");
@@ -10960,6 +10972,11 @@ pub const Daemon = struct {
             for (file_lines.items) |line| self.allocator.free(line);
             file_lines.deinit(self.allocator);
         }
+        var files: std.ArrayList(store_protocol.MessageFile) = .empty;
+        errdefer {
+            for (files.items) |file| message_files.freeItem(self.allocator, file);
+            files.deinit(self.allocator);
+        }
 
         // Pure memory work only under this lock (no file/SQLite I/O), and no
         // record state changes until every fallible step has succeeded — an
@@ -10986,9 +11003,30 @@ pub const Daemon = struct {
             }
             if (record.file_name) |name| {
                 // Not an image: no provider image input and no image row. The
-                // prompt names the staged file for the agent to read.
+                // prompt names the staged file for the agent to read while
+                // structured metadata persists in `message_files`.
                 const line = try std.fmt.allocPrint(self.allocator, "- {s}: {s}", .{ name, record.path });
                 errdefer self.allocator.free(line);
+                const file_ref = try std.fmt.allocPrint(
+                    self.allocator,
+                    "{s}{s}",
+                    .{ headless.attachment_protocol.ATTACHMENT_REFERENCE_PREFIX, record.id },
+                );
+                errdefer self.allocator.free(file_ref);
+                const owned_name = try self.allocator.dupe(u8, name);
+                errdefer self.allocator.free(owned_name);
+                const owned_file_mime = try self.allocator.dupe(u8, record.mime);
+                errdefer self.allocator.free(owned_file_mime);
+                try files.append(self.allocator, .{
+                    .path = file_ref,
+                    .name = owned_name,
+                    .mime = owned_file_mime,
+                    .byte_size = record.declared_bytes,
+                });
+                errdefer {
+                    const popped = files.pop().?;
+                    message_files.freeItem(self.allocator, popped);
+                }
                 try file_lines.append(self.allocator, line);
                 continue;
             }
@@ -11027,6 +11065,8 @@ pub const Daemon = struct {
         errdefer freeAttachmentArray(self.allocator, owned_images);
         const owned_lines = try file_lines.toOwnedSlice(self.allocator);
         errdefer freeStringArray(self.allocator, owned_lines);
+        const owned_files = try files.toOwnedSlice(self.allocator);
+        errdefer message_files.freeSlice(self.allocator, owned_files);
         const owned_ids = try ids.toOwnedSlice(self.allocator);
         // Infallible from here: consumption is atomic with the validation
         // above because the daemon lock was never released.
@@ -11035,7 +11075,7 @@ pub const Daemon = struct {
             record.state = .consumed;
             record.updated_at_ms = nowMs();
         }
-        return .{ .image_paths = owned_paths, .images = owned_images, .file_lines = owned_lines, .ids = owned_ids };
+        return .{ .image_paths = owned_paths, .images = owned_images, .file_lines = owned_lines, .files = owned_files, .ids = owned_ids };
     }
 
     /// Undo a successful claim after a later turn-start failure (duplicate
@@ -13496,6 +13536,8 @@ fn recoveryParams(arena: std.mem.Allocator, turn: *const ChatTurn, message_id: [
         .prompt = req.prompt,
         .image_paths = req.image_paths,
         .images = turn.owned_images,
+        .files = turn.user_files,
+        ._queued_file_lines = turn.file_lines,
         .parent_thread_id = turn.parent_thread_id,
         .task_owner = turn.task_owner,
         .agent_sent = turn.agent_sent,
@@ -13546,7 +13588,8 @@ fn restoreTurnInput(daemon: *Daemon, conn: zqlite.Conn, arena: std.mem.Allocator
     var prompt: std.Io.Writer.Allocating = .init(arena);
     try prompt.writer.writeAll(AUTO_RESUME_CONTINUATION_PROMPT);
     if (!native or automatic) {
-        const original = if (turn.user_reply_to) |reply| try message_replies.promptWithQuoteAlloc(arena, reply, turn.request.prompt) else turn.request.prompt;
+        const quoted = if (turn.user_reply_to) |reply| try message_replies.promptWithQuoteAlloc(arena, reply, turn.request.prompt) else turn.request.prompt;
+        const original = if (turn.file_lines.len > 0) try promptWithAttachedFilesAlloc(arena, quoted, turn.file_lines) else quoted;
         try prompt.writer.print("\n\nInterrupted request:\n{s}", .{original});
     }
     var steers = try conn.rows("select steer_id,payload,human from chat_turn_steers where turn_id=? order by rowid", .{turn.turn_id});
@@ -13923,6 +13966,10 @@ fn stageAcceptedChatTurn(daemon: *Daemon, turn: *ChatTurn) !AcceptanceOwnership 
     if (turn.user_reply_to) |reply| {
         message_replies.record(svc.store.conn, user_message_id, workspace_id, local_thread_id, reply, started_at_ms) catch |err|
             log.warn("message reply not recorded turn_id={s}: {s}", .{ turn_id, @errorName(err) });
+    }
+    if (turn.user_files.len > 0) {
+        message_files.record(svc.store.conn, user_message_id, workspace_id, local_thread_id, turn.user_files, started_at_ms) catch |err|
+            log.warn("message files not recorded turn_id={s}: {s}", .{ turn_id, @errorName(err) });
     }
     if (turn.remote_actor) |actor| {
         remote_hosts_store.recordRemoteMessageActor(svc.store.conn, .{
@@ -14486,8 +14533,8 @@ const MESSAGE_REACTIONS_GUARDED_COL =
     "from (select * from message_reactions where message_id = m.message_id order by created_at_ms, rowid) r " ++
     "left join companions c on r.reactor_kind = 'companion' and c.id = r.reactor_id) else null end\n";
 
-const MESSAGE_SELECT_WITH_REACTIONS = MESSAGE_SELECT_BASE_COLS ++ MESSAGE_REACTIONS_GUARDED_COL ++ MESSAGE_SELECT_JOINS;
-const MESSAGE_SELECT_NO_REACTIONS = MESSAGE_SELECT_BASE_COLS ++ "       null\n" ++ MESSAGE_SELECT_JOINS;
+const MESSAGE_SELECT_WITH_REACTIONS = MESSAGE_SELECT_BASE_COLS ++ MESSAGE_REACTIONS_GUARDED_COL ++ "," ++ message_files.FILES_JSON_COLUMN ++ MESSAGE_SELECT_JOINS;
+const MESSAGE_SELECT_NO_REACTIONS = MESSAGE_SELECT_BASE_COLS ++ "       null,\n" ++ message_files.FILES_JSON_COLUMN ++ MESSAGE_SELECT_JOINS;
 
 fn storeHasAnyReactions(store: *const daemon_store.Store) bool {
     if (store.has_message_reactions) |cached| return cached;
@@ -14735,6 +14782,7 @@ fn freeOwnedMessage(allocator: std.mem.Allocator, message: store_protocol.Messag
     }
     message_reactions.freeReactions(allocator, message.reactions);
     if (message.reply_to) |reply| message_replies.free(allocator, reply);
+    message_files.freeSlice(allocator, message.files);
 }
 
 /// Decode one owned message from the shared transcript-column projection.
@@ -14809,6 +14857,11 @@ fn decodeOwnedMessage(
         message_reactions.parseColumnAlloc(allocator, row.nullableText(24)) catch return error.OutOfMemory
     else
         &.{};
+    errdefer message_reactions.freeReactions(allocator, reactions);
+    const files: []const store_protocol.MessageFile = if (row.columnCount() > 25)
+        message_files.parseColumnAlloc(allocator, row.nullableText(25)) catch return error.OutOfMemory
+    else
+        &.{};
     return .{
         .sort_index = std.math.cast(usize, row.int(0)) orelse return error.StoreCorrupt,
         .message_id = message_id,
@@ -14825,6 +14878,7 @@ fn decodeOwnedMessage(
         .sender = sender,
         .reactions = reactions,
         .reply_to = reply_to,
+        .files = files,
     };
 }
 
@@ -28973,11 +29027,18 @@ fn createChatTurnFromParamsWithFallback(
         break :blk try allocator.dupe(u8, resolved);
     };
     errdefer allocator.free(project_path);
-    const prompt = if (claimed_attachments != null and claimed_attachments.?.file_lines.len > 0)
-        try promptWithAttachedFilesAlloc(allocator, jsonString(params.object.get("prompt") orelse .null) orelse return error.InvalidParams, claimed_attachments.?.file_lines)
-    else
-        try requiredDupe(allocator, params, "prompt");
+    const prompt = try requiredDupe(allocator, params, "prompt");
     errdefer allocator.free(prompt);
+    const user_files = if (claimed_attachments) |claim|
+        try message_files.dupeSlice(allocator, claim.files)
+    else
+        try message_files.parseJsonArrayAlloc(allocator, params.object.get("files"));
+    errdefer message_files.freeSlice(allocator, user_files);
+    const file_lines = if (claimed_attachments) |claim|
+        try dupeStringArray(allocator, claim.file_lines)
+    else
+        try jsonStringArray(allocator, params.object.get("_queued_file_lines") orelse .null);
+    errdefer freeStringArray(allocator, file_lines);
     const provider_thread_id = try optionalDupe(allocator, params, "provider_thread_id");
     errdefer if (provider_thread_id) |value| allocator.free(value);
     // Remote clients can echo the draft label. Stage a usable title even
@@ -28985,7 +29046,13 @@ fn createChatTurnFromParamsWithFallback(
     // the generated title's compare-and-set.
     const requested_title = jsonString(params.object.get("thread_title") orelse .null) orelse return error.InvalidParams;
     const thread_title = if (chat_threads.isPlaceholderThreadTitle(requested_title) or requested_title.len == 0) blk: {
-        const fallback = try chat_threads.makeThreadTitle(allocator, titlePrompt(prompt));
+        const title_seed = if (std.mem.trim(u8, prompt, &std.ascii.whitespace).len > 0)
+            titlePrompt(prompt)
+        else if (user_files.len > 0)
+            user_files[0].name
+        else
+            titlePrompt(prompt);
+        const fallback = try chat_threads.makeThreadTitle(allocator, title_seed);
         defer allocator.free(fallback);
         break :blk try allocator.dupe(u8, fallback);
     } else try allocator.dupe(u8, requested_title);
@@ -29071,6 +29138,8 @@ fn createChatTurnFromParamsWithFallback(
         .request = request,
         .owned_image_paths = image_paths,
         .owned_images = owned_images,
+        .user_files = user_files,
+        .file_lines = file_lines,
         .started_at_ms = nowMs(),
         .user_message_id = user_message_id,
         .use_stub = use_stub,
@@ -29642,10 +29711,15 @@ fn interruptChatTurnProvider(
 /// caller then sends the bare prompt).
 fn providerTurnPromptAlloc(daemon: *Daemon, allocator: std.mem.Allocator, turn: *ChatTurn) ?[]u8 {
     // A reply quotes its passage before the user's text (provider only;
-    // the stored body stays the text the user typed).
+    // the stored body stays the text the user typed). Non-image files are
+    // likewise named only for the provider while structured chips persist in
+    // `message_files`.
     const reply_prompt = if (turn.user_reply_to) |reply| message_replies.promptWithQuoteAlloc(allocator, reply, turn.request.prompt) catch null else null;
     defer if (reply_prompt) |text| allocator.free(text);
-    const user_text = turn.resume_prompt orelse reply_prompt orelse turn.request.prompt;
+    const files_base = reply_prompt orelse turn.request.prompt;
+    const files_prompt = if (turn.file_lines.len > 0) promptWithAttachedFilesAlloc(allocator, files_base, turn.file_lines) catch null else null;
+    defer if (files_prompt) |text| allocator.free(text);
+    const user_text = turn.resume_prompt orelse files_prompt orelse files_base;
     const delegated_prompt = if (turn.agent_sent) delegatedPromptAlloc(allocator, user_text, turn.parent_thread_id) catch null else null;
     defer if (delegated_prompt) |text| allocator.free(text);
     const noted_prompt = if (turn.orchestration_note) |note| std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ user_text, note }) catch null else null;
@@ -30987,9 +31061,13 @@ fn freezeTurnAttachments(daemon: *Daemon, turn: *ChatTurn, claim: ?*const Claime
             defer allocator.free(source);
             const snapshot = try attachment_store.snapshotQueuedFile(allocator, daemon.pref_path, turn.turn_id, paths.len + index, source, null);
             defer allocator.free(snapshot);
-            const prompt = try std.mem.replaceOwned(u8, allocator, turn.request.prompt, source, snapshot);
-            allocator.free(turn.request.prompt);
-            turn.request.prompt = prompt;
+            for (turn.file_lines, 0..) |line, line_idx| {
+                if (std.mem.indexOf(u8, line, source) != null) {
+                    const replaced = try std.mem.replaceOwned(u8, allocator, line, source, snapshot);
+                    allocator.free(line);
+                    @constCast(turn.file_lines)[line_idx] = replaced;
+                }
+            }
         }
     }
     freeStringArray(allocator, turn.owned_image_paths);
@@ -31016,6 +31094,8 @@ fn prepareQueuedChatTurn(daemon: *Daemon, turn: *ChatTurn, params: std.json.Valu
     try putQueuedParam(arena, &saved, "prompt", turn.request.prompt);
     try putQueuedParam(arena, &saved, "image_paths", turn.owned_image_paths);
     try putQueuedParam(arena, &saved, "images", turn.owned_images);
+    if (turn.user_files.len > 0) try putQueuedParam(arena, &saved, "files", turn.user_files);
+    if (turn.file_lines.len > 0) try putQueuedParam(arena, &saved, "_queued_file_lines", turn.file_lines);
     try putQueuedParam(arena, &saved, "provider", @tagName(turn.request.provider));
     try putQueuedParam(arena, &saved, "harness", @tagName(turn.request.harness_kind));
     try putQueuedParam(arena, &saved, "model_ref", turn.request.model_ref);
@@ -33535,13 +33615,19 @@ test "chat admission native and RPC mixed attachments retain FIFO identity retri
     const staged = try Fixture.rpc(arena, root, "chat.turn.start", staged_params);
     try std.testing.expect(staged.object.get("result").?.object.get("queued").?.bool);
     try std.testing.expect(daemon.findStagedChatAttachment(image_id).?.state == .consumed);
-    // Store snapshots keep a type extension: provider tools type files by name.
+    // Store snapshots keep a type extension: provider tools type files by name,
+    // while `request.prompt` stays clean user text and `user_files` holds chip metadata.
     var checked_snapshot = false;
     for (daemon.queued_agent_prompts.items) |queued| if (std.mem.eql(u8, queued.turn.turn_id, "staged-mixed")) {
         checked_snapshot = true;
         try std.testing.expect(std.mem.endsWith(u8, queued.turn.request.image_paths[0], ".png"));
-        const stored = std.mem.indexOf(u8, queued.turn.request.prompt, attachment_store.DIR_NAME).?;
-        try std.testing.expect(std.mem.indexOfPos(u8, queued.turn.request.prompt, stored, ".txt") != null);
+        try std.testing.expectEqualStrings("read these", queued.turn.request.prompt);
+        try std.testing.expectEqual(@as(usize, 1), queued.turn.file_lines.len);
+        const stored = std.mem.indexOf(u8, queued.turn.file_lines[0], attachment_store.DIR_NAME).?;
+        try std.testing.expect(std.mem.indexOfPos(u8, queued.turn.file_lines[0], stored, ".txt") != null);
+        try std.testing.expectEqual(@as(usize, 1), queued.turn.user_files.len);
+        try std.testing.expectEqualStrings("notes.txt", queued.turn.user_files[0].name);
+        try std.testing.expectEqualStrings("text/plain", queued.turn.user_files[0].mime);
     };
     try std.testing.expect(checked_snapshot);
     const duplicate_staged = try Fixture.rpc(arena, root, "chat.turn.start", staged_params);
@@ -33560,11 +33646,17 @@ test "chat admission native and RPC mixed attachments retain FIFO identity retri
     try std.testing.expectEqual(@as(usize, 1), daemon.queued_agent_prompts.items.len);
     const restored = daemon.queued_agent_prompts.items[0].turn;
     try std.testing.expectEqualStrings("primary", restored.repository_id.?);
+    try std.testing.expectEqualStrings("read these", restored.request.prompt);
+    try std.testing.expectEqual(@as(usize, 1), restored.file_lines.len);
+    try std.testing.expectEqual(@as(usize, 1), restored.user_files.len);
+    try std.testing.expectEqualStrings("notes.txt", restored.user_files[0].name);
     const marker = "- notes.txt: ";
-    const begin = std.mem.indexOf(u8, restored.request.prompt, marker).? + marker.len;
-    const end = std.mem.indexOfScalarPos(u8, restored.request.prompt, begin, '\n').?;
-    const file_bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, restored.request.prompt[begin..end], arena, .limited(64));
+    const begin = std.mem.indexOf(u8, restored.file_lines[0], marker).? + marker.len;
+    const file_bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, restored.file_lines[0][begin..], arena, .limited(64));
     try std.testing.expectEqualStrings("hello", file_bytes);
+    const provider_prompt = providerTurnPromptAlloc(&daemon, allocator, restored).?;
+    defer allocator.free(provider_prompt);
+    try std.testing.expect(std.mem.indexOf(u8, provider_prompt, restored.file_lines[0]) != null);
     const image_bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, restored.owned_image_paths[0], arena, .limited(64));
     try std.testing.expectEqualSlices(u8, &png, image_bytes);
     try dispatchParentDeliveriesOnce(&daemon);

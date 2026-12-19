@@ -106,6 +106,8 @@ struct RootView: View {
     @State private var addingDevice = false
     @State private var openLink: PendingVerdeLink?
     @State private var pairAfterLink = false
+    @State private var pendingShare: SharedShareBatch?
+    @State private var lastActiveChat: LastActiveChatRecord? = LastActiveChatPrefs.load()
     private var companionSurface: CompanionSurfaceState { navigation.companionSurface }
     @State private var companionSettings = false
     /// The New companion sheet and its preferred initial Home machine.
@@ -593,7 +595,10 @@ struct RootView: View {
         }
         .onChange(of: inbox.pending, initial: true) { _, _ in openNotification() }
         .onChange(of: hosts.loading) { _, _ in openNotification() }
-        .onChange(of: visibleThreads, initial: true) { _, keys in VisibleThread.shared.set(keys) }
+        .onChange(of: visibleThreads, initial: true) { _, keys in
+            VisibleThread.shared.set(keys)
+            recordLastActiveFromRoute()
+        }
         .onChange(of: scenePhase, initial: true) { _, phase in
             // `.inactive` (app switcher, system sheets) keeps the current state.
             lock.phase(phase)
@@ -705,9 +710,43 @@ struct RootView: View {
         }
     }
 
+    private func recordLastActiveFromRoute() {
+        guard let top = path.last else { return }
+        if isCompanionRoute(top.route) {
+            let targetID = companionSurface.selectedTarget?.companionID
+                ?? companion.active?.id
+            if let compID = targetID,
+               let entry = unifiedRoster.find(hostID: top.host, companionID: compID),
+               !entry.row.thread_id.isEmpty {
+                let wsID = entry.row.workspace_id.isEmpty ? companionsWorkspaceID : entry.row.workspace_id
+                let rec = LastActiveChatRecord(hostID: top.host, workspaceID: wsID, threadID: entry.row.thread_id, companionID: compID)
+                lastActiveChat = rec
+                LastActiveChatPrefs.save(rec)
+            }
+            return
+        }
+        if case .thread(let workspace, let thread) = top.route {
+            let rec = LastActiveChatRecord(hostID: top.host, workspaceID: workspace, threadID: thread, companionID: nil)
+            lastActiveChat = rec
+            LastActiveChatPrefs.save(rec)
+        }
+    }
+
     /// Deep link (`verde://open?host_id=...&companion_id=...`) targeting a known companion opens directly
     /// on its authoritative home host without falling back to another host on revocation or unknown host.
     func openDeepLink(_ url: URL) -> Bool {
+        if let shareID = SharedShareQueue.parseShareURL(url) {
+            if let batch = SharedShareQueue.loadBatch(id: shareID) {
+                settings = false
+                devicesSheet = false
+                companionSettings = false
+                companionCreating = false
+                hosts.showPairing(nil)
+                pendingShare?.cleanup()
+                pendingShare = batch
+            }
+            return true
+        }
         if isVerdeLink(url) {
             if let slug = verdeLinkSlug(url) {
                 settings = false
@@ -776,6 +815,40 @@ struct RootView: View {
                 openLink = nil
                 navigation.path = [HostRoute(host: host, route: .thread(workspace: result.workspace_id, thread: result.local_thread_id))]
             })
+            .preferredColorScheme(appearance.resolvedScheme)
+        }
+        .accessibleSheet(item: $pendingShare, onDismiss: {
+            pendingShare?.cleanup()
+            pendingShare = nil
+        }) { batch in
+            ShareTargetSheet(
+                batch: batch,
+                hosts: hosts,
+                browse: browse,
+                roster: unifiedRoster,
+                lastActive: lastActiveChat,
+                onSent: { dest in
+                    let rec = LastActiveChatRecord(hostID: dest.hostID, workspaceID: dest.workspaceID, threadID: dest.threadID, companionID: dest.companionID)
+                    lastActiveChat = rec
+                    LastActiveChatPrefs.save(rec)
+                    batch.cleanup()
+                    pendingShare = nil
+                    if let compID = dest.companionID {
+                        companionSurface.flushActiveDraft()
+                        companionSurface.selectedTarget = CompanionIdentity(hostID: dest.hostID, companionID: compID)
+                        if hosts.active != dest.hostID { _ = hosts.select(dest.hostID) }
+                        Task { await companion.select(compID) }
+                        navigation.path = [HostRoute(host: dest.hostID, route: .companion)]
+                    } else {
+                        if hosts.active != dest.hostID { _ = hosts.select(dest.hostID) }
+                        navigation.path = [HostRoute(host: dest.hostID, route: .thread(workspace: dest.workspaceID, thread: dest.threadID))]
+                    }
+                },
+                onDismiss: {
+                    batch.cleanup()
+                    pendingShare = nil
+                }
+            )
             .preferredColorScheme(appearance.resolvedScheme)
         }
         .presentationAccessibilityRoot(covered: lock.covered)

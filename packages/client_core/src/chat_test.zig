@@ -560,6 +560,102 @@ test "files that are not images attach only on a host that stages them, and uplo
     try eql("notes.pdf", p.s(create, "name"));
 }
 
+test "chunked draft attachments upload up to 25 MiB from host blobs and decode message files" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    f.host.state.rpc.runtime_capabilities = &.{"chat.attachments.files.v1"};
+    f.host.state.rpc.limits.max_attachment_bytes = 50 * 1024 * 1024;
+    // Stage a 9 MiB PDF (past the old 8 MiB single-event limit) in 3 chunks of 3 MiB.
+    const chunk_len: usize = 3 * 1024 * 1024;
+    const total_len: usize = 3 * chunk_len;
+    const chunk = try f.a().alloc(u8, chunk_len);
+    @memset(chunk, 0x25);
+    const encoded = try rpc.encodeBase64(f.a(), chunk);
+    for (0..3) |part| {
+        _ = try f.event("draft_attachment_chunk", .{
+            .local_id = "pdf-big",
+            .offset = @as(i64, @intCast(part * chunk_len)),
+            .data_base64 = encoded,
+        });
+    }
+    try std.testing.expectEqual(@as(usize, total_len), f.host.blobs.get("draft:pdf-big").?.len);
+    // Reference the staged blob in draft_set without re-sending base64.
+    _ = try f.intent("draft_set", .{
+        .text = "review this pdf",
+        .attachments = .{.{
+            .local_id = "pdf-big",
+            .name = "Quarterly Report.pdf",
+            .mime = "application/pdf",
+            .byte_size = try std.fmt.allocPrint(f.a(), "{d}", .{total_len}),
+            .bytes_base64 = "",
+        }},
+    });
+    _ = try f.storage(null, false);
+    const revision = p.s(p.get(p.get(try f.query("composer"), "data"), "draft"), "revision");
+    _ = try f.intent("send", .{ .draft_revision = revision });
+    const create = try f.params("chat.attachment.create");
+    try eql("application/pdf", p.s(create, "mime"));
+    try eql("Quarterly Report.pdf", p.s(create, "name"));
+    try f.reply("chat.attachment.create", .{ .attachment_id = "att-pdf-1", .max_chunk_bytes = 512 * 1024 });
+    var received: usize = 0;
+    var chunks_sent: usize = 0;
+    while (received < total_len) {
+        const params = try f.params("chat.attachment.append");
+        const piece = try @import("auth.zig").decode64Limit(f.a(), p.s(params, "data"), h.MAX_INPUT);
+        received += piece.len;
+        chunks_sent += 1;
+        try f.reply("chat.attachment.append", .{ .received_bytes = received });
+    }
+    // 512 KiB chunks: 9 MiB takes 18 chunks (not ~192 with the old 48 KiB cap).
+    try std.testing.expectEqual(@as(usize, 18), chunks_sent);
+    try f.reply("chat.attachment.commit", .{ .attachment_id = "att-pdf-1" });
+    const start = try f.params("chat.turn.start");
+    try eql("att-pdf-1", p.rows(p.get(start, "attachments"))[0].string);
+    try f.reply("chat.turn.start", .{ .turn_id = p.s(start, "turn_id") });
+    // Staged blob is freed once the send commits.
+    try std.testing.expect(f.host.blobs.get("draft:pdf-big") == null);
+
+    // Reject a chunk that would exceed the 25 MiB per-file limit.
+    const cap_chunk = try f.a().alloc(u8, 4 * 1024 * 1024);
+    @memset(cap_chunk, 1);
+    const cap_b64 = try rpc.encodeBase64(f.a(), cap_chunk);
+    for (0..6) |part| {
+        _ = try f.event("draft_attachment_chunk", .{
+            .local_id = "too-big",
+            .offset = @as(i64, @intCast(part * 4 * 1024 * 1024)),
+            .data_base64 = cap_b64,
+        });
+    }
+    try std.testing.expectError(error.ResourceLimit, f.event("draft_attachment_chunk", .{
+        .local_id = "too-big",
+        .offset = @as(i64, @intCast(24 * 1024 * 1024)),
+        .data_base64 = cap_b64,
+    }));
+    // Dropping offset 0 with empty data frees the staged blob.
+    _ = try f.event("draft_attachment_chunk", .{ .local_id = "too-big", .offset = 0, .data_base64 = "" });
+    try std.testing.expect(f.host.blobs.get("draft:too-big") == null);
+
+    // Committed transcript rows carrying `files` decode into attachments with display names and no image index.
+    const msg_page =
+        \\{"messages":[{"sort_index":0,"message_id":"m-file-1","role":"user","author":"You","body":"Here is the report","images":[],"image":null,"files":[{"path":"verde-attachment:0123456789abcdef0123456789abcdef","name":"Quarterly Report.pdf","mime":"application/pdf","byte_size":9437184}],"tool_call_id":null,"tool_call_kind":null,"tool_call_status":null,"created_at_ms":1000,"updated_at_ms":1000}],"next_cursor":null}
+    ;
+    try f.recorded("chat.message.list", msg_page);
+    const view = p.get(try f.query("thread"), "data");
+    const rows = p.rows(p.get(view, "rows"));
+    var file_row: ?V = null;
+    for (rows) |row| if (h.eq(p.s(row, "message_id"), "m-file-1")) {
+        file_row = row;
+    };
+    try std.testing.expect(file_row != null);
+    const atts = p.rows(p.get(file_row.?, "attachments"));
+    try std.testing.expectEqual(@as(usize, 1), atts.len);
+    try eql("Quarterly Report.pdf", p.s(atts[0], "name"));
+    try eql("application/pdf", p.s(atts[0], "mime"));
+    try eql("9437184", p.s(atts[0], "byte_size"));
+    try std.testing.expect(p.get(atts[0], "index") == .null);
+}
+
 test "chat discovers externally started turn after a completed turn without replaying stale snapshot" {
     var f = try Fixture.init();
     defer f.deinit();

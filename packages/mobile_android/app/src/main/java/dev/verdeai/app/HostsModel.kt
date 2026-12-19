@@ -23,6 +23,7 @@ internal data class HostsState(val rows: List<HostRow> = emptyList(), val active
     val loading: Boolean = true, val busy: Boolean = false, val error: String? = null,
     val pairing: String? = null,
     val openLinkSlug: String? = null,
+    val pendingShare: ShareBatch? = null,
     val peerLinks: Map<String, List<PeerLinkSummary>> = emptyMap())
 
 /** Owns platform host identities/selection only; every protocol action belongs to its core. */
@@ -305,6 +306,11 @@ internal class HostsModel(private val store: SecureStore,
         }
     }
     fun showOpenLink(slug: String?) { mutableState.update { it.copy(openLinkSlug = slug) } }
+    fun showPendingShare(batch: ShareBatch?) {
+        val previous = mutableState.value.pendingShare
+        if (previous != null && previous.id != batch?.id) previous.cleanup()
+        mutableState.update { it.copy(pendingShare = batch) }
+    }
     fun showPairing(id: String?) { mutableState.update { it.copy(pairing=id) } }
     fun receiveLink(link: String) {
         if (state.value.loading) { pendingLink=link; return }

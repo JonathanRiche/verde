@@ -7,12 +7,14 @@ import android.graphics.BitmapFactory
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Share
@@ -29,8 +31,11 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -206,9 +211,13 @@ private fun AttachmentChip(row: ChatRow, a: ChatAttachment, ctx: TranscriptConte
     val context = LocalContext.current
     val model = ctx.model
     val image = a.mime.startsWith("image/")
+    if (!image) {
+        FileAttachmentChip(a)
+        return
+    }
     // Just attached in the composer: the phone already has the bytes.
-    val local = if (image) model.composer.previewFor(a.local_id) else null
-    val target = if (image && local == null) attachmentTarget(model.workspaceId, model.threadId, row, a) else null
+    val local = model.composer.previewFor(a.local_id)
+    val target = if (local == null) attachmentTarget(model.workspaceId, model.threadId, row, a) else null
     val images = model.images
     if (target != null) LaunchedEffect(target.key) { images.request(target, context.cacheDir) }
     val status = when {
@@ -217,7 +226,7 @@ private fun AttachmentChip(row: ChatRow, a: ChatAttachment, ctx: TranscriptConte
         else -> ImageStatus.Unavailable
     }
     val file = target?.let { images.files[it.key] }
-    val label = (if (image) "Image · " else "") + attachmentDisplayName(a.name)
+    val label = "Image · " + attachmentDisplayName(a.name)
     var viewing by remember { mutableStateOf(false) }
     Surface(color = VerdeColors.PanelAlt, shape = RoundedCornerShape(10.dp)) {
         Column(Modifier.padding(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -234,11 +243,10 @@ private fun AttachmentChip(row: ChatRow, a: ChatAttachment, ctx: TranscriptConte
                     } ?: ImagePlaceholder()
                 }
                 status == ImageStatus.Loading -> ImagePlaceholder()
-                image -> ImageMissing()
-                else -> Unit
+                else -> ImageMissing()
             }
             Text(label, style = MaterialTheme.typography.labelMedium)
-            if (image && (status == ImageStatus.Unavailable || status == ImageStatus.Failed)) {
+            if (status == ImageStatus.Unavailable || status == ImageStatus.Failed) {
                 // Why there's no preview: an older host refusing the read, an image that's gone, or a
                 // hiccup worth retrying.
                 val problem = imageProblem(status, target?.let { images.errors[it.key] })
@@ -252,6 +260,77 @@ private fun AttachmentChip(row: ChatRow, a: ChatAttachment, ctx: TranscriptConte
         }
     }
     if (viewing) ImageViewer(file, local, a.mime, label) { viewing = false }
+}
+
+internal const val FILE_ATTACHMENT_CHIP_TAG = "file-attachment-chip"
+
+/** Shared compact badge for non-image file types (PDF, etc.) across transcript and composer chips. */
+@Composable
+internal fun FileTypeBadge(badge: String) {
+    val isPdf = badge.equals("PDF", ignoreCase = true)
+    val bg = if (isPdf) VerdeColors.DangerPanel else VerdeColors.PanelMuted
+    val fg = if (isPdf) VerdeColors.Danger else VerdeColors.AccentHi
+    Surface(color = bg, shape = RoundedCornerShape(6.dp)) {
+        Text(
+            badge,
+            style = MaterialTheme.typography.labelSmall,
+            color = fg,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+        )
+    }
+}
+
+/** Transcript file chip for non-image attachments (PDFs and future document/file types). */
+@Composable
+internal fun FileAttachmentChip(a: ChatAttachment) {
+    val name = fileAttachmentDisplayName(a.name, a.mime)
+    val badge = AttachmentSupport.typeBadge(a.mime, name)
+    val size = a.byte_size.toLongOrNull()?.let(AttachmentSupport::formatFileSize).orEmpty()
+    val meta = listOf(badge, size).filter { it.isNotEmpty() }.joinToString(" · ")
+    Surface(
+        color = VerdeColors.PanelAlt,
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier
+            .border(1.dp, VerdeColors.Border, RoundedCornerShape(10.dp))
+            .semantics { contentDescription = "$name, $meta" }
+            .testTag(FILE_ATTACHMENT_CHIP_TAG),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 10.dp, vertical = 8.dp).widthIn(max = 240.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            FileTypeBadge(badge)
+            SelectionContainer {
+                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Text(
+                        name,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = VerdeColors.Text,
+                        maxLines = 1,
+                        overflow = TextOverflow.MiddleEllipsis,
+                    )
+                    if (meta.isNotEmpty()) {
+                        Text(
+                            meta,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = VerdeColors.Subtle,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+internal fun fileAttachmentDisplayName(name: String, mime: String): String {
+    val base = basename(name.trim())
+    if (base.isEmpty() || base.startsWith("verde-attachment:") || name.startsWith("verde-attachment:")) {
+        return if (mime.equals("application/pdf", ignoreCase = true)) "Document.pdf" else "Attached file"
+    }
+    return base
 }
 
 private const val THUMBNAIL_PX = 480

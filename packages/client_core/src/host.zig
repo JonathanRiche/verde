@@ -142,8 +142,8 @@ pub const Host = struct {
         var tx = try Transaction.init(self);
         defer tx.deinit();
         const event = try parseLimit(tx.allocator(), input, MAX_HTTP_INPUT);
-        // A draft carries one attached file's bytes per event (chat.MAX_FILE_BYTES).
-        if (input.len > MAX_INPUT and !eq(try string(event, "type"), "http_response") and !eq(try string(event, "type"), "ws_message") and !eq(try string(event, "type"), "draft_set") and !eq(try string(event, "type"), "workspace_file_save")) return error.ResourceLimit;
+        // A draft carries one attached file's bytes (or chunk) per event.
+        if (input.len > MAX_INPUT and !eq(try string(event, "type"), "http_response") and !eq(try string(event, "type"), "ws_message") and !eq(try string(event, "type"), "draft_set") and !eq(try string(event, "type"), "draft_attachment_chunk") and !eq(try string(event, "type"), "workspace_file_save")) return error.ResourceLimit;
         try tx.apply(event);
         try sync.pump(&tx);
         try terminal.pump(&tx);
@@ -229,6 +229,8 @@ pub const Transaction = struct {
     effects: std.ArrayList(V) = .empty,
     /// Blob changes, applied to `Host.blobs` only when this transaction commits.
     blob_ops: std.ArrayList(attachments.BlobOp) = .empty,
+    /// Read-only view of committed blobs on the host while this transaction runs.
+    committed_blobs: *const std.StringHashMapUnmanaged([]u8),
     changed: bool = false,
     completion_matched: bool = false,
 
@@ -236,12 +238,71 @@ pub const Transaction = struct {
         try self.blob_ops.append(self.allocator(), op);
     }
 
+    /// Current bytes for `key`, combining `committed_blobs` with any pending `blob_ops`.
+    pub fn blobBytes(self: *Transaction, key: []const u8) ApiError!?[]const u8 {
+        var base: ?[]const u8 = self.committed_blobs.get(key);
+        var pending: std.ArrayList(u8) = .empty;
+        var built = false;
+        for (self.blob_ops.items) |op| switch (op) {
+            .clear => {
+                base = null;
+                pending.clearRetainingCapacity();
+                built = false;
+            },
+            .drop => |k| if (eq(k, key)) {
+                base = null;
+                pending.clearRetainingCapacity();
+                built = false;
+            },
+            .append => |chunk| if (eq(chunk.key, key)) {
+                if (!built) {
+                    if (base) |existing| try pending.appendSlice(self.allocator(), existing);
+                    built = true;
+                }
+                try pending.appendSlice(self.allocator(), chunk.bytes);
+            },
+        };
+        if (built) return pending.items;
+        return base;
+    }
+
+    /// Total bytes across all blobs whose key starts with `prefix`.
+    pub fn blobPrefixTotalBytes(self: *const Transaction, prefix: []const u8) usize {
+        var total: usize = 0;
+        var cleared = false;
+        for (self.blob_ops.items) |op| if (op == .clear) {
+            cleared = true;
+        };
+        if (!cleared) {
+            var it = self.committed_blobs.iterator();
+            while (it.next()) |entry| {
+                if (!std.mem.startsWith(u8, entry.key_ptr.*, prefix)) continue;
+                var dropped = false;
+                for (self.blob_ops.items) |op| switch (op) {
+                    .drop => |k| if (eq(k, entry.key_ptr.*)) {
+                        dropped = true;
+                    },
+                    else => {},
+                };
+                if (!dropped) total +|= entry.value_ptr.*.len;
+            }
+        }
+        for (self.blob_ops.items) |op| switch (op) {
+            .clear => total = 0,
+            .drop => {},
+            .append => |chunk| if (std.mem.startsWith(u8, chunk.key, prefix)) {
+                total +|= chunk.bytes.len;
+            },
+        };
+        return total;
+    }
+
     pub fn init(host: *const Host) ApiError!Transaction {
         var arena = std.heap.ArenaAllocator.init(host.allocator);
         errdefer arena.deinit();
         const a = arena.allocator();
         const state = try state_clone.clone(State, a, host.state);
-        return .{ .arena = arena, .state = state };
+        return .{ .arena = arena, .state = state, .committed_blobs = &host.blobs };
     }
     pub fn deinit(self: *Transaction) void {
         self.arena.deinit();
@@ -414,6 +475,8 @@ pub const Transaction = struct {
             _ = try string(event, "terminal_id");
             try base64(try string(event, "bytes_base64"));
             try terminal.reply(self, event);
+        } else if (eq(tag, "draft_attachment_chunk")) {
+            try chat.stageAttachmentChunk(self, event);
         } else if (eq(tag, "client_info")) {
             try client_info.set(self, event);
         } else if (eq(tag, "push_received")) {

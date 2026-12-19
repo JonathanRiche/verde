@@ -52,6 +52,7 @@ pub const Event = union(enum) {
     terminal_create: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, workspace_id: []const u8, cwd: ?[]const u8, cols: u16, rows: u16 },
     thread_open: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, workspace_id: []const u8, thread_id: []const u8 },
     thread_load_older: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, workspace_id: []const u8, thread_id: []const u8 },
+    draft_attachment_chunk: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, local_id: []const u8, offset: u64, data_base64: []const u8 },
     draft_set: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, workspace_id: []const u8, thread_id: []const u8, text: []const u8, attachments: []const AttachmentInput },
     composer_select: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, workspace_id: []const u8, thread_id: []const u8, provider: ?[]const u8, model: ?[]const u8, effort: ?[]const u8, access: ?[]const u8, speed: ?[]const u8 },
     /// Sets the pending reply (a quoted passage of `message_id` in this thread); an empty `message_id` clears it.

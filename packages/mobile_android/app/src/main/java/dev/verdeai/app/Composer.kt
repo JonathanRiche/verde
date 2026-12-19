@@ -774,6 +774,13 @@ private fun Attachments(items: List<ChatAttachment>, locked: Boolean, composer: 
                         // bytes) shows a photo glyph instead of a blank square.
                         val preview = composer.imagePreviews[a.local_id]
                         if (preview != null) DraftImagePreview(preview, "$name, ${attachmentSize(size)}", tile)
+                        else if (!a.mime.startsWith("image/")) Box(
+                            tile.background(VerdeColors.PanelAlt).border(1.dp, VerdeColors.Border, RoundedCornerShape(8.dp))
+                                .semantics { contentDescription = "$name, ${attachmentSize(size)}" },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            FileTypeBadge(AttachmentSupport.typeBadge(a.mime, name))
+                        }
                         else Box(tile.background(VerdeColors.PanelAlt).semantics { contentDescription = "$name, ${attachmentSize(size)}" },
                             contentAlignment = Alignment.Center) {
                             Icon(painterResource(R.drawable.composer_attach), contentDescription = null, tint = VerdeColors.Muted, modifier = Modifier.size(22.dp))

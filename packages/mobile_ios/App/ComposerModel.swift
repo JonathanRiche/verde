@@ -429,46 +429,84 @@ final class ComposerModel {
     /// Images already on the draft, for the pickers' selection limit.
     var attachedImageCount: Int { view?.draft.attachments.count ?? 0 }
 
-    /// Several images at once, in the order picked (multi-select Photos and Files). What fits under
-    /// the limit is attached; the rest gets Android's notice. An over-size image gets its own
-    /// notice and doesn't block the others.
-    /// `skipped` is the notice for picked items that couldn't be read; it shows unless a limit
-    /// notice takes its place.
+    struct PickedAttachment {
+        let name: String
+        let mime: String
+        let data: Data
+    }
+
+    /// Several images at once, in the order picked (multi-select Photos).
     func attachAll(_ images: [Data], skipped: String? = nil) {
-        guard !images.isEmpty else { attachProgress = nil; if let skipped { notice = skipped }; return }
+        let items = images.map { PickedAttachment(name: "Photo.jpg", mime: "image/jpeg", data: $0) }
+        attachAttachments(items, skipped: skipped)
+    }
+
+    /// Attaches one or more images or files (PDFs up to 25 MB). Large files (> 512 KiB) stream
+    /// into `client_core`'s blob store via `draft_attachment_chunk` before `draft_set`.
+    func attachAttachments(_ items: [PickedAttachment], skipped: String? = nil) {
+        guard !items.isEmpty else { attachProgress = nil; if let skipped { notice = skipped }; return }
         // I15-1: queued behind whatever runs, never dropped because the composer is busy.
         enqueue { [self] in
             busy = true
             notice = nil
             defer { busy = false; attachProgress = nil }
-            guard await flush() else { notice = "The images couldn't be added. Try again."; return }
+            guard await flush() else { notice = "The attachments couldn't be added. Try again."; return }
             let existing = references()
-            let fit = composerImagesThatFit(picked: images.count, existing: existing.count)
-            let usable = images.prefix(fit.take).filter { $0.count <= Self.maxImageBytes }
-            let tooLarge = fit.take - usable.count
-            // One image per draft update, one after another: a core event is at most 1 MB
-            // (client_core host.zig MAX_INPUT), about one image's base64; earlier images ride along
-            // by id with empty bytes.
+            let fit = composerImagesThatFit(picked: items.count, existing: existing.count)
+            var usable: [PickedAttachment] = []
+            var tooLarge = 0
+            for item in items.prefix(fit.take) {
+                let isImage = item.mime.hasPrefix("image/")
+                let limit = isImage ? Self.maxImageBytes : SharedAttachmentSupport.maxFileBytes
+                if item.data.count > limit || item.data.isEmpty {
+                    tooLarge += 1
+                } else {
+                    usable.append(item)
+                }
+            }
             var attached = existing
-            for batch in usable.map({ [$0] }) {
-                let added = batch.map { bytes in
-                    (AttachmentInput(local_id: "img-" + UUID().uuidString, name: "Photo.jpg", mime: "image/jpeg",
-                                     byte_size: String(bytes.count), bytes_base64: bytes.base64EncodedString()), bytes)
+            for item in usable {
+                let isImage = item.mime.hasPrefix("image/")
+                let localID = (isImage ? "img-" : "file-") + UUID().uuidString
+                attachProgress = "Adding attachments… \(attached.count - existing.count + 1) of \(usable.count)"
+                let b64: String
+                if item.data.count <= SharedAttachmentSupport.inlineThresholdBytes {
+                    b64 = item.data.base64EncodedString()
+                } else {
+                    guard let host = chat.host else { notice = "The host is unavailable. Your draft is kept."; break }
+                    do {
+                        try await stageDraftAttachmentBytes(host: host, localID: localID, data: item.data)
+                    } catch {
+                        notice = "Couldn't attach \(item.name)."
+                        break
+                    }
+                    b64 = ""
                 }
-                attachProgress = "Adding images… \(attached.count - existing.count + 1) of \(usable.count)"
-                guard await setDraft(text, attached + added.map(\.0)) else { notice = "Some images couldn't be added. Try again."; break }
-                // Later batches refer to these by id only; the core already holds their bytes.
-                attached += added.map { input, _ in
-                    AttachmentInput(local_id: input.local_id, name: input.name, mime: input.mime, byte_size: input.byte_size, bytes_base64: "")
+                let added = AttachmentInput(
+                    local_id: localID,
+                    name: item.name,
+                    mime: item.mime,
+                    byte_size: String(item.data.count),
+                    bytes_base64: b64
+                )
+                guard await setDraft(text, attached + [added]) else {
+                    if notice == nil { notice = "Some attachments couldn't be added. Try again." }
+                    break
                 }
-                for (input, bytes) in added {
-                    previews[input.local_id] = bytes
-                    // The sent row shows these bytes right away (keyed by the draft's local id).
-                    LocalAttachmentPreviews.shared.put(input.local_id, bytes)
+                attached.append(AttachmentInput(
+                    local_id: added.local_id,
+                    name: added.name,
+                    mime: added.mime,
+                    byte_size: added.byte_size,
+                    bytes_base64: ""
+                ))
+                if isImage {
+                    previews[added.local_id] = item.data
+                    LocalAttachmentPreviews.shared.put(added.local_id, item.data)
                 }
             }
             if fit.overLimit { notice = composerImageLimitNotice }
-            else if tooLarge > 0 { notice = "This image is too large to attach." }
+            else if tooLarge > 0 { notice = "Files up to 25 MB can be attached." }
             else if let skipped { notice = skipped }
             await refresh()
         }

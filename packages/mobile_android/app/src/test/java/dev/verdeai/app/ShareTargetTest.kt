@@ -1,0 +1,248 @@
+package dev.verdeai.app
+
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.test.core.app.ApplicationProvider
+import dev.verdeai.core.*
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import java.io.File
+
+@RunWith(RobolectricTestRunner::class)
+class ShareTargetTest {
+    @get:Rule
+    val compose = createComposeRule()
+
+    @Test
+    fun extractShareIntentHandlesSingleMultipleAndClearsExtras() {
+        val u1 = Uri.parse("content://example/doc1.pdf")
+        val u2 = Uri.parse("content://example/img2.jpg")
+
+        val single = Intent(Intent.ACTION_SEND).apply {
+            type = "application/pdf"
+            putExtra(Intent.EXTRA_STREAM, u1)
+            putExtra(Intent.EXTRA_TEXT, "Please review")
+        }
+        val parsedSingle = extractShareIntent(single)
+        assertNotNull(parsedSingle)
+        assertEquals(listOf(u1), parsedSingle!!.uris)
+        assertEquals("Please review", parsedSingle.text)
+        assertNull("extras stripped after consumption", extractShareIntent(single))
+
+        val multi = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            type = "*/*"
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, arrayListOf(u1, u2))
+        }
+        val parsedMulti = extractShareIntent(multi)
+        assertNotNull(parsedMulti)
+        assertEquals(listOf(u1, u2), parsedMulti!!.uris)
+
+        val view = Intent(Intent.ACTION_VIEW, Uri.parse("verde://links/open?slug=abc"))
+        assertNull(extractShareIntent(view))
+    }
+
+    @Test
+    fun attachmentSupportClassifiesImagesAndPdfsAndFormatsSizes() {
+        assertEquals(AttachmentKind.IMAGE, AttachmentSupport.classify("image/png", "shot.png"))
+        assertEquals(AttachmentKind.PDF, AttachmentSupport.classify("application/pdf", "report.pdf"))
+        assertEquals(AttachmentKind.PDF, AttachmentSupport.classify("application/octet-stream", "Invoice.PDF"))
+        assertEquals(AttachmentKind.IMAGE, AttachmentSupport.classify("*/*", "photo.jpg"))
+        assertNull(AttachmentSupport.classify("application/zip", "archive.zip"))
+        assertNull(AttachmentSupport.classify("video/mp4", "clip.mp4"))
+
+        assertEquals("PDF", AttachmentSupport.typeBadge("application/pdf", "report.pdf"))
+        assertEquals("CSV", AttachmentSupport.typeBadge("text/csv", "data.csv"))
+        assertEquals("512 B", AttachmentSupport.formatFileSize(512))
+        assertEquals("2 KB", AttachmentSupport.formatFileSize(2048))
+        assertEquals("3.5 MB", AttachmentSupport.formatFileSize((3.5 * 1024 * 1024).toLong()))
+    }
+
+    @Test
+    fun stageShareIntentAcceptsPdfAndRejectsOver25MbAndUnsupported() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val dir = File(context.cacheDir, "share-test-input").apply { deleteRecursively(); mkdirs() }
+        val smallPdf = File(dir, "quarterly.pdf").apply { writeBytes("%PDF-1.4\nhello".toByteArray()) }
+        val bigPdf = File(dir, "huge.pdf").apply {
+            outputStream().use { out ->
+                val block = ByteArray(1024 * 1024) { 0x41 }
+                repeat(26) { out.write(block) }
+            }
+        }
+        val zipFile = File(dir, "bundle.zip").apply { writeBytes("PK\u0003\u0004".toByteArray()) }
+
+        val batch = stageShareIntent(
+            context,
+            RawShareIntent(
+                uris = listOf(Uri.fromFile(smallPdf), Uri.fromFile(bigPdf), Uri.fromFile(zipFile)),
+                mimeType = "*/*",
+                text = "Check this",
+            ),
+        )
+        try {
+            assertEquals(1, batch.items.size)
+            assertEquals("quarterly.pdf", batch.items[0].name)
+            assertEquals("application/pdf", batch.items[0].mime)
+            assertEquals(AttachmentKind.PDF, batch.items[0].kind)
+            assertEquals("Check this", batch.initialText)
+
+            assertEquals(2, batch.issues.size)
+            assertTrue(batch.issues.any { it.name == "huge.pdf" && it.reason == ShareRejectReason.TOO_LARGE })
+            assertTrue(batch.issues.any { it.name == "bundle.zip" && it.reason == ShareRejectReason.UNSUPPORTED_TYPE })
+
+            val msg = formatShareIssues(batch.issues).orEmpty()
+            assertTrue("expected 25 MB error, got: $msg", msg.contains("25 MB"))
+            assertTrue("expected unsupported error, got: $msg", msg.contains("bundle.zip"))
+        } finally {
+            batch.cleanup()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun buildShareDestinationsListsCompanionsAndRecentChatsAcrossHostsAndDefaultsToLastActive() {
+        fun mkHostView(id: String, label: String, runtimeId: String) = HostView(
+            host_id = id,
+            label = label,
+            https_url = "https://$id.local",
+            runtime_id = runtimeId,
+            instance_id = "inst-$id",
+            phase = "ready",
+            lifecycle = Lifecycle.foreground,
+            auth_state = "paired",
+            sync_state = "ready",
+            capabilities = emptyList(),
+            scopes = listOf("chat:read", "chat:write"),
+            retry_at_ms = null,
+            trust_proposal = null,
+            update_required = false,
+            error = null,
+            connection = "ready",
+            connection_notice = false,
+        )
+        val hostA = HostRow(saved = SavedHost("host-a", "Lightning"), view = mkHostView("host-a", "Lightning", "rt-a"))
+        val hostB = HostRow(saved = SavedHost("host-b", "Studio"), view = mkHostView("host-b", "Studio", "rt-b"))
+        val juniper = CompanionEntry(
+            id = "comp-juniper",
+            name = "Juniper",
+            look = CompanionLook.cubby,
+            workspace_id = COMPANIONS_WORKSPACE_ID,
+            thread_id = "th-juniper",
+        )
+        val chatOld = ThreadSummary(
+            workspace_id = "ws-verde",
+            thread_id = "th-old",
+            title = "Older thread",
+            provider = "codex",
+            model = null,
+            cwd = null,
+            open = true,
+            archived = false,
+            last_activity_at_ms = 1_000L,
+            status = "idle",
+            history_bucket = "Today",
+        )
+        val chatNewest = ThreadSummary(
+            workspace_id = "ws-cloud",
+            thread_id = "th-newest",
+            title = "Newest thread",
+            provider = "claude",
+            model = null,
+            cwd = null,
+            open = true,
+            archived = false,
+            last_activity_at_ms = 9_000L,
+            status = "idle",
+            history_bucket = "Today",
+        )
+        val deviceA = DeviceProjection(
+            hostId = "host-a",
+            label = "Lightning",
+            row = hostA,
+            workspaces = WorkspacesView(
+                items = listOf(Workspace(workspace_id = "ws-verde", label = "verde", path = "/repo/verde", open = true, panes = emptyList(), threads = listOf(chatOld))),
+                loading = false,
+                stale = false,
+                error = null,
+                history = HistoryView(query = "", items = listOf(chatOld), next_cursor = null, loading = false, error = null),
+            ),
+            companions = CompanionView(loaded = true, supported = true, companions = listOf(juniper), crew = CompanionCrew()),
+        )
+        val deviceB = DeviceProjection(
+            hostId = "host-b",
+            label = "Studio",
+            row = hostB,
+            workspaces = WorkspacesView(
+                items = listOf(Workspace(workspace_id = "ws-cloud", label = "cloud", path = "/repo/cloud", open = true, panes = emptyList(), threads = listOf(chatNewest))),
+                loading = false,
+                stale = false,
+                error = null,
+                history = HistoryView(query = "", items = listOf(chatNewest), next_cursor = null, loading = false, error = null),
+            ),
+        )
+        val devices = DevicesState(devices = listOf(deviceA, deviceB), networkAvailable = true, loaded = true)
+        val roster = buildUnifiedCompanionRoster(devices, "host-a", CompanionUiState(), null)
+
+        // Without a saved last-active record, defaults to the most recently active chat across hosts.
+        val fallback = buildShareDestinations(devices, roster, lastActive = null)
+        assertEquals(1, fallback.companions.size)
+        assertEquals("Juniper", fallback.companions[0].title)
+        assertEquals(2, fallback.recentChats.size)
+        assertEquals("th-newest", fallback.defaultDestination?.threadId)
+        assertEquals("host-b", fallback.defaultDestination?.hostId)
+
+        // With a saved last-active record pointing to the older chat, that chat becomes the default.
+        val pinnedChat = buildShareDestinations(
+            devices,
+            roster,
+            lastActive = LastActiveChatRecord("host-a", "ws-verde", "th-old"),
+        )
+        assertEquals("th-old", pinnedChat.defaultDestination?.threadId)
+        assertTrue(pinnedChat.defaultDestination?.isLastActive == true)
+
+        // With a saved last-active record pointing to a companion, the companion becomes the default.
+        val pinnedCompanion = buildShareDestinations(
+            devices,
+            roster,
+            lastActive = LastActiveChatRecord("host-a", COMPANIONS_WORKSPACE_ID, "th-juniper", "comp-juniper"),
+        )
+        assertEquals("comp-juniper", pinnedCompanion.defaultDestination?.companionId)
+        assertTrue(pinnedCompanion.defaultDestination?.isLastActive == true)
+    }
+
+    @Test
+    fun lastActiveChatPrefsRoundTrips() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val prefs = LastActiveChatPrefs(context)
+        val rec = LastActiveChatRecord("host-a", "ws-1", "th-42", "comp-1")
+        prefs.save(rec)
+        assertEquals(rec, prefs.load())
+    }
+
+    @Test
+    fun fileAttachmentChipRendersBadgeFilenameAndSize() {
+        compose.setContent {
+            VerdeTheme {
+                FileAttachmentChip(
+                    ChatAttachment(
+                        local_id = "file-1",
+                        name = "Architecture Spec.pdf",
+                        mime = "application/pdf",
+                        byte_size = (2L * 1024L * 1024L).toString(),
+                    ),
+                )
+            }
+        }
+        compose.onNodeWithTag(FILE_ATTACHMENT_CHIP_TAG).assertIsDisplayed()
+        compose.onNodeWithText("PDF").assertIsDisplayed()
+        compose.onNodeWithText("Architecture Spec.pdf").assertIsDisplayed()
+        compose.onNodeWithText("PDF · 2.0 MB").assertIsDisplayed()
+    }
+}

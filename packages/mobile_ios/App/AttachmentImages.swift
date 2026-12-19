@@ -400,7 +400,7 @@ struct AttachmentThumbnail: View {
     }
 }
 
-/// A row's attachments: image thumbnails (aspect-preserving, 96–160pt) and names for other files.
+/// A row's attachments: image thumbnails (aspect-preserving, 96–160pt) and crisp file chips for PDFs/files.
 struct AttachmentStrip: View {
     let browse: BrowseModel
     let workspaceID: String
@@ -417,15 +417,93 @@ struct AttachmentStrip: View {
                         AttachmentThumbnail(browse: browse, workspaceID: workspaceID, threadID: threadID,
                                             messageID: attachmentMessageID(row), index: attachment.index.map { Int($0) } ?? index, attachment: attachment, longest: longest)
                     } else {
-                        Text(attachment.name.split(separator: "/").last.map(String.init) ?? attachment.name)
-                            .font(VerdeTheme.ui(12)).lineLimit(1).padding(.horizontal, 8).padding(.vertical, 4)
-                            .background(VerdeTheme.alternate, in: Capsule())
+                        FileAttachmentChip(attachment: attachment)
                     }
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: Alignment(horizontal: alignment, vertical: .center))
     }
+}
+
+/// Compact type pill ("PDF", etc.) shared between transcript and composer file chips.
+struct FileTypeBadge: View {
+    let badge: String
+
+    var body: some View {
+        let isPdf = badge.caseInsensitiveCompare("PDF") == .orderedSame
+        Text(badge)
+            .font(VerdeTheme.ui(10, bold: true))
+            .foregroundStyle(isPdf ? VerdeTheme.danger : VerdeTheme.accent)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .background(
+                (isPdf ? VerdeTheme.danger.opacity(0.16) : VerdeTheme.mutedPanel),
+                in: RoundedRectangle(cornerRadius: 6)
+            )
+    }
+}
+
+/// Transcript chip for non-image attachments (PDFs and future document/file types).
+struct FileAttachmentChip: View {
+    let attachment: ChatAttachment
+
+    private var displayName: String {
+        fileAttachmentDisplayName(name: attachment.name, mime: attachment.mime)
+    }
+
+    private var badge: String {
+        SharedAttachmentSupport.typeBadge(mime: attachment.mime, name: displayName)
+    }
+
+    private var meta: String {
+        let size = Int64(attachment.byte_size).map(SharedAttachmentSupport.formatFileSize) ?? ""
+        return [badge, size].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            FileTypeBadge(badge: badge)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(displayName)
+                    .font(VerdeTheme.ui(12, bold: true))
+                    .foregroundStyle(VerdeTheme.text)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                if !meta.isEmpty {
+                    Text(meta)
+                        .font(VerdeTheme.ui(11))
+                        .foregroundStyle(VerdeTheme.subtle)
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: 200, alignment: .leading)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(VerdeTheme.alternate, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(VerdeTheme.border, lineWidth: 1))
+        .contextMenu {
+            Button {
+                UIPasteboard.general.string = displayName
+            } label: {
+                Label("Copy filename", systemImage: "doc.on.doc")
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(displayName), \(meta)")
+        .accessibilityIdentifier("file-attachment-chip")
+    }
+}
+
+func fileAttachmentDisplayName(name: String, mime: String) -> String {
+    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    let base = trimmed.split(separator: "/").last.map(String.init) ?? trimmed
+    if base.isEmpty || base.hasPrefix("verde-attachment:") || trimmed.hasPrefix("verde-attachment:") {
+        return mime.caseInsensitiveCompare("application/pdf") == .orderedSame ? "Document.pdf" : "Attached file"
+    }
+    return base
 }
 
 /// Full-screen image: pinch to zoom, double-tap to reset, drag down to dismiss, share the file.

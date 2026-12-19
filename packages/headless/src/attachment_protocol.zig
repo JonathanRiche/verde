@@ -49,6 +49,16 @@ pub const MAX_ATTACHMENTS_PER_TURN: usize = 16;
 /// deterministic provider-side failure.
 pub const MAX_PORTABLE_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum per-file byte cap for non-image staged attachments (PDFs and future
+/// document/file types). Agents read these by path rather than as inline image
+/// blocks, so the 16 MiB provider image cap does not apply.
+pub const MAX_FILE_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+
+/// Effective byte cap for one staged upload given its kind and runtime limit.
+pub fn maxStagedBytes(is_image: bool, runtime_limit: usize) usize {
+    return @min(runtime_limit, if (is_image) MAX_PORTABLE_ATTACHMENT_BYTES else MAX_FILE_ATTACHMENT_BYTES);
+}
+
 /// Envelope headroom reserved for the JSON-RPC wrapper around one append
 /// frame (id, method, target, attachment_id, offset, quoting).
 const APPEND_ENVELOPE_RESERVE_BYTES: usize = 4096;
@@ -179,6 +189,10 @@ test "file attachments validate their mime, name and extension" {
     try std.testing.expectEqualStrings("bin", fileExtension(".env", &buffer));
     try std.testing.expectEqualStrings("bin", fileExtension("odd.na me", &buffer));
     try std.testing.expectEqualStrings("bin", fileExtension("long.abcdefghijklm", &buffer));
+    try std.testing.expectEqual(MAX_PORTABLE_ATTACHMENT_BYTES, maxStagedBytes(true, 50 * 1024 * 1024));
+    try std.testing.expectEqual(MAX_FILE_ATTACHMENT_BYTES, maxStagedBytes(false, 50 * 1024 * 1024));
+    try std.testing.expectEqual(@as(usize, 25 * 1024 * 1024), MAX_FILE_ATTACHMENT_BYTES);
+    try std.testing.expectEqual(@as(usize, 8 * 1024 * 1024), maxStagedBytes(false, 8 * 1024 * 1024));
 }
 
 test "attachment id validation accepts only 32 lowercase hex chars" {

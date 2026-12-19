@@ -893,6 +893,17 @@ data class EventThreadLoadOlder(
 ) : Event()
 
 @Serializable
+@SerialName("draft_attachment_chunk")
+data class EventDraftAttachmentChunk(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `local_id`: String,
+    val `offset`: ULong,
+    val `data_base64`: String,
+) : Event()
+
+@Serializable
 @SerialName("draft_set")
 data class EventDraftSet(
     val `api_version`: Long = 1,

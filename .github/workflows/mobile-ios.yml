@@ -68,17 +68,25 @@ jobs:
             echo "$NSE_PROFILE_BASE64" | base64 --decode > "$dir/verde-nse.mobileprovision"
           done
 
-      # Release signs aps-environment=production plus keychain-access-groups (app and NSE);
-      # the "Verde App Store" profile must carry Push Notifications.
+      # Release signs App (aps-environment=production, group.dev.verdeai.app, keychain groups),
+      # ShareExtension (group.dev.verdeai.app), and NSE (shared keychain group) via Xcode
+      # automatic provisioning using the App Store Connect API key and imported distribution cert.
       - name: Archive
         working-directory: packages/mobile_ios
         env:
           # Empty (variable unset) builds without push registration.
           VERDE_PUSH_RELAY_URL: ${{ vars.VERDE_PUSH_RELAY_URL }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
         run: |
+          key="$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8"
+          printf '%s' "$ASC_KEY_P8" > "$key"
           xcodegen generate
           xcodebuild -project Verde.xcodeproj -scheme Verde -configuration Release \
             -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/Verde.xcarchive" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$key" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
             CURRENT_PROJECT_VERSION=${{ github.run_number }} VERDE_PUSH_RELAY_URL="$VERDE_PUSH_RELAY_URL" archive
 
       - name: Upload to TestFlight
@@ -97,13 +105,7 @@ jobs:
             <key>method</key><string>app-store-connect</string>
             <key>destination</key><string>upload</string>
             <key>teamID</key><string>38GQPVTPNT</string>
-            <key>signingStyle</key><string>manual</string>
-            <key>signingCertificate</key><string>Apple Distribution</string>
-            <key>provisioningProfiles</key>
-            <dict>
-              <key>dev.verdeai.app</key><string>Verde App Store</string>
-              <key>dev.verdeai.app.NotificationServiceExtension</key><string>Verde NSE App Store</string>
-            </dict>
+            <key>signingStyle</key><string>automatic</string>
             <key>uploadSymbols</key><true/>
             <key>manageAppVersionAndBuildNumber</key><false/>
           </dict>
@@ -111,9 +113,12 @@ jobs:
           PLIST
           xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Verde.xcarchive" \
             -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" -exportPath "$RUNNER_TEMP/export" \
+            -allowProvisioningUpdates \
             -authenticationKeyPath "$key" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID"
-          rm "$key"
+          rm -f "$key"
 
       - name: Remove signing keychain
         if: always()
-        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+        run: |
+          rm -f "$RUNNER_TEMP"/AuthKey_*.p8 || true
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true

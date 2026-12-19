@@ -73,6 +73,19 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="https" android:host="verdeai.link" android:pathPrefix="/open/" />
             </intent-filter>
+            <!-- Share target: receive one or more images or PDFs from any app. -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="application/pdf" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="application/pdf" />
+            </intent-filter>
         </activity>
         <!-- D-14: every notification tap/action lands here. Not exported, so only our PendingIntents reach it. -->
         <activity android:name=".NotificationActionActivity" android:exported="false"

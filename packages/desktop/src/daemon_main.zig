@@ -2254,6 +2254,7 @@ test {
     _ = @import("daemon/agent_prompt_queue.zig");
     _ = @import("daemon/message_reactions.zig");
     _ = @import("daemon/message_replies.zig");
+    _ = @import("daemon/message_files.zig");
     _ = @import("daemon/companion_rules.zig");
     _ = @import("daemon/companion_decisions.zig");
     _ = @import("daemon/companion_changes.zig");

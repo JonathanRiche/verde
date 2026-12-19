@@ -534,6 +534,19 @@ internal class TranscriptModel(
         .distinctUntilChanged()
         .stateIn(scope, SharingStarted.Eagerly, hosts.state.value.rows.map { it.view?.runtime_id to it.saved.label })
 
+    /** Streams a large draft attachment's bytes into `client_core`'s out-of-state blob store. */
+    internal suspend fun stageDraftBlob(localId: String, bytes: ByteArray): Boolean {
+        val host = core ?: return false
+        return try {
+            stageDraftAttachmentBytes(host, localId, bytes)
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     /**
      * Sends one chat intent with a fresh id and returns its operation. A call the core refuses
      * outright (malformed or over a size limit; state unchanged) comes back as a failed operation
