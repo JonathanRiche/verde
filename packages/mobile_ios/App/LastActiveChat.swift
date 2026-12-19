@@ -94,16 +94,27 @@ func buildShareDestinations(
 
     let merged = mergeChatList(slices, filter: ChatListFilter(), recentLimit: 30)
     var seen = Set<String>()
-    let combinedEntries = (merged.needs + merged.running + merged.pinned + merged.recent)
-        .filter { seen.insert("\($0.host)|\($0.workspaceID)|\($0.thread.thread_id)").inserted }
-        .sorted { lhs, rhs in
-            let l = lhs.thread.last_activity_at_ms ?? Int64.min
-            let r = rhs.thread.last_activity_at_ms ?? Int64.min
-            if l != r { return l > r }
-            if lhs.deviceLabel != rhs.deviceLabel { return lhs.deviceLabel < rhs.deviceLabel }
-            return lhs.thread.thread_id < rhs.thread.thread_id
+    var rawEntries: [ChatListEntry] = []
+    rawEntries.append(contentsOf: merged.needs)
+    rawEntries.append(contentsOf: merged.running)
+    rawEntries.append(contentsOf: merged.pinned)
+    rawEntries.append(contentsOf: merged.recent)
+
+    var uniqueEntries: [ChatListEntry] = []
+    for entry in rawEntries {
+        let key = "\(entry.host)|\(entry.workspaceID)|\(entry.thread.thread_id)"
+        if seen.insert(key).inserted {
+            uniqueEntries.append(entry)
         }
-        .prefix(30)
+    }
+    uniqueEntries.sort { lhs, rhs in
+        let l = lhs.thread.last_activity_at_ms ?? Int64.min
+        let r = rhs.thread.last_activity_at_ms ?? Int64.min
+        if l != r { return l > r }
+        if lhs.deviceLabel != rhs.deviceLabel { return lhs.deviceLabel < rhs.deviceLabel }
+        return lhs.thread.thread_id < rhs.thread.thread_id
+    }
+    let combinedEntries = Array(uniqueEntries.prefix(30))
 
     let recentChats: [ShareDestination] = combinedEntries.map { entry in
         let matchesLast = lastActive.map { last in
