@@ -213,3 +213,66 @@ test "streaming markdown holds unstable syntax and styles unclosed emphasis via 
     const nodes = parsed.object.get("data").?.object.get("nodes").?.array.items;
     try expect(nodes.len == 1);
 }
+
+test "markdown and stateless render queries support companion and chat mentions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const md = try rendering.markdown.render(
+        a,
+        "Ask @[Moss](companion:cmp_1?workspace_id=verde-companions&local_thread_id=companion-thread-1&host=rt_mac) about @[Fix pins](chat:ws_1/th_2).",
+    );
+    const para = find(md.nodes, "paragraph").?;
+    try expect(para.children.len == 5);
+    try eql("Ask ", para.children[0].text.?);
+    try eql("link", para.children[1].kind);
+    try eql("@Moss", para.children[1].text.?);
+    try expect(para.children[1].url == null);
+    const comp = para.children[1].mention.?;
+    try expect(comp.kind == .companion);
+    try eql("cmp_1", comp.companion_id.?);
+    try eql("verde-companions", comp.workspace_id);
+    try eql("companion-thread-1", comp.thread_id);
+    try eql("rt_mac", comp.host.?);
+
+    try eql(" about ", para.children[2].text.?);
+    try eql("link", para.children[3].kind);
+    try eql("@Fix pins", para.children[3].text.?);
+    const chat_ref = para.children[3].mention.?;
+    try expect(chat_ref.kind == .chat);
+    try eql("ws_1", chat_ref.workspace_id);
+    try eql("th_2", chat_ref.thread_id);
+    try expect(chat_ref.host == null);
+
+    try eql(".", para.children[4].text.?);
+
+    // Stateless `mention_search` via vc_render_query.
+    var search_buf: abi.Buf = .{};
+    const search_req =
+        \\{"utility":"mention_search","query":"mo","companions":[{"id":"cmp_1","title":"Moss","thread_id":"ct_1","host_id":"mac","host_runtime_id":"rt_mac","host_label":"Mac mini","last_active_ms":500}],"chats":[{"workspace_id":"ws_1","workspace_label":"verde","thread_id":"th_1","title":"Mobile fixes","last_active_ms":900}],"files":[{"path":"src/model.zig","relative_path":"src/model.zig","file_name":"model.zig"}]}
+    ;
+    try expect(abi.vcRenderQuery(search_req.ptr, search_req.len, &search_buf) == 0);
+    defer abi.vcBufFree(search_buf);
+    const search_json = try host.parse(a, search_buf.ptr.?[0..search_buf.len]);
+    try expect(search_json.object.get("error").? == .null);
+    const items = search_json.object.get("data").?.object.get("items").?.array.items;
+    try expect(items.len == 3);
+    try eql("companion", items[0].object.get("kind").?.string);
+    try eql("chat", items[1].object.get("kind").?.string);
+    try eql("file", items[2].object.get("kind").?.string);
+
+    // Stateless `mention_expand` via vc_render_query.
+    var expand_buf: abi.Buf = .{};
+    const expand_req =
+        \\{"utility":"mention_expand","draft":"Ask @Moss","chips":[{"placeholder":"@Moss","ref":{"kind":"companion","title":"Moss","companion_id":"cmp_1","workspace_id":"verde-companions","thread_id":"ct_1","host":null}}]}
+    ;
+    try expect(abi.vcRenderQuery(expand_req.ptr, expand_req.len, &expand_buf) == 0);
+    defer abi.vcBufFree(expand_buf);
+    const expand_json = try host.parse(a, expand_buf.ptr.?[0..expand_buf.len]);
+    try expect(expand_json.object.get("error").? == .null);
+    try eql(
+        "Ask @[Moss](companion:cmp_1?workspace_id=verde-companions&local_thread_id=ct_1)",
+        expand_json.object.get("data").?.object.get("text").?.string,
+    );
+}

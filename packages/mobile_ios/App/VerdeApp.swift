@@ -188,6 +188,10 @@ struct RootView: View {
             .background { ChatReviewObserver(browse: browse) }
             .environment(\.openQuestionDetails, openQuestionDetails)
             .environment(\.openNewChat, openNewChatAction)
+            .environment(\.openHostRoute, { route in openRoute(route) })
+            .environment(\.openCompanionDirect, { hostID, companionID in
+                openCompanionDirect(hostID: hostID, companionID: companionID, fromList: true)
+            })
             .environment(\.companionLauncher, companionLauncher)
             .environment(\.companionEntry, companionEntry)
             .environment(\.companionDestination, { hostID, companionID in AnyView(companionScreen(hostID: hostID, companionID: companionID)) })

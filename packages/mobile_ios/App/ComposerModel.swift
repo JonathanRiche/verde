@@ -9,13 +9,16 @@ struct ComposerToken: Equatable {
 
 /// UTF-16 ranges match UITextView selection, including text containing emoji.
 func composerToken(_ text: String, caret: Int) -> ComposerToken? {
+    if let mention = detectMentionTrigger(text, caretUTF16: caret) {
+        return mention
+    }
     let value = text as NSString
     guard caret >= 0, caret <= value.length else { return nil }
     let prefix = value.substring(to: caret) as NSString
     var start = prefix.length
     while start > 0, let scalar = UnicodeScalar(prefix.character(at: start - 1)), !CharacterSet.whitespacesAndNewlines.contains(scalar) { start -= 1 }
     let word = prefix.substring(from: start)
-    guard let marker = word.first, marker == "@" || (marker == "/" && start == 0) else { return nil }
+    guard let marker = word.first, marker == "/" && start == 0 else { return nil }
     return ComposerToken(range: NSRange(location: start, length: caret - start), query: String(word.dropFirst()), marker: String(marker))
 }
 
@@ -134,6 +137,10 @@ final class ComposerModel {
     private(set) var focusRequest = 0
     private(set) var view: ChatComposerView?
     private(set) var previews: [String: Data] = [:]
+    /// Companion and agent-chat mentions picked in the current draft; expanded to canonical
+    /// `@[Title](...)` tokens via `client_core` on send.
+    private(set) var draftMentions: [MentionDraftChip] = []
+    private(set) var draftMentionSubtitles: [String] = []
     private var generation = 0
     private var savedGeneration = 0
     private var adopted = false
@@ -147,7 +154,10 @@ final class ComposerModel {
     var displayedSelection: ChatSelection? { pendingSelection ?? view?.selection }
     var pending: Bool { view?.send_operation?.state == "pending" }
     var canSubmit: Bool {
-        guard let view, !busy, pendingSelection == nil, !pending, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !view.draft.attachments.isEmpty else { return false }
+        let hasContent = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+            !draftMentions.isEmpty ||
+            !(view?.draft.attachments.isEmpty ?? true)
+        guard let view, !busy, pendingSelection == nil, !pending, hasContent else { return false }
         if text.hasPrefix("/") && !text.hasPrefix("//") { return view.provider_ready }
         if chat.state.turn != nil { return view.provider_ready && (view.followup.map(visibleFollowup) != true || text.hasPrefix("!")) }
         return view.can_send
@@ -159,7 +169,11 @@ final class ComposerModel {
         previews = previews.filter { key, _ in next.draft.attachments.contains { $0.local_id == key } }
         if !busy && (generation == savedGeneration || (!adopted && generation == 0)) {
             adopted = true
-            if text != next.draft.text { text = next.draft.text; selection = NSRange(location: (text as NSString).length, length: 0) }
+            if text != next.draft.text {
+                text = next.draft.text
+                selection = NSRange(location: (text as NSString).length, length: 0)
+                if next.draft.text.isEmpty { clearDraftMentions() }
+            }
         }
     }
 
@@ -193,6 +207,49 @@ final class ComposerModel {
         let replacement = token.marker + value.trimmingCharacters(in: CharacterSet(charactersIn: token.marker)) + " "
         let next = (text as NSString).replacingCharacters(in: token.range, with: replacement)
         edit(next, selection: NSRange(location: token.range.location + (replacement as NSString).length, length: 0))
+    }
+
+    /// Accepts a ranked `@`-mention item: files insert `@path ` directly; companions and agent chats
+    /// insert the readable placeholder (`@Title `) and attach a `MentionDraftChip` expanded on send.
+    func acceptMentionItem(_ item: MentionRankedItem) {
+        guard let token, token.marker == "@" else { return }
+        if item.kind == .file {
+            let path = item.path ?? item.placeholder.trimmingCharacters(in: CharacterSet(charactersIn: "@"))
+            accept(path)
+            return
+        }
+        guard let ref = ComposerMentions.ref(from: item) else {
+            accept(item.title)
+            return
+        }
+        let placeholder = item.placeholder.isEmpty ? ("@" + item.title) : item.placeholder
+        let replacement = placeholder + " "
+        let next = (text as NSString).replacingCharacters(in: token.range, with: replacement)
+        draftMentions.append(MentionDraftChip(placeholder: placeholder, ref: ref))
+        draftMentionSubtitles.append(item.subtitle)
+        edit(next, selection: NSRange(location: token.range.location + (replacement as NSString).length, length: 0))
+    }
+
+    func removeDraftMention(at index: Int) {
+        guard draftMentions.indices.contains(index) else { return }
+        draftMentions.remove(at: index)
+        if draftMentionSubtitles.indices.contains(index) {
+            draftMentionSubtitles.remove(at: index)
+        }
+    }
+
+    func clearDraftMentions() {
+        draftMentions.removeAll()
+        draftMentionSubtitles.removeAll()
+    }
+
+    func draftMentionSubtitle(at index: Int) -> String? {
+        if draftMentionSubtitles.indices.contains(index), !draftMentionSubtitles[index].isEmpty {
+            return draftMentionSubtitles[index]
+        }
+        guard draftMentions.indices.contains(index) else { return nil }
+        let host = draftMentions[index].ref.host
+        return host?.isEmpty == false ? host : nil
     }
 
     nonisolated static let askWait: Duration = .seconds(15)
@@ -337,8 +394,27 @@ final class ComposerModel {
     func submit(voice: Bool, followup: FollowupKind? = nil) {
         chat.noteOwnSend()
         guard canSubmit else { return }
+        let chipsToSend = draftMentions
+        let subtitlesToSend = draftMentionSubtitles
+        let preExpandText = text
+        if !chipsToSend.isEmpty {
+            let expanded = ComposerMentions.expand(draft: text, chips: chipsToSend)
+            text = expanded
+            selection = NSRange(location: (expanded as NSString).length, length: 0)
+            generation += 1
+            clearDraftMentions()
+        }
         action { [self] in
-            guard await flush(), let view else { return }
+            guard await flush(), let view else {
+                if !chipsToSend.isEmpty {
+                    text = preExpandText
+                    selection = NSRange(location: (preExpandText as NSString).length, length: 0)
+                    draftMentions = chipsToSend
+                    draftMentionSubtitles = subtitlesToSend
+                    generation += 1
+                }
+                return
+            }
             let original = view.draft.text
             if original.hasPrefix("/") && !original.hasPrefix("//") {
                 await loadSlash()
@@ -517,6 +593,7 @@ final class ComposerModel {
         action { [self] in
             text = ""
             selection = NSRange(location: 0, length: 0)
+            clearDraftMentions()
             generation += 1
             if await setDraft("", []) { savedGeneration = generation }
             notice = nil

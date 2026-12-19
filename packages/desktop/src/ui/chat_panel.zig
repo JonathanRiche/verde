@@ -10,6 +10,7 @@ const message_senders = @import("../state/message_senders.zig");
 const message_reactions = @import("../state/message_reactions.zig");
 const reaction_picker = @import("reaction_picker.zig");
 const composer_mentions = @import("../state/composer_mentions.zig");
+const mentions = @import("verde_remote").mentions;
 const palette = @import("palette");
 const zig_dif = @import("zig_dif");
 
@@ -111,6 +112,8 @@ const COMPOSER_DIRECTORY_GLYPH_CSS: f32 = 15.0;
 /// open workspace root.
 /// codicon-device-desktop: the composer runtime-route pill's glyph.
 const NF_COD_DEVICE_DESKTOP = "\u{EA7A}";
+const NF_COD_COMMENT = "\u{EA6B}";
+const NF_COD_SPARKLE = "\u{EC10}";
 /// Shared max width for the chat content column. The composer card and the
 /// transcript bubble column both clamp to this (via `chatContentColumn`) so
 /// they always stay vertically aligned at the same width.
@@ -3070,6 +3073,18 @@ pub fn workspaceHeaderWantsPointerAt(state: *const app_state.AppState, x: f32, y
     return workspaceHeaderControlHit(x, y) != null or companion_chat_bits.wantsPointerAt(x, y);
 }
 
+pub fn fileSearchWantsPointerAt(state: *app_state.AppState, x: f32, y: f32) bool {
+    if (!composerAutocompleteVisible(state)) return false;
+    if (!state.hasActiveFileSearch()) return false;
+    if (file_search_hits.row_count == 0) return false;
+    if (!rectContains(file_search_hits.panel_rect, x, y)) return false;
+    var index: usize = 0;
+    while (index < file_search_hits.row_count) : (index += 1) {
+        if (rectContains(file_search_hits.row_rects[index], x, y)) return true;
+    }
+    return false;
+}
+
 pub fn handleFileSearchPaletteMouseButton(state: *app_state.AppState, x: f32, y: f32, down: bool) bool {
     if (!down) return false;
     if (!composerAutocompleteVisible(state)) return false;
@@ -3814,6 +3829,7 @@ pub fn transcriptCursorAt(state: *app_state.AppState, x: f32, y: f32) Transcript
 }
 
 pub const TranscriptLinkKind = enum {
+    mention,
     file,
     web,
     other,
@@ -3830,6 +3846,7 @@ pub fn transcriptMarkdownLinkHrefAt(state: *app_state.AppState, x: f32, y: f32) 
 /// Classifies a link the same way the left-click path does, so the context
 /// menu offers file targets exactly when a click would open a file.
 pub fn transcriptLinkKind(href: []const u8) TranscriptLinkKind {
+    if (mentions.parseHref(std.mem.trim(u8, href, &std.ascii.whitespace)) != null) return .mention;
     if (webHref(href) != null) return .web;
     if (localFileHref(href) != null) return .file;
     return .other;
@@ -3838,6 +3855,7 @@ pub fn transcriptLinkKind(href: []const u8) TranscriptLinkKind {
 fn localFileHref(href: []const u8) ?[]const u8 {
     const trimmed = std.mem.trim(u8, href, &std.ascii.whitespace);
     if (trimmed.len == 0 or trimmed[0] == '#') return null;
+    if (mentions.parseHref(trimmed) != null) return null;
     if (std.mem.startsWith(u8, trimmed, "file://localhost/") or
         std.mem.startsWith(u8, trimmed, "file:///"))
     {
@@ -3996,6 +4014,12 @@ pub fn handleTranscriptPaletteMouseButton(state: *app_state.AppState, x: f32, y:
     }
     if (clicks <= 1) {
         if (transcriptMarkdownBubbleLinkHit(state, x, y)) |link_hit| {
+            if (mentions.parseHref(std.mem.trim(u8, link_hit.href, &std.ascii.whitespace)) != null) {
+                state.blurPaletteComposer();
+                state.clearTranscriptMarkdownSelection();
+                _ = state.openMentionLink(link_hit.href);
+                return true;
+            }
             if (localFileHref(link_hit.href)) |file_href| {
                 state.blurPaletteComposer();
                 state.clearTranscriptMarkdownSelection();
@@ -12851,6 +12875,7 @@ fn renderComposer(state: *app_state.AppState, rect: palette.Rect) void {
     renderComposerSlashCommands(state);
     renderComposerDraftImage(state);
     renderComposerIssueChips(state);
+    renderComposerMentionChips(state);
     renderComposerFollowupHint(state);
     renderComposerToolbarIcons(state);
     state.syncComposerToolbarOverlayHitRects();
@@ -13150,25 +13175,21 @@ fn renderComposerFileSearchResults(state: *app_state.AppState) void {
     const composer = state.composer_controller.composer.bounds();
     if (composer.w <= theme.scaledUi(160.0)) return;
 
-    const results = state.fileSearchResults();
-    // Companions (R2.2 §5) list before files under "Ask a companion about
-    // this chat", with a footnote on what asking does. Rows share one index
-    // space: companions first, then files.
-    const companions = state.fileSearchCompanionRows();
-    const total = state.fileSearchRowCount();
-    const row_height = theme.scaledUi(42.0);
-    const companion_row_h = theme.scaledUi(34.0);
+    const items = state.mentionSearchItems();
+    const total = items.len;
+    const file_row_h = theme.scaledUi(42.0);
+    const mention_row_h = theme.scaledUi(36.0);
     const max_rows: usize = @min(total, file_search_hits.row_rects.len);
-    const visible_rows: usize = if (total == 0) 1 else @max(@as(usize, 1), @min(max_rows, 6));
+    const visible_rows: usize = if (total == 0) 1 else @max(@as(usize, 1), @min(max_rows, 8));
     const pad = theme.scaledUi(COMPOSER_POPOVER_PAD_UI);
     const selected_index = state.fileSearchSelectedIndex();
     const first_index = if (selected_index >= visible_rows) selected_index + 1 - visible_rows else 0;
     const end_index = @min(first_index + visible_rows, total);
-    const mention_header_h: f32 = if (companions.len > 0) theme.scaledUi(26.0) else 0.0;
-    const mention_footer_h: f32 = if (companions.len > 0) theme.scaledUi(36.0) else 0.0;
-    var rows_h: f32 = if (total == 0) row_height else 0.0;
-    for (first_index..end_index) |index| rows_h += if (index < companions.len) companion_row_h else row_height;
-    const panel = composerPopoverRect(composer, pad * 2.0 + mention_header_h + rows_h + mention_footer_h);
+    var rows_h: f32 = if (total == 0) file_row_h else 0.0;
+    for (first_index..end_index) |index| {
+        rows_h += if (items[index].kind == .file) file_row_h else mention_row_h;
+    }
+    const panel = composerPopoverRect(composer, pad * 2.0 + rows_h);
     file_search_hits.panel_rect = panel;
 
     const previous_z = state.palette_overlay_batch.setZIndex(COMPOSER_FILE_SEARCH_Z);
@@ -13177,17 +13198,14 @@ fn renderComposerFileSearchResults(state: *app_state.AppState) void {
     queueComposerPopoverChrome(state, panel);
 
     if (total == 0) {
-        // Empty state reads as a menu row (icon + label, vertically centred)
-        // so the one-row popover is clearly attached to the "@" being typed.
-        // "@" alone has no query yet; invite typing instead of reporting a miss.
         const query = state.file_search_controller.last_query orelse "";
         const message = if (state.fileSearchIsScanning())
             "Indexing workspace files\u{2026}"
         else if (query.len == 0)
-            "Type to search files\u{2026}"
+            "Type to mention a companion, chat, or file\u{2026}"
         else
-            "No matching files";
-        const row = palette.Rect{ .x = panel.x + pad, .y = panel.y + pad, .w = panel.w - pad * 2.0, .h = row_height };
+            "No matching companions, chats, or files";
+        const row = palette.Rect{ .x = panel.x + pad, .y = panel.y + pad, .w = panel.w - pad * 2.0, .h = file_row_h };
         const icon_size = theme.scaledUi(15.0);
         const icon_x = row.x + theme.scaledUi(12.0);
         queueIconText(state, .{ .x = icon_x, .y = row.y + (row.h - icon_size) * 0.5, .w = icon_size, .h = icon_size }, NF_COD_SEARCH, paletteColor(theme.COLOR_TEXT_SUBTLE), icon_size, panel);
@@ -13206,24 +13224,15 @@ fn renderComposerFileSearchResults(state: *app_state.AppState) void {
     const mx = state.transcript_controller.palette_mouse_x;
     const my = state.transcript_controller.palette_mouse_y;
 
-    if (companions.len > 0) {
-        const caption_font = theme.scaledUi(11.0);
-        queueChromeLabel(state, .{ .x = panel.x + pad + theme.scaledUi(10.0), .y = panel.y + pad + (mention_header_h - caption_font * 1.4) * 0.5, .w = panel.w - pad * 2.0 - theme.scaledUi(20.0), .h = caption_font * 1.4 }, "ASK A COMPANION ABOUT THIS CHAT", paletteColor(theme.COLOR_TEXT_SUBTLE), caption_font, panel);
-        const note_font = theme.scaledUi(11.5);
-        const first = &state.companion_roster.entries[@min(companions[0].index, state.companion_roster.entries.len - 1)];
-        const name = if (selected_index < companions.len) state.companion_roster.entries[@min(companions[selected_index].index, state.companion_roster.entries.len - 1)].name.slice() else first.name.slice();
-        const note = std.fmt.allocPrint(state.palette_frame_text_arena.allocator(), "Sends a link to this chat plus your message to {s}'s thread. {s} replies there.", .{ name, name }) catch "";
-        queueChromeLabel(state, .{ .x = panel.x + pad + theme.scaledUi(10.0), .y = panel.y + panel.h - pad - mention_footer_h + (mention_footer_h - note_font * 1.4) * 0.5, .w = panel.w - pad * 2.0 - theme.scaledUi(20.0), .h = note_font * 1.4 }, note, paletteColor(theme.COLOR_TEXT_SUBTLE), note_font, panel);
-    }
-
     var visible_index: usize = 0;
     var result_index = first_index;
-    var row_y = panel.y + pad + mention_header_h;
+    var row_y = panel.y + pad;
     while (result_index < end_index) : ({
         result_index += 1;
         visible_index += 1;
     }) {
-        const this_h = if (result_index < companions.len) companion_row_h else row_height;
+        const item = items[result_index];
+        const this_h = if (item.kind == .file) file_row_h else mention_row_h;
         const row = palette.Rect{
             .x = panel.x + pad,
             .y = row_y,
@@ -13235,63 +13244,129 @@ fn renderComposerFileSearchResults(state: *app_state.AppState) void {
         file_search_hits.row_indices[visible_index] = result_index;
         file_search_hits.row_count = visible_index + 1;
 
-        if (result_index < companions.len) {
-            renderMentionCompanionRow(state, row, companions[result_index], result_index == selected_index, mouse_ok and rectContains(row, mx, my), panel);
-            continue;
-        }
-
         const hovered = mouse_ok and rectContains(row, mx, my);
         if (command_palette.rowHighlightFill(result_index == selected_index, hovered)) |fill| {
             queueRounded(state, row, paletteColor(fill), theme.scaledUi(7.0));
         }
 
-        const result = results[result_index - companions.len];
-        const icon = file_icons.forFile(result.file_name);
-        const icon_w = theme.scaledUi(28.0);
-        queueIconText(state, .{
-            .x = row.x + theme.scaledUi(10.0),
-            .y = row.y + theme.scaledUi(9.0),
-            .w = icon_w,
-            .h = row.h,
-        }, icon.glyph, paletteColor(theme.legibleOn(icon.color, theme.background())), theme.scaledUi(17.0), row);
-
-        const text_x = row.x + theme.scaledUi(10.0) + icon_w;
-        queueText(state, .{
-            .x = text_x,
-            .y = row.y + theme.scaledUi(6.0),
-            .w = row.w - (text_x - row.x) - theme.scaledUi(12.0),
-            .h = theme.scaledUi(18.0),
-        }, result.file_name, paletteColor(theme.COLOR_WHITE), theme.scaledUi(14.0), row);
-        queueText(state, .{
-            .x = text_x,
-            .y = row.y + theme.scaledUi(24.0),
-            .w = row.w - (text_x - row.x) - theme.scaledUi(12.0),
-            .h = theme.scaledUi(16.0),
-        }, result.relative_path, paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(12.0), row);
+        switch (item.kind) {
+            .companion => renderMentionRankedCompanionRow(state, row, item, panel),
+            .chat => renderMentionRankedChatRow(state, row, item),
+            .file => renderMentionRankedFileRow(state, row, item),
+        }
     }
 }
 
-/// One companion row in the @ picker: avatar, name, and a right-aligned
-/// hint ("All workspaces", "started this chat", greyed "not in this
-/// workspace").
-fn renderMentionCompanionRow(state: *app_state.AppState, row: palette.Rect, candidate: composer_mentions.Candidate, selected: bool, hovered: bool, clip: palette.Rect) void {
-    if (candidate.index >= state.companion_roster.count) return;
-    const entry = &state.companion_roster.entries[candidate.index];
-    if (command_palette.rowHighlightFill(selected, hovered and !candidate.disabled)) |fill| {
-        queueRounded(state, row, paletteColor(fill), theme.scaledUi(7.0));
-    }
+fn renderMentionRankedCompanionRow(state: *app_state.AppState, row: palette.Rect, item: mentions.RankedItem, clip: palette.Rect) void {
     const avatar = theme.scaledUi(22.0);
-    const avatar_rect: palette.Rect = .{ .x = row.x + theme.scaledUi(8.0), .y = row.y + (row.h - avatar) * 0.5, .w = avatar, .h = avatar };
-    companion_ui.drawChipAvatar(state, entry.appearance(), avatar_rect, clip);
-    const dim = candidate.disabled;
+    const avatar_rect: palette.Rect = .{
+        .x = row.x + theme.scaledUi(8.0),
+        .y = row.y + (row.h - avatar) * 0.5,
+        .w = avatar,
+        .h = avatar,
+    };
+    const host_lookup = item.host orelse item.host_id;
+    if (state.companion_roster.indexForMention(host_lookup, item.companion_id, item.thread_id orelse "")) |idx| {
+        companion_ui.drawChipAvatar(state, state.companion_roster.entries[idx].appearance(), avatar_rect, clip);
+    } else {
+        const icon_sz = theme.scaledUi(15.0);
+        queueIconText(state, .{
+            .x = avatar_rect.x + (avatar - icon_sz) * 0.5,
+            .y = row.y + (row.h - icon_sz) * 0.5,
+            .w = icon_sz,
+            .h = icon_sz,
+        }, NF_COD_SPARKLE, paletteColor(theme.accent()), icon_sz, row);
+    }
     const font = theme.scaledUi(14.0);
-    const hint_font = theme.scaledUi(12.0);
-    const hint = candidate.hint();
-    const hint_w = chromeLabelWidth(hint_font, hint);
-    const hint_x = row.x + row.w - theme.scaledUi(12.0) - hint_w;
+    const sub_font = theme.scaledUi(12.0);
+    const sub_max_w = @min(row.w * 0.42, theme.scaledUi(220.0));
+    var sub_buf: [160]u8 = undefined;
+    const sub = truncateRoleLabel(&sub_buf, item.subtitle, sub_max_w, sub_font, .ui);
+    const sub_w = chromeLabelWidth(sub_font, sub);
+    const sub_x = row.x + row.w - theme.scaledUi(12.0) - sub_w;
     const text_x = avatar_rect.x + avatar + theme.scaledUi(10.0);
-    queueChromeLabel(state, .{ .x = text_x, .y = row.y + (row.h - font * 1.4) * 0.5, .w = @max(hint_x - text_x - theme.scaledUi(8.0), 0.0), .h = font * 1.4 }, entry.name.slice(), paletteColor(if (dim) theme.COLOR_TEXT_SUBTLE else theme.COLOR_WHITE), font, row);
-    queueChromeLabel(state, .{ .x = hint_x, .y = row.y + (row.h - hint_font * 1.4) * 0.5, .w = hint_w + 1.0, .h = hint_font * 1.4 }, hint, paletteColor(if (dim) theme.withAlpha(theme.COLOR_TEXT_SUBTLE, 150) else theme.COLOR_TEXT_MUTED), hint_font, row);
+    const title_w = @max(sub_x - text_x - theme.scaledUi(10.0), 0.0);
+    var title_buf: [160]u8 = undefined;
+    queueChromeLabel(state, .{
+        .x = text_x,
+        .y = row.y + (row.h - font * 1.4) * 0.5,
+        .w = title_w,
+        .h = font * 1.4,
+    }, truncateRoleLabel(&title_buf, item.title, title_w, font, .ui), paletteColor(if (item.online) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), font, row);
+    if (sub.len > 0) {
+        queueChromeLabel(state, .{
+            .x = sub_x,
+            .y = row.y + (row.h - sub_font * 1.4) * 0.5,
+            .w = sub_w + 1.0,
+            .h = sub_font * 1.4,
+        }, sub, paletteColor(theme.COLOR_TEXT_MUTED), sub_font, row);
+    }
+}
+
+fn renderMentionRankedChatRow(state: *app_state.AppState, row: palette.Rect, item: mentions.RankedItem) void {
+    const icon_box = theme.scaledUi(22.0);
+    const icon_sz = theme.scaledUi(15.0);
+    const icon_x = row.x + theme.scaledUi(8.0);
+    queueIconText(state, .{
+        .x = icon_x + (icon_box - icon_sz) * 0.5,
+        .y = row.y + (row.h - icon_sz) * 0.5,
+        .w = icon_sz,
+        .h = icon_sz,
+    }, NF_COD_COMMENT, paletteColor(theme.COLOR_TEXT_MUTED), icon_sz, row);
+
+    const font = theme.scaledUi(14.0);
+    const sub_font = theme.scaledUi(12.0);
+    const sub_max_w = @min(row.w * 0.45, theme.scaledUi(260.0));
+    var sub_buf: [160]u8 = undefined;
+    const sub = truncateRoleLabel(&sub_buf, item.subtitle, sub_max_w, sub_font, .ui);
+    const sub_w = chromeLabelWidth(sub_font, sub);
+    const sub_x = row.x + row.w - theme.scaledUi(12.0) - sub_w;
+    const text_x = icon_x + icon_box + theme.scaledUi(10.0);
+    const title_w = @max(sub_x - text_x - theme.scaledUi(10.0), 0.0);
+    var title_buf: [160]u8 = undefined;
+    queueChromeLabel(state, .{
+        .x = text_x,
+        .y = row.y + (row.h - font * 1.4) * 0.5,
+        .w = title_w,
+        .h = font * 1.4,
+    }, truncateRoleLabel(&title_buf, item.title, title_w, font, .ui), paletteColor(theme.COLOR_WHITE), font, row);
+    if (sub.len > 0) {
+        queueChromeLabel(state, .{
+            .x = sub_x,
+            .y = row.y + (row.h - sub_font * 1.4) * 0.5,
+            .w = sub_w + 1.0,
+            .h = sub_font * 1.4,
+        }, sub, paletteColor(theme.COLOR_TEXT_MUTED), sub_font, row);
+    }
+}
+
+fn renderMentionRankedFileRow(state: *app_state.AppState, row: palette.Rect, item: mentions.RankedItem) void {
+    const icon = file_icons.forFile(item.title);
+    const icon_w = theme.scaledUi(28.0);
+    queueIconText(state, .{
+        .x = row.x + theme.scaledUi(10.0),
+        .y = row.y + theme.scaledUi(9.0),
+        .w = icon_w,
+        .h = row.h,
+    }, icon.glyph, paletteColor(theme.legibleOn(icon.color, theme.background())), theme.scaledUi(17.0), row);
+
+    const text_x = row.x + theme.scaledUi(10.0) + icon_w;
+    const avail_w = @max(row.w - (text_x - row.x) - theme.scaledUi(12.0), 0.0);
+    queueText(state, .{
+        .x = text_x,
+        .y = row.y + theme.scaledUi(6.0),
+        .w = avail_w,
+        .h = theme.scaledUi(18.0),
+    }, item.title, paletteColor(theme.COLOR_WHITE), theme.scaledUi(14.0), row);
+    const path_label = item.relative_path orelse item.subtitle;
+    if (path_label.len > 0) {
+        queueText(state, .{
+            .x = text_x,
+            .y = row.y + theme.scaledUi(24.0),
+            .w = avail_w,
+            .h = theme.scaledUi(16.0),
+        }, path_label, paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(12.0), row);
+    }
 }
 
 fn renderComposerSlashCommands(state: *app_state.AppState) void {
@@ -13873,6 +13948,114 @@ fn renderComposerIssueChips(state: *app_state.AppState) void {
         });
         if (state.issues.chip_focus) |focused| {
             if (focused == chip.id and state.issues.chip_focus_visible) {
+                const ring_w = @max(1.0, @round(theme.scaledUi(2.0)));
+                const ring_gap = @max(@round(theme.scaledUi(2.0)), ring_w);
+                const ring = snapRect(.{ .x = rect.x - ring_gap, .y = rect.y - ring_gap, .w = rect.w + ring_gap * 2.0, .h = rect.h + ring_gap * 2.0 });
+                queuePanel(state, ring, paletteColor(.{ 0.0, 0.0, 0.0, 0.0 }), paletteColor(theme.accent()), ring.h * 0.5, ring_w);
+            }
+        }
+        x += w + theme.scaledUi(8.0);
+    }
+}
+
+/// Removable draft `@`-mention chips floating above the main composer.
+fn renderComposerMentionChips(state: *app_state.AppState) void {
+    state.beginMentionChipHits(.main);
+    if (state.project_controller.projects.items.len == 0) return;
+    const count = state.draftMentionCountForTarget(.main);
+    if (count == 0) return;
+    const composer = state.composer_controller.composer.bounds();
+    if (composer.w <= theme.scaledUi(140.0)) return;
+    const previous_z = state.palette_overlay_batch.setZIndex(COMPOSER_DRAFT_IMAGE_Z);
+    defer state.palette_overlay_batch.restoreZIndex(previous_z);
+
+    const gap = theme.scaledUi(10.0);
+    var bottom = composer.y;
+    if (state.composerInBangCommandMode()) bottom -= theme.scaledUi(BANG_MODE_BANNER_HEIGHT) + theme.scaledUi(8.0);
+    const image_count = state.currentThread().draftImageCount();
+    if (image_count > 0) {
+        const per_row: usize = if (composer.w >= theme.scaledUi(700.0)) 2 else 1;
+        const rows = (image_count + per_row - 1) / per_row;
+        bottom -= @as(f32, @floatFromInt(rows)) * (theme.scaledUi(68.0) + gap);
+    }
+    if (state.issues.chipCount(state.currentThread().local_thread_id) > 0) {
+        bottom -= theme.scaledUi(COMPOSER_ISSUE_CHIP_H_UI) + gap;
+    }
+
+    const chip_h = theme.scaledUi(COMPOSER_ISSUE_CHIP_H_UI);
+    const font = theme.scaledUi(COMPOSER_ISSUE_CHIP_FONT_UI);
+    const pad = theme.scaledUi(10.0);
+    const icon_size = theme.scaledUi(16.0);
+    const icon_gap = theme.scaledUi(6.0);
+    const close_size = theme.scaledUi(18.0);
+    const y = bottom - gap - chip_h;
+    const max_x = composer.x + composer.w - theme.scaledUi(24.0);
+    var x = composer.x + theme.scaledUi(24.0);
+    const mouse_x = state.transcript_controller.palette_mouse_x;
+    const mouse_y = state.transcript_controller.palette_mouse_y;
+    const stroke = @max(@round(theme.scaledUi(1.0)), 1.0);
+
+    var index: usize = 0;
+    while (index < count) : (index += 1) {
+        const chip = state.draftMentionAtForTarget(.main, index) orelse break;
+        var label_buf: [256]u8 = undefined;
+        const text = if (chip.subtitle.len > 0)
+            std.fmt.bufPrint(&label_buf, "{s} \u{00B7} {s}", .{ chip.title, chip.subtitle }) catch chip.title
+        else
+            chip.title;
+        const natural = text_measure.textWidth(.prose_bold, font, text) + pad * 2.0 + icon_size + icon_gap + close_size + theme.scaledUi(6.0);
+        const w = @min(natural, @min(theme.scaledUi(340.0), max_x - x));
+        if (w < theme.scaledUi(COMPOSER_ISSUE_CHIP_MIN_W_UI)) break;
+
+        const rect = snapRect(.{ .x = x, .y = y, .w = w, .h = chip_h });
+        const hovered = rectContains(rect, mouse_x, mouse_y);
+        const fill = if (hovered) theme.raise(theme.background(), 0.06) else theme.background();
+        queuePanel(state, rect, paletteColor(fill), paletteColor(if (hovered) theme.COLOR_TEXT_MUTED else theme.COLOR_PANEL_MUTED), rect.h * 0.5, stroke);
+
+        const icon_rect: palette.Rect = .{
+            .x = rect.x + pad,
+            .y = rect.y + (rect.h - icon_size) * 0.5,
+            .w = icon_size,
+            .h = icon_size,
+        };
+        if (chip.kind == .companion) {
+            if (state.companion_roster.indexForMention(chip.host, chip.companion_id, chip.thread_id)) |r_idx| {
+                companion_ui.drawChipAvatar(state, state.companion_roster.entries[r_idx].appearance(), icon_rect, rect);
+            } else {
+                queueIconText(state, icon_rect, NF_COD_SPARKLE, paletteColor(theme.accent()), theme.scaledUi(13.0), rect);
+            }
+        } else {
+            queueIconText(state, icon_rect, NF_COD_COMMENT, paletteColor(theme.accent()), theme.scaledUi(13.0), rect);
+        }
+
+        const text_x = icon_rect.x + icon_size + icon_gap;
+        const close_rect = snapRect(.{
+            .x = rect.x + rect.w - close_size - theme.scaledUi(6.0),
+            .y = rect.y + (rect.h - close_size) * 0.5,
+            .w = close_size,
+            .h = close_size,
+        });
+        const text_w = @max(close_rect.x - text_x - theme.scaledUi(6.0), 0.0);
+        var fitted_buf: [256]u8 = undefined;
+        queueText(state, .{
+            .x = text_x,
+            .y = rect.y + (rect.h - font * 1.3) * 0.5,
+            .w = text_w,
+            .h = font * 1.3,
+        }, truncateRoleLabel(&fitted_buf, text, text_w, font, .prose_bold), paletteColor(theme.COLOR_WHITE), font, rect);
+
+        const close_hovered = rectContains(close_rect, mouse_x, mouse_y);
+        if (close_hovered) queueRounded(state, close_rect, paletteColor(theme.withAlpha(theme.COLOR_WHITE, 28)), close_size * 0.5);
+        queueText(state, centeredLabelRect(close_rect, chromeLabelWidth(font, "\u{00D7}"), font * 1.3), "\u{00D7}", paletteColor(if (close_hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), font, close_rect);
+
+        const hit_pad = theme.scaledUi(4.0);
+        state.recordMentionChipHit(.main, .{
+            .id = chip.id,
+            .rect = .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = rect.h },
+            .remove = .{ .x = close_rect.x - hit_pad, .y = close_rect.y - hit_pad, .w = close_rect.w + hit_pad * 2.0, .h = close_rect.h + hit_pad * 2.0 },
+        });
+        if (state.file_search_controller.main_chip_focus) |focused| {
+            if (focused == chip.id and state.file_search_controller.main_chip_focus_visible) {
                 const ring_w = @max(1.0, @round(theme.scaledUi(2.0)));
                 const ring_gap = @max(@round(theme.scaledUi(2.0)), ring_w);
                 const ring = snapRect(.{ .x = rect.x - ring_gap, .y = rect.y - ring_gap, .w = rect.w + ring_gap * 2.0, .h = rect.h + ring_gap * 2.0 });
@@ -15504,4 +15687,19 @@ test "R8 compact live status: Needs you, Working while a tool runs, else Thinkin
     try std.testing.expectEqual(LiveStatusLabel.thinking, liveStatusLabel(&FakeState{ .pending_events = .{ .items = &done } }));
     try std.testing.expectEqual(LiveStatusLabel.needs_you, liveStatusLabel(&FakeState{ .pending_approval = 1, .pending_events = .{ .items = &running } }));
     try std.testing.expectEqual(LiveStatusLabel.working, liveStatusLabel(&FakeState{ .pending_approval = 1, .approval_decision = 1, .pending_events = .{ .items = &running } }));
+}
+
+test "transcriptLinkKind classifies companion and chat mentions separately from local files and web links" {
+    try std.testing.expectEqual(
+        TranscriptLinkKind.mention,
+        transcriptLinkKind("companion:cmp_1?workspace_id=verde-companions&local_thread_id=ct_1&host=rt_mac"),
+    );
+    try std.testing.expectEqual(
+        TranscriptLinkKind.mention,
+        transcriptLinkKind("chat:ws_verde/cli-thread-42?host=rt_mac"),
+    );
+    try std.testing.expectEqual(TranscriptLinkKind.web, transcriptLinkKind("https://example.com"));
+    try std.testing.expectEqual(TranscriptLinkKind.file, transcriptLinkKind("src/main.zig:12"));
+    try std.testing.expect(localFileHref("companion:cmp_1") == null);
+    try std.testing.expect(localFileHref("chat:ws_1/th_2") == null);
 }

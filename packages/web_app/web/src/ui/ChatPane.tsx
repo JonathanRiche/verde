@@ -34,7 +34,9 @@ import { copyText, decorateCodeBlocks } from '../lib/highlight'
 import { DiffLayoutToggle, DiffPatch } from './DiffView'
 import { SidePanelToggle } from './SidePanel'
 import { IssueAwareText, IssueBadges, IssueComposerChips } from './IssueChips'
+import { MentionComposerChips, handleMentionLinkClick } from './MentionChips'
 import { pastedIssueReference } from '../lib/issues'
+import { parseMentions } from '../lib/mentions'
 
 // Shared 1s ticker driving working timers and group elapsed labels.
 const [nowMs, setNowMs] = createSignal(Date.now())
@@ -1045,7 +1047,17 @@ function MarkdownBody(props: { html: string; highlight: boolean }) {
     void props.html
     if (el) decorateCodeBlocks(el, props.highlight)
   })
-  return <div class="markdown" ref={(node) => { el = node }} innerHTML={props.html} onClick={handleFileCitationClick} />
+  return (
+    <div
+      class="markdown"
+      ref={(node) => { el = node }}
+      innerHTML={props.html}
+      onClick={(event) => {
+        if (handleMentionLinkClick(event)) return
+        handleFileCitationClick(event)
+      }}
+    />
+  )
 }
 
 // ---- Rows ------------------------------------------------------------------
@@ -1467,6 +1479,7 @@ function Composer(props: { pane: LivePane; focused: boolean; embedded?: Embedded
   const composer_pane = props.pane
 
   const attachments = () => store.attachmentsFor(composer_pane)
+  const mentionChips = () => store.mentionChipsFor(composer_pane)
   const uploading = () => store.uploadingAttachmentsFor(composer_pane)
   const [blank, setBlank] = createSignal(store.draftFor(composer_pane).trim().length === 0)
 
@@ -1484,9 +1497,11 @@ function Composer(props: { pane: LivePane; focused: boolean; embedded?: Embedded
   }
 
   /// `@Name …` in a workspace chat asks that companion (companion.ask)
-  /// instead of sending the message to this chat's agent.
+  /// instead of sending the message to this chat's agent, unless picker chips
+  /// or canonical `@[Title](...)` tokens are present.
   const askCompanionFromDraft = (): boolean => {
     if (props.embedded || !field || !props.pane.thread_id) return false
+    if (mentionChips().length > 0 || parseMentions(field.value).length > 0) return false
     const parsed = parseAsk(field.value, companion.companions())
     if (!parsed) return false
     const draft = field.value
@@ -1543,7 +1558,7 @@ function Composer(props: { pane: LivePane; focused: boolean; embedded?: Embedded
     if (composing()) return
     if (suggestions()?.keydown(event)) { event.stopPropagation(); return }
     if (event.key === 'Tab' && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey &&
-        running() && (!blank() || attachments().length > 0)) {
+        running() && (!blank() || attachments().length > 0 || mentionChips().length > 0)) {
       event.preventDefault()
       queueDraft()
       return
@@ -1600,13 +1615,15 @@ function Composer(props: { pane: LivePane; focused: boolean; embedded?: Embedded
           model label in a split column instead of wrapping a second row and
           making side-by-side composers different heights. */}
       <div class="@container relative mx-auto w-full max-w-[900px] rounded-[14px] border border-[var(--panel-muted)] bg-[var(--panel)] px-4 pt-3 pb-3 transition-colors focus-within:border-[var(--accent)] focus-within:shadow-[0_0_0_0.5px_var(--accent)]">
-        <ComposerSuggest pane={props.pane} companions={!props.embedded} draft={suggestDraft()} caret={caret()} composing={composing()} controls={setSuggestions} accept={replacement => {
+        <ComposerSuggest pane={props.pane} draft={suggestDraft()} caret={caret()} composing={composing()} controls={setSuggestions} accept={replacement => {
           if (!field) return
           field.value = replacement.draft
           field.setSelectionRange(replacement.caret, replacement.caret)
+          if (replacement.chip) store.addMentionChip(composer_pane, replacement.chip)
           setBlank(field.value.trim().length === 0)
           persistDraft(); updateSuggestions()
         }} />
+        <MentionComposerChips chips={mentionChips()} onRemove={(chip) => store.removeMentionChip(composer_pane, chip)} />
         <IssueComposerChips pane={props.pane} />
         <Show when={attachments().length > 0}>
           <div class="mb-2 flex gap-2 overflow-x-auto pb-1">
@@ -1733,7 +1750,7 @@ function Composer(props: { pane: LivePane; focused: boolean; embedded?: Embedded
               disabled={
                 store.sending() ||
                 uploading() ||
-                (blank() && attachments().length === 0 && store.issues.chips(composer_pane).length === 0)
+                (blank() && attachments().length === 0 && store.issues.chips(composer_pane).length === 0 && mentionChips().length === 0)
               }
               onClick={submitDraft}
               aria-label={sendLabel()}

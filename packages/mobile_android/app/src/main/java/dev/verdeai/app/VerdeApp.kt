@@ -40,6 +40,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import dev.verdeai.core.FileCitation
+import dev.verdeai.core.MentionRef
 import dev.verdeai.core.Pane
 import dev.verdeai.core.ThreadSummary
 
@@ -580,6 +581,23 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             quickAccess = quickAccess,
         )
     }
+    val mentionCatalog = remember(devices, hostsState.active, companionState) {
+        buildMentionCatalog(devices, hostsState.active, companionState)
+    }
+    val openMentionTarget: (MentionRef, String?) -> Unit = { mention, originHost ->
+        val resolved = resolveMentionTarget(
+            mention = mention,
+            originHostId = originHost?.takeIf { it.isNotEmpty() } ?: browseState.hostId ?: hostsState.active,
+            hosts = hosts.state.value.rows,
+            devices = devicesModel.state.value.devices,
+            roster = unifiedRoster,
+        )
+        when (resolved) {
+            is MentionTarget.Companion -> openCompanionTarget(resolved.hostId, resolved.companionId)
+            is MentionTarget.Chat -> openOn(resolved.hostId, Routes.thread(resolved.workspaceId, resolved.threadId, resolved.hostId))
+            null -> Unit
+        }
+    }
     var ambiguousFile by remember { mutableStateOf<FileCitationResolution.Ambiguous?>(null) }
     val openCitation: (String?, String, FileCitation) -> Unit = { originHost, originWs, citation ->
         when (val resolved = resolveFileCitation(citation, originHost ?: browseState.hostId, originWs, devicesModel.state.value.devices)) {
@@ -619,6 +637,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             },
             onOpenChat = { ws, chat -> nav.navigate(Routes.thread(ws, chat, targetHost)) },
             onCitation = { ws, citation -> openCitation(targetHost, ws, citation) },
+            onMention = { mention -> openMentionTarget(mention, targetHost) },
             onEdit = { companionEditing = true },
             onNewCompanion = { companionCreateInitialHost = targetHost; companionCreating = true },
             onRoutines = { companionRoutines = true },
@@ -859,11 +878,13 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
                 CompositionLocalProvider(LocalAgentsPanelVisible provides { agentsPanelVisible = it }, LocalWorkspaceMenu provides null,
                     LocalSidebarToggle provides sidebarToggle, LocalNewChat provides listActions.onNewChat,
                     LocalCompanionHeader provides headerState, LocalShellFocus provides shellFocus,
+                    LocalMentionCatalog provides mentionCatalog,
                     LocalCompanionMentions provides companionState.companions.orEmpty(), LocalCompanionOrigin provides companionOrigin,
                     LocalCompanionAsk provides (if (companionState.available) companion::ask else null), LocalCompanionAsked provides companionAskedChips,
                     LocalBubbleReserve provides (if (bubbleShown) BUBBLE_RESERVE else 0.dp), LocalBackVisible provides backVisible) {
                     Graph(nav, hosts, browse, manage, devices.devices, companionsTab, companionScreen,
                         openCitation = openCitation,
+                        openMention = openMentionTarget,
                         // The list is the root on one-pane windows; beside it, the empty detail.
                         home = { if (docked) DetailPlaceholder() else chatList(Modifier, null) },
                         onUse = { nav.popBackStack(Routes.HOME, inclusive = false) }) { thread, action -> setThreadAction(thread to action) }
@@ -967,6 +988,7 @@ private fun Graph(nav: NavHostController, hosts: HostsModel, browse: BrowseModel
     devices: List<DeviceProjection>,
     companionsTab: @Composable () -> Unit, companionScreen: @Composable (String?, String) -> Unit,
     openCitation: (String?, String, FileCitation) -> Unit,
+    openMention: (MentionRef, String?) -> Unit,
     home: @Composable () -> Unit, onUse: () -> Unit,
     onThreadAction: (ThreadSummary, String) -> Unit) {
     val openPane: (Pane) -> Unit = { pane ->
@@ -1028,6 +1050,7 @@ private fun Graph(nav: NavHostController, hosts: HostsModel, browse: BrowseModel
                 onCitation = { openCitation(expectedHost.takeIf { h -> h.isNotEmpty() }, ws, it) }, onThreadAction = onThreadAction,
                 onOpenThread = { nav.navigate(Routes.thread(ws, it, expectedHost)) }, onOpenAgent = { childWs, child -> nav.navigate(Routes.thread(childWs, child, expectedHost)) },
                 onOpenSubagent = { ref -> nav.navigate(Routes.subagent(ws, threadId, listOf(ref), expectedHost)) },
+                onMention = { openMention(it, expectedHost.takeIf { h -> h.isNotEmpty() }) },
                 hostId = expectedHost.takeIf { it.isNotEmpty() }) { nav.popBackStack() }
         }
         composable(Routes.SUBAGENT, arguments = listOf(navArgument("host") { defaultValue = "" })) { entry ->
@@ -1038,6 +1061,7 @@ private fun Graph(nav: NavHostController, hosts: HostsModel, browse: BrowseModel
             val expectedHost = args?.getString("host").orEmpty()
             SubagentRoute(hosts, browse, ws, threadId, refs, hostId = expectedHost.takeIf { it.isNotEmpty() },
                 onCitation = { openCitation(expectedHost.takeIf { h -> h.isNotEmpty() }, ws, it) },
+                onMention = { openMention(it, expectedHost.takeIf { h -> h.isNotEmpty() }) },
                 onOpenSubagent = { nestedRefs -> nav.navigate(Routes.subagent(ws, threadId, nestedRefs, expectedHost)) }) { nav.popBackStack() }
         }
         composable(Routes.TERMINAL) { entry ->

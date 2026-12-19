@@ -46,6 +46,7 @@ internal fun SubagentRoute(
     refs: List<String>,
     hostId: String? = null,
     onCitation: (FileCitation) -> Unit = {},
+    onMention: (MentionRef) -> Unit = {},
     onOpenSubagent: ((List<String>) -> Unit)? = null,
     onBack: () -> Unit,
 ) {
@@ -81,6 +82,7 @@ internal fun SubagentRoute(
         state = state,
         onBack = onBack,
         onCitation = onCitation,
+        onMention = onMention,
         onOpenNestedSubagent = onOpenSubagent?.let { open -> { nestedRef -> open(refs + nestedRef) } },
     )
 }
@@ -93,6 +95,7 @@ internal fun SubagentScreen(
     state: TranscriptState,
     onBack: () -> Unit,
     onCitation: (FileCitation) -> Unit = {},
+    onMention: (MentionRef) -> Unit = {},
     onOpenNestedSubagent: ((String) -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -146,6 +149,7 @@ internal fun SubagentScreen(
         onCitation = onCitation,
         turnStartedAt = if (running) state.turn?.started_at_ms else null,
         onOpenSubagent = onOpenNestedSubagent,
+        onMention = onMention,
     )
 
     Column(Modifier.fillMaxSize().background(colors.background)) {

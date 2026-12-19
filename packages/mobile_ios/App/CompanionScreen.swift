@@ -446,7 +446,10 @@ struct CompanionSheet: View {
     }
 
     private func starterView(_ active: CompanionRow) -> some View {
-        CompanionStarter(busy: model.saving, name: active.name, voice: voice, send: { prompt in
+        let hostPrefix = effectiveHostID ?? browse.hostID ?? ""
+        let scopedBrowse = hostPrefix.isEmpty ? browse : browse.pinned(hostPrefix)
+        return CompanionStarter(busy: model.saving, name: active.name, voice: voice, browse: scopedBrowse,
+                                activeThreadID: active.thread_id.isEmpty ? nil : active.thread_id, send: { prompt in
             surface.pendingPrompt = prompt
             Task { if await model.ensureConversation() == nil { surface.pendingPrompt = nil } }
         }, sendVoice: { transcript in
@@ -943,9 +946,64 @@ struct CompanionStarter: View {
     let busy: Bool
     let name: String
     let voice: CompanionVoice
+    var browse: BrowseModel? = nil
+    var activeThreadID: String? = nil
     let send: (String) -> Void
     let sendVoice: (String) -> Void
+    @Environment(\.companionEntry) private var companionEntry
     @State private var text = ""
+    @State private var draftMentions: [MentionDraftChip] = []
+    @State private var draftMentionSubtitles: [String] = []
+
+    private var mentionToken: ComposerToken? {
+        guard !voice.listening else { return nil }
+        return detectMentionTrigger(text, caretUTF16: (text as NSString).length)
+    }
+
+    private var mentionItems: [ComposerSuggestion] {
+        guard let browse, let token = mentionToken else { return [] }
+        let ranked = ComposerMentions.search(
+            query: token.query,
+            browse: browse,
+            workspaceID: companionsWorkspaceID,
+            threadID: activeThreadID,
+            files: [],
+            roster: companionEntry?.roster
+        )
+        return mentionSuggestions(from: ranked)
+    }
+
+    private var canSendStarter: Bool {
+        !busy && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draftMentions.isEmpty)
+    }
+
+    private func acceptStarterMention(_ suggestion: ComposerSuggestion, token: ComposerToken) {
+        if let ranked = suggestion.mentionItem, let ref = ComposerMentions.ref(from: ranked) {
+            let placeholder = ranked.placeholder.isEmpty ? ("@" + ranked.title) : ranked.placeholder
+            let replacement = placeholder + " "
+            text = (text as NSString).replacingCharacters(in: token.range, with: replacement)
+            draftMentions.append(MentionDraftChip(placeholder: placeholder, ref: ref))
+            draftMentionSubtitles.append(ranked.subtitle)
+        } else {
+            let replacement = "@" + suggestion.value.trimmingCharacters(in: CharacterSet(charactersIn: "@")) + " "
+            text = (text as NSString).replacingCharacters(in: token.range, with: replacement)
+        }
+    }
+
+    private func removeStarterMention(at index: Int) {
+        guard draftMentions.indices.contains(index) else { return }
+        draftMentions.remove(at: index)
+        if draftMentionSubtitles.indices.contains(index) { draftMentionSubtitles.remove(at: index) }
+    }
+
+    private func starterSubtitle(at index: Int) -> String? {
+        if draftMentionSubtitles.indices.contains(index), !draftMentionSubtitles[index].isEmpty {
+            return draftMentionSubtitles[index]
+        }
+        guard draftMentions.indices.contains(index) else { return nil }
+        let host = draftMentions[index].ref.host
+        return host?.isEmpty == false ? host : nil
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -961,7 +1019,23 @@ struct CompanionStarter: View {
                 Text(notice).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.warning)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14)
             }
-            VStack(spacing: 2) {
+            VStack(spacing: 4) {
+                if let token = mentionToken {
+                    let items = mentionItems
+                    if !items.isEmpty {
+                        ComposerSuggestionList(items: items, files: true, maximumHeight: 180) { suggestion in
+                            acceptStarterMention(suggestion, token: token)
+                        }
+                    }
+                }
+                if !draftMentions.isEmpty {
+                    DraftMentionChipsStrip(
+                        chips: draftMentions,
+                        subtitleForIndex: starterSubtitle(at:),
+                        disabled: busy,
+                        remove: removeStarterMention(at:)
+                    )
+                }
                 Group {
                     if voice.listening {
                         HStack(spacing: 8) {
@@ -983,9 +1057,12 @@ struct CompanionStarter: View {
                     Spacer(minLength: 4)
                     CompanionMicButton(voice: voice, name: name, send: sendVoice).disabled(busy)
                     Button {
-                        let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let expanded = ComposerMentions.expand(draft: text, chips: draftMentions)
+                        let prompt = expanded.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !prompt.isEmpty else { return }
                         text = ""
+                        draftMentions.removeAll()
+                        draftMentionSubtitles.removeAll()
                         send(prompt)
                     } label: {
                         Group {
@@ -998,7 +1075,7 @@ struct CompanionStarter: View {
                         .frame(width: 44, height: 44)
                     }
                     .buttonStyle(.plain)
-                    .disabled(busy || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(!canSendStarter)
                     .accessibilityLabel("Send")
                 }
             }

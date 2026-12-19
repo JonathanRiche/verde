@@ -8,6 +8,7 @@ const theme = @import("theme.zig");
 const zig_dif = @import("zig_dif");
 const zig_markdown = @import("zig_markdown");
 const file_citation = @import("verde_remote").file_citation;
+const mentions = @import("verde_remote").mentions;
 
 fn transcriptTextWidthForRole(font_size: f32, role: palette.FontRole, text: []const u8) f32 {
     if (text.len == 0) return 0.0;
@@ -1150,7 +1151,13 @@ fn appendInlineRunsWithHref(
 ) Allocator.Error!void {
     for (inlines) |item| {
         switch (item) {
-            .text => |text| try appendStyledText(allocator, text_builder, runs, text.text, style, href),
+            .text => |text| {
+                if (href == null and std.mem.indexOf(u8, text.text, "@[") != null) {
+                    try appendTextWithMentions(allocator, text_builder, runs, text.text, style);
+                } else {
+                    try appendStyledText(allocator, text_builder, runs, text.text, style, href);
+                }
+            },
             .emphasis => |container| try appendInlineRunsWithHref(
                 allocator,
                 text_builder,
@@ -1190,7 +1197,39 @@ fn appendInlineRunsWithHref(
             },
             .link => |link| {
                 const link_style = mergeInlineStyle(style, .{ .link = true });
-                if (link.children.len > 0) {
+                if (mentions.parseHref(link.destination) != null) {
+                    if (runs.items.len > 0) {
+                        switch (runs.items[runs.items.len - 1]) {
+                            .text => |*last| {
+                                if (last.end == text_builder.items.len and last.end > last.start and text_builder.items[last.end - 1] == '@') {
+                                    text_builder.items.len -= 1;
+                                    last.end -= 1;
+                                    if (last.start == last.end) _ = runs.pop();
+                                }
+                            },
+                            else => {},
+                        }
+                    }
+                    if (try mentions.parseHrefAlloc(allocator, link.destination, link.label)) |ref| {
+                        defer {
+                            allocator.free(ref.title);
+                            if (ref.companion_id) |cid| allocator.free(cid);
+                            allocator.free(ref.workspace_id);
+                            allocator.free(ref.thread_id);
+                            if (ref.host) |h| allocator.free(h);
+                        }
+                        const mention_text = try std.fmt.allocPrint(allocator, "@{s}", .{ref.title});
+                        defer allocator.free(mention_text);
+                        try appendStyledText(allocator, text_builder, runs, mention_text, link_style, link.destination);
+                    } else {
+                        try appendStyledText(allocator, text_builder, runs, "@", link_style, link.destination);
+                        if (link.children.len > 0) {
+                            try appendInlineRunsWithHref(allocator, text_builder, runs, link.children, link_style, link.destination);
+                        } else {
+                            try appendStyledText(allocator, text_builder, runs, link.label, link_style, link.destination);
+                        }
+                    }
+                } else if (link.children.len > 0) {
                     try appendInlineRunsWithHref(allocator, text_builder, runs, link.children, link_style, link.destination);
                 } else {
                     try appendStyledText(allocator, text_builder, runs, link.label, link_style, link.destination);
@@ -1198,6 +1237,52 @@ fn appendInlineRunsWithHref(
             },
             .line_break => |kind| try runs.append(allocator, .{ .line_break = kind }),
         }
+    }
+}
+
+fn appendTextWithMentions(
+    allocator: Allocator,
+    text_builder: *std.ArrayListUnmanaged(u8),
+    runs: *std.ArrayListUnmanaged(InlineRunView),
+    text: []const u8,
+    style: InlineStyle,
+) Allocator.Error!void {
+    const parsed = try mentions.parseMentions(allocator, text);
+    defer {
+        for (parsed) |m| {
+            allocator.free(m.ref.title);
+            if (m.ref.companion_id) |cid| allocator.free(cid);
+            allocator.free(m.ref.workspace_id);
+            allocator.free(m.ref.thread_id);
+            if (m.ref.host) |h| allocator.free(h);
+        }
+        allocator.free(parsed);
+    }
+    if (parsed.len == 0) {
+        try appendStyledText(allocator, text_builder, runs, text, style, null);
+        return;
+    }
+    const link_style = mergeInlineStyle(style, .{ .link = true });
+    var cursor: usize = 0;
+    for (parsed) |m| {
+        const start: usize = @intCast(m.start);
+        const end: usize = @intCast(m.end);
+        if (start > cursor) {
+            try appendStyledText(allocator, text_builder, runs, text[cursor..start], style, null);
+        }
+        const token = text[start..end];
+        const dest_href: ?[]const u8 = blk: {
+            const sep = std.mem.lastIndexOf(u8, token, "](") orelse break :blk null;
+            if (token.len == 0 or token[token.len - 1] != ')') break :blk null;
+            break :blk token[sep + 2 .. token.len - 1];
+        };
+        const display = try std.fmt.allocPrint(allocator, "@{s}", .{m.ref.title});
+        defer allocator.free(display);
+        try appendStyledText(allocator, text_builder, runs, display, link_style, dest_href);
+        cursor = end;
+    }
+    if (cursor < text.len) {
+        try appendStyledText(allocator, text_builder, runs, text[cursor..], style, null);
     }
 }
 
@@ -4368,4 +4453,40 @@ test "selectable text extent matches the selectable lines hit testing builds" {
             try std.testing.expectApproxEqAbs(bottom, extent.height, 0.001);
         }
     }
+}
+
+test "markdown mention tokens absorb leading @ and render clean clickable @Title links" {
+    const allocator = std.testing.allocator;
+    var view = try buildBodyView(
+        allocator,
+        "Ask @[Moss](companion:cmp_1?workspace_id=verde-companions&local_thread_id=ct_1&host=rt_mac) about @[\\[WIP\\] Fix pins](chat:ws_2/th_9?host=rt_mac) today.",
+    );
+    defer view.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), view.blocks.len);
+    const block = view.blocks[0].text;
+    try std.testing.expectEqualStrings("Ask @Moss about @[WIP] Fix pins today.", block.text);
+    try std.testing.expect(std.mem.indexOf(u8, block.text, "companion:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, block.text, "chat:") == null);
+
+    var mention_links: usize = 0;
+    for (block.runs) |run| {
+        switch (run) {
+            .text => |tr| {
+                if (tr.href) |href| {
+                    try std.testing.expect(tr.style.link);
+                    const slice = block.text[tr.start..tr.end];
+                    if (std.mem.startsWith(u8, href, "companion:")) {
+                        try std.testing.expectEqualStrings("@Moss", slice);
+                        mention_links += 1;
+                    } else if (std.mem.startsWith(u8, href, "chat:")) {
+                        try std.testing.expectEqualStrings("@[WIP] Fix pins", slice);
+                        mention_links += 1;
+                    }
+                }
+            },
+            .line_break => {},
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), mention_links);
 }

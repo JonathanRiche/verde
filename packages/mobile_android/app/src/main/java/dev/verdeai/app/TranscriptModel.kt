@@ -603,6 +603,25 @@ internal class TranscriptModel(
         utility<DiffIndexQuery, DiffIndexView>(selector, MAX_INDEX_SELECTOR) { it.data }.also { renders.diffIndex[text] = it }
     }
 
+    /** Stateless `client_core` utility query (e.g. `mention_search`, `mention_expand`, `mention_parse`). */
+    internal suspend fun renderUtility(selector: String): JsonElement? {
+        if (selector.length > MAX_INDEX_SELECTOR) return null
+        val host = core
+        return try {
+            if (host != null) {
+                host.renderQuery(selector)
+            } else {
+                withContext(Dispatchers.Default) {
+                    CoreJson.parseToJsonElement(JniCoreBridge.renderQuery(selector).decodeToString())
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private suspend inline fun <reified Q, T> utility(selector: String, limit: Int = MAX_RENDER_SELECTOR, crossinline data: (Q) -> T?): RenderResult<T> {
         if (selector.length > limit) return RenderResult(null)
         val host = core ?: return RenderResult(null)

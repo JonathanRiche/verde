@@ -82,6 +82,8 @@ internal class TranscriptContext(
     /** Opens a provider subagent's read-only transcript view by ref (tool_call_id or row_id). */
     val onOpenSubagent: ((String) -> Unit)? = null,
     val git: GitChangesModel? = null,
+    /** Navigates to a companion or agent chat referenced by a markdown `@`-mention. */
+    val onMention: (MentionRef) -> Unit = {},
 )
 
 /**
@@ -170,6 +172,7 @@ internal fun ThreadRoute(hosts: HostsModel, browse: BrowseModel, manage: ManageM
                          onCitation: (FileCitation) -> Unit = {}, onThreadAction: (ThreadSummary, String) -> Unit,
                          onOpenThread: ((String) -> Unit)? = null, onOpenAgent: ((String, String) -> Unit)? = null,
                          onOpenSubagent: ((String) -> Unit)? = null,
+                         onMention: (MentionRef) -> Unit = {},
                          hostId: String? = null, onBack: () -> Unit) {
     val browseState by browse.state.collectAsState()
     val targetHost = hostId?.takeIf { it.isNotEmpty() } ?: browseState.hostId
@@ -196,6 +199,7 @@ internal fun ThreadRoute(hosts: HostsModel, browse: BrowseModel, manage: ManageM
     // A Changes-view Comment arrives as draft text: appended and focused, never sent.
     LaunchedEffect(model) { CommentHandoff.take(targetHost, workspaceId, threadId)?.let(model.composer::appendComment) }
     TranscriptScreen(model, title, onBack, onHosts, { targetHost?.let(hosts::retry); browse.refresh() }, onCitation,
+        onMention = onMention,
         canEditThread = manageState.view?.can_create_threads == true, onThreadAction = onThreadAction,
         gitChanges = git, threads = knownThreads, onOpenThread = onOpenThread, onOpenAgent = onOpenAgent, onOpenSubagent = onOpenSubagent, bottomBar = { m, s -> ChatComposer(m, s) })
 }
@@ -236,6 +240,7 @@ internal fun TranscriptScreen(
     onHosts: () -> Unit,
     onRetryConnection: () -> Unit,
     onCitation: (FileCitation) -> Unit = {},
+    onMention: (MentionRef) -> Unit = {},
     renderers: TranscriptRenderers = TranscriptRenderers.Default,
     canEditThread: Boolean = false,
     onThreadAction: ((ThreadSummary, String) -> Unit)? = null,
@@ -256,7 +261,7 @@ internal fun TranscriptScreen(
         state.thread?.let(::transcriptItems).orEmpty().filterNot { it is TranscriptItem.Message && it.row.id in state.removed }
     }
     val now = rememberNow(state.turn?.started_at_ms != null)
-    val context = TranscriptContext(model, now, onCitation, state.turn?.started_at_ms, threads, onOpenThread, onOpenSubagent, gitChanges)
+    val context = TranscriptContext(model, now, onCitation, state.turn?.started_at_ms, threads, onOpenThread, onOpenSubagent, gitChanges, onMention)
     val openDrawer = LocalWorkspaceMenu.current
     val tier = LocalWindowTier.current
     // Kept across a fold or rotation (the activity is recreated).
@@ -741,7 +746,7 @@ internal fun MessageRow(row: ChatRow, ctx: TranscriptContext) {
                 // transcriptBodyUsesMarkdown), so `code` and **bold** in a prompt render. It is safe
                 // by construction: only http(s)/mailto links are tappable and remote images never load.
                 CompositionLocalProvider(LocalBlockPress provides pressBlock) {
-                    MarkdownText(streamTail(row.copy(body = body)), ctx.model, ctx.onCitation, streaming = row.delivery == "streaming")
+                    MarkdownText(streamTail(row.copy(body = body)), ctx.model, ctx.onCitation, streaming = row.delivery == "streaming", onMention = ctx.onMention)
                 }
             }
             ReactionChips(row)
@@ -790,7 +795,7 @@ internal fun ThinkCard(row: ChatRow, ctx: TranscriptContext) {
             Chevron(disclosure.expanded)
         }
         if (disclosure.expanded && row.body.isNotEmpty()) {
-            MarkdownText(streamTail(row), ctx.model, ctx.onCitation, Modifier.padding(start = 12.dp, top = 4.dp), streaming = row.delivery == "streaming")
+            MarkdownText(streamTail(row), ctx.model, ctx.onCitation, Modifier.padding(start = 12.dp, top = 4.dp), streaming = row.delivery == "streaming", onMention = ctx.onMention)
         }
     }
 }
@@ -809,7 +814,7 @@ internal fun NoticeRow(row: ChatRow, ctx: TranscriptContext) {
     Column(Modifier.fillMaxWidth().background(colors.secondaryContainer.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
         .padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         if (row.author.isNotEmpty()) Text(row.author, style = MaterialTheme.typography.labelSmall, color = colors.onSecondaryContainer)
-        MarkdownText(row.body, ctx.model, ctx.onCitation)
+        MarkdownText(row.body, ctx.model, ctx.onCitation, onMention = ctx.onMention)
     }
 }
 
@@ -931,7 +936,7 @@ private fun ChildResultRow(notification: ChildNotification, key: String, ctx: Tr
             } else {
                 Column(Modifier.fillMaxWidth().padding(top = 4.dp, end = 4.dp)) {
                     val text = notification.reply.trim()
-                    if (text.isNotEmpty()) MarkdownText(text, ctx.model, ctx.onCitation)
+                    if (text.isNotEmpty()) MarkdownText(text, ctx.model, ctx.onCitation, onMention = ctx.onMention)
                     else if (notification.hostLabel == null) Text("No reply", style = MaterialTheme.typography.bodySmall, color = colors.outline)
                 }
                 if (open != null) TextButton(onClick = open, Modifier.align(Alignment.End), contentPadding = PaddingValues(horizontal = 8.dp)) {

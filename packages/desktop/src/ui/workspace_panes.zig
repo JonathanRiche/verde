@@ -2043,7 +2043,7 @@ fn contextLinkRows(rows: *[9]ContextLinkRow) usize {
             rows[count] = .{ .action = .copy_link, .label = "Copy link" };
             count += 1;
         },
-        .other => {
+        .mention, .other => {
             rows[count] = .{ .action = .copy_link, .label = "Copy link" };
             count += 1;
         },

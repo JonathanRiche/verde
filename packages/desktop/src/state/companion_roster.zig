@@ -261,6 +261,8 @@ pub const Companion = struct {
     thread_id: Ref = .{},
     orders: Text(ORDERS_CAPACITY) = .{},
     sort_index: i64 = 0,
+    /// Last activity or update timestamp in milliseconds (for `@`-mention recency ranking).
+    last_active_ms: i64 = 0,
     /// R2: the lead companion (at most one), shown with a ★.
     lead: bool = false,
     /// R2: pending needs-you cards for this companion (approvals, routine
@@ -335,6 +337,7 @@ pub const RemoteCompanion = struct {
     thread_id: Ref = .{},
     home_workspace_id: Ref = .{},
     sort_index: i64 = 0,
+    last_active_ms: i64 = 0,
     lead: bool = false,
     needs_you: u32 = 0,
     routines_freely: bool = false,
@@ -348,6 +351,7 @@ pub const RemoteCompanion = struct {
             .autonomy = Autonomy.parse(wire.autonomy),
             .setup_pending = std.mem.eql(u8, wire.setup_state, "pending"),
             .sort_index = wire.sort_index,
+            .last_active_ms = @max(wire.last_active_ms, wire.updated_at_ms),
             .lead = wire.lead,
             .needs_you = clampCount(wire.needs_you),
             .routines_freely = wire.routines_freely,
@@ -373,6 +377,7 @@ pub const RemoteCompanion = struct {
             .thread_id = self.thread_id,
             .home_workspace_id = self.home_workspace_id,
             .sort_index = self.sort_index,
+            .last_active_ms = self.last_active_ms,
             .lead = self.lead,
             .needs_you = self.needs_you,
             .routines_freely = self.routines_freely,
@@ -722,6 +727,39 @@ pub fn indexForHostThread(self: *const Self, host_id: []const u8, workspace_id: 
     return null;
 }
 
+/// Resolves a companion mention target by optional host token (`runtime_id`,
+/// `profile_id`, `host_id`, or `host_label`), `companion_id`, and/or `thread_id`.
+pub fn indexForMention(self: *const Self, host: ?[]const u8, companion_id: ?[]const u8, thread_id: []const u8) ?usize {
+    const target_host = if (host) |h| (if (h.len > 0) h else null) else null;
+    if (target_host) |h| {
+        for (self.items(), 0..) |*entry, index| {
+            if (!companionMatchesHost(entry, h)) continue;
+            if (companion_id) |cid| if (cid.len > 0 and entry.id.eql(cid)) return index;
+            if (thread_id.len > 0 and entry.thread_id.eql(thread_id)) return index;
+        }
+        return null;
+    }
+    // Unqualified mention: prefer local companion first, then any match.
+    for (self.items(), 0..) |*entry, index| {
+        if (!entry.isLocal()) continue;
+        if (companion_id) |cid| if (cid.len > 0 and entry.id.eql(cid)) return index;
+        if (thread_id.len > 0 and entry.thread_id.eql(thread_id)) return index;
+    }
+    for (self.items(), 0..) |*entry, index| {
+        if (companion_id) |cid| if (cid.len > 0 and entry.id.eql(cid)) return index;
+        if (thread_id.len > 0 and entry.thread_id.eql(thread_id)) return index;
+    }
+    return null;
+}
+
+fn companionMatchesHost(entry: *const Companion, host: []const u8) bool {
+    if (!entry.canonical_host_id.isEmpty() and std.mem.eql(u8, entry.canonical_host_id.slice(), host)) return true;
+    if (std.mem.eql(u8, entry.hostIdSlice(), host)) return true;
+    if (!entry.profile_id.isEmpty() and std.mem.eql(u8, entry.profile_id.slice(), host)) return true;
+    if (!entry.host_label.isEmpty() and std.ascii.eqlIgnoreCase(entry.host_label.slice(), host)) return true;
+    return false;
+}
+
 pub fn setLocalIdentity(self: *Self, runtime_id: []const u8, label: []const u8) void {
     var changed = false;
     if (runtime_id.len > 0 and !self.local_runtime_id.eql(runtime_id)) {
@@ -783,6 +821,8 @@ const WireCompanion = struct {
     workspace_id: []const u8 = "",
     orders: []const u8 = "",
     sort_index: i64 = 0,
+    updated_at_ms: i64 = 0,
+    last_active_ms: i64 = 0,
     lead: bool = false,
     routines_freely: bool = false,
     needs_you: i64 = 0,
@@ -1070,6 +1110,7 @@ fn companionFromWire(wire: *const WireCompanion) Companion {
         .scope = Scope.parse(wire.scope),
         .autonomy = Autonomy.parse(wire.autonomy),
         .sort_index = wire.sort_index,
+        .last_active_ms = @max(wire.last_active_ms, wire.updated_at_ms),
         .lead = wire.lead,
         .routines_freely = wire.routines_freely,
         .needs_you = clampCount(wire.needs_you),
@@ -1267,4 +1308,23 @@ test "unified multi-host roster: 0/1/2+ sidebar actions, duplicate names, route 
     try std.testing.expect(roster.indexForIdentity("prof-lightning", "cmp_j") == null);
     try std.testing.expectEqual(@as(usize, 1), roster.count);
     try std.testing.expectEqual(SidebarAction{ .direct_open = 0 }, roster.sidebarAction());
+}
+
+test "companion roster parses last_active_ms from updated_at_ms and resolves cross-host mentions" {
+    const allocator = std.testing.allocator;
+    var roster = Self.init();
+    roster.setLocalIdentity("rt-local", "This Mac");
+    try roster.applyList(allocator,
+        \\{"revision":1,"companions":[{"id":"cmp_1","name":"Moss","thread_id":"ct_local","workspace_id":"verde-companions","updated_at_ms":1700000100000}]}
+    );
+    try roster.applyRemoteHostList(allocator, "prof-mac", "rt-mac", "Mac mini", true,
+        \\{"revision":1,"companions":[{"id":"cmp_2","name":"Juniper","thread_id":"ct_remote","workspace_id":"verde-companions","updated_at_ms":1700000500000}]}
+    );
+
+    const local_idx = roster.indexForMention(null, "cmp_1", "ct_local").?;
+    const remote_idx = roster.indexForMention("rt-mac", "cmp_2", "ct_remote").?;
+    try std.testing.expectEqual(@as(i64, 1700000100000), roster.entries[local_idx].last_active_ms);
+    try std.testing.expectEqual(@as(i64, 1700000500000), roster.entries[remote_idx].last_active_ms);
+    try std.testing.expectEqual(remote_idx, roster.indexForMention("Mac mini", "cmp_2", "").?);
+    try std.testing.expect(roster.indexForMention("unknown-host", "cmp_2", "") == null);
 }

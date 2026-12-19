@@ -74,39 +74,62 @@ internal fun safeLinkUrl(url: String?): String? {
 internal fun citationLabel(citation: FileCitation) = basename(citation.path) +
     (citation.line?.let { line -> ":$line" + (citation.end_line?.takeIf { it > line }?.let { "-$it" } ?: "") } ?: "")
 
-internal fun markdownBlocks(nodes: List<MarkdownNode>, style: MdStyle, onCitation: (FileCitation) -> Unit): List<MdBlock> {
+internal fun markdownBlocks(
+    nodes: List<MarkdownNode>,
+    style: MdStyle,
+    onCitation: (FileCitation) -> Unit,
+    onMention: (MentionRef) -> Unit = {},
+): List<MdBlock> {
     val out = ArrayList<MdBlock>()
-    for (node in nodes) block(node, style, onCitation, out)
+    for (node in nodes) block(node, style, onCitation, onMention, out)
     return out
 }
 
-private fun block(node: MarkdownNode, style: MdStyle, onCitation: (FileCitation) -> Unit, out: MutableList<MdBlock>) {
+private fun block(
+    node: MarkdownNode,
+    style: MdStyle,
+    onCitation: (FileCitation) -> Unit,
+    onMention: (MentionRef) -> Unit,
+    out: MutableList<MdBlock>,
+) {
     when (node.kind) {
-        "document" -> node.children.forEach { block(it, style, onCitation, out) }
-        "paragraph" -> out.add(MdBlock.Paragraph(inline(node.children, style, onCitation)))
-        "heading" -> out.add(MdBlock.Heading((node.level ?: 1).coerceIn(1, 6), inline(node.children, style, onCitation)))
+        "document" -> node.children.forEach { block(it, style, onCitation, onMention, out) }
+        "paragraph" -> out.add(MdBlock.Paragraph(inline(node.children, style, onCitation, onMention)))
+        "heading" -> out.add(MdBlock.Heading((node.level ?: 1).coerceIn(1, 6), inline(node.children, style, onCitation, onMention)))
         "list" -> out.add(MdBlock.Bullets(node.ordered == true, node.children.map { item ->
             val blocks = ArrayList<MdBlock>()
-            if (item.kind == "item") item.children.forEach { block(it, style, onCitation, blocks) } else block(item, style, onCitation, blocks)
+            if (item.kind == "item") item.children.forEach { block(it, style, onCitation, onMention, blocks) } else block(item, style, onCitation, onMention, blocks)
             blocks
         }))
-        "quote" -> out.add(MdBlock.Quote(markdownBlocks(node.children, style, onCitation)))
+        "quote" -> out.add(MdBlock.Quote(markdownBlocks(node.children, style, onCitation, onMention)))
         "code_block" -> out.add(MdBlock.Code(node.text ?: "", node.language?.takeIf { it.isNotBlank() }))
         "thematic_break" -> out.add(MdBlock.Rule)
         "table" -> out.add(MdBlock.Table(node.children.filter { it.kind == "table_row" }.map { row ->
-            row.children.map { cell -> inline(cell.children, style, onCitation) }
+            row.children.map { cell -> inline(cell.children, style, onCitation, onMention) }
         }))
         // Inline content at block level (e.g. a bare image) becomes its own paragraph.
-        else -> out.add(MdBlock.Paragraph(inline(listOf(node), style, onCitation)))
+        else -> out.add(MdBlock.Paragraph(inline(listOf(node), style, onCitation, onMention)))
     }
 }
 
-private fun inline(nodes: List<MarkdownNode>, style: MdStyle, onCitation: (FileCitation) -> Unit): AnnotatedString =
-    buildAnnotatedString { nodes.forEach { appendInline(it, style, onCitation) } }
+private fun inline(
+    nodes: List<MarkdownNode>,
+    style: MdStyle,
+    onCitation: (FileCitation) -> Unit,
+    onMention: (MentionRef) -> Unit,
+): AnnotatedString =
+    buildAnnotatedString { nodes.forEach { appendInline(it, style, onCitation, onMention) } }
 
-private fun AnnotatedString.Builder.appendInline(node: MarkdownNode, style: MdStyle, onCitation: (FileCitation) -> Unit) {
-    fun children() = node.children.forEach { appendInline(it, style, onCitation) }
+private fun AnnotatedString.Builder.appendInline(
+    node: MarkdownNode,
+    style: MdStyle,
+    onCitation: (FileCitation) -> Unit,
+    onMention: (MentionRef) -> Unit,
+) {
+    fun children() = node.children.forEach { appendInline(it, style, onCitation, onMention) }
     val linkStyles = TextLinkStyles(SpanStyle(color = style.link, textDecoration = TextDecoration.Underline))
+    val mentionBackground = if (style.link != Color.Unspecified) style.link.copy(alpha = 0.14f) else Color.Unspecified
+    val mentionLinkStyles = TextLinkStyles(SpanStyle(color = style.link, fontWeight = FontWeight.Medium, background = mentionBackground))
     when (node.kind) {
         "text" -> append(node.text ?: "")
         "emphasis" -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { children() }
@@ -122,9 +145,13 @@ private fun AnnotatedString.Builder.appendInline(node: MarkdownNode, style: MdSt
         }
         "line_break" -> append('\n')
         "link" -> {
+            val mention = node.mention
             val citation = node.citation
             val url = safeLinkUrl(node.url)
             when {
+                mention != null -> withLink(LinkAnnotation.Clickable("mention", mentionLinkStyles) { onMention(mention) }) {
+                    append(node.text ?: "@${mention.title}")
+                }
                 citation != null -> withLink(LinkAnnotation.Clickable("citation", linkStyles) { onCitation(citation) }) {
                     if (node.children.isEmpty()) append(citationLabel(citation)) else children()
                 }
@@ -150,7 +177,7 @@ internal fun markdownPlainText(blocks: List<MdBlock>): String =
 
 /** The core's markdown AST as the text the user sees (styles and link targets are irrelevant here). */
 internal fun markdownNodesPlainText(nodes: List<MarkdownNode>): String =
-    markdownPlainText(markdownBlocks(nodes, MdStyle(Color.Unspecified, Color.Unspecified)) {})
+    markdownPlainText(markdownBlocks(nodes, MdStyle(Color.Unspecified, Color.Unspecified), onCitation = {}))
 
 internal fun plainBlock(block: MdBlock): String = when (block) {
     is MdBlock.Paragraph -> block.text.text
@@ -256,6 +283,7 @@ internal fun MarkdownText(
     onCitation: (FileCitation) -> Unit,
     modifier: Modifier = Modifier,
     streaming: Boolean = false,
+    onMention: (MentionRef) -> Unit = {},
 ) {
     if (!streaming) {
         val latestText by rememberUpdatedState(text)
@@ -272,8 +300,11 @@ internal fun MarkdownText(
         }
         val colors = MaterialTheme.colorScheme
         val callback by rememberUpdatedState(onCitation)
+        val mentionCallback by rememberUpdatedState(onMention)
         // S3: inline code is one neutral token (surfaceVariant fill, onSurface text) on every platform.
-        val blocks = remember(nodes, colors) { markdownBlocks(nodes, MdStyle(colors.primary, colors.surfaceVariant, colors.onSurface)) { callback(it) } }
+        val blocks = remember(nodes, colors) {
+            markdownBlocks(nodes, MdStyle(colors.primary, colors.surfaceVariant, colors.onSurface), { callback(it) }, { mentionCallback(it) })
+        }
         MarkdownBlocks(blocks, model, modifier.testTag(MARKDOWN_TAG))
         return
     }
@@ -328,7 +359,10 @@ internal fun MarkdownText(
         if (fallback != null) {
             val colors = MaterialTheme.colorScheme
             val callback by rememberUpdatedState(onCitation)
-            val blocks = remember(fallback, colors) { markdownBlocks(fallback, MdStyle(colors.primary, colors.surfaceVariant, colors.onSurface)) { callback(it) } }
+            val mentionCallback by rememberUpdatedState(onMention)
+            val blocks = remember(fallback, colors) {
+                markdownBlocks(fallback, MdStyle(colors.primary, colors.surfaceVariant, colors.onSurface), { callback(it) }, { mentionCallback(it) })
+            }
             MarkdownBlocks(blocks, model, modifier.testTag(MARKDOWN_TAG), streaming = true)
             return
         }
@@ -337,12 +371,13 @@ internal fun MarkdownText(
     }
     val colors = MaterialTheme.colorScheme
     val callback by rememberUpdatedState(onCitation)
+    val mentionCallback by rememberUpdatedState(onMention)
     val style = remember(colors) { MdStyle(colors.primary, colors.surfaceVariant, colors.onSurface) }
     val stableBlocks = remember(stableNodes, style) {
-        if (stableNodes.isNullOrEmpty()) emptyList() else markdownBlocks(stableNodes, style) { callback(it) }
+        if (stableNodes.isNullOrEmpty()) emptyList() else markdownBlocks(stableNodes, style, { callback(it) }, { mentionCallback(it) })
     }
     val tailBlocks = remember(tailNodes, style) {
-        if (tailNodes.isNullOrEmpty()) emptyList() else markdownBlocks(tailNodes, style) { callback(it) }
+        if (tailNodes.isNullOrEmpty()) emptyList() else markdownBlocks(tailNodes, style, { callback(it) }, { mentionCallback(it) })
     }
     Column(modifier.testTag(MARKDOWN_TAG), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         stableBlocks.forEach { MdBlockView(it, model, streaming = false) }

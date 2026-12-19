@@ -202,6 +202,11 @@ struct TranscriptBody: View {
     var compactComposer: CompactComposer? = nil
     var onAgents: (() -> Void)? = nil
     @Environment(\.adaptive) private var adaptive
+    @Environment(\.routeHost) private var routeHost
+    @Environment(\.openRoute) private var openRoute
+    @Environment(\.openHostRoute) private var openHostRoute
+    @Environment(\.openCompanionDirect) private var openCompanionDirect
+    @Environment(\.companionEntry) private var companionEntry
 
     var body: some View {
         GeometryReader { geometry in
@@ -254,6 +259,20 @@ struct TranscriptBody: View {
             }
         }
         .environment(\.openURL, OpenURLAction { url in
+            if url.scheme == mentionScheme {
+                if let ref = mention(from: url) {
+                    openMentionNavigation(
+                        ref,
+                        browse: browse,
+                        routeHost: routeHost,
+                        roster: companionEntry?.roster,
+                        openCompanionDirect: openCompanionDirect,
+                        openHostRoute: openHostRoute,
+                        openRoute: openRoute
+                    )
+                }
+                return .handled
+            }
             if url.scheme == citationScheme {
                 if let citation = citation(from: url) {
                     switch resolveFileCitation(citation, originHostID: browse.hostID, originWorkspaceID: model.workspaceID, slices: deviceSlices(browse)) {

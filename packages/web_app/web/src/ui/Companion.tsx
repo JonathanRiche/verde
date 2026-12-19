@@ -26,8 +26,11 @@ import { useStartedBy } from './CompanionChatBits'
 import { providerLabel } from '../lib/web_actions'
 import { ApprovalCard, TranscriptRow } from './ChatPane'
 import { CompanionAvatar } from './CompanionAvatar'
+import { ComposerSuggest, type ComposerSuggestControls } from './ComposerSuggest'
 import { Icon, Spinner } from './Icons'
+import { MentionComposerChips } from './MentionChips'
 import { containModalFocus } from './Overlays'
+import { expandDraftMentions, mentionRefKey, type DraftChip } from '../lib/mentions'
 
 /// Live updates arrive on the `companions` journal topic; this slow poll only
 /// covers missed notifications (and daemons that do not publish the topic).
@@ -531,9 +534,26 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
   const current = () => companion.active()
   const pane = () => store.companionPane()
   const [draft, setDraft] = createSignal('')
+  const [mentionChips, setMentionChips] = createSignal<DraftChip[]>([])
+  const [suggestions, setSuggestions] = createSignal<ComposerSuggestControls>()
+  const [caret, setCaret] = createSignal(0)
+  const [composing, setComposing] = createSignal(false)
   const [busy, setBusy] = createSignal(false)
   const [limit, setLimit] = createSignal(CONVERSATION_WINDOW)
   const coarse = typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches
+  const updateCaret = () => { if (field) setCaret(field.selectionStart) }
+  const addChip = (chip: DraftChip) => {
+    const key = mentionRefKey(chip.ref)
+    setMentionChips((prev) => (prev.some((row) => mentionRefKey(row.ref) === key) ? prev : [...prev, chip]))
+  }
+  const removeChip = (chip: DraftChip) => {
+    const key = mentionRefKey(chip.ref)
+    setMentionChips((prev) => prev.filter((row) => mentionRefKey(row.ref) !== key))
+  }
+  createEffect(on(() => current()?.id, () => {
+    setMentionChips([])
+    suggestions()?.close()
+  }, { defer: true }))
 
   createEffect(() => {
     const live = pane()
@@ -577,10 +597,13 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
 
   /// The daemon creates each companion's thread with the companion, so a send
   /// only waits for that thread to appear in the projection.
-  const submit = async (text: string) => {
-    const value = text.trim()
+  const submit = async (text: string, useChips = false) => {
+    const chips = useChips ? [...mentionChips()] : []
+    const expanded = chips.length > 0 ? expandDraftMentions(text, chips) : text
+    const value = expanded.trim()
     if (!value || busy()) return
     setBusy(true)
+    suggestions()?.close()
     try {
       const live = pane()
       if (!live) {
@@ -592,9 +615,16 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
       }
       pinned = true
       const accepted = await store.sendPromptTo(live, value)
-      if (accepted && draft().trim() === value) {
-        setDraft('')
-        if (field) field.value = ''
+      if (accepted && (!useChips || draft() === text)) {
+        if (useChips) {
+          setDraft('')
+          setMentionChips([])
+          setCaret(0)
+          if (field) field.value = ''
+        } else if (draft().trim() === value) {
+          setDraft('')
+          if (field) field.value = ''
+        }
       }
     } finally {
       setBusy(false)
@@ -686,53 +716,86 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
       </div>
       <Show when={pane()}>{(live) => <ApprovalCard pane={live()} />}</Show>
       <form
-        class="flex shrink-0 items-end gap-2 border-t border-[var(--border-muted)] px-3 py-2.5"
+        class="relative flex shrink-0 flex-col border-t border-[var(--border-muted)] px-3 py-2.5"
         onSubmit={(event) => {
           event.preventDefault()
-          void submit(draft())
+          void submit(draft(), true)
         }}
       >
-        <label class="sr-only" for="companion-composer">Message {current()?.name ?? 'your companion'}</label>
-        <textarea
-          id="companion-composer"
-          ref={(node) => { field = node; props.fieldRef(node) }}
-          rows={2}
-          class="max-h-40 min-h-[44px] min-w-0 flex-1 resize-none rounded-[var(--radius-composer)] border border-[var(--border-muted)] bg-[var(--chat-black)] px-3 py-2 text-[14px] text-[var(--text)] outline-none placeholder:text-[var(--text-subtle)] focus:border-[var(--accent)]"
-          placeholder={`Ask ${current()?.name ?? 'your companion'} to orchestrate…`}
-          value={draft()}
-          disabled={!current()}
-          onInput={(event) => setDraft(event.currentTarget.value)}
-          onKeyDown={(event) => {
-            if (composerEnterShouldSubmit(event, { compact: store.compact(), coarsePointer: Boolean(coarse) })) {
-              event.preventDefault()
-              void submit(draft())
+        <ComposerSuggest
+          pane={pane()}
+          allowSlash={false}
+          draft={draft()}
+          caret={caret()}
+          composing={composing()}
+          controls={setSuggestions}
+          accept={(replacement) => {
+            setDraft(replacement.draft)
+            setCaret(replacement.caret)
+            if (replacement.chip) addChip(replacement.chip)
+            if (field) {
+              field.value = replacement.draft
+              field.setSelectionRange(replacement.caret, replacement.caret)
             }
           }}
         />
-        <Show
-          when={working() && !draft().trim()}
-          fallback={
-            <button
-              type="submit"
-              class="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-[var(--accent)] text-black disabled:cursor-default disabled:opacity-40"
-              aria-label={working() ? 'Queue follow-up' : 'Send'}
-              disabled={busy() || !draft().trim() || !current()}
-            >
-              <Show when={busy()} fallback={<Icon name="send" class="h-5 w-5" />}>
-                <Spinner class="h-4 w-4" />
-              </Show>
-            </button>
-          }
-        >
-          <button
-            type="button"
-            class="composer-stop grid h-11 w-11 shrink-0 place-items-center rounded-full border border-[var(--border-muted)] text-[var(--text)] hover:bg-[var(--accent-hover)]"
-            aria-label="Stop"
-            onClick={() => void store.stopTurn(pane())}
+        <MentionComposerChips chips={mentionChips()} onRemove={removeChip} />
+        <div class="flex items-end gap-2">
+          <label class="sr-only" for="companion-composer">Message {current()?.name ?? 'your companion'}</label>
+          <textarea
+            id="companion-composer"
+            ref={(node) => { field = node; props.fieldRef(node) }}
+            rows={2}
+            class="max-h-40 min-h-[44px] min-w-0 flex-1 resize-none rounded-[var(--radius-composer)] border border-[var(--border-muted)] bg-[var(--chat-black)] px-3 py-2 text-[14px] text-[var(--text)] outline-none placeholder:text-[var(--text-subtle)] focus:border-[var(--accent)]"
+            placeholder={`Ask ${current()?.name ?? 'your companion'} to orchestrate…`}
+            aria-autocomplete="list"
+            aria-controls={suggestions()?.listId}
+            aria-expanded={suggestions()?.expanded() ?? false}
+            aria-activedescendant={suggestions()?.activeId()}
+            value={draft()}
+            disabled={!current()}
+            onInput={(event) => { setDraft(event.currentTarget.value); setCaret(event.currentTarget.selectionStart) }}
+            onClick={updateCaret}
+            onSelect={updateCaret}
+            onCompositionStart={() => setComposing(true)}
+            onCompositionEnd={() => { setComposing(false); updateCaret() }}
+            onBlur={() => suggestions()?.close()}
+            onKeyDown={(event) => {
+              if (!composing() && suggestions()?.keydown(event)) {
+                event.stopPropagation()
+                return
+              }
+              if (composerEnterShouldSubmit(event, { compact: store.compact(), coarsePointer: Boolean(coarse) })) {
+                event.preventDefault()
+                void submit(draft(), true)
+              }
+            }}
+          />
+          <Show
+            when={working() && !draft().trim() && mentionChips().length === 0}
+            fallback={
+              <button
+                type="submit"
+                class="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-[var(--accent)] text-black disabled:cursor-default disabled:opacity-40"
+                aria-label={working() ? 'Queue follow-up' : 'Send'}
+                disabled={busy() || (!draft().trim() && mentionChips().length === 0) || !current()}
+              >
+                <Show when={busy()} fallback={<Icon name="send" class="h-5 w-5" />}>
+                  <Spinner class="h-4 w-4" />
+                </Show>
+              </button>
+            }
           >
-            <span class="h-3 w-3 rounded-[2px] bg-current" aria-hidden="true" />
-          </button>
-        </Show>
+            <button
+              type="button"
+              class="composer-stop grid h-11 w-11 shrink-0 place-items-center rounded-full border border-[var(--border-muted)] text-[var(--text)] hover:bg-[var(--accent-hover)]"
+              aria-label="Stop"
+              onClick={() => void store.stopTurn(pane())}
+            >
+              <span class="h-3 w-3 rounded-[2px] bg-current" aria-hidden="true" />
+            </button>
+          </Show>
+        </div>
       </form>
     </>
   )

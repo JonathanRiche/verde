@@ -697,7 +697,8 @@ struct CompanionMainScreen: View {
                                                                                    openRules: companionRulesSupported ? { tab = .rules } : nil))
                 .environment(\.companionLiveStatus, CompanionLiveStatus(appearance: row.appearance, name: row.name))
         } else {
-            CompanionStarter(busy: model.saving, name: row.name, voice: voice, send: { prompt in
+            CompanionStarter(busy: model.saving, name: row.name, voice: voice, browse: browse,
+                             activeThreadID: row.thread_id.isEmpty ? nil : row.thread_id, send: { prompt in
                 pendingPrompt = prompt
                 Task { if await model.ensureConversation() == nil { pendingPrompt = nil } }
             }, sendVoice: { transcript in

@@ -2428,6 +2428,162 @@ data class FileCitation(
 )
 
 @Serializable
+enum class MentionKind {
+    `companion`,
+    `chat`,
+    `file`,
+}
+
+@Serializable
+enum class MentionRefKind {
+    `companion`,
+    `chat`,
+}
+
+@Serializable
+data class MentionRef(
+    val `kind`: MentionRefKind,
+    val `title`: String,
+    val `companion_id`: String? = null,
+    val `workspace_id`: String,
+    val `thread_id`: String,
+    val `host`: String? = null,
+)
+
+@Serializable
+data class ParsedMention(
+    val `start`: Long,
+    val `end`: Long,
+    val `ref`: MentionRef,
+)
+
+@Serializable
+data class MentionDraftChip(
+    val `placeholder`: String,
+    val `ref`: MentionRef,
+)
+
+@Serializable
+data class MentionCompanionCandidate(
+    val `id`: String,
+    val `title`: String,
+    val `workspace_id`: String = "verde-companions",
+    val `thread_id`: String = "",
+    val `host_id`: String = "",
+    val `host_runtime_id`: String? = null,
+    val `host_label`: String = "",
+    val `look`: String? = null,
+    val `last_active_ms`: Long = 0,
+    val `online`: Boolean = true,
+)
+
+@Serializable
+data class MentionChatCandidate(
+    val `workspace_id`: String,
+    val `workspace_label`: String = "",
+    val `thread_id`: String,
+    val `title`: String,
+    val `host_id`: String = "",
+    val `host_runtime_id`: String? = null,
+    val `host_label`: String = "",
+    val `last_active_ms`: Long = 0,
+    val `archived`: Boolean = false,
+    val `committed`: Boolean = true,
+)
+
+@Serializable
+data class MentionFileCandidate(
+    val `path`: String,
+    val `relative_path`: String = "",
+    val `file_name`: String = "",
+    val `score`: Long = 0,
+)
+
+@Serializable
+data class MentionSearchRequest(
+    val `query`: String = "",
+    val `active_host_id`: String? = null,
+    val `active_host_runtime_id`: String? = null,
+    val `active_workspace_id`: String? = null,
+    val `active_thread_id`: String? = null,
+    val `show_host_labels`: Boolean = false,
+    val `limit`: Long = 16,
+    val `companions`: List<MentionCompanionCandidate> = emptyList(),
+    val `chats`: List<MentionChatCandidate> = emptyList(),
+    val `files`: List<MentionFileCandidate> = emptyList(),
+)
+
+@Serializable
+data class MentionRankedItem(
+    val `kind`: MentionKind,
+    val `title`: String,
+    val `subtitle`: String,
+    val `score`: Long,
+    val `companion_id`: String? = null,
+    val `workspace_id`: String? = null,
+    val `thread_id`: String? = null,
+    val `host`: String? = null,
+    val `host_id`: String? = null,
+    val `host_label`: String? = null,
+    val `look`: String? = null,
+    val `online`: Boolean = true,
+    val `path`: String? = null,
+    val `relative_path`: String? = null,
+    val `placeholder`: String,
+    val `token`: String,
+)
+
+@Serializable
+data class MentionSearchView(
+    val `items`: List<MentionRankedItem>,
+)
+
+@Serializable
+data class MentionSearchQuery(
+    val `api_version`: Long,
+    val `revision`: String,
+    val `data`: MentionSearchView?,
+    val `error`: LocalError?,
+)
+
+@Serializable
+data class MentionExpandRequest(
+    val `draft`: String,
+    val `chips`: List<MentionDraftChip> = emptyList(),
+)
+
+@Serializable
+data class MentionExpandView(
+    val `text`: String,
+)
+
+@Serializable
+data class MentionExpandQuery(
+    val `api_version`: Long,
+    val `revision`: String,
+    val `data`: MentionExpandView?,
+    val `error`: LocalError?,
+)
+
+@Serializable
+data class MentionParseRequest(
+    val `text`: String,
+)
+
+@Serializable
+data class MentionParseView(
+    val `mentions`: List<ParsedMention>,
+)
+
+@Serializable
+data class MentionParseQuery(
+    val `api_version`: Long,
+    val `revision`: String,
+    val `data`: MentionParseView?,
+    val `error`: LocalError?,
+)
+
+@Serializable
 data class MarkdownNode(
     val `kind`: String,
     val `start`: ULong,
@@ -2439,6 +2595,7 @@ data class MarkdownNode(
     val `language`: String? = null,
     val `children`: List<MarkdownNode> = emptyList(),
     val `citation`: FileCitation? = null,
+    val `mention`: MentionRef? = null,
 )
 
 @Serializable

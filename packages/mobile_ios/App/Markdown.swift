@@ -86,6 +86,59 @@ func citation(from url: URL) -> FileCitation? {
 /// Non-shadowing alias for views that also hold a `citation` property (e.g. `FileViewer`).
 func parseCitationURL(_ url: URL) -> FileCitation? { citation(from: url) }
 
+/// `@`-mentions travel inside the attributed text as private `verde-mention:` links and are
+/// routed back through the transcript's `OpenURLAction`; they are never opened by the system.
+let mentionScheme = "verde-mention"
+
+func mentionURL(_ ref: MentionRef) -> URL? {
+    var components = URLComponents()
+    components.scheme = mentionScheme
+    components.host = ref.kind.rawValue
+    var items: [URLQueryItem] = [
+        URLQueryItem(name: "title", value: ref.title),
+        URLQueryItem(name: "workspace_id", value: ref.workspace_id),
+        URLQueryItem(name: "thread_id", value: ref.thread_id),
+    ]
+    if let companionID = ref.companion_id, !companionID.isEmpty {
+        items.append(URLQueryItem(name: "companion_id", value: companionID))
+    }
+    if let host = ref.host, !host.isEmpty {
+        items.append(URLQueryItem(name: "host", value: host))
+    }
+    components.queryItems = items
+    return components.url
+}
+
+func mention(from url: URL) -> MentionRef? {
+    guard url.scheme == mentionScheme,
+          let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+          let items = components.queryItems else { return nil }
+    func value(_ name: String) -> String? { items.first(where: { $0.name == name })?.value }
+    let kindRaw = components.host ?? value("kind") ?? ""
+    guard let kind = MentionRefKind(rawValue: kindRaw) else { return nil }
+    let title = value("title") ?? ""
+    let workspaceID = value("workspace_id") ?? ""
+    let threadID = value("thread_id") ?? ""
+    let companionID = value("companion_id").flatMap { $0.isEmpty ? nil : $0 }
+    let host = value("host").flatMap { $0.isEmpty ? nil : $0 }
+    switch kind {
+    case .companion:
+        guard companionID != nil || !threadID.isEmpty else { return nil }
+    case .chat:
+        guard !workspaceID.isEmpty, !threadID.isEmpty else { return nil }
+    }
+    return MentionRef(
+        kind: kind,
+        title: title,
+        companion_id: companionID,
+        workspace_id: workspaceID,
+        thread_id: threadID,
+        host: host
+    )
+}
+
+func parseMentionURL(_ url: URL) -> MentionRef? { mention(from: url) }
+
 // MARK: - AST → blocks
 
 func markdownBlocks(_ nodes: [MarkdownNode]) -> [MdBlock] {
@@ -170,7 +223,12 @@ private func appendInline(_ node: MarkdownNode, _ style: InlineStyle, into out: 
         run(node.text ?? "", s)
     case "line_break": run("\n", style)
     case "link":
-        if let citation = node.citation, let url = citationURL(citation) {
+        if let mention = node.mention, let url = mentionURL(mention) {
+            s.link = url
+            s.intent.insert(.stronglyEmphasized)
+            let label = node.text?.isEmpty == false ? node.text! : "@\(mention.title)"
+            run(label, s)
+        } else if let citation = node.citation, let url = citationURL(citation) {
             s.link = url
             if node.children.isEmpty { run(citationLabel(citation), s) } else { children(s) }
         } else if let url = safeLinkUrl(node.url) {

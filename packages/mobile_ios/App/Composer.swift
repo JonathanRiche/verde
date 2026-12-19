@@ -270,10 +270,14 @@ func composerCurrentChoice(_ picker: ComposerPicker, value: String?, choices: [C
 struct ComposerSuggestion: Identifiable, Equatable {
     let id: String
     let label: String
-    /// What is inserted: the command name or the file path.
+    /// What is inserted: the command name, file path, or mention placeholder.
     let value: String
     let detail: String?
     let enabled: Bool
+    /// SF Symbol shown before the title for ranked `@`-mentions.
+    var icon: String? = nil
+    /// Backing ranked item when built from `client_core` `mention_search`.
+    var mentionItem: MentionRankedItem? = nil
 }
 
 /// A companion offered after "@" (R2 @mention); asking it sends `companion.ask`.
@@ -325,17 +329,56 @@ func rankedMentions(_ mentions: [ChatMention], query: String) -> [ChatMention] {
     return direct + mentions.filter { !contains($0) && fuzzy($0) }
 }
 
-/// The "/" commands or "@" files as one vertical list of 44-point rows (S5).
-private struct ComposerSuggestionList: View {
+/// Converts `client_core` `mention_search` items into suggestion rows with type icon, title,
+/// and workspace/host subtitle.
+func mentionSuggestions(from items: [MentionRankedItem]) -> [ComposerSuggestion] {
+    var seen: [String: Int] = [:]
+    return items.map { item in
+        let baseID = "mention:\(item.kind.rawValue):\(item.token)"
+        let count = seen[baseID, default: 0]
+        seen[baseID] = count + 1
+        let uniqueID = count == 0 ? baseID : "\(baseID)#\(count)"
+        let insertValue = item.kind == .file ? (item.path ?? item.placeholder) : item.placeholder
+        return ComposerSuggestion(
+            id: uniqueID,
+            label: item.title,
+            value: insertValue,
+            detail: item.subtitle.isEmpty ? nil : item.subtitle,
+            enabled: true,
+            icon: ComposerMentions.iconName(for: item.kind),
+            mentionItem: item
+        )
+    }
+}
+
+private func mentionSuggestionIconColor(_ kind: MentionKind?) -> Color {
+    switch kind {
+    case .companion: return VerdeTheme.accent
+    case .chat: return VerdeTheme.accent
+    case .file, nil: return VerdeTheme.muted
+    }
+}
+
+/// The "/" commands or "@" mentions as one vertical list of 44-point rows (S5).
+struct ComposerSuggestionList: View {
     let items: [ComposerSuggestion]
     let files: Bool
     var maximumHeight: CGFloat = 234
-    let accept: (String) -> Void
+    let accept: (ComposerSuggestion) -> Void
+
+    private var headerTitle: String {
+        guard files else { return "Commands" }
+        let hasCompanionOrChat = items.contains { item in
+            if let kind = item.mentionItem?.kind { return kind == .companion || kind == .chat }
+            return item.id.hasPrefix("companion:")
+        }
+        return hasCompanionOrChat ? "Mentions" : "Files"
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                Text(files ? (items.contains { $0.id.hasPrefix("companion:") } ? "Companions and files" : "Files") : "Commands").font(VerdeTheme.ui(13, bold: true)).foregroundStyle(VerdeTheme.muted)
+                Text(headerTitle).font(VerdeTheme.ui(13, bold: true)).foregroundStyle(VerdeTheme.muted)
                     .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 2)
                     .accessibilityAddTraits(.isHeader)
                 rows
@@ -349,7 +392,7 @@ private struct ComposerSuggestionList: View {
     private var rows: some View {
         LazyVStack(alignment: .leading, spacing: 0) {
             ForEach(items) { item in
-                Button { accept(item.value) } label: { row(item) }
+                Button { accept(item) } label: { row(item) }
                     .buttonStyle(.plain)
                     .disabled(!item.enabled)
             }
@@ -357,10 +400,22 @@ private struct ComposerSuggestionList: View {
     }
 
     private func row(_ item: ComposerSuggestion) -> some View {
-        HStack(spacing: 8) {
+        let isFile = item.mentionItem?.kind == .file || (files && item.mentionItem == nil && !item.id.hasPrefix("companion:"))
+        return HStack(spacing: 8) {
+            if let icon = item.icon {
+                Image(systemName: icon)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(mentionSuggestionIconColor(item.mentionItem?.kind))
+                    .frame(width: 18)
+                    .accessibilityHidden(true)
+            }
             Text(item.label).font(files ? VerdeTheme.ui(14) : VerdeTheme.mono(14)).lineLimit(1)
-            if let detail = item.detail {
-                Text(detail).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted).lineLimit(1).truncationMode(.head)
+            if let detail = item.detail, !detail.isEmpty {
+                Text(detail)
+                    .font(VerdeTheme.ui(12))
+                    .foregroundStyle(VerdeTheme.muted)
+                    .lineLimit(1)
+                    .truncationMode(isFile ? .head : .tail)
             }
             Spacer(minLength: 0)
         }
@@ -368,6 +423,61 @@ private struct ComposerSuggestionList: View {
         .padding(.horizontal, 12)
         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
         .contentShape(Rectangle())
+    }
+}
+
+/// Horizontal row of removable companion / agent-chat mention chips shown above the composer input.
+struct DraftMentionChipsStrip: View {
+    let chips: [MentionDraftChip]
+    let subtitleForIndex: (Int) -> String?
+    let disabled: Bool
+    let remove: (Int) -> Void
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(Array(chips.enumerated()), id: \.offset) { index, chip in
+                    chipView(chip, index: index)
+                }
+            }
+        }
+        .accessibilityIdentifier("composer-draft-mentions")
+    }
+
+    private func chipView(_ chip: MentionDraftChip, index: Int) -> some View {
+        let subtitle = subtitleForIndex(index)
+        let icon = ComposerMentions.iconName(for: chip.ref.kind)
+        return HStack(spacing: 5) {
+            Image(systemName: icon)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(VerdeTheme.accent)
+                .accessibilityHidden(true)
+            Text(chip.ref.title)
+                .font(VerdeTheme.ui(12, bold: true))
+                .foregroundStyle(VerdeTheme.text)
+                .lineLimit(1)
+            if let subtitle, !subtitle.isEmpty {
+                Text("· \(subtitle)")
+                    .font(VerdeTheme.ui(11))
+                    .foregroundStyle(VerdeTheme.muted)
+                    .lineLimit(1)
+            }
+            Button { remove(index) } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(VerdeTheme.muted)
+                    .frame(minWidth: 24, minHeight: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(disabled)
+            .accessibilityLabel("Remove \(chip.ref.title) mention")
+        }
+        .padding(.leading, 8)
+        .padding(.trailing, 4)
+        .padding(.vertical, 2)
+        .background(VerdeTheme.alternate, in: Capsule())
+        .overlay(Capsule().stroke(VerdeTheme.border, lineWidth: 1))
     }
 }
 
@@ -408,8 +518,10 @@ struct ChatComposer: View {
     @State private var anchored: ComposerPicker?
     @State private var popoverRowsHeight: CGFloat = 0
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    /// R2 @mention: the host's companions, offered after "@" and asked on send.
+    /// Active host's companion model (used for legacy plain `@Name` asks).
     @Environment(\.companionLauncher) private var companionLauncher
+    /// Unified cross-host companion roster (available on every host's chat and companion screen).
+    @Environment(\.companionEntry) private var companionEntry
     @State private var photoItems: [PhotosPickerItem] = []
     /// The library picker is presented from the composer, not embedded in the attach menu: a
     /// `PhotosPicker` inside a `Menu` is torn down when the menu closes, so it never appears.
@@ -475,24 +587,37 @@ struct ChatComposer: View {
         }
     }
 
-    /// Companions for "@": the host's, minus the one whose own chat this is.
-    private var companionMentions: [ComposerCompanionMention] {
-        guard let companions = companionLauncher?.model else { return [] }
-        let workspace = model.chat.workspaceID, thread = model.chat.threadID
-        return companionMentionCandidates(companions.companions, workspace: workspace, thread: thread,
-                                          startedBy: companions.startedBy(workspace: workspace, thread: thread)?.id)
-    }
-
-    /// Sends, and asks every companion named "@Name" in the message (R2 `companion.ask`).
-    private func sendWithMentions() {
-        let text = model.text, workspace = model.chat.workspaceID, thread = model.chat.threadID
-        if let companions = companionLauncher?.model, !companionsMentioned(in: text, companions: companions.companions).isEmpty {
-            Task { await companions.askMentioned(text, workspace: workspace, thread: thread) }
+    /// Ranked suggestions for the active `@` or `/` token across ALL paired hosts.
+    private func suggestionsFor(_ token: ComposerToken) -> [ComposerSuggestion] {
+        if token.marker == "@" {
+            let ranked = ComposerMentions.search(
+                query: token.query,
+                browse: model.chat.browse,
+                workspaceID: model.chat.workspaceID,
+                threadID: model.chat.threadID,
+                files: model.view?.mentions ?? [],
+                roster: companionEntry?.roster,
+                fallbackCompanions: companionLauncher?.model.companions ?? []
+            )
+            return mentionSuggestions(from: ranked)
         }
-        model.submit()
+        return composerSuggestions(token, mentions: [], slash: model.view?.catalogs.slash ?? [])
     }
 
-    /// Follow-up, notice, slash/mention suggestions and attachments (both layouts).
+    /// Expands picker draft mentions via `client_core` (inside `model.submit`) and only fires legacy
+    /// `companion.ask` for plain non-picker `@Name` mentions.
+    private func sendWithMentions(followup: FollowupKind? = nil) {
+        let expanded = ComposerMentions.expand(draft: model.text, chips: model.draftMentions)
+        let withoutCanonical = ComposerMentions.stripCanonicalMentions(from: expanded)
+        let workspace = model.chat.workspaceID, thread = model.chat.threadID
+        if let companions = companionLauncher?.model,
+           !companionsMentioned(in: withoutCanonical, companions: companions.companions).isEmpty {
+            Task { await companions.askMentioned(withoutCanonical, workspace: workspace, thread: thread) }
+        }
+        model.submit(voice: false, followup: followup)
+    }
+
+    /// Follow-up, notice, slash/mention suggestions, draft mention chips and attachments (both layouts).
     @ViewBuilder private var extras: some View {
             if let followup = model.view?.followup, visibleFollowup(followup) {
                 FollowupBanner(followup: followup, model: model, sendPending: model.view?.send_operation?.state == "pending")
@@ -509,9 +634,24 @@ struct ChatComposer: View {
                 Text(notice) .font(VerdeTheme.ui(12)).foregroundStyle(.red).accessibilityIdentifier("composer-notice")
             }
             if let token = model.token {
-                let items = composerSuggestions(token, mentions: model.view?.mentions ?? [], slash: model.view?.catalogs.slash ?? [],
-                                                companions: companionMentions)
-                if !items.isEmpty { ComposerSuggestionList(items: items, files: token.marker == "@", maximumHeight: verticalPlan.suggestions) { model.accept($0) } }
+                let items = suggestionsFor(token)
+                if !items.isEmpty {
+                    ComposerSuggestionList(items: items, files: token.marker == "@", maximumHeight: verticalPlan.suggestions) { suggestion in
+                        if let ranked = suggestion.mentionItem {
+                            model.acceptMentionItem(ranked)
+                        } else {
+                            model.accept(suggestion.value)
+                        }
+                    }
+                }
+            }
+            if !model.draftMentions.isEmpty {
+                DraftMentionChipsStrip(
+                    chips: model.draftMentions,
+                    subtitleForIndex: { model.draftMentionSubtitle(at: $0) },
+                    disabled: model.busy || model.pending,
+                    remove: { model.removeDraftMention(at: $0) }
+                )
             }
             if let attachments = model.view?.draft.attachments, !attachments.isEmpty {
                 // Up to 16 images: one row that scrolls sideways, never taller than one thumbnail.
@@ -635,7 +775,7 @@ struct ChatComposer: View {
     }
 
     private var sendButton: some View {
-        Button(action: sendWithMentions) {
+        Button { sendWithMentions() } label: {
             Image(systemName: "arrow.up").font(.system(size: 18, weight: .bold))
                 .foregroundStyle(model.canSubmit ? VerdeTheme.onAccent : VerdeTheme.disabledContent)
                 .frame(width: 44, height: 44)
@@ -715,7 +855,7 @@ struct ChatComposer: View {
                     }
                     .buttonStyle(.plain).disabled(!model.chat.state.canStop).accessibilityLabel("Stop")
                 }
-                Button(action: sendWithMentions) {
+                Button { sendWithMentions() } label: {
                     Image(systemName: "arrow.up").font(.system(size: 15, weight: .bold))
                         .foregroundStyle(model.canSubmit ? VerdeTheme.onAccent : VerdeTheme.disabledContent)
                         .frame(width: 32, height: 32)
@@ -850,7 +990,7 @@ struct ChatComposer: View {
     @ViewBuilder private var sendAlternatives: some View {
         if model.chat.state.turn != nil {
             ForEach(followupAlternatives(provider: model.displayedSelection?.provider, images: hasImages), id: \.self) { kind in
-                Button { model.submit(voice: false, followup: kind) } label: { Label(kind.insteadLabel, systemImage: followupIcon(kind)) }
+                Button { sendWithMentions(followup: kind) } label: { Label(kind.insteadLabel, systemImage: followupIcon(kind)) }
                     .disabled(!model.canSubmit)
             }
         }
@@ -864,9 +1004,7 @@ struct ChatComposer: View {
         }
     }
     private var verticalPlan: ComposerVerticalPlan {
-        let suggestions = model.token.map {
-            !composerSuggestions($0, mentions: model.view?.mentions ?? [], slash: model.view?.catalogs.slash ?? [], companions: companionMentions).isEmpty
-        } ?? false
+        let suggestions = model.token.map { !suggestionsFor($0).isEmpty } ?? false
         return composerVerticalPlan(available: availableHeight, controls: controlsHeight, hint: hintHeight,
                                     minimumField: basePrompt, suggestions: suggestions)
     }

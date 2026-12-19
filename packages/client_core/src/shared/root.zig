@@ -13,6 +13,7 @@ pub const diff_comment = @import("diff_comment.zig");
 pub const repo_identity = @import("repo_identity.zig");
 pub const issue_context = @import("issue_context.zig");
 pub const file_citation = @import("file_citation.zig");
+pub const mentions = @import("mentions.zig");
 
 test {
     _ = connection;
@@ -28,4 +29,5 @@ test {
     _ = repo_identity;
     _ = issue_context;
     _ = file_citation;
+    _ = mentions;
 }

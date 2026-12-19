@@ -3,6 +3,7 @@ const std = @import("std");
 const md = @import("zig_markdown");
 const rendering = @import("rendering.zig");
 const file_citation = @import("verde_remote").file_citation;
+const mentions = @import("verde_remote").mentions;
 const A = std.mem.Allocator;
 const Error = rendering.Error;
 const eq = rendering.eq;
@@ -20,6 +21,7 @@ pub const Node = struct {
     language: ?[]const u8 = null,
     children: []const Node = &.{},
     citation: ?Citation = null,
+    mention: ?mentions.MentionRef = null,
 };
 pub const Markdown = struct { nodes: []const Node };
 
@@ -281,14 +283,35 @@ const Builder = struct {
                     if (node.children.len > 0) node.start = node.children[0].start;
                     node.end = self.cursor;
                     const destination = unwrapDestination(link.destination);
-                    node.url = if (safeUrl(destination)) try self.a.dupe(u8, destination) else null;
-                    node.citation = try citation(self.a, destination);
+                    if (try mentions.parseHrefAlloc(self.a, destination, link.label)) |ref| {
+                        if (out.items.len > 0 and eq(out.items[out.items.len - 1].kind, "text")) {
+                            const previous = &out.items[out.items.len - 1];
+                            if (previous.text) |text| {
+                                if (text.len > 0 and text[text.len - 1] == '@') {
+                                    const at_pos = previous.end - 1;
+                                    previous.text = text[0 .. text.len - 1];
+                                    previous.end = at_pos;
+                                    node.start = at_pos;
+                                    if (text.len == 1) _ = out.pop();
+                                }
+                            }
+                        }
+                        node.mention = ref;
+                        node.text = try std.fmt.allocPrint(self.a, "@{s}", .{ref.title});
+                        node.children = &.{};
+                        node.url = null;
+                        node.citation = null;
+                    } else {
+                        node.url = if (safeUrl(destination)) try self.a.dupe(u8, destination) else null;
+                        node.citation = try citation(self.a, destination);
+                    }
                     if (!eq(link.label, link.destination)) {
                         if (std.mem.indexOfPos(u8, self.source, self.cursor, link.destination)) |pos| {
                             self.cursor = pos + link.destination.len;
                             if (self.cursor < self.source.len and self.source[self.cursor] == ')') self.cursor += 1;
                         }
                     }
+                    if (node.mention != null) node.end = self.cursor;
                 },
             }
             try self.add(&out, node);

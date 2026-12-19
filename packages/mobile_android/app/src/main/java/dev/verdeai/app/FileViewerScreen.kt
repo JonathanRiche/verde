@@ -516,7 +516,7 @@ private fun MarkdownFile(content: FileContent.Markdown, model: FileViewerModel, 
     val colors = MaterialTheme.colorScheme
     val callback by rememberUpdatedState(onCitation)
     val codeForeground = VerdeColors.Heading1
-    val blocks = remember(content, colors, codeForeground) { markdownBlocks(content.nodes, MdStyle(colors.primary, colors.surfaceVariant, codeForeground)) { callback(it) } }
+    val blocks = remember(content, colors, codeForeground) { markdownBlocks(content.nodes, MdStyle(colors.primary, colors.surfaceVariant, codeForeground), onCitation = { callback(it) }) }
     val capped = LocalWindowTier.current.wide && !fullWidth
     Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), contentAlignment = Alignment.TopCenter) {
         Box(Modifier.then(if (capped) Modifier.widthIn(max = TRANSCRIPT_TEXT_MAX_WIDTH) else Modifier)

@@ -17,6 +17,10 @@ struct SubagentScreen: View {
     @State private var view: ChatSubagentView?
     @State private var follow = true
     @Environment(\.openRoute) private var openRoute
+    @Environment(\.routeHost) private var routeHost
+    @Environment(\.openHostRoute) private var openHostRoute
+    @Environment(\.openCompanionDirect) private var openCompanionDirect
+    @Environment(\.companionEntry) private var companionEntry
     @Environment(\.adaptive) private var adaptive
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
 
@@ -144,6 +148,23 @@ struct SubagentScreen: View {
                     }
                     .environment(\.openSubagent, { nestedRef in
                         openRoute(.subagent(workspace: workspaceID, thread: threadID, refs: refs + [nestedRef]))
+                    })
+                    .environment(\.openURL, OpenURLAction { url in
+                        if url.scheme == mentionScheme {
+                            if let ref = mention(from: url) {
+                                openMentionNavigation(
+                                    ref,
+                                    browse: browse,
+                                    routeHost: routeHost,
+                                    roster: companionEntry?.roster,
+                                    openCompanionDirect: openCompanionDirect,
+                                    openHostRoute: openHostRoute,
+                                    openRoute: openRoute
+                                )
+                            }
+                            return .handled
+                        }
+                        return safeLinkUrl(url.absoluteString) != nil ? .systemAction : .discarded
                     })
                     .onChange(of: rendered.last?.id) { _, _ in
                         if follow && running {

@@ -81,6 +81,7 @@ const chat_controller = @import("state/chat_controller.zig");
 const provider_controller = @import("state/provider_controller.zig");
 const project_controller = @import("state/project_controller.zig");
 const file_search_controller = @import("state/file_search_controller.zig");
+const mentions = @import("verde_remote").mentions;
 const composer_mentions = @import("state/composer_mentions.zig");
 const file_viewer_controller = @import("state/file_viewer_controller.zig");
 const herdr_controller = @import("state/herdr_controller.zig");
@@ -3088,22 +3089,44 @@ fn paletteComposerPromptEvent(context: ?*anyopaque, event: palette.ComposerPromp
             state.clampSlashCommandPickerSelection();
         },
         .submitted => {
-            // `@Name …` asks that companion (companion.ask), not this chat's agent.
-            if (!state.hasActiveFileSearch() and composer_mentions.submitDraft(state) != .not_ask) return;
+            if (state.acceptPrimaryFileSearchResult()) return;
+            // Never divert canonical `@[...]` tokens or picker-selected mention chips to `companion.ask`.
+            const raw_draft = state.currentDraft();
+            const has_mentions = state.hasDraftMentionsForTarget(.main) or std.mem.indexOf(u8, raw_draft, "@[") != null;
+            if (!has_mentions and composer_mentions.submitDraft(state) != .not_ask) return;
             if (state.currentThread().isSendPendingForUi()) {
                 state.queueOrSteerDraftDuringSend();
                 return;
             }
-            if (state.acceptPrimaryFileSearchResult()) return;
             if (state.handleBangCommandSubmission()) return;
             if (state.handleWorkspaceCommand(state.currentProject().currentDraft())) return;
             if (state.handleProviderSlashCommand(state.currentProject().currentDraft())) return;
+            // Expand draft mention placeholders (`@Title`) into canonical `@[Title](...)` tokens before sending.
+            const original_draft: ?[]u8 = if (state.hasDraftMentionsForTarget(.main)) blk: {
+                const orig = state.allocator.dupe(u8, state.currentDraft()) catch null;
+                if (state.expandDraftMentionsForTarget(.main, state.currentDraft())) |expanded| {
+                    defer state.allocator.free(expanded);
+                    state.setDraft(expanded);
+                } else |_| {}
+                break :blk orig;
+            } else null;
+            defer if (original_draft) |orig| state.allocator.free(orig);
+
             // Attached issues compose into the sent text (draft, then blocks).
-            if (issue_controller.sendCurrentDraftWithIssues(state, chat_controller, chat_types.DRAFT_CAPACITY)) return;
+            if (issue_controller.sendCurrentDraftWithIssues(state, chat_controller, chat_types.DRAFT_CAPACITY)) {
+                state.clearDraftMentionsForTarget(.main);
+                return;
+            }
             state.sendDraft() catch |err| {
+                if (original_draft) |orig| {
+                    state.setDraft(orig);
+                    state.syncPaletteComposerFromDraft();
+                }
                 log.err("failed to send draft: {s}", .{@errorName(err)});
                 state.setSidebarNotice(chat_controller.initialSendStartFailureMessage(err));
+                return;
             };
+            state.clearDraftMentionsForTarget(.main);
         },
         .model_changed => |index| {
             const options = composerModelOptions(state, state.currentThread().provider);
@@ -3195,15 +3218,19 @@ fn companionComposerPromptEvent(context: ?*anyopaque, event: palette.ComposerPro
         .text_changed => |text| {
             // Rename and standing-order edits live only in the composer until submitted.
             if (state.companion_controller.editingSettings()) return;
-            canonicalizeCompanionTextChange(state, text) catch |err| {
-                log.err("failed to create Companion thread for draft: {s}", .{@errorName(err)});
-                state.companion_controller.ui_error = "Could not save the companion draft.";
-            };
+            state.syncCompanionDraftFromText(text);
+            state.updateCompanionMentionSearch();
         },
         .submitted => |text| {
             if (state.companion_controller.rename_mode) return state.finishCompanionRename(text);
             if (state.companion_controller.orders_mode) return state.finishCompanionOrders(text);
-            submitCompanionPrompt(state, text);
+            if (state.hasActiveCompanionMentionSearch() and state.acceptPrimaryFileSearchResult()) return;
+            const expanded = state.expandDraftMentionsForTarget(.companion, text) catch null;
+            defer if (expanded) |buf| state.allocator.free(buf);
+            if (submitCompanionPrompt(state, expanded orelse text)) {
+                state.clearDraftMentionsForTarget(.companion);
+                state.clearFileSearch();
+            }
         },
         .stop_clicked => {
             const location = state.activeCompanionThreadLocation() orelse return;
@@ -3248,31 +3275,36 @@ fn canonicalizeCompanionTextChange(state: anytype, text: []const u8) !void {
 }
 
 /// Sends to the active machine companion. Its thread lives in its home
-/// workspace, which need not be the workspace on screen.
-fn submitCompanionPrompt(state: anytype, text: []const u8) void {
-    if (std.mem.trim(u8, text, &std.ascii.whitespace).len == 0) return;
+/// workspace, which need not be the workspace on screen. Returns true when accepted.
+fn submitCompanionPrompt(state: anytype, text: []const u8) bool {
+    if (std.mem.trim(u8, text, &std.ascii.whitespace).len == 0) return false;
     if (state.companion_roster.activeConst()) |active_comp| {
         if (active_comp.is_remote) {
             const service = state.runtime_service orelse {
                 state.companion_controller.ui_error = "This companion's home device is not connected.";
                 state.markDirty();
-                return;
+                return false;
             };
             if (!state.remote_companion_sync.sendRemotePrompt(service, active_comp, text)) {
                 const msg = state.remote_companion_sync.active_remote_chat.error_message.slice();
                 state.companion_controller.ui_error = if (msg.len > 0) msg else "Could not reach this companion's home device.";
-            } else {
-                state.companion_controller.ui_error = null;
+                state.markDirty();
+                return false;
             }
+            state.companion_controller.ui_error = null;
+            const callbacks = state.companion_composer.callbacks;
+            state.companion_composer.setCallbacks(.{});
+            state.companion_composer.setText(state.allocator, "") catch {};
+            state.companion_composer.setCallbacks(callbacks);
             state.markDirty();
-            return;
+            return true;
         }
     }
     // Mid-turn, Enter steers the running turn like the chat composer does.
     if (companionTurnRunning(state)) {
         if (!steerCompanionTurn(state, text)) {
             state.companion_controller.ui_error = "The companion is still starting. Try again in a moment.";
-            return;
+            return false;
         }
         if (state.activeCompanionThreadLocation()) |location| {
             const project = &state.project_controller.projects.items[location.project_index];
@@ -3281,29 +3313,29 @@ fn submitCompanionPrompt(state: anytype, text: []const u8) void {
             projectCompanionDraftForOwner(state, project.id, thread.local_thread_id);
         }
         state.companion_controller.ui_error = null;
-        return;
+        return true;
     }
     const location = state.ensureActiveCompanionThread() catch |err| {
         log.err("failed to create Companion thread for send: {s}", .{@errorName(err)});
         state.companion_controller.ui_error = "Could not start the companion's conversation.";
-        return;
+        return false;
     };
     const preflight_ok = state.preflightThreadPrompt(location.project_index, location.thread, text, &.{}) catch |err| {
         log.err("Companion send preflight failed: {s}", .{@errorName(err)});
         state.companion_controller.ui_error = "The companion's brain is not ready. Pick another in the brain menu.";
-        return;
+        return false;
     };
-    if (!preflight_ok) return;
+    if (!preflight_ok) return false;
     const workspace_id = state.allocator.dupe(u8, state.project_controller.projects.items[location.project_index].id) catch |err| {
         log.err("failed to capture Companion workspace identity: {s}", .{@errorName(err)});
         state.companion_controller.ui_error = "Could not send to the companion.";
-        return;
+        return false;
     };
     defer state.allocator.free(workspace_id);
     const local_thread_id = state.allocator.dupe(u8, location.thread.local_thread_id) catch |err| {
         log.err("failed to capture Companion thread identity: {s}", .{@errorName(err)});
         state.companion_controller.ui_error = "Could not send to the companion.";
-        return;
+        return false;
     };
     defer state.allocator.free(local_thread_id);
     defer projectCompanionDraftForOwner(state, workspace_id, local_thread_id);
@@ -3311,9 +3343,10 @@ fn submitCompanionPrompt(state: anytype, text: []const u8) void {
     const sent = sendCompanionThreadDraft(state, workspace_id, local_thread_id, text) catch |err| {
         log.err("failed to send Companion prompt: {s}", .{@errorName(err)});
         state.companion_controller.ui_error = "Could not send to the companion.";
-        return;
+        return false;
     };
     state.companion_controller.ui_error = if (sent) null else "The companion's conversation is no longer available.";
+    return sent;
 }
 
 fn companionTurnRunning(state: anytype) bool {
@@ -7562,6 +7595,84 @@ pub const AppState = struct {
     /// already in the GUI's open thread list.
     pub fn openLinkedChat(self: *AppState, workspace_id: []const u8, local_thread_id: []const u8) void {
         self.openStoredThread(workspace_id, local_thread_id);
+    }
+
+    /// Navigates to a clicked `@[Title](companion:...)` or `@[Title](chat:...)` transcript mention.
+    pub fn openMentionLink(self: *AppState, href: []const u8) bool {
+        const ref = (mentions.parseHrefAlloc(self.allocator, href, "") catch return false) orelse return false;
+        defer {
+            self.allocator.free(ref.title);
+            if (ref.companion_id) |cid| self.allocator.free(cid);
+            self.allocator.free(ref.workspace_id);
+            self.allocator.free(ref.thread_id);
+            if (ref.host) |h| self.allocator.free(h);
+        }
+
+        switch (ref.kind) {
+            .companion => {
+                if (self.companion_roster.indexForMention(ref.host, ref.companion_id, ref.thread_id)) |idx| {
+                    companion_ui.openFullView(self, idx, null);
+                    return true;
+                }
+                if (ref.host) |host_name| {
+                    var buf: [160]u8 = undefined;
+                    const msg = std.fmt.bufPrint(&buf, "Companion on {s} is not currently available.", .{host_name}) catch "That remote companion is not currently available.";
+                    self.setSidebarNotice(msg);
+                } else {
+                    self.setSidebarNotice("That companion is no longer available.");
+                }
+                return true;
+            },
+            .chat => {
+                const is_remote_host = if (ref.host) |h| blk: {
+                    if (h.len == 0 or std.mem.eql(u8, h, companion_roster_mod.LOCAL_HOST_ID)) break :blk false;
+                    if (!self.companion_roster.local_runtime_id.isEmpty() and std.mem.eql(u8, h, self.companion_roster.local_runtime_id.slice())) break :blk false;
+                    if (!self.companion_roster.local_label.isEmpty() and std.ascii.eqlIgnoreCase(h, self.companion_roster.local_label.slice())) break :blk false;
+                    break :blk true;
+                } else false;
+
+                if (is_remote_host) {
+                    const target_host = ref.host.?;
+                    if (self.remote_companion_sync.findHostForMention(target_host)) |match| {
+                        if (!match.online) {
+                            var buf: [160]u8 = undefined;
+                            const msg = std.fmt.bufPrint(&buf, "That chat lives on {s}, which is offline.", .{match.label}) catch "That chat's remote host is offline.";
+                            self.setSidebarNotice(msg);
+                            return true;
+                        }
+                        if (self.runtime_service) |service| {
+                            var title: []const u8 = ref.thread_id;
+                            for (self.remote_companion_sync.remoteChats()) |*rc| {
+                                if (rc.host_id.eql(match.profile_id) and rc.workspace_id.eql(ref.workspace_id) and rc.thread_id.eql(ref.thread_id)) {
+                                    if (!rc.title.isEmpty()) title = rc.title.slice();
+                                    break;
+                                }
+                            }
+                            if (self.remote_companion_sync.beginRemoteChatPreview(self.allocator, service, match.profile_id, match.label, ref.workspace_id, ref.thread_id, title)) {
+                                var buf: [160]u8 = undefined;
+                                const msg = std.fmt.bufPrint(&buf, "Loading remote chat from {s}\u{2026}", .{match.label}) catch "Loading remote chat\u{2026}";
+                                self.setSidebarNotice(msg);
+                            } else {
+                                self.setSidebarNotice("Could not reach remote host to open that chat.");
+                            }
+                            return true;
+                        }
+                    }
+                    var buf: [160]u8 = undefined;
+                    const msg = std.fmt.bufPrint(&buf, "Remote host {s} is not connected.", .{target_host}) catch "That chat's remote host is not connected.";
+                    self.setSidebarNotice(msg);
+                    return true;
+                }
+
+                // Local chat: close companion sidecar if open and switch to the workspace chat.
+                if (self.companion_controller.visibility == .sidecar_open) {
+                    self.companion_controller.collapse();
+                    self.blurCompanionComposer();
+                }
+                self.openLinkedChat(ref.workspace_id, ref.thread_id);
+                return true;
+            },
+        }
     }
 
     /// Hides one linked row (or every finished row when `link_id` is null).
@@ -14210,6 +14321,17 @@ pub const AppState = struct {
                         self.companion_controller.sheet.error_text.set(outcome.error_message.slice());
                     }
                 }
+                if (self.remote_companion_sync.takeRemoteChatPreviewText()) |preview_text| {
+                    if (self.transcript_controller.selection_text) |old| self.allocator.free(old);
+                    self.transcript_controller.selection_text = preview_text;
+                    self.transcript_controller.selection_modal_requested = true;
+                    self.markDirty();
+                } else {
+                    var preview_err_buf: [160]u8 = undefined;
+                    if (self.remote_companion_sync.takeRemoteChatPreviewError(&preview_err_buf)) |err_msg| {
+                        self.setSidebarNotice(err_msg);
+                    }
+                }
                 // Remote companion sync only updates in-memory roster/UI state
                 // (never persisted in `state.snapshot.replace`), so it must
                 // not mark persistence dirty on its 10s poll cadence.
@@ -15369,11 +15491,26 @@ pub const AppState = struct {
         self.blurCompanionComposer();
     }
 
+    pub fn syncCompanionDraftFromText(self: *AppState, text: []const u8) void {
+        if (self.companion_roster.activeConst()) |cur| {
+            if (cur.is_remote) {
+                self.remote_companion_sync.drafts.save(cur.hostIdSlice(), cur.id.slice(), text);
+                self.markDirty();
+                return;
+            }
+        }
+        canonicalizeCompanionTextChange(self, text) catch |err| {
+            log.err("failed to create Companion thread for draft: {s}", .{@errorName(err)});
+            self.companion_controller.ui_error = "Could not save the companion draft.";
+        };
+    }
+
     pub fn syncCompanionComposer(self: *AppState, rect: palette.Rect) void {
         if (self.project_controller.projects.items.len == 0) return;
         const rename = self.companion_controller.editingSettings();
         const thread = self.activeCompanionThread();
-        if (!rename) {
+        const active_remote = if (self.companion_roster.activeConst()) |cur| cur.is_remote else false;
+        if (!rename and !active_remote) {
             const canonical_draft = if (thread) |value| value.currentDraft() else "";
             if (!std.mem.eql(u8, self.companion_composer.text(), canonical_draft)) {
                 const callbacks = self.companion_composer.callbacks;
@@ -15426,14 +15563,50 @@ pub const AppState = struct {
     }
 
     pub fn routeCompanionComposerKeyDown(self: *AppState, event: *const palette.event.KeyEvent) bool {
-        if (!self.isCompanionEnabled() or self.companion_controller.visibility != .sidecar_open or !self.companion_composer.focused) return false;
+        if (!self.isCompanionEnabled() or self.companion_controller.visibility != .sidecar_open) return false;
+        if (self.handleMentionChipKey(.companion, event)) return true;
+        if (!self.companion_composer.focused) return false;
+        if (self.hasActiveCompanionMentionSearch()) {
+            const is_escape = event.key == .escape or (event.key == .unknown and event.hidScancode() == .escape);
+            if (is_escape) {
+                if (self.dismissMentionSearch(.companion)) {
+                    self.markDirty();
+                    return true;
+                }
+            }
+            const sc = event.hidScancode();
+            if (event.down and (sc == .up or (sc == .p and event.mod.ctrl))) {
+                if (self.moveFileSearchSelection(-1)) {
+                    self.markDirty();
+                    return true;
+                }
+            }
+            if (event.down and (sc == .down or (sc == .n and event.mod.ctrl))) {
+                if (self.moveFileSearchSelection(1)) {
+                    self.markDirty();
+                    return true;
+                }
+            }
+            if (event.down and !event.repeat and !event.mod.ctrl and !event.mod.alt and !event.mod.super and !event.mod.shift and
+                (sc == .tab or sc == .@"return" or sc == .kp_enter))
+            {
+                if (self.acceptPrimaryFileSearchResult()) {
+                    self.markDirty();
+                    return true;
+                }
+            }
+        }
         const key = paletteComposerKeyFromEvent(event) orelse return false;
         if (key.primary and key.code == .v) {
             const clipboard = paletteComposerGetClipboard(self, self.allocator) orelse return true;
             defer self.allocator.free(clipboard);
-            return self.companion_composer.handleInput(self.allocator, .{ .text = clipboard }) catch false;
+            const handled = self.companion_composer.handleInput(self.allocator, .{ .text = clipboard }) catch false;
+            if (handled) self.updateCompanionMentionSearch();
+            return handled;
         }
-        return self.companion_composer.handleInput(self.allocator, .{ .key = key }) catch false;
+        const handled = self.companion_composer.handleInput(self.allocator, .{ .key = key }) catch false;
+        if (handled) self.updateCompanionMentionSearch();
+        return handled;
     }
 
     pub fn routeCompanionComposerMouseButton(self: *AppState, x: f32, y: f32, down: bool, clicks: u8) bool {
@@ -16038,7 +16211,7 @@ pub const AppState = struct {
         var buffer: [160]u8 = undefined;
         const prompt = std.fmt.bufPrint(&buffer, "Catch me up: I was away for about {d} minutes. What finished, what is still running, and what needs me?", .{minutes}) catch
             "Catch me up on what happened while I was away.";
-        submitCompanionPrompt(self, prompt);
+        _ = submitCompanionPrompt(self, prompt);
         self.markDirty();
     }
 
@@ -16189,7 +16362,7 @@ pub const AppState = struct {
 
     pub fn sendCompanionSuggestion(self: *AppState, index: usize) void {
         if (index >= COMPANION_SUGGESTIONS.len) return;
-        submitCompanionPrompt(self, COMPANION_SUGGESTIONS[index]);
+        _ = submitCompanionPrompt(self, COMPANION_SUGGESTIONS[index]);
         self.markDirty();
     }
 
@@ -17702,6 +17875,7 @@ pub const AppState = struct {
         if (self.project_controller.projects.items.len == 0) return false;
         if (self.composer_controller.model_picker.wantsPointerAt(point)) return true;
         if (issue_controller.issueChipWantsPointerAt(self, point.x, point.y)) return true;
+        if (self.mentionChipWantsPointerAt(.main, point.x, point.y)) return true;
         if (self.composer_controller.directory_picker.wantsPointerAt(point)) return true;
         if (self.composer_controller.runtime_picker.wantsPointerAt(point)) return true;
         if (!self.settings_controller.modal_visible) {
@@ -17911,6 +18085,10 @@ pub const AppState = struct {
                 self.noteInteraction();
                 return true;
             }
+            if (self.dismissMentionSearch(.main)) {
+                self.noteInteraction();
+                return true;
+            }
             if (self.escapeBangCommandMode()) return true;
         }
         if (self.terminal_controller.focused) return false;
@@ -17957,6 +18135,7 @@ pub const AppState = struct {
             return true;
         }
         if (self.handlePaletteComposerNavigationKey(palette_key)) {
+            self.updateFileSearch();
             self.noteInteraction();
             return true;
         }
@@ -17966,6 +18145,7 @@ pub const AppState = struct {
         };
         if (handled) {
             self.syncDraftFromPaletteComposer();
+            self.updateFileSearch();
             self.noteInteraction();
         }
         return handled;
@@ -18649,17 +18829,30 @@ pub const AppState = struct {
     }
 
     pub const updateFileSearch = file_search_controller.updateFileSearch;
+    pub const updateCompanionMentionSearch = file_search_controller.updateCompanionMentionSearch;
     pub const hasActiveFileSearch = file_search_controller.hasActiveFileSearch;
+    pub const hasActiveCompanionMentionSearch = file_search_controller.hasActiveCompanionMentionSearch;
+    pub const mentionSearchItems = file_search_controller.mentionSearchItems;
     pub const fileSearchResults = file_search_controller.fileSearchResults;
     pub const fileSearchIsScanning = file_search_controller.fileSearchIsScanning;
     pub const fileSearchSelectedIndex = file_search_controller.fileSearchSelectedIndex;
-    pub const fileSearchCompanionRows = file_search_controller.fileSearchCompanionRows;
     pub const fileSearchRowCount = file_search_controller.fileSearchRowCount;
     pub const moveFileSearchSelection = file_search_controller.moveFileSearchSelection;
+    pub const dismissMentionSearch = file_search_controller.dismissMentionSearch;
     pub const acceptPrimaryFileSearchResult = file_search_controller.acceptPrimaryFileSearchResult;
     pub const selectFileSearchResult = file_search_controller.selectFileSearchResult;
     pub const ensureFileSearchFinder = file_search_controller.ensureFileSearchFinder;
     pub const clearFileSearch = file_search_controller.clearFileSearch;
+    pub const hasDraftMentionsForTarget = file_search_controller.hasDraftMentionsForTarget;
+    pub const draftMentionCountForTarget = file_search_controller.draftMentionCountForTarget;
+    pub const draftMentionAtForTarget = file_search_controller.draftMentionAtForTarget;
+    pub const expandDraftMentionsForTarget = file_search_controller.expandDraftMentionsForTarget;
+    pub const clearDraftMentionsForTarget = file_search_controller.clearDraftMentionsForTarget;
+    pub const beginMentionChipHits = file_search_controller.beginMentionChipHits;
+    pub const recordMentionChipHit = file_search_controller.recordMentionChipHit;
+    pub const mentionChipWantsPointerAt = file_search_controller.mentionChipWantsPointerAt;
+    pub const handleMentionChipMouseButton = file_search_controller.handleMentionChipMouseButton;
+    pub const handleMentionChipKey = file_search_controller.handleMentionChipKey;
 
     pub const markDirty = lifecycle_controller.markDirty;
     pub const markSelectionDirty = lifecycle_controller.markSelectionDirty;
@@ -18869,7 +19062,7 @@ pub const AppState = struct {
         // Join linked-chat fetch workers before any owner they read from goes away.
         self.linked_chats.deinit(self.allocator);
         self.companion_sync.deinit();
-        self.remote_companion_sync.deinit();
+        self.remote_companion_sync.deinit(self.allocator);
         self.companion_schedules.deinit();
         self.live_voice.deinit();
         self.resource_waiters.deinit(self.allocator);
@@ -19094,7 +19287,7 @@ pub const AppState = struct {
                             return;
                         };
                         self.reloadWorkspaceFolders();
-                        self.file_search_controller.deinit(self.allocator);
+                        self.file_search_controller.resetFinder(self.allocator);
                         self.setWorkspaceSettingsNotice("Folder added. Relaunch existing terminal agents to apply.");
                         self.markDirty();
                         break;
@@ -19322,6 +19515,11 @@ pub const AppState = struct {
                 };
                 runtime_log.trace("tiled web chat project={d} thread={s}", .{ project_index, key });
             }
+        }
+        if (added) {
+            self.saveTiledWebThreads() catch |err| {
+                log.warn("failed to persist tiled web threads: {s}", .{@errorName(err)});
+            };
         }
     }
 

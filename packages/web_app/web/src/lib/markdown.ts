@@ -3,6 +3,7 @@ import { Marked } from 'marked'
 import type { Config, DOMPurify as DOMPurifyApi } from 'dompurify'
 
 import { decorateTranscriptFiles } from './citations'
+import { decorateMentionTokens } from './mentions'
 
 const markdown = new Marked({ gfm: true, breaks: true })
 
@@ -60,6 +61,7 @@ export type MarkdownSanitizer = Pick<DOMPurifyApi, 'isSupported' | 'sanitize'>
 
 export type MarkdownOptions = {
   fileCitations?: boolean
+  mentions?: boolean
 }
 
 /// Testable sanitizer seam. Production passes the browser-backed DOMPurify
@@ -72,7 +74,8 @@ export function renderMarkdownWith(
   // DOMPurify reports unsupported legacy DOM implementations instead of
   // sanitizing. Fail closed as inert text if Verde ever runs in one.
   if (!sanitizer.isSupported) return escapeHtml(body)
-  const source = options.fileCitations ? decorateTranscriptFiles(body) : body
+  let source = options.mentions === false ? body : decorateMentionTokens(body)
+  if (options.fileCitations) source = decorateTranscriptFiles(source)
   const unsafe_html = markdown.parse(source, { async: false }) as string
   return String(sanitizer.sanitize(unsafe_html, MARKDOWN_SANITIZE_CONFIG))
 }

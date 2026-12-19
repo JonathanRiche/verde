@@ -2444,12 +2444,20 @@ pub fn storeDraftDuringSend(self: anytype, kind: FollowupKind) void {
         return;
     }
 
-    var next_followup: PendingFollowup = .{
-        .kind = kind,
-        .prompt = self.allocator.dupe(u8, draft) catch {
+    const expanded_prompt = if (comptime @hasDecl(std.meta.Child(@TypeOf(self)), "expandDraftMentionsForTarget"))
+        (self.expandDraftMentionsForTarget(.main, draft) catch self.allocator.dupe(u8, draft) catch {
             self.setSidebarNotice("Failed to store the pending follow-up.");
             return;
-        },
+        })
+    else
+        (self.allocator.dupe(u8, draft) catch {
+            self.setSidebarNotice("Failed to store the pending follow-up.");
+            return;
+        });
+
+    var next_followup: PendingFollowup = .{
+        .kind = kind,
+        .prompt = expanded_prompt,
     };
     copyDraftImagesToFollowup(self.allocator, thread, &next_followup.images) catch {
         next_followup.deinit(self.allocator);
@@ -2469,6 +2477,9 @@ pub fn storeDraftDuringSend(self: anytype, kind: FollowupKind) void {
     send_state.ui_revision +%= 1;
 
     self.clearDraft();
+    if (comptime @hasDecl(std.meta.Child(@TypeOf(self)), "clearDraftMentionsForTarget")) {
+        self.clearDraftMentionsForTarget(.main);
+    }
     thread.clearDraftImage(self.allocator);
     self.resetComposerInputWidget();
     self.setSidebarNotice(switch (kind) {

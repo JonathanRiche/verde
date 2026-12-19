@@ -91,6 +91,7 @@ internal const val COMPOSER_ATTACH = "composer-attach"
 internal const val COMPOSER_NOTICE = "composer-notice"
 internal const val COMPOSER_FOLLOWUP = "composer-followup"
 internal const val COMPOSER_SUGGESTIONS = "composer-suggestions"
+internal const val COMPOSER_MENTION_CHIPS = "composer-mention-chips"
 internal const val COMPOSER_SHELL = "composer-shell"
 internal const val COMPOSER_PICKER = "composer-picker"
 
@@ -283,7 +284,10 @@ internal fun ChatComposer(model: TranscriptModel, state: TranscriptState,
     val sendPending = view?.send_operation?.state == "pending"
     val text = composer.field.text
     val action = composerAction(text)
-    val hasContent = text.isNotBlank() || attachments.isNotEmpty()
+    val hasContent = text.isNotBlank() || attachments.isNotEmpty() || composer.draftMentions.isNotEmpty()
+    val mentionCatalog = LocalMentionCatalog.current
+    val activeHostId = state.browse.hostId
+    val activeHostRuntimeId = state.browse.host?.runtime_id ?: mentionCatalog.runtimeIdFor(activeHostId)
     val ready = view?.provider_ready == true
     val canSubmit = view != null && hasContent && composer.pendingSelection == null && !composer.busy && !sendPending && when {
         action is ComposerAction.Slash -> ready
@@ -350,7 +354,10 @@ internal fun ChatComposer(model: TranscriptModel, state: TranscriptState,
             }
             // Full composer: the resize handle tops the card, so suggestions never strand it mid-card.
             val extras = @Composable {
-                Suggestions(composer, view)
+                Suggestions(composer, view, activeHostId, activeHostRuntimeId, model.workspaceId, model.threadId, mentionCatalog)
+                if (composer.draftMentions.isNotEmpty()) {
+                    MentionChipsRow(composer, sendPending || composer.busy)
+                }
                 if (attachments.isNotEmpty()) Attachments(attachments, sendPending || composer.busy, composer)
             }
             if (dense) extras()
@@ -366,7 +373,7 @@ internal fun ChatComposer(model: TranscriptModel, state: TranscriptState,
                 compact && placeholderText != null -> placeholderText
                 // S49: at the largest text sizes the hint stays short enough to fit.
                 LocalDensity.current.fontScale > 1.3f -> "Ask anything"
-                else -> "Ask anything, or use / for commands and @ to search files."
+                else -> "Ask anything, or use / for commands and @ to mention."
             }
             val attach = view != null && !sendPending && !composer.busy
             val onPhotos = { photos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
@@ -711,31 +718,194 @@ internal fun mentionSuggestions(mentions: List<ChatMention>, max: Int = 8): List
 
 /** S5: `/` and `@` share one vertical list of 48dp rows inside the composer card. */
 @Composable
-private fun Suggestions(composer: ComposerModel, view: ChatComposerView?) {
+private fun Suggestions(
+    composer: ComposerModel,
+    view: ChatComposerView?,
+    activeHostId: String?,
+    activeHostRuntimeId: String?,
+    workspaceId: String,
+    threadId: String,
+    catalog: MentionCatalog,
+) {
     val slash = composer.slash
     val mention = composer.mention
     if (view == null || (slash == null && mention == null)) return
-    val rows: List<Suggestion> = if (slash != null)
-        slashSuggestions(view.catalogs.slash, slash.query).map { name -> Suggestion(name, null) { composer.acceptSlash(name) } }
-    else {
-        val paths = view.mentions.distinctBy { it.path }.take(8)
-        mentionSuggestions(paths).zip(paths).map { (shown, m) -> Suggestion(shown.first, shown.second) { composer.acceptMention(m.path) } }
-    }
-    // R2: `@` also offers the companions (not in a companion's own chat).
-    val companionRows = if (mention == null) emptyList() else companionMentionMatches(LocalCompanionMentions.current, mention.query).map { c ->
-        Suggestion(c.displayName, scopeLabel(c)) { composer.acceptCompanion(c.displayName) }
-    }
-    if (mention != null && rows.isEmpty() && companionRows.isEmpty()) return
-    Column(Modifier.fillMaxWidth().heightIn(max = 200.dp).verticalScroll(rememberScrollState()).testTag(COMPOSER_SUGGESTIONS)) {
-        if (companionRows.isNotEmpty()) {
-            VerdeSection("Companions", inset = 4.dp)
-            for (row in companionRows) SuggestionRow(row, mono = false)
-            if (rows.isEmpty()) return@Column
+    if (slash != null) {
+        val rows = slashSuggestions(view.catalogs.slash, slash.query).map { name -> Suggestion(name, null) { composer.acceptSlash(name) } }
+        Column(Modifier.fillMaxWidth().heightIn(max = 200.dp).verticalScroll(rememberScrollState()).testTag(COMPOSER_SUGGESTIONS)) {
+            VerdeSection("Commands", inset = 4.dp)
+            if (rows.isEmpty()) Text(if (composer.slashLoading) "Loading commands…" else "No matching commands for this provider.",
+                Modifier.padding(horizontal = 4.dp, vertical = 8.dp), color = VerdeColors.Subtle, style = MaterialTheme.typography.bodySmall)
+            for (row in rows) SuggestionRow(row, mono = true)
         }
-        VerdeSection(if (slash != null) "Commands" else "Files", inset = 4.dp)
-        if (rows.isEmpty()) Text(if (composer.slashLoading) "Loading commands…" else "No matching commands for this provider.",
-            Modifier.padding(horizontal = 4.dp, vertical = 8.dp), color = VerdeColors.Subtle, style = MaterialTheme.typography.bodySmall)
-        for (row in rows) SuggestionRow(row, mono = slash != null)
+        return
+    }
+    if (mention == null) return
+    val request = remember(
+        mention.query,
+        activeHostId,
+        activeHostRuntimeId,
+        workspaceId,
+        threadId,
+        catalog,
+        view.mentions,
+    ) {
+        MentionSearchRequest(
+            query = mention.query,
+            active_host_id = activeHostId,
+            active_host_runtime_id = activeHostRuntimeId,
+            active_workspace_id = workspaceId,
+            active_thread_id = threadId,
+            show_host_labels = catalog.showHostLabels,
+            limit = 16,
+            companions = catalog.companions,
+            chats = catalog.chats,
+            files = mentionFileCandidates(view.mentions),
+        )
+    }
+    var ranked by remember { mutableStateOf<List<MentionRankedItem>>(emptyList()) }
+    LaunchedEffect(request, composer.mentionEngine) {
+        ranked = composer.mentionEngine.search(request)
+    }
+    if (ranked.isEmpty()) return
+    Column(Modifier.fillMaxWidth().heightIn(max = 220.dp).verticalScroll(rememberScrollState()).testTag(COMPOSER_SUGGESTIONS)) {
+        var lastKind: MentionKind? = null
+        for (item in ranked) {
+            if (item.kind != lastKind) {
+                lastKind = item.kind
+                VerdeSection(
+                    when (item.kind) {
+                        MentionKind.companion -> "Companions"
+                        MentionKind.chat -> "Chats"
+                        MentionKind.file -> "Files"
+                    },
+                    inset = 4.dp,
+                )
+            }
+            MentionSuggestionRow(item) { composer.acceptRankedMention(item) }
+        }
+    }
+}
+
+@Composable
+private fun MentionTypeIcon(kind: MentionKind, modifier: Modifier = Modifier) {
+    val (drawable, tint) = when (kind) {
+        MentionKind.companion -> R.drawable.ic_tool_people to VerdeColors.Accent
+        MentionKind.chat -> R.drawable.ic_conversations to VerdeColors.Muted
+        MentionKind.file -> R.drawable.ic_tool_file to VerdeColors.Muted
+    }
+    Icon(painterResource(drawable), contentDescription = null, tint = tint, modifier = modifier)
+}
+
+@Composable
+private fun MentionSuggestionRow(item: MentionRankedItem, onClick: () -> Unit) {
+    val detail = item.subtitle.takeIf { it.isNotBlank() }
+    val kindLabel = when (item.kind) {
+        MentionKind.companion -> "Companion"
+        MentionKind.chat -> "Chat"
+        MentionKind.file -> "File"
+    }
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(7.dp))
+            .clickable(role = Role.Button, onClick = onClick)
+            .nameOnly(listOfNotNull(kindLabel, item.title, detail).joinToString(", "))
+            .padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        MentionTypeIcon(item.kind, Modifier.size(16.dp))
+        Text(
+            item.title,
+            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = VerdeSans),
+            color = VerdeColors.Text,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        detail?.let {
+            Text(
+                it,
+                Modifier.weight(1f, fill = false),
+                style = MaterialTheme.typography.bodySmall,
+                color = VerdeColors.Subtle,
+                maxLines = 1,
+                overflow = TextOverflow.MiddleEllipsis,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MentionChipsRow(composer: ComposerModel, locked: Boolean) {
+    val chips = composer.draftMentions
+    if (chips.isEmpty()) return
+    val scroll = rememberScrollState()
+    Row(
+        Modifier.fillMaxWidth()
+            .horizontalEdgeFade(scroll, VerdeColors.Panel)
+            .horizontalScroll(scroll)
+            .padding(vertical = 2.dp)
+            .testTag(COMPOSER_MENTION_CHIPS),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        for (chip in chips) key(chip.ref) {
+            val subtitle = composer.draftMentionSubtitles[chip.ref] ?: chip.ref.host
+            val kind = if (chip.ref.kind == MentionRefKind.companion) MentionKind.companion else MentionKind.chat
+            val idPart = chip.ref.companion_id ?: chip.ref.thread_id
+            InputChip(
+                selected = false,
+                enabled = !locked,
+                onClick = { if (!locked) composer.removeDraftMention(chip) },
+                modifier = Modifier
+                    .testTag("composer-mention-chip-${chip.ref.kind.name}-$idPart")
+                    .nameOnly(listOfNotNull("Remove @${chip.ref.title}", subtitle).joinToString(", ")),
+                shape = RoundedCornerShape(10.dp),
+                colors = InputChipDefaults.inputChipColors(
+                    containerColor = VerdeColors.PanelAlt,
+                    labelColor = VerdeColors.Text,
+                    leadingIconColor = if (kind == MentionKind.companion) VerdeColors.Accent else VerdeColors.Muted,
+                    trailingIconColor = VerdeColors.Muted,
+                ),
+                border = InputChipDefaults.inputChipBorder(
+                    enabled = !locked,
+                    selected = false,
+                    borderColor = VerdeColors.Border,
+                ),
+                leadingIcon = { MentionTypeIcon(kind, Modifier.size(14.dp)) },
+                label = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            chip.ref.title,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = VerdeColors.Text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (!subtitle.isNullOrBlank()) {
+                            Text(
+                                subtitle,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = VerdeColors.Subtle,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                },
+                trailingIcon = {
+                    Icon(
+                        Icons.Filled.Close,
+                        contentDescription = null,
+                        tint = VerdeColors.Muted,
+                        modifier = Modifier.size(14.dp),
+                    )
+                },
+            )
+        }
     }
 }
 

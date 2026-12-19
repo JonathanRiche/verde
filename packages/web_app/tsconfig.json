@@ -1,5 +1,6 @@
 {
   "include": ["web/**/*.ts", "web/**/*.tsx"],
+  "exclude": ["web/**/*.test.ts", "web/**/*.test.tsx"],
   "compilerOptions": {
     "target": "ES2023",
     "jsx": "preserve",

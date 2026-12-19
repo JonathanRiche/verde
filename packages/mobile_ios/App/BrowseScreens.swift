@@ -142,6 +142,12 @@ func route(_ pane: Pane) -> BrowseRoute? {
 private struct OpenRouteKey: EnvironmentKey {
     static let defaultValue: (BrowseRoute) -> Void = { _ in }
 }
+private struct OpenHostRouteKey: EnvironmentKey {
+    static let defaultValue: ((HostRoute) -> Void)? = nil
+}
+private struct OpenCompanionDirectKey: EnvironmentKey {
+    static let defaultValue: ((_ hostID: String, _ companionID: String) -> Void)? = nil
+}
 private struct RouteHostKey: EnvironmentKey {
     static let defaultValue: String? = nil
 }
@@ -154,6 +160,16 @@ extension EnvironmentValues {
     var openRoute: (BrowseRoute) -> Void {
         get { self[OpenRouteKey.self] }
         set { self[OpenRouteKey.self] = newValue }
+    }
+    /// Opens a route on any paired host (cross-host chat mentions and navigation).
+    var openHostRoute: ((HostRoute) -> Void)? {
+        get { self[OpenHostRouteKey.self] }
+        set { self[OpenHostRouteKey.self] = newValue }
+    }
+    /// Opens a specific companion on its authoritative paired host (cross-host companion mentions).
+    var openCompanionDirect: ((_ hostID: String, _ companionID: String) -> Void)? {
+        get { self[OpenCompanionDirectKey.self] }
+        set { self[OpenCompanionDirectKey.self] = newValue }
     }
     /// Replaces the current screen in the browse stack (an ended terminal's Relaunch, I14-3), so
     /// Back skips the screen it replaced.
@@ -635,8 +651,8 @@ struct ContentStack<Root: View>: View {
         .minimalBackTitle()
         .navigationBarBackButtonHidden(firstBesideList)
         .environment(\.routeHost, item.host)
-        // Companions (mentions, "started by") belong to the main host; another host's chat must not
-        // read that host's roster as its own.
+        // Host-local companion attribution ("started by", legacy ask) belongs to the active host;
+        // cross-host `@`-mentions read all paired hosts directly via `ComposerMentions` & `companionEntry`.
         .environment(\.companionLauncher, item.host == browse.hosts.active ? launcher : nil)
         .environment(\.openRoute, { next in path.append(HostRoute(host: item.host, route: next)) })
         .environment(\.replaceRoute, { next in

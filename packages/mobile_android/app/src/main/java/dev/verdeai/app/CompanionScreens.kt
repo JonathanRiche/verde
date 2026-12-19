@@ -150,6 +150,7 @@ internal fun CompanionSheet(
     onOpenChat: (workspaceId: String, threadId: String) -> Unit,
     onActivity: () -> Unit,
     onCitation: (workspaceId: String, citation: FileCitation) -> Unit,
+    onMention: (MentionRef) -> Unit = {},
     settingsRequested: Boolean = false,
     /** The companion chat's model, shared with the bubble's voice session (null before setup). */
     transcript: TranscriptModel? = null,
@@ -256,6 +257,7 @@ internal fun CompanionSheet(
                         CompanionConversation(transcript, active, knownThreads, voice, onBrain = { brainOnly = true },
                             onSelection = { companion.persistBrain(active, it) },
                             onCitation = { onCitation(active.workspace_id, it) },
+                            onMention = onMention,
                             onOpenThread = { childId -> onOpenChat(knownThreads.find { it.thread_id == childId }?.workspace_id ?: active.workspace_id, childId) },
                             onRetry = { browse.refresh(); companion.refresh(); transcript.retry() })
                     }
@@ -549,6 +551,7 @@ private fun StripItem(row: StripRow) {
 @Composable
 internal fun CompanionConversation(model: TranscriptModel, active: CompanionEntry, threads: List<ThreadSummary>,
     voice: CompanionVoice?, onBrain: () -> Unit, onCitation: (FileCitation) -> Unit, onOpenThread: (String) -> Unit,
+    onMention: (MentionRef) -> Unit = {},
     /** R2: crew pills, Remembered chips and needs-you cards among the rows (the full companion screen). */
     inline: (List<TranscriptItem>) -> List<TranscriptItem> = { it },
     /** R3: the composer's model/effort/speed changed; the companion's brain follows. */
@@ -566,7 +569,7 @@ internal fun CompanionConversation(model: TranscriptModel, active: CompanionEntr
     // R8: while a turn runs, its tool rows fold into one compact live status (expandable).
     val live = remember(merged) { liveTurnSplit(merged) }
     val now = rememberNow(state.turn?.started_at_ms != null)
-    val context = TranscriptContext(model, now, onCitation, state.turn?.started_at_ms, threads, onOpenThread)
+    val context = TranscriptContext(model, now, onCitation, state.turn?.started_at_ms, threads, onOpenThread, onMention = onMention)
     val jump = remember { TranscriptJump() }
     val items = live.items.map { item ->
         if (item !is TranscriptItem.Working) item

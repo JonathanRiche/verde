@@ -554,6 +554,7 @@ internal fun CompanionScreen(
     onBack: () -> Unit,
     onOpenChat: (workspaceId: String, threadId: String) -> Unit,
     onCitation: (workspaceId: String, citation: FileCitation) -> Unit,
+    onMention: (MentionRef) -> Unit = {},
     onEdit: () -> Unit,
     onNewCompanion: (() -> Unit)? = null,
     onRoutines: () -> Unit,
@@ -784,12 +785,10 @@ internal fun CompanionScreen(
                         LivePanel(live, entry.name.ifBlank { "your companion" }, onCollapse = { onLiveExpanded(false) })
                     } else if (transcript != null) {
                         val known = remember(workspaces) { workspaces.flatMap { it.threads } }
-                        // Inside a companion's own chat `@` offers files, not companions.
-                        CompositionLocalProvider(LocalCompanionMentions provides emptyList(), LocalCompanionAsk provides null) {
-                            CompanionConversation(transcript, entry, known, voice, onBrain = onEdit, onCitation = { onCitation(entry.workspace_id, it) },
-                                onOpenThread = { childId -> onOpenChat(known.find { it.thread_id == childId }?.workspace_id ?: entry.workspace_id, childId) }, inline = inline,
-                                onSelection = { companion.persistBrain(entry, it) }, onRetry = onRetry, onHosts = onHosts)
-                        }
+                        CompanionConversation(transcript, entry, known, voice, onBrain = onEdit, onCitation = { onCitation(entry.workspace_id, it) },
+                            onOpenThread = { childId -> onOpenChat(known.find { it.thread_id == childId }?.workspace_id ?: entry.workspace_id, childId) },
+                            onMention = onMention, inline = inline,
+                            onSelection = { companion.persistBrain(entry, it) }, onRetry = onRetry, onHosts = onHosts)
                     } else Column(Modifier.fillMaxSize().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically)) {
                         if (!online || state.view?.can_edit != true) {

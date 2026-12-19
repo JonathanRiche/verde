@@ -6,6 +6,8 @@ pub const diff = @import("render_diff.zig");
 pub const selection_prompt = @import("verde_remote").selection_prompt;
 /// Comment drafts on diff lines (`diff_comment` utility), shared with desktop.
 pub const diff_comment = @import("verde_remote").diff_comment;
+/// Shared `@`-mention search, ranking, and token format/parser.
+pub const mentions = @import("verde_remote").mentions;
 const syntax = @import("zig_dif").syntax;
 const A = std.mem.Allocator;
 const V = std.json.Value;
@@ -85,6 +87,40 @@ fn queryInnerBytes(a: A, request: V) Error!JsonResult {
         };
         const result = try diff_comment.query(a, parsed);
         return .{ .data_json = try encode(a, .{ .text = result.text, .target_thread_id = result.target_thread_id }) };
+    }
+    if (eq(utility, "mention_search")) {
+        const parsed = std.json.parseFromValueLeaky(mentions.SearchRequest, a, request, .{ .ignore_unknown_fields = true }) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidInput,
+        };
+        const result = try mentions.searchAndRank(a, parsed);
+        return .{ .data_json = try encode(a, result) };
+    }
+    if (eq(utility, "mention_expand")) {
+        const parsed = std.json.parseFromValueLeaky(mentions.ExpandRequest, a, request, .{ .ignore_unknown_fields = true }) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidInput,
+        };
+        const expanded = try mentions.expandDraftMentions(a, parsed.draft, parsed.chips);
+        return .{ .data_json = try encode(a, mentions.ExpandResponse{ .text = expanded }) };
+    }
+    if (eq(utility, "mention_parse")) {
+        const parsed = std.json.parseFromValueLeaky(mentions.ParseRequest, a, request, .{ .ignore_unknown_fields = true }) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidInput,
+        };
+        if (!std.unicode.utf8ValidateSlice(parsed.text)) return error.InvalidInput;
+        const found = try mentions.parseMentions(a, parsed.text);
+        return .{ .data_json = try encode(a, mentions.ParseResponse{ .mentions = found }) };
+    }
+    if (eq(utility, "mention_format")) {
+        const parsed = std.json.parseFromValueLeaky(mentions.FormatRequest, a, request, .{ .ignore_unknown_fields = true }) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidInput,
+        };
+        const token = try mentions.formatToken(a, parsed.ref);
+        const placeholder = try mentions.formatPlaceholder(a, parsed.ref.title);
+        return .{ .data_json = try encode(a, mentions.FormatResponse{ .token = token, .placeholder = placeholder }) };
     }
     if (!eq(utility, "markdown") and !eq(utility, "highlight") and !eq(utility, "diff") and !eq(utility, "diff_index"))
         return .{ .failure = .{ .code = "unsupported", .message = "Unknown rendering utility." } };

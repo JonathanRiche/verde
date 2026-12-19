@@ -47,10 +47,18 @@ private fun replaceToken(draft: String, token: ComposerToken, text: String): Tex
 
 /** Web `acceptFileMention`: only repository-relative daemon paths are inserted. */
 internal fun acceptFileMention(value: TextFieldValue, path: String): TextFieldValue? {
-    val token = fileMentionAtCaret(value.text, value.selection.start) ?: return null
+    val token = detectMentionTrigger(value.text, value.selection.start) ?: return null
     if (path.isEmpty() || path.any { it == '\r' || it == '\n' || it == '\u0000' || it == '\\' } || path.startsWith("/") ||
         Regex("^[a-zA-Z]:").containsMatchIn(path) || path.split('/').any { it == ".." || it.isEmpty() }) return null
     return replaceToken(value.text, token, "@$path")
+}
+
+/** Inserts a ranked mention's readable placeholder (`@Moss`, `@Fix pins`) at the active `@` token. */
+internal fun acceptMentionPlaceholder(value: TextFieldValue, placeholder: String): TextFieldValue? {
+    val token = detectMentionTrigger(value.text, value.selection.start) ?: return null
+    val clean = placeholder.trim()
+    if (clean.isEmpty()) return null
+    return replaceToken(value.text, token, clean)
 }
 
 /** R2: `@Juniper` for a companion (names may hold spaces; the mention keeps them as typed). */
@@ -176,6 +184,7 @@ internal class ComposerModel(
     private val scope: CoroutineScope,
     private val draftDelayMs: Long = DRAFT_DELAY_MS,
     private val searchDelayMs: Long = SEARCH_DELAY_MS,
+    internal var mentionEngine: MentionEngine = CoreMentionEngine(chat::renderUtility),
 ) {
     var focusRequest by mutableStateOf(0)
         private set
@@ -205,6 +214,12 @@ internal class ComposerModel(
         private set
     var slash by mutableStateOf<ComposerToken?>(null)
         private set
+    /** Companion and agent-chat mentions attached to this draft; expanded via `client_core` on submit. */
+    var draftMentions by mutableStateOf<List<MentionDraftChip>>(emptyList())
+        private set
+    /** Display subtitle/host for each attached mention chip (pure UI metadata). */
+    var draftMentionSubtitles by mutableStateOf<Map<MentionRef, String>>(emptyMap())
+        private set
 
     /** Local edits not yet handed to the core; the core's draft never overwrites them. */
     private var editing = false
@@ -231,8 +246,10 @@ internal class ComposerModel(
         imagePreviews = imagePreviews.filterKeys { it in ids }
         if (draft == null || editing || dispatching > 0) return
         if (!adopted || draft.text != field.text) {
+            val cleared = adopted && draft.text.isEmpty() && field.text.isNotEmpty()
             adopted = true
             field = TextFieldValue(draft.text, TextRange(draft.text.length))
+            if (cleared) clearDraftMentions()
             updateTokens(field)
         }
     }
@@ -304,7 +321,7 @@ internal class ComposerModel(
     private fun updateTokens(value: TextFieldValue) {
         val caret = value.selection.start
         slash = slashTokenAtCaret(value.text, caret)
-        val token = fileMentionAtCaret(value.text, caret)
+        val token = detectMentionTrigger(value.text, caret)
         mention = token
         if (token != null && token.query != searched) {
             searchJob?.cancel()
@@ -332,6 +349,41 @@ internal class ComposerModel(
 
     fun acceptMention(path: String) {
         acceptFileMention(field, path)?.let { edit(it) }
+    }
+
+    fun addDraftMention(chip: MentionDraftChip, subtitle: String? = null) {
+        if (draftMentions.none { it.ref == chip.ref }) {
+            draftMentions = draftMentions + chip
+        }
+        if (!subtitle.isNullOrBlank()) {
+            draftMentionSubtitles = draftMentionSubtitles + (chip.ref to subtitle)
+        }
+    }
+
+    fun removeDraftMention(chip: MentionDraftChip) {
+        draftMentions = draftMentions.filterNot { it.ref == chip.ref }
+        draftMentionSubtitles = draftMentionSubtitles - chip.ref
+    }
+
+    fun clearDraftMentions() {
+        draftMentions = emptyList()
+        draftMentionSubtitles = emptyMap()
+    }
+
+    /**
+     * Accepts a ranked `@`-mention item:
+     * - Companions and agent chats insert their readable placeholder and attach a [MentionDraftChip]
+     *   (never diverting to `companionAsk`).
+     * - Files keep repository-relative `@path ` insertion.
+     */
+    fun acceptRankedMention(item: MentionRankedItem) {
+        if (item.kind == MentionKind.file) {
+            item.path?.let(::acceptMention)
+            return
+        }
+        val ref = item.toMentionRef() ?: return
+        acceptMentionPlaceholder(field, item.placeholder)?.let { edit(it) }
+        addDraftMention(MentionDraftChip(placeholder = item.placeholder, ref = ref), subtitle = item.subtitle)
     }
 
     /** R2 @mention: set by the shell; sends the text to the named companion instead of this chat. */
@@ -457,20 +509,51 @@ internal class ComposerModel(
     private fun submitDraft(voice: Boolean) = action {
         saveJob?.cancel()
         sentPreviews.putAll(imagePreviews)
-        if (!flush()) return@action
+        val chips = draftMentions
+        val rawText = field.text
+        var expandedText: String? = null
+        if (chips.isNotEmpty()) {
+            val expanded = mentionEngine.expand(MentionExpandRequest(draft = rawText, chips = chips))
+            expandedText = expanded
+            val op = lock.withLock {
+                editing = false
+                setDraft(expanded, references())
+            }
+            if (op == null || op.state == "failed") {
+                editing = true
+                fail(op)
+                return@action
+            }
+        } else {
+            if (!flush()) return@action
+        }
         val composer = chat.latestComposer() ?: return@action
         val text = composer.draft.text
         if (text.isBlank() && composer.draft.attachments.isEmpty()) return@action
-        when (val parsed = composerAction(text)) {
-            ComposerAction.Shell -> fail(send(composer.draft.revision, voice = false))
-            is ComposerAction.Slash -> runSlash(parsed, text)
+        val sendOp: Operation? = when (val parsed = composerAction(text)) {
+            ComposerAction.Shell -> send(composer.draft.revision, voice = false)
+            is ComposerAction.Slash -> {
+                runSlash(parsed, text)
+                return@action
+            }
             is ComposerAction.Literal -> {
                 val op = setDraft(parsed.text, references())
                 if (op?.state == "failed") return@action fail(op)
                 adopt(chat.latestComposer()?.draft)
-                chat.latestComposer()?.let { fail(sendOrFollow(it, voice)) }
+                chat.latestComposer()?.let { sendOrFollow(it, voice) }
             }
-            ComposerAction.Prompt -> fail(sendOrFollow(composer, voice))
+            ComposerAction.Prompt -> sendOrFollow(composer, voice)
+        }
+        if (sendOp == null || sendOp.state == "failed") {
+            if (chips.isNotEmpty() && expandedText != null && expandedText != rawText) {
+                lock.withLock { setDraft(rawText, references()) }
+            }
+            fail(sendOp)
+            return@action
+        }
+        if (chips.isNotEmpty()) {
+            clearDraftMentions()
+            adopt(chat.latestComposer()?.draft)
         }
     }
 
@@ -512,7 +595,11 @@ internal class ComposerModel(
         lock.withLock {
             if (field.text != text || editing) return
             val op = setDraft("", references())
-            if (op?.state != "failed") { field = TextFieldValue(""); updateTokens(field) }
+            if (op?.state != "failed") {
+                field = TextFieldValue("")
+                clearDraftMentions()
+                updateTokens(field)
+            }
         }
     }
 

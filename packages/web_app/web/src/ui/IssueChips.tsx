@@ -8,6 +8,7 @@ import {
 import { store } from '../lib/store'
 import type { LivePane } from '../lib/types'
 import { Icon, Spinner } from './Icons'
+import { MentionAwareText } from './MentionChips'
 
 const focusRing = 'outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)]'
 
@@ -97,17 +98,17 @@ export function IssueComposerChips(props: { pane: LivePane }) {
 // Expanded cards stay expanded across row remounts.
 const cardOpen = new Map<string, boolean>()
 
-/// A user message body: the user's own text as usual, each issue context
-/// block as a collapsed "Issue #123 · Title · open" card.
+/// A user message body: the user's own text (with clickable mentions) as usual,
+/// each issue context block as a collapsed "Issue #123 · Title · open" card.
 export function IssueAwareText(props: { body: string; class: string }) {
   const segments = createMemo(() => hasIssueBlock(props.body) ? issueSegments(props.body) : null)
   return (
-    <Show when={segments()} fallback={<div class={props.class}>{props.body}</div>}>
+    <Show when={segments()} fallback={<MentionAwareText text={props.body} class={props.class} />}>
       {(list) => (
         <div class="flex flex-col gap-2">
           <For each={list()}>
             {(segment) => segment.kind === 'text'
-              ? <div class={props.class}>{segment.text}</div>
+              ? <MentionAwareText text={segment.text} class={props.class} />
               : <IssueCard block={segment.block} />}
           </For>
         </div>

@@ -21,6 +21,8 @@ const text_edit = @import("text_edit.zig");
 const companion_art = @import("companion_art.zig");
 const companion_art_data = @import("companion_art_data.zig");
 const rules_panel = @import("companion_rules_panel.zig");
+const file_icons = @import("file_icons.zig");
+const mentions = @import("verde_remote").mentions;
 const builtin = @import("builtin");
 const profiler = @import("../runtime/profiler.zig");
 const platform_runtime = @import("platform_runtime");
@@ -152,6 +154,78 @@ pub const SCHEDULE_SUGGESTION = "Every weekday at 9:00, check CI for every works
 /// Codicon "watch" (a clock face) for the header's scheduled-tasks button.
 const NF_COD_WATCH = "\u{EB7B}";
 const NF_COD_CLOSE = "\u{EA76}";
+const NF_COD_COMMENT = "\u{EA6B}";
+const NF_COD_SPARKLE = "\u{EC10}";
+
+const MAX_COMPANION_MENTION_ROWS: usize = 6;
+const MAX_CONVERSATION_MENTION_HITS: usize = 64;
+const MAX_ITEM_MENTIONS: usize = 16;
+
+const CompanionMentionPopupHits = struct {
+    panel_rect: palette.Rect = .{},
+    row_count: usize = 0,
+    row_rects: [MAX_COMPANION_MENTION_ROWS]palette.Rect = @as([MAX_COMPANION_MENTION_ROWS]palette.Rect, @splat(.{})),
+    row_indices: [MAX_COMPANION_MENTION_ROWS]usize = @as([MAX_COMPANION_MENTION_ROWS]usize, @splat(0)),
+};
+
+var companion_mention_hits: CompanionMentionPopupHits = .{};
+
+const ConversationMentionHit = struct {
+    rect: palette.Rect = .{},
+    href_buf: [256]u8 = undefined,
+    href_len: usize = 0,
+
+    fn href(self: *const ConversationMentionHit) []const u8 {
+        return self.href_buf[0..self.href_len];
+    }
+};
+
+var conversation_mention_hits: [MAX_CONVERSATION_MENTION_HITS]ConversationMentionHit = @as([MAX_CONVERSATION_MENTION_HITS]ConversationMentionHit, @splat(.{}));
+var conversation_mention_hit_count: usize = 0;
+
+fn recordConversationMentionHit(rect: palette.Rect, href_slice: []const u8) void {
+    if (conversation_mention_hit_count >= MAX_CONVERSATION_MENTION_HITS) return;
+    if (href_slice.len == 0 or href_slice.len > 256) return;
+    var hit: ConversationMentionHit = .{ .rect = rect, .href_len = href_slice.len };
+    @memcpy(hit.href_buf[0..href_slice.len], href_slice);
+    conversation_mention_hits[conversation_mention_hit_count] = hit;
+    conversation_mention_hit_count += 1;
+}
+
+fn conversationMentionHitAt(x: f32, y: f32) ?*const ConversationMentionHit {
+    var i = conversation_mention_hit_count;
+    while (i > 0) {
+        i -= 1;
+        const hit = &conversation_mention_hits[i];
+        if (pointInRect(hit.rect, x, y)) return hit;
+    }
+    return null;
+}
+
+fn companionMentionPopupWantsPointerAt(state: *const runtime.AppState, x: f32, y: f32) bool {
+    if (!state.hasActiveCompanionMentionSearch() or !state.companion_composer.focused) return false;
+    if (companion_mention_hits.row_count == 0) return false;
+    if (!pointInRect(companion_mention_hits.panel_rect, x, y)) return false;
+    for (companion_mention_hits.row_rects[0..companion_mention_hits.row_count]) |row| {
+        if (pointInRect(row, x, y)) return true;
+    }
+    return false;
+}
+
+fn handleCompanionMentionPopupClick(state: *runtime.AppState, x: f32, y: f32, down: bool) bool {
+    if (!state.hasActiveCompanionMentionSearch() or !state.companion_composer.focused) return false;
+    if (companion_mention_hits.row_count == 0) return false;
+    if (!pointInRect(companion_mention_hits.panel_rect, x, y)) return false;
+    if (!down) return true;
+    for (companion_mention_hits.row_rects[0..companion_mention_hits.row_count], 0..) |row, i| {
+        if (pointInRect(row, x, y)) {
+            _ = state.selectFileSearchResult(companion_mention_hits.row_indices[i]);
+            refreshAfterAction(state);
+            return true;
+        }
+    }
+    return true;
+}
 
 pub const Geometry = struct {
     window: palette.Rect,
@@ -248,6 +322,10 @@ fn refreshAfterAction(state: *runtime.AppState) void {
 pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, down: bool, clicks: u8) bool {
     if (!state.isCompanionEnabled()) return false;
     if (needs_view.tabActive() and state.companion_controller.menu == .none and needs_view.handleMouseButton(state, x, y, button, down, clicks)) return true;
+    if (state.companion_controller.visibility == .sidecar_open and state.companion_controller.menu == .none and button == 1) {
+        if (handleCompanionMentionPopupClick(state, x, y, down)) return true;
+        if (state.handleMentionChipMouseButton(.companion, x, y, down)) return true;
+    }
     const result = state.companion_controller.handlePointerButton(x, y, button, down);
     if (button == 1 and !down) {
         if (state.companion_controller.endDockPress()) |was_click| {
@@ -439,6 +517,16 @@ fn handleConversationPress(state: *runtime.AppState, x: f32, y: f32, button: u8,
     const point = textPointAt(state, geometry, x, y) orelse return false;
     switch (button) {
         1 => {
+            if (clicks <= 1 and companion.view == .conversation) {
+                if (conversationMentionHitAt(x, y)) |mention_hit| {
+                    var href_copy: [256]u8 = undefined;
+                    const len = mention_hit.href_len;
+                    @memcpy(href_copy[0..len], mention_hit.href_buf[0..len]);
+                    companion.clearTextSelection();
+                    _ = state.openMentionLink(href_copy[0..len]);
+                    return true;
+                }
+            }
             if (clicks >= 3) {
                 selectItemAt(state, geometry.conversation, point.item);
             } else if (clicks == 2) {
@@ -621,11 +709,20 @@ pub fn systemCursorAt(state: *runtime.AppState, x: f32, y: f32) ?palette.platfor
     if (companion.dock_press) |press| if (press.dragged) return .grabbing;
     if (companion.text_dragging or name_dragging) return .text;
     if (needs_view.tabActive() and companion.menu == .none) if (needs_view.systemCursorAt(x, y)) |cursor| return cursor;
+    if (companion.visibility == .sidecar_open and companion.menu == .none) {
+        if (companionMentionPopupWantsPointerAt(state, x, y)) return .pointer;
+        if (state.mentionChipWantsPointerAt(.companion, x, y)) return .pointer;
+    }
     const action = companion.hitAt(x, y) orelse return null;
     return switch (action) {
         .menu_dismiss, .live_pill, .sheet_backdrop, .sheet_body => .default,
         .sheet_name_field, .memory_text, .rule_field => .text,
-        .body => if (companion.menu == .none and (overConversationText(state, x, y) or overScheduleText(state, x, y))) .text else .default,
+        .body => if (companion.menu == .none and companion.view == .conversation and conversationMentionHitAt(x, y) != null)
+            .pointer
+        else if (companion.menu == .none and (overConversationText(state, x, y) or overScheduleText(state, x, y)))
+            .text
+        else
+            .default,
         .panel => composerCursorAt(state, x, y),
         else => .pointer,
     };
@@ -673,6 +770,8 @@ pub fn hitAt(state: *const runtime.AppState, x: f32, y: f32) ?controller.HitActi
 /// the panel in and fades the dock out; closing reverses it. Reduced motion
 /// ("Companion" under Settings → Reduce motion) snaps instead.
 pub fn render(state: *runtime.AppState, width: f32, height: f32) void {
+    companion_mention_hits = .{};
+    conversation_mention_hit_count = 0;
     if (!state.isCompanionEnabled()) return;
     rules_panel.beginFrame();
     const companion = &state.companion_controller;
@@ -2354,6 +2453,211 @@ fn renderFooter(state: *runtime.AppState, geometry: Geometry) void {
         const s = companionScale();
         const label = if (state.companion_controller.orders_mode) "STANDING ORDERS · Enter to save, Esc to cancel" else "RENAME · Enter to save, Esc to cancel";
         queueBoldText(state, .{ .x = composer.x + 4.0 * s, .y = footer.y - 18.0 * s, .w = composer.w, .h = 15.0 * s }, label, color(chrome.identity_fg), META_FONT * s, geometry.panel);
+        state.beginMentionChipHits(.companion);
+        companion_mention_hits = .{};
+    } else {
+        state.updateCompanionMentionSearch();
+        const chips_h = renderCompanionMentionChips(state, geometry, footer);
+        renderCompanionMentionPopup(state, geometry, footer, chips_h);
+    }
+}
+
+fn renderCompanionMentionChips(state: *runtime.AppState, geometry: Geometry, footer: palette.Rect) f32 {
+    state.beginMentionChipHits(.companion);
+    const count = state.draftMentionCountForTarget(.companion);
+    if (count == 0) return 0.0;
+    const s = companionScale();
+    const chrome = theme.companionChrome();
+    const chip_h = 26.0 * s;
+    const font = 11.5 * s;
+    const pad_x = 8.0 * s;
+    const icon_sz = 14.0 * s;
+    const icon_gap = 5.0 * s;
+    const close_sz = 16.0 * s;
+    const gap = 6.0 * s;
+    const y = footer.y - chip_h - 6.0 * s;
+    var x = footer.x + CONTENT_INSET * s;
+    const max_x = footer.x + footer.w - CONTENT_INSET * s;
+    const mx = state.transcript_controller.palette_mouse_x;
+    const my = state.transcript_controller.palette_mouse_y;
+    const stroke = @max(@round(1.0 * s), 1.0);
+
+    const prev_z = state.palette_overlay_batch.setZIndex(state.palette_overlay_batch.current_z_index + 4);
+    defer state.palette_overlay_batch.restoreZIndex(prev_z);
+
+    var index: usize = 0;
+    while (index < count) : (index += 1) {
+        const chip = state.draftMentionAtForTarget(.companion, index) orelse break;
+        const label = if (chip.subtitle.len > 0)
+            framePrint(state, "{s} · {s}", .{ chip.title, chip.subtitle })
+        else
+            chip.title;
+        const natural = text_measure.textWidth(.ui_bold, font, label) + pad_x * 2.0 + icon_sz + icon_gap + close_sz + 4.0 * s;
+        const w = @min(natural, @min(220.0 * s, max_x - x));
+        if (w < 68.0 * s) break;
+        const rect = palette.Rect{ .x = @round(x), .y = @round(y), .w = @round(w), .h = @round(chip_h) };
+        const hovered = pointInRect(rect, mx, my);
+        const fill = if (hovered) theme.raise(surface(), 0.06) else surface();
+        queuePanel(state, rect, color(fill), color(if (hovered) chrome.text_muted else chrome.border), rect.h * 0.5, stroke);
+
+        const icon_rect: palette.Rect = .{ .x = rect.x + pad_x, .y = rect.y + (rect.h - icon_sz) * 0.5, .w = icon_sz, .h = icon_sz };
+        if (chip.kind == .companion) {
+            if (state.companion_roster.indexForMention(chip.host, chip.companion_id, chip.thread_id)) |r_idx| {
+                drawChipAvatar(state, state.companion_roster.entries[r_idx].appearance(), icon_rect, rect);
+            } else {
+                queueIcon(state, icon_rect, NF_COD_SPARKLE, color(chrome.accent), rect);
+            }
+        } else {
+            queueIcon(state, icon_rect, NF_COD_COMMENT, color(chrome.accent), rect);
+        }
+
+        const close_rect: palette.Rect = .{
+            .x = @round(rect.x + rect.w - close_sz - 4.0 * s),
+            .y = @round(rect.y + (rect.h - close_sz) * 0.5),
+            .w = @round(close_sz),
+            .h = @round(close_sz),
+        };
+        const text_x = icon_rect.x + icon_sz + icon_gap;
+        const text_w = @max(close_rect.x - text_x - 4.0 * s, 0.0);
+        queueBoldText(state, .{ .x = text_x, .y = rect.y + (rect.h - font * 1.3) * 0.5, .w = text_w, .h = font * 1.3 }, truncatedText(state, .ui_bold, font, text_w, label), color(chrome.text), font, rect);
+
+        const close_hovered = pointInRect(close_rect, mx, my);
+        if (close_hovered) queueRoundedRect(state, close_rect, color(theme.withAlpha(theme.COLOR_WHITE, 28)), close_sz * 0.5);
+        queueCenteredText(state, close_rect, "\u{00D7}", color(if (close_hovered) chrome.text else chrome.text_muted), font, .ui, close_rect);
+
+        const hit_pad = 3.0 * s;
+        state.recordMentionChipHit(.companion, .{
+            .id = chip.id,
+            .rect = rect,
+            .remove = .{ .x = close_rect.x - hit_pad, .y = close_rect.y - hit_pad, .w = close_rect.w + hit_pad * 2.0, .h = close_rect.h + hit_pad * 2.0 },
+        });
+        if (state.file_search_controller.companion_chip_focus) |focused| {
+            if (focused == chip.id and state.file_search_controller.companion_chip_focus_visible) {
+                const ring_w = @max(1.0, @round(2.0 * s));
+                const ring_gap = @max(@round(2.0 * s), ring_w);
+                const ring: palette.Rect = .{ .x = rect.x - ring_gap, .y = rect.y - ring_gap, .w = rect.w + ring_gap * 2.0, .h = rect.h + ring_gap * 2.0 };
+                queuePanel(state, ring, color(.{ 0.0, 0.0, 0.0, 0.0 }), color(chrome.accent), ring.h * 0.5, ring_w);
+            }
+        }
+        x += w + gap;
+    }
+    _ = geometry;
+    return chip_h + 6.0 * s;
+}
+
+fn renderCompanionMentionPopup(state: *runtime.AppState, geometry: Geometry, footer: palette.Rect, chips_h: f32) void {
+    companion_mention_hits = .{};
+    if (state.companion_controller.menu != .none) return;
+    if (!state.companion_composer.focused or !state.hasActiveCompanionMentionSearch()) return;
+
+    const s = companionScale();
+    const chrome = theme.companionChrome();
+    const items = state.mentionSearchItems();
+    const total = items.len;
+    const row_h = 34.0 * s;
+    const file_row_h = 38.0 * s;
+    const pad = 6.0 * s;
+    const visible_rows: usize = if (total == 0) 1 else @min(total, MAX_COMPANION_MENTION_ROWS);
+    const selected = state.fileSearchSelectedIndex();
+    const first_index = if (selected >= visible_rows) selected + 1 - visible_rows else 0;
+    const end_index = @min(first_index + visible_rows, total);
+
+    var rows_h: f32 = if (total == 0) row_h else 0.0;
+    for (first_index..end_index) |idx| {
+        rows_h += if (items[idx].kind == .file) file_row_h else row_h;
+    }
+    const panel_w = @max(footer.w - CONTENT_INSET * 2.0 * s, 160.0 * s);
+    const panel_h = pad * 2.0 + rows_h;
+    const panel: palette.Rect = .{
+        .x = @round(footer.x + CONTENT_INSET * s),
+        .y = @round(@max(geometry.panel.y + 8.0 * s, footer.y - chips_h - 6.0 * s - panel_h)),
+        .w = @round(panel_w),
+        .h = @round(panel_h),
+    };
+    companion_mention_hits.panel_rect = panel;
+
+    const prev_z = state.palette_overlay_batch.setZIndex(state.palette_overlay_batch.current_z_index + 8);
+    defer state.palette_overlay_batch.restoreZIndex(prev_z);
+
+    _ = context_menu.queuePanel(state, panel);
+
+    if (total == 0) {
+        const query = state.file_search_controller.last_query orelse "";
+        const msg = if (query.len == 0) "Type to mention a companion, chat, or file…" else "No matching companions, chats, or files";
+        const font = 12.5 * s;
+        queueText(state, .{ .x = panel.x + pad + 10.0 * s, .y = panel.y + pad + (row_h - font * 1.3) * 0.5, .w = panel.w - pad * 2.0 - 20.0 * s, .h = font * 1.3 }, msg, color(chrome.text_muted), font, panel);
+        return;
+    }
+
+    const mx = state.transcript_controller.palette_mouse_x;
+    const my = state.transcript_controller.palette_mouse_y;
+    var row_y = panel.y + pad;
+    var vis: usize = 0;
+    var idx = first_index;
+    while (idx < end_index) : ({
+        idx += 1;
+        vis += 1;
+    }) {
+        const item = items[idx];
+        const this_h = if (item.kind == .file) file_row_h else row_h;
+        const row: palette.Rect = .{ .x = panel.x + pad, .y = row_y, .w = panel.w - pad * 2.0, .h = this_h };
+        row_y += this_h;
+        companion_mention_hits.row_rects[vis] = row;
+        companion_mention_hits.row_indices[vis] = idx;
+        companion_mention_hits.row_count = vis + 1;
+
+        const is_sel = idx == selected;
+        const hovered = pointInRect(row, mx, my);
+        if (is_sel) {
+            queueRoundedRect(state, row, color(opaqueOver(surface(), chrome.menu_selected)), 6.0 * s);
+        } else if (hovered) {
+            queueRoundedRect(state, row, color(opaqueOver(surface(), chrome.menu_hover)), 6.0 * s);
+        }
+
+        const icon_box = 20.0 * s;
+        const icon_rect: palette.Rect = .{ .x = row.x + 8.0 * s, .y = row.y + (row.h - icon_box) * 0.5, .w = icon_box, .h = icon_box };
+        switch (item.kind) {
+            .companion => {
+                const host_lookup = item.host orelse item.host_id;
+                if (state.companion_roster.indexForMention(host_lookup, item.companion_id, item.thread_id orelse "")) |r_idx| {
+                    drawChipAvatar(state, state.companion_roster.entries[r_idx].appearance(), icon_rect, panel);
+                } else {
+                    const gsz = 14.0 * s;
+                    queueIcon(state, .{ .x = icon_rect.x + (icon_box - gsz) * 0.5, .y = row.y + (row.h - gsz) * 0.5, .w = gsz, .h = gsz }, NF_COD_SPARKLE, color(chrome.accent), row);
+                }
+            },
+            .chat => {
+                const gsz = 14.0 * s;
+                queueIcon(state, .{ .x = icon_rect.x + (icon_box - gsz) * 0.5, .y = row.y + (row.h - gsz) * 0.5, .w = gsz, .h = gsz }, NF_COD_COMMENT, color(chrome.text_muted), row);
+            },
+            .file => {
+                const fi = file_icons.forFile(item.title);
+                const gsz = 15.0 * s;
+                queueIcon(state, .{ .x = icon_rect.x + (icon_box - gsz) * 0.5, .y = row.y + (row.h - gsz) * 0.5, .w = gsz, .h = gsz }, fi.glyph, color(theme.legibleOn(fi.color, surface())), row);
+            },
+        }
+
+        const text_x = icon_rect.x + icon_box + 8.0 * s;
+        const font = 12.5 * s;
+        const sub_font = 11.0 * s;
+        if (item.kind == .file) {
+            const avail = @max(row.x + row.w - text_x - 8.0 * s, 0.0);
+            queueText(state, .{ .x = text_x, .y = row.y + 4.0 * s, .w = avail, .h = 16.0 * s }, truncatedText(state, .ui, font, avail, item.title), color(chrome.text), font, row);
+            const rel = item.relative_path orelse item.subtitle;
+            if (rel.len > 0) {
+                queueText(state, .{ .x = text_x, .y = row.y + 20.0 * s, .w = avail, .h = 14.0 * s }, truncatedText(state, .ui, sub_font, avail, rel), color(chrome.text_muted), sub_font, row);
+            }
+        } else {
+            const sub_max = @min(row.w * 0.42, 160.0 * s);
+            const sub = truncatedText(state, .ui, sub_font, sub_max, item.subtitle);
+            const sub_w = text_measure.textWidth(.ui, sub_font, sub);
+            const sub_x = row.x + row.w - 10.0 * s - sub_w;
+            const title_w = @max(sub_x - text_x - 8.0 * s, 0.0);
+            queueText(state, .{ .x = text_x, .y = row.y + (row.h - font * 1.3) * 0.5, .w = title_w, .h = font * 1.3 }, truncatedText(state, .ui, font, title_w, item.title), color(if (item.online) chrome.text else chrome.text_muted), font, row);
+            if (sub.len > 0) {
+                queueText(state, .{ .x = sub_x, .y = row.y + (row.h - sub_font * 1.3) * 0.5, .w = sub_w + 1.0, .h = sub_font * 1.3 }, sub, color(chrome.text_muted), sub_font, row);
+            }
+        }
     }
 }
 
@@ -2423,12 +2727,31 @@ fn measuredLineBreak(text: []const u8, max_width: f32, role: palette.FontRole, f
     return best;
 }
 
+const ConversationalMentionSpan = struct {
+    start: usize,
+    end: usize,
+    href: []const u8,
+};
+
+const ConversationalTextResult = struct {
+    text: []const u8,
+    mentions: [MAX_ITEM_MENTIONS]ConversationalMentionSpan = undefined,
+    mention_count: usize = 0,
+};
+
 /// Light Markdown cleanup for conversational display: drops emphasis and
 /// code ticks, heading hashes, and fence lines; turns list dashes into
-/// bullets. Content is never rewritten beyond markup.
+/// bullets; converts canonical `@[Title](companion:...)` / `@[Title](chat:...)`
+/// tokens into clean `@Title` spans with clickable hrefs.
 fn conversationalText(state: *runtime.AppState, text: []const u8) []const u8 {
+    return conversationalTextWithMentions(state, text).text;
+}
+
+fn conversationalTextWithMentions(state: *runtime.AppState, text: []const u8) ConversationalTextResult {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
-    const buffer = state.palette_frame_text_arena.allocator().alloc(u8, trimmed.len * 2) catch return trimmed;
+    const arena = state.palette_frame_text_arena.allocator();
+    const buffer = arena.alloc(u8, trimmed.len * 2 + 16) catch return .{ .text = trimmed };
+    var res: ConversationalTextResult = .{ .text = trimmed };
     var len: usize = 0;
     var lines = std.mem.splitScalar(u8, trimmed, '\n');
     var first = true;
@@ -2456,18 +2779,88 @@ fn conversationalText(state: *runtime.AppState, text: []const u8) []const u8 {
             len += leading;
         }
         var index: usize = 0;
-        while (index < body.len) : (index += 1) {
+        while (index < body.len) {
+            if (body[index] == '@' and index + 1 < body.len and body[index + 1] == '[') {
+                if (parseInlineMentionAt(arena, body, index)) |parsed| {
+                    const span_start = len;
+                    if (len + 1 + parsed.title.len <= buffer.len) {
+                        buffer[len] = '@';
+                        len += 1;
+                        @memcpy(buffer[len..][0..parsed.title.len], parsed.title);
+                        len += parsed.title.len;
+                        if (res.mention_count < MAX_ITEM_MENTIONS) {
+                            res.mentions[res.mention_count] = .{
+                                .start = span_start,
+                                .end = len,
+                                .href = parsed.href,
+                            };
+                            res.mention_count += 1;
+                        }
+                    }
+                    index = parsed.next_index;
+                    continue;
+                }
+            }
             const byte = body[index];
-            if (byte == '`') continue;
-            if ((byte == '*' or byte == '_') and index + 1 < body.len and body[index + 1] == byte) {
+            if (byte == '`') {
                 index += 1;
+                continue;
+            }
+            if ((byte == '*' or byte == '_') and index + 1 < body.len and body[index + 1] == byte) {
+                index += 2;
                 continue;
             }
             buffer[len] = byte;
             len += 1;
+            index += 1;
         }
     }
-    return buffer[0..len];
+    res.text = buffer[0..len];
+    return res;
+}
+
+const InlineMentionParse = struct {
+    title: []const u8,
+    href: []const u8,
+    next_index: usize,
+};
+
+fn parseInlineMentionAt(arena: std.mem.Allocator, body: []const u8, start: usize) ?InlineMentionParse {
+    if (start + 5 >= body.len or body[start] != '@' or body[start + 1] != '[') return null;
+    var j = start + 2;
+    var close_bracket: ?usize = null;
+    while (j < body.len) : (j += 1) {
+        if (body[j] == '\\' and j + 1 < body.len) {
+            j += 1;
+            continue;
+        }
+        if (body[j] == ']') {
+            close_bracket = j;
+            break;
+        }
+    }
+    const cb = close_bracket orelse return null;
+    if (cb + 2 >= body.len or body[cb + 1] != '(') return null;
+    const dest_start = cb + 2;
+    var k = dest_start;
+    var close_paren: ?usize = null;
+    while (k < body.len) : (k += 1) {
+        if (body[k] <= 0x20) break;
+        if (body[k] == ')') {
+            close_paren = k;
+            break;
+        }
+    }
+    const cp = close_paren orelse return null;
+    const raw_label = body[start + 2 .. cb];
+    const dest = body[dest_start..cp];
+    const ref = (mentions.parseHrefAlloc(arena, dest, raw_label) catch return null) orelse return null;
+    const href_copy = arena.dupe(u8, dest) catch return null;
+    return .{
+        .title = ref.title,
+        .href = href_copy,
+        .next_index = cp + 1,
+    };
 }
 
 /// Wrap of one conversation body (prose at the transcript size), served
@@ -2563,6 +2956,7 @@ fn conversationItemHeight(state: *runtime.AppState, item: *const controller.Acti
 }
 
 fn renderConversation(state: *runtime.AppState, geometry: Geometry) void {
+    conversation_mention_hit_count = 0;
     const companion = &state.companion_controller;
     const frame = &companion.presentation;
     // R8: a running turn pins its compact status under the conversation.
@@ -2704,10 +3098,69 @@ fn renderConversationItem(state: *runtime.AppState, item_index: usize, item: *co
     }
     for (layout.lines[0..layout.count], 0..) |line, index| {
         const last = index + 1 == layout.count;
-        const shown = if (last and item.kind == .streaming) framePrint(state, "{s} ▍", .{line.text}) else if (last and layout.truncated) framePrint(state, "{s} …", .{line.text}) else line.text;
-        const rect: palette.Rect = .{ .x = line.x, .y = line.y, .w = line.w, .h = line.h };
-        state.palette_overlay_batch.roleText(state.allocator, nonNegativeRect(rect), shown, color(text_color), line.font, line.role, null, nonNegativeRect(conversation)) catch |err| log.warn("failed to queue text: {s}", .{@errorName(err)});
+        const suffix: []const u8 = if (last and item.kind == .streaming) " ▍" else if (last and layout.truncated) " …" else "";
+        if (layout.mention_count == 0) {
+            const shown = if (suffix.len > 0) framePrint(state, "{s}{s}", .{ line.text, suffix }) else line.text;
+            const rect: palette.Rect = .{ .x = line.x, .y = line.y, .w = line.w, .h = line.h };
+            state.palette_overlay_batch.roleText(state.allocator, nonNegativeRect(rect), shown, color(text_color), line.font, line.role, null, nonNegativeRect(conversation)) catch |err| log.warn("failed to queue text: {s}", .{@errorName(err)});
+            continue;
+        }
+        renderLineWithMentions(state, line, suffix, layout.mentions[0..layout.mention_count], color(text_color), color(chrome.accent), conversation, s);
     }
+}
+
+fn renderLineWithMentions(
+    state: *runtime.AppState,
+    line: SelectableLine,
+    suffix: []const u8,
+    spans: []const ConversationalMentionSpan,
+    normal_color: palette.Color,
+    link_color: palette.Color,
+    clip: palette.Rect,
+    s: f32,
+) void {
+    const line_start = line.offset;
+    const line_end = line.offset + line.text.len;
+    var cursor: usize = 0;
+    for (spans) |span| {
+        if (span.end <= line_start or span.start >= line_end) continue;
+        const seg_start = @max(span.start, line_start) - line_start;
+        const seg_end = @min(span.end, line_end) - line_start;
+        if (seg_start > cursor) {
+            const plain = line.text[cursor..seg_start];
+            const px = line.x + text_measure.textPrefixWidth(line.role, line.text, line.font, cursor);
+            const pw = text_measure.textWidth(line.role, line.font, plain) + 2.0;
+            state.palette_overlay_batch.roleText(state.allocator, nonNegativeRect(.{ .x = px, .y = line.y, .w = pw, .h = line.h }), plain, normal_color, line.font, line.role, null, nonNegativeRect(clip)) catch {};
+        }
+        const mention_seg = line.text[seg_start..seg_end];
+        const mx = line.x + text_measure.textPrefixWidth(line.role, line.text, line.font, seg_start);
+        const mw = text_measure.textWidth(line.role, line.font, mention_seg);
+        const mrect: palette.Rect = .{ .x = mx, .y = line.y, .w = mw + 2.0, .h = line.h };
+        state.palette_overlay_batch.roleText(state.allocator, nonNegativeRect(mrect), mention_seg, link_color, line.font, line.role, null, nonNegativeRect(clip)) catch {};
+        const ul_h = @max(@round(1.0 * s), 1.0);
+        const ul_y = @round(line.y + line.h - 2.0 * s);
+        queueRoundedRectClipped(state, .{ .x = @round(mx), .y = ul_y, .w = @max(@round(mw), 1.0), .h = ul_h }, link_color, 0.0, clip);
+        if (intersectRect(mrect, clip)) |hit_rect| {
+            recordConversationMentionHit(hit_rect, span.href);
+        }
+        cursor = seg_end;
+    }
+    if (cursor < line.text.len or suffix.len > 0) {
+        const tail = line.text[cursor..];
+        const shown = if (suffix.len > 0) framePrint(state, "{s}{s}", .{ tail, suffix }) else tail;
+        const tx = line.x + text_measure.textPrefixWidth(line.role, line.text, line.font, cursor);
+        const tw = @max(line.x + line.w - tx, text_measure.textWidth(line.role, line.font, shown) + 2.0);
+        state.palette_overlay_batch.roleText(state.allocator, nonNegativeRect(.{ .x = tx, .y = line.y, .w = tw, .h = line.h }), shown, normal_color, line.font, line.role, null, nonNegativeRect(clip)) catch {};
+    }
+}
+
+fn intersectRect(a: palette.Rect, b: palette.Rect) ?palette.Rect {
+    const x1 = @max(a.x, b.x);
+    const y1 = @max(a.y, b.y);
+    const x2 = @min(a.x + a.w, b.x + b.w);
+    const y2 = @min(a.y + a.h, b.y + b.h);
+    if (x2 <= x1 or y2 <= y1) return null;
+    return .{ .x = x1, .y = y1, .w = x2 - x1, .h = y2 - y1 };
 }
 
 // ---- selectable conversation text --------------------------------------------
@@ -2736,6 +3189,8 @@ const ItemTextLayout = struct {
     /// Where the "<speaker> · voice" label (or a Live note's waveform) goes.
     voice_label: ?struct { x: f32, y: f32, label: RowLabel } = null,
     live_note_icon: ?palette.Rect = null,
+    mentions: [MAX_ITEM_MENTIONS]ConversationalMentionSpan = undefined,
+    mention_count: usize = 0,
 };
 
 fn itemTextLayout(state: *runtime.AppState, item: *const controller.ActivityItem, conversation: palette.Rect, y: f32) ItemTextLayout {
@@ -2748,7 +3203,10 @@ fn itemTextLayout(state: *runtime.AppState, item: *const controller.ActivityItem
     switch (item.kind) {
         .user, .assistant, .streaming => {
             const user = item.kind == .user;
-            layout.text = conversationalText(state, item.body.slice());
+            const parsed_text = conversationalTextWithMentions(state, item.body.slice());
+            layout.text = parsed_text.text;
+            layout.mentions = parsed_text.mentions;
+            layout.mention_count = parsed_text.mention_count;
             const wrap = bodyWrap(state, item.body.slice(), layout.text, if (user) widths.bubble else widths.text, font, if (user) USER_MAX_LINES else ASSISTANT_MAX_LINES);
             const wrapped = cachedLines(&wrap, layout.text);
             layout.truncated = wrapped.truncated;
@@ -9455,4 +9913,22 @@ test "create sheet Home machine selector covers single-host, two isolated hosts,
     try std.testing.expectEqualStrings("Cedar", active.name.slice());
     try std.testing.expectEqualStrings("prof-richetech", active.hostIdSlice());
     try std.testing.expectEqualStrings("Richetech", active.hostLabelSlice());
+}
+
+test "sidecar conversationalTextWithMentions renders clean @Title links without raw URIs" {
+    const allocator = std.testing.allocator;
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+
+    const parsed = conversationalTextWithMentions(
+        &state,
+        "Ask @[Moss](companion:cmp_1?workspace_id=verde-companions&local_thread_id=ct_1&host=rt_mac) about @[Fix pins](chat:ws_2/th_9?host=rt_mac) please.",
+    );
+    try std.testing.expectEqualStrings("Ask @Moss about @Fix pins please.", parsed.text);
+    try std.testing.expectEqual(@as(usize, 2), parsed.mention_count);
+    try std.testing.expectEqualStrings("@Moss", parsed.text[parsed.mentions[0].start..parsed.mentions[0].end]);
+    try std.testing.expectEqualStrings("companion:cmp_1?workspace_id=verde-companions&local_thread_id=ct_1&host=rt_mac", parsed.mentions[0].href);
+    try std.testing.expectEqualStrings("@Fix pins", parsed.text[parsed.mentions[1].start..parsed.mentions[1].end]);
+    try std.testing.expectEqualStrings("chat:ws_2/th_9?host=rt_mac", parsed.mentions[1].href);
 }

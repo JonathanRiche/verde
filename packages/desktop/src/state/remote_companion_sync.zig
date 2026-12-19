@@ -16,6 +16,8 @@ const runtime_service_mod = @import("../runtime/service.zig");
 const log = std.log.scoped(.remote_companion_sync);
 
 pub const REFRESH_INTERVAL_MS: i64 = 10_000;
+/// Cadence for refreshing remote workspaces + recent agent chats per paired host.
+pub const CHAT_REFRESH_INTERVAL_MS: i64 = 30_000;
 /// Re-read cadence for the remote companion transcript on screen. The host
 /// streams nothing to this client, so new turns (from mobile, routines, crew
 /// notifications, or this desktop) appear by re-reading its newest page.
@@ -24,6 +26,10 @@ pub const BUSY_RETRY_MS: i64 = 350;
 pub const MAX_REMOTE_PROFILES: usize = roster_mod.MAX_REMOTE_HOSTS;
 pub const MAX_ISOLATED_DRAFTS: usize = roster_mod.MAX_UNIFIED_COMPANIONS;
 pub const MAX_DRAFT_BYTES: usize = 8192;
+pub const MAX_REMOTE_WORKSPACES_PER_HOST: usize = 64;
+pub const MAX_REMOTE_CHATS_PER_HOST: usize = 48;
+
+const PollKind = enum { none, companions, workspaces, threads };
 
 const ProfileTracker = struct {
     profile_id: roster_mod.Text(64) = .{},
@@ -32,9 +38,50 @@ const ProfileTracker = struct {
     label: roster_mod.Text(roster_mod.NAME_CAPACITY) = .{},
     was_ready: bool = false,
     in_flight: ?runtime_service_mod.RpcTicket = null,
+    in_flight_kind: PollKind = .none,
     last_list_ms: i64 = 0,
+    last_chats_ms: i64 = 0,
+    workspaces_ready: bool = false,
+    chats_due: bool = false,
     next_retry_ms: i64 = 0,
     seen_this_tick: bool = false,
+};
+
+pub const RemoteWorkspace = struct {
+    host_id: roster_mod.Text(64) = .{},
+    workspace_id: roster_mod.Ref = .{},
+    label: roster_mod.Text(96) = .{},
+};
+
+pub const RemoteChat = struct {
+    host_id: roster_mod.Text(64) = .{},
+    host_runtime_id: roster_mod.Text(64) = .{},
+    host_label: roster_mod.Text(roster_mod.NAME_CAPACITY) = .{},
+    workspace_id: roster_mod.Ref = .{},
+    workspace_label: roster_mod.Text(96) = .{},
+    thread_id: roster_mod.Ref = .{},
+    title: roster_mod.Text(160) = .{},
+    last_active_ms: i64 = 0,
+    archived: bool = false,
+    committed: bool = true,
+};
+
+pub const HostMatch = struct {
+    profile_id: []const u8,
+    runtime_id: []const u8,
+    label: []const u8,
+    online: bool,
+};
+
+pub const RemoteChatPreview = struct {
+    host_id: roster_mod.Text(64) = .{},
+    host_label: roster_mod.Text(roster_mod.NAME_CAPACITY) = .{},
+    workspace_id: roster_mod.Ref = .{},
+    thread_id: roster_mod.Ref = .{},
+    title: roster_mod.Text(160) = .{},
+    in_flight: ?runtime_service_mod.RpcTicket = null,
+    ready_text: ?[:0]u8 = null,
+    error_message: roster_mod.Text(160) = .{},
 };
 
 pub const DraftEntry = struct {
@@ -235,9 +282,88 @@ active_remote_chat: RemoteChatView = .{},
 active_chat_revision: u64 = 0,
 create_catalog: RemoteCreateCatalog = .{},
 create_job: RemoteCreateJob = .{},
+/// Cached remote workspaces and recent agent chats across connected paired hosts.
+remote_workspaces: std.ArrayListUnmanaged(RemoteWorkspace) = .empty,
+remote_chats: std.ArrayListUnmanaged(RemoteChat) = .empty,
+remote_chats_revision: u64 = 0,
+remote_chat_preview: RemoteChatPreview = .{},
 
-pub fn deinit(self: *Self) void {
+pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
+    self.remote_workspaces.deinit(allocator);
+    self.remote_chats.deinit(allocator);
+    if (self.remote_chat_preview.ready_text) |text| allocator.free(text);
     self.* = .{};
+}
+
+pub fn remoteChats(self: *const Self) []const RemoteChat {
+    return self.remote_chats.items;
+}
+
+/// Resolves a mention's `host` token (`runtime_id`, `profile_id`, or `label`) to a tracked remote host.
+pub fn findHostForMention(self: *const Self, host: []const u8) ?HostMatch {
+    if (host.len == 0) return null;
+    for (self.trackers[0..self.tracker_count]) |*t| {
+        const matches = (!t.runtime_id.isEmpty() and std.mem.eql(u8, t.runtime_id.slice(), host)) or
+            t.profile_id.eql(host) or
+            (!t.label.isEmpty() and std.ascii.eqlIgnoreCase(t.label.slice(), host));
+        if (!matches) continue;
+        return .{
+            .profile_id = t.profile_id.slice(),
+            .runtime_id = t.runtime_id.slice(),
+            .label = if (!t.label.isEmpty()) t.label.slice() else t.profile_id.slice(),
+            .online = t.was_ready,
+        };
+    }
+    return null;
+}
+
+/// Starts reading a remote agent chat's transcript (`chat.message.list`) for preview.
+pub fn beginRemoteChatPreview(
+    self: *Self,
+    allocator: std.mem.Allocator,
+    service: *runtime_service_mod,
+    profile_id: []const u8,
+    host_label: []const u8,
+    workspace_id: []const u8,
+    thread_id: []const u8,
+    title: []const u8,
+) bool {
+    if (self.remote_chat_preview.ready_text) |old| {
+        allocator.free(old);
+        self.remote_chat_preview.ready_text = null;
+    }
+    self.remote_chat_preview = .{};
+    self.remote_chat_preview.host_id.set(profile_id);
+    self.remote_chat_preview.host_label.set(host_label);
+    self.remote_chat_preview.workspace_id.set(workspace_id);
+    self.remote_chat_preview.thread_id.set(thread_id);
+    self.remote_chat_preview.title.set(title);
+    const ticket = service.beginRpc(profile_id, "chat.message.list", .{
+        .workspace_id = workspace_id,
+        .local_thread_id = thread_id,
+        .limit = @as(u32, MAX_REMOTE_MESSAGES),
+    }) catch {
+        self.remote_chat_preview.error_message.set("Could not reach remote host to read that chat.");
+        return false;
+    };
+    self.remote_chat_preview.in_flight = ticket;
+    return true;
+}
+
+/// Consumes a completed remote chat preview transcript (caller owns returned slice).
+pub fn takeRemoteChatPreviewText(self: *Self) ?[:0]u8 {
+    const text = self.remote_chat_preview.ready_text orelse return null;
+    self.remote_chat_preview.ready_text = null;
+    return text;
+}
+
+/// Consumes any error message from a failed remote chat preview read.
+pub fn takeRemoteChatPreviewError(self: *Self, out: *[160]u8) ?[]const u8 {
+    if (self.remote_chat_preview.error_message.isEmpty()) return null;
+    const msg = self.remote_chat_preview.error_message.slice();
+    @memcpy(out[0..msg.len], msg);
+    self.remote_chat_preview.error_message.set("");
+    return out[0..msg.len];
 }
 
 /// True when a runtime snapshot indicates revoked, unauthorized, identity-mismatched,
@@ -275,44 +401,78 @@ pub fn poll(
 ) bool {
     var changed = false;
 
-    // 1. Collect any finished in-flight companion.list RPCs.
+    // 1. Collect any finished in-flight per-host RPCs (companion.list -> workspace.list -> chat.thread.list).
     for (self.trackers[0..self.tracker_count]) |*tracker| {
         tracker.seen_this_tick = false;
         const ticket = tracker.in_flight orelse continue;
         const maybe = service.takeRpcResult(ticket) catch |err| {
-            log.debug("remote companion.list take failed for {s}: {s}", .{ tracker.profile_id.slice(), @errorName(err) });
+            log.debug("remote {s} take failed for {s}: {s}", .{ @tagName(tracker.in_flight_kind), tracker.profile_id.slice(), @errorName(err) });
             tracker.in_flight = null;
+            tracker.in_flight_kind = .none;
             tracker.next_retry_ms = now_ms + BUSY_RETRY_MS;
             continue;
         };
         var result = maybe orelse continue;
         defer result.deinit();
+        const kind = tracker.in_flight_kind;
         tracker.in_flight = null;
+        tracker.in_flight_kind = .none;
         switch (result) {
-            .response => |resp| {
-                const parsed = std.json.parseFromSlice(std.json.Value, allocator, resp.json, .{}) catch continue;
-                defer parsed.deinit();
-                if (parsed.value == .object) {
-                    if (parsed.value.object.get("result")) |val| {
-                        if (val == .object) {
-                            const json = std.json.Stringify.valueAlloc(allocator, val, .{}) catch continue;
-                            defer allocator.free(json);
-                            roster.applyRemoteHostList(
-                                allocator,
-                                tracker.profile_id.slice(),
-                                tracker.runtime_id.slice(),
-                                tracker.label.slice(),
-                                true,
-                                json,
-                            ) catch |err| {
-                                log.warn("ignoring unreadable remote companion.list from {s}: {s}", .{ tracker.profile_id.slice(), @errorName(err) });
-                            };
-                            changed = true;
+            .response => |resp| switch (kind) {
+                .companions => {
+                    const parsed = std.json.parseFromSlice(std.json.Value, allocator, resp.json, .{}) catch continue;
+                    defer parsed.deinit();
+                    if (parsed.value == .object) {
+                        if (parsed.value.object.get("result")) |val| {
+                            if (val == .object) {
+                                const json = std.json.Stringify.valueAlloc(allocator, val, .{}) catch continue;
+                                defer allocator.free(json);
+                                roster.applyRemoteHostList(
+                                    allocator,
+                                    tracker.profile_id.slice(),
+                                    tracker.runtime_id.slice(),
+                                    tracker.label.slice(),
+                                    true,
+                                    json,
+                                ) catch |err| {
+                                    log.warn("ignoring unreadable remote companion.list from {s}: {s}", .{ tracker.profile_id.slice(), @errorName(err) });
+                                };
+                                if (tracker.last_chats_ms == 0 or now_ms - tracker.last_chats_ms >= CHAT_REFRESH_INTERVAL_MS) {
+                                    tracker.chats_due = true;
+                                }
+                                changed = true;
+                            }
                         }
                     }
+                },
+                .workspaces => {
+                    self.applyRemoteWorkspacesJson(allocator, tracker.profile_id.slice(), resp.json);
+                    tracker.workspaces_ready = true;
+                    tracker.chats_due = true;
+                    changed = true;
+                },
+                .threads => {
+                    self.applyRemoteThreadsJson(
+                        allocator,
+                        tracker.profile_id.slice(),
+                        tracker.runtime_id.slice(),
+                        tracker.label.slice(),
+                        resp.json,
+                    );
+                    tracker.last_chats_ms = now_ms;
+                    tracker.chats_due = false;
+                    tracker.workspaces_ready = false;
+                    changed = true;
+                },
+                .none => {},
+            },
+            .failed, .canceled => {
+                if (kind == .workspaces or kind == .threads) {
+                    tracker.chats_due = false;
+                    tracker.workspaces_ready = false;
+                    tracker.last_chats_ms = now_ms;
                 }
             },
-            .failed, .canceled => {},
         }
     }
 
@@ -321,6 +481,7 @@ pub fn poll(
         self.active_chat_revision +%= 1;
         changed = true;
     }
+    if (self.pollRemoteChatPreview(allocator, service)) changed = true;
     if (self.pollRemoteCreateCatalog(allocator, service)) changed = true;
     if (self.pollRemoteCreateJob(allocator, service, roster)) changed = true;
 
@@ -331,6 +492,7 @@ pub fn poll(
     for (snapshots) |*snap| {
         if (isSnapshotRevoked(snap)) {
             if (self.removeTracker(snap.profile_id)) changed = true;
+            self.purgeRemoteHostChats(snap.profile_id);
             roster.revokeRemoteHost(snap.profile_id);
             self.drafts.purgeHost(snap.profile_id);
             if (self.active_remote_chat.host_id.eql(snap.profile_id)) {
@@ -365,13 +527,17 @@ pub fn poll(
         const just_reconnected = !tracker.was_ready or instance_changed;
         if (just_reconnected) {
             tracker.was_ready = true;
+            tracker.chats_due = true;
+            tracker.workspaces_ready = false;
             roster.setRemoteHostLoading(snap.profile_id, tracker.runtime_id.slice(), tracker.label.slice());
             roster.setRemoteHostAvailability(snap.profile_id, true);
             changed = true;
         }
 
-        const due = just_reconnected or tracker.last_list_ms == 0 or (now_ms - tracker.last_list_ms >= REFRESH_INTERVAL_MS);
-        if (due and tracker.in_flight == null and now_ms >= tracker.next_retry_ms) {
+        if (tracker.in_flight != null or now_ms < tracker.next_retry_ms) continue;
+
+        const companions_due = just_reconnected or tracker.last_list_ms == 0 or (now_ms - tracker.last_list_ms >= REFRESH_INTERVAL_MS);
+        if (companions_due) {
             const ticket = service.beginRpc(snap.profile_id, "companion.list", .{}) catch |err| switch (err) {
                 error.RuntimeRpcBusy => {
                     tracker.next_retry_ms = now_ms + BUSY_RETRY_MS;
@@ -383,7 +549,49 @@ pub fn poll(
                 },
             };
             tracker.in_flight = ticket;
+            tracker.in_flight_kind = .companions;
             tracker.last_list_ms = now_ms;
+            continue;
+        }
+
+        const chats_due = tracker.chats_due or (tracker.last_chats_ms > 0 and now_ms - tracker.last_chats_ms >= CHAT_REFRESH_INTERVAL_MS);
+        if (chats_due) {
+            if (!tracker.workspaces_ready) {
+                const ticket = service.beginRpc(snap.profile_id, "workspace.list", .{
+                    .limit = @as(u32, MAX_REMOTE_WORKSPACES_PER_HOST),
+                }) catch |err| switch (err) {
+                    error.RuntimeRpcBusy => {
+                        tracker.next_retry_ms = now_ms + BUSY_RETRY_MS;
+                        continue;
+                    },
+                    else => {
+                        tracker.chats_due = false;
+                        tracker.last_chats_ms = now_ms;
+                        continue;
+                    },
+                };
+                tracker.in_flight = ticket;
+                tracker.in_flight_kind = .workspaces;
+            } else {
+                const ticket = service.beginRpc(snap.profile_id, "chat.thread.list", .{
+                    .workspace_id = "",
+                    .recent_first = true,
+                    .limit = @as(u32, MAX_REMOTE_CHATS_PER_HOST),
+                }) catch |err| switch (err) {
+                    error.RuntimeRpcBusy => {
+                        tracker.next_retry_ms = now_ms + BUSY_RETRY_MS;
+                        continue;
+                    },
+                    else => {
+                        tracker.chats_due = false;
+                        tracker.workspaces_ready = false;
+                        tracker.last_chats_ms = now_ms;
+                        continue;
+                    },
+                };
+                tracker.in_flight = ticket;
+                tracker.in_flight_kind = .threads;
+            }
         }
     }
 
@@ -392,6 +600,7 @@ pub fn poll(
     while (i < self.tracker_count) {
         if (!self.trackers[i].seen_this_tick) {
             const gone_id = self.trackers[i].profile_id;
+            self.purgeRemoteHostChats(gone_id.slice());
             roster.revokeRemoteHost(gone_id.slice());
             self.drafts.purgeHost(gone_id.slice());
             _ = self.removeTrackerAt(i);
@@ -836,6 +1045,183 @@ fn applyRemoteMessages(self: *Self, val: std.json.Value) void {
     }
 }
 
+pub fn applyRemoteWorkspacesJson(self: *Self, allocator: std.mem.Allocator, profile_id: []const u8, raw_json: []const u8) void {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw_json, .{}) catch return;
+    defer parsed.deinit();
+    if (parsed.value != .object) return;
+    const root = parsed.value.object.get("result") orelse parsed.value;
+    if (root != .object) return;
+    const workspaces = root.object.get("workspaces") orelse return;
+    if (workspaces != .array) return;
+
+    var write: usize = 0;
+    for (self.remote_workspaces.items) |ws| {
+        if (ws.host_id.eql(profile_id)) continue;
+        self.remote_workspaces.items[write] = ws;
+        write += 1;
+    }
+    self.remote_workspaces.items.len = write;
+
+    var added: usize = 0;
+    for (workspaces.array.items) |item| {
+        if (added >= MAX_REMOTE_WORKSPACES_PER_HOST) break;
+        if (item != .object) continue;
+        const wid_val = item.object.get("workspace_id") orelse continue;
+        if (wid_val != .string or wid_val.string.len == 0) continue;
+        if (item.object.get("archived")) |a| if (a == .bool and a.bool) continue;
+        var ws: RemoteWorkspace = .{};
+        ws.host_id.set(profile_id);
+        ws.workspace_id.set(wid_val.string);
+        if (item.object.get("label")) |l| if (l == .string and l.string.len > 0) ws.label.set(l.string);
+        if (ws.label.isEmpty()) ws.label.set(wid_val.string);
+        self.remote_workspaces.append(allocator, ws) catch break;
+        added += 1;
+    }
+}
+
+pub fn applyRemoteThreadsJson(
+    self: *Self,
+    allocator: std.mem.Allocator,
+    profile_id: []const u8,
+    runtime_id: []const u8,
+    host_label: []const u8,
+    raw_json: []const u8,
+) void {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw_json, .{}) catch return;
+    defer parsed.deinit();
+    if (parsed.value != .object) return;
+    const root = parsed.value.object.get("result") orelse parsed.value;
+    if (root != .object) return;
+    const threads = root.object.get("threads") orelse return;
+    if (threads != .array) return;
+
+    var write: usize = 0;
+    for (self.remote_chats.items) |chat| {
+        if (chat.host_id.eql(profile_id)) continue;
+        self.remote_chats.items[write] = chat;
+        write += 1;
+    }
+    self.remote_chats.items.len = write;
+
+    var added: usize = 0;
+    for (threads.array.items) |item| {
+        if (added >= MAX_REMOTE_CHATS_PER_HOST) break;
+        if (item != .object) continue;
+        const tid_val = item.object.get("local_thread_id") orelse continue;
+        const wid_val = item.object.get("workspace_id") orelse continue;
+        if (tid_val != .string or tid_val.string.len == 0) continue;
+        if (wid_val != .string or wid_val.string.len == 0) continue;
+        if (std.mem.eql(u8, wid_val.string, roster_mod.HOME_WORKSPACE_ID)) continue;
+        if (std.mem.startsWith(u8, tid_val.string, "subagent:")) continue;
+        const archived = if (item.object.get("archived")) |v| v == .bool and v.bool else false;
+        const committed = if (item.object.get("committed")) |v| (if (v == .bool) v.bool else true) else true;
+        if (archived or !committed) continue;
+
+        var chat: RemoteChat = .{
+            .archived = false,
+            .committed = true,
+        };
+        chat.host_id.set(profile_id);
+        chat.host_runtime_id.set(if (runtime_id.len > 0) runtime_id else profile_id);
+        chat.host_label.set(if (host_label.len > 0) host_label else profile_id);
+        chat.workspace_id.set(wid_val.string);
+        chat.workspace_label.set(self.remoteWorkspaceLabel(profile_id, wid_val.string));
+        chat.thread_id.set(tid_val.string);
+        if (item.object.get("title")) |t| if (t == .string and t.string.len > 0) chat.title.set(t.string);
+        if (chat.title.isEmpty()) chat.title.set("New chat");
+        if (item.object.get("last_activity_at")) |ts| if (ts == .integer and ts.integer > 0) {
+            chat.last_active_ms = normalizeTimestampMs(ts.integer);
+        };
+        self.remote_chats.append(allocator, chat) catch break;
+        added += 1;
+    }
+    self.remote_chats_revision +%= 1;
+}
+
+fn remoteWorkspaceLabel(self: *const Self, profile_id: []const u8, workspace_id: []const u8) []const u8 {
+    for (self.remote_workspaces.items) |*ws| {
+        if (ws.host_id.eql(profile_id) and ws.workspace_id.eql(workspace_id)) {
+            return if (!ws.label.isEmpty()) ws.label.slice() else workspace_id;
+        }
+    }
+    return workspace_id;
+}
+
+fn purgeRemoteHostChats(self: *Self, profile_id: []const u8) void {
+    var w_write: usize = 0;
+    for (self.remote_workspaces.items) |ws| {
+        if (ws.host_id.eql(profile_id)) continue;
+        self.remote_workspaces.items[w_write] = ws;
+        w_write += 1;
+    }
+    self.remote_workspaces.items.len = w_write;
+
+    var c_write: usize = 0;
+    const before = self.remote_chats.items.len;
+    for (self.remote_chats.items) |chat| {
+        if (chat.host_id.eql(profile_id)) continue;
+        self.remote_chats.items[c_write] = chat;
+        c_write += 1;
+    }
+    self.remote_chats.items.len = c_write;
+    if (c_write != before) self.remote_chats_revision +%= 1;
+}
+
+fn pollRemoteChatPreview(self: *Self, allocator: std.mem.Allocator, service: *runtime_service_mod) bool {
+    const ticket = self.remote_chat_preview.in_flight orelse return false;
+    const res_const = (service.takeRpcResult(ticket) catch null) orelse return false;
+    var res = res_const;
+    defer res.deinit();
+    self.remote_chat_preview.in_flight = null;
+    switch (res) {
+        .response => |resp| {
+            const parsed = std.json.parseFromSlice(std.json.Value, allocator, resp.json, .{}) catch {
+                self.remote_chat_preview.error_message.set("Remote host returned an unreadable transcript.");
+                return true;
+            };
+            defer parsed.deinit();
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(allocator);
+            const title = if (!self.remote_chat_preview.title.isEmpty()) self.remote_chat_preview.title.slice() else self.remote_chat_preview.thread_id.slice();
+            const host_label = if (!self.remote_chat_preview.host_label.isEmpty()) self.remote_chat_preview.host_label.slice() else self.remote_chat_preview.host_id.slice();
+            buf.print(allocator, "{s} · {s}\n", .{ title, host_label }) catch return true;
+            buf.appendSlice(allocator, "----------------------------------------\n\n") catch return true;
+            var wrote_any = false;
+            if (parsed.value == .object) {
+                if (parsed.value.object.get("result")) |val| if (val == .object) {
+                    if (val.object.get("messages")) |msgs| if (msgs == .array) {
+                        for (msgs.array.items) |item| {
+                            if (item != .object) continue;
+                            const role = if (item.object.get("role")) |r| (if (r == .string) r.string else "") else "";
+                            const author = if (item.object.get("author")) |a| (if (a == .string) a.string else "") else "";
+                            const body = if (item.object.get("content")) |c| (if (c == .string) c.string else "") else if (item.object.get("body")) |b| (if (b == .string) b.string else "") else "";
+                            if (body.len == 0) continue;
+                            const speaker = if (author.len > 0) author else if (std.mem.eql(u8, role, "user")) "You" else if (std.mem.eql(u8, role, "assistant")) "Assistant" else "System";
+                            buf.print(allocator, "{s}:\n{s}\n\n", .{ speaker, body }) catch break;
+                            wrote_any = true;
+                        }
+                    };
+                };
+            }
+            if (!wrote_any) {
+                buf.appendSlice(allocator, "(No messages in this remote chat yet.)\n") catch {};
+            }
+            if (self.remote_chat_preview.ready_text) |old| allocator.free(old);
+            self.remote_chat_preview.ready_text = allocator.dupeSentinel(u8, buf.items, 0) catch null;
+        },
+        .failed, .canceled => {
+            self.remote_chat_preview.error_message.set("Could not load transcript from remote host.");
+        },
+    }
+    return true;
+}
+
+pub fn normalizeTimestampMs(raw: i64) i64 {
+    if (raw <= 0) return 0;
+    if (raw < 1_000_000_000_000) return raw * std.time.ms_per_s;
+    return raw;
+}
+
 fn findTracker(self: *Self, profile_id: []const u8) ?*ProfileTracker {
     for (self.trackers[0..self.tracker_count]) |*t| {
         if (t.profile_id.eql(profile_id)) return t;
@@ -907,4 +1293,38 @@ test "isolated draft store separates identically named companions across hosts a
     store.purgeHost("prof-sls");
     try std.testing.expectEqualStrings("", store.load("prof-sls", "cmp_j"));
     try std.testing.expectEqualStrings("Draft for local Juniper", store.load("local", "cmp_j"));
+}
+
+test "remote workspace and thread list caching filters companions/subagents/archived and purges on host removal" {
+    const allocator = std.testing.allocator;
+    var sync: Self = .{};
+    defer sync.deinit(allocator);
+
+    sync.applyRemoteWorkspacesJson(allocator, "prof-mac",
+        \\{"result":{"workspaces":[
+        \\  {"workspace_id":"ws_infra","label":"Infra","archived":false},
+        \\  {"workspace_id":"ws_old","label":"Old","archived":true}
+        \\]}}
+    );
+    sync.applyRemoteThreadsJson(allocator, "prof-mac", "rt-mac", "Mac mini",
+        \\{"result":{"threads":[
+        \\  {"workspace_id":"ws_infra","local_thread_id":"th_1","title":"Fix pins","archived":false,"committed":true,"last_activity_at":1700000200},
+        \\  {"workspace_id":"verde-companions","local_thread_id":"ct_1","title":"Moss","archived":false,"committed":true,"last_activity_at":1700000300},
+        \\  {"workspace_id":"ws_infra","local_thread_id":"subagent:abc","title":"Child","archived":false,"committed":true,"last_activity_at":1700000400},
+        \\  {"workspace_id":"ws_infra","local_thread_id":"th_arch","title":"Archived","archived":true,"committed":true,"last_activity_at":1700000500}
+        \\]}}
+    );
+
+    const chats = sync.remoteChats();
+    try std.testing.expectEqual(@as(usize, 1), chats.len);
+    try std.testing.expectEqualStrings("ws_infra", chats[0].workspace_id.slice());
+    try std.testing.expectEqualStrings("Infra", chats[0].workspace_label.slice());
+    try std.testing.expectEqualStrings("th_1", chats[0].thread_id.slice());
+    try std.testing.expectEqualStrings("Fix pins", chats[0].title.slice());
+    try std.testing.expectEqualStrings("rt-mac", chats[0].host_runtime_id.slice());
+    try std.testing.expectEqualStrings("Mac mini", chats[0].host_label.slice());
+    try std.testing.expectEqual(@as(i64, 1700000200000), chats[0].last_active_ms);
+
+    sync.purgeRemoteHostChats("prof-mac");
+    try std.testing.expectEqual(@as(usize, 0), sync.remoteChats().len);
 }

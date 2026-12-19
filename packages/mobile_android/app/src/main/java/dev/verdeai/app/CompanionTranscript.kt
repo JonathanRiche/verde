@@ -72,7 +72,7 @@ internal fun VoiceBlock(item: TranscriptItem.Voice, ctx: TranscriptContext, comp
             .then(if (compact) Modifier else Modifier.padding(horizontal = 12.dp, vertical = 10.dp)),
             verticalArrangement = Arrangement.spacedBy(2.dp)) {
             VoiceLabel(label, user = false)
-            if (item.body.isNotEmpty()) MarkdownText(item.body, ctx.model, ctx.onCitation)
+            if (item.body.isNotEmpty()) MarkdownText(item.body, ctx.model, ctx.onCitation, onMention = ctx.onMention)
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
             LiveOverMenu()
@@ -128,8 +128,8 @@ private fun CompactMessageRow(row: ChatRow, ctx: TranscriptContext) {
     val directory = LocalCompanionDirectory.current
     val author = remember(row, directory) { authorLabel(messageAuthor(row, directory.byId, directory.byThread), row.author.ifEmpty { "Assistant" }) }
     val user = row.role == "user"
-    // Your bubble shows its text as typed; a reply's markdown is rendered, so its visible text is the plain rendering.
-    val visible = if (user) row.body else renderedPlainText(row.body, ctx.model)
+    // Both user and companion messages render through markdown so `@`-mentions display cleanly and are tappable.
+    val visible = renderedPlainText(row.body, ctx.model)
     val close = { menu = false; block = null }
     val actions: @Composable () -> Unit = {
         DropdownMenu(expanded = menu, onDismissRequest = close) {
@@ -158,7 +158,10 @@ private fun CompactMessageRow(row: ChatRow, ctx: TranscriptContext) {
                 .longPressMenu("Copy message") { if (!selecting) menu = true }
                 .padding(horizontal = 10.dp, vertical = 8.dp), horizontalAlignment = Alignment.End) {
                 quote()
-                if (selecting) selectPanel() else Text(row.body, style = MaterialTheme.typography.bodyMedium)
+                if (selecting) selectPanel()
+                else if (row.body.isNotEmpty()) CompositionLocalProvider(LocalBlockPress provides pressBlock) {
+                    MarkdownText(row.body, ctx.model, ctx.onCitation, onMention = ctx.onMention)
+                }
                 ReactionChips(row)
                 delivery?.let { Text(it, style = MaterialTheme.typography.labelSmall,
                     color = if (row.delivery == "failed") MaterialTheme.colorScheme.error else VerdeColors.Subtle) }
@@ -175,7 +178,7 @@ private fun CompactMessageRow(row: ChatRow, ctx: TranscriptContext) {
             quote()
             if (selecting) selectPanel()
             else if (row.body.isNotEmpty()) CompositionLocalProvider(LocalBlockPress provides pressBlock) {
-                MarkdownText(streamTail(row), ctx.model, ctx.onCitation, streaming = row.delivery == "streaming")
+                MarkdownText(streamTail(row), ctx.model, ctx.onCitation, streaming = row.delivery == "streaming", onMention = ctx.onMention)
             }
             delivery?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = VerdeColors.Subtle) }
             ReactionChips(row)

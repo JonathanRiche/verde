@@ -46,6 +46,7 @@ import {
   ISSUE_COMMAND_USAGE, attachOutcomeNotice, createIssueApi, createIssueChips, issueCommandReference, issueSendPlan, issueTitleHint,
   type IssueChip, type IssueChipSource, type IssueListParams, type IssueRef, type IssueSummary,
 } from './issues'
+import { expandDraftMentions, mentionRefKey, type DraftChip } from './mentions'
 import {
   LiveClient,
   chatImageUrl,
@@ -1546,6 +1547,7 @@ export function createAppStore() {
   const [drafts, setDrafts] = createSignal<DraftMap>(composerCache.drafts)
   const [draftAttachments, setDraftAttachments] =
     createSignal<DraftAttachmentMap>(composerCache.attachments)
+  const [draftMentionChips, setDraftMentionChips] = createSignal<Record<string, DraftChip[]>>({})
   const [attachmentUploads, setAttachmentUploads] = createSignal<AttachmentUploadMap>({})
   const [paletteOpen, setPaletteOpen] = createSignal(false)
   const [settingsOpen, writeSettingsOpen] = createSignal(false)
@@ -3244,8 +3246,10 @@ export function createAppStore() {
     const key = paneKey(pane.workspace_id, pane.pane_id)
     const saved_draft = draftFor(pane)
     const saved_images = attachmentsFor(pane)
+    const saved_mentions = mentionChipsFor(pane)
     setDraftFor(pane, text)
     setDraftAttachments((prev) => ({ ...prev, [key]: [] }))
+    setDraftMentionChips((prev) => ({ ...prev, [key]: [] }))
     try {
       await sendDraft(pane)
     } catch (err) {
@@ -3256,11 +3260,42 @@ export function createAppStore() {
     const accepted = draftFor(pane) !== text
     setDraftFor(pane, saved_draft)
     setDraftAttachments((prev) => ({ ...prev, [key]: [...saved_images, ...(prev[key] ?? []).filter((image) => !saved_images.includes(image))] }))
+    setDraftMentionChips((prev) => ({ ...prev, [key]: [...saved_mentions, ...(prev[key] ?? []).filter((chip) => !saved_mentions.some((s) => mentionRefKey(s.ref) === mentionRefKey(chip.ref)))] }))
     scheduleComposerCacheWrite()
     // The follow-up path re-syncs a focused composer from the swapped-out
     // (empty) draft; copy the restored text back into it.
     if (saved_draft) setComposerNonce((value) => value + 1)
     return accepted
+  }
+
+  const mentionChipsFor = (pane: LivePane | null | undefined): DraftChip[] => {
+    if (!pane) return []
+    return draftMentionChips()[paneKey(pane.workspace_id, pane.pane_id)] ?? []
+  }
+
+  const addMentionChip = (pane: LivePane, chip: DraftChip) => {
+    const key = paneKey(pane.workspace_id, pane.pane_id)
+    const target = mentionRefKey(chip.ref)
+    setDraftMentionChips((prev) => {
+      const existing = prev[key] ?? []
+      if (existing.some((row) => mentionRefKey(row.ref) === target)) return prev
+      return { ...prev, [key]: [...existing, chip] }
+    })
+  }
+
+  const removeMentionChip = (pane: LivePane, chip: DraftChip) => {
+    const key = paneKey(pane.workspace_id, pane.pane_id)
+    const target = mentionRefKey(chip.ref)
+    setDraftMentionChips((prev) => {
+      const existing = prev[key] ?? []
+      const next = existing.filter((row) => mentionRefKey(row.ref) !== target)
+      return next.length === existing.length ? prev : { ...prev, [key]: next }
+    })
+  }
+
+  const clearMentionChips = (pane: LivePane) => {
+    const key = paneKey(pane.workspace_id, pane.pane_id)
+    setDraftMentionChips((prev) => ((prev[key]?.length ?? 0) === 0 ? prev : { ...prev, [key]: [] }))
   }
 
   const attachmentsFor = (pane: LivePane | null | undefined) => {
@@ -3483,14 +3518,24 @@ export function createAppStore() {
     if (pane.kind !== 'chat' || !pane.thread_id || isSubagentThreadId(pane.thread_id) ||
         sending() || uploadingAttachmentsFor(pane)) return false
     const text = draftFor(pane)
-    const slash = parseSlashCommand(text)
-    const bang = classifyBangCommand(text)
+    const chips = [...mentionChipsFor(pane)]
+    const slash = chips.length === 0 ? parseSlashCommand(text) : { kind: 'prompt' as const, text }
+    const bang = chips.length === 0 ? classifyBangCommand(text) : { kind: 'prompt' as const, text }
     if (slash.kind === 'local' || slash.kind === 'provider' || slash.kind === 'unknown' || bang.kind === 'shell') {
       setNotice('Slash commands and shell commands cannot be submitted as follow-ups.')
       return false
     }
+    const expanded = chips.length > 0
+      ? expandDraftMentions(text, chips)
+      : (slash.kind === 'literal' ? slash.text : bang.text)
     const images = [...attachmentsFor(pane)]
-    return followups.submit(pane, slash.kind === 'literal' ? slash.text : bang.text, images, kind)
+    const key = paneKey(pane.workspace_id, pane.pane_id)
+    if (chips.length > 0) setDraftMentionChips((prev) => ({ ...prev, [key]: [] }))
+    const ok = await followups.submit(pane, expanded, images, kind)
+    if (!ok && chips.length > 0 && mentionChipsFor(pane).length === 0) {
+      setDraftMentionChips((prev) => ({ ...prev, [key]: chips }))
+    }
+    return ok
   }
 
   /** Composer `!command`: the daemon runs it in the chat's workspace and records both rows. */
@@ -3574,7 +3619,8 @@ export function createAppStore() {
     }
     if (uploadingAttachmentsFor(current) || sending()) return
     const rawDraft = draftFor(current)
-    const slash = parseSlashCommand(rawDraft)
+    const mention_chips = [...mentionChipsFor(current)]
+    const slash = mention_chips.length === 0 ? parseSlashCommand(rawDraft) : { kind: 'prompt' as const, text: rawDraft }
     // `/issue` only attaches a chip, so it works with images attached and
     // while a turn runs (unlike commands that run something).
     if (slash.kind === 'local' && slash.name === '/issue') {
@@ -3585,7 +3631,7 @@ export function createAppStore() {
       await submitSlashCommand(current, rawDraft)
       return
     }
-    const bang = classifyBangCommand(rawDraft)
+    const bang = mention_chips.length === 0 ? classifyBangCommand(rawDraft) : { kind: 'prompt' as const, text: rawDraft }
     if (bang.kind === 'shell') {
       await runShellDraft(current, ws, bang.text)
       return
@@ -3599,7 +3645,10 @@ export function createAppStore() {
       await submitFollowup(current)
       return
     }
-    const text = (slash.kind === 'literal' ? slash.text : bang.text).trim()
+    const expandedDraft = mention_chips.length > 0
+      ? expandDraftMentions(rawDraft, mention_chips)
+      : (slash.kind === 'literal' ? slash.text : bang.text)
+    const text = expandedDraft.trim()
     const images = [...attachmentsFor(current)]
     // Issue chips append their context blocks (and a default line when the
     // draft is blank); the stored user message is exactly what the agent saw.
@@ -3616,6 +3665,7 @@ export function createAppStore() {
     const local_message_id = mintId('local-user-')
     setDraftFor(current, '')
     setDraftAttachments((prev) => ({ ...prev, [key]: [] }))
+    if (mention_chips.length > 0) setDraftMentionChips((prev) => ({ ...prev, [key]: [] }))
     const sent_chips = issueChips.take(issueChipKey(current))
     scheduleComposerCacheWrite()
     setTranscripts((prev) => ({
@@ -3638,10 +3688,13 @@ export function createAppStore() {
         [key]: (prev[key] ?? []).filter((row) => row.message_id !== local_message_id),
       }))
       // Only restore if the user has not started typing a new draft.
-      if (!draftFor(current)) setDraftFor(current, text)
+      if (!draftFor(current)) setDraftFor(current, rawDraft)
       if (attachmentsFor(current).length === 0) {
         setDraftAttachments((prev) => ({ ...prev, [key]: images }))
         scheduleComposerCacheWrite()
+      }
+      if (mention_chips.length > 0 && mentionChipsFor(current).length === 0) {
+        setDraftMentionChips((prev) => ({ ...prev, [key]: mention_chips }))
       }
       issueChips.restore(issueChipKey(current), sent_chips)
     }
@@ -5538,6 +5591,12 @@ export function createAppStore() {
     /// User workspaces only: the built-in Companions workspace never appears
     /// in any list, switcher, picker or count (Revision R4).
     workspaces: visibleWorkspaces,
+    threadsByWorkspace,
+    localRuntimeId: readiness.providerRuntimeId,
+    mentionChipsFor,
+    addMentionChip,
+    removeMentionChip,
+    clearMentionChips,
     closedWorkspaces: () => userWorkspaces(closedWorkspaces()),
     reopenClosedWorkspace,
     sidebarScope,

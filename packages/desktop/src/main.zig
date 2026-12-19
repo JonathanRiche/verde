@@ -972,6 +972,7 @@ fn syncMouseCursor(state: *AppState, cache: *CursorState) void {
     const modal_hit = modalHitAtMouse(state);
     if (!modal_hit and
         (sidebar_ui.wantsPointerAt(state, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y) or
+            chat_panel_ui.fileSearchWantsPointerAt(state, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y) or
             chat_panel_ui.workspaceHeaderWantsPointerAt(state, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y) or
             chat_panel_ui.approvalActionWantsPointerAt(state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y) or
             chat_panel_ui.backgroundTaskPinWantsPointerAt(state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y) or
@@ -2157,6 +2158,13 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 syncWindowTextInput(window, state);
                 return true;
             }
+            if ((key_event.key == .escape or (key_event.key == .unknown and key_event.hidScancode() == .escape)) and
+                state.companion_composer.focused and state.dismissMentionSearch(.companion))
+            {
+                state.markDirty();
+                syncWindowTextInput(window, state);
+                return true;
+            }
             if (key_event.key == .escape and ui_layout.handleCompanionEscapeKey(state, true)) {
                 syncWindowTextInput(window, state);
                 return true;
@@ -2285,6 +2293,18 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 syncWindowTextInput(window, state);
                 return true;
             }
+            if (state.handleMentionChipKey(.main, key_event)) {
+                syncWindowTextInput(window, state);
+                return true;
+            }
+            if (handleFileSearchEscape(state, key_event)) {
+                syncWindowTextInput(window, state);
+                return true;
+            }
+            if (handleFileSearchNavigation(state, key_event)) {
+                syncWindowTextInput(window, state);
+                return true;
+            }
             if (handleFileSearchAccept(state, key_event)) {
                 syncWindowTextInput(window, state);
                 return true;
@@ -2371,9 +2391,6 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 return true;
             }
             if (handleBrowserKeyboardEvent(state, key_event)) {
-                return true;
-            }
-            if (handleFileSearchNavigation(state, key_event)) {
                 return true;
             }
             if (handlePendingThreadFollowupShortcut(state, key_event)) {
@@ -2821,9 +2838,13 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 syncWindowTextInput(window, state);
                 return true;
             }
-            // Issue chips float over the transcript's bottom edge, so they
+            // Issue and mention chips float over the transcript's bottom edge, so they
             // take clicks before it.
             if (button_event.button == 1 and native_state.issue_controller.handleIssueChipMouseButton(state, button_event.x, button_event.y, button_event.down)) {
+                syncWindowTextInput(window, state);
+                return true;
+            }
+            if (button_event.button == 1 and state.handleMentionChipMouseButton(.main, button_event.x, button_event.y, button_event.down)) {
                 syncWindowTextInput(window, state);
                 return true;
             }
@@ -3270,16 +3291,35 @@ fn logPasteShortcutEvent(state: *const AppState, event: *const palette.event.Key
     );
 }
 
-fn handleFileSearchNavigation(state: *AppState, event: *const palette.event.KeyEvent) bool {
+fn handleFileSearchEscape(state: *AppState, event: *const palette.event.KeyEvent) bool {
     if (!state.composer_controller.focused) return false;
     if (!state.hasActiveFileSearch()) return false;
     if (!event.down or event.repeat) return false;
-
-    if (event.hidScancode() == .up or (event.hidScancode() == .p and isCtrlPressed())) {
-        return state.moveFileSearchSelection(-1);
+    if (event.key != .escape and !(event.key == .unknown and event.hidScancode() == .escape)) return false;
+    if (state.dismissMentionSearch(.main)) {
+        state.noteInteraction();
+        return true;
     }
-    if (event.hidScancode() == .down or (event.hidScancode() == .n and isCtrlPressed())) {
-        return state.moveFileSearchSelection(1);
+    return false;
+}
+
+fn handleFileSearchNavigation(state: *AppState, event: *const palette.event.KeyEvent) bool {
+    if (!state.composer_controller.focused) return false;
+    if (!state.hasActiveFileSearch()) return false;
+    if (!event.down) return false;
+
+    const ctrl = event.mod.ctrl or isCtrlPressed();
+    if (event.hidScancode() == .up or (event.hidScancode() == .p and ctrl)) {
+        if (state.moveFileSearchSelection(-1)) {
+            state.noteInteraction();
+            return true;
+        }
+    }
+    if (event.hidScancode() == .down or (event.hidScancode() == .n and ctrl)) {
+        if (state.moveFileSearchSelection(1)) {
+            state.noteInteraction();
+            return true;
+        }
     }
     return false;
 }

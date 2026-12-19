@@ -10010,6 +10010,639 @@ extension FileCitation {
     }
 }
 
+enum MentionKind: String, Codable {
+    case `companion`
+    case `chat`
+    case `file`
+}
+
+enum MentionRefKind: String, Codable {
+    case `companion`
+    case `chat`
+}
+
+struct MentionRef: Codable {
+    var `kind`: MentionRefKind
+    var `title`: String
+    var `companion_id`: String? = nil
+    var `workspace_id`: String
+    var `thread_id`: String
+    var `host`: String? = nil
+}
+
+extension MentionRef {
+    private enum CodingKeys: String, CodingKey {
+        case `kind`
+        case `title`
+        case `companion_id`
+        case `workspace_id`
+        case `thread_id`
+        case `host`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`kind` = try c.decode(MentionRefKind.self, forKey: .`kind`)
+        self.`title` = try c.decode(String.self, forKey: .`title`)
+        if !c.contains(.`companion_id`) { self.`companion_id` = nil } else {
+        self.`companion_id` = try c.decodeIfPresent(String.self, forKey: .`companion_id`)
+        }
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        self.`thread_id` = try c.decode(String.self, forKey: .`thread_id`)
+        if !c.contains(.`host`) { self.`host` = nil } else {
+        self.`host` = try c.decodeIfPresent(String.self, forKey: .`host`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`kind`, forKey: .`kind`)
+        try c.encode(self.`title`, forKey: .`title`)
+        try c.encode(self.`companion_id`, forKey: .`companion_id`)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`thread_id`, forKey: .`thread_id`)
+        try c.encode(self.`host`, forKey: .`host`)
+    }
+}
+
+struct ParsedMention: Codable {
+    var `start`: Int64
+    var `end`: Int64
+    var `ref`: MentionRef
+}
+
+extension ParsedMention {
+    private enum CodingKeys: String, CodingKey {
+        case `start`
+        case `end`
+        case `ref`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`start` = try c.decode(Int64.self, forKey: .`start`)
+        self.`end` = try c.decode(Int64.self, forKey: .`end`)
+        self.`ref` = try c.decode(MentionRef.self, forKey: .`ref`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`start`, forKey: .`start`)
+        try c.encode(self.`end`, forKey: .`end`)
+        try c.encode(self.`ref`, forKey: .`ref`)
+    }
+}
+
+struct MentionDraftChip: Codable {
+    var `placeholder`: String
+    var `ref`: MentionRef
+}
+
+extension MentionDraftChip {
+    private enum CodingKeys: String, CodingKey {
+        case `placeholder`
+        case `ref`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`placeholder` = try c.decode(String.self, forKey: .`placeholder`)
+        self.`ref` = try c.decode(MentionRef.self, forKey: .`ref`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`placeholder`, forKey: .`placeholder`)
+        try c.encode(self.`ref`, forKey: .`ref`)
+    }
+}
+
+struct MentionCompanionCandidate: Codable {
+    var `id`: String
+    var `title`: String
+    var `workspace_id`: String = "verde-companions"
+    var `thread_id`: String = ""
+    var `host_id`: String = ""
+    var `host_runtime_id`: String? = nil
+    var `host_label`: String = ""
+    var `look`: String? = nil
+    var `last_active_ms`: Int64 = 0
+    var `online`: Bool = true
+}
+
+extension MentionCompanionCandidate {
+    private enum CodingKeys: String, CodingKey {
+        case `id`
+        case `title`
+        case `workspace_id`
+        case `thread_id`
+        case `host_id`
+        case `host_runtime_id`
+        case `host_label`
+        case `look`
+        case `last_active_ms`
+        case `online`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`id` = try c.decode(String.self, forKey: .`id`)
+        self.`title` = try c.decode(String.self, forKey: .`title`)
+        if !c.contains(.`workspace_id`) { self.`workspace_id` = "verde-companions" } else {
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        }
+        if !c.contains(.`thread_id`) { self.`thread_id` = "" } else {
+        self.`thread_id` = try c.decode(String.self, forKey: .`thread_id`)
+        }
+        if !c.contains(.`host_id`) { self.`host_id` = "" } else {
+        self.`host_id` = try c.decode(String.self, forKey: .`host_id`)
+        }
+        if !c.contains(.`host_runtime_id`) { self.`host_runtime_id` = nil } else {
+        self.`host_runtime_id` = try c.decodeIfPresent(String.self, forKey: .`host_runtime_id`)
+        }
+        if !c.contains(.`host_label`) { self.`host_label` = "" } else {
+        self.`host_label` = try c.decode(String.self, forKey: .`host_label`)
+        }
+        if !c.contains(.`look`) { self.`look` = nil } else {
+        self.`look` = try c.decodeIfPresent(String.self, forKey: .`look`)
+        }
+        if !c.contains(.`last_active_ms`) { self.`last_active_ms` = 0 } else {
+        self.`last_active_ms` = try c.decode(Int64.self, forKey: .`last_active_ms`)
+        }
+        if !c.contains(.`online`) { self.`online` = true } else {
+        self.`online` = try c.decode(Bool.self, forKey: .`online`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`id`, forKey: .`id`)
+        try c.encode(self.`title`, forKey: .`title`)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`thread_id`, forKey: .`thread_id`)
+        try c.encode(self.`host_id`, forKey: .`host_id`)
+        try c.encode(self.`host_runtime_id`, forKey: .`host_runtime_id`)
+        try c.encode(self.`host_label`, forKey: .`host_label`)
+        try c.encode(self.`look`, forKey: .`look`)
+        try c.encode(self.`last_active_ms`, forKey: .`last_active_ms`)
+        try c.encode(self.`online`, forKey: .`online`)
+    }
+}
+
+struct MentionChatCandidate: Codable {
+    var `workspace_id`: String
+    var `workspace_label`: String = ""
+    var `thread_id`: String
+    var `title`: String
+    var `host_id`: String = ""
+    var `host_runtime_id`: String? = nil
+    var `host_label`: String = ""
+    var `last_active_ms`: Int64 = 0
+    var `archived`: Bool = false
+    var `committed`: Bool = true
+}
+
+extension MentionChatCandidate {
+    private enum CodingKeys: String, CodingKey {
+        case `workspace_id`
+        case `workspace_label`
+        case `thread_id`
+        case `title`
+        case `host_id`
+        case `host_runtime_id`
+        case `host_label`
+        case `last_active_ms`
+        case `archived`
+        case `committed`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        if !c.contains(.`workspace_label`) { self.`workspace_label` = "" } else {
+        self.`workspace_label` = try c.decode(String.self, forKey: .`workspace_label`)
+        }
+        self.`thread_id` = try c.decode(String.self, forKey: .`thread_id`)
+        self.`title` = try c.decode(String.self, forKey: .`title`)
+        if !c.contains(.`host_id`) { self.`host_id` = "" } else {
+        self.`host_id` = try c.decode(String.self, forKey: .`host_id`)
+        }
+        if !c.contains(.`host_runtime_id`) { self.`host_runtime_id` = nil } else {
+        self.`host_runtime_id` = try c.decodeIfPresent(String.self, forKey: .`host_runtime_id`)
+        }
+        if !c.contains(.`host_label`) { self.`host_label` = "" } else {
+        self.`host_label` = try c.decode(String.self, forKey: .`host_label`)
+        }
+        if !c.contains(.`last_active_ms`) { self.`last_active_ms` = 0 } else {
+        self.`last_active_ms` = try c.decode(Int64.self, forKey: .`last_active_ms`)
+        }
+        if !c.contains(.`archived`) { self.`archived` = false } else {
+        self.`archived` = try c.decode(Bool.self, forKey: .`archived`)
+        }
+        if !c.contains(.`committed`) { self.`committed` = true } else {
+        self.`committed` = try c.decode(Bool.self, forKey: .`committed`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`workspace_label`, forKey: .`workspace_label`)
+        try c.encode(self.`thread_id`, forKey: .`thread_id`)
+        try c.encode(self.`title`, forKey: .`title`)
+        try c.encode(self.`host_id`, forKey: .`host_id`)
+        try c.encode(self.`host_runtime_id`, forKey: .`host_runtime_id`)
+        try c.encode(self.`host_label`, forKey: .`host_label`)
+        try c.encode(self.`last_active_ms`, forKey: .`last_active_ms`)
+        try c.encode(self.`archived`, forKey: .`archived`)
+        try c.encode(self.`committed`, forKey: .`committed`)
+    }
+}
+
+struct MentionFileCandidate: Codable {
+    var `path`: String
+    var `relative_path`: String = ""
+    var `file_name`: String = ""
+    var `score`: Int64 = 0
+}
+
+extension MentionFileCandidate {
+    private enum CodingKeys: String, CodingKey {
+        case `path`
+        case `relative_path`
+        case `file_name`
+        case `score`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`path` = try c.decode(String.self, forKey: .`path`)
+        if !c.contains(.`relative_path`) { self.`relative_path` = "" } else {
+        self.`relative_path` = try c.decode(String.self, forKey: .`relative_path`)
+        }
+        if !c.contains(.`file_name`) { self.`file_name` = "" } else {
+        self.`file_name` = try c.decode(String.self, forKey: .`file_name`)
+        }
+        if !c.contains(.`score`) { self.`score` = 0 } else {
+        self.`score` = try c.decode(Int64.self, forKey: .`score`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`path`, forKey: .`path`)
+        try c.encode(self.`relative_path`, forKey: .`relative_path`)
+        try c.encode(self.`file_name`, forKey: .`file_name`)
+        try c.encode(self.`score`, forKey: .`score`)
+    }
+}
+
+struct MentionSearchRequest: Codable {
+    var `query`: String = ""
+    var `active_host_id`: String? = nil
+    var `active_host_runtime_id`: String? = nil
+    var `active_workspace_id`: String? = nil
+    var `active_thread_id`: String? = nil
+    var `show_host_labels`: Bool = false
+    var `limit`: Int64 = 16
+    var `companions`: [MentionCompanionCandidate] = []
+    var `chats`: [MentionChatCandidate] = []
+    var `files`: [MentionFileCandidate] = []
+}
+
+extension MentionSearchRequest {
+    private enum CodingKeys: String, CodingKey {
+        case `query`
+        case `active_host_id`
+        case `active_host_runtime_id`
+        case `active_workspace_id`
+        case `active_thread_id`
+        case `show_host_labels`
+        case `limit`
+        case `companions`
+        case `chats`
+        case `files`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`query`) { self.`query` = "" } else {
+        self.`query` = try c.decode(String.self, forKey: .`query`)
+        }
+        if !c.contains(.`active_host_id`) { self.`active_host_id` = nil } else {
+        self.`active_host_id` = try c.decodeIfPresent(String.self, forKey: .`active_host_id`)
+        }
+        if !c.contains(.`active_host_runtime_id`) { self.`active_host_runtime_id` = nil } else {
+        self.`active_host_runtime_id` = try c.decodeIfPresent(String.self, forKey: .`active_host_runtime_id`)
+        }
+        if !c.contains(.`active_workspace_id`) { self.`active_workspace_id` = nil } else {
+        self.`active_workspace_id` = try c.decodeIfPresent(String.self, forKey: .`active_workspace_id`)
+        }
+        if !c.contains(.`active_thread_id`) { self.`active_thread_id` = nil } else {
+        self.`active_thread_id` = try c.decodeIfPresent(String.self, forKey: .`active_thread_id`)
+        }
+        if !c.contains(.`show_host_labels`) { self.`show_host_labels` = false } else {
+        self.`show_host_labels` = try c.decode(Bool.self, forKey: .`show_host_labels`)
+        }
+        if !c.contains(.`limit`) { self.`limit` = 16 } else {
+        self.`limit` = try c.decode(Int64.self, forKey: .`limit`)
+        }
+        if !c.contains(.`companions`) { self.`companions` = [] } else {
+        self.`companions` = try c.decode([MentionCompanionCandidate].self, forKey: .`companions`)
+        }
+        if !c.contains(.`chats`) { self.`chats` = [] } else {
+        self.`chats` = try c.decode([MentionChatCandidate].self, forKey: .`chats`)
+        }
+        if !c.contains(.`files`) { self.`files` = [] } else {
+        self.`files` = try c.decode([MentionFileCandidate].self, forKey: .`files`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`query`, forKey: .`query`)
+        try c.encode(self.`active_host_id`, forKey: .`active_host_id`)
+        try c.encode(self.`active_host_runtime_id`, forKey: .`active_host_runtime_id`)
+        try c.encode(self.`active_workspace_id`, forKey: .`active_workspace_id`)
+        try c.encode(self.`active_thread_id`, forKey: .`active_thread_id`)
+        try c.encode(self.`show_host_labels`, forKey: .`show_host_labels`)
+        try c.encode(self.`limit`, forKey: .`limit`)
+        try c.encode(self.`companions`, forKey: .`companions`)
+        try c.encode(self.`chats`, forKey: .`chats`)
+        try c.encode(self.`files`, forKey: .`files`)
+    }
+}
+
+struct MentionRankedItem: Codable {
+    var `kind`: MentionKind
+    var `title`: String
+    var `subtitle`: String
+    var `score`: Int64
+    var `companion_id`: String? = nil
+    var `workspace_id`: String? = nil
+    var `thread_id`: String? = nil
+    var `host`: String? = nil
+    var `host_id`: String? = nil
+    var `host_label`: String? = nil
+    var `look`: String? = nil
+    var `online`: Bool = true
+    var `path`: String? = nil
+    var `relative_path`: String? = nil
+    var `placeholder`: String
+    var `token`: String
+}
+
+extension MentionRankedItem {
+    private enum CodingKeys: String, CodingKey {
+        case `kind`
+        case `title`
+        case `subtitle`
+        case `score`
+        case `companion_id`
+        case `workspace_id`
+        case `thread_id`
+        case `host`
+        case `host_id`
+        case `host_label`
+        case `look`
+        case `online`
+        case `path`
+        case `relative_path`
+        case `placeholder`
+        case `token`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`kind` = try c.decode(MentionKind.self, forKey: .`kind`)
+        self.`title` = try c.decode(String.self, forKey: .`title`)
+        self.`subtitle` = try c.decode(String.self, forKey: .`subtitle`)
+        self.`score` = try c.decode(Int64.self, forKey: .`score`)
+        if !c.contains(.`companion_id`) { self.`companion_id` = nil } else {
+        self.`companion_id` = try c.decodeIfPresent(String.self, forKey: .`companion_id`)
+        }
+        if !c.contains(.`workspace_id`) { self.`workspace_id` = nil } else {
+        self.`workspace_id` = try c.decodeIfPresent(String.self, forKey: .`workspace_id`)
+        }
+        if !c.contains(.`thread_id`) { self.`thread_id` = nil } else {
+        self.`thread_id` = try c.decodeIfPresent(String.self, forKey: .`thread_id`)
+        }
+        if !c.contains(.`host`) { self.`host` = nil } else {
+        self.`host` = try c.decodeIfPresent(String.self, forKey: .`host`)
+        }
+        if !c.contains(.`host_id`) { self.`host_id` = nil } else {
+        self.`host_id` = try c.decodeIfPresent(String.self, forKey: .`host_id`)
+        }
+        if !c.contains(.`host_label`) { self.`host_label` = nil } else {
+        self.`host_label` = try c.decodeIfPresent(String.self, forKey: .`host_label`)
+        }
+        if !c.contains(.`look`) { self.`look` = nil } else {
+        self.`look` = try c.decodeIfPresent(String.self, forKey: .`look`)
+        }
+        if !c.contains(.`online`) { self.`online` = true } else {
+        self.`online` = try c.decode(Bool.self, forKey: .`online`)
+        }
+        if !c.contains(.`path`) { self.`path` = nil } else {
+        self.`path` = try c.decodeIfPresent(String.self, forKey: .`path`)
+        }
+        if !c.contains(.`relative_path`) { self.`relative_path` = nil } else {
+        self.`relative_path` = try c.decodeIfPresent(String.self, forKey: .`relative_path`)
+        }
+        self.`placeholder` = try c.decode(String.self, forKey: .`placeholder`)
+        self.`token` = try c.decode(String.self, forKey: .`token`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`kind`, forKey: .`kind`)
+        try c.encode(self.`title`, forKey: .`title`)
+        try c.encode(self.`subtitle`, forKey: .`subtitle`)
+        try c.encode(self.`score`, forKey: .`score`)
+        try c.encode(self.`companion_id`, forKey: .`companion_id`)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`thread_id`, forKey: .`thread_id`)
+        try c.encode(self.`host`, forKey: .`host`)
+        try c.encode(self.`host_id`, forKey: .`host_id`)
+        try c.encode(self.`host_label`, forKey: .`host_label`)
+        try c.encode(self.`look`, forKey: .`look`)
+        try c.encode(self.`online`, forKey: .`online`)
+        try c.encode(self.`path`, forKey: .`path`)
+        try c.encode(self.`relative_path`, forKey: .`relative_path`)
+        try c.encode(self.`placeholder`, forKey: .`placeholder`)
+        try c.encode(self.`token`, forKey: .`token`)
+    }
+}
+
+struct MentionSearchView: Codable {
+    var `items`: [MentionRankedItem]
+}
+
+extension MentionSearchView {
+    private enum CodingKeys: String, CodingKey {
+        case `items`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`items` = try c.decode([MentionRankedItem].self, forKey: .`items`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`items`, forKey: .`items`)
+    }
+}
+
+struct MentionSearchQuery: Codable {
+    var `api_version`: UInt32
+    var `revision`: String
+    var `data`: MentionSearchView?
+    var `error`: LocalError?
+}
+
+extension MentionSearchQuery {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `revision`
+        case `data`
+        case `error`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        self.`revision` = try c.decode(String.self, forKey: .`revision`)
+        self.`data` = try c.decodeIfPresent(MentionSearchView.self, forKey: .`data`)
+        self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`revision`, forKey: .`revision`)
+        try c.encode(self.`data`, forKey: .`data`)
+        try c.encode(self.`error`, forKey: .`error`)
+    }
+}
+
+struct MentionExpandRequest: Codable {
+    var `draft`: String
+    var `chips`: [MentionDraftChip] = []
+}
+
+extension MentionExpandRequest {
+    private enum CodingKeys: String, CodingKey {
+        case `draft`
+        case `chips`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`draft` = try c.decode(String.self, forKey: .`draft`)
+        if !c.contains(.`chips`) { self.`chips` = [] } else {
+        self.`chips` = try c.decode([MentionDraftChip].self, forKey: .`chips`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`draft`, forKey: .`draft`)
+        try c.encode(self.`chips`, forKey: .`chips`)
+    }
+}
+
+struct MentionExpandView: Codable {
+    var `text`: String
+}
+
+extension MentionExpandView {
+    private enum CodingKeys: String, CodingKey {
+        case `text`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`text` = try c.decode(String.self, forKey: .`text`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`text`, forKey: .`text`)
+    }
+}
+
+struct MentionExpandQuery: Codable {
+    var `api_version`: UInt32
+    var `revision`: String
+    var `data`: MentionExpandView?
+    var `error`: LocalError?
+}
+
+extension MentionExpandQuery {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `revision`
+        case `data`
+        case `error`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        self.`revision` = try c.decode(String.self, forKey: .`revision`)
+        self.`data` = try c.decodeIfPresent(MentionExpandView.self, forKey: .`data`)
+        self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`revision`, forKey: .`revision`)
+        try c.encode(self.`data`, forKey: .`data`)
+        try c.encode(self.`error`, forKey: .`error`)
+    }
+}
+
+struct MentionParseRequest: Codable {
+    var `text`: String
+}
+
+extension MentionParseRequest {
+    private enum CodingKeys: String, CodingKey {
+        case `text`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`text` = try c.decode(String.self, forKey: .`text`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`text`, forKey: .`text`)
+    }
+}
+
+struct MentionParseView: Codable {
+    var `mentions`: [ParsedMention]
+}
+
+extension MentionParseView {
+    private enum CodingKeys: String, CodingKey {
+        case `mentions`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`mentions` = try c.decode([ParsedMention].self, forKey: .`mentions`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`mentions`, forKey: .`mentions`)
+    }
+}
+
+struct MentionParseQuery: Codable {
+    var `api_version`: UInt32
+    var `revision`: String
+    var `data`: MentionParseView?
+    var `error`: LocalError?
+}
+
+extension MentionParseQuery {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `revision`
+        case `data`
+        case `error`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        self.`revision` = try c.decode(String.self, forKey: .`revision`)
+        self.`data` = try c.decodeIfPresent(MentionParseView.self, forKey: .`data`)
+        self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`revision`, forKey: .`revision`)
+        try c.encode(self.`data`, forKey: .`data`)
+        try c.encode(self.`error`, forKey: .`error`)
+    }
+}
+
 struct MarkdownNode: Codable {
     var `kind`: String
     var `start`: UInt64
@@ -10021,6 +10654,7 @@ struct MarkdownNode: Codable {
     var `language`: String? = nil
     var `children`: [MarkdownNode] = []
     var `citation`: FileCitation? = nil
+    var `mention`: MentionRef? = nil
 }
 
 extension MarkdownNode {
@@ -10035,6 +10669,7 @@ extension MarkdownNode {
         case `language`
         case `children`
         case `citation`
+        case `mention`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -10062,6 +10697,9 @@ extension MarkdownNode {
         if !c.contains(.`citation`) { self.`citation` = nil } else {
         self.`citation` = try c.decodeIfPresent(FileCitation.self, forKey: .`citation`)
         }
+        if !c.contains(.`mention`) { self.`mention` = nil } else {
+        self.`mention` = try c.decodeIfPresent(MentionRef.self, forKey: .`mention`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -10075,6 +10713,7 @@ extension MarkdownNode {
         try c.encode(self.`language`, forKey: .`language`)
         try c.encode(self.`children`, forKey: .`children`)
         try c.encode(self.`citation`, forKey: .`citation`)
+        try c.encode(self.`mention`, forKey: .`mention`)
     }
 }
 
