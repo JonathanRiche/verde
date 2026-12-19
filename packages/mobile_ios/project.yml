@@ -35,8 +35,10 @@ targets:
           VERDE_APS_ENVIRONMENT: development
         Release:
           VERDE_APS_ENVIRONMENT: production
-          CODE_SIGN_STYLE: Automatic
+          CODE_SIGN_STYLE: Manual
           DEVELOPMENT_TEAM: 38GQPVTPNT
+          CODE_SIGN_IDENTITY: Apple Distribution
+          PROVISIONING_PROFILE_SPECIFIER: Verde App Store
     entitlements:
       path: Generated/App.entitlements
       properties:
@@ -120,8 +122,10 @@ targets:
         DEAD_CODE_STRIPPING: YES
       configs:
         Release:
-          CODE_SIGN_STYLE: Automatic
+          CODE_SIGN_STYLE: Manual
           DEVELOPMENT_TEAM: 38GQPVTPNT
+          CODE_SIGN_IDENTITY: Apple Distribution
+          PROVISIONING_PROFILE_SPECIFIER: Verde Share App Store
     entitlements:
       path: Generated/ShareExtension.entitlements
       properties:
@@ -161,8 +165,10 @@ targets:
         DEAD_CODE_STRIPPING: YES
       configs:
         Release:
-          CODE_SIGN_STYLE: Automatic
+          CODE_SIGN_STYLE: Manual
           DEVELOPMENT_TEAM: 38GQPVTPNT
+          CODE_SIGN_IDENTITY: Apple Distribution
+          PROVISIONING_PROFILE_SPECIFIER: Verde NSE App Store
     # No aps-environment: the extension only reads the shared push keys.
     entitlements:
       path: Generated/NotificationServiceExtension.entitlements

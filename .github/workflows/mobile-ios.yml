@@ -51,6 +51,7 @@ jobs:
           DIST_P12_PASSWORD: ${{ secrets.IOS_DIST_P12_PASSWORD }}
           APP_PROFILE_BASE64: ${{ secrets.IOS_APP_PROFILE_BASE64 }}
           NSE_PROFILE_BASE64: ${{ secrets.IOS_NSE_PROFILE_BASE64 }}
+          SHARE_PROFILE_BASE64: ${{ secrets.IOS_SHARE_PROFILE_BASE64 }}
         run: |
           keychain="$RUNNER_TEMP/signing.keychain-db"
           keychain_password=$(uuidgen)
@@ -66,27 +67,42 @@ jobs:
             mkdir -p "$dir"
             echo "$APP_PROFILE_BASE64" | base64 --decode > "$dir/verde-app.mobileprovision"
             echo "$NSE_PROFILE_BASE64" | base64 --decode > "$dir/verde-nse.mobileprovision"
+            if [ -n "$SHARE_PROFILE_BASE64" ]; then
+              echo "$SHARE_PROFILE_BASE64" | base64 --decode > "$dir/verde-share.mobileprovision"
+            fi
           done
 
-      # Release signs App (aps-environment=production, group.dev.verdeai.app, keychain groups),
-      # ShareExtension (group.dev.verdeai.app), and NSE (shared keychain group) via Xcode
-      # automatic provisioning using the App Store Connect API key and imported distribution cert.
+      # Release signs aps-environment=production plus keychain-access-groups (app and NSE).
+      # When IOS_SHARE_PROFILE_BASE64 is configured (along with group.dev.verdeai.app on
+      # IOS_APP_PROFILE_BASE64), ShareExtension and the App Group are included automatically;
+      # otherwise Release strips them from the archive spec while simulator tests still build them.
       - name: Archive
         working-directory: packages/mobile_ios
         env:
           # Empty (variable unset) builds without push registration.
           VERDE_PUSH_RELAY_URL: ${{ vars.VERDE_PUSH_RELAY_URL }}
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          SHARE_PROFILE_BASE64: ${{ secrets.IOS_SHARE_PROFILE_BASE64 }}
         run: |
-          key="$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8"
-          printf '%s' "$ASC_KEY_P8" > "$key"
-          xcodegen generate
+          if [ -n "$SHARE_PROFILE_BASE64" ]; then
+            xcodegen generate
+          else
+            echo "IOS_SHARE_PROFILE_BASE64 not set; archiving Release without ShareExtension/App Group."
+            python3 - <<'PY'
+          src = open("project.yml", "r", encoding="utf-8").read()
+          out = src.replace(
+              "        # Share Extension hands staged files to the main app through this App Group container.\n"
+              "        com.apple.security.application-groups:\n"
+              "          - group.dev.verdeai.app\n",
+              "",
+          ).replace("      - target: ShareExtension\n", "")
+          assert out != src, "expected ShareExtension / App Group lines in project.yml"
+          open("project.release.yml", "w", encoding="utf-8").write(out)
+          PY
+            trap 'rm -f project.release.yml' EXIT
+            xcodegen generate --spec project.release.yml
+          fi
           xcodebuild -project Verde.xcodeproj -scheme Verde -configuration Release \
             -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/Verde.xcarchive" \
-            -allowProvisioningUpdates \
-            -authenticationKeyPath "$key" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
             CURRENT_PROJECT_VERSION=${{ github.run_number }} VERDE_PUSH_RELAY_URL="$VERDE_PUSH_RELAY_URL" archive
 
       - name: Upload to TestFlight
@@ -94,10 +110,15 @@ jobs:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          SHARE_PROFILE_BASE64: ${{ secrets.IOS_SHARE_PROFILE_BASE64 }}
         run: |
           key="$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8"
           printf '%s' "$ASC_KEY_P8" > "$key"
-          cat > "$RUNNER_TEMP/ExportOptions.plist" <<'PLIST'
+          share_profile_entry=""
+          if [ -n "$SHARE_PROFILE_BASE64" ]; then
+            share_profile_entry="      <key>dev.verdeai.app.ShareExtension</key><string>Verde Share App Store</string>"
+          fi
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -105,7 +126,14 @@ jobs:
             <key>method</key><string>app-store-connect</string>
             <key>destination</key><string>upload</string>
             <key>teamID</key><string>38GQPVTPNT</string>
-            <key>signingStyle</key><string>automatic</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>signingCertificate</key><string>Apple Distribution</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>dev.verdeai.app</key><string>Verde App Store</string>
+              <key>dev.verdeai.app.NotificationServiceExtension</key><string>Verde NSE App Store</string>
+          ${share_profile_entry}
+            </dict>
             <key>uploadSymbols</key><true/>
             <key>manageAppVersionAndBuildNumber</key><false/>
           </dict>
@@ -113,7 +141,6 @@ jobs:
           PLIST
           xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Verde.xcarchive" \
             -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" -exportPath "$RUNNER_TEMP/export" \
-            -allowProvisioningUpdates \
             -authenticationKeyPath "$key" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID"
           rm -f "$key"
 
