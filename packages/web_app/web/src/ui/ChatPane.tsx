@@ -218,6 +218,7 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
       // Internal Codex resume metadata is persisted for the daemon, but it is
       // not part of the user-facing web transcript.
       if (message.author === '__verde_codex_background_snapshot') continue
+      if (!props.embedded?.liveAvatar && message.message_id.endsWith('-stream') && !message.body) continue
       if (isCommandCardRow(message)) {
         const nextKind: 'tool' | 'subagent' = isSubagentCardRow(message) ? 'subagent' : 'tool'
         if (runKind != null && runKind !== nextKind) flush()
@@ -374,10 +375,8 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
     setWindowTarget((target) => Math.max(target, rowLimit()) + TRANSCRIPT_WINDOW_STEP)
   }
 
-  // Turn acceptance time while streaming — drives live group elapsed labels.
-  const workingSince = createMemo(
-    () => messages().find((m) => m.message_id.endsWith('-stream'))?.created_at_ms ?? null,
-  )
+  const working = createMemo(() => messages().findLast((m) => m.message_id.endsWith('-stream')))
+  const workingSince = () => working()?.created_at_ms ?? null
   const subagent = () => isSubagentThreadId(props.pane.thread_id)
 
   return (
@@ -505,6 +504,15 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
           </Show>
         </div>
       </div>
+      <Show when={working()}>
+        {(row) => <div class="shrink-0 px-3 py-2 lg:px-5">
+          <div class="mx-auto flex max-w-[900px] items-center gap-2 text-[12px] text-[var(--text-muted)]">
+            <span class="cmd-dot-pulse h-2 w-2 rounded-full bg-[var(--accent)]" />
+            {store.pendingApproval(props.pane) ? 'Waiting for approval' : row().author}
+            <Show when={workingSince()}>{(since) => <span class="tabular-nums">{formatElapsed(since(), nowMs())}</span>}</Show>
+          </div>
+        </div>}
+      </Show>
       <QuestionDock pane={props.pane} active={focused()} />
       <ApprovalCard pane={props.pane} />
       <Show when={!subagent()}><ComposerFollowup pane={props.pane} /></Show>
@@ -1064,7 +1072,7 @@ function MarkdownBody(props: { html: string; highlight: boolean }) {
 
 export function TranscriptRow(props: { message: Message; pane: LivePane }) {
   if (props.message.message_id.endsWith('-stream')) {
-    return <WorkingRow message={props.message} pane={props.pane} />
+    return <WorkingRow message={props.message} />
   }
   if (isDiffSummaryRow(props.message)) {
     return <DiffCard message={props.message} pane={props.pane} />
@@ -1265,7 +1273,6 @@ function attachmentLabel(attachment: Attachment): string {
   return attachment.name || attachment.path.split(/[\\/]/).filter(Boolean).at(-1) || 'Image attachment'
 }
 
-/// The streaming assistant bubble: author slot carries the desktop's ticking
 /// Pending tool approval, pinned between transcript and composer so the
 /// decision is reachable without scrolling; long bodies scroll inside the card.
 export function ApprovalCard(props: { pane: LivePane }) {
@@ -1371,8 +1378,6 @@ export function ApprovalCard(props: { pane: LivePane }) {
   )
 }
 
-/// "Working - m:ss" / "Thinking - m:ss" label; an empty stream shows the
-/// waiting placeholder.
 /// Compact live status for a companion's running turn (Revision R8): its
 /// animated avatar and "Working…", "Thinking…" or "Needs you" (which jumps to
 /// the approval card), the streamed reply, and the turn's tool rows behind an
@@ -1425,12 +1430,7 @@ function CompanionLiveRow(props: {
   )
 }
 
-function WorkingRow(props: { message: Message; pane: LivePane }) {
-  const label = () => {
-    const started = props.message.created_at_ms
-    const verb = store.pendingApproval(props.pane) ? 'Waiting for approval' : props.message.author || 'Working'
-    return started ? `${verb} - ${formatElapsed(started, nowMs())}` : verb
-  }
+function WorkingRow(props: { message: Message }) {
   // Every streamed delta re-renders this row with a longer body, and each
   // body is unique so the parse cache cannot help. Parsing the entire
   // accumulated stream per delta blocked the main thread (and typing) on
@@ -1446,17 +1446,8 @@ function WorkingRow(props: { message: Message; pane: LivePane }) {
   }
   return (
     <article class="min-w-0 rounded-[10px] border border-[var(--border-muted)] bg-[var(--assistant-card)] px-3 py-3 lg:px-4">
-      <div class="mb-1.5 flex items-center gap-2 text-[12px] text-[var(--text-subtle)]">
-        <span class="cmd-dot-pulse h-2 w-2 rounded-full bg-[var(--accent)]" />
-        {label()}
-      </div>
-      <Show
-        when={props.message.body.length > 0}
-        fallback={<div class="text-[14px] italic text-[var(--text-subtle)]">Waiting for streamed output...</div>}
-      >
-        {/* No highlighting while streaming: re-tokenizing per delta stalls input. */}
-        <MarkdownBody html={html()} highlight={false} />
-      </Show>
+      {/* No highlighting while streaming: re-tokenizing per delta stalls input. */}
+      <MarkdownBody html={html()} highlight={false} />
     </article>
   )
 }
@@ -1469,6 +1460,8 @@ function Composer(props: { pane: LivePane; focused: boolean; embedded?: Embedded
   const [caret, setCaret] = createSignal(0), [composing, setComposing] = createSignal(false)
   const updateSuggestions = () => { if (field) { setSuggestDraft(field.value); setCaret(field.selectionStart) } }
   const running = () => store.paneWorking(props.pane)
+  const canAsk = () => running() && store.canAskWhileRunning(props.pane)
+  const askKey = /Mac|iPhone|iPad/.test(navigator.platform) ? 'Cmd+Enter' : 'Ctrl+Enter'
   const sendLabel = () => running() ? (store.followupKindFor(props.pane) === 'steer' ? 'Steer' : 'Queue') : 'Send'
 
 
@@ -1554,9 +1547,25 @@ function Composer(props: { pane: LivePane; focused: boolean; embedded?: Embedded
     void store.submitFollowup(props.pane, 'queue').then(syncFieldFromStore)
   }
 
+  const askWhileRunning = async () => {
+    if (!field || uploading() || store.sending()) return
+    persistDraft()
+    suggestions()?.close()
+    const submitted = field.value
+    const accepted = await store.submitFollowup(props.pane, 'mid_task')
+    if (accepted && field.value === submitted) syncFieldFromStore()
+    else persistDraft()
+  }
+
   const onKeyDown = (event: KeyboardEvent) => {
     if (composing()) return
     if (suggestions()?.keydown(event)) { event.stopPropagation(); return }
+    if (running() && event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.shiftKey &&
+        !event.altKey && !event.defaultPrevented && !event.isComposing && event.keyCode !== 229) {
+      event.preventDefault()
+      if (!event.repeat) void askWhileRunning()
+      return
+    }
     if (event.key === 'Tab' && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey &&
         running() && (!blank() || attachments().length > 0 || mentionChips().length > 0)) {
       event.preventDefault()
@@ -1741,6 +1750,16 @@ function Composer(props: { pane: LivePane; focused: boolean; embedded?: Embedded
             <ComposerPickers pane={props.pane} />
           </div>
           <div class="min-w-0 flex-1 lg:hidden" />
+          <Show when={canAsk()}>
+            <button
+              type="button"
+              class="h-8 shrink-0 cursor-pointer rounded-full bg-[var(--panel-alt)] px-3 text-[13px] text-[var(--accent)] focus-visible:outline-2 disabled:opacity-35"
+              disabled={store.sending() || uploading() || blank()}
+              onClick={() => void askWhileRunning()}
+              title={`Ask without stopping the task (${askKey})`}
+              aria-keyshortcuts="Control+Enter Meta+Enter"
+            >Ask</button>
+          </Show>
           <Show when={running()}>
             <button type="button" class="composer-stop grid h-8 w-8 shrink-0 place-items-center rounded-full bg-[var(--warning)]" onClick={() => void store.stopTurn(props.pane)} aria-label="Stop" title="Stop this turn"><span class="h-[9px] w-[9px] rounded-[2px] bg-[rgba(13,18,19,0.9)]" /></button>
           </Show>
@@ -1762,7 +1781,12 @@ function Composer(props: { pane: LivePane; focused: boolean; embedded?: Embedded
             </button>
           <Show when={running()}><span class="composer-send-label">{sendLabel()}</span></Show>
         </div>
-        <Show when={running() && !store.pendingFollowup(props.pane)}><p class="composer-detail composer-followup-hint">{store.pendingFollowupHint(props.pane)}</p></Show>
+        <Show when={running() && !store.pendingFollowup(props.pane)}>
+          <p class="composer-detail composer-followup-hint">
+            <Show when={canAsk()}>{askKey} to ask while work continues · </Show>
+            {store.pendingFollowupHint(props.pane)}
+          </p>
+        </Show>
       </div>
       {/* A companion's composer has no project or folder chip (Revision R3). */}
       <Show when={!props.embedded}><ComposerRouting pane={props.pane} /></Show>

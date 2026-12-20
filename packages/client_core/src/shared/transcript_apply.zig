@@ -309,7 +309,9 @@ fn appendMessageEvent(
     const object = try payload.object();
     const title = jsonString(object, "title") orelse "System";
     const body = jsonString(object, "body") orelse "";
-    const index = try appendOwnedRow(allocator, rows, "system", title, body, object.get("message_id"));
+    const side = jsonString(object, "mid_task_role") orelse "";
+    const role: []const u8 = if (std.mem.eql(u8, side, "user")) "user" else if (std.mem.eql(u8, side, "assistant")) "assistant" else "system";
+    const index = try appendOwnedRow(allocator, rows, role, title, body, object.get("message_id"));
     errdefer {
         freeRow(allocator, &rows.items[index]);
         _ = rows.orderedRemove(index);
@@ -653,7 +655,7 @@ fn diffBodyAlloc(allocator: std.mem.Allocator, files: []const DiffFile) ![]u8 {
 }
 
 fn containsAssistant(rows: []const Row) bool {
-    for (rows) |row| if (std.mem.eql(u8, row.message.role, "assistant")) return true;
+    for (rows) |row| if (std.mem.eql(u8, row.message.role, "assistant") and std.mem.indexOf(u8, row.message.message_id, ":mid-task:") == null) return true;
     return false;
 }
 

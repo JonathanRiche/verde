@@ -281,10 +281,15 @@ and the follow-up receipt; the app only holds the text field while you type.
   background, and when you leave the chat. The core's draft (restored,
   pulled back, or cleared after a send) replaces the field only when there are no
   unsaved local edits.
-- **Send** is revision-checked `send`. While a turn runs, the button becomes
-  **Steer** (Codex, Claude, Pi without images) or **Queue** (`followup_submit`). The
-  follow-up card offers *Pull back to edit*, *Remove* (unsent only) and *Retry*.
-  **Stop** sits next to the send button.
+- **Send** is revision-checked `send`. While a turn runs, **Steer** sends text to
+  Codex, Claude, Pi, FX and Antigravity. Other providers and messages with
+  attachments default to **Queue**. Hold Send for the other options, including
+  **Interrupt and continue with this**. The follow-up card offers *Pull back to
+  edit*, *Remove* (unsent only) and *Retry*. **Stop** interrupts immediately.
+- **Ask without interrupting** is available by holding Send or pressing
+  Ctrl+Enter for a plain text draft on a supporting host. The reply appears
+  inline above the running timer. Asking leaves an existing queued message in
+  place. Attachments and quoted replies use the usual send options.
 - **`!command`** asks for confirmation in a sheet (command and cwd) before
   `shell_confirm`; `!!` sends a literal `!`. **`/command`** runs `slash_run` from the
   core's slash catalog (fetched once per provider on the first `/`), and `//` sends a

@@ -416,6 +416,7 @@ pub const RUNTIME_CAPABILITY_NAMES = RUNTIME_CAPABILITY_NAMES_BASE ++
         PEER_INTRODUCE_CAPABILITY,
         COMPANION_DECISIONS_CAPABILITY,
         CHAT_INTERRUPTED_RESUME_CAPABILITY,
+        CHAT_MID_TASK_REPLY_CAPABILITY,
         CHAT_QUESTIONS_CAPABILITY,
         CHAT_PIN_CAPABILITY,
         CHAT_REVIEW_CAPABILITY,
@@ -473,6 +474,8 @@ pub const CHAT_PIN_CAPABILITY: []const u8 = "chat.pin.v1";
 /// `chat.thread.review` and read projections (`core.snapshot`, `chat.thread.get`,
 /// `chat.thread.list`).
 pub const CHAT_REVIEW_CAPABILITY: []const u8 = "chat.review.v1";
+/// Standalone replies delivered in a running turn’s tail.
+pub const CHAT_MID_TASK_REPLY_CAPABILITY: []const u8 = "chat.mid_task_reply.v1";
 /// Auto-resuming chats whose turns were interrupted by a daemon restart
 /// (`chat.turns.resumeInterrupted`); store-backed.
 pub const CHAT_INTERRUPTED_RESUME_CAPABILITY: []const u8 = "chat.interrupted_resume.v1";

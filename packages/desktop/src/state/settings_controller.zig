@@ -189,6 +189,7 @@ pub const Draft = struct {
     diff_layout_preference: app_config.DiffLayoutPreference = .stacked,
     automatic_chat_titles_enabled: bool = true,
     auto_resume_interrupted_threads: bool = true,
+    mid_task_replies: bool = true,
     terminal_program_resume: bool = false,
     chat_title_provider: app_config.ChatTitleProvider = .codex,
     new_chat_provider: app_config.ChatProvider = .codex,
@@ -479,6 +480,7 @@ pub fn syncSettingsDraftFromConfig(self: anytype) void {
         .diff_layout_preference = self.app_config.diff_layout_preference,
         .automatic_chat_titles_enabled = self.app_config.automatic_chat_titles_enabled,
         .auto_resume_interrupted_threads = self.app_config.auto_resume_interrupted_threads,
+        .mid_task_replies = self.app_config.mid_task_replies,
         .terminal_program_resume = self.app_config.terminal_program_resume,
         .chat_title_provider = self.app_config.chat_title_provider,
         .new_chat_provider = self.app_config.new_chat_provider,
@@ -526,6 +528,7 @@ pub fn isSettingsDraftDirty(self: anytype) bool {
     if (draft.diff_layout_preference != self.app_config.diff_layout_preference) return true;
     if (draft.automatic_chat_titles_enabled != self.app_config.automatic_chat_titles_enabled) return true;
     if (draft.auto_resume_interrupted_threads != self.app_config.auto_resume_interrupted_threads) return true;
+    if (draft.mid_task_replies != self.app_config.mid_task_replies) return true;
     if (draft.terminal_program_resume != self.app_config.terminal_program_resume) return true;
     if (draft.chat_title_provider != self.app_config.chat_title_provider) return true;
     if (draft.new_chat_provider != self.app_config.new_chat_provider) return true;
@@ -733,6 +736,7 @@ fn applySettingsDraftToConfig(self: anytype) !void {
     self.app_config.diff_layout_preference = self.settings_controller.draft.diff_layout_preference;
     self.app_config.automatic_chat_titles_enabled = self.settings_controller.draft.automatic_chat_titles_enabled;
     self.app_config.auto_resume_interrupted_threads = self.settings_controller.draft.auto_resume_interrupted_threads;
+    self.app_config.mid_task_replies = self.settings_controller.draft.mid_task_replies;
     self.app_config.terminal_program_resume = self.settings_controller.draft.terminal_program_resume;
     self.app_config.chat_title_provider = self.settings_controller.draft.chat_title_provider;
     self.app_config.new_chat_provider = self.settings_controller.draft.new_chat_provider;

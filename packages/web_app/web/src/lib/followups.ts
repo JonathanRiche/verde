@@ -17,7 +17,7 @@ export function followupHint(pending: PendingFollowup | null, kind: FollowupKind
   if (pending) return pending.state === 'fallback_next_turn'
     ? 'Steering unavailable. Queued for the next turn.'
     : 'Queued. Sends after the current reply.'
-  return kind === 'steer' ? 'Send to steer · Tab to queue.' : 'Send to queue after the current reply.'
+  return kind === 'steer' ? 'Enter to steer · Tab to queue.' : 'Enter or Tab to queue after the current reply.'
 }
 
 // Only explicit pre-acceptance rejections can safely become a new turn.
@@ -156,6 +156,25 @@ export function createFollowupApi(deps: FollowupDependencies) {
       // A timeout may follow provider acceptance. Never silently queue it again.
       if (pendingFollowup(pane)?.state !== 'sent_inline') update(pane, value, { delivery: value.delivery !== 'uncertain' && error instanceof FollowupRejectedError ? 'unsent' : 'uncertain' })
       deps.notice(`${error instanceof Error ? error.message : 'Steer failed'}. Retry the pending follow-up to confirm delivery.`)
+      return false
+    }
+  }
+  // The daemon owns both transcript rows and any subsequent work. Never put
+  // this request into the browser queue or fall back to a normal steer.
+  const askWhileRunning = async (pane: LivePane, prompt: string): Promise<boolean> => {
+    const turn_id = deps.activeTurn(pane)
+    if (!turn_id || deps.remote(pane)) {
+      deps.notice('Mid-task replies need a running turn on the local host.')
+      return false
+    }
+    if (!prompt.trim()) return false
+    try {
+      const response = await deps.rpc(pane, 'chat.turn.mid_task_reply', { turn_id, prompt, steer_id: deps.id() })
+      if (response.error || response.ok === false) throw followupRpcError(response)
+      if (!unwrapResult<{ accepted?: boolean }>(response)?.accepted) throw new Error('Mid-task reply was not confirmed.')
+      return true
+    } catch (error) {
+      deps.notice(error instanceof Error ? error.message : 'Could not request a mid-task reply.')
       return false
     }
   }
@@ -314,7 +333,7 @@ export function createFollowupApi(deps: FollowupDependencies) {
   return {
     inhibit: (pane: LivePane) => { inhibited.add(followupKey(pane)) },
     ownsAttachment: (path: string) => Object.values(entries()).some((entry) => entry.images.some((image) => image.path === path)),
-    pendingFollowup, cancelFollowup, pullBackFollowup, retryFollowup, submit,
+    pendingFollowup, cancelFollowup, pullBackFollowup, retryFollowup, submit, askWhileRunning,
     pendingFollowupHint: (pane: LivePane): string | null => {
       const pending = pendingFollowup(pane)
       const outcome = pending && outcomes.get(pending.turn_id)

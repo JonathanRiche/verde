@@ -65,6 +65,7 @@ pub const Control = enum(u8) {
     diff_layout_split,
     automatic_chat_titles,
     auto_resume_interrupted_threads,
+    mid_task_replies,
     chat_title_provider_dropdown,
     chat_title_model_dropdown,
     new_chat_provider_dropdown,
@@ -277,6 +278,7 @@ const SettingsLayout = struct {
     chat_card: palette.Rect,
     automatic_chat_titles: palette.Rect,
     auto_resume_interrupted_threads: palette.Rect,
+    mid_task_replies: palette.Rect,
     chat_title_provider_dropdown: palette.Rect,
     chat_title_model_dropdown: palette.Rect,
     chat_hint_y: f32,
@@ -539,7 +541,7 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) SettingsLayo
         labeled;
     const chat_h = m.card_pad * 2.0 + m.title_h + m.row_gap + m.row_h +
         (if (auto_titles) m.row_gap + labeled else 0.0) +
-        m.row_gap + m.row_h +
+        (m.row_gap + m.row_h) * 2.0 +
         m.row_gap + labeled;
     const commit_h = m.card_pad * 2.0 + m.title_h + m.row_gap + labeled + m.row_gap + labeled;
     const terminal_h = m.card_pad * 2.0 + m.title_h + (m.row_gap + m.row_h) * 2.0;
@@ -752,7 +754,9 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) SettingsLayo
         .w = content_w - m.card_pad * 2.0,
         .h = m.row_h,
     };
-    const new_chat_defaults_label_y = auto_resume_interrupted_threads_y + m.row_h + m.row_gap;
+    var mid_task_replies = auto_resume_interrupted_threads;
+    mid_task_replies.y += m.row_h + m.row_gap;
+    const new_chat_defaults_label_y = mid_task_replies.y + m.row_h + m.row_gap;
     const new_chat_defaults_y = new_chat_defaults_label_y + m.label_h + m.inner_gap;
     const new_chat_defaults_w = content_w - m.card_pad * 2.0;
     const default_provider_w = (new_chat_defaults_w - m.inner_gap * 2.0) * 0.31;
@@ -1062,6 +1066,7 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) SettingsLayo
         .chat_card = chat_card,
         .automatic_chat_titles = automatic_chat_titles,
         .auto_resume_interrupted_threads = auto_resume_interrupted_threads,
+        .mid_task_replies = mid_task_replies,
         .chat_title_provider_dropdown = chat_title_provider_dropdown,
         .chat_title_model_dropdown = chat_title_model_dropdown,
         .chat_hint_y = chat_hint_y,
@@ -1687,6 +1692,7 @@ pub fn registerHits(state: *runtime.AppState, width: f32, height: f32, sink_queu
             queueControlHit(state, layout.chat_title_model_dropdown, layout.body_clip, .chat_title_model_dropdown, queue_hit);
         }
         queueControlHit(state, layout.auto_resume_interrupted_threads, layout.body_clip, .auto_resume_interrupted_threads, queue_hit);
+        queueControlHit(state, layout.mid_task_replies, layout.body_clip, .mid_task_replies, queue_hit);
         queueControlHit(state, layout.new_chat_provider_dropdown, layout.body_clip, .new_chat_provider_dropdown, queue_hit);
         queueControlHit(state, layout.new_chat_model_dropdown, layout.body_clip, .new_chat_model_dropdown, queue_hit);
         queueControlHit(state, layout.new_chat_reasoning_dropdown, layout.body_clip, .new_chat_reasoning_dropdown, queue_hit);
@@ -1990,6 +1996,7 @@ pub fn render(state: *runtime.AppState, width: f32, height: f32) void {
             drawChatTitleDropdown(state, layout.chat_title_model_dropdown, state.settingsChatTitleModelSelectedLabel(), .chat_title_model_dropdown, state.settings_controller.title_model_dropdown_open, layout.body_clip);
         }
         drawSwitchRow(state, layout.auto_resume_interrupted_threads, "Auto-resume interrupted chats", state.settings_controller.draft.auto_resume_interrupted_threads, isControlHovered(state, .auto_resume_interrupted_threads), layout.body_clip);
+        drawSwitchRow(state, layout.mid_task_replies, "Allow mid-task replies", state.settings_controller.draft.mid_task_replies, isControlHovered(state, .mid_task_replies), layout.body_clip);
         const new_chat_defaults_label_y = layout.new_chat_provider_dropdown.y - m.inner_gap - m.label_h;
         queueText(state, .{ .x = layout.new_chat_provider_dropdown.x, .y = new_chat_defaults_label_y, .w = layout.new_chat_provider_dropdown.w, .h = m.label_h }, "New chat", paletteColor(textLabel()), theme.scaledUi(12.5), layout.body_clip);
         queueText(state, .{ .x = layout.new_chat_model_dropdown.x, .y = new_chat_defaults_label_y, .w = layout.new_chat_model_dropdown.w, .h = m.label_h }, "Model", paletteColor(textLabel()), theme.scaledUi(12.5), layout.body_clip);
@@ -2489,6 +2496,7 @@ pub fn applyControl(state: *runtime.AppState, control_index: usize) void {
         .diff_layout_split => state.settings_controller.draft.diff_layout_preference = .split,
         .automatic_chat_titles => state.settings_controller.draft.automatic_chat_titles_enabled = !state.settings_controller.draft.automatic_chat_titles_enabled,
         .auto_resume_interrupted_threads => state.settings_controller.draft.auto_resume_interrupted_threads = !state.settings_controller.draft.auto_resume_interrupted_threads,
+        .mid_task_replies => state.settings_controller.draft.mid_task_replies = !state.settings_controller.draft.mid_task_replies,
         .chat_title_provider_dropdown => {
             state.settings_controller.title_provider_dropdown_open = !state.settings_controller.title_provider_dropdown_open;
             if (state.settings_controller.title_provider_dropdown_open) {

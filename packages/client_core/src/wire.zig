@@ -59,7 +59,7 @@ pub const Event = union(enum) {
     composer_reply: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, workspace_id: []const u8, thread_id: []const u8, message_id: []const u8, quote: []const u8 = "", author: []const u8 = "" },
     send: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, workspace_id: []const u8, thread_id: []const u8, draft_revision: []const u8, voice: bool = false },
     turn_cancel: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, workspace_id: []const u8, thread_id: []const u8, turn_id: []const u8 },
-    followup_submit: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, workspace_id: []const u8, thread_id: []const u8, draft_revision: []const u8, kind: enum { queue, steer, interrupt }, voice: bool = false },
+    followup_submit: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, workspace_id: []const u8, thread_id: []const u8, draft_revision: []const u8, kind: enum { queue, steer, interrupt, ask }, voice: bool = false },
     followup_retry: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, workspace_id: []const u8, thread_id: []const u8, followup_id: []const u8 },
     followup_send_again: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, workspace_id: []const u8, thread_id: []const u8, followup_id: []const u8 },
     followup_dismiss: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, workspace_id: []const u8, thread_id: []const u8, followup_id: []const u8, restore_to_draft: bool = false },

@@ -2038,9 +2038,14 @@ pub fn cancelLingeringToolCallEvents(
     }
 }
 
+pub fn isMidTaskMessage(id: ?[]const u8) bool {
+    return std.mem.indexOf(u8, id orelse "", ":mid-task:") != null;
+}
+
+/// Only streamed output from the main provider replaces the terminal reply.
 pub fn pendingTimelineEventsContainAssistant(events: []const chat_types.PendingTimelineEvent) bool {
     for (events) |event| {
-        if (event.role == .assistant) return true;
+        if (event.role == .assistant and !isMidTaskMessage(event.message_id)) return true;
     }
     return false;
 }

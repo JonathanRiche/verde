@@ -15,6 +15,17 @@ final class Pass2Tests: XCTestCase {
         XCTAssertEqual(markdownPlainText(blocks), "Root cause\n\nUse the retry path.\n\n• one\n• two\n\nlet a = 1\n\nCase\tAfter\na\tb")
     }
 
+    func testMidTaskAskIsOptionalAndNeverTheDefault() {
+        XCTAssertEqual(composerFollowupKind(provider: "antigravity", images: false), .steer)
+        XCTAssertEqual(composerFollowupKind(provider: "grok", images: false), .queue)
+        XCTAssertEqual(followupAlternatives(provider: "claude", images: false, canAsk: true), [.ask, .interrupt, .queue])
+        XCTAssertEqual(followupAlternatives(provider: "custom", images: false, canAsk: true), [.ask, .interrupt])
+        XCTAssertEqual(followupAlternatives(provider: "claude", images: true, canAsk: true), [.interrupt])
+        XCTAssertEqual(followupAlternatives(provider: "claude", images: false, canAsk: false), [.interrupt, .queue])
+        XCTAssertEqual(composerHintLine(.queue, text: "go", followupShown: false, canAsk: true),
+                       "Queue after the current reply. Hold Send to ask without interrupting.")
+    }
+
     func testSteerHintShowsOnce() {
         XCTAssertEqual(composerPlaceholder(.steer), "Steer the current reply…")
         XCTAssertEqual(composerPlaceholder(nil), "Ask anything, or use / for commands and @ to search files.")

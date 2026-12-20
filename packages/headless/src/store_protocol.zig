@@ -802,6 +802,7 @@ pub const ConfigChatSnapshot = struct {
     /// Providers with a configured or remembered starting model; any other
     /// provider starts on its CLI default.
     new_chat_defaults: []const ConfigNewChatDefault = &.{},
+    mid_task_replies: bool = true,
     /// Resolved `chat.title_provider` / `chat.title_model`, so detached
     /// clients regenerate titles with the same model as the desktop.
     title_provider: []const u8 = "codex",

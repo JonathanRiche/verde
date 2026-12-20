@@ -260,6 +260,9 @@ internal fun TranscriptScreen(
     val items = remember(state.thread, state.removed) {
         state.thread?.let(::transcriptItems).orEmpty().filterNot { it is TranscriptItem.Message && it.row.id in state.removed }
     }
+    // Keep the timer in view while reading earlier messages or asking a question.
+    val working = items.lastOrNull() as? TranscriptItem.Working
+    val feed = remember(items) { if (working == null) items else items.dropLast(1) }
     val now = rememberNow(state.turn?.started_at_ms != null)
     val context = TranscriptContext(model, now, onCitation, state.turn?.started_at_ms, threads, onOpenThread, onOpenSubagent, gitChanges, onMention)
     val openDrawer = LocalWorkspaceMenu.current
@@ -414,7 +417,7 @@ internal fun TranscriptScreen(
             }.focusGroup()) {
             CompositionLocalProvider(LocalDismissKeyboard provides dismissKeyboard, LocalNewestFocus provides newestFocus, LocalGroupTab provides groupTab) {
             when (val placeholder = transcriptPlaceholder(state)) {
-                null -> TranscriptList(items, state, context, renderers, jump = jump)
+                null -> TranscriptList(feed, state, context, renderers, jump = jump)
                 else -> Placeholder(placeholder, retryAll)
             }
             }
@@ -433,6 +436,7 @@ internal fun TranscriptScreen(
         }
         if (lower != null) Spacer(Modifier.height(lower.first))
         Column(if (lower != null) Modifier.fillMaxWidth().height(lower.second) else Modifier.fillMaxWidth()) {
+        if (working != null) Box(Modifier.padding(horizontal = 12.dp)) { renderers.working(working, context) }
         state.thread?.orchestration?.let { AgentsWaitingBar(it, state.thread) { agentsOpen = true } }
         // U1: running background commands stay in view above the composer.
         state.thread?.background_tasks?.takeIf { it.isNotEmpty() }?.let { tasks -> RunningTasksBar(tasks) { jump.target = it } }

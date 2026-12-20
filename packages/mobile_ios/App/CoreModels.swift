@@ -1663,6 +1663,7 @@ struct ChatComposerView: Codable {
     var `error`: LocalError?
     var `reply`: ChatReply? = nil
     var `can_reply`: Bool = false
+    var `can_ask`: Bool = false
 }
 
 extension ChatComposerView {
@@ -1680,6 +1681,7 @@ extension ChatComposerView {
         case `error`
         case `reply`
         case `can_reply`
+        case `can_ask`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1700,6 +1702,9 @@ extension ChatComposerView {
         if !c.contains(.`can_reply`) { self.`can_reply` = false } else {
         self.`can_reply` = try c.decode(Bool.self, forKey: .`can_reply`)
         }
+        if !c.contains(.`can_ask`) { self.`can_ask` = false } else {
+        self.`can_ask` = try c.decode(Bool.self, forKey: .`can_ask`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -1716,6 +1721,7 @@ extension ChatComposerView {
         try c.encode(self.`error`, forKey: .`error`)
         try c.encode(self.`reply`, forKey: .`reply`)
         try c.encode(self.`can_reply`, forKey: .`can_reply`)
+        try c.encode(self.`can_ask`, forKey: .`can_ask`)
     }
 }
 
@@ -4265,6 +4271,7 @@ enum EventFollowupSubmitKind: String, Codable {
     case `queue`
     case `steer`
     case `interrupt`
+    case `ask`
 }
 
 struct EventFollowupSubmit: Codable {

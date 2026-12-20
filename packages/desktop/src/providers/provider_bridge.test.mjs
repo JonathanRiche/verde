@@ -707,3 +707,19 @@ test('Claude image attachments are typed by magic bytes, with or without an exte
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('mid-task replies use isolated Opus and pending notes do not trigger a query', async () => {
+  const { context, events } = bridge();
+  const options = context.buildClaudeOptions({ mid_task_reply: true });
+  assert.equal(options.model, 'opus');
+  assert.equal(options.tools.length, 0);
+  assert.equal(options.persistSession, false);
+  const channel = vm.runInContext('activeClaudePromptChannel = createClaudePromptChannel("start")', context);
+  context.handleInputLine(JSON.stringify({ type: 'steer_prompt', request_id: 9, prompt: 'also lint', append_only: true }));
+  assert.equal(events.at(-1).accepted, true);
+  assert.equal(channel.generation, 0);
+  const input = channel.messages();
+  await input.next();
+  assert.equal((await input.next()).value.shouldQuery, false);
+  channel.close();
+});

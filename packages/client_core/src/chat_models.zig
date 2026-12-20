@@ -76,4 +76,4 @@ pub const ThreadView = struct { thread: p.ThreadSummary, rows: []const Row, page
 pub const Reply = struct { message_id: []const u8, quote: []const u8, author: []const u8 = "" };
 /// `reply`: the pending reply the next send carries, else null. `can_reply`: the host accepts
 /// replies (`chat.reply_to.v1`); hide Reply when false.
-pub const ComposerView = struct { draft: Draft, selection: Selection, catalogs: Catalogs, mentions: []const Mention, provider_ready: bool, can_send: bool, can_stop: bool, send_operation: ?h.Operation, followup: ?Followup, shell_confirmation: ?ShellConfirmation, @"error": ?h.LocalError, reply: ?Reply = null, can_reply: bool = false };
+pub const ComposerView = struct { draft: Draft, selection: Selection, catalogs: Catalogs, mentions: []const Mention, provider_ready: bool, can_send: bool, can_stop: bool, send_operation: ?h.Operation, followup: ?Followup, shell_confirmation: ?ShellConfirmation, @"error": ?h.LocalError, reply: ?Reply = null, can_reply: bool = false, can_ask: bool = false };

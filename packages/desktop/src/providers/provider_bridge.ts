@@ -142,7 +142,9 @@ function handleInputLine(line) {
     let accepted = false;
     try {
       const prompt = buildClaudePrompt(message);
-      accepted = steerClaude(prompt);
+      accepted = message.append_only
+        ? activeClaudePromptChannel?.push(prompt, "next", false) ?? false
+        : steerClaude(prompt);
     } catch {
       accepted = false;
     }
@@ -265,10 +267,12 @@ function createClaudePromptChannel(initialPrompt, initialUuid) {
     get generation() {
       return generation;
     },
-    push(prompt, priority) {
+    push(prompt, priority, shouldQuery = true) {
       if (closed) return false;
-      generation += 1;
+      // An append-only note produces no result, so never wait for one.
+      if (shouldQuery) generation += 1;
       const message = claudeUserMessage(prompt, priority);
+      if (!shouldQuery) message.shouldQuery = false;
       if (waiting) {
         const resolve = waiting;
         waiting = null;
@@ -992,6 +996,11 @@ function buildClaudeOptions(request) {
     // every steer in that window fail.
     env: claudeProcessEnv(process.env),
   };
+
+  if (request.mid_task_reply) {
+    return { ...options, model: "opus", tools: [], strictMcpConfig: true, mcpServers: {},
+      hooks: {}, maxTurns: 1, persistSession: false, thinking: { type: "disabled" } };
+  }
 
   const mode = claudePermissionMode(request.approval_policy, request.sandbox_mode);
   if (mode) {

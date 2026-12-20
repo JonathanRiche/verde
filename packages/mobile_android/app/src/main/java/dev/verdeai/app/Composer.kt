@@ -33,6 +33,8 @@ import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.border
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.key.key
@@ -184,6 +186,7 @@ internal fun followupCardModel(f: ChatFollowup, kind: EventFollowupSubmitKind): 
 internal fun sendLabel(text: String, running: Boolean, kind: EventFollowupSubmitKind) = when (composerAction(text)) {
     ComposerAction.Shell, is ComposerAction.Slash -> "Run"
     else -> if (!running) "Send" else when (kind) {
+        EventFollowupSubmitKind.ask -> "Ask"
         EventFollowupSubmitKind.steer -> "Steer"
         EventFollowupSubmitKind.interrupt -> "Interrupt"
         EventFollowupSubmitKind.queue -> "Queue"
@@ -192,6 +195,7 @@ internal fun sendLabel(text: String, running: Boolean, kind: EventFollowupSubmit
 
 /** What sending now does while a turn runs (placeholder / hint, shown once). */
 internal fun followupKindHint(kind: EventFollowupSubmitKind): String = when (kind) {
+    EventFollowupSubmitKind.ask -> "Ask without interrupting"
     EventFollowupSubmitKind.steer -> "Steer the current reply"
     EventFollowupSubmitKind.interrupt -> "Interrupts and continues with this"
     EventFollowupSubmitKind.queue -> "Queue after the current reply"
@@ -259,14 +263,26 @@ internal fun ChatComposer(model: TranscriptModel, state: TranscriptState,
     val provider = view?.selection?.provider ?: state.thread?.thread?.provider
     val attachments = view?.draft?.attachments.orEmpty()
     val kind = followupKind(provider, attachments.isNotEmpty())
-    val alternatives = followupAlternatives(provider, attachments.isNotEmpty())
+    val action = composerAction(composer.field.text)
+    val followup = running && (action == ComposerAction.Prompt || action is ComposerAction.Literal)
+    val canAsk = followup && view?.can_ask == true
+    val askOnly = canAsk && view?.followup?.let(::followupDelivered) == false
+    val alternatives = if (askOnly) listOf(EventFollowupSubmitKind.ask)
+        else followupAlternatives(provider, attachments.isNotEmpty(), canAsk)
     var sendMenu by remember { mutableStateOf(false) }
-    // Send; while a turn runs a long-press offers steer / interrupt / queue.
+    // Long-press opens alternate ways to send while the turn runs.
     val sendButton = @Composable { canSend: Boolean ->
-        val label = if (view?.send_operation?.state == "pending" || composer.busy) "Sending…" else sendLabel(composer.field.text, state.turn != null, kind)
-        val followup = state.turn != null && composerAction(composer.field.text).let { it == ComposerAction.Prompt || it is ComposerAction.Literal }
+        val label = when {
+            view?.send_operation?.state == "pending" || composer.busy -> "Sending…"
+            askOnly -> "Send options"
+            else -> sendLabel(composer.field.text, running, kind)
+        }
         Box {
             SendControl(label = label, enabled = canSend, onClick = {
+                if (askOnly) {
+                    sendMenu = true
+                    return@SendControl
+                }
                 // A6-5: a send keeps the keyboard as it was: closed stays closed.
                 val keyboardWasUp = imeVisibleNow
                 composer.submit()
@@ -283,7 +299,6 @@ internal fun ChatComposer(model: TranscriptModel, state: TranscriptState,
     }
     val sendPending = view?.send_operation?.state == "pending"
     val text = composer.field.text
-    val action = composerAction(text)
     val hasContent = text.isNotBlank() || attachments.isNotEmpty() || composer.draftMentions.isNotEmpty()
     val mentionCatalog = LocalMentionCatalog.current
     val activeHostId = state.browse.hostId
@@ -291,10 +306,16 @@ internal fun ChatComposer(model: TranscriptModel, state: TranscriptState,
     val ready = view?.provider_ready == true
     val canSubmit = view != null && hasContent && composer.pendingSelection == null && !composer.busy && !sendPending && when {
         action is ComposerAction.Slash -> ready
-        running -> ready && (action == ComposerAction.Shell || view.followup?.let(::followupDelivered) != false)
+        running -> ready && (canAsk || action == ComposerAction.Shell || view.followup?.let(::followupDelivered) != false)
         else -> view.can_send
     }
 
+    val askShortcut = Modifier.onPreviewKeyEvent { event ->
+        if (!canSubmit || !canAsk || event.key != androidx.compose.ui.input.key.Key.Enter ||
+            !(event.isCtrlPressed || event.isMetaPressed)) return@onPreviewKeyEvent false
+        if (event.type == androidx.compose.ui.input.key.KeyEventType.KeyDown) composer.submitAs(EventFollowupSubmitKind.ask)
+        true
+    }
     val density = LocalDensity.current
     val screenHeight = LocalConfiguration.current.screenHeightDp.dp
     val keyboardHeight = with(density) { WindowInsets.ime.getBottom(this).toDp() }
@@ -369,7 +390,7 @@ internal fun ChatComposer(model: TranscriptModel, state: TranscriptState,
                     else -> "Loading…"
                 }
                 !ready -> "Offline. Your draft is kept."
-                running -> followupHint(null, kind)
+                running -> followupHint(null, kind) + if (canAsk && dense) ". Hold Send to ask." else ""
                 compact && placeholderText != null -> placeholderText
                 // S49: at the largest text sizes the hint stays short enough to fit.
                 LocalDensity.current.fontScale > 1.3f -> "Ask anything"
@@ -387,7 +408,7 @@ internal fun ChatComposer(model: TranscriptModel, state: TranscriptState,
                 BasicTextField(
                     value = composer.field,
                     onValueChange = { if (!sendPending) composer.edit(it) },
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).focusRequester(fieldFocus).ownsFocusRing().tabMovesFocus().testTag(COMPOSER_FIELD),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).focusRequester(fieldFocus).ownsFocusRing().then(askShortcut).tabMovesFocus().testTag(COMPOSER_FIELD),
                     readOnly = sendPending,
                     decorationBox = { innerTextField ->
                         Box(Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.CenterStart) {
@@ -452,7 +473,7 @@ internal fun ChatComposer(model: TranscriptModel, state: TranscriptState,
                     .then(resizedHeight?.let { Modifier.height(it.dp.coerceIn(56.dp, maxFieldHeight)) }
                         ?: Modifier.heightIn(min = 56.dp, max = maxFieldHeight))
                     .onSizeChanged { measuredHeight = it.height / density.density }
-                    .focusRequester(fieldFocus).ownsFocusRing().tabMovesFocus().testTag(COMPOSER_FIELD),
+                    .focusRequester(fieldFocus).ownsFocusRing().then(askShortcut).tabMovesFocus().testTag(COMPOSER_FIELD),
                 readOnly = sendPending,
                 decorationBox = { innerTextField ->
                     Box(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
@@ -484,7 +505,8 @@ internal fun ChatComposer(model: TranscriptModel, state: TranscriptState,
                 if (!running || hasContent) sendButton(canSubmit)
             }
             // A2-10: while the field is empty its placeholder already says this; say it once.
-            if (running && view?.followup == null && text.isNotEmpty()) Text(followupHint(null, kind),
+            if (running && view?.followup?.let(::followupDelivered) != false && text.isNotEmpty()) Text(followupHint(null, kind) +
+                if (canAsk) ". Hold Send to ask without interrupting." else "",
                 color = VerdeColors.Subtle, style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.testTag("composer-action-hint"))
             }

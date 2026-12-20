@@ -16,6 +16,7 @@ const runtime_log = @import("../runtime/log.zig");
 const zig_markdown = @import("zig_markdown");
 const RuntimeService = @import("../runtime/service.zig");
 const daemon_client = @import("../daemon/client.zig");
+const daemon_features = @import("../daemon/features.zig");
 const session_protocol = @import("headless").session_protocol;
 const loop_wakeup = @import("loop_wakeup");
 const platform_process = @import("../platform/process.zig");
@@ -675,6 +676,7 @@ pub const State = struct {
     /// In-flight chat.turn.start acceptance workers (7.5): the RPC runs off
     /// the event thread; outcomes commit on the main thread in pollSend.
     acceptance_dispatches: std.ArrayListUnmanaged(*AcceptanceDispatch) = .empty,
+    mid_task_requests: std.ArrayListUnmanaged(*MidTaskRequest) = .empty,
     /// In-flight chat.turn.tail long-polls, one per tailed daemon turn: each
     /// RPC parks off the render thread and its response commits on the main
     /// thread in pollSend. A slot per turn keeps one parked tail from
@@ -697,6 +699,8 @@ pub const State = struct {
             dispatch.destroy(allocator);
         }
         self.acceptance_dispatches.deinit(std.heap.page_allocator);
+        for (self.mid_task_requests.items) |request| request.destroy();
+        self.mid_task_requests.deinit(std.heap.page_allocator);
         for (self.remote_tail_dispatches.items) |*dispatch| dispatch.deinit(allocator);
         self.remote_tail_dispatches.deinit(allocator);
         for (self.remote_control_dispatches.items) |*dispatch| dispatch.deinit(allocator);
@@ -2544,10 +2548,145 @@ pub fn pendingFollowupSnapshotCached(self: anytype) ?*const PendingFollowup {
     return if (cache.followup) |*value| value else null;
 }
 
+// This worker only waits for acceptance. Both sides of the exchange are
+// delivered by the running turn's tail, including on other clients.
+const MidTaskRequest = struct {
+    arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
+    project_id: []const u8,
+    thread_id: []const u8,
+    turn_id: []const u8,
+    pref_path: []const u8,
+    prompt: []const u8,
+    worker: ?std.Thread = null,
+    done: std.atomic.Value(bool) = .init(false),
+    failure: ?[]const u8 = null,
+
+    fn destroy(self: *MidTaskRequest) void {
+        if (self.worker) |worker| worker.join();
+        self.arena.deinit();
+        std.heap.page_allocator.destroy(self);
+    }
+
+    fn run(self: *MidTaskRequest) void {
+        self.failure = self.submit() catch "Could not confirm the mid-task reply. Check the conversation before retrying.";
+        self.done.store(true, .release);
+        loop_wakeup.notify();
+    }
+
+    fn submit(self: *MidTaskRequest) !?[]const u8 {
+        const alloc = self.arena.allocator();
+        const response = try daemon_client.requestAllocWithTimeout(alloc, self.pref_path, "chat.turn.mid_task_reply", .{
+            .turn_id = self.turn_id,
+            .steer_id = try alloc.print("gui-mid-task:{d}", .{unixTimestampMs()}),
+            .prompt = self.prompt,
+        }, 1, 5000);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, response, .{});
+        if (parsed.value != .object) return error.InvalidDaemonResponse;
+        if (parsed.value.object.get("error")) |err| {
+            if (err == .object) return jsonValueString(err.object.get("message") orelse .null) orelse "Mid-task reply declined.";
+            return error.InvalidDaemonResponse;
+        }
+        const result = try jsonRpcResult(parsed.value);
+        if (result != .object) return error.InvalidDaemonResponse;
+        const accepted = result.object.get("accepted") orelse .null;
+        if (accepted != .bool or !accepted.bool) return error.InvalidDaemonResponse;
+        return null;
+    }
+};
+
+fn midTaskUnavailable(self: anytype, thread: *const ChatThread) ?[]const u8 {
+    if (!self.app_config.mid_task_replies) return "Enable mid-task replies in Chat settings.";
+    if (threadUsesRemoteRuntime(thread)) return "Mid-task replies are available on local hosts only.";
+    if (daemon_features.current().unavailableReason(.mid_task_reply)) |reason| return reason;
+    if (thread.draftImageCount() != 0 or self.issues.chipCount(thread.local_thread_id) != 0 or self.hasDraftMentionsForTarget(.main))
+        return "Mid-task replies support plain text only. Remove attachments and mentions first.";
+    return null;
+}
+
+/// Send a side question without touching the current send or its queued follow-up.
+pub fn requestMidTaskReply(self: anytype) void {
+    const thread = self.currentThread();
+    if (midTaskUnavailable(self, thread)) |reason| return self.setSidebarNotice(reason);
+    if (std.mem.trim(u8, thread.currentDraft(), &std.ascii.whitespace).len == 0)
+        return self.setSidebarNotice("Type a message first.");
+    startMidTaskRequest(self, thread) catch |err| return self.setSidebarNotice(switch (err) {
+        error.NotRunning => "A running chat turn is required.",
+        error.Busy => "Still sending the previous question.",
+        else => "Could not send the mid-task question.",
+    });
+    self.clearDraft();
+    self.resetComposerInputWidget();
+    self.updateFileSearch();
+}
+
+fn startMidTaskRequest(self: anytype, thread: *const ChatThread) !void {
+    const page = std.heap.page_allocator;
+    const requests = &self.chat_controller.mid_task_requests;
+    try requests.ensureUnusedCapacity(page, 1);
+    const request = try page.create(MidTaskRequest);
+    request.* = .{ .project_id = "", .thread_id = "", .turn_id = "", .pref_path = "", .prompt = "" };
+    errdefer request.destroy();
+    const alloc = request.arena.allocator();
+    {
+        const send = thread.send_state;
+        send.mutex.lock();
+        defer send.mutex.unlock();
+        if (send.status != .pending or !send.daemon_owned or send.stop_requested or send.acceptance_pending) return error.NotRunning;
+        const turn_id = send.daemon_turn_id orelse return error.NotRunning;
+        for (requests.items) |other| if (std.mem.eql(u8, other.turn_id, turn_id)) return error.Busy;
+        request.turn_id = try alloc.dupe(u8, turn_id);
+    }
+    request.project_id = try alloc.dupe(u8, self.currentProject().id);
+    request.thread_id = try alloc.dupe(u8, thread.local_thread_id);
+    request.pref_path = try alloc.dupe(u8, self.storage.pref_path);
+    request.prompt = try alloc.dupe(u8, thread.currentDraft());
+    request.worker = try std.Thread.spawn(.{}, MidTaskRequest.run, .{request});
+    requests.appendAssumeCapacity(request);
+}
+
+fn pollMidTaskRequests(self: anytype) bool {
+    const requests = &self.chat_controller.mid_task_requests;
+    var changed = false;
+    var index: usize = 0;
+    while (index < requests.items.len) {
+        const request = requests.items[index];
+        if (!request.done.load(.acquire)) {
+            index += 1;
+            continue;
+        }
+        _ = requests.swapRemove(index);
+        defer request.destroy();
+        const failure = request.failure orelse continue;
+        self.setSidebarNotice(failure);
+        changed = true;
+        const target = self.projectThreadIndexByLocalId(request.project_id, request.thread_id) orelse continue;
+        const project = &self.project_controller.projects.items[target.project_index];
+        const thread = &project.threads.items[target.thread_index];
+        if (thread.currentDraft().len != 0 or thread.draftImageCount() != 0) continue;
+        thread.setDraft(request.prompt);
+        self.noteThreadDraftMutation(thread);
+        if (target.project_index == self.project_controller.selected_index and target.thread_index == project.currentThreadIndex())
+            self.resetComposerInputWidget();
+    }
+    return changed;
+}
+
 pub fn pendingFollowupHint(self: anytype) ?[:0]const u8 {
     if (self.project_controller.projects.items.len == 0) return null;
     const thread = self.currentThread();
-    if (!thread.isSendPending()) return null;
+    const send = thread.send_state;
+    send.mutex.lock();
+    const pending = send.status == .pending;
+    const can_ask = send.daemon_owned and send.daemon_turn_id != null and !send.stop_requested and !send.acceptance_pending;
+    send.mutex.unlock();
+    if (!pending) return null;
+    if (can_ask and midTaskUnavailable(self, thread) == null) {
+        const ask = if (builtin.target.os.tag == .macos) "Cmd+Enter to ask" else "Ctrl+Enter to ask";
+        return if (providerSupportsSteer(thread.provider))
+            ask ++ " · Enter to steer · Tab to queue"
+        else
+            ask ++ " · Enter or Tab to queue";
+    }
     return if (providerSupportsSteer(thread.provider))
         "Enter to steer \u{00B7} Tab to queue"
     else
@@ -4774,6 +4913,9 @@ pub fn pollSend(self: anytype) bool {
         // polling so a rejected acceptance tears the armed send down before
         // its thread is tail-polled.
         changed = pollAcceptanceDispatches(self) or changed;
+        if (comptime @hasDecl(std.meta.Child(@TypeOf(self)), "noteThreadDraftMutation")) {
+            changed = pollMidTaskRequests(self) or changed;
+        }
         // Controls drain before tails and queued controls start before any new
         // tail ticket, so a busy profile cannot starve stop/approval behind a
         // continuous stream of polling requests.
@@ -6445,8 +6587,9 @@ pub fn applyDaemonChatEventLocked(self: anytype, send_state: *SendState, kind: [
         // R6: a companion's steer or message names its sender.
         if (payload_message_id) |value| message_senders.noteJson(value, object.get("sender"));
         message_senders.noteRoutineJson(object.get("sender"), body);
+        const side_role = jsonValueString(object.get("mid_task_role") orelse .null) orelse "";
         var event: PendingTimelineEvent = .{
-            .role = .system,
+            .role = if (std.mem.eql(u8, side_role, "user")) .user else if (std.mem.eql(u8, side_role, "assistant")) .assistant else .system,
             .author = owned_author,
             .body = owned_body,
             .updated_at_ms = unixTimestampMs(),
@@ -7797,6 +7940,22 @@ fn adoptionRefreshTurnMatch(
         if (match != .missing) return match;
     }
     return .missing;
+}
+
+test "mid-task messages render inline without consuming the main turn reply" {
+    var send: SendState = .{ .provider = .claude, .status = .pending };
+    defer freePendingTimelineEventsLocked(std.heap.page_allocator, &send.pending_events);
+    try applyDaemonChatEventLocked({}, &send, "message",
+        \\{"mid_task_role":"user","message_id":"turn:mid-task:q","title":"You","body":"Progress?"}
+    );
+    try applyDaemonChatEventLocked({}, &send, "message",
+        \\{"mid_task_role":"assistant","message_id":"turn:mid-task:a","title":"Claude","body":"Running tests."}
+    );
+    const rows = send.pending_events.items;
+    try std.testing.expect(send.status == .pending);
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try std.testing.expect(rows[0].role == .user and rows[1].role == .assistant);
+    try std.testing.expect(!pendingTimelineEventsContainAssistant(rows));
 }
 
 test "daemon tail splits assistant text at terminal think like the durable reducer" {
@@ -9960,7 +10119,7 @@ pub fn applySendSuccess(
     const reply_trimmed = std.mem.trim(u8, result.reply_text, &std.ascii.whitespace);
     if (reply_trimmed.len > 0 and !quiet_markers.isSuppressedQuietAssistant(result.reply_text, false) and thread.messages.items.len > 0) {
         const last_message = thread.messages.items[thread.messages.items.len - 1];
-        if (last_message.role != .assistant or !std.mem.eql(u8, last_message.body, result.reply_text)) {
+        if (last_message.role != .assistant or utils.isMidTaskMessage(last_message.message_id) or !std.mem.eql(u8, last_message.body, result.reply_text)) {
             try thread.messages.append(self.allocator, .{
                 .role = .assistant,
                 .author = try self.dupeZ(chat_threads.providerLabel(thread.provider)),

@@ -5451,18 +5451,25 @@ fn renderTranscriptLoadingIndicator(state: *app_state.AppState, rect: palette.Re
 fn renderTranscriptContent(state: *app_state.AppState, rect: palette.Rect, lane: TranscriptLane, options: TranscriptRenderOptions) bool {
     // At rest this is the shared composer/transcript formula. During the sidebar
     // slide only its width is final, preventing a fresh message wrap every frame.
-    const column = transcriptColumnAtLayoutWidth(rect, lane);
-    // Clip to full transcript body (same x/w as layout rect) so GL text and bubbles
-    // stay below the workspace header when scrolled.
-    const clip = rect;
+    // Dock the running timer outside the scrollable area so it never covers
+    // an inline answer. A working agents banner already includes the timer.
+    const thread = state.currentThread();
+    const send = thread.send_state;
+    send.mutex.lock();
+    const running_chat = send.status == .pending and !send.local_command;
+    send.mutex.unlock();
+    const dock_status = running_chat and !agents_bar_owns_turn_status and companionLiveStatus(state, thread) == null;
+    const strip_h = if (dock_status) @round(theme.scaledUi(STICKY_TURN_STRIP_CSS)) else 0.0;
+    var clip = rect;
+    clip.h = @max(rect.h - strip_h, 0.0);
+    const strip: palette.Rect = .{ .x = rect.x, .y = rect.y + clip.h, .w = rect.w, .h = strip_h };
+    const column = transcriptColumnAtLayoutWidth(clip, lane);
     const active_geometry = options.active_geometry;
     const pane_id = options.pane_id;
     if (active_geometry) {
         state.transcript_controller.palette_column = column;
         state.transcript_controller.palette_clip = clip;
     }
-
-    const thread = state.currentThread();
 
     // A daemon projection refresh swaps in threads whose transcript tail is
     // paged out (persisted offset set, no in-memory rows). Request the tail
@@ -5613,29 +5620,22 @@ fn renderTranscriptContent(state: *app_state.AppState, rect: palette.Rect, lane:
     if (active_geometry) state.transcript_controller.palette_scroll_y = scroll_y;
     if (active_geometry) logTranscriptStreamSettled(thread, has_pending_stream, content_height, max_scroll, scroll_y, saved_scroll, follow_tail, column.h);
 
-    // A1: while the turn's status is pinned, the top of the viewport is a
-    // reserved strip: content is clipped below it, so the pill never sits on
-    // (or fades) a line of text. Whether the pill shows is only known after
-    // the pending pass, so the strip follows the previous frame's result.
-    const strip_key = @intFromPtr(thread);
-    const strip_h = if (has_pending_stream and stickyStripActive(strip_key)) @round(theme.scaledUi(STICKY_TURN_STRIP_CSS)) else 0.0;
-    const content_clip: palette.Rect = .{ .x = clip.x, .y = clip.y + strip_h, .w = clip.w, .h = @max(clip.h - strip_h, 0.0) };
     // Rows record their click targets (card toggles, "Show more", subagent
     // open, copy buttons, task actions) at full row size; clip the ones this
     // pass adds to the painted content so a click in the strip (or past the
     // viewport) never reaches a row hidden under it.
     const hit_marks = StateHitMarks.take(state);
-    var content_y = renderCommittedTranscript(state, thread, column, scroll_y, content_clip);
-    if (active_geometry) companion_transcript.drawRevealHighlight(state, thread, column, scroll_y, estimatedPartialTranscriptHeight(thread), content_clip);
+    var content_y = renderCommittedTranscript(state, thread, column, scroll_y, clip);
+    if (active_geometry) companion_transcript.drawRevealHighlight(state, thread, column, scroll_y, estimatedPartialTranscriptHeight(thread), clip);
     if (options.register_hits) {
         companion_transcript.refreshData(state, thread);
-        renderCompanionTranscriptItems(state, thread, column, scroll_y, content_clip, active_geometry);
-        renderAnsweredQuestionRows(state, thread, column, scroll_y, content_clip);
+        renderCompanionTranscriptItems(state, thread, column, scroll_y, clip, active_geometry);
+        renderAnsweredQuestionRows(state, thread, column, scroll_y, clip);
     }
     // Companion items after the newest row (crew opened since, the latest
     // remember) follow the committed rows like the pending rows below.
     content_y = if (options.register_hits)
-        companion_transcript.renderTrailing(state, thread, column, content_y, content_clip, active_geometry)
+        companion_transcript.renderTrailing(state, thread, column, content_y, clip, active_geometry)
     else
         content_y + companion_transcript.trailingHeight(state, thread);
     if (options.register_hits) {
@@ -5643,17 +5643,9 @@ fn renderTranscriptContent(state: *app_state.AppState, rect: palette.Rect, lane:
         companion_transcript.drawMenu(state);
     }
 
-    content_y = renderPendingSlashCommand(state, column, content_y, content_clip);
-    const pinned_status_shown = renderPendingTranscriptStream(state, thread, column, content_y, content_clip, clip, thread.messages.items.len);
-    hit_marks.clipSince(state, content_clip);
-    setStickyStripActive(strip_key, pinned_status_shown);
-    // A line cut by the pinned strip's edge fades
-    // out over 12px instead of showing as a sliver of half-glyphs.
-    if (strip_h > 0.0) renderTranscriptTopFade(state, content_clip);
-    if (strip_h > 0.0) {
-        const stroke = @max(@round(theme.scaledUi(1.0)), 1.0);
-        queueRectClipped(state, .{ .x = column.x, .y = @round(content_clip.y) - stroke, .w = column.w, .h = stroke }, paletteColor(theme.borderMuted()), clip);
-    }
+    content_y = renderPendingSlashCommand(state, column, content_y, clip);
+    renderPendingTranscriptStream(state, thread, column, content_y, clip, strip, thread.messages.items.len);
+    hit_marks.clipSince(state, clip);
     // Content continues below the viewport: fade it out above the composer
     // so a clipped card reads as "more below", not as cut off.
     if (max_scroll > 1.0 and scroll_y < max_scroll - 1.0) renderTranscriptBottomFade(state, clip);
@@ -5670,12 +5662,12 @@ fn renderTranscriptContent(state: *app_state.AppState, rect: palette.Rect, lane:
         transcript_scrollbar_track = track;
         transcript_scrollbar_thumb = thumb_rect;
         transcript_scrollbar_max_scroll = max_scroll;
-        if (options.register_hits) appendTranscriptHit(.{ .pane_id = pane_id, .rect = rect, .column = column, .clip = content_clip, .scroll_y = scroll_y, .track = track, .thumb = thumb_rect, .max_scroll = max_scroll });
+        if (options.register_hits) appendTranscriptHit(.{ .pane_id = pane_id, .rect = rect, .column = column, .clip = clip, .scroll_y = scroll_y, .track = track, .thumb = thumb_rect, .max_scroll = max_scroll });
     } else {
         transcript_scrollbar_track = .{};
         transcript_scrollbar_thumb = .{};
         transcript_scrollbar_max_scroll = 0.0;
-        if (options.register_hits) appendTranscriptHit(.{ .pane_id = pane_id, .rect = rect, .column = column, .clip = content_clip, .scroll_y = scroll_y });
+        if (options.register_hits) appendTranscriptHit(.{ .pane_id = pane_id, .rect = rect, .column = column, .clip = clip, .scroll_y = scroll_y });
     }
     const visible_region_ready = thread.transcript_layout_visible_ready and
         (thread.transcript_layout_valid or
@@ -6752,7 +6744,7 @@ fn transcriptPendingStreamHeight(state: *app_state.AppState, thread: *const app_
         total += pendingSingleRowHeight(state, event, send_state.started_at_ms, msg_idx, column_width, variant_hash) + theme.scaledUi(12.0);
         pi += 1;
     }
-    if (!folded and (live == null or stream_text.len > 0)) {
+    if (!folded and (send_state.local_command or stream_text.len > 0)) {
         const stream_msg_idx = base + send_state.pending_events.items.len;
         total += pendingStreamBodyHeight(state, send_state, stream_msg_idx, column_width, variant_hash) + theme.scaledUi(12.0);
     }
@@ -6852,13 +6844,12 @@ fn renderCompanionLiveStatus(state: *app_state.AppState, send_state: anytype, st
     }
 }
 
-/// Returns true when the turn's status was pinned into the reserved strip at
-/// the top of `strip_clip` (its header is scrolled out of `clip`).
-fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_state.ChatThread, column: palette.Rect, content_y: f32, clip: palette.Rect, strip_clip: palette.Rect, base_message_index: usize) bool {
+/// Paint the live transcript followed by its fixed timer strip.
+fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_state.ChatThread, column: palette.Rect, content_y: f32, clip: palette.Rect, strip_clip: palette.Rect, base_message_index: usize) void {
     const send_state = thread.send_state;
     send_state.mutex.lock();
     defer send_state.mutex.unlock();
-    if (send_state.status != .pending) return false;
+    if (send_state.status != .pending) return;
 
     var y = content_y;
     const now_ms = unixTimestampMs();
@@ -6880,7 +6871,7 @@ fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_
         .color = if (activity.attention > 0) agentActivityColor(activity) else theme.statusRunning(),
     };
     var folded = false;
-    var folded_group_y: f32 = y;
+    const pinned = strip_clip.h > 0 or agents_bar_owns_turn_status;
     const live = companionLiveStatus(state, thread);
     if (live) |status| {
         const row_h = theme.scaledUi(LIVE_STATUS_H_CSS);
@@ -6911,7 +6902,6 @@ fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_
             const item_h = pendingToolCallGroupHeight(state, send_state.pending_events.items, pi, group_end, base_message_index, column.w, send_state.started_at_ms, variant_hash);
             const entrance_opacity = pendingTranscriptCardOpacity(event, now_ms, state.app_config.reduced_motion.chat);
             folded = pendingStreamFoldsIntoGroup(send_state.pending_events.items, pi, group_end, stream_text.len);
-            folded_group_y = y;
             if (y + item_h >= column.y and y <= column.y + column.h) {
                 const batch_start = transcriptBatchStart(state);
                 renderToolCallGroup(
@@ -6926,9 +6916,9 @@ fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_
                     clip,
                     group_end == pending_count,
                     // A1: the banner owns the timer and running mark.
-                    if (agents_bar_owns_turn_status) null else send_state.started_at_ms,
-                    if (folded and !waiting_on_agents and !agents_bar_owns_turn_status) lead else null,
-                    agents_bar_owns_turn_status,
+                    if (pinned) null else send_state.started_at_ms,
+                    if (folded and !waiting_on_agents and !pinned) lead else null,
+                    pinned,
                 );
                 multiplyTranscriptBatchOpacity(
                     state,
@@ -6947,7 +6937,6 @@ fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_
         // same way a running group does.
         const row_folds = pendingStreamFoldsIntoRow(send_state.pending_events.items, pi, stream_text.len);
         folded = row_folds;
-        if (row_folds) folded_group_y = y;
         if (event.role == .system and shouldRenderPaletteCommandRow(event.author, event.body)) {
             const is_last = pi + 1 == pending_count;
             var row_lead_buf: [80]u8 = undefined;
@@ -6958,7 +6947,7 @@ fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_
             };
             const is_backgrounded = chat_types.ChatThread.isBackgroundCommandEvent(event.author);
             if (y + item_h >= column.y and y <= column.y + column.h) {
-                renderCommandEventRow(state, column, y, item_h, event.author, event.body, clip, msg_idx, is_last or is_backgrounded, false, event.tool_call_status, event.tool_call_kind, null, if (row_folds and !waiting_on_agents) row_lead else null);
+                renderCommandEventRow(state, column, y, item_h, event.author, event.body, clip, msg_idx, is_last or is_backgrounded, false, event.tool_call_status, event.tool_call_kind, null, if (row_folds and !waiting_on_agents and !pinned) row_lead else null);
             }
         } else if (event.role == .system and isDiffSummaryMessage(event.author, event.body)) {
             if (y + item_h >= column.y and y <= column.y + column.h) {
@@ -7018,8 +7007,7 @@ fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_
         // A1: a wait on agents is told once, by the agents banner above the
         // composer; the turn's own label stays "Working".
         formatPendingWorkingLabel(&status_buf, send_state.started_at_ms, thinking);
-    var header_y = folded_group_y;
-    if (folded or (live != null and stream_text.len == 0)) {
+    if (folded or (!send_state.local_command and stream_text.len == 0)) {
         renderTurnFinishLines(state, column, y, clip, agents[0..agent_count]);
     } else {
         const body: []const u8 = if (stream_text.len > 0) stream_text else "Waiting for streamed output...";
@@ -7036,19 +7024,12 @@ fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_
                 .y = y,
                 .height = assistant_h,
             });
-            const reply_label = if (live) |status| state.companion_roster.entries[status.index].name.slice() else working_label;
-            renderTranscriptBubbleFromParts(state, column, y, assistant_h, .assistant, reply_label, body, stream_text.len == 0, stream_plain, clip, stream_msg_idx, stream_text.len > 0, live == null);
+            const reply_label = if (live) |status| state.companion_roster.entries[status.index].name.slice() else if (pinned) runtime.providerLabel(thread.provider) else working_label;
+            renderTranscriptBubbleFromParts(state, column, y, assistant_h, .assistant, reply_label, body, stream_text.len == 0, stream_plain, clip, stream_msg_idx, stream_text.len > 0, live == null and !pinned);
         }
         renderTurnFinishLines(state, column, y + assistant_h + theme.scaledUi(12.0), clip, agents[0..agent_count]);
-        header_y = y;
     }
-    // The working label rides on the stream bubble's header (or the folded
-    // group's header); once that has scrolled out of view, keep it pinned to
-    // the viewport's top edge.
-    const header_visible = header_y + theme.scaledUi(STICKY_TURN_HEADER_CSS) >= clip.y and header_y <= clip.y + clip.h;
-    if (live != null or send_state.local_command or header_visible) return false;
-    renderStickyTurnStatus(state, strip_clip, working_label, activity);
-    return true;
+    if (strip_clip.h > 0) renderStickyTurnStatus(state, strip_clip, working_label, activity);
 }
 
 /// A2: true when the pending group [start, end) is the turn's running tail
@@ -7150,25 +7131,6 @@ fn renderTurnFinishLines(state: *app_state.AppState, column: palette.Rect, top: 
 const TRANSCRIPT_BOTTOM_FADE_CSS: f32 = 24.0;
 const TRANSCRIPT_BOTTOM_FADE_STEPS: usize = 6;
 
-/// Mirror of `renderTranscriptBottomFade` along the top of `clip`: opaque pane
-/// background at the edge, clear 12px below it.
-fn renderTranscriptTopFade(state: *app_state.AppState, clip: palette.Rect) void {
-    const fade_h = @min(theme.scaledUi(TRANSCRIPT_TOP_FADE_CSS), clip.h * 0.25);
-    if (fade_h <= 1.0) return;
-    const steps: f32 = @floatFromInt(TRANSCRIPT_BOTTOM_FADE_STEPS);
-    for (0..TRANSCRIPT_BOTTOM_FADE_STEPS) |step| {
-        const index: f32 = @floatFromInt(step);
-        const y0 = @round(clip.y + fade_h * index / steps);
-        const y1 = @round(clip.y + fade_h * (index + 1.0) / steps);
-        if (y1 <= y0) continue;
-        const t = 1.0 - index / steps;
-        const alpha: u8 = @intFromFloat(t * t * 245.0);
-        queueRectClipped(state, .{ .x = clip.x, .y = y0, .w = clip.w, .h = y1 - y0 }, paletteColor(theme.withAlpha(theme.background(), alpha)), clip);
-    }
-}
-
-const TRANSCRIPT_TOP_FADE_CSS: f32 = 12.0;
-
 /// Stepped fade from transparent to the pane background along the viewport's
 /// bottom edge (Palette has no gradient primitive; thin strips read smooth).
 fn renderTranscriptBottomFade(state: *app_state.AppState, clip: palette.Rect) void {
@@ -7187,10 +7149,6 @@ fn renderTranscriptBottomFade(state: *app_state.AppState, clip: palette.Rect) vo
     }
 }
 
-// Sticky turn status: a small pill at the top of the transcript viewport
-// that repeats the stream header ("Working · 1:01") while the header itself
-// is scrolled out of view.
-const STICKY_TURN_HEADER_CSS: f32 = 22.0;
 /// Reserved strip the pinned pill docks in: 8px above and below a 26px pill.
 const STICKY_TURN_STRIP_CSS: f32 = 42.0;
 
@@ -7231,7 +7189,7 @@ fn clipHitRectsSince(list: anytype, start: usize, bounds: palette.Rect) void {
     list.shrinkRetainingCapacity(write);
 }
 
-test "transcript hits are clipped to the content below the pinned-status strip" {
+test "transcript hits are clipped to the visible content" {
     const Hit = struct { rect: palette.Rect, key: u32 };
     var hits: std.ArrayList(Hit) = .empty;
     defer hits.deinit(std.testing.allocator);
@@ -7253,36 +7211,6 @@ test "transcript hits are clipped to the content below the pinned-status strip" 
     try std.testing.expectEqual(@as(f32, 142), hits.items[1].rect.y);
     try std.testing.expectEqual(@as(f32, 18), hits.items[1].rect.h);
     try std.testing.expectEqual(@as(u32, 4), hits.items[2].key);
-}
-
-/// Threads whose pinned status showed last frame (see A1 in
-/// `renderTranscriptContent`). Keyed by thread address; a handful of panes
-/// can stream at once, and a full table just forgets the oldest key.
-var sticky_strip_keys: [8]usize = @as([8]usize, @splat(0));
-
-fn stickyStripActive(key: usize) bool {
-    for (sticky_strip_keys) |entry| {
-        if (entry == key) return true;
-    }
-    return false;
-}
-
-fn setStickyStripActive(key: usize, active: bool) void {
-    for (&sticky_strip_keys) |*entry| {
-        if (entry.* == key) {
-            if (!active) entry.* = 0;
-            return;
-        }
-    }
-    if (!active) return;
-    for (&sticky_strip_keys) |*entry| {
-        if (entry.* == 0) {
-            entry.* = key;
-            return;
-        }
-    }
-    std.mem.copyForwards(usize, sticky_strip_keys[0 .. sticky_strip_keys.len - 1], sticky_strip_keys[1..]);
-    sticky_strip_keys[sticky_strip_keys.len - 1] = key;
 }
 
 fn renderStickyTurnStatus(state: *app_state.AppState, clip: palette.Rect, label: []const u8, activity: AgentActivity) void {
@@ -14098,13 +14026,16 @@ fn renderComposerFollowupHint(state: *app_state.AppState) void {
     const label_h = font * 1.4;
     const est_w = chromeLabelWidth(font, hint) + theme.scaledUi(2.0);
     const max_w = @max(tr.w - pad * 2.0, theme.scaledUi(1.0));
-    const label_w = @min(est_w, max_w);
+    // On narrow panes keep the first shortcut intact instead of cutting
+    // through a second key chord.
+    const short = if (est_w > max_w) hint[0 .. std.mem.indexOf(u8, hint, " · ") orelse hint.len] else hint;
+    const label_w = @min(chromeLabelWidth(font, short) + theme.scaledUi(2.0), max_w);
     queueChromeLabel(state, .{
         .x = tr.x + tr.w - label_w - pad,
         .y = tr.y + tr.h - label_h - pad * 0.5,
         .w = label_w,
         .h = label_h,
-    }, hint, paletteColor(theme.COLOR_TEXT_MUTED), font, clip);
+    }, short, paletteColor(theme.COLOR_TEXT_MUTED), font, clip);
 }
 
 /// Returns the short status label shown at the top of the pinned follow-up card.
@@ -15173,7 +15104,7 @@ const CursorBenchFixture = struct {
             .clip = self.column,
             .scroll_y = scroll_y,
         });
-        _ = renderPendingTranscriptStream(state, thread, self.column, self.column.y - scroll_y, self.column, self.column, thread.messages.items.len);
+        renderPendingTranscriptStream(state, thread, self.column, self.column.y - scroll_y, self.column, .{}, thread.messages.items.len);
     }
 
     fn deinit(self: *CursorBenchFixture, allocator: std.mem.Allocator) void {

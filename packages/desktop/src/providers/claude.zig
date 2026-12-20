@@ -430,6 +430,7 @@ pub const Client = struct {
             .thread_id = request.thread_id,
             .prompt = request.prompt,
             .user_message_uuid = request.user_message_uuid,
+            .mid_task_reply = request.mid_task_reply,
             .images = image_attachments,
             .cwd = request.cwd orelse self.config.cwd,
             .workspace_roots = request.workspace_roots,
@@ -487,6 +488,7 @@ pub const Client = struct {
         bridge.steer_response_request_id = null;
         writeJsonLine(self.allocator, stdin, .{
             .type = "steer_prompt",
+            .append_only = request.append_only,
             .request_id = request_id,
             .prompt = request.prompt,
             .images = request.images,
@@ -881,6 +883,7 @@ test "claude fork_before results parse into forked, fresh, and unsupported" {
 }
 
 const BridgeSendPromptRequest = struct {
+    mid_task_reply: bool = false,
     provider: []const u8,
     command: []const u8,
     thread_id: ?[]const u8 = null,

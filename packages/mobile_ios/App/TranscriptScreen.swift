@@ -482,6 +482,15 @@ private struct TranscriptList: View {
         }
         .onChange(of: position) { _, value in scrollMemory?.position = value }
         .onChange(of: follow) { _, value in scrollMemory?.follow = value }
+        // Ordinary chats pin the timer above the composer. Companion chats
+        // have their own expandable status row in the transcript.
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if liveStatus == nil, let item = model.items.last, case .working = item {
+                TranscriptRow(item: item, model: model, turnStartedAt: turn?.started_at_ms)
+                    .frame(maxWidth: transcriptTextWidth, alignment: .leading)
+                    .padding(.horizontal, 12)
+            }
+        }
         .task(id: wantsLatest) {
             guard wantsLatest else { showLatest = false; return }
             try? await Task.sleep(for: .milliseconds(250))
@@ -545,7 +554,7 @@ private struct TranscriptList: View {
                     }
                 }
                 .id(item.id)
-            } else if !live.contains(item.id) {
+            } else if !live.contains(item.id) && item.id != "working" {
                 TranscriptRow(item: item, model: model, turnStartedAt: turn?.started_at_ms)
                     .frame(maxWidth: (compact ? nil : transcriptRowCap(item, tier: adaptive.tier)) ?? .infinity, alignment: .leading)
                     .frame(maxWidth: .infinity)

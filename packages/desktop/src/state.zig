@@ -18130,6 +18130,15 @@ pub const AppState = struct {
         if (!self.composer_controller.composer.focused) return false;
         if (self.paletteComposerEditBlockedByAcceptance()) return true;
         if (self.routeSlashCommandPickerKey(palette_key)) return true;
+        // Palette normalizes plain Enter to a primary submit. Only the raw
+        // platform modifier requests a reply alongside a running turn.
+        if (palette_key.code == .enter and event.mod.primary() and !event.mod.alt and !event.mod.shift and
+            self.currentThread().isSendPendingForUi())
+        {
+            if (!event.repeat) chat_controller.requestMidTaskReply(self);
+            self.noteInteraction();
+            return true;
+        }
         if (self.recallBangCommand(palette_key)) {
             self.noteInteraction();
             return true;

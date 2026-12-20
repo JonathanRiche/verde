@@ -79,6 +79,7 @@ const MUTATING_METHODS = [_][]const u8{
     "chat.question.answer",
     "chat.turn.approve",
     "chat.turn.steer",
+    "chat.turn.mid_task_reply",
     "chat.followup",
     "chat.turn.cancel",
     "chat.turn.consume",

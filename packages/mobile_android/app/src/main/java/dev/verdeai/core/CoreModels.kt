@@ -387,6 +387,7 @@ data class ChatComposerView(
     val `error`: LocalError?,
     val `reply`: ChatReply? = null,
     val `can_reply`: Boolean = false,
+    val `can_ask`: Boolean = false,
 )
 
 @Serializable
@@ -976,6 +977,7 @@ enum class EventFollowupSubmitKind {
     `queue`,
     `steer`,
     `interrupt`,
+    `ask`,
 }
 
 @Serializable

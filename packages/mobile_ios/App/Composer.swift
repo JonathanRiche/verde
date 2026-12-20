@@ -44,10 +44,10 @@ func composerFieldPlaceholder(view: ChatComposerView?, state: TranscriptState, f
 
 /// The line under the controls while a reply runs. The empty field's placeholder already says
 /// it, and a follow-up card speaks for itself, so the hint shows once (I2-5).
-func composerHintLine(_ kind: FollowupKind?, text: String, followupShown: Bool) -> String? {
+func composerHintLine(_ kind: FollowupKind?, text: String, followupShown: Bool, canAsk: Bool = false) -> String? {
     guard let kind, !followupShown, !text.isEmpty else { return nil }
     // I14-5: short enough not to be cut at large text; it wraps if it must.
-    return kind.hint + ". Hold Send for more."
+    return kind.hint + (canAsk ? ". Hold Send to ask without interrupting." : ". Hold Send for more.")
 }
 
 /// A chip label cut to `limit` characters with "…" (a capped frame would stretch every chip to it).
@@ -610,7 +610,7 @@ struct ChatComposer: View {
         let expanded = ComposerMentions.expand(draft: model.text, chips: model.draftMentions)
         let withoutCanonical = ComposerMentions.stripCanonicalMentions(from: expanded)
         let workspace = model.chat.workspaceID, thread = model.chat.threadID
-        if let companions = companionLauncher?.model,
+        if followup != .ask, let companions = companionLauncher?.model,
            !companionsMentioned(in: withoutCanonical, companions: companions.companions).isEmpty {
             Task { await companions.askMentioned(withoutCanonical, workspace: workspace, thread: thread) }
         }
@@ -713,7 +713,7 @@ struct ChatComposer: View {
                 .accessibilityAction(named: "Reset prompt box size") { resizedHeight = nil }
                 .accessibilityIdentifier("composer-resize")
             ComposerText(text: model.text, selection: model.selection, editable: !model.pending, edit: model.edit, focus: { focused = $0 },
-                         height: { height in if abs(height - contentHeight) > 1 { contentHeight = height } }, focusRequest: model.focusRequest)
+                         height: { height in if abs(height - contentHeight) > 1 { contentHeight = height } }, focusRequest: model.focusRequest, ask: askShortcut)
                 .frame(height: promptHeight)
                 .overlay(alignment: .topLeading) {
                     if model.text.isEmpty {
@@ -736,12 +736,12 @@ struct ChatComposer: View {
                 // typed during a reply, Stop stacks above Send instead of widening the row, so the
                 // chip layout never changes because a turn started or ended.
                 VStack(spacing: 4) {
-                    if running && model.canSubmit { stopButton }
-                    if running && !model.canSubmit { stopButton } else { sendButton }
+                    if running { stopButton }
+                    if !running || model.canSubmit || canAsk { sendButton }
                 }
             }
             .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { controlsHeight = $0 }
-            if let line = composerHintLine(followupKind, text: model.text, followupShown: model.view?.followup.map(visibleFollowup) ?? false) {
+            if let line = composerHintLine(followupKind, text: model.text, followupShown: model.view?.followup.map(visibleFollowup) ?? false, canAsk: canAsk) {
                 Text(line).font(VerdeTheme.ui(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("composer-action-hint")
                     .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { hintHeight = $0 }
                     .onDisappear { hintHeight = 0 }
@@ -774,7 +774,25 @@ struct ChatComposer: View {
         .buttonStyle(.plain).disabled(!model.chat.state.canStop).accessibilityLabel("Stop")
     }
 
-    private var sendButton: some View {
+    @ViewBuilder private var sendButton: some View {
+        if canAsk && !model.canSubmit {
+            askMenu
+        } else {
+            regularSendButton
+        }
+    }
+
+    private var askMenu: some View {
+        Menu {
+            Button("Ask without interrupting", systemImage: "questionmark.bubble") { sendWithMentions(followup: .ask) }
+        } label: {
+            Image(systemName: "questionmark.bubble").frame(width: 44, height: 44)
+        }
+        .accessibilityLabel("Send options")
+        .accessibilityIdentifier("composer-send")
+    }
+
+    private var regularSendButton: some View {
         Button { sendWithMentions() } label: {
             Image(systemName: "arrow.up").font(.system(size: 18, weight: .bold))
                 .foregroundStyle(model.canSubmit ? VerdeTheme.onAccent : VerdeTheme.disabledContent)
@@ -855,17 +873,21 @@ struct ChatComposer: View {
                     }
                     .buttonStyle(.plain).disabled(!model.chat.state.canStop).accessibilityLabel("Stop")
                 }
-                Button { sendWithMentions() } label: {
-                    Image(systemName: "arrow.up").font(.system(size: 15, weight: .bold))
-                        .foregroundStyle(model.canSubmit ? VerdeTheme.onAccent : VerdeTheme.disabledContent)
-                        .frame(width: 32, height: 32)
-                        .background(model.canSubmit ? VerdeTheme.accent : VerdeTheme.disabledFill, in: Circle())
-                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                if canAsk && !model.canSubmit {
+                    askMenu
+                } else {
+                    Button { sendWithMentions() } label: {
+                        Image(systemName: "arrow.up").font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(model.canSubmit ? VerdeTheme.onAccent : VerdeTheme.disabledContent)
+                            .frame(width: 32, height: 32)
+                            .background(model.canSubmit ? VerdeTheme.accent : VerdeTheme.disabledFill, in: Circle())
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!model.canSubmit).accessibilityLabel(sendLabel).accessibilityHint(sendHint)
+                    .accessibilityIdentifier("composer-send")
+                    .contextMenu { sendAlternatives }
                 }
-                .buttonStyle(.plain)
-                .disabled(!model.canSubmit).accessibilityLabel(sendLabel).accessibilityHint(sendHint)
-                .accessibilityIdentifier("composer-send")
-                .contextMenu { sendAlternatives }
             }
         }
         .padding(.horizontal, 8).padding(.top, 6).padding(.bottom, 2)
@@ -891,7 +913,7 @@ struct ChatComposer: View {
                 ComposerText(text: model.text, selection: model.selection, editable: !model.pending, edit: model.edit,
                              focus: { focused = $0 },
                              height: { height in if abs(height - contentHeight) > 1 { contentHeight = height } },
-                             identifier: "companion-composer-field", verticalInset: 11)
+                             identifier: "companion-composer-field", verticalInset: 11, ask: askShortcut)
                     .frame(height: min(max(44, contentHeight), dynamicTypeSize.isAccessibilitySize ? 140 : 160))
                     .overlay(alignment: .leading) {
                         if model.text.isEmpty {
@@ -984,12 +1006,20 @@ struct ChatComposer: View {
         return composerFollowupKind(provider: model.displayedSelection?.provider, images: hasImages)
     }
     private var sendLabel: String { followupKind?.label ?? "Send" }
-    private var sendHint: String { followupKind?.hint ?? "Sends your message." }
+    private var canAsk: Bool { model.canSendDraft(asking: true) }
+    private var askShortcut: (() -> Void)? {
+        guard canAsk else { return nil }
+        return { sendWithMentions(followup: .ask) }
+    }
+    private var sendHint: String {
+        guard let followupKind else { return "Sends your message." }
+        return followupKind.hint + (canAsk ? ". Hold Send to ask without interrupting." : "")
+    }
 
     /// Long-press on Send while a turn runs: the other ways to deliver this message.
     @ViewBuilder private var sendAlternatives: some View {
         if model.chat.state.turn != nil {
-            ForEach(followupAlternatives(provider: model.displayedSelection?.provider, images: hasImages), id: \.self) { kind in
+            ForEach(followupAlternatives(provider: model.displayedSelection?.provider, images: hasImages, canAsk: canAsk), id: \.self) { kind in
                 Button { sendWithMentions(followup: kind) } label: { Label(kind.insteadLabel, systemImage: followupIcon(kind)) }
                     .disabled(!model.canSubmit)
             }
@@ -998,6 +1028,7 @@ struct ChatComposer: View {
 
     private func followupIcon(_ kind: FollowupKind) -> String {
         switch kind {
+        case .ask: return "questionmark.bubble"
         case .steer: return "arrow.turn.down.right"
         case .interrupt: return "bolt"
         case .queue: return "text.line.last.and.arrowtriangle.forward"
@@ -1289,6 +1320,7 @@ private struct ComposerText: UIViewRepresentable {
     var verticalInset: CGFloat = 0
     /// A change asks for the keyboard (0: never asked).
     var focusRequest = 0
+    var ask: (() -> Void)?
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeUIView(context: Context) -> UITextView {
         let view = MeasuredTextView()
@@ -1303,6 +1335,7 @@ private struct ComposerText: UIViewRepresentable {
     }
     func updateUIView(_ view: UITextView, context: Context) {
         context.coordinator.parent = self
+        (view as? MeasuredTextView)?.ask = ask
         if view.isEditable != editable { view.isEditable = editable }
         if focusRequest != context.coordinator.focusRequest {
             context.coordinator.focusRequest = focusRequest
@@ -1333,6 +1366,15 @@ private struct ComposerText: UIViewRepresentable {
 
 /// Reports its content height whenever layout changes it (text, width or Dynamic Type).
 private final class MeasuredTextView: UITextView {
+    var ask: (() -> Void)?
+    override var keyCommands: [UIKeyCommand]? {
+        guard ask != nil else { return super.keyCommands }
+        let command = UIKeyCommand(input: "\r", modifierFlags: .command, action: #selector(askNow))
+        command.wantsPriorityOverSystemBehavior = true
+        command.discoverabilityTitle = "Ask without interrupting"
+        return (super.keyCommands ?? []) + [command]
+    }
+    @objc private func askNow() { ask?() }
     var onContentHeight: ((CGFloat) -> Void)?
     private var reported: CGFloat = -1
     override func layoutSubviews() {

@@ -1,3 +1,4 @@
+import { createSignal } from 'solid-js'
 import type { Attachment, RpcEnvelope, Source } from './types'
 
 export type EventHandler = (message: RpcEnvelope) => void
@@ -13,6 +14,8 @@ const RUNTIME_ID_PATTERN = /^[0-9a-f]{32}$/
 let runtimeTarget: Readonly<RuntimeRequestTarget> | null = null
 let runtimeTargetBootstrap: Promise<Readonly<RuntimeRequestTarget>> | null = null
 let runtimeIdentityRejected = false
+const [supportsMidTaskReplies, setSupportsMidTaskReplies] = createSignal(false)
+export { supportsMidTaskReplies }
 
 export class LiveClient {
   private ws: WebSocket | null = null
@@ -251,6 +254,7 @@ function rememberRuntimeTarget(status: unknown): Readonly<RuntimeRequestTarget> 
   }
 
   if (!runtimeTarget) runtimeTarget = Object.freeze({ runtime_id, instance_id })
+  setSupportsMidTaskReplies(capabilities.includes('chat.mid_task_reply.v1'))
   return runtimeTarget
 }
 
@@ -270,6 +274,7 @@ function statusResult(status: unknown): Record<string, unknown> | null {
 
 /// Clears page-lifetime identity state between transport security tests.
 export function resetRuntimeIdentityForTests(): void {
+  setSupportsMidTaskReplies(false)
   runtimeTarget = null
   runtimeTargetBootstrap = null
   runtimeIdentityRejected = false

@@ -8,6 +8,14 @@ Settings → Appearance offers System, Light, Dark, eight [website presets](../.
 and the existing Host theme. The choice is saved on the phone; System follows
 the phone’s appearance automatically.
 
+## Sending during a turn
+
+Hold Send and choose **Ask without interrupting**, or press Command+Return,
+for a plain text question on a supporting host. The reply appears inline and
+the timer stays above the composer. A normal tap steers text on Codex, Claude,
+Pi, FX and Antigravity, or queues it elsewhere. Messages with attachments
+queue by default. **Stop** interrupts immediately.
+
 ## Simulator verification
 
 Run from the repository root on the Mac:

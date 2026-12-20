@@ -143,6 +143,15 @@ Safe configuration environment variables are `VERDE_WEB_HOST`, `VERDE_WEB_PORT`,
 
 Do not run `mise run dev`, relaunch the desktop, or use `pkill verde` from a Verde pane that owns the active agent session. Coordinate and track any gateway/Vite process you start.
 
+### Mid-task replies
+
+During a running local turn, use **Ctrl+Enter** (**Cmd+Enter** on Mac) or
+**Ask** to request a text reply without stopping the task. Plain Enter still
+steers supported providers and queues on the others. Tab queues, and Stop
+interrupts. A paired browser can use this on its host's local chats. Saved
+remote chat connections do not support mid-task replies yet. Disable the
+feature in the host's Chat settings.
+
 ### Per-chat connections
 
 The chat actions menu contains Workspace and Connection selectors on desktop and

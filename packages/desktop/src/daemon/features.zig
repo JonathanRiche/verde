@@ -20,6 +20,7 @@ pub const Feature = enum {
     remote_hosts,
     questions,
     interrupted_resume,
+    mid_task_reply,
 
     pub fn capabilityName(self: Feature) []const u8 {
         return switch (self) {
@@ -30,6 +31,7 @@ pub const Feature = enum {
             .remote_hosts => protocol.COMPANION_REMOTE_HOSTS_CAPABILITY,
             .questions => protocol.CHAT_QUESTIONS_CAPABILITY,
             .interrupted_resume => protocol.CHAT_INTERRUPTED_RESUME_CAPABILITY,
+            .mid_task_reply => protocol.CHAT_MID_TASK_REPLY_CAPABILITY,
         };
     }
 
@@ -62,6 +64,7 @@ pub const Availability = struct {
     remote_hosts: bool = false,
     questions: bool = false,
     interrupted_resume: bool = false,
+    mid_task_reply: bool = false,
 
     pub fn fromRuntimeCapabilities(names: []const []const u8) Availability {
         if (!contains(names, BASE_MARKER)) return .{};
@@ -75,6 +78,7 @@ pub const Availability = struct {
             .remote_hosts = contains(names, Feature.remote_hosts.capabilityName()),
             .questions = contains(names, Feature.questions.capabilityName()),
             .interrupted_resume = contains(names, Feature.interrupted_resume.capabilityName()),
+            .mid_task_reply = contains(names, Feature.mid_task_reply.capabilityName()),
         };
     }
 
@@ -89,6 +93,7 @@ pub const Availability = struct {
             .remote_hosts => self.remote_hosts,
             .questions => self.questions,
             .interrupted_resume => self.interrupted_resume,
+            .mid_task_reply => self.mid_task_reply,
         };
     }
 
@@ -108,6 +113,7 @@ pub const Availability = struct {
         if (self.remote_hosts) bits |= 1 << 6;
         if (self.questions) bits |= 1 << 8;
         if (self.interrupted_resume) bits |= 1 << 7;
+        if (self.mid_task_reply) bits |= 1 << 9;
         return bits;
     }
 
@@ -122,6 +128,7 @@ pub const Availability = struct {
             .remote_hosts = bits & (1 << 6) != 0,
             .questions = bits & (1 << 8) != 0,
             .interrupted_resume = bits & (1 << 7) != 0,
+            .mid_task_reply = bits & (1 << 9) != 0,
         };
     }
 };

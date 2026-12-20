@@ -3610,3 +3610,71 @@ test "subagent query streams live transcript and delta from parent turn tail" {
     try eql("streaming", p.s(rows[2], "delivery"));
     try eql("This subagent is still running.", p.s(rows[3], "body"));
 }
+
+test "chat mid-task ask leaves the queued follow-up and running turn intact across tail replays" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try f.seedTurn();
+    try f.draft("next");
+    _ = try f.intent("followup_submit", .{ .draft_revision = try draftRevision(&f), .kind = "queue" });
+    while (f.host.state.chat.threads[0].storage_id != null) _ = try f.storage(null, false);
+    try f.draft("How far?");
+    try expect(!p.yes(p.get(try composerData(&f), "can_ask")));
+    _ = try f.intent("followup_submit", .{ .draft_revision = try draftRevision(&f), .kind = "ask" });
+    try expect(countRpc(&f, "chat.turn.mid_task_reply") == 0);
+    f.host.state.rpc.runtime_capabilities = &.{"chat.mid_task_reply.v1"};
+    f.host.state.sync.snapshot = try f.value(.{ .config = .{ .chat = .{ .mid_task_replies = false } } });
+    try expect(!p.yes(p.get(try composerData(&f), "can_ask")));
+    f.host.state.sync.snapshot = .null;
+    try expect(p.yes(p.get(try composerData(&f), "can_ask")));
+    _ = try f.intent("followup_submit", .{ .draft_revision = try draftRevision(&f), .kind = "ask" });
+    const params = try f.params("chat.turn.mid_task_reply");
+    try eql("How far?", p.s(params, "prompt"));
+    try eql("fixture-turn", p.s(params, "turn_id"));
+    try expect(p.s(params, "steer_id").len != 0);
+    try eql("How far?", f.host.state.chat.threads[0].saved.text);
+    try f.reply("chat.turn.mid_task_reply", .{ .accepted = true });
+    try eql("", f.host.state.chat.threads[0].saved.text);
+    try f.tail(.{ .status = "running", .user_prompt = "work", .user_message_id = "fixture-user", .events = .{
+        .{ .seq = 1, .kind = "message", .payload_json = try h.encode(f.a(), .{ .mid_task_role = "user", .message_id = "q1", .body = "How far?" }) },
+        .{ .seq = 2, .kind = "message", .payload_json = try h.encode(f.a(), .{ .mid_task_role = "assistant", .message_id = "a1", .body = "Halfway." }) },
+    } });
+    try f.tick(100);
+    try f.tail(.{ .status = "running", .events = .{.{ .seq = 3, .kind = "assistant_delta", .payload_json = "{\"text\":\"Continuing.\"}" }} });
+    const t = f.host.state.chat.threads[0];
+    try eql("fixture-turn", t.turn.?.turn_id);
+    try eql("running", t.turn.?.status);
+    try eql("next", t.saved.followup.?.text);
+    try expect(t.overlay.len == 4);
+    try eql("user", t.overlay[1].role);
+    try eql("How far?", t.overlay[1].body);
+    try eql("assistant", t.overlay[2].role);
+    try eql("Halfway.", t.overlay[2].body);
+    try eql("committed", t.overlay[2].delivery);
+    try eql("Continuing.", t.overlay[3].body);
+    try eql("streaming", t.overlay[3].delivery);
+    try expect(countRpc(&f, "chat.turn.start") == 0);
+    try expect(countRpc(&f, "chat.turn.cancel") == 0);
+    try expect(countRpc(&f, "chat.turn.steer") == 0);
+}
+
+test "chat mid-task ask does not clear edited or rejected drafts and never falls back to a turn" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    f.host.state.rpc.runtime_capabilities = &.{"chat.mid_task_reply.v1"};
+    try f.seedTurn();
+    try f.draft("status");
+    _ = try f.intent("followup_submit", .{ .draft_revision = try draftRevision(&f), .kind = "ask" });
+    try f.draft("newer");
+    try f.reply("chat.turn.mid_task_reply", .{ .accepted = true });
+    try eql("newer", f.host.state.chat.threads[0].saved.text);
+    _ = try f.intent("followup_submit", .{ .draft_revision = try draftRevision(&f), .kind = "ask" });
+    _ = try f.response("chat.turn.mid_task_reply", .null, .{ .code = "rate_limited", .message = "Unavailable" });
+    try eql("rate_limited", f.host.state.chat.threads[0].@"error".?.rpc_code.?);
+    try eql("newer", f.host.state.chat.threads[0].saved.text);
+    try expect(f.host.state.chat.threads[0].saved.followup == null);
+    try expect(countRpc(&f, "chat.turn.start") == 0);
+    try expect(countRpc(&f, "chat.turn.cancel") == 0);
+}

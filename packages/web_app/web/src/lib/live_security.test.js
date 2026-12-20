@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { JSDOM } from 'jsdom'
 
-import { LiveClient, chatImageUrl, deleteChatImage, fetchRpc, resetRuntimeIdentityForTests, stripLegacyTokenCredential, uploadChatImage } from './live.ts'
+import { LiveClient, chatImageUrl, deleteChatImage, fetchRpc, resetRuntimeIdentityForTests, stripLegacyTokenCredential, supportsMidTaskReplies, uploadChatImage } from './live.ts'
 
 const original_window = globalThis.window
 const original_fetch = globalThis.fetch
@@ -14,6 +14,19 @@ afterEach(() => {
 })
 
 describe('cookie-backed browser session transport', () => {
+  test('mid-task replies require a validated runtime advertising support', async () => {
+    const capabilities = ['rpc.target.v1']
+    globalThis.fetch = async () => Response.json({ result: {
+      runtime_id: '0123456789abcdef0123456789abcdef',
+      instance_id: '00112233445566778899aabbccddeeff',
+      runtime_capabilities: capabilities,
+    } })
+    await fetchRpc('core.status')
+    expect(supportsMidTaskReplies()).toBe(false)
+    capabilities.push('chat.mid_task_reply.v1')
+    await fetchRpc('core.status')
+    expect(supportsMidTaskReplies()).toBe(true)
+  })
   test('deletes legacy token state without using or persisting it', () => {
     const dom = new JSDOM('', {
       url: 'https://verde.example/workspace?keep=yes&token=do-not-keep#pane-2',

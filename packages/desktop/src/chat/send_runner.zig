@@ -11,6 +11,7 @@ pub const FastMode = enum { off, on };
 pub const AccessMode = enum { supervised, full_access };
 
 pub const Request = struct {
+    mid_task_reply: bool = false,
     provider: harness.Provider,
     harness_kind: harness.HarnessKind,
     project_path: []const u8,
@@ -126,6 +127,7 @@ pub fn run(allocator: std.mem.Allocator, request: Request, sink: Sink) !Result {
         .prompt = contextual_prompt orelse request.prompt,
         .system_prompt_append = if (workspace.configured and use_system_prompt_append) workspace.context else null,
         .user_message_uuid = request.user_message_uuid,
+        .mid_task_reply = request.mid_task_reply,
         .workspace_roots = if (workspace.folders.len > 0) workspace.roots else &.{},
         .image = if (provider_image_paths.len > 0) .{ .path = provider_image_paths[0] } else null,
         .images = image_attachments,

@@ -23,17 +23,12 @@ func composerToken(_ text: String, caret: Int) -> ComposerToken? {
 }
 
 /// How a message sent while a turn runs reaches the agent.
-enum FollowupKind: String, CaseIterable, Equatable {
-    /// Native daemon steering into the running reply (codex, claude, pi, fx; text only).
-    case steer
-    /// The core stops the running turn and sends this as the next turn in the same session
-    /// (any provider, images allowed).
-    case interrupt
-    /// After the current reply finishes.
-    case queue
+typealias FollowupKind = EventFollowupSubmitKind
 
+extension EventFollowupSubmitKind {
     var label: String {
         switch self {
+        case .ask: return "Ask"
         case .steer: return "Steer"
         case .interrupt: return "Interrupt & steer"
         case .queue: return "Queue"
@@ -41,45 +36,28 @@ enum FollowupKind: String, CaseIterable, Equatable {
     }
     var hint: String {
         switch self {
+        case .ask: return "Ask without interrupting"
         case .steer: return "Steer the current reply"
         case .interrupt: return "Interrupts and continues with this"
         case .queue: return "Queue after the current reply"
         }
     }
     /// The Send button's long-press alternative.
-    var insteadLabel: String { label + " instead" }
+    var insteadLabel: String { self == .ask ? hint : label + " instead" }
 }
 
 /// Providers whose daemon bridge steers a running reply natively.
 private let nativeSteerProviders: Set<String> = ["codex", "claude", "pi", "fx", "antigravity"]
 
-/// Whether this build's core models carry the `interrupt` follow-up (true once regenerated).
-let followupInterruptAvailable = EventFollowupSubmitKind(rawValue: FollowupKind.interrupt.rawValue) != nil
-
-/// Steer by default: native steering where the provider has it (text only), otherwise interrupt
-/// and continue; queue only when this build can't interrupt.
-func composerFollowupKind(provider: String?, images: Bool, interruptAvailable: Bool = followupInterruptAvailable) -> FollowupKind {
-    if !images && nativeSteerProviders.contains(provider ?? "") { return .steer }
-    return interruptAvailable ? .interrupt : .queue
+func composerFollowupKind(provider: String?, images: Bool) -> FollowupKind {
+    !images && nativeSteerProviders.contains(provider ?? "") ? .steer : .queue
 }
 
-/// The other ways to send while a turn runs (long-press on Send), in a stable order.
-func followupAlternatives(provider: String?, images: Bool, interruptAvailable: Bool = followupInterruptAvailable) -> [FollowupKind] {
-    let preferred = composerFollowupKind(provider: provider, images: images, interruptAvailable: interruptAvailable)
-    return FollowupKind.allCases.filter { kind in
-        guard kind != preferred else { return false }
-        switch kind {
-        case .steer: return !images && nativeSteerProviders.contains(provider ?? "")
-        case .interrupt: return interruptAvailable
-        case .queue: return true
-        }
-    }
-}
-
-/// The one place a follow-up kind becomes the core's wire value. Until CoreModels.swift is
-/// regenerated with `interrupt`, it falls back to `queue` (and the UI never offers interrupt).
-func followupWireKind(_ kind: FollowupKind) -> EventFollowupSubmitKind {
-    EventFollowupSubmitKind(rawValue: kind.rawValue) ?? .queue
+/// The other ways to send while a turn runs (long-press on Send).
+func followupAlternatives(provider: String?, images: Bool, canAsk: Bool) -> [FollowupKind] {
+    var choices: [FollowupKind] = canAsk && !images ? [.ask, .interrupt] : [.interrupt]
+    if composerFollowupKind(provider: provider, images: images) != .queue { choices.append(.queue) }
+    return choices
 }
 
 enum ComposerPicker: String, CaseIterable, Identifiable {
@@ -153,11 +131,17 @@ final class ComposerModel {
     var token: ComposerToken? { composerToken(text, caret: selection.location) }
     var displayedSelection: ChatSelection? { pendingSelection ?? view?.selection }
     var pending: Bool { view?.send_operation?.state == "pending" }
-    var canSubmit: Bool {
+    var canSubmit: Bool { canSendDraft(asking: false) }
+
+    func canSendDraft(asking: Bool) -> Bool {
         let hasContent = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
             !draftMentions.isEmpty ||
             !(view?.draft.attachments.isEmpty ?? true)
         guard let view, !busy, pendingSelection == nil, !pending, hasContent else { return false }
+        if asking {
+            guard chat.state.turn != nil, view.can_ask, view.provider_ready else { return false }
+            return (!text.hasPrefix("!") || text.hasPrefix("!!")) && (!text.hasPrefix("/") || text.hasPrefix("//"))
+        }
         if text.hasPrefix("/") && !text.hasPrefix("//") { return view.provider_ready }
         if chat.state.turn != nil { return view.provider_ready && (view.followup.map(visibleFollowup) != true || text.hasPrefix("!")) }
         return view.can_send
@@ -393,7 +377,7 @@ final class ComposerModel {
     /// `followup` overrides how a message sent during a running turn is delivered.
     func submit(voice: Bool, followup: FollowupKind? = nil) {
         chat.noteOwnSend()
-        guard canSubmit else { return }
+        guard canSendDraft(asking: followup == .ask) else { return }
         let chipsToSend = draftMentions
         let subtitlesToSend = draftMentionSubtitles
         let preExpandText = text
@@ -428,8 +412,8 @@ final class ComposerModel {
             }
             if original.hasPrefix("//") { guard await setDraft(String(original.dropFirst()), references()) else { return } }
             guard let current = self.view else { return }
-            if chat.state.turn != nil && !(original.hasPrefix("!") && !original.hasPrefix("!!")) {
-                _ = await dispatch { id in .followup_submit(EventFollowupSubmit(now_ms: 0, wall_time_ms: 0, intent_id: id, workspace_id: chat.workspaceID, thread_id: chat.threadID, draft_revision: current.draft.revision, kind: followupWireKind(followup ?? composerFollowupKind(provider: current.selection.provider, images: !current.draft.attachments.isEmpty)), voice: voice)) }
+            if followup == .ask || (chat.state.turn != nil && !(original.hasPrefix("!") && !original.hasPrefix("!!"))) {
+                _ = await dispatch { id in .followup_submit(EventFollowupSubmit(now_ms: 0, wall_time_ms: 0, intent_id: id, workspace_id: chat.workspaceID, thread_id: chat.threadID, draft_revision: current.draft.revision, kind: followup ?? composerFollowupKind(provider: current.selection.provider, images: !current.draft.attachments.isEmpty), voice: voice)) }
             } else {
                 _ = await dispatch { id in chatSendEvent(intentID: id, workspaceID: chat.workspaceID, threadID: chat.threadID, draftRevision: current.draft.revision, voice: voice) }
             }

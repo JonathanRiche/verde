@@ -20,6 +20,37 @@ function fixture(overrides = {}) {
 }
 
 describe('follow-up contract', () => {
+  test('asking mid-task uses a separate receipt and preserves the queue', async () => {
+    const f = fixture()
+    await f.submit(pane, 'run tests', [], 'queue')
+    const queued = f.pendingFollowup(pane)
+    expect(await f.askWhileRunning(pane, 'How far along?')).toBe(true)
+    expect(f.calls).toEqual([[pane, 'chat.turn.mid_task_reply', {
+      turn_id: 'turn-1', prompt: 'How far along?', steer_id: 'id-3',
+    }]])
+    expect(f.pendingFollowup(pane)).toBe(queued)
+    f.finish()
+    await f.flushReady()
+    expect(f.starts.map(([, request]) => request.text)).toEqual(['run tests'])
+  })
+  test('a rejected mid-task request never starts a turn or falls back to steering', async () => {
+    const methods = []
+    const f = fixture({ rpc: async (_, method) => {
+      methods.push(method)
+      return { error: { code: 'invalid_state', message: 'Rate limited' } }
+    } })
+    expect(await f.askWhileRunning(pane, 'Status?')).toBe(false)
+    expect(f.notices).toEqual(['Rate limited'])
+    expect(f.pendingFollowup(pane)).toBeNull()
+    f.finish('aborted')
+    expect(await f.askWhileRunning(pane, 'Status?')).toBe(false)
+    await f.flushReady()
+    expect(methods).toEqual(['chat.turn.mid_task_reply'])
+    expect(f.starts).toHaveLength(0)
+    const remote = fixture({ remote: () => true })
+    expect(await remote.askWhileRunning(pane, 'Status?')).toBe(false)
+    expect(remote.calls).toHaveLength(0)
+  })
   test('bridge error envelopes cannot be mistaken for definite rejections', () => {
     expect(followupRpcError({ error: { message: 'RemoteRequestTimedOut' } })).not.toBeInstanceOf(FollowupRejectedError)
     expect(followupRpcError({ error: { code: 'insufficient_scope', message: 'Denied' } })).toBeInstanceOf(FollowupRejectedError)

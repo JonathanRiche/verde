@@ -113,23 +113,24 @@ internal val NATIVE_STEER_PROVIDERS = setOf("codex", "claude", "pi", "fx", "anti
 
 /**
  * Default for a message sent while a turn runs: a native steer where the provider supports it
- * (never with images), otherwise interrupt — stop the reply and continue with this message.
+ * (text only), otherwise queue until the current turn finishes.
  */
 internal fun followupKind(provider: String?, images: Boolean): EventFollowupSubmitKind =
-    if (!images && provider in NATIVE_STEER_PROVIDERS) EventFollowupSubmitKind.steer else EventFollowupSubmitKind.interrupt
+    if (!images && provider in NATIVE_STEER_PROVIDERS) EventFollowupSubmitKind.steer else EventFollowupSubmitKind.queue
 
 /** The other ways to send while a turn runs (long-press Send), default excluded. */
-internal fun followupAlternatives(provider: String?, images: Boolean): List<EventFollowupSubmitKind> {
+internal fun followupAlternatives(provider: String?, images: Boolean, canAsk: Boolean = false): List<EventFollowupSubmitKind> {
     val default = followupKind(provider, images)
     return buildList {
-        if (default != EventFollowupSubmitKind.steer && !images && provider in NATIVE_STEER_PROVIDERS) add(EventFollowupSubmitKind.steer)
-        if (default != EventFollowupSubmitKind.interrupt) add(EventFollowupSubmitKind.interrupt)
-        add(EventFollowupSubmitKind.queue)
+        if (canAsk && !images) add(EventFollowupSubmitKind.ask)
+        add(EventFollowupSubmitKind.interrupt)
+        if (default != EventFollowupSubmitKind.queue) add(EventFollowupSubmitKind.queue)
     }
 }
 
 /** Menu label for a send alternative. */
 internal fun followupChoiceLabel(kind: EventFollowupSubmitKind): String = when (kind) {
+    EventFollowupSubmitKind.ask -> "Ask without interrupting"
     EventFollowupSubmitKind.steer -> "Steer the current reply"
     EventFollowupSubmitKind.interrupt -> "Interrupt and continue with this"
     EventFollowupSubmitKind.queue -> "Queue instead"
@@ -476,12 +477,8 @@ internal class ComposerModel(
 
     /** One send with a chosen follow-up kind (long-press Send while a turn runs). */
     fun submitAs(kind: EventFollowupSubmitKind) {
-        followupOverride = kind
-        submitDraft(voice = false)
+        submitDraft(voice = false, chosen = kind)
     }
-
-    /** A kind chosen for the next follow-up only; cleared once it is sent. */
-    private var followupOverride: EventFollowupSubmitKind? = null
 
     /**
      * Sends a finished voice transcript as a spoken turn (`voice = true`, so the agent answers
@@ -506,7 +503,7 @@ internal class ComposerModel(
     /** Restores the draft text the mic replaced with live partials, after a cancelled recording. */
     fun restoreDraft(text: String) { if (field.text != text) edit(TextFieldValue(text, TextRange(text.length))) }
 
-    private fun submitDraft(voice: Boolean) = action {
+    private fun submitDraft(voice: Boolean, chosen: EventFollowupSubmitKind? = null) = action {
         saveJob?.cancel()
         sentPreviews.putAll(imagePreviews)
         val chips = draftMentions
@@ -540,9 +537,9 @@ internal class ComposerModel(
                 val op = setDraft(parsed.text, references())
                 if (op?.state == "failed") return@action fail(op)
                 adopt(chat.latestComposer()?.draft)
-                chat.latestComposer()?.let { sendOrFollow(it, voice) }
+                chat.latestComposer()?.let { sendOrFollow(it, voice, chosen) }
             }
-            ComposerAction.Prompt -> sendOrFollow(composer, voice)
+            ComposerAction.Prompt -> sendOrFollow(composer, voice, chosen)
         }
         if (sendOp == null || sendOp.state == "failed") {
             if (chips.isNotEmpty() && expandedText != null && expandedText != rawText) {
@@ -560,11 +557,9 @@ internal class ComposerModel(
     private suspend fun send(revision: String, voice: Boolean) =
         chat.dispatch { id, n, w -> EventSend(now_ms=n, wall_time_ms=w, intent_id=id, workspace_id=workspaceId, thread_id=threadId, draft_revision=revision, voice=voice) }
 
-    private suspend fun sendOrFollow(composer: ChatComposerView, voice: Boolean): Operation? {
+    private suspend fun sendOrFollow(composer: ChatComposerView, voice: Boolean, chosen: EventFollowupSubmitKind?): Operation? {
         val state = chat.state.value
-        if (state.turn == null) return send(composer.draft.revision, voice)
-        val chosen = followupOverride
-        followupOverride = null
+        if (state.turn == null && chosen != EventFollowupSubmitKind.ask) return send(composer.draft.revision, voice)
         val kind = chosen ?: followupKind(composer.selection.provider ?: state.thread?.thread?.provider, composer.draft.attachments.isNotEmpty())
         return chat.dispatch { id, n, w -> EventFollowupSubmit(now_ms=n, wall_time_ms=w, intent_id=id, workspace_id=workspaceId, thread_id=threadId,
             draft_revision=composer.draft.revision, kind=kind, voice=voice) }

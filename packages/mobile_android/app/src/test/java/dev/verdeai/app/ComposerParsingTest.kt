@@ -32,18 +32,21 @@ class ComposerParsingTest {
         assertEquals(ComposerAction.Literal("/path is literal"), composerAction("//path is literal"))
         assertEquals(ComposerAction.Prompt, composerAction("hello /there"))
         assertEquals(EventFollowupSubmitKind.steer, followupKind("claude", images=false))
-        // Native steer only for codex/claude/pi/fx without images; everything else interrupts and continues.
+        assertEquals(EventFollowupSubmitKind.steer, followupKind("antigravity", images=false))
         assertEquals(EventFollowupSubmitKind.steer, followupKind("codex", images=false))
         assertEquals(EventFollowupSubmitKind.steer, followupKind("pi", images=false))
         assertEquals(EventFollowupSubmitKind.steer, followupKind("fx", images=false))
-        assertEquals(EventFollowupSubmitKind.interrupt, followupKind("fx", images=true))
-        assertEquals(EventFollowupSubmitKind.interrupt, followupKind("claude", images=true))
-        assertEquals(EventFollowupSubmitKind.interrupt, followupKind("cursor", images=false))
-        assertEquals(EventFollowupSubmitKind.interrupt, followupKind("opencode", images=true))
-        assertEquals(EventFollowupSubmitKind.interrupt, followupKind(null, images=false))
+        assertEquals(EventFollowupSubmitKind.queue, followupKind("fx", images=true))
+        assertEquals(EventFollowupSubmitKind.queue, followupKind("claude", images=true))
+        assertEquals(EventFollowupSubmitKind.queue, followupKind("cursor", images=false))
+        assertEquals(EventFollowupSubmitKind.queue, followupKind("opencode", images=true))
+        assertEquals(EventFollowupSubmitKind.queue, followupKind(null, images=false))
         assertEquals(listOf(EventFollowupSubmitKind.interrupt, EventFollowupSubmitKind.queue), followupAlternatives("claude", images=false))
-        assertEquals(listOf(EventFollowupSubmitKind.queue), followupAlternatives("claude", images=true))
-        assertEquals(listOf(EventFollowupSubmitKind.queue), followupAlternatives("grok", images=false))
+        assertEquals(listOf(EventFollowupSubmitKind.interrupt), followupAlternatives("claude", images=true))
+        assertEquals(listOf(EventFollowupSubmitKind.interrupt), followupAlternatives("grok", images=false))
+        assertEquals(listOf(EventFollowupSubmitKind.ask, EventFollowupSubmitKind.interrupt),
+            followupAlternatives("custom-acp", images=false, canAsk=true))
+        assertFalse(EventFollowupSubmitKind.ask in followupAlternatives("claude", images=true, canAsk=true))
     }
 
     @Test fun followupCardModelDescribesLabelsAndActionsPerState() {

@@ -17,7 +17,7 @@ const E = h.ApiError;
 const eq = h.eq;
 const add = c.append;
 const A = std.mem.Allocator;
-const Kind = enum { page, legacy, tail, followup_tail, followup_page, followup_legacy, register, upsert, create, append, commit, start, cancel, approve, steer, shell, slash_list, slash_run, model_list, mentions, history, react, question_list, question_answer };
+const Kind = enum { page, legacy, tail, followup_tail, followup_page, followup_legacy, register, upsert, create, append, commit, start, cancel, approve, steer, ask, shell, slash_list, slash_run, model_list, mentions, history, react, question_list, question_answer };
 const Request = struct { id: u64, thread: usize, kind: Kind, intent: []const u8 = "", cursor: ?[]const u8 = null, reconcile: bool = false, epoch: u64 = 0 };
 /// `orchestration_note` for a `send`/queued follow-up with `voice: true` (exact text is a
 /// cross-platform contract; the daemon appends it to the provider prompt only).
@@ -145,6 +145,7 @@ fn call(tx: *h.Transaction, i: usize, kind: Kind, method: []const u8, params: an
         .question_list, .question_answer => 0,
         .history => tx.state.chat.history_epoch,
         .mentions => tx.state.chat.threads[i].search_epoch,
+        .ask => tx.state.chat.threads[i].saved.revision,
         else => tx.state.chat.threads[i].catalog_epoch,
     };
     try add(Request, tx.allocator(), &tx.state.chat.requests, .{ .id = id, .thread = i, .kind = kind, .intent = intent_id, .epoch = epoch });
@@ -1103,6 +1104,16 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
                 return true;
             }
             try beginSend(tx, i, id, false, p.yes(p.get(event, "voice")));
+        } else if (eq(p.s(event, "kind"), "ask")) {
+            // An inline question owns no next turn. Keep any queue intact, and keep
+            // the draft until the host accepts the request. Never replay on failure.
+            if (!canAsk(&tx.state, t) or exists(tx, i, .ask)) {
+                operation(tx, id, "failed", .{ .code = "ask_unavailable", .message = "Mid-task replies are unavailable. Your draft is kept." });
+                return true;
+            }
+            const fid = try std.fmt.allocPrint(tx.allocator(), "mobile-ask:{s}:{d}", .{ tx.state.config.session_nonce, tx.state.next_id });
+            try call(tx, i, .ask, "chat.turn.mid_task_reply", .{ .turn_id = t.turn.?.turn_id, .steer_id = fid, .prompt = t.saved.text }, true, id);
+            t.send_intent = id;
         } else {
             // An accepted inline steer is only a receipt; the next follow-up may replace it.
             if (!active(t) or (t.saved.followup != null and !steerDelivered(t.saved.followup.?))) {
@@ -1503,6 +1514,14 @@ fn replySupported(state: *const h.State) bool {
     for (state.rpc.runtime_capabilities) |name| if (eq(name, REPLY_CAPABILITY)) return true;
     return false;
 }
+fn canAsk(state: *const h.State, t: *const Thread) bool {
+    if (!active(t) or t.turn.?.stop_pending or t.saved.inputs.len != 0 or t.saved.reply != null) return false;
+    if (!eq(t.metadata.harness, "local_cli")) return false;
+    const enabled = p.get(p.get(p.get(state.sync.snapshot, "config"), "chat"), "mid_task_replies");
+    if (enabled == .bool and !enabled.bool) return false;
+    for (state.rpc.runtime_capabilities) |name| if (eq(name, @import("headless").protocol.CHAT_MID_TASK_REPLY_CAPABILITY)) return true;
+    return false;
+}
 /// The longest prefix of `text` within `max` bytes that ends on a UTF-8 boundary.
 fn utf8Prefix(text: []const u8, max: usize) []const u8 {
     if (text.len <= max) return text;
@@ -1785,7 +1804,9 @@ fn receiveTail(tx: *h.Transaction, i: usize, result: V) E!void {
     const user_sender = senderOf(p.get(result, "user_sender"));
     const user_reply_to = replyToOf(p.get(result, "user_reply_to"));
     var has_user_row = false;
-    for (t.overlay) |r| if (eq(r.role, "user")) {
+    // Only the initiating prompt has no message_id. Mid-task user rows have
+    // their own event IDs and will be replayed in order with the agent's reply.
+    for (t.overlay) |r| if (eq(r.role, "user") and r.message_id == null) {
         has_user_row = true;
         break;
     };
@@ -1794,7 +1815,7 @@ fn receiveTail(tx: *h.Transaction, i: usize, result: V) E!void {
         p.s(result, "result_reply_text").len > 0 or p.get(result, "error_message") == .string;
     if (needs_replay) {
         var overlay_list: std.ArrayList(m.Row) = .empty;
-        for (t.overlay) |r| if (eq(r.role, "user")) {
+        for (t.overlay) |r| if (eq(r.role, "user") and r.message_id == null) {
             try overlay_list.append(tx.allocator(), r);
         };
         if (overlay_list.items.len == 0 and p.get(result, "user_prompt") == .string) {
@@ -1820,7 +1841,10 @@ fn receiveTail(tx: *h.Transaction, i: usize, result: V) E!void {
         try overlay_list.ensureUnusedCapacity(tx.allocator(), output.len);
         for (output, 0..) |message, index| {
             const id = try std.fmt.allocPrint(tx.allocator(), "turn:{s}:msg:{d}", .{ t.turn.?.turn_id, index + 1 });
-            var row = try messageRow(tx.allocator(), message, id, "streaming");
+            // Mid-task messages are complete on arrival. Only the main reply
+            // is assembled from deltas and still needs the streaming label.
+            const answered = message.message_id.len > 0 and (eq(message.role, "user") or eq(message.role, "assistant"));
+            var row = try messageRow(tx.allocator(), message, id, if (answered) "committed" else "streaming");
             for (senders.items) |s| if (eq(s.message_id, message.message_id)) {
                 row.sender = s.sender;
             };
@@ -1873,6 +1897,13 @@ fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback:
         return;
     }
     const rpc_code = failure.rpc_code orelse "";
+    if (request.kind == .ask and eq(rpc_code, "rate_limited")) {
+        var limited = failure;
+        limited.message = "Wait for the current reply or try again shortly. Your draft is kept.";
+        t.@"error" = limited;
+        operation(tx, request.intent, "failed", limited);
+        return;
+    }
     if (request.kind == .page and request.cursor == null and (eq(rpc_code, "unknown_method") or eq(rpc_code, "method_not_found"))) {
         // Capability fallback is still the same load, not a failed chat. Keep its
         // receipt pending and expose an error only if the legacy read also fails.
@@ -2082,6 +2113,15 @@ fn receiveResult(tx: *h.Transaction, request: Request, result: V) E!void {
             try persist(tx, i);
             try tail(tx, i);
             if (!t.loading) try page(tx, i, false, "");
+        },
+        .ask => {
+            if (!p.yes(p.get(result, "accepted"))) return failed(tx, request, rpc.failure(.protocol, "unconfirmed_ask", true), false);
+            if (t.saved.revision == request.epoch) {
+                if (t.saved.revision == std.math.maxInt(u64)) return error.ResourceLimit;
+                t.saved.text = "";
+                t.saved.revision += 1;
+                try persist(tx, i);
+            }
         },
         .steer => {
             if (!p.yes(p.get(result, "accepted"))) return failed(tx, request, rpc.failure(.protocol, "unconfirmed_steer", true), false);
@@ -2415,7 +2455,7 @@ pub fn queryJson(a: A, state: *const h.State, selector: []const u8) E!?[]u8 {
         if (state.auth.credential) |credential| for (credential.scopes) |s| if (eq(s, "chat:write")) {
             can_write = true;
         };
-        return try h.encode(a, m.ComposerView{ .draft = .{ .revision = try decimal(a, t.saved.revision), .text = t.saved.text, .attachments = if (t.send != null and t.send.?.revision == t.saved.revision) try sendAttachments(a, t.send.?) else try attachments(a, t.saved.inputs), .persisted = t.loaded and !t.dirty and t.storage_id == null }, .selection = t.saved.selection, .catalogs = try c.favorites(a, try c.catalogs(a, t.saved.selection, t.dynamic_models, t.slash), t.saved.selection.provider orelse t.metadata.provider, p.get(state.sync.snapshot, "config")), .mentions = t.mentions, .provider_ready = state.rpc.phase == .ready, .can_send = can_write and state.rpc.bearer != null and state.rpc.phase == .ready and state.lifecycle == .foreground and t.loaded and t.send == null and !active(t), .can_stop = can_write and active(t) and !t.turn.?.stop_pending, .send_operation = op, .followup = followup, .shell_confirmation = t.confirmation, .@"error" = t.@"error", .reply = t.saved.reply, .can_reply = replySupported(state) });
+        return try h.encode(a, m.ComposerView{ .draft = .{ .revision = try decimal(a, t.saved.revision), .text = t.saved.text, .attachments = if (t.send != null and t.send.?.revision == t.saved.revision) try sendAttachments(a, t.send.?) else try attachments(a, t.saved.inputs), .persisted = t.loaded and !t.dirty and t.storage_id == null }, .selection = t.saved.selection, .catalogs = try c.favorites(a, try c.catalogs(a, t.saved.selection, t.dynamic_models, t.slash), t.saved.selection.provider orelse t.metadata.provider, p.get(state.sync.snapshot, "config")), .mentions = t.mentions, .provider_ready = state.rpc.phase == .ready, .can_send = can_write and state.rpc.bearer != null and state.rpc.phase == .ready and state.lifecycle == .foreground and t.loaded and t.send == null and !active(t), .can_stop = can_write and active(t) and !t.turn.?.stop_pending, .send_operation = op, .followup = followup, .shell_confirmation = t.confirmation, .@"error" = t.@"error", .reply = t.saved.reply, .can_reply = replySupported(state), .can_ask = can_write and canAsk(state, t) });
     }
     var rows_list: std.ArrayList(m.Row) = .empty;
     try rows_list.ensureTotalCapacity(a, t.rows.len + t.overlay.len);

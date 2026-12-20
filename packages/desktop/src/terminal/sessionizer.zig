@@ -55,6 +55,7 @@ const companion_ops = @import("../daemon/companion_ops.zig");
 const companion_memory = @import("../daemon/companion_memory.zig");
 const message_senders = @import("../daemon/message_senders.zig");
 const caller_token = @import("../daemon/caller_token.zig");
+const mid_task = @import("../daemon/mid_task.zig");
 const agent_prompt_queue = @import("../daemon/agent_prompt_queue.zig");
 const message_reactions = @import("../daemon/message_reactions.zig");
 const message_replies = @import("../daemon/message_replies.zig");
@@ -1910,6 +1911,185 @@ const SteerInvocationCapture = struct {
     }
 };
 
+const SideRequest = struct { key: []const u8, prompt: []const u8 };
+
+fn joinSideWorker(turn: *ChatTurn) void {
+    lockTurn(turn);
+    const worker = turn.side_worker;
+    turn.side_worker = null;
+    turn.mutex.unlock();
+    if (worker) |thread| thread.join();
+}
+
+const SideGuard = struct {
+    turn: *ChatTurn,
+    deadline: i64,
+
+    fn shouldStop(context: ?*anyopaque) bool {
+        const guard: *SideGuard = @ptrCast(@alignCast(context.?));
+        return monotonicNowMs() >= guard.deadline or chatSinkShouldStop(guard.turn);
+    }
+};
+
+fn sideAnswer(daemon: *Daemon, turn: *ChatTurn, arena: std.mem.Allocator, request: SideRequest) !mid_task.Answer {
+    const req = turn.request;
+    var pending: std.ArrayList([]const u8) = .empty;
+    var events: std.ArrayList([]const u8) = .empty;
+    var status: ChatTurnStatus = undefined;
+    {
+        lockDaemon(daemon);
+        defer daemon.mutex.unlock();
+        for (daemon.queued_agent_prompts.items) |queued| {
+            if (!queued.forThread(turn.workspace_id, turn.local_thread_id)) continue;
+            try pending.append(arena, try arena.dupe(u8, boundedTitleUtf8Prefix(queued.turn.request.prompt, 512)));
+            if (pending.items.len == 6) break;
+        }
+        lockTurn(turn);
+        defer turn.mutex.unlock();
+        status = turn.status;
+        for (turn.events.items[turn.events.items.len -| 24..]) |event| {
+            try events.append(arena, try arena.dupe(u8, boundedTitleUtf8Prefix(event.payload_json, 768)));
+        }
+    }
+    const snapshot = try std.json.Stringify.valueAlloc(arena, .{
+        .task = boundedTitleUtf8Prefix(req.prompt, 4096),
+        .state = @tagName(status),
+        .elapsed_seconds = @divTrunc(nowMs() - turn.started_at_ms, 1000),
+        .recent_events = events.items,
+        .pending = pending.items,
+        .new_message = request.prompt,
+    }, .{});
+    if (turn.use_stub) return mid_task.parse(arena, turn.side_stub orelse
+        \\{"label":"status","reply":"The task is still running."}
+    );
+    var guard: SideGuard = .{ .turn = turn, .deadline = monotonicNowMs() + 12000 };
+    const result = try send_runner.run(daemon.allocator, .{
+        .mid_task_reply = true,
+        .provider = req.provider,
+        .harness_kind = .local_cli,
+        .project_path = req.project_path,
+        .cwd = req.cwd,
+        .prompt = try std.fmt.allocPrint(arena, "{s}{s}", .{ mid_task.PROMPT, snapshot }),
+        .model_ref = mid_task.model(req.provider, req.model_ref),
+        .access_mode = .supervised,
+        .fast_mode = .on,
+    }, .{ .context = &guard, .on_should_stop = SideGuard.shouldStop, .on_approval_request = ProviderTriageGuard.denyApproval });
+    defer daemon.allocator.free(result.provider_thread_id);
+    defer daemon.allocator.free(result.reply_text);
+    return mid_task.parse(arena, result.reply_text);
+}
+
+const SideDelivery = enum { answered, steering, pending, queued, uncertain, failed };
+
+fn deliverSideChange(daemon: *Daemon, turn: *ChatTurn, arena: std.mem.Allocator, identity: []const u8, prompt: []const u8, label: mid_task.Label) !SideDelivery {
+    if (label == .status) return .answered;
+    const req = turn.request;
+    const note = try std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ mid_task.GUIDANCE, prompt });
+    if (label == .scope_change or req.provider == .claude) {
+        const raw = try std.json.Stringify.valueAlloc(arena, .{ .turn_id = turn.turn_id, .steer_id = identity, .prompt = note, .automatic = true }, .{});
+        const response = try daemon.chatTurnSteerResponseUnruled(.{ .integer = 1 }, try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}), label);
+        defer daemon.allocator.free(response);
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{});
+        if (parsed.object.contains("result")) return if (label == .add_on) .pending else .steering;
+        const failure = parsed.object.get("error") orelse return .uncertain;
+        const reason = jsonString(failure.object.get("message") orelse .null) orelse return .uncertain;
+        // A lost provider acknowledgement may already have taken effect.
+        if (std.mem.eql(u8, reason, "provider could not accept steering for this turn") or
+            std.mem.eql(u8, reason, "steer delivery is unconfirmed")) return .uncertain;
+    }
+    if (chatSinkShouldStop(turn)) return .failed;
+    // Queue the change alone. The exchange has already been answered and is
+    // never a prompt. The existing FIFO refreshes the native session on launch.
+    const raw = try std.json.Stringify.valueAlloc(arena, .{
+        .turn_id = try std.fmt.allocPrint(arena, "pending-change:{x}", .{std.hash.Wyhash.hash(0, identity)}),
+        .workspace_id = turn.workspace_id,
+        .local_thread_id = turn.local_thread_id,
+        .project_path = if (turn.repository_id == null) req.project_path else null,
+        .cwd = if (turn.repository_id == null) req.cwd else null,
+        .repository_id = turn.repository_id,
+        .relative_cwd = turn.repository_cwd,
+        .thread_title = req.thread_title,
+        .provider = @tagName(req.provider),
+        .harness = @tagName(req.harness_kind),
+        .model_ref = req.model_ref,
+        .reasoning_effort = req.reasoning_effort,
+        .opencode_reasoning_variant = req.opencode_reasoning_variant,
+        .cursor_model_params_json = req.cursor_model_params_json,
+        .fast_mode = req.fast_mode == .on,
+        .access_mode = @tagName(req.access_mode),
+        .prompt = try std.fmt.allocPrint(arena, "Pending change: {s}", .{prompt}),
+        .orchestration_note = mid_task.GUIDANCE,
+    }, .{ .emit_null_optional_fields = false });
+    const response = try daemon.chatTurnStartResponse(.{ .integer = 1 }, try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}));
+    defer daemon.allocator.free(response);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{});
+    return if (parsed.object.contains("result")) .queued else .failed;
+}
+
+fn sideWorker(daemon: *Daemon, turn: *ChatTurn, request: SideRequest) void {
+    defer {
+        lockTurn(turn);
+        turn.side_busy = false;
+        turn.mutex.unlock();
+    }
+    var state = std.heap.ArenaAllocator.init(daemon.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const answer = sideAnswer(daemon, turn, arena, request) catch mid_task.Answer{
+        .label = .status,
+        .reply = "I couldn't get a quick reply. No changes were sent to the task.",
+    };
+    if (chatSinkShouldStop(turn)) return;
+    const identity = std.fmt.allocPrint(arena, "turn:{s}:mid-task:{s}", .{ turn.turn_id, request.key }) catch return;
+    const delivery = deliverSideChange(daemon, turn, arena, identity, request.prompt, answer.label) catch .uncertain;
+    publishSideReply(daemon, turn, arena, identity, request, answer, delivery) catch |err|
+        log.warn("mid-task reply publication failed: {s}", .{@errorName(err)});
+}
+
+fn publishSideReply(daemon: *Daemon, turn: *ChatTurn, arena: std.mem.Allocator, identity: []const u8, request: SideRequest, answer: mid_task.Answer, delivery: SideDelivery) !void {
+    const body = switch (delivery) {
+        .answered => answer.reply,
+        .steering => try std.fmt.allocPrint(arena, "{s}\n\nSteering: {s}", .{ answer.reply, request.prompt }),
+        .pending => try std.fmt.allocPrint(arena, "{s}\n\nAdded to the next step: {s}", .{ answer.reply, request.prompt }),
+        .queued => try std.fmt.allocPrint(arena, "{s}\n\nQueued for after this task: {s}", .{ answer.reply, request.prompt }),
+        .uncertain => "I couldn't confirm delivery. Check the running task before retrying.",
+        .failed => "I couldn't send or queue the change. Please try again.",
+    };
+    const user = try std.json.Stringify.valueAlloc(arena, .{
+        .message_id = try std.fmt.allocPrint(arena, "{s}:user", .{identity}),
+        .title = "You",
+        .mid_task_role = "user",
+        .body = request.prompt,
+        .steer_id = request.key,
+    }, .{});
+    const reply = try std.json.Stringify.valueAlloc(arena, .{
+        .message_id = try std.fmt.allocPrint(arena, "{s}:assistant", .{identity}),
+        .title = "Mid-task reply",
+        .mid_task_role = "assistant",
+        .body = body,
+        .steer_id = request.key,
+        .label = @tagName(answer.label),
+        .delivery = @tagName(delivery),
+    }, .{});
+    {
+        lockTurn(turn);
+        defer turn.mutex.unlock();
+        if (turn.cancel_requested or turn.suspend_requested) return;
+        _ = try turn.appendEventFallible(daemon.allocator, "message", user);
+        _ = try turn.appendEventFallible(daemon.allocator, "message", reply);
+    }
+    // Preserve both rows for interrupted-turn replay. Only a change already
+    // sent to the live provider belongs in the resumed provider prompt.
+    const svc = daemon.store_service orelse return;
+    const payload = try std.json.Stringify.valueAlloc(arena, .{ .side_user = user, .side_reply = reply, .resume_change = delivery == .steering or delivery == .pending }, .{});
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    try svc.store.conn.exec(
+        "insert or ignore into chat_turn_steers(turn_id,steer_id,payload,human) select turn_id,?,?,0 from chat_turn_recovery where turn_id=?",
+        .{ identity, payload, turn.turn_id },
+    );
+}
+
 const ChatTurn = struct {
     allocator: std.mem.Allocator,
     /// Owning daemon, for waking parked `chat.turn.tail wait_ms` long-pollers
@@ -1973,6 +2153,10 @@ const ChatTurn = struct {
     /// Request identities retained for the life of the turn so an ambiguous
     /// steering response can be retried without contacting the provider twice.
     steers: std.ArrayList(SteerAudit) = .empty,
+    side_worker: ?std.Thread = null,
+    side_busy: bool = false,
+    side_requests: std.ArrayList(SideRequest) = .empty,
+    side_stub: ?[]const u8 = null,
     next_seq: u64 = 1,
     status: ChatTurnStatus = .running,
     consumed: bool = false,
@@ -2054,6 +2238,12 @@ const ChatTurn = struct {
             self.mutex.unlock();
             worker_thread.join();
         }
+        joinSideWorker(self);
+        for (self.side_requests.items) |request| {
+            allocator.free(request.key);
+            allocator.free(request.prompt);
+        }
+        self.side_requests.deinit(allocator);
         stopInFlightTitleWorker(self);
         if (self.resume_prompt) |v| allocator.free(v);
         if (self.blocked_reason) |v| allocator.free(v);
@@ -2657,6 +2847,7 @@ pub const Daemon = struct {
     /// Sessions removed before the drain thread cleared their live surface;
     /// it clears them next tick. Guarded by lockDaemon.
     ended_surface_sessions: std.ArrayList(EndedSurfaceSession) = .empty,
+    side_limits: mid_task.Limits = .{},
     chat_turns: std.ArrayList(*ChatTurn) = .empty,
     /// Agent-sent prompts (MCP send_chat_message) that arrived while their
     /// thread already had a turn, in arrival order. Each starts as the next
@@ -3414,6 +3605,7 @@ pub const Daemon = struct {
             !std.mem.startsWith(u8, method, "voice.") and
             !std.mem.eql(u8, method, "session.kill") and
             !std.mem.eql(u8, method, "chat.turn.start") and
+            !std.mem.eql(u8, method, "chat.turn.mid_task_reply") and
             !std.mem.eql(u8, method, "chat.turn.steer") and
             !std.mem.eql(u8, method, "chat.followup") and
             !std.mem.eql(u8, method, headless.protocol.METHOD_CHAT_TURNS_RESUME_INTERRUPTED) and
@@ -3465,6 +3657,7 @@ pub const Daemon = struct {
         if (std.mem.eql(u8, method, "chat.turn.list")) return try self.chatTurnListResponse(id_value, params);
         if (std.mem.eql(u8, method, "chat.turn.tail")) return try self.chatTurnTailResponse(id_value, params);
         if (std.mem.eql(u8, method, "chat.turn.approve")) return try self.chatTurnApproveResponse(id_value, params);
+        if (std.mem.eql(u8, method, "chat.turn.mid_task_reply")) return try self.midTaskReplyResponse(id_value, params);
         if (std.mem.eql(u8, method, "chat.turn.steer")) return try self.chatTurnSteerResponse(id_value, params);
         if (std.mem.eql(u8, method, "chat.followup")) return try self.chatFollowupResponse(id_value, params);
         if (std.mem.eql(u8, method, "chat.turn.cancel")) return try self.chatTurnCancelResponse(id_value, params);
@@ -9784,12 +9977,64 @@ pub const Daemon = struct {
 
     /// R9.1: a steer (or follow-up) with `link: true` that a companion's
     /// standing rule forbids is delivered unlinked with `rule_applied`.
+    fn midTaskReplyResponse(self: *Daemon, id: std.json.Value, params: std.json.Value) ![]u8 {
+        const allocator = self.allocator;
+        if (params != .object) return errorResponseAlloc(allocator, id, "invalid_params", "Expected a text message.");
+        const tid = jsonString(params.object.get("turn_id") orelse .null) orelse "";
+        const key = jsonString(params.object.get("steer_id") orelse .null) orelse "";
+        const prompt = std.mem.trim(u8, jsonString(params.object.get("prompt") orelse .null) orelse "", &std.ascii.whitespace);
+        if (tid.len == 0 or key.len == 0 or key.len > 256 or prompt.len == 0 or prompt.len > 8192)
+            return errorResponseAlloc(allocator, id, "invalid_params", "Provide a running turn, request ID and up to 8192 bytes of text.");
+        for ([_][]const u8{ "image_paths", "images", "attachments", "files", "image", "reply_to" }) |field| {
+            if (params.object.get(field)) |value| {
+                if (value != .null and !(value == .array and value.array.items.len == 0))
+                    return errorResponseAlloc(allocator, id, "invalid_params", "Mid-task replies support text only.");
+            }
+        }
+        if (!builtin.is_test) {
+            var config = app_config.loadAppConfig(allocator) catch return errorResponseAlloc(allocator, id, "invalid_state", "Cannot read chat settings.");
+            defer config.deinit(allocator);
+            if (!config.mid_task_replies) return errorResponseAlloc(allocator, id, "invalid_state", "Mid-task replies are turned off in Chat settings.");
+        }
+        lockDaemon(self);
+        defer self.mutex.unlock();
+        if (!self.accepting_mutations) return errorResponseAlloc(allocator, id, "invalid_state", "Daemon is preparing shutdown.");
+        const turn = self.findChatTurn(tid) orelse return errorResponseAlloc(allocator, id, "not_found", "No running local turn.");
+        lockTurn(turn);
+        defer turn.mutex.unlock();
+        for (turn.side_requests.items) |request| {
+            if (!std.mem.eql(u8, request.key, key)) continue;
+            if (!std.mem.eql(u8, request.prompt, prompt)) return errorResponseAlloc(allocator, id, "conflict", "Request ID is already in use.");
+            return okValueResponse(allocator, id, .{ .accepted = true, .duplicate = true, .steer_id = key });
+        }
+        if (turn.consumed or turn.cancel_requested or turn.suspend_requested or
+            (turn.status != .running and turn.status != .waiting_approval) or turn.request.harness_kind != .local_cli)
+            return errorResponseAlloc(allocator, id, "invalid_state", "No running local turn.");
+        if (turn.side_busy or !self.side_limits.admit(turn.workspace_id, turn.local_thread_id, monotonicNowMs()))
+            return errorResponseAlloc(allocator, id, "rate_limited", "Wait for the current reply or try again shortly. Limit of six replies per minute.");
+        // The previous worker has released its last lock and will never take another.
+        if (turn.side_worker) |worker| worker.join();
+        turn.side_worker = null;
+        const owned_key = try allocator.dupe(u8, key);
+        errdefer allocator.free(owned_key);
+        const owned = try allocator.dupe(u8, prompt);
+        errdefer allocator.free(owned);
+        const side: SideRequest = .{ .key = owned_key, .prompt = owned };
+        const response = try okValueResponse(allocator, id, .{ .accepted = true, .steer_id = key });
+        errdefer allocator.free(response);
+        try turn.side_requests.ensureUnusedCapacity(allocator, 1);
+        turn.side_worker = try std.Thread.spawn(.{}, sideWorker, .{ self, turn, side });
+        turn.side_busy = true;
+        turn.side_requests.appendAssumeCapacity(side);
+        return response;
+    }
+
     fn chatTurnSteerResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
         const applied = turnLinkRule(self, arena_state.allocator(), params, true) orelse
-            return self.chatTurnSteerResponseUnruled(id_value, params);
-        const response = try self.chatTurnSteerResponseUnruled(id_value, try paramsWithoutLink(arena_state.allocator(), params));
+            return self.chatTurnSteerResponseUnruled(id_value, params, null);
+        const response = try self.chatTurnSteerResponseUnruled(id_value, try paramsWithoutLink(arena_state.allocator(), params), null);
         return withRuleApplied(self.allocator, response, applied);
     }
 
@@ -9797,7 +10042,7 @@ pub const Daemon = struct {
     /// this daemon. `steer_id` is the idempotency boundary: after provider
     /// acknowledgement, retries return the original sequenced audit event and
     /// never call the provider again.
-    fn chatTurnSteerResponseUnruled(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+    fn chatTurnSteerResponseUnruled(self: *Daemon, id_value: std.json.Value, params: std.json.Value, side: ?mid_task.Label) ![]u8 {
         // Match turn.start: draining takes precedence over malformed params.
         // This handler runs unlocked; retain the acceptance check below too.
         lockDaemon(self);
@@ -10073,6 +10318,7 @@ pub const Daemon = struct {
             client.steerThread(.{
                 .thread_id = owned_provider_thread_id,
                 .turn_id = owned_provider_turn_id,
+                .append_only = side == .add_on,
                 .prompt = guarded_prompt orelse steer_provider_prompt orelse prompt,
                 .images = images,
             }) catch |err| {
@@ -10100,6 +10346,14 @@ pub const Daemon = struct {
             turn.steers.items[audit_index].state = .uncertain;
             turn.mutex.unlock();
             return try errorResponseAlloc(self.allocator, id_value, "invalid_state", "provider could not accept steering for this turn");
+        }
+        if (side != null) {
+            // This request has its own idempotency ledger and publishes a
+            // paired exchange instead of echoing the provider instructions.
+            var removed = turn.steers.orderedRemove(audit_index);
+            removed.deinit(self.allocator);
+            turn.mutex.unlock();
+            return okValueResponse(self.allocator, id_value, .{ .accepted = true });
         }
         const audit = &turn.steers.items[audit_index];
         audit.state = .provider_accepted;
@@ -13597,6 +13851,24 @@ fn restoreTurnInput(daemon: *Daemon, conn: zqlite.Conn, arena: std.mem.Allocator
     while (steers.next()) |row| {
         const payload = row.text(1);
         const event = try std.json.parseFromSliceLeaky(std.json.Value, arena, payload, .{ .allocate = .alloc_always });
+        if (jsonString(event.object.get("side_user") orelse .null)) |user| {
+            const reply = jsonString(event.object.get("side_reply") orelse .null) orelse return error.InvalidParams;
+            const original = try std.json.parseFromSliceLeaky(std.json.Value, arena, user, .{});
+            const text = jsonString(original.object.get("body") orelse .null) orelse return error.InvalidParams;
+            const key = jsonString(original.object.get("steer_id") orelse .null) orelse return error.InvalidParams;
+            _ = try turn.appendEventFallible(allocator, "message", user);
+            _ = try turn.appendEventFallible(allocator, "message", reply);
+            try turn.side_requests.ensureUnusedCapacity(allocator, 1);
+            const owned = try allocator.dupe(u8, key);
+            const saved_text = allocator.dupe(u8, text) catch |err| {
+                allocator.free(owned);
+                return err;
+            };
+            turn.side_requests.appendAssumeCapacity(.{ .key = owned, .prompt = saved_text });
+            if (jsonBool(event.object.get("resume_change") orelse .null) orelse false)
+                try prompt.writer.print("\n\n{s}\n{s}", .{ mid_task.GUIDANCE, text });
+            continue;
+        }
         const body = jsonString(event.object.get("body") orelse .null) orelse return error.InvalidParams;
         const images = try jsonAttachmentArray(arena, event.object.get("images") orelse .null);
         const paths = try arena.alloc([]const u8, images.len);
@@ -15602,6 +15874,7 @@ fn configSnapshotFromApp(allocator: std.mem.Allocator, config: *const app_config
             .favorite_models = favorites,
             .new_chat_provider = @tagName(config.nextChatProvider()),
             .new_chat_defaults = new_chat_defaults_slice,
+            .mid_task_replies = config.mid_task_replies,
             .title_provider = @tagName(config.chat_title_provider),
             .title_model = config.chatTitleModel(),
             .commit_message_provider = @tagName(config.commit_message_provider),
@@ -16793,6 +17066,7 @@ fn methodRunsUnlocked(method: []const u8) bool {
         std.mem.eql(u8, method, "chat.turn.cancel") or
         std.mem.eql(u8, method, "chat.turn.approve") or
         std.mem.eql(u8, method, "chat.turn.tail") or
+        std.mem.eql(u8, method, "chat.turn.mid_task_reply") or
         std.mem.eql(u8, method, "chat.turn.steer") or
         std.mem.eql(u8, method, "chat.followup") or
         std.mem.eql(u8, method, headless.protocol.METHOD_CHAT_TURNS_RESUME_INTERRUPTED) or
@@ -29920,6 +30194,7 @@ fn wakeDecisionContinuationsForThread(daemon: *Daemon, workspace_id: []const u8,
 // Answer-ready commits use the same retry policy without releasing the live
 // worker. Consume may hide the turn, but GC must retain it until draining ends.
 fn publishChatTurnDurable(daemon: *Daemon, turn: *ChatTurn, worker_done: bool) void {
+    joinSideWorker(turn);
     const should_commit = daemonStoreIsOpen(daemon);
     lockTurn(turn);
     if (worker_done) turn.worker_done = true;
@@ -30103,6 +30378,7 @@ fn finalAssistantReply(messages: []const store_protocol.Message, fallback: []con
         index -= 1;
         const message = messages[index];
         if (!std.mem.eql(u8, message.role, "assistant")) continue;
+        if (std.mem.indexOf(u8, message.message_id, ":mid-task:") != null) continue;
         const body = std.mem.trim(u8, message.body, " \t\r\n");
         if (body.len != 0) return body;
     }
@@ -42317,4 +42593,107 @@ test "chat.thread.upsert pin round-trip persists through get and list and preser
         .local_thread_id = "t-pin",
     }))).get("thread").?.object;
     try std.testing.expect(rev2.get("reviewed_at_ms").? == .null);
+}
+
+fn testSideReply(daemon: *Daemon, turn: *ChatTurn, prompt: []const u8) !void {
+    const allocator = daemon.allocator;
+    const raw = try std.json.Stringify.valueAlloc(allocator, .{
+        .jsonrpc = "2.0",
+        .id = 1,
+        .method = "chat.turn.mid_task_reply",
+        .params = .{ .turn_id = turn.turn_id, .prompt = prompt, .steer_id = "side-1" },
+    }, .{});
+    defer allocator.free(raw);
+    const response = try testSessionRpc(daemon, raw);
+    defer allocator.free(response);
+    joinSideWorker(turn);
+    try std.testing.expect(std.mem.indexOf(u8, response, "\"accepted\":true") != null);
+}
+
+test "mid-task status reply leaves task running, retries once and preserves the final answer" {
+    const a = std.testing.allocator;
+    var daemon = Daemon.init(a);
+    defer daemon.deinit();
+    const turn = try appendTestChatTurn(&daemon, a, "main", "w", "/tmp", "Test", "Build", .running, 1);
+    turn.use_stub = true;
+    try testSideReply(&daemon, turn, "Status?");
+    try testSideReply(&daemon, turn, "Status?");
+    try std.testing.expectEqual(ChatTurnStatus.running, turn.status);
+    try std.testing.expectEqual(1, daemon.chat_turns.items.len);
+    try std.testing.expectEqual(0, daemon.queued_agent_prompts.items.len);
+    try std.testing.expectEqual(2, turn.events.items.len);
+    var events: [2]transcript_apply.ChatEvent = undefined;
+    for (turn.events.items, &events) |event, *dest| dest.* = .{ .kind = event.kind, .payload_json = event.payload_json };
+    const rows = try transcript_apply.apply(a, &events, .{ .provider = "claude", .status = .completed, .reply_text = "Build passed." });
+    defer transcript_apply.freeMessages(a, rows);
+    try std.testing.expectEqual(3, rows.len);
+    try std.testing.expectEqualStrings("user", rows[0].role);
+    try std.testing.expectEqualStrings("assistant", rows[1].role);
+    try std.testing.expectEqualStrings("The task is still running.", rows[1].body);
+    try std.testing.expectEqualStrings("Build passed.", finalAssistantReply(rows, ""));
+}
+
+test "mid-task scope change steers once and Stop still interrupts" {
+    const a = std.testing.allocator;
+    var daemon = Daemon.init(a);
+    defer daemon.deinit();
+    const turn = try appendTestChatTurn(&daemon, a, "main", "w", "/tmp", "Test", "Build", .running, 1);
+    turn.use_stub = true;
+    var count: usize = 0;
+    turn.provider_invocation_count = &count;
+    turn.side_stub =
+        \\{"label":"scope_change","reply":"Understood."}
+    ;
+    try testSideReply(&daemon, turn, "Drop the migration");
+    try std.testing.expectEqual(1, count);
+    try std.testing.expectEqual(2, turn.events.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, turn.events.items[1].payload_json, "Steering: Drop the migration") != null);
+    const response = try testSessionRpc(&daemon,
+        \\{"jsonrpc":"2.0","id":2,"method":"chat.turn.cancel","params":{"turn_id":"main"}}
+    );
+    defer a.free(response);
+    try std.testing.expect(turn.cancel_requested and turn.status == .aborted);
+}
+
+test "mid-task add-on runs from the queue without re-answering the inline exchange" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
+    const path = try testStoreDbPath(&tmp);
+    defer a.free(path);
+    var daemon = Daemon.initWithPrefPath(a, root);
+    defer daemon.deinit();
+    daemon.test_force_chat_stub = true;
+    try attachTestRuntimeStoreService(&daemon, path);
+    defer detachTestStoreService(&daemon);
+    const store = &daemon.store_service.?.store;
+    _ = try store.upsertWorkspace(.{ .mutation = .{ .request_key = "w", .client_id = "test" }, .workspace = .{ .workspace_id = "w", .label = "Test", .path = root } });
+    _ = try store.upsertThread(.{ .mutation = .{ .request_key = "t", .client_id = "test" }, .workspace_id = "w", .thread = .{ .local_thread_id = "local-thread", .title = "Test", .provider = "cursor", .harness = "local_cli" } });
+    const turn = try appendTestChatTurn(&daemon, a, "main", "w", root, "Test", "Build", .running, 1);
+    turn.use_stub = true;
+    turn.request.provider = .cursor;
+    turn.request.model_ref = try a.dupe(u8, "composer-2");
+    turn.side_stub =
+        \\{"label":"add_on","reply":"Understood."}
+    ;
+    try testSideReply(&daemon, turn, "Also lint");
+    try std.testing.expectEqual(1, daemon.queued_agent_prompts.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, turn.events.items[1].payload_json, "Queued for after this task") != null);
+    const queued = daemon.queued_agent_prompts.items[0].turn;
+    try std.testing.expectEqualStrings("Pending change: Also lint", queued.request.prompt);
+    const provider_input = providerTurnPromptAlloc(&daemon, a, queued) orelse return error.MissingContinuation;
+    defer a.free(provider_input);
+    try std.testing.expect(std.mem.indexOf(u8, provider_input, "Do not answer") != null);
+    try std.testing.expect(std.mem.indexOf(u8, provider_input, "Understood.") == null);
+    turn.status = .completed;
+    turn.worker_done = true;
+    dispatchParentDeliveries(&daemon);
+    const worker = queued.worker_thread orelse return error.QueueDidNotStart;
+    worker.join();
+    queued.worker_thread = null;
+    try std.testing.expectEqual(ChatTurnStatus.completed, queued.status);
+    try std.testing.expectEqual(0, daemon.queued_agent_prompts.items.len);
+    try std.testing.expectEqualStrings("stub-ok", queued.result_reply_text.?);
 }

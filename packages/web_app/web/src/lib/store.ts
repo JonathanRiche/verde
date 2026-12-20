@@ -52,6 +52,7 @@ import {
   chatImageUrl,
   deleteChatImage,
   fetchRpc,
+  supportsMidTaskReplies,
   unwrapList,
   unwrapResult,
   uploadChatFile,
@@ -1589,6 +1590,7 @@ export function createAppStore() {
   const [favoriteModels, setFavoriteModels] = createSignal<FavoriteModel[]>([])
   /// verde.json chat.title_provider / title_model as resolved by the daemon.
   let titleConfig: { provider: string; model: string | null } = { provider: 'codex', model: null }
+  const [midTaskRepliesEnabled, setMidTaskRepliesEnabled] = createSignal(true)
   /// verde.json chat.commit_* (commit message generation + default action).
   const [commitConfig, setCommitConfig] = createSignal<CommitConfig>(DEFAULT_COMMIT_CONFIG)
   let pendingCommitConfigPatch: CommitConfigPatch | null = null
@@ -1909,6 +1911,7 @@ export function createAppStore() {
       }
       setFavoriteModels((prev) => (sameJson(prev, next_favorites) ? prev : next_favorites))
       const chat_config = asRecord(asRecord(root.config)?.chat)
+      setMidTaskRepliesEnabled(chat_config?.mid_task_replies !== false)
       titleConfig = {
         provider: typeof chat_config?.title_provider === 'string' && chat_config.title_provider ? chat_config.title_provider : 'codex',
         model: typeof chat_config?.title_model === 'string' && chat_config.title_model ? chat_config.title_model : null,
@@ -2665,10 +2668,8 @@ export function createAppStore() {
   const overlayMessages = (pane: LivePane, tail: TurnTail): Message[] => {
     void pane
     const rows = tail.user_row ? [tail.user_row, ...tail.parts] : [...tail.parts]
-    // Desktop parity: the streaming bubble is always present while a turn
-    // works — its author slot carries the ticking Working/Thinking timer and
-    // an empty stream shows the waiting placeholder. ChatPane renders the
-    // timer from `created_at_ms` (daemon acceptance time).
+    // Keep the timer anchored to acceptance even when mid-task answers
+    // flush the current stream and there is no live text to show.
     rows.push({
       message_id: `${tail.turn_id}-stream`,
       role: 'assistant',
@@ -2787,9 +2788,11 @@ export function createAppStore() {
     }
     if (kind === 'message') {
       flushStreamPart(tail)
+      const role = payload.mid_task_role
+      const side = role === 'user' || role === 'assistant'
       tail.parts.push({
-        message_id: `${tail.turn_id}-part-${tail.parts.length}`,
-        role: 'system',
+        message_id: side && typeof payload.message_id === 'string' ? payload.message_id : `${tail.turn_id}-part-${tail.parts.length}`,
+        role: side ? role : 'system',
         author: typeof payload.title === 'string' ? payload.title : '',
         body: typeof payload.body === 'string' ? payload.body : '',
       })
@@ -3514,7 +3517,11 @@ export function createAppStore() {
   const chatTurnImages = (pane: LivePane, images: Attachment[], cwdParams: object) =>
     turnImageParams(images, !('project_path' in cwdParams), (method, params) => paneRpc(pane, method, params), readChatImageBytes)
 
-  const submitFollowup = async (pane: LivePane, kind?: FollowupKind): Promise<boolean> => {
+  const canAskWhileRunning = (pane: LivePane) =>
+    supportsMidTaskReplies() && midTaskRepliesEnabled() && connectionFor(pane) === 'local' &&
+    (routeThread(pane).harness ?? 'local_cli') === 'local_cli' && !!activeFollowupTurn(pane)
+
+  const submitFollowup = async (pane: LivePane, kind?: FollowupKind | 'mid_task'): Promise<boolean> => {
     if (pane.kind !== 'chat' || !pane.thread_id || isSubagentThreadId(pane.thread_id) ||
         sending() || uploadingAttachmentsFor(pane)) return false
     const text = draftFor(pane)
@@ -3529,6 +3536,24 @@ export function createAppStore() {
       ? expandDraftMentions(text, chips)
       : (slash.kind === 'literal' ? slash.text : bang.text)
     const images = [...attachmentsFor(pane)]
+    if (kind === 'mid_task') {
+      if (!canAskWhileRunning(pane)) {
+        setNotice('Mid-task replies are unavailable for this turn.')
+        return false
+      }
+      if (images.length || chips.length || issueChips.list(issueChipKey(pane)).length) {
+        setNotice('Send text only for a mid-task reply. Remove attached files, mentions and issues first.')
+        return false
+      }
+      setSending(true)
+      try {
+        const accepted = await followups.askWhileRunning(pane, expanded)
+        if (accepted && draftFor(pane) === text) setDraftFor(pane, '')
+        return accepted
+      } finally {
+        setSending(false)
+      }
+    }
     const key = paneKey(pane.workspace_id, pane.pane_id)
     if (chips.length > 0) setDraftMentionChips((prev) => ({ ...prev, [key]: [] }))
     const ok = await followups.submit(pane, expanded, images, kind)
@@ -5667,6 +5692,7 @@ export function createAppStore() {
     takeInstantFocus,
     sendDraft,
     submitFollowup,
+    canAskWhileRunning,
     followupKindFor: (pane: LivePane) => followupKind(routeThread(pane).provider ?? pane.provider, routeThread(pane).harness),
     pendingFollowup: followups.pendingFollowup,
     pendingFollowupHint: followups.pendingFollowupHint,

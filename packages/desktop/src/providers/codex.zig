@@ -1323,12 +1323,16 @@ pub const Client = struct {
         }
         if (request.sandbox_mode) |sandbox_mode| {
             try stringify.objectField("sandbox");
-            try stringify.write(sandboxModeString(sandbox_mode));
+            try stringify.write(if (request.mid_task_reply) "read-only" else sandboxModeString(sandbox_mode));
         }
         try stringify.objectField("experimentalRawEvents");
         try stringify.write(false);
+        if (request.mid_task_reply) {
+            try stringify.objectField("ephemeral");
+            try stringify.write(true);
+        }
         try stringify.objectField("persistExtendedHistory");
-        try stringify.write(true);
+        try stringify.write(!request.mid_task_reply);
         try stringify.endObject();
         try stringify.endObject();
 
@@ -5420,11 +5424,11 @@ fn writeTurnPolicyOverrides(
         try stringify.objectField("sandboxPolicy");
         try stringify.beginObject();
         try stringify.objectField("type");
-        try stringify.write(switch (sandbox_mode) {
+        try stringify.write(if (request.mid_task_reply) "readOnly" else switch (sandbox_mode) {
             .workspace_write => "workspaceWrite",
             .danger_full_access => "dangerFullAccess",
         });
-        if (sandbox_mode == .workspace_write) {
+        if (!request.mid_task_reply and sandbox_mode == .workspace_write) {
             try stringify.objectField("writableRoots");
             try stringify.write(request.workspace_roots);
         }

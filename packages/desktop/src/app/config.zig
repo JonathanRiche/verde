@@ -441,6 +441,7 @@ pub const AppConfig = struct {
     diff_layout_preference: DiffLayoutPreference = .stacked,
     automatic_chat_titles_enabled: bool = true,
     auto_resume_interrupted_threads: bool = true,
+    mid_task_replies: bool = true,
     chat_title_provider: ChatTitleProvider = .codex,
     chat_title_model: ?[]u8 = null,
     commit_message_provider: CommitMessageProvider = .auto,
@@ -968,6 +969,7 @@ fn writeChatSection(allocator: std.mem.Allocator, object: *std.json.ObjectMap, c
     const chat_object = try objectSection(allocator, object, "chat");
     try chat_object.put(allocator, "automatic_titles", .{ .bool = config.automatic_chat_titles_enabled });
     try chat_object.put(allocator, "auto_resume_interrupted_threads", .{ .bool = config.auto_resume_interrupted_threads });
+    try chat_object.put(allocator, "mid_task_replies", .{ .bool = config.mid_task_replies });
     try chat_object.put(allocator, "title_provider", .{ .string = @tagName(config.chat_title_provider) });
     try chat_object.put(allocator, "title_model", .{ .string = config.chatTitleModel() });
     try chat_object.put(allocator, "commit_message_provider", .{ .string = @tagName(config.commit_message_provider) });
@@ -1228,6 +1230,13 @@ fn applyChatOverrides(allocator: std.mem.Allocator, config: *AppConfig, chat_val
             config.auto_resume_interrupted_threads = enabled_value.bool;
         } else {
             log.warn("chat.auto_resume_interrupted_threads must be a boolean when provided", .{});
+        }
+    }
+    if (chat_value.object.get("mid_task_replies")) |enabled_value| {
+        if (enabled_value == .bool) {
+            config.mid_task_replies = enabled_value.bool;
+        } else {
+            log.warn("chat.mid_task_replies must be a boolean when provided", .{});
         }
     }
     if (chat_value.object.get("title_provider")) |provider_value| {
@@ -2157,6 +2166,21 @@ fn parseTestRoot(raw: []const u8) !std.json.Parsed(std.json.Value) {
     return std.json.parseFromSlice(std.json.Value, std.testing.allocator, raw, .{
         .allocate = .alloc_always,
     });
+}
+
+test "mid-task replies default on and keep the saved opt-out" {
+    const allocator = std.testing.allocator;
+    var root = try parseTestRoot("{}");
+    defer root.deinit();
+    var config: AppConfig = .{};
+    defer config.deinit(allocator);
+    try std.testing.expect(config.mid_task_replies);
+    config.mid_task_replies = false;
+    try writeChatSection(root.arena.allocator(), &root.value.object, &config);
+    var loaded: AppConfig = .{};
+    defer loaded.deinit(allocator);
+    applyAppOverrides(allocator, &loaded, root.value);
+    try std.testing.expect(!loaded.mid_task_replies);
 }
 
 test "remembered model options round trip and stay separate per provider" {

@@ -296,6 +296,7 @@ pub const StreamEvent = union(enum) {
 };
 
 pub const SendPromptRequest = struct {
+    mid_task_reply: bool = false,
     /// Canonical workspace roots, resolved by the execution runtime.
     workspace_roots: []const []const u8 = &.{},
     thread_id: ?[]const u8 = null,
@@ -375,6 +376,7 @@ pub const InterruptThreadRequest = struct {
 };
 
 pub const SteerThreadRequest = struct {
+    append_only: bool = false,
     thread_id: []const u8,
     turn_id: []const u8,
     prompt: []const u8,

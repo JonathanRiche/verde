@@ -51,6 +51,12 @@ is copied from the platform's `AttachmentInput`, never read from a URI. The
 initial local event budget still limits total supplied bytes; a record is
 bounded to 512 KiB and exhaustion returns resource_limit without committing.
 
+On hosts advertising `chat.mid_task_reply.v1`, `followup_submit` with
+`kind: "ask"` sends a plain text question directly to `chat.turn.mid_task_reply`.
+It clears the matching draft revision only on acceptance. The two complete
+message events arrive through the existing turn tail. This request never
+consumes a local queue slot or retries as a new turn.
+
 There is no daemon queue/pull-back RPC. Queue/steer receipts are durable before
 clearing the draft; a second durable `sending` receipt gates network dispatch.
 Host receipts that chat will still update (queued follow-up, send, unacked

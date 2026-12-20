@@ -435,6 +435,7 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     .{ .method = "chat.question.answer", .scope_mask = CHAT_WRITE },
     .{ .method = "chat.turn.approve", .scope_mask = CHAT_WRITE },
     .{ .method = "chat.turn.steer", .scope_mask = CHAT_WRITE },
+    .{ .method = "chat.turn.mid_task_reply", .scope_mask = CHAT_WRITE },
     .{ .method = "chat.followup", .scope_mask = CHAT_WRITE },
     .{ .method = "chat.turn.cancel", .scope_mask = CHAT_WRITE },
     .{ .method = "chat.turn.consume", .scope_mask = CHAT_WRITE },
