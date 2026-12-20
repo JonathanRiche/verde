@@ -454,6 +454,7 @@ struct CompanionMainScreen: View {
     @State private var scopeSheet = false
     @State private var brainSheet = false
     @State private var routinesSheet = false
+    @State private var selectedRoutineID: String?
     @State private var creating = false
     @State private var confirmDelete = false
     @State private var switcherOpen = false
@@ -542,6 +543,7 @@ struct CompanionMainScreen: View {
             }
         }
         .task(id: companionID) {
+            selectedRoutineID = nil
             async let activate: Void = model.select(companionID)
             async let crew: Void = model.loadCrewIndex()
             async let panels: Void = model.loadPanels(companionID)
@@ -785,30 +787,112 @@ struct CompanionMainScreen: View {
         .refreshable { _ = await model.perform(.activityRefresh, ["id": .string(row.id)]) }
     }
 
-    /// Proposed routines to approve, then the routines that are on.
+    /// Proposed routines to approve, then this companion's routines; tapping a row opens RoutineDetailView,
+    /// while the trailing switch toggles enabled independently.
+    @ViewBuilder
     private func routines(_ row: CompanionRow) -> some View {
+        let view = model.schedules.view
+        let all = view?.schedules ?? []
+        let mine = companionRoutines(all, companionThreadID: row.thread_id)
         let proposals = model.needsYouCards(for: row.id).filter { $0.cardKind == .routineProposal }
-        let enabled = model.schedules.enabledCount
-        return List {
-            if !proposals.isEmpty {
+        let nowMs = model.schedules.hostNow()
+        let canEdit = view?.can_edit ?? false
+        let companionChat: (workspace: String, thread: String)? =
+            (!row.workspace_id.isEmpty && !row.thread_id.isEmpty) ? (row.workspace_id, row.thread_id) : nil
+
+        if let selectedID = selectedRoutineID, let selected = all.first(where: { $0.id == selectedID }) {
+            RoutineDetailView(
+                entry: selected,
+                companionName: row.name,
+                companionChat: companionChat,
+                model: model.schedules,
+                companion: model,
+                browse: browse,
+                activity: model.activityView?.companion_id == row.id ? (model.activityView?.events ?? []) : [],
+                onBack: { selectedRoutineID = nil },
+                onOpenChat: { workspace, thread in open(.thread(workspace: workspace, thread: thread)) }
+            )
+            .task(id: selectedID) {
+                model.schedules.notice = nil
+                if model.activityView?.companion_id != row.id || model.activityView?.loaded != true {
+                    _ = await model.perform(.activityRefresh, ["id": .string(row.id)])
+                }
+            }
+        } else {
+            List {
+                if !proposals.isEmpty {
+                    Section {
+                        ForEach(proposals, id: \.cardKey) { card in
+                            CompanionNeedsYouCardView(card: card, name: row.name, model: model, open: open, report: { error = $0 })
+                        }
+                    } header: { SectionTitle("Proposed") }
+                }
                 Section {
-                    ForEach(proposals, id: \.cardKey) { card in
-                        CompanionNeedsYouCardView(card: card, name: row.name, model: model, open: open, report: { error = $0 })
+                    if view?.supported == false {
+                        Text("Routines need a newer verde on your computer.")
+                            .font(VerdeTheme.ui(13)).foregroundStyle(VerdeTheme.muted)
+                    } else if view == nil || view?.loaded != true {
+                        HStack {
+                            Spacer()
+                            ProgressView()
+                            Spacer()
+                        }
+                    } else if mine.isEmpty {
+                        Text("No routines yet. Ask \(row.name) to do something on a schedule, or add one.")
+                            .font(VerdeTheme.ui(13)).foregroundStyle(VerdeTheme.muted)
+                    } else {
+                        ForEach(mine, id: \.id) { entry in
+                            let title = scheduleTitle(entry)
+                            let subtitle = scheduleRepeatText(entry) + " · " + scheduleNextText(enabled: entry.enabled, nextMs: entry.next_run_ms, nowMs: nowMs)
+                            let busy = model.schedules.busy(entry.id)
+                            HStack(spacing: 10) {
+                                Button { selectedRoutineID = entry.id } label: {
+                                    HStack(spacing: 8) {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(title)
+                                                .font(VerdeTheme.ui(15, bold: true))
+                                                .foregroundStyle(entry.enabled ? VerdeTheme.text : VerdeTheme.muted)
+                                                .lineLimit(1)
+                                            Text(subtitle)
+                                                .font(VerdeTheme.ui(12))
+                                                .foregroundStyle(VerdeTheme.subtle)
+                                                .lineLimit(1)
+                                        }
+                                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundStyle(VerdeTheme.subtle)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("\(title), \(subtitle)")
+                                .accessibilityHint("Opens routine details.")
+                                .accessibilityIdentifier("companion-routine-row-\(entry.id)")
+
+                                Toggle("Enabled", isOn: Binding(
+                                    get: { entry.enabled },
+                                    set: { on in Task { await model.schedules.setEnabled(entry.id, on) } }
+                                ))
+                                .labelsHidden()
+                                .disabled(!canEdit || busy)
+                                .accessibilityLabel("\(title) enabled")
+                                .accessibilityIdentifier("companion-routine-switch-\(entry.id)")
+                            }
+                        }
                     }
-                } header: { SectionTitle("Proposed") }
+                    Button { routinesSheet = true } label: { Label("Manage routines…", systemImage: "clock") }
+                        .accessibilityIdentifier("companion-routines-open")
+                } header: { SectionTitle("Routines") } footer: {
+                    Text(row.routines_freely || row.autonomy == .autonomous
+                         ? "\(row.name) may create routines freely."
+                         : "\(row.name) proposes routines; they start once you approve them.")
+                }
             }
-            Section {
-                Text(enabled == 0 ? "No routines are on." : enabled == 1 ? "1 routine is on." : "\(enabled) routines are on.")
-                Button { routinesSheet = true } label: { Label("Routines, history and Run now", systemImage: "clock") }
-                    .accessibilityIdentifier("companion-routines-open")
-            } header: { SectionTitle("Routines") } footer: {
-                Text(row.routines_freely || row.autonomy == .autonomous
-                     ? "\(row.name) may create routines freely."
-                     : "\(row.name) proposes routines; they start once you approve them.")
-            }
+            .scrollContentBackground(.hidden)
+            .refreshable { await model.schedules.refresh(wait: true) }
+            .task { await model.schedules.poll() }
         }
-        .scrollContentBackground(.hidden)
-        .task { await model.schedules.refresh() }
     }
 
     /// SOUL, USER, MEMORY, topics and the journal; the first four open an editor.

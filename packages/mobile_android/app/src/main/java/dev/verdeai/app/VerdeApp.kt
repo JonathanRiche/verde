@@ -653,6 +653,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             showHostLabel = pairedDevices(devices.devices).size > 1,
             fallbackEntry = unifiedRoster.find(targetHost, id)?.entry,
             device = hostProjection,
+            manage = manage,
             roster = unifiedRoster,
             onSwitchCompanion = { nextHost, nextId -> openCompanionTarget(nextHost, nextId, replaceCurrent = true) },
             canAddCompanion = canCreateMore,

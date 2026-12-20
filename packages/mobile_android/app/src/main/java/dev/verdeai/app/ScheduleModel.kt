@@ -161,6 +161,102 @@ internal fun targetLabel(entry: ScheduleEntry, home: ScheduleHome?, workspaceLab
     return "Sends to a chat in $where"
 }
 
+/** Schedules belonging to a companion (targeting or parented by its thread). */
+internal fun companionRoutines(schedules: List<ScheduleEntry>, companionThreadId: String): List<ScheduleEntry> =
+    if (companionThreadId.isEmpty()) emptyList()
+    else schedules.filter { it.target_thread_id == companionThreadId || it.parent_thread_id == companionThreadId }
+
+/** "Next in 3h · Tomorrow 09:00", "Due now", "Paused", or "Not scheduled". */
+internal fun nextRunDetailLabel(entry: ScheduleEntry, hostNowMs: Long, zone: ZoneId = ZoneId.systemDefault()): String {
+    if (!entry.enabled) return "Paused"
+    val next = entry.next_run_ms?.takeIf { it > 0 } ?: return "Not scheduled"
+    val relative = nextRunLabel(entry, hostNowMs)
+    return if (next <= hostNowMs) relative else "$relative · ${whenLabel(next, hostNowMs, zone)}"
+}
+
+/** Detail target description: companion chat, named thread in workspace, or new chat. */
+internal fun routineTargetLabel(
+    entry: ScheduleEntry,
+    home: ScheduleHome?,
+    workspaceLabel: (String) -> String?,
+    threadTitle: (workspaceId: String, threadId: String) -> String? = { _, _ -> null },
+): String {
+    val where = workspaceLabel(entry.target_workspace_id) ?: "another workspace"
+    if (entry.target_kind == "new_chat") {
+        val provider = PROVIDERS.find { it.first == entry.target_provider }?.second ?: entry.target_provider
+        return listOf("New chat in $where", provider, entry.target_model).filter { it.isNotBlank() }.joinToString(" · ")
+    }
+    if (home != null && home.ready && entry.target_workspace_id == home.workspaceId && entry.target_thread_id == home.threadId) {
+        return "${home.name}'s chat"
+    }
+    val title = threadTitle(entry.target_workspace_id, entry.target_thread_id)?.trim().orEmpty()
+    return if (title.isNotEmpty()) "\u201C$title\u201D in $where" else "Chat in $where"
+}
+
+/** Target chat to open for a thread-targeted routine, or null for new-chat routines. */
+internal fun routineTargetChat(entry: ScheduleEntry): Pair<String, String>? =
+    if (entry.target_kind == "thread" && entry.target_workspace_id.isNotEmpty() && entry.target_thread_id.isNotEmpty()) {
+        entry.target_workspace_id to entry.target_thread_id
+    } else null
+
+/** Chat to open for the routine's last run (prefers the just-started Run now target, else `last_thread_id`). */
+internal fun routineLastRunChat(entry: ScheduleEntry, lastRun: ScheduleRun?): Pair<String, String>? {
+    if (lastRun != null && lastRun.schedule_id == entry.id && lastRun.workspace_id.isNotEmpty() && lastRun.thread_id.isNotEmpty()) {
+        return lastRun.workspace_id to lastRun.thread_id
+    }
+    return if (entry.last_thread_id.isNotEmpty() && entry.target_workspace_id.isNotEmpty()) {
+        entry.target_workspace_id to entry.last_thread_id
+    } else null
+}
+
+/** One recent run entry on the Routine Detail screen, with an optional link to its chat/turn. */
+internal data class RoutineRunItem(
+    val tsMs: Long,
+    val summary: String,
+    val outcome: String,
+    val workspaceId: String,
+    val threadId: String,
+    val turnId: String? = null,
+) {
+    val canOpenChat get() = workspaceId.isNotEmpty() && threadId.isNotEmpty()
+}
+
+/** Recent `routine_run` activity events for [entry], newest first. */
+internal fun routineRecentRuns(
+    entry: ScheduleEntry,
+    activity: List<CompanionActivityEvent>,
+    lastRun: ScheduleRun? = null,
+): List<RoutineRunItem> {
+    val fromActivity = activity
+        .filter { it.kind == "routine_run" && it.routine_id == entry.id }
+        .map { ev ->
+            val ws = ev.workspace_id.ifBlank { entry.target_workspace_id }
+            RoutineRunItem(
+                tsMs = ev.ts_ms,
+                summary = ev.summary.ifBlank { "Routine ran" },
+                outcome = ev.outcome,
+                workspaceId = ws,
+                threadId = ev.thread_id,
+            )
+        }
+    if (lastRun != null && lastRun.schedule_id == entry.id && lastRun.thread_id.isNotEmpty()) {
+        val alreadyListed = fromActivity.firstOrNull()?.let { it.threadId == lastRun.thread_id && entry.last_run_ms != null && kotlin.math.abs(it.tsMs - entry.last_run_ms) < 60_000 } == true
+        if (!alreadyListed) {
+            val ws = lastRun.workspace_id.ifBlank { entry.target_workspace_id }
+            val synthetic = RoutineRunItem(
+                tsMs = entry.last_run_ms ?: 0L,
+                summary = "Started just now",
+                outcome = entry.last_status ?: "ok",
+                workspaceId = ws,
+                threadId = lastRun.thread_id,
+                turnId = lastRun.turn_id,
+            )
+            return listOf(synthetic) + fromActivity
+        }
+    }
+    return fromActivity
+}
+
 // ---- Form (pure, unit tested) ----
 
 internal enum class ScheduleSendTo { Companion, NewChat, ExistingChat }

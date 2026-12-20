@@ -18,7 +18,11 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -49,6 +53,7 @@ import java.time.ZoneOffset
 internal const val SCHEDULED_SHEET = "scheduled-sheet"
 internal const val SCHEDULE_FORM = "schedule-form"
 internal const val SCHEDULED_BUTTON = "scheduled-button"
+internal const val ROUTINE_DETAIL_SCREEN = "routine-detail-screen"
 
 /** "Scheduled tasks, 3 enabled"; the header button's spoken label. */
 internal fun scheduledButtonLabel(count: Int?): String = when (count) {
@@ -302,12 +307,338 @@ private fun ScheduleRow(entry: ScheduleEntry, state: ScheduleUiState, now: Long,
     }
 }
 
+/**
+ * Full routine detail screen opened from the companion's Routines tab: full selectable prompt,
+ * plain-English schedule and next run, target thread/companion, last run and recent runs linking
+ * to their chats/turns, enabled switch, and Run now / Edit / Delete (with confirm) / Back.
+ */
+@Composable
+internal fun RoutineDetailScreen(
+    entry: ScheduleEntry,
+    state: ScheduleUiState,
+    active: CompanionEntry,
+    browse: BrowseState,
+    activity: List<CompanionActivityEvent>,
+    onBack: () -> Unit,
+    onEnabled: (Boolean) -> Unit,
+    onRun: () -> Unit,
+    onEdit: (() -> Unit)?,
+    onDelete: () -> Unit,
+    onOpenChat: (workspaceId: String, threadId: String) -> Unit,
+) {
+    val phoneNow = rememberScheduleNow()
+    val now = state.clockNow(phoneNow)
+    val zone = remember { ZoneId.systemDefault() }
+    val home = scheduleHome(active)
+    val canEdit = state.view?.can_edit == true
+    val busy = entry.id in state.view?.busy_ids.orEmpty()
+    val toggling = entry.id in state.toggling
+    val enabled = state.enabled(entry)
+    val title = scheduleTitle(entry)
+    val workspaces = browse.workspaces?.items.orEmpty()
+    val targetText = routineTargetLabel(
+        entry = entry,
+        home = home,
+        workspaceLabel = { ws -> workspaces.find { it.workspace_id == ws }?.label },
+        threadTitle = { ws, tid -> workspaces.find { it.workspace_id == ws }?.threads?.find { it.thread_id == tid }?.title },
+    )
+    val targetChat = routineTargetChat(entry)
+    val justRan = state.lastRun?.takeIf { it.schedule_id == entry.id }
+    val lastRunChat = routineLastRunChat(entry, justRan)
+    val recentRuns = remember(entry, activity, justRan) { routineRecentRuns(entry, activity, justRan) }
+    var confirmDelete by remember { mutableStateOf(false) }
+    @Suppress("DEPRECATION") val clipboard = LocalClipboardManager.current
+
+    Column(Modifier.fillMaxSize().background(VerdeColors.Background).testTag(ROUTINE_DETAIL_SCREEN)) {
+        // Header with Back button and routine title.
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 4.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            IconButton(onClick = onBack, modifier = Modifier.named("Back").testTag("routine-detail-back")) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, tint = VerdeColors.Accent)
+            }
+            Text(
+                title,
+                modifier = Modifier.weight(1f).testTag("routine-detail-title"),
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (busy) CircularProgressIndicator(Modifier.padding(end = 12.dp).size(18.dp), strokeWidth = 2.dp)
+        }
+        HorizontalDivider(color = VerdeColors.Border)
+
+        Column(
+            Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            // Enabled status + switch.
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(VerdeColors.Panel)
+                    .border(1.dp, VerdeColors.Border, RoundedCornerShape(12.dp))
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        if (enabled) "Enabled" else "Paused",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = if (enabled) VerdeColors.Accent else VerdeColors.Muted,
+                        modifier = Modifier.testTag("routine-detail-status"),
+                    )
+                    Text(
+                        nextRunDetailLabel(entry.copy(enabled = enabled), now, zone),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VerdeColors.Muted,
+                        modifier = Modifier.testTag("routine-detail-next"),
+                    )
+                }
+                Switch(
+                    checked = enabled,
+                    onCheckedChange = onEnabled,
+                    enabled = canEdit && !toggling && !busy,
+                    modifier = Modifier.testTag("routine-detail-switch").semantics { contentDescription = "$title enabled" },
+                )
+            }
+
+            // Primary actions: Run now, Edit, Delete.
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = onRun,
+                    enabled = canEdit && !busy,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.weight(1f).heightIn(min = 44.dp).testTag("routine-detail-run"),
+                ) {
+                    Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Run now")
+                }
+                if (onEdit != null) {
+                    OutlinedButton(
+                        onClick = onEdit,
+                        enabled = canEdit && !busy,
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.heightIn(min = 44.dp).testTag("routine-detail-edit"),
+                    ) {
+                        Icon(Icons.Filled.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Edit")
+                    }
+                }
+                OutlinedButton(
+                    onClick = { confirmDelete = true },
+                    enabled = canEdit && !busy,
+                    shape = MaterialTheme.shapes.small,
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                    modifier = Modifier.heightIn(min = 44.dp).testTag("routine-detail-delete"),
+                ) {
+                    Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Delete")
+                }
+            }
+
+            // Feedback from a just-triggered Run now or a failed action.
+            justRan?.let { run ->
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(VerdeColors.PanelAlt)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Started just now.", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = VerdeColors.Accent)
+                    TextButton(onClick = { onOpenChat(run.workspace_id, run.thread_id) }, modifier = Modifier.testTag("routine-detail-open-run")) {
+                        Text("Open chat")
+                    }
+                }
+            }
+            state.error?.let { err ->
+                SelectionContainer {
+                    Text(err, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
+            }
+
+            // Full prompt (selectable + copyable).
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Prompt", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, color = VerdeColors.Muted)
+                    TextButton(onClick = { clipboard.setText(AnnotatedString(entry.prompt)) }, modifier = Modifier.testTag("routine-detail-copy")) {
+                        Text("Copy")
+                    }
+                }
+                SelectionContainer {
+                    Text(
+                        entry.prompt.ifBlank { "No prompt." },
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(VerdeColors.Panel)
+                            .border(1.dp, VerdeColors.Border, RoundedCornerShape(10.dp)).padding(12.dp)
+                            .testTag("routine-detail-prompt"),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+            }
+
+            // Schedule (plain English + next run).
+            Column(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(VerdeColors.Panel)
+                    .border(1.dp, VerdeColors.Border, RoundedCornerShape(12.dp)).padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text("Schedule", style = MaterialTheme.typography.titleSmall, color = VerdeColors.Muted)
+                Text(
+                    repeatLabel(entry, now, zone),
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.testTag("routine-detail-schedule"),
+                )
+                Text(
+                    nextRunDetailLabel(entry.copy(enabled = enabled), now, zone),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = VerdeColors.Subtle,
+                )
+            }
+
+            // Target thread or companion.
+            Column(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(VerdeColors.Panel)
+                    .border(1.dp, VerdeColors.Border, RoundedCornerShape(12.dp)).padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text("Target", style = MaterialTheme.typography.titleSmall, color = VerdeColors.Muted)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        targetText,
+                        Modifier.weight(1f).testTag("routine-detail-target"),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    targetChat?.let { (ws, tid) ->
+                        TextButton(onClick = { onOpenChat(ws, tid) }, modifier = Modifier.testTag("routine-detail-open-target")) {
+                            Text("Open")
+                        }
+                    }
+                }
+            }
+
+            // Last run & recent runs.
+            Column(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(VerdeColors.Panel)
+                    .border(1.dp, VerdeColors.Border, RoundedCornerShape(12.dp)).padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Last run", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, color = VerdeColors.Muted)
+                    if (entry.run_count > 0L) {
+                        Text(
+                            if (entry.run_count == 1L) "1 run" else "${entry.run_count} runs",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = VerdeColors.Subtle,
+                        )
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            lastRunLabel(entry, now),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (lastRunFailed(entry)) MaterialTheme.colorScheme.error else VerdeColors.Text,
+                            modifier = Modifier.testTag("routine-detail-last-run"),
+                        )
+                        entry.last_run_ms?.takeIf { it > 0 }?.let { ms ->
+                            Text(whenLabel(ms, now, zone), style = MaterialTheme.typography.labelSmall, color = VerdeColors.Subtle)
+                        }
+                    }
+                    lastRunChat?.let { (ws, tid) ->
+                        TextButton(onClick = { onOpenChat(ws, tid) }, modifier = Modifier.testTag("routine-detail-open-last-run")) {
+                            Text("Open chat")
+                        }
+                    }
+                }
+                entry.last_error?.takeIf { it.isNotBlank() }?.let { err ->
+                    SelectionContainer {
+                        Text(
+                            err,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.testTag("routine-detail-last-error"),
+                        )
+                    }
+                }
+                if (recentRuns.isNotEmpty()) {
+                    HorizontalDivider(color = VerdeColors.Border)
+                    Text("Recent runs", style = MaterialTheme.typography.labelMedium, color = VerdeColors.Muted)
+                    recentRuns.forEachIndexed { idx, run ->
+                        val clickableModifier = if (run.canOpenChat) {
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                                .clickable(onClickLabel = "Open run chat", role = Role.Button) {
+                                    onOpenChat(run.workspaceId, run.threadId)
+                                }
+                                .padding(vertical = 6.dp, horizontal = 4.dp)
+                                .testTag("routine-recent-run-$idx")
+                        } else {
+                            Modifier.fillMaxWidth().padding(vertical = 6.dp, horizontal = 4.dp)
+                                .testTag("routine-recent-run-$idx")
+                        }
+                        Row(clickableModifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(run.summary, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                val meta = listOfNotNull(
+                                    run.outcome.takeIf { it.isNotBlank() },
+                                    run.tsMs.takeIf { it > 0 }?.let { agoShort(it, now) },
+                                ).joinToString(" · ")
+                                if (meta.isNotEmpty()) {
+                                    Text(
+                                        meta,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (run.outcome == "failed") MaterialTheme.colorScheme.error else VerdeColors.Subtle,
+                                    )
+                                }
+                            }
+                            if (run.canOpenChat) {
+                                Icon(
+                                    Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                    contentDescription = "Open run",
+                                    tint = VerdeColors.Subtle,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!canEdit) {
+                Text(
+                    "Connect to the host to run or change this routine.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = VerdeColors.Muted,
+                )
+            }
+        }
+    }
+
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { LiveOverModal(); Text("Delete \u201C$title\u201D?") },
+            text = { Text("It won't run again. Chats it already started stay on the host.") },
+            confirmButton = {
+                TextButton(
+                    onClick = { confirmDelete = false; onDelete() },
+                    modifier = Modifier.testTag("routine-detail-confirm-delete"),
+                ) {
+                    Text("Delete", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
+        )
+    }
+}
+
 private enum class TimeFor { Once, Daily }
 
 /** "New scheduled task" / "Edit scheduled task": prompt, name, where it sends, and when it repeats. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ScheduleFormSheet(request: ScheduleFormRequest, companion: CompanionModel, manage: ManageModel, browse: BrowseState,
+internal fun ScheduleFormSheet(request: ScheduleFormRequest, companion: CompanionModel, manage: ManageModel, browse: BrowseState,
     home: ScheduleHome, onDismiss: () -> Unit) {
     val state by companion.schedules.collectAsState()
     val original = (request as? ScheduleFormRequest.Edit)?.entry

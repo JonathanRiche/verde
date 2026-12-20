@@ -1,5 +1,6 @@
 package dev.verdeai.app
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -18,6 +19,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -35,6 +37,7 @@ import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -577,6 +580,7 @@ internal fun CompanionScreen(
     roster: UnifiedCompanionRoster? = null,
     onSwitchCompanion: ((hostId: String, companionId: String) -> Unit)? = null,
     canAddCompanion: Boolean? = null,
+    manage: ManageModel? = null,
 ) {
     val state by companion.state.collectAsState()
     val index by companion.crewIndex.collectAsState()
@@ -804,7 +808,14 @@ internal fun CompanionScreen(
                 CompanionTab.Needs -> NeedsTab(companion, entry, myCards, cards, if (isActive) snapshot else null, ::label,
                     onOpenChat, questions, device?.inbox, structured)
                 CompanionTab.Activity -> ActivityTab(companion, entry, if (isActive) snapshot.activity else emptyList(), ::label, onOpenChat)
-                CompanionTab.Routines -> RoutinesTab(companion, entry, onRoutines)
+                CompanionTab.Routines -> RoutinesTab(
+                    companion = companion,
+                    manage = manage,
+                    browse = browse,
+                    entry = entry,
+                    onOpenChat = onOpenChat,
+                    onManage = onRoutines,
+                )
                 CompanionTab.Memory -> MemoryTab(companion, entry)
                 CompanionTab.Rules -> RulesTab(companion, entry, workspaces, onOpenChat)
                 CompanionTab.Crew -> CrewTab(crew, ::label, onOpenChat)
@@ -1073,29 +1084,136 @@ private fun MemorySection(title: String, body: String, editable: Boolean, onEdit
 }
 
 @Composable
-private fun RoutinesTab(companion: CompanionModel, entry: CompanionEntry, onManage: () -> Unit) {
+private fun RoutinesTab(
+    companion: CompanionModel,
+    manage: ManageModel?,
+    browse: BrowseState,
+    entry: CompanionEntry,
+    onOpenChat: (workspaceId: String, threadId: String) -> Unit,
+    onManage: () -> Unit,
+) {
     val schedules by companion.schedules.collectAsState()
+    val activityView by companion.activity.collectAsState()
+    val activity = activityView?.takeIf { it.companion_id == entry.id }?.events.orEmpty()
     DisposableEffect(companion) {
         companion.setSchedulesOpen(true)
         onDispose { companion.setSchedulesOpen(false) }
     }
-    val mine = schedules.view?.schedules.orEmpty().filter { it.target_thread_id == entry.thread_id || it.parent_thread_id == entry.thread_id }
+    val all = schedules.view?.schedules.orEmpty()
+    val mine = companionRoutines(all, entry.thread_id)
     val now = schedules.clockNow(System.currentTimeMillis())
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).testTag("companion-routines")) {
-        if (schedules.view?.supported == false) Note("Routines need a newer verde on your computer.")
-        else if (!schedules.loaded) Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
-        else if (mine.isEmpty()) Text("No routines yet. Ask ${entry.displayName} to do something on a schedule, or add one.",
-            Modifier.padding(16.dp), color = VerdeColors.Muted)
-        mine.forEach { s ->
-            Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).toggleable(schedules.enabled(s), role = Role.Switch) { companion.setScheduleEnabled(s, it) }
-                .nameOnly("${s.name.ifBlank { s.prompt.take(40) }}, ${nextRunLabel(s, now)}").padding(horizontal = 16.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(s.name.ifBlank { s.prompt.take(40) }, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(nextRunLabel(s, now), style = MaterialTheme.typography.labelSmall, color = VerdeColors.Subtle)
+    val canEdit = schedules.view?.can_edit == true
+    var selectedId by rememberSaveable(entry.id) { mutableStateOf<String?>(null) }
+    var editing by remember { mutableStateOf<ScheduleEntry?>(null) }
+    val selected = selectedId?.let { id -> all.find { it.id == id } }
+
+    LaunchedEffect(selectedId) {
+        if (selectedId != null) {
+            companion.clearScheduleErrors()
+            val act = companion.activity.value
+            if (act?.companion_id != entry.id || !act.loaded) companion.refreshActivity(entry.id)
+        }
+    }
+
+    if (selected != null) {
+        BackHandler { selectedId = null }
+        RoutineDetailScreen(
+            entry = selected,
+            state = schedules,
+            active = entry,
+            browse = browse,
+            activity = activity,
+            onBack = { selectedId = null },
+            onEnabled = { companion.setScheduleEnabled(selected, it) },
+            onRun = { companion.runSchedule(selected) },
+            onEdit = if (manage != null) ({ editing = selected }) else null,
+            onDelete = {
+                companion.deleteSchedule(selected)
+                selectedId = null
+            },
+            onOpenChat = onOpenChat,
+        )
+        editing?.let { target ->
+            if (manage != null) {
+                ScheduleFormSheet(ScheduleFormRequest.Edit(target), companion, manage, browse, scheduleHome(entry)) {
+                    editing = null
                 }
-                Switch(checked = schedules.enabled(s), onCheckedChange = null)
             }
+        }
+        return
+    }
+
+    RoutinesList(
+        schedules = mine,
+        state = schedules,
+        now = now,
+        canEdit = canEdit,
+        companionName = entry.displayName,
+        onSelect = { selectedId = it.id },
+        onEnabled = { s, on -> companion.setScheduleEnabled(s, on) },
+        onManage = onManage,
+    )
+}
+
+@Composable
+internal fun RoutinesList(
+    schedules: List<ScheduleEntry>,
+    state: ScheduleUiState,
+    now: Long,
+    canEdit: Boolean,
+    companionName: String,
+    onSelect: (ScheduleEntry) -> Unit,
+    onEnabled: (ScheduleEntry, Boolean) -> Unit,
+    onManage: () -> Unit,
+) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).testTag("companion-routines")) {
+        if (state.view?.supported == false) Note("Routines need a newer verde on your computer.")
+        else if (!state.loaded) Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+        else if (schedules.isEmpty()) Text("No routines yet. Ask $companionName to do something on a schedule, or add one.",
+            Modifier.padding(16.dp), color = VerdeColors.Muted)
+        schedules.forEach { s ->
+            val enabled = state.enabled(s)
+            val title = scheduleTitle(s)
+            val subtitle = "${repeatLabel(s, now)} · ${nextRunLabel(s.copy(enabled = enabled), now)}"
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(end = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    Modifier.weight(1f).heightIn(min = 56.dp)
+                        .testTag("companion-routine-row-${s.id}")
+                        .clickable(onClickLabel = "Open routine details", role = Role.Button) { onSelect(s) }
+                        .nameOnly("$title, $subtitle")
+                        .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            title,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (enabled) VerdeColors.Text else VerdeColors.Muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(subtitle, style = MaterialTheme.typography.labelSmall, color = VerdeColors.Subtle, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Icon(
+                        Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = VerdeColors.Subtle,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                Switch(
+                    checked = enabled,
+                    onCheckedChange = { onEnabled(s, it) },
+                    enabled = canEdit && s.id !in state.toggling,
+                    modifier = Modifier.testTag("companion-routine-switch-${s.id}")
+                        .semantics { contentDescription = "$title enabled" },
+                )
+            }
+            HorizontalDivider(color = VerdeColors.Border)
         }
         TextButton(onClick = onManage, modifier = Modifier.padding(8.dp).testTag("companion-routines-manage")) { Text("Manage routines…") }
     }

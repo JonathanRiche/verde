@@ -710,3 +710,311 @@ private struct ScheduleDateField: View {
         }
     }
 }
+
+// MARK: - Routine Detail
+
+/// Full routine detail view opened when tapping a routine row in the companion's Routines tab:
+/// full selectable prompt, plain-English schedule and next run, target thread/companion, last run
+/// and recent runs linking to their chats/turns, enabled switch, and Run now / Edit / Delete / Back.
+struct RoutineDetailView: View {
+    let entry: ScheduleEntry
+    let companionName: String
+    let companionChat: (workspace: String, thread: String)?
+    let model: ScheduleModel
+    let companion: CompanionModel
+    let browse: BrowseModel
+    let activity: [CompanionActivityEvent]
+    let onBack: () -> Void
+    let onOpenChat: (_ workspace: String, _ thread: String) -> Void
+
+    @State private var editing: ScheduleFormSubject?
+    @State private var confirmDelete = false
+
+    private var canEdit: Bool { model.canEdit }
+    private var busy: Bool { model.busy(entry.id) }
+    private var title: String { scheduleTitle(entry) }
+
+    var body: some View {
+        let nowMs = model.hostNow()
+        let nowDate = Date()
+        let workspaces = browse.state.workspaces?.items ?? []
+        let targetText = routineTargetText(entry, companionName: companionName, companionChat: companionChat, workspaces: workspaces)
+        let targetChat = routineTargetChat(entry)
+        let justRan = model.lastRun(entry.id)
+        let lastRunChat = routineLastRunChat(entry, lastRun: justRan)
+        let status = scheduleStatusText(entry, nowMs: nowMs)
+        let recentRuns = routineRecentRuns(entry, activity: activity, lastRun: justRan)
+
+        VStack(spacing: 0) {
+            // Header with Back button and routine title.
+            HStack(spacing: 8) {
+                Button(action: onBack) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left").font(.system(size: 16, weight: .semibold))
+                        Text("Back").font(VerdeTheme.ui(15, bold: true))
+                    }
+                    .foregroundStyle(VerdeTheme.accent)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("routine-detail-back")
+
+                Text(title)
+                    .font(VerdeTheme.ui(16, bold: true))
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier("routine-detail-title")
+
+                if busy {
+                    ProgressView().padding(.trailing, 8)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
+
+            Divider().overlay(VerdeTheme.border)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    // Enabled status + switch.
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entry.enabled ? "Enabled" : "Paused")
+                                .font(VerdeTheme.ui(15, bold: true))
+                                .foregroundStyle(entry.enabled ? VerdeTheme.accent : VerdeTheme.muted)
+                                .accessibilityIdentifier("routine-detail-status")
+                            Text(scheduleNextDetailText(enabled: entry.enabled, nextMs: entry.next_run_ms, nowMs: nowMs, now: nowDate))
+                                .font(VerdeTheme.ui(13))
+                                .foregroundStyle(VerdeTheme.muted)
+                                .accessibilityIdentifier("routine-detail-next")
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        Toggle("Enabled", isOn: Binding(
+                            get: { entry.enabled },
+                            set: { on in Task { await model.setEnabled(entry.id, on) } }
+                        ))
+                        .labelsHidden()
+                        .disabled(!canEdit || busy)
+                        .accessibilityLabel("\(title) enabled")
+                        .accessibilityIdentifier("routine-detail-switch")
+                    }
+                    .padding(14)
+                    .background(VerdeTheme.panel, in: RoundedRectangle(cornerRadius: 12))
+
+                    // Actions: Run now, Edit, Delete.
+                    HStack(spacing: 8) {
+                        Button { Task { await model.run(entry.id) } } label: {
+                            Label("Run now", systemImage: "play.fill")
+                                .frame(maxWidth: .infinity, minHeight: 40)
+                        }
+                        .buttonStyle(PrimaryButtonStyle())
+                        .disabled(!canEdit || busy)
+                        .accessibilityIdentifier("routine-detail-run")
+
+                        Button { editing = .edit(entry) } label: {
+                            Label("Edit", systemImage: "pencil")
+                                .frame(minHeight: 40)
+                                .padding(.horizontal, 12)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(!canEdit || busy)
+                        .accessibilityIdentifier("routine-detail-edit")
+
+                        Button(role: .destructive) { confirmDelete = true } label: {
+                            Label("Delete", systemImage: "trash")
+                                .frame(minHeight: 40)
+                                .padding(.horizontal, 12)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(VerdeTheme.danger)
+                        .disabled(!canEdit || busy)
+                        .accessibilityIdentifier("routine-detail-delete")
+                    }
+
+                    if let run = justRan {
+                        HStack {
+                            Text("Started just now.")
+                                .font(VerdeTheme.ui(13))
+                                .foregroundStyle(VerdeTheme.accent)
+                            Spacer(minLength: 8)
+                            Button("Open chat") { onOpenChat(run.workspace_id, run.thread_id) }
+                                .font(VerdeTheme.ui(13, bold: true))
+                                .accessibilityIdentifier("routine-detail-open-run")
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(VerdeTheme.alternate, in: RoundedRectangle(cornerRadius: 10))
+                    }
+
+                    if let notice = model.notice, !notice.isEmpty {
+                        Text(notice)
+                            .font(VerdeTheme.ui(13))
+                            .foregroundStyle(VerdeTheme.danger)
+                            .textSelection(.enabled)
+                    }
+
+                    // Full prompt (selectable + copyable).
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Prompt").font(VerdeTheme.ui(13, bold: true)).foregroundStyle(VerdeTheme.muted)
+                            Spacer(minLength: 8)
+                            Button("Copy") { UIPasteboard.general.string = entry.prompt }
+                                .font(VerdeTheme.ui(13, bold: true))
+                                .accessibilityIdentifier("routine-detail-copy")
+                        }
+                        Text(entry.prompt.isEmpty ? "No prompt." : entry.prompt)
+                            .font(VerdeTheme.ui(14))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
+                            .background(VerdeTheme.panel, in: RoundedRectangle(cornerRadius: 10))
+                            .accessibilityIdentifier("routine-detail-prompt")
+                    }
+
+                    // Schedule (plain words + next run).
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Schedule").font(VerdeTheme.ui(13, bold: true)).foregroundStyle(VerdeTheme.muted)
+                        Text(scheduleRepeatText(entry, now: nowDate))
+                            .font(VerdeTheme.ui(14))
+                            .accessibilityIdentifier("routine-detail-schedule")
+                        Text(scheduleNextDetailText(enabled: entry.enabled, nextMs: entry.next_run_ms, nowMs: nowMs, now: nowDate))
+                            .font(VerdeTheme.ui(12))
+                            .foregroundStyle(VerdeTheme.subtle)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
+                    .background(VerdeTheme.panel, in: RoundedRectangle(cornerRadius: 12))
+
+                    // Target thread or companion.
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Target").font(VerdeTheme.ui(13, bold: true)).foregroundStyle(VerdeTheme.muted)
+                        HStack {
+                            Text(targetText)
+                                .font(VerdeTheme.ui(14))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .accessibilityIdentifier("routine-detail-target")
+                            if let chat = targetChat {
+                                Button("Open") { onOpenChat(chat.workspace, chat.thread) }
+                                    .font(VerdeTheme.ui(13, bold: true))
+                                    .accessibilityIdentifier("routine-detail-open-target")
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
+                    .background(VerdeTheme.panel, in: RoundedRectangle(cornerRadius: 12))
+
+                    // Last run & recent runs.
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Last run").font(VerdeTheme.ui(13, bold: true)).foregroundStyle(VerdeTheme.muted)
+                            Spacer(minLength: 8)
+                            if entry.run_count > 0 {
+                                Text(entry.run_count == 1 ? "1 run" : "\(entry.run_count) runs")
+                                    .font(VerdeTheme.ui(12))
+                                    .foregroundStyle(VerdeTheme.subtle)
+                            }
+                        }
+                        HStack(alignment: .center) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(status.text)
+                                    .font(VerdeTheme.ui(14))
+                                    .foregroundStyle(status.tone == .failure ? VerdeTheme.danger : VerdeTheme.text)
+                                    .accessibilityIdentifier("routine-detail-last-run")
+                                if let ms = entry.last_run_ms, ms > 0 {
+                                    Text(scheduleMomentText(ms, now: nowDate))
+                                        .font(VerdeTheme.ui(12))
+                                        .foregroundStyle(VerdeTheme.subtle)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            if let chat = lastRunChat {
+                                Button("Open chat") { onOpenChat(chat.workspace, chat.thread) }
+                                    .font(VerdeTheme.ui(13, bold: true))
+                                    .accessibilityIdentifier("routine-detail-open-last-run")
+                            }
+                        }
+                        if let error = entry.last_error, !error.isEmpty {
+                            Text(error)
+                                .font(VerdeTheme.ui(13))
+                                .foregroundStyle(VerdeTheme.danger)
+                                .textSelection(.enabled)
+                                .accessibilityIdentifier("routine-detail-last-error")
+                        }
+                        if !recentRuns.isEmpty {
+                            Divider().overlay(VerdeTheme.border)
+                            Text("Recent runs").font(VerdeTheme.ui(12, bold: true)).foregroundStyle(VerdeTheme.muted)
+                            ForEach(recentRuns) { run in
+                                if run.canOpenChat {
+                                    Button { onOpenChat(run.workspaceID, run.threadID) } label: {
+                                        recentRunRow(run, nowMs: nowMs)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityIdentifier("routine-recent-run")
+                                } else {
+                                    recentRunRow(run, nowMs: nowMs)
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
+                    .background(VerdeTheme.panel, in: RoundedRectangle(cornerRadius: 12))
+
+                    if !canEdit {
+                        Text("Connect to the host to run or change this routine.")
+                            .font(VerdeTheme.ui(12))
+                            .foregroundStyle(VerdeTheme.muted)
+                    }
+                }
+                .padding(16)
+            }
+        }
+        .background(VerdeTheme.background)
+        .accessibilityIdentifier("routine-detail-screen")
+        .accessibleSheet(item: $editing) { subject in
+            ScheduleForm(model: model, companion: companion, browse: browse, subject: subject)
+        }
+        .confirmationDialog("Delete this routine?", isPresented: $confirmDelete, titleVisibility: .visible) {
+            Button("Delete \u{201C}\(title)\u{201D}", role: .destructive) {
+                Task {
+                    await model.delete(entry.id)
+                    if model.notice == nil { onBack() }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("It won't run again. Chats it already started stay on the host.")
+        }
+    }
+
+    private func recentRunRow(_ run: RoutineRunItem, nowMs: Int64) -> some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(run.summary)
+                    .font(VerdeTheme.ui(13))
+                    .foregroundStyle(VerdeTheme.text)
+                    .lineLimit(2)
+                let parts: [String] = [
+                    run.outcome.isEmpty ? nil : run.outcome,
+                    run.tsMs > 0 ? agoLabel(run.tsMs, nowMs) : nil,
+                ].compactMap { $0 }
+                if !parts.isEmpty {
+                    Text(parts.joined(separator: " · "))
+                        .font(VerdeTheme.ui(11))
+                        .foregroundStyle(run.outcome == "failed" ? VerdeTheme.danger : VerdeTheme.subtle)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if run.canOpenChat {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(VerdeTheme.subtle)
+            }
+        }
+        .padding(.vertical, 4)
+        .contentShape(Rectangle())
+    }
+}

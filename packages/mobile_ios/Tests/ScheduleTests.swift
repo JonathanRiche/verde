@@ -99,6 +99,58 @@ final class ScheduleFormattingTests: XCTestCase {
         XCTAssertEqual(view.busy_ids, ["a"])
         XCTAssertEqual(view.last_run?.thread_id, "t")
     }
+
+    func testCompanionRoutinesFilterAndDetailHelpers() {
+        var targetMatch = ScheduleEntry(id: "a", name: "Morning brief", prompt: "Summarize PRs.",
+                                        target_kind: "thread", target_workspace_id: "ws-home", target_thread_id: "web-thread-1",
+                                        repeat_kind: "daily", repeat_time: "09:00", repeat_weekdays: [1, 2, 3, 4, 5],
+                                        enabled: true, next_run_ms: mondayMs + 3 * 3_600_000, last_run_ms: mondayMs - 5_000,
+                                        last_status: "ok", last_thread_id: "web-thread-1", run_count: 2)
+        let parentMatch = ScheduleEntry(id: "b", target_workspace_id: "ws-api", target_thread_id: "t-other",
+                                        parent_thread_id: "web-thread-1")
+        let unrelated = ScheduleEntry(id: "c", target_workspace_id: "ws-api", target_thread_id: "t-other",
+                                      parent_thread_id: "t-other")
+
+        XCTAssertEqual(companionRoutines([targetMatch, parentMatch, unrelated], companionThreadID: "web-thread-1").map(\.id), ["a", "b"])
+        XCTAssertTrue(companionRoutines([targetMatch], companionThreadID: "").isEmpty())
+
+        XCTAssertEqual(
+            scheduleNextDetailText(enabled: true, nextMs: mondayMs + 3 * 3_600_000, nowMs: mondayMs, now: monday, calendar: utc, locale: posix),
+            "Next in 3h · Today 13:00"
+        )
+        XCTAssertEqual(scheduleNextDetailText(enabled: false, nextMs: mondayMs + 3 * 3_600_000, nowMs: mondayMs, now: monday, calendar: utc, locale: posix), "Paused")
+        XCTAssertEqual(scheduleNextDetailText(enabled: true, nextMs: nil, nowMs: mondayMs, now: monday, calendar: utc, locale: posix), "Not scheduled")
+
+        let apiWorkspace = Workspace(workspace_id: "ws-api", label: "API", open: true,
+                                     threads: [ThreadSummary(workspace_id: "ws-api", thread_id: "t-other", title: "Release checklist",
+                                                             provider: "claude", model: nil, cwd: "", open: true, archived: false,
+                                                             last_activity_at_ms: nil, status: "idle", history_bucket: "Today")])
+        XCTAssertEqual(routineTargetText(targetMatch, companionName: "Juniper", companionChat: companionChat, workspaces: [apiWorkspace]), "Juniper's chat")
+        XCTAssertEqual(routineTargetText(parentMatch, companionName: "Juniper", companionChat: companionChat, workspaces: [apiWorkspace]), "\u{201C}Release checklist\u{201D} in API")
+        XCTAssertEqual(routineTargetChat(targetMatch)?.thread, "web-thread-1")
+        XCTAssertEqual(routineLastRunChat(targetMatch, lastRun: nil)?.thread, "web-thread-1")
+
+        targetMatch.target_kind = "new_chat"
+        targetMatch.target_workspace_id = "ws-api"
+        targetMatch.target_provider = "claude"
+        targetMatch.target_model = "opus"
+        XCTAssertEqual(routineTargetText(targetMatch, companionName: "Juniper", companionChat: companionChat, workspaces: [apiWorkspace]), "New chat in API · Claude · opus")
+        XCTAssertNil(routineTargetChat(targetMatch))
+
+        let events = [
+            CompanionActivityEvent(ts_ms: mondayMs - 10_000, kind: "routine_run", summary: "Morning brief sent", thread_id: "t-run-1", workspace_id: "", routine_id: "a", outcome: "ok"),
+            CompanionActivityEvent(ts_ms: mondayMs - 600_000, kind: "routine_run", summary: "Other routine", thread_id: "t-other", workspace_id: "ws-api", routine_id: "b", outcome: "ok"),
+            CompanionActivityEvent(ts_ms: mondayMs - 900_000, kind: "chat_opened", summary: "Chat opened", thread_id: "t-chat", workspace_id: "ws-api", routine_id: "a", outcome: ""),
+        ]
+        let deduped = routineRecentRuns(targetMatch, activity: events, lastRun: ScheduleRun(intent_id: "i1", schedule_id: "a", workspace_id: "ws-api", thread_id: "t-run-1", turn_id: "turn-1"))
+        XCTAssertEqual(deduped.count, 1)
+        XCTAssertEqual(deduped[0].workspaceID, "ws-api")
+        XCTAssertEqual(deduped[0].threadID, "t-run-1")
+
+        let withNew = routineRecentRuns(targetMatch, activity: events, lastRun: ScheduleRun(intent_id: "i2", schedule_id: "a", workspace_id: "ws-api", thread_id: "t-run-new", turn_id: "turn-2"))
+        XCTAssertEqual(withNew.map(\.threadID), ["t-run-new", "t-run-1"])
+        XCTAssertEqual(withNew[0].turnID, "turn-2")
+    }
 }
 
 final class ScheduleFormTests: XCTestCase {

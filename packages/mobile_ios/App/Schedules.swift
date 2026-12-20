@@ -115,6 +115,113 @@ func scheduleNextText(enabled: Bool, nextMs: Int64?, nowMs: Int64) -> String {
     return remaining <= 0 ? "Due now" : "Next in " + scheduleDurationText(remaining)
 }
 
+/// "Next in 3h · Tomorrow 09:00", "Due now", "Paused", or "Not scheduled".
+func scheduleNextDetailText(enabled: Bool, nextMs: Int64?, nowMs: Int64, now: Date = Date(),
+                            calendar: Calendar = .current, locale: Locale = .current) -> String {
+    guard enabled else { return "Paused" }
+    guard let nextMs, nextMs > 0 else { return "Not scheduled" }
+    let relative = scheduleNextText(enabled: true, nextMs: nextMs, nowMs: nowMs)
+    if nextMs <= nowMs { return relative }
+    return relative + " · " + scheduleMomentText(nextMs, now: now, calendar: calendar, locale: locale)
+}
+
+/// Schedules belonging to a companion (targeting or parented by its thread).
+func companionRoutines(_ schedules: [ScheduleEntry], companionThreadID: String) -> [ScheduleEntry] {
+    guard !companionThreadID.isEmpty else { return [] }
+    return schedules.filter { $0.target_thread_id == companionThreadID || $0.parent_thread_id == companionThreadID }
+}
+
+/// Detail target description: companion chat, named thread in workspace, or new chat.
+func routineTargetText(_ entry: ScheduleEntry, companionName: String,
+                       companionChat: (workspace: String, thread: String)?,
+                       workspaces: [Workspace]) -> String {
+    let workspace = workspaces.first(where: { $0.workspace_id == entry.target_workspace_id })
+    let whereText = workspace?.label ?? "another workspace"
+    if entry.target_kind == "new_chat" {
+        let provider = entry.target_provider.isEmpty ? "" : providerDisplayName(entry.target_provider)
+        let parts = ["New chat in \(whereText)", provider, entry.target_model].filter { !$0.isEmpty }
+        return parts.joined(separator: " · ")
+    }
+    if let chat = companionChat, chat.workspace == entry.target_workspace_id, chat.thread == entry.target_thread_id {
+        return "\(companionName)'s chat"
+    }
+    let title = workspace?.threads.first(where: { $0.thread_id == entry.target_thread_id })?.title
+        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if !title.isEmpty { return "\u{201C}\(title)\u{201D} in \(whereText)" }
+    return "Chat in \(whereText)"
+}
+
+/// Target chat to open for a thread-targeted routine, or nil for new-chat routines.
+func routineTargetChat(_ entry: ScheduleEntry) -> (workspace: String, thread: String)? {
+    guard entry.target_kind == "thread", !entry.target_workspace_id.isEmpty, !entry.target_thread_id.isEmpty else { return nil }
+    return (entry.target_workspace_id, entry.target_thread_id)
+}
+
+/// Chat to open for the routine's last run (prefers the just-started Run now target, else `last_thread_id`).
+func routineLastRunChat(_ entry: ScheduleEntry, lastRun: ScheduleRun?) -> (workspace: String, thread: String)? {
+    if let run = lastRun, run.schedule_id == entry.id, !run.workspace_id.isEmpty, !run.thread_id.isEmpty {
+        return (run.workspace_id, run.thread_id)
+    }
+    guard !entry.last_thread_id.isEmpty, !entry.target_workspace_id.isEmpty else { return nil }
+    return (entry.target_workspace_id, entry.last_thread_id)
+}
+
+/// One recent run row on the Routine Detail view, with an optional link to its chat/turn.
+struct RoutineRunItem: Equatable, Identifiable {
+    let id: String
+    let tsMs: Int64
+    let summary: String
+    let outcome: String
+    let workspaceID: String
+    let threadID: String
+    let turnID: String?
+
+    var canOpenChat: Bool { !workspaceID.isEmpty && !threadID.isEmpty }
+}
+
+/// Recent `routine_run` activity events for `entry`, newest first.
+func routineRecentRuns(_ entry: ScheduleEntry, activity: [CompanionActivityEvent], lastRun: ScheduleRun? = nil) -> [RoutineRunItem] {
+    var items: [RoutineRunItem] = activity
+        .filter { $0.kind == "routine_run" && $0.routine_id == entry.id }
+        .enumerated()
+        .map { idx, ev in
+            let ws = ev.workspace_id.isEmpty ? entry.target_workspace_id : ev.workspace_id
+            let summary = ev.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            return RoutineRunItem(
+                id: "act:\(idx):\(ev.ts_ms):\(ev.thread_id)",
+                tsMs: ev.ts_ms,
+                summary: summary.isEmpty ? "Routine ran" : summary,
+                outcome: ev.outcome,
+                workspaceID: ws,
+                threadID: ev.thread_id,
+                turnID: nil
+            )
+        }
+    if let run = lastRun, run.schedule_id == entry.id, !run.thread_id.isEmpty {
+        let alreadyListed: Bool
+        if let first = items.first, let lastMs = entry.last_run_ms,
+           first.threadID == run.thread_id, abs(first.tsMs - lastMs) < 60_000 {
+            alreadyListed = true
+        } else {
+            alreadyListed = false
+        }
+        if !alreadyListed {
+            let ws = run.workspace_id.isEmpty ? entry.target_workspace_id : run.workspace_id
+            let synthetic = RoutineRunItem(
+                id: "run:\(run.intent_id)",
+                tsMs: entry.last_run_ms ?? 0,
+                summary: "Started just now",
+                outcome: entry.last_status ?? "ok",
+                workspaceID: ws,
+                threadID: run.thread_id,
+                turnID: run.turn_id
+            )
+            items.insert(synthetic, at: 0)
+        }
+    }
+    return items
+}
+
 enum ScheduleStatusTone: Equatable { case quiet, ok, attention, failure }
 
 /// The last run: "Never run", "Ran 2 h ago", "Queued 5 min ago", "Failed 1 h ago", "Ran late …".
