@@ -71,6 +71,8 @@ final class HostsModel {
     @ObservationIgnored private var peerReconcileTask: Task<Void, Never>?
     /// Stale duplicates being forgotten, mapped to the live entry that replaces each.
     @ObservationIgnored private var retiring: [String: String] = [:]
+    /// Hosts the user chose to forget, removed from the catalog once the core confirms its local deletes.
+    @ObservationIgnored private var forgetting: Set<String> = []
     /// Browse/cache observers: the active host changed, or a host's store published.
     @ObservationIgnored var onActiveChange: (() -> Void)?
     @ObservationIgnored var onStoreChange: ((String) -> Void)?
@@ -319,6 +321,7 @@ final class HostsModel {
 
     private func drop(_ id: String) {
         retiring[id] = nil
+        forgetting.remove(id)
         if let session = sessions.removeValue(forKey: id) { Task { await session.stop() } }
         intents[id] = nil
         acting.remove(id)
@@ -333,7 +336,8 @@ final class HostsModel {
     /// so the list never shows two devices for one runtime.
     private func reconcileDuplicates() {
         guard !closed, !loading else { return }
-        for dup in staleDuplicateHosts(rows, active: catalog.active, pairing: pairing) where retiring[dup.staleID] == nil {
+        for dup in staleDuplicateHosts(rows, active: catalog.active, pairing: pairing)
+        where retiring[dup.staleID] == nil && !forgetting.contains(dup.staleID) {
             guard let session = sessions[dup.staleID] else { continue }
             let id = dup.staleID
             retiring[id] = dup.keeperID
@@ -349,22 +353,48 @@ final class HostsModel {
         }
     }
 
-    /// The core confirmed the stale entry's local deletes: drop it and hand its place to the keeper.
+    /// "Forget this host": removes the pairing from this device only. The core deletes its credential,
+    /// host trust and cached data without contacting the host (which may keep listing this device until
+    /// it is revoked on the desktop), then the entry leaves the catalog. Works offline.
+    func forget(_ id: String) {
+        guard !closed, !loading, let row = row(id) else { return }
+        if row.view?.auth_state == "signed_out" { remove(id); return }
+        guard !row.fatal, !row.busy, row.view?.auth_state != "signing_out", retiring[id] == nil, !forgetting.contains(id),
+              let session = sessions[id] else { return }
+        forgetting.insert(id)
+        Task {
+            await session.start()
+            guard let host = session.host else { forgetting.remove(id); return }
+            do {
+                try await host.send(.forget_host(EventForgetHost(now_ms: 0, wall_time_ms: 0, intent_id: UUID().uuidString, host_id: id)))
+            } catch CoreBridgeError.rejected {
+                forgetting.remove(id)
+                error = "This host is still loading or finishing an action. Try again shortly."
+            } catch {
+                forgetting.remove(id)
+            }
+        }
+    }
+
+    /// The core confirmed the entry's local deletes: drop it and hand its place to the keeper, if any.
     private func finishRetire(_ id: String) {
-        guard let keeperID = retiring[id], !closed, !loading,
+        let keeperID = retiring[id]
+        guard keeperID != nil || forgetting.contains(id), !closed, !loading,
               let stale = catalog.hosts.first(where: { $0.id == id }) else { return }
         var hosts = catalog.hosts.filter { $0.id != id }
-        if let index = hosts.firstIndex(where: { $0.id == keeperID }) {
+        if let keeperID, let index = hosts.firstIndex(where: { $0.id == keeperID }) {
             let others = hosts.filter { $0.id != keeperID }.map(\.label)
             let merged = mergedHostLabel(keeper: hosts[index].label, keeperOrigin: sessions[keeperID]?.row?.https_url,
                                          stale: stale.label, staleOrigin: sessions[id]?.row?.https_url)
             hosts[index].label = uniqueHostLabel(merged, taken: others)
         }
-        let active = catalog.active == id ? (hosts.contains { $0.id == keeperID } ? keeperID : hosts.first?.id) : catalog.active
+        let keeperActive = keeperID.flatMap { keeper in hosts.contains(where: { $0.id == keeper }) ? keeper : nil }
+        let active = catalog.active == id ? (keeperActive ?? hosts.first?.id) : catalog.active
         do {
             try persist(HostCatalog(hosts: hosts, active: active))
         } catch {
             retiring[id] = nil
+            forgetting.remove(id)
             self.error = "Could not save hosts. Unlock your phone and retry."
             return
         }
@@ -412,7 +442,7 @@ final class HostsModel {
         if session.awaitingSubmit { Task { await session.submitPending() } }
         onStoreChange?(id)
         onPushChange?(id)
-        if session.row?.auth_state == "signed_out" && retiring[id] != nil { finishRetire(id) } else { reconcileDuplicates() }
+        if session.row?.auth_state == "signed_out" && (retiring[id] != nil || forgetting.contains(id)) { finishRetire(id) } else { reconcileDuplicates() }
     }
 
     /// Pairing links (scanned, pasted, universal or custom-scheme) go to the host
@@ -606,4 +636,18 @@ func hostStatus(_ row: HostRow) -> String {
     if view.connection == "failed" || view.connection == "reconnecting" { return "Unreachable — is Tailscale on?" }
     if view.connection == "offline" { return "Offline" }
     return "Reconnecting"
+}
+
+let forgetHostAction = "Forget this host"
+func forgetHostTitle(_ name: String) -> String { "Forget \(name)?" }
+/// Same words as Android (`forgetHostMessage`): what Forget removes, and that the host isn't signed out.
+func forgetHostMessage(_ device: String) -> String {
+    "This removes the pairing from this \(device): its credential, host trust and cached chats. "
+        + "It doesn't sign out on the host, so this \(device) may stay listed there until you revoke it on the desktop. "
+        + "You can pair again any time."
+}
+/// Forget works offline and for any pairing state except mid-removal or while the core handle is down.
+func canForgetHost(_ row: HostRow) -> Bool {
+    guard let view = row.view else { return false }
+    return !["loading", "signing_out"].contains(view.auth_state) && !row.busy && row.operation?.state != "pending" && !row.fatal
 }

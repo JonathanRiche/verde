@@ -11,6 +11,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.material.icons.Icons
@@ -38,6 +39,7 @@ internal fun HostsScreen(model: HostsModel, onUse: () -> Unit = {}, onSecurity: 
     val state by model.state.collectAsState()
     var adding by rememberSaveable { mutableStateOf(false) }
     var confirmation by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+    var forgetting by remember { mutableStateOf<String?>(null) }
     var renaming by rememberSaveable { mutableStateOf<String?>(null) }
     var renameLabel by rememberSaveable { mutableStateOf("") }
     val pair = state.pairing?.let(model::pairing)
@@ -90,7 +92,8 @@ internal fun HostsScreen(model: HostsModel, onUse: () -> Unit = {}, onSecurity: 
                                 onMarkOwned=if (ownership != HostOwnership.OWNED) { { model.setOwnership(id, HostOwnership.OWNED) } } else null,
                                 onMarkGuest=if (ownership != HostOwnership.GUEST) { { model.setOwnership(id, HostOwnership.GUEST) } } else null,
                                 onSignOut=if (row.view != null && row.view.auth_state !in listOf("loading", "signed_out", "signing_out") && !pending && !row.fatal)
-                                    { { confirmation=id to false } } else null)
+                                    { { confirmation=id to false } } else null,
+                                onForget=if (canForgetHost(row)) { { forgetting=id } } else null)
                             Column(Modifier.padding(start=56.dp), verticalArrangement=Arrangement.spacedBy(4.dp)) {
                                 if (usable && isUnconfirmed) {
                                     Text("Confirm whether this is your computer before auto-linking",
@@ -188,6 +191,15 @@ internal fun HostsScreen(model: HostsModel, onUse: () -> Unit = {}, onSecurity: 
                 onClick={ model.rename(id, renameLabel) { renaming=null } }) { Text(if (state.busy) "Saving…" else "Save") } },
             dismissButton={ TextButton(enabled=!state.busy, onClick={ renaming=null }) { Text("Cancel") } })
     }
+    forgetting?.let { id ->
+        val name = state.rows.find { it.saved.id == id }?.saved?.label ?: "host"
+        AlertDialog(onDismissRequest={ forgetting=null },
+            title={ LiveOverModal(); Text(forgetHostTitle(name)) },
+            text={ Text(forgetHostMessage("phone")) },
+            confirmButton={ TextButton(onClick={ forgetting=null; model.forget(id) }, modifier=Modifier.testTag(FORGET_HOST_CONFIRM)) {
+                Text("Forget", color=VerdeColors.Danger) } },
+            dismissButton={ TextButton(onClick={ forgetting=null }) { Text("Cancel") } })
+    }
     confirmation?.let { (id, forget) ->
         val name = state.rows.find { it.saved.id == id }?.saved?.label ?: "host"
         AlertDialog(onDismissRequest={ confirmation=null },
@@ -251,7 +263,8 @@ internal fun hostDotColor(row: HostRow): Color {
 /** Keep destructive actions out of the everyday machine-switching flow. */
 @Composable
 private fun HostHeading(row: HostRow, selected: Boolean, enabled: Boolean, onOpen: (() -> Unit)?,
-    onRename: () -> Unit, onMarkOwned: (() -> Unit)?, onMarkGuest: (() -> Unit)?, onSignOut: (() -> Unit)?) {
+    onRename: () -> Unit, onMarkOwned: (() -> Unit)?, onMarkGuest: (() -> Unit)?, onSignOut: (() -> Unit)?,
+    onForget: (() -> Unit)? = null) {
     var menu by remember(row.saved.id) { mutableStateOf(false) }
     val status = hostStatus(row)
     // S29: the row's clickable part is one named node; the actions button beside it stays its own target.
@@ -300,12 +313,29 @@ private fun HostHeading(row: HostRow, selected: Boolean, enabled: Boolean, onOpe
                         onClick={ menu=false; markGuest() },
                     )
                 }
+                if (onSignOut != null || onForget != null) HorizontalDivider()
                 onSignOut?.let { signOut ->
-                    HorizontalDivider()
                     DropdownMenuItem(text={ Text("Sign out of host", color=VerdeColors.Danger) },
                         onClick={ menu=false; signOut() })
+                }
+                onForget?.let { forget ->
+                    DropdownMenuItem(text={ Text(FORGET_HOST_ACTION, color=VerdeColors.Danger) },
+                        onClick={ menu=false; forget() })
                 }
             }
         }
     }
 }
+
+internal const val FORGET_HOST_ACTION = "Forget this host"
+internal const val FORGET_HOST_CONFIRM = "forget-host-confirm"
+internal fun forgetHostTitle(name: String) = "Forget $name?"
+/** Same words as iOS (`forgetHostMessage`): what Forget removes, and that the host isn't signed out. */
+internal fun forgetHostMessage(device: String) =
+    "This removes the pairing from this $device: its credential, host trust and cached chats. " +
+        "It doesn't sign out on the host, so this $device may stay listed there until you revoke it on the desktop. " +
+        "You can pair again any time."
+/** Forget works offline and for any pairing state except mid-removal or while the core handle is down. */
+internal fun canForgetHost(row: HostRow): Boolean =
+    row.view != null && row.view.auth_state !in setOf("loading", "signing_out") && !row.busy &&
+        row.operation?.state != "pending" && !row.fatal

@@ -96,6 +96,44 @@ class HostsScreenTest {
         assertEquals(1,cores.single { it.saved.id == "alpha" }.events.count { it is EventForgetHost })
         assertTrue(store.values.containsKey("vc/1/beta/credential"))
     }
+    @Test fun forgetThisHostRemovesOnlyThisPhonesPairingAfterConfirming() {
+        seed(); offline=true; launch()
+        compose.onNodeWithContentDescription("Actions for Alpha").performScrollTo().performClick()
+        compose.onNodeWithText(FORGET_HOST_ACTION).performClick()
+        compose.onNodeWithText(forgetHostTitle("Alpha")).assertExists()
+        compose.onNodeWithText(forgetHostMessage("phone")).assertExists()
+        // Cancel leaves everything as it was.
+        compose.onNodeWithText("Cancel",useUnmergedTree=true).performClick()
+        assertFalse(cores.any { core -> core.events.any { it is EventForgetHost } })
+        compose.onNodeWithContentDescription("Actions for Alpha").performScrollTo().performClick()
+        compose.onNodeWithText(FORGET_HOST_ACTION).performClick()
+        compose.onNodeWithTag(FORGET_HOST_CONFIRM).performClick()
+        // Works while the host is unreachable: a local wipe, then the entry leaves the list.
+        await { model.state.value.rows.map { it.saved.id } == listOf("beta") && !model.state.value.busy }
+        val alpha=cores.single { it.saved.id == "alpha" }.events
+        assertEquals(1,alpha.count { it is EventForgetHost })
+        assertFalse(alpha.any { it is EventSignOut })
+        assertEquals("beta",model.state.value.active)
+        assertEquals(listOf("beta"),CoreJson.decodeFromString<HostCatalog>(store.values[HostsModel.CATALOG_KEY]!!).hosts.map { it.id })
+        assertFalse(store.values.containsKey("vc/1/alpha/credential"))
+        assertTrue(store.values.containsKey("vc/1/beta/credential"))
+        assertFalse(cores.single { it.saved.id == "beta" }.events.any { it is EventForgetHost })
+    }
+    @Test fun forgetIsOfferedForRevokedHostsButNotMidRemoval() {
+        val view=HostView("a","A",null,null,null,"failed",Lifecycle.foreground,"repair_required","empty",emptyList(),emptyList(),null,null,false,null)
+        assertTrue(canForgetHost(HostRow(SavedHost("a","A"),view)))
+        assertTrue(canForgetHost(HostRow(SavedHost("a","A"),view.copy(auth_state="signed_out"))))
+        assertFalse(canForgetHost(HostRow(SavedHost("a","A"),view.copy(auth_state="signing_out"))))
+        assertFalse(canForgetHost(HostRow(SavedHost("a","A"),view.copy(auth_state="loading"))))
+        assertFalse(canForgetHost(HostRow(SavedHost("a","A"),view,fatal=true)))
+        assertFalse(canForgetHost(HostRow(SavedHost("a","A"),null)))
+        // Word for word the iOS copy (HostsModelTests.testForgetIsOffered…MatchesAndroidWording).
+        assertEquals("Forget this host",FORGET_HOST_ACTION)
+        assertEquals("Forget Alpha?",forgetHostTitle("Alpha"))
+        assertEquals("This removes the pairing from this phone: its credential, host trust and cached chats. " +
+            "It doesn't sign out on the host, so this phone may stay listed there until you revoke it on the desktop. " +
+            "You can pair again any time.",forgetHostMessage("phone"))
+    }
     @Test fun deleteFailureIsVisibleAndRetryUsesCoreWithoutRepeatingRevoke() {
         seed(); store.failDelete=true; launch()
         compose.runOnIdle { model.signOut("alpha") }

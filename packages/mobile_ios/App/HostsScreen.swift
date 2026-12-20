@@ -3,9 +3,10 @@ import SwiftUI
 private struct PairingTarget: Identifiable { let id: String }
 
 private struct Confirmation: Identifiable {
+    enum Kind { case signOut, removeAnyway, forget }
     let id: String
     let name: String
-    let forget: Bool
+    let kind: Kind
 }
 
 /// The Devices page as its own sheet ("Manage devices…" from the chat list's device menu).
@@ -68,18 +69,36 @@ struct HostsScreenList: View {
                 PairingView(model: session) { model.showPairing(nil) }
             }
         }
-        .alert(confirmation.map { $0.forget ? "Remove \($0.name) from this \(localDeviceModel)?" : "Sign out of \($0.name)?" } ?? "",
+        .alert(confirmation.map(confirmationTitle) ?? "",
                isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }),
                presenting: confirmation) { item in
-            Button(item.forget ? "Remove anyway" : "Sign out", role: .destructive) {
-                model.signOut(item.id, forget: item.forget)
+            switch item.kind {
+            case .forget:
+                Button("Forget", role: .destructive) { model.forget(item.id) }
+                    .accessibilityIdentifier("forgetHostConfirm")
+            case .removeAnyway:
+                Button("Remove anyway", role: .destructive) { model.signOut(item.id, forget: true) }
+            case .signOut:
+                Button("Sign out", role: .destructive) { model.signOut(item.id) }
             }
             Button("Cancel", role: .cancel) {}
         } message: { item in
-            Text(item.forget
-                 ? "This removes the local credential and host trust. This device may remain listed on the desktop until you revoke it there."
-                 : "verde will revoke this \(localDeviceModel)'s access to this host and remove its local credential and trust. Other hosts stay paired.")
+            switch item.kind {
+            case .forget: Text(forgetHostMessage(localDeviceModel))
+            case .removeAnyway:
+                Text("This removes the local credential and host trust. This device may remain listed on the desktop until you revoke it there.")
+            case .signOut:
+                Text("verde will revoke this \(localDeviceModel)'s access to this host and remove its local credential and trust. Other hosts stay paired.")
+            }
         }
+    }
+}
+
+private func confirmationTitle(_ item: Confirmation) -> String {
+    switch item.kind {
+    case .forget: return forgetHostTitle(item.name)
+    case .removeAnyway: return "Remove \(item.name) from this \(localDeviceModel)?"
+    case .signOut: return "Sign out of \(item.name)?"
     }
 }
 
@@ -168,7 +187,12 @@ private struct HostCard: View {
                 if !usable && row.view?.auth_state != "signing_out" { Button("Pair / review host") { model.showPairing(id) } }
                 if row.fatal || failure?.retryable == true { Button("Retry connection") { model.retry(id) } }
                 if let view = row.view, !["loading", "signed_out", "signing_out"].contains(view.auth_state) {
-                    Button("Sign out", role: .destructive) { confirm(Confirmation(id: id, name: row.saved.label, forget: false)) }
+                    Button("Sign out", role: .destructive) { confirm(Confirmation(id: id, name: row.saved.label, kind: .signOut)) }
+                }
+                // A direct way to drop a dead or unwanted pairing, without a sign-out the host can't confirm.
+                if canForgetHost(row) {
+                    Button(forgetHostAction, role: .destructive) { confirm(Confirmation(id: id, name: row.saved.label, kind: .forget)) }
+                        .accessibilityIdentifier("forgetThisHost")
                 }
             } label: { Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle()).accessibilityLabel("Machine actions") }
             .buttonStyle(.borderless)
@@ -226,7 +250,7 @@ private struct HostCard: View {
             Text("If you remove it anyway, this device may remain listed on the desktop. Revoke it there when you can.")
                  .font(VerdeTheme.ui(13)).foregroundStyle(.secondary)
             Button("Retry sign out") { model.signOut(id) }.disabled(pending)
-            Button("Remove from this \(localDeviceModel) anyway") { confirm(Confirmation(id: id, name: row.saved.label, forget: true)) }
+            Button("Remove from this \(localDeviceModel) anyway") { confirm(Confirmation(id: id, name: row.saved.label, kind: .removeAnyway)) }
                 .disabled(pending).accessibilityIdentifier("forgetHost")
         } else if failure?.code == "sign_out_delete_failed" {
             Text("Local data could not be removed. Unlock your phone and retry.")

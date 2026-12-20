@@ -51,8 +51,11 @@ internal class HostsModel(private val store: SecureStore,
     private var closed = false
     private val peerIntro = PeerIntroCoordinator(store, CorePeerIntroClient(::currentCoreOrNull))
     private var peerReconcileJob: Job? = null
-    /** Stale duplicates being forgotten, mapped to the live entry that replaces each. */
-    private val retiring = mutableMapOf<String, String>()
+    /**
+     * Hosts being forgotten on this phone, removed from the catalog once the core confirms its local
+     * deletes. A stale duplicate maps to the live entry that replaces it; an explicit Forget maps to null.
+     */
+    private val retiring = mutableMapOf<String, String?>()
     init {
         scope.launch {
             peerIntro.links.collect { links ->
@@ -431,9 +434,37 @@ internal class HostsModel(private val store: SecureStore,
             }
         }
     }
-    /** The core confirmed the stale entry's local deletes: drop it and hand its place to the keeper. */
+    /**
+     * "Forget this host": removes the pairing from this phone only. The core deletes its credential,
+     * host trust and cached data without contacting the host (which may keep listing this phone until
+     * it is revoked on the desktop), then the entry leaves the catalog. Works offline.
+     */
+    fun forget(id: String) {
+        if (closed || state.value.loading) return
+        val row = state.value.rows.find { it.saved.id == id } ?: return
+        if (row.view?.auth_state == "signed_out") { remove(id); return }
+        if (row.fatal || row.busy || row.view?.auth_state == "signing_out" || id in retiring) return
+        val session = sessions[id] ?: return
+        retiring[id] = null
+        scope.launch {
+            try {
+                session.coreHost().send { n, w ->
+                    EventForgetHost(now_ms = n, wall_time_ms = w, intent_id = UUID.randomUUID().toString(), host_id = id)
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (_: CoreInputRejected) {
+                retiring.remove(id)
+                mutableState.update { it.copy(error = "This host is still loading or finishing an action. Try again shortly.") }
+            } catch (_: Exception) {
+                retiring.remove(id)
+                row(id) { it.copy(fatal = true) }
+            }
+        }
+    }
+    /** The core confirmed the entry's local deletes: drop it and hand its place to the keeper, if any. */
     private fun finishRetire(id: String) {
-        val keeperId = retiring[id] ?: return
+        if (id !in retiring) return
+        val keeperId = retiring[id]
         scope.launch {
             state.first { !it.busy && !it.loading || closed }
             if (closed || catalog.hosts.none { it.id == id }) return@launch

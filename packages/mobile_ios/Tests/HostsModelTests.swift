@@ -281,6 +281,40 @@ final class HostsModelTests: XCTestCase {
         XCTAssertEqual(try catalog().hosts.map(\.id), ["beta"])
     }
 
+    func testForgetThisHostRemovesOnlyThisDevicesPairingEvenOffline() async throws {
+        try seed()
+        offline = true
+        let model = try await launch()
+        XCTAssertTrue(canForgetHost(try XCTUnwrap(model.row("alpha"))))
+        model.forget("alpha")
+        // A local wipe (no revoke the unreachable host can't confirm), then the entry leaves the list.
+        try await waitUntil("forgotten") { model.rows.map(\.saved.id) == ["beta"] }
+        XCTAssertEqual(core("alpha").events.count { if case .forget_host = $0 { return true }; return false }, 1)
+        XCTAssertEqual(core("alpha").events.count { if case .sign_out = $0 { return true }; return false }, 0)
+        XCTAssertEqual(core("beta").events.count { if case .forget_host = $0 { return true }; return false }, 0)
+        XCTAssertEqual(model.active, "beta")
+        XCTAssertEqual(try catalog().hosts.map(\.id), ["beta"])
+        XCTAssertNil(storage.values["vc/1/alpha/credential"])
+        XCTAssertNotNil(storage.values["vc/1/beta/credential"])
+    }
+
+    func testForgetIsOfferedForRevokedHostsButNotMidRemovalAndMatchesAndroidWording() {
+        let view = hostView("a", "A", phase: "failed", auth: "repair_required")
+        XCTAssertTrue(canForgetHost(HostRow(saved: SavedHost(id: "a", label: "A"), view: view)))
+        var signedOut = view; signedOut.auth_state = "signed_out"
+        XCTAssertTrue(canForgetHost(HostRow(saved: SavedHost(id: "a", label: "A"), view: signedOut)))
+        var removing = view; removing.auth_state = "signing_out"
+        XCTAssertFalse(canForgetHost(HostRow(saved: SavedHost(id: "a", label: "A"), view: removing)))
+        XCTAssertFalse(canForgetHost(HostRow(saved: SavedHost(id: "a", label: "A"), view: view, fatal: true)))
+        XCTAssertFalse(canForgetHost(HostRow(saved: SavedHost(id: "a", label: "A"), view: nil)))
+        XCTAssertEqual(forgetHostAction, "Forget this host")
+        XCTAssertEqual(forgetHostTitle("Alpha"), "Forget Alpha?")
+        XCTAssertEqual(forgetHostMessage("iPhone"),
+                       "This removes the pairing from this iPhone: its credential, host trust and cached chats. "
+                       + "It doesn't sign out on the host, so this iPhone may stay listed there until you revoke it on the desktop. "
+                       + "You can pair again any time.")
+    }
+
     func testDeleteFailureRetriesThroughCoreWithoutRepeatingRevoke() async throws {
         try seed()
         let model = try await launch()
