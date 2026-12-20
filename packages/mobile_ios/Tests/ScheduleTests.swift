@@ -112,7 +112,7 @@ final class ScheduleFormattingTests: XCTestCase {
                                       parent_thread_id: "t-other")
 
         XCTAssertEqual(companionRoutines([targetMatch, parentMatch, unrelated], companionThreadID: "web-thread-1").map(\.id), ["a", "b"])
-        XCTAssertTrue(companionRoutines([targetMatch], companionThreadID: "").isEmpty())
+        XCTAssertTrue(companionRoutines([targetMatch], companionThreadID: "").isEmpty)
 
         XCTAssertEqual(
             scheduleNextDetailText(enabled: true, nextMs: mondayMs + 3 * 3_600_000, nowMs: mondayMs, now: monday, calendar: utc, locale: posix),
@@ -121,7 +121,7 @@ final class ScheduleFormattingTests: XCTestCase {
         XCTAssertEqual(scheduleNextDetailText(enabled: false, nextMs: mondayMs + 3 * 3_600_000, nowMs: mondayMs, now: monday, calendar: utc, locale: posix), "Paused")
         XCTAssertEqual(scheduleNextDetailText(enabled: true, nextMs: nil, nowMs: mondayMs, now: monday, calendar: utc, locale: posix), "Not scheduled")
 
-        let apiWorkspace = Workspace(workspace_id: "ws-api", label: "API", open: true,
+        let apiWorkspace = Workspace(workspace_id: "ws-api", label: "API", path: "/api", open: true, panes: [],
                                      threads: [ThreadSummary(workspace_id: "ws-api", thread_id: "t-other", title: "Release checklist",
                                                              provider: "claude", model: nil, cwd: "", open: true, archived: false,
                                                              last_activity_at_ms: nil, status: "idle", history_bucket: "Today")])
