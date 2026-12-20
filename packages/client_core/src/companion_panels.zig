@@ -104,22 +104,35 @@ pub const NeedsYouView = struct {
     cards: []const NeedsYouCard = &.{},
     @"error": ?h.LocalError = null,
 };
+pub const AvatarRing = c.AvatarRing;
+pub const CrewSummary = c.CrewSummary;
+
 /// One crew chat of any companion (a `chat_links` row whose parent is a companion thread).
-/// `attention` is the daemon's string (`needs_you`, …), `needs_you` for `true`, else empty.
+/// `attention` is the daemon's string (`approval`, `running`, …), `needs_you` for `true`, else empty.
 pub const CrewEntry = struct {
     companion_id: []const u8,
     workspace_id: []const u8,
     thread_id: []const u8,
     title: []const u8 = "",
+    provider: []const u8 = "",
     status: []const u8 = "",
+    status_label: []const u8 = "",
     attention: []const u8 = "",
+    needs_you: bool = false,
+    started_at_ms: i64 = 0,
     updated_at_ms: i64 = 0,
+};
+/// Per-companion crew summary for sidebar/header avatar rings and labels.
+pub const CompanionCrewSummary = struct {
+    companion_id: []const u8,
+    summary: CrewSummary = .{},
 };
 /// `last_asked` is the latest successful `companion_ask`, for the originating chat's "Asked <Name>" chip.
 pub const CrewIndexView = struct {
     loaded: bool = false,
     loading: bool = false,
     crew: []const CrewEntry = &.{},
+    summaries: []const CompanionCrewSummary = &.{},
     last_asked: ?Asked = null,
     @"error": ?h.LocalError = null,
 };
@@ -634,19 +647,69 @@ fn crewRead(tx: *h.Transaction, r: rpc.Result) E!void {
         const attention = p.get(row, "attention");
         const status = p.s(row, "status");
         const blocked = eq(status, "blocked");
+        const att = if (blocked or eq(p.s(row, "attention"), "blocked"))
+            ""
+        else if (attention == .string)
+            attention.string
+        else if (attention == .bool and attention.bool)
+            "needs_you"
+        else
+            "";
+        const needs_you = eq(att, "approval") or eq(status, "waiting_approval");
+        const raw_started = p.num(p.get(row, "started_at_ms")) orelse 0;
+        const started_at_ms = if (raw_started > 0) raw_started else (p.num(p.get(row, "created_at_ms")) orelse 0);
         try add(CrewEntry, a, &crew, .{
             .companion_id = companion_id,
             .workspace_id = workspace_id,
             .thread_id = thread_id,
             .title = p.s(row, "title"),
-            .status = if (blocked) "running" else status,
-            .attention = if (blocked or eq(p.s(row, "attention"), "blocked")) "" else if (attention == .string) attention.string else if (attention == .bool and attention.bool) "needs_you" else "",
+            .provider = p.s(row, "provider"),
+            .status = status,
+            .status_label = if (needs_you) "Needs you" else c.crewStatusLabel(status),
+            .attention = att,
+            .needs_you = needs_you,
+            .started_at_ms = started_at_ms,
             .updated_at_ms = p.num(p.get(row, "updated_at_ms")) orelse 0,
         });
     }
     ps.crew_index.crew = crew;
+    ps.crew_index.summaries = try summarizeCrewIndex(a, crew);
     ps.crew_index.loaded = true;
     c.receipt(tx, id, "succeeded", null);
+}
+
+fn summarizeCrewIndex(a: A, crew: []const CrewEntry) E![]const CompanionCrewSummary {
+    var summaries: std.ArrayList(CompanionCrewSummary) = .empty;
+    for (crew) |entry| {
+        var slot: ?*CompanionCrewSummary = null;
+        for (summaries.items) |*item| {
+            if (eq(item.companion_id, entry.companion_id)) {
+                slot = item;
+                break;
+            }
+        }
+        if (slot == null) {
+            try summaries.append(a, .{ .companion_id = entry.companion_id });
+            slot = &summaries.items[summaries.items.len - 1];
+        }
+        const summary = &slot.?.summary;
+        if (entry.needs_you) {
+            summary.needs_you_count += 1;
+        } else if (eq(entry.status, "blocked")) {
+            summary.blocked_count += 1;
+        } else if (eq(entry.status, "running") or eq(entry.status, "sending") or eq(entry.status, "accepted")) {
+            summary.working_count += 1;
+        } else if (eq(entry.status, "completed")) {
+            summary.done_count += 1;
+        }
+    }
+    for (summaries.items) |*item| try c.finalizeCrewSummary(a, &item.summary);
+    std.mem.sort(CompanionCrewSummary, summaries.items, {}, struct {
+        fn lessThan(_: void, x: CompanionCrewSummary, y: CompanionCrewSummary) bool {
+            return std.mem.lessThan(u8, x.companion_id, y.companion_id);
+        }
+    }.lessThan);
+    return summaries.items;
 }
 
 // ---- Local rules ----

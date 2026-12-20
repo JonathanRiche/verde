@@ -391,10 +391,21 @@ pub fn pushFrom(tx: *host.Transaction, socket: ?[]const u8, text: []const u8) ho
             break;
         };
         // Live sync: any device's companion mutation re-reads a loaded companion list.
-        for (p.rows(p.get(value, "entries"))) |entry| if (eq(p.s(entry, "topic"), "companions")) {
-            host.companion.topicChanged(tx);
-            break;
-        };
+        var companion_topic = false;
+        var crew_changed = false;
+        for (p.rows(p.get(value, "entries"))) |entry| {
+            const topic = p.s(entry, "topic");
+            if (eq(topic, "companions")) {
+                companion_topic = true;
+                break;
+            }
+            if ((eq(topic, "chat.turn") or eq(topic, "chat.thread")) and !crew_changed) {
+                const ws_val = p.get(entry, "workspace_id");
+                const ws: ?[]const u8 = if (ws_val == .string and ws_val.string.len > 0) ws_val.string else null;
+                if (host.companion.matchesCrewResource(&tx.state, ws, p.s(entry, "resource_id"))) crew_changed = true;
+            }
+        }
+        if (companion_topic) host.companion.topicChanged(tx) else if (crew_changed) host.companion.crewChanged(tx);
         if (changed or p.yes(p.get(value, "expired")) or p.rows(p.get(value, "entries")).len > 0 or p.get(params, "error") != .null) try refresh(tx);
     }
 }

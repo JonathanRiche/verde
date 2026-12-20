@@ -1027,14 +1027,18 @@ test "private blockers and duplicate decisions stay off human panels without hid
         \\{"crew":[{"companion_id":"cmp_a","workspace_id":"ws","thread_id":"child","status":"blocked","attention":true}]}
     );
     const row = p.rows(p.get(try f.panel("companion_crew_index"), "crew"))[0];
-    try eql("running", p.s(row, "status"));
+    try eql("blocked", p.s(row, "status"));
+    try eql("Blocked", p.s(row, "status_label"));
     try eql("", p.s(row, "attention"));
+    try expect(!p.yes(p.get(row, "needs_you")));
     _ = try f.intent("companion_crew_refresh", .{ .workspace_id = "verde-companions", .thread_id = "ta" });
     _ = try f.reply("chat.links.list",
         \\{"links":[{"workspace_id":"ws","local_thread_id":"child","status":"blocked","summary":"private reason"}]}
     );
     const link = p.rows(p.get(p.get(try f.view(), "crew"), "links"))[0];
-    try eql("running", p.s(link, "status"));
+    try eql("blocked", p.s(link, "status"));
+    try eql("Blocked", p.s(link, "status_label"));
+    try expect(!p.yes(p.get(link, "needs_you")));
     try eql("", p.s(link, "summary"));
     _ = try f.intent("companion_activity_refresh", .{ .id = "cmp_a" });
     _ = try f.reply("companion.activity.list",
@@ -1047,4 +1051,199 @@ test "private blockers and duplicate decisions stay off human panels without hid
         try eql("", p.s(event, "thread_id"));
         try eql("", p.s(event, "outcome"));
     }
+}
+
+test "CrewSummary counts, avatar ring, and label formatting use middle dot without em-dashes" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const cases = [_]struct {
+        working: u32,
+        blocked: u32,
+        needs_you: u32,
+        done: u32,
+        ring: companion.AvatarRing,
+        label: []const u8,
+    }{
+        .{ .working = 0, .blocked = 0, .needs_you = 0, .done = 0, .ring = .none, .label = "" },
+        .{ .working = 0, .blocked = 0, .needs_you = 0, .done = 3, .ring = .none, .label = "" },
+        .{ .working = 1, .blocked = 0, .needs_you = 0, .done = 0, .ring = .working, .label = "1 crew working" },
+        .{ .working = 4, .blocked = 0, .needs_you = 0, .done = 1, .ring = .working, .label = "4 crews working" },
+        .{ .working = 2, .blocked = 1, .needs_you = 0, .done = 0, .ring = .working, .label = "3 crews working" },
+        .{ .working = 0, .blocked = 1, .needs_you = 0, .done = 0, .ring = .working, .label = "1 crew working" },
+        .{ .working = 0, .blocked = 0, .needs_you = 1, .done = 0, .ring = .needs_you, .label = "1 crew needs you" },
+        .{ .working = 0, .blocked = 0, .needs_you = 2, .done = 1, .ring = .needs_you, .label = "2 crews need you" },
+        .{ .working = 4, .blocked = 0, .needs_you = 1, .done = 0, .ring = .needs_you, .label = "4 crews working \u{00B7} 1 needs you" },
+        .{ .working = 1, .blocked = 0, .needs_you = 2, .done = 0, .ring = .needs_you, .label = "1 crew working \u{00B7} 2 need you" },
+        .{ .working = 0, .blocked = 1, .needs_you = 1, .done = 0, .ring = .needs_you, .label = "1 crew working \u{00B7} 1 needs you" },
+    };
+
+    for (cases) |tc| {
+        var summary: companion.CrewSummary = .{
+            .working_count = tc.working,
+            .blocked_count = tc.blocked,
+            .needs_you_count = tc.needs_you,
+            .done_count = tc.done,
+        };
+        try companion.finalizeCrewSummary(a, &summary);
+        try expect(summary.active_count == tc.working + tc.blocked + tc.needs_you);
+        try expect(summary.avatar_ring == tc.ring);
+        try eql(tc.label, summary.label);
+        try expect(std.mem.indexOf(u8, summary.label, "\u{2014}") == null);
+    }
+}
+
+test "companion crew auto-loads on load and active switch, projects links, and refreshes via journal without timers" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loadedR2(&f);
+    // Loading companion list automatically fetches chat.links.list once for the active companion (cmp_a -> ta).
+    try expect(f.pending("chat.links.list") == 1);
+    const auto_params = try f.params("chat.links.list");
+    try eql("verde-companions", p.s(auto_params, "workspace_id"));
+    try eql("ta", p.s(auto_params, "parent_thread_id"));
+
+    // No polling timers are armed for crew visibility.
+    for (f.host.state.pending) |pending| try expect(pending.kind != .timer);
+
+    _ = try f.reply("chat.links.list",
+        \\{"links":[
+        \\ {"link_id":"l-done","workspace_id":"ws1","local_thread_id":"t-done","title":"Done task","provider":"codex","status":"completed","started_at_ms":100,"updated_at_ms":900},
+        \\ {"link_id":"l-run","workspace_id":"ws1","local_thread_id":"t-run","title":"Run task","provider":"claude","status":"running","turn_id":"turn-run","created_at_ms":200,"updated_at_ms":500},
+        \\ {"link_id":"l-blk","workspace_id":"ws2","local_thread_id":"t-blk","title":"Blocked task","provider":"claude","status":"blocked","summary":"secret","started_at_ms":300,"updated_at_ms":400},
+        \\ {"link_id":"l-apr","workspace_id":"ws1","local_thread_id":"t-apr","title":"Approval task","provider":"codex","status":"waiting_approval","turn_id":"turn-apr","started_at_ms":400,"updated_at_ms":300}
+        \\]}
+    );
+    const crew = p.get(try f.view(), "crew");
+    try expect(p.yes(p.get(crew, "loaded")));
+    const links = p.rows(p.get(crew, "links"));
+    try expect(links.len == 4);
+    // Sorted: needs_you -> blocked -> running -> done.
+    try eql("t-apr", p.s(links[0], "local_thread_id"));
+    try eql("Needs you", p.s(links[0], "status_label"));
+    try expect(p.yes(p.get(links[0], "needs_you")));
+    try expect(p.num(p.get(links[0], "started_at_ms")).? == 400);
+
+    try eql("t-blk", p.s(links[1], "local_thread_id"));
+    try eql("blocked", p.s(links[1], "status"));
+    try eql("Blocked", p.s(links[1], "status_label"));
+    try expect(!p.yes(p.get(links[1], "needs_you")));
+    try eql("", p.s(links[1], "summary"));
+    try expect(p.num(p.get(links[1], "started_at_ms")).? == 300);
+
+    try eql("t-run", p.s(links[2], "local_thread_id"));
+    try eql("Working", p.s(links[2], "status_label"));
+    try expect(p.num(p.get(links[2], "started_at_ms")).? == 200);
+
+    try eql("t-done", p.s(links[3], "local_thread_id"));
+    try eql("Done", p.s(links[3], "status_label"));
+
+    const summary = p.get(crew, "summary");
+    try expect(p.num(p.get(summary, "working_count")).? == 1);
+    try expect(p.num(p.get(summary, "blocked_count")).? == 1);
+    try expect(p.num(p.get(summary, "needs_you_count")).? == 1);
+    try expect(p.num(p.get(summary, "done_count")).? == 1);
+    try expect(p.num(p.get(summary, "active_count")).? == 3);
+    try eql("needs_you", p.s(summary, "avatar_ring"));
+    try eql("2 crews working \u{00B7} 1 needs you", p.s(summary, "label"));
+
+    // Live refresh via sync_delta child chat.turn event matching a crew child (no polling timer).
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        tx.state.sync.nonce = "nonce-1";
+        tx.state.sync.cursor = 10;
+        tx.state.sync.delta.enabled = true;
+        const delta_params = try h.parse(tx.allocator(),
+            \\{"result":{"envelope":{"instance_nonce":"nonce-1"},"next_cursor":11,"entries":[{"change_seq":11,"topic":"chat.turn","resource_id":"turn-run","workspace_id":"ws1","store_revision":11}]}}
+        );
+        try @import("sync_delta.zig").changes(&tx, delta_params);
+        try companion.pump(&tx);
+        std.testing.allocator.free(try tx.commit(&f.host, std.testing.allocator));
+    }
+    try expect(f.pending("chat.links.list") == 1);
+    for (f.host.state.pending) |pending| try expect(pending.kind != .timer);
+    _ = try f.reply("chat.links.list", "{\"links\":[]}");
+    const empty_summary = p.get(p.get(try f.view(), "crew"), "summary");
+    try eql("none", p.s(empty_summary, "avatar_ring"));
+    try eql("", p.s(empty_summary, "label"));
+
+    // Switching active companion automatically fetches crew for the new companion (cmp_b -> tb).
+    _ = try f.intent("companion_set_active", .{ .id = "cmp_b" });
+    _ = try f.reply("companion.set_active", "{\"revision\":10,\"active_id\":\"cmp_b\"}");
+    try expect(f.pending("chat.links.list") == 1);
+    const switched_params = try f.params("chat.links.list");
+    try eql("verde-companions", p.s(switched_params, "workspace_id"));
+    try eql("tb", p.s(switched_params, "parent_thread_id"));
+    for (f.host.state.pending) |pending| try expect(pending.kind != .timer);
+}
+
+test "companion_crew_index projects provider, started_at_ms, and per-companion summaries with avatar ring" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loadedR2(&f);
+    _ = try f.reply("chat.links.list", "{\"links\":[]}");
+
+    _ = try f.intent("companion_crew_index_refresh", .{});
+    _ = try f.reply("companion.crew.list",
+        \\{"crew":[
+        \\ {"companion_id":"cmp_b","workspace_id":"ws2","thread_id":"b1","title":"Build","provider":"codex","status":"completed","created_at_ms":100,"updated_at_ms":200},
+        \\ {"companion_id":"cmp_a","workspace_id":"ws1","thread_id":"a1","title":"Audit","provider":"claude","status":"running","attention":"running","created_at_ms":300,"updated_at_ms":400},
+        \\ {"companion_id":"cmp_a","workspace_id":"ws1","thread_id":"a2","title":"Deploy","provider":"codex","status":"waiting_approval","attention":"approval","started_at_ms":350,"updated_at_ms":450}
+        \\]}
+    );
+
+    const index = try f.panel("companion_crew_index");
+    const crew = p.rows(p.get(index, "crew"));
+    try expect(crew.len == 3);
+    try eql("codex", p.s(crew[0], "provider"));
+    try expect(p.num(p.get(crew[0], "started_at_ms")).? == 100);
+    try eql("Done", p.s(crew[0], "status_label"));
+    try expect(!p.yes(p.get(crew[0], "needs_you")));
+
+    try eql("claude", p.s(crew[1], "provider"));
+    try expect(p.num(p.get(crew[1], "started_at_ms")).? == 300);
+    try eql("Working", p.s(crew[1], "status_label"));
+    try expect(!p.yes(p.get(crew[1], "needs_you")));
+
+    try eql("codex", p.s(crew[2], "provider"));
+    try expect(p.num(p.get(crew[2], "started_at_ms")).? == 350);
+    try eql("Needs you", p.s(crew[2], "status_label"));
+    try expect(p.yes(p.get(crew[2], "needs_you")));
+
+    const summaries = p.rows(p.get(index, "summaries"));
+    try expect(summaries.len == 2);
+    // Sorted by companion_id: cmp_a then cmp_b.
+    try eql("cmp_a", p.s(summaries[0], "companion_id"));
+    const sa = p.get(summaries[0], "summary");
+    try expect(p.num(p.get(sa, "working_count")).? == 1);
+    try expect(p.num(p.get(sa, "needs_you_count")).? == 1);
+    try expect(p.num(p.get(sa, "active_count")).? == 2);
+    try eql("needs_you", p.s(sa, "avatar_ring"));
+    try eql("1 crew working \u{00B7} 1 needs you", p.s(sa, "label"));
+
+    try eql("cmp_b", p.s(summaries[1], "companion_id"));
+    const sb = p.get(summaries[1], "summary");
+    try expect(p.num(p.get(sb, "done_count")).? == 1);
+    try expect(p.num(p.get(sb, "active_count")).? == 0);
+    try eql("none", p.s(sb, "avatar_ring"));
+    try eql("", p.s(sb, "label"));
+
+    // Child chat.thread change journal entry refreshes companion_crew_index too.
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        tx.state.sync.nonce = "nonce-1";
+        tx.state.sync.cursor = 20;
+        tx.state.sync.delta.enabled = true;
+        const delta_params = try h.parse(tx.allocator(),
+            \\{"result":{"envelope":{"instance_nonce":"nonce-1"},"next_cursor":21,"entries":[{"change_seq":21,"topic":"chat.thread","resource_id":"a1","workspace_id":"ws1","store_revision":21}]}}
+        );
+        try @import("sync_delta.zig").changes(&tx, delta_params);
+        try companion.pump(&tx);
+        std.testing.allocator.free(try tx.commit(&f.host, std.testing.allocator));
+    }
+    try expect(f.pending("companion.crew.list") == 1);
+    for (f.host.state.pending) |pending| try expect(pending.kind != .timer);
 }

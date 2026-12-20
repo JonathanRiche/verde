@@ -430,6 +430,8 @@ struct CompanionSheet: View {
         let viewID = "\(hostPrefix)/\(workspace)/\(thread)"
         let extras = companionTranscriptExtras(model: model, row: active, open: open)
         let liveStatus = CompanionLiveStatus(appearance: active.appearance, name: active.name)
+        let summary = model.crewSummary(for: workspace, thread: thread, companionID: active.id, hostID: hostPrefix.isEmpty ? nil : hostPrefix)
+        let links = model.crewLinks(for: workspace, thread: thread, companionID: active.id, hostID: hostPrefix.isEmpty ? nil : hostPrefix)
         return CompanionConversation(
             browse: scopedBrowse, voice: voice, name: active.name, workspaceID: workspace,
             threadID: thread, pendingPrompt: $surface.pendingPrompt, onHosts: onHosts,
@@ -437,7 +439,10 @@ struct CompanionSheet: View {
             selectionChanged: { picked, effort, speed in
                 Task { await model.saveBrainSettings(model: picked, effort: effort, speed: speed) }
             },
-            hostID: hostPrefix.isEmpty ? nil : hostPrefix
+            hostID: hostPrefix.isEmpty ? nil : hostPrefix,
+            crewSummary: summary,
+            crewLinks: links,
+            openCrew: open
         )
         .id(viewID)
         // R2: crew pills, crew approval cards and Remembered chips among the messages.
@@ -642,7 +647,10 @@ private struct CompanionHeader: View {
                     switcherOpen = true
                 } label: {
                     HStack(spacing: 8) {
-                        CompanionAvatar(entry: entry, state: presence.state, width: 28, badges: false, decorative: true)
+                        let crewRing: CompanionAvatarRing = online
+                            ? model.crewSummary(for: entry.id, hostID: currentHostID.isEmpty ? nil : currentHostID).avatar_ring
+                            : .none
+                        CompanionRingedAvatar(entry: entry, state: presence.state, size: 28, ring: crewRing, badges: false, decorative: true)
                         VStack(alignment: .leading, spacing: 1) {
                             HStack(spacing: 4) {
                                 Text(entry.name + (entry.lead ? " ★" : "")).font(VerdeTheme.ui(16, bold: true))
@@ -1126,6 +1134,11 @@ struct CompanionConversation: View {
     var selectionChanged: (_ model: String?, _ effort: String?, _ speed: String?) -> Void = { _, _, _ in }
     /// Explicit home host so cached companion TranscriptModels stay pinned across host switches.
     var hostID: String? = nil
+    /// Active crew summary & links for the crew strip above the composer (from `client_core`, zero polling).
+    var crewSummary: CompanionCrewSummary = CompanionCrewSummary()
+    var crewLinks: [CrewLink] = []
+    /// Opens a crew chat from the crew strip.
+    var openCrew: ((BrowseRoute) -> Void)? = nil
     @State private var model: TranscriptModel?
     @AppStorage(CompanionVoiceStore.readAloudKey) private var readAloud = ""
 
@@ -1136,9 +1149,16 @@ struct CompanionConversation: View {
     }
 
     var body: some View {
+        let crewAccessory: AnyView? = (shouldShowCompanionCrewStrip(crewSummary) && openCrew != nil)
+            ? AnyView(CompanionCrewBar(summary: crewSummary, links: crewLinks) { link in
+                guard !link.local_thread_id.isEmpty else { return }
+                let targetWorkspace = link.workspace_id.isEmpty ? workspaceID : link.workspace_id
+                openCrew?(.thread(workspace: targetWorkspace, thread: link.local_thread_id))
+            })
+            : nil
         VStack(spacing: 0) {
             if let model = activeModel {
-                TranscriptBody(model: model, browse: browse, onHosts: onHosts, compactComposer: composer(model))
+                TranscriptBody(model: model, browse: browse, onHosts: onHosts, accessory: crewAccessory, compactComposer: composer(model))
                     .environment(\.compactChat, true)
                     .environment(\.companionSpeaker, name)
                     .environment(\.transcriptScrollMemory, surface?.scroll)

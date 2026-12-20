@@ -97,6 +97,7 @@ pub const CrewEntry = struct {
     workspace_id: []const u8,
     thread_id: []const u8,
     title: []const u8,
+    provider: []const u8 = "",
     status: []const u8,
     attention: []const u8,
     created_at_ms: i64 = 0,
@@ -120,6 +121,10 @@ pub const CrewEntry = struct {
         try s.write(self.thread_id);
         try s.objectField("title");
         try s.write(self.title);
+        if (self.provider.len > 0) {
+            try s.objectField("provider");
+            try s.write(self.provider);
+        }
         try s.objectField("status");
         try s.write(self.status);
         try s.objectField("attention");
@@ -159,6 +164,7 @@ fn hasRemoteTables(conn: zqlite.Conn) bool {
 
 /// Visible crew chats under every companion's current thread, newest first.
 pub fn crewList(conn: zqlite.Conn, arena: std.mem.Allocator, approvals: []const PendingApproval) ![]CrewEntry {
+    const providers = [_][]const u8{ "opencode", "codex", "cursor", "claude", "pi", "fx", "grok", "muse", "custom_acp", "antigravity" };
     var out: std.ArrayList(CrewEntry) = .empty;
     var rows = try conn.rows(
         \\select c.id, l.workspace_id, l.local_thread_id, coalesce(t.title,''),
@@ -167,7 +173,8 @@ pub fn crewList(conn: zqlite.Conn, arena: std.mem.Allocator, approvals: []const 
         \\ coalesce(
         \\  (select min(k.created_at_ms) from chat_tasks k where k.workspace_id=l.workspace_id and k.local_thread_id=l.local_thread_id and k.created_at_ms>0),
         \\  (select min(coalesce(m.created_at_ms, m.updated_at_ms)) from messages m where m.thread_id=t.id and coalesce(m.created_at_ms, m.updated_at_ms)>0),
-        \\  0)
+        \\  0),
+        \\ coalesce(t.provider, -1)
         \\from chat_links l
         \\join companions c on c.thread_id=l.parent_thread_id and coalesce(l.parent_workspace_id,l.workspace_id)=?
         \\left join workspaces w on w.workspace_id=l.workspace_id
@@ -180,11 +187,17 @@ pub fn crewList(conn: zqlite.Conn, arena: std.mem.Allocator, approvals: []const 
         for (approvals) |approval| {
             if (std.mem.eql(u8, approval.workspace_id, row.text(1)) and std.mem.eql(u8, approval.thread_id, row.text(2))) status = "waiting_approval";
         }
+        const provider_index = row.int(7);
+        const provider: []const u8 = if (provider_index >= 0 and @as(usize, @intCast(provider_index)) < providers.len)
+            providers[@intCast(provider_index)]
+        else
+            "";
         try out.append(arena, .{
             .companion_id = try arena.dupe(u8, row.text(0)),
             .workspace_id = try arena.dupe(u8, row.text(1)),
             .thread_id = try arena.dupe(u8, row.text(2)),
             .title = try arena.dupe(u8, row.text(3)),
+            .provider = provider,
             .status = status,
             .attention = attentionFor(status),
             .created_at_ms = row.nullableInt(6) orelse 0,
@@ -206,7 +219,8 @@ pub fn crewList(conn: zqlite.Conn, arena: std.mem.Allocator, approvals: []const 
             \\ coalesce(
             \\  nullif(l.created_at_ms, 0),
             \\  (select min(k.created_at_ms) from remote_tasks k where k.runtime_id=l.runtime_id and k.workspace_id=l.workspace_id and k.local_thread_id=l.local_thread_id and k.parent_thread_id=l.parent_thread_id and k.created_at_ms>0),
-            \\  0)
+            \\  0),
+            \\ l.provider
             \\from remote_links l
             \\join companions c on c.thread_id=l.parent_thread_id and l.parent_workspace_id=?
             \\where l.hidden=0
@@ -219,6 +233,7 @@ pub fn crewList(conn: zqlite.Conn, arena: std.mem.Allocator, approvals: []const 
                 .workspace_id = try arena.dupe(u8, row.text(1)),
                 .thread_id = try arena.dupe(u8, row.text(2)),
                 .title = try arena.dupe(u8, row.text(3)),
+                .provider = try arena.dupe(u8, row.text(13)),
                 .status = status,
                 .attention = attentionFor(status),
                 .created_at_ms = row.nullableInt(12) orelse 0,
@@ -1149,4 +1164,45 @@ test "companion ops: every R2 method is reachable for paired clients with the ri
         try std.testing.expectEqual(access.scopeBit(.chat_write), access.requiredScopeMaskForRpc(method) orelse return error.PairedMethodUnreachable);
         try std.testing.expect(headless.isMutatingMethod(method));
     }
+}
+
+test "companion ops: crewList populates provider and omits it in JSON when unknown" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var conn = try zqlite.open(":memory:", zqlite.OpenFlags.Create | zqlite.OpenFlags.EXResCode);
+    defer conn.close();
+    try conn.execNoArgs(@import("../db/chat_links_schema.zig").SCHEMA_SQL);
+    try @import("chat_links.zig").initialize(conn);
+    try conn.execNoArgs(
+        \\create table workspaces(id integer,workspace_id text);
+        \\create table threads(id integer,workspace_id integer,local_thread_id text,title text,provider integer);
+        \\create table messages(thread_id integer,created_at_ms integer,updated_at_ms integer);
+        \\create table companions(id text primary key,thread_id text not null);
+        \\insert into workspaces values(1,'ws1');
+        \\insert into companions values('cmp_a','comp-thread');
+        \\insert into threads values(1,1,'c-claude','Claude task',3),(2,1,'c-codex','Codex task',1),(3,1,'c-none','Unknown task',null);
+        \\insert into chat_links(link_id,workspace_id,parent_thread_id,local_thread_id,parent_workspace_id)
+        \\values('l1','ws1','comp-thread','c-claude','verde-companions'),
+        \\      ('l2','ws1','comp-thread','c-codex','verde-companions'),
+        \\      ('l3','ws1','comp-thread','c-none','verde-companions');
+        \\insert into chat_tasks(task_id,workspace_id,local_thread_id,owner,status,created_at_ms,updated_at_ms)
+        \\values('t1','ws1','c-claude','mcp','running',100,300),
+        \\      ('t2','ws1','c-codex','mcp','running',150,200),
+        \\      ('t3','ws1','c-none','mcp','completed',160,100);
+    );
+
+    const entries = try crewList(conn, arena, &.{});
+    try std.testing.expectEqual(@as(usize, 3), entries.len);
+    try std.testing.expectEqualStrings("claude", entries[0].provider);
+    try std.testing.expectEqualStrings("codex", entries[1].provider);
+    try std.testing.expectEqualStrings("", entries[2].provider);
+
+    const json_claude = try std.json.Stringify.valueAlloc(arena, entries[0], .{});
+    const parsed_claude = try std.json.parseFromSliceLeaky(std.json.Value, arena, json_claude, .{});
+    try std.testing.expectEqualStrings("claude", parsed_claude.object.get("provider").?.string);
+
+    const json_none = try std.json.Stringify.valueAlloc(arena, entries[2], .{});
+    const parsed_none = try std.json.parseFromSliceLeaky(std.json.Value, arena, json_none, .{});
+    try std.testing.expect(parsed_none.object.get("provider") == null);
 }

@@ -62,6 +62,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.verdeai.core.CompanionAvatarRing
 import dev.verdeai.core.Pane
 import dev.verdeai.core.CompanionLink
 import dev.verdeai.core.ThreadSummary
@@ -78,6 +79,10 @@ import kotlin.math.roundToInt
 
 internal const val COMPANION_BUBBLE = "companion-bubble"
 internal const val COMPANION_BUBBLE_POPUP = "companion-bubble-popup"
+internal const val COMPANION_HEADER_RING_WORKING = "companion-header-avatar-ring-working"
+internal const val COMPANION_HEADER_RING_NEEDS_YOU = "companion-header-avatar-ring-needs-you"
+internal const val COMPANION_SIDEBAR_RING_WORKING = "companion-sidebar-avatar-ring-working"
+internal const val COMPANION_SIDEBAR_RING_NEEDS_YOU = "companion-sidebar-avatar-ring-needs-you"
 internal const val BUBBLE_POPUP_MS = 4_000L
 
 // ---- Placement (pure, unit tested) ----
@@ -165,20 +170,21 @@ internal fun bubbleDescription(name: String, count: Int, failed: Int = 0): Strin
 
 /** TalkBack's value follows the same live state as the avatar, ring and badge. */
 internal fun bubbleStateValue(pose: CompanionState, count: Int, running: Boolean, failed: Int,
-    talk: TalkState = TalkState.Idle, speaking: Boolean = false, live: Boolean = false): String = when {
+    talk: TalkState = TalkState.Idle, speaking: Boolean = false, live: Boolean = false,
+    avatarRing: CompanionAvatarRing = CompanionAvatarRing.`none`): String = when {
     live -> "Live voice"
     talk is TalkState.Listening -> if (talk.cancelArmed) "Release to cancel" else "Listening"
     talk is TalkState.Finishing -> "Transcribing"
     speaking -> "Speaking"
     pose == CompanionState.Blocked -> "Offline"
-    count > 0 -> "Needs you"
+    count > 0 || avatarRing == CompanionAvatarRing.`needs_you` -> "Needs you"
     failed > 0 -> "Failed"
-    running || pose == CompanionState.Working -> "Working"
+    running || avatarRing == CompanionAvatarRing.`working` || pose == CompanionState.Working -> "Working"
     else -> "Ready"
 }
 
 private fun bubbleStateValue(state: CompanionDockState) = bubbleStateValue(state.pose, state.count, state.running, state.failed,
-    state.talk?.state ?: TalkState.Idle, state.talk?.speaking == true, state.live?.active == true)
+    state.talk?.state ?: TalkState.Idle, state.talk?.speaking == true, state.live?.active == true, state.avatarRing)
 
 /** One line of a reply for the speech bubble. */
 internal fun replyPreview(body: String, max: Int = 80): String {
@@ -382,7 +388,9 @@ internal class CompanionDockState(val name: String, val character: AvatarSpec, v
     val rosterCount: Int = 0,
     val favoriteHost: String? = null,
     /** Sidebar header switcher dropdown anchored to a chevron beside the avatar. */
-    val switcher: SidebarCompanionSwitcher? = null)
+    val switcher: SidebarCompanionSwitcher? = null,
+    /** Crew avatar ring from client_core summary (none, working, needs_you). */
+    val avatarRing: CompanionAvatarRing = CompanionAvatarRing.`none`)
 
 /** Moss in the permanent sidebar instead of floating over content: tap to open, plus talk and Live. */
 @Composable
@@ -446,7 +454,12 @@ private fun DockAvatar(state: CompanionDockState) {
     val reduced = remember(context) { reducedMotion(context) }
     val talking = state.talk != null && state.talk.state !is TalkState.Idle
     Box(Modifier.size(36.dp), contentAlignment = Alignment.Center) {
-        if (state.running || talking) RunningRing(reduced)
+        when {
+            talking -> RunningRing(reduced)
+            state.avatarRing == CompanionAvatarRing.`needs_you` -> NeedsYouRing(Modifier.testTag(COMPANION_SIDEBAR_RING_NEEDS_YOU))
+            state.avatarRing == CompanionAvatarRing.`working` -> RunningRing(reduced, Modifier.testTag(COMPANION_SIDEBAR_RING_WORKING))
+            state.running -> RunningRing(reduced)
+        }
         CompanionAvatar(state.character, if (talking) CompanionState.Working else state.pose, size = 28.dp, badges = false)
         if (state.count > 0) NeedsBadge(state.count, Modifier.align(Alignment.TopEnd))
     }
@@ -571,7 +584,13 @@ internal fun CompanionHeaderButton(state: CompanionDockState) {
             }
         }, contentAlignment = Alignment.Center) {
         Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
-            if (state.live?.active == true) LiveRing(state.live.level()) else if (state.running || talking) RunningRing(reduced)
+            when {
+                state.live?.active == true -> LiveRing(state.live.level())
+                talking -> RunningRing(reduced)
+                state.avatarRing == CompanionAvatarRing.`needs_you` -> NeedsYouRing(Modifier.testTag(COMPANION_SIDEBAR_RING_NEEDS_YOU))
+                state.avatarRing == CompanionAvatarRing.`working` -> RunningRing(reduced, Modifier.testTag(COMPANION_SIDEBAR_RING_WORKING))
+                state.running -> RunningRing(reduced)
+            }
             Box(Modifier.size(36.dp).background(if (talking) VerdeColors.AccentWash else VerdeColors.Panel, CircleShape)
                 .border(1.dp, if (talking) VerdeColors.Accent else needsRing(state.pose, state.count, state.failed), CircleShape),
                 contentAlignment = Alignment.Center) {
@@ -654,7 +673,16 @@ internal fun SidebarCompanionChevron(switcher: SidebarCompanionSwitcher) {
                         }
                     },
                     leadingIcon = {
-                        CompanionAvatar(item.avatar, item.avatarState, size = 26.dp, badges = false, still = true)
+                        val context = LocalContext.current
+                        val reduced = remember(context) { reducedMotion(context) }
+                        Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
+                            when (item.avatarRing) {
+                                CompanionAvatarRing.`needs_you` -> NeedsYouRing(Modifier.testTag("companion-switcher-ring-${item.hostId}-${item.companionId}-needs-you"))
+                                CompanionAvatarRing.`working` -> RunningRing(reduced, Modifier.testTag("companion-switcher-ring-${item.hostId}-${item.companionId}-working"))
+                                CompanionAvatarRing.`none` -> Unit
+                            }
+                            CompanionAvatar(item.avatar, item.avatarState, size = 26.dp, badges = false, still = true)
+                        }
                     },
                     trailingIcon = if (item.isCurrent) ({
                         Icon(Icons.Filled.Check, contentDescription = "Current companion", tint = VerdeColors.Accent, modifier = Modifier.size(18.dp))
@@ -878,13 +906,19 @@ internal fun LevelBars(level: Float, modifier: Modifier = Modifier) {
 
 private val BUBBLE_SIZE = 56.dp
 
+/** Orange ring when a companion's crew needs the user. */
+@Composable
+internal fun BoxScope.NeedsYouRing(modifier: Modifier = Modifier) {
+    Box(modifier.matchParentSize().border(2.dp, VerdeColors.Warning, CircleShape))
+}
+
 /** A soft accent ring while crew or the companion is running; static when animations are off. */
 @Composable
-private fun BoxScope.RunningRing(reduced: Boolean) {
+internal fun BoxScope.RunningRing(reduced: Boolean, modifier: Modifier = Modifier) {
     val alpha = if (reduced) 1f else {
         val transition = rememberInfiniteTransition(label = "Companion crew running")
         transition.animateFloat(initialValue = .35f, targetValue = 1f,
             animationSpec = infiniteRepeatable(tween(900, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "Ring").value
     }
-    Box(Modifier.matchParentSize().alpha(alpha).border(2.dp, VerdeColors.Accent, CircleShape))
+    Box(modifier.matchParentSize().alpha(alpha).border(2.dp, VerdeColors.Accent, CircleShape))
 }

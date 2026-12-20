@@ -52,6 +52,79 @@ struct RootCompanionToolbar: ViewModifier {
     func body(content: Content) -> some View { content }
 }
 
+// MARK: - Companion crew avatar ring
+
+enum CompanionRingVisual: Equatable {
+    case none
+    case working
+    case needsYou
+}
+
+func companionAvatarRingVisual(_ ring: CompanionAvatarRing) -> CompanionRingVisual {
+    switch ring {
+    case .none: return .none
+    case .working: return .working
+    case .needs_you: return .needsYou
+    }
+}
+
+func companionAvatarRingColor(_ ring: CompanionAvatarRing) -> Color? {
+    switch ring {
+    case .none: return nil
+    case .working: return VerdeTheme.accent
+    case .needs_you: return VerdeTheme.warning
+    }
+}
+
+func companionAvatarRingAnimates(_ ring: CompanionAvatarRing, reduceMotion: Bool) -> Bool {
+    ring == .working && !reduceMotion
+}
+
+/// Subtle crew-activity ring around a companion avatar (`needs_you`: orange, `working`: gentle
+/// breathing pulse in accent when motion is allowed, steady accent ring when reduce-motion is on,
+/// `none`: nothing drawn).
+struct CompanionAvatarRingOverlay: View {
+    let ring: CompanionAvatarRing
+    var lineWidth: CGFloat = 2
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+
+    var body: some View {
+        if let color = companionAvatarRingColor(ring) {
+            let reduceMotion = systemReduceMotion || AppearanceSettings.shared.reducedMotion
+            let animates = companionAvatarRingAnimates(ring, reduceMotion: reduceMotion)
+            Circle()
+                .strokeBorder(color, lineWidth: lineWidth)
+                .modifier(Pulse(active: animates, minimum: 0.45, period: 1.8))
+                .accessibilityHidden(true)
+        }
+    }
+}
+
+/// Companion avatar wrapped with an optional crew-activity ring. Keeps the exact unringed layout
+/// when `ring == .none`.
+struct CompanionRingedAvatar: View {
+    let entry: CompanionRow
+    var state: CompanionAvatarState = .idle
+    var size: CGFloat = 26
+    var ring: CompanionAvatarRing = .none
+    var badges = false
+    var decorative = true
+
+    var body: some View {
+        if ring == .none {
+            CompanionAvatar(entry: entry, state: state, width: size, badges: badges, decorative: decorative)
+        } else {
+            let diameter = size + 8
+            ZStack {
+                Circle().fill(VerdeTheme.panel)
+                CompanionAvatarRingOverlay(ring: ring, lineWidth: 2)
+                CompanionAvatar(entry: entry, state: state, width: size * 0.82, badges: badges, decorative: decorative)
+            }
+            .frame(width: diameter, height: diameter)
+        }
+    }
+}
+
 /// The list owns the shortcut while visible. Otherwise the chat header takes over.
 struct CompanionHeaderButton: View {
     /// The chat on screen; the avatar stays off the companion's own conversation.
@@ -64,37 +137,45 @@ struct CompanionHeaderButton: View {
 
     var body: some View {
         if let entry, inList || !adaptive.slotVisible {
-            if let favorite = entry.favorite, !entry.live.active {
-                // Only the active host's selected companion owns the Live and hold-to-talk hooks.
-                HStack(spacing: 0) {
-                    if favorite.available, favorite.hostID == entry.model.browse.hostID,
-                       favorite.row.id == entry.model.active?.id {
-                        CompanionHeaderFace(entry: entry, active: favorite.row, favorite: favorite)
-                    } else {
-                        CompanionShortcutButton(entry: entry, target: favorite)
+            Group {
+                if let favorite = entry.favorite, !entry.live.active {
+                    // Only the active host's selected companion owns the Live and hold-to-talk hooks.
+                    HStack(spacing: 0) {
+                        if favorite.available, favorite.hostID == entry.model.browse.hostID,
+                           favorite.row.id == entry.model.active?.id {
+                            CompanionHeaderFace(entry: entry, active: favorite.row, hostID: favorite.hostID,
+                                                available: favorite.available, favorite: favorite)
+                        } else {
+                            CompanionShortcutButton(entry: entry, target: favorite)
+                        }
+                        if inList {
+                            SidebarCompanionChevron(entry: entry, currentHostID: favorite.hostID, currentRow: favorite.row,
+                                                    currentHostLabel: favorite.hostLabel, currentAvailable: favorite.available)
+                        }
                     }
-                    if inList {
-                        SidebarCompanionChevron(entry: entry, currentHostID: favorite.hostID, currentRow: favorite.row,
-                                                currentHostLabel: favorite.hostLabel, currentAvailable: favorite.available)
+                } else if entry.shortcuts.favorite != nil && !entry.live.active {
+                    Button(action: entry.openRoster) {
+                        Image(systemName: "star.slash").frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Favorite unavailable. Show companions")
+                } else if let active = displayFace(entry), !ownChat(entry.model) {
+                    let selected = entry.sidebarDisplay?.selected
+                    let currentHostID = selected?.hostID ?? entry.model.browse.hostID ?? ""
+                    let currentHostLabel = selected?.hostLabel ?? entry.model.browse.hostLabel
+                    let currentAvailable = selected?.available ?? (entry.model.browse.state.host?.phase == "ready" && entry.model.browse.state.networkAvailable)
+                    HStack(spacing: 0) {
+                        CompanionHeaderFace(entry: entry, active: active,
+                                            hostID: currentHostID.isEmpty ? nil : currentHostID,
+                                            available: currentAvailable)
+                        if inList {
+                            SidebarCompanionChevron(entry: entry, currentHostID: currentHostID, currentRow: active,
+                                                    currentHostLabel: currentHostLabel, currentAvailable: currentAvailable)
+                        }
                     }
                 }
-            } else if entry.shortcuts.favorite != nil && !entry.live.active {
-                Button(action: entry.openRoster) {
-                    Image(systemName: "star.slash").frame(width: 44, height: 44).contentShape(Rectangle())
-                }
-                .accessibilityLabel("Favorite unavailable. Show companions")
-            } else if let active = displayFace(entry), !ownChat(entry.model) {
-                let selected = entry.sidebarDisplay?.selected
-                let currentHostID = selected?.hostID ?? entry.model.browse.hostID ?? ""
-                let currentHostLabel = selected?.hostLabel ?? entry.model.browse.hostLabel
-                let currentAvailable = selected?.available ?? (entry.model.browse.state.host?.phase == "ready" && entry.model.browse.state.networkAvailable)
-                HStack(spacing: 0) {
-                    CompanionHeaderFace(entry: entry, active: active)
-                    if inList {
-                        SidebarCompanionChevron(entry: entry, currentHostID: currentHostID, currentRow: active,
-                                                currentHostLabel: currentHostLabel, currentAvailable: currentAvailable)
-                    }
-                }
+            }
+            .task(id: entry.model.browse.hostID) {
+                if inList { await entry.model.loadCrewIndex() }
             }
         }
     }
@@ -122,6 +203,8 @@ struct CompanionHeaderButton: View {
 private struct CompanionHeaderFace: View {
     let entry: CompanionHeaderEntry
     let active: CompanionRow
+    var hostID: String? = nil
+    var available = true
     var favorite: UnifiedCompanionEntry? = nil
 
     private func open() {
@@ -177,17 +260,27 @@ private struct CompanionHeaderFace: View {
         return entry.voice.speaking ? "Speaking" : entry.model.accessibilityStatus
     }
 
-    private var ring: Color {
-        if press == .talk { return cancelArmed ? VerdeTheme.danger : VerdeTheme.accent }
-        return entry.live.active ? VerdeTheme.accent : VerdeTheme.border
+    private var crewRing: CompanionAvatarRing {
+        guard available else { return .none }
+        return entry.model.crewSummary(for: active.id, hostID: hostID).avatar_ring
     }
 
     private var face: some View {
         let presence = entry.model.presence
         let d = Self.diameter
+        let overrideRing: Color? = press == .talk
+            ? (cancelArmed ? VerdeTheme.danger : VerdeTheme.accent)
+            : (entry.live.active ? VerdeTheme.accent : nil)
+        let activeCrewRing: CompanionAvatarRing = overrideRing == nil ? crewRing : .none
         return ZStack {
             Circle().fill(VerdeTheme.panel)
-            Circle().stroke(ring, lineWidth: press == .talk || entry.live.active ? 2 : 1)
+            if let overrideRing {
+                Circle().strokeBorder(overrideRing, lineWidth: 2)
+            } else if activeCrewRing != .none {
+                CompanionAvatarRingOverlay(ring: activeCrewRing, lineWidth: 2)
+            } else {
+                Circle().strokeBorder(VerdeTheme.border, lineWidth: 1)
+            }
             CompanionAvatar(entry: active, state: presence.state, width: d * 0.62, badges: false, decorative: true)
         }
         .frame(width: d, height: d)

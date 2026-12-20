@@ -254,17 +254,20 @@ pub fn changes(tx: *h.Transaction, params: V) E!void {
     var catalog = false;
     var git_changes = false;
     var companions = false;
+    var crew_changed = false;
     for (result.entries) |entry| {
         if (entry.change_seq > result.next_cursor) return fallback(tx, false);
         // Replayed entries are already incorporated or already queued.
         if (entry.change_seq <= previous) continue;
         const topic = entry.topic;
         if (eq(topic, "workspace") or eq(topic, "chat.thread") or eq(topic, "chat.completion")) {
+            if (eq(topic, "chat.thread") and h.companion.matchesCrewResource(&tx.state, entry.workspace_id, entry.resource_id)) crew_changed = true;
             scopes_bits |= WORKSPACES;
             catalog = true;
         } else if (eq(topic, "surface")) {
             scopes_bits |= WORKSPACES;
         } else if (eq(topic, "chat.turn")) {
+            if (h.companion.matchesCrewResource(&tx.state, entry.workspace_id, entry.resource_id)) crew_changed = true;
             git_changes = true;
             scopes_bits |= TURNS;
         } else if (eq(topic, "process") or eq(topic, "lease")) {
@@ -282,7 +285,7 @@ pub fn changes(tx: *h.Transaction, params: V) E!void {
     }
     if (result.next_cursor == previous) return;
     if (git_changes) h.git.turnChanged(tx);
-    if (companions) h.companion.topicChanged(tx);
+    if (companions) h.companion.topicChanged(tx) else if (crew_changed) h.companion.crewChanged(tx);
     d.queued_scopes |= scopes_bits;
     d.queued_catalog = d.queued_catalog or catalog;
     d.queued_cursor = result.next_cursor;

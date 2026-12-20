@@ -200,7 +200,9 @@ extension CompanionCrewEntry: Identifiable, Equatable {
     var id: String { workspace_id + "/" + thread_id }
     static func == (a: CompanionCrewEntry, b: CompanionCrewEntry) -> Bool {
         a.companion_id == b.companion_id && a.workspace_id == b.workspace_id && a.thread_id == b.thread_id && a.title == b.title &&
-            a.status == b.status && a.attention == b.attention && a.updated_at_ms == b.updated_at_ms
+            a.provider == b.provider && a.status == b.status && a.status_label == b.status_label &&
+            a.attention == b.attention && a.needs_you == b.needs_you &&
+            a.started_at_ms == b.started_at_ms && a.updated_at_ms == b.updated_at_ms
     }
     /// The daemon's `attention` (approval, blocked, failed, running, done, idle), else from `status`.
     var crewAttention: CrewAttention {
@@ -213,6 +215,64 @@ extension CompanionCrewEntry: Identifiable, Equatable {
         case "idle": return .idle
         default: return CrewAttention(status: status)
         }
+    }
+}
+
+extension CompanionCrewSummary: Equatable {
+    static func == (lhs: CompanionCrewSummary, rhs: CompanionCrewSummary) -> Bool {
+        lhs.working_count == rhs.working_count &&
+            lhs.needs_you_count == rhs.needs_you_count &&
+            lhs.blocked_count == rhs.blocked_count &&
+            lhs.done_count == rhs.done_count &&
+            lhs.active_count == rhs.active_count &&
+            lhs.avatar_ring == rhs.avatar_ring &&
+            lhs.label == rhs.label
+    }
+}
+
+extension CompanionLinkHost: Equatable {
+    static func == (lhs: CompanionLinkHost, rhs: CompanionLinkHost) -> Bool {
+        lhs.runtime_id == rhs.runtime_id && lhs.label == rhs.label
+    }
+}
+
+extension CompanionLink: Identifiable, Equatable {
+    var id: String { link_id.isEmpty ? workspace_id + "/" + local_thread_id : link_id }
+    var displayTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Untitled chat" : title }
+    var isNeedsYou: Bool { needs_you || status == "waiting_approval" }
+    var isActive: Bool { isNeedsYou || status == "blocked" || status == "running" || status == "sending" || status == "accepted" }
+    var displayStatusLabel: String { status_label.isEmpty ? crewStatusLabel(for: status) : status_label }
+    static func == (lhs: CompanionLink, rhs: CompanionLink) -> Bool {
+        lhs.host == rhs.host &&
+            lhs.turn_id == rhs.turn_id &&
+            lhs.link_id == rhs.link_id &&
+            lhs.workspace_id == rhs.workspace_id &&
+            lhs.parent_workspace_id == rhs.parent_workspace_id &&
+            lhs.local_thread_id == rhs.local_thread_id &&
+            lhs.title == rhs.title &&
+            lhs.provider == rhs.provider &&
+            lhs.status == rhs.status &&
+            lhs.status_label == rhs.status_label &&
+            lhs.needs_you == rhs.needs_you &&
+            lhs.summary == rhs.summary &&
+            lhs.started_at_ms == rhs.started_at_ms &&
+            lhs.updated_at_ms == rhs.updated_at_ms &&
+            lhs.hidden == rhs.hidden
+    }
+}
+
+/// Human-readable status label matching `client_core`'s `crewStatusLabel`.
+func crewStatusLabel(for status: String) -> String {
+    switch status {
+    case "running", "sending", "accepted": return "Working"
+    case "waiting_approval": return "Needs you"
+    case "blocked": return "Blocked"
+    case "completed": return "Done"
+    case "failed": return "Failed"
+    case "aborted", "canceled", "cancelled": return "Stopped"
+    case "interrupted": return "Interrupted"
+    case "idle", "": return "Idle"
+    default: return status
     }
 }
 
@@ -484,13 +544,19 @@ struct CrewLink: Decodable, Equatable, Identifiable {
     var title: String
     var provider: String
     var status: String
+    var status_label: String
+    var needs_you: Bool
     var summary: String
+    var started_at_ms: Int64
     var updated_at_ms: Int64
     var hidden: Bool
 
     var id: String { link_id.isEmpty ? workspace_id + "/" + local_thread_id : link_id }
-    var attention: CrewAttention { CrewAttention(status: status) }
+    var attention: CrewAttention { needs_you ? .approval : CrewAttention(status: status) }
     var displayTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Untitled chat" : title }
+    var isNeedsYou: Bool { needs_you || status == "waiting_approval" }
+    var isActive: Bool { isNeedsYou || status == "blocked" || status == "running" || status == "sending" || status == "accepted" }
+    var displayStatusLabel: String { status_label.isEmpty ? crewStatusLabel(for: status) : status_label }
     /// First line of the child's summary, if any.
     var detail: String? {
         let line = summary.split(whereSeparator: \.isNewline).first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
@@ -498,7 +564,8 @@ struct CrewLink: Decodable, Equatable, Identifiable {
     }
 
     init(link_id: String = "", workspace_id: String, parent_workspace_id: String = "", local_thread_id: String, title: String = "",
-         provider: String = "", status: String = "idle", summary: String = "", updated_at_ms: Int64 = 0, hidden: Bool = false) {
+         provider: String = "", status: String = "idle", status_label: String = "", needs_you: Bool = false, summary: String = "",
+         started_at_ms: Int64 = 0, updated_at_ms: Int64 = 0, hidden: Bool = false) {
         self.link_id = link_id
         self.workspace_id = workspace_id
         self.parent_workspace_id = parent_workspace_id
@@ -506,13 +573,54 @@ struct CrewLink: Decodable, Equatable, Identifiable {
         self.title = title
         self.provider = provider
         self.status = status
+        self.status_label = status_label
+        self.needs_you = needs_you
         self.summary = summary
+        self.started_at_ms = started_at_ms
         self.updated_at_ms = updated_at_ms
         self.hidden = hidden
     }
 
+    init(entry: CompanionCrewEntry, parentWorkspaceID: String = "") {
+        self.init(
+            link_id: entry.id,
+            workspace_id: entry.workspace_id,
+            parent_workspace_id: parentWorkspaceID,
+            local_thread_id: entry.thread_id,
+            title: entry.title,
+            provider: entry.provider,
+            status: entry.status,
+            status_label: entry.status_label,
+            needs_you: entry.needs_you,
+            summary: "",
+            started_at_ms: entry.started_at_ms,
+            updated_at_ms: entry.updated_at_ms,
+            hidden: false
+        )
+    }
+
+    init(link: CompanionLink) {
+        self.init(
+            link_id: link.link_id,
+            workspace_id: link.workspace_id,
+            parent_workspace_id: link.parent_workspace_id,
+            local_thread_id: link.local_thread_id,
+            title: link.title,
+            provider: link.provider,
+            status: link.status,
+            status_label: link.status_label,
+            needs_you: link.needs_you,
+            summary: link.summary,
+            started_at_ms: link.started_at_ms,
+            updated_at_ms: link.updated_at_ms,
+            hidden: link.hidden
+        )
+        self.host = link.host.map { CrewLinkHost(runtime_id: $0.runtime_id, label: $0.label) }
+        self.turn_id = link.turn_id
+    }
+
     private enum Keys: String, CodingKey {
-        case link_id, workspace_id, parent_workspace_id, local_thread_id, title, provider, status, summary, updated_at_ms, hidden, host, turn_id
+        case link_id, workspace_id, parent_workspace_id, local_thread_id, title, provider, status, status_label, needs_you, summary, started_at_ms, updated_at_ms, hidden, host, turn_id
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -525,7 +633,10 @@ struct CrewLink: Decodable, Equatable, Identifiable {
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
         provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? ""
         status = try c.decodeIfPresent(String.self, forKey: .status) ?? "idle"
+        status_label = try c.decodeIfPresent(String.self, forKey: .status_label) ?? ""
+        needs_you = try c.decodeIfPresent(Bool.self, forKey: .needs_you) ?? false
         summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        started_at_ms = try c.decodeIfPresent(Int64.self, forKey: .started_at_ms) ?? 0
         updated_at_ms = try c.decodeIfPresent(Int64.self, forKey: .updated_at_ms) ?? 0
         hidden = try c.decodeIfPresent(Bool.self, forKey: .hidden) ?? false
     }

@@ -1,5 +1,8 @@
 package dev.verdeai.app
 
+import dev.verdeai.core.CompanionAvatarRing
+import dev.verdeai.core.CompanionCrew
+import dev.verdeai.core.CompanionCrewIndexView
 import dev.verdeai.core.CompanionEntry
 import dev.verdeai.core.CompanionView
 import dev.verdeai.core.Workspace
@@ -424,6 +427,7 @@ internal data class CompanionSwitcherItem(
     val available: Boolean,
     val isCurrent: Boolean,
     val avatarState: CompanionState,
+    val avatarRing: CompanionAvatarRing = CompanionAvatarRing.`none`,
 ) {
     val identity: CompanionIdentity get() = CompanionIdentity(hostId, companionId)
     val subtitle: String
@@ -447,7 +451,16 @@ internal fun buildCompanionSwitcherItems(
     currentHostLabel: String?,
     fallbackCompanions: List<CompanionEntry> = emptyList(),
     currentAvailable: Boolean = true,
+    activeCrew: CompanionCrew? = null,
+    crewIndex: CompanionCrewIndexView? = null,
+    hostCrews: Map<String, CompanionCrew> = emptyMap(),
+    hostCrewIndices: Map<String, CompanionCrewIndexView> = emptyMap(),
 ): List<CompanionSwitcherItem> {
+    fun ringFor(hostId: String, entry: CompanionEntry): CompanionAvatarRing {
+        val crew = hostCrews[hostId] ?: activeCrew.takeIf { hostId.isEmpty() || hostId == currentHostId }
+        val index = hostCrewIndices[hostId] ?: crewIndex.takeIf { hostId.isEmpty() || hostId == currentHostId }
+        return companionAvatarRing(entry.id, entry.workspace_id, entry.thread_id, crew, index)
+    }
     val rosterEntries = roster?.entries.orEmpty()
     if (rosterEntries.isNotEmpty()) {
         val items = rosterEntries.map { item ->
@@ -468,6 +481,7 @@ internal fun buildCompanionSwitcherItems(
                 available = item.available,
                 isCurrent = current,
                 avatarState = state,
+                avatarRing = ringFor(item.hostId, item.entry),
             )
         }.toMutableList()
         if (items.none { it.isCurrent }) {
@@ -483,6 +497,7 @@ internal fun buildCompanionSwitcherItems(
                     available = currentAvailable,
                     isCurrent = true,
                     avatarState = if (currentAvailable) CompanionState.Idle else CompanionState.Blocked,
+                    avatarRing = ringFor(currentHostId, currentEntry),
                 ),
             )
         }
@@ -505,6 +520,7 @@ internal fun buildCompanionSwitcherItems(
             available = currentAvailable,
             isCurrent = entry.id == currentEntry.id,
             avatarState = if (currentAvailable) CompanionState.Idle else CompanionState.Blocked,
+            avatarRing = ringFor(currentHostId, entry),
         )
     }
 }

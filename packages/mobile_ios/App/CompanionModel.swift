@@ -50,11 +50,14 @@ final class CompanionModel {
         return unsupportedHost != id && (coreView?.supported ?? true) && rpc(id) != nil
     }
 
-    /// The core's `companion` view; the core keeps it current from the daemon's `companions` topic.
-    private var coreView: CompanionViewState? {
-        guard let id = browse.hostID else { return nil }
+    /// The core's `companion` view for `hostID` (defaults to the active host).
+    private func coreView(for hostID: String?) -> CompanionViewState? {
+        guard let id = hostID ?? browse.hostID else { return nil }
         return decodeCompanionView(browse.hosts.session(id)?.store.snapshots["companion"])
     }
+
+    /// The core's `companion` view; the core keeps it current from the daemon's `companions` topic.
+    private var coreView: CompanionViewState? { coreView(for: browse.hostID) }
 
     /// Live updates: whichever of the core view and the last read is newer.
     /// Never returns a snapshot captured for a previous host after switching hosts.
@@ -88,7 +91,88 @@ final class CompanionModel {
         return (workspace, active.thread_id)
     }
 
-    var crew: [CrewLink] { crewRows(crewLinks, home: conversation?.workspace ?? "") }
+    var crew: [CrewLink] {
+        let home = conversation?.workspace ?? ""
+        if let view = coreView, view.crew.loaded {
+            if let conversation {
+                if view.crew.thread_id == conversation.thread &&
+                    (view.crew.workspace_id.isEmpty || view.crew.workspace_id == conversation.workspace) {
+                    return crewRows(view.crew.links, home: home)
+                }
+            } else if !view.crew.links.isEmpty {
+                return crewRows(view.crew.links, home: view.crew.workspace_id)
+            }
+        }
+        return crewRows(crewLinks, home: home)
+    }
+
+    /// The active companion's crew summary directly from `client_core` (`companion.crew.summary`,
+    /// falling back to `companion_crew_index.summaries`), updated via the change journal with zero polling.
+    var activeCrewSummary: CompanionCrewSummary {
+        if let view = coreView, view.crew.loaded {
+            if let conversation {
+                if view.crew.thread_id == conversation.thread &&
+                    (view.crew.workspace_id.isEmpty || view.crew.workspace_id == conversation.workspace) {
+                    return view.crew.summary
+                }
+            } else {
+                return view.crew.summary
+            }
+        }
+        if let id = active?.id {
+            return crewSummary(for: id)
+        }
+        return CompanionCrewSummary()
+    }
+
+    /// Crew summary for any companion on `hostID` (defaults to the active host), reading from
+    /// `client_core`'s `companion` and `companion_crew_index` views with zero polling.
+    func crewSummary(for companionID: String, hostID: String? = nil) -> CompanionCrewSummary {
+        guard !companionID.isEmpty else { return CompanionCrewSummary() }
+        return resolveCompanionCrewSummary(
+            companionID: companionID,
+            companionView: coreView(for: hostID),
+            crewIndexView: crewIndexView(for: hostID)
+        )
+    }
+
+    /// Crew summary for a specific companion conversation, preferring the live `companion.crew.summary`
+    /// when it matches the conversation thread and falling back to `companion_crew_index.summaries`.
+    func crewSummary(for workspaceID: String, threadID: String, companionID: String? = nil, hostID: String? = nil) -> CompanionCrewSummary {
+        let resolvedHost = hostID ?? browse.hostID
+        if let view = coreView(for: resolvedHost), view.crew.loaded,
+           view.crew.thread_id == threadID,
+           view.crew.workspace_id.isEmpty || view.crew.workspace_id == workspaceID {
+            return view.crew.summary
+        }
+        if let companionID, !companionID.isEmpty {
+            return crewSummary(for: companionID, hostID: resolvedHost)
+        }
+        return CompanionCrewSummary()
+    }
+
+    /// Live crew links for a specific companion conversation from `client_core` (`companion.crew.links`
+    /// and `companion_crew_index.crew`) with zero polling.
+    func crewLinks(for workspaceID: String, threadID: String, companionID: String? = nil, hostID: String? = nil) -> [CrewLink] {
+        let resolvedHost = hostID ?? browse.hostID
+        if let view = coreView(for: resolvedHost), view.crew.loaded,
+           view.crew.thread_id == threadID,
+           view.crew.workspace_id.isEmpty || view.crew.workspace_id == workspaceID {
+            return crewRows(view.crew.links, home: workspaceID)
+        }
+        if let companionID, !companionID.isEmpty,
+           let index = crewIndexView(for: resolvedHost) {
+            let entries = index.crew.filter { $0.companion_id == companionID }
+            if !entries.isEmpty {
+                return crewRows(entries.map { CrewLink(entry: $0, parentWorkspaceID: workspaceID) }, home: workspaceID)
+            }
+        }
+        if resolvedHost == browse.hostID,
+           let conversation, conversation.workspace == workspaceID && conversation.thread == threadID {
+            return crewRows(crewLinks, home: workspaceID)
+        }
+        return []
+    }
 
     var needsYou: [NeedsYouItem] {
         let state = browse.state
@@ -448,7 +532,14 @@ final class CompanionModel {
         return (try? JSONDecoder().decode(CompanionPanelQuery<T>.self, from: data))?.data
     }
     /// `companion_crew_index`: every companion's crew, plus the last ask from this device.
-    var crewIndexView: CompanionCrewIndexView? { panel("companion_crew_index", CompanionCrewIndexView.self) }
+    var crewIndexView: CompanionCrewIndexView? { crewIndexView(for: browse.hostID) }
+
+    /// `companion_crew_index` for `hostID` (defaults to the active host).
+    func crewIndexView(for hostID: String?) -> CompanionCrewIndexView? {
+        guard let id = hostID ?? browse.hostID,
+              let data = browse.hosts.session(id)?.store.snapshots["companion_crew_index"] else { return nil }
+        return (try? JSONDecoder().decode(CompanionPanelQuery<CompanionCrewIndexView>.self, from: data))?.data
+    }
     /// `companion_activity` for the companion whose panels were last loaded.
     var activityView: CompanionActivityView? { panel("companion_activity", CompanionActivityView.self) }
     /// `companion_memory` for the companion whose panels were last loaded.
@@ -585,7 +676,9 @@ final class CompanionModel {
         if !indexed.isEmpty || row.id != active?.id { return indexed }
         return crew.map { link in
             CompanionCrewEntry(companion_id: row.id, workspace_id: link.workspace_id, thread_id: link.local_thread_id,
-                               title: link.displayTitle, status: link.status, updated_at_ms: link.updated_at_ms)
+                               title: link.displayTitle, provider: link.provider, status: link.status,
+                               status_label: link.status_label, needs_you: link.needs_you,
+                               started_at_ms: link.started_at_ms, updated_at_ms: link.updated_at_ms)
         }
     }
 
@@ -734,6 +827,30 @@ final class CompanionModel {
         guard let host = browse.hostID, let conversation else { return nil }
         return [host, conversation.workspace, conversation.thread].joined(separator: "/")
     }
+}
+
+/// Resolves one companion's crew summary from `client_core`'s `companion` and `companion_crew_index`
+/// snapshots. Prefers the auto-refreshed `companion.crew.summary` when it matches that companion's
+/// thread, falling back to `companion_crew_index.summaries` for every companion on the host.
+func resolveCompanionCrewSummary(
+    companionID: String,
+    companionView: CompanionViewState?,
+    crewIndexView: CompanionCrewIndexView?
+) -> CompanionCrewSummary {
+    guard !companionID.isEmpty else { return CompanionCrewSummary() }
+    if let view = companionView, view.crew.loaded {
+        let active = view.list.active
+        let row = view.list.companions.first(where: { $0.id == companionID })
+        let matchesActive = active?.id == companionID && (view.crew.thread_id.isEmpty || view.crew.thread_id == active?.thread_id)
+        let matchesThread = row.map { !$0.thread_id.isEmpty && view.crew.thread_id == $0.thread_id } ?? false
+        if matchesActive || matchesThread {
+            return view.crew.summary
+        }
+    }
+    if let match = crewIndexView?.summaries.first(where: { $0.companion_id == companionID }) {
+        return match.summary
+    }
+    return CompanionCrewSummary()
 }
 
 /// A chat the core is asked to keep tailing (`chat_watch`).

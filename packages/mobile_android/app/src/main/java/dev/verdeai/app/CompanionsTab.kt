@@ -34,6 +34,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
@@ -434,7 +435,10 @@ internal fun CompanionHeaderSwitcher(
     onSelect: (CompanionSwitcherItem) -> Unit,
     onAddNew: () -> Unit,
     modifier: Modifier = Modifier,
+    avatarRing: CompanionAvatarRing = CompanionAvatarRing.`none`,
 ) {
+    val context = LocalContext.current
+    val reduced = remember(context) { reducedMotion(context) }
     var switcherOpen by remember { mutableStateOf(false) }
     val switcherLabel = buildString {
         append(entry.displayName)
@@ -454,7 +458,14 @@ internal fun CompanionHeaderSwitcher(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            CompanionAvatar(entry.avatar, pose, size = 30.dp, description = companionAvatarLabel(entry.displayName, entry.avatarLook, pose))
+            Box(Modifier.size(38.dp), contentAlignment = Alignment.Center) {
+                when (avatarRing) {
+                    CompanionAvatarRing.`needs_you` -> NeedsYouRing(Modifier.testTag(COMPANION_HEADER_RING_NEEDS_YOU))
+                    CompanionAvatarRing.`working` -> RunningRing(reduced, Modifier.testTag(COMPANION_HEADER_RING_WORKING))
+                    CompanionAvatarRing.`none` -> Unit
+                }
+                CompanionAvatar(entry.avatar, pose, size = 30.dp, description = companionAvatarLabel(entry.displayName, entry.avatarLook, pose))
+            }
             Column(Modifier.weight(1f, fill = false)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
@@ -514,7 +525,14 @@ internal fun CompanionHeaderSwitcher(
                         }
                     },
                     leadingIcon = {
-                        CompanionAvatar(item.avatar, item.avatarState, size = 26.dp, badges = false, still = true)
+                        Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
+                            when (item.avatarRing) {
+                                CompanionAvatarRing.`needs_you` -> NeedsYouRing(Modifier.testTag("companion-switcher-ring-${item.hostId}-${item.companionId}-needs-you"))
+                                CompanionAvatarRing.`working` -> RunningRing(reduced, Modifier.testTag("companion-switcher-ring-${item.hostId}-${item.companionId}-working"))
+                                CompanionAvatarRing.`none` -> Unit
+                            }
+                            CompanionAvatar(item.avatar, item.avatarState, size = 26.dp, badges = false, still = true)
+                        }
                     },
                     trailingIcon = if (item.isCurrent) ({
                         Icon(Icons.Filled.Check, contentDescription = "Current companion", tint = VerdeColors.Accent, modifier = Modifier.size(18.dp))
@@ -596,10 +614,15 @@ internal fun CompanionScreen(
     val entry = if (!hostRevoked && !hostMissing) {
         (if (hostMatches) state.companions?.firstOrNull { it.id == id } else null) ?: fallbackEntry
     } else null
-    LaunchedEffect(hostId, id, entry != null, hostMatches) {
+    LaunchedEffect(hostId, id, entry?.workspace_id, entry?.thread_id, hostMatches) {
         if (!hostMatches || entry == null) return@LaunchedEffect
         if (state.active?.id != id) companion.switchTo(id)
-        if (index?.loaded != true) companion.refreshCrewIndex()
+        if (index?.loaded != true && index?.loading != true) companion.refreshCrewIndex()
+        val crewView = state.view?.crew
+        if (entry.thread_id.isNotEmpty() && (crewView == null || (!crewView.loaded && !crewView.loading) ||
+                crewView.workspace_id != entry.workspace_id || crewView.thread_id != entry.thread_id)) {
+            companion.refreshCrew(entry.workspace_id, entry.thread_id)
+        }
         if (cards?.companion_id != id || cards?.loaded != true) companion.refreshNeedsYou(id)
         // `chat_opened` times place the crew pills in the conversation.
         val act = companion.activity.value
@@ -677,7 +700,11 @@ internal fun CompanionScreen(
     var menu by remember { mutableStateOf(false) }
     var scoping by rememberSaveable { mutableStateOf(false) }
     var confirmDelete by rememberSaveable { mutableStateOf(false) }
-    val switcherItems = remember(roster, hostId, entry, hostLabel, state.companions, online) {
+    val matchedViewCrew = state.view?.crew.takeIf { hostMatches }
+    val matchedCrewIndex = index.takeIf { hostMatches }
+    val activeCrew = companionCrewFor(entry, matchedViewCrew, matchedCrewIndex)
+    val headerAvatarRing = companionAvatarRing(entry.id, entry.workspace_id, entry.thread_id, matchedViewCrew, matchedCrewIndex)
+    val switcherItems = remember(roster, hostId, entry, hostLabel, state.companions, online, matchedViewCrew, matchedCrewIndex) {
         buildCompanionSwitcherItems(
             roster = roster,
             currentHostId = hostId,
@@ -685,6 +712,8 @@ internal fun CompanionScreen(
             currentHostLabel = hostLabel,
             fallbackCompanions = state.companions.orEmpty(),
             currentAvailable = online,
+            activeCrew = matchedViewCrew,
+            crewIndex = matchedCrewIndex,
         )
     }
     val addEnabled = onNewCompanion != null && (canAddCompanion ?: (state.canEdit && (state.companions?.size ?: 0) < MAX_COMPANIONS))
@@ -716,6 +745,7 @@ internal fun CompanionScreen(
                 },
                 onAddNew = { onNewCompanion?.invoke() },
                 modifier = Modifier.weight(1f),
+                avatarRing = headerAvatarRing,
             )
             LocalCompanionHeader.current?.takeIf { it.favoriteHost != null }?.let { CompanionHeaderButton(it) }
             if (live != null) {
@@ -792,7 +822,9 @@ internal fun CompanionScreen(
                         CompanionConversation(transcript, entry, known, voice, onBrain = onEdit, onCitation = { onCitation(entry.workspace_id, it) },
                             onOpenThread = { childId -> onOpenChat(known.find { it.thread_id == childId }?.workspace_id ?: entry.workspace_id, childId) },
                             onMention = onMention, inline = inline,
-                            onSelection = { companion.persistBrain(entry, it) }, onRetry = onRetry, onHosts = onHosts)
+                            onSelection = { companion.persistBrain(entry, it) }, onRetry = onRetry, onHosts = onHosts,
+                            crew = activeCrew, onOpenCrewChat = onOpenChat,
+                            workspaceLabels = remember(workspaces) { workspaceLabels(workspaces) })
                     } else Column(Modifier.fillMaxSize().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically)) {
                         if (!online || state.view?.can_edit != true) {

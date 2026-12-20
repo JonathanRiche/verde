@@ -77,9 +77,9 @@ class CompanionR2Test {
         val view = CompanionView(loaded = true, can_edit = true, active_id = "a", crew = CompanionCrew(),
             companions = listOf(entry("a", "Juniper", lead = true), entry("b", "Otto", needs = 1), entry("c", "Kai"), entry("d", "Pip")))
         val index = CompanionCrewIndexView(loaded = true, crew = listOf(
-            CompanionCrewEntry("a", "w1", "t1", "Fix CI", "running", updated_at_ms = 5),
-            CompanionCrewEntry("a", "w2", "t2", "Relay test", "running", updated_at_ms = 4),
-            CompanionCrewEntry("d", "w3", "t3", "weekly notes summary", "completed", updated_at_ms = 3)))
+            CompanionCrewEntry("a", "w1", "t1", "Fix CI", status = "running", updated_at_ms = 5),
+            CompanionCrewEntry("a", "w2", "t2", "Relay test", status = "running", updated_at_ms = 4),
+            CompanionCrewEntry("d", "w3", "t3", "weekly notes summary", status = "completed", updated_at_ms = 3)))
         val cards = CompanionNeedsYouView(loaded = true, cards = listOf(CompanionNeedsYouCard("approval", "x", "b", title = "run benchmark")))
         val snapshot = companionSnapshot(CompanionUiState(view = view), BrowseState())
         val result = companionCards(CompanionUiState(view = view), snapshot, workspaces, online = true, index, cards).associateBy { it.entry.id }
@@ -98,7 +98,7 @@ class CompanionR2Test {
     @Test fun crewRowsPreferTheIndexAndFallBackToTheActiveCrew() {
         val links = listOf(CompanionLink(link_id = "l", workspace_id = "w1", local_thread_id = "c1", title = "Old", status = "running"))
         assertEquals(listOf("c1"), crewRows(null, "a", links).map { it.threadId })
-        val index = CompanionCrewIndexView(loaded = true, crew = listOf(CompanionCrewEntry("a", "w2", "t", "New", "blocked", attention = "needs_you")))
+        val index = CompanionCrewIndexView(loaded = true, crew = listOf(CompanionCrewEntry("a", "w2", "t", "New", status = "blocked", attention = "needs_you")))
         val rows = crewRows(index, "a", links)
         assertEquals(listOf("t"), rows.map { it.threadId })
         assertEquals(ChildStatus.WaitingApproval, rows.single().status)

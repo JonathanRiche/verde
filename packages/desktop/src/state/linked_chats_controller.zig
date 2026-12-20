@@ -95,6 +95,7 @@ pub const Entry = struct {
     /// Verbatim daemon status for statuses this build does not know.
     status_raw: []u8,
     summary: []u8,
+    started_at_ms: i64 = 0,
     updated_at_ms: i64,
     /// Workspace of the linked chat; empty when it shares the parent's
     /// workspace (older daemons). Machine Companions link across workspaces.
@@ -149,6 +150,7 @@ const WireLink = struct {
     status: []const u8 = "idle",
     summary: []const u8 = "",
     turn_id: ?[]const u8 = null,
+    started_at_ms: i64 = 0,
     updated_at_ms: i64 = 0,
     hidden: bool = false,
     host: ?WireLinkHost = null,
@@ -268,6 +270,15 @@ pub fn find(self: *Self, workspace_id: []const u8, parent_thread_id: []const u8)
             std.mem.eql(u8, parent.parent_thread_id, parent_thread_id)) return parent;
     }
     return null;
+}
+
+/// Schedules an immediate daemon refetch for an already-tracked parent without
+/// waiting on its normal poll interval (e.g. after a `companions` journal hit).
+pub fn requestRefetch(self: *Self, workspace_id: []const u8, parent_thread_id: []const u8, now_ms: i64) bool {
+    const parent = self.find(workspace_id, parent_thread_id) orelse return false;
+    parent.refetch_requested = true;
+    parent.last_wanted_ms = now_ms;
+    return true;
 }
 
 /// Called by the renderer for every visible parent pane. Registers the parent
@@ -476,6 +487,7 @@ fn dupeEntry(allocator: std.mem.Allocator, link: WireLink) !Entry {
         .status = Status.fromWire(link.status),
         .status_raw = status_raw,
         .summary = summary,
+        .started_at_ms = link.started_at_ms,
         .updated_at_ms = link.updated_at_ms,
     };
 }
@@ -498,7 +510,7 @@ fn entryLessThan(_: void, left: Entry, right: Entry) bool {
 fn entriesEqual(left: []const Entry, right: []const Entry) bool {
     if (left.len != right.len) return false;
     for (left, right) |a, b| {
-        if (a.is_parent != b.is_parent or a.status != b.status or a.updated_at_ms != b.updated_at_ms) return false;
+        if (a.is_parent != b.is_parent or a.status != b.status or a.started_at_ms != b.started_at_ms or a.updated_at_ms != b.updated_at_ms) return false;
         if (!std.mem.eql(u8, a.link_id, b.link_id)) return false;
         if (!std.mem.eql(u8, a.workspace_id, b.workspace_id)) return false;
         if (!std.mem.eql(u8, a.local_thread_id, b.local_thread_id)) return false;
@@ -614,7 +626,7 @@ test "linked chat list results decode, filter hidden rows, and sort by recent ac
     defer parent.deinit(allocator);
     const json =
         \\{"links":[
-        \\ {"link_id":"a","local_thread_id":"chat-a","title":"Done one","provider":"codex","status":"completed","summary":"ok\nmore","updated_at_ms":10,"hidden":false,"extra":1},
+        \\ {"link_id":"a","local_thread_id":"chat-a","title":"Done one","provider":"codex","status":"completed","summary":"ok\nmore","started_at_ms":2,"updated_at_ms":10,"hidden":false,"extra":1},
         \\ {"link_id":"b","local_thread_id":"chat-b","title":"Blocked","provider":"claude","status":"waiting_approval","summary":"needs approval","updated_at_ms":5},
         \\ {"link_id":"c","local_thread_id":"chat-c","title":"Gone","provider":"claude","status":"completed","updated_at_ms":9,"hidden":true},
         \\ {"link_id":"d","local_thread_id":"chat-d","status":"future_state","updated_at_ms":1}
@@ -623,12 +635,23 @@ test "linked chat list results decode, filter hidden rows, and sort by recent ac
     try std.testing.expect(applyListResult(allocator, &parent, json));
     try std.testing.expectEqual(@as(usize, 3), parent.entries.items.len);
     try std.testing.expectEqualStrings("a", parent.entries.items[0].link_id);
+    try std.testing.expectEqual(@as(i64, 2), parent.entries.items[0].started_at_ms);
     try std.testing.expectEqualStrings("ok", parent.entries.items[0].summary);
     try std.testing.expectEqualStrings("b", parent.entries.items[1].link_id);
+    try std.testing.expectEqual(@as(i64, 0), parent.entries.items[1].started_at_ms);
     try std.testing.expectEqualStrings("Untitled chat", parent.entries.items[2].title);
     try std.testing.expectEqualStrings("future_state", parent.entries.items[2].statusLabel());
     try std.testing.expect(parent.hasActive());
     try std.testing.expect(parent.hasFinished());
     // Identical payloads do not report a change.
     try std.testing.expect(!applyListResult(allocator, &parent, json));
+
+    var controller = init();
+    defer controller.deinit(allocator);
+    _ = controller.markWanted(allocator, "ws", "chat-parent", 100);
+    try std.testing.expect(controller.requestRefetch("ws", "chat-parent", 250));
+    const tracked = controller.find("ws", "chat-parent").?;
+    try std.testing.expect(tracked.refetch_requested);
+    try std.testing.expectEqual(@as(i64, 250), tracked.last_wanted_ms);
+    try std.testing.expect(!controller.requestRefetch("ws", "missing", 250));
 }

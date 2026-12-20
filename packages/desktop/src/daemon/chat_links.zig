@@ -304,7 +304,8 @@ pub fn activeChildCount(conn: zqlite.Conn, workspace: []const u8, parent: []cons
 pub fn writeLinks(conn: zqlite.Conn, s: *std.json.Stringify, workspace: []const u8, parent: []const u8, include_hidden: bool) !void {
     var rows = try conn.rows(
         \\select l.link_id,l.local_thread_id,coalesce(t.title,l.local_thread_id),coalesce(t.provider,0),
-        \\ coalesce(k.status,'idle'),coalesce(k.summary,''),k.task_id,coalesce(k.updated_at_ms,0),l.hidden,l.workspace_id
+        \\ coalesce(k.status,'idle'),coalesce(k.summary,''),k.task_id,coalesce(k.updated_at_ms,0),l.hidden,l.workspace_id,
+        \\ coalesce(k.created_at_ms,0)
         \\from chat_links l join workspaces w on w.workspace_id=l.workspace_id
         \\left join threads t on t.workspace_id=w.id and t.local_thread_id=l.local_thread_id
         \\left join chat_tasks k on k.task_id=(select task_id from chat_tasks where workspace_id=l.workspace_id and local_thread_id=l.local_thread_id order by created_at_ms desc,rowid desc limit 1)
@@ -318,7 +319,7 @@ pub fn writeLinks(conn: zqlite.Conn, s: *std.json.Stringify, workspace: []const 
     const providers = [_][]const u8{ "opencode", "codex", "cursor", "claude", "pi", "fx", "grok", "muse", "custom_acp", "antigravity" };
     while (rows.next()) |row| {
         const provider: usize = @intCast(@max(0, row.int(3)));
-        try s.write(.{ .link_id = row.text(0), .workspace_id = row.text(9), .parent_workspace_id = workspace, .parent_thread_id = parent, .local_thread_id = row.text(1), .title = row.text(2), .provider = if (provider < providers.len) providers[provider] else "unknown", .status = row.text(4), .summary = row.text(5), .turn_id = row.nullableText(6), .updated_at_ms = row.int(7), .hidden = row.int(8) != 0 });
+        try s.write(.{ .link_id = row.text(0), .workspace_id = row.text(9), .parent_workspace_id = workspace, .parent_thread_id = parent, .local_thread_id = row.text(1), .title = row.text(2), .provider = if (provider < providers.len) providers[provider] else "unknown", .status = row.text(4), .summary = row.text(5), .turn_id = row.nullableText(6), .started_at_ms = row.int(10), .updated_at_ms = row.int(7), .hidden = row.int(8) != 0 });
     }
     if (rows.err) |err| return err;
     if (hasRemoteLinksTable(conn)) {
@@ -751,4 +752,40 @@ test "a worker that ends blocked does not keep its orchestrator's task open" {
     defer done.deinit();
     try std.testing.expectEqualStrings("completed", done.text(0));
     try std.testing.expectEqualStrings("Four done, one needs a login.", done.text(1));
+}
+
+test "writeLinks includes started_at_ms from the latest task row" {
+    const allocator = std.testing.allocator;
+    var conn = try zqlite.open(":memory:", zqlite.OpenFlags.Create | zqlite.OpenFlags.EXResCode);
+    defer conn.close();
+    try conn.execNoArgs(@import("../db/chat_links_schema.zig").SCHEMA_SQL);
+    try initialize(conn);
+    try conn.execNoArgs(
+        \\create table workspaces(id integer,workspace_id text);
+        \\create table threads(id integer,workspace_id integer,local_thread_id text,title text,provider integer);
+        \\insert into workspaces values(1,'w'),(2,'home');
+        \\insert into threads values(1,2,'parent','Companion',3),(2,1,'child-a','Task A',3),(3,1,'child-b','Task B',1);
+        \\insert into chat_links(link_id,workspace_id,parent_thread_id,local_thread_id,parent_workspace_id)
+        \\values('la','w','parent','child-a','home'),('lb','w','parent','child-b','home');
+    );
+    try createTask(conn, "old-task", "w", "child-a", "mcp", 1000);
+    try updateTask(conn, "old-task", "completed", "first", null, null, 1500);
+    try createTask(conn, "latest-task", "w", "child-a", "mcp", 2500);
+    try updateTask(conn, "latest-task", "running", "working", null, null, 3000);
+
+    var writer: std.Io.Writer.Allocating = .init(allocator);
+    defer writer.deinit();
+    var s: std.json.Stringify = .{ .writer = &writer.writer };
+    try writeLinks(conn, &s, "home", "parent", false);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, writer.written(), .{});
+    defer parsed.deinit();
+    const links = parsed.value.object.get("links").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), links.len);
+    // Ordered by updated_at_ms desc: child-a (3000) then child-b (0).
+    try std.testing.expectEqualStrings("child-a", links[0].object.get("local_thread_id").?.string);
+    try std.testing.expectEqual(@as(i64, 2500), links[0].object.get("started_at_ms").?.integer);
+    try std.testing.expectEqual(@as(i64, 3000), links[0].object.get("updated_at_ms").?.integer);
+    try std.testing.expectEqualStrings("child-b", links[1].object.get("local_thread_id").?.string);
+    try std.testing.expectEqual(@as(i64, 0), links[1].object.get("started_at_ms").?.integer);
 }

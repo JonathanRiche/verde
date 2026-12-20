@@ -15071,6 +15071,68 @@ extension CompanionCreated {
     }
 }
 
+enum CompanionAvatarRing: String, Codable {
+    case `none`
+    case `working`
+    case `needs_you`
+}
+
+struct CompanionCrewSummary: Codable {
+    var `working_count`: UInt32 = 0
+    var `needs_you_count`: UInt32 = 0
+    var `blocked_count`: UInt32 = 0
+    var `done_count`: UInt32 = 0
+    var `active_count`: UInt32 = 0
+    var `avatar_ring`: CompanionAvatarRing = .`none`
+    var `label`: String = ""
+}
+
+extension CompanionCrewSummary {
+    private enum CodingKeys: String, CodingKey {
+        case `working_count`
+        case `needs_you_count`
+        case `blocked_count`
+        case `done_count`
+        case `active_count`
+        case `avatar_ring`
+        case `label`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`working_count`) { self.`working_count` = 0 } else {
+        self.`working_count` = try c.decode(UInt32.self, forKey: .`working_count`)
+        }
+        if !c.contains(.`needs_you_count`) { self.`needs_you_count` = 0 } else {
+        self.`needs_you_count` = try c.decode(UInt32.self, forKey: .`needs_you_count`)
+        }
+        if !c.contains(.`blocked_count`) { self.`blocked_count` = 0 } else {
+        self.`blocked_count` = try c.decode(UInt32.self, forKey: .`blocked_count`)
+        }
+        if !c.contains(.`done_count`) { self.`done_count` = 0 } else {
+        self.`done_count` = try c.decode(UInt32.self, forKey: .`done_count`)
+        }
+        if !c.contains(.`active_count`) { self.`active_count` = 0 } else {
+        self.`active_count` = try c.decode(UInt32.self, forKey: .`active_count`)
+        }
+        if !c.contains(.`avatar_ring`) { self.`avatar_ring` = .`none` } else {
+        self.`avatar_ring` = try c.decode(CompanionAvatarRing.self, forKey: .`avatar_ring`)
+        }
+        if !c.contains(.`label`) { self.`label` = "" } else {
+        self.`label` = try c.decode(String.self, forKey: .`label`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`working_count`, forKey: .`working_count`)
+        try c.encode(self.`needs_you_count`, forKey: .`needs_you_count`)
+        try c.encode(self.`blocked_count`, forKey: .`blocked_count`)
+        try c.encode(self.`done_count`, forKey: .`done_count`)
+        try c.encode(self.`active_count`, forKey: .`active_count`)
+        try c.encode(self.`avatar_ring`, forKey: .`avatar_ring`)
+        try c.encode(self.`label`, forKey: .`label`)
+    }
+}
+
 struct CompanionLinkHost: Codable {
     var `runtime_id`: String = ""
     var `label`: String = ""
@@ -15107,7 +15169,10 @@ struct CompanionLink: Codable {
     var `title`: String = ""
     var `provider`: String = ""
     var `status`: String = "idle"
+    var `status_label`: String = ""
+    var `needs_you`: Bool = false
     var `summary`: String = ""
+    var `started_at_ms`: Int64 = 0
     var `updated_at_ms`: Int64 = 0
     var `hidden`: Bool = false
 }
@@ -15123,7 +15188,10 @@ extension CompanionLink {
         case `title`
         case `provider`
         case `status`
+        case `status_label`
+        case `needs_you`
         case `summary`
+        case `started_at_ms`
         case `updated_at_ms`
         case `hidden`
     }
@@ -15156,8 +15224,17 @@ extension CompanionLink {
         if !c.contains(.`status`) { self.`status` = "idle" } else {
         self.`status` = try c.decode(String.self, forKey: .`status`)
         }
+        if !c.contains(.`status_label`) { self.`status_label` = "" } else {
+        self.`status_label` = try c.decode(String.self, forKey: .`status_label`)
+        }
+        if !c.contains(.`needs_you`) { self.`needs_you` = false } else {
+        self.`needs_you` = try c.decode(Bool.self, forKey: .`needs_you`)
+        }
         if !c.contains(.`summary`) { self.`summary` = "" } else {
         self.`summary` = try c.decode(String.self, forKey: .`summary`)
+        }
+        if !c.contains(.`started_at_ms`) { self.`started_at_ms` = 0 } else {
+        self.`started_at_ms` = try c.decode(Int64.self, forKey: .`started_at_ms`)
         }
         if !c.contains(.`updated_at_ms`) { self.`updated_at_ms` = 0 } else {
         self.`updated_at_ms` = try c.decode(Int64.self, forKey: .`updated_at_ms`)
@@ -15177,7 +15254,10 @@ extension CompanionLink {
         try c.encode(self.`title`, forKey: .`title`)
         try c.encode(self.`provider`, forKey: .`provider`)
         try c.encode(self.`status`, forKey: .`status`)
+        try c.encode(self.`status_label`, forKey: .`status_label`)
+        try c.encode(self.`needs_you`, forKey: .`needs_you`)
         try c.encode(self.`summary`, forKey: .`summary`)
+        try c.encode(self.`started_at_ms`, forKey: .`started_at_ms`)
         try c.encode(self.`updated_at_ms`, forKey: .`updated_at_ms`)
         try c.encode(self.`hidden`, forKey: .`hidden`)
     }
@@ -15187,6 +15267,7 @@ struct CompanionCrew: Codable {
     var `workspace_id`: String = ""
     var `thread_id`: String = ""
     var `links`: [CompanionLink] = []
+    var `summary`: CompanionCrewSummary = CompanionCrewSummary(`working_count`: 0, `needs_you_count`: 0, `blocked_count`: 0, `done_count`: 0, `active_count`: 0, `avatar_ring`: .`none`, `label`: "")
     var `loaded`: Bool = false
     var `loading`: Bool = false
     var `error`: LocalError? = nil
@@ -15197,6 +15278,7 @@ extension CompanionCrew {
         case `workspace_id`
         case `thread_id`
         case `links`
+        case `summary`
         case `loaded`
         case `loading`
         case `error`
@@ -15211,6 +15293,9 @@ extension CompanionCrew {
         }
         if !c.contains(.`links`) { self.`links` = [] } else {
         self.`links` = try c.decode([CompanionLink].self, forKey: .`links`)
+        }
+        if !c.contains(.`summary`) { self.`summary` = CompanionCrewSummary(`working_count`: 0, `needs_you_count`: 0, `blocked_count`: 0, `done_count`: 0, `active_count`: 0, `avatar_ring`: .`none`, `label`: "") } else {
+        self.`summary` = try c.decode(CompanionCrewSummary.self, forKey: .`summary`)
         }
         if !c.contains(.`loaded`) { self.`loaded` = false } else {
         self.`loaded` = try c.decode(Bool.self, forKey: .`loaded`)
@@ -15227,6 +15312,7 @@ extension CompanionCrew {
         try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
         try c.encode(self.`thread_id`, forKey: .`thread_id`)
         try c.encode(self.`links`, forKey: .`links`)
+        try c.encode(self.`summary`, forKey: .`summary`)
         try c.encode(self.`loaded`, forKey: .`loaded`)
         try c.encode(self.`loading`, forKey: .`loading`)
         try c.encode(self.`error`, forKey: .`error`)
@@ -16048,8 +16134,12 @@ struct CompanionCrewEntry: Codable {
     var `workspace_id`: String
     var `thread_id`: String
     var `title`: String = ""
+    var `provider`: String = ""
     var `status`: String = ""
+    var `status_label`: String = ""
     var `attention`: String = ""
+    var `needs_you`: Bool = false
+    var `started_at_ms`: Int64 = 0
     var `updated_at_ms`: Int64 = 0
 }
 
@@ -16059,8 +16149,12 @@ extension CompanionCrewEntry {
         case `workspace_id`
         case `thread_id`
         case `title`
+        case `provider`
         case `status`
+        case `status_label`
         case `attention`
+        case `needs_you`
+        case `started_at_ms`
         case `updated_at_ms`
     }
     init(from decoder: Decoder) throws {
@@ -16071,11 +16165,23 @@ extension CompanionCrewEntry {
         if !c.contains(.`title`) { self.`title` = "" } else {
         self.`title` = try c.decode(String.self, forKey: .`title`)
         }
+        if !c.contains(.`provider`) { self.`provider` = "" } else {
+        self.`provider` = try c.decode(String.self, forKey: .`provider`)
+        }
         if !c.contains(.`status`) { self.`status` = "" } else {
         self.`status` = try c.decode(String.self, forKey: .`status`)
         }
+        if !c.contains(.`status_label`) { self.`status_label` = "" } else {
+        self.`status_label` = try c.decode(String.self, forKey: .`status_label`)
+        }
         if !c.contains(.`attention`) { self.`attention` = "" } else {
         self.`attention` = try c.decode(String.self, forKey: .`attention`)
+        }
+        if !c.contains(.`needs_you`) { self.`needs_you` = false } else {
+        self.`needs_you` = try c.decode(Bool.self, forKey: .`needs_you`)
+        }
+        if !c.contains(.`started_at_ms`) { self.`started_at_ms` = 0 } else {
+        self.`started_at_ms` = try c.decode(Int64.self, forKey: .`started_at_ms`)
         }
         if !c.contains(.`updated_at_ms`) { self.`updated_at_ms` = 0 } else {
         self.`updated_at_ms` = try c.decode(Int64.self, forKey: .`updated_at_ms`)
@@ -16087,9 +16193,37 @@ extension CompanionCrewEntry {
         try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
         try c.encode(self.`thread_id`, forKey: .`thread_id`)
         try c.encode(self.`title`, forKey: .`title`)
+        try c.encode(self.`provider`, forKey: .`provider`)
         try c.encode(self.`status`, forKey: .`status`)
+        try c.encode(self.`status_label`, forKey: .`status_label`)
         try c.encode(self.`attention`, forKey: .`attention`)
+        try c.encode(self.`needs_you`, forKey: .`needs_you`)
+        try c.encode(self.`started_at_ms`, forKey: .`started_at_ms`)
         try c.encode(self.`updated_at_ms`, forKey: .`updated_at_ms`)
+    }
+}
+
+struct CompanionCrewSummaryEntry: Codable {
+    var `companion_id`: String
+    var `summary`: CompanionCrewSummary = CompanionCrewSummary(`working_count`: 0, `needs_you_count`: 0, `blocked_count`: 0, `done_count`: 0, `active_count`: 0, `avatar_ring`: .`none`, `label`: "")
+}
+
+extension CompanionCrewSummaryEntry {
+    private enum CodingKeys: String, CodingKey {
+        case `companion_id`
+        case `summary`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`companion_id` = try c.decode(String.self, forKey: .`companion_id`)
+        if !c.contains(.`summary`) { self.`summary` = CompanionCrewSummary(`working_count`: 0, `needs_you_count`: 0, `blocked_count`: 0, `done_count`: 0, `active_count`: 0, `avatar_ring`: .`none`, `label`: "") } else {
+        self.`summary` = try c.decode(CompanionCrewSummary.self, forKey: .`summary`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`companion_id`, forKey: .`companion_id`)
+        try c.encode(self.`summary`, forKey: .`summary`)
     }
 }
 
@@ -16143,6 +16277,7 @@ struct CompanionCrewIndexView: Codable {
     var `loaded`: Bool = false
     var `loading`: Bool = false
     var `crew`: [CompanionCrewEntry] = []
+    var `summaries`: [CompanionCrewSummaryEntry] = []
     var `last_asked`: CompanionAsked? = nil
     var `error`: LocalError? = nil
 }
@@ -16152,6 +16287,7 @@ extension CompanionCrewIndexView {
         case `loaded`
         case `loading`
         case `crew`
+        case `summaries`
         case `last_asked`
         case `error`
     }
@@ -16166,6 +16302,9 @@ extension CompanionCrewIndexView {
         if !c.contains(.`crew`) { self.`crew` = [] } else {
         self.`crew` = try c.decode([CompanionCrewEntry].self, forKey: .`crew`)
         }
+        if !c.contains(.`summaries`) { self.`summaries` = [] } else {
+        self.`summaries` = try c.decode([CompanionCrewSummaryEntry].self, forKey: .`summaries`)
+        }
         if !c.contains(.`last_asked`) { self.`last_asked` = nil } else {
         self.`last_asked` = try c.decodeIfPresent(CompanionAsked.self, forKey: .`last_asked`)
         }
@@ -16178,6 +16317,7 @@ extension CompanionCrewIndexView {
         try c.encode(self.`loaded`, forKey: .`loaded`)
         try c.encode(self.`loading`, forKey: .`loading`)
         try c.encode(self.`crew`, forKey: .`crew`)
+        try c.encode(self.`summaries`, forKey: .`summaries`)
         try c.encode(self.`last_asked`, forKey: .`last_asked`)
         try c.encode(self.`error`, forKey: .`error`)
     }

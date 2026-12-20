@@ -3663,6 +3663,24 @@ data class CompanionCreated(
 )
 
 @Serializable
+enum class CompanionAvatarRing {
+    `none`,
+    `working`,
+    `needs_you`,
+}
+
+@Serializable
+data class CompanionCrewSummary(
+    val `working_count`: Long = 0,
+    val `needs_you_count`: Long = 0,
+    val `blocked_count`: Long = 0,
+    val `done_count`: Long = 0,
+    val `active_count`: Long = 0,
+    val `avatar_ring`: CompanionAvatarRing = CompanionAvatarRing.`none`,
+    val `label`: String = "",
+)
+
+@Serializable
 data class CompanionLinkHost(
     val `runtime_id`: String = "",
     val `label`: String = "",
@@ -3679,7 +3697,10 @@ data class CompanionLink(
     val `title`: String = "",
     val `provider`: String = "",
     val `status`: String = "idle",
+    val `status_label`: String = "",
+    val `needs_you`: Boolean = false,
     val `summary`: String = "",
+    val `started_at_ms`: Long = 0,
     val `updated_at_ms`: Long = 0,
     val `hidden`: Boolean = false,
 )
@@ -3689,6 +3710,7 @@ data class CompanionCrew(
     val `workspace_id`: String = "",
     val `thread_id`: String = "",
     val `links`: List<CompanionLink> = emptyList(),
+    val `summary`: CompanionCrewSummary = CompanionCrewSummary(`working_count` = 0, `needs_you_count` = 0, `blocked_count` = 0, `done_count` = 0, `active_count` = 0, `avatar_ring` = CompanionAvatarRing.`none`, `label` = ""),
     val `loaded`: Boolean = false,
     val `loading`: Boolean = false,
     val `error`: LocalError? = null,
@@ -3875,9 +3897,19 @@ data class CompanionCrewEntry(
     val `workspace_id`: String,
     val `thread_id`: String,
     val `title`: String = "",
+    val `provider`: String = "",
     val `status`: String = "",
+    val `status_label`: String = "",
     val `attention`: String = "",
+    val `needs_you`: Boolean = false,
+    val `started_at_ms`: Long = 0,
     val `updated_at_ms`: Long = 0,
+)
+
+@Serializable
+data class CompanionCrewSummaryEntry(
+    val `companion_id`: String,
+    val `summary`: CompanionCrewSummary = CompanionCrewSummary(`working_count` = 0, `needs_you_count` = 0, `blocked_count` = 0, `done_count` = 0, `active_count` = 0, `avatar_ring` = CompanionAvatarRing.`none`, `label` = ""),
 )
 
 @Serializable
@@ -3895,6 +3927,7 @@ data class CompanionCrewIndexView(
     val `loaded`: Boolean = false,
     val `loading`: Boolean = false,
     val `crew`: List<CompanionCrewEntry> = emptyList(),
+    val `summaries`: List<CompanionCrewSummaryEntry> = emptyList(),
     val `last_asked`: CompanionAsked? = null,
     val `error`: LocalError? = null,
 )

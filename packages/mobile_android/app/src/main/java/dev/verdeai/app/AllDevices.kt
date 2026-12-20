@@ -29,6 +29,7 @@ internal data class DeviceProjection(
     val companions: CompanionView? = null,
     val questions: List<ChatQuestionCard> = emptyList(),
     val inbox: QuestionInbox? = null,
+    val crewIndex: CompanionCrewIndexView? = null,
 ) {
     val view get() = row?.view
     val hasData get() = workspaces != null && (synced || cachedAtMs != null || workspaces.items.isNotEmpty())
@@ -94,7 +95,7 @@ internal class AllDevicesModel(
                         val known = current.devices.find { it.hostId == row.saved.id }
                         // A sign-out, removal, or revocation retires that device's rows and companions at once.
                         if (known == null || row.view?.auth_state in HostsModel.WIPED) DeviceProjection(row.saved.id, row.saved.label, row)
-                        else if (row.view?.auth_state == "repair_required" || row.view?.trust_proposal != null) known.copy(label = row.saved.label, row = row, companions = null, questions = emptyList())
+                        else if (row.view?.auth_state == "repair_required" || row.view?.trust_proposal != null) known.copy(label = row.saved.label, row = row, companions = null, crewIndex = null, questions = emptyList())
                         else known.copy(label = row.saved.label, row = row)
                     })
                 }
@@ -150,24 +151,41 @@ internal class AllDevicesModel(
                 if (elem != null) applyCompanion(id, elem)
             }
         }
+        // Observe this host's companion_crew_index so sidebar/switcher avatar rings stay live via change journal.
+        launch {
+            try {
+                applyCrewIndex(id, core.query("companion_crew_index"))
+            } catch (e: CancellationException) { throw e } catch (_: Exception) { }
+            core.views.map { it["companion_crew_index"] }.distinctUntilChanged().collect { elem ->
+                if (elem != null) applyCrewIndex(id, elem)
+            }
+        }
         launch {
             var wasReady = false
             core.hosts.map { it?.data?.items?.firstOrNull() }.collect { view ->
                 val revoked = view != null && (view.auth_state in REVOKED_COMPANION_AUTH || view.trust_proposal != null)
                 if (revoked) {
                     wasReady = false
-                    update(id) { it.copy(companions = null, questions = emptyList()) }
+                    update(id) { it.copy(companions = null, crewIndex = null, questions = emptyList()) }
                     CompanionThreads.update(id, emptyList())
                     return@collect
                 }
                 val isReady = view != null && view.phase == "ready" && view.auth_state == "paired"
-                val cur = state.value.devices.find { it.hostId == id }?.companions
+                val proj = state.value.devices.find { it.hostId == id }
+                val cur = proj?.companions
                 if (isReady && (!wasReady || cur == null || (!cur.loaded && !cur.loading && cur.supported))) {
                     wasReady = true
                     if (cur?.loading != true && cur?.supported != false) {
                         try {
                             val intentId = UUID.randomUUID().toString()
                             core.send { n, w -> EventCompanionRefresh(now_ms = n, wall_time_ms = w, intent_id = intentId) }
+                        } catch (e: CancellationException) { throw e } catch (_: Exception) { }
+                    }
+                    val curIndex = proj?.crewIndex
+                    if (cur?.supported != false && curIndex?.loaded != true && curIndex?.loading != true) {
+                        try {
+                            val intentId = UUID.randomUUID().toString()
+                            core.send { n, w -> EventCompanionCrewIndexRefresh(now_ms = n, wall_time_ms = w, intent_id = intentId) }
                         } catch (e: CancellationException) { throw e } catch (_: Exception) { }
                     }
                 } else if (!isReady) {
@@ -198,17 +216,27 @@ internal class AllDevicesModel(
         if (view.loaded) CompanionThreads.update(id, view.companions)
     }
 
+    private fun applyCrewIndex(id: String, elem: kotlinx.serialization.json.JsonElement) {
+        val view = try { CoreJson.decodeFromJsonElement<CompanionCrewIndexQuery>(elem).data } catch (_: Exception) { null } ?: return
+        val currentDevice = state.value.devices.find { it.hostId == id }
+        if (currentDevice != null && isCompanionHostRevoked(currentDevice)) {
+            update(id) { it.copy(crewIndex = null) }
+            return
+        }
+        update(id) { it.copy(crewIndex = view) }
+    }
+
     private fun apply(id: String, snap: CoreHost.SharedSnapshot) {
         val view = snap.hosts?.data?.items?.firstOrNull()
         val workspaces = snap.workspaces?.data
         val attention = snap.attention?.data
         if (view?.auth_state in HostsModel.WIPED) {
-            update(id) { it.copy(workspaces = null, attention = null, companions = null, questions = emptyList(), cachedAtMs = null, synced = false) }
+            update(id) { it.copy(workspaces = null, attention = null, companions = null, crewIndex = null, questions = emptyList(), cachedAtMs = null, synced = false) }
             CompanionThreads.update(id, emptyList())
             return
         }
         if (view?.auth_state == "repair_required" || view?.trust_proposal != null) {
-            update(id) { it.copy(companions = null, questions = emptyList()) }
+            update(id) { it.copy(companions = null, crewIndex = null, questions = emptyList()) }
             CompanionThreads.update(id, emptyList())
         }
         update(id) { p ->

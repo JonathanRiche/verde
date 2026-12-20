@@ -1041,6 +1041,7 @@ internal class CompanionModel(
     fun refreshMemory(id: String) { val s = session ?: return; scope.launch { s.refreshMemory(id) } }
     fun refreshNeedsYou(id: String?) { val s = session ?: return; scope.launch { s.refreshNeedsYou(id) } }
     fun refreshCrewIndex() { val s = session ?: return; scope.launch { s.refreshCrewIndex() } }
+    fun refreshCrew(workspaceId: String, threadId: String) { val s = session ?: return; scope.launch { s.refreshCrew(workspaceId, threadId) } }
     fun makeLead(id: String) = save({ it.update(id, CompanionPatch(lead = true)) })
     fun writeMemory(id: String, file: String, body: String, onSaved: () -> Unit = {}) = save({ it.writeMemory(id, file, body) }) { onSaved() }
     fun undoMemory(id: String, memoryId: String, onSaved: () -> Unit = {}) = save({ it.undoMemory(id, memoryId) }) { onSaved() }

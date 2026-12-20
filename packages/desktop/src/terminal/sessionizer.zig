@@ -8762,6 +8762,7 @@ pub const Daemon = struct {
                     const parent_task: ?[]const u8 = if (reported.delegated) task else try chat_links.heldTask(svc.store.conn, attention_arena.allocator(), reported.payload.workspace_id, reported.payload.thread_id);
                     if (parent_task) |delegated_task| {
                         try chat_links.updateTask(svc.store.conn, delegated_task, "blocked", reason, null, null, nowMs());
+                        publishCrewChange(self, svc, reported.payload.workspace_id, reported.payload.thread_id);
                         break :blk true;
                     }
                     // A late child notice can arrive after the orchestrator's
@@ -8773,6 +8774,7 @@ pub const Daemon = struct {
                         try chat_links.inheritOrigin(svc.store.conn, task, payload.workspace_id, payload.thread_id);
                         const result = try std.json.Stringify.valueAlloc(attention_arena.allocator(), .{ .content = .{.{ .type = "text", .text = reason }}, .isError = true }, .{});
                         try chat_links.updateTask(svc.store.conn, task, "blocked", reason, null, result, nowMs());
+                        publishCrewChange(self, svc, payload.workspace_id, payload.thread_id);
                         break :blk true;
                     }
                     if (std.mem.startsWith(u8, task, "child-event:") or std.mem.startsWith(u8, task, "remote-child-event:"))
@@ -8819,7 +8821,9 @@ pub const Daemon = struct {
                     // A wrap-up turn reports on the task its parent still waits on.
                     const parent_task: ?[]const u8 = if (owner.delegated) task else try chat_links.heldTask(svc.store.conn, marena, owner.workspace_id, owner.thread_id);
                     const delegated_task = parent_task orelse break :blk false;
-                    break :blk try chat_links.postMilestone(svc.store.conn, delegated_task, summary, nowMs());
+                    const did_post = try chat_links.postMilestone(svc.store.conn, delegated_task, summary, nowMs());
+                    publishCrewChange(self, svc, owner.workspace_id, owner.thread_id);
+                    break :blk did_post;
                 };
                 self.signalTurnEventWaiters();
                 if (posted) dispatchParentDeliveries(self);
@@ -8847,6 +8851,11 @@ pub const Daemon = struct {
                 const arena = arena_state.allocator();
                 const identity = try std.fmt.allocPrint(arena, "resume:{s}", .{resume_id});
                 const outcome = try deliverThreadPrompt(self, arena, svc, workspace, thread, identity, prompt, null);
+                if (outcome != .deferred) {
+                    lockStoreService(svc);
+                    defer svc.mutex.unlock();
+                    publishCrewChange(self, svc, workspace, thread);
+                }
                 try s.write(.{
                     .delivered = outcome != .deferred,
                     .outcome = @tagName(outcome),
@@ -8908,6 +8917,7 @@ pub const Daemon = struct {
                                     _ = companion_decisions.retireUnlinkedCrewDecisions(svc.store.conn, cid, r.text(0), r.text(1), nowMs()) catch {};
                                 }
                             }
+                            publishCompanionsChange(self, svc, cid);
                         }
                         try s.write(.{ .cleared = true });
                     } else if (std.mem.eql(u8, method, "chat.links.create")) {
@@ -8925,6 +8935,9 @@ pub const Daemon = struct {
                             try s.write(.{ .linked = false, .rule_applied = applied });
                         } else {
                             try chat_links.linkAcross(svc.store.conn, self.allocator, parent_workspace, parent, workspace, child);
+                            if (companions.idForThread(svc.store.conn, rule_arena.allocator(), parent_workspace, parent) catch null) |cid| {
+                                publishCompanionsChange(self, svc, cid);
+                            }
                             try s.write(.{ .linked = true });
                         }
                     } else return error.InvalidParams;
@@ -43020,4 +43033,113 @@ test "mid-task add-on runs from the queue without re-answering the inline exchan
     try std.testing.expectEqual(ChatTurnStatus.completed, queued.status);
     try std.testing.expectEqual(0, daemon.queued_agent_prompts.items.len);
     try std.testing.expectEqualStrings("stub-ok", queued.result_reply_text.?);
+}
+
+test "companion crew link create, clear, and task blocked emit companions change journal entries" {
+    const a = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
+    const path = try testStoreDbPath(&tmp);
+    defer a.free(path);
+    var daemon = Daemon.initWithPrefPath(a, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, path);
+    defer detachTestStoreService(&daemon);
+
+    const svc = daemon.store_service.?;
+    const companion = blk: {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        const created = try companions.create(&svc.store, std.testing.io, arena, root, .{
+            .name = "Juniper",
+            .provider = "claude",
+            .model = "opus",
+        }, 100);
+        break :blk created.companion;
+    };
+    _ = try svc.store.upsertWorkspace(.{
+        .mutation = .{ .request_key = "ws-work", .client_id = "test" },
+        .workspace = .{ .workspace_id = "ws-work", .label = "Work", .path = root },
+    });
+    _ = try svc.store.upsertThread(.{
+        .mutation = .{ .request_key = "th-child", .client_id = "test" },
+        .workspace_id = "ws-work",
+        .thread = .{ .local_thread_id = "child-1", .title = "Audit", .provider = "claude", .harness = "local_cli" },
+    });
+
+    const Changes = struct {
+        fn hasCompanionTopic(d: *Daemon, al: std.mem.Allocator, cursor: *u64, companion_id: []const u8) !bool {
+            const resp = try testPrRpc(d, al, "core.changes", .{ .cursor = cursor.*, .wait_ms = 0 });
+            const res = resp.object.get("result").?.object;
+            cursor.* = @intCast(res.get("next_cursor").?.integer);
+            for (res.get("entries").?.array.items) |entry| {
+                const obj = entry.object;
+                if (std.mem.eql(u8, obj.get("topic").?.string, "companions") and
+                    std.mem.eql(u8, obj.get("resource_id").?.string, companion_id))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+    };
+
+    var cursor: u64 = blk: {
+        const resp = try testPrRpc(&daemon, arena, "core.changes", .{ .wait_ms = 0 });
+        break :blk @intCast(resp.object.get("result").?.object.get("next_cursor").?.integer);
+    };
+
+    // Prevent async parent delivery workers from launching during this unit test.
+    daemon.delivering.store(true, .release);
+
+    // 1. chat.links.create under a companion emits .companions.
+    const linked = try testPrRpc(&daemon, arena, "chat.links.create", .{
+        .workspace_id = "ws-work",
+        .parent_workspace_id = companions.HOME_WORKSPACE_ID,
+        .parent_thread_id = companion.thread_id,
+        .local_thread_id = "child-1",
+    });
+    try std.testing.expect(linked.object.get("result").?.object.get("linked").?.bool);
+    try std.testing.expect(try Changes.hasCompanionTopic(&daemon, arena, &cursor, companion.id));
+
+    // 2. chat.tasks.milestone and chat.tasks.blocked on a delegated crew child emit .companions.
+    const turn = try appendTestChatTurn(&daemon, a, "task-crew-1", "ws-work", root, "Audit", "Check", .running, 200);
+    a.free(turn.local_thread_id);
+    turn.local_thread_id = try a.dupe(u8, "child-1");
+    turn.task_owner = try a.dupe(u8, "mcp:test");
+    {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        try chat_links.createTask(svc.store.conn, "task-crew-1", "ws-work", "child-1", "mcp:test", 200);
+        try chat_links.setOrigin(svc.store.conn, "task-crew-1", companion.thread_id);
+    }
+    const milestone = try testPrRpc(&daemon, arena, "chat.tasks.milestone", .{
+        .task_id = "task-crew-1",
+        .summary = "halfway done",
+    });
+    try std.testing.expect(milestone.object.get("result").?.object.get("reported").?.bool);
+    try std.testing.expect(try Changes.hasCompanionTopic(&daemon, arena, &cursor, companion.id));
+
+    const blocked = try testPrRpc(&daemon, arena, "chat.tasks.blocked", .{
+        .task_id = "task-crew-1",
+        .reason = "waiting on decision",
+    });
+    try std.testing.expect(blocked.object.get("result").?.object.get("reported").?.bool);
+    try std.testing.expect(try Changes.hasCompanionTopic(&daemon, arena, &cursor, companion.id));
+    turn.status = .completed;
+    turn.worker_done = true;
+
+    // 3. chat.links.clear under a companion emits .companions.
+    const cleared = try testPrRpc(&daemon, arena, "chat.links.clear", .{
+        .workspace_id = companions.HOME_WORKSPACE_ID,
+        .parent_thread_id = companion.thread_id,
+        .completed_only = false,
+    });
+    try std.testing.expect(cleared.object.get("result").?.object.get("cleared").?.bool);
+    try std.testing.expect(try Changes.hasCompanionTopic(&daemon, arena, &cursor, companion.id));
 }

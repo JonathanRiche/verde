@@ -495,7 +495,14 @@ struct CompanionMainScreen: View {
                         switcherOpen = true
                     } label: {
                         HStack(spacing: 6) {
-                            CompanionAvatar(entry: row, state: model.cardInfo(for: row).state, width: 26, badges: false, decorative: true)
+                            CompanionRingedAvatar(
+                                entry: row,
+                                state: model.cardInfo(for: row).state,
+                                size: 26,
+                                ring: online ? model.crewSummary(for: row.id).avatar_ring : .none,
+                                badges: false,
+                                decorative: true
+                            )
                             Text(row.name + (row.lead ? " ★" : "")).font(VerdeTheme.ui(16, bold: true)).foregroundStyle(VerdeTheme.text).lineLimit(1)
                             Image(systemName: "chevron.down")
                                 .font(.system(size: 11, weight: .semibold))
@@ -687,12 +694,15 @@ struct CompanionMainScreen: View {
     @ViewBuilder private func chat(_ row: CompanionRow) -> some View {
         // Crew pills, crew approval cards and Remembered chips sit among the messages (R2).
         if let conversation = model.conversation {
+            let summary = model.crewSummary(for: conversation.workspace, thread: conversation.thread, companionID: row.id)
+            let links = model.crewLinks(for: conversation.workspace, thread: conversation.thread, companionID: row.id)
             CompanionConversation(browse: browse, voice: voice, name: row.name, workspaceID: conversation.workspace,
                                   threadID: conversation.thread, pendingPrompt: $pendingPrompt, onHosts: onHosts,
                                   openBrain: { brainSheet = true }, brainResolved: { model.resolvedBrainName = $0 },
                                   selectionChanged: { picked, effort, speed in
                                       Task { await model.saveBrainSettings(model: picked, effort: effort, speed: speed) }
-                                  })
+                                  },
+                                  crewSummary: summary, crewLinks: links, openCrew: open)
                 .id(conversation.workspace + "/" + conversation.thread)
                 .environment(\.companionTranscriptExtras, companionTranscriptExtras(model: model, row: row, open: open, report: { error = $0 },
                                                                                    openMemory: { tab = .memory },

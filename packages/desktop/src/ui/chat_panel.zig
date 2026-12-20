@@ -6,6 +6,7 @@ const companion_chat_bits = @import("companion_chat_bits.zig");
 const companion_transcript = @import("companion_transcript.zig");
 const needs_you_view = @import("needs_you_view.zig");
 const companion_roster = @import("../state/companion_roster.zig");
+const companion_controller = @import("../state/companion_controller.zig");
 const message_senders = @import("../state/message_senders.zig");
 const message_reactions = @import("../state/message_reactions.zig");
 const reaction_picker = @import("reaction_picker.zig");
@@ -1396,6 +1397,7 @@ const TurnAgent = struct {
     /// Linked chat: where `openLinkedChat` finds the child.
     workspace_id: LinkedBoundedId = .{},
     local_thread_id: LinkedBoundedId = .{},
+    started_at_ms: i64 = 0,
     updated_at_ms: i64 = 0,
     /// Provider whose logo stands for this agent; null draws only its status.
     provider: ?app_state.Provider = null,
@@ -1410,6 +1412,8 @@ pub const AgentActivity = struct {
     failed: usize = 0,
     /// Active agents blocked on approval or input.
     attention: usize = 0,
+    /// Active agents waiting specifically on user approval.
+    waiting_approval: usize = 0,
     /// Most urgent status among counted agents (`Status.rank`).
     urgent: linked_chats.Status = .idle,
     /// Order-independent hash of every counted identity plus the attention
@@ -1430,6 +1434,7 @@ pub const AgentActivity = struct {
             if (agent.kind == .subagent) self.active_subagents += 1;
         }
         if (status == .waiting_approval or status == .blocked) self.attention += 1;
+        if (status == .waiting_approval) self.waiting_approval += 1;
         if (status.isFinished()) {
             self.finished += 1;
             if (status != .completed) self.failed += 1;
@@ -1546,6 +1551,7 @@ fn collectTurnAgentsLocked(
         var agent: TurnAgent = .{
             .kind = .linked,
             .status = entry.status,
+            .started_at_ms = entry.started_at_ms,
             .updated_at_ms = entry.updated_at_ms,
             .provider = std.meta.stringToEnum(app_state.Provider, entry.provider),
         };
@@ -1785,6 +1791,7 @@ const AgentsBar = struct {
     elapsed_buf: [32]u8,
     elapsed_len: usize,
     quiet: bool,
+    companion_mode: bool = false,
 
     fn elapsed(self: *const AgentsBar) []const u8 {
         return self.elapsed_buf[0..self.elapsed_len];
@@ -1900,7 +1907,16 @@ fn agentsBarFor(state: *app_state.AppState, live_composer: bool, out: *AgentsBar
     out.activity = AgentActivity.summarize(out.agents[0..out.count]);
     const key = threadKey(thread.local_thread_id);
     if (live_composer) maybeAutoOpenAgentsPanel(state, key, out.activity);
+    const companion_main = state.companionMainViewActive();
+    out.companion_mode = companion_main;
     const memory = agentBarMemory(key, now_ms);
+    if (companion_main and out.activity.active == 0) {
+        // Companion main view collapses away immediately once no crew is active.
+        memory.last_active = 0;
+        memory.done_at_ms = 0;
+        memory.dismissed_signature = null;
+        return false;
+    }
     out.mode = agentBarMode(memory, out.activity, now_ms);
     if (out.mode == .hidden) return false;
     out.done_total = memory.last_total;
@@ -1916,6 +1932,12 @@ fn agentsBarHeadline(buf: []u8, bar: *const AgentsBar) []const u8 {
     const activity = bar.activity;
     const elapsed = bar.elapsed();
     const sep: []const u8 = if (elapsed.len > 0) " \u{00B7} " else "";
+    if (bar.companion_mode) {
+        var crew_buf: [64]u8 = undefined;
+        const base = companionCrewCapsuleLabel(&crew_buf, activity);
+        if (base.len == 0) return "";
+        return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ base, sep, elapsed }) catch "Crews working";
+    }
     if (bar.mode == .all_done) {
         // The leading status mark is the check; the words carry no glyph.
         if (bar.done_failed > 0) return std.fmt.bufPrint(buf, "{d} agent{s} finished \u{00B7} {d} failed{s}{s}", .{ bar.done_total, if (bar.done_total == 1) "" else "s", bar.done_failed, sep, elapsed }) catch "Agents finished";
@@ -1946,9 +1968,28 @@ fn agentsCapsuleLabel(buf: []u8, bar: *const AgentsBar) []const u8 {
     return std.fmt.bufPrint(buf, "{d} working", .{activity.active}) catch "Working";
 }
 
+/// Companion crew capsule label: "4 crews working · 1 needs you".
+fn companionCrewCapsuleLabel(buf: []u8, activity: AgentActivity) []const u8 {
+    const needs = activity.waiting_approval;
+    const working = activity.active -| needs;
+    return companion_controller.formatCrewStripLabel(buf, working, needs);
+}
+
 /// Row status words: "Working" for live agents, as the mobile apps say it.
 fn agentRowStatusLabel(status: linked_chats.Status) []const u8 {
     return if (status == .running) "Working" else status.label();
+}
+
+/// Companion crew row status words: "Working", "Needs you", "Blocked", "Done", "Failed".
+fn companionCrewRowStatusLabel(status: linked_chats.Status) []const u8 {
+    return switch (status) {
+        .running => "Working",
+        .waiting_approval => "Needs you",
+        .blocked => "Blocked",
+        .completed => "Done",
+        .failed => "Failed",
+        else => status.label(),
+    };
 }
 
 /// Avatar ring: accent while working (breathing), warning while it needs
@@ -2027,7 +2068,7 @@ fn renderAgentsBar(state: *app_state.AppState, rect: palette.Rect, bar: *const A
     var more_buf: [16]u8 = undefined;
     const more = if (bar.count > AGENTS_AVATAR_MAX) (std.fmt.bufPrint(&more_buf, "+{d}", .{bar.count - AGENTS_AVATAR_MAX}) catch "") else "";
     var label_buf: [64]u8 = undefined;
-    const label_raw = agentsCapsuleLabel(&label_buf, bar);
+    const label_raw = if (bar.companion_mode) companionCrewCapsuleLabel(&label_buf, bar.activity) else agentsCapsuleLabel(&label_buf, bar);
     const elapsed = bar.elapsed();
 
     const inset = theme.scaledUi(3.0);
@@ -2073,7 +2114,9 @@ fn renderAgentsBar(state: *app_state.AppState, rect: palette.Rect, bar: *const A
         x += w;
     }
     x += gap;
-    const label_color = if (bar.mode == .all_done and bar.done_failed > 0)
+    const label_color = if (bar.companion_mode)
+        (if (bar.activity.waiting_approval > 0) theme.warning() else theme.COLOR_WHITE)
+    else if (bar.mode == .all_done and bar.done_failed > 0)
         theme.statusFailed()
     else if (bar.mode == .working and bar.activity.attention > 0)
         theme.warning()
@@ -2183,13 +2226,27 @@ fn renderAgentsPopover(state: *app_state.AppState, capsule: palette.Rect, bounds
         queueAgentsPopoverItemFill(state, row, index, hover);
         const ry = row.y + row.h * 0.5;
         queueAgentAvatar(state, snapRect(.{ .x = row.x + text_pad, .y = ry - row_avatar * 0.5, .w = row_avatar, .h = row_avatar }), agent, theme.COLOR_PANEL, panel_rect);
-        const status_text = agentRowStatusLabel(agent.status);
+        const status_text = if (bar.companion_mode) companionCrewRowStatusLabel(agent.status) else agentRowStatusLabel(agent.status);
         const status_w = chromeLabelWidth(status_font, status_text);
         const status_color = if (agent.status.isActive()) agentAvatarRingColor(state, agent.status) else if (agent.status == .completed) theme.COLOR_TEXT_SUBTLE else theme.statusFailed();
-        queueChromeLabel(state, .{ .x = row.x + row.w - text_pad - status_w, .y = ry - status_font * 0.7, .w = status_w, .h = status_font * 1.4 }, status_text, paletteColor(status_color), status_font, panel_rect);
+        var time_buf: [32]u8 = undefined;
+        const time_text = if (agent.status.isActive() and agent.started_at_ms > 0)
+            formatElapsedDuration(&time_buf, agent.started_at_ms)
+        else
+            linkedChatAgeLabel(&time_buf, agent.updated_at_ms);
+        const time_w = if (time_text.len > 0) chromeLabelWidth(status_font, time_text) else 0.0;
+        const right_gap = if (time_w > 0.0) theme.scaledUi(8.0) else 0.0;
+        var right_x = row.x + row.w - text_pad;
+        if (time_w > 0.0) {
+            right_x -= time_w;
+            queueChromeLabel(state, .{ .x = right_x, .y = ry - status_font * 0.7, .w = time_w, .h = status_font * 1.4 }, time_text, paletteColor(theme.COLOR_TEXT_SUBTLE), status_font, panel_rect);
+            right_x -= right_gap;
+        }
+        right_x -= status_w;
+        queueChromeLabel(state, .{ .x = right_x, .y = ry - status_font * 0.7, .w = status_w, .h = status_font * 1.4 }, status_text, paletteColor(status_color), status_font, panel_rect);
         const title_x = row.x + text_pad + row_avatar + theme.scaledUi(9.0);
         var title_buf: [256]u8 = undefined;
-        const title = truncateUiLabel(&title_buf, agent.title.slice(), row.x + row.w - text_pad - status_w - theme.scaledUi(10.0) - title_x, row_font);
+        const title = truncateUiLabel(&title_buf, agent.title.slice(), right_x - theme.scaledUi(10.0) - title_x, row_font);
         const title_color = if (agent.status.isFinished() and !hover) theme.COLOR_TEXT_MUTED else theme.COLOR_WHITE;
         queueChromeLabel(state, .{ .x = title_x, .y = ry - row_font * 0.7, .w = chromeLabelWidth(row_font, title), .h = row_font * 1.4 }, title, paletteColor(title_color), row_font, panel_rect);
         switch (agent.kind) {
@@ -2211,7 +2268,9 @@ fn renderAgentsPopover(state: *app_state.AppState, capsule: palette.Rect, bounds
     queueAgentsPopoverItemFill(state, footer, rows, footer_hover);
     const foot_font = theme.scaledUi(12.0);
     var view_buf: [48]u8 = undefined;
-    const view_label = if (bar.count > rows) (std.fmt.bufPrint(&view_buf, "Open Agents panel (+{d} more)", .{bar.count - rows}) catch "Open Agents panel") else "Open Agents panel";
+    const panel_name: []const u8 = if (bar.companion_mode) "Crew" else "Agents";
+    const default_panel_label: []const u8 = if (bar.companion_mode) "Open Crew panel" else "Open Agents panel";
+    const view_label = if (bar.count > rows) (std.fmt.bufPrint(&view_buf, "Open {s} panel (+{d} more)", .{ panel_name, bar.count - rows }) catch default_panel_label) else default_panel_label;
     const fy = footer.y + footer.h * 0.5;
     queueChromeLabel(state, .{ .x = footer.x + text_pad, .y = fy - foot_font * 0.7, .w = chromeLabelWidth(foot_font, view_label), .h = foot_font * 1.4 }, view_label, paletteColor(theme.accent()), foot_font, panel_rect);
     const hint = "Esc to close";
@@ -15224,6 +15283,7 @@ test "agents capsule centres a compact pill and its popover lists every agent" {
     bar.mode = .working;
     bar.elapsed_len = 0;
     bar.quiet = false;
+    bar.companion_mode = false;
     bar.count = 4;
     const titles = [_][]const u8{ "Clean up uncommitted work", "Mobile answered rows", "Explore icons", "Fourth helper" };
     for (titles, 0..) |title, index| {
@@ -15264,6 +15324,78 @@ test "agents capsule centres a compact pill and its popover lists every agent" {
     // A click outside closes it without being consumed.
     try std.testing.expect(!handleLinkedChatsMouseButton(state, strip.x + 2.0, strip.y - 300.0, true));
     try std.testing.expect(agents_popover.thread_key == 0);
+}
+
+test "companion main view crew strip formats labels without em-dashes and shows elapsed time and Crew panel link" {
+    var buf: [96]u8 = undefined;
+    try std.testing.expectEqualStrings("", companionCrewCapsuleLabel(&buf, .{}));
+    try std.testing.expectEqualStrings("1 crew working", companionCrewCapsuleLabel(&buf, .{ .active = 1, .total = 1 }));
+    try std.testing.expectEqualStrings("4 crews working", companionCrewCapsuleLabel(&buf, .{ .active = 4, .total = 4 }));
+    try std.testing.expectEqualStrings("1 crew needs you", companionCrewCapsuleLabel(&buf, .{ .active = 1, .total = 1, .attention = 1, .waiting_approval = 1 }));
+    try std.testing.expectEqualStrings("2 crews need you", companionCrewCapsuleLabel(&buf, .{ .active = 2, .total = 2, .attention = 2, .waiting_approval = 2 }));
+    try std.testing.expectEqualStrings("4 crews working · 1 needs you", companionCrewCapsuleLabel(&buf, .{ .active = 5, .total = 5, .attention = 2, .waiting_approval = 1 }));
+    try std.testing.expect(std.mem.indexOf(u8, companionCrewCapsuleLabel(&buf, .{ .active = 5, .total = 5, .attention = 2, .waiting_approval = 1 }), "—") == null);
+
+    try std.testing.expectEqualStrings("Working", companionCrewRowStatusLabel(.running));
+    try std.testing.expectEqualStrings("Needs you", companionCrewRowStatusLabel(.waiting_approval));
+    try std.testing.expectEqualStrings("Blocked", companionCrewRowStatusLabel(.blocked));
+    try std.testing.expectEqualStrings("Done", companionCrewRowStatusLabel(.completed));
+    try std.testing.expectEqualStrings("Failed", companionCrewRowStatusLabel(.failed));
+
+    const allocator = std.testing.allocator;
+    var fixture = try CursorBenchFixture.init(allocator, 0, 0);
+    defer fixture.deinit(allocator);
+    const state = fixture.state;
+    defer agents_popover = .{};
+    const hasText = struct {
+        fn check(batch: *const palette.RenderBatch, needle: []const u8) bool {
+            for (batch.commands.items) |command| {
+                if (command.kind == .text and std.mem.indexOf(u8, command.text, needle) != null) return true;
+            }
+            return false;
+        }
+    }.check;
+    var bar: AgentsBar = undefined;
+    bar.mode = .working;
+    bar.elapsed_len = 0;
+    bar.quiet = false;
+    bar.companion_mode = true;
+    bar.count = 3;
+    const now_ms = unixTimestampMs();
+    bar.agents[0] = testTurnAgent("a", .waiting_approval);
+    _ = bar.agents[0].title.set("Approve deploy");
+    _ = bar.agents[0].workspace_id.set("ws");
+    _ = bar.agents[0].local_thread_id.set("thr-a");
+    bar.agents[0].started_at_ms = now_ms - 65_000;
+    bar.agents[0].provider = .claude;
+    bar.agents[1] = testTurnAgent("b", .running);
+    _ = bar.agents[1].title.set("Build desktop");
+    _ = bar.agents[1].workspace_id.set("ws");
+    _ = bar.agents[1].local_thread_id.set("thr-b");
+    bar.agents[1].started_at_ms = now_ms - 125_000;
+    bar.agents[1].provider = .codex;
+    bar.agents[2] = testTurnAgent("c", .blocked);
+    _ = bar.agents[2].title.set("Wait on CI");
+    _ = bar.agents[2].workspace_id.set("ws");
+    _ = bar.agents[2].local_thread_id.set("thr-c");
+    bar.agents[2].updated_at_ms = now_ms - 180_000;
+    bar.activity = AgentActivity.summarize(bar.agents[0..bar.count]);
+
+    resetTranscriptHitCache();
+    const strip = palette.Rect{ .x = 100.0, .y = 400.0, .w = 800.0, .h = theme.scaledUi(AGENTS_BAR_HEIGHT_CSS) };
+    const capsule = renderAgentsBar(state, strip, &bar, null);
+    try std.testing.expect(hasText(&state.palette_overlay_batch, "2 crews working · 1 needs you"));
+
+    renderAgentsPopover(state, capsule, strip, &bar, null);
+    try std.testing.expect(hasText(&state.palette_overlay_batch, "Approve deploy"));
+    try std.testing.expect(hasText(&state.palette_overlay_batch, "Needs you"));
+    try std.testing.expect(hasText(&state.palette_overlay_batch, "Working"));
+    try std.testing.expect(hasText(&state.palette_overlay_batch, "Blocked"));
+    try std.testing.expect(hasText(&state.palette_overlay_batch, "1:05") or hasText(&state.palette_overlay_batch, "1:06"));
+    try std.testing.expect(hasText(&state.palette_overlay_batch, "2:05") or hasText(&state.palette_overlay_batch, "2:06"));
+    try std.testing.expect(hasText(&state.palette_overlay_batch, "3m ago"));
+    try std.testing.expect(hasText(&state.palette_overlay_batch, "Open Crew panel"));
+    try std.testing.expect(!hasText(&state.palette_overlay_batch, "Open Agents panel"));
 }
 
 test "agents popover keys move the highlight and Escape closes it" {

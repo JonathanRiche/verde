@@ -39,6 +39,7 @@ import androidx.navigation.navArgument
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import dev.verdeai.core.CompanionAvatarRing
 import dev.verdeai.core.FileCitation
 import dev.verdeai.core.MentionRef
 import dev.verdeai.core.Pane
@@ -738,6 +739,21 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     val canAddFromSidebar = pairedDevices(devices.devices).any { d ->
         !isCompanionHostRevoked(d) && (d.companions?.companions?.size ?: 0) < MAX_COMPANIONS
     }
+    val hostCrews = remember(devices.devices, browseState.hostId, companionState.view?.crew) {
+        buildMap {
+            devices.devices.forEach { d -> d.companions?.crew?.let { put(d.hostId, it) } }
+            val activeHost = browseState.hostId
+            val activeCrew = companionState.view?.crew
+            if (activeHost != null && activeCrew != null) put(activeHost, activeCrew)
+        }
+    }
+    val hostCrewIndices = remember(devices.devices, browseState.hostId, crewIndex) {
+        buildMap {
+            devices.devices.forEach { d -> d.crewIndex?.let { put(d.hostId, it) } }
+            val activeHost = browseState.hostId
+            if (activeHost != null && crewIndex != null) put(activeHost, crewIndex!!)
+        }
+    }
     val sidebarSwitcher = switcherAnchor?.let { anchor ->
         SidebarCompanionSwitcher(
             items = buildCompanionSwitcherItems(
@@ -747,6 +763,10 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
                 currentHostLabel = anchor.hostLabel,
                 fallbackCompanions = companionState.companions.orEmpty(),
                 currentAvailable = anchor.available,
+                activeCrew = hostCrews[anchor.hostId],
+                crewIndex = hostCrewIndices[anchor.hostId],
+                hostCrews = hostCrews,
+                hostCrewIndices = hostCrewIndices,
             ),
             canAdd = canAddFromSidebar,
             onSelect = { hostId, companionId -> openCompanionTarget(hostId, companionId) },
@@ -760,6 +780,13 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     fun avatarState(switcher: SidebarCompanionSwitcher? = null) = if (favorite != null) {
         val ownsVoice = favorite.hostId == browseState.hostId && companionActive?.id == favorite.entry.id && !onCompanionScreen
         val working = ownsVoice && companionNow.isWorking
+        val ring = companionAvatarRing(
+            companionId = favorite.entry.id,
+            workspaceId = favorite.entry.workspace_id,
+            threadId = favorite.entry.thread_id,
+            crew = hostCrews[favorite.hostId],
+            crewIndex = hostCrewIndices[favorite.hostId],
+        )
         CompanionDockState(
             name = favorite.entry.displayName, character = favorite.entry.avatar,
             pose = avatarStateOf(favorite.available, favorite.needsYou > 0, working),
@@ -768,22 +795,43 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             live = bubbleLive.takeIf { ownsVoice && favorite.available },
             opened = favoriteOpen, onToggle = { openPin(favorite) }, favoriteHost = favorite.hostLabel,
             switcher = switcher,
+            avatarRing = ring,
         )
-    } else CompanionDockState(
-        name = companionName,
-        character = companionCharacter,
-        pose = companionPoseNow,
-        count = sidebarNeedsCount,
-        running = sidebarWorking,
-        chip = bubbleChip,
-        talk = bubbleTalk.takeIf { selectedSidebarEntry != null && selectedSidebarEntry.available },
-        live = bubbleLive.takeIf { selectedSidebarEntry != null && selectedSidebarEntry.available },
-        opened = sidebarEntryOpened,
-        onToggle = ::openSidebarCompanion,
-        failed = if (selectedSidebarEntry == null || selectedSidebarEntry.hostId == browseState.hostId) companionNow.failed else 0,
-        rosterCount = if (selectedSidebarEntry != null) 1 else 0,
-        switcher = switcher,
-    )
+    } else {
+        val ring = selectedSidebarEntry?.let { entry ->
+            companionAvatarRing(
+                companionId = entry.entry.id,
+                workspaceId = entry.entry.workspace_id,
+                threadId = entry.entry.thread_id,
+                crew = hostCrews[entry.hostId],
+                crewIndex = hostCrewIndices[entry.hostId],
+            )
+        } ?: companionActive?.let { active ->
+            companionAvatarRing(
+                companionId = active.id,
+                workspaceId = active.workspace_id,
+                threadId = active.thread_id,
+                crew = companionState.view?.crew,
+                crewIndex = crewIndex,
+            )
+        } ?: CompanionAvatarRing.`none`
+        CompanionDockState(
+            name = companionName,
+            character = companionCharacter,
+            pose = companionPoseNow,
+            count = sidebarNeedsCount,
+            running = sidebarWorking,
+            chip = bubbleChip,
+            talk = bubbleTalk.takeIf { selectedSidebarEntry != null && selectedSidebarEntry.available },
+            live = bubbleLive.takeIf { selectedSidebarEntry != null && selectedSidebarEntry.available },
+            opened = sidebarEntryOpened,
+            onToggle = ::openSidebarCompanion,
+            failed = if (selectedSidebarEntry == null || selectedSidebarEntry.hostId == browseState.hostId) companionNow.failed else 0,
+            rosterCount = if (selectedSidebarEntry != null) 1 else 0,
+            switcher = switcher,
+            avatarRing = ring,
+        )
+    }
     val headerState = if (headerShown && sidebarDisplay.showAvatar) avatarState() else null
     val listAvatar = if (listAvatarShown && !showPins && sidebarDisplay.showAvatar) avatarState(switcher = sidebarSwitcher) else null
     // ---- The list's actions, each routed to the device that owns it ----

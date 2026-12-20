@@ -113,6 +113,19 @@ pub const LinkHost = struct {
     label: []const u8 = "",
 };
 
+/// Avatar ring state for a companion's active crew.
+pub const AvatarRing = enum { none, working, needs_you };
+/// Aggregated crew counts, ring state, and display label for a companion.
+pub const CrewSummary = struct {
+    working_count: u32 = 0,
+    needs_you_count: u32 = 0,
+    blocked_count: u32 = 0,
+    done_count: u32 = 0,
+    active_count: u32 = 0,
+    avatar_ring: AvatarRing = .none,
+    label: []const u8 = "",
+};
+
 /// One delegated chat of the companion thread; `workspace_id` is the child's.
 pub const Link = struct {
     host: ?LinkHost = null,
@@ -124,7 +137,10 @@ pub const Link = struct {
     title: []const u8 = "",
     provider: []const u8 = "",
     status: []const u8 = "idle",
+    status_label: []const u8 = "",
+    needs_you: bool = false,
     summary: []const u8 = "",
+    started_at_ms: i64 = 0,
     updated_at_ms: i64 = 0,
     hidden: bool = false,
 };
@@ -132,6 +148,7 @@ pub const Crew = struct {
     workspace_id: []const u8 = "",
     thread_id: []const u8 = "",
     links: []const Link = &.{},
+    summary: CrewSummary = .{},
     loaded: bool = false,
     loading: bool = false,
     @"error": ?h.LocalError = null,
@@ -236,6 +253,9 @@ pub const State = struct {
     crew_intent: []const u8 = "",
     /// A `companions` change arrived: re-read a loaded crew too.
     crew_dirty: bool = false,
+    /// Last active companion thread for which crew was auto-loaded.
+    crew_auto_workspace: []const u8 = "",
+    crew_auto_thread: []const u8 = "",
     /// Deadline until which one `companions` journal bounce from our own
     /// `companion_set_active` skips invalidating panels/rules/crew.
     set_active_echo_until_ms: i64 = 0,
@@ -482,6 +502,33 @@ pub fn topicChanged(tx: *h.Transaction) void {
     changes.topicChanged(tx);
 }
 
+/// True when a `chat.turn` or `chat.thread` journal entry matches a known crew
+/// child thread (or its active turn) in either the active companion's crew or
+/// the all-companion crew index.
+pub fn matchesCrewResource(state: *const h.State, workspace_id: ?[]const u8, resource_id: []const u8) bool {
+    const s = &state.companion;
+    if (resource_id.len == 0) return false;
+    if (eq(resource_id, "*")) return s.view.crew.links.len > 0 or s.panels.crew_index.crew.len > 0;
+    const ws = workspace_id orelse "";
+    for (s.view.crew.links) |link| {
+        if (ws.len > 0 and !eq(link.workspace_id, ws)) continue;
+        if (eq(link.local_thread_id, resource_id) or (link.turn_id != null and eq(link.turn_id.?, resource_id))) return true;
+    }
+    for (s.panels.crew_index.crew) |row| {
+        if (ws.len > 0 and !eq(row.workspace_id, ws)) continue;
+        if (eq(row.thread_id, resource_id)) return true;
+    }
+    return false;
+}
+
+/// Live sync: a crew child turn or thread changed in the journal; re-read
+/// loaded crew views on the next pump without polling.
+pub fn crewChanged(tx: *h.Transaction) void {
+    const s = &tx.state.companion;
+    s.crew_dirty = true;
+    s.panels.crew_read.dirty = true;
+}
+
 /// Reconnect sync: when a host's session re-establishes (`core.hello`), mark
 /// any previously loaded companion list dirty so creates/renames/removes made
 /// while offline are fetched immediately. When the daemon's `instance_id`
@@ -726,10 +773,12 @@ fn requestList(tx: *h.Transaction, intent_id: []const u8) E!void {
     receipt(tx, intent_id, "pending", null);
 }
 
-/// Re-reads after a `companions` change once no read is in flight. Only a list
-/// the platform has loaded is kept live; an unread one waits for its first refresh.
+/// Re-reads after a `companions` change once no read is in flight. Also
+/// auto-fetches `chat.links.list` once when the active companion loads or
+/// switches, with zero polling timers.
 fn relistIfDirty(tx: *h.Transaction) E!void {
     const s = &tx.state.companion;
+    try ensureActiveCrew(tx);
     if (s.crew_dirty and s.crew_id == null) {
         if (!s.view.crew.loaded) {
             s.crew_dirty = false;
@@ -747,6 +796,63 @@ fn relistIfDirty(tx: *h.Transaction) E!void {
     }
     if (!online(&tx.state) or !scoped(&tx.state, "chat:read")) return;
     try requestList(tx, "");
+}
+
+fn activeWorkspace(state: *const h.State, active: Companion) []const u8 {
+    if (active.workspace_id.len > 0) return active.workspace_id;
+    if (active.thread_id.len == 0) return "";
+    for (state.chat.threads) |t| if (eq(t.id, active.thread_id)) return t.workspace_id;
+    return "";
+}
+
+fn ensureActiveCrew(tx: *h.Transaction) E!void {
+    const s = &tx.state.companion;
+    if (!s.view.loaded or !online(&tx.state) or !scoped(&tx.state, "chat:read")) return;
+    const active = activeOf(s.view) orelse {
+        if (s.crew_auto_thread.len > 0) {
+            s.crew_auto_workspace = "";
+            s.crew_auto_thread = "";
+            s.view.crew = .{};
+            s.crew_id = null;
+            if (s.crew_intent.len > 0) receipt(tx, s.crew_intent, "succeeded", null);
+            s.crew_intent = "";
+            s.crew_dirty = false;
+            tx.changed = true;
+        }
+        return;
+    };
+    const ws = activeWorkspace(&tx.state, active);
+    const th = active.thread_id;
+    if (ws.len == 0 or th.len == 0) {
+        if (s.crew_auto_thread.len > 0) {
+            s.crew_auto_workspace = "";
+            s.crew_auto_thread = "";
+            s.view.crew = .{};
+            s.crew_id = null;
+            if (s.crew_intent.len > 0) receipt(tx, s.crew_intent, "succeeded", null);
+            s.crew_intent = "";
+            s.crew_dirty = false;
+            tx.changed = true;
+        }
+        return;
+    }
+    if (eq(s.crew_auto_workspace, ws) and eq(s.crew_auto_thread, th)) return;
+    s.crew_auto_workspace = ws;
+    s.crew_auto_thread = th;
+    const same = eq(s.view.crew.workspace_id, ws) and eq(s.view.crew.thread_id, th);
+    if (!same) {
+        s.view.crew = .{ .workspace_id = ws, .thread_id = th };
+        if (s.crew_intent.len > 0) receipt(tx, s.crew_intent, "succeeded", null);
+        s.crew_intent = "";
+        s.crew_id = null;
+        s.crew_dirty = false;
+        tx.changed = true;
+    }
+    if (!s.view.crew.loaded and s.crew_id == null) {
+        s.view.crew.loading = true;
+        s.crew_id = try rpc.request(tx, "chat.links.list", .{ .workspace_id = ws, .parent_thread_id = th }, read);
+        tx.changed = true;
+    }
 }
 
 fn listed(tx: *h.Transaction, result: rpc.Result) E!void {
@@ -888,13 +994,109 @@ fn crewListed(tx: *h.Transaction, result: rpc.Result) E!void {
     for (wire_links.array.items) |row| {
         var link = std.json.parseFromValueLeaky(Link, a, row, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return invalidCrew(tx, id);
         if (link.local_thread_id.len == 0 or link.workspace_id.len == 0 or p.s(row, "status").len == 0) return invalidCrew(tx, id);
-        @import("orchestration.zig").projectLink(&link);
+        if (link.started_at_ms == 0) link.started_at_ms = p.num(p.get(row, "created_at_ms")) orelse 0;
+        // Private blocker/failure reasons stay redacted, while preserving
+        // "blocked" for display without raising needs_you.
+        if (eq(link.status, "blocked") or eq(link.status, "failed")) link.summary = "";
+        link.needs_you = eq(link.status, "waiting_approval");
+        link.status_label = crewStatusLabel(link.status);
         try add(Link, a, &links, link);
     }
-    s.view.crew.links = links;
+    const sorted = try a.dupe(Link, links);
+    std.mem.sort(Link, sorted, {}, crewLinkOrder);
+    s.view.crew.links = sorted;
+    s.view.crew.summary = try summarizeLinks(a, sorted);
     s.view.crew.loaded = true;
     s.view.crew.@"error" = null;
     receipt(tx, id, "succeeded", null);
+}
+
+pub fn crewStatusLabel(status: []const u8) []const u8 {
+    if (eq(status, "running") or eq(status, "sending") or eq(status, "accepted")) return "Working";
+    if (eq(status, "waiting_approval")) return "Needs you";
+    if (eq(status, "blocked")) return "Blocked";
+    if (eq(status, "completed")) return "Done";
+    if (eq(status, "failed")) return "Failed";
+    if (eq(status, "aborted") or eq(status, "canceled") or eq(status, "cancelled")) return "Stopped";
+    if (eq(status, "interrupted")) return "Interrupted";
+    if (eq(status, "idle")) return "Idle";
+    return status;
+}
+
+fn crewLinkRank(link: Link) u8 {
+    if (link.needs_you or eq(link.status, "waiting_approval")) return 0;
+    if (eq(link.status, "blocked")) return 1;
+    if (eq(link.status, "running") or eq(link.status, "sending") or eq(link.status, "accepted")) return 2;
+    return 3;
+}
+
+fn crewLinkOrder(_: void, x: Link, y: Link) bool {
+    const rx = crewLinkRank(x);
+    const ry = crewLinkRank(y);
+    if (rx != ry) return rx < ry;
+    if (x.updated_at_ms != y.updated_at_ms) return x.updated_at_ms > y.updated_at_ms;
+    return std.mem.lessThan(u8, x.link_id, y.link_id);
+}
+
+pub fn summarizeLinks(a: A, links: []const Link) E!CrewSummary {
+    var summary: CrewSummary = .{};
+    for (links) |link| {
+        if (link.hidden) continue;
+        if (link.needs_you or eq(link.status, "waiting_approval")) {
+            summary.needs_you_count += 1;
+        } else if (eq(link.status, "blocked")) {
+            summary.blocked_count += 1;
+        } else if (eq(link.status, "running") or eq(link.status, "sending") or eq(link.status, "accepted")) {
+            summary.working_count += 1;
+        } else if (eq(link.status, "completed")) {
+            summary.done_count += 1;
+        }
+    }
+    try finalizeCrewSummary(a, &summary);
+    return summary;
+}
+
+pub fn finalizeCrewSummary(a: A, summary: *CrewSummary) E!void {
+    summary.active_count = summary.working_count + summary.needs_you_count + summary.blocked_count;
+    summary.avatar_ring = if (summary.needs_you_count > 0)
+        .needs_you
+    else if (summary.active_count > 0)
+        .working
+    else
+        .none;
+    if (summary.active_count == 0) {
+        summary.label = "";
+        return;
+    }
+    const running = summary.working_count + summary.blocked_count;
+    if (running > 0 and summary.needs_you_count > 0) {
+        summary.label = try std.fmt.allocPrint(
+            a,
+            "{d} crew{s} working \u{00B7} {d} need{s} you",
+            .{
+                running,
+                if (running == 1) "" else "s",
+                summary.needs_you_count,
+                if (summary.needs_you_count == 1) "s" else "",
+            },
+        );
+    } else if (running > 0) {
+        summary.label = try std.fmt.allocPrint(
+            a,
+            "{d} crew{s} working",
+            .{ running, if (running == 1) "" else "s" },
+        );
+    } else {
+        summary.label = try std.fmt.allocPrint(
+            a,
+            "{d} crew{s} need{s} you",
+            .{
+                summary.needs_you_count,
+                if (summary.needs_you_count == 1) "" else "s",
+                if (summary.needs_you_count == 1) "s" else "",
+            },
+        );
+    }
 }
 
 // ---- Brain switch ----

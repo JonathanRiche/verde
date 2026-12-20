@@ -257,6 +257,8 @@ pub const Geometry = struct {
     /// Crew section: summary header plus the open list; zero-sized when the
     /// companion has no crew or the schedules view is shown.
     crew: palette.Rect,
+    /// Slim crew strip right above the sidecar composer; zero-sized when idle.
+    crew_strip: palette.Rect = .{},
     /// Right-hand crew column of the expanded panel; zero-sized when the crew
     /// stacks above the conversation instead.
     crew_column: palette.Rect,
@@ -371,6 +373,12 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
         name_dragging = false;
         state.markDirty();
     }
+    if (down and button == 1 and companion.crew_strip_open) {
+        if (!result.consumed or (result.action != null and result.action.? != .crew_strip_toggle and result.action.? != .crew_open)) {
+            companion.crew_strip_open = false;
+            state.markDirty();
+        }
+    }
     if (!result.consumed) return false;
     if (down and button == 1) companion.dismissScheduleConfirmUnless(result.action, result.index);
     if (down and button == 1) {
@@ -451,10 +459,12 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
             },
             .crew_open => {
                 // Opened from the list: auto-tidy drops it once it is done.
+                state.companion_controller.crew_strip_open = false;
                 state.companion_controller.noteCrewOpened(result.index);
                 state.openCompanionChatRow(false, result.index);
             },
             .crew_toggle => state.companion_controller.toggleCrewList(),
+            .crew_strip_toggle => state.companion_controller.crew_strip_open = !state.companion_controller.crew_strip_open,
             .crew_done_toggle => state.companion_controller.toggleCrewDone(),
             .crew_show_all => state.companion_controller.toggleCrewShowAll(),
             .crew_clear_done => state.clearCompanionCrewDone(),
@@ -1073,6 +1083,17 @@ fn computeGeometryAt(state: *runtime.AppState, width: f32, height: f32, s: f32) 
     const inner_w = @min(@max(content.w - CONTENT_INSET * 2.0 * s, 0.0), theme.scaledUi(READING_MAX_CSS));
     const inner_x = content.x + @max((content.w - inner_w) * 0.5, 0.0);
 
+    const active_crew_counts = companion.activeCrewCounts();
+    const has_crew_strip = !schedules_view and active_crew_counts.totalActive() > 0;
+    const crew_strip_total_h: f32 = if (has_crew_strip) (CREW_STRIP_H + CREW_STRIP_GAP) * s else 0.0;
+    const crew_strip: palette.Rect = if (has_crew_strip) .{
+        .x = inner_x,
+        .y = bottom - crew_strip_total_h,
+        .w = inner_w,
+        .h = CREW_STRIP_H * s,
+    } else .{};
+    bottom -= crew_strip_total_h;
+
     const approval_h: f32 = if (companion.presentation.has_approval) APPROVAL_HEIGHT * s else 0.0;
     const approval: palette.Rect = .{ .x = inner_x, .y = bottom - approval_h, .w = inner_w, .h = @max(approval_h - 8.0 * s, 0.0) };
     bottom -= approval_h;
@@ -1128,6 +1149,7 @@ fn computeGeometryAt(state: *runtime.AppState, width: f32, height: f32, s: f32) 
         .close_button = close_button,
         .inbox = inbox,
         .crew = crew,
+        .crew_strip = crew_strip,
         .crew_column = crew_column,
         .conversation = conversation,
         .schedules = schedules,
@@ -1372,6 +1394,7 @@ fn registerHits(state: *runtime.AppState, geometry: Geometry) void {
             // A sheet is modal over the panel: only its controls take input.
             sheetPass(state, geometry, .hits);
         } else {
+            if (!geometry.full) companion.main_stop_count = 0;
             companion.addHit(geometry.panel, .panel);
             companion.addHit(geometry.conversation, .body);
             // R8: the compact status toggles the running turn's tool rows.
@@ -1398,6 +1421,7 @@ fn registerHits(state: *runtime.AppState, geometry: Geometry) void {
             registerCrewHits(state, geometry);
             if (companion.view == .schedules or routinesTabShown(state, geometry)) registerScheduleHits(state, geometry);
             if (geometry.full) registerFullViewHits(state, geometry);
+            registerCrewStripHits(state, geometry);
             if (companion.view == .conversation and companion.presentation.activity_count == 0) {
                 const layout = emptyStateLayout(geometry.conversation);
                 for (layout.suggestions, 0..) |rect, index| {
@@ -1625,6 +1649,70 @@ pub fn sidebarNeedsYouTotal(state: *runtime.AppState) usize {
     return total;
 }
 
+/// Avatar ring state for the active companion or any sidebar companion.
+pub const CrewRingState = controller.CrewRingState;
+
+pub fn activeCrewRingState(state: *const runtime.AppState) CrewRingState {
+    return state.companion_controller.crewRingState();
+}
+
+pub fn sidebarCrewRingState(state: *const runtime.AppState, index: usize) CrewRingState {
+    if (index >= state.companion_roster.count) return .none;
+    if (index == state.companion_roster.active_index) return state.companion_controller.crewRingState();
+    return state.companion_controller.crewRingStateForIndex(state.companion_roster.entries[index].id.slice());
+}
+
+/// Draws a subtle crisp-chrome status ring around a companion avatar when any
+/// crew is working (breathing accent pulse; static under reduced motion) or
+/// needs user attention (warning orange).
+fn drawCrewAvatarRing(
+    state: *runtime.AppState,
+    slot: palette.Rect,
+    ring_state: CrewRingState,
+    stroke_css: f32,
+    pad_css: f32,
+    clip: ?palette.Rect,
+) void {
+    if (ring_state == .none or slot.w <= 0.0 or slot.h <= 0.0) return;
+    const s = companionScale();
+    const ring_rgba: [4]f32 = switch (ring_state) {
+        .none => return,
+        .needs_you => theme.warning(),
+        .working => blk: {
+            if (state.app_config.reduced_motion.companion) {
+                break :blk theme.withAlpha(theme.accent(), 200);
+            }
+            state.sidebar_pulse_animating = true;
+            const pulse = theme.activityPulse(profiler.nowNs());
+            const alpha: u8 = @intFromFloat(115.0 + pulse * 140.0);
+            break :blk theme.withAlpha(theme.accent(), alpha);
+        },
+    };
+    const stroke = snappedStroke(stroke_css * s);
+    const pad = pad_css * s;
+    const side = @max(slot.w, slot.h) + pad * 2.0;
+    const cx = slot.x + slot.w * 0.5;
+    const cy = slot.y + slot.h * 0.5;
+    const ring_rect = snappedRect(.{ .x = cx - side * 0.5, .y = cy - side * 0.5, .w = side, .h = side });
+    if (ring_rect.w <= 0.0 or ring_rect.h <= 0.0) return;
+    const radius = @min(ring_rect.w, ring_rect.h) * 0.5;
+    const stroke_col = color(ring_rgba);
+    // Transparent center with matching RGB so the SDF shader composites edges without white halo.
+    const fill_col: palette.Color = .{ .r = stroke_col.r, .g = stroke_col.g, .b = stroke_col.b, .a = 0.0 };
+    if (clip) |c| {
+        const snapped_clip = snappedRect(nonNegativeRect(c));
+        if (snapped_clip.w <= 0.0 or snapped_clip.h <= 0.0) return;
+        state.palette_overlay_batch.panelClipped(state.allocator, ring_rect, fill_col, stroke_col, radius, stroke, snapped_clip) catch |err| log.warn("failed to queue avatar ring: {s}", .{@errorName(err)});
+    } else {
+        state.palette_overlay_batch.panel(state.allocator, ring_rect, fill_col, stroke_col, radius, stroke) catch |err| log.warn("failed to queue avatar ring: {s}", .{@errorName(err)});
+    }
+}
+
+/// Draws the companion crew ring around a sidebar companion avatar row.
+pub fn drawSidebarAvatarRing(state: *runtime.AppState, index: usize, rect: palette.Rect, clip: palette.Rect) void {
+    drawCrewAvatarRing(state, rect, sidebarCrewRingState(state, index), 1.5, 2.0, clip);
+}
+
 /// A companion's sidebar avatar: the active one shows its live state.
 pub fn drawSidebarAvatarAt(state: *runtime.AppState, index: usize, rect: palette.Rect, clip: palette.Rect) void {
     const row = sidebarCompanion(state, index);
@@ -1817,11 +1905,13 @@ fn renderPanel(state: *runtime.AppState, geometry: Geometry) void {
         renderCrew(state, geometry);
     }
     if (geometry.right_panel.w > 0.0) renderRightPanel(state, geometry);
-    if (geometry.full) renderMainFocusRing(state);
     renderErrorStrip(state, geometry);
     renderRecap(state, geometry);
     renderApproval(state, geometry);
+    renderCrewStrip(state, geometry);
     renderFooter(state, geometry);
+    renderCrewStripPopover(state, geometry);
+    renderMainFocusRing(state);
     renderLivePill(state, geometry);
     switch (state.companion_controller.menu) {
         .none => {},
@@ -2069,6 +2159,7 @@ fn renderHeader(state: *runtime.AppState, geometry: Geometry) void {
     if (header.w < 160.0 * s or header.h < 40.0 * s) return;
     const identity = &state.companion_controller.identity;
     const appearance = activeAppearance(state);
+    drawCrewAvatarRing(state, geometry.avatar, activeCrewRingState(state), if (geometry.full) 2.0 else 1.5, 2.0, geometry.header);
     drawAvatar(state, avatarInSlot(geometry.avatar, appearance.look), characterVisual(state), appearance);
 
     if (geometry.full) return renderFullHeader(state, geometry);
@@ -2372,6 +2463,403 @@ fn crewTooltipAt(state: *runtime.AppState, geometry: Geometry, x: f32, y: f32) ?
 fn renderCrewTooltip(state: *runtime.AppState, geometry: Geometry) void {
     const tip = crewTooltipAt(state, geometry, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y) orelse return;
     renderTooltip(state, geometry.window, tip.target, tip.label);
+}
+
+// ---- sidecar composer crew strip --------------------------------------------
+
+const CREW_STRIP_H: f32 = 30.0;
+const CREW_STRIP_GAP: f32 = 6.0;
+const CREW_STRIP_AVATAR: f32 = 18.0;
+const CREW_STRIP_AVATAR_LOGO: f32 = 11.0;
+const CREW_STRIP_AVATAR_OVERLAP: f32 = 5.0;
+const CREW_STRIP_AVATAR_MAX: usize = 3;
+const CREW_STRIP_POPOVER_ROW_H: f32 = 30.0;
+const CREW_STRIP_POPOVER_MAX_ROWS: usize = 8;
+const CREW_STRIP_POPOVER_MAX_W: f32 = 360.0;
+
+fn crewStripRowActive(attention: controller.Attention) bool {
+    return attention == .running or attention == .approval or attention == .blocked;
+}
+
+fn crewStripStatusLabel(attention: controller.Attention) []const u8 {
+    return switch (attention) {
+        .running => "Working",
+        .approval => "Needs you",
+        .blocked => "Blocked",
+        .done => "Done",
+        .failed => "Failed",
+        .idle => "Idle",
+    };
+}
+
+fn crewStripRingColor(state: *runtime.AppState, attention: controller.Attention) [4]f32 {
+    return switch (attention) {
+        .running => blk: {
+            if (state.app_config.reduced_motion.companion) break :blk theme.withAlpha(theme.accent(), 200);
+            state.sidebar_pulse_animating = true;
+            const pulse = theme.activityPulse(profiler.nowNs());
+            break :blk theme.withAlpha(theme.accent(), @intFromFloat(140.0 + (0.35 + 0.65 * pulse) * 115.0));
+        },
+        .approval, .blocked => theme.warning(),
+        .done => theme.withAlpha(theme.statusSuccess(), 150),
+        .failed => theme.statusFailed(),
+        .idle => theme.COLOR_TEXT_SUBTLE,
+    };
+}
+
+fn crewStripElapsedLabel(buf: []u8, row: *const controller.ChatRow, now_ms: i64) []const u8 {
+    if (crewStripRowActive(row.attention) and row.started_at_ms > 0) {
+        const elapsed_ms = @max(now_ms - row.started_at_ms, 0);
+        const total_seconds: u64 = @intCast(@divTrunc(elapsed_ms, std.time.ms_per_s));
+        const hours = total_seconds / 3600;
+        const minutes = (total_seconds / 60) % 60;
+        const seconds = total_seconds % 60;
+        if (hours > 0) return std.fmt.bufPrint(buf, "{d}:{d:0>2}:{d:0>2}", .{ hours, minutes, seconds }) catch "0:00";
+        return std.fmt.bufPrint(buf, "{d}:{d:0>2}", .{ minutes, seconds }) catch "0:00";
+    }
+    if (row.updated_at_ms <= 0) return "";
+    const elapsed_s = @max(@as(i64, 0), @divTrunc(now_ms - row.updated_at_ms, std.time.ms_per_s));
+    if (elapsed_s < 60) return "now";
+    if (elapsed_s < 3600) return std.fmt.bufPrint(buf, "{d}m ago", .{@divFloor(elapsed_s, 60)}) catch "";
+    if (elapsed_s < 86_400) return std.fmt.bufPrint(buf, "{d}h ago", .{@divFloor(elapsed_s, 3600)}) catch "";
+    return std.fmt.bufPrint(buf, "{d}d ago", .{@divFloor(elapsed_s, 86_400)}) catch "";
+}
+
+fn collectCrewStripActiveRows(companion: *const controller, out: *[CREW_STRIP_AVATAR_MAX]usize) usize {
+    var count: usize = 0;
+    for (companion.crew[0..companion.crew_count], 0..) |row, idx| {
+        if (!crewStripRowActive(row.attention)) continue;
+        if (count < out.len) out[count] = idx;
+        count += 1;
+        if (count == out.len) break;
+    }
+    return count;
+}
+
+fn collectCrewStripRows(companion: *const controller, out: *[CREW_STRIP_POPOVER_MAX_ROWS]usize) usize {
+    var count: usize = 0;
+    // Active rows first (already ranked by urgency in `setCrew`), then settled rows.
+    for (companion.crew[0..companion.crew_count], 0..) |row, idx| {
+        if (!crewStripRowActive(row.attention)) continue;
+        if (count == out.len) return count;
+        out[count] = idx;
+        count += 1;
+    }
+    for (companion.crew[0..companion.crew_count], 0..) |row, idx| {
+        if (crewStripRowActive(row.attention)) continue;
+        if (count == out.len) return count;
+        out[count] = idx;
+        count += 1;
+    }
+    return count;
+}
+
+fn crewStripCapsuleRect(state: *runtime.AppState, strip: palette.Rect) palette.Rect {
+    if (strip.w <= 0.0 or strip.h <= 0.0) return .{};
+    const companion = &state.companion_controller;
+    const counts = companion.activeCrewCounts();
+    const total_active = counts.totalActive();
+    if (total_active == 0) return .{};
+    const s = companionScale();
+    const avatar = CREW_STRIP_AVATAR * s;
+    const avatar_step = avatar - CREW_STRIP_AVATAR_OVERLAP * s;
+    const avatar_count = @min(total_active, CREW_STRIP_AVATAR_MAX);
+    const avatars_w = if (avatar_count == 0) 0.0 else avatar + avatar_step * @as(f32, @floatFromInt(avatar_count - 1));
+    const label_font = 12.0 * s;
+    const meta_font = 11.5 * s;
+    var more_buf: [16]u8 = undefined;
+    const more = if (total_active > CREW_STRIP_AVATAR_MAX) (std.fmt.bufPrint(&more_buf, "+{d}", .{total_active - CREW_STRIP_AVATAR_MAX}) catch "") else "";
+    const more_w = if (more.len > 0) 4.0 * s + text_measure.textWidth(.ui, meta_font, more) else 0.0;
+    var label_buf: [80]u8 = undefined;
+    const label_raw = controller.formatCrewStripLabel(&label_buf, counts.working, counts.needs_you);
+    const pad_l = 8.0 * s;
+    const pad_r = 10.0 * s;
+    const gap = 7.0 * s;
+    const chevron_w = 11.0 * s;
+    const base_w = pad_l + avatars_w + more_w + gap + 6.0 * s + chevron_w + pad_r;
+    const label_max = @max(strip.w - base_w, 0.0);
+    const label_w = @min(@ceil(text_measure.textWidth(.ui_bold, label_font, label_raw)) + 2.0, label_max);
+    const capsule_w = @min(base_w + label_w, strip.w);
+    return snappedRect(.{
+        .x = strip.x + (strip.w - capsule_w) * 0.5,
+        .y = strip.y,
+        .w = capsule_w,
+        .h = strip.h,
+    });
+}
+
+fn crewStripPopoverRect(state: *runtime.AppState, geometry: Geometry, row_count: usize) palette.Rect {
+    if (row_count == 0 or geometry.crew_strip.h <= 0.0) return .{};
+    const s = companionScale();
+    const pad = 6.0 * s;
+    const row_h = CREW_STRIP_POPOVER_ROW_H * s;
+    const capsule = crewStripCapsuleRect(state, geometry.crew_strip);
+    const max_w = @max(geometry.panel.w - 16.0 * s, 0.0);
+    const w = @min(@min(CREW_STRIP_POPOVER_MAX_W * s, @max(geometry.crew_strip.w, 220.0 * s)), max_w);
+    const h = pad * 2.0 + row_h * @as(f32, @floatFromInt(row_count));
+    const min_x = geometry.panel.x + 8.0 * s;
+    const max_x = @max(geometry.panel.x + geometry.panel.w - 8.0 * s - w, min_x);
+    const x = std.math.clamp(capsule.x + capsule.w * 0.5 - w * 0.5, min_x, max_x);
+    const y = @max(geometry.header.y + geometry.header.h + 6.0 * s, geometry.crew_strip.y - 6.0 * s - h);
+    return snappedRect(.{ .x = x, .y = y, .w = w, .h = h });
+}
+
+fn crewStripRowRect(popover: palette.Rect, index: usize) palette.Rect {
+    const s = companionScale();
+    const pad = 6.0 * s;
+    const row_h = CREW_STRIP_POPOVER_ROW_H * s;
+    return snappedRect(.{
+        .x = popover.x + pad,
+        .y = popover.y + pad + row_h * @as(f32, @floatFromInt(index)),
+        .w = @max(popover.w - pad * 2.0, 0.0),
+        .h = row_h,
+    });
+}
+
+fn registerCrewStripHits(state: *runtime.AppState, geometry: Geometry) void {
+    const companion = &state.companion_controller;
+    if (geometry.crew_strip.h <= 0.0 or companion.menu != .none) return;
+    const capsule = crewStripCapsuleRect(state, geometry.crew_strip);
+    addTabHit(companion, capsule, .crew_strip_toggle, 0);
+    if (!companion.crew_strip_open) return;
+    var indices: [CREW_STRIP_POPOVER_MAX_ROWS]usize = undefined;
+    const rows = collectCrewStripRows(companion, &indices);
+    if (rows == 0) return;
+    const popover = crewStripPopoverRect(state, geometry, rows);
+    companion.addHit(popover, .panel);
+    for (indices[0..rows], 0..) |crew_idx, i| {
+        addTabHit(companion, crewStripRowRect(popover, i), .crew_open, crew_idx);
+    }
+}
+
+fn moveCrewStripPopoverFocus(companion: *const controller, key: palette.event.Keycode) ?controller.SheetStop {
+    var row_stops: [CREW_STRIP_POPOVER_MAX_ROWS]controller.SheetStop = undefined;
+    var count: usize = 0;
+    for (companion.main_stops[0..companion.main_stop_count]) |stop| {
+        if (stop.action != .crew_open) continue;
+        if (count == row_stops.len) break;
+        row_stops[count] = stop;
+        count += 1;
+    }
+    if (count == 0) return null;
+    const current: ?usize = if (companion.main_focus) |focus| blk: {
+        for (row_stops[0..count], 0..) |stop, idx| {
+            if (stop.action == focus.action and stop.index == focus.index) break :blk idx;
+        }
+        break :blk null;
+    } else null;
+    const next_idx: usize = switch (key) {
+        .home => 0,
+        .end => count - 1,
+        .up => if (current) |i| (i + count - 1) % count else count - 1,
+        else => if (current) |i| (i + 1) % count else 0,
+    };
+    return row_stops[next_idx];
+}
+
+fn drawCrewStripProviderAvatar(
+    state: *runtime.AppState,
+    rect: palette.Rect,
+    row: *const controller.ChatRow,
+    cutout: [4]f32,
+    clip: palette.Rect,
+) void {
+    const s = companionScale();
+    const snapped = snappedRect(rect);
+    const ring_w = snappedStroke(1.5 * s);
+    const sep = snappedStroke(2.0 * s);
+    const outer = snappedRect(.{ .x = snapped.x - sep, .y = snapped.y - sep, .w = snapped.w + sep * 2.0, .h = snapped.h + sep * 2.0 });
+    queueRoundedRectClipped(state, outer, color(cutout), outer.w * 0.5, clip);
+    const ring_col = color(crewStripRingColor(state, row.attention));
+    state.palette_overlay_batch.panelClipped(state.allocator, snapped, color(theme.COLOR_PANEL_ALT), ring_col, snapped.w * 0.5, ring_w, snappedRect(nonNegativeRect(clip))) catch {};
+
+    var drew_logo = false;
+    if (std.meta.stringToEnum(runtime.Provider, row.provider.slice())) |provider| {
+        if (state.providerLogoTexture(provider)) |cached| {
+            if (cached.valid and cached.texture_id != 0 and cached.width > 0 and cached.height > 0) {
+                const logo = CREW_STRIP_AVATAR_LOGO * s;
+                const fw: f32 = @floatFromInt(cached.width);
+                const fh: f32 = @floatFromInt(cached.height);
+                const fit_scale = @min(logo / fw, logo / fh);
+                const dw = fw * fit_scale;
+                const dh = fh * fit_scale;
+                const img_rect = snappedRect(.{
+                    .x = snapped.x + (snapped.w - dw) * 0.5,
+                    .y = snapped.y + (snapped.h - dh) * 0.5,
+                    .w = dw,
+                    .h = dh,
+                });
+                const tint = theme.providerLogoTint(@tagName(provider));
+                state.palette_overlay_batch.image(
+                    state.allocator,
+                    img_rect,
+                    palette.TextureId.init(cached.texture_id),
+                    .{ .x = 0.0, .y = 0.0, .w = 1.0, .h = 1.0 },
+                    .{ .r = tint[0], .g = tint[1], .b = tint[2], .a = tint[3] },
+                    snappedRect(nonNegativeRect(clip)),
+                ) catch {};
+                drew_logo = true;
+            }
+        }
+    }
+    if (!drew_logo) {
+        const dot = 6.0 * s;
+        queueRoundedRectClipped(
+            state,
+            snappedRect(.{ .x = snapped.x + (snapped.w - dot) * 0.5, .y = snapped.y + (snapped.h - dot) * 0.5, .w = dot, .h = dot }),
+            ring_col,
+            dot * 0.5,
+            clip,
+        );
+    }
+}
+
+fn renderCrewStrip(state: *runtime.AppState, geometry: Geometry) void {
+    // Region: sidecar composer crew strip (stacked provider avatars, active counts, chevron).
+    if (geometry.crew_strip.h <= 0.0 or state.companion_controller.menu != .none) return;
+    const companion = &state.companion_controller;
+    const counts = companion.activeCrewCounts();
+    const total_active = counts.totalActive();
+    if (total_active == 0) return;
+    const s = companionScale();
+    const chrome = theme.companionChrome();
+    const capsule = crewStripCapsuleRect(state, geometry.crew_strip);
+    if (capsule.w <= 0.0 or capsule.h <= 0.0) return;
+
+    const stroke = snappedStroke(1.0 * s);
+    const hovered = pointInRect(capsule, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
+    const base_fill = theme.COLOR_PANEL;
+    const fill = if (companion.crew_strip_open)
+        theme.mix(base_fill, theme.COLOR_WHITE, 22.0 / 255.0)
+    else if (hovered)
+        theme.mix(base_fill, theme.COLOR_WHITE, 14.0 / 255.0)
+    else
+        base_fill;
+    const spread = 2.5 * s;
+    queueRoundedRect(
+        state,
+        .{ .x = capsule.x - spread, .y = capsule.y - spread + 1.5 * s, .w = capsule.w + spread * 2.0, .h = capsule.h + spread * 2.0 },
+        color(.{ 0.0, 0.0, 0.0, 0.22 }),
+        capsule.h * 0.5 + spread,
+    );
+    state.palette_overlay_batch.panel(state.allocator, capsule, color(fill), color(theme.border()), capsule.h * 0.5, stroke) catch {};
+
+    const cy = capsule.y + capsule.h * 0.5;
+    const avatar = CREW_STRIP_AVATAR * s;
+    const avatar_step = avatar - CREW_STRIP_AVATAR_OVERLAP * s;
+    var active_indices: [CREW_STRIP_AVATAR_MAX]usize = undefined;
+    const avatar_count = collectCrewStripActiveRows(companion, &active_indices);
+    var x = capsule.x + 8.0 * s;
+    for (active_indices[0..avatar_count]) |crew_idx| {
+        drawCrewStripProviderAvatar(state, .{ .x = x, .y = cy - avatar * 0.5, .w = avatar, .h = avatar }, &companion.crew[crew_idx], fill, capsule);
+        x += avatar_step;
+    }
+    const avatars_w = if (avatar_count == 0) 0.0 else avatar + avatar_step * @as(f32, @floatFromInt(avatar_count - 1));
+    x = capsule.x + 8.0 * s + avatars_w;
+    const meta_font = 11.5 * s;
+    if (total_active > CREW_STRIP_AVATAR_MAX) {
+        var more_buf: [16]u8 = undefined;
+        const more = std.fmt.bufPrint(&more_buf, "+{d}", .{total_active - CREW_STRIP_AVATAR_MAX}) catch "";
+        if (more.len > 0) {
+            x += 4.0 * s;
+            const more_w = text_measure.textWidth(.ui, meta_font, more);
+            queueText(state, .{ .x = x, .y = cy - meta_font * 0.7, .w = more_w + 1.0, .h = meta_font * 1.4 }, framePrint(state, "{s}", .{more}), color(chrome.text_muted), meta_font, capsule);
+            x += more_w;
+        }
+    }
+    x += 7.0 * s;
+    const chevron_w = 11.0 * s;
+    const label_font = 12.0 * s;
+    const label_max = @max(capsule.x + capsule.w - 10.0 * s - chevron_w - 6.0 * s - x, 0.0);
+    var label_buf: [80]u8 = undefined;
+    const label_raw = framePrint(state, "{s}", .{controller.formatCrewStripLabel(&label_buf, counts.working, counts.needs_you)});
+    const label = truncatedText(state, .ui_bold, label_font, label_max, label_raw);
+    const label_color = if (counts.needs_you > 0) theme.warning() else chrome.text;
+    queueBoldText(state, .{ .x = x, .y = cy - label_font * 0.7, .w = label_max, .h = label_font * 1.4 }, label, color(label_color), label_font, capsule);
+    queueIcon(
+        state,
+        .{ .x = capsule.x + capsule.w - 10.0 * s - chevron_w, .y = cy - chevron_w * 0.5, .w = chevron_w, .h = chevron_w },
+        if (companion.crew_strip_open) NF_COD_CHEVRON_DOWN else NF_COD_CHEVRON_RIGHT,
+        color(chrome.text_subtle),
+        capsule,
+    );
+}
+
+fn renderCrewStripPopover(state: *runtime.AppState, geometry: Geometry) void {
+    // Region: compact expandable crew list floating directly above the sidecar composer strip.
+    const companion = &state.companion_controller;
+    if (!companion.crew_strip_open or geometry.crew_strip.h <= 0.0 or companion.menu != .none) return;
+    var indices: [CREW_STRIP_POPOVER_MAX_ROWS]usize = undefined;
+    const rows = collectCrewStripRows(companion, &indices);
+    if (rows == 0) return;
+
+    const s = companionScale();
+    const chrome = theme.companionChrome();
+    const popover = crewStripPopoverRect(state, geometry, rows);
+    const radius = 10.0 * s;
+    const stroke = snappedStroke(1.0 * s);
+    const spread = 3.0 * s;
+    queueRoundedRect(
+        state,
+        .{ .x = popover.x - spread, .y = popover.y - spread + 2.0 * s, .w = popover.w + spread * 2.0, .h = popover.h + spread * 2.0 },
+        color(.{ 0.0, 0.0, 0.0, 0.28 }),
+        radius + spread,
+    );
+    state.palette_overlay_batch.panel(state.allocator, popover, color(theme.COLOR_PANEL), color(theme.border()), radius, stroke) catch {};
+
+    const mx = state.transcript_controller.palette_mouse_x;
+    const my = state.transcript_controller.palette_mouse_y;
+    const now_ms = platform_runtime.unixTimestampMs();
+    const pad_x = 8.0 * s;
+    const row_avatar = CREW_STRIP_AVATAR * s;
+    const title_font = 12.0 * s;
+    const status_font = 11.0 * s;
+
+    for (indices[0..rows], 0..) |crew_idx, i| {
+        const row_rect = crewStripRowRect(popover, i);
+        const row = &companion.crew[crew_idx];
+        const hovered = pointInRect(row_rect, mx, my);
+        if (hovered) {
+            queueRoundedRectClipped(state, row_rect, color(theme.withAlpha(theme.COLOR_WHITE, 18)), 7.0 * s, popover);
+        }
+        const ry = row_rect.y + row_rect.h * 0.5;
+        drawCrewStripProviderAvatar(
+            state,
+            .{ .x = row_rect.x + pad_x, .y = ry - row_avatar * 0.5, .w = row_avatar, .h = row_avatar },
+            row,
+            theme.COLOR_PANEL,
+            popover,
+        );
+
+        var time_buf: [32]u8 = undefined;
+        const time_text = crewStripElapsedLabel(&time_buf, row, now_ms);
+        const time_w = if (time_text.len > 0) text_measure.textWidth(.ui, status_font, time_text) else 0.0;
+        const status_text = crewStripStatusLabel(row.attention);
+        const status_w = text_measure.textWidth(.ui, status_font, status_text);
+        const status_color = if (crewStripRowActive(row.attention))
+            crewStripRingColor(state, row.attention)
+        else if (row.attention == .done)
+            chrome.text_subtle
+        else if (row.attention == .failed)
+            theme.statusFailed()
+        else
+            chrome.text_subtle;
+
+        var right_x = row_rect.x + row_rect.w - pad_x;
+        if (time_w > 0.0) {
+            right_x -= time_w;
+            queueText(state, .{ .x = right_x, .y = ry - status_font * 0.7, .w = time_w + 1.0, .h = status_font * 1.4 }, framePrint(state, "{s}", .{time_text}), color(chrome.text_subtle), status_font, popover);
+            right_x -= 7.0 * s;
+        }
+        right_x -= status_w;
+        queueText(state, .{ .x = right_x, .y = ry - status_font * 0.7, .w = status_w + 1.0, .h = status_font * 1.4 }, status_text, color(status_color), status_font, popover);
+
+        const title_x = row_rect.x + pad_x + row_avatar + 8.0 * s;
+        const title_max = @max(right_x - 8.0 * s - title_x, 0.0);
+        const title = truncatedText(state, .ui, title_font, title_max, row.title.slice());
+        const title_color = if (!crewStripRowActive(row.attention) and !hovered) chrome.text_muted else chrome.text;
+        queueText(state, .{ .x = title_x, .y = ry - title_font * 0.7, .w = title_max, .h = title_font * 1.4 }, title, color(title_color), title_font, popover);
+    }
 }
 
 fn errorMessage(state: *runtime.AppState) []const u8 {
@@ -4470,13 +4958,51 @@ pub fn handleMainViewKeyDown(state: *runtime.AppState, event: *const palette.eve
     if (needs_view.tabFocused()) return needs_view.handleKeyDown(state, event);
     if (companion.main_stop_count == 0) return false;
     if (event.mod.primary() or event.mod.alt) return false;
-    const main_view = state.companionMainViewActive() or (companion.visibility == .sidecar_open and companion.expanded);
-    if (!main_view) return false;
+    const active_surface = state.companionMainViewActive() or companion.visibility == .sidecar_open;
+    if (!active_surface) return false;
+    if (companion.visibility == .sidecar_open and companion.crew_strip_open) {
+        if (event.key == .escape) {
+            companion.crew_strip_open = false;
+            if (companion.main_focus) |focus| {
+                if (focus.action == .crew_open) {
+                    companion.main_focus = for (companion.main_stops[0..companion.main_stop_count]) |stop| {
+                        if (stop.action == .crew_strip_toggle) break stop;
+                    } else null;
+                    if (companion.main_focus == null) companion.main_focus_visible = false;
+                }
+            }
+            refreshAfterKey(state);
+            return true;
+        }
+        if (companion.main_focus == null) {
+            switch (event.key) {
+                .up, .down, .home, .end => {
+                    const target = moveCrewStripPopoverFocus(companion, event.key);
+                    if (target) |stop| {
+                        companion.main_focus = stop;
+                        companion.main_focus_visible = true;
+                        state.blurPaletteComposer();
+                        state.blurCompanionComposer();
+                        refreshAfterKey(state);
+                        return true;
+                    }
+                    return false;
+                },
+                .tab => {
+                    companion.crew_strip_open = false;
+                    refreshAfterKey(state);
+                    return false;
+                },
+                else => return false,
+            }
+        }
+    }
     if (companion.main_focus == null) {
         if (event.key != .f6 or event.mod.shift) return false;
         companion.main_focus = companion.main_stops[0];
         companion.main_focus_visible = true;
         state.blurPaletteComposer();
+        state.blurCompanionComposer();
         state.markDirty();
         return true;
     }
@@ -4512,7 +5038,17 @@ pub fn handleMainViewKeyDown(state: *runtime.AppState, event: *const palette.eve
             return true;
         },
         // R9: the chat picker's rows are one stop; Up/Down choose.
-        .up, .down => {
+        // Sidecar crew strip popover: Up/Down/Home/End move between crew rows.
+        .up, .down, .home, .end => {
+            if (companion.visibility == .sidecar_open and companion.crew_strip_open) {
+                if (moveCrewStripPopoverFocus(companion, event.key)) |stop| {
+                    companion.main_focus = stop;
+                    companion.main_focus_visible = true;
+                    refreshAfterKey(state);
+                    return true;
+                }
+            }
+            if (event.key == .home or event.key == .end) return true;
             if (companion.main_focus.?.action != .rule_pick) return true;
             rules_panel.movePick(state, event.key == .down);
         },
@@ -4563,7 +5099,12 @@ fn runMainAction(state: *runtime.AppState, action: controller.HitAction, index: 
         .live_status => companion.live_details_open = !companion.live_details_open,
         .brain_menu => companion.openMenu(.brain),
         .card_action => handleCardAction(state, index / 4, @intCast(index % 4)),
-        .crew_open => state.openCompanionChatRow(false, index),
+        .crew_strip_toggle => companion.crew_strip_open = !companion.crew_strip_open,
+        .crew_open => {
+            companion.crew_strip_open = false;
+            companion.noteCrewOpened(index);
+            state.openCompanionChatRow(false, index);
+        },
         .menu_edit => openEditSheet(state),
         .budget_step => state.stepActiveCompanionBudget(index == 1),
         .routines_freely => state.toggleActiveCompanionRoutinesFreely(),
@@ -7994,6 +8535,7 @@ fn testState(allocator: std.mem.Allocator, state: *runtime.AppState) !void {
     state.provider_controller = .{};
     state.codex_model_options = .empty;
     state.questions = .{};
+    state.file_search_controller = .{};
     state.allocator = allocator;
     state.app_config = .{ .companion_enabled = true, .workspace_tabs = .disabled };
     state.sidebar_hidden = true;
@@ -8004,6 +8546,7 @@ fn testState(allocator: std.mem.Allocator, state: *runtime.AppState) !void {
     state.live_voice = .{};
     state.companion_roster = .{};
     state.companion_sync = .{};
+    state.linked_chats = .{};
     state.runtime_service = null;
     state.remote_companion_sync = .{};
     state.companion_remote_frame_revision = 0;
@@ -8030,6 +8573,7 @@ fn countHits(state: *const runtime.AppState, action: controller.HitAction) usize
 }
 
 fn deinitTestState(allocator: std.mem.Allocator, state: *runtime.AppState) void {
+    state.file_search_controller.deinit(allocator);
     state.questions.deinit(allocator);
     state.codex_model_options.deinit(allocator);
     for (state.project_controller.projects.items) |*project| project.deinit(allocator);
@@ -9931,4 +10475,131 @@ test "sidecar conversationalTextWithMentions renders clean @Title links without 
     try std.testing.expectEqualStrings("companion:cmp_1?workspace_id=verde-companions&local_thread_id=ct_1&host=rt_mac", parsed.mentions[0].href);
     try std.testing.expectEqualStrings("@Fix pins", parsed.text[parsed.mentions[1].start..parsed.mentions[1].end]);
     try std.testing.expectEqualStrings("chat:ws_2/th_9?host=rt_mac", parsed.mentions[1].href);
+}
+
+test "sidecar crew strip renders active label without em-dashes, toggles popover, supports keyboard and Escape, and collapses when idle" {
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+    openTestPanel(&state, 1360.0, 860.0);
+
+    // Idle: crew strip collapses away completely.
+    var idle_rows = [_]controller.ChatRow{.{ .attention = .done }};
+    _ = idle_rows[0].workspace_id.set("ws");
+    _ = idle_rows[0].thread_id.set("done-1");
+    idle_rows[0].title.set("Finished task");
+    state.companion_controller.setCrew(&idle_rows);
+    var geometry = computeGeometry(&state, 1360.0, 860.0);
+    try std.testing.expectEqual(@as(f32, 0.0), geometry.crew_strip.h);
+    try std.testing.expectEqual(CrewRingState.none, activeCrewRingState(&state));
+
+    // Active: 4 working (3 running + 1 blocked) + 1 needs you -> "4 crews working · 1 needs you".
+    const now_ms = platform_runtime.unixTimestampMs();
+    var rows: [5]controller.ChatRow = .{
+        .{ .attention = .approval, .started_at_ms = now_ms - 70_000 },
+        .{ .attention = .running, .started_at_ms = now_ms - 130_000 },
+        .{ .attention = .running, .started_at_ms = now_ms - 10_000 },
+        .{ .attention = .running, .started_at_ms = now_ms - 20_000 },
+        .{ .attention = .blocked, .updated_at_ms = now_ms - 180_000 },
+    };
+    const titles = [_][]const u8{ "Approve release", "Run desktop tests", "Update docs", "Check logs", "Wait on schema" };
+    for (&rows, titles, 0..) |*row, title, idx| {
+        var id_buf: [16]u8 = undefined;
+        _ = row.workspace_id.set("ws");
+        _ = row.thread_id.set(std.fmt.bufPrint(&id_buf, "crew-{d}", .{idx}) catch unreachable);
+        row.title.set(title);
+        row.provider.set(if (idx % 2 == 0) "claude" else "codex");
+    }
+    state.companion_controller.setCrew(&rows);
+    try std.testing.expectEqual(CrewRingState.needs_you, activeCrewRingState(&state));
+
+    geometry = computeGeometry(&state, 1360.0, 860.0);
+    try std.testing.expect(geometry.crew_strip.h > 0.0);
+    registerHits(&state, geometry);
+    const capsule = crewStripCapsuleRect(&state, geometry.crew_strip);
+    try std.testing.expectEqual(palette.platform.CursorShape.pointer, systemCursorAt(&state, capsule.x + 12.0, capsule.y + capsule.h * 0.5).?);
+
+    state.palette_overlay_batch.clear();
+    render(&state, 1360.0, 860.0);
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "4 crews working · 1 needs you"));
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "+2"));
+
+    // Click hit on capsule routes to `.crew_strip_toggle` and opens the compact expandable crew list.
+    const down_res = state.companion_controller.handlePointerButton(capsule.x + 12.0, capsule.y + capsule.h * 0.5, 1, true);
+    try std.testing.expect(down_res.consumed);
+    try std.testing.expectEqual(controller.HitAction.crew_strip_toggle, down_res.action.?);
+    _ = state.companion_controller.handlePointerButton(capsule.x + 12.0, capsule.y + capsule.h * 0.5, 1, false);
+    state.companion_controller.crew_strip_open = true;
+    registerHits(&state, geometry);
+
+    var elapsed_buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("1:10", crewStripElapsedLabel(&elapsed_buf, &rows[0], now_ms));
+    try std.testing.expectEqualStrings("2:10", crewStripElapsedLabel(&elapsed_buf, &rows[1], now_ms));
+    try std.testing.expectEqualStrings("3m ago", crewStripElapsedLabel(&elapsed_buf, &rows[4], now_ms));
+
+    state.palette_overlay_batch.clear();
+    render(&state, 1360.0, 860.0);
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Approve release"));
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Needs you"));
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Working"));
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Blocked"));
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "3m ago"));
+
+    // Popover rows get pointer cursor and keyboard Up/Down + Escape closes the popover.
+    var indices: [CREW_STRIP_POPOVER_MAX_ROWS]usize = undefined;
+    const row_count = collectCrewStripRows(&state.companion_controller, &indices);
+    const popover = crewStripPopoverRect(&state, geometry, row_count);
+    const first_row = crewStripRowRect(popover, 0);
+    try std.testing.expectEqual(palette.platform.CursorShape.pointer, systemCursorAt(&state, first_row.x + 12.0, first_row.y + first_row.h * 0.5).?);
+
+    const down_key: palette.event.KeyEvent = .{ .key = .down, .down = true };
+    try std.testing.expect(handleMainViewKeyDown(&state, &down_key));
+    try std.testing.expect(state.companion_controller.main_focus != null);
+    try std.testing.expectEqual(controller.HitAction.crew_open, state.companion_controller.main_focus.?.action);
+    try std.testing.expect(state.companion_controller.main_focus_visible);
+
+    const esc_key: palette.event.KeyEvent = .{ .key = .escape, .down = true };
+    try std.testing.expect(handleMainViewKeyDown(&state, &esc_key));
+    try std.testing.expect(!state.companion_controller.crew_strip_open);
+}
+
+test "sidebar and header companion avatar ring uses live crew for active and crew_index for non-active" {
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+
+    try state.companion_roster.applyList(allocator,
+        \\{"revision":1,"active_id":"cmp_1","companions":[
+        \\  {"id":"cmp_1","name":"Juniper","thread_id":"t1","workspace_id":"verde-companions"},
+        \\  {"id":"cmp_2","name":"Otto","thread_id":"t2","workspace_id":"verde-companions"}
+        \\]}
+    );
+    var live_row = [_]controller.ChatRow{.{ .attention = .running }};
+    _ = live_row[0].workspace_id.set("ws");
+    _ = live_row[0].thread_id.set("c1");
+    state.companion_controller.setCrew(&live_row);
+    state.companion_controller.crew_index[0].companion_id.set("cmp_2");
+    state.companion_controller.crew_index[0].attention = .approval;
+    state.companion_controller.crew_index_count = 1;
+
+    try std.testing.expectEqual(CrewRingState.working, sidebarCrewRingState(&state, 0));
+    try std.testing.expectEqual(CrewRingState.needs_you, sidebarCrewRingState(&state, 1));
+
+    // Reduced motion keeps working ring static without requesting pulse animation.
+    state.app_config.reduced_motion.companion = true;
+    state.sidebar_pulse_animating = false;
+    state.palette_overlay_batch.clear();
+    drawSidebarAvatarRing(&state, 0, .{ .x = 10.0, .y = 10.0, .w = 22.0, .h = 22.0 }, .{ .x = 0.0, .y = 0.0, .w = 200.0, .h = 200.0 });
+    try std.testing.expect(!state.sidebar_pulse_animating);
+    try std.testing.expect(state.palette_overlay_batch.commands.items.len > 0);
+
+    // Without reduced motion, working ring enables the breathing pulse animation.
+    state.app_config.reduced_motion.companion = false;
+    state.sidebar_pulse_animating = false;
+    drawSidebarAvatarRing(&state, 0, .{ .x = 10.0, .y = 10.0, .w = 22.0, .h = 22.0 }, .{ .x = 0.0, .y = 0.0, .w = 200.0, .h = 200.0 });
+    try std.testing.expect(state.sidebar_pulse_animating);
 }

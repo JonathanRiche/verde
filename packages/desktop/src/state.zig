@@ -5274,6 +5274,10 @@ pub const AppState = struct {
     companion_restore_chat_focus: bool = false,
     /// Daemon-linked child chats shown in the parent pane drawer.
     linked_chats: linked_chats_controller = .{},
+    /// Last `companion_sync.changeGeneration()` observed by `pollLinkedChats`
+    /// so `.companions` journal entries immediately refetch the active
+    /// companion's linked crew without waiting on poll timers.
+    linked_chats_companion_change_gen: u64 = 0,
     /// Chats blocked on workspace resources, resumed when they free up.
     resource_waiters: resource_waiters_controller = .{},
     companion_composer: CompanionComposerPrompt,
@@ -7589,7 +7593,35 @@ pub const AppState = struct {
                 }
             }
         }
+        const companion_gen = companion_sync_mod.changeGeneration();
+        if (companion_gen != self.linked_chats_companion_change_gen) {
+            self.linked_chats_companion_change_gen = companion_gen;
+            self.requestActiveCompanionLinkedChatsRefetch(now);
+        }
         return self.linked_chats.poll(self.allocator, self.storage.pref_path, now);
+    }
+
+    /// Triggers an immediate `chat.links.list` refetch for the active companion
+    /// when a `.companions` journal entry arrives, without waiting on timers.
+    fn requestActiveCompanionLinkedChatsRefetch(self: *AppState, now: i64) void {
+        if (self.activeCompanionThreadLocation()) |location| {
+            const project = &self.project_controller.projects.items[location.project_index];
+            const thread = &project.threads.items[location.thread_index];
+            if (!self.linked_chats.requestRefetch(project.id, thread.local_thread_id, now)) {
+                if (self.companion_controller.visibility == .sidecar_open or self.companionMainViewActive()) {
+                    if (self.linked_chats.markWanted(self.allocator, project.id, thread.local_thread_id, now)) |parent| {
+                        parent.refetch_requested = true;
+                    }
+                }
+            }
+            return;
+        }
+        if (self.companion_roster.activeConst()) |active| {
+            if (!active.is_remote and !active.thread_id.isEmpty()) {
+                const ws_id = if (active.home_workspace_id.len > 0) active.home_workspace_id.slice() else companion_roster_mod.HOME_WORKSPACE_ID;
+                _ = self.linked_chats.requestRefetch(ws_id, active.thread_id.slice(), now);
+            }
+        }
     }
 
     /// Opens a linked child, loading its durable transcript when it is not
@@ -14392,6 +14424,7 @@ pub const AppState = struct {
                     row.workspace_id.set(jsonString(item.object, "workspace_id"));
                     row.thread_id.set(jsonString(item.object, "thread_id"));
                     row.title.set(jsonString(item.object, "title"));
+                    row.provider.set(jsonString(item.object, "provider"));
                     row.attention = std.meta.stringToEnum(companion_controller.Attention, jsonString(item.object, "attention")) orelse .idle;
                     panel.crew_index[panel.crew_index_count] = row;
                     panel.crew_index_count += 1;
@@ -15312,6 +15345,7 @@ pub const AppState = struct {
                     row.provider.set(entry.provider);
                     if (row.attention != .blocked) row.detail.set(firstLine(entry.summary));
                     // Links have no finished-at time; the last update stands in.
+                    row.started_at_ms = entry.started_at_ms;
                     row.updated_at_ms = entry.updated_at_ms;
                     rows[count] = row;
                     count += 1;

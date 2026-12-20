@@ -109,11 +109,20 @@ struct CompanionShortcutButton: View {
     var body: some View {
         let favorite = target.identity == entry.shortcuts.favorite
         let duplicate = entry.pinnedEntries.filter { $0.row.name == target.row.name }.count > 1
+        let crewRing: CompanionAvatarRing = target.available
+            ? entry.model.crewSummary(for: target.row.id, hostID: target.hostID).avatar_ring
+            : .none
         Button { entry.openShortcut(target.identity) } label: {
             VStack(spacing: 2) {
-                CompanionAvatar(entry: target.row, state: target.available ? .idle : .blocked,
-                                width: 32, badges: false, decorative: true)
-                    .frame(width: 38, height: 38)
+                ZStack {
+                    if crewRing != .none {
+                        Circle().fill(VerdeTheme.panel)
+                        CompanionAvatarRingOverlay(ring: crewRing, lineWidth: 2)
+                    }
+                    CompanionAvatar(entry: target.row, state: target.available ? .idle : .blocked,
+                                    width: crewRing != .none ? 26 : 32, badges: false, decorative: true)
+                }
+                .frame(width: 38, height: 38)
                     .overlay(alignment: .bottomTrailing) {
                         if favorite {
                             Image(systemName: "star.fill").font(.system(size: 11)).foregroundStyle(VerdeTheme.accent)

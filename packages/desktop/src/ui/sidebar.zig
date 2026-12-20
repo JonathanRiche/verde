@@ -3363,7 +3363,9 @@ fn renderCompanionsSection(state: *runtime.AppState, rect: palette.Rect, clip: p
             queuePaletteRoundedRect(state, row, paletteColor(hoverFill()), theme.scaledUi(8.0));
         }
         const cy = row.y + row.h * 0.5;
-        companion_ui.drawSidebarAvatarAt(state, index, .{ .x = row.x + theme.scaledUi(5.0), .y = cy - avatar * 0.5, .w = avatar, .h = avatar }, clip);
+        const avatar_rect: palette.Rect = .{ .x = row.x + theme.scaledUi(5.0), .y = cy - avatar * 0.5, .w = avatar, .h = avatar };
+        companion_ui.drawSidebarAvatarRing(state, index, avatar_rect, clip);
+        companion_ui.drawSidebarAvatarAt(state, index, avatar_rect, clip);
         var right = row.x + row.w - theme.scaledUi(8.0);
         // When a single companion owns every item in the "Needs you" row right
         // above, don't repeat the exact same amber [N] badge 24px below.

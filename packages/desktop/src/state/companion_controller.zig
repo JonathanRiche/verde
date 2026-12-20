@@ -147,6 +147,8 @@ pub const HitAction = enum {
     crew_open,
     /// Crew header: show or hide the crew list.
     crew_toggle,
+    /// Sidecar composer crew strip: toggle the compact expandable crew list.
+    crew_strip_toggle,
     /// "N done" fold: list or hide the finished crew rows.
     crew_done_toggle,
     /// "Clear done": unlink finished crew chats from the companion thread.
@@ -746,8 +748,52 @@ pub const CrewIndexRow = struct {
     workspace_id: ShortText = .{},
     thread_id: ShortText = .{},
     title: ShortText = .{},
+    provider: ShortText = .{},
     attention: Attention = .idle,
 };
+
+/// Subtle ring around a companion avatar when its crew is active or waiting.
+pub const CrewRingState = enum {
+    none,
+    working,
+    needs_you,
+};
+
+/// Active crew breakdown for the composer crew strip (running + blocked vs needs you).
+pub const ActiveCrewCounts = struct {
+    working: usize = 0,
+    needs_you: usize = 0,
+
+    pub fn totalActive(self: ActiveCrewCounts) usize {
+        return self.working + self.needs_you;
+    }
+};
+
+/// Formats the crew strip label above the composer (no em-dashes; middle dot separator).
+pub fn formatCrewStripLabel(buf: []u8, working: usize, needs_you: usize) []const u8 {
+    if (working > 0 and needs_you > 0) {
+        return std.fmt.bufPrint(buf, "{d} crew{s} working \u{00B7} {d} need{s} you", .{
+            working,
+            if (working == 1) "" else "s",
+            needs_you,
+            if (needs_you == 1) "s" else "",
+        }) catch "Crews working";
+    }
+    if (working > 0) {
+        return std.fmt.bufPrint(buf, "{d} crew{s} working", .{
+            working,
+            if (working == 1) "" else "s",
+        }) catch "Crews working";
+    }
+    if (needs_you > 0) {
+        return std.fmt.bufPrint(buf, "{d} crew{s} need{s} you", .{
+            needs_you,
+            if (needs_you == 1) "" else "s",
+            if (needs_you == 1) "s" else "",
+        }) catch "Crew needs you";
+    }
+    return "";
+}
 
 pub const CardKind = enum { approval, routine_proposal, workspace_request, budget, blocked, self_change, decision, other };
 
@@ -979,6 +1025,8 @@ pub const ChatRow = struct {
     detail: ShortText = .{},
     provider: ShortText = .{},
     attention: Attention = .idle,
+    /// When the linked crew's current turn started (0 when unknown).
+    started_at_ms: i64 = 0,
     /// Daemon `updated_at_ms` of the link (latest task update). Links carry no
     /// separate finished-at time, so for a done row this stands in for when it
     /// finished; 0 when unknown (auto-tidy then only uses "already opened").
@@ -1276,6 +1324,8 @@ inbox_count: usize = 0,
 /// Crew list shown under its one-line summary. Collapsed by default; opens
 /// itself when a crew row starts needing the user (see `setCrew`).
 crew_list_open: bool = false,
+/// Compact expandable crew list above the sidecar composer strip.
+crew_strip_open: bool = false,
 /// Finished rows listed under the "N done" fold.
 crew_done_open: bool = false,
 /// Lists the done rows auto-tidy hides (opened, or older than a day).
@@ -1725,6 +1775,8 @@ pub fn handleEscapeKey(self: *Self, down: bool) bool {
     self.escape_key_captured = true;
     if (self.menu != .none) {
         self.closeMenu();
+    } else if (self.crew_strip_open) {
+        self.crew_strip_open = false;
     } else if (self.textRange() != null) {
         self.clearTextSelection();
     } else if (!self.schedule_confirm.isEmpty()) {
@@ -1922,7 +1974,47 @@ pub fn setCrew(self: *Self, next: []const ChatRow) void {
     @memcpy(self.crew_need_keys[0..count], keys[0..count]);
     self.crew_need_count = count;
     if (new_need) self.crew_list_open = true;
+    if (self.activeCrewCounts().totalActive() == 0) self.crew_strip_open = false;
     self.refreshPosture();
+}
+
+pub fn activeCrewCounts(self: *const Self) ActiveCrewCounts {
+    var counts: ActiveCrewCounts = .{};
+    for (self.crew[0..self.crew_count]) |row| {
+        switch (row.attention) {
+            .approval => counts.needs_you += 1,
+            .running, .blocked => counts.working += 1,
+            .failed, .done, .idle => {},
+        }
+    }
+    return counts;
+}
+
+/// Avatar ring state for the active companion from its live crew rows.
+pub fn crewRingState(self: *const Self) CrewRingState {
+    var working = false;
+    for (self.crew[0..self.crew_count]) |row| {
+        switch (row.attention) {
+            .approval => return .needs_you,
+            .running, .blocked => working = true,
+            .failed, .done, .idle => {},
+        }
+    }
+    return if (working) .working else .none;
+}
+
+/// Avatar ring state for a companion by id from the daemon's crew index.
+pub fn crewRingStateForIndex(self: *const Self, companion_id: []const u8) CrewRingState {
+    var working = false;
+    for (self.crew_index[0..self.crew_index_count]) |*row| {
+        if (!std.mem.eql(u8, row.companion_id.slice(), companion_id)) continue;
+        switch (row.attention) {
+            .approval => return .needs_you,
+            .running, .blocked => working = true,
+            .failed, .done, .idle => {},
+        }
+    }
+    return if (working) .working else .none;
 }
 
 /// Only a protected approval interrupts the user. Other crew status stays in Crew.
@@ -2651,4 +2743,75 @@ test "conversation tail glides toward a streaming tail and stops when the user s
     try std.testing.expectEqual(@as(f32, 160.0), companion.conversation_scroll_y);
     companion.scrollConversation(-50.0);
     try std.testing.expect(!companion.conversation_follow_tail);
+}
+
+test "crew strip label formats singular, plural, combined, and empty without em-dashes" {
+    var buf: [96]u8 = undefined;
+    try std.testing.expectEqualStrings("", formatCrewStripLabel(&buf, 0, 0));
+    try std.testing.expectEqualStrings("1 crew working", formatCrewStripLabel(&buf, 1, 0));
+    try std.testing.expectEqualStrings("4 crews working", formatCrewStripLabel(&buf, 4, 0));
+    try std.testing.expectEqualStrings("1 crew needs you", formatCrewStripLabel(&buf, 0, 1));
+    try std.testing.expectEqualStrings("2 crews need you", formatCrewStripLabel(&buf, 0, 2));
+    try std.testing.expectEqualStrings("1 crew working · 1 needs you", formatCrewStripLabel(&buf, 1, 1));
+    try std.testing.expectEqualStrings("4 crews working · 1 needs you", formatCrewStripLabel(&buf, 4, 1));
+    try std.testing.expectEqualStrings("4 crews working · 2 need you", formatCrewStripLabel(&buf, 4, 2));
+    for ([_][2]usize{ .{ 1, 0 }, .{ 4, 0 }, .{ 0, 1 }, .{ 0, 2 }, .{ 4, 1 }, .{ 2, 3 } }) |pair| {
+        const label = formatCrewStripLabel(&buf, pair[0], pair[1]);
+        try std.testing.expect(std.mem.indexOf(u8, label, "—") == null);
+    }
+}
+
+test "crew ring state reflects live crew and crew index priority and Escape closes crew strip" {
+    var companion = Self.init();
+    try std.testing.expectEqual(CrewRingState.none, companion.crewRingState());
+
+    var rows: [2]ChatRow = .{ .{ .attention = .done }, .{ .attention = .idle } };
+    _ = rows[0].workspace_id.set("ws");
+    _ = rows[0].thread_id.set("a");
+    _ = rows[1].workspace_id.set("ws");
+    _ = rows[1].thread_id.set("b");
+    companion.setCrew(&rows);
+    try std.testing.expectEqual(CrewRingState.none, companion.crewRingState());
+
+    rows[0].attention = .running;
+    companion.setCrew(&rows);
+    try std.testing.expectEqual(CrewRingState.working, companion.crewRingState());
+    try std.testing.expectEqual(@as(usize, 1), companion.activeCrewCounts().working);
+
+    rows[0].attention = .blocked;
+    companion.setCrew(&rows);
+    try std.testing.expectEqual(CrewRingState.working, companion.crewRingState());
+
+    rows[1].attention = .approval;
+    companion.setCrew(&rows);
+    try std.testing.expectEqual(CrewRingState.needs_you, companion.crewRingState());
+    try std.testing.expectEqual(@as(usize, 1), companion.activeCrewCounts().working);
+    try std.testing.expectEqual(@as(usize, 1), companion.activeCrewCounts().needs_you);
+
+    // Escape closes the open crew strip list before collapsing the sidecar.
+    companion.show();
+    companion.crew_strip_open = true;
+    try std.testing.expect(companion.handleEscapeKey(true));
+    try std.testing.expect(companion.handleEscapeKey(false));
+    try std.testing.expect(!companion.crew_strip_open);
+    try std.testing.expectEqual(Visibility.sidecar_open, companion.visibility);
+
+    // Settling all crews automatically closes crew_strip_open.
+    companion.crew_strip_open = true;
+    rows[0].attention = .done;
+    rows[1].attention = .done;
+    companion.setCrew(&rows);
+    try std.testing.expect(!companion.crew_strip_open);
+
+    // Non-active companion ring state comes from crew_index.
+    companion.crew_index[0].companion_id.set("cmp_a");
+    companion.crew_index[0].attention = .running;
+    companion.crew_index[1].companion_id.set("cmp_b");
+    companion.crew_index[1].attention = .running;
+    companion.crew_index[2].companion_id.set("cmp_b");
+    companion.crew_index[2].attention = .approval;
+    companion.crew_index_count = 3;
+    try std.testing.expectEqual(CrewRingState.working, companion.crewRingStateForIndex("cmp_a"));
+    try std.testing.expectEqual(CrewRingState.needs_you, companion.crewRingStateForIndex("cmp_b"));
+    try std.testing.expectEqual(CrewRingState.none, companion.crewRingStateForIndex("cmp_c"));
 }

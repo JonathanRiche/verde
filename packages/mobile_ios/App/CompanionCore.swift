@@ -21,16 +21,28 @@ struct CompanionViewState: Decodable {
         var workspace_id = ""
         var thread_id = ""
         var links: [CrewLink] = []
+        var summary = CompanionCrewSummary()
         var loading = false
         var loaded = false
         var error: LocalError?
-        private enum Keys: String, CodingKey { case workspace_id, thread_id, links, loading, loaded, error }
-        init() {}
+        private enum Keys: String, CodingKey { case workspace_id, thread_id, links, summary, loading, loaded, error }
+        init(workspace_id: String = "", thread_id: String = "", links: [CrewLink] = [],
+             summary: CompanionCrewSummary = CompanionCrewSummary(),
+             loading: Bool = false, loaded: Bool = false, error: LocalError? = nil) {
+            self.workspace_id = workspace_id
+            self.thread_id = thread_id
+            self.links = links
+            self.summary = summary
+            self.loading = loading
+            self.loaded = loaded
+            self.error = error
+        }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: Keys.self)
             workspace_id = try c.decodeIfPresent(String.self, forKey: .workspace_id) ?? ""
             thread_id = try c.decodeIfPresent(String.self, forKey: .thread_id) ?? ""
             links = try c.decodeIfPresent([CrewLink].self, forKey: .links) ?? []
+            summary = try c.decodeIfPresent(CompanionCrewSummary.self, forKey: .summary) ?? CompanionCrewSummary()
             loading = try c.decodeIfPresent(Bool.self, forKey: .loading) ?? false
             loaded = try c.decodeIfPresent(Bool.self, forKey: .loaded) ?? false
             error = try c.decodeIfPresent(LocalError.self, forKey: .error)
@@ -148,7 +160,10 @@ extension CrewLink: Encodable {
         try c.encode(title, forKey: AnyCodingKey("title"))
         try c.encode(provider, forKey: AnyCodingKey("provider"))
         try c.encode(status, forKey: AnyCodingKey("status"))
+        try c.encode(status_label, forKey: AnyCodingKey("status_label"))
+        try c.encode(needs_you, forKey: AnyCodingKey("needs_you"))
         try c.encode(summary, forKey: AnyCodingKey("summary"))
+        try c.encode(started_at_ms, forKey: AnyCodingKey("started_at_ms"))
         try c.encode(updated_at_ms, forKey: AnyCodingKey("updated_at_ms"))
         try c.encode(hidden, forKey: AnyCodingKey("hidden"))
     }

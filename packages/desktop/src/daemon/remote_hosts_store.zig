@@ -667,7 +667,8 @@ pub fn writeRemoteLinkItems(
 ) !void {
     var rows = try conn.rows(
         \\select l.link_id, l.workspace_id, l.local_thread_id, l.title, l.provider, l.runtime_id, l.host_label, l.hidden,
-        \\ coalesce(k.state, 'idle'), coalesce(k.summary, ''), k.turn_id, coalesce(k.updated_at_ms, l.updated_at_ms)
+        \\ coalesce(k.state, 'idle'), coalesce(k.summary, ''), k.turn_id, coalesce(k.updated_at_ms, l.updated_at_ms),
+        \\ coalesce(k.created_at_ms, l.created_at_ms, 0)
         \\from remote_links l
         \\left join remote_tasks k on k.turn_id=(
         \\ select turn_id from remote_tasks
@@ -692,6 +693,7 @@ pub fn writeRemoteLinkItems(
             .status = row.text(8),
             .summary = row.text(9),
             .turn_id = row.nullableText(10),
+            .started_at_ms = row.int(12),
             .updated_at_ms = row.int(11),
             .hidden = row.int(7) != 0,
             .host = .{

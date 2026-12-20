@@ -170,6 +170,7 @@ internal fun CompanionSheet(
     onDismiss: () -> Unit,
 ) {
     val state by companion.state.collectAsState()
+    val crewIndex by companion.crewIndex.collectAsState()
     val browseState by browse.state.collectAsState()
     var settings by rememberSaveable { mutableStateOf(settingsRequested) }
     var settingsForLive by rememberSaveable { mutableStateOf(false) }
@@ -186,6 +187,15 @@ internal fun CompanionSheet(
     }
     val snapshot = companionSnapshot(state, browseState)
     val active = snapshot.active
+    LaunchedEffect(active?.id, active?.workspace_id, active?.thread_id) {
+        val entry = active ?: return@LaunchedEffect
+        if (crewIndex?.loaded != true && crewIndex?.loading != true) companion.refreshCrewIndex()
+        val crewView = state.view?.crew
+        if (entry.thread_id.isNotEmpty() && (crewView == null || (!crewView.loaded && !crewView.loading) ||
+                crewView.workspace_id != entry.workspace_id || crewView.thread_id != entry.thread_id)) {
+            companion.refreshCrew(entry.workspace_id, entry.thread_id)
+        }
+    }
     val workspaces = browseState.workspaces?.items.orEmpty()
     val online = browseState.host?.phase == "ready" && browseState.networkAvailable
     val thread = active?.thread_id?.takeIf { it.isNotEmpty() }
@@ -216,6 +226,8 @@ internal fun CompanionSheet(
                 Box(Modifier.weight(1f)) { CompanionPlaceholder(state, onRetry = companion::refresh) { settings = true } }
                 return@panel
             }
+            val activeCrew = companionCrewFor(active, state.view?.crew, crewIndex)
+            val headerRing = companionAvatarRing(active.id, active.workspace_id, active.thread_id, state.view?.crew, crewIndex)
             val handoff = handoffStatus(state.view?.brain_switch)
             val shownStrip = shownPanel(strip, snapshot)
             // S32: the pills under the header carry the counts; the header doesn't repeat them.
@@ -234,7 +246,8 @@ internal fun CompanionSheet(
                 onChats = onChats, onClose = onClose, scheduledButton = !inPane,
                 // Hosts without scheduled tasks hide the entry; the count appears once the list loads.
                 onScheduled = if (schedules.view?.supported != false) ({ scheduled = true }) else null,
-                scheduledCount = schedules.enabledCount.takeIf { schedules.loaded })
+                scheduledCount = schedules.enabledCount.takeIf { schedules.loaded },
+                avatarRing = headerRing)
             // F4: Back closes an open needs-you / running list before it closes the companion.
             BackHandler(enabled = shownStrip != null) { strip = null }
             SummaryStrip(snapshot, workspaces, shownStrip, { strip = it }, onOpenPane, onOpenChat)
@@ -259,7 +272,10 @@ internal fun CompanionSheet(
                             onCitation = { onCitation(active.workspace_id, it) },
                             onMention = onMention,
                             onOpenThread = { childId -> onOpenChat(knownThreads.find { it.thread_id == childId }?.workspace_id ?: active.workspace_id, childId) },
-                            onRetry = { browse.refresh(); companion.refresh(); transcript.retry() })
+                            onRetry = { browse.refresh(); companion.refresh(); transcript.retry() },
+                            crew = activeCrew,
+                            onOpenCrewChat = onOpenChat,
+                            workspaceLabels = remember(workspaces) { workspaceLabels(workspaces) })
                     }
                     state.view?.can_edit != true -> Centered {
                         val label = browseState.row?.saved?.label ?: browseState.host?.label
@@ -385,7 +401,10 @@ internal fun CompanionHeader(active: CompanionEntry, companions: List<CompanionE
     onSwitch: (String) -> Unit, onSettings: () -> Unit, onActivity: () -> Unit, onHideBubble: () -> Unit,
     liveActive: Boolean = false, onLive: (() -> Unit)? = null, onNewConversation: (() -> Unit)? = null, onNewCompanion: (() -> Unit)? = null,
     onSuffix: (() -> Unit)? = null, suffixExpanded: Boolean = false, onScheduled: (() -> Unit)? = null, scheduledCount: Int? = null,
-    onChats: (() -> Unit)? = null, onClose: (() -> Unit)? = null, scheduledButton: Boolean = true) {
+    onChats: (() -> Unit)? = null, onClose: (() -> Unit)? = null, scheduledButton: Boolean = true,
+    avatarRing: CompanionAvatarRing = CompanionAvatarRing.`none`) {
+    val context = LocalContext.current
+    val reduced = remember(context) { reducedMotion(context) }
     val look = active.avatarLook
     val name = active.displayName
     val suffixColor = when (pose) {
@@ -396,7 +415,14 @@ internal fun CompanionHeader(active: CompanionEntry, companions: List<CompanionE
     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = if (onChats != null) 0.dp else 12.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(if (onChats != null) 4.dp else 8.dp)) {
         onChats?.let { ChatsButton(it) }
-        CompanionAvatar(active.avatar, pose, size = 28.dp, description = companionAvatarLabel(name, look, pose))
+        Box(Modifier.size(36.dp), contentAlignment = Alignment.Center) {
+            when (avatarRing) {
+                CompanionAvatarRing.`needs_you` -> NeedsYouRing(Modifier.testTag(COMPANION_HEADER_RING_NEEDS_YOU))
+                CompanionAvatarRing.`working` -> RunningRing(reduced, Modifier.testTag(COMPANION_HEADER_RING_WORKING))
+                CompanionAvatarRing.`none` -> Unit
+            }
+            CompanionAvatar(active.avatar, pose, size = 28.dp, description = companionAvatarLabel(name, look, pose))
+        }
         Column(Modifier.weight(1f).padding(vertical = 4.dp)) {
             Text(name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (suffix != null) Text(suffix,
@@ -557,7 +583,10 @@ internal fun CompanionConversation(model: TranscriptModel, active: CompanionEntr
     /** R3: the composer's model/effort/speed changed; the companion's brain follows. */
     onSelection: ((ChatSelection) -> Unit)? = null,
     onRetry: () -> Unit = model::retry,
-    onHosts: () -> Unit = {}) {
+    onHosts: () -> Unit = {},
+    crew: CompanionCrew? = null,
+    onOpenCrewChat: ((workspaceId: String, threadId: String) -> Unit)? = null,
+    workspaceLabels: Map<String, String> = emptyMap()) {
     DisposableEffect(model) {
         model.setVisible(true)
         onDispose { model.setVisible(false) }
@@ -610,6 +639,16 @@ internal fun CompanionConversation(model: TranscriptModel, active: CompanionEntr
         val selection = state.composer?.selection
         LaunchedEffect(selection?.provider, selection?.model, selection?.effort, selection?.speed) {
             if (selection != null) onSelection?.invoke(selection)
+        }
+        if (crew != null && crew.summary.active_count > 0L) {
+            CompanionCrewStrip(
+                crew = crew,
+                onOpenChat = { ws, threadId ->
+                    if (onOpenCrewChat != null) onOpenCrewChat(ws, threadId)
+                    else onOpenThread(threadId)
+                },
+                workspaceLabels = workspaceLabels,
+            )
         }
         ChatComposer(model, state, compact = true, inlineAction = mic, onBrain = null, placeholderText = "Message $name\u2026")
     }
