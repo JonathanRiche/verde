@@ -488,7 +488,7 @@ pub const Client = struct {
         bridge.steer_response_request_id = null;
         writeJsonLine(self.allocator, stdin, .{
             .type = "steer_prompt",
-            .append_only = request.append_only,
+            .next_step = request.next_step,
             .request_id = request_id,
             .prompt = request.prompt,
             .images = request.images,

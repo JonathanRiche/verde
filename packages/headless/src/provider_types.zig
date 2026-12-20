@@ -376,7 +376,8 @@ pub const InterruptThreadRequest = struct {
 };
 
 pub const SteerThreadRequest = struct {
-    append_only: bool = false,
+    /// Claude: ride the next tool result instead of interrupting the running tool.
+    next_step: bool = false,
     thread_id: []const u8,
     turn_id: []const u8,
     prompt: []const u8,

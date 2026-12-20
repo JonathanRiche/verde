@@ -708,18 +708,28 @@ test('Claude image attachments are typed by magic bytes, with or without an exte
   }
 });
 
-test('mid-task replies use isolated Opus and pending notes do not trigger a query', async () => {
+test('mid-task replies are isolated and an add-on rides the next step without being dropped', async () => {
   const { context, events } = bridge();
-  const options = context.buildClaudeOptions({ mid_task_reply: true });
+  const options = context.buildClaudeOptions({ mid_task_reply: true, model: 'opus' });
   assert.equal(options.model, 'opus');
   assert.equal(options.tools.length, 0);
   assert.equal(options.persistSession, false);
+  let backgrounded = 0;
   const channel = vm.runInContext('activeClaudePromptChannel = createClaudePromptChannel("start")', context);
-  context.handleInputLine(JSON.stringify({ type: 'steer_prompt', request_id: 9, prompt: 'also lint', append_only: true }));
+  context.activeClaudeQuery = { backgroundTasks: async () => { backgrounded += 1; } };
+  vm.runInContext('activeClaudeQuery = this.activeClaudeQuery', context);
+  context.handleInputLine(JSON.stringify({ type: 'steer_prompt', request_id: 9, prompt: 'also lint', next_step: true }));
   assert.equal(events.at(-1).accepted, true);
-  assert.equal(channel.generation, 0);
+  assert.equal(backgrounded, 0);
+  assert.equal(channel.generation, 1);
   const input = channel.messages();
   await input.next();
-  assert.equal((await input.next()).value.shouldQuery, false);
+  const addOn = (await input.next()).value;
+  assert.equal(addOn.priority, 'next');
+  assert.equal(addOn.shouldQuery, undefined);
+  // Control: a scope change keeps the interrupting `now` steer.
+  context.handleInputLine(JSON.stringify({ type: 'steer_prompt', request_id: 10, prompt: 'stop' }));
+  assert.equal(backgrounded, 1);
+  assert.equal((await input.next()).value.priority, 'now');
   channel.close();
 });
