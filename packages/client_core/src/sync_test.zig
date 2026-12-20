@@ -624,3 +624,47 @@ test "ws core.hello refreshes automatically when rpc stayed ready after an earli
     try wsMessage(&tx, socket, d_hello);
     try expect(tx.state.sync.loading and tx.state.sync.snapshot_id != null and tx.state.sync.@"error" == null);
 }
+
+test "live chat.thread agent review change updates workspaces and open chat view" {
+    var h = try init();
+    defer h.deinit();
+    var tx = try host.Transaction.init(&h);
+    defer tx.deinit();
+    const a = tx.allocator();
+
+    // Seed initial snapshot with an unreviewed thread and simulate an open chat view for it.
+    const snap1 =
+        \\{"store_revision":1,"change_cursor":10,"envelope":{"instance_nonce":"n1","registry_revision":1},"snapshot":{"store_revision":1,"workspaces":[{"workspace_id":"ws-1","label":"Verde","path":"/repo","open":true,"threads":[{"local_thread_id":"t-1","title":"Crew task","provider":"codex","harness":"local_cli","open":true,"archived":false,"committed":true,"last_activity_at":1700000000,"reviewed_at_ms":null,"reviewed_by":null}]}]},"turns":[],"sessions":[],"processes":[],"leases":[]}
+    ;
+    try sync.applySnapshot(&tx, try host.parse(a, snap1));
+    var open_threads = try a.alloc(@import("chat.zig").Thread, 1);
+    open_threads[0] = .{
+        .workspace_id = "ws-1",
+        .id = "t-1",
+        .cwd = "",
+        .metadata = .{
+            .local_thread_id = "t-1",
+            .title = "Crew task",
+            .provider = "codex",
+            .harness = "local_cli",
+            .reviewed_at_ms = null,
+            .reviewed_by = null,
+        },
+    };
+    tx.state.chat.threads = open_threads;
+
+    // Live daemon snapshot refresh (triggered by .chat_thread change journal) carries the agent ack.
+    const snap2 =
+        \\{"store_revision":2,"change_cursor":11,"envelope":{"instance_nonce":"n1","registry_revision":1},"snapshot":{"store_revision":2,"workspaces":[{"workspace_id":"ws-1","label":"Verde","path":"/repo","open":true,"threads":[{"local_thread_id":"t-1","title":"Crew task","provider":"codex","harness":"local_cli","open":true,"archived":false,"committed":true,"last_activity_at":1700000000,"reviewed_at_ms":1700000500000,"reviewed_by":"Juniper"}]}]},"turns":[],"sessions":[],"processes":[],"leases":[]}
+    ;
+    try sync.applySnapshotScopes(&tx, try host.parse(a, snap2), &.{"workspaces"});
+
+    // 1. Sidebar/workspaces projection updates live.
+    const models = try p.project(a, tx.state.sync.snapshot, tx.state.sync.catalog, tx.state.sync.has_catalog, 1700000500000);
+    try std.testing.expectEqual(@as(?i64, 1700000500000), models.workspaces[0].threads[0].reviewed_at_ms);
+    try std.testing.expectEqualStrings("Juniper", models.workspaces[0].threads[0].reviewed_by.?);
+
+    // 2. Already-open chat view metadata also updates live without reopening.
+    try std.testing.expectEqual(@as(?i64, 1700000500000), tx.state.chat.threads[0].metadata.reviewed_at_ms);
+    try std.testing.expectEqualStrings("Juniper", tx.state.chat.threads[0].metadata.reviewed_by.?);
+}

@@ -42911,6 +42911,8 @@ test "chat.thread.agent_review enforces parent/companion ownership, records revi
         .local_thread_id = "t-parent",
     }));
     const comp_token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, comp.thread_id);
+    const changes_before = try testIssueResult(try testPrRpc(&daemon, arena, "core.changes", .{ .wait_ms = @as(i64, 0) }));
+    const cursor_before = changes_before.get("next_cursor").?.integer;
     const ok_comp = try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.agent_review", .{
         .workspace_id = ws,
         .local_thread_id = "t-child",
@@ -42918,6 +42920,26 @@ test "chat.thread.agent_review enforces parent/companion ownership, records revi
     }));
     try std.testing.expect(ok_comp.get("reviewed").?.bool);
     try std.testing.expectEqualStrings("Juniper", ok_comp.get("reviewed_by").?.string);
+
+    // Live delivery: agent review emits a chat.thread journal entry for connected clients.
+    const changes_after = try testIssueResult(try testPrRpc(&daemon, arena, "core.changes", .{
+        .cursor = cursor_before,
+        .wait_ms = @as(i64, 0),
+    }));
+    try std.testing.expect(changes_after.get("next_cursor").?.integer > cursor_before);
+    var saw_thread_event = false;
+    for (changes_after.get("entries").?.array.items) |entry| {
+        const obj = entry.object;
+        if (std.mem.eql(u8, obj.get("topic").?.string, "chat.thread") and
+            std.mem.eql(u8, obj.get("resource_id").?.string, "t-child"))
+        {
+            saw_thread_event = true;
+            if (obj.get("workspace_id")) |wval| {
+                if (wval == .string) try std.testing.expectEqualStrings(ws, wval.string);
+            }
+        }
+    }
+    try std.testing.expect(saw_thread_event);
 
     const listed = (try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.list", .{
         .workspace_id = ws,

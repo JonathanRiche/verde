@@ -19415,8 +19415,8 @@ pub const AppState = struct {
     /// runs the unchanged chat send pump.
     pub fn pollSend(self: *AppState) bool {
         self.ensureChangeCursorLoopStarted();
-        self.drainChangeCursorSignals();
-        return chat_controller.pollSend(self);
+        const projection_changed = self.drainChangeCursorSignals();
+        return chat_controller.pollSend(self) or projection_changed;
     }
 
     fn ensureChangeCursorLoopStarted(self: *AppState) void {
@@ -19469,8 +19469,11 @@ pub const AppState = struct {
 
     /// Main-thread half of the cursor bridge. It performs bounded in-memory
     /// application only; all daemon reads happened on the cursor worker.
-    fn drainChangeCursorSignals(self: *AppState) void {
-        if (self.change_cursor_loop.shutdown.load(.acquire)) return;
+    /// Returns true when a daemon projection refresh was applied so the frame
+    /// loop schedules an immediate repaint even while the window is idle.
+    fn drainChangeCursorSignals(self: *AppState) bool {
+        if (self.change_cursor_loop.shutdown.load(.acquire)) return false;
+        var projection_applied = false;
         if (self.change_cursor_loop.takeRefresh()) |refresh| {
             defer refresh.deinit();
             const observed_revision = self.storage.currentProjectionObservedRevision();
@@ -19495,7 +19498,7 @@ pub const AppState = struct {
                 // The cursor is deliberately still old: the worker will
                 // re-read this dirty range on its next iteration.
                 log.warn("failed to apply daemon projection refresh: {s}", .{@errorName(err)});
-                return;
+                return false;
             };
             // Issue links ride on durable snapshots only (thread rows); the
             // persisted thread model does not carry them, so adopt here.
@@ -19517,6 +19520,7 @@ pub const AppState = struct {
             _ = self.change_cursor_loop.acknowledgeProjectionRevision(self.storage.currentProjectionObservedRevision());
             self.tileWebClientThreads();
             if (refresh.durable != null and !durable_already_projected) self.retileMovedThreads(refresh.result.store_revision);
+            projection_applied = true;
         }
         const signals = self.change_cursor_loop.take();
         self.pollDaemonProjectionStaleness();
@@ -19524,6 +19528,7 @@ pub const AppState = struct {
         // `chat.turn` entries mean a chat may have edited files; the summary
         // call is debounced and coalesced in the git changes controller.
         if (signals.chat or signals.resync) self.noteGitChangesJournalActivity();
+        return projection_applied;
     }
 
     fn clearTiledWebThreads(self: *AppState) void {

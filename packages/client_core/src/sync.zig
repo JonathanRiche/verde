@@ -141,6 +141,33 @@ pub fn applySnapshotScopes(tx: *host.Transaction, value: V, requested: []const [
         } else try merged.object.put(tx.allocator(), entry.key_ptr.*, entry.value_ptr.*);
     }
     s.snapshot = merged;
+    // Propagate live review/pin metadata updates from the snapshot into any
+    // already-open chat views so open screens reflect daemon-side acks immediately.
+    if (tx.state.chat.threads.len > 0) {
+        var cloned: ?[]chat.Thread = null;
+        for (tx.state.chat.threads, 0..) |t, idx| {
+            const src = sourceThread(merged, t.workspace_id, t.id);
+            if (src != .object) continue;
+            const next_reviewed_at = p.num(p.get(src, "reviewed_at_ms"));
+            const rb_val = p.get(src, "reviewed_by");
+            const next_reviewed_by: ?[]const u8 = if (rb_val == .string and rb_val.string.len > 0) rb_val.string else null;
+            const next_pinned: ?bool = if (p.get(src, "pinned") == .bool) p.get(src, "pinned").bool else t.metadata.pinned;
+            const next_pinned_at = p.num(p.get(src, "pinned_at_ms"));
+            const same_by = if (t.metadata.reviewed_by == null and next_reviewed_by == null)
+                true
+            else if (t.metadata.reviewed_by != null and next_reviewed_by != null)
+                eq(t.metadata.reviewed_by.?, next_reviewed_by.?)
+            else
+                false;
+            if (t.metadata.reviewed_at_ms == next_reviewed_at and same_by and t.metadata.pinned == next_pinned and t.metadata.pinned_at_ms == next_pinned_at) continue;
+            if (cloned == null) cloned = try tx.allocator().dupe(chat.Thread, tx.state.chat.threads);
+            cloned.?[idx].metadata.reviewed_at_ms = next_reviewed_at;
+            cloned.?[idx].metadata.reviewed_by = next_reviewed_by;
+            cloned.?[idx].metadata.pinned = next_pinned;
+            cloned.?[idx].metadata.pinned_at_ms = next_pinned_at;
+        }
+        if (cloned) |next_threads| tx.state.chat.threads = next_threads;
+    }
     s.@"error" = null;
     tx.changed = true;
 }
