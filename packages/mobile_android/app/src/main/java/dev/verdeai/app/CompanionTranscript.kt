@@ -266,8 +266,10 @@ internal data class LiveTurn(val items: List<TranscriptItem>, val hidden: List<T
  */
 internal fun liveTurnSplit(items: List<TranscriptItem>): LiveTurn {
     if (items.none { it is TranscriptItem.Working }) return LiveTurn(items, emptyList())
-    // A scheduled routine run starts its turn like a message you sent.
-    val lastUser = items.indexOfLast { (it is TranscriptItem.Message && it.row.role == "user") || it is TranscriptItem.Routine }
+    // A scheduled routine run or resolved-decision wake starts its turn like a message you sent.
+    val lastUser = items.indexOfLast {
+        (it is TranscriptItem.Message && it.row.role == "user") || it is TranscriptItem.Routine || it is TranscriptItem.DecisionResolved
+    }
     val hidden = items.withIndex().filter { (i, it) -> i > lastUser && (it is TranscriptItem.Tool || it is TranscriptItem.ToolGroup) }
     if (hidden.isEmpty()) return LiveTurn(items, emptyList())
     val drop = hidden.map { it.index }.toSet()

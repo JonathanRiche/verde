@@ -289,6 +289,7 @@ internal fun questionInlines(
             is TranscriptItem.ToolGroup -> item.rows
             is TranscriptItem.ChildNotice -> listOf(item.row)
             is TranscriptItem.Routine -> listOf(item.row)
+            is TranscriptItem.DecisionResolved -> listOf(item.row)
             is TranscriptItem.Think -> listOf(item.row)
             is TranscriptItem.Diff -> listOf(item.row)
             is TranscriptItem.Notice -> listOf(item.row)

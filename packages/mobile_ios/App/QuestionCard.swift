@@ -51,6 +51,36 @@ struct QuestionWatcher: View {
     }
 }
 
+/// Compact settled answered row for `[Verde decision resolved: ...]` continuation wake prompts.
+struct DecisionResolvedRow: View {
+    let resolved: ResolvedDecisionPrompt
+
+    var body: some View {
+        Group {
+            if resolved.answers.count <= 1 {
+                let value = resolved.answers.first.flatMap { $0.isEmpty ? nil : $0 } ?? "Resolved"
+                Label("\(resolved.title) · Answered: \(value)", systemImage: "checkmark.circle")
+                    .lineLimit(2)
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    Label("\(resolved.title) · Answered:", systemImage: "checkmark.circle")
+                        .lineLimit(2)
+                    ForEach(Array(resolved.answers.enumerated()), id: \.offset) { _, choice in
+                        Text("· \(choice)")
+                            .lineLimit(2)
+                            .padding(.leading, 16)
+                    }
+                }
+            }
+        }
+        .font(VerdeTheme.ui(13))
+        .foregroundStyle(VerdeTheme.muted)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 4)
+        .textSelection(.enabled)
+    }
+}
+
 struct QuestionCardView: View {
     let card: UserQuestionCard
     let session: PairingModel

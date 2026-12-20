@@ -4191,6 +4191,7 @@ fn transcriptMarkdownMessageSnapshot(state: *app_state.AppState, message_index: 
         if (m.role == .system and shouldHideCursorLifecycleSystemEvent(thread, m.author, m.body)) return null;
         if (m.role == .assistant and quiet_markers.isSuppressedQuietAssistant(m.body, false)) return null;
         if (needs_you_view.isSyntheticQuestionPrompt(m)) return null;
+        if (needs_you_view.isDecisionResolvedPrompt(m.role, m.body)) return null;
         const kind = transcriptSelectableBodyKind(m.role, m.author, m.body, false, false) orelse return null;
         const body_trim = std.mem.trim(u8, transcriptDisplayBodyIn(state, m.role, m.body), "\n\r\t ");
         const body_rect = transcriptSelectableBodyRect(column, 0.0, 100000.0, m.role, m.author, m.body) orelse return null;
@@ -4207,6 +4208,7 @@ fn transcriptMarkdownMessageSnapshot(state: *app_state.AppState, message_index: 
         if (ev.role == .system and shouldSkipPendingTranscriptEvent(thread, ev.author, ev.body)) return null;
         if (ev.role == .assistant and quiet_markers.isSuppressedQuietAssistant(ev.body, false)) return null;
         if (needs_you_view.isSyntheticQuestionPromptBody(ev.role, ev.body)) return null;
+        if (needs_you_view.isDecisionResolvedPrompt(ev.role, ev.body)) return null;
         const kind = transcriptSelectableBodyKind(ev.role, ev.author, ev.body, false, false) orelse return null;
         const body_trim = std.mem.trim(u8, transcriptDisplayBodyIn(state, ev.role, ev.body), "\n\r\t ");
         const body_rect = transcriptSelectableBodyRect(column, 0.0, 100000.0, ev.role, ev.author, ev.body) orelse return null;
@@ -7347,6 +7349,7 @@ fn isSubagentTimelineEntry(entry: anytype) bool {
 
 fn shouldGroupCommandRow(entry: anytype) bool {
     if (entry.role != .system) return false;
+    if (needs_you_view.isDecisionResolvedPrompt(entry.role, entry.body)) return false;
     if (isSubagentTimelineEntry(entry)) return true;
     // Provider-supplied identity or kind already proves this is a tool row.
     // Avoid the legacy heuristics below: Cursor tool events can
@@ -9064,6 +9067,9 @@ fn transcriptMessageHeightStream(
     assistant_plain_layout: bool,
     streaming: bool,
 ) f32 {
+    if (needs_you_view.isDecisionResolvedPrompt(role, body_raw)) {
+        return needs_you_view.decisionResolvedRowHeight(role, body_raw);
+    }
     if (childNotificationBatch(role, body_raw)) |batch| {
         return childNotificationBatchHeight(state, message_index, batch, column_width, streaming);
     }
@@ -12026,6 +12032,10 @@ fn renderTranscriptBubbleFromParts(
     streaming: bool,
     active: bool,
 ) void {
+    if (needs_you_view.isDecisionResolvedPrompt(role, body_raw)) {
+        needs_you_view.renderDecisionResolvedRow(state, message_index, role, body_raw, column, y, clip);
+        return;
+    }
     if (childNotificationBatch(role, body_raw)) |batch| {
         const fill = theme.withAlpha(theme.mix(theme.background(), theme.COLOR_WHITE, 0.035), 242);
         queueRoundedShellClipped(state, snapRect(.{ .x = column.x, .y = y, .w = column.w, .h = height }), paletteColor(fill), paletteColor(theme.COLOR_PANEL_MUTED), transcriptBubbleCornerRadius(), clip);

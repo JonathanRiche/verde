@@ -31,11 +31,14 @@ enum TranscriptItem: Identifiable {
     /// A scheduled routine's run (the core's `routine` sender): one compact event row whose prompt
     /// expands on tap. Not a user message, so it takes no reactions and starts no user turn.
     case routine(ChatRow)
+    /// A `[Verde decision resolved: ...]` continuation wake row (new `system` or legacy `user`):
+    /// compact settled answered summary ("✓ title · Answered: choice labels"), never a user bubble.
+    case decisionResolved(ChatRow, ResolvedDecisionPrompt)
 
     var id: String {
         switch self {
         case .message(let row), .tool(let row), .think(let row), .diff(let row), .notice(let row), .usage(let row, _),
-             .childNotification(let row, _), .routine(let row):
+             .childNotification(let row, _), .routine(let row), .decisionResolved(let row, _):
             return "r:" + row.id
         case .toolGroup(let rows, let subagent): return "g:\(subagent ? "subagent" : "tool"):" + (rows.first?.id ?? "")
         case .working: return "working"
@@ -59,6 +62,7 @@ enum TranscriptItem: Identifiable {
         case .approval: return "Approval"
         case .background: return "Background"
         case .routine: return "Routine"
+        case .decisionResolved: return "DecisionResolved"
         }
     }
 }
@@ -459,6 +463,11 @@ func transcriptItems(_ view: ChatThreadView) -> [TranscriptItem] {
             out.append(.childNotification(row, notifications))
             continue
         }
+        if let resolved = parseDecisionResolvedPrompt(role: row.role, body: row.body) {
+            flush()
+            out.append(.decisionResolved(row, resolved))
+            continue
+        }
         if row.role == "assistant" {
             let streaming = row.delivery == "streaming"
             let cleaned = stripAssistantQuietMarker(row.body, streaming: streaming)
@@ -523,6 +532,125 @@ func streamTail(_ row: ChatRow, max: Int = 16_000) -> String {
     let tail = scalars[start...]
     if let newline = tail.firstIndex(of: "\n") { return String(scalars[scalars.index(after: newline)...]) }
     return String(tail)
+}
+
+struct ResolvedDecisionPrompt: Equatable {
+    let title: String
+    let answers: [String]
+}
+
+private let decisionResolvedPrefix = "[Verde decision resolved: "
+private let decisionResolvedFooter = "Continue the waiting work using this decision."
+private let decisionResolvedIntros = [
+    "The user answered this pending decision:",
+    "The companion decided this delegated item:",
+]
+
+private func isDecisionIDToken(_ token: Substring) -> Bool {
+    !token.isEmpty && !token.contains(where: { $0.isWhitespace || $0 == "(" || $0 == ")" || $0 == "[" || $0 == "]" })
+}
+
+private func stripDecisionHeaderID(_ inside: Substring) -> String {
+    let trimmed = inside.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.hasSuffix(")"), let range = trimmed.range(of: " (", options: .backwards) {
+        let token = trimmed[range.upperBound..<trimmed.index(before: trimmed.endIndex)]
+        if isDecisionIDToken(token) {
+            return String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+    return trimmed
+}
+
+private func stripQuestionBulletPrefix(_ line: String) -> String {
+    let rest = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+    var searchStart = rest.startIndex
+    while let openRange = rest.range(of: " (", range: searchStart..<rest.endIndex) {
+        if let closeRange = rest.range(of: "): ", range: openRange.upperBound..<rest.endIndex) {
+            let qid = rest[openRange.upperBound..<closeRange.lowerBound]
+            if isDecisionIDToken(qid) {
+                return String(rest[closeRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        searchStart = openRange.upperBound
+    }
+    return rest.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+private func cleanDecisionChoiceText(_ raw: String) -> String {
+    var out = ""
+    out.reserveCapacity(raw.count)
+    var i = raw.startIndex
+    var atSegmentStart = true
+    while i < raw.endIndex {
+        if atSegmentStart && raw[i...].hasPrefix("Other: ") {
+            i = raw.index(i, offsetBy: "Other: ".count)
+            atSegmentStart = false
+            continue
+        }
+        if raw[i] == " " {
+            let next = raw.index(after: i)
+            if next < raw.endIndex && raw[next] == "[" {
+                let tokenStart = raw.index(after: next)
+                if let close = raw[tokenStart...].firstIndex(of: "]") {
+                    let token = raw[tokenStart..<close]
+                    let after = raw.index(after: close)
+                    let boundary = after == raw.endIndex || raw[after...].hasPrefix(", ")
+                    if boundary && isDecisionIDToken(token) {
+                        i = after
+                        continue
+                    }
+                }
+            }
+        }
+        let ch = raw[i]
+        out.append(ch)
+        if ch == " " && i > raw.startIndex && raw[raw.index(before: i)] == "," {
+            atSegmentStart = true
+        } else {
+            atSegmentStart = false
+        }
+        i = raw.index(after: i)
+    }
+    return out.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+/// Parses `[Verde decision resolved: <title> (<id>)]` continuation wakes (new `system` or legacy `user`).
+func parseDecisionResolvedPrompt(role: String, body: String) -> ResolvedDecisionPrompt? {
+    guard role == "user" || role == "system" else { return nil }
+    let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard trimmed.hasPrefix(decisionResolvedPrefix) else { return nil }
+    let headerEnd = trimmed.firstIndex(of: "\n") ?? trimmed.endIndex
+    let header = trimmed[..<headerEnd].trimmingCharacters(in: CharacterSet(charactersIn: "\r "))
+    guard header.count > decisionResolvedPrefix.count, header.hasSuffix("]") else { return nil }
+    let startIdx = header.index(header.startIndex, offsetBy: decisionResolvedPrefix.count)
+    let endIdx = header.index(before: header.endIndex)
+    let titleRaw = stripDecisionHeaderID(header[startIdx..<endIdx])
+    let title = titleRaw.isEmpty ? "Decision" : titleRaw
+    guard headerEnd < trimmed.endIndex else { return ResolvedDecisionPrompt(title: title, answers: []) }
+
+    var rest = String(trimmed[trimmed.index(after: headerEnd)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+    for intro in decisionResolvedIntros where rest.hasPrefix(intro) {
+        rest = String(rest.dropFirst(intro.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        break
+    }
+    if rest.hasSuffix(decisionResolvedFooter) {
+        rest = String(rest.dropLast(decisionResolvedFooter.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    guard !rest.isEmpty else { return ResolvedDecisionPrompt(title: title, answers: []) }
+
+    let lines = rest.split(separator: "\n", omittingEmptySubsequences: false)
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+    let answers: [String]
+    if lines.contains(where: { $0.hasPrefix("- ") }) {
+        answers = lines.filter { $0.hasPrefix("- ") }
+            .map { cleanDecisionChoiceText(stripQuestionBulletPrefix($0)) }
+            .filter { !$0.isEmpty }
+    } else {
+        let joined = lines.joined(separator: " ")
+        answers = joined.isEmpty ? [] : [joined]
+    }
+    return ResolvedDecisionPrompt(title: title, answers: answers)
 }
 
 private let syntheticQuestionPrompts: Set<String> = [

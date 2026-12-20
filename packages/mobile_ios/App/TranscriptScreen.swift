@@ -987,6 +987,7 @@ struct TranscriptRow: View {
         case .approval(let approval): ApprovalCard(approval: approval, controller: model.approvals, disclosure: model.disclosure)
         case .background(let rows): BackgroundTaskCard(rows: rows, disclosure: model.disclosure)
         case .routine(let row): RoutineRow(row: row, model: model)
+        case .decisionResolved(_, let resolved): DecisionResolvedRow(resolved: resolved)
         }
     }
 }

@@ -162,6 +162,65 @@ final class QuestionTests: XCTestCase {
         XCTAssertEqual(resolvedQuestionsByItem([escalatedLegacy], items: rendered), ["r:r-ans": [escalatedLegacy]])
     }
 
+    func testDecisionResolvedWakeRowsParseCleanlyForLegacyUserAndSystemRoles() throws {
+        let multiBody = """
+        [Verde decision resolved: Mid-task replies: three calls before building (dec_3ef3aa7fa6e3fabc)]
+        The user answered this pending decision:
+        - While a task runs, what does plain Enter do? (enter): Keep steering as today; answer is a modifier [steer]
+        - Which providers first? (providers): All providers at once [all]
+        - When a message changes scope ("drop the migration")? (scope): Acknowledge and steer the running task, showing what changed [steer]
+
+        Continue the waiting work using this decision.
+        """
+        let legacyRow = ChatRow(id: "wake-1", role: "user", author: "You", body: multiBody, message_id: "turn:decision:dec_3ef3aa7fa6e3fabc:user")
+        let systemRow = ChatRow(id: "wake-2", role: "system", author: "System", body: multiBody, message_id: "turn:decision:dec_3ef3aa7fa6e3fabc:user")
+        let view = ChatThreadView(
+            thread: ThreadSummary(workspace_id: "ws", thread_id: "owner", title: "Juniper", provider: "claude", model: nil, cwd: "",
+                                  open: true, archived: false, last_activity_at_ms: nil, status: "idle", history_bucket: "Today"),
+            rows: [legacyRow, systemRow],
+            page: ChatPage(has_older: false, cursor: nil, loading: false),
+            turn: nil, approval: nil, usage: nil, stale: false, error: nil
+        )
+        let items = transcriptItems(view)
+        XCTAssertEqual(items.count, 2)
+        for item in items {
+            guard case .decisionResolved(_, let resolved) = item else {
+                return XCTFail("expected .decisionResolved, got \(item.kindName)")
+            }
+            XCTAssertEqual(resolved.title, "Mid-task replies: three calls before building")
+            XCTAssertEqual(resolved.answers, [
+                "Keep steering as today; answer is a modifier",
+                "All providers at once",
+                "Acknowledge and steer the running task, showing what changed",
+            ])
+        }
+
+        let singleBody = """
+        [Verde decision resolved: Re-enable Sigil Host in Mac Privacy settings (one last time) (dec_641e71c6b8cb4114)]
+        The user answered this pending decision:
+        - Have you switched Sigil Host on under both Screen Recording and Accessibility? (granted): Done, verify now [done]
+
+        Continue the waiting work using this decision.
+        """
+        XCTAssertEqual(
+            parseDecisionResolvedPrompt(role: "system", body: singleBody),
+            ResolvedDecisionPrompt(title: "Re-enable Sigil Host in Mac Privacy settings (one last time)", answers: ["Done, verify now"])
+        )
+
+        let proseBody = """
+        [Verde decision resolved: Re-grant Sigil Host permissions on Mac Mini (dec_b19809f7296656b0)]
+        The user answered this pending decision:
+        ok I did both
+
+        Continue the waiting work using this decision.
+        """
+        XCTAssertEqual(
+            parseDecisionResolvedPrompt(role: "user", body: proseBody),
+            ResolvedDecisionPrompt(title: "Re-grant Sigil Host permissions on Mac Mini", answers: ["ok I did both"])
+        )
+        XCTAssertNil(parseDecisionResolvedPrompt(role: "assistant", body: proseBody))
+    }
+
     func testExplicitDefaultAndExclusiveOther() throws {
         let card = try decode(choice + "," + yesNo)
         var draft = QuestionDraft(card)

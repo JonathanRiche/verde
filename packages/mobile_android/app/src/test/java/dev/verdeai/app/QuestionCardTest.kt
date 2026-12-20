@@ -145,6 +145,60 @@ class QuestionLogicTest {
         assertEquals(listOf("r:r-think", "r:r-ans", "dec-crew-1", "r:new", "r:reply"), keys(rendered, listOf(escalatedLegacy)))
     }
 
+    @Test fun decisionResolvedWakeRowsParseCleanlyForLegacyUserAndSystemRoles() {
+        val multiBody = """
+            [Verde decision resolved: Mid-task replies: three calls before building (dec_3ef3aa7fa6e3fabc)]
+            The user answered this pending decision:
+            - While a task runs, what does plain Enter do? (enter): Keep steering as today; answer is a modifier [steer]
+            - Which providers first? (providers): All providers at once [all]
+            - When a message changes scope ("drop the migration")? (scope): Acknowledge and steer the running task, showing what changed [steer]
+
+            Continue the waiting work using this decision.
+        """.trimIndent()
+        val legacyRow = ChatRow("wake-1", "user", author = "You", body = multiBody, message_id = "turn:decision:dec_3ef3aa7fa6e3fabc:user")
+        val systemRow = ChatRow("wake-2", "system", author = "System", body = multiBody, message_id = "turn:decision:dec_3ef3aa7fa6e3fabc:user")
+        val view = ChatThreadView(
+            thread = ThreadSummary("ws", "owner", "Juniper", "claude", null, "", true, false, null, "idle", "Today"),
+            rows = listOf(legacyRow, systemRow),
+            page = ChatPage(false, null, false),
+            turn = null, approval = null, usage = null, stale = false, error = null,
+        )
+        val items = transcriptItems(view)
+        assertEquals(2, items.size)
+        for (item in items) {
+            val resolved = (item as TranscriptItem.DecisionResolved).resolved
+            assertEquals("Mid-task replies: three calls before building", resolved.title)
+            assertEquals(listOf(
+                "Keep steering as today; answer is a modifier",
+                "All providers at once",
+                "Acknowledge and steer the running task, showing what changed",
+            ), resolved.answers)
+        }
+        val singleWithParens = """
+            [Verde decision resolved: Re-enable Sigil Host in Mac Privacy settings (one last time) (dec_641e71c6b8cb4114)]
+            The user answered this pending decision:
+            - Have you switched Sigil Host on under both Screen Recording and Accessibility? (granted): Done, verify now [done]
+
+            Continue the waiting work using this decision.
+        """.trimIndent()
+        assertEquals(
+            ResolvedDecisionPrompt("Re-enable Sigil Host in Mac Privacy settings (one last time)", listOf("Done, verify now")),
+            parseDecisionResolvedPrompt("system", singleWithParens),
+        )
+        val proseBody = """
+            [Verde decision resolved: Re-grant Sigil Host permissions on Mac Mini (dec_b19809f7296656b0)]
+            The user answered this pending decision:
+            ok I did both
+
+            Continue the waiting work using this decision.
+        """.trimIndent()
+        assertEquals(
+            ResolvedDecisionPrompt("Re-grant Sigil Host permissions on Mac Mini", listOf("ok I did both")),
+            parseDecisionResolvedPrompt("user", proseBody),
+        )
+        assertNull(parseDecisionResolvedPrompt("assistant", proseBody))
+    }
+
     @Test fun textValidatesUtf8LimitAndWhitespace() {
         val text = ChatQuestion("why", "Why?", "text")
         assertNull(QuestionDraft(input = "  ").answer(text))
@@ -227,5 +281,19 @@ class QuestionCardTest {
         compose.onNodeWithText("✓ Release plan · Answered: Yes · Android, iOS, Desktop").assertExists()
         compose.onNodeWithText("Submit").assertDoesNotExist()
         assertEquals(listOf(QuestionResponse("go", listOf("yes")), QuestionResponse("platform", listOf("android", "ios"), "Desktop")), result)
+    }
+
+    @Test fun resolvedDecisionSummaryShowsMultiQuestionChoicesOnOwnLines() {
+        compose.setContent {
+            VerdeTheme {
+                ResolvedDecisionSummary(
+                    "Mid-task replies: three calls before building",
+                    listOf("Keep steering as today; answer is a modifier", "All providers at once"),
+                )
+            }
+        }
+        compose.onNodeWithText("✓ Mid-task replies: three calls before building · Answered:").assertExists()
+        compose.onNodeWithText("· Keep steering as today; answer is a modifier").assertExists()
+        compose.onNodeWithText("· All providers at once").assertExists()
     }
 }

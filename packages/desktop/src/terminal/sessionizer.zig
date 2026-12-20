@@ -21625,11 +21625,12 @@ fn questionResponse(daemon: *Daemon, id: std.json.Value, method: []const u8, par
     return okValueResponseOmitNull(allocator, id, card);
 }
 
-/// Synthetic companion wake turns created for crew question review or
-/// delegation must never be stored as human user messages.
+/// Synthetic companion/crew wake turns created for question review, delegation,
+/// or resolved decision continuations must never be stored as human user messages.
 fn isSyntheticQuestionReviewTurn(turn_id: []const u8) bool {
     return std.mem.startsWith(u8, turn_id, "child-event:question:review:") or
-        std.mem.startsWith(u8, turn_id, "child-event:question:delegate:");
+        std.mem.startsWith(u8, turn_id, "child-event:question:delegate:") or
+        std.mem.startsWith(u8, turn_id, "decision:");
 }
 
 fn deliverQuestionPromptToCompanion(
@@ -39210,6 +39211,7 @@ test "chat questions: persistence, turn scope, validated answer, companion owner
     try std.testing.expectEqualStrings("turn:notification:user", escalated.get("context_message_id").?.string);
     try std.testing.expect(isSyntheticQuestionReviewTurn("child-event:question:review:dec_123"));
     try std.testing.expect(isSyntheticQuestionReviewTurn("child-event:question:delegate:dec_123"));
+    try std.testing.expect(isSyntheticQuestionReviewTurn("decision:dec_3ef3aa7fa6e3fabc"));
     try std.testing.expect(!isSyntheticQuestionReviewTurn("cli-turn-123"));
     // Legacy rows whose source_message_id was NULL still project context_message_id
     // from their review turn in chat_turns.

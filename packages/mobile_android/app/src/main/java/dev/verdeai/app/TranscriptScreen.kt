@@ -98,6 +98,9 @@ internal data class TranscriptRenderers(
     val diff: @Composable (TranscriptItem.Diff, TranscriptContext) -> Unit = { item, ctx -> DiffCard(item.row, ctx) },
     val notice: @Composable (TranscriptItem.Notice, TranscriptContext) -> Unit = { item, ctx -> NoticeRow(item.row, ctx) },
     val routine: @Composable (TranscriptItem.Routine, TranscriptContext) -> Unit = { item, ctx -> RoutineRow(item.row, ctx.now) },
+    val decisionResolved: @Composable (TranscriptItem.DecisionResolved, TranscriptContext) -> Unit = { item, _ ->
+        ResolvedDecisionSummary(item.resolved.title, item.resolved.answers)
+    },
     val usage: @Composable (TranscriptItem.Usage, TranscriptContext) -> Unit = { item, _ -> UsageCard(item.usage) },
     val working: @Composable (TranscriptItem.Working, TranscriptContext) -> Unit = { item, ctx -> WorkingRow(item, ctx) },
     val approval: @Composable (TranscriptItem.Approval, TranscriptContext) -> Unit = ApprovalRenderer,
@@ -114,6 +117,7 @@ internal data class TranscriptRenderers(
         is TranscriptItem.Diff -> diff(item, ctx)
         is TranscriptItem.Notice -> notice(item, ctx)
         is TranscriptItem.Routine -> routine(item, ctx)
+        is TranscriptItem.DecisionResolved -> decisionResolved(item, ctx)
         is TranscriptItem.Usage -> usage(item, ctx)
         is TranscriptItem.Working -> working(item, ctx)
         is TranscriptItem.Approval -> approval(item, ctx)

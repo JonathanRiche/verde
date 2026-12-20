@@ -27,6 +27,13 @@ internal sealed interface TranscriptItem {
      * event line ("Routine · name · time") that expands to the prompt, never a user bubble.
      */
     data class Routine(val row: ChatRow) : TranscriptItem { override val key get() = "r:" + row.id }
+    /**
+     * A `[Verde decision resolved: ...]` continuation wake row (new `system` or legacy `user`):
+     * compact settled answered summary ("✓ title · Answered: choice labels"), never a user bubble.
+     */
+    data class DecisionResolved(val row: ChatRow, val resolved: ResolvedDecisionPrompt) : TranscriptItem {
+        override val key get() = "r:" + row.id
+    }
     /** System notices, including A-09 access-cap notices. */
     data class Notice(val row: ChatRow) : TranscriptItem { override val key get() = "r:" + row.id }
     /** The latest provider usage summary, parsed by the core. */
@@ -80,6 +87,7 @@ internal fun mergeInlineAt(items: List<TranscriptItem>, extras: List<InlineAt>):
         is TranscriptItem.Diff -> item.row.created_at_ms
         is TranscriptItem.Notice -> item.row.created_at_ms
         is TranscriptItem.Routine -> item.row.created_at_ms
+        is TranscriptItem.DecisionResolved -> item.row.created_at_ms
         is TranscriptItem.Usage -> item.row.created_at_ms
         is TranscriptItem.ChildNotice -> item.row.created_at_ms
         is TranscriptItem.Voice -> item.rows.lastOrNull()?.created_at_ms
@@ -116,6 +124,7 @@ internal fun TranscriptItem.showsRow(id: String): Boolean = when (this) {
     is TranscriptItem.Message -> row.id == id
     is TranscriptItem.ChildNotice -> row.id == id
     is TranscriptItem.Routine -> row.id == id
+    is TranscriptItem.DecisionResolved -> row.id == id
     is TranscriptItem.Think -> row.id == id
     is TranscriptItem.Diff -> row.id == id
     is TranscriptItem.Notice -> row.id == id
@@ -132,6 +141,107 @@ private val SYNTHETIC_QUESTION_PROMPTS = setOf(
     "[Verde] A crew question is ready for your review.",
     "[Verde] The user asked you to decide.",
 )
+
+internal data class ResolvedDecisionPrompt(val title: String, val answers: List<String>)
+
+private const val DECISION_RESOLVED_PREFIX = "[Verde decision resolved: "
+private const val DECISION_RESOLVED_FOOTER = "Continue the waiting work using this decision."
+private val DECISION_RESOLVED_INTROS = listOf(
+    "The user answered this pending decision:",
+    "The companion decided this delegated item:",
+)
+
+private fun isDecisionIdToken(token: String): Boolean =
+    token.isNotEmpty() && token.none { it.isWhitespace() || it == '(' || it == ')' || it == '[' || it == ']' }
+
+private fun stripDecisionHeaderId(inside: String): String {
+    val trimmed = inside.trim()
+    if (trimmed.endsWith(")")) {
+        val pos = trimmed.lastIndexOf(" (")
+        if (pos >= 0 && isDecisionIdToken(trimmed.substring(pos + 2, trimmed.length - 1))) {
+            return trimmed.substring(0, pos).trim()
+        }
+    }
+    return trimmed
+}
+
+private fun stripQuestionBulletPrefix(line: String): String {
+    val rest = line.drop(2).trimStart()
+    var cursor = 0
+    while (true) {
+        val open = rest.indexOf(" (", cursor)
+        if (open < 0) break
+        val afterOpen = open + 2
+        val close = rest.indexOf("): ", afterOpen)
+        if (close >= 0 && isDecisionIdToken(rest.substring(afterOpen, close))) {
+            return rest.substring(close + 3).trim()
+        }
+        cursor = afterOpen
+    }
+    return rest.trim()
+}
+
+private fun cleanDecisionChoiceText(raw: String): String {
+    val out = StringBuilder(raw.length)
+    var i = 0
+    var atSegmentStart = true
+    while (i < raw.length) {
+        if (atSegmentStart && raw.startsWith("Other: ", i)) {
+            i += "Other: ".length
+            atSegmentStart = false
+            continue
+        }
+        if (raw[i] == ' ' && i + 1 < raw.length && raw[i + 1] == '[') {
+            val close = raw.indexOf(']', i + 2)
+            if (close >= 0) {
+                val token = raw.substring(i + 2, close)
+                val after = close + 1
+                val boundary = after == raw.length || raw.startsWith(", ", after)
+                if (boundary && isDecisionIdToken(token)) {
+                    i = after
+                    continue
+                }
+            }
+        }
+        out.append(raw[i])
+        atSegmentStart = raw[i] == ' ' && i >= 1 && raw[i - 1] == ','
+        i++
+    }
+    return out.toString().trim()
+}
+
+/** Parses `[Verde decision resolved: <title> (<id>)]` continuation wakes (new `system` or legacy `user`). */
+internal fun parseDecisionResolvedPrompt(role: String, body: String): ResolvedDecisionPrompt? {
+    if (role != "user" && role != "system") return null
+    val trimmed = body.trim()
+    if (!trimmed.startsWith(DECISION_RESOLVED_PREFIX)) return null
+    val nl = trimmed.indexOf('\n')
+    val header = (if (nl >= 0) trimmed.substring(0, nl) else trimmed).trimEnd('\r', ' ')
+    if (header.length <= DECISION_RESOLVED_PREFIX.length || !header.endsWith("]")) return null
+    val inside = header.substring(DECISION_RESOLVED_PREFIX.length, header.length - 1)
+    val title = stripDecisionHeaderId(inside).ifBlank { "Decision" }
+    if (nl < 0) return ResolvedDecisionPrompt(title, emptyList())
+    var rest = trimmed.substring(nl + 1).trim()
+    for (intro in DECISION_RESOLVED_INTROS) {
+        if (rest.startsWith(intro)) {
+            rest = rest.removePrefix(intro).trim()
+            break
+        }
+    }
+    if (rest.endsWith(DECISION_RESOLVED_FOOTER)) {
+        rest = rest.removeSuffix(DECISION_RESOLVED_FOOTER).trim()
+    }
+    if (rest.isEmpty()) return ResolvedDecisionPrompt(title, emptyList())
+    val lines = rest.lines().map { it.trim() }.filter { it.isNotEmpty() }
+    val answers = if (lines.any { it.startsWith("- ") }) {
+        lines.filter { it.startsWith("- ") }
+            .map { cleanDecisionChoiceText(stripQuestionBulletPrefix(it)) }
+            .filter { it.isNotEmpty() }
+    } else {
+        listOfNotNull(lines.joinToString(" ").takeIf { it.isNotEmpty() })
+    }
+    return ResolvedDecisionPrompt(title, answers)
+}
 
 /** Synthetic companion wake prompts for crew question review/delegation never render as user bubbles. */
 internal fun isSyntheticQuestionPrompt(row: ChatRow): Boolean {
@@ -283,6 +393,11 @@ internal fun transcriptItems(view: ChatThreadView): List<TranscriptItem> {
             // A child blocker is for the orchestrator. Only its explicit human question is shown.
             val visible = it.filterNot { notice -> notice.status == ChildStatus.Blocked }
             if (visible.isNotEmpty()) out.add(TranscriptItem.ChildNotice(row, visible))
+            return@forEachIndexed
+        }
+        parseDecisionResolvedPrompt(row.role, row.body)?.let {
+            flush()
+            out.add(TranscriptItem.DecisionResolved(row, it))
             return@forEachIndexed
         }
         if (row.role == "assistant") {

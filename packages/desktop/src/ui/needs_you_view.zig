@@ -789,6 +789,237 @@ pub fn renderInline(state: *runtime.AppState, bounds: palette.Rect) f32 {
     return h;
 }
 
+/// Parsed `[Verde decision resolved: <title> (<id>)]` continuation wake prompt.
+pub const ResolvedDecisionPrompt = struct {
+    title: []const u8,
+    answers: [16][]const u8 = undefined,
+    count: usize = 0,
+
+    pub fn items(self: *const ResolvedDecisionPrompt) []const []const u8 {
+        return self.answers[0..self.count];
+    }
+};
+
+const DECISION_RESOLVED_PREFIX = "[Verde decision resolved: ";
+const DECISION_RESOLVED_FOOTER = "Continue the waiting work using this decision.";
+const DECISION_RESOLVED_INTROS = [_][]const u8{
+    "The user answered this pending decision:",
+    "The companion decided this delegated item:",
+};
+
+fn isDecisionIdToken(token: []const u8) bool {
+    if (token.len == 0) return false;
+    for (token) |ch| {
+        if (std.ascii.isWhitespace(ch) or ch == '(' or ch == ')' or ch == '[' or ch == ']') return false;
+    }
+    return true;
+}
+
+/// Strips trailing `" (<id>)"` from a decision header title (keeping any parenthetical
+/// words in the title itself, such as `"(one last time)"`).
+fn stripDecisionHeaderId(inside: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, inside, " \r\n\t");
+    if (std.mem.endsWith(u8, trimmed, ")")) {
+        if (std.mem.lastIndexOf(u8, trimmed, " (")) |pos| {
+            const token = trimmed[pos + 2 .. trimmed.len - 1];
+            if (isDecisionIdToken(token)) {
+                return std.mem.trim(u8, trimmed[0..pos], " \r\n\t");
+            }
+        }
+    }
+    return trimmed;
+}
+
+/// Strips `"- <question> (<qid>): "` from a structured bullet line, returning the raw choice list.
+fn stripQuestionBulletPrefix(line: []const u8) []const u8 {
+    const rest = std.mem.trimStart(u8, line[2..], " \t");
+    var cursor: usize = 0;
+    while (std.mem.indexOfPos(u8, rest, cursor, " (")) |open_pos| {
+        const after_open = open_pos + 2;
+        if (std.mem.indexOfPos(u8, rest, after_open, "): ")) |close_pos| {
+            const qid = rest[after_open..close_pos];
+            if (isDecisionIdToken(qid)) {
+                return std.mem.trim(u8, rest[close_pos + 3 ..], " \r\n\t");
+            }
+        }
+        cursor = after_open;
+    }
+    return std.mem.trim(u8, rest, " \r\n\t");
+}
+
+/// Removes internal `[<option_id>]` tags and `"Other: "` prefixes from choice text into `buf`.
+fn cleanDecisionChoiceText(raw: []const u8, buf: []u8, pos: *usize) []const u8 {
+    const start = pos.*;
+    var i: usize = 0;
+    var at_segment_start = true;
+    while (i < raw.len) {
+        if (at_segment_start and std.mem.startsWith(u8, raw[i..], "Other: ")) {
+            i += "Other: ".len;
+            at_segment_start = false;
+            continue;
+        }
+        if (raw[i] == ' ' and i + 1 < raw.len and raw[i + 1] == '[') {
+            if (std.mem.indexOfScalarPos(u8, raw, i + 2, ']')) |close_idx| {
+                const token = raw[i + 2 .. close_idx];
+                const after = close_idx + 1;
+                const boundary = after == raw.len or std.mem.startsWith(u8, raw[after..], ", ");
+                if (boundary and isDecisionIdToken(token)) {
+                    i = after;
+                    continue;
+                }
+            }
+        }
+        if (pos.* < buf.len) {
+            buf[pos.*] = raw[i];
+            pos.* += 1;
+        }
+        if (raw[i] == ' ' and i >= 1 and raw[i - 1] == ',') {
+            at_segment_start = true;
+        } else {
+            at_segment_start = false;
+        }
+        i += 1;
+    }
+    return std.mem.trim(u8, buf[start..pos.*], " \r\n\t");
+}
+
+pub fn isDecisionResolvedPrompt(role: anytype, body_raw: []const u8) bool {
+    if (role != .user and role != .system) return false;
+    const trimmed = std.mem.trim(u8, body_raw, " \r\n\t");
+    if (!std.mem.startsWith(u8, trimmed, DECISION_RESOLVED_PREFIX)) return false;
+    const nl = std.mem.indexOfScalar(u8, trimmed, '\n') orelse trimmed.len;
+    const header = std.mem.trimEnd(u8, trimmed[0..nl], "\r ");
+    return header.len > DECISION_RESOLVED_PREFIX.len and std.mem.endsWith(u8, header, "]");
+}
+
+/// Parses a `[Verde decision resolved: ...]` wake row (both new `.system` rows
+/// and legacy `.user` rows) into its human title and cleaned answer labels.
+pub fn parseDecisionResolvedPrompt(role: anytype, body_raw: []const u8, out_buf: []u8) ?ResolvedDecisionPrompt {
+    if (!isDecisionResolvedPrompt(role, body_raw)) return null;
+    const trimmed = std.mem.trim(u8, body_raw, " \r\n\t");
+    const nl = std.mem.indexOfScalar(u8, trimmed, '\n') orelse trimmed.len;
+    const header = std.mem.trimEnd(u8, trimmed[0..nl], "\r ");
+    const inside = header[DECISION_RESOLVED_PREFIX.len .. header.len - 1];
+    const title_raw = stripDecisionHeaderId(inside);
+    var parsed: ResolvedDecisionPrompt = .{ .title = if (title_raw.len > 0) title_raw else "Decision" };
+    if (nl >= trimmed.len) return parsed;
+
+    var rest = std.mem.trim(u8, trimmed[nl + 1 ..], " \r\n\t");
+    for (DECISION_RESOLVED_INTROS) |intro| {
+        if (std.mem.startsWith(u8, rest, intro)) {
+            rest = std.mem.trim(u8, rest[intro.len..], " \r\n\t");
+            break;
+        }
+    }
+    if (std.mem.endsWith(u8, rest, DECISION_RESOLVED_FOOTER)) {
+        rest = std.mem.trim(u8, rest[0 .. rest.len - DECISION_RESOLVED_FOOTER.len], " \r\n\t");
+    }
+    if (rest.len == 0) return parsed;
+
+    var has_bullets = false;
+    {
+        var scan = std.mem.splitScalar(u8, rest, '\n');
+        while (scan.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \r\t");
+            if (std.mem.startsWith(u8, line, "- ")) {
+                has_bullets = true;
+                break;
+            }
+        }
+    }
+
+    var buf_pos: usize = 0;
+    if (has_bullets) {
+        var lines_it = std.mem.splitScalar(u8, rest, '\n');
+        while (lines_it.next()) |raw_line| {
+            if (parsed.count >= parsed.answers.len) break;
+            const line = std.mem.trim(u8, raw_line, " \r\t");
+            if (!std.mem.startsWith(u8, line, "- ")) continue;
+            const raw_choices = stripQuestionBulletPrefix(line);
+            const cleaned = cleanDecisionChoiceText(raw_choices, out_buf, &buf_pos);
+            if (cleaned.len > 0) {
+                parsed.answers[parsed.count] = cleaned;
+                parsed.count += 1;
+            }
+        }
+    } else {
+        const start = buf_pos;
+        var lines_it = std.mem.splitScalar(u8, rest, '\n');
+        while (lines_it.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \r\t");
+            if (line.len == 0) continue;
+            if (buf_pos > start and buf_pos < out_buf.len) {
+                out_buf[buf_pos] = ' ';
+                buf_pos += 1;
+            }
+            const n = @min(line.len, out_buf.len - buf_pos);
+            @memcpy(out_buf[buf_pos .. buf_pos + n], line[0..n]);
+            buf_pos += n;
+        }
+        const prose = std.mem.trim(u8, out_buf[start..buf_pos], " \r\n\t");
+        if (prose.len > 0) {
+            parsed.answers[0] = prose;
+            parsed.count = 1;
+        }
+    }
+    return parsed;
+}
+
+pub fn formatDecisionResolvedLines(state: *runtime.AppState, role: anytype, body_raw: []const u8, out_lines: *[17][]const u8) usize {
+    var clean_buf: [4096]u8 = undefined;
+    const parsed = parseDecisionResolvedPrompt(role, body_raw, &clean_buf) orelse return 0;
+    if (parsed.count == 0) {
+        out_lines[0] = print(state, "✓ {s} · Answered: Resolved", .{parsed.title});
+        return 1;
+    }
+    if (parsed.count == 1) {
+        out_lines[0] = print(state, "✓ {s} · Answered: {s}", .{ parsed.title, parsed.answers[0] });
+        return 1;
+    }
+    out_lines[0] = print(state, "✓ {s} · Answered:", .{parsed.title});
+    var n: usize = 1;
+    for (parsed.items()) |choice| {
+        if (n >= out_lines.len) break;
+        out_lines[n] = print(state, "· {s}", .{choice});
+        n += 1;
+    }
+    return n;
+}
+
+const DECISION_RESOLVED_LINE_H_CSS: f32 = 20.0;
+
+pub fn decisionResolvedRowHeight(role: anytype, body_raw: []const u8) f32 {
+    var clean_buf: [4096]u8 = undefined;
+    const parsed = parseDecisionResolvedPrompt(role, body_raw, &clean_buf) orelse return theme.scaledUi(ANSWERED_ROW_H_CSS);
+    if (parsed.count <= 1) return theme.scaledUi(ANSWERED_ROW_H_CSS);
+    return @as(f32, @floatFromInt(1 + parsed.count)) * theme.scaledUi(DECISION_RESOLVED_LINE_H_CSS) + theme.scaledUi(4.0);
+}
+
+pub fn renderDecisionResolvedRow(state: *runtime.AppState, message_index: usize, role: anytype, body_raw: []const u8, column: palette.Rect, top_y: f32, clip: palette.Rect) void {
+    var out_lines: [17][]const u8 = undefined;
+    const count = formatDecisionResolvedLines(state, role, body_raw, &out_lines);
+    if (count == 0) return;
+    const companion_transcript = @import("companion_transcript.zig");
+    companion_transcript.setMenuBounds(clip);
+    const font = theme.scaledUi(13.0);
+    const line_h = if (count == 1) theme.scaledUi(ANSWERED_ROW_H_CSS) else theme.scaledUi(DECISION_RESOLVED_LINE_H_CSS);
+    const indent = theme.scaledUi(14.0);
+    var y = top_y + if (count > 1) theme.scaledUi(2.0) else 0.0;
+    for (out_lines[0..count], 0..) |line, i| {
+        const x = if (i == 0) column.x else column.x + indent;
+        const w = @max(column.w - (x - column.x), 0.0);
+        const rect = snap(.{
+            .x = x,
+            .y = y + (line_h - font * 1.4) * 0.5,
+            .w = w,
+            .h = font * 1.4,
+        });
+        const block: u32 = 0x6000_0000 | ((@as(u32, @truncate(message_index)) & 0x00FF_FFFF) << 5) | @as(u32, @intCast(i));
+        companion_transcript.drawSelectableLine(state, block, rect, line, theme.COLOR_TEXT_MUTED, font, clip);
+        y += line_h;
+    }
+}
+
 pub fn isSyntheticQuestionPromptBody(role: anytype, body_raw: []const u8) bool {
     if (role != .user and role != .system) return false;
     const body = std.mem.trim(u8, body_raw, " \r\n\t");
@@ -1943,4 +2174,49 @@ test "answered questions settle into transcript history and never stay pinned ab
     var escalated_legacy = escalated_with_ctx;
     escalated_legacy.context_message_id = null;
     try testing.expectEqual(@as(?usize, base_idx + 2), answeredAnchorIndex(escalated_legacy, thread.messages.items));
+
+    // Decision-resolved continuation wake prompts render as compact settled answered rows
+    // (both legacy .user rows and new .system rows), stripping ids, brackets, and footer text.
+    const multi_body =
+        \\[Verde decision resolved: Mid-task replies: three calls before building (dec_3ef3aa7fa6e3fabc)]
+        \\The user answered this pending decision:
+        \\- While a task runs, what does plain Enter do? (enter): Keep steering as today; answer is a modifier [steer]
+        \\- Which providers first? (providers): All providers at once [all]
+        \\- When a message changes scope ("drop the migration")? (scope): Acknowledge and steer the running task, showing what changed [steer]
+        \\
+        \\Continue the waiting work using this decision.
+    ;
+    try testing.expect(isDecisionResolvedPrompt(.user, multi_body));
+    try testing.expect(isDecisionResolvedPrompt(.system, multi_body));
+    try testing.expect(!isDecisionResolvedPrompt(.assistant, multi_body));
+    var out_lines: [17][]const u8 = undefined;
+    const multi_count = formatDecisionResolvedLines(&state, .user, multi_body, &out_lines);
+    try testing.expectEqual(@as(usize, 4), multi_count);
+    try testing.expectEqualStrings("✓ Mid-task replies: three calls before building · Answered:", out_lines[0]);
+    try testing.expectEqualStrings("· Keep steering as today; answer is a modifier", out_lines[1]);
+    try testing.expectEqualStrings("· All providers at once", out_lines[2]);
+    try testing.expectEqualStrings("· Acknowledge and steer the running task, showing what changed", out_lines[3]);
+    try testing.expect(decisionResolvedRowHeight(.system, multi_body) > theme.scaledUi(ANSWERED_ROW_H_CSS));
+
+    const single_body =
+        \\[Verde decision resolved: Re-enable Sigil Host in Mac Privacy settings (one last time) (dec_641e71c6b8cb4114)]
+        \\The user answered this pending decision:
+        \\- Have you switched Sigil Host on under both Screen Recording and Accessibility? (granted): Done, verify now [done]
+        \\
+        \\Continue the waiting work using this decision.
+    ;
+    const single_count = formatDecisionResolvedLines(&state, .system, single_body, &out_lines);
+    try testing.expectEqual(@as(usize, 1), single_count);
+    try testing.expectEqualStrings("✓ Re-enable Sigil Host in Mac Privacy settings (one last time) · Answered: Done, verify now", out_lines[0]);
+
+    const prose_body =
+        \\[Verde decision resolved: Re-grant Sigil Host permissions on Mac Mini (dec_b19809f7296656b0)]
+        \\The user answered this pending decision:
+        \\ok I did both
+        \\
+        \\Continue the waiting work using this decision.
+    ;
+    const prose_count = formatDecisionResolvedLines(&state, .user, prose_body, &out_lines);
+    try testing.expectEqual(@as(usize, 1), prose_count);
+    try testing.expectEqualStrings("✓ Re-grant Sigil Host permissions on Mac Mini · Answered: ok I did both", out_lines[0]);
 }

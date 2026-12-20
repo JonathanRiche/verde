@@ -56,11 +56,29 @@ internal fun ChatQuestionCard.summary(): String = questions.mapNotNull { q ->
 }.joinToString(" · ").replace('\n', ' ')
 
 @Composable
-private fun ResolvedQuestion(card: ChatQuestionCard) {
+internal fun ResolvedDecisionSummary(title: String, answers: List<String>) {
     SelectionContainer {
-        Text("✓ ${card.title} · Answered: ${card.summary().ifBlank { "Resolved" }}", Modifier.padding(vertical = 6.dp),
-            style = MaterialTheme.typography.bodyMedium, color = VerdeColors.Muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        if (answers.size <= 1) {
+            val value = answers.firstOrNull()?.takeIf { it.isNotBlank() } ?: "Resolved"
+            Text("✓ $title · Answered: $value", Modifier.padding(vertical = 6.dp),
+                style = MaterialTheme.typography.bodyMedium, color = VerdeColors.Muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        } else {
+            Column(Modifier.padding(vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("✓ $title · Answered:", style = MaterialTheme.typography.bodyMedium, color = VerdeColors.Muted,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                answers.forEach { choice ->
+                    Text("· $choice", Modifier.padding(start = 12.dp),
+                        style = MaterialTheme.typography.bodyMedium, color = VerdeColors.Muted,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
     }
+}
+
+@Composable
+private fun ResolvedQuestion(card: ChatQuestionCard) {
+    ResolvedDecisionSummary(card.title, listOf(card.summary().ifBlank { "Resolved" }))
 }
 
 @OptIn(ExperimentalLayoutApi::class)
