@@ -64,6 +64,15 @@ jobs:
             python3 \
             unzip \
             xz-utils
+          # krb5 1.22.3 (reached through libsoup-3.0 -> krb5-gssapi) publishes
+          # `Cflags: -isystem ...`, which Zig's pkg-config parser rejects
+          # ("unknown flag: -isystem") when linking wpe-webkit-2.0.
+          { grep -lZ -- '-isystem' /usr/lib/x86_64-linux-gnu/pkgconfig/*.pc /usr/share/pkgconfig/*.pc 2>/dev/null || true; } \
+            | xargs -0 -r sed -i 's/-isystem[[:space:]]*/-I/g'
+          if pkg-config wpe-webkit-2.0 wpe-platform-2.0 --cflags | grep -q -- '-isystem'; then
+            echo "pkg-config still reports -isystem for WPE WebKit" >&2
+            exit 1
+          fi
 
       - name: Install Zig
         shell: bash
