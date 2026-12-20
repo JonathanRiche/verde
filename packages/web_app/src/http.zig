@@ -3772,6 +3772,69 @@ test "paired gateway forwards staged attachment uploads with default device scop
     );
 }
 
+test "paired gateway forwards structured questions for every pairing preset" {
+    // Regression (test 147/162): a gateway built before 7893aa8f had no
+    // chat.question.* allowlist entries, so it answered chat.question.list with
+    // HTTP 403 `forbidden` (the mobile core's `scope_denied`) while the newer
+    // daemon advertised chat.questions.v1 through the unfiltered capability
+    // pass-through. Questions are method-scoped: the thread filter must not
+    // change the decision, and listing is never actor-stamped.
+    const access = headless.access_protocol;
+    const FakeDaemon = struct {
+        pub fn callRaw(_: *@This(), raw: []const u8) !daemon_mod.CallResult {
+            return .{ .json = try std.testing.allocator.dupe(u8, raw) };
+        }
+    };
+    const allocator = std.testing.allocator;
+    const chat_read = access.scopeBit(.chat_read);
+    const chat_write = access.scopeBit(.chat_write);
+    for (access.PAIRING_PRESETS) |preset| {
+        const mask = try access.scopeMask(preset.scopes());
+        try std.testing.expectEqual(PairedRpcPolicy{ .authorize = chat_read }, pairedRpcPolicy("chat.question.list", mask));
+        try std.testing.expectEqual(
+            if (mask & chat_write != 0) PairedRpcPolicy{ .authorize = chat_write } else PairedRpcPolicy.insufficient_scope,
+            pairedRpcPolicy("chat.question.answer", mask),
+        );
+    }
+    try std.testing.expectEqual(PairedRpcPolicy.insufficient_scope, pairedRpcPolicy("chat.question.list", access.scopeBit(.runtime_read)));
+
+    const advertised = try forwardedCapabilities(allocator, "core.status",
+        \\{"id":1,"result":{"runtime_capabilities":["chat.questions.v1"]}}
+    );
+    defer allocator.free(advertised);
+    try std.testing.expect(std.mem.indexOf(u8, advertised, headless.protocol.CHAT_QUESTIONS_CAPABILITY) != null);
+
+    var daemon: FakeDaemon = .{};
+    var manager: @import("paired_clients.zig").Manager = .{};
+    const claims: auth_mod.PairClaims = .{
+        .device_id = @splat('a'),
+        .scope_mask = chat_read,
+        .deadline_ms = auth_mod.nowMillis(std.testing.io) + 60_000,
+    };
+    // The core sends `[]` (an empty Zig tuple) for the host inbox and
+    // `{thread_id}` for an open chat.
+    for ([_][]const u8{
+        \\{"id":7,"method":"chat.question.list","params":[]}
+        ,
+        \\{"id":7,"method":"chat.question.list","params":{}}
+        ,
+        \\{"id":7,"method":"chat.question.list","params":{"thread_id":"cli-thread-1"}}
+    }) |raw| {
+        const forwarded = try manager.forward(allocator, std.testing.io, claims, raw, &daemon);
+        defer allocator.free(forwarded);
+        var expected = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+        defer expected.deinit();
+        var actual = try std.json.parseFromSlice(std.json.Value, allocator, forwarded, .{});
+        defer actual.deinit();
+        try std.testing.expectEqualStrings("chat.question.list", actual.value.object.get("method").?.string);
+        const want = try std.json.Stringify.valueAlloc(allocator, expected.value.object.get("params").?, .{});
+        defer allocator.free(want);
+        const got = try std.json.Stringify.valueAlloc(allocator, actual.value.object.get("params").?, .{});
+        defer allocator.free(got);
+        try std.testing.expectEqualStrings(want, got);
+    }
+}
+
 test "network RPC requires a target after bootstrap status" {
     const untargeted_status: headless.protocol.Request = .{
         .id = 1,
