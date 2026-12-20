@@ -1,8 +1,58 @@
 import Foundation
 import Observation
+import OSLog
 
 private struct QuestionResult<T: Decodable>: Decodable { let data: T }
 private struct QuestionList: Decodable { let items: [UserQuestionCard] }
+
+/// Why a question read failed, beyond the bridge's own errors.
+enum QuestionReadError: Error, Equatable {
+    /// The host stayed ready but the operation never settled before the deadline.
+    case timeout
+    /// The core settled the operation as something other than `succeeded` (with its error code).
+    case operation(state: String, code: String?)
+}
+
+/// Question reads stay quiet in the UI (the next poll retries), but a failing feed must show in the
+/// device log. Only the failure kind is logged: never ids, titles, hosts or payloads. Repeats of one
+/// kind are throttled so a broken host's polling can't flood the log. Expected outcomes (the host
+/// went away, the surface disappeared) are not failures.
+enum QuestionLog {
+    private static let logger = Logger(subsystem: "dev.verdeai.app", category: "questions")
+    private static let repeatInterval: TimeInterval = 60
+    private static var last: String?
+    private static var lastAt = Date.distantPast
+    static var sink: (String) -> Void = { message in logger.warning("\(message, privacy: .public)") }
+
+    /// nil when the error is an expected stop rather than a failure.
+    static func kind(_ error: Error) -> String? {
+        switch error {
+        case is CancellationError, CoreBridgeError.closed: return nil
+        case QuestionReadError.timeout: return "timeout"
+        case QuestionReadError.operation(let state, let code): return "operation_" + state + (code.map { ":" + $0 } ?? "")
+        case CoreBridgeError.rejected: return "rejected"
+        case CoreBridgeError.invalidOutput: return "invalid_output"
+        case CoreBridgeError.status: return "native_status"
+        case is DecodingError: return "decode"
+        default: return "bridge"
+        }
+    }
+
+    static func failure(_ operation: String, _ error: Error, now: Date = Date()) {
+        guard let kind = kind(error) else { return }
+        failure(operation, kind: kind, now: now)
+    }
+
+    static func failure(_ operation: String, kind: String, now: Date = Date()) {
+        let key = operation + ":" + kind
+        if key == last && now.timeIntervalSince(lastAt) < repeatInterval { return }
+        last = key
+        lastAt = now
+        sink(operation + " failed kind=" + kind)
+    }
+
+    static func reset() { last = nil; lastAt = .distantPast }
+}
 
 extension PairingModel {
     var supportsQuestions: Bool { row?.capabilities.contains("chat.questions.v1") == true }
@@ -21,7 +71,7 @@ extension PairingModel {
         while !Task.isCancelled && questionsReady && ContinuousClock.now < deadline {
             let seq = store.currentApplySeq
             if let op = store.operations?.data?.items.first(where: { $0.intent_id == intent }), op.state != "pending" {
-                guard op.state == "succeeded" else { throw CoreBridgeError.invalidOutput }
+                guard op.state == "succeeded" else { throw QuestionReadError.operation(state: op.state, code: op.error?.code) }
                 let data = try await host.query("questions:" + intent)
                 return try JSONDecoder().decode(QuestionResult<T>.self, from: data).data
             }
@@ -33,6 +83,8 @@ extension PairingModel {
                 group.cancelAll()
             }
         }
+        if Task.isCancelled { throw CancellationError() }
+        if questionsReady && ContinuousClock.now >= deadline { throw QuestionReadError.timeout }
         throw CoreBridgeError.closed
     }
 
@@ -106,8 +158,13 @@ final class QuestionFeed {
             let before = generation
             let revision = session.questionRevision
             let started = Date()
-            if let list = try? await session.listQuestions(thread: thread),
-               !Task.isCancelled, session.questionsReady, before == generation, revision == session.questionRevision {
+            let list: [UserQuestionCard]?
+            do { list = try await session.listQuestions(thread: thread) } catch {
+                // Stay quiet in the UI (the next poll retries) but leave a trace of why the feed is empty.
+                QuestionLog.failure("question_list", error)
+                list = nil
+            }
+            if let list, !Task.isCancelled, session.questionsReady, before == generation, revision == session.questionRevision {
                 let next = list.filter { card in
                     if let thread {
                         return (card.open || card.status == "resolved") && card.contextThread == thread && card.workspace_id == workspace

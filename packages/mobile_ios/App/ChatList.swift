@@ -124,6 +124,43 @@ func deviceStatus(_ state: BrowseState) -> DeviceStatus {
     return .online
 }
 
+/// The device the list is about: the active host, the device or workspace the list is filtered to,
+/// or the only one shown. Its outages get the red status line with Retry.
+func isProminentDevice(_ id: String, active: String?, filter: ChatListFilter, visibleCount: Int) -> Bool {
+    visibleCount <= 1 || id == active || id == filter.device || id == filter.workspace?.host
+}
+
+/// Whether a device gets its own line (or the reconnect capsule) over the list. Another device's
+/// outage, often a stale pairing nobody uses, stays out of the way: its rows dim, the device chip
+/// carries a quiet badge and the device menu names it. Loading and needs-attention lines show for
+/// every device.
+func showsDeviceLine(_ status: DeviceStatus, prominent: Bool) -> Bool {
+    switch status {
+    case .online, .unpaired: return false
+    case .offline, .reconnecting: return prominent
+    case .updating, .loading, .needsAttention: return true
+    }
+}
+
+/// Offline devices whose line is suppressed, for the device chip's badge.
+func quietOfflineDevices(_ visible: [DeviceSlice], active: String?, filter: ChatListFilter) -> [DeviceSlice] {
+    visible.filter {
+        deviceStatus($0.state) == .offline && !isProminentDevice($0.id, active: active, filter: filter, visibleCount: visible.count)
+    }
+}
+
+/// A device's open questions for Needs you: every paired host that can still answer them, whichever
+/// one is selected. Questions from an unreachable or revoked host can't be sent, so they wait until
+/// it is back. One card per id.
+func deliveredQuestions(_ cards: [UserQuestionCard], state: BrowseState) -> [UserQuestionCard] {
+    switch deviceStatus(state) {
+    case .offline, .needsAttention, .unpaired: return []
+    case .online, .updating, .loading, .reconnecting:
+        var seen: Set<String> = []
+        return cards.filter { seen.insert($0.id).inserted }
+    }
+}
+
 /// The devices that count as paired for the device filter (in catalog order). A device whose
 /// state is still loading counts, so the chip doesn't flicker at launch.
 func pairedDeviceIDs(_ slices: [DeviceSlice]) -> [String] {
@@ -136,8 +173,9 @@ func deviceSlices(_ browse: BrowseModel) -> [DeviceSlice] {
     var result: [DeviceSlice] = []
     for (index, row) in browse.hosts.rows.enumerated() {
         let model = browse.pinned(row.saved.id)
-        result.append(DeviceSlice(id: row.saved.id, label: row.saved.label, index: index, state: model.state, hidden: model.companionThreads,
-                                  questions: model.session?.questions.cards ?? []))
+        let state = model.state
+        result.append(DeviceSlice(id: row.saved.id, label: row.saved.label, index: index, state: state, hidden: model.companionThreads,
+                                  questions: deliveredQuestions(model.session?.questions.cards ?? [], state: state)))
     }
     return result
 }
@@ -516,7 +554,9 @@ private let iconButtonSlack: CGFloat = 12
 
 /// "Devices: All devices" / "Devices: SLS": the device menu's label and what VoiceOver reads.
 func deviceMenuTitle(_ chosen: String?) -> String { chosen ?? "All devices" }
-func deviceMenuAccessibility(_ chosen: String?) -> String { "Devices: " + deviceMenuTitle(chosen) }
+func deviceMenuAccessibility(_ chosen: String?, quietOffline: Int = 0) -> String {
+    "Devices: " + deviceMenuTitle(chosen) + (quietOffline > 0 ? " · \(quietOffline) offline" : "")
+}
 
 /// The one chat list, with its context header. The same view is the stack's root under 700
 /// points and the list column beside the content from 700.
@@ -555,7 +595,7 @@ struct ChatListView: View {
         let finished = FinishedChats(merged.recent, review: review)
         VStack(spacing: 0) {
             header(slices: slices, paired: paired, current: current, multi: multi)
-            statusLines(visible)
+            statusLines(visible, current: current)
             if searching { searchField }
             if let scope = current.workspace, let slice = slices.first(where: { $0.id == scope.host }) {
                 scopeShortcuts(scope, slice: slice)
@@ -567,7 +607,7 @@ struct ChatListView: View {
             newChatBar(current: current, slices: slices, paired: paired, multi: multi)
         }
         .background(VerdeTheme.background)
-        .overlay(alignment: .top) { reconnectCapsule(visible) }
+        .overlay(alignment: .top) { reconnectCapsule(visible, current: current) }
         // A lazy List section can lose its presentation host when SwiftUI rebuilds the rows.
         .accessibleSheet(isPresented: $showReviews) {
             reviewPicker(finished, showWorkspace: current.workspace == nil, showDevice: multi && current.device == nil)
@@ -659,6 +699,9 @@ struct ChatListView: View {
 
     private func deviceMenu(slices: [DeviceSlice], paired: [String], current: ChatListFilter) -> some View {
         let chosen = slices.first { $0.id == current.device }
+        // Another device's outage is a quiet dot on the chip, not a red line over the list.
+        let visible = slices.filter { paired.contains($0.id) && (current.device == nil || current.device == $0.id) }
+        let quiet = quietOfflineDevices(visible, active: browse.hosts.active, filter: current).count
         return Menu {
             Button { filter.device = nil } label: {
                 if current.device == nil { Label("All connected devices", systemImage: "checkmark") } else { Text("All connected devices") }
@@ -686,9 +729,12 @@ struct ChatListView: View {
         } label: {
             // A visible label, not a bare ▾: the devices icon, "All devices" or the device's name, and
             // the chevron. A long device name truncates; "All devices" always fits.
-            chip(deviceMenuAccessibility(chosen?.label)) {
+            chip(deviceMenuAccessibility(chosen?.label, quietOffline: quiet)) {
                 Image(systemName: "laptopcomputer.and.iphone").font(.system(size: 12)).accessibilityHidden(true)
                 Text(deviceMenuTitle(chosen?.label)).fixedSize(horizontal: chosen == nil, vertical: false)
+                if quiet > 0 {
+                    Circle().fill(VerdeTheme.subtle).frame(width: 6, height: 6).accessibilityHidden(true)
+                }
             }
         }
         .hoverEffect()
@@ -771,8 +817,11 @@ struct ChatListView: View {
 
     // MARK: Device status
 
-    @ViewBuilder private func statusLines(_ visible: [DeviceSlice]) -> some View {
-        ForEach(visible, id: \.id) { slice in
+    @ViewBuilder private func statusLines(_ visible: [DeviceSlice], current: ChatListFilter) -> some View {
+        ForEach(visible.filter {
+            showsDeviceLine(deviceStatus($0.state), prominent: isProminentDevice($0.id, active: browse.hosts.active, filter: current,
+                                                                                 visibleCount: visible.count))
+        }, id: \.id) { slice in
             let status = deviceStatus(slice.state)
             switch status {
             case .updating, .loading:
@@ -816,8 +865,11 @@ struct ChatListView: View {
     }
 
     /// The quiet "Reconnecting…" capsule over the top of the list (never a row), per device.
-    @ViewBuilder private func reconnectCapsule(_ visible: [DeviceSlice]) -> some View {
-        let names = visible.filter { deviceStatus($0.state) == .reconnecting }.map(\.label)
+    @ViewBuilder private func reconnectCapsule(_ visible: [DeviceSlice], current: ChatListFilter) -> some View {
+        let names = visible.filter {
+            deviceStatus($0.state) == .reconnecting
+                && isProminentDevice($0.id, active: browse.hosts.active, filter: current, visibleCount: visible.count)
+        }.map(\.label)
         if !names.isEmpty {
             SlimBanner(text: "Reconnecting to " + names.joined(separator: ", ") + "…").padding(.top, 52)
         }

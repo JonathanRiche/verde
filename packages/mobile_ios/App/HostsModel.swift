@@ -69,6 +69,8 @@ final class HostsModel {
     private var closed = false
     @ObservationIgnored private var peerIntro: PeerIntroCoordinator?
     @ObservationIgnored private var peerReconcileTask: Task<Void, Never>?
+    /// Stale duplicates being forgotten, mapped to the live entry that replaces each.
+    @ObservationIgnored private var retiring: [String: String] = [:]
     /// Browse/cache observers: the active host changed, or a host's store published.
     @ObservationIgnored var onActiveChange: (() -> Void)?
     @ObservationIgnored var onStoreChange: ((String) -> Void)?
@@ -155,12 +157,14 @@ final class HostsModel {
             } else {
                 // First launch after I-03 keeps that host's Keychain records; a fresh install gets one slot.
                 let id = legacyID().flatMap { Self.validID($0) ? $0 : nil } ?? "primary"
-                value = HostCatalog(hosts: [SavedHost(id: id, label: "My host")], active: id)
+                value = HostCatalog(hosts: [SavedHost(id: id, label: defaultHostLabel)], active: id)
             }
             guard Self.valid(value) else { throw StorageError(code: .io) }
-            if saved == nil { try persist(value) } else { setCatalog(value) }
+            // Older catalogs can hold two entries with the same name (re-pairs were all "My host").
+            let labelled = HostCatalog(hosts: disambiguateHostLabels(value.hosts), active: value.active)
+            if saved == nil || labelled != value { try persist(labelled) } else { setCatalog(value) }
             loading = false
-            value.hosts.forEach { open($0) }
+            labelled.hosts.forEach { open($0) }
         } catch {
             self.error = "Could not load saved hosts. Unlock your phone and retry."
         }
@@ -216,6 +220,10 @@ final class HostsModel {
         var saved = false
         catalogAction {
             guard let index = catalog.hosts.firstIndex(where: { $0.id == id }) else { return }
+            if catalog.hosts.contains(where: { $0.id != id && $0.label.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                error = "Another machine is already called \(trimmed)."
+                return
+            }
             var next = catalog
             next.hosts[index].label = trimmed
             try persist(next)
@@ -234,7 +242,8 @@ final class HostsModel {
             let trimmed = String(label.trimmingCharacters(in: .whitespacesAndNewlines).prefix(128))
             let saved = SavedHost(
                 id: UUID().uuidString.lowercased(),
-                label: trimmed.isEmpty ? "My host" : trimmed,
+                label: uniqueHostLabel(trimmed.isEmpty ? defaultPairLabel(link: link, taken: []) : trimmed,
+                                       taken: catalog.hosts.map(\.label)),
                 ownership: HostOwnership.normalize(ownership)
             )
             try persist(HostCatalog(hosts: catalog.hosts + [saved], active: saved.id))
@@ -304,14 +313,64 @@ final class HostsModel {
             let remaining = catalog.hosts.filter { $0.id != id }
             let active = catalog.active == id ? remaining.first?.id : catalog.active
             try persist(HostCatalog(hosts: remaining, active: active))
-            if let session = sessions.removeValue(forKey: id) { Task { await session.stop() } }
-            intents[id] = nil
-            acting.remove(id)
-            cleared.remove(id)
-            cache?.clear(id)
-            if pairing == id { pairing = nil }
-            onPushChange?(id)
+            drop(id)
         }
+    }
+
+    private func drop(_ id: String) {
+        retiring[id] = nil
+        if let session = sessions.removeValue(forKey: id) { Task { await session.stop() } }
+        intents[id] = nil
+        acting.remove(id)
+        cleared.remove(id)
+        cache?.clear(id)
+        if pairing == id { pairing = nil }
+        onPushChange?(id)
+    }
+
+    /// Re-pairing a host leaves the old entry for the same runtime behind with dead credentials.
+    /// Forget it locally (its credential is unusable or redundant) and fold it into the live entry,
+    /// so the list never shows two devices for one runtime.
+    private func reconcileDuplicates() {
+        guard !closed, !loading else { return }
+        for dup in staleDuplicateHosts(rows, active: catalog.active, pairing: pairing) where retiring[dup.staleID] == nil {
+            guard let session = sessions[dup.staleID] else { continue }
+            let id = dup.staleID
+            retiring[id] = dup.keeperID
+            Task {
+                await session.start()
+                // Still loading its stored records: the next store change tries again.
+                guard let host = session.host else { retiring[id] = nil; return }
+                do {
+                    try await host.send(.forget_host(EventForgetHost(now_ms: 0, wall_time_ms: 0,
+                                                                     intent_id: UUID().uuidString, host_id: id)))
+                } catch { retiring[id] = nil }
+            }
+        }
+    }
+
+    /// The core confirmed the stale entry's local deletes: drop it and hand its place to the keeper.
+    private func finishRetire(_ id: String) {
+        guard let keeperID = retiring[id], !closed, !loading,
+              let stale = catalog.hosts.first(where: { $0.id == id }) else { return }
+        var hosts = catalog.hosts.filter { $0.id != id }
+        if let index = hosts.firstIndex(where: { $0.id == keeperID }) {
+            let others = hosts.filter { $0.id != keeperID }.map(\.label)
+            let merged = mergedHostLabel(keeper: hosts[index].label, keeperOrigin: sessions[keeperID]?.row?.https_url,
+                                         stale: stale.label, staleOrigin: sessions[id]?.row?.https_url)
+            hosts[index].label = uniqueHostLabel(merged, taken: others)
+        }
+        let active = catalog.active == id ? (hosts.contains { $0.id == keeperID } ? keeperID : hosts.first?.id) : catalog.active
+        do {
+            try persist(HostCatalog(hosts: hosts, active: active))
+        } catch {
+            retiring[id] = nil
+            self.error = "Could not save hosts. Unlock your phone and retry."
+            return
+        }
+        drop(id)
+        // The keeper's label may have changed; browse and lists re-read names like after a rename.
+        onActiveChange?()
     }
 
     func showPairing(_ id: String?) { pairing = id }
@@ -353,6 +412,7 @@ final class HostsModel {
         if session.awaitingSubmit { Task { await session.submitPending() } }
         onStoreChange?(id)
         onPushChange?(id)
+        if session.row?.auth_state == "signed_out" && retiring[id] != nil { finishRetire(id) } else { reconcileDuplicates() }
     }
 
     /// Pairing links (scanned, pasted, universal or custom-scheme) go to the host
@@ -364,8 +424,13 @@ final class HostsModel {
         if let id, let session = sessions[id], !session.complete {
             pairing = id
             Task { await session.receive(link) }
+            // The first-launch slot is "My host"; name it after the machine it is pairing with.
+            if catalog.hosts.first(where: { $0.id == id })?.label == defaultHostLabel {
+                let name = defaultPairLabel(link: link, taken: catalog.hosts.filter { $0.id != id }.map(\.label))
+                if name != defaultHostLabel { rename(id, label: name) }
+            }
         } else {
-            add(label: "My host", link: link)
+            add(label: defaultPairLabel(link: link, taken: catalog.hosts.map(\.label)), link: link)
         }
     }
 
