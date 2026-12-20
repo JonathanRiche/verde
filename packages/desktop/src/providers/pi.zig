@@ -321,7 +321,7 @@ pub const Client = struct {
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(self.allocator);
         try argv.appendSlice(self.allocator, &.{ executable, "--mode", "rpc" });
-        if (request.thread_id) |thread_id| try argv.appendSlice(self.allocator, &.{ "--session-id", thread_id });
+        try appendSessionArgs(self.allocator, &argv, request);
         // "default" defers to pi's own configured model instead of pattern-matching.
         if (request.model) |model| {
             if (!std.mem.eql(u8, model, "default")) {
@@ -853,6 +853,12 @@ const PromptPayload = struct {
     images: []const RpcImage = &.{},
     streamingBehavior: ?[]const u8 = null,
 };
+
+/// Pi ignores supervised mode, so a mid-task reply runs tool-free and ephemeral.
+fn appendSessionArgs(allocator: std.mem.Allocator, argv: *std.ArrayList([]const u8), request: provider_types.SendPromptRequest) !void {
+    if (request.mid_task_reply) return argv.appendSlice(allocator, &.{ "--no-session", "--no-tools", "--no-mcp", "--no-extensions", "--no-skills" });
+    if (request.thread_id) |thread_id| try argv.appendSlice(allocator, &.{ "--session-id", thread_id });
+}
 
 fn emitMessageEvent(request: provider_types.SendPromptRequest, title: []const u8, body: []const u8) void {
     const on_stream_event = request.on_stream_event orelse return;
@@ -1513,4 +1519,14 @@ test "pi title truncation respects UTF-8 boundaries" {
     const truncated = truncateTitle(long);
     try std.testing.expectEqual(@as(usize, 79), truncated.len);
     try std.testing.expect(std.unicode.utf8ValidateSlice(truncated));
+}
+
+test "pi mid-task replies skip the session and disable tools" {
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(std.testing.allocator);
+    try appendSessionArgs(std.testing.allocator, &argv, .{ .prompt = "", .thread_id = "t", .mid_task_reply = true });
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "--no-session", "--no-tools", "--no-mcp", "--no-extensions", "--no-skills" }), argv.items);
+    argv.clearRetainingCapacity();
+    try appendSessionArgs(std.testing.allocator, &argv, .{ .prompt = "", .thread_id = "t" });
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "--session-id", "t" }), argv.items);
 }
