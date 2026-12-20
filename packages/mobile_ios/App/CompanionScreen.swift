@@ -430,8 +430,8 @@ struct CompanionSheet: View {
         let viewID = "\(hostPrefix)/\(workspace)/\(thread)"
         let extras = companionTranscriptExtras(model: model, row: active, open: open)
         let liveStatus = CompanionLiveStatus(appearance: active.appearance, name: active.name)
-        let summary = model.crewSummary(for: workspace, thread: thread, companionID: active.id, hostID: hostPrefix.isEmpty ? nil : hostPrefix)
-        let links = model.crewLinks(for: workspace, thread: thread, companionID: active.id, hostID: hostPrefix.isEmpty ? nil : hostPrefix)
+        let summary = model.crewSummary(for: workspace, threadID: thread, companionID: active.id, hostID: hostPrefix.isEmpty ? nil : hostPrefix)
+        let links = model.resolvedCrewLinks(for: workspace, threadID: thread, companionID: active.id, hostID: hostPrefix.isEmpty ? nil : hostPrefix)
         return CompanionConversation(
             browse: scopedBrowse, voice: voice, name: active.name, workspaceID: workspace,
             threadID: thread, pendingPrompt: $surface.pendingPrompt, onHosts: onHosts,

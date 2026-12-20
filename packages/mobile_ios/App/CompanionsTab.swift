@@ -694,8 +694,8 @@ struct CompanionMainScreen: View {
     @ViewBuilder private func chat(_ row: CompanionRow) -> some View {
         // Crew pills, crew approval cards and Remembered chips sit among the messages (R2).
         if let conversation = model.conversation {
-            let summary = model.crewSummary(for: conversation.workspace, thread: conversation.thread, companionID: row.id)
-            let links = model.crewLinks(for: conversation.workspace, thread: conversation.thread, companionID: row.id)
+            let summary = model.crewSummary(for: conversation.workspace, threadID: conversation.thread, companionID: row.id)
+            let links = model.resolvedCrewLinks(for: conversation.workspace, threadID: conversation.thread, companionID: row.id)
             CompanionConversation(browse: browse, voice: voice, name: row.name, workspaceID: conversation.workspace,
                                   threadID: conversation.thread, pendingPrompt: $pendingPrompt, onHosts: onHosts,
                                   openBrain: { brainSheet = true }, brainResolved: { model.resolvedBrainName = $0 },

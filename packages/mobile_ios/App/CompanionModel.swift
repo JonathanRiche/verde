@@ -153,7 +153,7 @@ final class CompanionModel {
 
     /// Live crew links for a specific companion conversation from `client_core` (`companion.crew.links`
     /// and `companion_crew_index.crew`) with zero polling.
-    func crewLinks(for workspaceID: String, threadID: String, companionID: String? = nil, hostID: String? = nil) -> [CrewLink] {
+    func resolvedCrewLinks(for workspaceID: String, threadID: String, companionID: String? = nil, hostID: String? = nil) -> [CrewLink] {
         let resolvedHost = hostID ?? browse.hostID
         if let view = coreView(for: resolvedHost), view.crew.loaded,
            view.crew.thread_id == threadID,
