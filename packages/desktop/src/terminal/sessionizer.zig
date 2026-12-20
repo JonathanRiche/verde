@@ -14480,6 +14480,11 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
     // Hermetic one-shot fault: fail before any SQLite under the store lock.
     if (chatCommitFaultOnceShouldFail(daemon.allocator)) return error.StoreBusy;
 
+    // Children auto-reviewed below are journaled only after the store mutex
+    // drops (this defer runs after the unlock defer), like the agent-review RPC.
+    var auto_reviewed: std.ArrayList(AutoReviewedChild) = .empty;
+    defer for (auto_reviewed.items) |child| daemon.appendJournalEntry(.chat_thread, child.local_thread_id, child.workspace_id, .{ .store = child.store_revision });
+
     // 3. SQLite under the store service lock only.
     lockStoreService(service);
     defer service.mutex.unlock();
@@ -14587,6 +14592,9 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
     else
         false;
 
+    if (status == .completed and blocked_reason == null) {
+        autoReviewConsumedChildren(service, arena, turn_id, nowMs(), &auto_reviewed);
+    }
     if (turn.task_owner != null and status == .completed and blocked_reason == null) {
         _ = companion_decisions.retireCompletedCrewDecisions(service.store.conn, workspace_id, local_thread_id, finished_at_ms) catch {};
     }
@@ -23931,6 +23939,86 @@ fn canAgentReviewThread(
     return false;
 }
 
+const AgentThreadReview = struct {
+    workspace_id: []const u8,
+    local_thread_id: []const u8,
+    /// Thread last activity in milliseconds (0 if unknown).
+    last_activity_ms: i64,
+    /// Explicit ack time; null or non-positive means now.
+    requested_ms: ?i64 = null,
+    reviewed_by: []const u8,
+    now_ms: i64,
+};
+
+const AppliedAgentReview = struct { ack_ms: i64, store_revision: u64 };
+
+/// `threads.last_activity_at` holds seconds on older rows and milliseconds on newer ones.
+fn normalizeActivityMs(raw: ?i64) i64 {
+    const ts = raw orelse return 0;
+    return if (ts >= 1_000_000_000_000) ts else ts * 1000;
+}
+
+/// Records an agent's review ack for a thread. The ack never predates the
+/// thread's last activity, so clients treat it as reviewed until newer
+/// activity resurfaces it. Caller holds the store service mutex and journals
+/// `.chat_thread` for the thread after releasing it.
+fn applyAgentThreadReview(svc: *StoreService, arena: std.mem.Allocator, review: AgentThreadReview) daemon_store.StoreError!AppliedAgentReview {
+    const base_ms = @max(review.now_ms, review.last_activity_ms);
+    const ack_ms = if (review.requested_ms) |ms| (if (ms > 0) @max(ms, review.last_activity_ms) else base_ms) else base_ms;
+    const req_key = try std.fmt.allocPrint(arena, "agent-review:{s}:{s}:{d}", .{ review.workspace_id, review.local_thread_id, ack_ms });
+    const result = try svc.store.applyMutation(.{
+        .thread_review = .{
+            .mutation = .{
+                .request_key = req_key,
+                .expected_store_revision = null,
+                .client_id = "daemon-agent-review",
+            },
+            .workspace_id = review.workspace_id,
+            .local_thread_id = review.local_thread_id,
+            .reviewed_at_ms = ack_ms,
+            .reviewed_by = review.reviewed_by,
+        },
+    });
+    return .{ .ack_ms = ack_ms, .store_revision = result.store_revision };
+}
+
+/// A child review applied while the store mutex was held, journaled after it drops.
+const AutoReviewedChild = struct { workspace_id: []const u8, local_thread_id: []const u8, store_revision: u64 };
+
+/// A completed parent turn that consumed its delegated children's completed
+/// results marks those children reviewed on the parent's behalf, so routine
+/// crew work does not pile up in the human's "to review" list. Only chats an
+/// agent started and tasks this parent asked for qualify
+/// (`chat_links.autoReviewCandidates`). Caller holds the store service mutex;
+/// failures are logged and never fail the parent's commit.
+fn autoReviewConsumedChildren(svc: *StoreService, arena: std.mem.Allocator, parent_turn_id: []const u8, now_ms: i64, out: *std.ArrayList(AutoReviewedChild)) void {
+    const conn = svc.store.conn;
+    const candidates = chat_links.autoReviewCandidates(conn, arena, parent_turn_id, now_ms) catch |err| {
+        log.warn("auto-review candidates failed turn_id={s}: {s}", .{ parent_turn_id, @errorName(err) });
+        return;
+    };
+    for (candidates) |child| {
+        if (companions.isCompanionThread(conn, child.workspace_id, child.local_thread_id) catch true) continue;
+        const companion = companions.findByThread(conn, arena, child.parent_workspace_id, child.parent_thread_id) catch null;
+        const reviewed_by: []const u8 = if (companion) |c| (if (c.name.len != 0) c.name else "Agent") else if (std.mem.trim(u8, child.parent_title, " \t\r\n").len != 0) child.parent_title else "Agent";
+        const applied = applyAgentThreadReview(svc, arena, .{
+            .workspace_id = child.workspace_id,
+            .local_thread_id = child.local_thread_id,
+            .last_activity_ms = child.last_activity_ms,
+            .reviewed_by = reviewed_by,
+            .now_ms = now_ms,
+        }) catch |err| {
+            log.warn("auto-review failed turn_id={s} thread={s}: {s}", .{ parent_turn_id, child.local_thread_id, @errorName(err) });
+            continue;
+        };
+        out.append(arena, .{
+            .workspace_id = child.workspace_id,
+            .local_thread_id = child.local_thread_id,
+            .store_revision = applied.store_revision,
+        }) catch {};
+    }
+}
+
 /// `chat.thread.agent_review {workspace_id, local_thread_id, caller_token?,
 /// parent_thread_id?, reviewed_at_ms?}` → `{reviewed, workspace_id,
 /// local_thread_id, reviewed_at_ms, reviewed_by}`. Lets a chat's parent,
@@ -24021,28 +24109,16 @@ fn chatThreadAgentReviewResponse(daemon: *Daemon, id_value: std.json.Value, para
             if (comp.name.len > 0) reviewer_name = comp.name;
         }
 
-        const last_activity_ms: i64 = if (last_activity_raw) |ts|
-            (if (ts >= 1_000_000_000_000) ts else ts * 1000)
-        else
-            0;
-        const base_ms = @max(now, last_activity_ms);
-        ack_ms = if (requested_ms) |ms| (if (ms > 0) @max(ms, last_activity_ms) else base_ms) else base_ms;
-
-        const req_key = try std.fmt.allocPrint(arena, "agent-review:{s}:{s}:{d}", .{ workspace_id, local_thread_id, ack_ms });
-        const result = svc.store.applyMutation(.{
-            .thread_review = .{
-                .mutation = .{
-                    .request_key = req_key,
-                    .expected_store_revision = null,
-                    .client_id = "daemon-agent-review",
-                },
-                .workspace_id = workspace_id,
-                .local_thread_id = local_thread_id,
-                .reviewed_at_ms = ack_ms,
-                .reviewed_by = reviewer_name,
-            },
+        const applied = applyAgentThreadReview(svc, arena, .{
+            .workspace_id = workspace_id,
+            .local_thread_id = local_thread_id,
+            .last_activity_ms = normalizeActivityMs(last_activity_raw),
+            .requested_ms = requested_ms,
+            .reviewed_by = reviewer_name,
+            .now_ms = now,
         }) catch |err| return try storeErrorResponse(allocator, id_value, err);
-        revision = result.store_revision;
+        ack_ms = applied.ack_ms;
+        revision = applied.store_revision;
     }
 
     if (revision) |value| daemon.appendJournalEntry(.chat_thread, local_thread_id, workspace_id, .{ .store = value });
@@ -30206,7 +30282,7 @@ fn providerTurnPromptAlloc(daemon: *Daemon, allocator: std.mem.Allocator, turn: 
     else
         turn.request.provider_thread_id == null or turn.request.provider_thread_id.?.len == 0;
     if (full_orchestration) {
-        return std.fmt.allocPrint(allocator, "{s}\n\n<verde_orchestration>\nYour Verde workspace_id is {s}; this chat's thread id is {s}; your current turn_id is {s}. When you delegate with open_chat or send_chat_message, pass this chat's thread id as parent_thread_id so the child links back here. Verde delivers child completion and input-needed status automatically; no timed wait loop is necessary. Wait on your own subagents and commands through their background completion notices, never a foreground polling or sleep loop. When the user sends a message mid-turn, answer it in visible text before your next tool call. Once you no longer need a child's updates, call clear_linked_chats with its link_id to unlink it. When a routine delegated chat you started finishes and you have verified and reported its result so no human review is needed, call mark_reviewed (with workspace_id, local_thread_id, and parent_thread_id) so it moves straight to Done without landing in the user's \"to review\" list. For a structured choice or short form, call ask_user with this thread_id and turn_id. It records the decision and waits for the answer. Never also call record_decision for the same form. For other blockers in a delegated chat, call report_chat_blocked with your turn_id and the precise reason, then yield. As a companion reviewing a crew blocker, follow the private crew guidance instead. When you point the user to a file, place user-facing reports or screenshots inside the workspace (never in private scratch folders outside the workspace) and write its full absolute path in backticks, one per file (never a bare file name under a folder heading), so it opens from Verde's desktop and mobile apps.\n</verde_orchestration>", .{ user_prompt, turn.workspace_id, turn.local_thread_id, turn.turn_id }) catch null;
+        return std.fmt.allocPrint(allocator, "{s}\n\n<verde_orchestration>\nYour Verde workspace_id is {s}; this chat's thread id is {s}; your current turn_id is {s}. When you delegate with open_chat or send_chat_message, pass this chat's thread id as parent_thread_id so the child links back here. Verde delivers child completion and input-needed status automatically; no timed wait loop is necessary. Wait on your own subagents and commands through their background completion notices, never a foreground polling or sleep loop. When the user sends a message mid-turn, answer it in visible text before your next tool call. Once you no longer need a child's updates, call clear_linked_chats with its link_id to unlink it. When your turn consumes a delegated chat's completed result, Verde marks that chat reviewed for you; call mark_reviewed (with workspace_id, local_thread_id, and parent_thread_id) only for a child you verified some other way, so it moves straight to Done without landing in the user's \"to review\" list. For a structured choice or short form, call ask_user with this thread_id and turn_id. It records the decision and waits for the answer. Never also call record_decision for the same form. For other blockers in a delegated chat, call report_chat_blocked with your turn_id and the precise reason, then yield. As a companion reviewing a crew blocker, follow the private crew guidance instead. When you point the user to a file, place user-facing reports or screenshots inside the workspace (never in private scratch folders outside the workspace) and write its full absolute path in backticks, one per file (never a bare file name under a folder heading), so it opens from Verde's desktop and mobile apps.\n</verde_orchestration>", .{ user_prompt, turn.workspace_id, turn.local_thread_id, turn.turn_id }) catch null;
     }
     return std.fmt.allocPrint(allocator, "{s}\n\n<verde_orchestration>\nworkspace_id={s}; thread_id={s}; turn_id={s} (earlier Verde orchestration rules still apply).\n</verde_orchestration>", .{ user_prompt, turn.workspace_id, turn.local_thread_id, turn.turn_id }) catch null;
 }
@@ -43258,4 +43334,112 @@ test "companion crew link create, clear, and task blocked emit companions change
     });
     try std.testing.expect(cleared.object.get("result").?.object.get("cleared").?.bool);
     try std.testing.expect(try Changes.hasCompanionTopic(&daemon, arena, &cursor, companion.id));
+}
+
+test "a completed parent turn marks the agent-started children it consumed reviewed" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const service = daemon.store_service.?;
+
+    const ws = "ws-auto-review";
+    const juniper = blk: {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        const conn = service.store.conn;
+        const juniper = (try companions.create(&service.store, std.testing.io, arena, root, .{
+            .name = "Juniper",
+            .provider = "codex",
+            .model = "gpt-5",
+        }, 1)).companion;
+        _ = try service.store.upsertWorkspace(.{
+            .mutation = .{ .request_key = "ws-auto-review", .client_id = "auto-review-test" },
+            .workspace = .{ .workspace_id = ws, .label = "Auto review", .path = root },
+        });
+        for ([_][]const u8{ "orchestrator", "worker", "human-chat", "crew" }) |tid| {
+            _ = try service.store.upsertThread(.{
+                .mutation = .{ .request_key = try std.fmt.allocPrint(arena, "t:{s}", .{tid}), .client_id = "auto-review-test" },
+                .workspace_id = ws,
+                .thread = .{
+                    .local_thread_id = tid,
+                    .title = if (std.mem.eql(u8, tid, "orchestrator")) "Release orchestrator" else tid,
+                    .committed = true,
+                    .last_activity_at = @as(i64, 1_700_000_000),
+                    .provider = "codex",
+                    .harness = "local_cli",
+                },
+            });
+        }
+        try chat_links.link(conn, allocator, ws, "orchestrator", "worker");
+        try chat_links.link(conn, allocator, ws, "orchestrator", "human-chat");
+        try chat_links.linkAcross(conn, allocator, companions.HOME_WORKSPACE_ID, juniper.thread_id, ws, "crew");
+        // `worker` and `crew` were opened by their parent; Jonathan started
+        // `human-chat` with a GUI turn before the orchestrator delegated to it.
+        try conn.execNoArgs(
+            \\insert into chat_turns(turn_id,workspace_id,local_thread_id,status,started_at_ms,provider) values
+            \\('gui:first','ws-auto-review','human-chat','completed',10,'codex'),
+            \\('worker-task','ws-auto-review','worker','completed',20,'codex'),
+            \\('human-chat-task','ws-auto-review','human-chat','completed',30,'codex'),
+            \\('crew-task','ws-auto-review','crew','completed',40,'codex')
+        );
+        const Child = struct { name: []const u8, parent: []const u8 };
+        for ([_]Child{
+            .{ .name = "worker", .parent = "orchestrator" },
+            .{ .name = "human-chat", .parent = "orchestrator" },
+            .{ .name = "crew", .parent = juniper.thread_id },
+        }) |child| {
+            const task = try std.fmt.allocPrint(arena, "{s}-task", .{child.name});
+            try chat_links.createTask(conn, task, ws, child.name, "mcp", 50);
+            try chat_links.setOrigin(conn, task, child.parent);
+            try chat_links.updateTask(conn, task, "completed", "done", null, null, 60);
+        }
+        // The dispatcher names each parent's child-event turn after its batch.
+        try conn.execNoArgs("update chat_deliveries set delivered=2,parent_turn_id=case (select parent_thread_id from chat_links l where l.link_id=chat_deliveries.link_id) when 'orchestrator' then 'child-event:worker-task:orchestrator:2' else 'child-event:crew-task:juniper:2' end");
+        break :blk juniper;
+    };
+
+    const H = struct {
+        fn commitParent(d: *Daemon, a: std.mem.Allocator, p_root: []const u8, turn_id: []const u8, workspace_id: []const u8, thread_id: []const u8) !void {
+            const turn = try appendTestChatTurn(d, a, turn_id, workspace_id, p_root, "Release orchestrator", "child done", .completed, 5000);
+            a.free(turn.local_thread_id);
+            turn.local_thread_id = try a.dupe(u8, thread_id);
+            turn.finished_at_ms = 6000;
+            turn.result_reply_text = try a.dupe(u8, "Reviewed the worker's change.");
+            try commitChatTurnDurable(d, turn);
+        }
+        fn review(d: *Daemon, a: std.mem.Allocator, thread_id: []const u8) !struct { at: ?i64, by: ?[]const u8 } {
+            const svc = d.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            var row = (try svc.store.conn.row("select t.reviewed_at_ms,t.reviewed_by from threads t join workspaces w on w.id=t.workspace_id where w.workspace_id='ws-auto-review' and t.local_thread_id=?", .{thread_id})).?;
+            defer row.deinit();
+            return .{ .at = row.nullableInt(0), .by = if (row.nullableText(1)) |by| try a.dupe(u8, by) else null };
+        }
+    };
+
+    const before = nowMs();
+    try H.commitParent(&daemon, allocator, root, "child-event:worker-task:orchestrator:2", ws, "orchestrator");
+    const worker = try H.review(&daemon, arena, "worker");
+    try std.testing.expect(worker.at.? >= before);
+    try std.testing.expectEqualStrings("Release orchestrator", worker.by.?);
+    // A chat Jonathan started stays in his review list.
+    const human = try H.review(&daemon, arena, "human-chat");
+    try std.testing.expect(human.at == null);
+
+    try H.commitParent(&daemon, allocator, root, "child-event:crew-task:juniper:2", companions.HOME_WORKSPACE_ID, juniper.thread_id);
+    const crew = try H.review(&daemon, arena, "crew");
+    try std.testing.expect(crew.at.? >= before);
+    try std.testing.expectEqualStrings("Juniper", crew.by.?);
 }

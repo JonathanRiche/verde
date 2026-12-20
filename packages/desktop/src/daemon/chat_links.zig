@@ -301,6 +301,75 @@ pub fn activeChildCount(conn: zqlite.Conn, workspace: []const u8, parent: []cons
     return local_count + remote_count;
 }
 
+/// A delegated child whose completed result a parent turn just consumed and
+/// that no human needs to review. Strings belong to the caller's arena.
+pub const AutoReviewCandidate = struct {
+    workspace_id: []const u8,
+    local_thread_id: []const u8,
+    parent_workspace_id: []const u8,
+    parent_thread_id: []const u8,
+    parent_title: []const u8,
+    /// Child `threads.last_activity_at` normalized to milliseconds (0 if unset).
+    last_activity_ms: i64,
+};
+
+/// Children the completed parent turn `parent_turn` consumed and may mark
+/// reviewed on the parent's behalf: a `completed` delivery of a task that
+/// parent asked for (origin row), in a chat an agent started (its first turn
+/// has an origin), still the chat's latest task, with nothing running or
+/// awaiting an answer, unarchived, and not already reviewed at or after the
+/// ack `max(now_ms, last activity)`. Human-started chats and human turns
+/// never qualify. Callers still exclude companion threads.
+pub fn autoReviewCandidates(conn: zqlite.Conn, arena: std.mem.Allocator, parent_turn: []const u8, now_ms: i64) ![]AutoReviewCandidate {
+    const activity_ms = "(case when coalesce(t.last_activity_at,0)>=1000000000000 then t.last_activity_at else coalesce(t.last_activity_at,0)*1000 end)";
+    const base_sql =
+        "select l.workspace_id,l.local_thread_id," ++ PARENT_WORKSPACE_SQL ++ ",l.parent_thread_id,coalesce(pt.title,'')," ++ activity_ms ++
+        \\
+        \\from chat_deliveries d
+        \\join chat_links l on l.link_id=d.link_id
+        \\join chat_tasks k on k.task_id=d.task_id
+        \\join chat_task_origins o on o.task_id=k.task_id and o.parent_thread_id=l.parent_thread_id
+        \\join workspaces w on w.workspace_id=l.workspace_id
+        \\join threads t on t.workspace_id=w.id and t.local_thread_id=l.local_thread_id
+        \\left join workspaces pw on pw.workspace_id=
+    ++ PARENT_WORKSPACE_SQL ++
+        \\
+        \\left join threads pt on pt.workspace_id=pw.id and pt.local_thread_id=l.parent_thread_id
+        \\where d.parent_turn_id=?1 and d.status='completed' and k.status='completed' and t.archived=0
+        \\and k.task_id=(select task_id from chat_tasks where workspace_id=l.workspace_id and local_thread_id=l.local_thread_id order by created_at_ms desc,rowid desc limit 1)
+        \\and exists(select 1 from chat_task_origins fo where fo.task_id=(select turn_id from chat_turns where workspace_id=l.workspace_id and local_thread_id=l.local_thread_id order by started_at_ms,rowid limit 1))
+        \\and not exists(select 1 from chat_turns r where r.workspace_id=l.workspace_id and r.local_thread_id=l.local_thread_id and r.status in ('accepted','running','waiting_approval'))
+        \\and (t.reviewed_at_ms is null or t.reviewed_at_ms<max(?2,
+    ++ activity_ms ++ "))";
+    const open_decisions_sql =
+        \\
+        \\and not exists(select 1 from companion_decisions q where q.workspace_id=l.workspace_id and q.thread_id=l.local_thread_id and q.status='open')
+    ;
+    const group_sql = "\ngroup by l.workspace_id,l.local_thread_id order by min(d.rowid)";
+    var rows = if (hasTable(conn, "companion_decisions"))
+        try conn.rows(base_sql ++ open_decisions_sql ++ group_sql, .{ parent_turn, now_ms })
+    else
+        try conn.rows(base_sql ++ group_sql, .{ parent_turn, now_ms });
+    defer rows.deinit();
+    var out: std.ArrayList(AutoReviewCandidate) = .empty;
+    while (rows.next()) |row| try out.append(arena, .{
+        .workspace_id = try arena.dupe(u8, row.text(0)),
+        .local_thread_id = try arena.dupe(u8, row.text(1)),
+        .parent_workspace_id = try arena.dupe(u8, row.text(2)),
+        .parent_thread_id = try arena.dupe(u8, row.text(3)),
+        .parent_title = try arena.dupe(u8, row.text(4)),
+        .last_activity_ms = row.int(5),
+    });
+    if (rows.err) |err| return err;
+    return out.items;
+}
+
+fn hasTable(conn: zqlite.Conn, name: []const u8) bool {
+    var row = (conn.row("select 1 from sqlite_master where type='table' and name=?", .{name}) catch return false) orelse return false;
+    row.deinit();
+    return true;
+}
+
 pub fn writeLinks(conn: zqlite.Conn, s: *std.json.Stringify, workspace: []const u8, parent: []const u8, include_hidden: bool) !void {
     var rows = try conn.rows(
         \\select l.link_id,l.local_thread_id,coalesce(t.title,l.local_thread_id),coalesce(t.provider,0),
@@ -788,4 +857,70 @@ test "writeLinks includes started_at_ms from the latest task row" {
     try std.testing.expectEqual(@as(i64, 3000), links[0].object.get("updated_at_ms").?.integer);
     try std.testing.expectEqualStrings("child-b", links[1].object.get("local_thread_id").?.string);
     try std.testing.expectEqual(@as(i64, 0), links[1].object.get("started_at_ms").?.integer);
+}
+
+test "autoReviewCandidates selects only agent-started children whose asked-for result the parent consumed" {
+    const allocator = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var conn = try zqlite.open(":memory:", zqlite.OpenFlags.Create | zqlite.OpenFlags.EXResCode);
+    defer conn.close();
+    try conn.execNoArgs(@import("../db/chat_links_schema.zig").SCHEMA_SQL);
+    try initialize(conn);
+    try conn.execNoArgs(
+        \\create table workspaces(id integer,workspace_id text);
+        \\create table threads(id integer primary key,workspace_id integer,local_thread_id text,title text,archived integer not null default 0,reviewed_at_ms integer,last_activity_at integer);
+        \\create table chat_turns(turn_id text primary key,workspace_id text,local_thread_id text,status text,started_at_ms integer);
+        \\create table companion_decisions(workspace_id text,thread_id text,status text);
+        \\insert into workspaces values(1,'w');
+        \\insert into threads(workspace_id,local_thread_id,title) values(1,'p','Release orchestrator');
+    );
+    const Fixture = struct {
+        c: zqlite.Conn,
+        /// A linked child under `parent` whose first turn is `first` (with an
+        /// origin when `agent_started`), then a delegated task `task` that
+        /// ends with `status` and is consumed by parent turn `pt`.
+        fn child(f: @This(), name: []const u8, agent_started: bool, origin: ?[]const u8, status: []const u8) !void {
+            try f.c.exec("insert into threads(workspace_id,local_thread_id,title,last_activity_at) values(1,?1,?1,1700000000)", .{name});
+            try f.c.exec("insert into chat_links(link_id,workspace_id,parent_thread_id,local_thread_id) values('l-'||?1,'w','p',?1)", .{name});
+            try f.c.exec("insert into chat_turns values(?1||'-first','w',?1,'completed',1)", .{name});
+            if (agent_started) try f.c.exec("insert into chat_tasks(task_id,workspace_id,local_thread_id,owner,status,created_at_ms,updated_at_ms) values(?1||'-first','w',?1,'mcp','completed',1,1)", .{name});
+            if (agent_started) try f.c.exec("insert into chat_task_origins values(?1||'-first','p')", .{name});
+            try f.c.exec("insert into chat_turns values(?1||'-task','w',?1,'completed',2)", .{name});
+            try f.c.exec("insert into chat_tasks(task_id,workspace_id,local_thread_id,owner,status,created_at_ms,updated_at_ms) values(?1||'-task','w',?1,'mcp',?2,2,2)", .{ name, status });
+            if (origin) |parent| try f.c.exec("insert into chat_task_origins values(?1||'-task',?2)", .{ name, parent });
+            try f.c.exec("insert into chat_deliveries(task_id,link_id,revision,status,summary,delivered,parent_turn_id) values(?1||'-task','l-'||?1,1,?2,'done',1,'pt')", .{ name, status });
+        }
+    };
+    const f: Fixture = .{ .c = conn };
+    try f.child("agent", true, "p", "completed");
+    try f.child("blocked", true, "p", "blocked");
+    try f.child("failed", true, "p", "failed");
+    try f.child("human-task", true, null, "completed");
+    try f.child("human-chat", false, "p", "completed");
+    try f.child("other-parent", true, "q", "completed");
+    try f.child("newer-running", true, "p", "completed");
+    try conn.execNoArgs("insert into chat_turns values('newer-running-next','w','newer-running','running',3)");
+    try f.child("asking", true, "p", "completed");
+    try conn.execNoArgs("insert into companion_decisions values('w','asking','open')");
+    try f.child("archived", true, "p", "completed");
+    try conn.execNoArgs("update threads set archived=1 where local_thread_id='archived'");
+    try f.child("reviewed", true, "p", "completed");
+    try conn.execNoArgs("update threads set reviewed_at_ms=9000000000000 where local_thread_id='reviewed'");
+
+    const now_ms: i64 = 1_800_000_000_000;
+    const picked = try autoReviewCandidates(conn, arena, "pt", now_ms);
+    try std.testing.expectEqual(@as(usize, 1), picked.len);
+    try std.testing.expectEqualStrings("agent", picked[0].local_thread_id);
+    try std.testing.expectEqualStrings("w", picked[0].workspace_id);
+    try std.testing.expectEqualStrings("w", picked[0].parent_workspace_id);
+    try std.testing.expectEqualStrings("p", picked[0].parent_thread_id);
+    try std.testing.expectEqualStrings("Release orchestrator", picked[0].parent_title);
+    try std.testing.expectEqual(@as(i64, 1_700_000_000_000), picked[0].last_activity_ms);
+    // Another turn of the same parent consumed nothing.
+    try std.testing.expectEqual(@as(usize, 0), (try autoReviewCandidates(conn, arena, "other-turn", now_ms)).len);
+    // A newer delegated task supersedes the consumed one.
+    try conn.execNoArgs("insert into chat_tasks(task_id,workspace_id,local_thread_id,owner,status,created_at_ms,updated_at_ms) values('agent-again','w','agent','mcp','completed',5,5)");
+    try std.testing.expectEqual(@as(usize, 0), (try autoReviewCandidates(conn, arena, "pt", now_ms)).len);
 }

@@ -488,7 +488,7 @@ pub fn sessionStartAlloc(allocator: std.mem.Allocator, inputs: Inputs) ![]u8 {
         \\- Match the voice and brevity in SOUL.md/USER.md. Never pad routine replies with robotic boilerplate ("Verification is pending", "Nothing needs your input").
         \\- When a crew update or worker ping changes nothing the user needs to know or act on right now, handle any needed tool calls and reply with ONLY `<no_reply/>` to stay quiet.
         \\- Unlink obsolete or replaced failed crew chats with clear_linked_chats so Needs you stays clean.
-        \\- When a routine crew chat finishes and you've verified and reported the result (no human review needed), call mark_reviewed (with workspace_id, local_thread_id and your caller_token) so it goes straight to Done instead of landing in the user's "to review" list.
+        \\- When your turn consumes a crew chat's completed result, Verde marks that chat reviewed for you. Call mark_reviewed (with workspace_id, local_thread_id and your caller_token) only for a crew chat you verified some other way, so it goes straight to Done instead of landing in the user's "to review" list.
         \\- When a crew chat reports back with a real milestone, verify what actually shipped vs. what is still open and tell the user plainly.
         \\- {s}
         \\- To close panes the user asks about, inspect list_panes and call close_pane; clear_linked_chats only unlinks.
@@ -767,8 +767,8 @@ fn baselinePersonaAlloc(allocator: std.mem.Allocator, companion: companions.Comp
         \\How to work:
         \\- When a crew chat reports back, review it before telling the user it is done: read what changed, run the
         \\  workspace's check if it is cheap, and give a one-line verdict (ship it / needs another pass / needs you).
-        \\  For routine crew chats you've verified and reported where no human review is needed, call mark_reviewed so
-        \\  they move straight to Done instead of sitting in the user's "to review" list.
+        \\  Verde marks a crew chat reviewed once your turn consumes its completed result; call mark_reviewed only
+        \\  for crew chats you verified some other way, so they skip the user's "to review" list.
         \\- When a chat needs approval or input, tell the user exactly which chat and what it needs.
         \\- To close panes the user asks about, inspect list_panes and call close_pane; clear_linked_chats only unlinks.
         \\- If the user asks what happened while they were away, summarize by workspace: what finished, what is still
