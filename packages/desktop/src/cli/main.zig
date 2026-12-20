@@ -1734,7 +1734,11 @@ fn writePersistedHerdrPaneLinksJson(allocator: std.mem.Allocator, s: *std.json.S
 fn currentWorkingDirectoryAlloc(allocator: std.mem.Allocator) ![]u8 {
     var threaded: std.Io.Threaded = .init(allocator, .{});
     defer threaded.deinit();
-    return try std.Io.Dir.cwd().realPathFileAlloc(threaded.io(), ".", allocator);
+    // realPathFileAlloc returns a sentinel slice; callers free a plain []u8,
+    // so return an exact-length copy instead of coercing away the sentinel.
+    const path = try std.Io.Dir.cwd().realPathFileAlloc(threaded.io(), ".", allocator);
+    defer allocator.free(path);
+    return try allocator.dupe(u8, path);
 }
 
 fn launchVerdeAppDetached(allocator: std.mem.Allocator, exe_path: []const u8) !void {
