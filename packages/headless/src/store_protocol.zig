@@ -505,6 +505,9 @@ pub const Thread = struct {
     /// Unix milliseconds when this thread was last acknowledged as reviewed.
     /// Null preserves existing daemon state on upsert; reads expose the stored value.
     reviewed_at_ms: ?i64 = null,
+    /// Display name of the agent/companion that marked this thread reviewed,
+    /// or null when acknowledged by a human (or not yet reviewed).
+    reviewed_by: ?[]const u8 = null,
     /// Unix seconds since the last chat activity.
     last_activity_at: ?i64 = null,
     provider_thread_id: ?[]const u8 = null,
@@ -634,11 +637,14 @@ pub const ThreadCloseRequest = struct {
 
 /// Acknowledge a finished thread as reviewed up to `reviewed_at_ms` (Unix ms),
 /// or clear the acknowledgement when `reviewed_at_ms` is null or <= 0 (undo).
+/// `reviewed_by` records the agent/companion name for agent-initiated reviews
+/// and is null for human acknowledgements or Undo.
 pub const ThreadReviewRequest = struct {
     mutation: MutationHeader,
     workspace_id: []const u8,
     local_thread_id: []const u8,
     reviewed_at_ms: ?i64 = null,
+    reviewed_by: ?[]const u8 = null,
 };
 
 /// Reassign one idle thread, with its transcript and turn/link records, to
@@ -926,6 +932,7 @@ pub const ThreadListItem = struct {
     pinned: bool = false,
     pinned_at_ms: ?i64 = null,
     reviewed_at_ms: ?i64 = null,
+    reviewed_by: ?[]const u8 = null,
     /// Unix seconds since the last chat activity.
     last_activity_at: ?i64 = null,
     provider_thread_id: ?[]const u8 = null,

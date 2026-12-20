@@ -3615,6 +3615,7 @@ pub const Daemon = struct {
             !std.mem.eql(u8, method, headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_COMMIT) and
             !std.mem.eql(u8, method, issue_protocol.METHOD_CHAT_ISSUE_LINK) and
             !std.mem.eql(u8, method, METHOD_CHAT_MESSAGE_REACT) and
+            !std.mem.eql(u8, method, METHOD_CHAT_THREAD_AGENT_REVIEW) and
             !self.accepting_mutations and methodMutatesState(method))
         {
             return try errorResponseAlloc(
@@ -3651,6 +3652,7 @@ pub const Daemon = struct {
         if (isCompanionMethod(method)) return try companionResponse(self, id_value, method, params);
         if (std.mem.startsWith(u8, method, "remote.hosts.")) return try remoteHostsResponse(self, id_value, method, params);
         if (std.mem.eql(u8, method, METHOD_CHAT_MESSAGE_REACT)) return try chatMessageReactResponse(self, id_value, params);
+        if (std.mem.eql(u8, method, METHOD_CHAT_THREAD_AGENT_REVIEW)) return try chatThreadAgentReviewResponse(self, id_value, params);
         if (std.mem.startsWith(u8, method, "schedule.")) return try scheduleResponse(self, id_value, method, params);
         if (std.mem.startsWith(u8, method, "voice.")) return try voiceResponse(self, id_value, method, params);
         if (std.mem.eql(u8, method, "chat.turn.start")) return try self.chatTurnStartResponse(id_value, params);
@@ -14838,7 +14840,7 @@ fn loadThreadGetResultBounded(
         \\       t.provider_thread_id, t.model_ref, t.reasoning_effort, t.reasoning_variant,
         \\       t.fast_mode, t.access_mode, t.provider, t.harness, t.id, t.draft, t.cwd,
         \\       t.profile_id, t.runtime_id, t.repository_id, t.repository_cwd,
-        \\       t.pinned, t.pinned_at_ms, t.reviewed_at_ms
+        \\       t.pinned, t.pinned_at_ms, t.reviewed_at_ms, t.reviewed_by
         \\from threads t
         \\join workspaces w on w.id = t.workspace_id
         \\where w.workspace_id = ?1 and t.local_thread_id = ?2
@@ -14907,6 +14909,8 @@ fn loadThreadGetResultBounded(
     const pinned = meta.int(20) != 0;
     const pinned_at_ms = meta.nullableInt(21);
     const reviewed_at_ms = meta.nullableInt(22);
+    const reviewed_by = dupeOptionalText(allocator, meta.nullableText(23)) catch return error.OutOfMemory;
+    errdefer if (reviewed_by) |value| allocator.free(value);
 
     var messages_list: std.ArrayListUnmanaged(store_protocol.Message) = .empty;
     errdefer {
@@ -14991,6 +14995,7 @@ fn loadThreadGetResultBounded(
             .pinned = pinned,
             .pinned_at_ms = pinned_at_ms,
             .reviewed_at_ms = reviewed_at_ms,
+            .reviewed_by = reviewed_by,
             .last_activity_at = last_activity_at,
             .provider_thread_id = provider_thread_id,
             .model_ref = model_ref,
@@ -15027,6 +15032,7 @@ fn freeThreadGetResult(allocator: std.mem.Allocator, result: store_protocol.Thre
     if (result.thread.runtime_id) |value| allocator.free(value);
     if (result.thread.repository_id) |value| allocator.free(value);
     if (result.thread.repository_cwd) |value| allocator.free(value);
+    if (result.thread.reviewed_by) |value| allocator.free(value);
     for (result.thread.messages) |message| freeOwnedMessage(allocator, message);
     allocator.free(result.thread.messages);
     daemon_store.freeIssueRefs(allocator, result.thread.issues);
@@ -15428,7 +15434,7 @@ fn loadThreadListResult(
         \\       t.fast_mode, t.access_mode, t.provider, t.harness, t.sort_index, t.cwd,
         \\       t.profile_id, t.runtime_id, t.repository_id, t.repository_cwd,
         \\       w.workspace_id, t.open, coalesce(d.description, ''),
-        \\       t.pinned, t.pinned_at_ms, t.reviewed_at_ms
+        \\       t.pinned, t.pinned_at_ms, t.reviewed_at_ms, t.reviewed_by
         \\from threads t
         \\join workspaces w on w.id = t.workspace_id
         \\left join thread_descriptions d
@@ -15480,6 +15486,8 @@ fn loadThreadListResult(
         errdefer allocator.free(item_workspace_id);
         const description = allocator.dupe(u8, row.text(21)) catch return error.OutOfMemory;
         errdefer allocator.free(description);
+        const reviewed_by = dupeOptionalText(allocator, row.nullableText(25)) catch return error.OutOfMemory;
+        errdefer if (reviewed_by) |value| allocator.free(value);
         items.append(allocator, .{
             .local_thread_id = local_thread_id,
             .title = title,
@@ -15492,6 +15500,7 @@ fn loadThreadListResult(
             .pinned = row.int(22) != 0,
             .pinned_at_ms = row.nullableInt(23),
             .reviewed_at_ms = row.nullableInt(24),
+            .reviewed_by = reviewed_by,
             .last_activity_at = row.nullableInt(4),
             .provider_thread_id = provider_thread_id,
             .model_ref = model_ref,
@@ -15559,6 +15568,7 @@ fn freeThreadListItem(allocator: std.mem.Allocator, item: store_protocol.ThreadL
     if (item.runtime_id) |value| allocator.free(value);
     if (item.repository_id) |value| allocator.free(value);
     if (item.repository_cwd) |value| allocator.free(value);
+    if (item.reviewed_by) |value| allocator.free(value);
     if (item.issues.len > 0) daemon_store.freeIssueRefs(allocator, item.issues);
 }
 
@@ -16350,7 +16360,7 @@ fn loadSnapshotContents(
                 \\       fast_mode, access_mode, provider, harness, tui_dock_id, draft,
                 \\       draft_image_path, draft_image_mime, draft_image_byte_size, draft_images_json, cwd,
                 \\       profile_id, runtime_id, repository_id, repository_cwd,
-                \\       message_extent, pinned, pinned_at_ms, reviewed_at_ms
+                \\       message_extent, pinned, pinned_at_ms, reviewed_at_ms, reviewed_by
                 \\from threads
                 \\where workspace_id = ?1
                 \\  and (select archived from workspaces where id = ?1) = 0
@@ -16381,6 +16391,7 @@ fn loadSnapshotContents(
                         .pinned = row.int(26) != 0,
                         .pinned_at_ms = row.nullableInt(27),
                         .reviewed_at_ms = row.nullableInt(28),
+                        .reviewed_by = dupeOptionalText(arena, row.nullableText(29)) catch return error.OutOfMemory,
                         .last_activity_at = row.nullableInt(5),
                         .provider_thread_id = dupeOptionalText(arena, row.nullableText(6)) catch return error.OutOfMemory,
                         .model_ref = dupeOptionalText(arena, row.nullableText(7)) catch return error.OutOfMemory,
@@ -17137,9 +17148,10 @@ fn methodRunsUnlocked(method: []const u8) bool {
         // Shared config writes have their own leaf lock and filesystem I/O.
         std.mem.eql(u8, method, store_protocol.METHOD_CONFIG_FAVORITE_MODEL_SET) or
         std.mem.eql(u8, method, store_protocol.METHOD_CONFIG_UI_SET) or
-        // Message reactions take short lockDaemon/store windows and check
-        // accepting_mutations/draining themselves.
-        std.mem.eql(u8, method, METHOD_CHAT_MESSAGE_REACT);
+        // Message reactions and agent review acks take short lockDaemon/store
+        // windows and check accepting_mutations/draining themselves.
+        std.mem.eql(u8, method, METHOD_CHAT_MESSAGE_REACT) or
+        std.mem.eql(u8, method, METHOD_CHAT_THREAD_AGENT_REVIEW);
 }
 
 fn isClientInfoMethod(method: []const u8) bool {
@@ -23863,6 +23875,170 @@ fn chatAttachmentReadResponse(daemon: *Daemon, id_value: std.json.Value, params:
 // ---- message reactions (contract R8) --------------------------------------------
 
 const METHOD_CHAT_MESSAGE_REACT = "chat.message.react";
+const METHOD_CHAT_THREAD_AGENT_REVIEW = "chat.thread.agent_review";
+
+fn canAgentReviewThread(
+    conn: zqlite.Conn,
+    arena: std.mem.Allocator,
+    caller_workspace_id: []const u8,
+    caller_thread_id: []const u8,
+    target_workspace_id: []const u8,
+    target_thread_id: []const u8,
+) !bool {
+    // A thread cannot review itself.
+    if (std.mem.eql(u8, caller_workspace_id, target_workspace_id) and std.mem.eql(u8, caller_thread_id, target_thread_id)) {
+        return false;
+    }
+    // 1. Direct parent, creator, or ancestor in chat_links (including hidden links).
+    if (try conn.row(
+        \\with recursive descendants(ws, id) as (
+        \\    select l.workspace_id, l.local_thread_id from chat_links l
+        \\    where coalesce(l.parent_workspace_id, l.workspace_id) = ?1 and l.parent_thread_id = ?2
+        \\    union
+        \\    select l.workspace_id, l.local_thread_id from chat_links l
+        \\    join descendants d on coalesce(l.parent_workspace_id, l.workspace_id) = d.ws and l.parent_thread_id = d.id
+        \\)
+        \\select 1 from descendants where ws = ?3 and id = ?4 limit 1
+    , .{ caller_workspace_id, caller_thread_id, target_workspace_id, target_thread_id })) |row| {
+        row.deinit();
+        return true;
+    }
+    // 2. Owning companion of the target workspace (legacy workspace-level companion link).
+    if ((companions.findByThread(conn, arena, caller_workspace_id, caller_thread_id) catch null) != null) {
+        if (try conn.row(
+            "select 1 from workspaces where workspace_id = ?1 and companion_thread_local_id = ?2 limit 1",
+            .{ target_workspace_id, caller_thread_id },
+        )) |row| {
+            row.deinit();
+            return true;
+        }
+    }
+    return false;
+}
+
+/// `chat.thread.agent_review {workspace_id, local_thread_id, caller_token?,
+/// parent_thread_id?, reviewed_at_ms?}` → `{reviewed, workspace_id,
+/// local_thread_id, reviewed_at_ms, reviewed_by}`. Lets a chat's parent,
+/// creator, or owning companion mark it reviewed so it moves straight to Done
+/// without surfacing in the human's "to review" list.
+fn chatThreadAgentReviewResponse(daemon: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+    const allocator = daemon.allocator;
+    const invalid = struct {
+        fn response(a: std.mem.Allocator, id: std.json.Value, message: []const u8) ![]u8 {
+            return errorResponseAlloc(a, id, headless.protocol.ERR_INVALID_PARAMS, message);
+        }
+    }.response;
+    if (params != .object) return try invalid(allocator, id_value, "params must be an object");
+    const object = params.object;
+    const workspace_id = jsonString(object.get("workspace_id") orelse .null) orelse
+        return try invalid(allocator, id_value, "workspace_id is required");
+    const local_thread_id = jsonString(object.get("local_thread_id") orelse .null) orelse
+        jsonString(object.get("thread_id") orelse .null) orelse
+        return try invalid(allocator, id_value, "local_thread_id is required");
+    if (workspace_id.len == 0 or local_thread_id.len == 0) {
+        return try invalid(allocator, id_value, "workspace_id and local_thread_id must be non-empty");
+    }
+    const raw_token = jsonString(object.get("caller_token") orelse .null);
+    const parent_thread_id = jsonString(object.get("parent_thread_id") orelse .null);
+    const requested_ms = jsonI64(object.get("reviewed_at_ms") orelse .null);
+
+    lockDaemon(daemon);
+    const accepting = daemon.accepting_mutations;
+    const service = daemon.store_service;
+    const draining = if (service) |svc| svc.draining else false;
+    if (accepting and !draining) {
+        if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    }
+    daemon.mutex.unlock();
+    if (!accepting) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_STATE, "daemon is preparing shutdown and is not accepting mutations");
+    const svc = service orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_STORE_UNAVAILABLE, "store is unavailable");
+    if (draining) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_STATE, "daemon store is draining");
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const now = nowMs();
+
+    var ack_ms: i64 = now;
+    var reviewer_name: []const u8 = "Agent";
+    var revision: ?u64 = null;
+    {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        const conn = svc.store.conn;
+
+        // Resolve caller identity from caller_token (preferred) or parent_thread_id.
+        var caller_ws: []const u8 = "";
+        var caller_tid: []const u8 = "";
+        if (raw_token) |tok| {
+            const verified = (caller_token.verifyAlloc(arena, tok) catch null) orelse
+                return try errorResponseAlloc(allocator, id_value, "access_denied", "invalid caller_token");
+            caller_ws = verified.workspace_id;
+            caller_tid = verified.thread_id;
+        } else if (parent_thread_id) |ptid| {
+            if (ptid.len == 0) return try errorResponseAlloc(allocator, id_value, "access_denied", "caller_token or parent_thread_id is required");
+            caller_ws = (chat_links.resolveParentWorkspace(conn, arena, workspace_id, ptid) catch null) orelse
+                return try errorResponseAlloc(allocator, id_value, "access_denied", "parent thread not found");
+            caller_tid = ptid;
+        } else {
+            return try errorResponseAlloc(allocator, id_value, "access_denied", "caller_token or parent_thread_id is required");
+        }
+
+        // Verify target thread exists and read its last_activity_at.
+        const target_row = (conn.row(
+            "select t.last_activity_at from threads t join workspaces w on w.id = t.workspace_id where w.workspace_id = ?1 and t.local_thread_id = ?2",
+            .{ workspace_id, local_thread_id },
+        ) catch return try storeErrorResponse(allocator, id_value, error.StoreUnavailable)) orelse
+            return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_RESOURCE_NOT_FOUND, "thread not found");
+        defer target_row.deinit();
+        const last_activity_raw = target_row.nullableInt(0);
+
+        // Enforce ownership: only parent, creator, or owning companion may mark reviewed.
+        const allowed = canAgentReviewThread(conn, arena, caller_ws, caller_tid, workspace_id, local_thread_id) catch
+            return try storeErrorResponse(allocator, id_value, error.StoreUnavailable);
+        if (!allowed) {
+            return try errorResponseAlloc(allocator, id_value, "access_denied", "only the chat's parent, creator, or owning companion can mark it reviewed");
+        }
+
+        // Attribute to companion name when caller is a companion, otherwise "Agent".
+        if (companions.findByThread(conn, arena, caller_ws, caller_tid) catch null) |comp| {
+            if (comp.name.len > 0) reviewer_name = comp.name;
+        }
+
+        const last_activity_ms: i64 = if (last_activity_raw) |ts|
+            (if (ts >= 1_000_000_000_000) ts else ts * 1000)
+        else
+            0;
+        const base_ms = @max(now, last_activity_ms);
+        ack_ms = if (requested_ms) |ms| (if (ms > 0) @max(ms, last_activity_ms) else base_ms) else base_ms;
+
+        const req_key = try std.fmt.allocPrint(arena, "agent-review:{s}:{s}:{d}", .{ workspace_id, local_thread_id, ack_ms });
+        const result = svc.store.applyMutation(.{
+            .thread_review = .{
+                .mutation = .{
+                    .request_key = req_key,
+                    .expected_store_revision = null,
+                    .client_id = "daemon-agent-review",
+                },
+                .workspace_id = workspace_id,
+                .local_thread_id = local_thread_id,
+                .reviewed_at_ms = ack_ms,
+                .reviewed_by = reviewer_name,
+            },
+        }) catch |err| return try storeErrorResponse(allocator, id_value, err);
+        revision = result.store_revision;
+    }
+
+    if (revision) |value| daemon.appendJournalEntry(.chat_thread, local_thread_id, workspace_id, .{ .store = value });
+    return try okValueResponse(allocator, id_value, .{
+        .reviewed = true,
+        .workspace_id = workspace_id,
+        .local_thread_id = local_thread_id,
+        .reviewed_at_ms = ack_ms,
+        .reviewed_by = reviewer_name,
+    });
+}
 
 /// `chat.message.react {message_id?, emoji, on?, workspace_id?, thread_id?,
 /// caller_token?}` → `{message_id, workspace_id, thread_id, emoji, on,
@@ -30015,7 +30191,7 @@ fn providerTurnPromptAlloc(daemon: *Daemon, allocator: std.mem.Allocator, turn: 
     else
         turn.request.provider_thread_id == null or turn.request.provider_thread_id.?.len == 0;
     if (full_orchestration) {
-        return std.fmt.allocPrint(allocator, "{s}\n\n<verde_orchestration>\nYour Verde workspace_id is {s}; this chat's thread id is {s}; your current turn_id is {s}. When you delegate with open_chat or send_chat_message, pass this chat's thread id as parent_thread_id so the child links back here. Verde delivers child completion and input-needed status automatically; no timed wait loop is necessary. Wait on your own subagents and commands through their background completion notices, never a foreground polling or sleep loop. When the user sends a message mid-turn, answer it in visible text before your next tool call. Once you no longer need a child's updates, call clear_linked_chats with its link_id to unlink it. For a structured choice or short form, call ask_user with this thread_id and turn_id. It records the decision and waits for the answer. Never also call record_decision for the same form. For other blockers in a delegated chat, call report_chat_blocked with your turn_id and the precise reason, then yield. As a companion reviewing a crew blocker, follow the private crew guidance instead. When you point the user to a file, place user-facing reports or screenshots inside the workspace (never in private scratch folders outside the workspace) and write its full absolute path in backticks, one per file (never a bare file name under a folder heading), so it opens from Verde's desktop and mobile apps.\n</verde_orchestration>", .{ user_prompt, turn.workspace_id, turn.local_thread_id, turn.turn_id }) catch null;
+        return std.fmt.allocPrint(allocator, "{s}\n\n<verde_orchestration>\nYour Verde workspace_id is {s}; this chat's thread id is {s}; your current turn_id is {s}. When you delegate with open_chat or send_chat_message, pass this chat's thread id as parent_thread_id so the child links back here. Verde delivers child completion and input-needed status automatically; no timed wait loop is necessary. Wait on your own subagents and commands through their background completion notices, never a foreground polling or sleep loop. When the user sends a message mid-turn, answer it in visible text before your next tool call. Once you no longer need a child's updates, call clear_linked_chats with its link_id to unlink it. When a routine delegated chat you started finishes and you have verified and reported its result so no human review is needed, call mark_reviewed (with workspace_id, local_thread_id, and parent_thread_id) so it moves straight to Done without landing in the user's \"to review\" list. For a structured choice or short form, call ask_user with this thread_id and turn_id. It records the decision and waits for the answer. Never also call record_decision for the same form. For other blockers in a delegated chat, call report_chat_blocked with your turn_id and the precise reason, then yield. As a companion reviewing a crew blocker, follow the private crew guidance instead. When you point the user to a file, place user-facing reports or screenshots inside the workspace (never in private scratch folders outside the workspace) and write its full absolute path in backticks, one per file (never a bare file name under a folder heading), so it opens from Verde's desktop and mobile apps.\n</verde_orchestration>", .{ user_prompt, turn.workspace_id, turn.local_thread_id, turn.turn_id }) catch null;
     }
     return std.fmt.allocPrint(allocator, "{s}\n\n<verde_orchestration>\nworkspace_id={s}; thread_id={s}; turn_id={s} (earlier Verde orchestration rules still apply).\n</verde_orchestration>", .{ user_prompt, turn.workspace_id, turn.local_thread_id, turn.turn_id }) catch null;
 }
@@ -42595,6 +42771,152 @@ test "chat.thread.upsert pin round-trip persists through get and list and preser
         .local_thread_id = "t-pin",
     }))).get("thread").?.object;
     try std.testing.expect(rev2.get("reviewed_at_ms").? == .null);
+    try std.testing.expect(rev2.get("reviewed_by").? == .null);
+}
+
+test "chat.thread.agent_review enforces parent/companion ownership, records reviewed_by, and allows human undo" {
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+
+    const client_id = (try testIssueResult(try testPrRpc(&daemon, arena, "daemon.client.register", .{
+        .client_kind = "desktop",
+        .client_label = "test",
+        .client_instance_id = "agent-review-test",
+    }))).get("client_id").?.string;
+    const ws = "ws-agent-review";
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "workspace.upsert", .{
+        .mutation = .{ .request_key = "ws-ar", .client_id = client_id },
+        .workspace = .{ .workspace_id = ws, .label = "AR", .path = root },
+    }));
+    // Create parent, child, and unrelated threads.
+    inline for (.{ "t-parent", "t-child", "t-unrelated" }) |tid| {
+        _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.upsert", .{
+            .mutation = .{ .request_key = "up-" ++ tid, .client_id = client_id },
+            .workspace_id = ws,
+            .thread = .{
+                .local_thread_id = tid,
+                .title = tid,
+                .committed = true,
+                .last_activity_at = @as(i64, 1700000000),
+                .provider = "codex",
+                .harness = "local_cli",
+            },
+        }));
+    }
+    // Link t-child under t-parent.
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.links.create", .{
+        .workspace_id = ws,
+        .parent_thread_id = "t-parent",
+        .local_thread_id = "t-child",
+    }));
+
+    // Unrelated thread is denied.
+    const denied_unrelated = try testPrRpc(&daemon, arena, "chat.thread.agent_review", .{
+        .workspace_id = ws,
+        .local_thread_id = "t-child",
+        .parent_thread_id = "t-unrelated",
+    });
+    try std.testing.expect(denied_unrelated.object.get("error") != null);
+    try std.testing.expectEqualStrings("access_denied", denied_unrelated.object.get("error").?.object.get("code").?.string);
+
+    // Self-review is denied.
+    const denied_self = try testPrRpc(&daemon, arena, "chat.thread.agent_review", .{
+        .workspace_id = ws,
+        .local_thread_id = "t-child",
+        .parent_thread_id = "t-child",
+    });
+    try std.testing.expect(denied_self.object.get("error") != null);
+    try std.testing.expectEqualStrings("access_denied", denied_self.object.get("error").?.object.get("code").?.string);
+
+    // Forged caller_token is denied.
+    const denied_token = try testPrRpc(&daemon, arena, "chat.thread.agent_review", .{
+        .workspace_id = ws,
+        .local_thread_id = "t-child",
+        .caller_token = "vct1.forged.token.00000000000000000000000000000000",
+    });
+    try std.testing.expect(denied_token.object.get("error") != null);
+    try std.testing.expectEqualStrings("access_denied", denied_token.object.get("error").?.object.get("code").?.string);
+
+    // Direct parent succeeds and attributes reviewed_by = "Agent".
+    const ok_parent = try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.agent_review", .{
+        .workspace_id = ws,
+        .local_thread_id = "t-child",
+        .parent_thread_id = "t-parent",
+    }));
+    try std.testing.expect(ok_parent.get("reviewed").?.bool);
+    try std.testing.expectEqualStrings("Agent", ok_parent.get("reviewed_by").?.string);
+    const parent_ack_ms = ok_parent.get("reviewed_at_ms").?.integer;
+    try std.testing.expect(parent_ack_ms >= 1700000000000);
+
+    const got1 = (try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.get", .{
+        .workspace_id = ws,
+        .local_thread_id = "t-child",
+    }))).get("thread").?.object;
+    try std.testing.expectEqual(parent_ack_ms, got1.get("reviewed_at_ms").?.integer);
+    try std.testing.expectEqualStrings("Agent", got1.get("reviewed_by").?.string);
+
+    // Human Undo clears both reviewed_at_ms and reviewed_by.
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.review", .{
+        .mutation = .{ .request_key = "human-undo", .client_id = client_id },
+        .workspace_id = ws,
+        .local_thread_id = "t-child",
+        .reviewed_at_ms = @as(?i64, null),
+    }));
+    const got2 = (try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.get", .{
+        .workspace_id = ws,
+        .local_thread_id = "t-child",
+    }))).get("thread").?.object;
+    try std.testing.expect(got2.get("reviewed_at_ms").? == .null);
+    try std.testing.expect(got2.get("reviewed_by").? == .null);
+
+    // Owning companion (via caller_token) can review a transitive descendant (companion -> t-parent -> t-child)
+    // and attributes reviewed_by to the companion's name.
+    const created = try companions.create(&daemon.store_service.?.store, std.testing.io, arena, root, .{
+        .name = "Juniper",
+        .provider = "claude",
+        .model = "sonnet",
+    }, 1);
+    const comp = created.companion;
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.links.create", .{
+        .workspace_id = ws,
+        .parent_workspace_id = companions.HOME_WORKSPACE_ID,
+        .parent_thread_id = comp.thread_id,
+        .local_thread_id = "t-parent",
+    }));
+    const comp_token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, comp.thread_id);
+    const ok_comp = try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.agent_review", .{
+        .workspace_id = ws,
+        .local_thread_id = "t-child",
+        .caller_token = comp_token,
+    }));
+    try std.testing.expect(ok_comp.get("reviewed").?.bool);
+    try std.testing.expectEqualStrings("Juniper", ok_comp.get("reviewed_by").?.string);
+
+    const listed = (try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.list", .{
+        .workspace_id = ws,
+    }))).get("threads").?.array.items;
+    var found_child = false;
+    for (listed) |item| {
+        if (std.mem.eql(u8, item.object.get("local_thread_id").?.string, "t-child")) {
+            found_child = true;
+            try std.testing.expectEqualStrings("Juniper", item.object.get("reviewed_by").?.string);
+        }
+    }
+    try std.testing.expect(found_child);
 }
 
 fn testSideReply(daemon: *Daemon, turn: *ChatTurn, prompt: []const u8) !void {

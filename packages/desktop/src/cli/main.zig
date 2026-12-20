@@ -2317,6 +2317,7 @@ fn liveFlagAllowed(argv: []const []const u8, flag: []const u8) bool {
         if (std.mem.eql(u8, subcommand, "send")) return flagIn(flag, &.{ "--workspace", "--project", "--pane", "--focused", "--prompt", "--text", "--thread", "--path", "--turn", "--issue" });
         if (std.mem.eql(u8, subcommand, "followup")) return flagIn(flag, &.{ "--workspace", "--project", "--pane", "--prompt", "--text" });
         if (std.mem.eql(u8, subcommand, "approve")) return flagIn(flag, &.{ "--workspace", "--project", "--pane", "--focused", "--turn", "--call", "--decision" });
+        if (std.mem.eql(u8, subcommand, "review")) return flagIn(flag, &.{ "--workspace", "--project", "--thread", "--parent-thread-id" });
         if (std.mem.eql(u8, subcommand, "stop")) return flagIn(flag, &.{ "--workspace", "--project", "--pane", "--focused", "--turn" });
         if (std.mem.eql(u8, subcommand, "tail")) return flagIn(flag, &.{ "--turn", "--after" });
         if (std.mem.eql(u8, subcommand, "read")) return flagIn(flag, &.{ "--workspace", "--project", "--thread" });
@@ -3681,6 +3682,26 @@ fn handleLiveChat(allocator: std.mem.Allocator, out: output.Output, io: std.Io, 
             .focused = args.hasFlag(argv, "--focused"),
             .prompt = prompt,
         }, json);
+        return;
+    }
+    if (std.mem.eql(u8, subcommand, "review")) {
+        const workspace_id = workspaceOption(argv) orelse {
+            try out.stderr("verde live chat review requires --workspace\n", .{});
+            std.process.exit(2);
+        };
+        const thread_id = args.optionValue(argv, "--thread") orelse {
+            try out.stderr("verde live chat review requires --thread\n", .{});
+            std.process.exit(2);
+        };
+        const response = chatDaemonCallEnvelopeAlloc(allocator, io, "chat.thread.agent_review", .{
+            .workspace_id = workspace_id,
+            .local_thread_id = thread_id,
+            .parent_thread_id = args.optionValue(argv, "--parent-thread-id"),
+            .caller_token = getenvSlice("VERDE_CALLER_TOKEN"),
+        }) catch |err| return chatDaemonCliFailure(out, err);
+        defer allocator.free(response);
+        try out.stdout("{s}\n", .{response});
+        exitIfResponseFailed(response);
         return;
     }
     if (std.mem.eql(u8, subcommand, "approve")) {
@@ -5769,6 +5790,7 @@ fn mcpToolsList(allocator: std.mem.Allocator, out: output.Output, id_value: std.
     });
     try writeMcpTypedTool(&s, "list_linked_chats", "List chats delegated by a parent conversation and their current status.", &CHAT_LINKS_MCP_INPUTS);
     try writeMcpTypedTool(&s, "clear_linked_chats", "Unlink a specific linked chat (link_id from list_linked_chats), or every finished link when link_id is omitted: it leaves the panel and stops notifying the parent. Does not cancel work or delete the chat; delegating to it again relinks it.", &CHAT_LINKS_MCP_INPUTS);
+    try writeMcpTypedTool(&s, "mark_reviewed", "Mark a finished delegated chat you started or own as reviewed/done so it moves straight to Done without surfacing in the human's 'to review' list. Only the chat's parent, creator, or owning companion may call this; newer activity resurfaces the chat unless marked reviewed again.", &CHAT_REVIEW_MCP_INPUTS);
     try writeMcpTypedTool(&s, "send_chat_message", "Send a prompt on an existing chat thread daemon-direct (no GUI required) and return the accepted turn_id. The thread and its workspace row must already exist in the daemon store (open_chat creates the thread, the desktop dual-write creates the workspace). Task-capable clients receive an asynchronous task handle; subscribe through subscriptions/listen for completion and input-needed notifications. Set parent_thread_id for automatic Verde parent delivery. Legacy clients can read tail_chat_turn. When the thread already has a running turn, the prompt is queued (status \"queued\") and starts as the next turn, with the returned turn_id, once that turn ends.", &CHAT_SEND_MCP_INPUTS);
     try writeMcpTypedTool(&s, "queue_chat_followup", "Steer a running chat pane daemon-direct. Reuse steer_id after an ambiguous response; idle or unsupported panes return invalid_state.", &CHAT_FOLLOWUP_MCP_INPUTS);
     try writeMcpTypedTool(&s, "tail_chat_turn", "Read streamed events and status. Accepted steering is kind=steer with steer_id, message_id, title, body, and images; terminal status follows durable commit.", &CHAT_TAIL_MCP_INPUTS);
@@ -6086,6 +6108,13 @@ const CHAT_PRESENT_MCP_INPUTS = [_]McpToolInput{
     .{ .name = "local_thread_id", .type_name = "string", .description = "Stable existing thread id.", .required = true },
     .{ .name = "target_pane_id", .type_name = "integer", .description = "Optional pane beside which to place the chat." },
     .{ .name = "axis", .type_name = "string", .enum_values = &.{ "horizontal", "vertical" }, .description = "Optional split axis; defaults to horizontal." },
+};
+
+const CHAT_REVIEW_MCP_INPUTS = [_]McpToolInput{
+    .{ .name = "workspace_id", .type_name = "string", .description = "Stable workspace id owning the thread.", .required = true },
+    .{ .name = "local_thread_id", .type_name = "string", .description = "Stable thread id to mark as reviewed/done.", .required = true },
+    .{ .name = "parent_thread_id", .type_name = "string", .description = "Your own Verde thread id (for orchestrators without a companion caller token)." },
+    OPTIONAL_CALLER_TOKEN_MCP_INPUT,
 };
 
 const CHAT_DRAFT_SET_MCP_INPUTS = [_]McpToolInput{
@@ -6983,6 +7012,20 @@ fn mcpToolsCall(
             .workspace_id = workspace_id,
             .parent_thread_id = parent_thread_id,
             .link_id = mcpArgString(arguments, "link_id"),
+        }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
+        defer allocator.free(response);
+        return try mcpToolTextResult(allocator, out, id_value, response, tool_name);
+    }
+    if (std.mem.eql(u8, tool_name, "mark_reviewed")) {
+        const workspace_id = mcpArgString(arguments, "workspace_id") orelse
+            return try mcpError(allocator, out, id_value, -32602, "mark_reviewed requires workspace_id");
+        const local_thread_id = mcpArgString(arguments, "local_thread_id") orelse
+            return try mcpError(allocator, out, id_value, -32602, "mark_reviewed requires local_thread_id");
+        const response = chatDaemonCallEnvelopeAlloc(allocator, io, "chat.thread.agent_review", .{
+            .workspace_id = workspace_id,
+            .local_thread_id = local_thread_id,
+            .parent_thread_id = mcpArgString(arguments, "parent_thread_id"),
+            .caller_token = mcpAuthoritativeCallerToken(arguments),
         }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
         defer allocator.free(response);
         return try mcpToolTextResult(allocator, out, id_value, response, tool_name);
@@ -10282,6 +10325,7 @@ fn mcpUnavailableCapability(tool_name: []const u8) ?McpUnavailableCapability {
         std.mem.eql(u8, tool_name, "stop_chat_turn") or
         std.mem.eql(u8, tool_name, "list_linked_chats") or
         std.mem.eql(u8, tool_name, "clear_linked_chats") or
+        std.mem.eql(u8, tool_name, "mark_reviewed") or
         std.mem.eql(u8, tool_name, "read_chat_thread") or
         std.mem.eql(u8, tool_name, "list_models") or
         mcpScheduleMethod(tool_name) != null or

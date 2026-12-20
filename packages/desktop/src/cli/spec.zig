@@ -202,6 +202,7 @@ pub const live_capabilities = [_][]const u8{
     "chat.followup",
     "chat.stop",
     "chat.approve",
+    "chat.review",
     "browser.open",
     "browser.navigate",
     "browser.tabOpen",
@@ -283,6 +284,7 @@ pub const mcp_chat_tools = [_][]const u8{
     "report_chat_blocked",
     "report_chat_milestone",
     "clear_linked_chats",
+    "mark_reviewed",
     "queue_chat_followup",
     "tail_chat_turn",
     "approve_chat_turn",
@@ -353,6 +355,7 @@ pub const chat_commands = [_][]const u8{
     "followup",
     "stop",
     "approve",
+    "review",
 };
 
 pub const chat_draft_commands = [_][]const u8{ "get", "set", "append" };

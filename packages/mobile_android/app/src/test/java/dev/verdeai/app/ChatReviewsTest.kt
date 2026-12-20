@@ -47,6 +47,18 @@ class ChatReviewsTest {
         assertNull(restored.pending(other))
     }
 
+    @Test fun agentMarkedReviewedSkipsPendingAndResurfacesOnNewActivity() {
+        val reviews = ChatReviews(context)
+        val agentDone = row.copy(state = ChatState.Unread, lastActivityMs = 200, reviewedAtMs = 200, reviewedBy = "Juniper")
+        reviews.observe(listOf(agentDone), hosts)
+        assertNull(reviews.pending(agentDone))
+        assertEquals("Juniper", agentDone.reviewedBy)
+        // Newer activity after the agent ack resurfaces the chat for review.
+        val newer = agentDone.copy(lastActivityMs = 350)
+        reviews.observe(listOf(newer), hosts)
+        assertEquals(350L, reviews.pending(newer)?.at)
+    }
+
     @Test fun pinOrderAndFavoriteAreIndependentAcrossRestarts() {
         val a = CompanionIdentity("studio", "juniper")
         val b = CompanionIdentity("laptop", "juniper")

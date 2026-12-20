@@ -349,6 +349,7 @@ pub const ChatThread = struct {
     pinned: bool = false,
     pinned_at_ms: ?i64 = null,
     reviewed_at_ms: ?i64 = null,
+    reviewed_by: ?[:0]const u8 = null,
     local_thread_id: [:0]const u8,
     last_activity_at: i64 = 0,
     provider_thread_id: ?[:0]const u8 = null,
@@ -911,6 +912,7 @@ pub const ChatThread = struct {
         if (self.provider_thread_id) |thread_id| allocator.free(thread_id);
         if (self.model_ref) |model_ref| allocator.free(model_ref);
         if (self.opencode_reasoning_variant) |variant| allocator.free(variant);
+        if (self.reviewed_by) |rb| allocator.free(rb);
         if (self.cwd) |cwd| allocator.free(cwd);
         self.runtime_route.deinit(allocator);
         for (self.messages.items) |message| {

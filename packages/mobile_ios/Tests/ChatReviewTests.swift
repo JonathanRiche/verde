@@ -67,4 +67,21 @@ final class ChatReviewTests: XCTestCase {
         review.observe([.init(id: first, activity: 200, state: .unread, reviewedAt: 100)])
         XCTAssertEqual(review.pending[first], 200)
     }
+
+    func testAgentReviewedByClearsPendingAndPreservesAttribution() {
+        let summary = ThreadSummary(
+            workspace_id: "ws", thread_id: "a", title: "Crew chat", provider: "codex",
+            model: nil, cwd: nil, open: true, archived: false, last_activity_at_ms: 500,
+            status: "idle", history_bucket: "Today", committed: true, state: "unread",
+            orchestration_subtitle: "", pinned: false, pinned_at_ms: nil,
+            reviewed_at_ms: 500, reviewed_by: "Juniper"
+        )
+        XCTAssertEqual(summary.reviewed_by, "Juniper")
+        var review = ChatReview()
+        review.observe([.init(id: first, activity: 500, state: .unread, reviewedAt: summary.reviewed_at_ms)])
+        XCTAssertTrue(review.pending.isEmpty)
+        // Newer activity after the agent ack resurfaces it.
+        review.observe([.init(id: first, activity: 600, state: .unread, reviewedAt: summary.reviewed_at_ms)])
+        XCTAssertEqual(review.pending[first], 600)
+    }
 }

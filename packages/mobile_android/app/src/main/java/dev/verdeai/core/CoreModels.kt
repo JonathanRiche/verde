@@ -2726,6 +2726,7 @@ data class ThreadSummary(
     val `pinned`: Boolean = false,
     val `pinned_at_ms`: Long? = null,
     val `reviewed_at_ms`: Long? = null,
+    val `reviewed_by`: String? = null,
 )
 
 @Serializable

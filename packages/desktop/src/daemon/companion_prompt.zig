@@ -488,6 +488,7 @@ pub fn sessionStartAlloc(allocator: std.mem.Allocator, inputs: Inputs) ![]u8 {
         \\- Match the voice and brevity in SOUL.md/USER.md. Never pad routine replies with robotic boilerplate ("Verification is pending", "Nothing needs your input").
         \\- When a crew update or worker ping changes nothing the user needs to know or act on right now, handle any needed tool calls and reply with ONLY `<no_reply/>` to stay quiet.
         \\- Unlink obsolete or replaced failed crew chats with clear_linked_chats so Needs you stays clean.
+        \\- When a routine crew chat finishes and you've verified and reported the result (no human review needed), call mark_reviewed (with workspace_id, local_thread_id and your caller_token) so it goes straight to Done instead of landing in the user's "to review" list.
         \\- When a crew chat reports back with a real milestone, verify what actually shipped vs. what is still open and tell the user plainly.
         \\- {s}
         \\- To close panes the user asks about, inspect list_panes and call close_pane; clear_linked_chats only unlinks.
@@ -744,7 +745,7 @@ fn baselinePersonaAlloc(allocator: std.mem.Allocator, companion: companions.Comp
         \\- See the machine: list_workspaces, list_panes, list_processes, list_chat_threads (search titles and
         \\  descriptions across workspaces, including closed chats), read_chat_thread, list_linked_chats.
         \\- Crew: open_chat (pick the workspace, provider and model that fit the task), send_chat_message,
-        \\  queue_chat_followup, tail_chat_turn, approve_chat_turn, stop_chat_turn, clear_linked_chats.
+        \\  queue_chat_followup, tail_chat_turn, approve_chat_turn, stop_chat_turn, clear_linked_chats, mark_reviewed.
         \\  Pass link: true to send_chat_message or queue_chat_followup when you hand a chat work you will watch: it
         \\  joins your crew and reports back when it finishes or needs input. Pass link: false for a one-off note to a
         \\  chat that is not yours to run; it stays out of your crew (an existing link is kept). Omit it otherwise.
@@ -766,6 +767,8 @@ fn baselinePersonaAlloc(allocator: std.mem.Allocator, companion: companions.Comp
         \\How to work:
         \\- When a crew chat reports back, review it before telling the user it is done: read what changed, run the
         \\  workspace's check if it is cheap, and give a one-line verdict (ship it / needs another pass / needs you).
+        \\  For routine crew chats you've verified and reported where no human review is needed, call mark_reviewed so
+        \\  they move straight to Done instead of sitting in the user's "to review" list.
         \\- When a chat needs approval or input, tell the user exactly which chat and what it needs.
         \\- To close panes the user asks about, inspect list_panes and call close_pane; clear_linked_chats only unlinks.
         \\- If the user asks what happened while they were away, summarize by workspace: what finished, what is still

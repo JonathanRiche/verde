@@ -618,7 +618,10 @@ private fun ListChatRow(row: ListRow, now: Long, showWorkspace: Boolean, showDev
     review: Boolean = false, onPin: ((Boolean) -> Unit)? = null, onOpen: () -> Unit) {
     @Suppress("DEPRECATION") val clipboard = LocalClipboardManager.current
     var menu by remember(row.key) { mutableStateOf(false) }
-    val state = row.orchestration.takeIf { it.isNotBlank() } ?: chatStateLabel(row.state, row.status)
+    val reviewedHint = if (!review && row.reviewedAtMs != null && !row.reviewedBy.isNullOrBlank() &&
+        row.state != ChatState.Running && row.state != ChatState.NeedsYou && row.state != ChatState.Failed)
+        "Marked done by ${row.reviewedBy}" else null
+    val state = row.orchestration.takeIf { it.isNotBlank() } ?: reviewedHint ?: chatStateLabel(row.state, row.status)
     val parts = listOf(row.workspaceLabel.takeIf { showWorkspace }, row.device.takeIf { showDevice }, state,
         row.lastActivityMs?.let { agoLabel(it, now) }, "offline".takeIf { row.stale })
     val canPin = onPin != null && row.canPin

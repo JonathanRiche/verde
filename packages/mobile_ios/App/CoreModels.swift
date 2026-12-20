@@ -11172,6 +11172,7 @@ struct ThreadSummary: Codable {
     var `pinned`: Bool = false
     var `pinned_at_ms`: Int64? = nil
     var `reviewed_at_ms`: Int64? = nil
+    var `reviewed_by`: String? = nil
 }
 
 extension ThreadSummary {
@@ -11193,6 +11194,7 @@ extension ThreadSummary {
         case `pinned`
         case `pinned_at_ms`
         case `reviewed_at_ms`
+        case `reviewed_by`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -11225,6 +11227,9 @@ extension ThreadSummary {
         if !c.contains(.`reviewed_at_ms`) { self.`reviewed_at_ms` = nil } else {
         self.`reviewed_at_ms` = try c.decodeIfPresent(Int64.self, forKey: .`reviewed_at_ms`)
         }
+        if !c.contains(.`reviewed_by`) { self.`reviewed_by` = nil } else {
+        self.`reviewed_by` = try c.decodeIfPresent(String.self, forKey: .`reviewed_by`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -11245,6 +11250,7 @@ extension ThreadSummary {
         try c.encode(self.`pinned`, forKey: .`pinned`)
         try c.encode(self.`pinned_at_ms`, forKey: .`pinned_at_ms`)
         try c.encode(self.`reviewed_at_ms`, forKey: .`reviewed_at_ms`)
+        try c.encode(self.`reviewed_by`, forKey: .`reviewed_by`)
     }
 }
 

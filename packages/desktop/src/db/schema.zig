@@ -6,7 +6,7 @@ const zqlite = @import("zqlite");
 /// Latest schema version understood by this build.
 pub const CURRENT_VERSION: i64 = 1;
 /// Maximum schema version understood by read-only clients and the daemon store.
-pub const MAX_SUPPORTED_VERSION: i64 = 22;
+pub const MAX_SUPPORTED_VERSION: i64 = 23;
 /// SQLite busy timeout shared by writer and read-only connections.
 pub const BUSY_TIMEOUT_MS = 5000;
 
@@ -71,6 +71,7 @@ pub const INIT_SQL: [:0]const u8 =
     \\    pinned integer not null default 0,
     \\    pinned_at_ms integer,
     \\    reviewed_at_ms integer,
+    \\    reviewed_by text,
     \\    local_thread_id text,
     \\    last_activity_at integer,
     \\    provider_thread_id text,
@@ -383,6 +384,13 @@ fn migrateToVersionInternal(
                 if (failure_point == .before_version_bump) return error.TestMigrationFailure;
                 try conn.execNoArgs("pragma user_version = 22");
                 version = 22;
+            },
+            22 => {
+                // v23: record which agent/companion marked a thread reviewed (null = human).
+                try migrateV22ToV23(conn);
+                if (failure_point == .before_version_bump) return error.TestMigrationFailure;
+                try conn.execNoArgs("pragma user_version = 23");
+                version = 23;
             },
             else => return error.DatabaseSchemaInvalid,
         }
@@ -944,6 +952,7 @@ fn migrateV0ToV1(conn: zqlite.Conn) !void {
     try ensureColumn(conn, "threads", "pinned", "alter table threads add column pinned integer not null default 0");
     try ensureColumn(conn, "threads", "pinned_at_ms", "alter table threads add column pinned_at_ms integer");
     try ensureColumn(conn, "threads", "reviewed_at_ms", "alter table threads add column reviewed_at_ms integer");
+    try ensureColumn(conn, "threads", "reviewed_by", "alter table threads add column reviewed_by text");
     try ensureColumn(conn, "threads", "local_thread_id", "alter table threads add column local_thread_id text");
     try ensureColumn(conn, "threads", "reasoning_variant", "alter table threads add column reasoning_variant text");
     try ensureColumn(conn, "threads", "tui_dock_id", "alter table threads add column tui_dock_id integer");
@@ -1043,6 +1052,12 @@ fn migrateV20ToV21(conn: zqlite.Conn) !void {
 /// thread syncs across desktop, Android, and iOS.
 fn migrateV21ToV22(conn: zqlite.Conn) !void {
     try ensureColumn(conn, "threads", "reviewed_at_ms", "alter table threads add column reviewed_at_ms integer");
+}
+
+/// v23: optional reviewer attribution (`reviewed_by` text; null = human) so
+/// agent-marked-done threads surface "Marked done by <agent>" in clients.
+fn migrateV22ToV23(conn: zqlite.Conn) !void {
+    try ensureColumn(conn, "threads", "reviewed_by", "alter table threads add column reviewed_by text");
 }
 
 /// v18: `workspace.attach` aliases. A caller's `workspace_id` that names a

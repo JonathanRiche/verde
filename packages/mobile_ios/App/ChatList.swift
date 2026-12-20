@@ -1298,7 +1298,10 @@ private struct ChatListRow: View {
     var body: some View {
         let core = coreChatState(entry.thread.state)
         let state = RowState(core)
-        let stateText: String? = entry.thread.orchestration_subtitle.isEmpty ? core.label(status: entry.thread.status) : entry.thread.orchestration_subtitle
+        let reviewedHint: String? = (state == nil && entry.thread.reviewed_at_ms != nil)
+            ? entry.thread.reviewed_by.flatMap { $0.isEmpty ? nil : "Marked done by \($0)" }
+            : nil
+        let stateText: String? = entry.thread.orchestration_subtitle.isEmpty ? (reviewedHint ?? core.label(status: entry.thread.status)) : entry.thread.orchestration_subtitle
         // A live state replaces the age (I6-9); a running turn shows its elapsed time.
         let age: String? = state == nil ? entry.thread.last_activity_at_ms.map { agoLabel($0, now) } : nil
         let elapsed: String? = core == .running ? entry.startedAt.map { elapsedLabel($0, now) } : nil

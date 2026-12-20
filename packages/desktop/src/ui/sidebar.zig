@@ -3040,6 +3040,7 @@ fn renderActivityRow(
     var lease_status: ?lease_run_status.Status = null;
     var agent_activity: chat_panel.AgentActivity = .{};
     var has_unsent_draft = false;
+    var reviewed_by: ?[]const u8 = null;
 
     switch (row.target) {
         .thread => |ti| {
@@ -3049,6 +3050,11 @@ fn renderActivityRow(
                 title = chatDisplayTitle(thread.title);
                 has_unsent_draft = !focused and threadHasUnsentDraft(thread);
                 agent_activity = chatAgentActivity(state, project, thread);
+                if (thread.reviewed_at_ms != null) {
+                    if (thread.reviewed_by) |rb| if (rb.len > 0) {
+                        reviewed_by = rb;
+                    };
+                }
                 if (row.running) {
                     status_started_at_ms = thread.sendStartedAtMsForUi();
                     lease_status = lease_run_status.forThread(state.storage.pref_path, thread.local_thread_id);
@@ -3121,7 +3127,7 @@ fn renderActivityRow(
     else
         "";
 
-    var status_buf: [24]u8 = undefined;
+    var status_buf: [64]u8 = undefined;
     var agents_buf: [32]u8 = undefined;
     const agent_wait_label = chat_panel.agentActivitySidebarLabel(&agents_buf, agent_activity);
     const agents_label = if (agent_wait_label.len > 0)
@@ -3145,6 +3151,8 @@ fn renderActivityRow(
         agents_label
     else if (row.chat_background)
         "Background"
+    else if (effective_status == .done and !row.running and reviewed_by != null)
+        std.fmt.bufPrint(&status_buf, "Marked done by {s}", .{reviewed_by.?}) catch "Done"
     else
         paneStatusLabelText(&status_buf, effective_status, row.running, status_started_at_ms);
     const passive_wait = row.chat_background or
@@ -4574,7 +4582,7 @@ fn renderOpenPaneRow(
 
     // Status label computed before truncation so the title only surrenders
     // width while a label is actually present.
-    var status_buf: [24]u8 = undefined;
+    var status_buf: [64]u8 = undefined;
     var agents_buf: [32]u8 = undefined;
     const agent_wait_label = if (compact_tile) "" else chat_panel.agentActivitySidebarLabel(&agents_buf, agent_activity);
     // Agents first; otherwise a leased build this chat is waiting on/running.

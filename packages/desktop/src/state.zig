@@ -895,6 +895,7 @@ fn overlayCurrentThreadEdits(
     }
     if (current.reviewed_at_ms != baseline.reviewed_at_ms) {
         remote.reviewed_at_ms = current.reviewed_at_ms;
+        remote.reviewed_by = current.reviewed_by;
     }
     if (!baseline.committed and current.committed and !remote.committed) {
         // A close-time spool may contain the first durable action for a draft
@@ -11971,6 +11972,10 @@ pub const AppState = struct {
         const now_ms: i64 = @intCast(std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds());
         const reviewed_ms = @max(at, @max(now_ms, thread.reviewed_at_ms orelse 0));
         thread.reviewed_at_ms = reviewed_ms;
+        if (thread.reviewed_by) |rb| {
+            self.allocator.free(rb);
+            thread.reviewed_by = null;
+        }
         if (thread.completion_pending and thread.completed_at_ms <= reviewed_ms) _ = self.clearChatCompletion(pi, ti);
         self.storage.reviewThread(project.id, thread.local_thread_id, reviewed_ms) catch |err| {
             log.warn("failed to sync thread review ack to daemon: {s}", .{@errorName(err)});
