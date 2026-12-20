@@ -479,6 +479,7 @@ struct CompanionSwitcherPopover: View {
     let canAdd: Bool
     let onSelect: (CompanionSwitcherItem) -> Void
     let onAddNew: () -> Void
+    var onSettings: (() -> Void)? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -525,6 +526,26 @@ struct CompanionSwitcherPopover: View {
             .frame(maxHeight: 320)
             .fixedSize(horizontal: false, vertical: items.count <= 6)
             Divider().overlay(VerdeTheme.border)
+            if let onSettings {
+                Button(action: onSettings) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 15, weight: .semibold))
+                            .frame(width: 26)
+                        Text("Companion settings")
+                            .font(VerdeTheme.ui(15))
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundStyle(VerdeTheme.text)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .frame(minHeight: 48, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("companion-switcher-settings")
+            }
             Button(action: onAddNew) {
                 HStack(spacing: 10) {
                     Image(systemName: "plus")

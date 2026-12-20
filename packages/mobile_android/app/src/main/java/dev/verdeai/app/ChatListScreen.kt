@@ -155,7 +155,12 @@ internal fun ChatListScreen(
                     modifier = Modifier.pointerHoverIcon(PointerIcon.Hand).named(if (searching) "Close search" else "Search chats")) {
                     Icon(if (searching) Icons.Filled.Close else Icons.Filled.Search, null)
                 }
-                companion?.let { CompanionHeaderButton(it) }
+                companion?.let { c ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CompanionHeaderButton(c)
+                        c.switcher?.let { SidebarCompanionChevron(it) }
+                    }
+                }
                 MoreMenu(actions, onCollapse.takeIf { collapseInMenu })
                 if (!collapseInMenu) onCollapse?.let {
                     IconButton(onClick = it, modifier = Modifier.pointerHoverIcon(PointerIcon.Hand).named("Hide sidebar").testTag(LIST_COLLAPSE)) {

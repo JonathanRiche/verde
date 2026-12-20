@@ -96,7 +96,8 @@ class SwitchLatencyBenchmarkTest {
     }
 
     private fun openCompanionsList() {
-        compose.onNode(hasTestTag(COMPANION_HEADER) and hasAnyAncestor(hasTestTag(CHAT_LIST))).performClick()
+        compose.onNodeWithTag(LIST_MORE).performClick()
+        compose.onNodeWithText("Companions").performClick()
         await {
             exists("companion-card-lightning-cmp_juniper") &&
                 exists("companion-card-lightning-cmp_moss") &&

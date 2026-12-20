@@ -333,26 +333,20 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         }
     }
     /**
-     * Sidebar companion entry rule:
-     * - Retain last selected `(homeHostId, companionId)` across thread switches & refreshes.
-     * - Picker ONLY when > 1 companions exist globally.
-     * - Exactly 1 accessible companion (or sole retained): open directly on its home without rerouting open thread.
-     * - Empty/create ONLY when global roster is confirmed empty.
+     * Sidebar companion avatar tap:
+     * - Opens the current/retained companion's chat directly (even when 2+ companions exist).
+     * - Falls back to the Companions screen only when no companion is known yet (empty/create or loading).
      */
     fun openSidebarCompanion() {
         companionTranscript?.composer?.flushNow()
-        when (val action = sidebarDisplay.action) {
-            is SidebarCompanionAction.DirectOpen -> {
-                if (!(onCompanionScreen && routeCompanionHost == action.hostId && routeCompanionId == action.companionId)) {
-                    openCompanionTarget(action.hostId, action.companionId)
-                }
+        val selected = sidebarDisplay.selected
+        if (selected != null) {
+            if (!(onCompanionScreen && routeCompanionHost == selected.hostId && routeCompanionId == selected.entry.id)) {
+                openCompanionTarget(selected.hostId, selected.entry.id)
             }
-            is SidebarCompanionAction.OpenList,
-            is SidebarCompanionAction.OpenEmptyOrCreate,
-            is SidebarCompanionAction.OpenLoading -> {
-                if (route != Routes.COMPANIONS) nav.navigate(Routes.COMPANIONS) { launchSingleTop = true }
-            }
+            return
         }
+        if (route != Routes.COMPANIONS) nav.navigate(Routes.COMPANIONS) { launchSingleTop = true }
     }
     fun openRoster() {
         if (route != Routes.COMPANIONS) nav.navigate(Routes.COMPANIONS) { launchSingleTop = true }
@@ -731,14 +725,38 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         companionNow.companionThread?.takeIf { !activeTurn(it.status) }?.last_activity_at_ms,
         { companionActive?.let { companion.latestReply(it.workspace_id, it.thread_id) } }, bubbleTalk,
         quietKeys = openChatKey?.let(::setOf).orEmpty())
-    val sidebarEntryOpened = when (val act = sidebarDisplay.action) {
-        is SidebarCompanionAction.DirectOpen -> onCompanionScreen && routeCompanionHost == act.hostId && routeCompanionId == act.companionId
-        else -> route == Routes.COMPANIONS
+    val sidebarEntryOpened = if (selectedSidebarEntry != null) {
+        onCompanionScreen && routeCompanionHost == selectedSidebarEntry.hostId && routeCompanionId == selectedSidebarEntry.entry.id
+    } else {
+        route == Routes.COMPANIONS
     }
     // A pinned face is never a proxy for another companion's voice, live call or notification.
     val pins = quickAccess.pins.mapNotNull { unifiedRoster.find(it.hostId, it.companionId) }
     val showPins = listAvatarShown && pins.isNotEmpty() && (tier.docked || quickAccess.showOnPhone)
-    fun avatarState() = if (favorite != null) {
+    val switcherAnchor = favorite ?: selectedSidebarEntry
+    val canAddFromSidebar = pairedDevices(devices.devices).any { d ->
+        !isCompanionHostRevoked(d) && (d.companions?.companions?.size ?: 0) < MAX_COMPANIONS
+    }
+    val sidebarSwitcher = switcherAnchor?.let { anchor ->
+        SidebarCompanionSwitcher(
+            items = buildCompanionSwitcherItems(
+                roster = unifiedRoster,
+                currentHostId = anchor.hostId,
+                currentEntry = anchor.entry,
+                currentHostLabel = anchor.hostLabel,
+                fallbackCompanions = companionState.companions.orEmpty(),
+                currentAvailable = anchor.available,
+            ),
+            canAdd = canAddFromSidebar,
+            onSelect = { hostId, companionId -> openCompanionTarget(hostId, companionId) },
+            onAddNew = {
+                companionCreateInitialHost = anchor.hostId.ifEmpty { hostsState.active }
+                companionCreating = true
+            },
+            onSettings = { companionEditing = true },
+        )
+    }
+    fun avatarState(switcher: SidebarCompanionSwitcher? = null) = if (favorite != null) {
         val ownsVoice = favorite.hostId == browseState.hostId && companionActive?.id == favorite.entry.id && !onCompanionScreen
         val working = ownsVoice && companionNow.isWorking
         CompanionDockState(
@@ -748,6 +766,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             talk = bubbleTalk.takeIf { ownsVoice && favorite.available },
             live = bubbleLive.takeIf { ownsVoice && favorite.available },
             opened = favoriteOpen, onToggle = { openPin(favorite) }, favoriteHost = favorite.hostLabel,
+            switcher = switcher,
         )
     } else CompanionDockState(
         name = companionName,
@@ -756,15 +775,16 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         count = sidebarNeedsCount,
         running = sidebarWorking,
         chip = bubbleChip,
-        talk = if (!sidebarDisplay.showPicker) bubbleTalk else null,
-        live = if (!sidebarDisplay.showPicker) bubbleLive else null,
+        talk = bubbleTalk.takeIf { selectedSidebarEntry != null && selectedSidebarEntry.available },
+        live = bubbleLive.takeIf { selectedSidebarEntry != null && selectedSidebarEntry.available },
         opened = sidebarEntryOpened,
         onToggle = ::openSidebarCompanion,
         failed = if (selectedSidebarEntry == null || selectedSidebarEntry.hostId == browseState.hostId) companionNow.failed else 0,
-        rosterCount = if (sidebarDisplay.showPicker) unifiedRoster.entries.size else if (selectedSidebarEntry != null) 1 else 0,
+        rosterCount = if (selectedSidebarEntry != null) 1 else 0,
+        switcher = switcher,
     )
     val headerState = if (headerShown && sidebarDisplay.showAvatar) avatarState() else null
-    val listAvatar = if (listAvatarShown && !showPins && sidebarDisplay.showAvatar) avatarState() else null
+    val listAvatar = if (listAvatarShown && !showPins && sidebarDisplay.showAvatar) avatarState(switcher = sidebarSwitcher) else null
     // ---- The list's actions, each routed to the device that owns it ----
     val paired = pairedDevices(devices.devices)
     /** Runs [action] on the device the filter names, the only device, or the one the user picks. */

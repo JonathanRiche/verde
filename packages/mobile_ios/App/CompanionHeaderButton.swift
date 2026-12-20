@@ -21,6 +21,9 @@ struct CompanionHeaderEntry {
     var shortcuts = CompanionShortcuts()
     var openShortcut: (CompanionIdentity) -> Void = { _ in }
     var openRoster: () -> Void = {}
+    var openCompanion: ((_ hostID: String, _ companionID: String) -> Void)? = nil
+    var newCompanion: (() -> Void)? = nil
+    var canAddCompanion: Bool = true
 }
 
 private struct CompanionEntryKey: EnvironmentKey { static let defaultValue: CompanionHeaderEntry? = nil }
@@ -63,11 +66,17 @@ struct CompanionHeaderButton: View {
         if let entry, inList || !adaptive.slotVisible {
             if let favorite = entry.favorite, !entry.live.active {
                 // Only the active host's selected companion owns the Live and hold-to-talk hooks.
-                if favorite.available, favorite.hostID == entry.model.browse.hostID,
-                   favorite.row.id == entry.model.active?.id {
-                    CompanionHeaderFace(entry: entry, active: favorite.row, favorite: favorite)
-                } else {
-                    CompanionShortcutButton(entry: entry, target: favorite)
+                HStack(spacing: 0) {
+                    if favorite.available, favorite.hostID == entry.model.browse.hostID,
+                       favorite.row.id == entry.model.active?.id {
+                        CompanionHeaderFace(entry: entry, active: favorite.row, favorite: favorite)
+                    } else {
+                        CompanionShortcutButton(entry: entry, target: favorite)
+                    }
+                    if inList {
+                        SidebarCompanionChevron(entry: entry, currentHostID: favorite.hostID, currentRow: favorite.row,
+                                                currentHostLabel: favorite.hostLabel, currentAvailable: favorite.available)
+                    }
                 }
             } else if entry.shortcuts.favorite != nil && !entry.live.active {
                 Button(action: entry.openRoster) {
@@ -75,7 +84,17 @@ struct CompanionHeaderButton: View {
                 }
                 .accessibilityLabel("Favorite unavailable. Show companions")
             } else if let active = displayFace(entry), !ownChat(entry.model) {
-                CompanionHeaderFace(entry: entry, active: active)
+                let selected = entry.sidebarDisplay?.selected
+                let currentHostID = selected?.hostID ?? entry.model.browse.hostID ?? ""
+                let currentHostLabel = selected?.hostLabel ?? entry.model.browse.hostLabel
+                let currentAvailable = selected?.available ?? (entry.model.browse.state.host?.phase == "ready" && entry.model.browse.state.networkAvailable)
+                HStack(spacing: 0) {
+                    CompanionHeaderFace(entry: entry, active: active)
+                    if inList {
+                        SidebarCompanionChevron(entry: entry, currentHostID: currentHostID, currentRow: active,
+                                                currentHostLabel: currentHostLabel, currentAvailable: currentAvailable)
+                    }
+                }
             }
         }
     }
@@ -117,15 +136,11 @@ private struct CompanionHeaderFace: View {
     private static let diameter: CGFloat = 40
 
     var body: some View {
-        let showPicker = favorite == nil && (entry.sidebarDisplay?.showPicker ?? (entry.roster.totalCount >= 2))
-        let rosterCount = showPicker ? entry.roster.totalCount : (entry.sidebarDisplay?.selected != nil ? 1 : entry.roster.totalCount)
-        let badge = favorite?.needsYou ?? (rosterCount > 0 ? max(entry.roster.totalNeedsYou, entry.model.badgeCount) : entry.model.badgeCount)
+        let badge = favorite?.needsYou ?? (entry.roster.totalCount > 0 ? max(entry.roster.totalNeedsYou, entry.model.badgeCount) : entry.model.badgeCount)
         let failed = entry.model.failedCount
-        let label = showPicker
-            ? (badge > 0 ? "Companions, \(rosterCount) companions, \(badge) needs you" : "Companions, \(rosterCount) companions")
-            : bubbleAccessibilityLabel(name: active.name, count: badge, failed: failed)
+        let label = bubbleAccessibilityLabel(name: active.name, count: badge, failed: failed)
         let hint = entry.live.active ? "Ends the live conversation."
-            : (showPicker ? "Shows all \(rosterCount) companions." : "Opens your companion. Touch and hold to talk, or use the Talk live action.")
+            : "Opens your companion. Touch and hold to talk, or use the Talk live action."
         face
             .overlay(alignment: .bottomTrailing) {
                 if favorite != nil {
@@ -133,7 +148,7 @@ private struct CompanionHeaderFace: View {
                         .padding(2).background(VerdeTheme.panel, in: Circle())
                 }
             }
-            .overlay(alignment: .topTrailing) { badgeView(badge, failed: failed, rosterCount: rosterCount) }
+            .overlay(alignment: .topTrailing) { badgeView(badge, failed: failed) }
             .frame(width: 44, height: 44)
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0)
@@ -178,7 +193,7 @@ private struct CompanionHeaderFace: View {
         .frame(width: d, height: d)
     }
 
-    @ViewBuilder private func badgeView(_ badge: Int, failed: Int, rosterCount: Int) -> some View {
+    @ViewBuilder private func badgeView(_ badge: Int, failed: Int) -> some View {
         if badge == 0 && failed > 0 {
             Circle().fill(VerdeTheme.danger).frame(width: 10, height: 10)
                 .overlay(Circle().stroke(VerdeTheme.panel, lineWidth: 1.5))
@@ -192,15 +207,6 @@ private struct CompanionHeaderFace: View {
                 .overlay(Capsule().stroke(VerdeTheme.panel, lineWidth: 1.5))
                 .offset(x: 2, y: -1)
                 .accessibilityHidden(true)
-        } else if rosterCount >= 2 {
-            Text("\(rosterCount)")
-                .font(VerdeTheme.ui(10, bold: true)).foregroundStyle(Color.white)
-                .padding(.horizontal, 4).frame(minWidth: 17, minHeight: 17)
-                .background(VerdeTheme.accent, in: Capsule())
-                .overlay(Capsule().stroke(VerdeTheme.panel, lineWidth: 1.5))
-                .offset(x: 2, y: -1)
-                .accessibilityHidden(true)
-                .accessibilityIdentifier("companion-roster-count")
         }
     }
 
@@ -273,6 +279,64 @@ private struct CompanionHeaderFace: View {
             guard !Task.isCancelled else { return }
             tapTask = nil
             open()
+        }
+    }
+}
+
+/// Small dropdown chevron beside the sidebar header avatar; opens the unified companion switcher
+/// listing every companion across paired hosts, companion settings, and "Add new companion".
+private struct SidebarCompanionChevron: View {
+    let entry: CompanionHeaderEntry
+    let currentHostID: String
+    let currentRow: CompanionRow
+    let currentHostLabel: String?
+    let currentAvailable: Bool
+    @State private var switcherOpen = false
+
+    var body: some View {
+        let items = buildCompanionSwitcherItems(
+            roster: entry.roster,
+            currentHostID: currentHostID,
+            currentEntry: currentRow,
+            currentHostLabel: currentHostLabel,
+            fallbackCompanions: entry.model.companions,
+            currentAvailable: currentAvailable
+        )
+        Button {
+            switcherOpen = true
+        } label: {
+            Image(systemName: "chevron.down")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(VerdeTheme.muted)
+                .frame(width: 24, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Switch companion")
+        .accessibilityHint("Shows all companions to switch or add a new one.")
+        .accessibilityIdentifier("sidebar-companion-switcher")
+        .popover(isPresented: $switcherOpen, attachmentAnchor: .rect(.bounds), arrowEdge: .top) {
+            CompanionSwitcherPopover(
+                items: items,
+                canAdd: entry.canAddCompanion && entry.newCompanion != nil,
+                onSelect: { item in
+                    switcherOpen = false
+                    if let openCompanion = entry.openCompanion {
+                        openCompanion(item.hostID, item.companionID)
+                    } else {
+                        entry.open()
+                    }
+                },
+                onAddNew: {
+                    switcherOpen = false
+                    entry.newCompanion?()
+                },
+                onSettings: {
+                    switcherOpen = false
+                    entry.settings()
+                }
+            )
+            .presentationCompactAdaptation(.popover)
         }
     }
 }

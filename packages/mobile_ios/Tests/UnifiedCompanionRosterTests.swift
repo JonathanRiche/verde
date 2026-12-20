@@ -412,4 +412,34 @@ final class UnifiedCompanionRosterTests: XCTestCase {
             [HostRoute(host: "h2", route: .companionTarget("cmp_j"))]
         )
     }
+
+    func testSidebarSwitcherSelectionMarksRetainedCompanionAcrossTwoHosts() {
+        let moss = companionRow(id: "cmp_m", name: "Moss", lead: true)
+        let juniper = companionRow(id: "cmp_j", name: "Juniper", needsYou: 3)
+        let hosts = [
+            hostInput(id: "lightning", label: "Lightning", companions: [moss], runtimeID: "rt-l"),
+            hostInput(id: "sls", label: "SLS", companions: [juniper], runtimeID: "rt-s"),
+        ]
+        let roster = buildUnifiedCompanionRoster(hosts: hosts, activeHostID: "lightning")
+        let retained = RetainedSidebarCompanion(hostID: "sls", companionID: "cmp_j", entry: roster.entries[1])
+        let display = resolveSidebarCompanionSelection(
+            roster: roster,
+            hosts: hosts,
+            hostsLoaded: true,
+            retained: retained,
+            activeHostID: "lightning"
+        )
+        // Sidebar retains SLS's Juniper as the current companion for direct avatar tap and chevron switcher marking.
+        XCTAssertEqual(display.selected?.hostID, "sls")
+        XCTAssertEqual(display.selected?.row.id, "cmp_j")
+        let items = buildCompanionSwitcherItems(
+            roster: roster,
+            currentHostID: display.selected!.hostID,
+            currentEntry: display.selected!.row,
+            currentHostLabel: display.selected!.hostLabel
+        )
+        XCTAssertEqual(items.map(\.id), ["lightning:cmp_m", "sls:cmp_j"])
+        XCTAssertEqual(items.map(\.isCurrent), [false, true])
+        XCTAssertEqual(items.map(\.subtitle), ["Lightning", "SLS"])
+    }
 }

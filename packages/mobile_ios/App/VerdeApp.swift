@@ -375,10 +375,25 @@ struct RootView: View {
         let roster = unifiedRoster
         let display = sidebarCompanionDisplay
         guard companion.available || roster.anySupported || !roster.entries.isEmpty || display.selected != nil else { return nil }
+        let canAdd = hosts.rows.isEmpty
+            ? (companion.list?.isFull != true)
+            : hosts.rows.contains { row in
+                guard !isCompanionHostRevoked(row.view) else { return false }
+                let view = decodeCompanionView(hosts.session(row.saved.id)?.store.snapshots["companion"])
+                return view?.supported != false && view?.list.isFull != true
+            }
         return CompanionHeaderEntry(model: companion, voice: companionVoice, live: live,
                                     open: { openSidebarCompanion() }, settings: { companionSettings = true },
                                     roster: roster, sidebarDisplay: display, shortcuts: .read(shortcutData),
-                                    openShortcut: openShortcut, openRoster: openRoster)
+                                    openShortcut: openShortcut, openRoster: openRoster,
+                                    openCompanion: { hostID, companionID in
+                                        openCompanionDirect(hostID: hostID, companionID: companionID, fromList: true)
+                                    },
+                                    newCompanion: {
+                                        companionCreateInitialHost = display.selected?.hostID ?? hosts.active ?? hosts.rows.first?.saved.id
+                                        companionCreating = true
+                                    },
+                                    canAddCompanion: canAdd)
     }
 
     private func openRoster() {
@@ -399,14 +414,16 @@ struct RootView: View {
         openCompanionDirect(hostID: target.hostID, companionID: target.row.id, fromList: true)
     }
 
-    /// Sidebar companion entry rule:
-    /// - Retain last selected `(homeHostID, companionID)` across thread switches & refreshes.
-    /// - Picker ONLY when > 1 companions exist globally.
-    /// - Exactly 1 accessible companion: open directly on its home daemon without rerouting any open thread.
-    /// - Empty/create ONLY when global roster is confirmed empty.
+    /// Sidebar companion avatar tap:
+    /// - Opens the current/retained companion's chat directly (even when 2+ companions exist).
+    /// - Falls back to create/loading only when no companion is known yet.
     private func openSidebarCompanion() {
         companionSurface.flushActiveDraft()
         let display = sidebarCompanionDisplay
+        if let selected = display.selected {
+            openCompanionDirect(hostID: selected.hostID, companionID: selected.row.id)
+            return
+        }
         switch display.action {
         case .directOpen(let hostID, let companionID):
             openCompanionDirect(hostID: hostID, companionID: companionID)

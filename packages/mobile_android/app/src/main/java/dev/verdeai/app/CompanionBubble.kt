@@ -22,7 +22,11 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -33,7 +37,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.PointerInputChange
+import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -51,6 +57,7 @@ import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -353,6 +360,16 @@ internal fun CompanionBubbleLayer(
 }
 
 internal const val COMPANION_DOCK = "companion-dock"
+internal const val SIDEBAR_COMPANION_SWITCHER = "sidebar-companion-switcher"
+
+/** Companion switcher dropdown state shown beside the sidebar header avatar. */
+internal data class SidebarCompanionSwitcher(
+    val items: List<CompanionSwitcherItem>,
+    val canAdd: Boolean,
+    val onSelect: (hostId: String, companionId: String) -> Unit,
+    val onAddNew: () -> Unit,
+    val onSettings: (() -> Unit)? = null,
+)
 
 /** Everything the docked Moss shows; the same hooks the floating bubble has. */
 internal class CompanionDockState(val name: String, val character: AvatarSpec, val pose: CompanionState, val count: Int,
@@ -363,7 +380,9 @@ internal class CompanionDockState(val name: String, val character: AvatarSpec, v
     val onOpenChat: (() -> Unit)? = null,
     /** Unified companion roster count across authorized connected hosts (counts companions, not devices). */
     val rosterCount: Int = 0,
-    val favoriteHost: String? = null)
+    val favoriteHost: String? = null,
+    /** Sidebar header switcher dropdown anchored to a chevron beside the avatar. */
+    val switcher: SidebarCompanionSwitcher? = null)
 
 /** Moss in the permanent sidebar instead of floating over content: tap to open, plus talk and Live. */
 @Composable
@@ -536,16 +555,11 @@ internal fun CompanionHeaderButton(state: CompanionDockState) {
             role = Role.Button
             contentDescription = if (state.favoriteHost != null) {
                 "Favorite, " + bubbleDescription(state.name, state.count, state.failed) + " on ${state.favoriteHost}"
-            } else if (state.rosterCount >= 2) {
-                buildString {
-                    append("Companions, ${state.rosterCount} companions")
-                    if (state.count > 0) append(", ${needsLabel(state.count)}")
-                }
             } else {
                 bubbleDescription(state.name, state.count, state.failed)
             }
             stateDescription = bubbleStateValue(state)
-            onClick(label = if (state.rosterCount >= 2) "Show companions" else "Open ${state.name}") { open(); true }
+            onClick(label = "Open ${state.name}") { open(); true }
             customActions = buildList {
                 val talk = state.talk
                 if (talk != null) add(CustomAccessibilityAction(if (talking) "Stop and send" else "Talk to ${state.name}") {
@@ -566,12 +580,6 @@ internal fun CompanionHeaderButton(state: CompanionDockState) {
         }
         if (state.favoriteHost != null) FavoriteStar(Modifier.align(Alignment.BottomEnd))
         if (state.count > 0) NeedsBadge(state.count, Modifier.align(Alignment.TopEnd))
-        else if (state.rosterCount >= 2) Box(
-            Modifier.align(Alignment.TopEnd).background(VerdeColors.Accent, CircleShape).padding(horizontal = 5.dp, vertical = 1.dp)
-                .testTag("companion-roster-count"),
-        ) {
-            Text("${state.rosterCount}", style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp), color = VerdeColors.Background)
-        }
         state.chip.text?.let { text ->
             androidx.compose.ui.window.Popup(alignment = Alignment.TopEnd,
                 offset = with(LocalDensity.current) { IntOffset(0, 52.dp.roundToPx()) },
@@ -588,6 +596,98 @@ internal fun CompanionHeaderButton(state: CompanionDockState) {
                     }
                 }
             }
+        }
+    }
+}
+
+/**
+ * Small dropdown chevron beside the sidebar header avatar; opens the unified companion switcher
+ * listing every companion across paired hosts, companion settings, and "Add new companion".
+ */
+@Composable
+internal fun SidebarCompanionChevron(switcher: SidebarCompanionSwitcher) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        Box(
+            Modifier
+                .width(24.dp)
+                .height(48.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(role = Role.Button, onClickLabel = "Switch companion") { expanded = true }
+                .pointerHoverIcon(PointerIcon.Hand)
+                .testTag(SIDEBAR_COMPANION_SWITCHER)
+                .named("Switch companion"),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                Icons.Filled.KeyboardArrowDown,
+                contentDescription = null,
+                tint = VerdeColors.Muted,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            modifier = Modifier.testTag("companion-switcher-menu"),
+        ) {
+            LiveOverMenu()
+            switcher.items.forEach { item ->
+                DropdownMenuItem(
+                    text = {
+                        Column {
+                            Text(
+                                item.displayName + if (item.lead) " \u2605" else "",
+                                fontWeight = if (item.isCurrent) FontWeight.SemiBold else FontWeight.Normal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (item.subtitle.isNotBlank()) {
+                                Text(
+                                    item.subtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = VerdeColors.Muted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    },
+                    leadingIcon = {
+                        CompanionAvatar(item.avatar, item.avatarState, size = 26.dp, badges = false, still = true)
+                    },
+                    trailingIcon = if (item.isCurrent) ({
+                        Icon(Icons.Filled.Check, contentDescription = "Current companion", tint = VerdeColors.Accent, modifier = Modifier.size(18.dp))
+                    }) else null,
+                    modifier = Modifier.testTag("companion-switcher-item-${item.hostId}-${item.companionId}"),
+                    onClick = {
+                        expanded = false
+                        switcher.onSelect(item.hostId, item.companionId)
+                    },
+                )
+            }
+            HorizontalDivider()
+            switcher.onSettings?.let { onSettings ->
+                DropdownMenuItem(
+                    text = { Text("Companion settings") },
+                    leadingIcon = { Icon(Icons.Filled.Settings, contentDescription = null) },
+                    modifier = Modifier.testTag("companion-switcher-settings"),
+                    onClick = {
+                        expanded = false
+                        onSettings()
+                    },
+                )
+            }
+            DropdownMenuItem(
+                text = { Text("Add new companion", color = if (switcher.canAdd) VerdeColors.Accent else VerdeColors.Muted) },
+                leadingIcon = { Icon(Icons.Filled.Add, contentDescription = null, tint = if (switcher.canAdd) VerdeColors.Accent else VerdeColors.Muted) },
+                enabled = switcher.canAdd,
+                modifier = Modifier.testTag("companion-switcher-add"),
+                onClick = {
+                    expanded = false
+                    switcher.onAddNew()
+                },
+            )
         }
     }
 }

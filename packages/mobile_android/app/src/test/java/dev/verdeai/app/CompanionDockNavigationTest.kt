@@ -281,8 +281,10 @@ class CompanionDockNavigationTest {
         val restoration = StateRestorationTester(compose)
         width = 412.dp
         launch(restoration, companionsByHost = twoHostCompanions)
-        await { compose.onAllNodes(avatar and hasContentDescription("2 companions", substring = true)).fetchSemanticsNodes().isNotEmpty() }
-        compose.onNode(avatar).performClick()
+        await { compose.onAllNodes(avatar and hasContentDescription("Astra", substring = true)).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag(LIST_MORE).performClick()
+        compose.onNodeWithText("Companions").performClick()
+        await { exists(COMPANIONS_TAB_SCREEN) }
         compose.onNodeWithContentDescription("Quick access").performClick()
         compose.onNodeWithContentDescription("Make Juniper on Studio favorite").performClick()
         compose.onNodeWithContentDescription("Pin Astra on Studio").performClick()
@@ -877,7 +879,7 @@ class CompanionDockNavigationTest {
         compose.onNodeWithTag("companion-home-host").assertTextEquals("Lightning")
     }
 
-    @Test fun twoCompanionsOnSameHostOpenUnifiedSelectableListFromSidebar() {
+    @Test fun twoCompanionsOnSameHostOpenCurrentDirectlyAndSwitchViaChevron() {
         launch(
             savedHosts = listOf(SavedHost("lightning", "Lightning")),
             activeHost = "lightning",
@@ -888,12 +890,21 @@ class CompanionDockNavigationTest {
                 ),
             ),
         )
-        await { compose.onAllNodes(hasContentDescription("2 companions", substring = true) and avatar).fetchSemanticsNodes().isNotEmpty() }
+        await { compose.onAllNodes(hasContentDescription("Astra", substring = true) and avatar).fetchSemanticsNodes().isNotEmpty() }
+        // Tapping the avatar opens the current companion's chat directly.
         compose.onNode(avatar).performClick()
-        await { exists(COMPANIONS_TAB_SCREEN) }
-        compose.onNodeWithTag("companion-card-lightning-$JUNIPER").assertExists()
-        compose.onNodeWithTag("companion-card-lightning-$ASTRA").assertExists().performClick()
         assertFullSizeCompanion("Astra")
+
+        // Back to sidebar: tapping the chevron beside the avatar opens the switcher dropdown.
+        backPress()
+        await { exists(SIDEBAR_COMPANION_SWITCHER) }
+        compose.onNodeWithTag(SIDEBAR_COMPANION_SWITCHER).performClick()
+        compose.onNodeWithTag("companion-switcher-menu").assertExists()
+        compose.onNodeWithTag("companion-switcher-item-lightning-$ASTRA").assertExists()
+        compose.onNodeWithTag("companion-switcher-settings").assertExists()
+        compose.onNodeWithTag("companion-switcher-add").assertExists()
+        compose.onNodeWithTag("companion-switcher-item-lightning-$JUNIPER").assertExists().performClick()
+        assertFullSizeCompanion("Juniper")
     }
 
     @Test fun identicalNamesAcrossTwoHostsShowHomeDeviceNamesIsolateDraftsAndRouteSendReplyToSelectedHome() {
@@ -908,13 +919,9 @@ class CompanionDockNavigationTest {
         val lightningCore = cores.first { it.saved.id == "lightning" }
         val slsCore = cores.first { it.saved.id == "sls" }
 
-        // Sidebar counts 2 companions across 2 hosts and opens one unified selectable list.
-        await { compose.onAllNodes(hasContentDescription("2 companions", substring = true) and avatar).fetchSemanticsNodes().isNotEmpty() }
+        // Tapping the sidebar avatar opens Lightning's Juniper directly.
+        await { compose.onAllNodes(hasContentDescription("Juniper", substring = true) and avatar).fetchSemanticsNodes().isNotEmpty() }
         compose.onNode(avatar).performClick()
-        await { exists(COMPANIONS_TAB_SCREEN) }
-        compose.onNodeWithTag("companion-card-lightning-cmp_shared")
-            .assertContentDescriptionContains("Lightning", substring = true)
-            .performClick()
         assertFullSizeCompanion("Juniper")
         compose.onNodeWithTag("companion-home-host").assertTextEquals("Lightning")
 
@@ -927,16 +934,14 @@ class CompanionDockNavigationTest {
         assertTrue(lightningCore.events.any { it is EventSend && it.thread_id == "th_lightning" })
         assertFalse(slsCore.events.any { it is EventSend })
 
-        // Leave an unsent draft on Lightning before switching to SLS's identically named Juniper.
+        // Leave an unsent draft on Lightning before switching to SLS's identically named Juniper via the sidebar chevron.
         compose.onNodeWithTag(COMPOSER_FIELD).performTextInput("Draft only for Lightning")
         flushDraftDebounce()
 
-        // Go back to unified list and open SLS's Juniper.
         backPress()
-        await { exists(COMPANIONS_TAB_SCREEN) }
-        compose.onNodeWithTag("companion-card-sls-cmp_shared")
-            .assertContentDescriptionContains("SLS", substring = true)
-            .performClick()
+        await { exists(SIDEBAR_COMPANION_SWITCHER) }
+        compose.onNodeWithTag(SIDEBAR_COMPANION_SWITCHER).performClick()
+        compose.onNodeWithTag("companion-switcher-item-sls-cmp_shared").performClick()
         assertFullSizeCompanion("Juniper")
         await { compose.onAllNodes(hasTestTag("companion-home-host") and hasText("SLS")).fetchSemanticsNodes().isNotEmpty() }
         await { exists(COMPOSER_FIELD) }
@@ -950,10 +955,11 @@ class CompanionDockNavigationTest {
         await { compose.onAllNodesWithText("Reply from Juniper on SLS", substring = true).fetchSemanticsNodes().isNotEmpty() }
         assertTrue(slsCore.events.any { it is EventSend && it.thread_id == "th_sls" })
 
-        // Switch back to Lightning's Juniper and confirm its isolated draft survived intact!
+        // Switch back to Lightning's Juniper via the sidebar chevron and confirm its isolated draft survived intact!
         backPress()
-        await { exists(COMPANIONS_TAB_SCREEN) }
-        compose.onNodeWithTag("companion-card-lightning-cmp_shared").performClick()
+        await { exists(SIDEBAR_COMPANION_SWITCHER) }
+        compose.onNodeWithTag(SIDEBAR_COMPANION_SWITCHER).performClick()
+        compose.onNodeWithTag("companion-switcher-item-lightning-cmp_shared").performClick()
         assertFullSizeCompanion("Juniper")
         await { compose.onAllNodes(hasTestTag(COMPOSER_FIELD) and hasText("Draft only for Lightning", substring = true)).fetchSemanticsNodes().isNotEmpty() }
     }
@@ -968,7 +974,7 @@ class CompanionDockNavigationTest {
                 "sls" to listOf(CompanionEntry("cmp_s", "Sage", thread_id = "th_s", workspace_id = COMPANIONS_WS)),
             ),
         )
-        await { compose.onAllNodes(hasContentDescription("2 companions", substring = true) and avatar).fetchSemanticsNodes().isNotEmpty() }
+        await { compose.onAllNodes(hasContentDescription("Juniper", substring = true) and avatar).fetchSemanticsNodes().isNotEmpty() }
         // Select SLS and deliver a push targeted at SLS's Sage -> opens Sage directly without showing list.
         hosts.select("sls")
         links.value = ThreadLink("sls", COMPANIONS_WS, "th_s", "cmp_s")
