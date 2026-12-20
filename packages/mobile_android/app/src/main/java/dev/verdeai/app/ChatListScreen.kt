@@ -65,6 +65,7 @@ internal val LIST_CONTENT_INSET = 16.dp
 /** Narrower than this (the docked sidebar), Collapse sidebar moves into ⋯ so the device label fits. */
 internal val HEADER_INLINE_COLLAPSE_MIN = 360.dp
 internal fun deviceLineTag(hostId: String) = "device-line-$hostId"
+internal const val DEVICE_CHIP_OFFLINE_BADGE = "device-chip-offline-badge"
 internal fun listRowTag(row: ListRow) = "list-row-${row.key}"
 
 /** What the list's controls do; the shell routes each to the owning device. */
@@ -129,12 +130,10 @@ internal fun ChatListScreen(
     LaunchedEffect(undo) {
         if (undo != null) { delay(5000); undo = null }
     }
-    val questions = visible.flatMap { device ->
-        device.questions.filter { card ->
-            (!filter.scoped || filter.wsId == card.workspace_id) &&
-                (listOfNotNull(card.title, card.ask, card.why, card.companion_name).any { it.contains(query.trim(), ignoreCase = true) } ||
-                    (card.ask.isNullOrBlank() && card.questions.any { it.question.contains(query.trim(), ignoreCase = true) }))
-        }.map { device to it }
+    val questions = deliveredQuestions(visible, state.networkAvailable).filter { (_, card) ->
+        (!filter.scoped || filter.wsId == card.workspace_id) &&
+            (listOfNotNull(card.title, card.ask, card.why, card.companion_name).any { it.contains(query.trim(), ignoreCase = true) } ||
+                (card.ask.isNullOrBlank() && card.questions.any { it.question.contains(query.trim(), ignoreCase = true) }))
     }
     val (failures, needs) = sections.needs.partition { it.state == ChatState.Failed }
     val now = rememberListNow(sections.running.isNotEmpty())
@@ -175,7 +174,10 @@ internal fun ChatListScreen(
             leadingIcon = { Icon(Icons.Filled.Search, null) },
             modifier = Modifier.fillMaxWidth().padding(horizontal = LIST_CONTENT_INSET, vertical = 4.dp).testTag("list-search"))
         // ---- One slim line per device that isn't simply online; never a list-wide spinner. ----
-        visible.forEach { d -> DeviceLine(d, deviceStatus(d, state.networkAvailable), actions) }
+        visible.forEach { d ->
+            val status = deviceStatus(d, state.networkAvailable)
+            if (showsDeviceLine(status, isProminentDevice(d.hostId, state.active, filter, visible.size))) DeviceLine(d, status, actions)
+        }
         if (filter.scoped) ScopeShortcuts(filter, actions)
         HorizontalDivider(color = VerdeColors.Border)
         // ---- Sections ----
@@ -373,11 +375,15 @@ private fun DeviceMenu(state: DevicesState, filter: ListFilter, onFilter: (ListF
     var open by remember { mutableStateOf(false) }
     val chosen = state.devices.find { it.hostId == filter.device }
     val label = chosen?.label ?: "All devices"
+    // Another device's outage is a quiet dot here, not a line over the list; the menu names it.
+    val quiet = quietOfflineDevices(state, filter).size
+    val name = "Devices: $label" + if (quiet > 0) " · $quiet offline" else ""
     Box(modifier) {
         // A labelled dropdown, not a bare caret: devices icon, "All devices" (or the device), ▾.
-        Chip(label, "Devices: $label", DEVICE_CHIP, leading = {
+        Chip(label, name, DEVICE_CHIP, leading = {
             Icon(painterResource(R.drawable.host_machine), null, Modifier.size(18.dp), tint = VerdeColors.Muted)
             if (chosen != null) DeviceMark(colors[chosen.hostId] ?: 0)
+            if (quiet > 0) Box(Modifier.size(6.dp).background(VerdeColors.Subtle, CircleShape).testTag(DEVICE_CHIP_OFFLINE_BADGE))
         }) { open = true }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }, containerColor = VerdeColors.PanelAlt) {
             LiveOverMenu()

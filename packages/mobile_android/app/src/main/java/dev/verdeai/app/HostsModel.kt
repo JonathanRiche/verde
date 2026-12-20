@@ -51,6 +51,8 @@ internal class HostsModel(private val store: SecureStore,
     private var closed = false
     private val peerIntro = PeerIntroCoordinator(store, CorePeerIntroClient(::currentCoreOrNull))
     private var peerReconcileJob: Job? = null
+    /** Stale duplicates being forgotten, mapped to the live entry that replaces each. */
+    private val retiring = mutableMapOf<String, String>()
     init {
         scope.launch {
             peerIntro.links.collect { links ->
@@ -82,12 +84,14 @@ internal class HostsModel(private val store: SecureStore,
         scope.launch {
             try {
                 val saved = store.get(CATALOG_KEY)
-                val value = saved?.let { CoreJson.decodeFromString<HostCatalog>(it) }
-                    ?: HostCatalog(listOf(SavedHost("primary", "My host")), "primary")
-                require(value.hosts.size <= 32 && value.hosts.map { it.id }.distinct().size == value.hosts.size &&
-                    value.hosts.all { it.id.matches(Regex("[A-Za-z0-9_-]{1,128}")) && it.label.isNotBlank() } &&
-                    (value.active == null || value.hosts.any { it.id == value.active }))
-                if (saved == null) persist(value) else catalog=value
+                val stored = saved?.let { CoreJson.decodeFromString<HostCatalog>(it) }
+                    ?: HostCatalog(listOf(SavedHost("primary", DEFAULT_HOST_LABEL)), "primary")
+                require(stored.hosts.size <= 32 && stored.hosts.map { it.id }.distinct().size == stored.hosts.size &&
+                    stored.hosts.all { it.id.matches(Regex("[A-Za-z0-9_-]{1,128}")) && it.label.isNotBlank() } &&
+                    (stored.active == null || stored.hosts.any { it.id == stored.active }))
+                // Older catalogs can hold two entries with the same name (re-pairs were all "My host").
+                val value = stored.copy(hosts = disambiguateHostLabels(stored.hosts))
+                if (saved == null || value != stored) persist(value) else catalog=value
                 mutableState.update { it.copy(rows=value.hosts.map(::HostRow), active=value.active, loading=false) }
                 value.hosts.forEach(::open)
             } catch (_: Exception) {
@@ -116,6 +120,8 @@ internal class HostsModel(private val store: SecureStore,
                     cleared=false
                     if (value.host?.phase == "ready") schedulePeerReconcile()
                 }
+                if (state == "signed_out" && saved.id in retiring) finishRetire(saved.id)
+                else reconcileDuplicates()
             } }
             try { pairing.coreHost().operations.collect { value ->
                 row(saved.id) { it.copy(operation=value?.data?.items?.find { op -> op.intent_id == operations[saved.id] }) }
@@ -240,6 +246,10 @@ internal class HostsModel(private val store: SecureStore,
             return@catalogAction
         }
         if (catalog.hosts.none { it.id == id }) return@catalogAction
+        if (catalog.hosts.any { it.id != id && it.label.trim().equals(name, ignoreCase = true) }) {
+            mutableState.update { it.copy(error="Another machine is already called $name.") }
+            return@catalogAction
+        }
         persist(catalog.copy(hosts=catalog.hosts.map { if (it.id == id) it.copy(label=name) else it }))
         row(id) { it.copy(saved=it.saved.copy(label=name)) }
         onRenamed()
@@ -251,7 +261,7 @@ internal class HostsModel(private val store: SecureStore,
         }
         val saved = SavedHost(
             UUID.randomUUID().toString(),
-            label.trim().take(128).ifEmpty { "My host" },
+            uniqueHostLabel(label.trim().take(128).ifEmpty { defaultPairLabel(link, emptyList()) }, catalog.hosts.map { it.label }),
             HostOwnership.normalize(ownership),
         )
         persist(HostCatalog(catalog.hosts + saved, saved.id))
@@ -319,7 +329,13 @@ internal class HostsModel(private val store: SecureStore,
         if (model != null && !model.state.value.complete) {
             model.receiveLink(link)
             showPairing(id)
-        } else add("My host", link)
+            // The first-launch slot is "My host"; name it after the machine it is pairing with.
+            val current = catalog.hosts.find { it.id == id }
+            if (current?.label == DEFAULT_HOST_LABEL) {
+                val name = defaultPairLabel(link, catalog.hosts.filter { it.id != id }.map { it.label })
+                if (name != DEFAULT_HOST_LABEL) rename(id!!, name)
+            }
+        } else add(defaultPairLabel(link, catalog.hosts.map { it.label }), link)
     }
     fun foreground(active: Boolean) {
         foreground=active
@@ -379,13 +395,70 @@ internal class HostsModel(private val store: SecureStore,
         val remaining = catalog.hosts.filterNot { it.id == id }
         val active = if (catalog.active == id) remaining.firstOrNull()?.id else catalog.active
         persist(HostCatalog(remaining, active))
+        drop(id, active)
+    }
+    private suspend fun drop(id: String, active: String?) {
+        retiring.remove(id)
         observers.remove(id)?.cancel()
         sessions.remove(id)?.dispose()
         opened.update { it - id }
         operations.remove(id)
         cache?.clear(id)
-        mutableState.update { it.copy(rows=it.rows.filterNot { row -> row.saved.id == id }, active=active,
+        mutableState.update { it.copy(rows=it.rows.filterNot { row -> row.saved.id == id }.map { row ->
+                catalog.hosts.find { host -> host.id == row.saved.id }?.let { saved -> row.copy(saved = saved) } ?: row
+            }, active=active,
             pairing=it.pairing?.takeUnless { pair -> pair == id }) }
+    }
+    /**
+     * Re-pairing a host leaves the old entry for the same runtime behind with dead credentials. Forget
+     * it locally (its credential is unusable or redundant) and fold it into the live entry, so the list
+     * never shows two devices for one runtime.
+     */
+    private fun reconcileDuplicates() {
+        if (closed || state.value.loading) return
+        for (dup in staleDuplicateHosts(state.value.rows, catalog.active, state.value.pairing)) {
+            if (dup.staleId in retiring) continue
+            val session = sessions[dup.staleId] ?: continue
+            retiring[dup.staleId] = dup.keeperId
+            scope.launch {
+                try {
+                    session.coreHost().send { n, w ->
+                        EventForgetHost(now_ms = n, wall_time_ms = w, intent_id = UUID.randomUUID().toString(), host_id = dup.staleId)
+                    }
+                } catch (e: CancellationException) { throw e }
+                // Still loading its stored records: the next state change tries again.
+                catch (_: Exception) { retiring.remove(dup.staleId) }
+            }
+        }
+    }
+    /** The core confirmed the stale entry's local deletes: drop it and hand its place to the keeper. */
+    private fun finishRetire(id: String) {
+        val keeperId = retiring[id] ?: return
+        scope.launch {
+            state.first { !it.busy && !it.loading || closed }
+            if (closed || catalog.hosts.none { it.id == id }) return@launch
+            mutableState.update { it.copy(busy = true) }
+            try {
+                val stale = catalog.hosts.first { it.id == id }
+                val staleOrigin = state.value.rows.find { it.saved.id == id }?.view?.https_url
+                val keeperOrigin = state.value.rows.find { it.saved.id == keeperId }?.view?.https_url
+                val remaining = catalog.hosts.filterNot { it.id == id }
+                val hosts = remaining.map { host ->
+                    if (host.id != keeperId) host
+                    else host.copy(label = uniqueHostLabel(mergedHostLabel(host.label, keeperOrigin, stale.label, staleOrigin),
+                        remaining.filter { it.id != keeperId }.map { it.label }))
+                }
+                val active = if (catalog.active == id) keeperId.takeIf { k -> hosts.any { it.id == k } } ?: hosts.firstOrNull()?.id else catalog.active
+                persist(HostCatalog(hosts, active))
+                drop(id, active)
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {
+                retiring.remove(id)
+                mutableState.update { it.copy(error = "Could not save hosts. Unlock your phone and retry.") }
+            } finally {
+                mutableState.update { it.copy(busy = false) }
+            }
+        }
     }
     override fun onCleared() {
         closed=true

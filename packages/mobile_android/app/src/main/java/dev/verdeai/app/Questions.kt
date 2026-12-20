@@ -69,14 +69,49 @@ internal data class QuestionForm(
     val failed: Boolean = false,
 )
 
+/**
+ * Question reads stay quiet in the UI (the next poll retries), but a failing feed must be visible in
+ * logcat. Only the failure kind is logged: never ids, titles, hosts or payloads. Repeats of the
+ * same kind are throttled so a broken host's polling can't flood the log.
+ */
+internal object QuestionLog {
+    private const val TAG = "VerdeQuestions"
+    private const val REPEAT_MS = 60_000L
+    private var last: String? = null
+    private var lastAtMs = 0L
+    @Volatile var sink: (String) -> Unit = { message -> try { android.util.Log.w(TAG, message) } catch (_: RuntimeException) { } }
+
+    @Synchronized fun failure(operation: String, kind: String, nowMs: Long = System.currentTimeMillis()) {
+        val key = "$operation:$kind"
+        if (key == last && nowMs - lastAtMs < REPEAT_MS) return
+        last = key
+        lastAtMs = nowMs
+        sink("$operation failed kind=$kind")
+    }
+
+    @Synchronized fun reset() { last = null; lastAtMs = 0L }
+}
+
+private fun failureKind(e: Exception) = when (e) {
+    is kotlinx.serialization.SerializationException, is IllegalArgumentException -> "decode"
+    is CoreInputRejected -> "rejected"
+    else -> "bridge"
+}
+
 internal suspend fun questionList(host: CoreHost, threadId: String? = null): List<ChatQuestionCard>? {
     val intent = UUID.randomUUID().toString()
     return try {
         host.send { n, w -> EventQuestionList(now_ms = n, wall_time_ms = w, intent_id = intent, thread_id = threadId) }
-        if (withTimeoutOrNull(20_000) { awaitOperation(host, intent) }?.state != "succeeded") return null
-        val data = host.query("questions:$intent").jsonObject["data"]?.jsonObject?.get("items") ?: return null
+        val op = withTimeoutOrNull(20_000) { awaitOperation(host, intent) }
+        if (op == null) { QuestionLog.failure("question_list", "timeout"); return null }
+        if (op.state != "succeeded") { QuestionLog.failure("question_list", "operation_${op.state}" + (op.error?.code?.let { ":$it" } ?: "")); return null }
+        val data = host.query("questions:$intent").jsonObject["data"]?.jsonObject?.get("items")
+        if (data == null) { QuestionLog.failure("question_list", "missing_result"); return null }
         CoreJson.decodeFromJsonElement<List<ChatQuestionCard>>(data)
-    } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+    } catch (e: CancellationException) { throw e } catch (e: Exception) {
+        QuestionLog.failure("question_list", failureKind(e))
+        null
+    }
 }
 
 internal suspend fun answerQuestion(host: CoreHost, id: String, answers: List<QuestionResponse>,

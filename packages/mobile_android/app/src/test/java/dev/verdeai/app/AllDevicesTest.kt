@@ -277,7 +277,13 @@ class AllDevicesTest {
         await { exists(row("lightning", "l1")) && exists(row("sls", "s1")) }
         compose.onNode(hasTestTag(rowTag("sls", WS_VERDE, "s1"))).assert(hasContentDescription("offline", substring = true))
         compose.onNode(hasTestTag(rowTag("lightning", WS_VERDE, "l1"))).assert(!hasContentDescription("offline", substring = true))
-        compose.onNodeWithTag(deviceLineTag("sls"), useUnmergedTree = true).assertExists()
+        // SLS isn't the selected host: no line over Lightning's working list, only a quiet chip badge.
+        assertFalse(exists(hasTestTag(deviceLineTag("sls"))))
+        compose.onNodeWithTag(DEVICE_CHIP_OFFLINE_BADGE, useUnmergedTree = true).assertExists()
+        compose.onNodeWithTag(DEVICE_CHIP).assertContentDescriptionEquals("Devices: All devices · 1 offline")
+        // Selected, it is the device the list is about: its line and Retry come back.
+        compose.runOnUiThread { hosts.select("sls") }
+        await { exists(hasTestTag(deviceLineTag("sls"))) }
         compose.onNodeWithText("SLS offline · showing cached", useUnmergedTree = true).assertExists()
         val before = cores.getValue("lightning").events.count { it is EventRetryConnection }
         compose.onNodeWithContentDescription("Retry SLS").performClick()

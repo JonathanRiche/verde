@@ -39,6 +39,8 @@ internal data class DevicesState(
     val devices: List<DeviceProjection> = emptyList(),
     val networkAvailable: Boolean = true,
     val loaded: Boolean = false,
+    /** The selected host (HostsModel's active entry); its outages get the full status line. */
+    val active: String? = null,
 )
 
 internal enum class DeviceStatus { Online, Updating, Loading, Reconnecting, Offline, NeedsAttention }
@@ -62,6 +64,46 @@ internal fun deviceStatus(device: DeviceProjection, networkAvailable: Boolean): 
         else -> DeviceStatus.Online
     }
 }
+
+/**
+ * The device the list is about: the active host, the device or workspace the list is filtered to,
+ * or the only one shown. Its outages get the full status line with Retry.
+ */
+internal fun isProminentDevice(hostId: String, active: String?, filter: ListFilter, visibleCount: Int): Boolean =
+    visibleCount <= 1 || hostId == active || hostId == filter.device || hostId == filter.wsHost
+
+/**
+ * Whether a device gets its own line over the list. Another device's outage (often a stale
+ * pairing nobody uses) stays out of the way: its rows dim, the device chip carries a quiet badge
+ * and Devices… names it. Loading and needs-attention lines show for every device.
+ */
+internal fun showsDeviceLine(status: DeviceStatus, prominent: Boolean): Boolean = when (status) {
+    DeviceStatus.Online -> false
+    DeviceStatus.Offline, DeviceStatus.Reconnecting -> prominent
+    DeviceStatus.Updating, DeviceStatus.Loading, DeviceStatus.NeedsAttention -> true
+}
+
+/** Offline devices whose line is suppressed, for the device chip's badge. */
+internal fun quietOfflineDevices(state: DevicesState, filter: ListFilter): List<DeviceProjection> {
+    val visible = visibleDevices(state.devices, filter)
+    return visible.filter { d ->
+        deviceStatus(d, state.networkAvailable) == DeviceStatus.Offline &&
+            !isProminentDevice(d.hostId, state.active, filter, visible.size)
+    }
+}
+
+/**
+ * Whether a device's open questions belong in Needs you: every paired host that can still answer
+ * them, whichever one is selected. Questions from an unreachable or revoked host can't be sent, so
+ * they wait until it is back instead of competing with a live host's copy.
+ */
+internal fun deliversQuestions(device: DeviceProjection, networkAvailable: Boolean): Boolean =
+    (device.row?.let(::isPairedDevice) ?: true) && deviceStatus(device, networkAvailable) !in
+        setOf(DeviceStatus.Offline, DeviceStatus.NeedsAttention)
+
+/** Needs-you questions across every connected device, each kept with the device that owns it. */
+internal fun deliveredQuestions(devices: List<DeviceProjection>, networkAvailable: Boolean): List<Pair<DeviceProjection, ChatQuestionCard>> =
+    devices.filter { deliversQuestions(it, networkAvailable) }.flatMap { d -> d.questions.distinctBy { it.id }.map { d to it } }
 
 /** The device menu's status words ("online", "slow · loading", "offline · showing cached"). */
 internal fun deviceStatusLabel(status: DeviceStatus, hasData: Boolean): String = when (status) {
@@ -91,7 +133,7 @@ internal class AllDevicesModel(
                 val ids = value.rows.map { it.saved.id }.toSet()
                 (jobs.keys - ids).forEach { jobs.remove(it)?.cancel(); followedVersions.remove(it) }
                 mutableState.update { current ->
-                    current.copy(loaded = true, devices = value.rows.map { row ->
+                    current.copy(loaded = true, active = value.active, devices = value.rows.map { row ->
                         val known = current.devices.find { it.hostId == row.saved.id }
                         // A sign-out, removal, or revocation retires that device's rows and companions at once.
                         if (known == null || row.view?.auth_state in HostsModel.WIPED) DeviceProjection(row.saved.id, row.saved.label, row)
