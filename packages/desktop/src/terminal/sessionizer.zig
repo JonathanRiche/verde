@@ -3637,6 +3637,7 @@ pub const Daemon = struct {
         if (std.mem.startsWith(u8, method, "chat.question.")) return questionResponse(self, id_value, method, params) catch |err| switch (err) {
             error.InvalidParams => errorResponseAlloc(self.allocator, id_value, "invalid_params", "invalid question or answer"),
             error.InvalidState => errorResponseAlloc(self.allocator, id_value, "invalid_state", "question closed or daemon shutting down"),
+            error.DelegatedTaskWithoutOwner => errorResponseAlloc(self.allocator, id_value, "invalid_state", DELEGATED_TASK_QUESTION_REFUSAL),
             error.ResourceNotFound => errorResponseAlloc(self.allocator, id_value, "resource_not_found", "question or requesting turn not found"),
             error.AccessDenied => errorResponseAlloc(self.allocator, id_value, "access_denied", "not the assigned respondent"),
             error.MethodNotFound => errorResponseAlloc(self.allocator, id_value, "method_not_found", "unknown question method"),
@@ -21568,6 +21569,11 @@ fn syncCompanionThreadPrefs(daemon: *Daemon, svc: *StoreService, workspace_id: [
     daemon.appendJournalEntry(.chat_thread, thread_id, workspace_id, .{ .store = revision });
 }
 
+/// ask_user from a linked delegated task that no companion owns: the policy
+/// keeps it from becoming a human request, so point the agent upward.
+const DELEGATED_TASK_QUESTION_REFUSAL = "This chat is a delegated task with no owning companion, so it cannot ask the user directly. " ++
+    "Report the question to your parent with report_chat_blocked (your turn_id and the precise question), then yield.";
+
 fn questionResponse(daemon: *Daemon, id: std.json.Value, method: []const u8, params: std.json.Value) ![]u8 {
     const allocator = daemon.allocator;
     const listing = std.mem.eql(u8, method, "chat.question.list");
@@ -32535,6 +32541,8 @@ fn captureChildToolValue(daemon: *Daemon, turn: *ChatTurn, value: std.json.Value
             if (object.get("_verdeMcpTool")) |marker| {
                 const tool = jsonString(marker) orelse return;
                 if (!std.mem.eql(u8, tool, "open_chat") and !std.mem.eql(u8, tool, "send_chat_message")) return;
+                // send_chat_message `link: false` never links (an existing link is kept).
+                if (jsonBool(object.get("link") orelse .null) == false) return;
                 const workspace = jsonString(object.get("workspace_id") orelse .null) orelse return;
                 const child = jsonString(object.get("local_thread_id") orelse .null) orelse return;
                 // Children may live in any workspace: a machine-wide parent
@@ -39451,6 +39459,89 @@ test "chat questions: persistence, turn scope, validated answer, companion owner
     try std.testing.expectEqualStrings("resource_not_found", testPrErrorCode(try testPrRpc(&daemon, arena, "chat.question.answer", .{ .id = stale, .answers = yes })));
     try reopened.conn.execNoArgs("update chat_turns set status='aborted' where turn_id='turn'");
     try std.testing.expectEqual(1, try H.count(try testPrRpc(&daemon, arena, "chat.question.list", .{ .thread_id = "chat" })));
+}
+
+test "ask_user from an unowned delegated task explains how to report upward" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    const root = std.fs.path.dirname(db_path).?;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+
+    const store = &daemon.store_service.?.store;
+    _ = try store.upsertWorkspace(.{
+        .mutation = .{ .request_key = "ws", .client_id = "test" },
+        .workspace = .{ .workspace_id = "ws", .label = "Workspace", .path = root },
+    });
+    for ([_][]const u8{ "parent", "child" }) |thread| {
+        _ = try store.upsertThread(.{
+            .mutation = .{ .request_key = thread, .client_id = "test" },
+            .workspace_id = "ws",
+            .thread = .{ .local_thread_id = thread, .title = thread, .provider = "claude", .harness = "local_cli" },
+        });
+    }
+    try chat_links.link(store.conn, allocator, "ws", "parent", "child");
+    try store.conn.execNoArgs("insert into chat_turns(turn_id,workspace_id,local_thread_id,status,started_at_ms,provider) values('turn','ws','child','running',1,'claude')");
+    try chat_links.createTask(store.conn, "turn", "ws", "child", "verde", 1);
+
+    const request = .{ .thread_id = "child", .turn_id = "turn", .title = "Release", .questions = .{.{ .id = "q", .kind = "yes_no", .question = "Publish?" }} };
+    const reply = try testPrRpc(&daemon, arena, "chat.question.create", request);
+    try std.testing.expectEqualStrings("invalid_state", testPrErrorCode(reply));
+    try std.testing.expectEqualStrings(DELEGATED_TASK_QUESTION_REFUSAL, reply.object.get("error").?.object.get("message").?.string);
+}
+
+test "a send_chat_message tool result with link false does not link the child" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    const root = std.fs.path.dirname(db_path).?;
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+
+    const store = &daemon.store_service.?.store;
+    _ = try store.upsertWorkspace(.{
+        .mutation = .{ .request_key = "ws", .client_id = "test" },
+        .workspace = .{ .workspace_id = "ws", .label = "Workspace", .path = root },
+    });
+    // appendTestChatTurn runs the parent turn in "local-thread".
+    for ([_][]const u8{ "local-thread", "child" }) |thread| {
+        _ = try store.upsertThread(.{
+            .mutation = .{ .request_key = thread, .client_id = "test" },
+            .workspace_id = "ws",
+            .thread = .{ .local_thread_id = thread, .title = thread, .provider = "claude", .harness = "local_cli" },
+        });
+    }
+    const parent = try appendTestChatTurn(&daemon, allocator, "parent-turn", "ws", root, "Parent", "delegate", .completed, 10);
+    parent.daemon = &daemon;
+    const H = struct {
+        fn links(conn: zqlite.Conn) !i64 {
+            var row = (try conn.row("select count(*) from chat_links where workspace_id='ws' and parent_thread_id='local-thread' and local_thread_id='child'", .{})).?;
+            defer row.deinit();
+            return row.int(0);
+        }
+    };
+
+    try captureChildToolResult(&daemon, parent,
+        \\{"ok":true,"result":{"turn_id":"t1","workspace_id":"ws","local_thread_id":"child","created":true,"status":"accepted","link":false,"_verdeMcpTool":"send_chat_message"}}
+    , 0);
+    try std.testing.expectEqual(@as(i64, 0), try H.links(store.conn));
+    // Omitted keeps linking the child under the sending turn.
+    try captureChildToolResult(&daemon, parent,
+        \\{"ok":true,"result":{"turn_id":"t2","workspace_id":"ws","local_thread_id":"child","created":true,"status":"accepted","_verdeMcpTool":"send_chat_message"}}
+    , 0);
+    try std.testing.expectEqual(@as(i64, 1), try H.links(store.conn));
 }
 
 test "structured ask_user questions survive MCP timeout, resurface in pending_decisions, and dispatch continuations" {

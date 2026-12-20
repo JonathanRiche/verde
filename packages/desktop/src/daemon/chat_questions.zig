@@ -269,9 +269,10 @@ pub fn create(conn: zqlite.Conn, arena: Allocator, params: Value, now: i64) !Cre
     const direct = try companions.idForThread(conn, arena, workspace, thread);
     if (owner == null and direct == null and try hasLink(conn, workspace, thread)) {
         // A detached delegated task cannot implicitly become a human request.
+        // A distinct error lets the caller tell the agent to report upward.
         if (try conn.row("select 1 from chat_tasks where task_id=?", .{turn})) |row| {
             row.deinit();
-            return error.InvalidState;
+            return error.DelegatedTaskWithoutOwner;
         }
     }
     const id = try decisions.mintId(arena);

@@ -8563,7 +8563,7 @@ fn chatDaemonSendEnvelopeAlloc(allocator: std.mem.Allocator, io: std.Io, send: C
 
     var writer: std.Io.Writer.Allocating = .init(allocator);
     errdefer writer.deinit();
-    var s: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
+    var s: std.json.Stringify = .{ .writer = &writer.writer, .options = .{ .emit_null_optional_fields = false } };
     try s.beginObject();
     try s.objectField("ok");
     try s.write(true);
@@ -8574,6 +8574,9 @@ fn chatDaemonSendEnvelopeAlloc(allocator: std.mem.Allocator, io: std.Io, send: C
         .local_thread_id = send.local_thread_id,
         .created = created,
         .status = if (queued) "queued" else "accepted",
+        // The parent turn links children from tool results; an explicit
+        // `link: false` must survive into the result so it is not linked.
+        .link = if (send.link == false) @as(?bool, false) else null,
     });
     try s.endObject();
     return try writer.toOwnedSlice();
