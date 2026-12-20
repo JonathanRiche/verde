@@ -196,7 +196,13 @@ class BrowseTest {
 
     @Test fun cacheIsBoundedAndSkipsDisallowedWrites() = runBlocking {
         val views=CachedViews(saved_at_ms=1, home=K09.homeLive.data!!, workspaces=K09.workspacesLive.data!!.let { ws ->
-            ws.copy(history=ws.history.copy(next_cursor="cursor"), items=List(ViewCache.MAX_ITEMS + 5) { ws.items.single().copy(workspace_id="w$it") }) })
+            // Exercise the item limit independently of the encoded byte limit.
+            val full = ws.items.single()
+            val empty = full.copy(threads = emptyList(), panes = emptyList())
+            ws.copy(history = ws.history.copy(next_cursor = "cursor"), items = List(ViewCache.MAX_ITEMS + 5) {
+                (if (it == 0) full else empty).copy(workspace_id = "w$it")
+            })
+        })
         assertFalse(cache.save("alpha", views) { false })
         assertNull(cache.load("alpha"))
         assertTrue(cache.save("alpha", views))

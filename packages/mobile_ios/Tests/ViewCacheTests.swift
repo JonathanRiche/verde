@@ -22,6 +22,11 @@ final class ViewCacheTests: XCTestCase {
         value.workspaces.items = (0..<(ViewCache.maxItems + 5)).map { index in
             var copy = workspace
             copy.workspace_id = "w\(index)"
+            // Exercise the item limit independently of the encoded byte limit.
+            if index > 0 {
+                copy.threads = []
+                copy.panes = []
+            }
             return copy
         }
         value.workspaces.history.next_cursor = "cursor"
