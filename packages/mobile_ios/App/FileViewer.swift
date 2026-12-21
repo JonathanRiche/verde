@@ -1090,6 +1090,8 @@ private struct NativeVideo: View {
     let autoplay: Bool
     @State private var player: AVPlayer?
     @State private var failed = false
+    /// Category to restore on close when this viewer switched the session to playback.
+    @State private var priorCategory: AVAudioSession.Category?
     private let clock = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
     var body: some View {
         Group {
@@ -1107,10 +1109,24 @@ private struct NativeVideo: View {
             item.preferredForwardBufferDuration = 30
             let next = AVPlayer(playerItem: item)
             player = next
+            // The app's ambient session is muted by the silent switch; a video the user opened should
+            // be heard. A Live call or voice session (record/playback categories) is left alone.
+            let audio = AVAudioSession.sharedInstance()
+            let prior = audio.category
+            if prior == .ambient || prior == .soloAmbient, (try? audio.setCategory(.playback, mode: .moviePlayback)) != nil {
+                priorCategory = prior
+            }
             if autoplay { next.play() }
         }
         .onReceive(clock) { _ in if player?.currentItem?.status == .failed { failed = true } }
-        .onDisappear { player?.pause(); player?.replaceCurrentItem(with: nil); player = nil }
+        .onDisappear {
+            player?.pause(); player?.replaceCurrentItem(with: nil); player = nil
+            let audio = AVAudioSession.sharedInstance()
+            if let prior = priorCategory, audio.category == .playback, audio.mode == .moviePlayback {
+                try? audio.setCategory(prior, mode: .default, options: [])
+            }
+            priorCategory = nil
+        }
     }
 }
 private struct SystemPlayer: UIViewControllerRepresentable {
