@@ -4661,6 +4661,7 @@ pub const LEGACY_STATE_FILE_NAME = "state.json";
 const CURSOR_MODEL_CACHE_FILE_NAME = "cursor-models.json";
 const SIDEBAR_SCOPE_FILE_NAME = "sidebar-scope";
 const SIDEBAR_PINS_FILE_NAME = "sidebar-pins";
+const TILED_WEB_THREADS_FILE_NAME = "tiled-web-threads";
 pub const DEFAULT_CODEX_MODEL = provider_models.DEFAULT_CODEX_MODEL;
 pub const DEFAULT_OPENCODE_MODEL = provider_models.DEFAULT_OPENCODE_MODEL;
 pub const DEFAULT_CLAUDE_MODEL = provider_models.DEFAULT_CLAUDE_MODEL;
@@ -5769,6 +5770,7 @@ pub const AppState = struct {
         state.restoreDaemonChatTurnsOnLaunch();
         state.loadSidebarScope();
         state.loadSidebarPins();
+        state.loadTiledWebThreads();
         state.sidebar_reviews.load(allocator, storage.pref_path) catch |err| {
             log.warn("failed to load sidebar reviews: {s}", .{@errorName(err)});
         };
@@ -19590,6 +19592,110 @@ pub const AppState = struct {
         self.tiled_web_threads = .{};
     }
 
+    fn recordTiledWebThreadInMemory(self: *AppState, local_thread_id: []const u8) bool {
+        if (!isWebClientThreadId(local_thread_id)) return false;
+        if (self.tiled_web_threads.contains(local_thread_id)) return false;
+        const key = self.allocator.dupe(u8, local_thread_id) catch return false;
+        self.tiled_web_threads.put(self.allocator, key, {}) catch {
+            self.allocator.free(key);
+            return false;
+        };
+        return true;
+    }
+
+    /// Marks a web-started thread as already handled on this desktop so closing
+    /// its tabspace never causes `tileWebClientThreads` to resurrect it after a
+    /// restart.
+    pub fn noteWebClientThreadTiled(self: *AppState, local_thread_id: []const u8) void {
+        if (!self.recordTiledWebThreadInMemory(local_thread_id)) return;
+        self.saveTiledWebThreads() catch |err| {
+            log.warn("failed to persist tiled web threads: {s}", .{@errorName(err)});
+        };
+    }
+
+    fn seedTiledWebThreadsFromProjects(self: *AppState, only_open_panes: bool) bool {
+        var added = false;
+        for (self.project_controller.projects.items) |*project| {
+            if (project.archived) continue;
+            for (project.threads.items, 0..) |*thread, thread_index| {
+                if (!isWebClientThreadId(thread.local_thread_id) or !thread.committed or thread.archived) continue;
+                if (only_open_panes and !project.hasChatPaneForThread(thread_index)) continue;
+                if (self.recordTiledWebThreadInMemory(thread.local_thread_id)) added = true;
+            }
+        }
+        return added;
+    }
+
+    fn loadTiledWebThreads(self: *AppState) void {
+        if (self.storage.pref_path.len == 0) {
+            _ = self.seedTiledWebThreadsFromProjects(false);
+            return;
+        }
+        var threaded: std.Io.Threaded = .init(self.allocator, .{});
+        defer threaded.deinit();
+        const io = threaded.io();
+        var dir = std.Io.Dir.openDirAbsolute(io, self.storage.pref_path, .{}) catch {
+            _ = self.seedTiledWebThreadsFromProjects(false);
+            return;
+        };
+        defer dir.close(io);
+        const bytes = dir.readFileAlloc(io, TILED_WEB_THREADS_FILE_NAME, self.allocator, .limited(1024 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => {
+                // First launch with durable tracking: treat web-started threads
+                // already in the loaded workspace state as seen so previously
+                // closed tabs do not reopen, while future offline web chats
+                // still auto-tile once.
+                const seeded = self.seedTiledWebThreadsFromProjects(false);
+                if (seeded or self.daemon_projection_has_saved_state) {
+                    self.saveTiledWebThreads() catch |save_err| {
+                        log.warn("failed to initialize tiled web threads store: {s}", .{@errorName(save_err)});
+                    };
+                }
+                return;
+            },
+            else => {
+                log.warn("failed to load tiled web threads: {s}", .{@errorName(err)});
+                _ = self.seedTiledWebThreadsFromProjects(false);
+                return;
+            },
+        };
+        defer self.allocator.free(bytes);
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |raw| {
+            const line = std.mem.trim(u8, raw, " \t\r\n");
+            if (line.len == 0) continue;
+            _ = self.recordTiledWebThreadInMemory(line);
+        }
+        if (self.seedTiledWebThreadsFromProjects(true)) {
+            self.saveTiledWebThreads() catch |err| {
+                log.warn("failed to persist tiled web threads: {s}", .{@errorName(err)});
+            };
+        }
+    }
+
+    fn saveTiledWebThreads(self: *const AppState) !void {
+        if (self.storage.pref_path.len == 0) return;
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(self.allocator);
+        var keys = self.tiled_web_threads.keyIterator();
+        while (keys.next()) |key| {
+            try buf.appendSlice(self.allocator, key.*);
+            try buf.append(self.allocator, '\n');
+        }
+        var threaded: std.Io.Threaded = .init(self.allocator, .{});
+        defer threaded.deinit();
+        const io = threaded.io();
+        var dir = try std.Io.Dir.openDirAbsolute(io, self.storage.pref_path, .{});
+        defer dir.close(io);
+        const temp_name = TILED_WEB_THREADS_FILE_NAME ++ ".tmp";
+        {
+            var file = try dir.createFile(io, temp_name, .{ .truncate = true });
+            defer file.close(io);
+            try file.writeStreamingAll(io, buf.items);
+        }
+        try dir.rename(temp_name, dir, TILED_WEB_THREADS_FILE_NAME, io);
+    }
+
     /// Chats started in a web client (`web-thread-*`) live only in the daemon
     /// until a pane references them, so the desktop listed them without
     /// showing them. Tile each open, sent-to chat once, in the background:
@@ -19598,17 +19704,19 @@ pub const AppState = struct {
         // Companion conversations are web-client threads too; wait for the
         // roster so they are never tiled as ordinary chat panes.
         if (self.isCompanionEnabled() and !self.companion_roster.loaded) return;
+        var added = false;
         for (self.project_controller.projects.items, 0..) |*project, project_index| {
             if (project.archived) continue;
             for (project.threads.items, 0..) |*thread, thread_index| {
                 if (!isWebClientThreadId(thread.local_thread_id) or !thread.committed or thread.archived) continue;
                 if (project.isCompanionThread(thread) or self.companionRosterOwnsThread(project.id, thread.local_thread_id)) continue;
                 if (self.tiled_web_threads.contains(thread.local_thread_id)) continue;
-                const key = self.allocator.dupe(u8, thread.local_thread_id) catch return;
+                const key = self.allocator.dupe(u8, thread.local_thread_id) catch break;
                 self.tiled_web_threads.put(self.allocator, key, {}) catch {
                     self.allocator.free(key);
-                    return;
+                    break;
                 };
+                added = true;
                 if (project.hasChatPaneForThread(thread_index)) continue;
                 _ = self.presentWorkspaceChat(project_index, .{
                     .local_thread_id = key,
@@ -19620,6 +19728,11 @@ pub const AppState = struct {
                 };
                 runtime_log.trace("tiled web chat project={d} thread={s}", .{ project_index, key });
             }
+        }
+        if (added) {
+            self.saveTiledWebThreads() catch |err| {
+                log.warn("failed to persist tiled web threads: {s}", .{@errorName(err)});
+            };
         }
     }
 
@@ -22784,4 +22897,188 @@ test "companion stream projection shows only the revealed prefix" {
     frame.* = .{ .has_thread = true };
     AppState.projectCompanionPending(frame, &send_state);
     try std.testing.expectEqual(@as(usize, 0), frame.activity_count);
+}
+
+test "closed web-thread tabspaces stay closed across restart in every workspace" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+
+    const ws1_threads = [_]PersistedThread{
+        .{ .title = "Kept chat", .local_thread_id = "chat-keep-1", .committed = true },
+        .{ .title = "Web chat A", .local_thread_id = "web-thread-100-aaa", .committed = true },
+    };
+    const ws2_threads = [_]PersistedThread{
+        .{ .title = "Kept chat 2", .local_thread_id = "chat-keep-2", .committed = true },
+        .{ .title = "Web chat B", .local_thread_id = "web-thread-200-bbb", .committed = true },
+    };
+    const initial_projects = [_]PersistedProject{
+        .{
+            .id = "ws-1",
+            .label = "Workspace One",
+            .path = "/tmp/ws-1",
+            .threads = &ws1_threads,
+        },
+        .{
+            .id = "ws-2",
+            .label = "Workspace Two",
+            .path = "/tmp/ws-2",
+            .threads = &ws2_threads,
+        },
+    };
+
+    var first = try AppState.init(allocator, &storage, app_config.AppConfig{}, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer {
+        first.lifecycle.dirty = false;
+        first.deinit();
+    }
+    try first.applyPersisted(.{ .selected_project_index = 1, .projects = &initial_projects });
+    first.companion_roster.loaded = true;
+    first.tileWebClientThreads();
+    try std.testing.expectEqual(@as(usize, 2), first.project_controller.projects.items[0].workspace_layout.panes.items.len);
+    try std.testing.expectEqual(@as(usize, 2), first.project_controller.projects.items[1].workspace_layout.panes.items.len);
+
+    // Close both web-thread tabspaces via closeWorkspaceTab (preserving committed threads in sidebar).
+    const ws1_web_pane = first.project_controller.projects.items[0].workspace_layout.visibleChatPaneIdForThread(1).?;
+    const ws2_web_pane = first.project_controller.projects.items[1].workspace_layout.visibleChatPaneIdForThread(1).?;
+    try std.testing.expect(first.closeWorkspaceTab(0, ws1_web_pane));
+    try std.testing.expect(first.closeWorkspaceTab(1, ws2_web_pane));
+    try std.testing.expectEqual(@as(usize, 1), first.project_controller.projects.items[0].workspace_layout.panes.items.len);
+    try std.testing.expectEqual(@as(usize, 1), first.project_controller.projects.items[1].workspace_layout.panes.items.len);
+    // Underlying threads stay in project.threads so sidebar & search keep them.
+    try std.testing.expectEqual(@as(usize, 2), first.project_controller.projects.items[0].threads.items.len);
+    try std.testing.expectEqual(@as(usize, 2), first.project_controller.projects.items[1].threads.items.len);
+
+    // Capture the saved layouts after closing and simulate a restart with a brand-new AppState.
+    const ws1_layout_json = try first.project_controller.projects.items[0].workspace_layout.persistedWorkspaceJson(allocator);
+    defer allocator.free(ws1_layout_json);
+    const ws2_layout_json = try first.project_controller.projects.items[1].workspace_layout.persistedWorkspaceJson(allocator);
+    defer allocator.free(ws2_layout_json);
+
+    const restarted_projects = [_]PersistedProject{
+        .{
+            .id = "ws-1",
+            .label = "Workspace One",
+            .path = "/tmp/ws-1",
+            .workspace_layout_json = ws1_layout_json,
+            .threads = &ws1_threads,
+        },
+        .{
+            .id = "ws-2",
+            .label = "Workspace Two",
+            .path = "/tmp/ws-2",
+            .workspace_layout_json = ws2_layout_json,
+            .threads = &ws2_threads,
+        },
+    };
+
+    var restarted = try AppState.init(allocator, &storage, app_config.AppConfig{}, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer {
+        restarted.lifecycle.dirty = false;
+        restarted.deinit();
+    }
+    try restarted.applyPersisted(.{ .selected_project_index = 0, .projects = &restarted_projects });
+    restarted.companion_roster.loaded = true;
+    restarted.tileWebClientThreads();
+    // Neither workspace resurrects its closed web-thread tabspace after restart.
+    try std.testing.expectEqual(@as(usize, 1), restarted.project_controller.projects.items[0].workspace_layout.panes.items.len);
+    try std.testing.expectEqual(@as(usize, 1), restarted.project_controller.projects.items[1].workspace_layout.panes.items.len);
+
+    // A genuinely new web-started chat arriving later still tiles once in the background.
+    const ws2_with_new = [_]PersistedThread{
+        ws2_threads[0],
+        ws2_threads[1],
+        .{ .title = "Fresh mobile chat", .local_thread_id = "web-thread-300-ccc", .committed = true },
+    };
+    const updated_projects = [_]PersistedProject{
+        restarted_projects[0],
+        .{
+            .id = "ws-2",
+            .label = "Workspace Two",
+            .path = "/tmp/ws-2",
+            .workspace_layout_json = ws2_layout_json,
+            .threads = &ws2_with_new,
+        },
+    };
+    // A projection refresh replaces the project list; applyPersisted appends.
+    restarted.clearProjects();
+    try restarted.applyPersisted(.{ .selected_project_index = 0, .projects = &updated_projects });
+    restarted.tileWebClientThreads();
+    try std.testing.expectEqual(@as(usize, 1), restarted.project_controller.projects.items[0].workspace_layout.panes.items.len);
+    try std.testing.expectEqual(@as(usize, 2), restarted.project_controller.projects.items[1].workspace_layout.panes.items.len);
+    try std.testing.expect(restarted.project_controller.projects.items[1].hasChatPaneForThread(2));
+    try std.testing.expect(!restarted.project_controller.projects.items[1].hasChatPaneForThread(1));
+}
+
+test "first launch without tiled-web-threads file seeds existing closed web threads" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+
+    var state = try AppState.init(allocator, &storage, app_config.AppConfig{}, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer {
+        state.lifecycle.dirty = false;
+        state.deinit();
+    }
+    const threads = [_]PersistedThread{
+        .{ .title = "Main", .local_thread_id = "chat-main", .committed = true },
+        .{ .title = "Previously closed web chat", .local_thread_id = "web-thread-old-111", .committed = true },
+    };
+    const projects = [_]PersistedProject{.{
+        .id = "ws-upgrade",
+        .label = "Upgrade Workspace",
+        .path = "/tmp/ws-upgrade",
+        .threads = &threads,
+    }};
+    try state.applyPersisted(.{ .projects = &projects });
+    state.daemon_projection_has_saved_state = true;
+    state.loadTiledWebThreads();
+    state.companion_roster.loaded = true;
+    state.tileWebClientThreads();
+    try std.testing.expectEqual(@as(usize, 1), state.project_controller.projects.items[0].workspace_layout.panes.items.len);
+    try std.testing.expect(!state.project_controller.projects.items[0].hasChatPaneForThread(1));
+
+    // Confirm the migration file was written so a new web thread after upgrade still tiles.
+    var next = try AppState.init(allocator, &storage, app_config.AppConfig{}, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer {
+        next.lifecycle.dirty = false;
+        next.deinit();
+    }
+    const threads_after = [_]PersistedThread{
+        threads[0],
+        threads[1],
+        .{ .title = "New offline web chat", .local_thread_id = "web-thread-new-222", .committed = true },
+    };
+    const projects_after = [_]PersistedProject{.{
+        .id = "ws-upgrade",
+        .label = "Upgrade Workspace",
+        .path = "/tmp/ws-upgrade",
+        .threads = &threads_after,
+    }};
+    try next.applyPersisted(.{ .projects = &projects_after });
+    next.companion_roster.loaded = true;
+    next.tileWebClientThreads();
+    try std.testing.expectEqual(@as(usize, 2), next.project_controller.projects.items[0].workspace_layout.panes.items.len);
+    try std.testing.expect(!next.project_controller.projects.items[0].hasChatPaneForThread(1));
+    try std.testing.expect(next.project_controller.projects.items[0].hasChatPaneForThread(2));
 }

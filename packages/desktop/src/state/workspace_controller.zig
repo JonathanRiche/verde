@@ -1368,6 +1368,11 @@ pub fn closeWorkspacePane(self: anytype, project_index: usize, pane_id: Workspac
     defer deinitWorkspacePaneRef(&removed_ref, self.allocator);
     switch (removed_ref) {
         .chat => |ref| {
+            if (comptime @hasDecl(@TypeOf(self.*), "noteWebClientThreadTiled")) {
+                if (ref.thread_index < project.threads.items.len) {
+                    self.noteWebClientThreadTiled(project.threads.items[ref.thread_index].local_thread_id);
+                }
+            }
             // Item 5b: the thread follows its last pane out of the open set.
             const closed = self.closeThreadAfterPaneClose(project_index, ref.thread_index);
             self.setSidebarNotice(if (closed) "Chat closed. Find it again in the command palette." else "Chat pane closed.");
@@ -1660,6 +1665,9 @@ pub fn closeWorkspaceTab(self: anytype, project_index: usize, tab_id: workspace_
             .chat => |ref| {
                 if (ref.thread_index < project.threads.items.len) {
                     const thread = &project.threads.items[ref.thread_index];
+                    if (comptime @hasDecl(@TypeOf(self.*), "noteWebClientThreadTiled")) {
+                        self.noteWebClientThreadTiled(thread.local_thread_id);
+                    }
                     const is_pinned = self.isSidebarThreadPinned(project.id, thread.local_thread_id);
                     const has_work = thread.committed or thread.completion_pending or thread.messages.items.len > 0 or thread.isSendPending();
                     if (!is_pinned and !has_work) {
