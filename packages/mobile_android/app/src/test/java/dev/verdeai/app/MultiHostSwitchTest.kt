@@ -828,6 +828,10 @@ class MultiHostSwitchTest {
                         row = row.copy(phase = "connecting", sync_state = if (synced) "stale" else "loading", connection = "resuming", retry_at_ms = null, error = null)
                         timer("refresh", refreshDelayMs)
                     } else if (!synced && !inBackoff && syncError == null && row.phase != "failed") connect()
+                    // Like the real core (link.zig): background closed a healthy host's connection, so
+                    // foreground reopens it. Without this, a host whose automatic retry finished
+                    // before the background event stayed offline for good.
+                    else if (wasBackground && synced && row.phase == "disabled") connect()
                 }
                 is EventBackground -> row = row.copy(lifecycle = Lifecycle.background, phase = if (row.phase == "failed") "failed" else "disabled", connection = if (row.phase == "failed") "failed" else "offline")
                 is EventNetworkChanged -> {
