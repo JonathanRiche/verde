@@ -83,6 +83,8 @@ const Task = struct {
     /// `workspace_identity` overrides; null writes an explicit null (automatic).
     icon_index: ?u8 = null,
     color_index: ?u8 = null,
+    /// A "No workspace" `thread_create` first creates or reopens that workspace.
+    ensure: enum { none, create, reopen } = .none,
 };
 pub const State = struct {
     tasks: []Task = &.{},
@@ -201,6 +203,20 @@ fn workspaceAt(state: *const h.State, path: []const u8) V {
         if (eq(cleanPath(p.s(w, "path")) orelse "", path) or eq(p.s(w, "workspace_id"), hashed)) return w;
     }
     return .null;
+}
+/// The host's "No workspace" workspace, preferring an open one; null before first use.
+fn noWorkspace(state: *const h.State) V {
+    var found: V = .null;
+    for (p.rows(p.get(p.get(state.sync.snapshot, "snapshot"), "workspaces"))) |w| {
+        if (!p.isNoWorkspace(p.s(w, "workspace_id"))) continue;
+        if (!p.yes(p.get(w, "archived"))) return w;
+        if (found == .null) found = w;
+    }
+    return found;
+}
+/// The workspace a New chat event names, resolving the "No workspace" sentinel.
+fn chatWorkspace(state: *const h.State, id: []const u8) V {
+    return if (eq(id, p.NO_WORKSPACE)) noWorkspace(state) else workspace(state, id);
 }
 fn known(provider: []const u8) bool {
     for (providers) |item| if (eq(item[0], provider)) return true;
@@ -416,9 +432,14 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
 
 fn createThread(tx: *h.Transaction, base: Job, event: V) E!void {
     var job = base;
-    const ws = workspace(&tx.state, p.s(event, "workspace_id"));
-    if (ws == .null) return fail(tx, job, "workspace_unavailable", "Workspace not found.");
-    if (p.yes(p.get(ws, "archived"))) return fail(tx, job, "workspace_archived", "Reopen this workspace first.");
+    const none = eq(p.s(event, "workspace_id"), p.NO_WORKSPACE);
+    const ws = chatWorkspace(&tx.state, p.s(event, "workspace_id"));
+    // "No workspace" is created on first use and reopened if it was closed.
+    const ensure: @FieldType(Task, "ensure") = if (!none) .none else if (ws == .null) .create else if (p.yes(p.get(ws, "archived"))) .reopen else .none;
+    if (none) job.workspace_id = if (ws == .null) null else p.s(ws, "workspace_id");
+    if (ensure != .none and !scoped(&tx.state, "repository:write")) return fail(tx, job, "insufficient_scope", "This device may not add workspaces on that computer.");
+    if (ws == .null and !none) return fail(tx, job, "workspace_unavailable", "Workspace not found.");
+    if (ensure == .none and p.yes(p.get(ws, "archived"))) return fail(tx, job, "workspace_archived", "Reopen this workspace first.");
     var selection = try h.decode(m.Selection, tx.allocator(), event);
     if (selection.effort != null and selection.effort.?.len == 0) selection.effort = null;
     if (!try valid(tx, p.s(event, "workspace_id"), selection)) return fail(tx, job, "invalid_selection", "Choose a supported provider and model.");
@@ -431,6 +452,9 @@ fn createThread(tx: *h.Transaction, base: Job, event: V) E!void {
     const provider = selection.provider.?;
     const variant = eq(provider, "cursor") or eq(provider, "opencode");
     const i = try begin(tx, job);
+    tx.state.manage.tasks[i].ensure = ensure;
+    if (ensure == .create) tx.state.manage.tasks[i].label = p.NO_WORKSPACE_LABEL;
+    if (ensure == .reopen) tx.state.manage.tasks[i].archived = false;
     tx.state.manage.tasks[i].thread = .{
         .local_thread_id = thread_id,
         .title = "New Chat",
@@ -466,8 +490,8 @@ fn valid(tx: *h.Transaction, ws: []const u8, selection: m.Selection) E!bool {
 fn select(tx: *h.Transaction, id: []const u8, event: V) E!void {
     const s = &tx.state.manage;
     const ws_id = p.s(event, "workspace_id");
-    const ws = workspace(&tx.state, ws_id);
-    if (ws == .null) return receipt(tx, id, "failed", failure("workspace_unavailable", "Workspace not found."));
+    const ws = chatWorkspace(&tx.state, ws_id);
+    if (ws == .null and !eq(ws_id, p.NO_WORKSPACE)) return receipt(tx, id, "failed", failure("workspace_unavailable", "Workspace not found."));
     var selection = try h.decode(m.Selection, tx.allocator(), event);
     if (selection.effort != null and selection.effort.?.len == 0) selection.effort = null;
     const same_workspace = s.chat_workspace != null and eq(s.chat_workspace.?, ws_id);
@@ -504,7 +528,9 @@ fn select(tx: *h.Transaction, id: []const u8, event: V) E!void {
     s.models_id = null;
     s.models_error = null;
     if (!online(tx) or !scoped(&tx.state, "runtime:read") or !c.supportsModelDiscovery(provider)) return;
-    s.models_id = try rpc.request(tx, "provider.models.list", .{ .provider = provider, .project_path = p.s(ws, "path") }, .{ .mutation = false, .intent_id = "@manage" });
+    // Before "No workspace" exists, list models from a folder the host already knows.
+    const project_path = if (p.s(ws, "path").len > 0) p.s(ws, "path") else try defaultRoot(tx.allocator(), &tx.state);
+    s.models_id = try rpc.request(tx, "provider.models.list", .{ .provider = provider, .project_path = project_path }, .{ .mutation = false, .intent_id = "@manage" });
 }
 
 fn chatConfig(state: *const h.State) V {
@@ -582,7 +608,12 @@ fn advance(tx: *h.Transaction, i: usize) E!void {
     switch (t.step) {
         .register => t.rpc_id = try rpc.request(tx, "daemon.client.register", .{ .persistent = false }, .{ .intent_id = "@manage" }),
         .snapshot => t.rpc_id = try rpc.request(tx, "core.snapshot", .{ .workspace_id = t.job.workspace_id.?, .scopes = [_][]const u8{"workspaces"} }, .{ .mutation = false, .legacy_snapshot = true, .intent_id = "@manage" }),
-        .workspace_create => t.rpc_id = try rpc.request(tx, "workspace.create", .{ .path = t.path, .label = t.label orelse "", .mutation = .{ .request_key = try requestKey(tx, t), .client_id = tx.state.chat.client_id.? } }, .{ .intent_id = "@manage" }),
+        .workspace_create => {
+            // "No workspace" uses a fixed key per generation so every client derives its id.
+            var buffer: [32]u8 = undefined;
+            const key = if (t.ensure == .create) try tx.allocator().dupe(u8, p.noWorkspaceKey(&buffer, t.attempts)) else try requestKey(tx, t);
+            t.rpc_id = try rpc.request(tx, "workspace.create", .{ .path = t.path, .label = t.label orelse "", .mutation = .{ .request_key = key, .client_id = tx.state.chat.client_id.? } }, .{ .intent_id = "@manage" });
+        },
         // Only the thread's metadata is needed; a long transcript could also exceed the response cap.
         .thread_get => t.rpc_id = try rpc.request(tx, "chat.thread.get", .{ .workspace_id = t.job.workspace_id.?, .local_thread_id = t.job.thread_id.?, .message_limit = @as(u32, 0) }, .{ .mutation = false, .intent_id = "@manage" }),
         .thread_mutate => {
@@ -608,14 +639,22 @@ fn advance(tx: *h.Transaction, i: usize) E!void {
                 t.rpc_id = try rpc.request(tx, "provider.thread.sync", .{ .workspace_id = t.job.workspace_id.?, .local_thread_id = t.job.thread_id.?, .provider_thread_id = thread.provider_thread_id.? }, .{ .intent_id = "@manage" });
             }
         },
-        .thread_upsert => t.rpc_id = try rpc.request(tx, "chat.thread.upsert", .{ .workspace_id = t.job.workspace_id.?, .thread = t.thread.?, .mutation = .{ .client_id = tx.state.chat.client_id.?, .request_key = try requestKey(tx, t) } }, .{ .intent_id = "@manage" }),
+        .thread_upsert => {
+            // A reopen already spent this attempt's key on `workspace.upsert`.
+            const key = if (t.ensure == .reopen) try std.fmt.allocPrint(tx.allocator(), "{s}:thread", .{try requestKey(tx, t)}) else try requestKey(tx, t);
+            t.rpc_id = try rpc.request(tx, "chat.thread.upsert", .{ .workspace_id = t.job.workspace_id.?, .thread = t.thread.?, .mutation = .{ .client_id = tx.state.chat.client_id.?, .request_key = key } }, .{ .intent_id = "@manage" });
+        },
         .close => t.rpc_id = try rpc.request(tx, "workspace.close", .{ .workspace_id = t.job.workspace_id.? }, .{ .intent_id = "@manage" }),
         // `.snapshot` sends the rewritten metadata itself.
         .links_open, .workspace_upsert, .done => {},
     }
 }
 fn firstStep(t: *const Task) Step {
-    if (eq(t.job.kind, "thread_create")) return .thread_upsert;
+    if (eq(t.job.kind, "thread_create")) return switch (t.ensure) {
+        .none => .thread_upsert,
+        .create => .workspace_create,
+        .reopen => .snapshot,
+    };
     if (eq(t.job.kind, "thread_review")) return .thread_mutate;
     if (std.mem.startsWith(u8, t.job.kind, "thread_")) return .thread_get;
     // Rename, identity, archive and reopen rewrite the full metadata read at a revision.
@@ -708,6 +747,11 @@ fn step(tx: *h.Transaction, i: usize, result: rpc.Result) E!void {
                 result.remote_message orelse e.message;
             return finish(tx, i, err);
         }
+        if (t.step == .workspace_create and t.ensure == .create and eq(code, "conflict") and t.attempts + 1 < p.NO_WORKSPACE_GENERATIONS and online(tx)) {
+            // A removed "No workspace" leaves its key's receipt behind: use the next generation.
+            t.attempts += 1;
+            return advance(tx, i);
+        }
         if (t.step == .workspace_upsert and eq(code, "conflict") and firstStep(t) == .snapshot and t.attempts < 2 and online(tx)) {
             // A concurrent edit moved the store revision: re-read and retry once more.
             t.attempts += 1;
@@ -789,10 +833,22 @@ fn step(tx: *h.Transaction, i: usize, result: rpc.Result) E!void {
             const id = p.s(v, "workspace_id");
             if (id.len == 0) return finish(tx, i, failure("invalid_workspace", "The host did not add this folder."));
             t.job.workspace_id = id;
+            if (t.ensure == .create) {
+                t.step = .thread_upsert;
+                return advance(tx, i);
+            }
             finish(tx, i, null);
             try sync.refresh(tx);
         },
-        .thread_mutate, .workspace_upsert, .close => {
+        .workspace_upsert => {
+            if (t.ensure == .reopen) {
+                t.step = .thread_upsert;
+                return advance(tx, i);
+            }
+            finish(tx, i, null);
+            try sync.refresh(tx);
+        },
+        .thread_mutate, .close => {
             finish(tx, i, null);
             try sync.refresh(tx);
         },
@@ -815,11 +871,14 @@ pub fn query(a: A, state: *const h.State) E!V {
     for (providers) |item| try add(m.Choice, a, &choices, .{ .id = item[0], .label = item[1] });
     var new_chat: NewChat = .{ .selection = .{}, .catalogs = .{}, .providers = choices, .loading = s.models_id != null, .@"error" = s.models_error };
     if (s.chat_workspace) |ws_id| {
-        const ws = workspace(state, ws_id);
+        const ws = chatWorkspace(state, ws_id);
+        const usable = ws != .null and !p.yes(p.get(ws, "archived"));
         new_chat.workspace_id = ws_id;
         new_chat.selection = s.selection;
         new_chat.catalogs = try c.catalogs(a, s.selection, s.models, .null);
-        new_chat.can_create = ready and scoped(state, "chat:write") and ws != .null and !p.yes(p.get(ws, "archived"));
+        // "No workspace" may still need creating or reopening, which takes repository:write.
+        const ensurable = eq(ws_id, p.NO_WORKSPACE) and scoped(state, "repository:write");
+        new_chat.can_create = ready and scoped(state, "chat:write") and (usable or ensurable);
     }
     var dir = s.directory;
     dir.suggestions = try suggestions(a, state);

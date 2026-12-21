@@ -11337,6 +11337,7 @@ struct Workspace: Codable {
     var `recency_rank`: UInt32 = 0
     var `repositories`: [Repository] = []
     var `group_key`: String? = nil
+    var `no_workspace`: Bool = false
 }
 
 extension Workspace {
@@ -11355,6 +11356,7 @@ extension Workspace {
         case `recency_rank`
         case `repositories`
         case `group_key`
+        case `no_workspace`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -11388,6 +11390,9 @@ extension Workspace {
         if !c.contains(.`group_key`) { self.`group_key` = nil } else {
         self.`group_key` = try c.decodeIfPresent(String.self, forKey: .`group_key`)
         }
+        if !c.contains(.`no_workspace`) { self.`no_workspace` = false } else {
+        self.`no_workspace` = try c.decode(Bool.self, forKey: .`no_workspace`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -11405,6 +11410,7 @@ extension Workspace {
         try c.encode(self.`recency_rank`, forKey: .`recency_rank`)
         try c.encode(self.`repositories`, forKey: .`repositories`)
         try c.encode(self.`group_key`, forKey: .`group_key`)
+        try c.encode(self.`no_workspace`, forKey: .`no_workspace`)
     }
 }
 

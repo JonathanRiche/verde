@@ -434,3 +434,90 @@ test "thread_review gates on chat.review.v1 and sends chat.thread.review ack and
     try f.reply("chat.thread.review", .{ .store_revision = 9, .applied = true });
     try eql("succeeded", p.s(try f.job(undo_id), "state"));
 }
+
+fn noWorkspaceId(a: std.mem.Allocator, generation: u8) ![]const u8 {
+    var key: [32]u8 = undefined;
+    return std.fmt.allocPrint(a, "{x}", .{std.hash.Wyhash.hash(0, p.noWorkspaceKey(&key, generation))});
+}
+
+test "No workspace creates the host's managed workspace on first use, then starts the chat in it" {
+    var f = try Fixture.init(all_scopes, &.{});
+    defer f.deinit();
+    // The sheet works before the workspace exists; models list from a folder the host knows.
+    _ = try f.intent("new_chat_select", .{ .workspace_id = p.NO_WORKSPACE, .provider = "claude" });
+    try eql("/home/u/src", p.s(try f.params("provider.models.list"), "project_path"));
+    try f.replyJson("provider.models.list", "{\"models\":[]}");
+    const sheet = p.get(try f.view(), "new_chat");
+    try eql(p.NO_WORKSPACE, p.s(sheet, "workspace_id"));
+    try expect(p.yes(p.get(sheet, "can_create")));
+
+    const id = try f.intent("thread_create", .{ .workspace_id = p.NO_WORKSPACE, .provider = "claude" });
+    try f.reply("daemon.client.register", .{ .client_id = "client-1" });
+    try expect(f.pending("chat.thread.upsert") == 0);
+    var create = try f.params("workspace.create");
+    try eql("", p.s(create, "path"));
+    try eql("No workspace", p.s(create, "label"));
+    try eql("verde:no-workspace", p.s(p.get(create, "mutation"), "request_key"));
+    // A removed "No workspace" left its key's receipt: the next generation creates a fresh one.
+    try f.reject("workspace.create", "conflict", null);
+    create = try f.params("workspace.create");
+    try eql("verde:no-workspace:1", p.s(p.get(create, "mutation"), "request_key"));
+    const created = try noWorkspaceId(f.a(), 1);
+    try f.reply("workspace.create", .{ .workspace_id = created, .path = "/data/workspaces/workspace-3", .label = "No workspace", .store_revision = 6 });
+    const upsert = try f.params("chat.thread.upsert");
+    try eql(created, p.s(upsert, "workspace_id"));
+    try eql("primary", p.s(p.get(upsert, "thread"), "repository_id"));
+    try eql("pending", p.s(try f.job(id), "state"));
+    try f.reply("chat.thread.upsert", .{ .store_revision = 7, .applied = true });
+    const done = try f.job(id);
+    try eql("succeeded", p.s(done, "state"));
+    try eql(created, p.s(done, "workspace_id"));
+    try expect(std.mem.startsWith(u8, p.s(done, "thread_id"), "web-thread-"));
+
+    // Without repository:write the workspace cannot be created.
+    var g = try Fixture.init(&.{ "chat:read", "chat:write", "runtime:read" }, &.{});
+    defer g.deinit();
+    try g.expectFailed(try g.intent("thread_create", .{ .workspace_id = p.NO_WORKSPACE, .provider = "codex" }), "insufficient_scope");
+    try expect(g.host.state.rpc.calls.len == 0);
+}
+
+test "No workspace reuses the listed workspace, reopens a closed one, and is flagged in the workspace list" {
+    const listed = comptime std.fmt.comptimePrint("{x}", .{std.hash.Wyhash.hash(0, "verde:no-workspace")});
+    const rows =
+        \\{"store_revision":5,"snapshot":{"workspaces":[
+        \\ {"workspace_id":"ws-1","label":"One","path":"/home/u/src/one","archived":false,"threads":[]},
+        \\ {"workspace_id":"
+    ++ listed ++
+        \\","label":"No workspace","path":"/data/workspaces/workspace-1","archived":
+    ;
+    const json = rows ++ "false,\"threads\":[]}]}}";
+    const closed_json = rows ++ "true,\"threads\":[]}]}}";
+    var f = try Fixture.initWith(all_scopes, &.{}, json);
+    defer f.deinit();
+    var g = try Fixture.initWith(all_scopes, &.{}, closed_json);
+    defer g.deinit();
+    try expect(p.isNoWorkspace(listed) and !p.isNoWorkspace("ws-1"));
+
+    const workspaces = p.get(p.get(try h.parse(f.a(), try f.host.query("workspaces", f.a())), "data"), "items");
+    for (p.rows(workspaces)) |w| try expect(p.yes(p.get(w, "no_workspace")) == h.eq(p.s(w, "workspace_id"), listed));
+
+    const id = try f.intent("thread_create", .{ .workspace_id = p.NO_WORKSPACE, .provider = "codex" });
+    try f.reply("daemon.client.register", .{ .client_id = "client-1" });
+    try expect(f.pending("workspace.create") == 0);
+    try eql(listed, p.s(try f.params("chat.thread.upsert"), "workspace_id"));
+    try eql(listed, p.s(try f.job(id), "workspace_id"));
+
+    const reopen = try g.intent("thread_create", .{ .workspace_id = p.NO_WORKSPACE, .provider = "codex" });
+    try g.reply("daemon.client.register", .{ .client_id = "client-1" });
+    try eql(listed, p.s(try g.params("core.snapshot"), "workspace_id"));
+    try g.replyJson("core.snapshot", closed_json);
+    const ws_upsert = try g.params("workspace.upsert");
+    try expect(p.get(p.get(ws_upsert, "workspace"), "archived").bool == false);
+    const ws_key = p.s(p.get(ws_upsert, "mutation"), "request_key");
+    try g.reply("workspace.upsert", .{ .store_revision = 6, .applied = true });
+    const thread_upsert = try g.params("chat.thread.upsert");
+    try eql(listed, p.s(thread_upsert, "workspace_id"));
+    try expect(!h.eq(ws_key, p.s(p.get(thread_upsert, "mutation"), "request_key")));
+    try g.reply("chat.thread.upsert", .{ .store_revision = 7, .applied = true });
+    try eql("succeeded", p.s(try g.job(reopen), "state"));
+}

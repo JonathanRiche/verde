@@ -10,6 +10,25 @@ func switcherWorkspaces(_ items: [Workspace]) -> [Workspace] {
     dedupedWorkspaces(items).enumerated().sorted { ($0.element.recency_rank, $0.offset) < ($1.element.recency_rank, $1.offset) }.map(\.element)
 }
 
+/// New chat's "No workspace": the core starts the chat in the host's general workspace, creating it on first use.
+let noWorkspaceID = "@no-workspace"
+let noWorkspaceLabel = "No workspace"
+
+/// New chat workspace choices: "No workspace" first, then the open project workspaces.
+func newChatWorkspaceChoices(_ items: [Workspace]) -> [ChatChoice] {
+    [ChatChoice(id: noWorkspaceID, label: noWorkspaceLabel)]
+        + listedWorkspaces(items).filter { $0.open && !$0.no_workspace }.map { ChatChoice(id: $0.workspace_id, label: $0.label) }
+}
+
+/// New chat's starting choice: `requested` when offered (the host's "No workspace" picks that row),
+/// else the most recent project, else "No workspace".
+func newChatInitialWorkspace(_ items: [Workspace], requested: String?) -> String {
+    if requested == noWorkspaceID || items.contains(where: { $0.workspace_id == requested && $0.no_workspace }) { return noWorkspaceID }
+    let projects = listedWorkspaces(items).filter { $0.open && !$0.no_workspace }
+    if let requested, projects.contains(where: { $0.workspace_id == requested }) { return requested }
+    return mostRecentOpenWorkspace(projects)?.workspace_id ?? noWorkspaceID
+}
+
 /// Target for new chats/terminals when no workspace is chosen.
 func mostRecentOpenWorkspace(_ items: [Workspace]) -> Workspace? {
     switcherWorkspaces(items).first(where: \.open)

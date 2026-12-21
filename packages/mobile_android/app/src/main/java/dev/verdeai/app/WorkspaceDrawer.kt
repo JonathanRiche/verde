@@ -55,6 +55,22 @@ internal fun switcherWorkspaces(items: List<Workspace>): List<Workspace> = userW
 /** R3: every workspace the user sees; `verde-companions` is the companions' home, shown only as Companions. */
 internal fun userWorkspaces(items: List<Workspace>): List<Workspace> = items.filter { it.workspace_id != COMPANIONS_WORKSPACE_ID }
 
+/** New chat's "No workspace": the core starts the chat in the host's general workspace, creating it on first use. */
+internal const val NO_WORKSPACE = "@no-workspace"
+internal const val NO_WORKSPACE_LABEL = "No workspace"
+
+/** New chat workspace choices: "No workspace" first, then the open project workspaces. */
+internal fun newChatWorkspaceChoices(items: List<Workspace>): List<ChatChoice> =
+    listOf(ChatChoice(NO_WORKSPACE, NO_WORKSPACE_LABEL)) +
+        userWorkspaces(items).filter { it.open && !it.no_workspace }.map { ChatChoice(it.workspace_id, it.label) }
+
+/** New chat's starting choice: [requested] when offered (the host's "No workspace" picks that row), else the most recent project, else "No workspace". */
+internal fun newChatInitialWorkspace(items: List<Workspace>, requested: String?): String {
+    if (requested == NO_WORKSPACE || items.any { it.workspace_id == requested && it.no_workspace }) return NO_WORKSPACE
+    val projects = userWorkspaces(items).filter { it.open && !it.no_workspace }
+    return projects.find { it.workspace_id == requested }?.workspace_id ?: mostRecentOpenWorkspace(projects)?.workspace_id ?: NO_WORKSPACE
+}
+
 /** Target for new chats/terminals under All Workspaces. */
 internal fun mostRecentOpenWorkspace(items: List<Workspace>): Workspace? =
     userWorkspaces(items).filter { it.open }.minByOrNull { it.recency_rank }

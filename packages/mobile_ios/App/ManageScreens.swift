@@ -136,14 +136,16 @@ struct NewChatScreen: View {
     /// The new chat replaces this form, so Back returns to where New chat was opened from.
     @Environment(\.replaceRoute) private var replaceRoute
     var body: some View {
-        let workspaces = listedWorkspaces(browse.state.workspaces?.items ?? []).filter(\.open)
+        let items = browse.state.workspaces?.items ?? []
+        let workspaces = listedWorkspaces(items).filter(\.open)
+        // "No workspace" comes first and is always offered: the core creates the host's general workspace on first use.
+        let choices = newChatWorkspaceChoices(items)
         let chat = manage.view?.new_chat
         let selection = chat?.selection ?? ChatSelection()
         Form {
             ManageNotice(model: manage)
-            if workspaces.isEmpty { Text("Add a workspace first.") }
             Picker("Workspace", selection: $workspace) {
-                ForEach(workspaces, id: \.workspace_id) { Text($0.label).tag($0.workspace_id) }
+                ForEach(choices, id: \.id) { Text($0.label).tag($0.id) }
             }.disabled(manage.busy)
             if let path = workspaces.first(where: { $0.workspace_id == workspace })?.path {
                 LabeledContent("Working directory", value: path) .font(VerdeTheme.ui(12))
@@ -180,7 +182,7 @@ struct NewChatScreen: View {
         // I12-3: every content screen keeps the same centred 720-point column.
         .modifier(ReadableListWidth())
         .navigationTitle("New chat").navigationBarTitleDisplayMode(.inline)
-        .onAppear { workspace = initialWorkspace ?? mostRecentOpenWorkspace(workspaces)?.workspace_id ?? "" }
+        .onAppear { workspace = newChatInitialWorkspace(items, requested: initialWorkspace) }
         .task(id: workspace) { if !workspace.isEmpty { await manage.select(workspace) } }
     }
     /// The whole row opens the menu (not only its value), and the menu marks the current choice.

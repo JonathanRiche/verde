@@ -2761,6 +2761,7 @@ data class Workspace(
     val `recency_rank`: Long = 0,
     val `repositories`: List<Repository> = emptyList(),
     val `group_key`: String? = null,
+    val `no_workspace`: Boolean = false,
 )
 
 @Serializable

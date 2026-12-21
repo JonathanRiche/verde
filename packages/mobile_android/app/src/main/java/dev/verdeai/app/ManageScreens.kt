@@ -295,11 +295,12 @@ internal fun NewChatScreen(
 ) {
     val state by browse.state.collectAsState()
     val manageState by manage.state.collectAsState()
-    val open = userWorkspaces(state.workspaces?.items.orEmpty()).filter { it.open }
+    val items = state.workspaces?.items.orEmpty()
+    // "No workspace" comes first and is always offered: the core creates the host's general workspace on first use.
+    val choices = newChatWorkspaceChoices(items)
     var workspaceId by rememberSaveable { mutableStateOf(initialWorkspace) }
-    LaunchedEffect(open.map { it.workspace_id }) {
-        if (workspaceId == null || open.none { it.workspace_id == workspaceId }) workspaceId = initialWorkspace?.takeIf { id -> open.any { it.workspace_id == id } }
-            ?: mostRecentOpenWorkspace(open)?.workspace_id
+    LaunchedEffect(choices.map { it.id }) {
+        if (choices.none { it.id == workspaceId }) workspaceId = newChatInitialWorkspace(items, workspaceId ?: initialWorkspace)
     }
     val chat = manageState.view?.new_chat?.takeIf { it.workspace_id != null && it.workspace_id == workspaceId }
     // One select per workspace (and host) so the core loads that workspace's provider and models.
@@ -317,20 +318,16 @@ internal fun NewChatScreen(
     }
     ManageFrame("New chat", onBack) {
         if (!ready(state)) return@ManageFrame
-        if (open.isEmpty()) {
-            item(key = "no-workspaces") {
-                QuietEmptyState(R.drawable.ic_folder, "Chats run in a workspace. Add one to start.", "Add workspace",
-                    modifier = Modifier.testTag("no-workspaces"), onAction = onAddWorkspace)
-            }
-            return@ManageFrame
-        }
         val ws = workspaceId ?: return@ManageFrame
         val selection = chat?.selection ?: ChatSelection()
         val catalogs = chat?.catalogs ?: ChatCatalogs()
         val busy = result == JobOutcome.Pending
         item(key = "workspace") {
-            Picker("Workspace", open.find { it.workspace_id == ws }?.label ?: "Workspace",
-                open.map { ChatChoice(it.workspace_id, it.label) }, !busy, selectedId = ws) { workspaceId = it }
+            Picker("Workspace", choices.find { it.id == ws }?.label ?: "Workspace", choices, !busy, selectedId = ws) { workspaceId = it }
+        }
+        // With only "No workspace" on offer, keep the way to add a project folder.
+        if (choices.size == 1) item(key = "add-workspace") {
+            TextButton(onClick = onAddWorkspace, modifier = Modifier.padding(horizontal = 8.dp).testTag("new-chat-add-workspace")) { Text("Add workspace") }
         }
         item(key = "provider") {
             val providers = chat?.providers.orEmpty()

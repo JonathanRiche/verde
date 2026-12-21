@@ -76,7 +76,33 @@ pub const Workspace = struct {
     /// Normalized `origin` of the `primary` repository (`repo_identity`), used to
     /// group checkouts across machines; null without a mappable origin.
     group_key: ?[]const u8 = null,
+    /// The host's "No workspace" workspace: general chats not tied to a project
+    /// folder. Clients list it first and label it as such.
+    no_workspace: bool = false,
 };
+
+/// `workspace_id` a platform sends to start a chat with "No workspace".
+pub const NO_WORKSPACE = "@no-workspace";
+pub const NO_WORKSPACE_LABEL = "No workspace";
+/// Generations of the fixed `workspace.create` request key. A managed workspace's
+/// id is the hash of its request key, so every client derives the same id. The
+/// daemon keeps receipts forever, so once a removed "No workspace" leaves its key
+/// conflicting, the next generation's key creates a fresh one.
+pub const NO_WORKSPACE_GENERATIONS = 8;
+pub fn noWorkspaceKey(buffer: []u8, generation: u8) []const u8 {
+    if (generation == 0) return std.fmt.bufPrint(buffer, "verde:no-workspace", .{}) catch unreachable;
+    return std.fmt.bufPrint(buffer, "verde:no-workspace:{d}", .{generation}) catch unreachable;
+}
+/// Whether `workspace_id` is a host's "No workspace" managed workspace.
+pub fn isNoWorkspace(workspace_id: []const u8) bool {
+    var key: [32]u8 = undefined;
+    var id: [16]u8 = undefined;
+    for (0..NO_WORKSPACE_GENERATIONS) |generation| {
+        const hashed = std.fmt.bufPrint(&id, "{x}", .{std.hash.Wyhash.hash(0, noWorkspaceKey(&key, @intCast(generation)))}) catch unreachable;
+        if (eq(hashed, workspace_id)) return true;
+    }
+    return false;
+}
 /// Wire shape of `workspace.list` / `core.snapshot` repository rows.
 pub const Repository = store.Repository;
 pub const RepositoryBinding = store.RepositoryBinding;
@@ -461,7 +487,7 @@ pub fn projectFocused(a: A, snapshot: V, catalog: []const V, has_catalog: bool, 
         const icon = identityOverride(ws, "icon_index", 16);
         const color = identityOverride(ws, "color_index", 8);
         const repos = try repositories(a, ws);
-        try workspaces.append(a, .{ .workspace_id = wid, .label = fallback(s(ws, "label"), wid), .path = s(ws, "path"), .open = !yes(get(ws, "archived")), .panes = panes, .threads = try summaries.toOwnedSlice(a), .icon_index = icon orelse 0, .color_index = color orelse 0, .icon_custom = icon != null, .color_custom = color != null, .repositories = repos, .group_key = try groupKey(a, repos) });
+        try workspaces.append(a, .{ .workspace_id = wid, .label = fallback(s(ws, "label"), wid), .path = s(ws, "path"), .open = !yes(get(ws, "archived")), .panes = panes, .threads = try summaries.toOwnedSlice(a), .icon_index = icon orelse 0, .color_index = color orelse 0, .icon_custom = icon != null, .color_custom = color != null, .repositories = repos, .group_key = try groupKey(a, repos), .no_workspace = isNoWorkspace(wid) });
     }
     try rankWorkspaces(a, workspaces.items, focus);
     std.mem.sort(Pane, home.items, {}, attentionOrder);
