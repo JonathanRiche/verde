@@ -979,7 +979,7 @@ function buildClaudeOptions(request) {
     cwd: request.cwd ?? undefined,
     additionalDirectories: request.workspace_roots ?? [],
     resume: request.thread_id ?? undefined,
-    model: request.model ?? undefined,
+    model: claudeModelRef(request.model),
     effort: request.reasoning_effort ?? undefined,
     pathToClaudeCodeExecutable: pathToClaudeCodeExecutable(request),
     hooks: buildVerdeClaudeHooks(),
@@ -1480,6 +1480,16 @@ async function handleClaudeAuth(sdk, request) {
   }
 }
 
+// Verde's Claude default is the `opus` alias. Claude Code's `default` runs the
+// account's default model, which can lag the newest Opus (2.1.354 labels it
+// Opus 5.6 but runs claude-opus-5-5). Verde stored `default` as its own
+// default before, so it and an unset model resolve to `opus` at send time.
+const CLAUDE_DEFAULT_MODEL = "opus";
+
+function claudeModelRef(model) {
+  return !model || model === "default" ? CLAUDE_DEFAULT_MODEL : model;
+}
+
 const CLAUDE_PINNED_MODELS = [
   { id: "claude-opus-5-5", name: "Opus 5.5" },
   { id: "claude-fable-5-2", name: "Fable 5.2" },
@@ -1494,12 +1504,20 @@ async function handleClaudeListModels(sdk, request) {
   } finally {
     close();
   }
+  // Claude Code's `default` row is dropped: Verde runs `default` as `opus`, so
+  // it would duplicate that row under a label naming a model it may not run.
   const options = (models ?? []).map((model) => ({
     id: model.value ?? model.id ?? model.name ?? String(model),
     name: claudeModelDisplayName(model),
     reasoning_supported: model.supportsEffort ?? false,
     supported_effort_levels: Array.isArray(model.supportedEffortLevels) ? model.supportedEffortLevels : null,
-  }));
+  })).filter((model) => model.id !== "default");
+  if (options.length > 0) {
+    // Verde's default leads, named for the version its own row reports.
+    const index = options.findIndex((model) => model.id === CLAUDE_DEFAULT_MODEL);
+    const opus = index >= 0 ? options.splice(index, 1)[0] : { id: CLAUDE_DEFAULT_MODEL, name: "Opus", reasoning_supported: true, supported_effort_levels: ["low", "medium", "high", "xhigh", "max"] };
+    options.unshift({ ...opus, name: `Default (${opus.name.replace(/^Default \((.*)\)$/, "$1")})` });
+  }
   // Older CLIs may list only the rolling aliases. Keep these pinned versions
   // selectable after live discovery replaces the clients' fallback catalogs.
   if (options.length > 0) {

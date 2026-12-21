@@ -2305,7 +2305,7 @@ pub fn antigravityModelOptionForRef(self: anytype, model_ref: ?[:0]const u8) ?Mo
 }
 
 pub fn claudeModelOptionForRef(self: anytype, model_ref: ?[:0]const u8) ?ModelOption {
-    const ref: []const u8 = model_ref orelse DEFAULT_CLAUDE_MODEL;
+    const ref: []const u8 = provider_models.canonicalClaudeModelRef(model_ref orelse DEFAULT_CLAUDE_MODEL);
     const options = self.claudeModelOptionsSnapshot();
     if (findModelOptionByValue(options, ref)) |opt| return opt;
     const base = claudeModelBaseRef(ref);
@@ -2317,7 +2317,8 @@ pub fn claudeModelOptionForRef(self: anytype, model_ref: ?[:0]const u8) ?ModelOp
 /// list can omit the built-in `fable[1m]` option), from the built-in catalog,
 /// then Claude's base ref, so labels never fall back to the raw id when a
 /// name is known. `live` is the provider's current option list.
-pub fn knownModelLabel(provider: Provider, live: []const ModelOption, ref: []const u8) ?[]const u8 {
+pub fn knownModelLabel(provider: Provider, live: []const ModelOption, model_ref: []const u8) ?[]const u8 {
+    const ref = if (provider == .claude) provider_models.canonicalClaudeModelRef(model_ref) else model_ref;
     const builtin_options: []const ModelOption = switch (provider) {
         .codex => provider_models.CODEX_MODEL_OPTIONS[0..],
         .claude => CLAUDE_MODEL_OPTIONS[0..],

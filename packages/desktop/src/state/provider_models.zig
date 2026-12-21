@@ -15,14 +15,23 @@ pub const Harness = db_types.Harness;
 // left unset so each CLI applies its model's default effort.
 pub const DEFAULT_CODEX_MODEL: [:0]const u8 = "gpt-6.3-astra";
 pub const DEFAULT_OPENCODE_MODEL: [:0]const u8 = "opencode/gpt-5.4";
-/// Matches Claude Code: `default` defers to the account-type default model.
-pub const DEFAULT_CLAUDE_MODEL: [:0]const u8 = "default";
+/// The `opus` alias, not Claude Code's `default`: that defers to the account's
+/// default model, which can lag the newest Opus (Claude Code 2.1.354 lists it
+/// as Opus 5.6 but runs claude-opus-5-5).
+pub const DEFAULT_CLAUDE_MODEL: [:0]const u8 = "opus";
 pub const DEFAULT_CURSOR_MODEL: [:0]const u8 = "auto";
 pub const DEFAULT_PI_MODEL: [:0]const u8 = "default";
 pub const DEFAULT_FX_MODEL: [:0]const u8 = "default";
 pub const DEFAULT_GROK_MODEL: [:0]const u8 = "default";
 pub const DEFAULT_ANTIGRAVITY_MODEL: [:0]const u8 = "default";
 pub const DEFAULT_MUSE_MODEL: [:0]const u8 = "muse-wonder-1.0";
+
+/// Claude refs as Verde runs them. Verde stored Claude Code's `default` alias as
+/// its own default before switching to `opus`, so stored `default` means
+/// Verde's default; the bridge resolves it the same way at send time.
+pub fn canonicalClaudeModelRef(ref: []const u8) []const u8 {
+    return if (std.mem.eql(u8, ref, "default")) DEFAULT_CLAUDE_MODEL else ref;
+}
 
 pub const ModelOption = struct {
     label: [:0]const u8,
@@ -205,8 +214,9 @@ pub const CLAUDE_STANDARD_EFFORT_VALUES = [_][:0]const u8{ "low", "medium", "hig
 pub const CLAUDE_FULL_EFFORT_VALUES = [_][:0]const u8{ "low", "medium", "high", "xhigh", "max" };
 
 /// Static fallback shown until the async bridge `list_models` response replaces it.
-/// Keep this mirroring the Agent SDK's `supportedModels()` output (labels + ids)
-/// so the picker doesn't flash stale model names while the bridge loads.
+/// Keep this mirroring the bridge's list (the SDK's `supportedModels()` with
+/// Claude Code's `default` row dropped and `opus` marked as Verde's default) so
+/// the picker doesn't flash stale model names while the bridge loads.
 pub const CLAUDE_MODEL_OPTIONS = [_]ModelOption{
     .{ .label = "Default (Opus 5.6)", .value = DEFAULT_CLAUDE_MODEL, .reasoning_supported = true, .claude_effort_values = CLAUDE_FULL_EFFORT_VALUES[0..] },
     .{ .label = "Opus 5.6 (1M context)", .value = "opus[1m]", .reasoning_supported = true, .claude_effort_values = CLAUDE_FULL_EFFORT_VALUES[0..] },
@@ -640,4 +650,23 @@ test "GPT-6.3 Astra Codex default and effort ranges" {
     try std.testing.expect(!fxEffortSupported(null, .persistent));
     try std.testing.expect(!grokEffortSupported(null, .ultra));
     try std.testing.expect(!grokEffortSupported(null, .persistent));
+}
+
+test "Claude default is the opus row and stored default resolves to it" {
+    try std.testing.expectEqualStrings("opus", DEFAULT_CLAUDE_MODEL);
+    try std.testing.expectEqualStrings("opus", canonicalClaudeModelRef("default"));
+    for ([_][]const u8{ "opus", "opus[1m]", "sonnet", "claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-5-6" }) |ref| {
+        try std.testing.expectEqualStrings(ref, canonicalClaudeModelRef(ref));
+    }
+    try std.testing.expectEqualStrings(DEFAULT_CLAUDE_MODEL, CLAUDE_MODEL_OPTIONS[0].value.?);
+    try std.testing.expectEqualStrings("Default (Opus 5.6)", CLAUDE_MODEL_OPTIONS[0].label);
+    var opus_rows: usize = 0;
+    for (CLAUDE_MODEL_OPTIONS) |option| {
+        const value = option.value.?;
+        // Claude Code's `default` may run an older Opus, so it is not offered.
+        try std.testing.expect(!std.mem.eql(u8, value, "default"));
+        if (std.mem.eql(u8, value, "opus")) opus_rows += 1;
+        if (std.mem.startsWith(u8, option.label, "Default")) try std.testing.expectEqualStrings("opus", value);
+    }
+    try std.testing.expectEqual(@as(usize, 1), opus_rows);
 }

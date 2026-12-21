@@ -11699,8 +11699,7 @@ test "open_chat revalidates against the row list_models returns" {
     const allocator = std.testing.allocator;
     var listed = try std.json.parseFromSlice(std.json.Value, allocator,
         \\{"id":1,"ok":true,"result":{"provider":"claude","models":[
-        \\{"model_id":"default","model_name":"Default (Opus 5.6)"},
-        \\{"model_id":"opus","model_name":"Opus 5.6","claude_effort_values":["low","medium","high","xhigh","max"]},
+        \\{"model_id":"opus","model_name":"Default (Opus 5.6)","claude_effort_values":["low","medium","high","xhigh","max"]},
         \\{"model_id":"claude-opus-5-5","model_name":"Opus 5.5"},
         \\{"model_id":"fable","model_name":"Fable 5.2"},
         \\{"model_id":"sonnet","model_name":"Sonnet 5.6"},

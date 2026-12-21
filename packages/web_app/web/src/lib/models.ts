@@ -201,7 +201,8 @@ const CODEX_MODELS: ModelOption[] = [
 ]
 
 const CLAUDE_MODELS: ModelOption[] = [
-  { label: 'Default (Opus 5.6)', value: 'default', efforts: CLAUDE_FULL_EFFORTS },
+  // Verde's default is the `opus` alias; Claude Code's own `default` can run an older Opus.
+  { label: 'Default (Opus 5.6)', value: 'opus', efforts: CLAUDE_FULL_EFFORTS },
   { label: 'Opus 5.6 (1M context)', value: 'opus[1m]', efforts: CLAUDE_FULL_EFFORTS },
   { label: 'Fable 5.2', value: 'claude-fable-5-2', efforts: CLAUDE_FULL_EFFORTS },
   { label: 'Fable 5.1', value: 'fable[1m]', efforts: CLAUDE_FULL_EFFORTS },

@@ -89,9 +89,11 @@ test('Codex defaults to GPT-6.3 Astra and maps live codex_effort_values', () => 
   ])
 })
 
-test('Claude defaults to the 5.6 aliases and keeps the pinned 5.5 versions selectable', () => {
+test('Claude defaults to opus (Opus 5.6) and keeps the pinned 5.5 versions selectable', () => {
   const claude = modelOptionsFor('claude')
-  expect(claude[0]).toMatchObject({ value: 'default', label: 'Default (Opus 5.6)' })
+  expect(claude[0]).toMatchObject({ value: 'opus', label: 'Default (Opus 5.6)' })
+  expect(claude.filter(row => row.value === 'opus')).toHaveLength(1)
+  expect(claude.some(row => row.value === 'default')).toBe(false)
   expect(claude.find(row => row.value === 'opus[1m]').label).toBe('Opus 5.6 (1M context)')
   expect(claude.find(row => row.value === 'sonnet').label).toBe('Sonnet 5.6')
   expect(claude.find(row => row.value === 'claude-opus-5-5').label).toBe('Opus 5.5')

@@ -18827,7 +18827,8 @@ pub const AppState = struct {
     }
 
     fn composerModelIndex(self: *const AppState, provider: Provider, model_ref: ?[:0]const u8) ?usize {
-        const active: []const u8 = model_ref orelse composerUnsetModelRef(self, provider);
+        const ref: []const u8 = model_ref orelse composerUnsetModelRef(self, provider);
+        const active = if (provider == .claude) provider_models.canonicalClaudeModelRef(ref) else ref;
         const options = composerModelOptions(self, provider);
         for (options, 0..) |option, index| {
             if (option.value) |value| {

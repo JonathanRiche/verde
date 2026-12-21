@@ -412,9 +412,13 @@ for (const explicit of [false, true]) {
     } }, {});
     const listed = events.at(-1).models;
     assert.equal(closed, true);
-    assert.equal(listed[0].id, 'default');
+    // Verde's default is `opus`, listed once and first; Claude Code's
+    // `default` row (which may run an older Opus) is not offered.
+    assert.equal(listed[0].id, 'opus');
     assert.equal(listed[0].name, 'Default (Opus 5.6)');
-    assert.equal(listed.find(model => model.id === 'opus').name, 'Opus 5.6');
+    assert.equal(listed.filter(model => model.id === 'opus').length, 1);
+    assert.equal(listed.some(model => model.id === 'default'), false);
+    assert.equal(listed.some(model => /Default/.test(model.name) && model.id !== 'opus'), false);
     assert.equal(listed.find(model => model.id === 'sonnet').name, 'Sonnet 5.6');
     for (const [id, name] of [['claude-opus-5-5', 'Opus 5.5'], ['claude-sonnet-5-5', 'Sonnet 5.5'], ['claude-fable-5-2', 'Fable 5.2']]) {
       assert.equal(listed.filter(model => model.id === id).length, 1, id);
@@ -427,6 +431,31 @@ for (const explicit of [false, true]) {
     assert.equal(context.buildClaudeOptions({ model: 'claude-opus-5-5', reasoning_effort: 'high' }).model, 'claude-opus-5-5');
   });
 }
+
+test('Claude turns without a model, or with Claude Code\'s default alias, run opus', () => {
+  const { context } = bridge();
+  assert.equal(context.buildClaudeOptions({}).model, 'opus');
+  assert.equal(context.buildClaudeOptions({ model: null }).model, 'opus');
+  assert.equal(context.buildClaudeOptions({ model: '' }).model, 'opus');
+  assert.equal(context.buildClaudeOptions({ model: 'default' }).model, 'opus');
+  // Explicit choices, pinned versions included, pass through untouched.
+  for (const model of ['opus', 'opus[1m]', 'sonnet', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-opus-5-6']) {
+    assert.equal(context.buildClaudeOptions({ model }).model, model);
+  }
+});
+
+test('Claude discovery without an opus row still leads with Verde\'s default', async () => {
+  const { context, events } = bridge();
+  await context.handleClaudeListModels({ query() {
+    return { supportedModels: async () => [
+      { value: 'default', displayName: 'Default (recommended)', description: 'Opus 5.6 · For complex work', supportsEffort: true },
+      { value: 'sonnet', displayName: 'Sonnet 5.6', supportsEffort: true },
+    ], close() {} };
+  } }, {});
+  const listed = events.at(-1).models;
+  assert.deepEqual(listed.map(model => [model.id, model.name]).slice(0, 2), [['opus', 'Default (Opus)'], ['sonnet', 'Sonnet 5.6']]);
+  assert.equal(listed.some(model => model.id === 'default'), false);
+});
 
 for (const models of [[], null]) {
   test(`empty Claude discovery preserves client fallback (${JSON.stringify(models)})`, async () => {

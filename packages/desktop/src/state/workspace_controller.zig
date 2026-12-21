@@ -2545,11 +2545,16 @@ pub fn resolveChatCreationSettings(self: anytype, request: OpenChatRequest, mode
 }
 
 pub fn modelOptionForProvider(self: anytype, provider: Provider, model_ref: []const u8) ?ModelOption {
+    const ref = canonicalModelRef(provider, model_ref);
     for (composerModelOptions(self, provider)) |option| {
         const value = option.value orelse continue;
-        if (std.mem.eql(u8, value, model_ref)) return option;
+        if (std.mem.eql(u8, value, ref)) return option;
     }
     return null;
+}
+
+fn canonicalModelRef(provider: Provider, model_ref: []const u8) []const u8 {
+    return if (provider == .claude) provider_models.canonicalClaudeModelRef(model_ref) else model_ref;
 }
 
 /// The picker row for `model_ref`, else the daemon-listed row the request carries.
@@ -2573,11 +2578,7 @@ pub fn codexSupportsReasoningEffort(model_ref: []const u8, effort: ReasoningEffo
 }
 
 pub fn providerSupportsModel(self: anytype, provider: Provider, model_ref: []const u8) bool {
-    for (composerModelOptions(self, provider)) |option| {
-        const available_model = option.value orelse continue;
-        if (std.mem.eql(u8, available_model, model_ref)) return true;
-    }
-    return false;
+    return self.modelOptionForProvider(provider, model_ref) != null;
 }
 
 pub fn splitWorkspacePaneWithChatPlacement(self: anytype, project_index: usize, pane_id: WorkspacePaneId, axis: WorkspaceSplitAxis, new_after: bool) bool {
@@ -3396,7 +3397,8 @@ test "nested agent entries fill the nested card instead of the child pane timeli
 
 test "open_chat accepts a daemon-listed model the static picker catalog lacks" {
     // The picker catalog loads lazily; before it does, Claude falls back to the
-    // static rows, which name `default` and `opus[1m]` but not bare `opus`.
+    // static rows, which name `claude-fable-5-2` and `fable[1m]` but not the
+    // live `fable` alias.
     const StaleCatalog = struct {
         pub fn modelOptionForProvider(_: @This(), provider: Provider, model_ref: []const u8) ?ModelOption {
             if (provider != .claude) return null;
@@ -3408,20 +3410,23 @@ test "open_chat accepts a daemon-listed model the static picker catalog lacks" {
     };
     const catalog: StaleCatalog = .{};
     const efforts = [_][:0]const u8{ "low", "medium", "high", "xhigh", "max" };
-    const opus: ModelOption = .{ .label = "Opus 5.6", .value = "opus", .claude_effort_values = &efforts };
-    var request: OpenChatRequest = .{ .provider = .claude, .model_ref = "opus", .reasoning_effort = .high };
+    const fable: ModelOption = .{ .label = "Fable 5.2", .value = "fable", .claude_effort_values = &efforts };
+    var request: OpenChatRequest = .{ .provider = .claude, .model_ref = "fable", .reasoning_effort = .high };
 
-    try std.testing.expect(catalog.modelOptionForProvider(.claude, "opus") == null);
-    try std.testing.expect(listedModelFor(request, "opus") == null);
-    try std.testing.expectError(error.UnsupportedReasoningEffort, resolveChatCreationSettings(catalog, request, "opus"));
+    try std.testing.expect(catalog.modelOptionForProvider(.claude, "fable") == null);
+    try std.testing.expect(listedModelFor(request, "fable") == null);
+    try std.testing.expectError(error.UnsupportedReasoningEffort, resolveChatCreationSettings(catalog, request, "fable"));
 
-    request.listed_model = opus;
-    try std.testing.expectEqualStrings("Opus 5.6", listedModelFor(request, "opus").?.label);
-    const settings = try resolveChatCreationSettings(catalog, request, "opus");
+    request.listed_model = fable;
+    try std.testing.expectEqualStrings("Fable 5.2", listedModelFor(request, "fable").?.label);
+    const settings = try resolveChatCreationSettings(catalog, request, "fable");
     try std.testing.expectEqual(ReasoningEffort.high, settings.reasoning_effort.?);
     // A listed row vouches only for its own model.
     try std.testing.expect(listedModelFor(request, "claude-opus-5-6") == null);
-    // Static rows keep working without a listed row, including the pinned 5.5 versions.
+    // Static rows keep working without a listed row: Verde's `opus` default and
+    // the pinned 5.5 versions.
     request = .{ .provider = .claude, .model_ref = "claude-opus-5-5", .reasoning_effort = .max };
     _ = try resolveChatCreationSettings(catalog, request, "claude-opus-5-5");
+    request = .{ .provider = .claude, .model_ref = "opus", .reasoning_effort = .xhigh };
+    _ = try resolveChatCreationSettings(catalog, request, "opus");
 }

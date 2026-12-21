@@ -793,12 +793,15 @@ test "composer catalogs name the model behind a provider's default choice" {
     defer arena.deinit();
     const a = arena.allocator();
     const cat = @import("chat_catalogs.zig");
-    // Built-in Claude list before discovery answers.
+    // Built-in Claude list before discovery answers: Verde's default is the `opus` row,
+    // named in its own label, so there is no separate `default` choice to name.
     var out = try cat.catalogs(a, .{ .provider = "claude" }, .null, .null);
-    try eql("default", out.models[0].id);
-    try eql("Opus 5.6", out.default_model_label.?);
+    try eql("opus", out.models[0].id);
+    try eql("Default (Opus 5.6)", out.models[0].label);
+    for (out.models) |model| try expect(!h.eq(model.id, "default"));
+    try expect(out.default_model_label == null);
     try expect(out.default_effort_label == null);
-    // The host's list names the default; a selected concrete model keeps the label for the menu.
+    // An older host's list names the default; a selected concrete model keeps the label for the menu.
     const listed = try h.parse(a,
         \\{"models":[{"model_id":"default","model_name":"Default (Opus 6)"},{"model_id":"sonnet","model_name":"Sonnet 5.5"}]}
     );
@@ -1121,10 +1124,10 @@ test "Fable 5.2 fallback selection preserves Opus default and full effort range"
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const out = try @import("chat_catalogs.zig").catalogs(arena.allocator(), .{ .provider = "claude", .model = "claude-fable-5-2" }, .null, .null);
-    try eql("default", out.models[0].id);
-    try eql("Opus 5.6", out.default_model_label.?);
+    try eql("opus", out.models[0].id);
+    try expect(out.default_model_label == null);
     // The 5.6 aliases lead; the pinned 5.5 versions stay selectable.
-    const labels = [_][2][]const u8{ .{ "claude-fable-5-2", "Fable 5.2" }, .{ "sonnet", "Sonnet 5.6" }, .{ "opus[1m]", "Opus 5.6 (1M context)" }, .{ "claude-opus-5-5", "Opus 5.5" }, .{ "claude-sonnet-5-5", "Sonnet 5.5" } };
+    const labels = [_][2][]const u8{ .{ "opus", "Default (Opus 5.6)" }, .{ "claude-fable-5-2", "Fable 5.2" }, .{ "sonnet", "Sonnet 5.6" }, .{ "opus[1m]", "Opus 5.6 (1M context)" }, .{ "claude-opus-5-5", "Opus 5.5" }, .{ "claude-sonnet-5-5", "Sonnet 5.5" } };
     for (labels) |pair| {
         var found = false;
         for (out.models) |model| if (h.eq(model.id, pair[0])) {
@@ -3681,4 +3684,21 @@ test "chat mid-task ask does not clear edited or rejected drafts and never falls
     try expect(f.host.state.chat.threads[0].saved.followup == null);
     try expect(countRpc(&f, "chat.turn.start") == 0);
     try expect(countRpc(&f, "chat.turn.cancel") == 0);
+}
+
+test "Claude host catalog leads with Verde's opus default and offers no Claude Code default row" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const listed = try h.parse(a,
+        \\{"models":[{"model_id":"opus","model_name":"Default (Opus 5.6)","claude_effort_values":["low","medium","high","xhigh","max"]},
+        \\{"model_id":"claude-opus-5-5","model_name":"Opus 5.5"},{"model_id":"sonnet","model_name":"Sonnet 5.6"}]}
+    );
+    // With no model chosen yet, the selection is the first row: `opus`, with its full effort range.
+    const out = try @import("chat_catalogs.zig").catalogs(a, .{ .provider = "claude" }, listed, .null);
+    try eql("opus", out.models[0].id);
+    try eql("Default (Opus 5.6)", out.models[0].label);
+    try expect(out.default_model_label == null);
+    try expect(out.efforts.len == 5);
+    try eql("max", out.efforts[4].id);
 }
