@@ -1,7 +1,7 @@
 import AVFoundation
 import UniformTypeIdentifiers
 
-/// AVFoundation's seek requests run through the same ephemeral, pinned TLS transport as the core.
+/// Ranged audio and video. AVFoundation's seek requests run through the same ephemeral, pinned TLS transport as the core.
 /// Credentials never appear in the player URL; each read is bounded to 256 KiB.
 final class RangeAudio: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
     private let request: EffectHttpRequest
@@ -12,6 +12,8 @@ final class RangeAudio: NSObject, AVAssetResourceLoaderDelegate, @unchecked Send
     private lazy var pool = HTTPConnectionPool(queue: queue)
     private var jobs: [ObjectIdentifier: Job] = [:]
     private var closed = false
+    /// Remaining bytes a preview may read; nil while playing.
+    private var budget: Int64?
     private(set) lazy var asset: AVURLAsset = {
         let asset = AVURLAsset(url: URL(string: "verde-audio://recording")!)
         asset.resourceLoader.setDelegate(self, queue: queue)
@@ -22,11 +24,16 @@ final class RangeAudio: NSObject, AVAssetResourceLoaderDelegate, @unchecked Send
         var operation: SessionOperation?
         init(_ loading: AVAssetResourceLoadingRequest) { self.loading = loading }
     }
+    static func isVideo(_ url: String) -> Bool {
+        let path = URLComponents(string: url)?.queryItems?.first { $0.name == "path" }?.value ?? ""
+        return ViewerKind.of(path) == .video
+    }
     init(request: EffectHttpRequest, length: Int64, mime: String, validator: String?) {
         self.request = request; self.length = length; self.validator = validator
         let path = URLComponents(string: request.url)?.queryItems?.first { $0.name == "path" }?.value ?? ""
         let ext = (path as NSString).pathExtension.lowercased()
-        self.mime = mime == "application/octet-stream" ? (["mp3": "audio/mpeg", "m4a": "audio/mp4", "wav": "audio/wav", "ogg": "audio/ogg"][ext] ?? mime) : mime
+        self.mime = mime == "application/octet-stream" ? (["mp3": "audio/mpeg", "m4a": "audio/mp4", "wav": "audio/wav", "ogg": "audio/ogg",
+            "mp4": "video/mp4", "m4v": "video/x-m4v", "mov": "video/quicktime"][ext] ?? mime) : mime
     }
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader, shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest) -> Bool {
         guard !closed else { return false }
@@ -48,6 +55,14 @@ final class RangeAudio: NSObject, AVAssetResourceLoaderDelegate, @unchecked Send
         let end = data.requestsAllDataToEndOfResource ? length : min(length, data.requestedOffset + Int64(data.requestedLength))
         guard offset < end else { jobs.removeValue(forKey: key); job.loading.finishLoading(); return }
         let count = min(256 * 1024, end - offset)
+        if let budget {
+            guard count <= budget else {
+                jobs.removeValue(forKey: key)
+                job.loading.finishLoading(with: NSError(domain: "VerdeAudio", code: 2))
+                return
+            }
+            self.budget = budget - count
+        }
         var headers = request.headers.filter { $0.name.lowercased() != "range" }
         headers.append(Header(name: "Range", value: "bytes=\(offset)-\(offset + count - 1)"))
         if let validator { headers.append(Header(name: "If-Range", value: validator)) }
@@ -71,11 +86,17 @@ final class RangeAudio: NSObject, AVAssetResourceLoaderDelegate, @unchecked Send
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader, didCancel loadingRequest: AVAssetResourceLoadingRequest) {
         jobs.removeValue(forKey: ObjectIdentifier(loadingRequest))?.operation?.cancel()
     }
+    /// Caps all further reads (posters). Set before the asset is used.
+    func limitReads(_ bytes: Int64) { queue.sync { budget = bytes } }
     func close() {
         queue.async { [self] in
             closed = true
             let pending = Array(jobs.values); jobs.removeAll()
-            pending.forEach { $0.operation?.cancel() }
+            pending.forEach {
+                $0.operation?.cancel()
+                // Unanswered reads would leave AVFoundation waiting forever.
+                $0.loading.finishLoading(with: NSError(domain: "VerdeAudio", code: 3))
+            }
             pool.close()
         }
     }

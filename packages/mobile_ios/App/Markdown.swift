@@ -354,6 +354,8 @@ struct MarkdownText: View {
     let text: String
     let model: TranscriptModel
     var streaming: Bool = false
+    /// Shows cited images and videos under the settled text.
+    var previews = false
     @Environment(\.compactChat) private var compact
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var result: RenderResult<[MdBlock]>?
@@ -393,7 +395,15 @@ struct MarkdownText: View {
                 // while streaming); a cached render is used at once.
                 let current = model.cachedMarkdown(text) ?? result
                 if let blocks = current?.value {
-                    MarkdownBlocks(blocks: blocks, source: model).accessibilityIdentifier("markdown")
+                    let media = previews ? mediaCitations(blocks) : []
+                    if media.isEmpty {
+                        MarkdownBlocks(blocks: blocks, source: model).accessibilityIdentifier("markdown")
+                    } else {
+                        VStack(alignment: .leading, spacing: 0) {
+                            MarkdownBlocks(blocks: blocks, source: model).accessibilityIdentifier("markdown")
+                            MediaPreviewStrip(citations: media, text: text, model: model)
+                        }
+                    }
                 } else {
                     // Pending (first frame) or unrenderable: the source text, never re-parsed in Swift.
                     Text(text).font(VerdeTheme.ui(compact ? 14 : 15)).textSelection(.enabled).accessibilityIdentifier("plain-text")

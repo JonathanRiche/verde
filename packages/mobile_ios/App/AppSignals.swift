@@ -6,14 +6,19 @@ import Network
 struct NetworkState: Equatable {
     var available: Bool
     var id: String
+    /// Cellular, a personal hotspot or Low Data Mode: previews fetch less.
+    var metered = false
 
-    init(available: Bool, id: String) { self.available = available; self.id = id }
+    init(available: Bool, id: String, metered: Bool = false) { self.available = available; self.id = id; self.metered = metered }
+
+    /// Only the route matters to the cores; a metered change alone must not look like a new network.
+    static func == (a: NetworkState, b: NetworkState) -> Bool { a.available == b.available && a.id == b.id }
 
     init(_ path: NWPath) {
         let available = path.status == .satisfied
         // Interface names change when a VPN tunnel or Wi-Fi/cellular route changes.
         let names = path.availableInterfaces.map { "\($0.type)-\($0.name)" }.joined(separator: ",")
-        self.init(available: available, id: available ? names : "")
+        self.init(available: available, id: available ? names : "", metered: path.isExpensive || path.isConstrained)
     }
 }
 

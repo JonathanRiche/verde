@@ -4,6 +4,7 @@ import ImageIO
 import Observation
 import WebKit
 import AVFoundation
+import AVKit
 
 /// Failure code from the core's file operation (`LocalError.code`), mapped to text by callers.
 struct FileFetchFailure: Error { let code: String? }
@@ -73,17 +74,18 @@ extension CoreHost {
     }
 }
 
-enum ViewerKind { case text, markdown, image, svg, pdf, office, audio, html
+enum ViewerKind { case text, markdown, image, svg, pdf, office, audio, html, video
     /// Largest original file the Download/Share action fetches.
     static let downloadLimit: UInt32 = 32 * 1024 * 1024
     var limit: UInt32 {
-        switch self { case .text, .markdown, .html: return 2 * 1024 * 1024; case .svg: return 16 * 1024 * 1024; case .image, .pdf, .office, .audio: return 32 * 1024 * 1024 }
+        switch self { case .text, .markdown, .html: return 2 * 1024 * 1024; case .svg: return 16 * 1024 * 1024; case .image, .pdf, .office, .audio, .video: return 32 * 1024 * 1024 }
     }
     static func of(_ path: String) -> ViewerKind {
         switch (path as NSString).pathExtension.lowercased() {
         case "png", "jpg", "jpeg", "webp", "gif", "bmp": return .image
         case "svg": return .svg
         case "mp3", "m4a", "wav", "ogg": return .audio
+        case "mp4", "m4v", "mov": return .video
         case "html", "htm": return .html
         case "md", "markdown": return .markdown
         case "pdf": return .pdf
@@ -96,7 +98,8 @@ enum ViewerKind { case text, markdown, image, svg, pdf, office, audio, html
         switch of(path) {
         case .office: return .preview
         case .svg: return .download
-        case .audio: return .audio
+        // Both probe for ranges and are read piece by piece, never whole.
+        case .audio, .video: return .audio
         case .html: return .html
         default: return ["html", "htm", "js", "mjs", "cjs", "wasm"].contains((path as NSString).pathExtension.lowercased()) ? .download : .file
         }
@@ -241,6 +244,7 @@ final class FileViewerModel: HighlightSource {
     var pdf: PDFDocument?
     var previewAccess: PreviewAccess?
     var audio: FileBytes?
+    var video: FileBytes?
     var unsupported: String?
     /// Syntax ranges over `text` (UTF-16), when the host highlighted it.
     var syntax: [DiffRange]?
@@ -295,7 +299,7 @@ final class FileViewerModel: HighlightSource {
         }
         return any ? highlightRanges(text, spans) : nil
     }
-    func clear() { previewAccess?.close(); previewAccess = nil; audio = nil; unsupported = nil; syntax = nil; cachedLines = nil; bytes = nil; original = false; partial = nil; loadingFullForEdit = false; loadFullError = nil; editBase = nil; svg = nil; text = nil; blocks = nil; image = nil; pdf = nil; host = nil; highlights = RenderLRU(64); cachedSplit = nil }
+    func clear() { previewAccess?.close(); previewAccess = nil; audio = nil; video = nil; unsupported = nil; syntax = nil; cachedLines = nil; bytes = nil; original = false; partial = nil; loadingFullForEdit = false; loadFullError = nil; editBase = nil; svg = nil; text = nil; blocks = nil; image = nil; pdf = nil; host = nil; highlights = RenderLRU(64); cachedSplit = nil }
     /// `text` split into display lines once, for the line-selectable viewer.
     func split() -> FileSplit? {
         guard let text else { return nil }
@@ -314,7 +318,7 @@ final class FileViewerModel: HighlightSource {
             var read: Data?
             var cut: FilePartial?
             var base: String?
-            if let reader, kind != .audio && kind != .image {
+            if let reader, kind != .audio && kind != .video && kind != .image {
                 switch try await reader(host) {
                 case .bytes(let bytes, let sha256): read = bytes; base = sha256
                 case .partial(let bytes, let partial):
@@ -337,6 +341,7 @@ final class FileViewerModel: HighlightSource {
                 do {
                     let file = try await host.fetchFile(path: path, kind: ViewerKind.fetchKind(path), limit: kind.limit)
                     if kind == .audio { audio = file; return }
+                    if kind == .video { video = file; return }
                     if kind == .html { previewAccess = file.takePreviewAccess() }
                     data = file.data
                 }
@@ -362,7 +367,7 @@ final class FileViewerModel: HighlightSource {
                 guard let source = CGImageSourceCreateWithData(data as CFData, nil),
                       let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 4096] as CFDictionary) else { throw FileProblem.unreadable }
                 image = UIImage(cgImage: thumbnail)
-            case .audio: break
+            case .audio, .video: break
             case .text, .markdown, .html:
                 guard !data.contains(0), let decoded = String(data: data, encoding: .utf8) else { unsupported = "\(FilePartial.label(UInt64(data.count))) · \(fileTypeLabel(path))"; return }
                 text = decoded
@@ -505,6 +510,8 @@ struct ViewerRequest: Identifiable {
     var hostID: String? = nil
     var workspaceID: String? = nil
     var hostLabel: String? = nil
+    /// A video opened from its preview tile: that tap was the play tap.
+    var play = false
 }
 struct FileViewer: View {
     let browse: BrowseModel
@@ -519,6 +526,7 @@ struct FileViewer: View {
     var editTarget: FileEditTarget? = nil
     /// Shown as a compact subtitle when the file was routed to another paired device.
     var hostLabel: String? = nil
+    var autoplay = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.lineSelection) private var lineSelection
     @Environment(\.adaptive) private var adaptive
@@ -657,6 +665,7 @@ struct FileViewer: View {
                 }.textSelection(.enabled).padding()
             }
             else if let audio = model.audio { NativeAudio(file: audio) }
+            else if let video = model.video { NativeVideo(file: video, autoplay: autoplay) }
             else if htmlPreview, ViewerKind.of(citation.path) == .html, let text = model.text { HTMLPreview(source: text, location: PreviewLocation(document: path ?? citation.path, root: previewRoot ?? browse.state.workspaces?.items.first { $0.workspace_id == workspaceID }?.path), access: model.previewAccess) }
             else if let pdf = model.pdf { NativePDF(document: pdf) }
             else if let image = model.image { ZoomImage(image: image) }
@@ -1071,6 +1080,50 @@ private struct NativeAudio: View {
             if player.timeControlStatus == .paused { playing = false }
         }
         .onDisappear { player?.pause(); player = nil }
+    }
+}
+
+/// The system player over the same ranged reads: standard controls, and it plays at once only when
+/// opened from a preview tile.
+private struct NativeVideo: View {
+    let file: FileBytes
+    let autoplay: Bool
+    @State private var player: AVPlayer?
+    @State private var failed = false
+    private let clock = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
+    var body: some View {
+        Group {
+            if failed {
+                Text("Can't play this video. Download it to open it in another app.")
+                    .multilineTextAlignment(.center).textSelection(.enabled).padding(24)
+            } else if let player { SystemPlayer(player: player).accessibilityIdentifier("file-video") }
+            else { ProgressView("Loading file…") }
+        }
+        .onAppear {
+            guard player == nil else { return }
+            guard let asset = file.audio?.asset ?? file.url.map({ AVURLAsset(url: $0) }) else { failed = true; return }
+            let item = AVPlayerItem(asset: asset)
+            // Don't pull a whole long video ahead of what is watched.
+            item.preferredForwardBufferDuration = 30
+            let next = AVPlayer(playerItem: item)
+            player = next
+            if autoplay { next.play() }
+        }
+        .onReceive(clock) { _ in if player?.currentItem?.status == .failed { failed = true } }
+        .onDisappear { player?.pause(); player?.replaceCurrentItem(with: nil); player = nil }
+    }
+}
+private struct SystemPlayer: UIViewControllerRepresentable {
+    let player: AVPlayer
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let controller = AVPlayerViewController()
+        controller.player = player
+        // The file's reader closes with the viewer, so playback can't outlive it.
+        controller.allowsPictureInPicturePlayback = false
+        return controller
+    }
+    func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {
+        if controller.player !== player { controller.player = player }
     }
 }
 private func audioTime(_ seconds: Double) -> String { String(format: "%d:%02d", Int(seconds) / 60, Int(seconds) % 60) }

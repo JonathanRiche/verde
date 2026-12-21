@@ -129,7 +129,7 @@ func readOutcome(_ view: ExplorerFileView, limit: UInt32 = ViewerKind.text.limit
     if let error = view.error { return readFailure(error.code) }
     if !view.supported { return nil }
     guard let result = view.result else { return .problem(.failed) }
-    if [.audio, .image].contains(ViewerKind.of(result.path)) { return nil }
+    if [.audio, .video, .image].contains(ViewerKind.of(result.path)) { return nil }
     switch result.kind {
     case "text", "markdown", "image":
         let data: Data

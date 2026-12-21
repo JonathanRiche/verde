@@ -430,6 +430,7 @@ final class HostsModel {
                 if !cleared.contains(id) {
                     cleared.insert(id)
                     cache?.clear(id)
+                    MediaPreviewStore.shared.clear(host: id)
                     session.questions.reset()
                     session.questionAction = nil
                     session.questionContext = nil

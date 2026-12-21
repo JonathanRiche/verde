@@ -377,6 +377,11 @@ final class SessionOperation: NSObject, URLSessionDataDelegate, URLSessionWebSoc
         }
         self.response = http
         if let stream { stream.response(http); completionHandler(.allow); return }
+        // Without ranges a video could only be downloaded whole: refuse, so nothing large is pulled
+        // for a preview. The viewer still offers Download.
+        if streamFile, http.statusCode == 200, e.headers.contains(where: { $0.name.lowercased() == "range" }), RangeAudio.isVideo(e.url) {
+            completionHandler(.cancel); fail(.resource, .resource); return
+        }
         if !streamFile && response.expectedContentLength > Int64(e.max_response_bytes) {
             completionHandler(.cancel); fail(.resource, .resource)
         } else { completionHandler(.allow) }

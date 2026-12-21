@@ -258,6 +258,7 @@ struct TranscriptBody: View {
                 QuestionWatcher(session: session, feed: model.questions, workspace: model.workspaceID, thread: model.threadID)
             }
         }
+        .environment(\.openViewer, { file = $0 })
         .environment(\.openURL, OpenURLAction { url in
             if url.scheme == mentionScheme {
                 if let ref = mention(from: url) {
@@ -310,7 +311,7 @@ struct TranscriptBody: View {
         }
         .accessibleSheet(item: $file) { request in
             let targetBrowse = request.hostID.map { browse.pinned($0) } ?? browse
-            FileViewer(browse: targetBrowse, workspaceID: request.workspaceID ?? model.workspaceID, citation: request.citation, hostLabel: request.hostLabel)
+            FileViewer(browse: targetBrowse, workspaceID: request.workspaceID ?? model.workspaceID, citation: request.citation, hostLabel: request.hostLabel, autoplay: request.play)
         }
     }
 }
@@ -1063,7 +1064,7 @@ private struct MessageRow: View {
                 }
                 if !shown.isEmpty {
                     // Prompts and replies both go through the core's markdown AST (desktop parity).
-                    MarkdownText(text: mine || agentStyled ? shown : streamTail(row), model: model, streaming: !mine && !agentStyled && row.delivery == "streaming")
+                    MarkdownText(text: mine || agentStyled ? shown : streamTail(row), model: model, streaming: !mine && !agentStyled && row.delivery == "streaming", previews: true)
                 }
                 if mine && row.delivery == "failed" { FailedSendBar(row: row, model: model) }
                 ReactionChips(row: row, model: model)
@@ -1264,12 +1265,12 @@ private struct CompactMessageRow: View {
                 }
                 if !shown.isEmpty {
                     if mine {
-                        MarkdownText(text: shown, model: model)
+                        MarkdownText(text: shown, model: model, previews: true)
                             .padding(.horizontal, 10).padding(.vertical, 8)
                             .background(VerdeTheme.user, in: RoundedRectangle(cornerRadius: 12))
                     } else {
                         // I12-4: replies sit in their own bubble, inset like yours, not on the pane's edge.
-                        MarkdownText(text: streamTail(row), model: model, streaming: row.delivery == "streaming")
+                        MarkdownText(text: streamTail(row), model: model, streaming: row.delivery == "streaming", previews: true)
                             .padding(.horizontal, 10).padding(.vertical, 8)
                             .background(VerdeTheme.assistant, in: RoundedRectangle(cornerRadius: 12))
                     }
@@ -1358,7 +1359,7 @@ private struct ChildResultRow: View {
             .accessibilityHint(expanded ? "Collapse" : "Expand")
             if expanded {
                 if !reply.isEmpty {
-                    MarkdownText(text: reply, model: model)
+                    MarkdownText(text: reply, model: model, previews: true)
                 } else if hostLabel?.isEmpty ?? true {
                     Text("No reply").font(VerdeTheme.ui(13)).foregroundStyle(VerdeTheme.muted)
                 }
