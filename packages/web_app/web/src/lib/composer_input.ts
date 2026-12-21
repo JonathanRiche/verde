@@ -22,3 +22,20 @@ export function composerEnterShouldSubmit(
   if (options.compact || options.coarsePointer) return false
   return true
 }
+
+export interface ComposerModifierKeyEvent extends ComposerKeyEvent {
+  ctrlKey: boolean
+  metaKey: boolean
+  altKey: boolean
+  repeat?: boolean
+}
+
+/// Ctrl/Cmd+Enter asks a mid-task question while a turn keeps working.
+export function composerAskShortcut(event: ComposerModifierKeyEvent): boolean {
+  return event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey &&
+    !event.defaultPrevented && !event.isComposing && event.keyCode !== 229
+}
+
+/// Shortcut label shown in Ask tooltips and hints.
+export const composerAskKeyLabel = (platform: string): string =>
+  /Mac|iPhone|iPad/.test(platform) ? 'Cmd+Enter' : 'Ctrl+Enter'

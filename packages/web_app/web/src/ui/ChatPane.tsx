@@ -1,6 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from 'solid-js'
 
-import { composerEnterShouldSubmit } from '../lib/composer_input'
+import { composerAskKeyLabel, composerAskShortcut, composerEnterShouldSubmit } from '../lib/composer_input'
 import { registerChatCommandPickers } from '../lib/commands'
 import { focusChatPrompt } from '../lib/command_requests'
 import { chatImageUrl } from '../lib/live'
@@ -1461,7 +1461,7 @@ function Composer(props: { pane: LivePane; focused: boolean; embedded?: Embedded
   const updateSuggestions = () => { if (field) { setSuggestDraft(field.value); setCaret(field.selectionStart) } }
   const running = () => store.paneWorking(props.pane)
   const canAsk = () => running() && store.canAskWhileRunning(props.pane)
-  const askKey = /Mac|iPhone|iPad/.test(navigator.platform) ? 'Cmd+Enter' : 'Ctrl+Enter'
+  const askKey = composerAskKeyLabel(navigator.platform)
   const sendLabel = () => running() ? (store.followupKindFor(props.pane) === 'steer' ? 'Steer' : 'Queue') : 'Send'
 
 
@@ -1560,8 +1560,7 @@ function Composer(props: { pane: LivePane; focused: boolean; embedded?: Embedded
   const onKeyDown = (event: KeyboardEvent) => {
     if (composing()) return
     if (suggestions()?.keydown(event)) { event.stopPropagation(); return }
-    if (running() && event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.shiftKey &&
-        !event.altKey && !event.defaultPrevented && !event.isComposing && event.keyCode !== 229) {
+    if (running() && composerAskShortcut(event)) {
       event.preventDefault()
       if (!event.repeat) void askWhileRunning()
       return

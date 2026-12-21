@@ -3521,6 +3521,28 @@ export function createAppStore() {
     supportsMidTaskReplies() && midTaskRepliesEnabled() && connectionFor(pane) === 'local' &&
     (routeThread(pane).harness ?? 'local_cli') === 'local_cli' && !!activeFollowupTurn(pane)
 
+  /// Mid-task Ask with explicit text, for composers that keep their own draft
+  /// (the companion panel). `extras` reports attachments, mentions or issues,
+  /// which a mid-task reply cannot carry. The caller clears its draft on true.
+  const askWhileRunning = async (pane: LivePane, text: string, extras = false): Promise<boolean> => {
+    if (pane.kind !== 'chat' || !pane.thread_id || isSubagentThreadId(pane.thread_id) || sending()) return false
+    if (!canAskWhileRunning(pane)) {
+      setNotice('Mid-task replies are unavailable for this turn.')
+      return false
+    }
+    if (extras) {
+      setNotice('Send text only for a mid-task reply. Remove attached files, mentions and issues first.')
+      return false
+    }
+    if (!text.trim()) return false
+    setSending(true)
+    try {
+      return await followups.askWhileRunning(pane, text)
+    } finally {
+      setSending(false)
+    }
+  }
+
   const submitFollowup = async (pane: LivePane, kind?: FollowupKind | 'mid_task'): Promise<boolean> => {
     if (pane.kind !== 'chat' || !pane.thread_id || isSubagentThreadId(pane.thread_id) ||
         sending() || uploadingAttachmentsFor(pane)) return false
@@ -3537,22 +3559,10 @@ export function createAppStore() {
       : (slash.kind === 'literal' ? slash.text : bang.text)
     const images = [...attachmentsFor(pane)]
     if (kind === 'mid_task') {
-      if (!canAskWhileRunning(pane)) {
-        setNotice('Mid-task replies are unavailable for this turn.')
-        return false
-      }
-      if (images.length || chips.length || issueChips.list(issueChipKey(pane)).length) {
-        setNotice('Send text only for a mid-task reply. Remove attached files, mentions and issues first.')
-        return false
-      }
-      setSending(true)
-      try {
-        const accepted = await followups.askWhileRunning(pane, expanded)
-        if (accepted && draftFor(pane) === text) setDraftFor(pane, '')
-        return accepted
-      } finally {
-        setSending(false)
-      }
+      const extras = images.length > 0 || chips.length > 0 || issueChips.list(issueChipKey(pane)).length > 0
+      const accepted = await askWhileRunning(pane, expanded, extras)
+      if (accepted && draftFor(pane) === text) setDraftFor(pane, '')
+      return accepted
     }
     const key = paneKey(pane.workspace_id, pane.pane_id)
     if (chips.length > 0) setDraftMentionChips((prev) => ({ ...prev, [key]: [] }))
@@ -5692,6 +5702,7 @@ export function createAppStore() {
     takeInstantFocus,
     sendDraft,
     submitFollowup,
+    askWhileRunning,
     canAskWhileRunning,
     followupKindFor: (pane: LivePane) => followupKind(routeThread(pane).provider ?? pane.provider, routeThread(pane).harness),
     pendingFollowup: followups.pendingFollowup,

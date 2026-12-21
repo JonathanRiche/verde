@@ -16,7 +16,7 @@ import {
   COLOR_SWATCHES, COMPANION_LOOKS, CUBBY_SHAPES, DEFAULT_LOOK, DEFAULT_SHAPE, LOOK_LABELS, SHAPE_LABELS,
   effectiveColor, type CompanionLook, type CubbyShape,
 } from '../lib/companionLooks'
-import { composerEnterShouldSubmit } from '../lib/composer_input'
+import { composerAskKeyLabel, composerAskShortcut, composerEnterShouldSubmit } from '../lib/composer_input'
 import { modelOptionsFor } from '../lib/models'
 import { store } from '../lib/store'
 import type { LivePane, Message } from '../lib/types'
@@ -573,6 +573,14 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
   const empty = () => messages().length === 0 && (!hasThread() || Boolean(transcript()?.loaded))
   const missing = () => hasThread() && !pane()
   const working = () => store.paneWorking(pane())
+  // Mid-task Ask: the daemon answers inline without stopping the turn. It
+  // carries text only, so mention chips turn it off (the store says why).
+  const askAvailable = () => {
+    const live = pane()
+    return working() && !!live && store.canAskWhileRunning(live)
+  }
+  const canAsk = () => askAvailable() && mentionChips().length === 0
+  const askKey = composerAskKeyLabel(navigator.platform)
 
   // Stay pinned to the newest message unless the user scrolled up.
   let pinned = true
@@ -625,6 +633,25 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
           setDraft('')
           if (field) field.value = ''
         }
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const ask = async () => {
+    const live = pane()
+    const text = draft()
+    if (!live || busy() || store.sending() || !text.trim()) return
+    suggestions()?.close()
+    setBusy(true)
+    try {
+      pinned = true
+      const accepted = await store.askWhileRunning(live, text.trim(), mentionChips().length > 0)
+      if (accepted && draft() === text) {
+        setDraft('')
+        setCaret(0)
+        if (field) field.value = ''
       }
     } finally {
       setBusy(false)
@@ -765,12 +792,27 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
                 event.stopPropagation()
                 return
               }
+              if (!composing() && askAvailable() && composerAskShortcut(event)) {
+                event.preventDefault()
+                if (!event.repeat) void ask()
+                return
+              }
               if (composerEnterShouldSubmit(event, { compact: store.compact(), coarsePointer: Boolean(coarse) })) {
                 event.preventDefault()
                 void submit(draft(), true)
               }
             }}
           />
+          <Show when={canAsk() && draft().trim()}>
+            <button
+              type="button"
+              class="h-11 shrink-0 cursor-pointer rounded-full bg-[var(--panel-alt)] px-4 text-[13px] text-[var(--accent)] focus-visible:outline-2 disabled:cursor-default disabled:opacity-35"
+              disabled={busy() || store.sending()}
+              onClick={() => void ask()}
+              title={`Ask without stopping the task (${askKey})`}
+              aria-keyshortcuts="Control+Enter Meta+Enter"
+            >Ask</button>
+          </Show>
           <Show
             when={working() && !draft().trim() && mentionChips().length === 0}
             fallback={
@@ -796,6 +838,9 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
             </button>
           </Show>
         </div>
+        <Show when={canAsk()}>
+          <p class="mt-1.5 text-[11.5px] text-[var(--text-muted)]">{askKey} to ask while work continues</p>
+        </Show>
       </form>
     </>
   )
