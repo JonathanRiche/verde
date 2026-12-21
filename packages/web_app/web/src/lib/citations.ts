@@ -7,10 +7,22 @@ import { workspaceFileUrl } from './live'
 // clicks to open the in-app viewer instead of navigating away.
 const CITATION_RE = /:codex-file-citation\{([^{}]*)\}/g
 const MARKDOWN_FILE_LINK_RE =
-  /\[([^\]]*)\]\((?:file:\/\/)?(\/[^)\s]+?\.(?:pdf|docx?|pptx?|xlsx?|od[tsp]|rtf|png|jpe?g|webp|gif|bmp|md|markdown|txt|csv|log))\)/gi
+  /\[([^\]]*)\]\((?:file:\/\/)?(\/[^)\s]+?\.(?:pdf|docx?|pptx?|xlsx?|od[tsp]|rtf|png|jpe?g|webp|gif|bmp|mp4|m4v|mov|webm|md|markdown|txt|csv|log))\)/gi
 
 const WORKSPACE_FILE_EXTS =
-  /\.(pdf|docx?|pptx?|xlsx?|od[tsp]|rtf|png|jpe?g|webp|gif|bmp|md|markdown|txt|csv|log)$/i
+  /\.(pdf|docx?|pptx?|xlsx?|od[tsp]|rtf|png|jpe?g|webp|gif|bmp|mp4|m4v|mov|webm|md|markdown|txt|csv|log)$/i
+
+/// Inline code that is literally one absolute image/video path. Same shape as
+/// the native clients' rule: no whitespace, escapes, URL forms or app routes.
+const INLINE_MEDIA_PATH_RE =
+  /^\/(?!\/|api\/|assets\/)[^\s%?#\\`\u007f]+\.(?:png|jpe?g|webp|gif|bmp|mp4|m4v|mov|webm)$/i
+
+/// Anchor for a backticked media path, or null when the code stays plain.
+export function inlineMediaPathLink(code: string): string | null {
+  if (!INLINE_MEDIA_PATH_RE.test(code)) return null
+  const text = escapeInline(code)
+  return `<a class="file-path" href="${escapeInline(workspaceFileUrl(code))}" target="_blank" rel="noopener" title="${text}"><code>${text}</code></a>`
+}
 
 // Numeric entities keep the label inert through marked's inline pass — a
 // literal `_` or `*` in a filename would otherwise toggle emphasis mid-chip.

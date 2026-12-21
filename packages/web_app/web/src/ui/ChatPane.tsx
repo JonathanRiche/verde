@@ -10,7 +10,8 @@ import { type Attachment, type LivePane, type Message, isSubagentThreadId } from
 import { effortLabel, effortOptionsIn, modelOptionsFor, modelSupportsFast, variantOptionsIn } from '../lib/models'
 import type { ModelOption } from '../lib/models'
 import { QuestionDock } from './QuestionCard'
-import { handleFileCitationClick, openFileViewer } from './FileViewer'
+import { handleFileCitationClick, openFileViewer, openImageViewer } from './FileViewer'
+import { MediaPreviews } from './MediaPreviews'
 import { Icon, ProviderGlyph, Spinner, ZoomButton } from './Icons'
 import { ComposerRouting } from './ComposerRouting'
 import { PaneActionsButton } from './Sidebar'
@@ -1139,6 +1140,7 @@ export function TranscriptRow(props: { message: Message; pane: LivePane }) {
           <MessageAttachments images={props.message.images ?? []} />
           <Show when={who().body.length > 0}>
             <IssueAwareText body={who().body} class="whitespace-pre-wrap break-words [overflow-wrap:anywhere]" />
+            <MediaPreviews html={renderMarkdown(who().body)} scope={props.message.message_id} />
           </Show>
         </div>
       </article>
@@ -1151,6 +1153,8 @@ export function TranscriptRow(props: { message: Message; pane: LivePane }) {
     <article class="min-w-0 rounded-[10px] border border-[var(--border-muted)] bg-[var(--assistant-card)] px-3 py-3 lg:px-4">
           <div class="mb-1.5 text-[12px] text-[var(--text-subtle)]">{props.message.author || 'Assistant'}</div>
           <MarkdownBody html={html()} highlight />
+          {/* Replies only: "Thought" and other system rows keep plain links. */}
+          <Show when={props.message.role === 'assistant'}><MediaPreviews html={html()} scope={props.message.message_id} /></Show>
     </article>
     </Reactable>
   )
@@ -1254,12 +1258,19 @@ function MessageAttachments(props: { images: Attachment[] }) {
                   </div>
                 }
               >
-                <img
-                  src={src!}
-                  alt={attachmentLabel(image)}
-                  class="max-h-48 w-full rounded-[8px] bg-black/20 object-contain"
-                  loading="lazy"
-                />
+                <button
+                  type="button"
+                  class="media-open block w-full cursor-pointer rounded-[8px]"
+                  aria-label={`Image ${attachmentLabel(image)}`}
+                  onClick={() => openImageViewer(src!, attachmentLabel(image))}
+                >
+                  <img
+                    src={src!}
+                    alt=""
+                    class="max-h-48 w-full rounded-[8px] bg-black/20 object-contain"
+                    loading="lazy"
+                  />
+                </button>
               </Show>
             )
           }}

@@ -448,7 +448,7 @@ function Truncated(props: { read: FileRead }) {
   )
 }
 
-const PREVIEWABLE = /\.(pdf|pptx?|odp|docx?|odt|xlsx?|ods|rtf|svg|png|jpe?g|gif|webp|bmp)$/i
+const PREVIEWABLE = /\.(pdf|pptx?|odp|docx?|odt|xlsx?|ods|rtf|svg|png|jpe?g|gif|webp|bmp|mp4|m4v|mov|webm)$/i
 
 /// No inline preview. `path` is the daemon-absolute path for the confined
 /// /api/file preview and download; null when the roots could not be loaded.
@@ -457,7 +457,7 @@ function ExternalFile(props: { read: FileRead; path: string | null }) {
     switch (props.read.kind) {
       case 'too_large': return `This image is too large to show inline (${formatSize(props.read.size)}).`
       case 'binary': return 'Binary file — no preview.'
-      default: return 'This file type opens in a document preview.'
+      default: return 'This file type opens in a separate preview.'
     }
   }
   return (

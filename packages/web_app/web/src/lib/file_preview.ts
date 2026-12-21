@@ -2,6 +2,7 @@ import { fileCitationName } from './citations'
 import { officePreviewUrl, workspaceFileUrl } from './live'
 
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'])
+const VIDEO_EXTS = new Set(['mp4', 'm4v', 'mov', 'webm'])
 const MARKDOWN_EXTS = new Set(['md', 'markdown'])
 const OFFICE_EXTS = new Set(['pptx', 'ppt', 'odp', 'docx', 'doc', 'odt', 'xlsx', 'xls', 'ods', 'rtf'])
 /// The gateway refuses these inline (they would run in its origin) and serves
@@ -18,8 +19,16 @@ export function isOfficePreviewPath(path: string): boolean {
   return OFFICE_EXTS.has(extOf(path))
 }
 
+/// Raster images and videos that get an inline chat preview.
+export function mediaKind(path: string): 'image' | 'video' | null {
+  const ext = extOf(path)
+  return IMAGE_EXTS.has(ext) ? 'image' : VIDEO_EXTS.has(ext) ? 'video' : null
+}
+
 export type FilePreview =
   | { kind: 'image'; url: string }
+  /// `url` streams from the gateway with Range requests; never a blob.
+  | { kind: 'video'; url: string }
   | { kind: 'pdf' | 'office'; data: ArrayBuffer }
   | { kind: 'markdown' | 'text'; text: string }
   | { kind: 'none'; reason: string }
@@ -31,6 +40,12 @@ export async function loadFilePreview(path: string): Promise<FilePreview> {
   const ext = extOf(path)
   if (IMAGE_EXTS.has(ext)) {
     return await loadBinary(workspaceFileUrl(path), { kind: 'image', mime: imageMime(ext) })
+  }
+  if (VIDEO_EXTS.has(ext)) {
+    // The media element cannot say why it failed, so ask for the status first.
+    const response = await fetch(workspaceFileUrl(path), { method: 'HEAD', credentials: 'same-origin' })
+    if (!response.ok) return { kind: 'none', reason: headFailure(response.status) }
+    return { kind: 'video', url: workspaceFileUrl(path) }
   }
   if (ext === 'svg') {
     // An <img> never runs SVG scripts or loads its external resources.
@@ -50,7 +65,7 @@ export async function loadFilePreview(path: string): Promise<FilePreview> {
 }
 
 export function revokeFilePreview(preview: FilePreview | undefined): void {
-  if (preview?.kind === 'image') URL.revokeObjectURL(preview.url)
+  if (preview?.kind === 'image' && preview.url.startsWith('blob:')) URL.revokeObjectURL(preview.url)
 }
 
 async function loadBinary(
@@ -65,6 +80,12 @@ async function loadBinary(
     return { kind: 'image', url: URL.createObjectURL(new Blob([data], { type: target.mime })) }
   }
   return { kind: target.kind, data }
+}
+
+function headFailure(status: number): string {
+  if (status === 403) return 'path outside workspace'
+  if (status === 404) return 'file not found'
+  return `could not load file (${status})`
 }
 
 async function previewFailure(response: Response): Promise<FilePreview> {

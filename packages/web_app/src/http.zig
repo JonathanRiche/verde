@@ -30,7 +30,7 @@ const WEB_CHAT_FILE_DIR = "web-chat-files";
 const MAX_CHAT_FILE_BYTES: usize = 100 * 1024 * 1024;
 /// Office conversion remains bounded; /api/file streams without a size limit.
 const MAX_SERVED_FILE_BYTES: usize = 32 * 1024 * 1024;
-const CSP = "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; frame-src 'self' blob:";
+const CSP = "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; media-src 'self'; worker-src 'self' blob:; frame-src 'self' blob:";
 /// PDF bytes are not HTML. `default-src 'none'` here blanks Safari's viewer.
 const FILE_FRAME_CSP = "frame-ancestors 'self'";
 
@@ -3664,7 +3664,8 @@ fn mimeType(path: []const u8) []const u8 {
 fn servedFileMime(path: []const u8) []const u8 {
     if (std.ascii.endsWithIgnoreCase(path, ".mp3")) return "audio/mpeg";
     if (std.ascii.endsWithIgnoreCase(path, ".m4a")) return "audio/mp4";
-    if (std.ascii.endsWithIgnoreCase(path, ".mp4")) return "video/mp4";
+    if (std.ascii.endsWithIgnoreCase(path, ".mp4") or std.ascii.endsWithIgnoreCase(path, ".m4v")) return "video/mp4";
+    if (std.ascii.endsWithIgnoreCase(path, ".mov")) return "video/quicktime";
     if (std.ascii.endsWithIgnoreCase(path, ".wav")) return "audio/wav";
     if (std.ascii.endsWithIgnoreCase(path, ".ogg") or std.ascii.endsWithIgnoreCase(path, ".opus")) return "audio/ogg";
     if (std.ascii.endsWithIgnoreCase(path, ".flac")) return "audio/flac";
@@ -4385,6 +4386,9 @@ test "workspace file route integrates confinement errors metadata and streaming"
     const large = try tmp.dir.createFile(io, "large.mp3", .{});
     try large.setLength(io, 33 * 1024 * 1024);
     large.close(io);
+    try tmp.dir.writeFile(io, .{ .sub_path = "clip.mp4", .data = "0123456789" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "clip.M4V", .data = "0123456789" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "clip.mov", .data = "0123456789" });
     const denied = try tmp.dir.createFile(io, "denied.txt", .{});
     defer denied.close(io);
     try denied.setPermissions(io, .fromMode(0));
@@ -4394,6 +4398,9 @@ test "workspace file route integrates confinement errors metadata and streaming"
         .{ "GET", "small.txt", "", "Range: bytes=1-3\r\n", "206 Partial Content", "ell", "text/plain" },
         .{ "GET", "small.txt", "", "Range: bytes=9-\r\n", "416 Range Not Satisfiable", "invalid_range\n", "text/plain" },
         .{ "HEAD", "large.mp3", "", "", "200 OK", "", "audio/mpeg" },
+        .{ "GET", "clip.mp4", "", "Range: bytes=4-6\r\n", "206 Partial Content", "456", "video/mp4" },
+        .{ "HEAD", "clip.M4V", "", "", "200 OK", "", "video/mp4" },
+        .{ "HEAD", "clip.mov", "", "", "200 OK", "", "video/quicktime" },
         .{ "GET", "missing.txt", "", "", "404 Not Found", "file_not_found", "application/json" },
         .{ "GET", "../outside.txt", "", "", "400 Bad Request", "invalid_path", "application/json" },
         .{ "GET", "active.html", "", "", "415 Unsupported Media Type", "unsupported_document_type", "application/json" },

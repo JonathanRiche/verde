@@ -1,11 +1,28 @@
 import DOMPurify from 'dompurify'
-import { Marked } from 'marked'
+import { Marked, type Tokens } from 'marked'
 import type { Config, DOMPurify as DOMPurifyApi } from 'dompurify'
 
-import { decorateTranscriptFiles } from './citations'
+import { decorateTranscriptFiles, inlineMediaPathLink } from './citations'
 import { decorateMentionTokens } from './mentions'
 
 const markdown = new Marked({ gfm: true, breaks: true })
+
+/// Transcript flavour: backticked absolute media paths open in the viewer.
+/// Code inside a link keeps the link's own target (anchors cannot nest).
+const linked_code = new WeakSet<object>()
+const transcript_markdown = new Marked({
+  gfm: true,
+  breaks: true,
+  walkTokens(token) {
+    if (token.type !== 'link' && !linked_code.has(token)) return
+    for (const child of (token as Tokens.Link).tokens ?? []) linked_code.add(child)
+  },
+  renderer: {
+    codespan(token) {
+      return linked_code.has(token) ? false : inlineMediaPathLink(token.text) ?? false
+    },
+  },
+})
 
 // Markdown is untrusted provider/repository content. Keep its output in the
 // HTML namespace and admit only the presentational elements the UI styles.
@@ -76,7 +93,7 @@ export function renderMarkdownWith(
   if (!sanitizer.isSupported) return escapeHtml(body)
   let source = options.mentions === false ? body : decorateMentionTokens(body)
   if (options.fileCitations) source = decorateTranscriptFiles(source)
-  const unsafe_html = markdown.parse(source, { async: false }) as string
+  const unsafe_html = (options.fileCitations ? transcript_markdown : markdown).parse(source, { async: false }) as string
   return String(sanitizer.sanitize(unsafe_html, MARKDOWN_SANITIZE_CONFIG))
 }
 

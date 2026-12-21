@@ -322,9 +322,18 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable
 }
 
+/// Tab jumps to the prompt, but Shift+Tab from a control walks back through the
+/// transcript (its links and previews), and Tab moves between preview tiles.
+function walksControls(event: KeyboardEvent): boolean {
+  if (!(event.target instanceof HTMLElement)) return false
+  return event.target.closest(event.shiftKey ? 'button, a[href], [tabindex]' : '.media-strip') !== null
+}
+
 export function matchKeyAction(event: KeyboardEvent, config: WebKeybindConfig = DEFAULT_WEB_KEYBINDS): KeyAction | null {
   if (event.key === 'Escape') return 'escape'
-  if (event.key === 'Tab' && !event.ctrlKey && !event.metaKey && !event.altKey && !isEditableTarget(event.target)) return 'focus_prompt'
+  if (event.key === 'Tab' && !event.ctrlKey && !event.metaKey && !event.altKey && !isEditableTarget(event.target)) {
+    return walksControls(event) ? null : 'focus_prompt'
+  }
 
   const key = event.key.toLowerCase()
   const configuredFocus = event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey

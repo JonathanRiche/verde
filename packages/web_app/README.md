@@ -296,6 +296,7 @@ Office conversion at `/api/preview` retains its separate 32 MiB limit (413).
 
 Mobile clients should remove their 32 MiB download rejection and use this route
 for binary/external workspace files instead of expecting inline data from
-`workspace.files.read`. Media elements can seek using Range on `/api/file`;
+`workspace.files.read`. Media elements can seek using Range on `/api/file` (MP4/M4V, MOV and WebM have
+video types; the SPA's CSP allows `media-src 'self'`);
 `download=1` is for saving an attachment. Persisted/resumed downloads should
 check `Last-Modified`/size before appending since workspace files can change.

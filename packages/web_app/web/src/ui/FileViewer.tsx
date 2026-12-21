@@ -1,21 +1,31 @@
 import { Match, Show, Switch, createEffect, createResource, createSignal, onCleanup, onMount } from 'solid-js'
 
 import { fileCitationName, filePathFromHref } from '../lib/citations'
-import { isOfficePreviewPath, loadFilePreview, revokeFilePreview } from '../lib/file_preview'
+import { isOfficePreviewPath, loadFilePreview, mediaKind, revokeFilePreview, type FilePreview } from '../lib/file_preview'
 import { workspaceFileUrl } from '../lib/live'
 import { renderMarkdown } from '../lib/markdown'
 import { Icon } from './Icons'
+import { containModalFocus } from './Overlays'
 import { PdfPages } from './PdfPages'
+
+/// `path` is a host file; an `image` is a chat attachment the gateway already
+/// serves at `url` (it has no workspace path). `play` starts a video at once:
+/// set only when the user pressed a play button.
+type ViewerTarget = { path: string; play?: boolean } | { image: string; name: string }
 
 // Module-level signal so transcript rows can open the viewer without
 // threading state through the pane tree.
-const [viewerPath, setViewerPath] = createSignal<string | null>(null)
+const [viewerTarget, setViewerTarget] = createSignal<ViewerTarget | null>(null)
 
 /// Read by the global notice toast.
-export const fileViewerOpen = () => viewerPath() != null
+export const fileViewerOpen = () => viewerTarget() != null
 
-export function openFileViewer(path: string): void {
-  setViewerPath(path)
+export function openFileViewer(path: string, play = false): void {
+  setViewerTarget({ path, play })
+}
+
+export function openImageViewer(url: string, name: string): void {
+  setViewerTarget({ image: url, name })
 }
 
 /// Delegated click handler for markdown bodies: file chips and absolute
@@ -33,8 +43,11 @@ export function handleFileCitationClick(event: MouseEvent): void {
 }
 
 export function FileViewer() {
-  const [preview] = createResource(viewerPath, loadFilePreview)
-  const close = () => setViewerPath(null)
+  const [preview] = createResource(viewerTarget, async (target): Promise<FilePreview> =>
+    'image' in target ? { kind: 'image', url: target.image } : loadFilePreview(target.path))
+  const close = () => setViewerTarget(null)
+  let panel: HTMLDivElement | undefined
+  containModalFocus(fileViewerOpen, () => panel, () => panel)
 
   createEffect(() => {
     const current = preview()
@@ -43,7 +56,7 @@ export function FileViewer() {
 
   onMount(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && viewerPath()) {
+      if (event.key === 'Escape' && viewerTarget() && !document.fullscreenElement) {
         event.stopPropagation()
         close()
       }
@@ -53,11 +66,21 @@ export function FileViewer() {
   })
 
   return (
-    <Show when={viewerPath()}>
-      {(path) => (
+    <Show when={viewerTarget()}>
+      {(target) => {
+        const path = () => { const current = target(); return 'image' in current ? current.name : current.path }
+        const subtitle = () => { const current = target(); return 'image' in current ? 'Chat attachment' : current.path }
+        const downloadUrl = () => { const current = target(); return 'image' in current ? current.image : workspaceFileUrl(current.path, true) }
+        const play = () => { const current = target(); return 'path' in current && current.play === true }
+        return (
         <div class="anim-fade fixed inset-0 z-40 bg-black/55" onClick={close}>
           <div
-            class={`anim-pop mx-auto mt-[6vh] flex h-[86vh] flex-col overflow-hidden rounded-[10px] border border-[var(--border-muted)] bg-[var(--panel)] shadow-[0_24px_80px_rgba(0,0,0,0.55)] ${
+            ref={(node) => { panel = node }}
+            role="dialog"
+            aria-modal="true"
+            aria-label={fileCitationName(path())}
+            tabindex="-1"
+            class={`file-viewer anim-pop outline-none mx-auto mt-[6vh] flex h-[86vh] flex-col overflow-hidden rounded-[10px] border border-[var(--border-muted)] bg-[var(--panel)] shadow-[0_24px_80px_rgba(0,0,0,0.55)] ${
               extLooksWide(path())
                 ? 'w-[min(1360px,calc(100vw-1.5rem))]'
                 : 'w-[min(920px,calc(100vw-1.5rem))]'
@@ -67,11 +90,11 @@ export function FileViewer() {
             <header class="flex shrink-0 items-center gap-2 border-b border-[var(--border-muted)] px-4 py-2.5">
               <div class="min-w-0 flex-1">
                 <div class="truncate text-[14px] font-medium">{fileCitationName(path())}</div>
-                <div class="mono truncate text-[11px] text-[var(--text-subtle)]">{path()}</div>
+                <div class="mono truncate text-[11px] text-[var(--text-subtle)]">{subtitle()}</div>
               </div>
               <a
                 class="shrink-0 rounded-[7px] border border-[var(--border-muted)] px-3 py-1.5 text-[12px] text-[var(--text-muted)] hover:bg-[var(--accent-hover)] hover:text-[var(--text)]"
-                href={workspaceFileUrl(path(), true)}
+                href={downloadUrl()}
                 download={fileCitationName(path())}
               >
                 Download
@@ -103,6 +126,9 @@ export function FileViewer() {
                         class="max-h-full max-w-full rounded-[8px] bg-white object-contain"
                       />
                     </div>
+                  </Match>
+                  <Match when={preview()?.kind === 'video'}>
+                    <VideoFile url={(preview() as { url: string }).url} path={path()} play={play()} />
                   </Match>
                   <Match when={preview()?.kind === 'pdf' || preview()?.kind === 'office'}>
                     <PdfPages data={(preview() as { data: ArrayBuffer }).data} />
@@ -141,11 +167,60 @@ export function FileViewer() {
             </div>
           </div>
         </div>
-      )}
+        )
+      }}
+    </Show>
+  )
+}
+
+/// Streams from the gateway; the browser asks for byte ranges as it plays.
+function VideoFile(props: { url: string; path: string; play: boolean }) {
+  let video: HTMLVideoElement | undefined
+  const [failed, setFailed] = createSignal(false)
+  onMount(() => {
+    video?.focus({ preventScroll: true })
+    // A browser may still refuse to start with sound; the controls remain.
+    if (props.play) void video?.play().catch(() => {})
+  })
+  onCleanup(() => {
+    // Dropping the element alone may leave the download running.
+    video?.pause()
+    video?.removeAttribute('src')
+    video?.load()
+  })
+  return (
+    <Show
+      when={!failed()}
+      fallback={
+        <div class="grid h-full place-items-center p-6 text-center">
+          <div>
+            <p class="text-[14px] text-[var(--text-muted)]">This browser can't play this video. Download it to open it in another app.</p>
+            <a
+              class="mt-3 inline-block rounded-[7px] bg-[var(--accent)] px-4 py-2 text-[13px] text-[#06210f]"
+              href={workspaceFileUrl(props.path, true)}
+              download={fileCitationName(props.path)}
+            >
+              Download file
+            </a>
+          </div>
+        </div>
+      }
+    >
+      <video
+        ref={(node) => { video = node }}
+        src={props.url}
+        controls
+        playsinline
+        preload="metadata"
+        tabindex="0"
+        aria-label={`Video ${fileCitationName(props.path)}`}
+        class="media-player h-full w-full bg-black object-contain"
+        onError={() => setFailed(true)}
+      />
     </Show>
   )
 }
 
 function extLooksWide(path: string): boolean {
-  return path.toLowerCase().endsWith('.pdf') || isOfficePreviewPath(path)
+  return path.toLowerCase().endsWith('.pdf') || mediaKind(path) === 'video' || isOfficePreviewPath(path)
 }
