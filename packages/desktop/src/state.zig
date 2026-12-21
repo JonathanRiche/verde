@@ -9561,6 +9561,7 @@ pub const AppState = struct {
 
     pub const currentProject = project_controller.currentProject;
     pub const currentProjectMutable = project_controller.currentProjectMutable;
+    pub const currentProjectOrNull = project_controller.currentProjectOrNull;
 
     pub fn canOpenCurrentProjectDirectory(self: *const AppState) bool {
         return self.project_controller.projects.items.len > 0 and utils.canOpenProjectDirectory();
@@ -11306,6 +11307,13 @@ pub const AppState = struct {
 
     pub fn currentThread(self: *const AppState) *const ChatThread {
         return self.currentProject().currentThread();
+    }
+
+    /// Selected thread, or null before any workspace exists. Paths that can
+    /// run without a workspace (startup polls, runtime/account sync) use this.
+    pub fn currentThreadOrNull(self: *const AppState) ?*const ChatThread {
+        const project = self.currentProjectOrNull() orelse return null;
+        return project.currentThreadOrNull();
     }
 
     fn transcriptPageSuffixOverlap(page: []const PersistedMessage, materialized: []const ChatMessage) usize {
@@ -16775,26 +16783,32 @@ pub const AppState = struct {
         }
     }
 
+    fn appendModelPickerEntriesForThread(self: *AppState, thread: *const ChatThread) !void {
+        if (!threadAllowsInPlaceProviderChoice(thread)) {
+            try self.appendModelPickerEntries(thread.provider);
+            return;
+        }
+        // Connected providers list first; the rest follow, dimmed: those
+        // installed but signed out (or lacking Node.js) before missing
+        // ones. The provider rail takes the same order.
+        const snapshot = self.providerReadinessSnapshot();
+        for ([_]u8{ 0, 1, 2, 3 }) |rank| {
+            for (COMPOSER_PROVIDER_OPTIONS) |candidate| {
+                if (snapshot.setupRank(candidate) != rank) continue;
+                // The thread's own provider stays listed so its current model remains selectable.
+                if (!self.app_config.isProviderEnabled(configChatProvider(candidate)) and candidate != thread.provider) continue;
+                try self.appendModelPickerEntries(candidate);
+            }
+        }
+    }
+
     fn rebuildModelPickerEntries(self: *AppState) !void {
         const previous = try self.allocator.dupe(ModelPickerEntry, self.composer_controller.model_picker_entries.items);
         defer self.allocator.free(previous);
         self.composer_controller.model_picker_entries.clearRetainingCapacity();
-        if (self.currentThreadAllowsProviderChoice()) {
-            // Connected providers list first; the rest follow, dimmed: those
-            // installed but signed out (or lacking Node.js) before missing
-            // ones. The provider rail takes the same order.
-            const snapshot = self.providerReadinessSnapshot();
-            for ([_]u8{ 0, 1, 2, 3 }) |rank| {
-                for (COMPOSER_PROVIDER_OPTIONS) |candidate| {
-                    if (snapshot.setupRank(candidate) != rank) continue;
-                    // The thread's own provider stays listed so its current model remains selectable.
-                    if (!self.app_config.isProviderEnabled(configChatProvider(candidate)) and candidate != self.currentThread().provider) continue;
-                    try self.appendModelPickerEntries(candidate);
-                }
-            }
-        } else {
-            try self.appendModelPickerEntries(self.currentThread().provider);
-        }
+        // No workspace means no draft: leave the list empty rather than index
+        // a missing thread (the last workspace can close while it is open).
+        if (self.currentThreadOrNull()) |thread| try self.appendModelPickerEntriesForThread(thread);
         // The rebuilt slice is the change signal: comparing it against the
         // previous entries catches provider switches, async option refreshes,
         // and reorders without a separate fingerprint to keep in sync.
@@ -16822,7 +16836,7 @@ pub const AppState = struct {
     }
 
     fn currentModelPickerSelection(self: *const AppState) ?usize {
-        const thread = self.currentThread();
+        const thread = self.currentThreadOrNull() orelse return null;
         const option_index = self.composerModelIndex(thread.provider, thread.model_ref) orelse return null;
         for (self.composer_controller.model_picker_entries.items, 0..) |entry, index| {
             if (entry.provider == thread.provider and entry.option_index == option_index) return index;
@@ -17013,8 +17027,9 @@ pub const AppState = struct {
 
     fn rebuildDirectoryPickerEntries(self: *AppState) !void {
         self.deinitDirectoryPickerEntries();
-        const project = self.currentProject();
-        _ = try self.appendDirectoryPickerEntry(.project, if (project.label.len > 0) project.label else directoryDisplayName(project.path), project.path);
+        if (self.currentProjectOrNull()) |project| {
+            _ = try self.appendDirectoryPickerEntry(.project, if (project.label.len > 0) project.label else directoryDisplayName(project.path), project.path);
+        }
         for (self.project_controller.projects.items) |*other| {
             if (other.herdr_link != null or isCompanionsWorkspace(other)) continue;
             _ = try self.appendDirectoryPickerEntry(.workspace, if (other.label.len > 0) other.label else directoryDisplayName(other.path), other.path);
@@ -17037,7 +17052,9 @@ pub const AppState = struct {
     }
 
     fn currentDirectoryPickerSelection(self: *const AppState) ?usize {
-        const cwd = self.currentThreadEffectiveCwd();
+        const project = self.currentProjectOrNull() orelse return null;
+        const thread = project.currentThreadOrNull() orelse return null;
+        const cwd = chat_controller.effectiveThreadCwd(project.path, thread);
         for (self.composer_controller.directory_picker_entries.items, 0..) |entry, index| {
             const path = entry.path orelse continue;
             if (std.mem.eql(u8, path, cwd)) return index;
@@ -17146,7 +17163,10 @@ pub const AppState = struct {
     }
 
     fn currentRuntimePickerIndex(self: *const AppState) ?usize {
-        const profile_id = self.currentThread().selectedRuntimeRoute().profile_id;
+        // Account polling syncs the picker on the first frame, before a fresh
+        // install has any workspace; there is no thread route to select yet.
+        const thread = self.currentThreadOrNull() orelse return null;
+        const profile_id = thread.selectedRuntimeRoute().profile_id;
         if (std.mem.eql(u8, profile_id, chat_types.LOCAL_RUNTIME_PROFILE_ID)) {
             return RUNTIME_PICKER_LOCAL_INDEX;
         }
@@ -17158,7 +17178,8 @@ pub const AppState = struct {
     }
 
     fn currentRuntimePickerLabel(self: *const AppState) []const u8 {
-        const profile_id = self.currentThread().selectedRuntimeRoute().profile_id;
+        const thread = self.currentThreadOrNull() orelse return "Local";
+        const profile_id = thread.selectedRuntimeRoute().profile_id;
         if (std.mem.eql(u8, profile_id, chat_types.LOCAL_RUNTIME_PROFILE_ID)) return "Local";
         const service = self.runtime_service orelse return "Runtime unavailable";
         const snapshot = service.snapshot(profile_id) orelse return "Runtime unavailable";
@@ -17168,7 +17189,7 @@ pub const AppState = struct {
     /// Blocker for the current thread's selected remote runtime, or null when
     /// the selection is Local or the runtime can run.
     pub fn runtimeComposerBlocker(self: *const AppState) ?RuntimeComposerBlocker {
-        const thread = self.currentThread();
+        const thread = self.currentThreadOrNull() orelse return null;
         const selected = thread.selectedRuntimeRoute();
         if (std.mem.eql(u8, selected.profile_id, chat_types.LOCAL_RUNTIME_PROFILE_ID)) return null;
         const service = self.runtime_service orelse return .{
@@ -17393,6 +17414,12 @@ pub const AppState = struct {
     }
 
     fn selectCurrentThreadRuntimePickerIndex(self: *AppState, index: usize) void {
+        // Every row below acts on the current draft; with no workspace there
+        // is none (the last one may close while the picker is open).
+        if (self.currentThreadOrNull() == null) {
+            self.closePaletteRuntimePicker();
+            return;
+        }
         if (index == runtimePickerAddIndex(self)) {
             self.openRuntimeConnectionWizard();
             return;
@@ -21433,6 +21460,60 @@ test "projection-only chat updates do not schedule persistence" {
     state.setSidebarNotice("");
     try std.testing.expect(state.lifecycle.dirty);
     try std.testing.expectEqual(generation, state.lifecycle.dirty_generation);
+}
+
+test "runtime picker sync survives a fresh install with no workspace, runtimes, or agent CLIs" {
+    // Regression: v0.1.132 aborted on first launch (macOS, no agent CLI on
+    // PATH) because the first account poll always resyncs the runtime picker,
+    // and currentRuntimePickerIndex indexed projects.items[selected_index]
+    // through currentThread() before any workspace existed.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try AppState.init(allocator, &storage, app_config.AppConfig{}, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer {
+        state.lifecycle.dirty = false;
+        state.deinit();
+    }
+
+    // Fresh install: no workspace, no configured runtimes or account machines,
+    // and a stale saved selection.
+    try std.testing.expectEqual(@as(usize, 0), state.project_controller.projects.items.len);
+    try std.testing.expectEqual(@as(usize, 0), state.runtime_picker_profiles.items.len);
+    try std.testing.expectEqual(@as(usize, 0), state.runtime_connections.accounts.available.items.len);
+    state.project_controller.selected_index = 3;
+    try std.testing.expect(state.currentProjectOrNull() == null);
+    try std.testing.expect(state.currentThreadOrNull() == null);
+    state.syncPaletteRuntimePicker();
+    try std.testing.expect(state.currentRuntimePickerIndex() == null);
+    try std.testing.expectEqualStrings("Local", state.currentRuntimePickerLabel());
+    try std.testing.expect(state.runtimeComposerBlocker() == null);
+    try std.testing.expect(state.currentModelPickerSelection() == null);
+    try std.testing.expect(state.currentDirectoryPickerSelection() == null);
+    // Choosing a row with no draft closes the picker instead of indexing.
+    state.selectCurrentThreadRuntimePickerIndex(RUNTIME_PICKER_LOCAL_INDEX);
+
+    // A workspace whose saved workspace and thread selections point past the
+    // end clamps to the last entries instead of indexing out of bounds.
+    var project = try Project.init(allocator, "fresh-ws", "Fresh", "/tmp/fresh-ws", 0);
+    state.project_controller.projects.append(allocator, project) catch |err| {
+        project.deinit(allocator);
+        return err;
+    };
+    state.project_controller.selected_index = 5;
+    state.project_controller.projects.items[0].selected_thread_index = 9;
+    try std.testing.expect(state.currentProjectOrNull() == &state.project_controller.projects.items[0]);
+    try std.testing.expect(state.currentThreadOrNull() == &state.project_controller.projects.items[0].threads.items[0]);
+    state.syncPaletteRuntimePicker();
+    try std.testing.expectEqual(@as(?usize, RUNTIME_PICKER_LOCAL_INDEX), state.currentRuntimePickerIndex());
+    try std.testing.expectEqualStrings("Local", state.currentRuntimePickerLabel());
 }
 
 test "runtime picker selection is per-thread and preserves repository routing" {

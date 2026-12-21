@@ -1790,7 +1790,8 @@ fn AccountHost(comptime App: type) type {
             host.app.syncPaletteRuntimePicker();
             const wanted = thread_id orelse return;
             // Only the draft that asked; the user may have moved on.
-            if (!std.mem.eql(u8, host.app.currentThread().local_thread_id, wanted)) return;
+            const current = host.app.currentThreadOrNull() orelse return;
+            if (!std.mem.eql(u8, current.local_thread_id, wanted)) return;
             host.app.selectCurrentThreadRuntimeProfile(profile_id);
         }
 

@@ -465,6 +465,13 @@ pub const Project = struct {
         return &self.threads.items[self.currentThreadIndex()];
     }
 
+    /// Selected thread, or null when the project has no threads; a stale
+    /// selection clamps to the last thread.
+    pub fn currentThreadOrNull(self: *const Project) ?*const ChatThread {
+        if (self.threads.items.len == 0) return null;
+        return &self.threads.items[@min(self.selected_thread_index, self.threads.items.len - 1)];
+    }
+
     pub fn currentThreadMutable(self: *Project) *ChatThread {
         std.debug.assert(self.threads.items.len > 0);
         if (self.selected_thread_index >= self.threads.items.len) {
