@@ -152,6 +152,9 @@ dependencies {
     // F7: folding features (tabletop posture) on foldables.
     implementation(libs.window)
     implementation(libs.okhttp)
+    // Chat and file-viewer video playback.
+    implementation(libs.media3.exoplayer)
+    implementation(libs.media3.ui)
     // Messaging only (D-14): no Analytics or Crashlytics. FirebaseApp is initialized manually.
     implementation(platform(libs.firebase.bom))
     implementation(libs.firebase.messaging)

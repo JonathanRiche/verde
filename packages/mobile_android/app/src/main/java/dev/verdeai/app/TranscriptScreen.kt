@@ -803,7 +803,7 @@ internal fun ThinkCard(row: ChatRow, ctx: TranscriptContext) {
             Chevron(disclosure.expanded)
         }
         if (disclosure.expanded && row.body.isNotEmpty()) {
-            MarkdownText(streamTail(row), ctx.model, ctx.onCitation, Modifier.padding(start = 12.dp, top = 4.dp), streaming = row.delivery == "streaming", onMention = ctx.onMention)
+            MarkdownText(streamTail(row), ctx.model, ctx.onCitation, Modifier.padding(start = 12.dp, top = 4.dp), streaming = row.delivery == "streaming", onMention = ctx.onMention, previews = false)
         }
     }
 }
@@ -822,7 +822,7 @@ internal fun NoticeRow(row: ChatRow, ctx: TranscriptContext) {
     Column(Modifier.fillMaxWidth().background(colors.secondaryContainer.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
         .padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         if (row.author.isNotEmpty()) Text(row.author, style = MaterialTheme.typography.labelSmall, color = colors.onSecondaryContainer)
-        MarkdownText(row.body, ctx.model, ctx.onCitation, onMention = ctx.onMention)
+        MarkdownText(row.body, ctx.model, ctx.onCitation, onMention = ctx.onMention, previews = false)
     }
 }
 

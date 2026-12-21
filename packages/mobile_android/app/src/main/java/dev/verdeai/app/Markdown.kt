@@ -59,6 +59,8 @@ internal interface HighlightSource {
 }
 
 internal interface MarkdownSource : HighlightSource {
+    /** Set by chats, whose linked images and videos get previews. */
+    val mediaOrigin: MediaOrigin? get() = null
     fun cachedMarkdown(text: String): RenderResult<List<MarkdownNode>>?
     suspend fun markdown(text: String): RenderResult<List<MarkdownNode>>
     suspend fun markdownStreaming(text: String): RenderResult<List<MarkdownNode>> = markdown(text)
@@ -284,6 +286,7 @@ internal fun MarkdownText(
     modifier: Modifier = Modifier,
     streaming: Boolean = false,
     onMention: (MentionRef) -> Unit = {},
+    previews: Boolean = true,
 ) {
     if (!streaming) {
         val latestText by rememberUpdatedState(text)
@@ -305,7 +308,13 @@ internal fun MarkdownText(
         val blocks = remember(nodes, colors) {
             markdownBlocks(nodes, MdStyle(colors.primary, colors.surfaceVariant, colors.onSurface), { callback(it) }, { mentionCallback(it) })
         }
-        MarkdownBlocks(blocks, model, modifier.testTag(MARKDOWN_TAG))
+        val origin = model.mediaOrigin.takeIf { previews }
+        val media = remember(nodes, origin) { if (origin == null) emptyList() else mediaCitations(nodes) }
+        if (origin == null || media.isEmpty()) MarkdownBlocks(blocks, model, modifier.testTag(MARKDOWN_TAG))
+        else Column(modifier) {
+            MarkdownBlocks(blocks, model, Modifier.testTag(MARKDOWN_TAG))
+            MediaPreviewStrip(media, origin, text.hashCode())
+        }
         return
     }
 

@@ -217,6 +217,7 @@ internal class TranscriptModel(
     val approvals = ApprovalController(viewModelScope, workspaceId, threadId, state.map { it.thread }, host = { core })
 
     private fun activeHostId(): String? = targetHostId ?: browse.value.hostId
+    override val mediaOrigin get() = MediaOrigin(activeHostId(), workspaceId)
 
     private fun scopedBrowse(value: BrowseState, hostView: HostView? = null): BrowseState {
         val target = targetHostId ?: return value

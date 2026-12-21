@@ -3,10 +3,12 @@ package dev.verdeai.core
 import android.media.MediaDataSource
 import java.io.IOException
 
-/** Seekable authenticated byte ranges; at most 256 KiB is cached, never the whole recording. */
+/** Seekable authenticated byte ranges for audio and video; at most 256 KiB is cached, never the whole recording. */
 internal class RangeAudioSource(private val length: Long, private val fetch: (Long, Int) -> ByteArray) : MediaDataSource() {
     @Volatile private var closed = false
     var onClose: () -> Unit = {}
+    /** Bytes that may still be fetched; previews set a limit, playback has none. */
+    @Volatile var budget = Long.MAX_VALUE
     private var start = -1L
     private var cache = ByteArray(0)
     override fun getSize() = length
@@ -16,7 +18,10 @@ internal class RangeAudioSource(private val length: Long, private val fetch: (Lo
         if (position >= length) return -1
         if (position < 0) throw IOException("audio_offset")
         if (position < start || position >= start + cache.size) {
-            val next = fetch(position, minOf(256 * 1024L, length - position).toInt())
+            val wanted = minOf(256 * 1024L, length - position)
+            if (wanted > budget) throw IOException("audio_budget")
+            budget -= wanted
+            val next = fetch(position, wanted.toInt())
             if (closed) throw IOException("audio_closed")
             cache = next; start = position
         }

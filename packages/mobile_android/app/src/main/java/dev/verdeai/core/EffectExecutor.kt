@@ -326,6 +326,8 @@ class EffectExecutor(
                                 done(it.code, null)
                                 return
                             }
+                            // Without ranges a video could only be pulled whole: refuse it; the viewer still offers Download.
+                            if (audioProbe && it.code == 200 && url.queryParameter("path").orEmpty().substringAfterLast('.', "").lowercase() in setOf("mp4", "m4v", "mov")) throw ResponseLimit()
                             if (e.max_response_bytes == 0L) {
                                 val file = try { java.io.File.createTempFile("verde-download-", ".tmp") } catch (_: IOException) { throw FileWriteFailure() }
                                 try {

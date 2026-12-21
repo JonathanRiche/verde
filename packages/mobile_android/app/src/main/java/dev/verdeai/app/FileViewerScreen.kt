@@ -152,6 +152,8 @@ internal fun FileViewerScreen(
     hostLabel: String? = null,
 ) {
     val state by model.state.collectAsState()
+    val media = LocalMediaPreviews.current?.previews
+    val playOnOpen = remember(model) { media?.takePlay(model.path) == true }
     val saving = model.download.collectAsState().value == DownloadStatus.Saving
     val download = rememberDownload(model, title)
     // A cited line is only visible in the source; a plain markdown link opens formatted.
@@ -245,6 +247,7 @@ internal fun FileViewerScreen(
                         is FileContent.Markdown -> if (formatted) MarkdownFile(content, model, onCitation, fullWidth) else TextFile(content.source, target)
                         is FileContent.Image -> ImageFile(content.bitmap)
                         is FileContent.Audio -> AudioFile(content.body)
+                        is FileContent.Video -> VideoFile(content.body, playOnOpen)
                         is FileContent.Html -> if (formatted) HtmlFile(content, model.path ?: "", model.previewRoot) else TextFile(content.source, target)
                         is FileContent.Unsupported -> Centered {
                             SelectionContainer(modifier = Modifier.pointerHoverIcon(PointerIcon.Text)) { Column(horizontalAlignment = Alignment.CenterHorizontally) {

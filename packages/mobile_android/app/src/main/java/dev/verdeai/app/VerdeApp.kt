@@ -600,6 +600,12 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             is FileCitationResolution.Ambiguous -> ambiguousFile = resolved
         }
     }
+    val appContext = LocalContext.current.applicationContext
+    val previews: MediaPreviews = viewModel(factory = viewModelFactory { initializer { MediaPreviews(hosts) { MediaPreviews.isMetered(appContext) } } })
+    val mediaPreviews = remember(previews, devices.devices) {
+        MediaPreviewHost(previews, devices.devices) { target, citation -> nav.navigate(Routes.file(target.workspaceId, citation, target.hostId)) }
+    }
+    LaunchedEffect(devices.devices) { devices.devices.forEach { if (it.view?.auth_state in HostsModel.WIPED) previews.forget(it.hostId) } }
     val companionScreen: @Composable (String?, String) -> Unit = { requestedHost, id ->
         val targetHost = requestedHost?.takeIf { it.isNotEmpty() } ?: browseState.hostId.orEmpty()
         val hostProjection = devices.devices.find { it.hostId == targetHost }
@@ -684,7 +690,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         }
     }
     CompositionLocalProvider(LocalQuestionDetails provides questionDetails, LocalHiddenThreads provides companionThreads, LocalWorkspaceLabels provides workspaceNames,
-        LocalCompanionDirectory provides companionDirectory, LocalChatContext provides chatContext) {
+        LocalCompanionDirectory provides companionDirectory, LocalChatContext provides chatContext, LocalMediaPreviews provides mediaPreviews) {
     // The optional bubble floats only over the phone list, never over the keyboard or a dialog.
     val topLevel = route == Routes.HOME
     val imeUp = WindowInsets.isImeVisible

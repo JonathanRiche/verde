@@ -30,7 +30,7 @@ import java.util.UUID
  * The one exception is an explicit Download, which writes the original bytes only to the
  * document the user picked in the system file picker.
  */
-internal enum class ViewerKind { Text, Markdown, Image, Svg, Pdf, Office, Audio, Html }
+internal enum class ViewerKind { Text, Markdown, Image, Svg, Pdf, Office, Audio, Video, Html }
 
 private val IMAGE_EXTS = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp")
 private val MARKDOWN_EXTS = setOf("md", "markdown")
@@ -48,6 +48,7 @@ internal fun viewerKind(path: String): ViewerKind = when (val ext = fileExtensio
     in IMAGE_EXTS -> ViewerKind.Image
     "svg" -> ViewerKind.Svg
     "mp3", "m4a", "wav", "ogg" -> ViewerKind.Audio
+    in VIDEO_EXTS -> ViewerKind.Video
     "html", "htm" -> ViewerKind.Html
     in MARKDOWN_EXTS -> ViewerKind.Markdown
     "pdf" -> ViewerKind.Pdf
@@ -58,7 +59,8 @@ internal fun viewerKind(path: String): ViewerKind = when (val ext = fileExtensio
 /** How [path] is fetched for viewing: Office converts to PDF; script-capable types come as attachments. */
 internal fun viewerFetchKind(path: String): FileKind = when {
     viewerKind(path) == ViewerKind.Office -> FileKind.preview
-    viewerKind(path) == ViewerKind.Audio -> FileKind.audio
+    // `audio` is the core's ranged media fetch; video uses the same one.
+    viewerKind(path) in setOf(ViewerKind.Audio, ViewerKind.Video) -> FileKind.audio
     viewerKind(path) == ViewerKind.Html -> FileKind.html
     fileExtension(path) in ATTACHMENT_EXTS -> FileKind.download
     else -> FileKind.file
@@ -196,7 +198,7 @@ internal fun viewerLimit(kind: ViewerKind) = when (kind) {
     ViewerKind.Text, ViewerKind.Markdown, ViewerKind.Html -> MAX_TEXT_BYTES
     ViewerKind.Image -> MAX_DOCUMENT_BYTES
     ViewerKind.Svg -> MAX_IMAGE_BYTES
-    ViewerKind.Pdf, ViewerKind.Office, ViewerKind.Audio -> MAX_DOCUMENT_BYTES
+    ViewerKind.Pdf, ViewerKind.Office, ViewerKind.Audio, ViewerKind.Video -> MAX_DOCUMENT_BYTES
 }
 
 internal fun fileTypeLabel(path: String) = fileExtension(path).takeIf { it.isNotEmpty() }?.uppercase()?.plus(" file") ?: "Binary file"
@@ -261,6 +263,7 @@ internal sealed interface FileContent {
     class Markdown(val source: Text, val nodes: List<MarkdownNode>) : FileContent
     class Image(val bitmap: ImageBitmap) : FileContent
     class Audio(val body: FileBody) : FileContent
+    class Video(val body: FileBody) : FileContent
     class Html(val source: Text, val access: PreviewAccess? = null) : FileContent
     class Unsupported(val size: Long, val type: String) : FileContent
     /** Rendered by a sandboxed WebView (no scripts, network or file access); [source] is the XML. */
@@ -726,29 +729,8 @@ internal class FileViewerModel(
     }
 
     /** Returns the body as a [ByteArray], or a failed [FileViewState]. */
-    private suspend fun fetchBytes(host: CoreHost, target: String, fetchKind: FileKind, maxBytes: Long): Any {
-        return withTimeoutOrNull(if (fetchKind in setOf(FileKind.download, FileKind.audio)) maxOf(waitMs, 650_000L) else waitMs) {
-            // The document picker backgrounds the process. Its result can be delivered before
-            // ON_START reaches the core; sending now would be rejected as cancelled. Wait for
-            // the core's projection, then let it refresh the bearer before emitting the GET.
-            val ready = host.hosts.map { q -> q?.data?.items?.firstOrNull() }.first {
-                it?.lifecycle == Lifecycle.foreground || it?.auth_state in HostsModel.WIPED
-            }
-            if (ready?.auth_state in HostsModel.WIPED) {
-                return@withTimeoutOrNull FileViewState(loading = false, problem = FileProblem.Unavailable, retryable = true)
-            }
-            val intent = UUID.randomUUID().toString()
-            try {
-            host.send { n, w -> EventFileOpen(now_ms = n, wall_time_ms = w, intent_id = intent, path = target,
-                kind = fetchKind, max_bytes = maxBytes) }
-            val op = host.operations.map { q -> q?.data?.items?.find { it.intent_id == intent } }
-                .first { it != null && it.state != "pending" }!!
-            if (op.state != "succeeded") {
-                FileViewState(loading = false, problem = fileProblem(op.error?.code), retryable = op.error?.retryable == true)
-            } else host.takeFile(intent) ?: FileViewState(loading = false, problem = FileProblem.Failed, retryable = true)
-            } finally { host.discardFile(intent) }
-        } ?: FileViewState(loading = false, problem = FileProblem.Timeout, retryable = true)
-    }
+    private suspend fun fetchBytes(host: CoreHost, target: String, fetchKind: FileKind, maxBytes: Long): Any =
+        fetchFile(host, target, fetchKind, maxBytes, if (fetchKind in setOf(FileKind.download, FileKind.audio)) maxOf(waitMs, 650_000L) else waitMs)
 
     private suspend fun fetch(host: CoreHost, target: String): FileViewState {
         var partial: FilePartial? = null
@@ -775,7 +757,7 @@ internal class FileViewerModel(
                 rpcResult ?: httpResult ?: FileViewState(loading = false, problem = FileProblem.Failed, retryable = true)
             }
         } else {
-            val rpcResult = if (kind in setOf(ViewerKind.Audio, ViewerKind.Image)) null else effectiveReader?.invoke(host)
+            val rpcResult = if (kind in setOf(ViewerKind.Audio, ViewerKind.Video, ViewerKind.Image)) null else effectiveReader?.invoke(host)
             // SVGs above the 2 MiB edit ceiling still render full vector preview via /api/file up to 16 MiB (read-only).
             if (kind == ViewerKind.Svg && rpcResult is PartialBytes && !rpcResult.canLoadFull) {
                 fetchBytes(host, target, viewerFetchKind(target), limit)
@@ -785,6 +767,7 @@ internal class FileViewerModel(
         }
         val bytes = when (body) {
             is FileBody -> {
+                if (kind == ViewerKind.Video) return FileViewState(loading = false, content = FileContent.Video(body))
                 if (kind == ViewerKind.Audio) return FileViewState(loading = false, content = FileContent.Audio(body))
                 if (kind == ViewerKind.Html && preview == null) preview = body.takePreviewAccess()
                 body.use { it.bytes }
@@ -822,6 +805,7 @@ internal class FileViewerModel(
         ViewerKind.Pdf, ViewerKind.Office ->
             (if (bytes.isEmpty()) null else decoders.pdf(bytes))?.let { FileContent.Pdf(it) } ?: FileProblem.Unreadable
         ViewerKind.Audio -> FileContent.Audio(FileBody(bytes, null))
+        ViewerKind.Video -> FileProblem.Unreadable
         ViewerKind.Text, ViewerKind.Markdown, ViewerKind.Html -> {
             val text = decodeText(bytes)
             if (text == null) FileContent.Unsupported(bytes.size.toLong(), path?.let(::fileTypeLabel) ?: "Binary file")
@@ -894,6 +878,7 @@ internal class FileViewerModel(
         mutableState.value = next
         if (old is FileContent.Html && old !== next.content) old.access?.close()
         if (old is FileContent.Audio && old !== next.content) old.body.close()
+        if (old is FileContent.Video && old !== next.content) old.body.close()
         if (old is FileContent.Pdf && old !== next.content) closeDocument(old.document)
     }
 
@@ -901,6 +886,7 @@ internal class FileViewerModel(
         scope.cancel()
         (mutableState.value.content as? FileContent.Html)?.access?.close()
         (mutableState.value.content as? FileContent.Audio)?.body?.close()
+        (mutableState.value.content as? FileContent.Video)?.body?.close()
         (mutableState.value.content as? FileContent.Pdf)?.let { closeDocument(it.document) }
         mutableState.value = FileViewState(loading = false)
     }
@@ -914,4 +900,29 @@ internal class FileViewerModel(
         const val WAIT_MS = 150_000L
         private val closer = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     }
+}
+
+/** Fetches [target] through the core: its [FileBody], or a failed [FileViewState]. Shared by the viewer and chat previews. */
+internal suspend fun fetchFile(host: CoreHost, target: String, fetchKind: FileKind, maxBytes: Long, waitMs: Long): Any {
+    return withTimeoutOrNull(waitMs) {
+        // The document picker backgrounds the process. Its result can be delivered before
+        // ON_START reaches the core; sending now would be rejected as cancelled. Wait for
+        // the core's projection, then let it refresh the bearer before emitting the GET.
+        val ready = host.hosts.map { q -> q?.data?.items?.firstOrNull() }.first {
+            it?.lifecycle == Lifecycle.foreground || it?.auth_state in HostsModel.WIPED
+        }
+        if (ready?.auth_state in HostsModel.WIPED) {
+            return@withTimeoutOrNull FileViewState(loading = false, problem = FileProblem.Unavailable, retryable = true)
+        }
+        val intent = UUID.randomUUID().toString()
+        try {
+        host.send { n, w -> EventFileOpen(now_ms = n, wall_time_ms = w, intent_id = intent, path = target,
+            kind = fetchKind, max_bytes = maxBytes) }
+        val op = host.operations.map { q -> q?.data?.items?.find { it.intent_id == intent } }
+            .first { it != null && it.state != "pending" }!!
+        if (op.state != "succeeded") {
+            FileViewState(loading = false, problem = fileProblem(op.error?.code), retryable = op.error?.retryable == true)
+        } else host.takeFile(intent) ?: FileViewState(loading = false, problem = FileProblem.Failed, retryable = true)
+        } finally { host.discardFile(intent) }
+    } ?: FileViewState(loading = false, problem = FileProblem.Timeout, retryable = true)
 }
