@@ -2594,11 +2594,13 @@ const MidTaskRequest = struct {
     }
 };
 
-fn midTaskUnavailable(self: anytype, thread: *const ChatThread) ?[]const u8 {
+/// `mention_target` names the composer whose mention chips feed `thread`
+/// (`.main` or `.companion`).
+fn midTaskUnavailable(self: anytype, thread: *const ChatThread, mention_target: anytype) ?[]const u8 {
     if (!self.app_config.mid_task_replies) return "Enable mid-task replies in Chat settings.";
     if (threadUsesRemoteRuntime(thread)) return "Mid-task replies are available on local hosts only.";
     if (daemon_features.current().unavailableReason(.mid_task_reply)) |reason| return reason;
-    if (thread.draftImageCount() != 0 or self.issues.chipCount(thread.local_thread_id) != 0 or self.hasDraftMentionsForTarget(.main))
+    if (thread.draftImageCount() != 0 or self.issues.chipCount(thread.local_thread_id) != 0 or self.hasDraftMentionsForTarget(mention_target))
         return "Mid-task replies support plain text only. Remove attachments and mentions first.";
     return null;
 }
@@ -2606,20 +2608,34 @@ fn midTaskUnavailable(self: anytype, thread: *const ChatThread) ?[]const u8 {
 /// Send a side question without touching the current send or its queued follow-up.
 pub fn requestMidTaskReply(self: anytype) void {
     const thread = self.currentThread();
-    if (midTaskUnavailable(self, thread)) |reason| return self.setSidebarNotice(reason);
-    if (std.mem.trim(u8, thread.currentDraft(), &std.ascii.whitespace).len == 0)
-        return self.setSidebarNotice("Type a message first.");
-    startMidTaskRequest(self, thread) catch |err| return self.setSidebarNotice(switch (err) {
-        error.NotRunning => "A running chat turn is required.",
-        error.Busy => "Still sending the previous question.",
-        else => "Could not send the mid-task question.",
-    });
+    if (requestMidTaskReplyFor(self, self.currentProject().id, thread, thread.currentDraft(), .main)) |reason|
+        return self.setSidebarNotice(reason);
     self.clearDraft();
     self.resetComposerInputWidget();
     self.updateFileSearch();
 }
 
-fn startMidTaskRequest(self: anytype, thread: *const ChatThread) !void {
+/// Starts a side question `prompt` on `thread`'s running turn, for composers
+/// other than the main one (the Companion sidecar). Returns the user-facing
+/// reason when nothing was sent; callers clear their draft only on null.
+pub fn requestMidTaskReplyFor(
+    self: anytype,
+    project_id: []const u8,
+    thread: *const ChatThread,
+    prompt: []const u8,
+    mention_target: anytype,
+) ?[]const u8 {
+    if (midTaskUnavailable(self, thread, mention_target)) |reason| return reason;
+    if (std.mem.trim(u8, prompt, &std.ascii.whitespace).len == 0) return "Type a message first.";
+    startMidTaskRequest(self, project_id, thread, prompt) catch |err| return switch (err) {
+        error.NotRunning => "A running chat turn is required.",
+        error.Busy => "Still sending the previous question.",
+        else => "Could not send the mid-task question.",
+    };
+    return null;
+}
+
+fn startMidTaskRequest(self: anytype, project_id: []const u8, thread: *const ChatThread, prompt: []const u8) !void {
     const page = std.heap.page_allocator;
     const requests = &self.chat_controller.mid_task_requests;
     try requests.ensureUnusedCapacity(page, 1);
@@ -2636,10 +2652,10 @@ fn startMidTaskRequest(self: anytype, thread: *const ChatThread) !void {
         for (requests.items) |other| if (std.mem.eql(u8, other.turn_id, turn_id)) return error.Busy;
         request.turn_id = try alloc.dupe(u8, turn_id);
     }
-    request.project_id = try alloc.dupe(u8, self.currentProject().id);
+    request.project_id = try alloc.dupe(u8, project_id);
     request.thread_id = try alloc.dupe(u8, thread.local_thread_id);
     request.pref_path = try alloc.dupe(u8, self.storage.pref_path);
-    request.prompt = try alloc.dupe(u8, thread.currentDraft());
+    request.prompt = try alloc.dupe(u8, prompt);
     request.worker = try std.Thread.spawn(.{}, MidTaskRequest.run, .{request});
     requests.appendAssumeCapacity(request);
 }
@@ -2671,26 +2687,59 @@ fn pollMidTaskRequests(self: anytype) bool {
     return changed;
 }
 
+const MID_TASK_ASK_HINT = if (builtin.target.os.tag == .macos) "Cmd+Enter to ask" else "Ctrl+Enter to ask";
+
+const MidTaskTurnState = struct { pending: bool, can_ask: bool };
+
+fn midTaskTurnState(thread: *const ChatThread) MidTaskTurnState {
+    const send = thread.send_state;
+    send.mutex.lock();
+    defer send.mutex.unlock();
+    return .{
+        .pending = send.status == .pending,
+        .can_ask = send.daemon_owned and send.daemon_turn_id != null and !send.stop_requested and !send.acceptance_pending,
+    };
+}
+
 pub fn pendingFollowupHint(self: anytype) ?[:0]const u8 {
     if (self.project_controller.projects.items.len == 0) return null;
     const thread = self.currentThread();
-    const send = thread.send_state;
-    send.mutex.lock();
-    const pending = send.status == .pending;
-    const can_ask = send.daemon_owned and send.daemon_turn_id != null and !send.stop_requested and !send.acceptance_pending;
-    send.mutex.unlock();
-    if (!pending) return null;
-    if (can_ask and midTaskUnavailable(self, thread) == null) {
-        const ask = if (builtin.target.os.tag == .macos) "Cmd+Enter to ask" else "Ctrl+Enter to ask";
+    const turn = midTaskTurnState(thread);
+    if (!turn.pending) return null;
+    if (turn.can_ask and midTaskUnavailable(self, thread, .main) == null) {
         return if (providerSupportsSteer(thread.provider))
-            ask ++ " · Enter to steer · Tab to queue"
+            MID_TASK_ASK_HINT ++ " · Enter to steer · Tab to queue"
         else
-            ask ++ " · Enter or Tab to queue";
+            MID_TASK_ASK_HINT ++ " · Enter or Tab to queue";
     }
     return if (providerSupportsSteer(thread.provider))
         "Enter to steer \u{00B7} Tab to queue"
     else
         "Enter to queue";
+}
+
+/// Sidecar composer hint while the local Companion turn can take a side
+/// question and the draft has text. Null otherwise, including for remote
+/// companions (no local thread) and while renaming or editing orders.
+pub fn companionFollowupHint(self: anytype) ?[:0]const u8 {
+    if (self.companion_controller.editingSettings()) return null;
+    if (std.mem.trim(u8, self.companion_composer.text(), &std.ascii.whitespace).len == 0) return null;
+    const thread = self.activeCompanionThread() orelse return null;
+    const turn = midTaskTurnState(thread);
+    if (!turn.pending or !turn.can_ask or midTaskUnavailable(self, thread, .companion) != null) return null;
+    return companionAskHint(providerSupportsSteer(thread.provider));
+}
+
+/// The sidecar has no Tab-to-queue binding, so only Ask and Enter are listed.
+fn companionAskHint(steer: bool) [:0]const u8 {
+    return if (steer) MID_TASK_ASK_HINT ++ " · Enter to steer" else MID_TASK_ASK_HINT ++ " · Enter to queue";
+}
+
+test "companion ask hint names the primary-modifier ask and Enter's mid-turn action" {
+    const ask = if (builtin.target.os.tag == .macos) "Cmd+Enter to ask" else "Ctrl+Enter to ask";
+    try std.testing.expectEqualStrings(ask ++ " · Enter to steer", companionAskHint(true));
+    try std.testing.expectEqualStrings(ask ++ " · Enter to queue", companionAskHint(false));
+    try std.testing.expect(std.mem.indexOf(u8, companionAskHint(true), "Tab") == null);
 }
 
 pub fn interruptThreadViaHarness(

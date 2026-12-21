@@ -3369,6 +3369,22 @@ fn steerCompanionTurn(state: anytype, text: []const u8) bool {
     return true;
 }
 
+/// Ctrl/Cmd+Enter mid-turn: a side question to the local companion's running
+/// turn, answered inline without steering it. Clears the draft like a steer.
+fn askCompanionMidTask(state: anytype) void {
+    const location = state.activeCompanionThreadLocation() orelse return;
+    const project = &state.project_controller.projects.items[location.project_index];
+    const thread = &project.threads.items[location.thread_index];
+    state.markDirty();
+    if (chat_controller.requestMidTaskReplyFor(state, project.id, thread, state.companion_composer.text(), .companion)) |reason| {
+        state.companion_controller.ui_error = reason;
+        return;
+    }
+    thread.setDraft("");
+    projectCompanionDraftForOwner(state, project.id, thread.local_thread_id);
+    state.companion_controller.ui_error = null;
+}
+
 fn sendCompanionThreadDraft(state: anytype, workspace_id: []const u8, local_thread_id: []const u8, text: []const u8) !bool {
     const resolved = state.projectThreadIndexByLocalId(workspace_id, local_thread_id) orelse return false;
     if (!state.isActiveCompanionThread(workspace_id, local_thread_id)) return false;
@@ -9128,6 +9144,7 @@ pub const AppState = struct {
     pub const pendingFollowupSnapshot = chat_controller.pendingFollowupSnapshot;
     pub const pendingFollowupSnapshotCached = chat_controller.pendingFollowupSnapshotCached;
     pub const pendingFollowupHint = chat_controller.pendingFollowupHint;
+    pub const companionFollowupHint = chat_controller.companionFollowupHint;
     pub const interruptThreadViaHarness = chat_controller.interruptThreadViaHarness;
     pub const steerThreadViaHarness = chat_controller.steerThreadViaHarness;
     pub const steerDaemonChatTurn = chat_controller.steerDaemonChatTurn;
@@ -15642,6 +15659,14 @@ pub const AppState = struct {
                     return true;
                 }
             }
+        }
+        // Like the chat composer: only the raw platform modifier asks a side
+        // question of a running local turn; plain Enter still steers.
+        if ((event.key == .@"return" or event.key == .kp_enter) and event.mod.primary() and !event.mod.alt and !event.mod.shift and
+            !self.companion_controller.editingSettings() and companionTurnRunning(self))
+        {
+            if (!event.repeat) askCompanionMidTask(self);
+            return true;
         }
         const key = paletteComposerKeyFromEvent(event) orelse return false;
         if (key.primary and key.code == .v) {

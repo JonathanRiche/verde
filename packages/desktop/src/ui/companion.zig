@@ -2944,10 +2944,30 @@ fn renderFooter(state: *runtime.AppState, geometry: Geometry) void {
         state.beginMentionChipHits(.companion);
         companion_mention_hits = .{};
     } else {
+        renderCompanionFollowupHint(state);
         state.updateCompanionMentionSearch();
         const chips_h = renderCompanionMentionChips(state, geometry, footer);
         renderCompanionMentionPopup(state, geometry, footer, chips_h);
     }
+}
+
+// Mid-turn shortcut hint in the composer's bottom-right corner, matching the
+// chat composer's queue/steer hint. Plain chrome: not selectable.
+fn renderCompanionFollowupHint(state: *runtime.AppState) void {
+    const hint = state.companionFollowupHint() orelse return;
+    const s = companionScale();
+    const tr = state.companion_composer.textRect();
+    const pad = 7.0 * s;
+    const font = META_FONT * s;
+    const label_h = font * 1.4;
+    const max_w = @max(tr.w - pad * 2.0, 1.0 * s);
+    // On a narrow sidecar keep the Ask shortcut whole instead of cutting
+    // through the second chord.
+    const short = if (text_measure.textWidth(.ui, font, hint) + 2.0 * s > max_w) hint[0 .. std.mem.indexOf(u8, hint, " · ") orelse hint.len] else hint;
+    const label_w = @min(text_measure.textWidth(.ui, font, short) + 2.0 * s, max_w);
+    const prev_z = state.palette_overlay_batch.setZIndex(state.palette_overlay_batch.current_z_index + 2);
+    defer state.palette_overlay_batch.restoreZIndex(prev_z);
+    queueText(state, .{ .x = tr.x + tr.w - label_w - pad, .y = tr.y + tr.h - label_h - pad * 0.5, .w = label_w, .h = label_h }, short, color(theme.companionChrome().text_muted), font, tr);
 }
 
 fn renderCompanionMentionChips(state: *runtime.AppState, geometry: Geometry, footer: palette.Rect) f32 {
