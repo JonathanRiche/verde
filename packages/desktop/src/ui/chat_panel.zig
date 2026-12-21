@@ -28,12 +28,14 @@ const chat_types = @import("../state/chat_types.zig");
 const quiet_markers = @import("../chat/quiet_markers.zig");
 const linked_chats = @import("../state/linked_chats_controller.zig");
 const git_changes = @import("../state/git_changes_controller.zig");
+const file_viewer_controller = @import("../state/file_viewer_controller.zig");
 const issue_context = app_state.issue_controller.issue_context;
 const chat_markdown = @import("chat_markdown.zig");
 const colors = @import("colors.zig");
 const composer_pickers = @import("composer_pickers.zig");
 const diff_render = @import("diff_render.zig");
 const file_icons = @import("file_icons.zig");
+const media_previews = app_state.media_previews;
 const runtime = @import("runtime.zig");
 const terminal_panel = @import("terminal_panel.zig");
 const text_measure = @import("text_measure.zig");
@@ -291,6 +293,25 @@ const TranscriptImageHit = struct {
 };
 var transcript_image_hit_count: usize = 0;
 var transcript_image_hits: [MAX_TRANSCRIPT_IMAGE_HITS]TranscriptImageHit = @as([MAX_TRANSCRIPT_IMAGE_HITS]TranscriptImageHit, @splat(.{}));
+
+/// One preview tile under a message, from the last paint. `entry` outlives
+/// the frame (previews are freed with the app state).
+const MediaTileHit = struct {
+    /// Unclipped tile and the strip it scrolls in.
+    tile: palette.Rect,
+    strip: palette.Rect,
+    /// The part that takes clicks; empty when scrolled out sideways.
+    visible: palette.Rect,
+    thread_key: u64,
+    strip_key: u64,
+    max_scroll: f32,
+    entry: *media_previews.Entry,
+};
+const MAX_MEDIA_TILE_HITS = 128;
+var media_tile_hit_count: usize = 0;
+var media_tile_hits: [MAX_MEDIA_TILE_HITS]MediaTileHit = undefined;
+/// Tile holding keyboard focus (Tab from the transcript).
+var media_tile_focus: ?struct { strip_key: u64, entry: *media_previews.Entry } = null;
 
 /// Geometry of the transcript scrollbar from the last paint. Captured during
 /// render so the mouse handlers can do hit-testing without rebuilding the
@@ -686,6 +707,7 @@ pub fn resetTranscriptHitCache() void {
     bang_retry_hit_count = 0;
     rewind_hit_count = 0;
     transcript_image_hit_count = 0;
+    media_tile_hit_count = 0;
     git_commit_hit_count = 0;
     pending_row_hit_count = 0;
     releasePendingHitText();
@@ -3213,6 +3235,7 @@ const TranscriptAction = union(enum) {
     retry_command: []const u8,
     rewind: *const RewindHit,
     image_open: [:0]const u8,
+    media_open: *media_previews.Entry,
     git_commit_link: []const u8,
     git_commit_push: []const u8,
     workspace_setup: WorkspaceSetupHit,
@@ -3260,6 +3283,9 @@ fn transcriptActionAt(x: f32, y: f32) ?TranscriptAction {
     while (index < transcript_image_hit_count) : (index += 1) {
         const hit = transcript_image_hits[index];
         if (rectContains(hit.rect, x, y)) return .{ .image_open = hit.path };
+    }
+    for (media_tile_hits[0..media_tile_hit_count]) |hit| {
+        if (rectContains(hit.visible, x, y)) return .{ .media_open = hit.entry };
     }
     index = 0;
     while (index < git_commit_hit_count) : (index += 1) {
@@ -4052,6 +4078,10 @@ pub fn handleTranscriptPaletteMouseButton(state: *app_state.AppState, x: f32, y:
                 else
                     state.openRewindForThreadMessage(pane_id, rewind_hit.threadId(), rewind_hit.message_index),
                 .image_open => |path| state.openImageModal(path),
+                .media_open => |entry| {
+                    media_tile_focus = null;
+                    openMediaTile(state, entry);
+                },
                 .git_commit_link => |url| {
                     state.blurPaletteComposer();
                     state.openConfiguredChatWebLink(url);
@@ -5886,6 +5916,10 @@ fn transcriptLayoutVariantHash(state: *app_state.AppState) u64 {
     hasher.update(std.mem.asBytes(&companion_items));
     const answered_items = needs_you_view.answeredLayoutHash(state);
     hasher.update(std.mem.asBytes(&answered_items));
+    // Preview tiles come and go as files are checked and folders load.
+    hasher.update(std.mem.asBytes(&state.media_previews.revision));
+    const roots_status = state.fileViewerRootsState().status;
+    hasher.update(std.mem.asBytes(&roots_status));
     return hasher.final();
 }
 
@@ -9071,7 +9105,8 @@ fn transcriptCommittedMessageHeight(state: *app_state.AppState, message_index: u
         issueCardCount(message.role, message.body) != null;
     // R8: a reaction strip under the message (outside the height cache; a
     // reaction change bumps the layout variant instead).
-    const reactions_h = messageReactionStripHeight(message);
+    // The preview strip is outside that cache for the same reason.
+    const reactions_h = messageReactionStripHeight(message) + mediaStripHeight(mediaTiles(state, message_index, message));
     if (!has_dynamic_collapse) {
         if (state.cachedTranscriptMessageHeight(message_index, column_width, message.body, message.role, message.author, false, image_present)) |height| {
             return height + reactions_h;
@@ -9313,7 +9348,9 @@ fn renderTranscriptMessage(state: *app_state.AppState, thread: *const app_state.
     bubble_avatar = if (attribution) |value| value.appearance else null;
     defer bubble_avatar = null;
     renderTranscriptBubbleFromParts(state, column, y, height, message.role, role_label, message.body, false, false, clip, message_index, false, false);
-    renderTranscriptImages(state, column, y, height, message, clip);
+    const tiles = mediaTiles(state, message_index, message);
+    renderTranscriptImages(state, column, y, height - mediaStripHeight(tiles), message, clip);
+    renderMediaStrip(state, thread, column, y + height - mediaStripHeight(tiles), message, message_index, tiles, clip);
     renderRewindAction(state, thread, column, y, height, message, message_index, clip);
 }
 
@@ -9668,6 +9705,293 @@ fn renderTranscriptImagesFromParts(
         }
         image_y += thumb_h + gap;
     }
+}
+
+// ----- Previews of linked files -----
+
+const MEDIA_TILE_H_CSS: f32 = 160.0;
+const MEDIA_TILE_MIN_W_CSS: f32 = 96.0;
+const MEDIA_TILE_MAX_W_CSS: f32 = 240.0;
+const MEDIA_TILE_PAD_CSS: f32 = 6.0;
+const MEDIA_TILE_LABEL_CSS: f32 = 20.0;
+const MEDIA_STRIP_GAP_CSS: f32 = 10.0;
+
+const MediaTiles = struct {
+    entries: [media_previews.MAX_PER_MESSAGE]*media_previews.Entry = undefined,
+    count: usize = 0,
+
+    fn slice(self: *const MediaTiles) []const *media_previews.Entry {
+        return self.entries[0..self.count];
+    }
+};
+
+/// Image and video files a settled chat message links to that can be shown:
+/// the chat runs on this machine and the file is inside the workspace's
+/// folders. What is shown changes only between frames, so measuring and
+/// drawing a row agree.
+fn mediaTiles(state: *app_state.AppState, message_index: usize, message: app_state.ChatMessage) MediaTiles {
+    var tiles: MediaTiles = .{};
+    if (!transcriptBodyUsesMarkdown(message.role, false)) return tiles;
+    if (!media_previews.mayMentionMedia(message.body)) return tiles;
+    // Agent notes and cards are not chat prose.
+    if (needs_you_view.isDecisionResolvedPrompt(message.role, message.body) or
+        childNotificationBatch(message.role, message.body) != null or
+        parentSteerBody(message.role, message.body) != null or
+        scheduledRun(message.role, message.body) != null or
+        issueCardCount(message.role, message.body) != null) return tiles;
+    // The same path on another host is another file.
+    if (!std.mem.eql(u8, state.currentThread().selectedRuntimeRoute().profile_id, chat_types.LOCAL_RUNTIME_PROFILE_ID)) return tiles;
+    const roots = state.fileViewerRoots();
+    if (roots.len == 0) return tiles;
+    const effective = if (message.role == .assistant) quiet_markers.stripAssistantQuietMarker(message.body, false) else message.body;
+    const view = state.transcriptMarkdownBodyView(message_index, std.mem.trim(u8, effective, "\n\r\t ")) orelse return tiles;
+
+    const now_ms = unixTimestampMs();
+    var references: [media_previews.MAX_PER_MESSAGE * 2][]const u8 = undefined;
+    var seen: MediaTiles = .{};
+    for (media_previews.collectReferences(view.*, &references)) |reference| {
+        const path = std.fs.path.resolve(state.allocator, &.{ state.currentProject().path, reference }) catch continue;
+        defer state.allocator.free(path);
+        const located = file_viewer_controller.locate(roots, path) orelse continue;
+        const kind = media_previews.kindForPath(path) orelse continue;
+        const entry = state.media_previews.touch(path, located.root.path, kind, now_ms) orelse continue;
+        if (std.mem.indexOfScalar(*media_previews.Entry, seen.slice(), entry) != null) continue;
+        if (seen.count == seen.entries.len) break;
+        seen.entries[seen.count] = entry;
+        seen.count += 1;
+        if (entry.status == .hidden) continue;
+        tiles.entries[tiles.count] = entry;
+        tiles.count += 1;
+    }
+    return tiles;
+}
+
+fn mediaTileHeight() f32 {
+    return theme.scaledUi(MEDIA_TILE_H_CSS + MEDIA_TILE_PAD_CSS * 2.0 + MEDIA_TILE_LABEL_CSS);
+}
+
+/// The strip's share of its row, zero without tiles. A gap above; below it a
+/// matching inset inside the bubble.
+fn mediaStripHeight(tiles: MediaTiles) f32 {
+    if (tiles.count == 0) return 0.0;
+    return mediaTileHeight() + theme.scaledUi(MEDIA_STRIP_GAP_CSS * 2.0);
+}
+
+/// Tile width: the image's own shape within limits, square until known.
+fn mediaTileWidth(entry: *const media_previews.Entry) f32 {
+    const texture = entry.texture;
+    const aspect: f32 = if (texture.valid and texture.height > 0)
+        @as(f32, @floatFromInt(texture.width)) / @as(f32, @floatFromInt(texture.height))
+    else if (entry.kind == .video) 16.0 / 9.0 else 1.0;
+    const media_w = std.math.clamp(MEDIA_TILE_H_CSS * aspect, MEDIA_TILE_MIN_W_CSS, MEDIA_TILE_MAX_W_CSS);
+    return theme.scaledUi(media_w + MEDIA_TILE_PAD_CSS * 2.0);
+}
+
+fn mediaThreadKey(thread: *const app_state.ChatThread) u64 {
+    return std.hash.Wyhash.hash(0x4D45_4449, thread.local_thread_id);
+}
+
+// One sideways-scrolling row of tiles at the bottom of a message.
+fn renderMediaStrip(
+    state: *app_state.AppState,
+    thread: *const app_state.ChatThread,
+    column: palette.Rect,
+    y: f32,
+    message: app_state.ChatMessage,
+    message_index: usize,
+    tiles: MediaTiles,
+    clip: palette.Rect,
+) void {
+    if (tiles.count == 0) return;
+    const pad = theme.scaledUi(14.0);
+    const gap = theme.scaledUi(8.0);
+    const bubble_w = if (message.role == .user) column.w * 0.62 else column.w;
+    const strip = palette.Rect{
+        .x = column.x + column.w - bubble_w + pad,
+        .y = y + theme.scaledUi(MEDIA_STRIP_GAP_CSS),
+        .w = @max(bubble_w - pad * 2.0, theme.scaledUi(80.0)),
+        .h = mediaTileHeight(),
+    };
+    const on_screen = intersectRect(clip, strip);
+    if (on_screen.w <= 0.0 or on_screen.h <= 0.0) return;
+    // Room for the focus ring, which sits outside its tile.
+    const ring_room = theme.ui.focusRingGap() + theme.ui.focusRingWidth();
+    const strip_clip = intersectRect(clip, .{ .x = strip.x - ring_room, .y = strip.y - ring_room, .w = strip.w + ring_room * 2.0, .h = strip.h + ring_room * 2.0 });
+
+    var total: f32 = -gap;
+    for (tiles.slice()) |entry| total += mediaTileWidth(entry) + gap;
+    const max_scroll = @max(total - strip.w, 0.0);
+    const thread_key = mediaThreadKey(thread);
+    const strip_key = std.hash.Wyhash.hash(thread_key, if (message.message_id) |id| id else std.mem.asBytes(&message_index));
+    const scroll = std.math.clamp(state.media_previews.scroll.get(strip_key) orelse 0.0, 0.0, max_scroll);
+
+    var x = strip.x - scroll;
+    for (tiles.slice()) |entry| {
+        const width = mediaTileWidth(entry);
+        const tile = snapRect(.{ .x = x, .y = strip.y, .w = width, .h = strip.h });
+        x += width + gap;
+        const visible = intersectRect(on_screen, tile);
+        const shown = visible.w > 0.0 and visible.h > 0.0;
+        if (media_tile_hit_count < media_tile_hits.len) {
+            media_tile_hits[media_tile_hit_count] = .{
+                .tile = tile,
+                .strip = strip,
+                .visible = if (shown) visible else .{},
+                .thread_key = thread_key,
+                .strip_key = strip_key,
+                .max_scroll = max_scroll,
+                .entry = entry,
+            };
+            media_tile_hit_count += 1;
+        }
+        if (!shown) continue;
+        state.media_previews.want(entry);
+        const focused = if (media_tile_focus) |focus| focus.strip_key == strip_key and focus.entry == entry and state.isTranscriptFocused() else false;
+        renderMediaTile(state, tile, entry, focused, strip_clip);
+    }
+}
+
+fn renderMediaTile(state: *app_state.AppState, tile: palette.Rect, entry: *const media_previews.Entry, focused: bool, clip: palette.Rect) void {
+    const pad = theme.scaledUi(MEDIA_TILE_PAD_CSS);
+    const hovered = rectContains(intersectRect(tile, clip), state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
+    const border = if (hovered) theme.border() else theme.COLOR_PANEL_MUTED;
+    queueRoundedShellClipped(state, tile, paletteColor(theme.COLOR_PANEL_ALT), paletteColor(border), theme.scaledUi(10.0), clip);
+    const media = snapRect(.{ .x = tile.x + pad, .y = tile.y + pad, .w = tile.w - pad * 2.0, .h = theme.scaledUi(MEDIA_TILE_H_CSS) });
+    const media_clip = intersectRect(clip, media);
+    if (media_clip.w > 0.0 and media_clip.h > 0.0) {
+        const dark = entry.kind == .video and !entry.texture.valid;
+        queueRoundedClipped(state, media, paletteColor(if (dark) .{ 0.07, 0.08, 0.09, 1.0 } else theme.COLOR_PANEL_MUTED), theme.scaledUi(8.0), media_clip);
+        if (entry.texture.valid) {
+            const dims = runtime.scaledImageSize(entry.texture.width, entry.texture.height, media.w, media.h);
+            queueImage(state, .{ .x = media.x + (media.w - dims[0]) * 0.5, .y = media.y + (media.h - dims[1]) * 0.5, .w = dims[0], .h = dims[1] }, entry.texture, media_clip);
+        }
+        if (entry.kind == .video) renderVideoMarks(state, media, entry, media_clip);
+    }
+    var label_buf: [256]u8 = undefined;
+    const font = theme.scaledUi(12.0);
+    const label = truncateRoleLabel(&label_buf, std.fs.path.basename(entry.path), media.w, font, .prose_bold);
+    queueText(state, snapRect(.{ .x = media.x, .y = media.y + media.h + theme.scaledUi(4.0), .w = media.w, .h = font * 1.3 }), label, paletteColor(theme.COLOR_TEXT_MUTED), font, clip);
+    if (focused) {
+        const ring_gap = theme.ui.focusRingGap();
+        state.palette_overlay_batch.rectBorderClipped(state.allocator, theme.ui.focusRingRect(tile, ring_gap), paletteColor(theme.ui.focusRingColor()), theme.scaledUi(10.0) + ring_gap, theme.ui.focusRingWidth(), clip) catch {};
+    }
+}
+
+/// Play button in the middle, length in the bottom-right corner.
+fn renderVideoMarks(state: *app_state.AppState, media: palette.Rect, entry: *const media_previews.Entry, clip: palette.Rect) void {
+    const white: palette.Color = .{ .r = 1.0, .g = 1.0, .b = 1.0, .a = 0.96 };
+    const shade: palette.Color = .{ .r = 0.0, .g = 0.0, .b = 0.0, .a = 0.6 };
+    const size = theme.scaledUi(44.0);
+    const cx = media.x + media.w * 0.5;
+    const cy = media.y + media.h * 0.5;
+    queueRoundedClipped(state, snapRect(.{ .x = cx - size * 0.5, .y = cy - size * 0.5, .w = size, .h = size }), shade, size * 0.5, clip);
+    const reach = size * 0.2;
+    // Shifted right: a triangle's visual centre is left of its bounding box's.
+    const left = cx - reach * 0.7;
+    state.palette_overlay_batch.triangleClipped(state.allocator, .{ .x = left, .y = cy - reach }, .{ .x = left, .y = cy + reach }, .{ .x = left + reach * 1.8, .y = cy }, white, clip) catch {};
+    const seconds = entry.duration_s orelse return;
+    var buf: [24]u8 = undefined;
+    const label = media_previews.durationLabel(&buf, seconds);
+    const font = theme.scaledUi(11.0);
+    const inset = theme.scaledUi(6.0);
+    const badge_w = text_measure.textWidth(.prose_bold, font, label) + theme.scaledUi(10.0);
+    const badge_h = theme.scaledUi(18.0);
+    const badge = snapRect(.{ .x = media.x + media.w - inset - badge_w, .y = media.y + media.h - inset - badge_h, .w = badge_w, .h = badge_h });
+    queueRoundedClipped(state, badge, shade, theme.scaledUi(5.0), clip);
+    queueText(state, snapRect(.{ .x = badge.x + theme.scaledUi(5.0), .y = badge.y + (badge.h - font * 1.25) * 0.5, .w = badge.w, .h = font * 1.25 }), label, white, font, clip);
+}
+
+/// Images open as their link does. Verde has no video player, so videos
+/// always open in the system one.
+fn openMediaTile(state: *app_state.AppState, entry: *const media_previews.Entry) void {
+    state.blurPaletteComposer();
+    state.clearTranscriptMarkdownSelection();
+    state.openTranscriptFileReferenceWith(entry.path, if (entry.kind == .video) .system_handler else .default);
+}
+
+/// Sideways wheel (or Shift+wheel) over an overflowing preview strip.
+pub fn handleMediaStripWheel(state: *app_state.AppState, x: f32, y: f32, wheel_x: f32, wheel_y: f32, shift: bool) bool {
+    const delta = if (@abs(wheel_x) > @abs(wheel_y)) wheel_x else if (shift) -wheel_y else return false;
+    if (delta == 0.0) return false;
+    for (media_tile_hits[0..media_tile_hit_count]) |hit| {
+        if (hit.max_scroll <= 0.0 or hit.visible.h <= 0.0) continue;
+        if (!rectContains(.{ .x = hit.strip.x, .y = hit.visible.y, .w = hit.strip.w, .h = hit.visible.h }, x, y)) continue;
+        setMediaStripScroll(state, hit, (hit.strip.x - mediaStripStart(hit)) + delta * theme.scaledUi(TRANSCRIPT_WHEEL_PIXELS));
+        return true;
+    }
+    return false;
+}
+
+/// Left edge of the first tile of `hit`'s strip as drawn.
+fn mediaStripStart(hit: MediaTileHit) f32 {
+    for (media_tile_hits[0..media_tile_hit_count]) |other| {
+        if (other.strip_key == hit.strip_key) return other.tile.x;
+    }
+    return hit.tile.x;
+}
+
+fn setMediaStripScroll(state: *app_state.AppState, hit: MediaTileHit, value: f32) void {
+    state.media_previews.scroll.put(std.heap.page_allocator, hit.strip_key, std.math.clamp(value, 0.0, hit.max_scroll)) catch return;
+    state.markDirty();
+}
+
+/// Tab and Shift+Tab walk the tiles on screen, Enter or Space opens the
+/// focused one, Escape leaves. False hands the key on, so Tab past the last
+/// tile reaches the composer as before.
+pub fn handleMediaTileKey(state: *app_state.AppState, event: *const palette.event.KeyEvent) bool {
+    if (!event.down) return false;
+    if (state.composer_controller.focused or !state.isTranscriptFocused() or state.focusedWorkspacePaneKind() != .chat) {
+        media_tile_focus = null;
+        return false;
+    }
+    if (event.mod.ctrl or event.mod.alt or event.mod.super) return false;
+    const thread_key = mediaThreadKey(state.currentThread());
+    const hits = media_tile_hits[0..media_tile_hit_count];
+    const current: ?usize = if (media_tile_focus) |focus| for (hits, 0..) |hit, index| {
+        if (hit.thread_key == thread_key and hit.strip_key == focus.strip_key and hit.entry == focus.entry) break index;
+    } else null else null;
+    switch (event.hidScancode()) {
+        .tab => {
+            if (event.mod.shift and current == null) return false;
+            var index = current;
+            while (true) {
+                index = if (index) |at|
+                    (if (event.mod.shift) (if (at == 0) null else at - 1) else at + 1)
+                else if (event.mod.shift) null else 0;
+                const at = index orelse break;
+                if (at >= hits.len) break;
+                if (hits[at].thread_key != thread_key) continue;
+                focusMediaTile(state, hits[at]);
+                return true;
+            }
+            media_tile_focus = null;
+            state.markDirty();
+            return event.mod.shift;
+        },
+        .@"return", .kp_enter, .space => {
+            const index = current orelse return false;
+            if (!event.repeat) openMediaTile(state, hits[index].entry);
+            return true;
+        },
+        .escape => {
+            if (current == null) return false;
+            media_tile_focus = null;
+            state.markDirty();
+            return true;
+        },
+        else => return false,
+    }
+}
+
+fn focusMediaTile(state: *app_state.AppState, hit: MediaTileHit) void {
+    media_tile_focus = .{ .strip_key = hit.strip_key, .entry = hit.entry };
+    const scroll = hit.strip.x - mediaStripStart(hit);
+    if (hit.tile.x < hit.strip.x) {
+        setMediaStripScroll(state, hit, scroll - (hit.strip.x - hit.tile.x));
+    } else if (hit.tile.x + hit.tile.w > hit.strip.x + hit.strip.w) {
+        setMediaStripScroll(state, hit, scroll + hit.tile.x + hit.tile.w - hit.strip.x - hit.strip.w);
+    }
+    state.markDirty();
 }
 
 /// Never show an internal `verde-attachment:<id>` reference as a file name.
@@ -15775,4 +16099,73 @@ test "transcriptLinkKind classifies companion and chat mentions separately from 
     try std.testing.expectEqual(TranscriptLinkKind.file, transcriptLinkKind("src/main.zig:12"));
     try std.testing.expect(localFileHref("companion:cmp_1") == null);
     try std.testing.expect(localFileHref("chat:ws_1/th_2") == null);
+}
+
+test "linked files get a preview strip that measures and draws alike" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture = try CursorBenchFixture.init(allocator, 0, 0);
+    defer fixture.deinit(allocator);
+    media_tile_focus = null;
+    const state = fixture.state;
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try fixture.tmp.dir.realPath(io, &root_buf)];
+    try fixture.tmp.dir.writeFile(io, .{ .sub_path = "shot.png", .data = media_previews.TEST_PNG });
+    try fixture.tmp.dir.writeFile(io, .{ .sub_path = "clip.mp4", .data = "not really a video" });
+    const thread = state.currentThreadMutable();
+    const body = try allocator.print("Saved `{s}/shot.png`, `{s}/clip.mp4`, `{s}/missing.png` and `/elsewhere/x.png`.", .{ root, root, root });
+    defer allocator.free(body);
+    try state.appendProjectedMessageToThread(thread, .assistant, "", body, null, &.{});
+    const message = thread.messages.items[0];
+    const width = fixture.column.w;
+
+    file_viewer_controller.testSetReadyRoots(state, &.{}) catch return error.TestUnexpectedResult;
+    const bare = transcriptCommittedMessageHeight(state, 0, message, width);
+    try file_viewer_controller.testSetReadyRoots(state, &.{.{ .id = "home", .name = "home", .path = root }});
+    // Nothing shows until a worker has seen the files.
+    try std.testing.expectEqual(bare, transcriptCommittedMessageHeight(state, 0, message, width));
+    const before = transcriptLayoutVariantHash(state);
+    media_previews.testSettle(state, unixTimestampMs());
+    try std.testing.expect(before != transcriptLayoutVariantHash(state));
+    const tiles = mediaTiles(state, 0, message);
+    try std.testing.expectEqual(@as(usize, 2), tiles.count);
+    const height = transcriptCommittedMessageHeight(state, 0, message, width);
+    try std.testing.expectApproxEqAbs(bare + mediaStripHeight(tiles), height, 0.01);
+
+    state.palette_overlay_batch.clear();
+    resetTranscriptHitCache();
+    renderTranscriptMessage(state, thread, fixture.column, fixture.column.y, height, message, fixture.column, 0);
+    try std.testing.expectEqual(@as(usize, 2), media_tile_hit_count);
+    const first = media_tile_hits[0];
+    try std.testing.expect(first.tile.y >= fixture.column.y + bare);
+    try std.testing.expect(first.tile.y + first.tile.h <= fixture.column.y + height);
+    try std.testing.expect(transcriptActionWantsPointerAt(first.tile.x + 4.0, first.tile.y + 4.0));
+
+    // Keyboard: both tiles in order, then on to the composer.
+    state.composer_controller.focused = false;
+    state.terminal_controller.focused = false;
+    state.browser_controller.pane_focused = false;
+    state.transcript_controller.focused = true;
+    var tab: palette.event.KeyEvent = std.mem.zeroes(palette.event.KeyEvent);
+    tab.down = true;
+    tab.scancode = 15; // evdev KEY_TAB
+    try std.testing.expect(handleMediaTileKey(state, &tab));
+    try std.testing.expectEqualStrings("shot.png", std.fs.path.basename(media_tile_focus.?.entry.path));
+    try std.testing.expect(handleMediaTileKey(state, &tab));
+    try std.testing.expectEqualStrings("clip.mp4", std.fs.path.basename(media_tile_focus.?.entry.path));
+    try std.testing.expect(!handleMediaTileKey(state, &tab));
+    try std.testing.expect(media_tile_focus == null);
+
+    // The same paths in a chat on another host are not this machine's files.
+    const local = thread.runtime_route;
+    thread.runtime_route = try .initDraft(state.allocator, .{
+        .profile_id = "other-host",
+        .repository_id = "repo",
+        .relative_cwd = null,
+    });
+    defer {
+        thread.runtime_route.deinit(state.allocator);
+        thread.runtime_route = local;
+    }
+    try std.testing.expectEqual(@as(usize, 0), mediaTiles(state, 0, message).count);
 }

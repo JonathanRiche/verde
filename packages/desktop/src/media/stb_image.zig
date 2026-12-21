@@ -5,6 +5,7 @@ const std = @import("std");
 const c = struct {
     extern "c" fn stbi_load(filename: [*:0]const u8, x: *c_int, y: *c_int, channels_in_file: *c_int, desired_channels: c_int) ?[*]u8;
     extern "c" fn stbi_load_from_memory(buffer: [*]const u8, len: c_int, x: *c_int, y: *c_int, channels_in_file: *c_int, desired_channels: c_int) ?[*]u8;
+    extern "c" fn stbi_info_from_memory(buffer: [*]const u8, len: c_int, x: *c_int, y: *c_int, channels_in_file: *c_int) c_int;
     extern "c" fn stbi_image_free(retval_from_stbi_load: ?*anyopaque) void;
 };
 
@@ -43,4 +44,14 @@ pub fn loadFromMemory(bytes: []const u8) !LoadedImage {
         .height = height,
         .channels = 4,
     };
+}
+
+/// Width and height from the header alone; null when stb cannot decode it.
+pub fn infoFromMemory(bytes: []const u8) ?[2]u32 {
+    var width: c_int = 0;
+    var height: c_int = 0;
+    var channels: c_int = 0;
+    if (c.stbi_info_from_memory(bytes.ptr, @intCast(bytes.len), &width, &height, &channels) == 0) return null;
+    if (width <= 0 or height <= 0) return null;
+    return .{ @intCast(width), @intCast(height) };
 }

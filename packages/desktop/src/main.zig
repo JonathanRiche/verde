@@ -539,6 +539,7 @@ fn mainInner(init: std.process.Init) !void {
                 app_state.pollIssues();
                 // Files stage 2 defines this; guarded so the hook lands first.
                 if (@hasDecl(AppState, "pollFileViewer")) app_state.pollFileViewer();
+                native_state.media_previews.poll(app_state, platform_runtime.unixTimestampMs());
                 app_state.pollUpdateCheck();
                 app_state.pollInterruptedChatResume();
             }
@@ -2309,6 +2310,9 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 syncWindowTextInput(window, state);
                 return true;
             }
+            if (chat_panel_ui.handleMediaTileKey(state, key_event)) {
+                return true;
+            }
             if (!state.composer_controller.composer.focused and keyboard.workspaceFocusPromptForEvent(key_event)) {
                 if (state.focusPromptForFocusedChatWorkspacePane()) {
                     syncWindowTextInput(window, state);
@@ -2954,6 +2958,9 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 return true;
             }
             if (side_panel_ui.handleWheel(state, wheel_event.mouse_x, wheel_event.mouse_y, wheel_event.y)) {
+                return true;
+            }
+            if (chat_panel_ui.handleMediaStripWheel(state, wheel_event.mouse_x, wheel_event.mouse_y, wheel_event.x, wheel_event.y, host.modState().shift)) {
                 return true;
             }
             if (workspace_panes_ui.handlePaletteWheel(
