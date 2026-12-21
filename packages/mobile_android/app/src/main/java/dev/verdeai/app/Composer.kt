@@ -1050,7 +1050,7 @@ internal fun effectiveAccess(selected: String?) = selected?.takeIf { it.isNotEmp
 internal fun isDefaultChoice(id: String?) = id.isNullOrEmpty() || id == "default"
 
 /**
- * S18: the model chip shows the resolved model only ("Opus 5.5" for the provider's default when the
+ * S18: the model chip shows the resolved model only ("Opus 5.6" for the provider's default when the
  * core knows it, core C6); the picker marks which row is the default.
  */
 internal fun modelValueLabel(c: ChatCatalogs, s: ChatSelection): String {
@@ -1086,12 +1086,12 @@ internal fun chipShort(picker: ComposerPicker, value: String): String = when (pi
 
 /**
  * S35: one wording on both platforms. A picker row that is the host's default says what it is and
- * is marked "(default)": "Opus 5.5 (default)", "Auto (default)", "Standard (default)",
+ * is marked "(default)": "Opus 5.6 (default)", "Auto (default)", "Standard (default)",
  * "Full access (default)"; never a bare "Default".
  */
 internal fun pickerRowLabel(kind: ComposerPicker, choice: ChatChoice, c: ChatCatalogs? = null): String = when (kind) {
     ComposerPicker.Effort -> if (isDefaultChoice(choice.id)) defaultMarked("Auto") else choice.label
-    // S45: one row for the default model, "Opus 5.5 (default)" (the explicit duplicate is left out,
+    // S45: one row for the default model, "Opus 5.6 (default)" (the explicit duplicate is left out,
     // see [modelChoices]); "Default" when the core doesn't name it.
     ComposerPicker.Model -> if (isDefaultChoice(choice.id)) c?.default_model_label?.takeIf { it.isNotBlank() }?.let(::defaultMarked) ?: "Default" else choice.label
     ComposerPicker.Speed -> when (choice.id) { "off" -> defaultMarked("Standard"); "on" -> "Fast"; else -> choice.label }

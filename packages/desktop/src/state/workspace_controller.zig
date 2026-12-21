@@ -66,6 +66,10 @@ pub const OpenChatRequest = struct {
     target_pane_id: ?WorkspacePaneId = null,
     axis: WorkspaceSplitAxis = .horizontal,
     focus: bool = true,
+    /// The daemon's `provider.models.list` row for `model_ref`, sent when the
+    /// caller confirmed the model there. The picker catalog loads lazily and
+    /// can still be the static fallback, so this row stands in for it.
+    listed_model: ?ModelOption = null,
 };
 
 pub const PresentChatRequest = struct {
@@ -1839,7 +1843,7 @@ pub fn openWorkspaceChat(
 ) !OpenChatResult {
     if (project_index >= self.project_controller.projects.items.len) return error.ProjectNotFound;
     if (request.model_ref) |requested_model| {
-        if (!self.providerSupportsModel(request.provider, requested_model)) return error.InvalidModel;
+        if (!self.providerSupportsModel(request.provider, requested_model) and listedModelFor(request, requested_model) == null) return error.InvalidModel;
     }
     const selected_model = request.model_ref orelse composerDefaultModelRef(self, request.provider);
     const settings = try self.resolveChatCreationSettings(request, selected_model);
@@ -2471,9 +2475,9 @@ pub fn resolveChatCreationSettings(self: anytype, request: OpenChatRequest, mode
 
     if (request.reasoning_effort) |effort| {
         const supported = switch (request.provider) {
-            .codex => provider_models.codexEffortSupported(self.modelOptionForProvider(.codex, model_ref), model_ref, effort),
+            .codex => provider_models.codexEffortSupported(requestModelOption(self, request, .codex, model_ref), model_ref, effort),
             .claude => blk: {
-                const option = self.modelOptionForProvider(.claude, model_ref) orelse break :blk false;
+                const option = requestModelOption(self, request, .claude, model_ref) orelse break :blk false;
                 if (!option.reasoning_supported) break :blk false;
                 const values = option.claude_effort_values orelse CLAUDE_STANDARD_EFFORT_VALUES[0..];
                 for (values) |value| {
@@ -2487,15 +2491,15 @@ pub fn resolveChatCreationSettings(self: anytype, request: OpenChatRequest, mode
             .pi => provider_models.piEffortSupported(effort),
             .opencode, .cursor => false,
             // fx tiers follow the probed catalog for the model.
-            .fx => provider_models.fxEffortSupported(self.modelOptionForProvider(.fx, model_ref), effort),
+            .fx => provider_models.fxEffortSupported(requestModelOption(self, request, .fx, model_ref), effort),
             // agy thinking tiers follow the model's catalog.
             .antigravity => blk: {
-                const values: ?[]const [:0]const u8 = if (self.modelOptionForProvider(.antigravity, model_ref)) |option| option.grok_effort_values else null;
+                const values: ?[]const [:0]const u8 = if (requestModelOption(self, request, .antigravity, model_ref)) |option| option.grok_effort_values else null;
                 break :blk provider_models.antigravityEffortSupported(values, effort);
             },
             // grok reasoning efforts stop at xhigh and follow the model's catalog.
             .grok => blk: {
-                const values: ?[]const [:0]const u8 = if (self.modelOptionForProvider(.grok, model_ref)) |option| option.grok_effort_values else null;
+                const values: ?[]const [:0]const u8 = if (requestModelOption(self, request, .grok, model_ref)) |option| option.grok_effort_values else null;
                 break :blk grokEffortSupported(values, effort);
             },
             .muse => provider_models.museEffortSupported(model_ref, effort),
@@ -2506,7 +2510,7 @@ pub fn resolveChatCreationSettings(self: anytype, request: OpenChatRequest, mode
 
     if (request.reasoning_variant) |variant| {
         if (variant.len == 0) return error.UnsupportedReasoningVariant;
-        const option = self.modelOptionForProvider(request.provider, model_ref) orelse
+        const option = requestModelOption(self, request, request.provider, model_ref) orelse
             return error.UnsupportedReasoningVariant;
         const values = switch (request.provider) {
             .opencode => option.reasoning_variant_keys,
@@ -2526,8 +2530,8 @@ pub fn resolveChatCreationSettings(self: anytype, request: OpenChatRequest, mode
     if (request.fast_mode != null) {
         const supported = switch (request.provider) {
             .codex => true,
-            .cursor => if (self.modelOptionForProvider(.cursor, model_ref)) |option| option.cursor_fast_supported else false,
-            .fx => provider_models.fxFastSupported(self.modelOptionForProvider(.fx, model_ref)),
+            .cursor => if (requestModelOption(self, request, .cursor, model_ref)) |option| option.cursor_fast_supported else false,
+            .fx => provider_models.fxFastSupported(requestModelOption(self, request, .fx, model_ref)),
             .opencode, .claude, .pi, .grok, .muse, .custom_acp, .antigravity => false,
         };
         if (!supported) return error.UnsupportedFastMode;
@@ -2546,6 +2550,17 @@ pub fn modelOptionForProvider(self: anytype, provider: Provider, model_ref: []co
         if (std.mem.eql(u8, value, model_ref)) return option;
     }
     return null;
+}
+
+/// The picker row for `model_ref`, else the daemon-listed row the request carries.
+fn requestModelOption(self: anytype, request: OpenChatRequest, provider: Provider, model_ref: []const u8) ?ModelOption {
+    return self.modelOptionForProvider(provider, model_ref) orelse listedModelFor(request, model_ref);
+}
+
+fn listedModelFor(request: OpenChatRequest, model_ref: []const u8) ?ModelOption {
+    const option = request.listed_model orelse return null;
+    const value = option.value orelse return null;
+    return if (std.mem.eql(u8, value, model_ref)) option else null;
 }
 
 pub fn codexSupportsReasoningEffort(model_ref: []const u8, effort: ReasoningEffort) bool {
@@ -3377,4 +3392,36 @@ test "nested agent entries fill the nested card instead of the child pane timeli
     try std.testing.expectEqual(provider_types.ToolCallStatus.completed, nested_rows.items[3].tool_call_status.?);
     try std.testing.expectEqualStrings("README says hi.", nested_rows.items[4].body);
     try std.testing.expectEqualStrings("nested report", nested_rows.items[5].body);
+}
+
+test "open_chat accepts a daemon-listed model the static picker catalog lacks" {
+    // The picker catalog loads lazily; before it does, Claude falls back to the
+    // static rows, which name `default` and `opus[1m]` but not bare `opus`.
+    const StaleCatalog = struct {
+        pub fn modelOptionForProvider(_: @This(), provider: Provider, model_ref: []const u8) ?ModelOption {
+            if (provider != .claude) return null;
+            for (provider_models.CLAUDE_MODEL_OPTIONS) |option| {
+                if (std.mem.eql(u8, option.value.?, model_ref)) return option;
+            }
+            return null;
+        }
+    };
+    const catalog: StaleCatalog = .{};
+    const efforts = [_][:0]const u8{ "low", "medium", "high", "xhigh", "max" };
+    const opus: ModelOption = .{ .label = "Opus 5.6", .value = "opus", .claude_effort_values = &efforts };
+    var request: OpenChatRequest = .{ .provider = .claude, .model_ref = "opus", .reasoning_effort = .high };
+
+    try std.testing.expect(catalog.modelOptionForProvider(.claude, "opus") == null);
+    try std.testing.expect(listedModelFor(request, "opus") == null);
+    try std.testing.expectError(error.UnsupportedReasoningEffort, resolveChatCreationSettings(catalog, request, "opus"));
+
+    request.listed_model = opus;
+    try std.testing.expectEqualStrings("Opus 5.6", listedModelFor(request, "opus").?.label);
+    const settings = try resolveChatCreationSettings(catalog, request, "opus");
+    try std.testing.expectEqual(ReasoningEffort.high, settings.reasoning_effort.?);
+    // A listed row vouches only for its own model.
+    try std.testing.expect(listedModelFor(request, "claude-opus-5-6") == null);
+    // Static rows keep working without a listed row, including the pinned 5.5 versions.
+    request = .{ .provider = .claude, .model_ref = "claude-opus-5-5", .reasoning_effort = .max };
+    _ = try resolveChatCreationSettings(catalog, request, "claude-opus-5-5");
 }

@@ -1062,7 +1062,7 @@ func companionDefaultModel(selection: String?, models: [ChatChoice], defaultLabe
     return real.first { $0.enabled }?.id ?? real.first?.id ?? models.first?.id ?? ""
 }
 
-/// "Claude · Opus 5.5 · High"; defaults are left out.
+/// "Claude · Opus 5.6 · High"; defaults are left out.
 func brainLabel(provider: String, model: String?, effort: String?) -> String {
     let parts = [provider, model ?? "", effort ?? ""].filter { !$0.isEmpty && $0 != "Default" && $0 != "Auto" }
     return parts.isEmpty ? "Default brain" : parts.joined(separator: " · ")

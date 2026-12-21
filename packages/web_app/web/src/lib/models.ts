@@ -201,12 +201,14 @@ const CODEX_MODELS: ModelOption[] = [
 ]
 
 const CLAUDE_MODELS: ModelOption[] = [
-  { label: 'Default (Opus 5.5)', value: 'default', efforts: CLAUDE_FULL_EFFORTS },
-  { label: 'Opus 5.5 (1M context)', value: 'opus[1m]', efforts: CLAUDE_FULL_EFFORTS },
+  { label: 'Default (Opus 5.6)', value: 'default', efforts: CLAUDE_FULL_EFFORTS },
+  { label: 'Opus 5.6 (1M context)', value: 'opus[1m]', efforts: CLAUDE_FULL_EFFORTS },
   { label: 'Fable 5.2', value: 'claude-fable-5-2', efforts: CLAUDE_FULL_EFFORTS },
   { label: 'Fable 5.1', value: 'fable[1m]', efforts: CLAUDE_FULL_EFFORTS },
-  { label: 'Sonnet 5.5', value: 'sonnet', efforts: CLAUDE_FULL_EFFORTS },
+  { label: 'Sonnet 5.6', value: 'sonnet', efforts: CLAUDE_FULL_EFFORTS },
   { label: 'Haiku 5.5', value: 'haiku', efforts: CLAUDE_FULL_EFFORTS },
+  { label: 'Opus 5.5', value: 'claude-opus-5-5', efforts: CLAUDE_FULL_EFFORTS },
+  { label: 'Sonnet 5.5', value: 'claude-sonnet-5-5', efforts: CLAUDE_FULL_EFFORTS },
 ]
 
 /// OpenCode reasoning variants are dynamic model metadata the desktop fetches

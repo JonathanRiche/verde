@@ -46,7 +46,7 @@ pub const Followup = struct { id: []const u8, kind: []const u8, state: []const u
 pub const Selection = struct { provider: ?[]const u8 = null, model: ?[]const u8 = null, effort: ?[]const u8 = null, access: ?[]const u8 = null, speed: ?[]const u8 = null };
 pub const Choice = struct { id: []const u8, label: []const u8, enabled: bool = true, reason: ?[]const u8 = null, favorite: bool = false };
 /// `default_model_label`: the concrete model behind the provider's `default` model choice (e.g.
-/// "Opus 5.5"), from the host's model list or the provider's built-in default; null when the
+/// "Opus 5.6"), from the host's model list or the provider's built-in default; null when the
 /// catalog has no `default` choice or the provider resolves it from its own config.
 /// `default_effort_label`: the same for the `""` effort choice; null while hosts do not report the
 /// provider's per-model default effort (the CLI applies it), which is true of every provider today.

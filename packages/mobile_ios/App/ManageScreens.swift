@@ -230,7 +230,7 @@ func newChatDefault(_ setting: String) -> String? {
 }
 
 /// A New chat row's value (I10-1): the chosen label, else what the default resolves to ("Full
-/// access", "Standard", "Opus 5.5"), unset effort "Auto". Never a bare "Default".
+/// access", "Standard", "Opus 5.6"), unset effort "Auto". Never a bare "Default".
 func newChatChoiceLabel(_ setting: String, value: String?, choices: [ChatChoice], defaultLabel: String? = nil) -> String {
     if setting == "Model" { return composerModelLabel(choices, value: value, defaultLabel: defaultLabel) }
     if setting == "Effort" { return composerEffortLabel(choices, value: value, defaultLabel: defaultLabel) }

@@ -1271,7 +1271,61 @@ fn parseChatOpenSettings(params: std.json.Value) error{
     };
 }
 
+/// One `provider.models.list` row, as `listed_model` on chat.open carries it.
+const ListedModelRow = struct {
+    model_id: []const u8,
+    model_name: []const u8 = "",
+    reasoning_supported: bool = true,
+    reasoning_variant_keys: ?[]const []const u8 = null,
+    cursor_fast_supported: bool = false,
+    cursor_reasoning_param_id: ?[]const u8 = null,
+    cursor_reasoning_values: ?[]const []const u8 = null,
+    cursor_reasoning_requires_thinking: bool = false,
+    claude_effort_values: ?[]const []const u8 = null,
+    codex_effort_values: ?[]const []const u8 = null,
+    grok_effort_values: ?[]const []const u8 = null,
+};
+
+/// The daemon-listed row for the requested model (see `OpenChatRequest.listed_model`);
+/// null when absent. Strings live in `arena`.
+fn parseListedModel(arena: std.mem.Allocator, params: std.json.Value) error{ InvalidListedModel, OutOfMemory }!?app_state.ModelOption {
+    if (params != .object) return null;
+    const value = params.object.get("listed_model") orelse return null;
+    if (value == .null) return null;
+    const row = std.json.parseFromValueLeaky(ListedModelRow, arena, value, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidListedModel,
+    };
+    if (row.model_id.len == 0) return error.InvalidListedModel;
+    return .{
+        .label = try arena.dupeSentinel(u8, if (row.model_name.len > 0) row.model_name else row.model_id, 0),
+        .value = try arena.dupeSentinel(u8, row.model_id, 0),
+        .reasoning_supported = row.reasoning_supported,
+        .reasoning_variant_keys = try sentinelList(arena, row.reasoning_variant_keys),
+        .cursor_fast_supported = row.cursor_fast_supported,
+        .cursor_reasoning_param_id = if (row.cursor_reasoning_param_id) |id| try arena.dupeSentinel(u8, id, 0) else null,
+        .cursor_reasoning_values = try sentinelList(arena, row.cursor_reasoning_values),
+        .cursor_reasoning_requires_thinking = row.cursor_reasoning_requires_thinking,
+        .claude_effort_values = try sentinelList(arena, row.claude_effort_values),
+        .codex_effort_values = try sentinelList(arena, row.codex_effort_values),
+        .grok_effort_values = try sentinelList(arena, row.grok_effort_values),
+    };
+}
+
+fn sentinelList(arena: std.mem.Allocator, values: ?[]const []const u8) error{OutOfMemory}!?[][:0]const u8 {
+    const list = values orelse return null;
+    const out = try arena.alloc([:0]const u8, list.len);
+    for (list, out) |value, *slot| slot.* = try arena.dupeSentinel(u8, value, 0);
+    return out;
+}
+
 fn chatOpenResponse(allocator: std.mem.Allocator, id_value: std.json.Value, state: *app_state.AppState, params: std.json.Value, validate_only: bool) ![]u8 {
+    var listed_arena: std.heap.ArenaAllocator = .init(allocator);
+    defer listed_arena.deinit();
+    const listed_model = parseListedModel(listed_arena.allocator(), params) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidListedModel => return try errorResponseAlloc(allocator, id_value, "invalid_request", "chat.open listed_model must be a provider.models.list row"),
+    };
     _ = stringParam(params, "workspace_id") orelse
         return try errorResponseAlloc(allocator, id_value, "invalid_request", "chat.open requires an explicit workspace_id");
     const project_index = resolveProjectIndex(state, params) orelse
@@ -1324,7 +1378,8 @@ fn chatOpenResponse(allocator: std.mem.Allocator, id_value: std.json.Value, stat
     }
     if (validate_only) {
         const selected_model = model_ref orelse state.cachedDefaultModelRefForProvider(provider);
-        if (!state.providerSupportsModel(provider, selected_model)) {
+        const listed = if (listed_model) |option| std.mem.eql(u8, option.value.?, selected_model) else false;
+        if (!listed and !state.providerSupportsModel(provider, selected_model)) {
             return try errorResponseAlloc(allocator, id_value, "invalid_model", "model is not available for the requested provider (call list_models to see valid model IDs)");
         }
         const settings = state.resolveChatCreationSettings(.{
@@ -1333,6 +1388,7 @@ fn chatOpenResponse(allocator: std.mem.Allocator, id_value: std.json.Value, stat
             .reasoning_effort = creation_settings.reasoning_effort,
             .reasoning_variant = creation_settings.reasoning_variant,
             .fast_mode = creation_settings.fast_mode,
+            .listed_model = listed_model,
         }, selected_model) catch |err| return try errorResponseAlloc(allocator, id_value, "unsupported_combination", @errorName(err));
         return try okValueResponse(allocator, id_value, .{
             .workspace_id = state.project_controller.projects.items[project_index].id,
@@ -1356,6 +1412,7 @@ fn chatOpenResponse(allocator: std.mem.Allocator, id_value: std.json.Value, stat
         .target_pane_id = target_pane_id,
         .axis = axis,
         .focus = focus,
+        .listed_model = listed_model,
     }) catch |err| switch (err) {
         error.ProjectNotFound => return try errorResponseAlloc(allocator, id_value, "not_found", "workspace not found"),
         error.TargetPaneNotFound => return try errorResponseAlloc(allocator, id_value, "not_found", "target pane not found"),
@@ -5349,4 +5406,23 @@ test "workspace build conflicts ignore remote-host threads and allow different l
         defer parsed_dup.deinit();
         try std.testing.expect(!parsed_dup.value.object.get("result").?.object.get("acquired").?.bool);
     }
+}
+
+test "chat.open listed_model maps a provider.models.list row onto a picker option" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const params = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"model":"opus","listed_model":{"provider_id":"claude","provider_name":"Claude","model_id":"opus","model_name":"Opus 5.6","reasoning_supported":true,"claude_effort_values":["low","medium","high","xhigh","max"],"unknown":1}}
+    , .{});
+    const option = (try parseListedModel(a, params)).?;
+    try std.testing.expectEqualStrings("opus", option.value.?);
+    try std.testing.expectEqualStrings("Opus 5.6", option.label);
+    try std.testing.expectEqual(@as(usize, 5), option.claude_effort_values.?.len);
+    try std.testing.expectEqualStrings("max", option.claude_effort_values.?[4]);
+
+    try std.testing.expect(try parseListedModel(a, try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"model\":\"opus\"}", .{})) == null);
+    try std.testing.expect(try parseListedModel(a, try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"listed_model\":null}", .{})) == null);
+    try std.testing.expectError(error.InvalidListedModel, parseListedModel(a, try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"listed_model\":\"opus\"}", .{})));
+    try std.testing.expectError(error.InvalidListedModel, parseListedModel(a, try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"listed_model\":{\"model_id\":\"\"}}", .{})));
 }

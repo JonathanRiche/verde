@@ -392,13 +392,19 @@ test('plan rate limit covered by usage credits does not fail the turn', () => {
 });
 
 for (const explicit of [false, true]) {
-  test(`Fable 5.2 remains selectable after model discovery (explicit=${explicit})`, async () => {
+  test(`pinned Claude versions remain selectable after model discovery (explicit=${explicit})`, async () => {
     const { context, events } = bridge();
     const efforts = ['low', 'medium', 'high', 'xhigh', 'max'];
     const models = [
-      { value: 'default', displayName: 'Default (Opus 5.5)', supportsEffort: true },
+      { value: 'default', displayName: 'Default (recommended)', description: 'Opus 5.6 · For complex work and everyday tasks', supportsEffort: true, supportedEffortLevels: efforts },
+      { value: 'opus', displayName: 'Opus 5.6', description: 'For complex work and everyday tasks', supportsEffort: true, supportedEffortLevels: efforts },
+      ...(explicit ? [{ value: 'claude-opus-5-5', displayName: 'Opus 5.5', supportsEffort: true, supportedEffortLevels: efforts }] : []),
       { value: 'fable[1m]', displayName: 'Fable 5.1', supportsEffort: true },
-      ...(explicit ? [{ value: 'claude-fable-5-2', displayName: 'Fable 5.2', supportsEffort: true, supportedEffortLevels: efforts }] : []),
+      { value: 'sonnet', displayName: 'Sonnet 5.6', description: 'Most efficient for simpler tasks', supportsEffort: true, supportedEffortLevels: efforts },
+      ...(explicit ? [
+        { value: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5', supportsEffort: true, supportedEffortLevels: efforts },
+        { value: 'claude-fable-5-2', displayName: 'Fable 5.2', supportsEffort: true, supportedEffortLevels: efforts },
+      ] : []),
     ];
     let closed = false;
     await context.handleClaudeListModels({ query() {
@@ -407,13 +413,18 @@ for (const explicit of [false, true]) {
     const listed = events.at(-1).models;
     assert.equal(closed, true);
     assert.equal(listed[0].id, 'default');
-    assert.equal(listed[0].name, 'Default (Opus 5.5)');
-    assert.equal(listed.filter(model => model.id === 'claude-fable-5-2').length, 1);
-    assert.deepEqual(listed.find(model => model.id === 'claude-fable-5-2'), {
-      id: 'claude-fable-5-2', name: 'Fable 5.2', reasoning_supported: true, supported_effort_levels: efforts,
-    });
+    assert.equal(listed[0].name, 'Default (Opus 5.6)');
+    assert.equal(listed.find(model => model.id === 'opus').name, 'Opus 5.6');
+    assert.equal(listed.find(model => model.id === 'sonnet').name, 'Sonnet 5.6');
+    for (const [id, name] of [['claude-opus-5-5', 'Opus 5.5'], ['claude-sonnet-5-5', 'Sonnet 5.5'], ['claude-fable-5-2', 'Fable 5.2']]) {
+      assert.equal(listed.filter(model => model.id === id).length, 1, id);
+      assert.deepEqual(listed.find(model => model.id === id), {
+        id, name, reasoning_supported: true, supported_effort_levels: efforts,
+      });
+    }
     assert.ok(listed.some(model => model.id === 'fable[1m]'));
     assert.equal(context.buildClaudeOptions({ model: 'claude-fable-5-2', reasoning_effort: 'max' }).model, 'claude-fable-5-2');
+    assert.equal(context.buildClaudeOptions({ model: 'claude-opus-5-5', reasoning_effort: 'high' }).model, 'claude-opus-5-5');
   });
 }
 

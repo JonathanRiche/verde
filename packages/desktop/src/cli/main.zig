@@ -3517,7 +3517,7 @@ fn handleLiveChat(allocator: std.mem.Allocator, out: output.Output, io: std.Io, 
             }
             std.process.exit(2);
         };
-        const open_params = .{
+        const open_params: ChatOpenValidateParams = .{
             .workspace_id = workspace_id,
             .provider = provider,
             .model = args.optionValue(argv, "--model"),
@@ -3537,9 +3537,10 @@ fn handleLiveChat(allocator: std.mem.Allocator, out: output.Output, io: std.Io, 
         const placement = liveChatOpenPlacement(argv, target_pane_id);
         const parent_thread_id = args.optionValue(argv, "--parent-thread-id");
         // Match MCP: validate, create durably, link, then place that identity.
-        const validation = sendLiveRequestAlloc(allocator, io, "chat.open.validate", open_params, 1) catch |err| {
+        const first_validation = sendLiveRequestAlloc(allocator, io, "chat.open.validate", open_params, 1) catch |err| {
             liveUnavailable(out, err, json);
         };
+        const validation = revalidateListedModelAlloc(allocator, io, first_validation, open_params);
         defer allocator.free(validation);
         var parsed = try std.json.parseFromSlice(std.json.Value, allocator, validation, .{});
         defer parsed.deinit();
@@ -3844,6 +3845,60 @@ const ChatOpenCreationSettings = struct {
     reasoning_variant: ?[]const u8 = null,
     fast_mode: ?bool = null,
 };
+
+/// `chat.open.validate` params shared by MCP open_chat and `verde live chat open`.
+const ChatOpenValidateParams = struct {
+    workspace_id: []const u8,
+    provider: []const u8,
+    model: ?[]const u8,
+    reasoning_effort: ?[]const u8,
+    reasoning_variant: ?[]const u8,
+    fast_mode: ?bool,
+    target_pane_id: ?u32,
+    axis: []const u8,
+    focus: bool,
+    /// The daemon's `provider.models.list` row for `model`; see `revalidateListedModelAlloc`.
+    listed_model: ?std.json.Value = null,
+};
+
+/// The GUI checks models against its picker catalog, which loads lazily and can
+/// still be the static fallback, while list_models answers from the daemon's
+/// live catalog. When the GUI rejects a model the daemon lists, validate again
+/// against that row so every list_models id opens. Returns the response to
+/// use, freeing `validation` when it is replaced.
+fn revalidateListedModelAlloc(allocator: std.mem.Allocator, io: std.Io, validation: []u8, params: ChatOpenValidateParams) []u8 {
+    const model = params.model orelse return validation;
+    if (params.listed_model != null or !liveResponseErrorCodeEquals(allocator, validation, "invalid_model")) return validation;
+    const listed = chatDaemonCallEnvelopeAlloc(allocator, io, headless.providers_protocol.METHOD_PROVIDER_MODELS_LIST, .{
+        .provider = params.provider,
+        .project_path = @as(?[]const u8, null),
+        .include_static = true,
+    }) catch return validation;
+    defer allocator.free(listed);
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, listed, .{}) catch return validation;
+    defer parsed.deinit();
+    var retry_params = params;
+    retry_params.listed_model = listedModelRow(parsed.value, model) orelse return validation;
+    const retry = sendLiveRequestAlloc(allocator, io, "chat.open.validate", retry_params, 1) catch return validation;
+    allocator.free(validation);
+    return retry;
+}
+
+/// The row for `model` in a `provider.models.list` envelope, or null.
+fn listedModelRow(envelope: std.json.Value, model: []const u8) ?std.json.Value {
+    if (envelope != .object) return null;
+    if (!(jsonBool(envelope.object.get("ok") orelse .null) orelse false)) return null;
+    const result = envelope.object.get("result") orelse return null;
+    if (result != .object) return null;
+    const models = result.object.get("models") orelse return null;
+    if (models != .array) return null;
+    for (models.array.items) |row| {
+        if (row != .object) continue;
+        const id = jsonString(row.object.get("model_id") orelse .null) orelse continue;
+        if (std.mem.eql(u8, id, model)) return row;
+    }
+    return null;
+}
 
 fn liveChatOpenSettings(argv: []const []const u8) error{
     MissingReasoningEffort,
@@ -7407,7 +7462,7 @@ fn mcpToolsCall(
             // A running GUI validates creation settings without mutation. The
             // daemon then creates the exact canonical thread before the GUI is
             // asked to present that durable identity.
-            const validation_response = sendLiveRequestAlloc(allocator, io, "chat.open.validate", .{
+            const validate_params: ChatOpenValidateParams = .{
                 .workspace_id = workspace_id,
                 .provider = provider,
                 .model = model,
@@ -7417,7 +7472,10 @@ fn mcpToolsCall(
                 .target_pane_id = target_pane_id,
                 .axis = axis orelse "horizontal",
                 .focus = false,
-            }, 1) catch |err| live_blk: {
+            };
+            const validation_response = if (sendLiveRequestAlloc(allocator, io, "chat.open.validate", validate_params, 1)) |first|
+                revalidateListedModelAlloc(allocator, io, first, validate_params)
+            else |err| live_blk: {
                 if (!isLiveSocketUnavailable(err)) return try mcpError(allocator, out, id_value, -32000, @errorName(err));
                 break :live_blk null;
             };
@@ -11635,6 +11693,46 @@ test "stale GUI validation falls back only for unsupported methods" {
         defer parsed.deinit();
         try std.testing.expectEqual(case.expected, chatOpenValidationRoute(parsed.value));
     }
+}
+
+test "open_chat revalidates against the row list_models returns" {
+    const allocator = std.testing.allocator;
+    var listed = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\{"id":1,"ok":true,"result":{"provider":"claude","models":[
+        \\{"model_id":"default","model_name":"Default (Opus 5.6)"},
+        \\{"model_id":"opus","model_name":"Opus 5.6","claude_effort_values":["low","medium","high","xhigh","max"]},
+        \\{"model_id":"claude-opus-5-5","model_name":"Opus 5.5"},
+        \\{"model_id":"fable","model_name":"Fable 5.2"},
+        \\{"model_id":"sonnet","model_name":"Sonnet 5.6"},
+        \\{"model_id":"claude-sonnet-5-5","model_name":"Sonnet 5.5"},7]}}
+    , .{});
+    defer listed.deinit();
+    for ([_][]const u8{ "opus", "fable", "sonnet", "claude-opus-5-5", "claude-sonnet-5-5" }) |model| {
+        const row = listedModelRow(listed.value, model) orelse return error.TestExpectedListedRow;
+        try std.testing.expectEqualStrings(model, jsonString(row.object.get("model_id").?).?);
+    }
+    try std.testing.expect(listedModelRow(listed.value, "opus-typo") == null);
+
+    var failed = try std.json.parseFromSlice(std.json.Value, allocator, "{\"ok\":false,\"result\":{\"models\":[{\"model_id\":\"opus\"}]}}", .{});
+    defer failed.deinit();
+    try std.testing.expect(listedModelRow(failed.value, "opus") == null);
+
+    // The retry carries the row, so the GUI can check effort against it.
+    const params: ChatOpenValidateParams = .{
+        .workspace_id = "ws",
+        .provider = "claude",
+        .model = "opus",
+        .reasoning_effort = "high",
+        .reasoning_variant = null,
+        .fast_mode = null,
+        .target_pane_id = null,
+        .axis = "horizontal",
+        .focus = false,
+        .listed_model = listedModelRow(listed.value, "opus"),
+    };
+    const encoded = try std.json.Stringify.valueAlloc(allocator, params, .{});
+    defer allocator.free(encoded);
+    try std.testing.expect(std.mem.indexOf(u8, encoded, "\"listed_model\":{\"model_id\":\"opus\"") != null);
 }
 
 test "schedule add flags build create params and reject strays" {

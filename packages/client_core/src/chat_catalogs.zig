@@ -129,7 +129,7 @@ pub fn favorites(a: A, catalog: m.Catalogs, provider: []const u8, config: V) h.A
 }
 /// Built-in defaults: the model each provider's `default` alias runs when the host lists none.
 fn builtinDefault(provider: []const u8) ?[]const u8 {
-    if (eq(provider, "claude")) return "Opus 5.5";
+    if (eq(provider, "claude")) return "Opus 5.6";
     return null;
 }
 fn defaultModelLabel(provider: []const u8, dynamic: V, models: []const m.Choice) ?[]const u8 {
@@ -140,7 +140,7 @@ fn defaultModelLabel(provider: []const u8, dynamic: V, models: []const m.Choice)
     if (!listed) return null;
     for (p.rows(p.get(dynamic, "models"))) |row| {
         if (!eq(p.s(row, "model_id"), "default")) continue;
-        // "Default (Opus 5.5)" names the model; "Default (fx config)" or "Default" defer to the CLI.
+        // "Default (Opus 5.6)" names the model; "Default (fx config)" or "Default" defer to the CLI.
         const name = std.mem.trim(u8, p.s(row, "model_name"), " \t");
         const prefix = "Default (";
         const inner = if (std.mem.startsWith(u8, name, prefix) and std.mem.endsWith(u8, name, ")")) std.mem.trim(u8, name[prefix.len .. name.len - 1], " ") else if (std.ascii.startsWithIgnoreCase(name, "default")) "" else name;
@@ -148,7 +148,7 @@ fn defaultModelLabel(provider: []const u8, dynamic: V, models: []const m.Choice)
     }
     return builtinDefault(provider);
 }
-/// Model names carry a version ("Opus 5.5", "Wonder 1.0"); config pointers do not.
+/// Model names carry a version ("Opus 5.6", "Wonder 1.0"); config pointers do not.
 /// Only tiers the daemon's ReasoningEffort enum accepts may be offered; anything else would fail on send.
 fn knownCodexEffort(v: []const u8) bool {
     for ([_][]const u8{ "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent" }) |k| if (eq(v, k)) return true;
@@ -162,7 +162,7 @@ fn namesModel(text: []const u8) bool {
 }
 fn fallback(provider: []const u8) []const []const u8 {
     if (eq(provider, "codex")) return &.{ "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.5", "gpt-5.6-terra", "gpt-5.6-luna" };
-    if (eq(provider, "claude")) return &.{ "default", "opus[1m]", "claude-fable-5-2", "fable[1m]", "sonnet", "haiku" };
+    if (eq(provider, "claude")) return &.{ "default", "opus[1m]", "claude-fable-5-2", "fable[1m]", "sonnet", "haiku", "claude-opus-5-5", "claude-sonnet-5-5" };
     if (eq(provider, "opencode")) return &.{ "opencode/gpt-5.5", "opencode/gpt-5.4", "opencode/claude-opus-4-7", "opencode/claude-opus-4-6", "opencode/claude-sonnet-4-5", "opencode/gemini-3.1-pro" };
     if (eq(provider, "grok")) return &.{ "default", "grok-4.7", "grok-4.6", "grok-4.5" };
     if (eq(provider, "antigravity")) return &.{ "default", "gemini-3.8-flash" };
@@ -238,9 +238,11 @@ fn choiceLabel(id: []const u8) []const u8 {
     if (eq(id, "gpt-5.6-luna")) return "GPT-5.6 Luna";
     if (eq(id, "claude-fable-5-2")) return "Fable 5.2";
     if (eq(id, "fable[1m]")) return "Fable 5.1";
-    if (eq(id, "opus[1m]")) return "Opus 5.5 (1M context)";
-    if (eq(id, "sonnet")) return "Sonnet 5.5";
+    if (eq(id, "opus[1m]")) return "Opus 5.6 (1M context)";
+    if (eq(id, "sonnet")) return "Sonnet 5.6";
     if (eq(id, "haiku")) return "Haiku 5.5";
+    if (eq(id, "claude-opus-5-5")) return "Opus 5.5";
+    if (eq(id, "claude-sonnet-5-5")) return "Sonnet 5.5";
     if (eq(id, "opencode/gpt-5.5")) return "GPT-5.5";
     if (eq(id, "opencode/gpt-5.4")) return "GPT-5.4";
     if (eq(id, "opencode/claude-opus-4-7")) return "Claude Opus 4.7";

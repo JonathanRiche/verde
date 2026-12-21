@@ -1480,6 +1480,12 @@ async function handleClaudeAuth(sdk, request) {
   }
 }
 
+const CLAUDE_PINNED_MODELS = [
+  { id: "claude-opus-5-5", name: "Opus 5.5" },
+  { id: "claude-fable-5-2", name: "Fable 5.2" },
+  { id: "claude-sonnet-5-5", name: "Sonnet 5.5" },
+];
+
 async function handleClaudeListModels(sdk, request) {
   const { query, close } = idleClaudeQuery(sdk, { pathToClaudeCodeExecutable: pathToClaudeCodeExecutable(request) });
   let models;
@@ -1494,15 +1500,13 @@ async function handleClaudeListModels(sdk, request) {
     reasoning_supported: model.supportsEffort ?? false,
     supported_effort_levels: Array.isArray(model.supportedEffortLevels) ? model.supportedEffortLevels : null,
   }));
-  // The SDK may list only the rolling Fable alias. Keep the explicit version
+  // Older CLIs may list only the rolling aliases. Keep these pinned versions
   // selectable after live discovery replaces the clients' fallback catalogs.
-  if (options.length > 0 && !options.some((model) => model.id === "claude-fable-5-2")) {
-    options.push({
-      id: "claude-fable-5-2",
-      name: "Fable 5.2",
-      reasoning_supported: true,
-      supported_effort_levels: ["low", "medium", "high", "xhigh", "max"],
-    });
+  if (options.length > 0) {
+    for (const pinned of CLAUDE_PINNED_MODELS) {
+      if (options.some((model) => model.id === pinned.id)) continue;
+      options.push({ ...pinned, reasoning_supported: true, supported_effort_levels: ["low", "medium", "high", "xhigh", "max"] });
+    }
   }
   write({ type: "result", models: options });
 }

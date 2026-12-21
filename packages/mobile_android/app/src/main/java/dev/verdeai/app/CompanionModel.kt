@@ -347,7 +347,7 @@ internal fun classifyBrainChange(threadId: String, threadProvider: String?, thre
     return if (threadProvider == null || target.provider == threadProvider) BrainChange.InPlace else BrainChange.HandOff
 }
 
-/** "Claude · Opus 5.5 · High"; parts that are unknown are left out. */
+/** "Claude · Opus 5.6 · High"; parts that are unknown are left out. */
 internal fun brainLabel(provider: String?, model: String?, effort: String?): String =
     listOf(provider, model, effort).mapNotNull { it?.trim()?.takeIf { part -> part.isNotEmpty() } }.joinToString(" \u00b7 ").ifEmpty { "Default brain" }
 

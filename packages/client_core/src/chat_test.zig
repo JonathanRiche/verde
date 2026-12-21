@@ -796,7 +796,7 @@ test "composer catalogs name the model behind a provider's default choice" {
     // Built-in Claude list before discovery answers.
     var out = try cat.catalogs(a, .{ .provider = "claude" }, .null, .null);
     try eql("default", out.models[0].id);
-    try eql("Opus 5.5", out.default_model_label.?);
+    try eql("Opus 5.6", out.default_model_label.?);
     try expect(out.default_effort_label == null);
     // The host's list names the default; a selected concrete model keeps the label for the menu.
     const listed = try h.parse(a,
@@ -1122,13 +1122,17 @@ test "Fable 5.2 fallback selection preserves Opus default and full effort range"
     defer arena.deinit();
     const out = try @import("chat_catalogs.zig").catalogs(arena.allocator(), .{ .provider = "claude", .model = "claude-fable-5-2" }, .null, .null);
     try eql("default", out.models[0].id);
-    try eql("Opus 5.5", out.default_model_label.?);
-    var found = false;
-    for (out.models) |model| if (h.eq(model.id, "claude-fable-5-2")) {
-        try eql("Fable 5.2", model.label);
-        found = true;
-    };
-    try expect(found);
+    try eql("Opus 5.6", out.default_model_label.?);
+    // The 5.6 aliases lead; the pinned 5.5 versions stay selectable.
+    const labels = [_][2][]const u8{ .{ "claude-fable-5-2", "Fable 5.2" }, .{ "sonnet", "Sonnet 5.6" }, .{ "opus[1m]", "Opus 5.6 (1M context)" }, .{ "claude-opus-5-5", "Opus 5.5" }, .{ "claude-sonnet-5-5", "Sonnet 5.5" } };
+    for (labels) |pair| {
+        var found = false;
+        for (out.models) |model| if (h.eq(model.id, pair[0])) {
+            try eql(pair[1], model.label);
+            found = true;
+        };
+        try expect(found);
+    }
     const efforts = [_][]const u8{ "", "low", "medium", "high", "xhigh", "max" };
     try expect(out.efforts.len == efforts.len);
     for (out.efforts, efforts) |effort, expected| try eql(expected, effort.id);

@@ -58,7 +58,7 @@ func chipDisplay(_ text: String, limit: Int) -> String {
 /// A catalog row that stands for the provider's own default.
 func isDefaultChoice(_ id: String) -> Bool { id.isEmpty || id == "default" }
 
-/// What a default choice runs (I10-1): the model the core names ("Opus 5.5"), else "Auto". Never a
+/// What a default choice runs (I10-1): the model the core names ("Opus 5.6"), else "Auto". Never a
 /// bare "Default"; pickers mark the default row instead.
 func composerDefaultLabel(_ resolved: String?) -> String {
     guard let resolved, !resolved.isEmpty else { return "Auto" }
@@ -161,7 +161,7 @@ func composerChipPlan(widths: [ComposerChipWidth], available: CGFloat) -> Compos
 }
 
 /// The model chip: the chosen model, else the one an unset choice runs (the catalog's first);
-/// the provider's default row reads the model the core names ("Opus 5.5"), else "Auto" (I10-1).
+/// the provider's default row reads the model the core names ("Opus 5.6"), else "Auto" (I10-1).
 func composerModelLabel(_ models: [ChatChoice], value: String?, defaultLabel: String? = nil) -> String {
     let id = (value?.isEmpty == false ? value : nil) ?? models.first?.id
     guard let id else { return composerDefaultLabel(defaultLabel) }
@@ -169,7 +169,7 @@ func composerModelLabel(_ models: [ChatChoice], value: String?, defaultLabel: St
     return composerChoiceLabel(models, value: id)
 }
 
-/// The model a chip names: what runs ("Opus 5.5").
+/// The model a chip names: what runs ("Opus 5.6").
 func composerResolvedModel(_ models: [ChatChoice], value: String?, defaultLabel: String?) -> String {
     composerModelLabel(models, value: value, defaultLabel: defaultLabel)
 }
@@ -232,8 +232,8 @@ func composerAccessLabel(_ choices: [ChatChoice], value: String?) -> String {
 func composerPickerLabel(_ kind: ComposerPicker, _ choice: ChatChoice, defaultModel: String? = nil) -> String {
     switch kind {
     case .effort: return isDefaultChoice(choice.id) ? composerDefaultMarked("Auto") : choice.label
-    // S45: one row for the default model, "Opus 5.5 (default)"; the default entry folds into the
-    // model it runs (`modelPickerRows`), so "Opus 5.5" is never listed twice. Unnamed: "Default".
+    // S45: one row for the default model, "Opus 5.6 (default)"; the default entry folds into the
+    // model it runs (`modelPickerRows`), so "Opus 5.6" is never listed twice. Unnamed: "Default".
     case .model:
         guard let defaultModel, !defaultModel.isEmpty else { return isDefaultChoice(choice.id) ? "Default" : choice.label }
         if isDefaultChoice(choice.id) || choice.label == defaultModel { return composerDefaultMarked(defaultModel) }
@@ -247,7 +247,7 @@ func composerPickerLabel(_ kind: ComposerPicker, _ choice: ChatChoice, defaultMo
 }
 
 /// S45: the model picker's rows and current row. When the catalog lists the model the default
-/// runs, the default entry folds into it: one "Opus 5.5 (default)" row, current while nothing is
+/// runs, the default entry folds into it: one "Opus 5.6 (default)" row, current while nothing is
 /// chosen (choosing it picks that model). Otherwise the default entry stays.
 func modelPickerRows(_ choices: [ChatChoice], current: String, defaultModel: String?) -> (rows: [ChatChoice], current: String) {
     guard let defaultModel, !defaultModel.isEmpty,
