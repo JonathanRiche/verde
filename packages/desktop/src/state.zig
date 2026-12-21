@@ -84,6 +84,7 @@ const file_search_controller = @import("state/file_search_controller.zig");
 const mentions = @import("verde_remote").mentions;
 const composer_mentions = @import("state/composer_mentions.zig");
 const file_viewer_controller = @import("state/file_viewer_controller.zig");
+pub const media_previews = @import("state/media_previews.zig");
 const herdr_controller = @import("state/herdr_controller.zig");
 const handoff_controller = @import("state/handoff_controller.zig");
 const rewind_controller = @import("state/rewind_controller.zig");
@@ -5389,6 +5390,8 @@ pub const AppState = struct {
     modal_image_pan_last_y: f32,
     /// File viewer tabs: workspace roots cache, per-pane documents, workers.
     file_viewer: file_viewer_controller.State = .{},
+    /// Image and video tiles under chat messages.
+    media_previews: media_previews.State = .{},
     app_config: app_config.AppConfig,
     rename_project_index: ?usize,
     rename_thread_index: ?usize,
@@ -19300,6 +19303,7 @@ pub const AppState = struct {
         self.clearMuseModelOptions();
         self.clearCodexModelOptions();
         self.file_viewer.deinit(self.allocator);
+        self.media_previews.deinit();
         self.opencode_reasoning_menu.deinit(self.allocator);
         self.opencode_model_options.deinit(self.allocator);
         self.claude_model_options.deinit(self.allocator);

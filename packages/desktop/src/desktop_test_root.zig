@@ -55,6 +55,7 @@ test {
     _ = @import("state/pairing_approvals.zig");
     _ = @import("state/workspace_layout.zig");
     _ = @import("state/file_viewer_controller.zig");
+    _ = @import("state/media_previews.zig");
     _ = @import("state/file_explorer.zig");
     _ = @import("state/folder_browser.zig");
     _ = @import("state/folder_access.zig");
