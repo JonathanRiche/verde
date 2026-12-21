@@ -99,12 +99,16 @@ internal fun decodeVoice(value: JsonElement?): VoiceView? = value?.let {
 private sealed interface Signal {
     data object Open : Signal
     class Text(val text: String) : Signal
-    data class Closed(val code: String) : Signal
+    /** [refused]: by the server, not the network. */
+    data class Closed(val code: String, val refused: Boolean = false) : Signal
     data object Stop : Signal
     data object Silence : Signal
 }
 
 private enum class Ending { Stopped, Reconnect, Failed }
+
+/** The xAI conversation a call's reconnects resume (`conversation.created`). Never logged. */
+private class LiveResume { var conversationId: String? = null }
 
 internal class LiveVoice(
     private val context: Context,
@@ -255,6 +259,8 @@ internal class LiveVoice(
     private suspend fun converseLoop(record: LiveTranscript, started: Long) {
         run {
             var attempts = 0
+            // xAI conversation to resume after a drop; never logged.
+            val resume = LiveResume()
             while (currentCoroutineContext().isActive) {
                 val session = createSession() ?: return
                 // Timings only (no ids, tokens or audio): where a slow start spends its time.
@@ -264,7 +270,7 @@ internal class LiveVoice(
                 val now = System.currentTimeMillis()
                 record.header("\uD83C\uDF99 Live voice \u00b7 ${providerLabel(session.provider)} \u00b7 " +
                     java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(now)), now)
-                when (converse(session, proto, started)) {
+                when (converse(session, proto, started, resume)) {
                     Ending.Stopped -> { mutableUi.value = LiveUi(); return }
                     Ending.Failed -> return
                     Ending.Reconnect -> {
@@ -385,25 +391,30 @@ internal class LiveVoice(
     }
 
     /** One WebSocket conversation; returns how it ended. */
-    private suspend fun converse(session: VoiceSession, proto: LiveProtocol, started: Long): Ending {
+    private suspend fun converse(session: VoiceSession, proto: LiveProtocol, started: Long, resume: LiveResume): Ending {
         responseGate.reset()
         val channel = Channel<Signal>(Channel.UNLIMITED)
         val answeredCalls = mutableSetOf<String>()
         signals = channel
         protocol = proto
         val speaker = LiveSpeaker(proto.outputRate) { mutableOutput.value = it }
-        val request = Request.Builder().url(session.websocket_url).apply {
+        // A reconnect resumes the xAI conversation, so the model keeps its context.
+        val resumeId = resume.conversationId?.takeIf { session.protocol == "openai_realtime" && session.provider != "openai" }
+        val url = resumeId?.let { resumeUrl(session.websocket_url, it) } ?: session.websocket_url
+        // Until the provider confirms the session, a refusal means the conversation can't be resumed.
+        var resuming = resumeId != null
+        val request = Request.Builder().url(url).apply {
             if (session.auth == "bearer") header("Authorization", "Bearer ${session.token}")
         }.build()
         val ws = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) { channel.trySend(Signal.Open) }
             override fun onMessage(webSocket: WebSocket, text: String) { channel.trySend(Signal.Text(text)) }
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) { channel.trySend(Signal.Text(bytes.utf8())) }
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(1000, null); channel.trySend(Signal.Closed("closed")) }
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { channel.trySend(Signal.Closed("closed")) }
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(1000, null); channel.trySend(Signal.Closed("closed", refused = true)) }
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { channel.trySend(Signal.Closed("closed", refused = true)) }
             // Exceptions may carry the URL (and so a query token): never log them.
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                channel.trySend(Signal.Closed(if (response?.code == 401 || response?.code == 403) "voice_key_rejected" else "dropped"))
+                channel.trySend(Signal.Closed(if (response?.code == 401 || response?.code == 403) "voice_key_rejected" else "dropped", refused = response != null))
             }
         })
         socket = ws
@@ -447,6 +458,12 @@ internal class LiveVoice(
                 }
                 is Signal.Text -> for (event in proto.parse(signal.text)) when (event) {
                     LiveEvent.Ready -> goLive()
+                    is LiveEvent.Configured -> {
+                        resuming = false
+                        if (session.voice.isNotEmpty() && !event.voice.equals(session.voice, ignoreCase = true))
+                            Log.w(TAG, "the provider doesn't know the chosen voice and is using its default")
+                        goLive()
+                    }
                     is LiveEvent.Audio -> { responseGate.started(); speaker.play(event.pcm); lastActivity = System.currentTimeMillis() }
                     // Transcript events: merged per utterance/response in the record; captions show the same lines.
                     is LiveEvent.AssistantText, LiveEvent.ResponseStarted -> { responseGate.started(); transcribe(event) }
@@ -475,14 +492,17 @@ internal class LiveVoice(
                         } else responseGate.cancelRequested()
                     }
                     LiveEvent.GoAway -> return Ending.Reconnect
-                    is LiveEvent.Failure -> { fail(event.code); return Ending.Failed }
+                    is LiveEvent.Conversation -> resume.conversationId = event.id
+                    is LiveEvent.Failure -> if (resuming) { resume.conversationId = null; return Ending.Reconnect } else { fail(event.code); return Ending.Failed }
                     is LiveEvent.Ignored -> Log.d(TAG, "ignored live event type ${event.type.take(64)}")
                 }
                 Signal.Stop, Signal.Silence -> return Ending.Stopped
                 is Signal.Closed -> {
-                    if (signal.code == "dropped" && ready) return Ending.Reconnect
-                    fail(signal.code)
-                    return Ending.Failed
+                    when (liveDrop(signal.code, signal.refused, ready, resuming, resumable = resume.conversationId != null)) {
+                        LiveDrop.Reconnect -> return Ending.Reconnect
+                        LiveDrop.Fresh -> { resume.conversationId = null; return Ending.Reconnect }
+                        LiveDrop.Fail -> { fail(signal.code); return Ending.Failed }
+                    }
                 }
             }
             return Ending.Stopped

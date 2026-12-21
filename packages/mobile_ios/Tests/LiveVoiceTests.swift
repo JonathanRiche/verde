@@ -20,6 +20,30 @@ final class LiveProtocolTests: XCTestCase {
         XCTAssertEqual(proto.parse("not json"), [])
     }
 
+    func testXAISetupUsesTheNestedAudioSession() throws {
+        let proto = RealtimeProtocol(protocolName: "openai_realtime", provider: "xai")
+        // Same fields as desktop and Android (keys sorted here).
+        XCTAssertEqual(proto.setup(instructions: "Hi", model: "grok-voice-3.0", voice: "eve", tools: [], reasoningEffort: "high", keyterms: ["Verde"]),
+                       #"{"session":{"audio":{"input":{"format":{"rate":24000,"type":"audio/pcm"},"transcription":{"keyterms":["Verde"],"model":"grok-transcribe"}},"output":{"format":{"rate":24000,"type":"audio/pcm"}}},"instructions":"Hi","reasoning":{"effort":"high"},"resumption":{"enabled":true},"turn_detection":{"type":"server_vad"},"voice":"eve"},"type":"session.update"}"#)
+        let plain = proto.setup(instructions: "Hi", model: "m", voice: "eve", tools: [])
+        XCTAssertFalse(plain.contains("reasoning"))
+        XCTAssertFalse(plain.contains("keyterms"))
+        XCTAssertFalse(plain.contains("input_audio_format"))
+        XCTAssertEqual(proto.parse(#"{"type":"conversation.created","conversation":{"id":"conv_1"}}"#), [.conversation("conv_1")])
+        XCTAssertEqual(proto.parse(#"{"type":"conversation.created","conversation":{}}"#), [])
+        XCTAssertEqual(proto.parse(#"{"type":"session.updated","session":{"voice":"Ara"}}"#), [.configured(voice: "Ara")])
+        // Items replayed after a resume add no transcript lines.
+        XCTAssertEqual(proto.parse(#"{"type":"conversation.item.added","item":{"id":"i","role":"user","content":[{"transcript":"Hi"}]}}"#), [])
+        XCTAssertEqual(proto.parse(#"{"type":"conversation.item.added","item":{"id":"j","role":"assistant","content":[{"transcript":"Hi"}]}}"#), [])
+        XCTAssertEqual(resumeURL("wss://api.x.ai/v1/realtime?model=grok-voice-3.0", conversationID: "conv_1"),
+                       "wss://api.x.ai/v1/realtime?model=grok-voice-3.0&conversation_id=conv_1")
+        XCTAssertEqual(resumeURL("wss://h/x", conversationID: "a&b"), "wss://h/x?conversation_id=a%26b")
+        let raw = #"{"intent_id":"i","status":"ready","reasoning_effort":"high","keyterms":["Verde","Moss",""]}"#
+        let session = try JSONDecoder().decode(LiveVoiceSession.self, from: Data(raw.utf8))
+        XCTAssertEqual(session.reasoning_effort, "high")
+        XCTAssertEqual(session.keyterms, ["Verde", "Moss"])
+    }
+
     func testGeminiEvents() {
         let proto = RealtimeProtocol(protocolName: "gemini_live", provider: "google")
         XCTAssertEqual(proto.parse(#"{"setupComplete":{}}"#), [.ready])
@@ -29,6 +53,22 @@ final class LiveProtocolTests: XCTestCase {
         let call = proto.parse(#"{"toolCall":{"functionCalls":[{"id":"f1","name":"decide_approval","args":{"approve":true}}]}}"#)
         XCTAssertEqual(call, [.toolCall(id: "f1", name: "decide_approval", arguments: #"{"approve":true}"#)])
         XCTAssertEqual(proto.parse(#"{"goAway":{"timeLeft":"10s"}}"#), [.goAway])
+    }
+}
+
+final class LiveVoicePickerTests: XCTestCase {
+    func testVoiceOptionsDecodeAndOlderDesktopsFallBackToIDs() throws {
+        let modern = #"{"providers":[{"id":"xai","voice":"ARA","voices":["eve","ara"],"voice_options":[{"id":"eve","name":"Eve","description":"Female · multilingual"},{"id":"ara","name":"Ara","description":"Female · multilingual"},{"name":"no id"}]}]}"#
+        let provider = try XCTUnwrap(JSONDecoder().decode(LiveVoiceView.self, from: Data(modern.utf8)).providers.first)
+        XCTAssertEqual(provider.pickerVoices.map(\.name), ["Eve", "Ara"])
+        XCTAssertEqual(provider.pickerVoices.first?.detail, "Female · multilingual")
+        XCTAssertEqual(provider.selectedVoiceID, "ara")
+
+        let old = #"{"providers":[{"id":"xai","voice":"gone1234","voices":["eve","ara"]}]}"#
+        let legacy = try XCTUnwrap(JSONDecoder().decode(LiveVoiceView.self, from: Data(old.utf8)).providers.first)
+        XCTAssertEqual(legacy.pickerVoices.map(\.id), ["eve", "ara", "gone1234"])
+        XCTAssertEqual(legacy.pickerVoices.last?.detail, "Saved voice")
+        XCTAssertEqual(legacy.selectedVoiceID, "gone1234")
     }
 }
 

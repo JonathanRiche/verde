@@ -2,12 +2,16 @@ import Foundation
 
 /*
  * Wire messages for live voice, per protocol. Pure (unit tested): building setup/audio/tool/inject
- * messages and parsing server events. `openai_realtime` serves xAI Grok Voice (classic session
- * shape) and OpenAI Realtime (GA shape); `gemini_live` serves Google Gemini Live.
+ * messages and parsing server events. `openai_realtime` serves xAI Grok Voice (its nested `audio`
+ * session with reasoning, keyterms and resumption) and OpenAI Realtime (GA shape); `gemini_live`
+ * serves Google Gemini Live.
  */
 
 enum RealtimeEvent: Equatable {
     case ready
+    /// `session.updated` naming the voice in use (xAI answers in its default, without an error, when
+    /// it doesn't know the requested one).
+    case configured(voice: String)
     case responseStarted
     case audio(Data)
     case assistantText(String)
@@ -24,6 +28,9 @@ enum RealtimeEvent: Equatable {
     case turnComplete
     /// The server will close soon (Gemini): reconnect with a fresh session.
     case goAway
+    /// xAI `conversation.created`: reconnecting with this id resumes the conversation
+    /// (`resumeURL`). Never logged.
+    case conversation(String)
     case error(String)
 }
 
@@ -48,6 +55,15 @@ func toolSchema(_ raw: String) -> [String: Any] {
     (jsonObject(raw) as? [String: Any]) ?? ["type": "object", "properties": [String: Any]()] as [String: Any]
 }
 
+/// The provider URL that resumes xAI conversation `conversationID` (`conversation_id` query; xAI keeps
+/// turns for 30 minutes of inactivity). The session opts in again with `resumption.enabled`.
+func resumeURL(_ url: String, conversationID: String) -> String {
+    var allowed = CharacterSet.alphanumerics
+    allowed.insert(charactersIn: "-_.~")
+    let id = conversationID.addingPercentEncoding(withAllowedCharacters: allowed) ?? conversationID
+    return url + (url.contains("?") ? "&" : "?") + "conversation_id=" + id
+}
+
 struct RealtimeProtocol: Equatable {
     enum Kind: Equatable { case openAIRealtime(ga: Bool), geminiLive }
     let kind: Kind
@@ -64,7 +80,9 @@ struct RealtimeProtocol: Equatable {
 
     // MARK: Client messages
 
-    func setup(instructions: String, model: String, voice: String, tools: [LiveVoiceTool]) -> String {
+    /// `reasoningEffort` and `keyterms` come from the daemon (xAI only); empty values are left out.
+    func setup(instructions: String, model: String, voice: String, tools: [LiveVoiceTool],
+               reasoningEffort: String = "", keyterms: [String] = []) -> String {
         switch kind {
         case .openAIRealtime(let ga):
             let functions: [[String: Any]] = tools.map { tool -> [String: Any] in
@@ -79,11 +97,17 @@ struct RealtimeProtocol: Equatable {
                 let audio: [String: Any] = ["input": input, "output": output]
                 session = ["type": "realtime", "instructions": instructions, "audio": audio]
             } else {
-                // xAI transcribes the user's speech only when asked (`grok-transcribe`).
-                let transcription: [String: Any] = ["input": ["transcription": ["model": "grok-transcribe"]]]
-                session = ["instructions": instructions, "input_audio_format": "pcm16", "output_audio_format": "pcm16",
-                           "turn_detection": ["type": "server_vad"], "audio": transcription]
+                // xAI: the same fields on desktop (`protocol.zig`) and Android (`LiveProtocol.kt`).
+                // The user's speech is transcribed only when asked (`grok-transcribe`).
+                let format: [String: Any] = ["type": "audio/pcm", "rate": 24000]
+                var transcription: [String: Any] = ["model": "grok-transcribe"]
+                if !keyterms.isEmpty { transcription["keyterms"] = keyterms }
+                let input: [String: Any] = ["format": format, "transcription": transcription]
+                let audio: [String: Any] = ["input": input, "output": ["format": format]]
+                session = ["instructions": instructions, "turn_detection": ["type": "server_vad"], "audio": audio,
+                           "resumption": ["enabled": true]]
                 if !voice.isEmpty { session["voice"] = voice }
+                if !reasoningEffort.isEmpty { session["reasoning"] = ["effort": reasoningEffort] }
             }
             if !functions.isEmpty { session["tools"] = functions }
             return jsonString(["type": "session.update", "session": session])
@@ -155,7 +179,13 @@ struct RealtimeProtocol: Equatable {
     private func parseOpenAI(_ m: [String: Any]) -> [RealtimeEvent] {
         let type = m["type"] as? String ?? ""
         switch type {
-        case "session.created", "session.updated": return [.ready]
+        case "session.created": return [.ready]
+        case "session.updated":
+            guard let voice = (m["session"] as? [String: Any])?["voice"] as? String, !voice.isEmpty else { return [.ready] }
+            return [.configured(voice: voice)]
+        case "conversation.created":
+            guard let id = (m["conversation"] as? [String: Any])?["id"] as? String, !id.isEmpty else { return [] }
+            return [.conversation(id)]
         case "response.output_audio.delta", "response.audio.delta":
             guard let delta = m["delta"] as? String, let data = Data(base64Encoded: delta) else { return [] }
             return [.audio(data)]

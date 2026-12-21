@@ -102,6 +102,11 @@ final class LiveVoice {
     @ObservationIgnored private var supersededRequests = Set<String>()
     @ObservationIgnored private var callEpoch = 0
     @ObservationIgnored private var reconnects = 0
+    /// xAI conversation a reconnect resumes (`conversation.created`). Never logged.
+    @ObservationIgnored private var conversationID: String?
+    /// Opened with `conversationID` and not confirmed by the provider yet: a refusal starts fresh.
+    @ObservationIgnored private var resuming = false
+    @ObservationIgnored private var requestedVoice = ""
     @ObservationIgnored private var lastActivity = Date()
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
     /// The conversation as text, saved into the companion chat (never audio).
@@ -187,6 +192,8 @@ final class LiveVoice {
         phase = .connecting
         userCaption = ""; assistantCaption = ""; notice = nil; setMuted(false)
         reconnects = 0
+        conversationID = nil
+        resuming = false
         record = nil
         lastSaved = Date()
         audioRunning = false
@@ -332,8 +339,16 @@ final class LiveVoice {
     private func connect(_ session: LiveVoiceSession, generation current: Int) throws {
         answeredCalls = []
         responseGate.reset()
-        guard let url = URL(string: session.websocket_url) else { throw LiveVoiceError.failed("voice_provider_unavailable") }
         let proto = RealtimeProtocol(protocolName: session.protocolName, provider: session.provider)
+        // A reconnect resumes the xAI conversation, so the model keeps its context.
+        var address = session.websocket_url
+        resuming = false
+        requestedVoice = session.voice
+        if proto.kind == .openAIRealtime(ga: false), let id = conversationID {
+            address = resumeURL(address, conversationID: id)
+            resuming = true
+        }
+        guard let url = URL(string: address) else { throw LiveVoiceError.failed("voice_provider_unavailable") }
         var request = URLRequest(url: url)
         if session.auth == "bearer" { request.setValue("Bearer " + session.token, forHTTPHeaderField: "Authorization") }
         let socket = URLSession.shared.webSocketTask(with: request)
@@ -350,7 +365,8 @@ final class LiveVoice {
         }
         uplink.attach(socket, proto, ready: !proto.waitsForSetup)
         sessionReady = !proto.waitsForSetup
-        send(proto.setup(instructions: session.instructions, model: session.model, voice: session.voice, tools: session.tools))
+        send(proto.setup(instructions: session.instructions, model: session.model, voice: session.voice, tools: session.tools,
+                         reasoningEffort: session.reasoning_effort, keyterms: session.keyterms))
         if audio == nil {
             guard let token = audioToken else { throw LiveVoiceError.failed("audio") }
             let uplink = self.uplink
@@ -424,7 +440,14 @@ final class LiveVoice {
             let message: URLSessionWebSocketTask.Message
             do { message = try await socket.receive() } catch {
                 guard current == generation, active else { return }
-                if proto?.kind == .geminiLive { await reconnect(current) } else { fail("The live connection ended.") }
+                // Gemini reconnects fresh; xAI only once it can resume the conversation.
+                let resumable = conversationID != nil
+                // Refused by the server rather than dropped by the network: the conversation can't be resumed.
+                let status = (socket.response as? HTTPURLResponse)?.statusCode ?? 101
+                if resuming && (status != 101 || socket.closeCode != .invalid) { conversationID = nil }
+                if proto?.kind == .geminiLive || (proto?.kind == .openAIRealtime(ga: false) && resumable) {
+                    await reconnect(current)
+                } else { fail("The live connection ended.") }
                 return
             }
             guard current == generation, let proto else { return }
@@ -442,6 +465,14 @@ final class LiveVoice {
         record?.tick(now: now)
         switch event {
         case .ready:
+            uplink.markReady()
+            sessionReady = true
+            goLiveIfReady()
+        case .configured(let voice):
+            resuming = false
+            if !requestedVoice.isEmpty && voice.caseInsensitiveCompare(requestedVoice) != .orderedSame {
+                notice = "That voice isn't available, so you're hearing \(voice)."
+            }
             uplink.markReady()
             sessionReady = true
             goLiveIfReady()
@@ -504,8 +535,18 @@ final class LiveVoice {
             record?.endResponse(newTurn: proto?.kind == .geminiLive)
         case .goAway:
             Task { [weak self] in await self?.reconnect(current) }
+        case .conversation(let id):
+            conversationID = id
         case .error(let message):
-            notice = message
+            guard resuming else { notice = message; break }
+            // The conversation couldn't be resumed: start a fresh one.
+            resuming = false
+            conversationID = nil
+            Task { [weak self] in
+                // The socket may have closed, and reconnected, meanwhile.
+                guard let self, current == self.generation else { return }
+                await self.reconnect(current)
+            }
         }
     }
 

@@ -71,6 +71,7 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import dev.verdeai.core.ChatChoice
+import dev.verdeai.core.VoiceOption
 import dev.verdeai.core.VoiceProvider
 
 internal const val LIVE_PANEL = "companion-live"
@@ -478,6 +479,23 @@ internal fun providerLabel(id: String): String = when (id) {
     else -> id
 }
 
+/**
+ * Voice picker rows: the desktop's `voice_options` (name plus a short description), or the bare
+ * `voices` ids from an older desktop. The saved voice always stays listed, so a voice missing from
+ * the list (deleted custom voice, failed fetch) is shown rather than silently replaced.
+ */
+internal fun voiceChoices(provider: VoiceProvider): List<VoiceOption> {
+    val rows = provider.voice_options.filter { it.id.isNotEmpty() }.map { if (it.name.isBlank()) it.copy(name = it.id) else it }
+        .ifEmpty { provider.voices.filter { it.isNotEmpty() }.map { VoiceOption(id = it, name = it) } }
+    val saved = provider.voice
+    return if (saved.isEmpty() || rows.isEmpty() || rows.any { it.id.equals(saved, ignoreCase = true) }) rows
+    else rows + VoiceOption(id = saved, name = saved, description = "Saved voice")
+}
+
+/** The listed id of the saved voice; ids match case-insensitively. */
+internal fun selectedVoiceId(provider: VoiceProvider, choices: List<VoiceOption>): String? =
+    choices.firstOrNull { it.id == provider.voice }?.id ?: choices.firstOrNull { it.id.equals(provider.voice, ignoreCase = true) }?.id
+
 /** Companion settings → Live voice: providers (keys stay on the desktop), voice, model and default. */
 @Composable
 internal fun LiveVoiceSettings(live: LiveVoice) {
@@ -539,9 +557,12 @@ private fun ProviderRow(live: LiveVoice, provider: VoiceProvider, isDefault: Boo
                 Button(onClick = { save(key) }, enabled = !busy && key.isNotEmpty()) { Text("Save key") }
                 if (provider.key_source == "verde") TextButton(onClick = { save("") }, enabled = !busy) { Text("Remove key") }
             }
-            if (provider.voices.isNotEmpty()) {
-                val choices = provider.voices.map { ChatChoice(it, it) }
-                Picker("Voice", provider.voice.ifEmpty { "Default" }, choices, enabled = !busy) { save(null, voice = it) }
+            val voices = voiceChoices(provider)
+            if (voices.isNotEmpty()) {
+                val selected = selectedVoiceId(provider, voices)
+                val shown = voices.firstOrNull { it.id == selected }?.name ?: provider.voice.ifEmpty { "Default" }
+                Picker("Voice", shown, voices.map { ChatChoice(it.id, it.name) }, enabled = !busy, selectedId = selected,
+                    descriptions = voices.associate { it.id to it.description }) { save(null, voice = it) }
             }
             OutlinedTextField(model, { model = it.trim() }, Modifier.fillMaxWidth(), enabled = !busy, singleLine = true,
                 label = { Text("Model (advanced)") })

@@ -108,7 +108,8 @@ const session_json =
     \\{"provider":"xai","protocol":"openai_realtime","model":"grok-voice","voice":"Ara","token":"ephemeral-secret","expires_at_ms":1790000000000,
     \\ "websocket_url":"wss://api.x.ai/v1/realtime","auth":"bearer","instructions":"You are Moss.",
     \\ "tools":[{"name":"ask_companion","description":"Hand off","parameters":{"type":"object","properties":{"request":{"type":"string"}},"required":["request"]}},{"name":"companion_status","description":"Status"}],
-    \\ "companion":{"id":"c1","name":"Moss","workspace_id":"verde-companions","thread_id":"t1"}}
+    \\ "companion":{"id":"c1","name":"Moss","workspace_id":"verde-companions","thread_id":"t1"},
+    \\ "reasoning_effort":"high","keyterms":["Verde","Moss",""]}
 ;
 
 test "configure sends the key only in the RPC body, never in receipts or views" {
@@ -141,6 +142,11 @@ test "backgrounding drops the session token and an old host is unsupported" {
     _ = try f.reply("voice.session.create", session_json);
     const companion = p.get(p.get(try f.view(), "session"), "companion");
     try std.testing.expectEqualStrings("verde-companions", p.s(companion, "workspace_id"));
+    const ready = p.get(try f.view(), "session");
+    try std.testing.expectEqualStrings("high", p.s(ready, "reasoning_effort"));
+    const terms = p.rows(p.get(ready, "keyterms"));
+    try expect(terms.len == 2);
+    try std.testing.expectEqualStrings("Moss", terms[1].string);
     try expect(p.get(companion, "home_workspace_id") == .null);
     _ = try f.event("background", .{});
     try expect(p.get(try f.view(), "session") == .null);
@@ -352,4 +358,47 @@ test "voice handoff resolves companion subdirectory cwd into repository relative
     try eql("local_cli", p.s(params, "harness"));
     try eql("primary", p.s(params, "repository_id"));
     try eql("cmp_juniper", p.s(params, "relative_cwd"));
+}
+
+test "providers carry voice options; old hosts fall back to bare voice ids" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    // A modern host: 40 voices (past the old 64-id cap's neighbourhood and the desktop's old 12), named and described.
+    var rows: std.ArrayList(u8) = .empty;
+    var ids: std.ArrayList(u8) = .empty;
+    for (0..40) |i| {
+        if (i > 0) {
+            try rows.appendSlice(f.a(), ",");
+            try ids.appendSlice(f.a(), ",");
+        }
+        try rows.print(f.a(), "{{\"id\":\"v{d}\",\"name\":\"Voice {d}\",\"description\":\"Female · multilingual\"}}", .{ i, i });
+        try ids.print(f.a(), "\"v{d}\"", .{i});
+    }
+    try rows.appendSlice(f.a(), ",{\"name\":\"no id\"},{\"id\":\"bare\"}");
+    try ids.appendSlice(f.a(), ",\"bare\"");
+    const modern = try std.fmt.allocPrint(f.a(), "{{\"default_provider\":\"xai\",\"providers\":[{{\"id\":\"xai\",\"configured\":true,\"voice\":\"v0\",\"voices\":[{s}],\"voice_options\":[{s}]}}]}}", .{ ids.items, rows.items });
+    const id = try f.intent("voice_providers_refresh", .{});
+    _ = try f.reply("voice.providers", modern);
+    try eql("succeeded", (try f.receipt(id)).state);
+    const xai = p.rows(p.get(try f.view(), "providers"))[0];
+    const options = p.rows(p.get(xai, "voice_options"));
+    try expect(options.len == 41);
+    try expect(p.rows(p.get(xai, "voices")).len == 41);
+    try eql("v0", p.s(options[0], "id"));
+    try eql("Voice 0", p.s(options[0], "name"));
+    try eql("Female · multilingual", p.s(options[0], "description"));
+    // A nameless option is named by its id.
+    try eql("bare", p.s(options[40], "name"));
+    try eql("", p.s(options[40], "description"));
+
+    // An older host sends only ids: one option per id, named by it.
+    var g = try Fixture.init(all_scopes);
+    defer g.deinit();
+    _ = try g.intent("voice_providers_refresh", .{});
+    _ = try g.reply("voice.providers", providers_json);
+    const old = p.rows(p.get(p.rows(p.get(try g.view(), "providers"))[0], "voice_options"));
+    try expect(old.len == 2);
+    try eql("Ara", p.s(old[0], "id"));
+    try eql("Ara", p.s(old[0], "name"));
+    try eql("Rex", p.s(old[1], "name"));
 }

@@ -22,6 +22,17 @@ const MAX_FILE_BYTES: usize = 32 * 1024;
 const MAX_KEY_BYTES: usize = 512;
 const TOKEN_SECONDS: i64 = 600;
 
+/// xAI `reasoning.effort` for every Live session ("none" or "high"; "" lets
+/// the server choose, which is "high"). One constant: phones and the desktop
+/// send what the daemon puts in `voice.session.create`.
+pub const XAI_REASONING_EFFORT = "high";
+/// Words xAI's transcriber should spell this way (product and companion
+/// names). Companion names are added per session; see `keytermsAlloc`.
+pub const XAI_KEYTERMS = [_][]const u8{ "Verde", "Moss", "Juniper", "Lightning", "Richetech" };
+/// xAI limits for `audio.input.transcription.keyterms`.
+pub const MAX_KEYTERMS: usize = 100;
+pub const MAX_KEYTERM_BYTES: usize = 50;
+
 pub const ProviderId = enum {
     xai,
     openai,
@@ -37,7 +48,8 @@ pub const ProviderId = enum {
 
     pub fn defaultModel(self: ProviderId) []const u8 {
         return switch (self) {
-            .xai => "grok-voice-latest",
+            // Pinned: `grok-voice-latest` moves with xAI's releases.
+            .xai => "grok-voice-3.0",
             .openai => "gpt-realtime",
             .gemini => "gemini-3.8-live",
         };
@@ -51,9 +63,15 @@ pub const ProviderId = enum {
         };
     }
 
+    /// Fixed voice ids. xAI's live list comes from `Catalog`; this is its fallback.
     pub fn voices(self: ProviderId) []const []const u8 {
         return switch (self) {
-            .xai => &.{ "eve", "ara", "rex", "sal", "leo" },
+            .xai => comptime blk: {
+                var ids: [XAI_BUILTIN_VOICES.len][]const u8 = undefined;
+                for (XAI_BUILTIN_VOICES, &ids) |option, *id| id.* = option.id;
+                const final = ids;
+                break :blk &final;
+            },
             .openai => &.{ "marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse" },
             .gemini => &.{ "Puck", "Charon", "Kore", "Fenrir", "Aoede", "Leda", "Orus", "Zephyr" },
         };
@@ -230,14 +248,21 @@ pub fn configure(allocator: std.mem.Allocator, pref_path: []const u8, request: C
     try cwd.rename(tmp_path, cwd, path, io);
 }
 
-/// Provider list for `voice.providers` (never includes keys).
-pub fn writeProviders(s: *std.json.Stringify, config: *const Config) !void {
+/// Provider list for `voice.providers` (never includes keys). `xai_voices`
+/// comes from `Catalog.xaiVoices`. Each row keeps `voices` (bare ids, for
+/// older phones) and adds `voice_options` ({id, name, description}) in the
+/// same order; the saved voice is always listed and named by its canonical id.
+pub fn writeProviders(arena: std.mem.Allocator, s: *std.json.Stringify, config: *const Config, xai_voices: []const VoiceOption) !void {
     try s.beginObject();
     try s.objectField("default_provider");
     try s.write(if (config.pick()) |id| @tagName(id) else null);
     try s.objectField("providers");
     try s.beginArray();
     for ([_]ProviderId{ .xai, .openai, .gemini }) |id| {
+        const choices = if (id == .xai) xai_voices else try staticOptionsAlloc(arena, id);
+        const picker = try pickerAlloc(arena, choices, config.voice(id));
+        const ids = try arena.alloc([]const u8, picker.options.len);
+        for (picker.options, ids) |option, *slot| slot.* = option.id;
         try s.write(.{
             .id = @tagName(id),
             .label = id.label(),
@@ -245,12 +270,290 @@ pub fn writeProviders(s: *std.json.Stringify, config: *const Config) !void {
             .configured = config.configured(id),
             .key_source = if (!config.configured(id)) "none" else if (config.from_env[@backingInt(id)]) "environment" else "verde",
             .model = config.model(id),
-            .voice = config.voice(id),
-            .voices = id.voices(),
+            .voice = picker.voice,
+            .voices = ids,
+            .voice_options = picker.options,
         });
     }
     try s.endArray();
     try s.endObject();
+}
+
+// ---- voice catalog -------------------------------------------------------------
+
+/// One voice a picker offers. `id` is what the provider expects.
+pub const VoiceOption = struct {
+    id: []const u8,
+    name: []const u8,
+    /// Short picker hint built from gender and language, e.g. "Female · multilingual".
+    description: []const u8 = "",
+};
+
+pub const XAI_VOICES_URL = "https://api.x.ai/v1/tts/voices";
+/// Team-owned (cloned) voices; xAI caps a team at 30, so one page covers them.
+pub const XAI_CUSTOM_VOICES_URL = "https://api.x.ai/v1/custom-voices?limit=100";
+pub const CATALOG_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+/// After a failed fetch the built-in list is served this long before retrying,
+/// so an offline machine does not wait on the network for every listing.
+pub const CATALOG_RETRY_MS: i64 = 10 * 60 * 1000;
+const CATALOG_TIMEOUT_MS: u32 = 4_000;
+const MAX_CATALOG_VOICES: usize = 256;
+const MAX_VOICE_ID_BYTES: usize = 96;
+const MAX_VOICE_NAME_BYTES: usize = 64;
+
+/// xAI's built-in voices (from `/v1/tts/voices`), in picker order: the
+/// default first, then by name. Served when the live list is unavailable.
+pub const XAI_BUILTIN_VOICES = [_]VoiceOption{
+    .{ .id = "eve", .name = "Eve", .description = "Female · multilingual" },
+    .{ .id = "altair", .name = "Altair", .description = "Male · multilingual" },
+    .{ .id = "ara", .name = "Ara", .description = "Female · multilingual" },
+    .{ .id = "atlas", .name = "Atlas", .description = "Male · multilingual" },
+    .{ .id = "aurora", .name = "Aurora", .description = "Female · multilingual" },
+    .{ .id = "carina", .name = "Carina", .description = "Female · multilingual" },
+    .{ .id = "castor", .name = "Castor", .description = "Male · multilingual" },
+    .{ .id = "celeste", .name = "Celeste", .description = "Female · multilingual" },
+    .{ .id = "cosmo", .name = "Cosmo", .description = "Male · multilingual" },
+    .{ .id = "helios", .name = "Helios", .description = "Male · multilingual" },
+    .{ .id = "helix", .name = "Helix", .description = "Male · multilingual" },
+    .{ .id = "iris", .name = "Iris", .description = "Female · multilingual" },
+    .{ .id = "kepler", .name = "Kepler", .description = "Male · multilingual" },
+    .{ .id = "leo", .name = "Leo", .description = "Male · multilingual" },
+    .{ .id = "liora", .name = "Liora", .description = "Female · multilingual" },
+    .{ .id = "lumen", .name = "Lumen", .description = "Male · multilingual" },
+    .{ .id = "luna", .name = "Luna", .description = "Female · multilingual" },
+    .{ .id = "lux", .name = "Lux", .description = "Male · multilingual" },
+    .{ .id = "naksh", .name = "Naksh", .description = "Male · multilingual" },
+    .{ .id = "orion", .name = "Orion", .description = "Male · multilingual" },
+    .{ .id = "perseus", .name = "Perseus", .description = "Male · multilingual" },
+    .{ .id = "rex", .name = "Rex", .description = "Male · multilingual" },
+    .{ .id = "rigel", .name = "Rigel", .description = "Male · multilingual" },
+    .{ .id = "sal", .name = "Sal", .description = "Male · multilingual" },
+    .{ .id = "sirius", .name = "Sirius", .description = "Male · multilingual" },
+    .{ .id = "ursa", .name = "Ursa", .description = "Female · multilingual" },
+    .{ .id = "zagan", .name = "Zagan", .description = "Male · multilingual" },
+    .{ .id = "zenith", .name = "Zenith", .description = "Male · multilingual" },
+};
+
+pub const HttpGet = *const fn (allocator: std.mem.Allocator, url: []const u8, headers: []const std.http.Header) anyerror!HttpResult;
+
+/// The xAI voice list, cached in memory per API key (only a hash of the key is
+/// kept): fetched at most once per `CATALOG_TTL_MS`, or once per
+/// `CATALOG_RETRY_MS` after a failure. Thread-safe; concurrent callers share
+/// one fetch.
+pub const Catalog = struct {
+    mutex: std.Io.Mutex = .init,
+    arena: ?std.heap.ArenaAllocator = null,
+    key_hash: u64 = 0,
+    checked_at_ms: i64 = 0,
+    /// Fetched voices; empty while a failed fetch's retry window lasts.
+    voices: []const VoiceOption = &.{},
+
+    pub fn deinit(self: *Catalog) void {
+        if (self.arena) |*arena| arena.deinit();
+        self.* = .{};
+    }
+
+    /// xAI voices for `key`, copied into `out`. Falls back to the built-ins
+    /// without a key or while the live list is unavailable.
+    pub fn xaiVoices(self: *Catalog, allocator: std.mem.Allocator, out: std.mem.Allocator, key: []const u8, now_ms: i64, get: HttpGet) ![]const VoiceOption {
+        if (key.len == 0) return &XAI_BUILTIN_VOICES;
+        var threaded = std.Io.Threaded.init_single_threaded;
+        const io = threaded.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const hash = keyHash(key);
+        if (!self.fresh(hash, now_ms)) {
+            // Held across the fetch so concurrent listings share one request.
+            var scratch = std.heap.ArenaAllocator.init(allocator);
+            defer scratch.deinit();
+            const fetched = fetchXaiVoices(scratch.allocator(), key, get) catch |err| blk: {
+                log.warn("xAI voice list unavailable: {s}", .{@errorName(err)});
+                break :blk &.{};
+            };
+            var stored = std.heap.ArenaAllocator.init(allocator);
+            errdefer stored.deinit();
+            const voices = try copyOptions(stored.allocator(), fetched);
+            if (self.arena) |*old| old.deinit();
+            self.arena = stored;
+            self.key_hash = hash;
+            self.checked_at_ms = now_ms;
+            self.voices = voices;
+        }
+        return if (self.voices.len > 0) try copyOptions(out, self.voices) else &XAI_BUILTIN_VOICES;
+    }
+
+    /// Cached voices only, never fetching. A listing holds the lock while it
+    /// waits on the network, so a busy lock also means the built-ins: starting
+    /// a call must not wait, and an unlisted voice is sent as given anyway.
+    pub fn cachedXaiVoices(self: *Catalog, out: std.mem.Allocator, key: []const u8) ![]const VoiceOption {
+        if (key.len == 0) return &XAI_BUILTIN_VOICES;
+        var threaded = std.Io.Threaded.init_single_threaded;
+        const io = threaded.io();
+        if (!self.mutex.tryLock()) return &XAI_BUILTIN_VOICES;
+        defer self.mutex.unlock(io);
+        if (self.arena == null or self.key_hash != keyHash(key) or self.voices.len == 0) return &XAI_BUILTIN_VOICES;
+        return try copyOptions(out, self.voices);
+    }
+
+    fn fresh(self: *const Catalog, hash: u64, now_ms: i64) bool {
+        if (self.arena == null or self.key_hash != hash) return false;
+        const age = now_ms - self.checked_at_ms;
+        // A clock that jumped backwards refetches rather than trusting the entry.
+        return age >= 0 and age < (if (self.voices.len > 0) CATALOG_TTL_MS else CATALOG_RETRY_MS);
+    }
+
+    fn keyHash(key: []const u8) u64 {
+        return std.hash.Wyhash.hash(0x766f696365, key);
+    }
+};
+
+/// Built-in voices from `/v1/tts/voices` plus the team's custom voices, in
+/// picker order. Fails when the built-in list cannot be read; a failed custom
+/// list only drops custom voices.
+pub fn fetchXaiVoices(arena: std.mem.Allocator, key: []const u8, get: HttpGet) ![]const VoiceOption {
+    const auth = try std.fmt.allocPrint(arena, "Bearer {s}", .{key});
+    const headers: []const std.http.Header = &.{ .{ .name = "Authorization", .value = auth }, .{ .name = "Accept", .value = "application/json" } };
+    const builtin_result = try get(arena, XAI_VOICES_URL, headers);
+    if (builtin_result.status < 200 or builtin_result.status >= 300) {
+        log.warn("xAI voice list failed: HTTP {d}", .{builtin_result.status});
+        return error.ProviderUnavailable;
+    }
+    var builtins: std.ArrayList(VoiceOption) = .empty;
+    try parseVoiceList(arena, builtin_result.body, false, &builtins);
+    if (builtins.items.len == 0) return error.ProviderUnavailable;
+    var custom: std.ArrayList(VoiceOption) = .empty;
+    if (get(arena, XAI_CUSTOM_VOICES_URL, headers)) |custom_result| {
+        if (custom_result.status >= 200 and custom_result.status < 300) {
+            parseVoiceList(arena, custom_result.body, true, &custom) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => log.warn("ignoring unreadable xAI custom voice list", .{}),
+            };
+        } else log.warn("xAI custom voice list failed: HTTP {d}", .{custom_result.status});
+    } else |err| log.warn("xAI custom voice list unavailable: {s}", .{@errorName(err)});
+    return orderXaiVoices(arena, builtins.items, custom.items);
+}
+
+/// Reads `{"voices":[{"voice_id","name","gender","language"}]}`, skipping
+/// unusable rows. Shared by the built-in and custom voice endpoints.
+fn parseVoiceList(arena: std.mem.Allocator, body: []const u8, custom: bool, out: *std.ArrayList(VoiceOption)) !void {
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch return error.ProviderUnavailable;
+    if (root != .object) return error.ProviderUnavailable;
+    const rows = root.object.get("voices") orelse return error.ProviderUnavailable;
+    if (rows != .array) return error.ProviderUnavailable;
+    for (rows.array.items) |row| {
+        if (out.items.len >= MAX_CATALOG_VOICES) break;
+        if (row != .object) continue;
+        const id = jsonText(row.object, "voice_id") orelse continue;
+        if (!validVoiceId(id)) continue;
+        const raw_name = std.mem.trim(u8, jsonText(row.object, "name") orelse "", " \t");
+        const name = if (raw_name.len > 0 and raw_name.len <= MAX_VOICE_NAME_BYTES and printable(raw_name)) raw_name else id;
+        try out.append(arena, .{ .id = id, .name = name, .description = try describeAlloc(arena, custom, jsonText(row.object, "gender"), jsonText(row.object, "language")) });
+    }
+}
+
+/// "Female · multilingual"; custom voices read "Custom voice · Female".
+fn describeAlloc(arena: std.mem.Allocator, custom: bool, gender: ?[]const u8, language: ?[]const u8) ![]const u8 {
+    var parts: std.ArrayList(u8) = .empty;
+    if (custom) try parts.appendSlice(arena, "Custom voice");
+    if (gender) |value| if (value.len > 0 and value.len <= 24 and printable(value)) {
+        if (parts.items.len > 0) try parts.appendSlice(arena, " · ");
+        try parts.append(arena, std.ascii.toUpper(value[0]));
+        try parts.appendSlice(arena, value[1..]);
+    };
+    if (!custom) if (language) |value| if (value.len > 0 and value.len <= 24 and printable(value)) {
+        if (parts.items.len > 0) try parts.appendSlice(arena, " · ");
+        try parts.appendSlice(arena, value);
+    };
+    return parts.toOwnedSlice(arena);
+}
+
+/// Default voice first, then built-ins by name, then custom voices by name.
+/// Ids repeated case-insensitively keep their first entry.
+fn orderXaiVoices(arena: std.mem.Allocator, builtins: []VoiceOption, custom: []VoiceOption) ![]const VoiceOption {
+    const Order = struct {
+        fn lessThan(_: void, a: VoiceOption, b: VoiceOption) bool {
+            const a_default = std.ascii.eqlIgnoreCase(a.id, ProviderId.xai.defaultVoice());
+            const b_default = std.ascii.eqlIgnoreCase(b.id, ProviderId.xai.defaultVoice());
+            if (a_default != b_default) return a_default;
+            return switch (std.ascii.orderIgnoreCase(a.name, b.name)) {
+                .lt => true,
+                .gt => false,
+                .eq => std.mem.order(u8, a.id, b.id) == .lt,
+            };
+        }
+    };
+    std.mem.sort(VoiceOption, builtins, {}, Order.lessThan);
+    std.mem.sort(VoiceOption, custom, {}, Order.lessThan);
+    var ordered: std.ArrayList(VoiceOption) = .empty;
+    for ([_][]VoiceOption{ builtins, custom }) |group| for (group) |option| {
+        if (indexOfVoice(ordered.items, option.id) == null) try ordered.append(arena, option);
+    };
+    return ordered.toOwnedSlice(arena);
+}
+
+pub const Picker = struct {
+    /// The saved voice as the provider spells it.
+    voice: []const u8,
+    options: []const VoiceOption,
+};
+
+/// Makes sure the saved voice stays listed and selected: matched
+/// case-insensitively (taking the list's spelling), else appended.
+pub fn pickerAlloc(arena: std.mem.Allocator, options: []const VoiceOption, saved: []const u8) !Picker {
+    if (indexOfVoice(options, saved)) |index| return .{ .voice = options[index].id, .options = options };
+    if (saved.len == 0) return .{ .voice = saved, .options = options };
+    const extended = try arena.alloc(VoiceOption, options.len + 1);
+    @memcpy(extended[0..options.len], options);
+    extended[options.len] = .{ .id = saved, .name = saved, .description = "Saved voice" };
+    return .{ .voice = saved, .options = extended };
+}
+
+/// The listed spelling of `voice` (xAI ids are lowercase), else `voice` as given.
+pub fn canonicalVoice(options: []const VoiceOption, voice: []const u8) []const u8 {
+    return if (indexOfVoice(options, voice)) |index| options[index].id else voice;
+}
+
+fn indexOfVoice(options: []const VoiceOption, id: []const u8) ?usize {
+    for (options, 0..) |option, index| if (std.ascii.eqlIgnoreCase(option.id, id)) return index;
+    return null;
+}
+
+/// OpenAI and Gemini keep their fixed lists.
+fn staticOptionsAlloc(arena: std.mem.Allocator, id: ProviderId) ![]const VoiceOption {
+    if (id == .xai) return &XAI_BUILTIN_VOICES;
+    const ids = id.voices();
+    const options = try arena.alloc(VoiceOption, ids.len);
+    for (ids, options) |voice_id, *option| {
+        const name = try arena.dupe(u8, voice_id);
+        if (name.len > 0) name[0] = std.ascii.toUpper(name[0]);
+        option.* = .{ .id = voice_id, .name = name };
+    }
+    return options;
+}
+
+fn copyOptions(arena: std.mem.Allocator, options: []const VoiceOption) ![]const VoiceOption {
+    const copy = try arena.alloc(VoiceOption, options.len);
+    for (options, copy) |option, *slot| slot.* = .{
+        .id = try arena.dupe(u8, option.id),
+        .name = try arena.dupe(u8, option.name),
+        .description = try arena.dupe(u8, option.description),
+    };
+    return copy;
+}
+
+fn jsonText(fields: std.json.ObjectMap, name: []const u8) ?[]const u8 {
+    const value = fields.get(name) orelse return null;
+    return if (value == .string) value.string else null;
+}
+
+/// Ids go into `voice.provider.configure`, which takes up to 96 printable bytes.
+fn validVoiceId(id: []const u8) bool {
+    return id.len > 0 and id.len <= MAX_VOICE_ID_BYTES and printable(id);
+}
+
+fn printable(text: []const u8) bool {
+    for (text) |byte| if (byte < 0x20 or byte == 0x7f) return false;
+    return std.unicode.utf8ValidateSlice(text);
 }
 
 // ---- sessions ----------------------------------------------------------------
@@ -265,29 +568,40 @@ pub const Session = struct {
     /// How the phone presents the token: "bearer" (Authorization header) or
     /// "query" (access_token URL parameter, already in websocket_url).
     auth: []const u8,
+    /// xAI `reasoning.effort` for `session.update`; empty for other providers.
+    reasoning_effort: []const u8 = "",
 };
 
 pub const HttpPost = *const fn (allocator: std.mem.Allocator, url: []const u8, headers: []const std.http.Header, body: []const u8) anyerror!HttpResult;
 pub const HttpResult = struct { status: u16, body: []u8 };
 
 /// Mints a provider token with the stored key. `post` is injectable for tests.
+/// `voices` lists the provider's choices; a voice matching one of them
+/// case-insensitively is sent in the provider's spelling.
 pub fn createSession(
     arena: std.mem.Allocator,
     config: *const Config,
     provider: ProviderId,
     model_override: ?[]const u8,
     voice_override: ?[]const u8,
+    voices: []const VoiceOption,
     now_ms: i64,
     post: HttpPost,
 ) !Session {
     const key = config.get(provider).api_key;
     if (key.len == 0) return error.ProviderNotConfigured;
     const model = if (model_override) |value| (if (value.len > 0) value else config.model(provider)) else config.model(provider);
-    const voice = if (voice_override) |value| (if (value.len > 0) value else config.voice(provider)) else config.voice(provider);
+    const requested = if (voice_override) |value| (if (value.len > 0) value else config.voice(provider)) else config.voice(provider);
+    const voice = canonicalVoice(voices, requested);
     switch (provider) {
         .xai => {
             const auth = try std.fmt.allocPrint(arena, "Bearer {s}", .{key});
-            const body = try std.json.Stringify.valueAlloc(arena, .{ .expires_after = .{ .seconds = TOKEN_SECONDS } }, .{});
+            // The secret is bound to the model (and effort) the phone will open.
+            const Reasoning = struct { effort: []const u8 };
+            const body = try std.json.Stringify.valueAlloc(arena, .{
+                .expires_after = .{ .seconds = TOKEN_SECONDS },
+                .session = .{ .model = model, .reasoning = if (XAI_REASONING_EFFORT.len > 0) @as(?Reasoning, .{ .effort = XAI_REASONING_EFFORT }) else null },
+            }, .{ .emit_null_optional_fields = false });
             const result = try post(arena, "https://api.x.ai/v1/realtime/client_secrets", &.{
                 .{ .name = "Authorization", .value = auth },
                 .{ .name = "Content-Type", .value = "application/json" },
@@ -301,6 +615,7 @@ pub fn createSession(
                 .expires_at_ms = token.expires_at_ms orelse now_ms + TOKEN_SECONDS * 1000,
                 .websocket_url = try std.fmt.allocPrint(arena, "wss://api.x.ai/v1/realtime?model={s}", .{model}),
                 .auth = "bearer",
+                .reasoning_effort = XAI_REASONING_EFFORT,
             };
         },
         .openai => {
@@ -345,6 +660,23 @@ pub fn createSession(
             };
         },
     }
+}
+
+/// xAI keyterms: `XAI_KEYTERMS` plus `extra` (companion names), trimmed,
+/// deduplicated case-insensitively (first spelling wins), and kept within
+/// xAI's limits (100 terms, 50 bytes each; longer terms are skipped).
+pub fn keytermsAlloc(arena: std.mem.Allocator, extra: []const []const u8) ![]const []const u8 {
+    var terms: std.ArrayList([]const u8) = .empty;
+    for ([_][]const []const u8{ &XAI_KEYTERMS, extra }) |group| for (group) |raw| {
+        if (terms.items.len >= MAX_KEYTERMS) break;
+        const term = std.mem.trim(u8, raw, &std.ascii.whitespace);
+        if (term.len == 0 or term.len > MAX_KEYTERM_BYTES or !printable(term)) continue;
+        const seen = for (terms.items) |existing| {
+            if (std.ascii.eqlIgnoreCase(existing, term)) break true;
+        } else false;
+        if (!seen) try terms.append(arena, term);
+    };
+    return terms.toOwnedSlice(arena);
 }
 
 const Token = struct { value: []const u8, expires_at_ms: ?i64 };
@@ -409,6 +741,15 @@ fn percentEncode(arena: std.mem.Allocator, value: []const u8) ![]u8 {
 
 /// Real HTTPS POST with a bounded wait.
 pub fn httpPost(allocator: std.mem.Allocator, url: []const u8, headers: []const std.http.Header, body: []const u8) anyerror!HttpResult {
+    return httpFetch(allocator, .POST, url, headers, body, 10_000);
+}
+
+/// Real HTTPS GET with a short wait, so voice listings never hang.
+pub fn httpGet(allocator: std.mem.Allocator, url: []const u8, headers: []const std.http.Header) anyerror!HttpResult {
+    return httpFetch(allocator, .GET, url, headers, null, CATALOG_TIMEOUT_MS);
+}
+
+fn httpFetch(allocator: std.mem.Allocator, method: std.http.Method, url: []const u8, headers: []const std.http.Header, body: ?[]const u8, timeout_ms: u32) anyerror!HttpResult {
     var threaded: std.Io.Threaded = .init(allocator, .{});
     defer threaded.deinit();
     var client: std.http.Client = .{ .allocator = allocator, .io = threaded.io() };
@@ -417,7 +758,7 @@ pub fn httpPost(allocator: std.mem.Allocator, url: []const u8, headers: []const 
     defer response.deinit();
     const options: std.http.Client.FetchOptions = .{
         .location = .{ .url = url },
-        .method = .POST,
+        .method = method,
         .payload = body,
         .keep_alive = false,
         .redirect_behavior = .not_allowed,
@@ -428,7 +769,7 @@ pub fn httpPost(allocator: std.mem.Allocator, url: []const u8, headers: []const 
     var buffer: [2]Result = undefined;
     var select = std.Io.Select(Result).init(threaded.io(), &buffer);
     select.async(.fetch, std.http.Client.fetch, .{ &client, options });
-    select.async(.timeout, std.Io.sleep, .{ threaded.io(), std.Io.Duration.fromMilliseconds(10_000), .awake });
+    select.async(.timeout, std.Io.sleep, .{ threaded.io(), std.Io.Duration.fromMilliseconds(timeout_ms), .awake });
     defer select.cancelDiscard();
     const status: u16 = switch (try select.await()) {
         .fetch => |result| @backingInt((try result).status),
@@ -497,9 +838,176 @@ test "config picks env keys, prefers the stored default, and never lists keys" {
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
     var s: std.json.Stringify = .{ .writer = &out.writer };
-    try writeProviders(&s, &config);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    try writeProviders(arena_state.allocator(), &s, &config, &XAI_BUILTIN_VOICES);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "g-key") == null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"key_source\":\"environment\"") != null);
+}
+
+const TestHttp = struct {
+    var gets: usize = 0;
+    var fail: bool = false;
+    var custom_status: u16 = 200;
+    var last_auth_ok: bool = true;
+
+    const builtins_body =
+        \\{"voices":[{"voice_id":"rex","name":"Rex","language":"multilingual","gender":"male"},
+        \\ {"voice_id":"altair","name":"Altair","language":"multilingual","gender":"male"},
+        \\ {"voice_id":"eve","name":"Eve","language":"multilingual","gender":"female"},
+        \\ {"voice_id":"","name":"Blank"},{"name":"No id"},
+        \\ {"voice_id":"ara","name":"Ara","language":"en","gender":"female"}]}
+    ;
+    const custom_body =
+        \\{"voices":[{"voice_id":"k17hrosg","name":"Studio Me","description":"My voice","gender":"female","language":"en","created_at":"2026-01-01T00:00:00Z"},
+        \\ {"voice_id":"abcd1234","name":null,"created_at":"2026-01-01T00:00:00Z"}],"total_count":2,"cap":30}
+    ;
+
+    fn reset() void {
+        gets = 0;
+        fail = false;
+        custom_status = 200;
+        last_auth_ok = true;
+    }
+
+    fn get(allocator: std.mem.Allocator, url: []const u8, headers: []const std.http.Header) anyerror!HttpResult {
+        gets += 1;
+        last_auth_ok = headers.len > 0 and std.mem.eql(u8, headers[0].value, "Bearer x-key");
+        if (fail) return error.ConnectionRefused;
+        if (std.mem.eql(u8, url, XAI_VOICES_URL)) return .{ .status = 200, .body = try allocator.dupe(u8, builtins_body) };
+        if (std.mem.eql(u8, url, XAI_CUSTOM_VOICES_URL)) return .{ .status = custom_status, .body = try allocator.dupe(u8, custom_body) };
+        return .{ .status = 404, .body = try allocator.dupe(u8, "{}") };
+    }
+
+    fn post(allocator: std.mem.Allocator, _: []const u8, _: []const std.http.Header, _: []const u8) anyerror!HttpResult {
+        return .{ .status = 200, .body = try allocator.dupe(u8, "{\"value\":\"tok\",\"expires_at\":1}") };
+    }
+};
+
+test "xAI voice list puts eve first, built-ins by name, then custom voices" {
+    TestHttp.reset();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const voices = try fetchXaiVoices(arena_state.allocator(), "x-key", TestHttp.get);
+    try std.testing.expect(TestHttp.last_auth_ok);
+    const expected = [_][2][]const u8{
+        .{ "eve", "Female · multilingual" },
+        .{ "altair", "Male · multilingual" },
+        .{ "ara", "Female · en" },
+        .{ "rex", "Male · multilingual" },
+        .{ "abcd1234", "Custom voice" },
+        .{ "k17hrosg", "Custom voice · Female" },
+    };
+    try std.testing.expectEqual(expected.len, voices.len);
+    for (expected, voices) |want, got| {
+        try std.testing.expectEqualStrings(want[0], got.id);
+        try std.testing.expectEqualStrings(want[1], got.description);
+    }
+    try std.testing.expectEqualStrings("Eve", voices[0].name);
+    // A nameless custom voice is named by its id.
+    try std.testing.expectEqualStrings("abcd1234", voices[4].name);
+    try std.testing.expectEqualStrings("Studio Me", voices[5].name);
+
+    // A failing custom list keeps the built-ins.
+    TestHttp.custom_status = 403;
+    const builtin_only = try fetchXaiVoices(arena_state.allocator(), "x-key", TestHttp.get);
+    try std.testing.expectEqual(@as(usize, 4), builtin_only.len);
+    // The built-in fallback is already in picker order.
+    try std.testing.expectEqualStrings("eve", XAI_BUILTIN_VOICES[0].id);
+    for (XAI_BUILTIN_VOICES[1 .. XAI_BUILTIN_VOICES.len - 1], XAI_BUILTIN_VOICES[2..]) |a, b| try std.testing.expect(std.ascii.lessThanIgnoreCase(a.name, b.name));
+    try std.testing.expectEqual(@as(usize, 28), ProviderId.xai.voices().len);
+}
+
+test "voice catalog caches per key, retries failures later, and falls back to built-ins" {
+    TestHttp.reset();
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var catalog: Catalog = .{};
+    defer catalog.deinit();
+
+    // No key: built-ins, no request.
+    try std.testing.expectEqual(@as(usize, 28), (try catalog.xaiVoices(allocator, arena, "", 0, TestHttp.get)).len);
+    try std.testing.expectEqual(@as(usize, 0), TestHttp.gets);
+
+    const t0: i64 = 1_000_000;
+    try std.testing.expectEqual(@as(usize, 6), (try catalog.xaiVoices(allocator, arena, "x-key", t0, TestHttp.get)).len);
+    try std.testing.expectEqual(@as(usize, 2), TestHttp.gets);
+    try std.testing.expectEqual(@as(usize, 6), (try catalog.cachedXaiVoices(arena, "x-key")).len);
+    // While a listing holds the lock, a session gets the built-ins at once.
+    {
+        var threaded = std.Io.Threaded.init_single_threaded;
+        catalog.mutex.lockUncancelable(threaded.io());
+        defer catalog.mutex.unlock(threaded.io());
+        try std.testing.expectEqual(@as(usize, 28), (try catalog.cachedXaiVoices(arena, "x-key")).len);
+    }
+    // Within the TTL: served from memory.
+    _ = try catalog.xaiVoices(allocator, arena, "x-key", t0 + CATALOG_TTL_MS - 1, TestHttp.get);
+    try std.testing.expectEqual(@as(usize, 2), TestHttp.gets);
+    // Another key refetches; the old key's voices are not reused.
+    try std.testing.expectEqual(@as(usize, 28), (try catalog.cachedXaiVoices(arena, "other-key")).len);
+    _ = try catalog.xaiVoices(allocator, arena, "other-key", t0 + 1, TestHttp.get);
+    try std.testing.expectEqual(@as(usize, 4), TestHttp.gets);
+
+    // Expired and offline: built-ins, then no request until the retry window ends.
+    TestHttp.fail = true;
+    const t1 = t0 + 1 + CATALOG_TTL_MS;
+    try std.testing.expectEqual(@as(usize, 28), (try catalog.xaiVoices(allocator, arena, "other-key", t1, TestHttp.get)).len);
+    try std.testing.expectEqual(@as(usize, 5), TestHttp.gets);
+    try std.testing.expectEqual(@as(usize, 28), (try catalog.xaiVoices(allocator, arena, "other-key", t1 + CATALOG_RETRY_MS - 1, TestHttp.get)).len);
+    try std.testing.expectEqual(@as(usize, 28), (try catalog.cachedXaiVoices(arena, "other-key")).len);
+    try std.testing.expectEqual(@as(usize, 5), TestHttp.gets);
+    TestHttp.fail = false;
+    try std.testing.expectEqual(@as(usize, 6), (try catalog.xaiVoices(allocator, arena, "other-key", t1 + CATALOG_RETRY_MS, TestHttp.get)).len);
+    try std.testing.expectEqual(@as(usize, 7), TestHttp.gets);
+}
+
+test "saved voice stays listed and selected; eve is the xAI default" {
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Case differs: the listed id wins, nothing is appended.
+    const upper = try pickerAlloc(arena, &XAI_BUILTIN_VOICES, "ARA");
+    try std.testing.expectEqualStrings("ara", upper.voice);
+    try std.testing.expectEqual(XAI_BUILTIN_VOICES.len, upper.options.len);
+    // Missing (deleted custom voice, failed fetch): appended and kept.
+    const missing = try pickerAlloc(arena, &XAI_BUILTIN_VOICES, "gone1234");
+    try std.testing.expectEqualStrings("gone1234", missing.voice);
+    try std.testing.expectEqual(XAI_BUILTIN_VOICES.len + 1, missing.options.len);
+    try std.testing.expectEqualStrings("gone1234", missing.options[missing.options.len - 1].id);
+    try std.testing.expectEqualStrings("Saved voice", missing.options[missing.options.len - 1].description);
+
+    // voice.providers: eve by default, ids and options in the same order.
+    var config = load(allocator, "", testEnv);
+    defer config.deinit();
+    try std.testing.expectEqualStrings("eve", config.voice(.xai));
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    var s: std.json.Stringify = .{ .writer = &out.writer };
+    try writeProviders(arena, &s, &config, &XAI_BUILTIN_VOICES);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, out.written(), .{});
+    defer parsed.deinit();
+    const xai = parsed.value.object.get("providers").?.array.items[0].object;
+    try std.testing.expectEqualStrings("eve", xai.get("voice").?.string);
+    const ids = xai.get("voices").?.array.items;
+    const options = xai.get("voice_options").?.array.items;
+    try std.testing.expectEqual(@as(usize, 28), ids.len);
+    try std.testing.expectEqual(ids.len, options.len);
+    for (ids, options) |id, option| try std.testing.expectEqualStrings(id.string, option.object.get("id").?.string);
+    try std.testing.expectEqualStrings("Eve", options[0].object.get("name").?.string);
+    try std.testing.expectEqualStrings("Female · multilingual", options[0].object.get("description").?.string);
+    const gemini = parsed.value.object.get("providers").?.array.items[2].object;
+    try std.testing.expectEqualStrings("Puck", gemini.get("voice_options").?.array.items[0].object.get("name").?.string);
+
+    // Sessions send xAI the canonical id.
+    config.providers[@backingInt(ProviderId.xai)].api_key = "x-key";
+    const session = try createSession(arena, &config, .xai, null, "Rex", &XAI_BUILTIN_VOICES, 0, TestHttp.post);
+    try std.testing.expectEqualStrings("rex", session.voice);
+    const custom = try createSession(arena, &config, .xai, null, "k17hrosg", &XAI_BUILTIN_VOICES, 0, TestHttp.post);
+    try std.testing.expectEqualStrings("k17hrosg", custom.voice);
 }
 
 test "voice tools parse and include the companion controls" {
@@ -517,4 +1025,58 @@ test "voice tools parse and include the companion controls" {
         } else false;
         try std.testing.expect(found);
     }
+}
+
+const CapturePost = struct {
+    var body: [1024]u8 = undefined;
+    var len: usize = 0;
+
+    fn post(allocator: std.mem.Allocator, _: []const u8, _: []const std.http.Header, sent: []const u8) anyerror!HttpResult {
+        len = @min(sent.len, body.len);
+        @memcpy(body[0..len], sent[0..len]);
+        return .{ .status = 200, .body = try allocator.dupe(u8, "{\"value\":\"tok\"}") };
+    }
+};
+
+test "xAI sessions pin grok-voice-3.0 and bind model and effort to the secret" {
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var config = load(allocator, "", testEnv);
+    defer config.deinit();
+    config.providers[@backingInt(ProviderId.xai)].api_key = "x-key";
+    try std.testing.expectEqualStrings("grok-voice-3.0", config.model(.xai));
+    const session = try createSession(arena, &config, .xai, null, null, &XAI_BUILTIN_VOICES, 0, CapturePost.post);
+    try std.testing.expectEqualStrings("wss://api.x.ai/v1/realtime?model=grok-voice-3.0", session.websocket_url);
+    try std.testing.expectEqualStrings(XAI_REASONING_EFFORT, session.reasoning_effort);
+    const sent = try std.json.parseFromSliceLeaky(std.json.Value, arena, CapturePost.body[0..CapturePost.len], .{});
+    const bound = sent.object.get("session").?.object;
+    try std.testing.expectEqualStrings("grok-voice-3.0", bound.get("model").?.string);
+    try std.testing.expectEqualStrings(XAI_REASONING_EFFORT, bound.get("reasoning").?.object.get("effort").?.string);
+    try std.testing.expectEqual(@as(i64, TOKEN_SECONDS), sent.object.get("expires_after").?.object.get("seconds").?.integer);
+
+    // A saved model still wins.
+    config.providers[@backingInt(ProviderId.xai)].model = "grok-voice-2.0";
+    const saved = try createSession(arena, &config, .xai, null, null, &XAI_BUILTIN_VOICES, 0, CapturePost.post);
+    try std.testing.expectEqualStrings("grok-voice-2.0", saved.model);
+    // Other providers carry no effort.
+    config.providers[@backingInt(ProviderId.openai)].api_key = "o-key";
+    try std.testing.expectEqualStrings("", (try createSession(arena, &config, .openai, null, null, &.{}, 0, CapturePost.post)).reasoning_effort);
+}
+
+test "keyterms add companion names, dedupe case-insensitively, and respect xAI limits" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var too_long: [MAX_KEYTERM_BYTES + 1]u8 = @splat('a');
+    const terms = try keytermsAlloc(arena, &.{ " Fern ", "moss", "", &too_long, "Fern", "Bad\nName" });
+    try std.testing.expectEqual(XAI_KEYTERMS.len + 1, terms.len);
+    try std.testing.expectEqualStrings("Verde", terms[0]);
+    try std.testing.expectEqualStrings("Moss", terms[1]);
+    try std.testing.expectEqualStrings("Fern", terms[terms.len - 1]);
+
+    var many: [150][]const u8 = undefined;
+    for (&many, 0..) |*slot, index| slot.* = try std.fmt.allocPrint(arena, "Name{d}", .{index});
+    try std.testing.expectEqual(MAX_KEYTERMS, (try keytermsAlloc(arena, &many)).len);
 }

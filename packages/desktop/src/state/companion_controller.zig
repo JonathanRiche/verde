@@ -1398,6 +1398,11 @@ brain_provider_count: usize = 0,
 brain_provider_index: usize = 0,
 brain_scroll_y: f32 = 0.0,
 brain_max_scroll: f32 = 0.0,
+/// Voice list of the Live settings popover (`ui/companion.zig`).
+live_voice_scroll_y: f32 = 0.0,
+live_voice_max_scroll: f32 = 0.0,
+/// Set on open: the next laid-out list scrolls the chosen voice into view.
+live_voice_reveal: bool = false,
 menu: Menu = .none,
 /// While set, the composer edits the companion's name instead of sending.
 rename_mode: bool = false,
@@ -1741,6 +1746,10 @@ pub fn openMenu(self: *Self, menu: Menu) void {
     self.sheet.focus = null;
     self.sheet.focus_visible = false;
     if (self.menu == .brain) self.brain_scroll_y = 0.0;
+    if (self.menu == .live_settings) {
+        self.live_voice_scroll_y = 0.0;
+        self.live_voice_reveal = true;
+    }
 }
 
 pub fn closeMenu(self: *Self) void {

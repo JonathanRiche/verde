@@ -16,6 +16,90 @@ class LiveVoiceTest {
         assertFalse(clipped[clipped.length - 2].isHighSurrogate())
     }
 
+    // ---- xAI session ----
+
+    @Test fun xaiSetupMatchesDesktopAndIosWireShape() {
+        val session = VoiceSession(intent_id = "i", provider = "xai", protocol = "openai_realtime", voice = "eve", instructions = "Hi",
+            companion = VoiceSessionCompanion(), reasoning_effort = "high", keyterms = listOf("Verde"))
+        val proto = liveProtocol(session)!!
+        // Byte-identical to the desktop's `protocol.zig` test.
+        assertEquals("""{"type":"session.update","session":{"instructions":"Hi","voice":"eve","turn_detection":{"type":"server_vad"},""" +
+            """"reasoning":{"effort":"high"},"audio":{"input":{"format":{"type":"audio/pcm","rate":24000},""" +
+            """"transcription":{"model":"grok-transcribe","keyterms":["Verde"]}},"output":{"format":{"type":"audio/pcm","rate":24000}}},""" +
+            """"resumption":{"enabled":true},"tools":[]}}""", proto.setup(session).single())
+        // Older desktops send no effort or keyterms: both are left out.
+        val plain = obj(proto.setup(session.copy(reasoning_effort = "", keyterms = emptyList())).single()).o("session")
+        assertNull(plain["reasoning"])
+        assertNull(plain.o("audio").o("input").o("transcription")["keyterms"])
+        assertNull(plain["input_audio_format"])
+    }
+
+    @Test fun xaiConversationIdResumesThroughTheUrl() {
+        val proto = OpenAiRealtime(ga = false)
+        assertEquals(LiveEvent.Conversation("conv_1"), proto.parse("""{"type":"conversation.created","conversation":{"id":"conv_1"}}""").single())
+        assertEquals(LiveEvent.Ignored("conversation.created"), proto.parse("""{"type":"conversation.created","conversation":{}}""").single())
+        assertEquals("wss://api.x.ai/v1/realtime?model=grok-voice-3.0&conversation_id=conv_1",
+            resumeUrl("wss://api.x.ai/v1/realtime?model=grok-voice-3.0", "conv_1"))
+        assertEquals("wss://h/x?conversation_id=a%26b", resumeUrl("wss://h/x", "a&b"))
+    }
+
+    @Test fun xaiReplayAddsNoLinesAndSessionUpdatedNamesTheVoice() {
+        val proto = OpenAiRealtime(ga = false)
+        for (role in listOf("user", "assistant")) assertEquals(LiveEvent.Ignored("conversation.item.added"),
+            proto.parse("""{"type":"conversation.item.added","item":{"id":"i","role":"$role","content":[{"transcript":"Hi"}]}}""").single())
+        assertEquals(LiveEvent.Configured("Ara"), proto.parse("""{"type":"session.updated","session":{"voice":"Ara"}}""").single())
+        assertEquals(LiveEvent.Ready, proto.parse("""{"type":"session.updated","session":{}}""").single())
+    }
+
+    @Test fun droppedSocketsResumeAndRefusedResumesStartFresh() {
+        // Live xAI call: a network drop or a server close resumes.
+        assertEquals(LiveDrop.Reconnect, liveDrop("dropped", refused = false, ready = true, resuming = false, resumable = true))
+        assertEquals(LiveDrop.Reconnect, liveDrop("closed", refused = true, ready = true, resuming = false, resumable = true))
+        // Resuming: refused starts fresh; an unreachable network keeps the conversation for the next try.
+        assertEquals(LiveDrop.Fresh, liveDrop("closed", refused = true, ready = true, resuming = true, resumable = true))
+        assertEquals(LiveDrop.Fresh, liveDrop("voice_key_rejected", refused = true, ready = false, resuming = true, resumable = true))
+        assertEquals(LiveDrop.Reconnect, liveDrop("dropped", refused = false, ready = false, resuming = true, resumable = true))
+        // Without a conversation, as before.
+        assertEquals(LiveDrop.Fail, liveDrop("closed", refused = true, ready = true, resuming = false, resumable = false))
+        assertEquals(LiveDrop.Fail, liveDrop("dropped", refused = false, ready = false, resuming = false, resumable = false))
+        assertEquals(LiveDrop.Fail, liveDrop("microphone", refused = false, ready = true, resuming = true, resumable = true))
+    }
+
+    // ---- Voice picker ----
+
+    @Test fun voiceChoicesUseOptionsFallBackToIdsAndKeepTheSavedVoice() {
+        val options = (0 until 30).map { VoiceOption(id = "v$it", name = "Voice $it", description = "Female · multilingual") }
+        val modern = VoiceProvider(id = "xai", voice = "V29", voices = options.map { it.id }, voice_options = options + VoiceOption(id = "bare"))
+        val rows = voiceChoices(modern)
+        assertEquals(31, rows.size)
+        assertEquals("Voice 0", rows[0].name)
+        assertEquals("Female · multilingual", rows[0].description)
+        assertEquals("bare", rows[30].name)
+        // Case differs: the listed id is selected and nothing is appended.
+        assertEquals("v29", selectedVoiceId(modern, rows))
+
+        // Older desktops send only ids.
+        val old = VoiceProvider(id = "xai", voice = "ara", voices = listOf("eve", "ara"))
+        assertEquals(listOf(VoiceOption("eve", "eve"), VoiceOption("ara", "ara")), voiceChoices(old))
+        assertEquals("ara", selectedVoiceId(old, voiceChoices(old)))
+
+        // A saved voice missing from the list stays listed and selected.
+        val missing = VoiceProvider(id = "xai", voice = "gone1234", voices = listOf("eve"))
+        val kept = voiceChoices(missing)
+        assertEquals(VoiceOption("gone1234", "gone1234", "Saved voice"), kept.last())
+        assertEquals("gone1234", selectedVoiceId(missing, kept))
+        assertTrue(voiceChoices(VoiceProvider(id = "xai", voice = "eve")).isEmpty())
+    }
+
+    @Test fun voiceProviderDecodesWithAndWithoutVoiceOptions() {
+        val json = Json { ignoreUnknownKeys = true }
+        val modern = json.decodeFromString<VoiceProvider>("""{"id":"xai","voice":"eve","voices":["eve"],"voice_options":[{"id":"eve","name":"Eve","description":"Female · multilingual"}]}""")
+        assertEquals("Eve", modern.voice_options.single().name)
+        val old = json.decodeFromString<VoiceProvider>("""{"id":"xai","voice":"eve","voices":["eve","ara"]}""")
+        assertTrue(old.voice_options.isEmpty())
+        assertEquals(2, voiceChoices(old).size)
+    }
+
     private fun obj(text: String) = Json.parseToJsonElement(text).jsonObject
     private fun JsonObject.o(name: String) = this[name]!!.jsonObject
     private fun JsonObject.s(name: String) = this[name]!!.jsonPrimitive.content

@@ -257,6 +257,7 @@ pub const types = .{
     .{ "ScheduleRun", schedules.Run },
     .{ "SchedulesView", schedules.View },
     .{ "SchedulesQuery", wire.Query(schedules.View) },
+    .{ "VoiceOption", voice.VoiceOption },
     .{ "VoiceProvider", voice.Provider },
     .{ "VoiceTool", voice.Tool },
     .{ "VoiceSessionCompanion", voice.SessionCompanion },

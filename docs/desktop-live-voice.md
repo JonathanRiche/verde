@@ -138,7 +138,8 @@ on release and turn server VAD off). It isn't needed for v1.
 ## Behaviour ported from mobile
 
 - Protocols (`live_voice/protocol.zig`): `openai_realtime` (OpenAI GA session
-  shape, and the xAI beta shape with cumulative transcripts) and
+  shape, and the xAI shape described under "xAI session", with cumulative
+  transcripts) and
   `gemini_live`. These are pure functions from JSON in to normalized events
   out, unit tested.
 - Transcript (`live_voice/transcript.zig`): a port of `LiveTranscript.kt`.
@@ -155,6 +156,72 @@ on release and turn server VAD off). It isn't needed for v1.
 - State machine (`live_voice/session.zig`): off → connecting → live
   (listening / thinking / speaking) → reconnecting (up to 3 times on drop or
   `goAway`) → failed. Silence for 2 min ends the session.
+
+## xAI session
+
+The daemon (`daemon/voice.zig`) decides everything below. Desktop
+(`live_voice/protocol.zig`), Android (`LiveProtocol.kt`) and iOS
+(`LiveProtocols.swift`) send the same `session.update`.
+
+- **Model:** pinned to `grok-voice-3.0` (`ProviderId.defaultModel`) instead
+  of the moving `grok-voice-latest` alias. A model saved in `voice.json`
+  still wins. The client secret is minted with
+  `{"expires_after":{"seconds":600},"session":{"model":…,"reasoning":{"effort":…}}}`,
+  and the socket opens `wss://api.x.ai/v1/realtime?model=<model>`.
+- **Voices:** the daemon lists `GET /v1/tts/voices` plus the team's custom
+  voices (`GET /v1/custom-voices`), and caches them per key for 24 h (10 min
+  after a failure). It falls back to the built-in list offline.
+  `voice.providers` returns `voices` (ids) and `voice_options`
+  (`{id,name,description}`). The saved voice is always listed. The default
+  voice is `eve`.
+- **Reasoning:** `XAI_REASONING_EFFORT` is `high`. xAI accepts only `none`
+  and `high`; anything else is an error. Over 48 trials each, `high` was no
+  slower to first audio (422 ms against 406 ms median) and kept answers
+  shorter. It goes to clients as
+  `reasoning_effort` in the `voice.session.create` result, and is omitted
+  when empty.
+- **Keyterms:** `XAI_KEYTERMS` (Verde, Moss, Juniper, Lightning, Richetech)
+  plus the companion names, built by `keytermsAlloc`. Duplicates are dropped
+  ignoring case (the first spelling wins). At most 100 terms of at most 50
+  bytes each. They are sent as `keyterms` in the session result. Clients that
+  predate the field ignore it.
+- **Wire shape:**
+
+  ```json
+  {"type":"session.update","session":{"instructions":"…","voice":"eve",
+   "turn_detection":{"type":"server_vad"},"reasoning":{"effort":"high"},
+   "audio":{"input":{"format":{"type":"audio/pcm","rate":24000},
+                     "transcription":{"model":"grok-transcribe","keyterms":["Verde","…"]}},
+            "output":{"format":{"type":"audio/pcm","rate":24000}}},
+   "resumption":{"enabled":true},"tools":[…]}}
+  ```
+
+  The legacy `input_audio_format` / `output_audio_format` fields are gone.
+  Event parsing is unchanged.
+- **Voice check:** xAI ignores unknown fields and answers in `Ara`, without an
+  error, when it doesn't know the voice (a deleted custom voice, say). Clients
+  compare the voice in `session.updated` with the one they asked for. Desktop
+  and Android log a warning; iOS shows a notice in the call.
+- **Resumption:** with `resumption.enabled`, xAI caches the conversation's
+  turns and sends `conversation.created` with `conversation.id`. A dropped
+  socket reconnects to the same URL plus `&conversation_id=<id>`
+  (`resumeUrlAlloc`) with a freshly minted client secret and the same
+  `session.update`. History expires after 30 min idle.
+  - Desktop (`Engine.conversation_id`), Android (`LiveResume`) and iOS
+    (`conversationID`) keep the id for one call only and never log it. Each
+    call reconnects at most 3 times.
+  - **No duplicate lines:** the server replays earlier items only as
+    `conversation.item.added`. The clients ignore that event; transcripts are
+    built from transcription and response events, which are not replayed.
+  - **When resuming fails:** an unknown or expired id is not an error. xAI
+    opens an empty conversation under that id, and the call goes on without
+    the earlier context. If the server refuses the socket, closes it, or sends
+    an `error` before `session.updated`, the client drops the id and the next
+    reconnect starts fresh, within the same limit of 3.
+  - **Limitation:** only spoken turns are cached. A finished Companion reply
+    waiting to be sent is held until the call is live again. One already sent
+    as text, whose spoken answer was cut off by the drop, is not sent again
+    (it stays in the Companion chat).
 
 ## Setup on Omarchy
 

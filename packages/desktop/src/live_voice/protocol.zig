@@ -1,7 +1,7 @@
 //! Real-time voice wire formats, ported from the phone apps
 //! (`LiveProtocol.kt`, `LiveProtocols.swift`). Two provider protocols speak the
 //! same live conversation: `openai_realtime` (OpenAI Realtime GA and xAI Grok
-//! Voice, which keeps the beta session shape) and `gemini_live`. Everything
+//! Voice, each with its own session shape) and `gemini_live`. Everything
 //! here is pure: JSON text in, normalized events out. Tokens, audio, and
 //! transcripts are never logged.
 
@@ -12,7 +12,8 @@ pub const OUTPUT_RATE: u32 = 24_000;
 pub const Kind = enum {
     /// OpenAI Realtime GA session shape.
     openai_ga,
-    /// xAI Grok Voice: classic beta session shape, cumulative transcripts.
+    /// xAI Grok Voice: xAI's nested `audio` session (reasoning, keyterms,
+    /// resumption), cumulative transcripts.
     openai_beta,
     gemini,
 
@@ -48,13 +49,23 @@ pub const SessionConfig = struct {
     voice: []const u8,
     instructions: []const u8,
     tools: std.json.Value = .null,
+    /// xAI `reasoning.effort` from the daemon; empty leaves it out.
+    reasoning_effort: []const u8 = "",
+    /// xAI transcription keyterms from the daemon; empty leaves them out.
+    keyterms: []const []const u8 = &.{},
 };
+
+/// xAI transcription model: it streams cumulative `...transcription.updated` events.
+pub const XAI_TRANSCRIBE_MODEL = "grok-transcribe";
 
 /// A provider message, normalized across protocols. Slices point into the
 /// arena `parse` was given.
 pub const Event = union(enum) {
     /// The session is configured and accepts audio.
     ready,
+    /// `session.updated` naming the voice in use (xAI). xAI answers in its own
+    /// default, without an error, when it doesn't know the requested voice.
+    configured: []const u8,
     /// PCM16 LE mono at `Kind.outputRate`.
     audio: []const u8,
     assistant_text: []const u8,
@@ -70,6 +81,9 @@ pub const Event = union(enum) {
     tool_call: struct { call_id: []const u8, name: []const u8, arguments: std.json.Value },
     /// The server is about to close; reconnect with a fresh session.
     go_away,
+    /// xAI `conversation.created`: reconnecting with this id resumes the
+    /// conversation (`resumeUrlAlloc`). Never logged.
+    conversation: []const u8,
     failure: []const u8,
     ignored,
 };
@@ -106,19 +120,39 @@ pub fn setupAlloc(allocator: std.mem.Allocator, kind: Kind, config: SessionConfi
                     },
                 });
             } else {
+                // xAI: the same fields on Android (`LiveProtocol.kt`) and iOS (`LiveProtocols.swift`).
                 try s.objectField("instructions");
                 try s.write(config.instructions);
                 try s.objectField("voice");
                 try s.write(config.voice);
-                try s.objectField("input_audio_format");
-                try s.write("pcm16");
-                try s.objectField("output_audio_format");
-                try s.write("pcm16");
                 try s.objectField("turn_detection");
                 try s.write(.{ .type = "server_vad" });
-                // xAI: the user's words come back as cumulative `...transcription.updated` events.
+                if (config.reasoning_effort.len > 0) {
+                    try s.objectField("reasoning");
+                    try s.write(.{ .effort = config.reasoning_effort });
+                }
                 try s.objectField("audio");
-                try s.write(.{ .input = .{ .transcription = .{ .model = "grok-transcribe" } } });
+                try s.beginObject();
+                try s.objectField("input");
+                try s.beginObject();
+                try s.objectField("format");
+                try s.write(.{ .type = "audio/pcm", .rate = kind.inputRate() });
+                try s.objectField("transcription");
+                try s.beginObject();
+                try s.objectField("model");
+                try s.write(XAI_TRANSCRIBE_MODEL);
+                if (config.keyterms.len > 0) {
+                    try s.objectField("keyterms");
+                    try s.write(config.keyterms);
+                }
+                try s.endObject();
+                try s.endObject();
+                try s.objectField("output");
+                try s.write(.{ .format = .{ .type = "audio/pcm", .rate = kind.outputRate() } });
+                try s.endObject();
+                // xAI keeps the turns so a dropped socket can resume (see `resumeUrlAlloc`).
+                try s.objectField("resumption");
+                try s.write(.{ .enabled = true });
             }
             try s.objectField("tools");
             try s.beginArray();
@@ -245,6 +279,24 @@ pub fn injectAlloc(allocator: std.mem.Allocator, kind: Kind, text: []const u8) !
     return messages.toOwnedSlice(allocator);
 }
 
+/// The provider URL that resumes xAI conversation `conversation_id`
+/// (`?conversation_id=`; xAI keeps turns for 30 minutes of inactivity).
+/// The session must opt in again with `resumption.enabled`.
+pub fn resumeUrlAlloc(allocator: std.mem.Allocator, url: []const u8, conversation_id: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, url);
+    try out.appendSlice(allocator, if (std.mem.indexOfScalar(u8, url, '?') == null) "?conversation_id=" else "&conversation_id=");
+    for (conversation_id) |byte| {
+        if (std.ascii.isAlphanumeric(byte) or byte == '-' or byte == '_' or byte == '.' or byte == '~') {
+            try out.append(allocator, byte);
+        } else {
+            try out.print(allocator, "%{X:0>2}", .{byte});
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 pub fn freeMessages(allocator: std.mem.Allocator, messages: []const []u8) void {
     for (messages) |message| allocator.free(message);
     allocator.free(messages);
@@ -312,7 +364,15 @@ fn parseOpenAi(arena: std.mem.Allocator, message: std.json.ObjectMap) ![]const E
                 .name = stringOf(message.get("name")) orelse "",
                 .arguments = toolArguments(arena, stringOf(message.get("arguments"))),
             } };
-        if (eql(kind, "session.created") or eql(kind, "session.updated")) break :event .ready;
+        if (eql(kind, "session.updated")) {
+            const voice = if (objectOf(message.get("session"))) |session| stringOf(session.get("voice")) else null;
+            break :event if (voice) |value| (if (value.len > 0) Event{ .configured = value } else .ready) else .ready;
+        }
+        if (eql(kind, "session.created")) break :event .ready;
+        if (eql(kind, "conversation.created")) {
+            const id = if (objectOf(message.get("conversation"))) |conversation| stringOf(conversation.get("id")) else null;
+            break :event if (id) |value| (if (value.len > 0) Event{ .conversation = value } else .ignored) else .ignored;
+        }
         if (eql(kind, "error")) {
             const detail = objectOf(message.get("error"));
             const code = if (detail) |d| stringOf(d.get("code")) orelse stringOf(d.get("type")) else null;
@@ -470,13 +530,70 @@ test "openai setup carries instructions, voice, vad, and function tools" {
     try testing.expectEqualStrings("function", tools[0].object.get("type").?.string);
     // A malformed schema degrades to an empty object schema.
     try testing.expectEqualStrings("object", tools[1].object.get("parameters").?.object.get("type").?.string);
+}
 
-    const beta = try setupAlloc(arena, .openai_beta, config);
-    const beta_root = try std.json.parseFromSliceLeaky(std.json.Value, arena, beta, .{});
-    const beta_session = beta_root.object.get("session").?.object;
-    try testing.expectEqualStrings("pcm16", beta_session.get("input_audio_format").?.string);
-    try testing.expectEqualStrings("marin", beta_session.get("voice").?.string);
-    try testing.expectEqualStrings("grok-transcribe", beta_session.get("audio").?.object.get("input").?.object.get("transcription").?.object.get("model").?.string);
+test "xai setup uses the nested audio session with reasoning, keyterms, and resumption" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const config: SessionConfig = .{
+        .model = "grok-voice-3.0",
+        .voice = "eve",
+        .instructions = "Be brief",
+        .tools = try testTools(arena),
+        .reasoning_effort = "high",
+        .keyterms = &.{ "Verde", "Moss" },
+    };
+    const text = try setupAlloc(arena, .openai_beta, config);
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{});
+    try testing.expectEqualStrings("session.update", root.object.get("type").?.string);
+    const session = root.object.get("session").?.object;
+    try testing.expectEqualStrings("Be brief", session.get("instructions").?.string);
+    try testing.expectEqualStrings("eve", session.get("voice").?.string);
+    try testing.expectEqualStrings("server_vad", session.get("turn_detection").?.object.get("type").?.string);
+    try testing.expectEqualStrings("high", session.get("reasoning").?.object.get("effort").?.string);
+    try testing.expect(session.get("resumption").?.object.get("enabled").?.bool);
+    // The flat beta fields are gone.
+    try testing.expect(session.get("input_audio_format") == null);
+    try testing.expect(session.get("output_audio_format") == null);
+    const audio_config = session.get("audio").?.object;
+    const input = audio_config.get("input").?.object;
+    try testing.expectEqualStrings("audio/pcm", input.get("format").?.object.get("type").?.string);
+    try testing.expectEqual(@as(i64, 24_000), input.get("format").?.object.get("rate").?.integer);
+    const transcription = input.get("transcription").?.object;
+    try testing.expectEqualStrings("grok-transcribe", transcription.get("model").?.string);
+    try testing.expectEqualStrings("Moss", transcription.get("keyterms").?.array.items[1].string);
+    try testing.expectEqual(@as(i64, 24_000), audio_config.get("output").?.object.get("format").?.object.get("rate").?.integer);
+    try testing.expectEqualStrings("function", session.get("tools").?.array.items[0].object.get("type").?.string);
+    // An exact wire shape, shared with Android and iOS tests.
+    const bare = try setupAlloc(arena, .openai_beta, .{ .model = "m", .voice = "eve", .instructions = "Hi", .reasoning_effort = "high", .keyterms = &.{"Verde"} });
+    try testing.expectEqualStrings(
+        \\{"type":"session.update","session":{"instructions":"Hi","voice":"eve","turn_detection":{"type":"server_vad"},"reasoning":{"effort":"high"},"audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":{"model":"grok-transcribe","keyterms":["Verde"]}},"output":{"format":{"type":"audio/pcm","rate":24000}}},"resumption":{"enabled":true},"tools":[]}}
+    , bare);
+    // Without daemon values, reasoning and keyterms are left out.
+    const plain = try std.json.parseFromSliceLeaky(std.json.Value, arena, try setupAlloc(arena, .openai_beta, .{ .model = "m", .voice = "eve", .instructions = "Hi" }), .{});
+    const plain_session = plain.object.get("session").?.object;
+    try testing.expect(plain_session.get("reasoning") == null);
+    try testing.expect(plain_session.get("audio").?.object.get("input").?.object.get("transcription").?.object.get("keyterms") == null);
+}
+
+test "xai session.updated names the voice in use, and replayed items are ignored" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings("Ara", (try parse(arena, .openai_beta, "{\"type\":\"session.updated\",\"session\":{\"voice\":\"Ara\"}}"))[0].configured);
+    try testing.expect((try parse(arena, .openai_beta, "{\"type\":\"session.updated\",\"session\":{}}"))[0] == .ready);
+    try testing.expect((try parse(arena, .openai_beta, "{\"type\":\"conversation.item.added\",\"item\":{\"role\":\"user\"}}"))[0] == .ignored);
+}
+
+test "xai conversation ids resume through the url" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings("conv_1", (try parse(arena, .openai_beta, "{\"type\":\"conversation.created\",\"conversation\":{\"id\":\"conv_1\"}}"))[0].conversation);
+    try testing.expect((try parse(arena, .openai_beta, "{\"type\":\"conversation.created\",\"conversation\":{}}"))[0] == .ignored);
+    try testing.expectEqualStrings("wss://api.x.ai/v1/realtime?model=grok-voice-3.0&conversation_id=conv_1", try resumeUrlAlloc(arena, "wss://api.x.ai/v1/realtime?model=grok-voice-3.0", "conv_1"));
+    try testing.expectEqualStrings("wss://h/x?conversation_id=a%26b", try resumeUrlAlloc(arena, "wss://h/x", "a&b"));
 }
 
 test "gemini setup qualifies the model and declares functions" {

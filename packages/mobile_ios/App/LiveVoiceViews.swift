@@ -414,10 +414,17 @@ private struct LiveProviderEditor: View {
             } header: { SectionTitle("API key") } footer: {
                 Text("\(provider.keyDescription). A new key is sent to your desktop and stored only there; it never stays on this \(localDeviceModel). Subscriptions like ChatGPT, SuperGrok or Gemini don't include API access — create a key in the provider's developer console.")
             }
-            if !provider.voices.isEmpty {
+            if !provider.pickerVoices.isEmpty {
                 TitledSection("Voice") {
+                    // Menu rows show the name with the short description underneath.
                     Picker("Voice", selection: $voice) {
-                        ForEach(provider.voices, id: \.self) { Text($0).tag($0) }
+                        ForEach(provider.pickerVoices) { option in
+                            VStack(alignment: .leading) {
+                                Text(option.name)
+                                if !option.detail.isEmpty { Text(option.detail).font(.caption).foregroundStyle(.secondary) }
+                            }
+                            .tag(option.id)
+                        }
                     }
                 }
             }
@@ -434,7 +441,7 @@ private struct LiveProviderEditor: View {
                     let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
                     let error = await LiveVoiceClient(browse: browse).configure(
                         provider: provider.id, apiKey: key.isEmpty ? nil : key,
-                        model: model == provider.model ? nil : model, voice: voice == provider.voice ? nil : voice,
+                        model: model == provider.model ? nil : model, voice: voice == provider.selectedVoiceID ? nil : voice,
                         makeDefault: makeDefault == isDefault ? nil : makeDefault)
                     apiKey = "" // Never kept on the phone.
                     saving = false
@@ -450,7 +457,7 @@ private struct LiveProviderEditor: View {
         .navigationTitle(provider.label)
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
-            voice = provider.voice.isEmpty ? provider.voices.first ?? "" : provider.voice
+            voice = provider.selectedVoiceID ?? provider.pickerVoices.first?.id ?? ""
             model = provider.model
             makeDefault = isDefault
         }

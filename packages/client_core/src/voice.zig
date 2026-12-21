@@ -23,6 +23,10 @@ const requests = @import("voice_requests.zig");
 pub const MAX_KEY_BYTES = 4096;
 pub const MAX_PROVIDERS = 16;
 pub const MAX_TOOLS = 32;
+/// xAI accepts at most 100 transcription keyterms.
+pub const MAX_KEYTERMS = 100;
+/// xAI lists ~30 built-ins plus up to 30 custom voices per team.
+pub const MAX_VOICES = 256;
 pub const SESSION_TIMEOUT_MS: u32 = 45_000;
 
 pub const Provider = struct {
@@ -35,8 +39,15 @@ pub const Provider = struct {
     key_source: []const u8 = "none",
     model: []const u8 = "",
     voice: []const u8 = "",
+    /// Voice ids, kept for older hosts and clients.
     voices: []const []const u8 = &.{},
+    /// Picker rows in display order. Always filled: hosts without
+    /// `voice_options` get one row per `voices` id, named by the id.
+    voice_options: []const VoiceOption = &.{},
 };
+/// One voice a picker offers. `description` is a short hint such as
+/// "Female · multilingual" and may be empty.
+pub const VoiceOption = struct { id: []const u8 = "", name: []const u8 = "", description: []const u8 = "" };
 /// A function the voice model may call; `parameters` is its JSON schema as raw JSON text.
 pub const Tool = struct { name: []const u8 = "", description: []const u8 = "", parameters: []const u8 = "{}" };
 pub const SessionCompanion = struct { id: []const u8 = "", name: []const u8 = "", workspace_id: []const u8 = "", thread_id: []const u8 = "" };
@@ -58,6 +69,10 @@ pub const Session = struct {
     instructions: []const u8 = "",
     tools: []const Tool = &.{},
     companion: SessionCompanion,
+    /// xAI `reasoning.effort` for `session.update`; empty: leave it out.
+    reasoning_effort: []const u8 = "",
+    /// xAI transcription keyterms (product and companion names); empty: leave them out.
+    keyterms: []const []const u8 = &.{},
 };
 pub const View = struct {
     loaded: bool = false,
@@ -255,7 +270,17 @@ fn listed(tx: *h.Transaction, id: []const u8, result: rpc.Result) E!void {
         const pid = p.s(row, "id");
         if (pid.len == 0) continue;
         var voices: []const []const u8 = &.{};
-        for (p.rows(p.get(row, "voices"))) |item| if (item == .string and voices.len < 64) try add([]const u8, a, &voices, item.string);
+        for (p.rows(p.get(row, "voices"))) |item| if (item == .string and item.string.len > 0 and voices.len < MAX_VOICES) try add([]const u8, a, &voices, item.string);
+        var options: []const VoiceOption = &.{};
+        for (p.rows(p.get(row, "voice_options"))) |item| {
+            if (options.len >= MAX_VOICES) break;
+            const vid = p.s(item, "id");
+            if (vid.len == 0) continue;
+            const name = p.s(item, "name");
+            try add(VoiceOption, a, &options, .{ .id = vid, .name = if (name.len > 0) name else vid, .description = p.s(item, "description") });
+        }
+        // Older hosts send bare ids only.
+        if (options.len == 0) for (voices) |vid| try add(VoiceOption, a, &options, .{ .id = vid, .name = vid });
         try add(Provider, a, &providers, .{
             .id = pid,
             .label = p.s(row, "label"),
@@ -265,6 +290,7 @@ fn listed(tx: *h.Transaction, id: []const u8, result: rpc.Result) E!void {
             .model = p.s(row, "model"),
             .voice = p.s(row, "voice"),
             .voices = voices,
+            .voice_options = options,
         });
     }
     const default_value = p.get(v, "default_provider");
@@ -305,6 +331,8 @@ fn created(tx: *h.Transaction, result: rpc.Result) E!void {
         try add(Tool, a, &tools, .{ .name = name, .description = p.s(row, "description"), .parameters = if (schema == .object) try h.encode(a, schema) else "{\"type\":\"object\",\"properties\":{}}" });
     }
     const companion = p.get(v, "companion");
+    var keyterms: []const []const u8 = &.{};
+    for (p.rows(p.get(v, "keyterms"))) |item| if (item == .string and item.string.len > 0 and keyterms.len < MAX_KEYTERMS) try add([]const u8, a, &keyterms, item.string);
     s.view.session = .{
         .intent_id = id,
         .status = "ready",
@@ -319,6 +347,8 @@ fn created(tx: *h.Transaction, result: rpc.Result) E!void {
         .instructions = p.s(v, "instructions"),
         .tools = tools,
         .companion = .{ .id = p.s(companion, "id"), .name = p.s(companion, "name"), .workspace_id = p.s(companion, "workspace_id"), .thread_id = p.s(companion, "thread_id") },
+        .reasoning_effort = p.s(v, "reasoning_effort"),
+        .keyterms = keyterms,
     };
     receipt(tx, id, "succeeded", null);
 }

@@ -13,7 +13,8 @@ const daemon_client = @import("../daemon/client.zig");
 const log = std.log.scoped(.live_voice_settings);
 
 pub const MAX_PROVIDERS: usize = 3;
-pub const MAX_VOICES: usize = 12;
+/// xAI offers ~30 built-in voices plus up to 30 custom ones per team.
+pub const MAX_VOICES: usize = 96;
 const REQUEST_TIMEOUT_MS: u32 = 15_000;
 
 /// Fixed-capacity label (provider ids, labels, voice names).
@@ -38,18 +39,40 @@ pub const Text = struct {
     }
 };
 
+/// One picker row: the id the daemon expects, plus its display name and a
+/// short hint ("Female · multilingual"; empty from older daemons).
+pub const Voice = struct {
+    id: Text = .{},
+    name: Text = .{},
+    description: Text = .{},
+};
+
 pub const Provider = struct {
     id: Text = .{},
     label: Text = .{},
     /// The daemon holds a key for it (environment or Verde); never the key.
     configured: bool = false,
     voice: Text = .{},
-    voices: [MAX_VOICES]Text = @splat(.{}),
+    voices: [MAX_VOICES]Voice = @splat(.{}),
     voice_count: usize = 0,
 
     pub fn voiceIndex(self: *const Provider) ?usize {
-        for (self.voices[0..self.voice_count], 0..) |*voice, index| if (voice.eql(self.voice.slice())) return index;
+        for (self.voices[0..self.voice_count], 0..) |*voice, index| if (voice.id.eql(self.voice.slice())) return index;
+        // The daemon lists ids canonically; tolerate a differently cased saved voice.
+        for (self.voices[0..self.voice_count], 0..) |*voice, index| if (std.ascii.eqlIgnoreCase(voice.id.slice(), self.voice.slice())) return index;
         return null;
+    }
+
+    /// Appends a picker row; false when full or the id is empty.
+    pub fn addVoice(self: *Provider, id: []const u8, name: []const u8, description: []const u8) bool {
+        if (self.voice_count == MAX_VOICES or id.len == 0) return false;
+        const voice = &self.voices[self.voice_count];
+        voice.* = .{};
+        voice.id.set(id);
+        voice.name.set(if (name.len > 0) name else id);
+        voice.description.set(description);
+        self.voice_count += 1;
+        return true;
     }
 };
 
@@ -120,7 +143,7 @@ pub fn choose(self: *Self, pref_path: []const u8, provider_index: usize, voice_i
     var voice: Text = .{};
     if (voice_index) |index| {
         if (index >= provider.voice_count) return false;
-        voice = provider.voices[index];
+        voice = provider.voices[index].id;
         provider.voice = voice;
     }
     self.listing.default_id = provider.id;
@@ -211,7 +234,9 @@ fn workerMain(job: *Job, allocator: std.mem.Allocator) void {
     job.ok = parseListing(result, &job.listing);
 }
 
-/// Reads `{ default_provider, providers: [{ id, label, configured, voice, voices }] }`.
+/// Reads `{ default_provider, providers: [{ id, label, configured, voice,
+/// voices, voice_options? }] }`. `voice_options` ({id, name, description})
+/// wins; older daemons send only the `voices` ids.
 pub fn parseListing(value: std.json.Value, out: *Listing) bool {
     if (value != .object) return false;
     out.* = .{};
@@ -229,11 +254,14 @@ pub fn parseListing(value: std.json.Value, out: *Listing) bool {
         provider.label.set(stringField(fields, "label") orelse id);
         provider.configured = if (fields.get("configured")) |v| v == .bool and v.bool else false;
         provider.voice.set(stringField(fields, "voice") orelse "");
-        if (fields.get("voices")) |voices| if (voices == .array) for (voices.array.items) |voice| {
-            if (provider.voice_count == MAX_VOICES) break;
-            if (voice != .string or voice.string.len == 0) continue;
-            provider.voices[provider.voice_count].set(voice.string);
-            provider.voice_count += 1;
+        if (fields.get("voice_options")) |options| if (options == .array) for (options.array.items) |option| {
+            if (option != .object) continue;
+            const voice_id = stringField(option.object, "id") orelse continue;
+            if (!provider.addVoice(voice_id, stringField(option.object, "name") orelse "", stringField(option.object, "description") orelse "") and provider.voice_count == MAX_VOICES) break;
+        };
+        if (provider.voice_count == 0) if (fields.get("voices")) |voices| if (voices == .array) for (voices.array.items) |voice| {
+            if (voice != .string) continue;
+            if (!provider.addVoice(voice.string, voice.string, "") and provider.voice_count == MAX_VOICES) break;
         };
         out.count += 1;
     }
@@ -261,6 +289,9 @@ test "provider listing parses ids, keys-present flags, and voices" {
     try std.testing.expect(!listing.providers[1].configured);
     try std.testing.expectEqual(@as(usize, 3), listing.providers[0].voice_count);
     try std.testing.expectEqual(@as(?usize, 0), listing.providers[0].voiceIndex());
+    // Older daemons send bare ids: each names its own row.
+    try std.testing.expectEqualStrings("ara", listing.providers[0].voices[1].name.slice());
+    try std.testing.expectEqualStrings("", listing.providers[0].voices[1].description.slice());
 
     var settings: Self = .{ .listing = listing, .loaded = true };
     try std.testing.expectEqual(@as(?usize, 0), settings.activeIndex());
@@ -269,6 +300,30 @@ test "provider listing parses ids, keys-present flags, and voices" {
     try std.testing.expectEqual(@as(?usize, 0), settings.activeIndex());
     try std.testing.expect(!settings.choose("/nonexistent", 1, null));
     try std.testing.expect(settings.error_message != null);
+}
+
+test "provider listing keeps every voice option past the old 12-voice cap" {
+    const allocator = std.testing.allocator;
+    var json: std.ArrayList(u8) = .empty;
+    defer json.deinit(allocator);
+    try json.appendSlice(allocator, "{\"default_provider\":\"xai\",\"providers\":[{\"id\":\"xai\",\"configured\":true,\"voice\":\"V29\",\"voices\":[\"ignored\"],\"voice_options\":[");
+    for (0..30) |index| {
+        if (index > 0) try json.append(allocator, ',');
+        try json.print(allocator, "{{\"id\":\"v{d}\",\"name\":\"Voice {d}\",\"description\":\"Female · multilingual\"}}", .{ index, index });
+    }
+    try json.appendSlice(allocator, ",{\"name\":\"no id\"},{\"id\":\"bare\"}]}]}");
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json.items, .{});
+    defer parsed.deinit();
+    var listing: Listing = .{};
+    try std.testing.expect(parseListing(parsed.value, &listing));
+    const provider = &listing.providers[0];
+    try std.testing.expectEqual(@as(usize, 31), provider.voice_count);
+    try std.testing.expectEqualStrings("v0", provider.voices[0].id.slice());
+    try std.testing.expectEqualStrings("Voice 0", provider.voices[0].name.slice());
+    try std.testing.expectEqualStrings("Female · multilingual", provider.voices[0].description.slice());
+    try std.testing.expectEqualStrings("bare", provider.voices[30].name.slice());
+    // The saved voice matches whatever its case.
+    try std.testing.expectEqual(@as(?usize, 29), provider.voiceIndex());
 }
 
 test "labels never split a UTF-8 sequence" {

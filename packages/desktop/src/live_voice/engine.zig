@@ -125,6 +125,9 @@ finished: std.atomic.Value(bool) = .init(false),
 /// Engine-thread state.
 machine: Machine = .{},
 kind: protocol.Kind = .openai_ga,
+/// xAI conversation to resume on reconnect (from `conversation.created`).
+/// Engine thread only; never logged.
+conversation_id: ?[]u8 = null,
 
 /// Spawns the engine thread. On platforms without a backend the session
 /// fails at once with `audio_unsupported_platform`.
@@ -161,6 +164,7 @@ pub fn destroy(self: *Self) void {
     self.notes.deinit(self.allocator);
     for (self.commands.items) |command| if (command == .send) self.allocator.free(command.send);
     self.commands.deinit(self.allocator);
+    self.forgetConversation();
     self.allocator.destroy(self);
 }
 
@@ -338,6 +342,12 @@ fn dropped(self: *Self, go_away: bool) Ending {
     };
 }
 
+/// The next connect starts a fresh conversation.
+fn forgetConversation(self: *Self) void {
+    if (self.conversation_id) |id| self.allocator.free(id);
+    self.conversation_id = null;
+}
+
 fn fail(self: *Self, failure: Machine.Failure) Ending {
     _ = self.machine.fail(failure);
     return .failed;
@@ -353,6 +363,10 @@ const Conversation = struct {
     decoded: std.ArrayList(i16) = .empty,
     output_level: f32 = 0,
     outcome: ?Ending = null,
+    /// The voice asked for; compared with the one the provider reports.
+    voice: []const u8 = "",
+    /// Opened with `conversation_id` and not confirmed by the provider yet.
+    resuming: bool = false,
 
     /// `websocket.Client.receive` handler: one provider message.
     pub fn onMessage(self: *Conversation, payload: []const u8) !void {
@@ -364,6 +378,13 @@ const Conversation = struct {
             .ready => {
                 engine.machine.ready(now);
                 engine.publish();
+            },
+            .configured => |voice| {
+                self.resuming = false;
+                engine.machine.ready(now);
+                engine.publish();
+                if (self.voice.len > 0 and !std.ascii.eqlIgnoreCase(self.voice, voice))
+                    log.warn("the provider doesn't know the chosen Live voice and is using its default", .{});
             },
             .audio => |bytes| {
                 try self.decoded.resize(engine.allocator, bytes.len / 2);
@@ -423,7 +444,17 @@ const Conversation = struct {
                 self.outcome = engine.dropped(true);
                 return error.Ending;
             },
+            .conversation => |id| if (engine.dupe(id)) |owned| {
+                engine.forgetConversation();
+                engine.conversation_id = owned;
+            },
             .failure => {
+                // The conversation couldn't be resumed: start a fresh one.
+                if (self.resuming) {
+                    engine.forgetConversation();
+                    self.outcome = engine.dropped(false);
+                    return error.Ending;
+                }
                 // The code may name the cause; it is not user text and is not logged.
                 self.outcome = engine.fail(.provider_error);
                 return error.Ending;
@@ -457,12 +488,24 @@ fn converse(self: *Self, json: []const u8) Ending {
     const url = protocol.stringOf(fields.get("websocket_url")) orelse return self.fail(.provider_unavailable);
     const token = protocol.stringOf(fields.get("token")) orelse "";
     const bearer = std.mem.eql(u8, protocol.stringOf(fields.get("auth")) orelse "", "bearer");
+    var keyterms: std.ArrayList([]const u8) = .empty;
+    if (fields.get("keyterms")) |terms| if (terms == .array) for (terms.array.items) |term| {
+        if (term == .string and term.string.len > 0) keyterms.append(arena, term.string) catch return self.fail(.provider_unavailable);
+    };
     const config: protocol.SessionConfig = .{
         .model = protocol.stringOf(fields.get("model")) orelse "",
         .voice = protocol.stringOf(fields.get("voice")) orelse "",
         .instructions = protocol.stringOf(fields.get("instructions")) orelse "",
         .tools = fields.get("tools") orelse .null,
+        .reasoning_effort = protocol.stringOf(fields.get("reasoning_effort")) orelse "",
+        .keyterms = keyterms.items,
     };
+    // A reconnect resumes the xAI conversation, so the model keeps its context.
+    const resuming = kind == .openai_beta and self.conversation_id != null;
+    const connect_url = if (resuming)
+        protocol.resumeUrlAlloc(arena, url, self.conversation_id.?) catch return self.fail(.provider_unavailable)
+    else
+        url;
     {
         self.mutex.lock();
         self.kind = kind;
@@ -472,6 +515,8 @@ fn converse(self: *Self, json: []const u8) Ending {
     var conversation: Conversation = .{
         .engine = self,
         .kind = kind,
+        .voice = config.voice,
+        .resuming = resuming,
         .capture = pcm.Ring.init(self.allocator, kind.inputRate() * CAPTURE_RING_MS / 1000) catch return self.fail(.audio_unavailable),
         .playback = pcm.Ring.init(self.allocator, kind.outputRate() * PLAYBACK_RING_SECONDS) catch return self.fail(.audio_unavailable),
     };
@@ -484,7 +529,12 @@ fn converse(self: *Self, json: []const u8) Ending {
     });
     self.machine.echo_cancel = conversation.device.?.echoCancelling();
 
-    conversation.socket = websocket.Client.connect(self.allocator, url, if (bearer) token else null) catch |err| {
+    conversation.socket = websocket.Client.connect(self.allocator, connect_url, if (bearer) token else null) catch |err| {
+        if (resuming and (err == error.Unauthorized or err == error.UpgradeRejected)) {
+            // Refused rather than unreachable: retry without the conversation.
+            self.forgetConversation();
+            return self.dropped(false);
+        }
         if (err == error.Unauthorized) return self.fail(.key_rejected);
         if (self.machine.phase == .connecting) return self.fail(.provider_unavailable);
         return self.dropped(false);
@@ -535,6 +585,7 @@ fn converse(self: *Self, json: []const u8) Ending {
             socket.receive(&conversation) catch |err| {
                 if (conversation.outcome) |outcome| return outcome;
                 if (err == error.OutOfMemory) return self.fail(.provider_unavailable);
+                if (conversation.resuming) self.forgetConversation();
                 return self.dropped(false);
             };
         }
@@ -618,4 +669,66 @@ test "notes free their strings" {
     value.deinit(allocator);
     const partial: Note = .{ .user_partial = .{ .text = try allocator.dupe(u8, "hi"), .cumulative = true, .item_id = try allocator.dupe(u8, "i") } };
     partial.deinit(allocator);
+}
+
+fn testConversation(engine: *Self, resuming: bool) !Conversation {
+    return .{
+        .engine = engine,
+        .kind = .openai_beta,
+        .capture = try pcm.Ring.init(std.testing.allocator, 16),
+        .playback = try pcm.Ring.init(std.testing.allocator, 16),
+        .voice = "eve",
+        .resuming = resuming,
+    };
+}
+
+fn testEngine() Self {
+    const S = struct {
+        fn mint(_: ?*anyopaque, _: std.mem.Allocator) MintResult {
+            return .{ .failure = .daemon_unavailable };
+        }
+        fn wake() void {}
+    };
+    var engine: Self = .{ .allocator = std.testing.allocator, .hooks = .{ .context = null, .mint = S.mint, .wake = S.wake } };
+    engine.machine.start(0);
+    engine.machine.ready(0);
+    return engine;
+}
+
+test "a resumed conversation replays without transcript notes and keeps its id" {
+    var engine = testEngine();
+    defer engine.notes.deinit(std.testing.allocator);
+    defer engine.forgetConversation();
+    var conversation = try testConversation(&engine, true);
+    defer conversation.deinit();
+    for ([_][]const u8{
+        "{\"type\":\"session.created\"}",
+        "{\"type\":\"conversation.created\",\"conversation\":{\"id\":\"conv_1\"}}",
+        "{\"type\":\"conversation.item.added\",\"item\":{\"id\":\"i1\",\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_audio\",\"transcript\":\"Hi\"}]}}",
+        "{\"type\":\"conversation.item.added\",\"item\":{\"id\":\"i2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_audio\",\"transcript\":\"Hello\"}]}}",
+        "{\"type\":\"session.updated\",\"session\":{\"voice\":\"eve\"}}",
+    }) |payload| try conversation.onMessage(payload);
+    try std.testing.expectEqual(@as(usize, 0), engine.notes.items.len);
+    try std.testing.expectEqualStrings("conv_1", engine.conversation_id.?);
+    try std.testing.expect(!conversation.resuming);
+
+    // Confirmed: a later provider error ends the call as usual.
+    try std.testing.expectError(error.Ending, conversation.onMessage("{\"type\":\"error\",\"error\":{\"code\":\"x\"}}"));
+    try std.testing.expect(conversation.outcome.? == .failed);
+}
+
+test "a conversation that can't resume reconnects fresh within the budget" {
+    var engine = testEngine();
+    defer engine.notes.deinit(std.testing.allocator);
+    defer engine.forgetConversation();
+    for (0..Machine.MAX_RECONNECTS + 1) |attempt| {
+        engine.conversation_id = try std.testing.allocator.dupe(u8, "conv_1");
+        var conversation = try testConversation(&engine, true);
+        defer conversation.deinit();
+        try std.testing.expectError(error.Ending, conversation.onMessage("{\"type\":\"error\",\"error\":{\"code\":\"x\"}}"));
+        try std.testing.expect(engine.conversation_id == null);
+        if (attempt < Machine.MAX_RECONNECTS) {
+            try std.testing.expect(conversation.outcome.? == .reconnect);
+        } else try std.testing.expect(conversation.outcome.? == .failed);
+    }
 }

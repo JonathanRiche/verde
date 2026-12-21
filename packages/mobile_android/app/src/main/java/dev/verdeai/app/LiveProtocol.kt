@@ -17,6 +17,8 @@ import java.util.Base64
 internal sealed interface LiveEvent {
     /** The session is configured and accepts audio. */
     data object Ready : LiveEvent
+    /** `session.updated` naming the voice in use (xAI answers in its default, without an error, when it doesn't know the requested one). */
+    data class Configured(val voice: String) : LiveEvent
     /** PCM16 mono at [LiveProtocol.outputRate]. */
     class Audio(val pcm: ByteArray) : LiveEvent
     data class AssistantText(val delta: String) : LiveEvent
@@ -32,6 +34,8 @@ internal sealed interface LiveEvent {
     data class ToolCall(val callId: String, val name: String, val arguments: JsonObject) : LiveEvent
     /** The server is about to close; reconnect with a fresh session. */
     data object GoAway : LiveEvent
+    /** xAI `conversation.created`: reconnecting with this id resumes the conversation ([resumeUrl]). Never logged. */
+    data class Conversation(val id: String) : LiveEvent
     data class Failure(val code: String) : LiveEvent
     data class Ignored(val type: String) : LiveEvent
 }
@@ -71,8 +75,35 @@ private fun parseObject(text: String): JsonObject? = try { Json.parseToJsonEleme
 internal fun toolArguments(raw: String?): JsonObject = raw?.let(::parseObject) ?: JsonObject(emptyMap())
 
 /**
- * OpenAI Realtime protocol. OpenAI uses the GA session shape; xAI Grok Voice the classic beta
- * shape. Both stream PCM16 mono at 24 kHz.
+ * The provider URL that resumes xAI conversation [conversationId] (`conversation_id` query; xAI
+ * keeps turns for 30 minutes of inactivity). The session opts in again with `resumption.enabled`.
+ */
+internal fun resumeUrl(url: String, conversationId: String): String =
+    url + (if ('?' in url) "&" else "?") + "conversation_id=" + java.net.URLEncoder.encode(conversationId, "UTF-8")
+
+/** What the call does when its socket ends. */
+internal enum class LiveDrop {
+    /** Reconnect; an xAI conversation resumes. */
+    Reconnect,
+    /** Reconnect without the xAI conversation: it couldn't be resumed. */
+    Fresh,
+    Fail,
+}
+
+/**
+ * [refused]: the server closed or turned down the socket, rather than the network dropping it.
+ * [resuming]: opened with a conversation id the server hasn't confirmed yet. [resumable]: an xAI id is known.
+ */
+internal fun liveDrop(code: String, refused: Boolean, ready: Boolean, resuming: Boolean, resumable: Boolean): LiveDrop = when {
+    code == "microphone" -> LiveDrop.Fail
+    resuming -> if (refused) LiveDrop.Fresh else LiveDrop.Reconnect
+    ready && (code == "dropped" || (code == "closed" && resumable)) -> LiveDrop.Reconnect
+    else -> LiveDrop.Fail
+}
+
+/**
+ * OpenAI Realtime protocol. OpenAI uses the GA session shape; xAI Grok Voice its nested `audio`
+ * session (reasoning, keyterms, resumption). Both stream PCM16 mono at 24 kHz.
  */
 internal class OpenAiRealtime(private val ga: Boolean) : LiveProtocol {
     override val inputRate = 24_000
@@ -105,13 +136,24 @@ internal class OpenAiRealtime(private val ga: Boolean) : LiveProtocol {
                         }
                     }
                 } else {
+                    // xAI: the same fields on desktop (`protocol.zig`) and iOS (`LiveProtocols.swift`).
                     put("instructions", session.instructions)
                     put("voice", session.voice)
-                    put("input_audio_format", "pcm16")
-                    put("output_audio_format", "pcm16")
                     putJsonObject("turn_detection") { put("type", "server_vad") }
-                    // xAI: the user's words come back as cumulative `input_audio_transcription.updated` events.
-                    putJsonObject("audio") { putJsonObject("input") { putJsonObject("transcription") { put("model", "grok-transcribe") } } }
+                    if (session.reasoning_effort.isNotEmpty()) putJsonObject("reasoning") { put("effort", session.reasoning_effort) }
+                    putJsonObject("audio") {
+                        putJsonObject("input") {
+                            putJsonObject("format") { put("type", "audio/pcm"); put("rate", inputRate) }
+                            // The user's words come back as cumulative `input_audio_transcription.updated` events.
+                            putJsonObject("transcription") {
+                                put("model", "grok-transcribe")
+                                if (session.keyterms.isNotEmpty()) putJsonArray("keyterms") { session.keyterms.forEach { add(it) } }
+                            }
+                        }
+                        putJsonObject("output") { putJsonObject("format") { put("type", "audio/pcm"); put("rate", outputRate) } }
+                    }
+                    // Turns are kept so a dropped socket can resume ([resumeUrl]).
+                    putJsonObject("resumption") { put("enabled", true) }
                 }
                 put("tools", tools)
             }
@@ -139,7 +181,11 @@ internal class OpenAiRealtime(private val ga: Boolean) : LiveProtocol {
             "response.done" -> LiveEvent.TurnDone
             "response.function_call_arguments.done" -> LiveEvent.ToolCall(message["call_id"].str().orEmpty(),
                 message["name"].str().orEmpty(), toolArguments(message["arguments"].str()))
-            "session.created", "session.updated" -> LiveEvent.Ready
+            "session.updated" -> message.obj("session")?.get("voice").str()?.takeIf { it.isNotEmpty() }
+                ?.let { LiveEvent.Configured(it) } ?: LiveEvent.Ready
+            "session.created" -> LiveEvent.Ready
+            "conversation.created" -> message.obj("conversation")?.get("id").str()?.takeIf { it.isNotEmpty() }
+                ?.let { LiveEvent.Conversation(it) } ?: LiveEvent.Ignored(type)
             "error" -> LiveEvent.Failure(message.obj("error")?.get("code").str() ?: message.obj("error")?.get("type").str() ?: "provider_error")
             else -> LiveEvent.Ignored(type)
         })

@@ -17427,6 +17427,38 @@ extension SchedulesQuery {
     }
 }
 
+struct VoiceOption: Codable {
+    var `id`: String = ""
+    var `name`: String = ""
+    var `description`: String = ""
+}
+
+extension VoiceOption {
+    private enum CodingKeys: String, CodingKey {
+        case `id`
+        case `name`
+        case `description`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`id`) { self.`id` = "" } else {
+        self.`id` = try c.decode(String.self, forKey: .`id`)
+        }
+        if !c.contains(.`name`) { self.`name` = "" } else {
+        self.`name` = try c.decode(String.self, forKey: .`name`)
+        }
+        if !c.contains(.`description`) { self.`description` = "" } else {
+        self.`description` = try c.decode(String.self, forKey: .`description`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`id`, forKey: .`id`)
+        try c.encode(self.`name`, forKey: .`name`)
+        try c.encode(self.`description`, forKey: .`description`)
+    }
+}
+
 struct VoiceProvider: Codable {
     var `id`: String = ""
     var `label`: String = ""
@@ -17436,6 +17468,7 @@ struct VoiceProvider: Codable {
     var `model`: String = ""
     var `voice`: String = ""
     var `voices`: [String] = []
+    var `voice_options`: [VoiceOption] = []
 }
 
 extension VoiceProvider {
@@ -17448,6 +17481,7 @@ extension VoiceProvider {
         case `model`
         case `voice`
         case `voices`
+        case `voice_options`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -17475,6 +17509,9 @@ extension VoiceProvider {
         if !c.contains(.`voices`) { self.`voices` = [] } else {
         self.`voices` = try c.decode([String].self, forKey: .`voices`)
         }
+        if !c.contains(.`voice_options`) { self.`voice_options` = [] } else {
+        self.`voice_options` = try c.decode([VoiceOption].self, forKey: .`voice_options`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -17486,6 +17523,7 @@ extension VoiceProvider {
         try c.encode(self.`model`, forKey: .`model`)
         try c.encode(self.`voice`, forKey: .`voice`)
         try c.encode(self.`voices`, forKey: .`voices`)
+        try c.encode(self.`voice_options`, forKey: .`voice_options`)
     }
 }
 
@@ -17574,6 +17612,8 @@ struct VoiceSession: Codable {
     var `instructions`: String = ""
     var `tools`: [VoiceTool] = []
     var `companion`: VoiceSessionCompanion
+    var `reasoning_effort`: String = ""
+    var `keyterms`: [String] = []
 }
 
 extension VoiceSession {
@@ -17592,6 +17632,8 @@ extension VoiceSession {
         case `instructions`
         case `tools`
         case `companion`
+        case `reasoning_effort`
+        case `keyterms`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -17633,6 +17675,12 @@ extension VoiceSession {
         self.`tools` = try c.decode([VoiceTool].self, forKey: .`tools`)
         }
         self.`companion` = try c.decode(VoiceSessionCompanion.self, forKey: .`companion`)
+        if !c.contains(.`reasoning_effort`) { self.`reasoning_effort` = "" } else {
+        self.`reasoning_effort` = try c.decode(String.self, forKey: .`reasoning_effort`)
+        }
+        if !c.contains(.`keyterms`) { self.`keyterms` = [] } else {
+        self.`keyterms` = try c.decode([String].self, forKey: .`keyterms`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -17650,6 +17698,8 @@ extension VoiceSession {
         try c.encode(self.`instructions`, forKey: .`instructions`)
         try c.encode(self.`tools`, forKey: .`tools`)
         try c.encode(self.`companion`, forKey: .`companion`)
+        try c.encode(self.`reasoning_effort`, forKey: .`reasoning_effort`)
+        try c.encode(self.`keyterms`, forKey: .`keyterms`)
     }
 }
 

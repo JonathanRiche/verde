@@ -11,6 +11,26 @@ import Foundation
 
 // MARK: - The `voice` view
 
+/// One voice picker row. `detail` is the wire `description`, a short hint such as
+/// "Female · multilingual" (empty from older desktops).
+struct LiveVoiceOption: Decodable, Equatable, Hashable, Identifiable {
+    var id: String
+    var name: String
+    var detail: String
+
+    private enum Keys: String, CodingKey { case id, name, detail = "description" }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        let decodedName = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        name = decodedName.isEmpty ? id : decodedName
+        detail = try c.decodeIfPresent(String.self, forKey: .detail) ?? ""
+    }
+    init(id: String, name: String? = nil, detail: String = "") {
+        self.id = id; self.name = (name?.isEmpty ?? true) ? id : name!; self.detail = detail
+    }
+}
+
 struct LiveVoiceProvider: Decodable, Equatable, Identifiable {
     var id: String
     var label: String
@@ -22,8 +42,10 @@ struct LiveVoiceProvider: Decodable, Equatable, Identifiable {
     var model: String
     var voice: String
     var voices: [String]
+    /// Named rows (`voice_options`); empty from desktops that send only `voices`.
+    var voiceOptions: [LiveVoiceOption]
 
-    private enum Keys: String, CodingKey { case id, label, protocolName = "protocol", configured, key_source, model, voice, voices }
+    private enum Keys: String, CodingKey { case id, label, protocolName = "protocol", configured, key_source, model, voice, voices, voiceOptions = "voice_options" }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
@@ -34,11 +56,31 @@ struct LiveVoiceProvider: Decodable, Equatable, Identifiable {
         model = try c.decodeIfPresent(String.self, forKey: .model) ?? ""
         voice = try c.decodeIfPresent(String.self, forKey: .voice) ?? ""
         voices = try c.decodeIfPresent([String].self, forKey: .voices) ?? []
+        // Lenient: an unreadable list falls back to the bare ids.
+        voiceOptions = ((try? c.decodeIfPresent([LiveVoiceOption].self, forKey: .voiceOptions)) ?? []).filter { !$0.id.isEmpty }
     }
     init(id: String, label: String, protocolName: String, configured: Bool = true, key_source: String = "verde",
-         model: String = "", voice: String = "", voices: [String] = []) {
+         model: String = "", voice: String = "", voices: [String] = [], voiceOptions: [LiveVoiceOption] = []) {
         self.id = id; self.label = label; self.protocolName = protocolName; self.configured = configured
         self.key_source = key_source; self.model = model; self.voice = voice; self.voices = voices
+        self.voiceOptions = voiceOptions
+    }
+
+    /// Voice picker rows: the desktop's named options, else the bare ids from an older desktop.
+    /// The saved voice always stays listed, so a voice missing from the list (deleted custom
+    /// voice, failed fetch) is shown rather than silently replaced.
+    var pickerVoices: [LiveVoiceOption] {
+        var rows = voiceOptions.isEmpty ? voices.filter { !$0.isEmpty }.map { LiveVoiceOption(id: $0) } : voiceOptions
+        if !voice.isEmpty, !rows.isEmpty, !rows.contains(where: { $0.id.caseInsensitiveCompare(voice) == .orderedSame }) {
+            rows.append(LiveVoiceOption(id: voice, detail: "Saved voice"))
+        }
+        return rows
+    }
+
+    /// The listed id of the saved voice; ids match case-insensitively.
+    var selectedVoiceID: String? {
+        let rows = pickerVoices
+        return rows.first(where: { $0.id == voice })?.id ?? rows.first(where: { $0.id.caseInsensitiveCompare(voice) == .orderedSame })?.id
     }
 
     var keyDescription: String {
@@ -102,9 +144,13 @@ struct LiveVoiceSession: Decodable, Equatable {
     var instructions: String
     var tools: [LiveVoiceTool]
     var companion: LiveVoiceCompanion?
+    /// xAI `reasoning.effort` and transcription keyterms from the daemon; empty from older desktops.
+    var reasoning_effort: String
+    var keyterms: [String]
 
     private enum Keys: String, CodingKey {
         case intent_id, status, error_code, provider, protocolName = "protocol", model, voice, token, expires_at_ms, websocket_url, auth, instructions, tools, companion
+        case reasoning_effort, keyterms
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -122,6 +168,8 @@ struct LiveVoiceSession: Decodable, Equatable {
         instructions = try c.decodeIfPresent(String.self, forKey: .instructions) ?? ""
         tools = try c.decodeIfPresent([LiveVoiceTool].self, forKey: .tools) ?? []
         companion = try c.decodeIfPresent(LiveVoiceCompanion.self, forKey: .companion)
+        reasoning_effort = (try? c.decodeIfPresent(String.self, forKey: .reasoning_effort)) ?? ""
+        keyterms = ((try? c.decodeIfPresent([String].self, forKey: .keyterms)) ?? []).filter { !$0.isEmpty }
     }
 }
 

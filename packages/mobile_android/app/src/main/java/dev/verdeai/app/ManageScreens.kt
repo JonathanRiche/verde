@@ -240,7 +240,8 @@ internal fun HistoryScreen(browse: BrowseModel, manage: ManageModel, onOpenThrea
 // ---- New chat ----
 
 @Composable
-internal fun Picker(label: String, value: String, choices: List<ChatChoice>, enabled: Boolean, providerIcons: Boolean = false, selectedId: String? = null, onPick: (String) -> Unit) {
+internal fun Picker(label: String, value: String, choices: List<ChatChoice>, enabled: Boolean, providerIcons: Boolean = false, selectedId: String? = null,
+    descriptions: Map<String, String> = emptyMap(), onPick: (String) -> Unit) {
     var open by remember { mutableStateOf(false) }
     val current = selectedId?.takeIf { id -> choices.any { it.id == id } } ?: choices.firstOrNull { it.label == value }?.id
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
@@ -261,7 +262,14 @@ internal fun Picker(label: String, value: String, choices: List<ChatChoice>, ena
             DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
                 LiveOverMenu()
                 choices.forEach { choice ->
-                    DropdownMenuItem(text = { Text(choice.label) },
+                    // An optional second line (e.g. a voice's "Female · multilingual").
+                    val description = descriptions[choice.id].orEmpty()
+                    DropdownMenuItem(text = {
+                            if (description.isEmpty()) Text(choice.label) else Column {
+                                Text(choice.label)
+                                Text(description, style = MaterialTheme.typography.bodySmall, color = VerdeColors.Muted)
+                            }
+                        },
                         modifier = Modifier.semantics { selected = choice.id == current; role = Role.RadioButton },
                         trailingIcon = if (choice.id == current) ({ Icon(Icons.Filled.Check, contentDescription = null) }) else null,
                         leadingIcon = if (providerIcons) ({ ProviderGlyph(choice.id) }) else null, enabled = choice.enabled, onClick = { open = false; onPick(choice.id) })

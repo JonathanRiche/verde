@@ -4170,6 +4170,13 @@ data class SchedulesQuery(
 )
 
 @Serializable
+data class VoiceOption(
+    val `id`: String = "",
+    val `name`: String = "",
+    val `description`: String = "",
+)
+
+@Serializable
 data class VoiceProvider(
     val `id`: String = "",
     val `label`: String = "",
@@ -4179,6 +4186,7 @@ data class VoiceProvider(
     val `model`: String = "",
     val `voice`: String = "",
     val `voices`: List<String> = emptyList(),
+    val `voice_options`: List<VoiceOption> = emptyList(),
 )
 
 @Serializable
@@ -4212,6 +4220,8 @@ data class VoiceSession(
     val `instructions`: String = "",
     val `tools`: List<VoiceTool> = emptyList(),
     val `companion`: VoiceSessionCompanion,
+    val `reasoning_effort`: String = "",
+    val `keyterms`: List<String> = emptyList(),
 )
 
 @Serializable

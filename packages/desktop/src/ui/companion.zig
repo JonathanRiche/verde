@@ -658,6 +658,14 @@ pub fn handleWheel(state: *runtime.AppState, x: f32, y: f32, wheel_y: f32) bool 
         }
         return true;
     }
+    if (companion.menu == .live_settings) {
+        if (liveSettingsLayout(state, geometry)) |layout| if (pointInRect(layout.voice_list, x, y)) {
+            companion.live_voice_scroll_y = std.math.clamp(companion.live_voice_scroll_y + delta, 0.0, companion.live_voice_max_scroll);
+            // Row hits move with the list.
+            refreshSheetHits(state);
+        };
+        return true;
+    }
     if (companion.menu == .brain) {
         const menu = brainMenuLayout(state, geometry);
         if (pointInRect(menu.list, x, y)) {
@@ -7446,7 +7454,7 @@ fn refreshSheetHits(state: *runtime.AppState) void {
 pub fn handleSheetKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEvent) bool {
     if (!state.isCompanionEnabled() or !event.down) return false;
     const companion = &state.companion_controller;
-    const in_menu = companion.menu == .companions or companion.menu == .scope or companion.menu == .more;
+    const in_menu = companion.menu == .companions or companion.menu == .scope or companion.menu == .more or companion.menu == .live_settings;
     if (!companion.menu.isSheet() and !in_menu) return false;
     // A sheet only takes keys while it has keyboard focus (a click elsewhere
     // hands the keyboard back to the app).
@@ -7456,11 +7464,13 @@ pub fn handleSheetKeyDown(state: *runtime.AppState, event: *const palette.event.
     if (event.key == .tab and !chord) {
         _ = sheet.moveFocus(!event.mod.shift);
         scrollSheetFocusIntoView(state);
+        scrollLiveVoiceFocusIntoView(state);
         refreshSheetHits(state);
         return true;
     }
     if (in_menu and !chord and (event.key == .down or event.key == .up)) {
         _ = sheet.moveFocus(event.key == .down);
+        scrollLiveVoiceFocusIntoView(state);
         refreshSheetHits(state);
         return true;
     }
@@ -7547,6 +7557,8 @@ fn runMenuAction(state: *runtime.AppState, action: controller.HitAction, index: 
             state.companion_controller.openMenu(.scope);
         },
         .brain_menu => state.companion_controller.openMenu(.brain),
+        .live_provider => state.live_voice.chooseProvider(state, index),
+        .live_voice => state.live_voice.chooseVoice(state, index),
         else => {},
     }
 }
@@ -8159,12 +8171,17 @@ fn renderLivePillTooltip(state: *runtime.AppState, geometry: Geometry) void {
 
 // ---- Live voice settings popover -------------------------------------------------
 
+const LIVE_VOICE_ROW_HEIGHT: f32 = 30.0;
+/// Voice rows shown before the list scrolls; the half row hints at more.
+const LIVE_VOICE_VISIBLE_ROWS: f32 = 7.5;
+
 const LiveSettingsLayout = struct {
     menu: palette.Rect,
     providers: [live_voice.Settings.MAX_PROVIDERS]palette.Rect,
     provider_count: usize,
     voice_title: palette.Rect,
-    voices: [live_voice.Settings.MAX_VOICES]palette.Rect,
+    /// Scrolling viewport of the active provider's voices (rows: `liveVoiceRowRect`).
+    voice_list: palette.Rect,
     voice_count: usize,
     note: palette.Rect,
 };
@@ -8173,11 +8190,15 @@ fn liveSettingsLayout(state: *runtime.AppState, geometry: Geometry) ?LiveSetting
     const pill = livePillLayout(state, geometry) orelse return null;
     const s = companionScale();
     const settings = &state.live_voice.settings;
+    const companion = &state.companion_controller;
     var layout: LiveSettingsLayout = undefined;
-    const docked = state.companion_controller.visibility != .sidecar_open;
+    const docked = companion.visibility != .sidecar_open;
     const area = if (docked) geometry.window else geometry.panel;
     const w = @min(300.0 * s, area.w - 24.0 * s);
     const x = std.math.clamp(pill.settings.x + pill.settings.w * 0.5 - w * 0.5, area.x + 12.0 * s, @max(area.x + area.w - 12.0 * s - w, area.x));
+    const above = if (pill.card.h > 0.0) pill.card.y else pill.pill.y;
+    // Height the popover may take where it opens: above the card (docked) or below the pill.
+    const room = if (docked) above - 6.0 * s - (area.y + 8.0 * s) else area.y + area.h - 8.0 * s - (pill.pill.y + pill.pill.h + 6.0 * s);
     // Laid out from y = 0, then placed below the pill (open) or above its card (docked).
     const top: f32 = 0.0;
     var y = top + 34.0 * s;
@@ -8188,57 +8209,96 @@ fn liveSettingsLayout(state: *runtime.AppState, geometry: Geometry) ?LiveSetting
     }
     layout.voice_count = 0;
     layout.voice_title = .{ .x = x + 14.0 * s, .y = y + 8.0 * s, .w = w - 28.0 * s, .h = 16.0 * s };
+    layout.voice_list = .{ .x = x + 6.0 * s, .y = y, .w = w - 12.0 * s, .h = 0.0 };
+    companion.live_voice_max_scroll = 0.0;
     if (settings.activeIndex()) |active| {
         const provider = &settings.listing.providers[active];
-        y += 30.0 * s;
-        var cx = x + 12.0 * s;
-        for (provider.voices[0..provider.voice_count], 0..) |*voice, index| {
-            const chip_w = text_measure.textWidth(.ui_bold, 11.0 * s, voice.slice()) + 20.0 * s;
-            if (cx + chip_w > x + w - 12.0 * s and cx > x + 12.0 * s) {
-                cx = x + 12.0 * s;
-                y += 30.0 * s;
-            }
-            layout.voices[index] = .{ .x = cx, .y = y, .w = chip_w, .h = 24.0 * s };
-            cx += chip_w + 6.0 * s;
-        }
         layout.voice_count = provider.voice_count;
-        if (layout.voice_count > 0) y += 30.0 * s;
+        if (layout.voice_count > 0) {
+            y += 30.0 * s;
+            const row_h = LIVE_VOICE_ROW_HEIGHT * s;
+            const full_h = @as(f32, @floatFromInt(layout.voice_count)) * row_h;
+            // Below the list: a gap and the note line.
+            const fits = room - (y - top) - 4.0 * s - 30.0 * s;
+            const list_h = @min(full_h, @max(@min(LIVE_VOICE_VISIBLE_ROWS * row_h, fits), 2.5 * row_h));
+            layout.voice_list = .{ .x = x + 6.0 * s, .y = y, .w = w - 12.0 * s, .h = list_h };
+            y += list_h + 4.0 * s;
+            companion.live_voice_max_scroll = full_h - list_h;
+            if (companion.live_voice_reveal) {
+                companion.live_voice_reveal = false;
+                if (provider.voiceIndex()) |chosen| {
+                    // Centre the chosen voice when it starts out of view.
+                    const row_top = @as(f32, @floatFromInt(chosen)) * row_h;
+                    if (row_top + row_h > list_h) companion.live_voice_scroll_y = row_top - (list_h - row_h) * 0.5;
+                }
+            }
+        }
     }
+    companion.live_voice_scroll_y = std.math.clamp(companion.live_voice_scroll_y, 0.0, companion.live_voice_max_scroll);
     layout.note = .{ .x = x + 14.0 * s, .y = y + 6.0 * s, .w = w - 28.0 * s, .h = 16.0 * s };
     layout.menu = .{ .x = x, .y = top, .w = w, .h = y + 30.0 * s - top };
-    const above = if (pill.card.h > 0.0) pill.card.y else pill.pill.y;
     const place_y = if (docked) @max(above - 6.0 * s - layout.menu.h, area.y + 8.0 * s) else pill.pill.y + pill.pill.h + 6.0 * s;
     const dy = place_y - top;
     layout.menu.y += dy;
     layout.voice_title.y += dy;
+    layout.voice_list.y += dy;
     layout.note.y += dy;
     for (layout.providers[0..layout.provider_count]) |*rect| rect.y += dy;
-    for (layout.voices[0..layout.voice_count]) |*rect| rect.y += dy;
     return layout;
 }
 
+/// Unclipped rect of voice row `index` at the current scroll.
+fn liveVoiceRowRect(state: *const runtime.AppState, layout: LiveSettingsLayout, index: usize) palette.Rect {
+    const row_h = LIVE_VOICE_ROW_HEIGHT * companionScale();
+    return .{ .x = layout.voice_list.x, .y = layout.voice_list.y + @as(f32, @floatFromInt(index)) * row_h - state.companion_controller.live_voice_scroll_y, .w = layout.voice_list.w, .h = row_h };
+}
+
+/// Hits plus keyboard stops: choosable providers, then every voice. Voice
+/// stops keep their unclipped rects so focus can reach rows scrolled away.
 fn registerLiveSettingsHits(state: *runtime.AppState, geometry: Geometry) void {
     const companion = &state.companion_controller;
     const layout = liveSettingsLayout(state, geometry) orelse {
         companion.closeMenu();
         return;
     };
+    companion.sheet.stop_count = 0;
     companion.addHit(geometry.window, .menu_dismiss);
     // The pill stays usable above the popover (settings button closes it).
     registerLivePillHits(state, geometry);
     companion.addHit(layout.menu, .body);
     const settings = &state.live_voice.settings;
     for (layout.providers[0..layout.provider_count], 0..) |rect, index| {
-        if (settings.listing.providers[index].configured) companion.addIndexedHit(rect, .live_provider, index);
+        if (settings.listing.providers[index].configured) addMenuHit(companion, rect, .live_provider, index);
     }
-    for (layout.voices[0..layout.voice_count], 0..) |rect, index| companion.addIndexedHit(rect, .live_voice, index);
+    for (0..layout.voice_count) |index| {
+        const row = liveVoiceRowRect(state, layout, index);
+        if (intersectRects(row, layout.voice_list)) |visible| companion.addIndexedHit(visible, .live_voice, index);
+        companion.sheet.addStop(.{ .action = .live_voice, .index = index, .rect = row, .scrolls = true });
+    }
 }
 
+/// Scrolls the voice list so a keyboard-focused voice is fully visible.
+fn scrollLiveVoiceFocusIntoView(state: *runtime.AppState) void {
+    const companion = &state.companion_controller;
+    if (companion.menu != .live_settings) return;
+    const focus = companion.sheet.focus orelse return;
+    if (focus.action != .live_voice) return;
+    const layout = liveSettingsLayout(state, computeGeometry(state, companion.frame_width, companion.frame_height)) orelse return;
+    const row_h = LIVE_VOICE_ROW_HEIGHT * companionScale();
+    const row_top = @as(f32, @floatFromInt(focus.index)) * row_h;
+    if (row_top < companion.live_voice_scroll_y) companion.live_voice_scroll_y = row_top;
+    if (row_top + row_h > companion.live_voice_scroll_y + layout.voice_list.h) companion.live_voice_scroll_y = row_top + row_h - layout.voice_list.h;
+    companion.live_voice_scroll_y = std.math.clamp(companion.live_voice_scroll_y, 0.0, companion.live_voice_max_scroll);
+}
+
+// Live voice popover: provider rows, then the active provider's voices as a
+// scrolling list (name, short description, ✓ on the chosen one).
 fn renderLiveSettings(state: *runtime.AppState, geometry: Geometry) void {
     const layout = liveSettingsLayout(state, geometry) orelse return;
     const s = companionScale();
     const chrome = theme.companionChrome();
     const settings = &state.live_voice.settings;
+    const companion = &state.companion_controller;
     renderMenuSurface(state, layout.menu);
     const menu = layout.menu;
     queueBoldText(state, .{ .x = menu.x + 14.0 * s, .y = menu.y + 10.0 * s, .w = menu.w - 28.0 * s, .h = 17.0 * s }, "Live voice", color(chrome.text), 12.5 * s, menu);
@@ -8247,11 +8307,15 @@ fn renderLiveSettings(state: *runtime.AppState, geometry: Geometry) void {
         queueText(state, .{ .x = menu.x + 14.0 * s, .y = layout.note.y, .w = layout.note.w, .h = 16.0 * s }, truncatedText(state, .ui, 11.0 * s, layout.note.w, message), color(chrome.text_muted), 11.0 * s, menu);
         return;
     }
+    const mouse_x = state.transcript_controller.palette_mouse_x;
+    const mouse_y = state.transcript_controller.palette_mouse_y;
     const active = settings.activeIndex();
     for (layout.providers[0..layout.provider_count], 0..) |row, index| {
         const provider = &settings.listing.providers[index];
         const selected = active != null and active.? == index;
         if (selected) queueRoundedRectClipped(state, row, color(opaqueOver(chrome.surface_deep, chrome.menu_selected)), 7.0 * s, menu);
+        const focused = companion.sheet.focus_visible and companion.sheet.focusIs(.live_provider, index);
+        if (focused) renderFocusRing(state, row, 7.0 * s);
         const label_w = @max(row.w - 70.0 * s, 0.0);
         queueText(state, .{ .x = row.x + 10.0 * s, .y = row.y + (row.h - 17.0 * s) * 0.5, .w = label_w, .h = 17.0 * s }, truncatedText(state, .ui, 12.0 * s, label_w, provider.label.slice()), color(if (provider.configured) chrome.text else chrome.text_subtle), 12.0 * s, menu);
         const trailing: []const u8 = if (selected) "✓" else if (!provider.configured) "No key" else "";
@@ -8260,16 +8324,41 @@ fn renderLiveSettings(state: *runtime.AppState, geometry: Geometry) void {
             queueText(state, .{ .x = row.x + row.w - 10.0 * s - tw, .y = row.y + (row.h - 16.0 * s) * 0.5, .w = tw + 1.0, .h = 16.0 * s }, trailing, color(if (selected) chrome.accent else chrome.text_subtle), 11.0 * s, menu);
         }
     }
-    if (active) |provider_index| {
+    if (active) |provider_index| if (layout.voice_count > 0) {
         const provider = &settings.listing.providers[provider_index];
-        if (layout.voice_count > 0) queueBoldText(state, layout.voice_title, "VOICE", color(chrome.text_subtle), 10.0 * s, menu);
+        const list = layout.voice_list;
+        queueBoldText(state, layout.voice_title, framePrint(state, "VOICE · {d}", .{layout.voice_count}), color(chrome.text_subtle), 10.0 * s, menu);
         const chosen = provider.voiceIndex();
-        for (layout.voices[0..layout.voice_count], 0..) |chip, index| {
+        const check_w = 22.0 * s;
+        for (0..layout.voice_count) |index| {
+            const row = liveVoiceRowRect(state, layout, index);
+            if (row.y + row.h < list.y or row.y > list.y + list.h) continue;
+            const voice = &provider.voices[index];
             const selected = chosen != null and chosen.? == index;
-            queuePanel(state, chip, color(if (selected) chrome.accent else chrome.surface_deep), color(if (selected) chrome.accent else chrome.border), chip.h * 0.5, 1.0 * s);
-            queueCenteredText(state, chip, provider.voices[index].slice(), color(if (selected) chrome.accent_fg else chrome.text), 11.0 * s, .ui_bold, chip);
+            const hovered = pointInRect(list, mouse_x, mouse_y) and pointInRect(row, mouse_x, mouse_y);
+            if (selected or hovered) queueRoundedRectClipped(state, row, color(sheetControlFill(selected, hovered)), 7.0 * s, list);
+            const text_y = row.y + (row.h - 17.0 * s) * 0.5;
+            const avail = @max(row.w - 20.0 * s - check_w, 0.0);
+            const name = truncatedText(state, .ui_bold, 12.0 * s, avail, voice.name.slice());
+            const name_w = text_measure.textWidth(.ui_bold, 12.0 * s, name);
+            queueBoldText(state, .{ .x = row.x + 10.0 * s, .y = text_y, .w = name_w + 1.0, .h = 17.0 * s }, name, color(chrome.text), 12.0 * s, list);
+            // The description takes what the name leaves, else it is dropped.
+            const desc_x = row.x + 10.0 * s + name_w + 8.0 * s;
+            const desc_w = row.x + 10.0 * s + avail - desc_x;
+            if (voice.description.len > 0 and desc_w > 24.0 * s) {
+                queueText(state, .{ .x = desc_x, .y = row.y + (row.h - 16.0 * s) * 0.5, .w = desc_w, .h = 16.0 * s }, truncatedText(state, .ui, 11.0 * s, desc_w, voice.description.slice()), color(chrome.text_subtle), 11.0 * s, list);
+            }
+            if (selected) queueText(state, .{ .x = row.x + row.w - check_w, .y = text_y, .w = 14.0 * s, .h = 17.0 * s }, "✓", color(chrome.accent), 12.0 * s, list);
+            if (companion.sheet.focus_visible and companion.sheet.focusIs(.live_voice, index)) renderFocusRing(state, row, 7.0 * s);
         }
-    }
+        // Scroll thumb when the list overflows.
+        if (companion.live_voice_max_scroll > 0.0) {
+            const full_h = list.h + companion.live_voice_max_scroll;
+            const thumb_h = @max(list.h * list.h / full_h, 18.0 * s);
+            const thumb_y = list.y + (list.h - thumb_h) * (companion.live_voice_scroll_y / companion.live_voice_max_scroll);
+            queueRoundedRect(state, .{ .x = @round(list.x + list.w + 1.0 * s), .y = thumb_y, .w = @max(@round(3.0 * s), 2.0), .h = thumb_h }, color(chrome.border), 1.5 * s);
+        }
+    };
     const note = settings.error_message orelse if (settings.saving) "Saving…" else if (state.live_voice.engine != null) "Changes restart the call." else "Used for your next call.";
     queueText(state, .{ .x = layout.note.x, .y = layout.note.y, .w = layout.note.w, .h = 16.0 * s }, truncatedText(state, .ui, 10.5 * s, layout.note.w, note), color(chrome.text_subtle), 10.5 * s, menu);
 }
@@ -9864,12 +9953,18 @@ test "live call pill shows a failed call's reason with a dismiss, and the voice 
         settings.loaded = true;
         settings.listing.count = 2;
         settings.listing.default_id.set("xai");
-        settings.listing.providers[0] = .{ .configured = true, .voice_count = 2 };
+        settings.listing.providers[0] = .{ .configured = true };
         settings.listing.providers[0].id.set("xai");
         settings.listing.providers[0].label.set("xAI Grok Voice");
         settings.listing.providers[0].voice.set("eve");
-        settings.listing.providers[0].voices[0].set("eve");
-        settings.listing.providers[0].voices[1].set("ara");
+        // Every xAI voice: far more than fit, so the list scrolls.
+        for (0..30) |index| {
+            var id_buffer: [16]u8 = undefined;
+            var name_buffer: [16]u8 = undefined;
+            const id = if (index == 0) "eve" else try std.fmt.bufPrint(&id_buffer, "v{d}", .{index});
+            const name = if (index == 0) "Eve" else try std.fmt.bufPrint(&name_buffer, "Voice {d}", .{index});
+            try std.testing.expect(settings.listing.providers[0].addVoice(id, name, "Female · multilingual"));
+        }
         settings.listing.providers[1] = .{};
         settings.listing.providers[1].id.set("openai");
         settings.listing.providers[1].label.set("OpenAI Realtime");
@@ -9878,12 +9973,36 @@ test "live call pill shows a failed call's reason with a dismiss, and the voice 
         render(&state, fixture[0], fixture[1]);
         try expectBatchInsideWindow(&state.palette_overlay_batch, window);
         try std.testing.expect(batchHasText(&state.palette_overlay_batch, "No key"));
+        try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Voice 1"));
+        try std.testing.expect(batchHasText(&state.palette_overlay_batch, "VOICE · 30"));
+        if (fixture[0] > 400.0) try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Female · multilingual"));
         registerHits(&state, geometry);
         const popover = liveSettingsLayout(&state, geometry).?;
-        const voice = popover.voices[1];
+        try std.testing.expect(rectFitsWindow(popover.menu, fixture[0], fixture[1]));
+        try std.testing.expect(state.companion_controller.live_voice_max_scroll > 0.0);
+        const voice = liveVoiceRowRect(&state, popover, 1);
         try std.testing.expectEqual(controller.HitAction.live_voice, state.companion_controller.hitAt(voice.x + 2.0, voice.y + 2.0).?);
+        try std.testing.expectEqual(palette.platform.CursorShape.pointer, systemCursorAt(&state, voice.x + 2.0, voice.y + 2.0).?);
         const locked = popover.providers[1];
         try std.testing.expect(state.companion_controller.hitAt(locked.x + 4.0, locked.y + 4.0).? != .live_provider);
+
+        // Keyboard: Shift+Tab wraps to the last voice and scrolls it into view.
+        state.companion_controller.frame_width = fixture[0];
+        state.companion_controller.frame_height = fixture[1];
+        const shift_tab: palette.event.KeyEvent = .{ .key = .tab, .mod = .{ .shift = true } };
+        try std.testing.expect(handleSheetKeyDown(&state, &shift_tab));
+        try std.testing.expect(state.companion_controller.sheet.focusIs(.live_voice, 29));
+        try std.testing.expectEqual(state.companion_controller.live_voice_max_scroll, state.companion_controller.live_voice_scroll_y);
+        const last = liveVoiceRowRect(&state, liveSettingsLayout(&state, geometry).?, 29);
+        try std.testing.expectEqual(controller.HitAction.live_voice, state.companion_controller.hitAt(last.x + 2.0, last.y + last.h * 0.5).?);
+        const up: palette.event.KeyEvent = .{ .key = .up };
+        try std.testing.expect(handleSheetKeyDown(&state, &up));
+        try std.testing.expect(state.companion_controller.sheet.focusIs(.live_voice, 28));
+        // The wheel scrolls the list back to the top.
+        const list = liveSettingsLayout(&state, geometry).?.voice_list;
+        try std.testing.expect(handleWheel(&state, list.x + 10.0, list.y + 10.0, 1000.0));
+        try std.testing.expectEqual(@as(f32, 0.0), state.companion_controller.live_voice_scroll_y);
+        state.companion_controller.closeMenu();
         state.live_voice.settings.deinit();
     }
 }
