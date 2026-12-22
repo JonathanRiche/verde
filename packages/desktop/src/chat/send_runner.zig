@@ -121,6 +121,9 @@ pub fn run(allocator: std.mem.Allocator, request: Request, sink: Sink) !Result {
     defer allocator.free(image_attachments);
     for (provider_image_paths, 0..) |path, index| image_attachments[index] = .{ .path = path };
 
+    const derived_cursor_params = try cursorParamsAlloc(allocator, request);
+    defer if (derived_cursor_params) |json| allocator.free(json);
+
     const send_result = try client.sendPrompt(allocator, .{
         .thread_id = request.provider_thread_id,
         .thread_title = request.thread_title,
@@ -134,7 +137,7 @@ pub fn run(allocator: std.mem.Allocator, request: Request, sink: Sink) !Result {
         .cwd = request_cwd,
         .model = request.model_ref,
         .opencode_variant = if (request.provider == .opencode) request.opencode_reasoning_variant else null,
-        .cursor_model_params_json = if (request.provider == .cursor) request.cursor_model_params_json else null,
+        .cursor_model_params_json = if (request.provider == .cursor) request.cursor_model_params_json orelse derived_cursor_params else null,
         .reasoning_effort = if (request.provider == .opencode and request.opencode_reasoning_variant != null) null else request.reasoning_effort,
         .service_tier = serviceTierForMode(request.provider, request.fast_mode),
         .approval_policy = approvalPolicyForMode(request.access_mode),
@@ -220,6 +223,44 @@ pub fn connectProvider(
         .custom_acp => .{ .custom_acp = .{ .cwd = cwd } },
     };
     return harness.connect(allocator, provider_config);
+}
+
+/// Cursor takes effort and speed as model parameters. The desktop composer
+/// sends them ready-made; every other sender (agents, phones, queued and
+/// resumed turns) carries only the chat's variant and Fast setting.
+fn cursorParamsAlloc(allocator: std.mem.Allocator, request: Request) !?[]u8 {
+    if (request.provider != .cursor or request.cursor_model_params_json != null) return null;
+    const Param = struct { id: []const u8, value: []const u8 };
+    var params: [2]Param = undefined;
+    var count: usize = 0;
+    if (request.opencode_reasoning_variant) |value| {
+        params[count] = .{ .id = "effort", .value = value };
+        count += 1;
+    }
+    if (request.fast_mode == .on) {
+        params[count] = .{ .id = "fast", .value = "true" };
+        count += 1;
+    }
+    if (count == 0) return null;
+    return try std.json.Stringify.valueAlloc(allocator, params[0..count], .{});
+}
+
+test "Cursor turns without composer params still carry the chat's effort and speed" {
+    const allocator = std.testing.allocator;
+    var request: Request = .{ .provider = .cursor, .harness_kind = .local_cli, .project_path = "/tmp", .prompt = "hi", .model_ref = "grok-4.7-medium" };
+    try std.testing.expect(try cursorParamsAlloc(allocator, request) == null);
+    request.opencode_reasoning_variant = "high";
+    request.fast_mode = .on;
+    const json = (try cursorParamsAlloc(allocator, request)).?;
+    defer allocator.free(json);
+    try std.testing.expectEqualStrings(
+        \\[{"id":"effort","value":"high"},{"id":"fast","value":"true"}]
+    , json);
+    request.cursor_model_params_json = "[]";
+    try std.testing.expect(try cursorParamsAlloc(allocator, request) == null);
+    request.cursor_model_params_json = null;
+    request.provider = .opencode;
+    try std.testing.expect(try cursorParamsAlloc(allocator, request) == null);
 }
 
 fn approvalPolicyForMode(mode: AccessMode) ?harness.ApprovalPolicy {

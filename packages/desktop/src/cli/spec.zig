@@ -557,7 +557,7 @@ pub const chat_open_flags = [_][]const u8{
     "--json",
 };
 pub const chat_draft_flags = [_][]const u8{ "--workspace", "--pane", "--focused", "--thread", "--text", "--json" };
-pub const chat_send_flags = [_][]const u8{ "--workspace", "--pane", "--focused", "--prompt", "--text", "--json" };
+pub const chat_send_flags = [_][]const u8{ "--workspace", "--pane", "--focused", "--prompt", "--text", "--reasoning", "--reasoning-variant", "--parent-thread-id", "--json" };
 pub const chat_approve_flags = [_][]const u8{ "--workspace", "--pane", "--focused", "--call", "--decision", "--json" };
 pub const terminal_write_flags = [_][]const u8{ "--workspace", "--pane", "--focused", "--text", "--json" };
 pub const terminal_key_flags = [_][]const u8{ "--workspace", "--pane", "--focused", "--key", "--chord", "--ctrl", "--alt", "--shift", "--super", "--json" };
@@ -597,7 +597,7 @@ pub const axis_values = [_][]const u8{ "horizontal", "vertical" };
 pub const direction_values = [_][]const u8{ "left", "right", "up", "down" };
 pub const decision_values = [_][]const u8{ "approve", "deny" };
 pub const provider_values = [_][]const u8{ "opencode", "codex", "claude", "cursor", "pi", "grok", "antigravity" };
-pub const reasoning_values = [_][]const u8{ "minimal", "low", "medium", "high", "xhigh", "max" };
+pub const reasoning_values = [_][]const u8{ "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent" };
 pub const inspector_mode_values = [_][]const u8{ "point", "draw-box", "draw-freeform" };
 pub const terminal_key_values = [_][]const u8{
     "enter",

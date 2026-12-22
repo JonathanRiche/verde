@@ -13799,6 +13799,7 @@ pub const AppState = struct {
     pub const openWorkspaceChat = workspace_controller.openWorkspaceChat;
     pub const presentWorkspaceChat = workspace_controller.presentWorkspaceChat;
     pub const resolveChatCreationSettings = workspace_controller.resolveChatCreationSettings;
+    pub const checkChatReasoningAlloc = workspace_controller.checkChatReasoningAlloc;
     pub const modelOptionForProvider = workspace_controller.modelOptionForProvider;
     pub const codexSupportsReasoningEffort = workspace_controller.codexSupportsReasoningEffort;
     pub const providerSupportsModel = workspace_controller.providerSupportsModel;

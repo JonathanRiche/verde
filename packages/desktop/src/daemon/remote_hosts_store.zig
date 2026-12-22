@@ -628,6 +628,16 @@ pub fn failOpenTasksForHost(
     return changed;
 }
 
+/// Whether the companion has linked this remote chat (cleared links count).
+pub fn companionHasLink(conn: zqlite.Conn, companion_id: []const u8, runtime_id: []const u8, workspace_id: []const u8, local_thread_id: []const u8) !bool {
+    const row = (try conn.row(
+        "select 1 from remote_links where companion_id=? and runtime_id=? and workspace_id=? and local_thread_id=? limit 1",
+        .{ companion_id, runtime_id, workspace_id, local_thread_id },
+    )) orelse return false;
+    row.deinit();
+    return true;
+}
+
 /// Clears (hides and disables delivery on) remote links matching `link_id` or
 /// all terminal remote links when `link_id == null` and `completed_only == true`.
 pub fn clearRemoteLinks(conn: zqlite.Conn, parent_workspace_id: []const u8, parent_thread_id: []const u8, link_id: ?[]const u8, completed_only: bool) !void {

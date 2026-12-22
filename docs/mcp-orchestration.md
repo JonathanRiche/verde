@@ -21,6 +21,26 @@ in their execution context. Verde also recognizes structured Verde MCP tool
 results in provider streams and attaches the returned child to the executing
 parent. This fallback depends on the provider exposing tool-result content.
 
+### Effort
+
+Agents should choose an explicit effort for every chat they open: low or medium
+suits most work, high suits complex work. `open_chat` takes `reasoning_effort`,
+or `reasoning_variant` for OpenCode and Cursor. A value the model does not
+support is refused with the valid ones. When neither is passed the chat runs on
+Auto. The result then carries a `reasoning_note`, and `reasoning_choices` always
+lists the valid values.
+
+To change the effort of a chat it started or orchestrates, an agent passes the
+same field with its next `send_chat_message`, plus its `parent_thread_id` or
+`caller_token`. The change applies to that turn and stays with the chat. If the
+chat is busy, the change waits for the queued turn; the running turn keeps its
+effort. Chats the agent does not run are refused, as are companion chats, and a
+refused change sends nothing. The CLI equivalents are
+`verde live chat open --reasoning <effort>` and `verde live chat send --thread
+<id> --reasoning <effort> --parent-thread-id <your thread id>`.
+
+On a paired host, the values are checked against that host's model list.
+
 Completion, failure, cancellation, and approval-needed events enter a durable
 outbox. A running parent receives a steering message when its provider supports
 steering. Otherwise delivery stays queued until that turn finishes. An idle

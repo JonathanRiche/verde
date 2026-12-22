@@ -957,6 +957,10 @@ test "cursorModelArgAlloc folds params into the CLI model id" {
         .{ .model = "cursor-grok-4.5-high", .params =
         \\[{"id":"effort","value":"low"},{"id":"fast","value":"true"}]
         , .expected = "cursor-grok-4.5-low-fast" },
+        // An agent-set effort (send_runner.cursorParamsAlloc) picks the CLI model.
+        .{ .model = "grok-4.7-medium", .params =
+        \\[{"id":"effort","value":"high"}]
+        , .expected = "grok-4.7-high" },
         // Kimi's max suffix is replaced by the selected effort.
         .{ .model = "kimi-k3-max", .params =
         \\[{"id":"effort","value":"high"}]

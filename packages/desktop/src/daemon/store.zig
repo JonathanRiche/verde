@@ -4985,6 +4985,35 @@ pub const Store = struct {
         return next_revision;
     }
 
+    /// Sets a thread's reasoning choice (at most one of effort and variant;
+    /// both null means Auto). Returns the new revision, or null when nothing
+    /// changed.
+    pub fn setThreadReasoning(
+        self: *Self,
+        workspace_id: []const u8,
+        local_thread_id: []const u8,
+        reasoning_effort: ?[]const u8,
+        reasoning_variant: ?[]const u8,
+    ) StoreError!?u64 {
+        const effort_code: ?i64 = if (reasoning_effort) |value| reasoningEffortCode(value) catch return error.InvalidParams else null;
+        self.conn.execNoArgs("begin immediate") catch |err| return mapStoreError(err);
+        var transaction_open = true;
+        defer if (transaction_open) self.conn.rollback();
+        self.conn.exec(
+            "update threads set reasoning_effort = ?1, reasoning_variant = ?2 where workspace_id = (select id from workspaces where workspace_id = ?3) and local_thread_id = ?4 " ++
+                "and (reasoning_effort is not ?1 or reasoning_variant is not ?2)",
+            .{ effort_code, reasoning_variant, workspace_id, local_thread_id },
+        ) catch |err| return mapStoreError(err);
+        if (self.conn.changes() == 0) return null;
+        const revision = self.readStoreRevision() catch |err| return mapStoreError(err);
+        const next_revision = std.math.add(u64, revision, 1) catch return error.StoreUnavailable;
+        const next_revision_sql: i64 = std.math.cast(i64, next_revision) orelse return error.StoreUnavailable;
+        self.conn.exec("update store_state set store_revision = ?1 where id = 1", .{next_revision_sql}) catch |err| return mapStoreError(err);
+        self.conn.commit() catch |err| return mapStoreError(err);
+        transaction_open = false;
+        return next_revision;
+    }
+
     /// Moves a thread to another provider/model in place for a companion
     /// brain switch: the transcript stays, the old provider's session id is
     /// cleared so the new provider starts fresh (with a handoff note), and

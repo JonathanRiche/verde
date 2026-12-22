@@ -332,7 +332,7 @@ pub fn autoReviewCandidates(conn: zqlite.Conn, arena: std.mem.Allocator, parent_
         \\join workspaces w on w.workspace_id=l.workspace_id
         \\join threads t on t.workspace_id=w.id and t.local_thread_id=l.local_thread_id
         \\left join workspaces pw on pw.workspace_id=
-    ++ PARENT_WORKSPACE_SQL ++
+        ++ PARENT_WORKSPACE_SQL ++
         \\
         \\left join threads pt on pt.workspace_id=pw.id and pt.local_thread_id=l.parent_thread_id
         \\where d.parent_turn_id=?1 and d.status='completed' and k.status='completed' and t.archived=0
@@ -340,7 +340,7 @@ pub fn autoReviewCandidates(conn: zqlite.Conn, arena: std.mem.Allocator, parent_
         \\and exists(select 1 from chat_task_origins fo where fo.task_id=(select turn_id from chat_turns where workspace_id=l.workspace_id and local_thread_id=l.local_thread_id order by started_at_ms,rowid limit 1))
         \\and not exists(select 1 from chat_turns r where r.workspace_id=l.workspace_id and r.local_thread_id=l.local_thread_id and r.status in ('accepted','running','waiting_approval'))
         \\and (t.reviewed_at_ms is null or t.reviewed_at_ms<max(?2,
-    ++ activity_ms ++ "))";
+        ++ activity_ms ++ "))";
     const open_decisions_sql =
         \\
         \\and not exists(select 1 from companion_decisions q where q.workspace_id=l.workspace_id and q.thread_id=l.local_thread_id and q.status='open')

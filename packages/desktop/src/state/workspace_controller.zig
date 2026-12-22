@@ -35,9 +35,6 @@ const DEFAULT_ANTIGRAVITY_MODEL = provider_models.DEFAULT_ANTIGRAVITY_MODEL;
 const GROK_MODEL_OPTIONS = provider_models.GROK_MODEL_OPTIONS;
 const DEFAULT_GROK_MODEL = provider_models.DEFAULT_GROK_MODEL;
 const DEFAULT_MUSE_MODEL = provider_models.DEFAULT_MUSE_MODEL;
-const CLAUDE_STANDARD_EFFORT_VALUES = provider_models.CLAUDE_STANDARD_EFFORT_VALUES;
-const grokEffortSupported = provider_models.grokEffortSupported;
-const parseReasoningEffort = provider_models.parseReasoningEffort;
 const WorkspacePaneId = workspace_layout.WorkspacePaneId;
 const WorkspacePaneKind = workspace_layout.WorkspacePaneKind;
 const WorkspacePaneRef = workspace_layout.WorkspacePaneRef;
@@ -2474,37 +2471,7 @@ pub fn resolveChatCreationSettings(self: anytype, request: OpenChatRequest, mode
     }
 
     if (request.reasoning_effort) |effort| {
-        const supported = switch (request.provider) {
-            .codex => provider_models.codexEffortSupported(requestModelOption(self, request, .codex, model_ref), model_ref, effort),
-            .claude => blk: {
-                const option = requestModelOption(self, request, .claude, model_ref) orelse break :blk false;
-                if (!option.reasoning_supported) break :blk false;
-                const values = option.claude_effort_values orelse CLAUDE_STANDARD_EFFORT_VALUES[0..];
-                for (values) |value| {
-                    if (parseReasoningEffort(value)) |available| {
-                        if (available == effort) break :blk true;
-                    }
-                }
-                break :blk false;
-            },
-            // Pi accepts Verde's standard effort tags as thinking levels.
-            .pi => provider_models.piEffortSupported(effort),
-            .opencode, .cursor => false,
-            // fx tiers follow the probed catalog for the model.
-            .fx => provider_models.fxEffortSupported(requestModelOption(self, request, .fx, model_ref), effort),
-            // agy thinking tiers follow the model's catalog.
-            .antigravity => blk: {
-                const values: ?[]const [:0]const u8 = if (requestModelOption(self, request, .antigravity, model_ref)) |option| option.grok_effort_values else null;
-                break :blk provider_models.antigravityEffortSupported(values, effort);
-            },
-            // grok reasoning efforts stop at xhigh and follow the model's catalog.
-            .grok => blk: {
-                const values: ?[]const [:0]const u8 = if (requestModelOption(self, request, .grok, model_ref)) |option| option.grok_effort_values else null;
-                break :blk grokEffortSupported(values, effort);
-            },
-            .muse => provider_models.museEffortSupported(model_ref, effort),
-            .custom_acp => false,
-        };
+        const supported = provider_models.effortSupported(request.provider, model_ref, requestModelOption(self, request, request.provider, model_ref), effort);
         if (!supported) return error.UnsupportedReasoningEffort;
     }
 
@@ -2542,6 +2509,19 @@ pub fn resolveChatCreationSettings(self: anytype, request: OpenChatRequest, mode
         .reasoning_variant = request.reasoning_variant,
         .fast_mode = request.fast_mode orelse .off,
     };
+}
+
+/// The explicit reasoning values the requested model accepts, from the same
+/// catalog row `resolveChatCreationSettings` checks against.
+pub fn checkChatReasoningAlloc(self: anytype, arena: std.mem.Allocator, request: OpenChatRequest, model_ref: []const u8) !provider_models.ReasoningCheck {
+    return provider_models.checkReasoningAlloc(
+        arena,
+        request.provider,
+        model_ref,
+        requestModelOption(self, request, request.provider, model_ref),
+        if (request.reasoning_effort) |effort| @tagName(effort) else null,
+        request.reasoning_variant,
+    );
 }
 
 pub fn modelOptionForProvider(self: anytype, provider: Provider, model_ref: []const u8) ?ModelOption {
