@@ -64,6 +64,7 @@ final class CompanionNavigationTests: XCTestCase {
         await harness?.close()
         harness = nil
         UserDefaults.standard.removeObject(forKey: "layout.sidebar.collapsed")
+        _ = PushInbox.shared.take()
         CompanionModel.makeRPC = CompanionModel.liveRPC
         FocusClaim.owner = nil
         try await super.tearDown()
@@ -157,51 +158,79 @@ final class CompanionNavigationTests: XCTestCase {
         XCTAssertNil(shell.window.rootViewController?.presentedViewController, message, file: file, line: line)
     }
 
-    func testEveryEntryOpensTheFullSizeCompanionOnPhoneAndBesideTheList() async throws {
-        for width: CGFloat in [390, 1024] {
-            let shell = try await launch(width: width)
-            // The header avatar / Companions row (the launcher's open) over an open chat.
-            shell.navigation.path = [chat]
-            try await Task.sleep(for: .milliseconds(300))
-            shell.navigation.openCompanion(host: "alpha")
-            try await waitUntil("companion on top at \(width)") { shell.navigation.companionOnTop }
-            try await Task.sleep(for: .milliseconds(600))
-            assertNoSheet(shell, "header entry at \(width)")
-            XCTAssertEqual(shell.navigation.path, [chat, companionRoute])
-            // Back returns to the chat.
-            shell.navigation.path.removeLast()
-            try await Task.sleep(for: .milliseconds(700))
-            XCTAssertEqual(shell.navigation.path, [chat])
+    /// UIKit's navigation controllers under `controller`, including presented ones.
+    private func navigationControllers(in controller: UIViewController?) -> [UINavigationController] {
+        guard let controller else { return [] }
+        var found = (controller as? UINavigationController).map { [$0] } ?? []
+        for child in controller.children { found += navigationControllers(in: child) }
+        return found + navigationControllers(in: controller.presentedViewController)
+    }
 
-            // A notification tap shown as the companion (warm start: a chat is open) replaces the detail so Back returns to the list.
-            PushInbox.shared.open(PushTarget(hostID: "alpha", workspaceID: chatWS, threadID: chatThread, turnID: nil,
-                                             kind: "turn_completed", action: .open, companionID: "juniper"))
-            try await waitUntil("notification opens the companion at \(width)") { shell.navigation.path == [self.companionRoute] }
-            try await Task.sleep(for: .milliseconds(600))
-            assertNoSheet(shell, "notification at \(width)")
-            XCTAssertEqual(shell.navigation.path, [companionRoute], "Notification replaces detail so Back returns to the list")
+    /// The content stack shows one screen per route over its root and no push or pop is running.
+    /// SwiftUI may drop a path change made while the stack is still moving, so each step waits for
+    /// this instead of sleeping for an animation's length.
+    private func stackSettled(_ shell: Shell) -> Bool {
+        let stacks = navigationControllers(in: shell.window.rootViewController)
+        guard let content = stacks.max(by: { $0.viewControllers.count < $1.viewControllers.count }) else { return false }
+        return stacks.allSatisfy { $0.transitionCoordinator == nil } && content.viewControllers.count == shell.navigation.path.count + 1
+    }
 
-            // Cold start: nothing open, the tap lands on the companion with the list under it.
-            shell.navigation.path = []
-            try await Task.sleep(for: .milliseconds(700))
-            PushInbox.shared.open(PushTarget(hostID: "alpha", workspaceID: chatWS, threadID: chatThread, turnID: nil,
-                                             kind: "turn_completed", action: .open, companionID: "juniper"))
-            try await waitUntil("cold notification at \(width)") { shell.navigation.path == [self.companionRoute] }
-            try await Task.sleep(for: .milliseconds(600))
-            assertNoSheet(shell, "cold notification at \(width)")
+    private func settle(_ shell: Shell, _ message: String, file: StaticString = #filePath, line: UInt = #line) async throws {
+        try await waitUntil(message, timeout: 10, file: file, line: line) { self.stackSettled(shell) }
+    }
 
-            // A notification for the companion's own thread (no companionID) also opens the companion screen.
-            shell.navigation.path = []
-            try await Task.sleep(for: .milliseconds(700))
-            PushInbox.shared.open(PushTarget(hostID: "alpha", workspaceID: chatWS, threadID: chatThread, turnID: nil,
-                                             kind: "turn_completed", action: .open, companionID: nil))
-            try await waitUntil("companion-thread notification at \(width)") { shell.navigation.path == [self.companionRoute] }
-            assertNoSheet(shell, "companion-thread notification at \(width)")
+    func testEveryEntryOpensTheFullSizeCompanionOnPhone() async throws {
+        try await checkEveryEntryOpensTheFullSizeCompanion(width: 390)
+    }
 
-            shell.window.isHidden = true
-            await shell.harness.close()
-            harness = nil
+    func testEveryEntryOpensTheFullSizeCompanionBesideTheList() async throws {
+        try await checkEveryEntryOpensTheFullSizeCompanion(width: 1024)
+    }
+
+    /// One width per test: each launches the whole root view and makes about a dozen moves.
+    private func checkEveryEntryOpensTheFullSizeCompanion(width: CGFloat) async throws {
+        let notification = PushTarget(hostID: "alpha", workspaceID: chatWS, threadID: chatThread, turnID: nil,
+                                      kind: "turn_completed", action: .open, companionID: "juniper")
+        let shell = try await launch(width: width)
+        try await settle(shell, "launched at \(width)")
+        // The header avatar / Companions row (the launcher's open) over an open chat.
+        shell.navigation.path = [chat]
+        try await settle(shell, "chat open at \(width)")
+        shell.navigation.openCompanion(host: "alpha")
+        XCTAssertEqual(shell.navigation.path, [chat, companionRoute])
+        try await settle(shell, "companion pushed at \(width)")
+        assertNoSheet(shell, "header entry at \(width)")
+        XCTAssertEqual(shell.navigation.path, [chat, companionRoute], "the stack keeps the companion over the chat")
+        // Back returns to the chat.
+        shell.navigation.path.removeLast()
+        try await settle(shell, "back to the chat at \(width)")
+        XCTAssertEqual(shell.navigation.path, [chat])
+
+        // A notification tap shown as the companion (warm start: a chat is open) replaces the detail so Back returns to the list.
+        PushInbox.shared.open(notification)
+        try await waitUntil("notification opens the companion at \(width)", timeout: 10) {
+            shell.navigation.path == [self.companionRoute] && self.stackSettled(shell)
         }
+        assertNoSheet(shell, "notification at \(width)")
+
+        // Cold start: nothing open, the tap lands on the companion with the list under it.
+        shell.navigation.path = []
+        try await settle(shell, "list at \(width)")
+        PushInbox.shared.open(notification)
+        try await waitUntil("cold notification at \(width)", timeout: 10) {
+            shell.navigation.path == [self.companionRoute] && self.stackSettled(shell)
+        }
+        assertNoSheet(shell, "cold notification at \(width)")
+
+        // A notification for the companion's own thread (no companionID) also opens the companion screen.
+        shell.navigation.path = []
+        try await settle(shell, "list again at \(width)")
+        PushInbox.shared.open(PushTarget(hostID: "alpha", workspaceID: chatWS, threadID: chatThread, turnID: nil,
+                                         kind: "turn_completed", action: .open, companionID: nil))
+        try await waitUntil("companion-thread notification at \(width)", timeout: 10) {
+            shell.navigation.path == [self.companionRoute] && self.stackSettled(shell)
+        }
+        assertNoSheet(shell, "companion-thread notification at \(width)")
     }
 
     func testDraftTranscriptAndTabsSurviveSizeClassChanges() async throws {

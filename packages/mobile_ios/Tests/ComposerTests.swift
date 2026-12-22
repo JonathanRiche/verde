@@ -64,7 +64,9 @@ final class ComposerTests: XCTestCase {
         model.edit("First", selection: NSRange(location: 5, length: 0))
         model.edit("Latest 👋", selection: NSRange(location: 9, length: 0))
         model.submit(); model.submit()
-        try await waitUntil { !model.busy }
+        // `busy` drops before the composer's last refresh clears the text (the send's pending
+        // receipt already blocks another tap), so wait for the cleared composer itself.
+        try await waitUntil("send finished and composer cleared") { !model.busy && model.text.isEmpty }
         let drafts = harness.core.events.all.compactMap { if case .draft_set(let value) = $0 { return value }; return nil }
         let sends = harness.core.events.all.compactMap { if case .send(let value) = $0 { return value }; return nil }
         XCTAssertEqual(drafts.map(\.text), ["Latest 👋"])
