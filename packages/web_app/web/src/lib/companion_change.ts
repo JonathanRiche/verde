@@ -70,11 +70,18 @@ export function changeIdFromMessage(message: { body: string }): string {
 
 // ---- Self-change chips without an earlier R5/R9 chip ---------------------------------
 
-export type ExtraChipKind = 'forget' | 'autonomy' | 'scope'
+export type ExtraChipKind = 'forget' | 'autonomy' | 'scope' | 'skill'
 
-const EXTRA_TOOLS: ReadonlyArray<[string, ExtraChipKind]> = [['forget', 'forget'], ['set_autonomy', 'autonomy'], ['set_scope', 'scope']]
+const EXTRA_TOOLS: ReadonlyArray<[string, ExtraChipKind]> = [
+  ['forget', 'forget'],
+  ['set_autonomy', 'autonomy'],
+  ['set_scope', 'scope'],
+  ['create_skill', 'skill'],
+  ['update_skill', 'skill'],
+  ['remove_skill', 'skill'],
+]
 
-/// `forget` / `set_autonomy` / `set_scope` calls → their chip. Failed calls get none.
+/// `forget` / `set_autonomy` / `set_scope` / skill calls → their chip. Failed calls get none.
 export function extraChangeChip(message: { role: string; author: string; body: string; tool_call_status?: string | null }):
   { kind: ExtraChipKind; label: string } | null {
   if (message.role !== 'system' || message.tool_call_status === 'failed') return null
@@ -83,7 +90,7 @@ export function extraChangeChip(message: { role: string; author: string; body: s
   if (!tool) return null
   const { input, output } = toolSections(message.body)
   if (output.error || output.ok === false) return null
-  const kind = tool[1]
+  const [name, kind] = tool
   if (kind === 'forget') {
     const what = text(output.text) || text(input.text) || text(input.topic) || text(output.topic)
     return { kind, label: what ? `🧹 Forgot: ${what}` : '🧹 Forgot a note' }
@@ -91,6 +98,11 @@ export function extraChangeChip(message: { role: string; author: string; body: s
   if (kind === 'autonomy') {
     const level = text(output.autonomy) || text(input.autonomy) || text(input.level)
     return { kind, label: level ? `✏️ Autonomy set to ${level.charAt(0).toUpperCase()}${level.slice(1)}` : '✏️ Changed autonomy' }
+  }
+  if (kind === 'skill') {
+    if (name === 'create_skill') return { kind, label: 'Created a skill' }
+    if (name === 'update_skill') return { kind, label: 'Updated a skill' }
+    return { kind, label: 'Removed a skill' }
   }
   return { kind, label: '✏️ Changed where it works' }
 }
@@ -180,7 +192,7 @@ export const changeCopyText = (lines: readonly ChangeLine[]) => lines.map((line)
 
 const TARGET_LABEL: Record<string, string> = {
   soul: 'Personality', user: 'What it knows about you', memory: 'Memory', journal: 'Journal',
-  profile: 'Profile', autonomy: 'Autonomy', scope: 'Where it works', rule: 'Rule',
+  profile: 'Profile', autonomy: 'Autonomy', scope: 'Where it works', rule: 'Rule', skill: 'Skill',
 }
 const OP_LABEL: Record<string, string> = {
   append: 'added to', replace: 'rewritten', add: 'added', remove: 'removed', update: 'updated',

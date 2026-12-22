@@ -22,6 +22,7 @@ import { BrainFields, CompanionEdit, companionRowState, threadBrain } from './Co
 import { CompanionAvatar } from './CompanionAvatar'
 import { Icon } from './Icons'
 import { RuleChipView, RulesTab, revealRule, useCompanionRules } from './CompanionRules'
+import { SkillsTab } from './CompanionSkills'
 import { ChangeChip } from './CompanionChangeDetail'
 import { extraChangeChip } from '../lib/companion_change'
 import { QuestionCardView, questionSource } from './QuestionCard'
@@ -158,7 +159,7 @@ function NoCompanion() {
 
 // ---- Companion view ---------------------------------------------------------------
 
-type RailTab = 'chat' | 'needs' | 'activity' | 'crew' | 'routines' | 'memory' | 'rules' | 'settings'
+type RailTab = 'chat' | 'needs' | 'activity' | 'crew' | 'routines' | 'memory' | 'skills' | 'rules' | 'settings'
 
 function CompanionView(props: { companion: Companion }) {
   // `props.companion` is keyed by object; read the live row by id.
@@ -226,6 +227,7 @@ function CompanionView(props: { companion: Companion }) {
     { id: 'crew', label: 'Crew' },
     { id: 'routines', label: 'Routines' },
     { id: 'memory', label: 'Memory' },
+    { id: 'skills', label: 'Skills' },
     ...(rules.available() ? [{ id: 'rules' as const, label: 'Rules' }] : []),
     { id: 'settings', label: '⚙︎' },
   ]
@@ -245,7 +247,7 @@ function CompanionView(props: { companion: Companion }) {
                   <>
                     <RememberedChip message={message} companion={row()} pane={live} />
                     <SelfToolChipView message={message} companion={row()} pane={live} onOpenMemory={() => setTab('memory')} />
-                    <ExtraChangeChipView message={message} companion={row()} pane={live} onOpenMemory={() => setTab('memory')} />
+                    <ExtraChangeChipView message={message} companion={row()} pane={live} onOpenMemory={() => setTab('memory')} onOpenSkills={() => setTab('skills')} />
                     <RuleChipView message={message} data={rules} onOpen={openRules} companion_id={row().id} workspace_id={live.workspace_id} thread_id={live.thread_id} />
                   </>
                 ),
@@ -274,6 +276,7 @@ function CompanionView(props: { companion: Companion }) {
                   <RoutinesTab companion={row()} result={routines()} onChanged={() => void refetchRoutines()} />
                 </Match>
                 <Match when={tab() === 'memory'}><MemoryTab companion={row()} /></Match>
+                <Match when={tab() === 'skills'}><SkillsTab companion={row()} /></Match>
                 <Match when={tab() === 'rules'}><RulesTab companion={row()} data={rules} onShowChat={() => { if (!wide()) setTab('chat') }} /></Match>
                 <Match when={tab() === 'settings'}><SettingsTab companion={row()} /></Match>
               </Switch>
@@ -631,8 +634,8 @@ function SelfToolChipView(props: { message: Message; companion: Companion; pane:
   )
 }
 
-/// R10 chips for `forget`, `set_autonomy` and `set_scope`.
-function ExtraChangeChipView(props: { message: Message; companion: Companion; pane: LivePane; onOpenMemory: () => void }) {
+/// R10 chips for `forget`, `set_autonomy`, `set_scope` and skill tools.
+function ExtraChangeChipView(props: { message: Message; companion: Companion; pane: LivePane; onOpenMemory: () => void; onOpenSkills: () => void }) {
   const chip = createMemo(() => extraChangeChip(props.message))
   return (
     <Show when={chip()}>
@@ -643,7 +646,11 @@ function ExtraChangeChipView(props: { message: Message; companion: Companion; pa
           workspace_id={props.pane.workspace_id}
           thread_id={props.pane.thread_id}
           label={row().label}
-          actions={row().kind === 'forget' ? [{ label: 'Open Memory', run: props.onOpenMemory }] : []}
+          actions={
+            row().kind === 'forget' ? [{ label: 'Open Memory', run: props.onOpenMemory }]
+              : row().kind === 'skill' ? [{ label: 'Open Skills', run: props.onOpenSkills }]
+                : []
+          }
         />
       )}
     </Show>

@@ -24,10 +24,14 @@ describe('R10 change id', () => {
 })
 
 describe('R10 extra chips', () => {
-  test('forget, autonomy and scope get chips; failures do not', () => {
+  test('forget, autonomy, scope and skills get chips; failures do not', () => {
     expect(extraChangeChip(row('verde.forget', { topic: 'release' }, { ok: true }))).toEqual({ kind: 'forget', label: '🧹 Forgot: release' })
     expect(extraChangeChip(row('mcp__verde__set_autonomy', { autonomy: 'steady' }, { ok: true })).label).toBe('✏️ Autonomy set to Steady')
     expect(extraChangeChip(row('set_scope', { workspace_ids: ['a'] }, { ok: true })).label).toBe('✏️ Changed where it works')
+    expect(extraChangeChip(row('verde.create_skill', { name: 'triage' }, { ok: true }))).toEqual({ kind: 'skill', label: 'Created a skill' })
+    expect(extraChangeChip(row('mcp__verde__update_skill', { name: 'triage' }, { ok: true }))).toEqual({ kind: 'skill', label: 'Updated a skill' })
+    expect(extraChangeChip(row('remove_skill', { name: 'triage' }, { ok: true }))).toEqual({ kind: 'skill', label: 'Removed a skill' })
+    expect(extraChangeChip(row('create_skill', {}, {}, 'failed'))).toBeNull()
     expect(extraChangeChip(row('forget', {}, {}, 'failed'))).toBeNull()
     expect(extraChangeChip(row('set_scope', {}, { error: 'nope' }))).toBeNull()
     expect(extraChangeChip(row('remember', { text: 'x' }, { ok: true }))).toBeNull()

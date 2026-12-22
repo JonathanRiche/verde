@@ -39,10 +39,25 @@ async function read<T>(call: Call, method: string, params: unknown, parse: (resu
   }
 }
 
-async function write(call: Call, method: string, params: unknown, fallback: string): Promise<void> {
+export class RpcError extends Error {
+  readonly code: string
+
+  constructor(code: string, message: string) {
+    super(message)
+    this.name = 'RpcError'
+    this.code = code
+  }
+}
+
+async function writeResult<T>(call: Call, method: string, params: unknown, fallback: string, parse: (result: unknown) => T): Promise<T> {
   const response = await call(method, params)
-  if (isUnknownMethod(response)) throw new Error('This needs a newer Verde. Update the app and try again.')
-  if (failed(response)) throw new Error(response.error?.message ?? fallback)
+  if (isUnknownMethod(response)) throw new RpcError(response.error?.code ?? 'unknown_method', 'This needs a newer Verde. Update the app and try again.')
+  if (failed(response)) throw new RpcError(response.error?.code ?? 'rpc_error', response.error?.message ?? fallback)
+  return parse(unwrapResult<unknown>(response))
+}
+
+async function write(call: Call, method: string, params: unknown, fallback: string): Promise<void> {
+  await writeResult(call, method, params, fallback, () => undefined)
 }
 
 // ---- Crew -------------------------------------------------------------------
@@ -426,6 +441,154 @@ export const writeMemory = (call: Call, id: string, file: MemoryFile, body: stri
   write(call, 'companion.memory.write', { id, file, body }, 'Could not save memory')
 export const undoMemory = (call: Call, id: string, memory_id: string) =>
   write(call, 'companion.memory.undo', { id, memory_id }, 'Could not undo')
+
+// ---- Skills ---------------------------------------------------------------------
+
+export const SKILL_MAX_BYTES = 64 * 1024
+
+export const utf8ByteLength = (value: string): number => new TextEncoder().encode(value).length
+
+export interface CompanionSkill {
+  name: string
+  description: string
+  path: string
+  legacy: boolean
+  other_files: number
+  fingerprint: string | null
+  problem: string | null
+}
+
+export interface CompanionSkillsList {
+  skills: CompanionSkill[]
+  total: number
+}
+
+export interface OpenedSkill {
+  name: string
+  path: string
+  legacy: boolean
+  content: string
+  fingerprint: string
+}
+
+export interface SkillWriteResult {
+  revision: number
+  name: string
+  fingerprint: string
+}
+
+export interface SkillRemoveResult {
+  revision: number
+  name: string
+  legacy_remains: boolean
+}
+
+const nullableText = (value: unknown): string | null => (typeof value === 'string' && value.length > 0 ? value : null)
+
+export function parseSkills(result: unknown): CompanionSkillsList {
+  const root = record(result)
+  const rows = Array.isArray(root.skills) ? (root.skills as unknown[]) : []
+  const skills: CompanionSkill[] = []
+  for (const raw of rows) {
+    const row = record(raw)
+    const name = text(row.name)
+    if (!name) continue
+    skills.push({
+      name,
+      description: text(row.description),
+      path: text(row.path),
+      legacy: row.legacy === true,
+      other_files: Math.max(0, Math.floor(num(row.other_files))),
+      fingerprint: nullableText(row.fingerprint),
+      problem: nullableText(row.problem),
+    })
+  }
+  return { skills, total: Math.max(skills.length, Math.floor(num(root.total))) }
+}
+
+export function parseOpenedSkill(result: unknown): OpenedSkill {
+  const root = record(result)
+  return {
+    name: text(root.name),
+    path: text(root.path),
+    legacy: root.legacy === true,
+    content: text(root.content),
+    fingerprint: text(root.fingerprint),
+  }
+}
+
+export function parseSkillWriteResult(result: unknown): SkillWriteResult {
+  const root = record(result)
+  return {
+    revision: Math.floor(num(root.revision)),
+    name: text(root.name),
+    fingerprint: text(root.fingerprint),
+  }
+}
+
+export function parseSkillRemoveResult(result: unknown): SkillRemoveResult {
+  const root = record(result)
+  return {
+    revision: Math.floor(num(root.revision)),
+    name: text(root.name),
+    legacy_remains: root.legacy_remains === true,
+  }
+}
+
+export function skillProblemLabel(problem: string | null): string | null {
+  if (!problem) return null
+  switch (problem) {
+    case 'invalid_frontmatter': return 'Its header needs fixing'
+    case 'name_mismatch': return "Its name doesn't match its folder"
+    case 'too_large': return 'Too large to open'
+    case 'invalid_utf8':
+    case 'unreadable': return "Can't be read"
+    default: return "Can't be read"
+  }
+}
+
+export const isSkillConflict = (error: unknown): boolean => error instanceof RpcError && error.code === 'skill_conflict'
+
+export const fetchSkills = (call: Call, id: string) =>
+  read(call, 'companion.skill.list', { id }, parseSkills)
+
+export const readSkill = (call: Call, id: string, name: string) =>
+  read(call, 'companion.skill.read', { id, name }, parseOpenedSkill)
+
+export const writeSkill = (call: Call, id: string, name: string, content: string, expected_fingerprint: string) =>
+  writeResult(call, 'companion.skill.write', { id, name, content, expected_fingerprint }, 'Could not save skill', parseSkillWriteResult)
+
+export const removeSkill = (call: Call, id: string, name: string) =>
+  writeResult(call, 'companion.skill.remove', { id, name }, 'Could not remove skill', parseSkillRemoveResult)
+
+export type SkillSaveOutcome =
+  | { status: 'saved'; result: SkillWriteResult }
+  | { status: 'too_large'; message: string }
+  | { status: 'conflict'; message: string }
+  | { status: 'error'; message: string }
+
+/// Saves a skill draft with the fingerprint it was opened with, preserving the
+/// caller's draft on conflict or any other error.
+export async function saveSkillDraft(
+  call: Call,
+  id: string,
+  name: string,
+  draft: string,
+  expected_fingerprint: string,
+): Promise<SkillSaveOutcome> {
+  if (utf8ByteLength(draft) > SKILL_MAX_BYTES) {
+    return { status: 'too_large', message: 'Too long: skills are capped at 64 KB.' }
+  }
+  try {
+    const result = await writeSkill(call, id, name, draft, expected_fingerprint)
+    return { status: 'saved', result }
+  } catch (error) {
+    if (isSkillConflict(error)) {
+      return { status: 'conflict', message: 'This skill changed since you opened it.' }
+    }
+    return { status: 'error', message: error instanceof Error ? error.message : 'Could not save skill' }
+  }
+}
 
 // ---- Routines (schedule.*) ------------------------------------------------------
 

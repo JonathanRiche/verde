@@ -1,9 +1,10 @@
 import { describe, expect, test } from 'bun:test'
 import { parseCompanion } from './companion'
 import {
-  acceptMention, attentionOf, companionRoutines, companionsHere, crewByWorkspace, crewFromLinks, fetchActivity,
-  fetchCrewIndex, mentionAtCaret, mentionCandidates, nextUp, parseAsk, parseCrewEntries, parseMemory, parseNeedsCards,
-  rememberedEntries, startedBy, stripMemoryMarkers, workspacesWorkingIn,
+  SKILL_MAX_BYTES, acceptMention, attentionOf, companionRoutines, companionsHere, crewByWorkspace, crewFromLinks, fetchActivity,
+  fetchCrewIndex, fetchSkills, mentionAtCaret, mentionCandidates, nextUp, parseAsk, parseCrewEntries, parseMemory, parseNeedsCards,
+  parseOpenedSkill, parseSkillRemoveResult, parseSkillWriteResult, parseSkills, readSkill, rememberedEntries, removeSkill,
+  saveSkillDraft, skillProblemLabel, startedBy, stripMemoryMarkers, utf8ByteLength, workspacesWorkingIn, writeSkill,
 } from './companion_r2'
 
 const comp = (id, extra = {}) => parseCompanion({ id, name: id[0].toUpperCase() + id.slice(1), thread_id: `t-${id}`, workspace_id: 'verde-companions', ...extra })
@@ -226,4 +227,83 @@ test('sidebar Needs you row: shown only with a count', async () => {
   expect(needsYouTotal(1, [{ needs_you: 2 }, { needs_you: 1 }])).toBe(3)
   expect(needsYouTotal(4, [{ needs_you: 1 }])).toBe(4)
   expect(showNeedsYouRow(3)).toBe(true)
+})
+
+describe('companion skills', () => {
+  test('parses skill list, opened skill, write/remove results, and problem labels', () => {
+    const parsed = parseSkills({
+      skills: [
+        { name: 'triage', description: 'Triage bugs', path: 'skills/triage/SKILL.md', legacy: false, other_files: 2, fingerprint: 'fp1', problem: null },
+        { name: 'broken', description: '', path: 'skills/broken/SKILL.md', legacy: true, other_files: 0, fingerprint: null, problem: 'invalid_frontmatter' },
+        { name: '' },
+      ],
+      total: 3,
+    })
+    expect(parsed.total).toBe(3)
+    expect(parsed.skills).toHaveLength(2)
+    expect(parsed.skills[0]).toEqual({
+      name: 'triage', description: 'Triage bugs', path: 'skills/triage/SKILL.md', legacy: false, other_files: 2, fingerprint: 'fp1', problem: null,
+    })
+    expect(parsed.skills[1]).toMatchObject({ name: 'broken', legacy: true, fingerprint: null, problem: 'invalid_frontmatter' })
+
+    expect(parseOpenedSkill({ name: 'triage', path: 'skills/triage/SKILL.md', legacy: false, content: '---\nname: triage\n---', fingerprint: 'fp1' })).toEqual({
+      name: 'triage', path: 'skills/triage/SKILL.md', legacy: false, content: '---\nname: triage\n---', fingerprint: 'fp1',
+    })
+    expect(parseSkillWriteResult({ revision: 7, name: 'triage', fingerprint: 'fp2' })).toEqual({ revision: 7, name: 'triage', fingerprint: 'fp2' })
+    expect(parseSkillRemoveResult({ revision: 8, name: 'triage', legacy_remains: true })).toEqual({ revision: 8, name: 'triage', legacy_remains: true })
+
+    expect(skillProblemLabel(null)).toBeNull()
+    expect(skillProblemLabel('invalid_frontmatter')).toBe('Its header needs fixing')
+    expect(skillProblemLabel('name_mismatch')).toBe("Its name doesn't match its folder")
+    expect(skillProblemLabel('too_large')).toBe('Too large to open')
+    expect(skillProblemLabel('invalid_utf8')).toBe("Can't be read")
+    expect(skillProblemLabel('unreadable')).toBe("Can't be read")
+  })
+
+  test('unsupported host returns unsupported for fetchSkills and readSkill', async () => {
+    expect((await fetchSkills(async () => unknown, 'moss')).status).toBe('unsupported')
+    expect((await readSkill(async () => unknown, 'moss', 'triage')).status).toBe('unsupported')
+  })
+
+  test('saveSkillDraft enforces 64 KB UTF-8 byte limit without calling RPC', async () => {
+    let called = false
+    const call = async () => { called = true; return ok({ revision: 1, name: 'triage', fingerprint: 'fp2' }) }
+    // 20,000 4-byte emoji = 80,000 UTF-8 bytes (> 65,536) even though JS length is 40,000.
+    const multibyteOver = '😀'.repeat(20_000)
+    expect(multibyteOver.length).toBeLessThan(SKILL_MAX_BYTES)
+    expect(utf8ByteLength(multibyteOver)).toBeGreaterThan(SKILL_MAX_BYTES)
+    const outcome = await saveSkillDraft(call, 'moss', 'triage', multibyteOver, 'fp1')
+    expect(outcome.status).toBe('too_large')
+    expect(called).toBe(false)
+
+    // Exactly 64 KB ASCII passes.
+    const exact = 'a'.repeat(SKILL_MAX_BYTES)
+    expect(utf8ByteLength(exact)).toBe(SKILL_MAX_BYTES)
+    const saved = await saveSkillDraft(call, 'moss', 'triage', exact, 'fp1')
+    expect(saved.status).toBe('saved')
+    expect(called).toBe(true)
+  })
+
+  test('skill_conflict preserves draft and reports conflict; expected_fingerprint is sent', async () => {
+    const sent = []
+    let draft = '---\nname: triage\ndescription: mine\n---\nmy draft'
+    const call = async (method, params) => {
+      sent.push([method, params])
+      return { id: 1, error: { code: 'skill_conflict', message: 'skill changed on disk' } }
+    }
+    const outcome = await saveSkillDraft(call, 'moss', 'triage', draft, 'fp-open')
+    expect(outcome).toEqual({ status: 'conflict', message: 'This skill changed since you opened it.' })
+    expect(draft).toBe('---\nname: triage\ndescription: mine\n---\nmy draft')
+    expect(sent).toEqual([['companion.skill.write', { id: 'moss', name: 'triage', content: draft, expected_fingerprint: 'fp-open' }]])
+
+    // writeSkill itself preserves the error code on RpcError.
+    let caught = null
+    try { await writeSkill(call, 'moss', 'triage', draft, 'fp-open') } catch (error) { caught = error }
+    expect(caught?.code).toBe('skill_conflict')
+  })
+
+  test('removeSkill parses legacy_remains', async () => {
+    const result = await removeSkill(async () => ok({ revision: 9, name: 'triage', legacy_remains: true }), 'moss', 'triage')
+    expect(result).toEqual({ revision: 9, name: 'triage', legacy_remains: true })
+  })
 })
