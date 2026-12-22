@@ -109,7 +109,8 @@ internal fun FileRoute(
     val device = remember(devices, targetHostId) { devices.find { it.hostId == targetHostId } }
     val workspaces = device?.workspaces ?: browseState.workspaces?.takeIf { browseState.hostId == targetHostId }
     val root = workspaces?.items?.find { it.workspace_id == workspaceId }?.path
-    val relative = !rawPath.trim().startsWith("/")
+    val attached = rawPath.startsWith(ATTACHMENT_REFERENCE)
+    val relative = !attached && !rawPath.trim().startsWith("/")
     if (relative && root == null && workspaces == null) {
         // The workspace list (and so the root to resolve against) is still loading.
         FileScaffold(basename(rawPath), null, onBack) { Centered { CircularProgressIndicator() } }
@@ -117,7 +118,7 @@ internal fun FileRoute(
     }
     val resolved = remember(rawPath, root) { resolveFilePath(rawPath, root) }
     val editTarget = remember(resolved, workspaceId, workspaces?.items, explorerRoots) {
-        resolveWorkspaceFileTarget(resolved, workspaceId, workspaces?.items.orEmpty(), explorerRoots)
+        if (attached) null else resolveWorkspaceFileTarget(resolved, workspaceId, workspaces?.items.orEmpty(), explorerRoots)
     }
     val modelKey = "file:$targetHostId:${resolved ?: rawPath}:${editTarget?.workspaceId.orEmpty()}:${editTarget?.root.orEmpty()}:${editTarget?.path.orEmpty()}"
     val model: FileViewerModel = viewModel(key = modelKey,
@@ -131,7 +132,7 @@ internal fun FileRoute(
                     previewRoot = root,
                     saver = editTarget?.let { t -> { host, save -> saveWorkspaceFile(host, t.workspaceId, t.root, t.path, save) } },
                     fullReader = editTarget?.let { t -> { host -> readWorkspaceFile(host, t.workspaceId, t.root, t.path, full = true) } },
-                    targetResolver = if (editTarget == null && resolved != null) {
+                    targetResolver = if (!attached && editTarget == null && resolved != null) {
                         { host -> resolveWorkspaceEditTarget(host, resolved, workspaceId, workspaces?.items.orEmpty(), explorerRoots) }
                     } else null,
                 )

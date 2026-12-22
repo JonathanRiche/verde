@@ -24,7 +24,12 @@ final class RangeAudio: NSObject, AVAssetResourceLoaderDelegate, @unchecked Send
         var operation: SessionOperation?
         init(_ loading: AVAssetResourceLoadingRequest) { self.loading = loading }
     }
+    /// The gateway's route for videos attached to a message; its URL carries an id, not a file name.
+    private static func isAttachedVideo(_ url: String) -> Bool {
+        URLComponents(string: url)?.path.hasSuffix("/api/attachment/video") == true
+    }
     static func isVideo(_ url: String) -> Bool {
+        if isAttachedVideo(url) { return true }
         let path = URLComponents(string: url)?.queryItems?.first { $0.name == "path" }?.value ?? ""
         return ViewerKind.of(path) == .video
     }
@@ -33,7 +38,7 @@ final class RangeAudio: NSObject, AVAssetResourceLoaderDelegate, @unchecked Send
         let path = URLComponents(string: request.url)?.queryItems?.first { $0.name == "path" }?.value ?? ""
         let ext = (path as NSString).pathExtension.lowercased()
         self.mime = mime == "application/octet-stream" ? (["mp3": "audio/mpeg", "m4a": "audio/mp4", "wav": "audio/wav", "ogg": "audio/ogg",
-            "mp4": "video/mp4", "m4v": "video/x-m4v", "mov": "video/quicktime"][ext] ?? mime) : mime
+            "mp4": "video/mp4", "m4v": "video/x-m4v", "mov": "video/quicktime"][ext] ?? (RangeAudio.isAttachedVideo(request.url) ? "video/mp4" : mime)) : mime
     }
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader, shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest) -> Bool {
         guard !closed else { return false }

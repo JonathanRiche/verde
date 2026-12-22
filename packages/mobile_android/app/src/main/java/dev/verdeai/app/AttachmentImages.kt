@@ -212,7 +212,7 @@ private fun AttachmentChip(row: ChatRow, a: ChatAttachment, ctx: TranscriptConte
     val model = ctx.model
     val image = a.mime.startsWith("image/")
     if (!image) {
-        FileAttachmentChip(a)
+        AttachedVideo(row, a, ctx) { FileAttachmentChip(a) }
         return
     }
     // Just attached in the composer: the phone already has the bytes.

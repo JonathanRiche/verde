@@ -5,7 +5,7 @@ import { JSDOM } from 'jsdom'
 import { filePathFromHref } from './citations.ts'
 import { loadFilePreview, mediaKind } from './file_preview.ts'
 import { renderMarkdownWith } from './markdown.ts'
-import { durationLabel, mediaPathsFromHtml, ThumbnailCache, tileWidth } from './media_preview.ts'
+import { attachedVideo, durationLabel, loadThumbnail, mediaPathsFromHtml, ThumbnailCache, tileWidth } from './media_preview.ts'
 
 const ORIGIN = 'https://verde.example'
 const dom = new JSDOM('', { url: ORIGIN })
@@ -79,4 +79,29 @@ test('thumbnail cache evicts the least recently used and releases it', () => {
 
 test('tile width follows the aspect ratio within bounds', () => {
   expect([16 / 9, 1, 9 / 16, 0.1].map(tileWidth)).toEqual([240, 160, 96, 96])
+})
+
+describe('attached videos', () => {
+  const path = 'verde-attachment:0123456789abcdef0123456789abcdef'
+  const url = '/api/attachment/video?workspace_id=ws&thread_id=t+1&id=0123456789abcdef0123456789abcdef'
+
+  test('only stored references to videos qualify', () => {
+    expect(attachedVideo({ path, mime: 'video/quicktime', name: 'Trip' }, 'ws', 't 1'))
+      .toEqual({ name: 'Trip', url, download: `${url}&download=1` })
+    expect(attachedVideo({ path, mime: 'application/octet-stream', name: 'a.MP4' }, 'ws', 't')?.name).toBe('a.MP4')
+    for (const file of [
+      { path, mime: 'application/pdf', name: 'a.mp4' },
+      { path, mime: 'application/octet-stream', name: 'a.bin' },
+      { path: '/w/a.mp4', mime: 'video/mp4', name: 'a.mp4' },
+      { path: 'verde-attachment:../../etc/passwd', mime: 'video/mp4', name: 'a.mp4' },
+    ]) expect(attachedVideo(file, 'ws', 't')).toBeNull()
+    expect(attachedVideo({ path, mime: 'video/mp4', name: 'a.mp4' }, 'ws', undefined)).toBeNull()
+  })
+
+  test('a host that cannot serve one leaves the chip', async () => {
+    const asked = []
+    globalThis.fetch = async (input, init) => { asked.push([input, init?.method]); return new Response(null, { status: 404 }) }
+    expect(await loadThumbnail('m1', path, url)).toEqual({ state: 'missing' })
+    expect(asked).toEqual([[url, 'HEAD']])
+  })
 })

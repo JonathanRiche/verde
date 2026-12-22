@@ -300,3 +300,15 @@ for binary/external workspace files instead of expecting inline data from
 video types; the SPA's CSP allows `media-src 'self'`);
 `download=1` is for saving an attachment. Persisted/resumed downloads should
 check `Last-Modified`/size before appending since workspace files can change.
+
+## Attached video route
+
+`GET|HEAD /api/attachment/video?workspace_id=&thread_id=&id=<attachment id>[&download=1]`
+plays a video a user attached to a message. It requires the existing session or
+Bearer credential and `chat:read`, and never accepts a path: the daemon confirms
+that a message in the named chat carries that id. Only MP4/M4V, MOV and WebM are
+served, typed from the file's own bytes, with the Range, `nosniff` and `no-store`
+behaviour of `/api/file`. Another chat's id, a file that is not a video, and a
+video no longer kept all answer 404, as do gateways and daemons without the route;
+clients then show the plain file chip. The daemon keeps attached videos for 90
+days, like images; ones sent before it did so cannot be played.

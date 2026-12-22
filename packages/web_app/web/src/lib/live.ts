@@ -342,6 +342,14 @@ export function workspaceFileUrl(path: string, download = false): string {
   return `/api/file?${query.toString()}`
 }
 
+/// Gateway URL that streams a video attached to a message of the chat. Older
+/// gateways answer 404.
+export function attachedVideoUrl(workspace_id: string, thread_id: string, id: string, download = false): string {
+  const query = new URLSearchParams({ workspace_id, thread_id, id })
+  if (download) query.set('download', '1')
+  return `/api/attachment/video?${query.toString()}`
+}
+
 /// Gateway URL that serves an office document as a PDF converted on the host.
 export function officePreviewUrl(path: string): string {
   return `/api/preview?${new URLSearchParams({ path }).toString()}`

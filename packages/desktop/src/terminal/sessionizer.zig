@@ -3604,6 +3604,7 @@ pub const Daemon = struct {
             !std.mem.startsWith(u8, method, "remote.hosts.") and
             !std.mem.startsWith(u8, method, "schedule.") and
             !std.mem.eql(u8, method, "chat.attachment.read") and
+            !std.mem.eql(u8, method, headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_VIDEO) and
             !std.mem.startsWith(u8, method, "voice.") and
             !std.mem.eql(u8, method, "session.kill") and
             !std.mem.eql(u8, method, "chat.turn.start") and
@@ -3652,6 +3653,7 @@ pub const Daemon = struct {
         if (std.mem.startsWith(u8, method, "browser.history.")) return try browserHistoryResponse(self, id_value, method, params);
         if (std.mem.eql(u8, method, "companion.brain.switch")) return try companionBrainSwitchResponse(self, id_value, params);
         if (std.mem.eql(u8, method, attachment_store.METHOD_READ)) return try chatAttachmentReadResponse(self, id_value, params);
+        if (std.mem.eql(u8, method, headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_VIDEO)) return try chatAttachmentVideoResponse(self, id_value, params);
         if (isCompanionMethod(method)) return try companionResponse(self, id_value, method, params);
         if (std.mem.startsWith(u8, method, "remote.hosts.")) return try remoteHostsResponse(self, id_value, method, params);
         if (std.mem.eql(u8, method, METHOD_CHAT_MESSAGE_REACT)) return try chatMessageReactResponse(self, id_value, params);
@@ -9525,6 +9527,7 @@ pub const Daemon = struct {
                 const id = image.path[headless.attachment_protocol.ATTACHMENT_REFERENCE_PREFIX.len..];
                 attachment_store.persistClaimed(self.allocator, self.pref_path, id, staged_path);
             }
+            self.persistClaimedVideos(claim);
         }
         const turn = createChatTurnFromParamsWithFallback(self.allocator, params, route_ptr, claimed_ptr, path_fallback_ptr) catch |err| switch (err) {
             error.InvalidParams => return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid chat turn params"),
@@ -11348,6 +11351,23 @@ pub const Daemon = struct {
             record.updated_at_ms = nowMs();
         }
         return .{ .image_paths = owned_paths, .images = owned_images, .file_lines = owned_lines, .files = owned_files, .ids = owned_ids };
+    }
+
+    /// Keeps claimed videos past staging so chats can play them. File I/O runs
+    /// outside the daemon lock; the claim holds the staged file for this turn.
+    fn persistClaimedVideos(self: *Daemon, claim: *const ClaimedAttachments) void {
+        for (claim.files) |file| {
+            if (!headless.attachment_protocol.labelledVideo(file.mime, file.name)) continue;
+            const id = headless.attachment_protocol.referenceAttachmentId(file.path) orelse continue;
+            const staged_path = blk: {
+                lockDaemon(self);
+                defer self.mutex.unlock();
+                const record = self.findStagedChatAttachment(id) orelse continue;
+                break :blk self.allocator.dupe(u8, record.path) catch continue;
+            };
+            defer self.allocator.free(staged_path);
+            attachment_store.persistClaimedVideo(self.allocator, self.pref_path, id, staged_path);
+        }
     }
 
     /// Undo a successful claim after a later turn-start failure (duplicate
@@ -17091,6 +17111,7 @@ fn methodRunsUnlocked(method: []const u8) bool {
         std.mem.startsWith(u8, method, "schedule.") or
         // Image reads are file I/O after one short store lookup.
         std.mem.eql(u8, method, "chat.attachment.read") or
+        std.mem.eql(u8, method, headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_VIDEO) or
         // Voice session minting waits on a provider HTTPS call with no lock held.
         std.mem.startsWith(u8, method, "voice.") or
         // session.kill waits for the child to exit (bounded HUP/TERM grace,
@@ -23911,6 +23932,39 @@ fn chatAttachmentReadResponse(daemon: *Daemon, id_value: std.json.Value, params:
     const encoded = try arena.alloc(u8, encoder.calcSize(chunk.data.len));
     _ = encoder.encode(encoded, chunk.data);
     return try okValueResponse(allocator, id_value, .{ .mime = resolved.mime, .total_bytes = chunk.total, .offset = offset, .data = encoded });
+}
+
+/// `chat.attachment.video` {workspace_id, local_thread_id, attachment_id} →
+/// {path, mime, name}. For the gateway on this host, which streams the file;
+/// it never forwards the method or the path. Every refusal reads the same.
+fn chatAttachmentVideoResponse(daemon: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+    const allocator = daemon.allocator;
+    if (params != .object) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "params must be an object");
+    const workspace_id = jsonString(params.object.get("workspace_id") orelse .null) orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "workspace_id is required");
+    const thread_id = jsonString(params.object.get("local_thread_id") orelse .null) orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "local_thread_id is required");
+    const attachment_id = jsonString(params.object.get("attachment_id") orelse .null) orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "attachment_id is required");
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const service, const pref_path = blk: {
+        lockDaemon(daemon);
+        defer daemon.mutex.unlock();
+        const pref = try arena.dupe(u8, daemon.pref_path);
+        if (daemon.store_service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+        break :blk .{ daemon.store_service, pref };
+    };
+    const svc = service orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_STORE_UNAVAILABLE, "store is unavailable");
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+    const video = blk: {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        break :blk attachment_store.resolveVideo(svc.store.conn, arena, pref_path, workspace_id, thread_id, attachment_id) catch |err| switch (err) {
+            error.InvalidParams => return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid attachment_id"),
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return try storeErrorResponse(allocator, id_value, error.StoreUnavailable),
+        };
+    } orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_RESOURCE_NOT_FOUND, "video not found");
+    return try okValueResponse(allocator, id_value, .{ .path = video.path, .mime = video.mime, .name = video.name });
 }
 
 // ---- message reactions (contract R8) --------------------------------------------

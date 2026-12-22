@@ -34,6 +34,13 @@ const thread_id = "contract-thread";
 const approval_prompt = "orchestration approval";
 const photo_prompt = "describe this photo";
 /// A 1x1 PNG.
+const clip_mp4 = "\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2 contract clip";
+const clip_base64 = blk: {
+    var out: [std.base64.standard.Encoder.calcSize(clip_mp4.len)]u8 = undefined;
+    _ = std.base64.standard.Encoder.encode(&out, clip_mp4);
+    const final = out;
+    break :blk &final;
+};
 const photo_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 const step_timeout_ms = 30_000;
 const watchdog_ms = 240_000;
@@ -872,6 +879,9 @@ const Core = struct {
     pin_violations: u32 = 0,
     http_requests: u32 = 0,
     ws_opens: u32 = 0,
+    file_status: u16 = 0,
+    file_body: [256]u8 = undefined,
+    file_len: usize = 0,
 
     fn init(world: *World) !Core {
         const nonce = randomHex(world.io, 16);
@@ -959,6 +969,8 @@ const Core = struct {
             const generation = str(effect, "generation");
             if (h.eq(kind, "http_request")) {
                 try core.startHttp(effect);
+            } else if (h.eq(kind, "file_fetch")) {
+                try core.fetchFile(effect);
             } else if (h.eq(kind, "http_cancel")) {
                 const id = str(effect, "request_id");
                 for (core.http_jobs.items) |job| if (h.eq(job.effect_id, id)) job.cancelled.store(true, .release);
@@ -1027,6 +1039,38 @@ const Core = struct {
         const ok = h.eq(str(tls, "origin"), public_origin) and h.eq(str(tls, "spki_sha256"), fake_pin);
         if (!ok) core.pin_violations += 1;
         return ok;
+    }
+
+    /// Runs a `file_fetch` in place and keeps the last answer for the test.
+    fn fetchFile(core: *Core, effect: V) !void {
+        const url = str(effect, "url");
+        if (!core.checkTls(effect) or !std.mem.startsWith(u8, url, public_origin ++ "/")) return error.UnpinnedRequest;
+        const a = core.scratch.allocator();
+        var request: std.ArrayList(u8) = .empty;
+        try request.print(a, "GET {s} HTTP/1.1\r\nHost: " ++ public_authority ++ "\r\nConnection: close\r\n", .{url[public_origin.len..]});
+        for (items(get(effect, "headers"))) |header| try request.print(a, "{s}: {s}\r\n", .{ str(header, "name"), str(header, "value") });
+        try request.appendSlice(a, "\r\n");
+        const answer = switch (try httpExchange(a, core.world.proxy.?.port, request.items, 10_000, 64 * 1024, null)) {
+            .response => |response| response,
+            .failure => return error.FileFetchFailed,
+        };
+        core.file_status = answer.status;
+        core.file_len = @min(answer.body.len, core.file_body.len);
+        @memcpy(core.file_body[0..core.file_len], answer.body[0..core.file_len]);
+        push("http_response", .{ .effect_id = str(effect, "effect_id"), .generation = str(effect, "generation"), .status = answer.status, .headers = @as([]const V, &.{}), .body_base64 = @as(?[]const u8, null), .@"error" = @as(?Failure, null) });
+    }
+
+    /// Opens `path` like the phone's viewer and returns the operation's state.
+    fn openFile(core: *Core, intent_id: []const u8, path: []const u8, kind: []const u8) ![]const u8 {
+        core.file_status = 0;
+        try core.intent("file_open", .{ .intent_id = intent_id, .path = path, .kind = kind, .max_bytes = 1024 });
+        try core.waitFor("file fetch", step_timeout_ms, intent_id, struct {
+            fn pred(k: *Core, id: []const u8) !bool {
+                const state = k.operationState(id);
+                return h.eq(state, "succeeded") or h.eq(state, "failed");
+            }
+        }.pred);
+        return core.operationState(intent_id);
     }
 
     fn startHttp(core: *Core, effect: V) !void {
@@ -1388,7 +1432,7 @@ test "K-14 contract: real core pairs, syncs, runs an approval turn, and signs ou
 
     // A photo on a thread created without repository metadata: the host stages uploads only for
     // repository routes, so the core routes the turn through the workspace manifest.
-    try core.intent("draft_set", .{ .intent_id = "k14-photo-draft", .workspace_id = workspace_id, .thread_id = thread_id, .text = photo_prompt, .attachments = .{.{ .local_id = "k14-photo", .name = "dot.png", .mime = "image/png", .byte_size = "70", .bytes_base64 = photo_png }} });
+    try core.intent("draft_set", .{ .intent_id = "k14-photo-draft", .workspace_id = workspace_id, .thread_id = thread_id, .text = photo_prompt, .attachments = .{ .{ .local_id = "k14-photo", .name = "dot.png", .mime = "image/png", .byte_size = "70", .bytes_base64 = photo_png }, .{ .local_id = "k14-clip", .name = "My trip.mp4", .mime = "video/mp4", .byte_size = std.fmt.comptimePrint("{d}", .{clip_mp4.len}), .bytes_base64 = clip_base64 } } });
     try core.waitFor("photo draft saved", step_timeout_ms, {}, struct {
         fn pred(k: *Core, _: void) !bool {
             try k.requireNotFailed("k14-photo-draft");
@@ -1404,12 +1448,40 @@ test "K-14 contract: real core pairs, syncs, runs an approval turn, and signs ou
             const view = try k.query(try threadSelector(k));
             if (!h.eq(str(get(view, "turn"), "status"), "completed")) return false;
             for (items(get(view, "rows"))) |row| {
-                if (h.eq(str(row, "role"), "user") and std.mem.indexOf(u8, str(row, "body"), photo_prompt) != null and h.eq(str(row, "delivery"), "committed")) return items(get(row, "attachments")).len == 1;
+                if (h.eq(str(row, "role"), "user") and std.mem.indexOf(u8, str(row, "body"), photo_prompt) != null and h.eq(str(row, "delivery"), "committed")) return items(get(row, "attachments")).len == 2;
             }
             return false;
         }
     }.pred);
     try std.testing.expectEqualStrings("succeeded", core.operationState("k14-photo-send"));
+    // The attached video plays and saves by chat and attachment id through the daemon and gateway.
+    {
+        var reference: []const u8 = "";
+        for (items(get(try core.query(try threadSelector(&core)), "rows"))) |row| for (items(get(row, "attachments"))) |attachment| {
+            if (h.eq(str(attachment, "name"), "My trip.mp4")) reference = str(attachment, "reference");
+        };
+        const prefix = "verde-attachment:";
+        try std.testing.expect(std.mem.startsWith(u8, reference, prefix) and reference.len == prefix.len + 32);
+        const id = try gpa.dupe(u8, reference[prefix.len..]);
+        defer gpa.free(id);
+        const path = try std.fmt.allocPrint(gpa, prefix ++ "{s}/{s}/{s}/My trip.mp4", .{ workspace_id, thread_id, id });
+        defer gpa.free(path);
+        try std.testing.expectEqualStrings("succeeded", try core.openFile("k14-clip-play", path, "audio"));
+        try std.testing.expectEqual(@as(u16, 206), core.file_status);
+        try std.testing.expectEqualStrings(clip_mp4[0..1], core.file_body[0..core.file_len]);
+        try std.testing.expectEqualStrings("succeeded", try core.openFile("k14-clip-save", path, "download"));
+        try std.testing.expectEqual(@as(u16, 200), core.file_status);
+        try std.testing.expectEqualStrings(clip_mp4, core.file_body[0..core.file_len]);
+        // The same id through another chat, and an id no message carries.
+        const other = try std.fmt.allocPrint(gpa, prefix ++ "{s}/another-chat/{s}/My trip.mp4", .{ workspace_id, id });
+        defer gpa.free(other);
+        try std.testing.expectEqualStrings("failed", try core.openFile("k14-clip-other", other, "audio"));
+        try std.testing.expectEqual(@as(u16, 404), core.file_status);
+        const unknown = try std.fmt.allocPrint(gpa, prefix ++ "{s}/{s}/00000000000000000000000000000000/My trip.mp4", .{ workspace_id, thread_id });
+        defer gpa.free(unknown);
+        try std.testing.expectEqualStrings("failed", try core.openFile("k14-clip-unknown", unknown, "audio"));
+        try std.testing.expectEqual(@as(u16, 404), core.file_status);
+    }
     // Sign-out refuses to race a secure-store write: let the cleared draft's write finish.
     try core.waitFor("draft write settled", step_timeout_ms, {}, struct {
         fn pred(k: *Core, _: void) !bool {

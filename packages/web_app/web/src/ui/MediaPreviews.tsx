@@ -1,9 +1,9 @@
-import { For, Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js'
+import { For, Show, createMemo, createSignal, onCleanup, onMount, type JSX } from 'solid-js'
 
 import { fileCitationName } from '../lib/citations'
 import { mediaKind } from '../lib/file_preview'
-import { cachedThumbnail, durationLabel, loadThumbnail, mediaPathsFromHtml, tileWidth, type Thumbnail } from '../lib/media_preview'
-import { openFileViewer } from './FileViewer'
+import { cachedThumbnail, durationLabel, loadThumbnail, mediaPathsFromHtml, tileWidth, type AttachedVideo, type Thumbnail } from '../lib/media_preview'
+import { openFileViewer, openVideoViewer } from './FileViewer'
 import { Icon } from './Icons'
 
 /// Thumbnails of the images and videos a settled message links to. The links
@@ -19,9 +19,11 @@ export function MediaPreviews(props: { html: string; scope: string }) {
   )
 }
 
-function MediaTile(props: { path: string; scope: string }) {
-  const video = mediaKind(props.path) === 'video'
-  const name = fileCitationName(props.path)
+/// `attached` is a video the user sent; `path` is then its stored reference.
+/// `fallback` stays when nothing can be shown.
+export function MediaTile(props: { path: string; scope: string; attached?: AttachedVideo; fallback?: JSX.Element }) {
+  const video = props.attached !== undefined || mediaKind(props.path) === 'video'
+  const name = props.attached?.name ?? fileCitationName(props.path)
   const [thumb, setThumb] = createSignal<Thumbnail | undefined>(cachedThumbnail(props.scope, props.path))
   let tile: HTMLButtonElement | undefined
 
@@ -32,7 +34,7 @@ function MediaTile(props: { path: string; scope: string }) {
     const observer = new IntersectionObserver((entries) => {
       if (!entries.some((entry) => entry.isIntersecting)) return
       observer.disconnect()
-      void loadThumbnail(props.scope, props.path).then((loaded) => { if (live) setThumb(loaded) })
+      void loadThumbnail(props.scope, props.path, props.attached?.url).then((loaded) => { if (live) setThumb(loaded) })
     }, { rootMargin: '200px', scrollMargin: '200px' } as IntersectionObserverInit)
     observer.observe(tile)
     onCleanup(() => { live = false; observer.disconnect() })
@@ -45,14 +47,14 @@ function MediaTile(props: { path: string; scope: string }) {
   }
   const label = () => video ? `Play video ${name}${duration() ? `, ${duration()}` : ''}` : `Image ${name}`
   return (
-    <Show when={thumb()?.state !== 'missing'}>
+    <Show when={thumb()?.state !== 'missing'} fallback={props.fallback}>
       <button
         type="button"
         class="media-tile"
         ref={(node) => { tile = node }}
         aria-label={label()}
-        title={props.path}
-        onClick={() => openFileViewer(props.path, video)}
+        title={props.attached ? name : props.path}
+        onClick={() => props.attached ? openVideoViewer(props.attached, true) : openFileViewer(props.path, video)}
       >
         <span class="media-tile-frame" classList={{ plain: !picture(), video, 'animate-pulse': !thumb() }}
           style={{ width: `${tileWidth(picture()?.aspect ?? (video ? 16 / 9 : 1))}px` }}>

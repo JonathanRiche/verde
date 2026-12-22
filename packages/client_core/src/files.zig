@@ -46,7 +46,11 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!void {
     const a = tx.allocator();
     const id = try h.string(event, "intent_id");
     const r = try h.decode(struct { path: []const u8, kind: Kind, max_bytes: u32 }, a, event);
-    if (if (r.kind == .theme) !eq(r.path, "/") else !validPath(r.path)) return settle(tx, id, failure("invalid_path", "This file link can't be opened.", false));
+    const allowed = if (r.kind == .theme) eq(r.path, "/") else if (std.mem.startsWith(u8, r.path, ATTACHMENT_PREFIX))
+        (r.kind == .audio or r.kind == .download) and attachedVideo(r.path) != null
+    else
+        validPath(r.path);
+    if (!allowed) return settle(tx, id, failure("invalid_path", "This file link can't be opened.", false));
     if (tx.state.files.fetches.len >= MAX_FETCHES) return settle(tx, id, failure("busy", "Too many files are loading.", true));
     if (gate(tx)) |err| return settle(tx, id, err);
     const fetch: Fetch = .{ .intent_id = id, .path = r.path, .kind = r.kind, .max_bytes = @min(r.max_bytes, if (r.kind == .theme) 64 * 1024 else MAX_FILE_BYTES) };
@@ -118,17 +122,20 @@ fn send(tx: *h.Transaction, f: Fetch) E![]const u8 {
     const origin = tx.state.config.https_url orelse return error.InvalidLifecycle;
     var url: std.ArrayList(u8) = .empty;
     try url.appendSlice(a, std.mem.trimEnd(u8, origin, "/"));
-    try url.appendSlice(a, switch (f.kind) {
+    if (attachedVideo(f.path)) |video| {
+        try url.appendSlice(a, if (f.kind == .download) "/api/attachment/video?download=1&workspace_id=" else "/api/attachment/video?workspace_id=");
+        try escape(a, &url, video.workspace_id, "");
+        try url.appendSlice(a, "&thread_id=");
+        try escape(a, &url, video.thread_id, "");
+        try url.appendSlice(a, "&id=");
+        try url.appendSlice(a, video.id);
+    } else try url.appendSlice(a, switch (f.kind) {
         .preview => "/api/preview?path=",
         .file => "/api/file?path=",
         .download, .audio, .html => "/api/file?download=1&path=",
         .theme => "/api/theme",
     });
-    for (if (f.kind == .theme) "" else f.path) |c| {
-        if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == '~' or c == '/') {
-            try url.append(a, c);
-        } else try url.print(a, "%{X:0>2}", .{c});
-    }
+    if (f.kind != .theme and f.path[0] == '/') try escape(a, &url, f.path, "/");
     const Header = @import("wire.zig").Header;
     const bearer = try std.fmt.allocPrint(a, "Bearer {s}", .{tx.state.rpc.bearer.?});
     const headers: []const Header = if (f.kind == .audio)
@@ -145,6 +152,32 @@ fn send(tx: *h.Transaction, f: Fetch) E![]const u8 {
     });
     try tx.track(.http, id, "file");
     return id;
+}
+
+fn escape(a: A, url: *std.ArrayList(u8), value: []const u8, keep: []const u8) E!void {
+    for (value) |c| {
+        if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == '~' or std.mem.indexOfScalar(u8, keep, c) != null) {
+            try url.append(a, c);
+        } else try url.print(a, "%{X:0>2}", .{c});
+    }
+}
+
+const ATTACHMENT_PREFIX = "verde-attachment:";
+const AttachedVideo = struct { workspace_id: []const u8, thread_id: []const u8, id: []const u8 };
+
+/// `verde-attachment:<workspace_id>/<thread_id>/<id>/<file name>`: a video a
+/// user attached. The name only tells the platform the file's type and title.
+fn attachedVideo(path: []const u8) ?AttachedVideo {
+    if (!std.mem.startsWith(u8, path, ATTACHMENT_PREFIX) or path.len > MAX_PATH_BYTES) return null;
+    for (path) |c| if (c < 0x20 or c == 0x7f) return null;
+    const rest = path[ATTACHMENT_PREFIX.len..];
+    const name_at = std.mem.lastIndexOfScalar(u8, rest, '/') orelse return null;
+    const id_at = std.mem.lastIndexOfScalar(u8, rest[0..name_at], '/') orelse return null;
+    const thread_at = std.mem.indexOfScalar(u8, rest[0..id_at], '/') orelse return null;
+    const id = rest[id_at + 1 .. name_at];
+    if (thread_at == 0 or thread_at + 1 == id_at or name_at + 1 == rest.len or id.len != 32) return null;
+    for (id) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return null;
+    return .{ .workspace_id = rest[0..thread_at], .thread_id = rest[thread_at + 1 .. id_at], .id = id };
 }
 
 /// Null while a fetch may proceed (now or once auth attaches a bearer).

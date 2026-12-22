@@ -8,6 +8,8 @@ import UIKit
  * parity). Bytes come only from the authenticated `/api/file` route the file viewer uses, on a host
  * that is already connected; small decoded thumbnails stay in a bounded memory cache and nothing is
  * written to disk. The inline link never changes, so a preview that can't load simply disappears.
+ * Videos attached to a message are read by attachment id instead (`/api/attachment/video`); until one
+ * loads, and on hosts that don't serve them, the message keeps its file chip.
  */
 
 // MARK: - Rules (pure)
@@ -98,6 +100,56 @@ func mediaCacheKey(hostID: String?, workspaceID: String, path: String, text: Str
     return [hostID ?? "", workspaceID, digest, path].joined(separator: "|")
 }
 
+// MARK: - Attached videos
+
+private let attachmentPrefix = "verde-attachment:"
+private let playableExtensions: Set<String> = ["mp4", "m4v", "mov"]
+
+private func isAttachmentID(_ id: Substring) -> Bool {
+    id.utf8.count == 32 && id.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+}
+
+/// `verde-attachment:<workspace>/<thread>/<id>/<file name>`: the `file_open` path of an attached
+/// video. The core turns it into the host's attachment route by id; it is never a file path, and the
+/// name only serves the viewer (kind, title, shared copy).
+func isAttachedVideoPath(_ path: String) -> Bool {
+    guard path.hasPrefix(attachmentPrefix) else { return false }
+    let parts = path.dropFirst(attachmentPrefix.count).split(separator: "/", omittingEmptySubsequences: false)
+    guard parts.count >= 4, parts.allSatisfy({ !$0.isEmpty }) else { return false }
+    return isAttachmentID(parts[parts.count - 2])
+}
+
+/// The extension of an attachment both apps can play, from its type, or from its name when the
+/// type says nothing. Nil for every other attachment.
+func attachedVideoExtension(_ attachment: ChatAttachment) -> String? {
+    switch attachment.mime.lowercased() {
+    case "video/mp4": return "mp4"
+    case "video/x-m4v": return "m4v"
+    case "video/quicktime": return "mov"
+    case "application/octet-stream":
+        let ext = (attachment.name as NSString).pathExtension.lowercased()
+        return playableExtensions.contains(ext) ? ext : nil
+    default: return nil
+    }
+}
+
+/// Where to read a user's attached video, or nil when the row keeps its chip: not sent yet, not a
+/// playable video, or not kept by the host under an id.
+func attachedVideoPath(_ attachment: ChatAttachment, row: ChatRow, workspaceID: String, threadID: String) -> String? {
+    guard row.role == "user", row.delivery == "committed", attachedVideoExtension(attachment) != nil,
+          let reference = attachment.reference, reference.hasPrefix(attachmentPrefix) else { return nil }
+    let id = reference.dropFirst(attachmentPrefix.count)
+    guard isAttachmentID(id), !workspaceID.isEmpty, !workspaceID.contains("/"), !threadID.isEmpty else { return nil }
+    return attachmentPrefix + workspaceID + "/" + threadID + "/" + String(id) + "/" + attachedVideoName(attachment)
+}
+
+/// The name the chip shows as one path component, always with a video extension.
+func attachedVideoName(_ attachment: ChatAttachment) -> String {
+    let name = fileAttachmentDisplayName(name: attachment.name, mime: attachment.mime).replacingOccurrences(of: "/", with: "_")
+    guard !playableExtensions.contains((name as NSString).pathExtension.lowercased()), let ext = attachedVideoExtension(attachment) else { return name }
+    return name + "." + ext
+}
+
 // MARK: - Cache
 
 struct MediaThumbnail {
@@ -180,7 +232,7 @@ struct MediaCache {
     /// Signing out or forgetting a host drops what was fetched from it.
     func clear(host: String) { cache.clear(host: host) }
 
-    /// `path` is absolute. `full` is the user's tap on a tile over the metered limit.
+    /// `path` is absolute, or an attached video's `file_open` path. `full` is the user's tap on a tile over the metered limit.
     func load(key: String, hostID: String, host: CoreHost, path: String, kind: MediaKind, metered: Bool, full: Bool, maxPixel: CGFloat) async -> MediaOutcome {
         if let value = cache.value(key) { return .ready(value) }
         if cache.missed(key) { return .missing }
@@ -205,7 +257,8 @@ struct MediaCache {
             return .ready(value)
         } catch let failure as FileFetchFailure {
             // An older host without ranges: the video exists, but reading a poster would pull all of it.
-            if kind == .video, failure.code == "too_large" {
+            // An attached video keeps its chip instead.
+            if kind == .video, failure.code == "too_large", !isAttachedVideoPath(path) {
                 cache.put(key, host: hostID, MediaThumbnail())
                 return .ready(MediaThumbnail())
             }
@@ -292,6 +345,57 @@ struct MediaPreviewStrip: View {
     }
 }
 
+/// How a preview looks: the media box with its play button and duration, and the name below.
+private struct MediaTileFace: View {
+    let name: String
+    let video: Bool
+    /// Nil while loading.
+    let thumbnail: MediaThumbnail?
+    var offer = false
+
+    var body: some View {
+        let size = mediaBoxSize(thumbnail?.image?.size)
+        VStack(alignment: .leading, spacing: 4) {
+            box(mediaDurationLabel(thumbnail?.duration))
+                .frame(width: size.width, height: size.height)
+                .background(video && thumbnail != nil ? Color.black : VerdeTheme.mutedPanel)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            Text(name).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.text)
+                .lineLimit(1).truncationMode(.middle)
+                .frame(width: size.width, alignment: .leading)
+        }
+        .padding(6)
+        .background(VerdeTheme.alternate, in: RoundedRectangle(cornerRadius: 10))
+        .contentShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    @ViewBuilder private func box(_ duration: String?) -> some View {
+        ZStack {
+            if let image = thumbnail?.image { Image(uiImage: image).resizable().scaledToFit() }
+            if offer {
+                VStack(spacing: 6) {
+                    Image(systemName: "arrow.down.circle").font(.system(size: 28))
+                    Text("Tap to load").font(VerdeTheme.ui(11))
+                }.foregroundStyle(VerdeTheme.subtle)
+            } else if thumbnail == nil {
+                ProgressView()
+            } else if video {
+                Image(systemName: "play.circle.fill").font(.system(size: 44))
+                    .symbolRenderingMode(.palette).foregroundStyle(Color.white, Color.black.opacity(0.55))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .bottomTrailing) {
+            if video, let duration {
+                Text(duration).font(VerdeTheme.ui(11)).monospacedDigit().foregroundStyle(.white)
+                    .padding(.horizontal, 5).padding(.vertical, 2)
+                    .background(Color.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 4))
+                    .padding(6)
+            }
+        }
+    }
+}
+
 struct MediaPreviewTile: View {
     let citation: FileCitation
     let key: String
@@ -310,22 +414,9 @@ struct MediaPreviewTile: View {
     private var shown: MediaThumbnail? { thumbnail ?? MediaPreviewStore.shared.cached(key) }
 
     var body: some View {
-        let shown = self.shown
         let duration = mediaDurationLabel(shown?.duration)
-        let size = mediaBoxSize(shown?.image?.size)
         Button { offer ? loadFull() : open() } label: {
-            VStack(alignment: .leading, spacing: 4) {
-                box(shown, duration: duration)
-                    .frame(width: size.width, height: size.height)
-                    .background(video && shown != nil ? Color.black : VerdeTheme.mutedPanel)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                Text(name).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.text)
-                    .lineLimit(1).truncationMode(.middle)
-                    .frame(width: size.width, alignment: .leading)
-            }
-            .padding(6)
-            .background(VerdeTheme.alternate, in: RoundedRectangle(cornerRadius: 10))
-            .contentShape(RoundedRectangle(cornerRadius: 10))
+            MediaTileFace(name: name, video: video, thumbnail: shown, offer: offer)
         }
         .buttonStyle(.plain)
         .hoverEffect()
@@ -335,32 +426,6 @@ struct MediaPreviewTile: View {
         .accessibilityAction { offer ? loadFull() : open() }
         .accessibilityIdentifier("media-preview")
         .task(id: "\(key)#\(hosts)#\(full)") { await load() }
-    }
-
-    @ViewBuilder private func box(_ shown: MediaThumbnail?, duration: String?) -> some View {
-        ZStack {
-            if let image = shown?.image { Image(uiImage: image).resizable().scaledToFit() }
-            if offer {
-                VStack(spacing: 6) {
-                    Image(systemName: "arrow.down.circle").font(.system(size: 28))
-                    Text("Tap to load").font(VerdeTheme.ui(11))
-                }.foregroundStyle(VerdeTheme.subtle)
-            } else if shown == nil {
-                ProgressView()
-            } else if video {
-                Image(systemName: "play.circle.fill").font(.system(size: 44))
-                    .symbolRenderingMode(.palette).foregroundStyle(Color.white, Color.black.opacity(0.55))
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .overlay(alignment: .bottomTrailing) {
-            if video, let duration {
-                Text(duration).font(VerdeTheme.ui(11)).monospacedDigit().foregroundStyle(.white)
-                    .padding(.horizontal, 5).padding(.vertical, 2)
-                    .background(Color.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 4))
-                    .padding(6)
-            }
-        }
     }
 
     private func spoken(_ duration: String?) -> String {
@@ -398,5 +463,56 @@ struct MediaPreviewTile: View {
         case .tapToLoad: offer = true
         case .missing, .unavailable: hide()
         }
+    }
+}
+
+/// A video the user attached: its file chip until the host has served the video, then a tile that
+/// plays it. Any failure (an older host, a file no longer kept) leaves the chip.
+struct AttachedVideoPreview: View {
+    let browse: BrowseModel
+    let workspaceID: String
+    let attachment: ChatAttachment
+    let path: String
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.openViewer) private var openViewer
+    @State private var thumbnail: MediaThumbnail?
+
+    private var key: String { mediaCacheKey(hostID: browse.hostID, workspaceID: workspaceID, path: path, text: "") }
+    private var phase: String { browse.session?.row?.phase ?? "" }
+
+    var body: some View {
+        Group {
+            if let openViewer, let shown = thumbnail ?? MediaPreviewStore.shared.cached(key) {
+                tile(shown, openViewer)
+            } else {
+                FileAttachmentChip(attachment: attachment)
+            }
+        }
+        // Reconnecting tries again; nothing here opens a connection.
+        .task(id: "\(key)#\(phase)") { await load() }
+    }
+
+    private func tile(_ shown: MediaThumbnail, _ openViewer: @escaping (ViewerRequest) -> Void) -> some View {
+        let name = attachedVideoName(attachment)
+        let open = {
+            openViewer(ViewerRequest(citation: FileCitation(path: path), hostID: browse.hostID, workspaceID: workspaceID, play: true))
+        }
+        return Button(action: open) { MediaTileFace(name: name, video: true, thumbnail: shown) }
+            .buttonStyle(.plain)
+            .hoverEffect()
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Play video \(name)" + (mediaDurationLabel(shown.duration).map { ", \($0)" } ?? ""))
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { open() }
+            .accessibilityIdentifier("attached-video")
+    }
+
+    private func load() async {
+        if let cached = MediaPreviewStore.shared.cached(key) { thumbnail = cached; return }
+        guard let hostID = browse.hostID, phase == "ready", let host = browse.session?.host else { return }
+        let outcome = await MediaPreviewStore.shared.load(key: key, hostID: hostID, host: host, path: path, kind: .video,
+                                                          metered: browse.hosts.networkState?.metered == true, full: false, maxPixel: 240 * displayScale)
+        guard !Task.isCancelled else { return }
+        if case .ready(let value) = outcome { thumbnail = value }
     }
 }

@@ -11,7 +11,8 @@ import { effortLabel, effortOptionsIn, modelOptionsFor, modelSupportsFast, varia
 import type { ModelOption } from '../lib/models'
 import { QuestionDock } from './QuestionCard'
 import { handleFileCitationClick, openFileViewer, openImageViewer } from './FileViewer'
-import { MediaPreviews } from './MediaPreviews'
+import { attachedVideo } from '../lib/media_preview'
+import { MediaPreviews, MediaTile } from './MediaPreviews'
 import { Icon, ProviderGlyph, Spinner, ZoomButton } from './Icons'
 import { ComposerRouting } from './ComposerRouting'
 import { PaneActionsButton } from './Sidebar'
@@ -1138,6 +1139,7 @@ export function TranscriptRow(props: { message: Message; pane: LivePane }) {
             </Show>
           </div>
           <MessageAttachments images={props.message.images ?? []} />
+          <MessageFiles message={props.message} pane={props.pane} />
           <Show when={who().body.length > 0}>
             <IssueAwareText body={who().body} class="whitespace-pre-wrap break-words [overflow-wrap:anywhere]" />
             <MediaPreviews html={renderMarkdown(who().body)} scope={props.message.message_id} />
@@ -1251,12 +1253,7 @@ function MessageAttachments(props: { images: Attachment[] }) {
             return (
               <Show
                 when={src}
-                fallback={
-                  <div class="flex min-h-16 items-center gap-2 rounded-[8px] bg-black/15 px-3 text-[12px] text-[var(--text-muted)]">
-                    <Icon name="paperclip" class="h-4 w-4 shrink-0" />
-                    <span class="truncate">{attachmentLabel(image)}</span>
-                  </div>
-                }
+                fallback={<AttachmentChip name={attachmentLabel(image)} tall />}
               >
                 <button
                   type="button"
@@ -1273,6 +1270,36 @@ function MessageAttachments(props: { images: Attachment[] }) {
                 </button>
               </Show>
             )
+          }}
+        </For>
+      </div>
+    </Show>
+  )
+}
+
+function AttachmentChip(props: { name: string; tall?: boolean }) {
+  return (
+    <div class={`flex items-center gap-2 rounded-[8px] bg-black/15 px-3 text-[12px] text-[var(--text-muted)] ${props.tall ? 'min-h-16' : 'min-h-9 min-w-0 max-w-60'}`}>
+      <Icon name="paperclip" class="h-4 w-4 shrink-0" />
+      <span class="truncate" title={props.name}>{props.name}</span>
+    </div>
+  )
+}
+
+/// Files the user attached. A video this gateway's own host still has gets a
+/// tile; everything else, and any video that fails, is a plain chip.
+function MessageFiles(props: { message: Message; pane: LivePane }) {
+  return (
+    <Show when={props.message.files?.length}>
+      <div class="mb-2 flex flex-wrap items-end gap-2">
+        <For each={props.message.files}>
+          {(file) => {
+            const chip = () => <AttachmentChip name={attachmentLabel(file)} />
+            const video = store.connectionFor(props.pane) === 'local'
+              ? attachedVideo(file, props.pane.workspace_id, props.pane.thread_id) : null
+            return video
+              ? <MediaTile path={file.path} scope={props.message.message_id} attached={video} fallback={chip()} />
+              : chip()
           }}
         </For>
       </div>

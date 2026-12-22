@@ -212,7 +212,7 @@ internal fun sizeLabel(bytes: Long) = if (bytes >= 1024 * 1024) "${bytes / (1024
 internal fun resolveFilePath(path: String, workspaceRoot: String?): String? {
     val value = path.trim()
     if (value.isEmpty()) return null
-    if (value.startsWith("/")) return value
+    if (value.startsWith("/") || value.startsWith(ATTACHMENT_REFERENCE)) return value
     val root = workspaceRoot?.takeIf { it.startsWith("/") } ?: return null
     return root.trimEnd('/') + "/" + value.removePrefix("./")
 }

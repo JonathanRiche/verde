@@ -3,6 +3,7 @@
 const std = @import("std");
 const headless = @import("headless");
 const db_types = @import("../db/types.zig");
+const message_videos = @import("message_videos.zig");
 
 fn snapshotEnum(comptime T: type, value: ?[]const u8, fallback: T) T {
     const text = value orelse return fallback;
@@ -34,6 +35,7 @@ fn snapshotMessageToPersisted(
     message: headless.store.Message,
 ) !db_types.PersistedMessage {
     const image = if (message.images.len > 0) message.images[0] else message.image;
+    message_videos.note(message.message_id, message.files);
     return .{
         .role = snapshotEnum(db_types.ChatRole, message.role, .system),
         .author = message.author,

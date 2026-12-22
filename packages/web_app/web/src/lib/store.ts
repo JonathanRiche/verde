@@ -407,7 +407,8 @@ function sameMessage(a: Message, b: Message): boolean {
     a.role === b.role &&
     a.author === b.author &&
     a.body === b.body &&
-    JSON.stringify(a.images ?? []) === JSON.stringify(b.images ?? [])
+    JSON.stringify(a.images ?? []) === JSON.stringify(b.images ?? []) &&
+    JSON.stringify(a.files ?? []) === JSON.stringify(b.files ?? [])
   )
 }
 
@@ -723,12 +724,14 @@ export function mapTranscriptRows(raw: unknown, fallbackId: string): Message[] {
     const record = row as Record<string, unknown>
     const body = record.body ?? record.content ?? record.text ?? record.prompt ?? ''
     const images = transcriptAttachments(record)
+    const files = transcriptFiles(record)
     return {
       message_id: typeof record.message_id === 'string' && record.message_id.length > 0 ? record.message_id : `${fallbackId}-${record.sort_index ?? index}`,
       role: String(record.role ?? 'assistant'),
       author: String(record.author ?? ''),
       body: typeof body === 'string' ? body : JSON.stringify(body),
       ...(images.length > 0 ? { images } : {}),
+      ...(files.length > 0 ? { files } : {}),
       tool_call_id: typeof record.tool_call_id === 'string' ? record.tool_call_id : null,
       tool_call_kind: typeof record.tool_call_kind === 'string' ? record.tool_call_kind : null,
       tool_call_status: typeof record.tool_call_status === 'string' ? record.tool_call_status : null,
@@ -736,6 +739,19 @@ export function mapTranscriptRows(raw: unknown, fallbackId: string): Message[] {
       ...(parseSender(record.sender) ? { sender: parseSender(record.sender) } : {}),
       ...(Array.isArray(record.reactions) && record.reactions.length > 0 ? { reactions: parseReactions(record.reactions) } : {}),
     }
+  })
+}
+
+function transcriptFiles(record: Record<string, unknown>): Attachment[] {
+  if (!Array.isArray(record.files)) return []
+  return record.files.flatMap((raw) => {
+    const value = asRecord(raw)
+    if (!value || typeof value.path !== 'string' || !value.path) return []
+    return [{
+      path: value.path,
+      mime: typeof value.mime === 'string' ? value.mime : '',
+      name: typeof value.name === 'string' && value.name ? value.name : 'Attached file',
+    }]
   })
 }
 

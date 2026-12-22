@@ -83,4 +83,55 @@ final class MediaPreviewTests: XCTestCase {
     func testMeteredAloneIsNotANewNetwork() {
         XCTAssertEqual(NetworkState(available: true, id: "a", metered: true), NetworkState(available: true, id: "a"))
     }
+
+    // MARK: Attached videos
+
+    private let attachmentID = "0123456789abcdef0123456789abcdef"
+    private func attached(_ name: String, _ mime: String, reference: String?) -> ChatAttachment {
+        var value = ChatAttachment(local_id: "a", name: name, mime: mime, byte_size: "10")
+        value.reference = reference
+        return value
+    }
+    private func sent(role: String = "user", delivery: String = "committed") -> ChatRow {
+        var row = ChatRow(id: "m", role: role, body: "")
+        row.delivery = delivery
+        return row
+    }
+
+    func testAttachedVideosAreReadByIDFromSentUserRowsOnly() {
+        let reference = "verde-attachment:" + attachmentID
+        func path(_ a: ChatAttachment, _ row: ChatRow) -> String? { attachedVideoPath(a, row: row, workspaceID: "ws", threadID: "thread-1") }
+        let clip = attached("clip.mp4", "video/mp4", reference: reference)
+        XCTAssertEqual(path(clip, sent()), "verde-attachment:ws/thread-1/" + attachmentID + "/clip.mp4")
+        XCTAssertNotNil(path(attached("a.m4v", "video/x-m4v", reference: reference), sent()))
+        XCTAssertNotNil(path(attached("a.mov", "video/quicktime", reference: reference), sent()))
+        XCTAssertNotNil(path(attached("a.MOV", "application/octet-stream", reference: reference), sent()))
+        XCTAssertNil(path(clip, sent(role: "assistant")))
+        XCTAssertNil(path(clip, sent(delivery: "sending")))
+        XCTAssertNil(path(attached("a.bin", "application/octet-stream", reference: reference), sent()))
+        XCTAssertNil(path(attached("a.pdf", "application/pdf", reference: reference), sent()))
+        for bad in [nil, "/home/u/clip.mp4", "verde-attachment:../../etc/passwd", "verde-attachment:" + attachmentID.uppercased(), reference + "0"] {
+            XCTAssertNil(path(attached("clip.mp4", "video/mp4", reference: bad), sent()), bad ?? "nil")
+        }
+    }
+
+    func testAttachedVideoPathsOpenAsRangedVideo() {
+        let path = "verde-attachment:ws/thread-1/" + attachmentID + "/My clip.mov"
+        XCTAssertTrue(isAttachedVideoPath(path))
+        XCTAssertEqual(ViewerKind.of(path), .video)
+        XCTAssertEqual(ViewerKind.fetchKind(path), .audio)
+        XCTAssertEqual((path as NSString).lastPathComponent, "My clip.mov")
+        for bad in ["verde-attachment:" + attachmentID, "verde-attachment:ws/t/" + attachmentID, "verde-attachment:ws//" + attachmentID + "/a.mp4", "verde-attachment:ws/t/../a.mp4", "/w/t/" + attachmentID + "/a.mp4"] {
+            XCTAssertFalse(isAttachedVideoPath(bad), bad)
+        }
+        XCTAssertTrue(RangeAudio.isVideo("https://h.example/api/attachment/video?workspace_id=ws&thread_id=t&id=" + attachmentID))
+        XCTAssertFalse(RangeAudio.isVideo("https://h.example/api/attachment?id=" + attachmentID))
+    }
+
+    func testAttachedVideoNamesAlwaysHaveAVideoExtension() {
+        XCTAssertEqual(attachedVideoName(attached("My clip.MP4", "video/mp4", reference: nil)), "My clip.MP4")
+        XCTAssertEqual(attachedVideoName(attached("holiday", "video/quicktime", reference: nil)), "holiday.mov")
+        XCTAssertEqual(attachedVideoName(attached("v1.final", "video/x-m4v", reference: nil)), "v1.final.m4v")
+        XCTAssertEqual(attachedVideoName(attached("verde-attachment:" + attachmentID, "video/mp4", reference: nil)), "Attached file.mp4")
+    }
 }
