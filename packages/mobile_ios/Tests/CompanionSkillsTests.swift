@@ -330,6 +330,75 @@ final class CompanionSkillsTests: XCTestCase {
         }
     }
 
+    // MARK: A skill chip's request
+
+    func testAChipOpensItsSkill() async {
+        let core = Core()
+        core.view.opened = opened()
+        let state = core.state()
+        await state.request("triage")
+        XCTAssertEqual(state.selected, "triage")
+        XCTAssertNil(state.requested)
+        XCTAssertNil(state.openError)
+        XCTAssertEqual(core.count(.skillOpen), 1)
+    }
+
+    func testAChipNeverDropsUnsavedText() async {
+        let core = Core()
+        let state = await editing(core)
+        state.setText("mine")
+        // The skill being edited: its text just stays.
+        await state.request("triage")
+        XCTAssertNil(state.requested)
+        XCTAssertTrue(state.unsaved)
+        // Another one: the editor asks, and Keep Editing drops only the request.
+        await state.request("other")
+        XCTAssertTrue(state.requestAsks)
+        XCTAssertFalse(state.requestReady)
+        XCTAssertEqual(state.selected, "triage")
+        state.keepEditing()
+        XCTAssertFalse(state.requestAsks)
+        XCTAssertEqual(state.draft.text, "mine")
+        // Discard opens it.
+        await state.request("other")
+        state.discard()
+        XCTAssertTrue(state.requestReady)
+        core.view.opened = opened("other")
+        await state.openRequested()
+        XCTAssertEqual(state.selected, "other")
+        XCTAssertNil(state.requested)
+        XCTAssertFalse(state.editing)
+    }
+
+    func testAChipReplacesAnUntouchedEditor() async {
+        let core = Core()
+        let state = await editing(core)
+        core.view.opened = opened("other")
+        await state.request("other")
+        XCTAssertFalse(state.editing)
+        XCTAssertEqual(state.selected, "other")
+    }
+
+    func testAChipWaitsForASave() async throws {
+        for code in [nil, "skill_conflict"] as [String?] {
+            let core = Core()
+            let state = await editing(core)
+            state.setText("mine")
+            core.hold = .skillWrite
+            core.codes[.skillWrite] = code
+            let save = Task { await state.save() }
+            try await waitUntil("save sent") { core.held }
+            await state.request("other")
+            XCTAssertFalse(state.requestAsks, "nothing to ask while it saves")
+            XCTAssertFalse(state.requestReady)
+            core.release()
+            await save.value
+            XCTAssertEqual(state.requestReady, code == nil, "saved: the skill can open")
+            XCTAssertEqual(state.requestAsks, code != nil, "not saved: the text is still there, so ask")
+            XCTAssertEqual(state.draft.text, "mine")
+        }
+    }
+
     // MARK: Chat chips
 
     func testSkillToolChips() {

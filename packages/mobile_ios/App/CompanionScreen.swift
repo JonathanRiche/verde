@@ -27,6 +27,8 @@ final class CompanionSurfaceState {
     var selectedTarget: CompanionIdentity?
     /// Last selected sidebar companion retained across thread switches and transient refreshes.
     var retainedSidebarCompanion: RetainedSidebarCompanion?
+    /// A skill chip's skill, until the companion's Skills tab takes it.
+    var skillRequest: CompanionSkillRequest?
     @ObservationIgnored var browserPath: [String] = []
     @ObservationIgnored var tabs: [String: CompanionMainTab] = [:]
     @ObservationIgnored let scroll = TranscriptScrollMemory()
@@ -37,6 +39,13 @@ final class CompanionSurfaceState {
     /// Views showing each model; it turns invisible only when the last one goes, since the new
     /// presentation can appear before the old one disappears.
     @ObservationIgnored private var shown: [ObjectIdentifier: Int] = [:]
+
+    /// Asks for a skill in its companion's Skills tab: where the companions browser is, or opens next.
+    func requestSkill(_ request: CompanionSkillRequest) {
+        browserPath = [request.companionID]
+        tabs[request.companionID] = .skills
+        skillRequest = request
+    }
 
     /// Flushes any pending composer draft on the currently active companion conversation.
     func flushActiveDraft() {
@@ -200,6 +209,7 @@ struct CompanionSheet: View {
                 })
             }
             .accessibleSheet(isPresented: $surface.companionsOpen, onDismiss: {
+                surface.skillRequest = nil
                 switch afterCompanions {
                 case .settings?: settingsBrain = false; settingsLive = false; settings = true
                 case .create?: creating = true

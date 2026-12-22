@@ -16,10 +16,13 @@ struct SubagentScreen: View {
     @State private var model: TranscriptModel?
     @State private var view: ChatSubagentView?
     @State private var follow = true
+    /// A skill opened from its chip.
+    @State private var skill: ViewerRequest?
     @Environment(\.openRoute) private var openRoute
     @Environment(\.routeHost) private var routeHost
     @Environment(\.openHostRoute) private var openHostRoute
     @Environment(\.openCompanionDirect) private var openCompanionDirect
+    @Environment(\.openCompanionSkill) private var openCompanionSkill
     @Environment(\.companionEntry) private var companionEntry
     @Environment(\.adaptive) private var adaptive
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
@@ -101,6 +104,10 @@ struct SubagentScreen: View {
             }
         }
         .toolbar(.hidden, for: .tabBar)
+        .accessibleSheet(item: $skill) { request in
+            FileViewer(browse: request.hostID.map { browse.pinned($0) } ?? browse, workspaceID: request.workspaceID ?? workspaceID,
+                       citation: request.citation, hostLabel: request.hostLabel, skill: request.skill)
+        }
         .onAppear {
             if model == nil || model?.closed == true {
                 let next = TranscriptModel(browse: browse, workspaceID: workspaceID, threadID: threadID)
@@ -140,12 +147,21 @@ struct SubagentScreen: View {
                                     .frame(maxWidth: transcriptRowCap(item, tier: adaptive.tier) ?? .infinity, alignment: .leading)
                                     .frame(maxWidth: .infinity)
                                     .id(item.id)
+                                let skills = skillUseChips(item, workspaceID: workspaceID, threadID: threadID)
+                                if !skills.isEmpty {
+                                    SkillUseChips(chips: skills)
+                                        .frame(maxWidth: transcriptRowCap(item, tier: adaptive.tier) ?? .infinity, alignment: .leading)
+                                        .frame(maxWidth: .infinity)
+                                }
                             }
                             Color.clear.frame(height: 1).id(subagentBottomID)
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 10)
                     }
+                    .environment(\.openSkillUse, { target in
+                        openSkillUse(target, hostID: browse.hostID, companion: openCompanionSkill) { skill = $0 }
+                    })
                     .environment(\.openSubagent, { nestedRef in
                         openRoute(.subagent(workspace: workspaceID, thread: threadID, refs: refs + [nestedRef]))
                     })

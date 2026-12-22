@@ -206,6 +206,7 @@ struct TranscriptBody: View {
     @Environment(\.openRoute) private var openRoute
     @Environment(\.openHostRoute) private var openHostRoute
     @Environment(\.openCompanionDirect) private var openCompanionDirect
+    @Environment(\.openCompanionSkill) private var openCompanionSkill
     @Environment(\.companionEntry) private var companionEntry
 
     var body: some View {
@@ -259,6 +260,9 @@ struct TranscriptBody: View {
             }
         }
         .environment(\.openViewer, { file = $0 })
+        .environment(\.openSkillUse, { target in
+            openSkillUse(target, hostID: browse.hostID, companion: openCompanionSkill) { file = $0 }
+        })
         .environment(\.openURL, OpenURLAction { url in
             if url.scheme == mentionScheme {
                 if let ref = mention(from: url) {
@@ -311,7 +315,7 @@ struct TranscriptBody: View {
         }
         .accessibleSheet(item: $file) { request in
             let targetBrowse = request.hostID.map { browse.pinned($0) } ?? browse
-            FileViewer(browse: targetBrowse, workspaceID: request.workspaceID ?? model.workspaceID, citation: request.citation, hostLabel: request.hostLabel, autoplay: request.play)
+            FileViewer(browse: targetBrowse, workspaceID: request.workspaceID ?? model.workspaceID, citation: request.citation, hostLabel: request.hostLabel, autoplay: request.play, skill: request.skill)
         }
     }
 }
@@ -574,6 +578,14 @@ private struct TranscriptList: View {
                         .frame(maxWidth: transcriptTextWidth).frame(maxWidth: .infinity)
                         .id("question:" + card.id)
                 }
+            }
+            // The skills its tool calls opened, also while the row is folded into the live status or a group.
+            let skills = skillUseChips(item, workspaceID: model.workspaceID, threadID: model.threadID)
+            if !skills.isEmpty {
+                SkillUseChips(chips: skills)
+                    .frame(maxWidth: (compact ? nil : transcriptRowCap(item, tier: adaptive.tier)) ?? .infinity, alignment: .leading)
+                    .frame(maxWidth: .infinity)
+                    .id("skills:" + item.id)
             }
             // Chips stay where their tool call happened, even when its row is folded into the live status.
             if let extras {

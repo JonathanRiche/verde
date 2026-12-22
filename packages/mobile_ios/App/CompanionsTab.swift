@@ -248,6 +248,10 @@ struct CompanionsTabScreen: View {
             if model.active?.id != last { Task { await model.select(last) } }
         }
         .onChange(of: path) { _, value in surface?.browserPath = value }
+        // A skill chip: its companion's screen, which then takes the request.
+        .modifier(CompanionSkillRequestHandler(surface: surface, hostID: browse.hostID) { request in
+            if path.last != request.companionID { path = [request.companionID] }
+        })
     }
 }
 
@@ -468,6 +472,15 @@ struct CompanionMainScreen: View {
 
     private var row: CompanionRow? { model.companions.first { $0.id == companionID } }
 
+    /// A skill chip's skill, in the Skills tab. The tab asks before it replaces unsaved text.
+    private func openSkill(_ request: CompanionSkillRequest) {
+        surface?.skillRequest = nil
+        surface?.tabs[companionID] = .skills
+        tab = .skills
+        let skills = model.skillsState(for: companionID)
+        Task { await skills.request(request.name) }
+    }
+
     var body: some View {
         Group {
             if let row {
@@ -480,6 +493,7 @@ struct CompanionMainScreen: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { if let saved = surface?.tabs[companionID] { tab = saved } }
         .onChange(of: tab) { _, value in surface?.tabs[companionID] = value }
+        .modifier(CompanionSkillRequestHandler(surface: surface, hostID: browse.hostID, companionID: companionID, handle: openSkill))
         .toolbar {
             if let row {
                 ToolbarItem(placement: .principal) {

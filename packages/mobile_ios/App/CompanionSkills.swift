@@ -165,6 +165,8 @@ final class CompanionSkillsState {
     private(set) var busy: Busy?
     private(set) var editError: String?
     private(set) var conflict = false
+    /// A skill asked for by a chip while other text was unsaved; opens once that is settled.
+    private(set) var requested: String?
     private(set) var removing: String?
     private(set) var removeError: String?
     /// Shown above the list until dismissed.
@@ -201,6 +203,32 @@ final class CompanionSkillsState {
         guard !editing else { return }
         show(name)
         await open()
+    }
+
+    /// A chip's skill. Unsaved text of another skill is never dropped for it: the editor comes back
+    /// and asks. The skill already being edited just keeps its text.
+    func request(_ name: String) async {
+        if editing {
+            if draft.name == name { requested = nil; return }
+            if busy != nil || unsaved { requested = name; return }
+            editing = false
+        }
+        requested = nil
+        await select(name)
+    }
+
+    /// The editor must ask whether its text may go for the requested skill.
+    var requestAsks: Bool { requested != nil && editing && busy == nil }
+    /// The editor has closed (saved or discarded), so the requested skill can open.
+    var requestReady: Bool { requested != nil && !editing }
+
+    /// Keep Editing: the requested skill isn't opened.
+    func keepEditing() { requested = nil }
+
+    func openRequested() async {
+        guard requestReady, let name = requested else { return }
+        requested = nil
+        await select(name)
     }
 
     func close() {
@@ -398,6 +426,7 @@ struct CompanionSkillsPanel: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: ready) { if ready { await state.load() } }
         .onChange(of: needsOpen, initial: true) { _, needed in if needed { Task { await state.open() } } }
+        .onChange(of: state.requestReady, initial: true) { _, open in if open { Task { await state.openRequested() } } }
         .onChange(of: state.notice) { _, text in announceSkillMessage(text) }
         .onChange(of: state.removeError) { _, text in announceSkillMessage(text) }
         .onChange(of: state.selected) { _, _ in confirmRemove = false }
@@ -492,6 +521,7 @@ struct CompanionSkillsPanel: View {
         let failure: String? = state.openError ?? opened?.error.map { companionSkillErrorText($0.code) }
             ?? (ready || opened != nil ? nil : companionSkillErrorText("offline"))
         let error: String? = loading ? nil : failure
+        let listed = view.skills.contains { $0.name == name }
         // Before the first answer there is no fingerprint, and so no text to show.
         let content: String? = opened.flatMap { $0.fingerprint.isEmpty ? nil : $0.content }
         VStack(spacing: 0) {
@@ -499,11 +529,11 @@ struct CompanionSkillsPanel: View {
                 HStack(spacing: 8) {
                     backButton
                     Spacer(minLength: 0)
-                    actions(name, opened: opened, loading: loading, failed: error != nil)
+                    actions(name, opened: opened, loading: loading, failed: error != nil, listed: listed)
                 }
                 VStack(alignment: .leading, spacing: 0) {
                     backButton
-                    HStack(spacing: 8) { actions(name, opened: opened, loading: loading, failed: error != nil) }
+                    HStack(spacing: 8) { actions(name, opened: opened, loading: loading, failed: error != nil, listed: listed) }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -558,7 +588,7 @@ struct CompanionSkillsPanel: View {
     }
 
     /// Edit and Remove; neither is there for a read-only device.
-    @ViewBuilder private func actions(_ name: String, opened: CompanionOpenedSkill?, loading: Bool, failed: Bool) -> some View {
+    @ViewBuilder private func actions(_ name: String, opened: CompanionOpenedSkill?, loading: Bool, failed: Bool, listed: Bool) -> some View {
         if loading || state.removing == name {
             ProgressView().frame(minWidth: 44, minHeight: 44)
                 .accessibilityLabel(state.removing == name ? "Removing" : "Loading")
@@ -572,12 +602,15 @@ struct CompanionSkillsPanel: View {
                     .accessibilityLabel("Edit \(name)")
                     .accessibilityIdentifier("companion-skill-edit")
             }
-            Button { confirmRemove = true } label: { actionLabel("Remove", color: VerdeTheme.danger) }
-                .buttonStyle(.plain)
-                .disabled(state.removing != nil)
-                .accessibilityLabel("Remove \(name)")
-                .accessibilityHint("Asks before deleting it.")
-                .accessibilityIdentifier("companion-skill-remove")
+            // One that didn't open and isn't on the list (a chip's skill, since removed) has nothing to remove.
+            if listed || !failed {
+                Button { confirmRemove = true } label: { actionLabel("Remove", color: VerdeTheme.danger) }
+                    .buttonStyle(.plain)
+                    .disabled(state.removing != nil)
+                    .accessibilityLabel("Remove \(name)")
+                    .accessibilityHint("Asks before deleting it.")
+                    .accessibilityIdentifier("companion-skill-remove")
+            }
         }
     }
 
@@ -651,12 +684,13 @@ struct CompanionSkillEditor: View {
             }
             .alert("Discard your changes?", isPresented: $confirmDiscard) {
                 Button("Discard", role: .destructive) { state.discard() }
-                Button("Keep Editing", role: .cancel) {}
+                Button("Keep Editing", role: .cancel) { state.keepEditing() }
             }
         }
         .tint(VerdeTheme.accent)
         // Swiping the sheet down must not drop unsaved text.
         .interactiveDismissDisabled(state.busy != nil || state.unsaved)
+        .onChange(of: state.requestAsks, initial: true) { _, asks in if asks { confirmDiscard = true } }
         .onChange(of: state.editError) { _, text in announceSkillMessage(text) }
         .onChange(of: draft.tooLarge) { _, over in if over { announceSkillMessage(companionSkillErrorText("skill_too_large")) } }
     }

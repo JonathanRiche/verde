@@ -205,6 +205,8 @@ actor CoreHost {
     /// Latest `terminal:<id>` query results, used to find a newly created session.
     private var terminalViews: [String: Data] = [:]
     private var threadCache = ThreadViewCache()
+    /// The `skill_open` read now holding the core's one opened skill (`readSkillUse`).
+    var skillRead: String?
 
     init(core: HostCore, store: CoreViewStore,
          transport: CoreTransport = SessionTransport(), storage: SecureStorage = KeychainStorage(),

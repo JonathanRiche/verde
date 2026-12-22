@@ -13,6 +13,8 @@ struct FileFetchFailure: Error { let code: String? }
 struct FileProblem: LocalizedError, Equatable {
     let title: String
     let detail: String
+    /// Offers Retry whatever the title (skills word their own problems).
+    var retry = false
     var errorDescription: String? { detail }
     static func sizeLabel(_ bytes: UInt32) -> String { bytes >= 1024 * 1024 ? "\(bytes / (1024 * 1024)) MB" : "\(bytes / 1024) KB" }
     static func of(_ code: String?, limit: UInt32) -> FileProblem {
@@ -42,7 +44,7 @@ struct FileProblem: LocalizedError, Equatable {
         code == "too_large" ? FileProblem(title: "Too large to download", detail: "This file is over the \(sizeLabel(limit)) download limit for the phone. Open it on the host.") : of(code, limit: limit)
     }
     static let hostTooLarge = FileProblem(title: "Too large to open", detail: "This file is too large to open on your phone (over 32 MB). Open it on your computer.")
-    var retryable: Bool { ["Can't reach the host", "Connecting to the host", "Host took too long", "Loading interrupted", "Too many files loading", "Host couldn't serve the file", "Couldn't open the file"].contains(title) }
+    var retryable: Bool { retry || ["Can't reach the host", "Connecting to the host", "Host took too long", "Loading interrupted", "Too many files loading", "Host couldn't serve the file", "Couldn't open the file"].contains(title) }
     static let binary = FileProblem(title: "No preview for this file type", detail: "This file isn't text or a supported image or document. Download it to open it in another app.")
     static let unresolved = FileProblem(title: "Can't open this link", detail: "The path couldn't be resolved to a file in the workspace.")
     static let unreadable = FileProblem(title: "Can't display this file", detail: "The file couldn't be decoded.")
@@ -512,6 +514,8 @@ struct ViewerRequest: Identifiable {
     var hostLabel: String? = nil
     /// A video opened from its preview tile: that tap was the play tap.
     var play = false
+    /// Shows this recorded skill's text instead of the file at `citation`.
+    var skill: SkillUseTarget? = nil
 }
 struct FileViewer: View {
     let browse: BrowseModel
@@ -527,6 +531,9 @@ struct FileViewer: View {
     /// Shown as a compact subtitle when the file was routed to another paired device.
     var hostLabel: String? = nil
     var autoplay = false
+    /// A skill a chat opened: read-only text from the host's record of that use, never by path, so
+    /// there is nothing to edit, download or share.
+    var skill: SkillUseTarget? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.lineSelection) private var lineSelection
     @Environment(\.adaptive) private var adaptive
@@ -544,14 +551,20 @@ struct FileViewer: View {
     @State private var activeEditTarget: FileEditTarget?
     @State private var linkedFile: ViewerRequest?
     @State private var ambiguousLink: AmbiguousFileChoice?
+    private var title: String { skill?.name ?? (citation.path as NSString).lastPathComponent }
+    private var suppliedReader: ((CoreHost) async throws -> WorkspaceReadOutcome?)? {
+        guard let skill else { return reader }
+        return { host in try await host.readSkillUse(skill) }
+    }
     private var path: String? {
+        if skill != nil { return nil }
         // An attached video is named by id: never resolved against a workspace.
         if isAttachedVideoPath(citation.path) { return citation.path }
         return resolveFilePath(citation.path, root: browse.state.workspaces?.items.first { $0.workspace_id == workspaceID }?.path)
     }
     private var resolvedEditTarget: FileEditTarget? {
         if let editTarget { return editTarget }
-        if isAttachedVideoPath(citation.path) { return nil }
+        if skill != nil || isAttachedVideoPath(citation.path) { return nil }
         return resolveWorkspaceFileTarget(
             absPath: path,
             preferredWorkspaceID: workspaceID,
@@ -570,9 +583,10 @@ struct FileViewer: View {
         .task(id: loadTaskID) {
             source = citation.line != nil
             if !htmlChoiceLoaded { htmlPreview = ViewerPreferences.htmlPreview; htmlChoiceLoaded = true }
+            let reader = suppliedReader
             guard path != nil || reader != nil, let session = browse.session else { model.problem = .unresolved; return }
             await session.start()
-            guard let host = session.host else { self.host = nil; model.problem = .unavailable; return }
+            guard let host = session.host else { self.host = nil; model.problem = skill == nil ? FileProblem.unavailable : FileProblem.skill("offline"); return }
             self.host = host
             var activeTarget = resolvedEditTarget
             if activeTarget == nil, reader == nil, let resolvedPath = path {
@@ -602,7 +616,8 @@ struct FileViewer: View {
             Button("OK", role: .cancel) {}
         } message: { problem in Text(problem.detail) }
         .environment(\.openURL, OpenURLAction { url in
-            if url.scheme == citationScheme, let cited = parseCitationURL(url) {
+            if url.scheme == citationScheme, let link = parseCitationURL(url) {
+                let cited = skill.map { skillCitation(link, skillPath: $0.path) } ?? link
                 switch resolveFileCitation(cited, originHostID: browse.hostID, originWorkspaceID: workspaceID, slices: deviceSlices(browse)) {
                 case .direct(let hostID, let ws, let label):
                     linkedFile = ViewerRequest(citation: cited, hostID: hostID, workspaceID: ws, hostLabel: label)
@@ -695,7 +710,7 @@ struct FileViewer: View {
             if editing { if let error = editor?.error { saveErrorBanner(error) } }
             else if let partial = model.partial, !model.loading, model.problem == nil { partialBanner(partial) }
         }
-        .navigationTitle((citation.path as NSString).lastPathComponent).navigationBarTitleDisplayMode(.inline)
+        .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
         // While editing, Cancel replaces back (and swipe-back), so unsaved changes can't be left
         // without the "Discard your changes?" prompt.
         .navigationBarBackButtonHidden(editing)
@@ -748,7 +763,7 @@ struct FileViewer: View {
         if let hostLabel, !hostLabel.isEmpty {
             ToolbarItem(placement: .principal) {
                 VStack(spacing: 0) {
-                    Text((citation.path as NSString).lastPathComponent).font(VerdeTheme.ui(15, bold: true)).lineLimit(1)
+                    Text(title).font(VerdeTheme.ui(15, bold: true)).lineLimit(1)
                     Text(hostLabel).font(VerdeTheme.ui(12)).foregroundStyle(.secondary).lineLimit(1)
                 }
             }

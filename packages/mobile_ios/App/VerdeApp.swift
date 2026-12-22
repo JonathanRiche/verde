@@ -196,6 +196,7 @@ struct RootView: View {
             .environment(\.openCompanionDirect, { hostID, companionID in
                 openCompanionDirect(hostID: hostID, companionID: companionID, fromList: true)
             })
+            .environment(\.openCompanionSkill, openCompanionSkill)
             .environment(\.companionLauncher, companionLauncher)
             .environment(\.companionEntry, companionEntry)
             .environment(\.companionDestination, { hostID, companionID in AnyView(companionScreen(hostID: hostID, companionID: companionID)) })
@@ -455,6 +456,18 @@ struct RootView: View {
         } else {
             navigation.openCompanion(host: hostID, companionID: companionID)
         }
+    }
+
+    /// A chip's skill in its companion's Skills tab, which lives in the companions browser over the
+    /// companion's own screen.
+    private func openCompanionSkill(_ request: CompanionSkillRequest) {
+        guard let row = hosts.row(request.hostID), !isCompanionHostRevoked(row.view) else { return }
+        companionSurface.requestSkill(request)
+        // Tapped in the browser: it goes there itself.
+        if companionOnTop && companionSurface.companionsOpen && hosts.active == request.hostID { return }
+        companionSurface.panel = nil
+        openCompanionDirect(hostID: request.hostID, companionID: request.companionID, fromList: true)
+        companionSurface.companionsOpen = true
     }
 
     /// Switches to another companion in place from the companion chat header dropdown.
