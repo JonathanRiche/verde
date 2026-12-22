@@ -1060,17 +1060,23 @@ function MemoryTab(props: { companion: Companion }) {
   const current = () => pages().find((row) => row.label === page()) ?? pages()[0]
   const [editing, setEditing] = createSignal(false)
   const [draft, setDraft] = createSignal('')
-  const action = useAction()
-  const tooBig = () => new TextEncoder().encode(draft()).length > MEMORY_MAX_BYTES
-  createEffect(on(page, () => setEditing(false)))
-  const save = async () => {
-    const row = current()
-    if (!row?.file || tooBig()) return
   // The version the draft started from. A background read may bring a newer
   // file while the user types, so this never follows the page.
   const [base, setBase] = createSignal('')
   const [conflict, setConflict] = createSignal(false)
   let editor: HTMLTextAreaElement | undefined
+  const action = useAction()
+  const tooBig = () => new TextEncoder().encode(draft()).length > MEMORY_MAX_BYTES
+  createEffect(on(page, () => setEditing(false)))
+  const startEdit = (row: MemoryPage) => {
+    setDraft(row.body)
+    setBase(row.fingerprint)
+    setConflict(false)
+    setEditing(true)
+  }
+  const save = async () => {
+    const row = current()
+    if (!row?.file || tooBig()) return
     let refused = false
     const ok = await action.run(async () => {
       try {
@@ -1084,12 +1090,6 @@ function MemoryTab(props: { companion: Companion }) {
     setConflict(refused)
     if (ok && !refused) {
       setEditing(false)
-  const startEdit = (row: MemoryPage) => {
-    setDraft(row.body)
-    setBase(row.fingerprint)
-    setConflict(false)
-    setEditing(true)
-  }
       void refetch()
     } else editor?.focus()
   }
@@ -1153,24 +1153,24 @@ function MemoryTab(props: { companion: Companion }) {
               }
             >
               <textarea
+                ref={(node) => { editor = node }}
+                readOnly={action.busy()}
                 class="mt-2 min-h-[12rem] w-full resize-y rounded-[8px] border border-[var(--border-muted)] bg-[var(--chat-black)] p-2.5 text-[12.5px] outline-none focus:border-[var(--accent)]"
                 aria-label={`Edit ${row().label}`}
                 value={draft()}
                 onInput={(event) => setDraft(event.currentTarget.value)}
               />
               <Show when={tooBig()}><p class="text-[11.5px] text-[var(--warning)]" role="alert">Too long: memory files are capped at 64 KB.</p></Show>
-                ref={(node) => { editor = node }}
-                readOnly={action.busy()}
+              <Show when={conflict()}>
+                <p class="mt-1 cursor-text select-text text-[11.5px] text-[var(--warning)]" role="alert">This file changed since you opened it, so it was not saved. Your draft is still here.</p>
+                <button type="button" class={`${BUTTON} mt-1 text-[var(--warning)]`} disabled={action.busy()} onClick={() => void reload()}>Reload, drop my draft</button>
+              </Show>
               <div class="mt-2 flex gap-1.5">
                 <button type="button" class={PRIMARY} disabled={action.busy() || tooBig()} onClick={() => void save()}>Save</button>
                 <button type="button" class={BUTTON} onClick={() => setEditing(false)}>Cancel</button>
               </div>
             </Show>
           )}
-              <Show when={conflict()}>
-                <p class="mt-1 cursor-text select-text text-[11.5px] text-[var(--warning)]" role="alert">This file changed since you opened it, so it was not saved. Your draft is still here.</p>
-                <button type="button" class={`${BUTTON} mt-1 text-[var(--warning)]`} disabled={action.busy()} onClick={() => void reload()}>Reload, drop my draft</button>
-              </Show>
         </Show>
       </Match>
     </Switch>

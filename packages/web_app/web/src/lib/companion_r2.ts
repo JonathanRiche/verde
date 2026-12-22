@@ -406,9 +406,9 @@ export interface CompanionMemory {
   memory: string
   topics: Array<{ name: string; body: string; fingerprint: string }>
   journal: Array<{ date: string; body: string }>
-}
   /// Version of each file above; empty on a daemon that doesn't report them.
   fingerprints: { soul: string; user: string; memory: string }
+}
 
 export function parseMemory(result: unknown): CompanionMemory {
   const root = record(result)
