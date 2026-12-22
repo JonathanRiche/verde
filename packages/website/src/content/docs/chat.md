@@ -54,7 +54,13 @@ The **Run** pill groups the settings that affect the next agent run:
 - **Access** is always available. **Supervised** asks before risky commands;
   **Full access** lets the agent run commands without asking first.
 
-Access is saved per thread. Reasoning and speed options can change when you
+For Claude, **Default** is always the current Opus (Opus 5.6 with Claude Code
+2.1.354 or later). It does not follow your Claude plan's default or the model in
+`~/.claude/settings.json`; pick Sonnet or a pinned version such as Opus 5.5
+yourself if you want one.
+
+Access is saved per thread. A change made while a turn is running, on any
+device, is kept when the turn ends. Reasoning and speed options can change when you
 switch models because not every provider exposes equivalent controls.
 
 ## Send, steer, and stop
@@ -66,6 +72,16 @@ ACP agents queue the message as the next turn.
 The pending message stays pinned above the composer. Double-click that pin to pull it back
 into an empty composer for editing, then press `Tab` to queue it again.
 
+### Ask while it works
+
+To ask something without steering the task, press `Ctrl+Enter` (`Cmd+Enter` on
+macOS) while the agent works. A separate reply answers your question and the
+running turn carries on. In the phone apps, hold **Send** and choose to ask. It
+is text only. The desktop app offers it for chats on the same computer, not on a
+connected host. Turn it off with **Settings → Chat → Allow mid-task replies**.
+
+### Stop, drafts, and restarts
+
 **Stop** aborts the active run. Verde keeps the draft with its thread, so
 changing panes does not discard unfinished text. Drafts — including staged
 image attachments — persist with the thread across pane switches and app
@@ -73,7 +89,10 @@ restarts.
 
 Runs are owned by Verde's session daemon rather than the window: once a send
 is accepted, the turn keeps running and its transcript lands durably even if
-the desktop app is closed or restarted mid-turn.
+the desktop app is closed or restarted mid-turn. If the daemon itself stops,
+for example after a crash or a reboot, interrupted turns continue when it starts
+again, up to two tries each. Turn that off with **Settings → Chat → Auto-resume
+interrupted chats**.
 
 The same paths are scriptable with `verde live chat send`, `followup`, `stop`,
 and `draft`, and are exposed to agents over MCP (including daemon-direct
@@ -97,6 +116,19 @@ To reference a workspace file, type `@` followed by part of its name or path.
 Verde searches the imported workspace, shows up to eight matching files, and
 inserts the selected relative path into the prompt. Use the arrow keys and
 `Enter`, or click a result.
+
+## Image and video previews
+
+When a message links to an image or video file in the workspace, a thumbnail
+appears under it. Click it to open the file. MP4s play inside the web client and
+the phone apps; the desktop app shows a poster and opens the video in your
+system player. Posters and WebP previews on the desktop need `ffmpeg` (macOS can
+use Quick Look instead). Without it a video still gets a plain tile you can
+open.
+
+A video attached to a message, up to 25 MB, can be played from the message on
+every device. The computer that runs the chat keeps it for 90 days. That computer
+needs Verde v0.1.134 or later; videos sent before it updated are not kept.
 
 ## Start from a GitHub issue
 

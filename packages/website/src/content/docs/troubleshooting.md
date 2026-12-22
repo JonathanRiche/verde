@@ -216,6 +216,10 @@ that outlives the desktop window. Useful properties when debugging:
 
 - Closing or restarting the app does **not** kill running agent turns or
   terminal sessions; the GUI reattaches to them on the next launch.
+- If the daemon stops while the desktop app is open, the app starts it again
+  within seconds. With the app closed, it starts the next time something needs
+  it. On Linux with systemd it runs in its own scope, so it does not stop just
+  because the program that started it did.
 - When a newer Verde starts against an older daemon, it asks the old daemon
   to finish and hand over. An idle daemon (no running terminal sessions, chat
   turns or managed processes) is replaced right away. A busy one keeps

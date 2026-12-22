@@ -243,6 +243,10 @@ verde live chat approve --pane <pane-id> --decision approve|deny [--call <id>] [
 - `open --parent-thread-id <id>` links the new chat to an existing chat (for
   example a Companion delegating work), so it shows in that chat's crew and
   reports back to it, the same as MCP `open_chat` with `parent_thread_id`.
+- An agent can change the effort of a chat it started or orchestrates:
+  `verde live chat send --thread <id> --reasoning <effort> --parent-thread-id <own-thread-id>`.
+  It applies from that turn on. An effort the model does not support is refused
+  with the list of valid ones.
 - `present` shows an existing saved chat by its thread id, the same as MCP
   `present_chat`. A chat that was closed or archived is reopened first with
   its id, transcript, and settings intact. The result then has
@@ -360,6 +364,24 @@ verde daemon restart --force [--json]   # End running terminal sessions, turns a
 
 `restart` exits `1` when the daemon was not restarted (busy without `--force`,
 or still busy when the 30-second budget ran out).
+
+## Leased commands
+
+```bash
+verde lease run -- <command> [args...]
+```
+
+Runs a build, test, or install under a workspace lease, so agents do not step on
+each other. Shared resources such as installs wait in line; different build and
+test commands run in parallel. An identical command that is already running, or
+just succeeded on unchanged files, shows that run's output instead of running
+again. The command's exit code is passed through, and the lease is released when
+it ends. `verde lease run --help` lists the options.
+
+On Linux with systemd, each command runs in its own scope, so a build that runs
+out of memory does not take Verde or the agent that started it down with it. If
+the program is not found, the exit code is `127` and the message is part of the
+command's output.
 
 ## Bug reports
 

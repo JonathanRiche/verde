@@ -266,6 +266,22 @@ characters, models, standing orders) show up in the desktop app, the web
 client, and the mobile apps, and a message sent from your phone gets the same
 orchestrator. The feature stays experimental and is off by default.
 
+### Live voice
+
+On Linux with PipeWire you can talk to the companion from the desktop app.
+Start and end a call with the waveform button in the companion panel or
+`Ctrl+Alt+Space`; `Ctrl+Alt+M` mutes. The phone apps have Live voice too. On
+macOS and Windows, use a phone.
+
+Live voice uses your own API key for xAI, OpenAI, or Gemini. Set `XAI_API_KEY`,
+`OPENAI_API_KEY`, or `GEMINI_API_KEY` where Verde's background service starts, or
+add the key from a paired phone. The key stays on that computer; clients only
+get a short-lived token. Your audio goes straight to the provider you choose,
+and Verde stores the transcript, not the audio.
+
+With xAI, the voice picker lists every xAI voice, plus any custom voices on your
+account. If an xAI call drops, it reconnects and keeps the conversation.
+
 ### Scheduled tasks
 
 Ask the companion for something later or on a repeat ("remind me at 4pm",
