@@ -549,6 +549,17 @@ export function skillProblemLabel(problem: string | null): string | null {
 
 export const isSkillConflict = (error: unknown): boolean => error instanceof RpcError && error.code === 'skill_conflict'
 
+/// Classifies a settled async skill mutation reply against the currently active
+/// companion and skill: `'active'` updates the open view and refetches;
+/// `'same_companion'` only refetches the companion's list; `'stale'` is ignored.
+export function skillReplyTarget(
+  sent: { companionId: string; skillName: string },
+  current: { companionId: string; skillName: string | null },
+): 'active' | 'same_companion' | 'stale' {
+  if (sent.companionId !== current.companionId) return 'stale'
+  return sent.skillName === current.skillName ? 'active' : 'same_companion'
+}
+
 export const fetchSkills = (call: Call, id: string) =>
   read(call, 'companion.skill.list', { id }, parseSkills)
 

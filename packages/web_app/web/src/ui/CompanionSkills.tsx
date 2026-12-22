@@ -1,8 +1,8 @@
-import { For, Match, Show, Switch, createEffect, createMemo, createResource, createSignal, on, onCleanup } from 'solid-js'
+import { For, Match, Show, Switch, createEffect, createMemo, createResource, createSignal, on } from 'solid-js'
 
 import type { Companion } from '../lib/companion'
 import {
-  SKILL_MAX_BYTES, fetchSkills, readSkill, removeSkill, saveSkillDraft, skillProblemLabel, utf8ByteLength,
+  SKILL_MAX_BYTES, fetchSkills, readSkill, removeSkill, saveSkillDraft, skillProblemLabel, skillReplyTarget, utf8ByteLength,
   type CompanionSkill, type OpenedSkill,
 } from '../lib/companion_r2'
 import { call } from '../lib/companion_state'
@@ -41,11 +41,25 @@ export function SkillsTab(props: { companion: Companion }) {
   const [removeError, setRemoveError] = createSignal<string | null>(null)
   const [notice, setNotice] = createSignal<string | null>(null)
 
+  let rootEl: HTMLDivElement | undefined
+  let backButton: HTMLButtonElement | undefined
+  let editButton: HTMLButtonElement | undefined
+  let editorEl: HTMLTextAreaElement | undefined
+  let keepButton: HTMLButtonElement | undefined
+
   let loadTicket = 0
+  let saveTicket = 0
+  let removeTicket = 0
+
+  const focusSoon = (pick: () => HTMLElement | null | undefined) => {
+    queueMicrotask(() => pick()?.focus())
+  }
 
   // Reset only when switching to a different companion; never on background list refresh.
   createEffect(on(() => props.companion.id, () => {
     loadTicket += 1
+    saveTicket += 1
+    removeTicket += 1
     setSelectedName(null)
     setOpened(null)
     setLoadingSkill(false)
@@ -53,9 +67,12 @@ export function SkillsTab(props: { companion: Companion }) {
     setEditing(false)
     setDraft('')
     setBaseFingerprint('')
+    setSaving(false)
+    setReloading(false)
     setConflict(false)
     setSaveError(null)
     setConfirmRemove(false)
+    setRemoving(false)
     setRemoveError(null)
     setNotice(null)
   }, { defer: true }))
@@ -73,20 +90,27 @@ export function SkillsTab(props: { companion: Companion }) {
   const tooBig = createMemo(() => utf8ByteLength(draft()) > SKILL_MAX_BYTES)
 
   const openSkill = async (name: string) => {
+    const companionId = props.companion.id
     const ticket = ++loadTicket
+    saveTicket += 1
+    removeTicket += 1
     setSelectedName(name)
     setOpened(null)
     setLoadingSkill(true)
     setReadError(null)
     setEditing(false)
+    setSaving(false)
+    setReloading(false)
     setConflict(false)
     setSaveError(null)
     setConfirmRemove(false)
+    setRemoving(false)
     setRemoveError(null)
     setNotice(null)
+    focusSoon(() => backButton)
 
-    const result = await readSkill(call, props.companion.id, name)
-    if (ticket !== loadTicket) return
+    const result = await readSkill(call, companionId, name)
+    if (ticket !== loadTicket || props.companion.id !== companionId || selectedName() !== name) return
     setLoadingSkill(false)
     if (result.status === 'ok') {
       setOpened(result.value)
@@ -106,16 +130,34 @@ export function SkillsTab(props: { companion: Companion }) {
     setSaveError(null)
     setConfirmRemove(false)
     setEditing(true)
+    focusSoon(() => editorEl)
+  }
+
+  const openConfirmRemove = () => {
+    setRemoveError(null)
+    setConfirmRemove(true)
+    focusSoon(() => keepButton)
+  }
+
+  const cancelEdit = () => {
+    if (saving()) return
+    loadTicket += 1
+    setReloading(false)
+    setEditing(false)
+    setConflict(false)
+    setSaveError(null)
+    focusSoon(() => editButton ?? backButton)
   }
 
   const reloadSkill = async () => {
+    const companionId = props.companion.id
     const name = selectedName()
     if (!name || reloading() || saving()) return
     const ticket = ++loadTicket
     setReloading(true)
     setSaveError(null)
-    const result = await readSkill(call, props.companion.id, name)
-    if (ticket !== loadTicket) return
+    const result = await readSkill(call, companionId, name)
+    if (ticket !== loadTicket || props.companion.id !== companionId || selectedName() !== name) return
     setReloading(false)
     if (result.status === 'ok') {
       setOpened(result.value)
@@ -123,6 +165,7 @@ export function SkillsTab(props: { companion: Companion }) {
       setBaseFingerprint(result.value.fingerprint)
       setConflict(false)
       setSaveError(null)
+      focusSoon(() => editorEl)
     } else if (result.status === 'unsupported') {
       setSaveError('Skills need a newer Verde.')
     } else {
@@ -131,20 +174,35 @@ export function SkillsTab(props: { companion: Companion }) {
   }
 
   const save = async () => {
+    const companionId = props.companion.id
     const name = selectedName()
-    if (!name || saving() || tooBig()) return
+    if (!name || saving() || reloading() || tooBig()) return
+    const sentContent = draft()
+    const sentFingerprint = baseFingerprint()
+    const ticket = ++saveTicket
     setSaving(true)
     setConflict(false)
     setSaveError(null)
-    const outcome = await saveSkillDraft(call, props.companion.id, name, draft(), baseFingerprint())
-    setSaving(false)
+    const outcome = await saveSkillDraft(call, companionId, name, sentContent, sentFingerprint)
+    const isCurrent = ticket === saveTicket
+    if (isCurrent) setSaving(false)
+    const target = skillReplyTarget(
+      { companionId, skillName: name },
+      { companionId: props.companion.id, skillName: selectedName() },
+    )
+    if (target === 'stale') return
+    if (target === 'same_companion') {
+      if (outcome.status === 'saved') void refetch()
+      return
+    }
+    if (!isCurrent) return
     if (outcome.status === 'saved') {
       const current = opened()
       setOpened({
         name: outcome.result.name || name,
         path: current?.path ?? '',
         legacy: false,
-        content: draft(),
+        content: sentContent,
         fingerprint: outcome.result.fingerprint,
       })
       setBaseFingerprint(outcome.result.fingerprint)
@@ -152,6 +210,7 @@ export function SkillsTab(props: { companion: Companion }) {
       setConflict(false)
       setSaveError(null)
       void refetch()
+      focusSoon(() => editButton ?? backButton)
       return
     }
     if (outcome.status === 'conflict') {
@@ -163,12 +222,26 @@ export function SkillsTab(props: { companion: Companion }) {
   }
 
   const confirmDelete = async () => {
+    const companionId = props.companion.id
     const name = selectedName()
     if (!name || removing()) return
+    const ticket = ++removeTicket
     setRemoving(true)
     setRemoveError(null)
     try {
-      const result = await removeSkill(call, props.companion.id, name)
+      const result = await removeSkill(call, companionId, name)
+      const isCurrent = ticket === removeTicket
+      if (isCurrent) setRemoving(false)
+      const target = skillReplyTarget(
+        { companionId, skillName: name },
+        { companionId: props.companion.id, skillName: selectedName() },
+      )
+      if (target === 'stale') return
+      if (target === 'same_companion') {
+        void refetch()
+        return
+      }
+      if (!isCurrent) return
       setConfirmRemove(false)
       setEditing(false)
       setSelectedName(null)
@@ -180,18 +253,30 @@ export function SkillsTab(props: { companion: Companion }) {
         setNotice(null)
       }
       void refetch()
+      focusSoon(() => rootEl?.querySelector<HTMLElement>('button:not(:disabled)'))
     } catch (error) {
-      setRemoveError(error instanceof Error ? error.message : 'Could not remove skill')
-    } finally {
-      setRemoving(false)
+      const isCurrent = ticket === removeTicket
+      if (isCurrent) setRemoving(false)
+      const target = skillReplyTarget(
+        { companionId, skillName: name },
+        { companionId: props.companion.id, skillName: selectedName() },
+      )
+      if (target === 'active' && isCurrent) {
+        setRemoveError(error instanceof Error ? error.message : 'Could not remove skill')
+      }
     }
   }
 
   const backToList = () => {
+    const previous = selectedName()
     loadTicket += 1
+    saveTicket += 1
+    removeTicket += 1
     setConfirmRemove(false)
+    setRemoving(false)
     setRemoveError(null)
     setEditing(false)
+    setSaving(false)
     setConflict(false)
     setSaveError(null)
     setReloading(false)
@@ -199,18 +284,22 @@ export function SkillsTab(props: { companion: Companion }) {
     setOpened(null)
     setLoadingSkill(false)
     setReadError(null)
+    focusSoon(() =>
+      (previous ? rootEl?.querySelector<HTMLElement>(`[data-skill-row="${CSS.escape(previous)}"]`) : null)
+      ?? rootEl?.querySelector<HTMLElement>('button:not(:disabled)'),
+    )
   }
 
   const closeTopLayer = (): boolean => {
+    if (saving() || removing()) return false
     if (confirmRemove()) {
       setConfirmRemove(false)
       setRemoveError(null)
+      focusSoon(() => (editing() ? editorEl : editButton ?? backButton))
       return true
     }
     if (editing()) {
-      setEditing(false)
-      setConflict(false)
-      setSaveError(null)
+      cancelEdit()
       return true
     }
     if (selectedName()) {
@@ -220,19 +309,15 @@ export function SkillsTab(props: { companion: Companion }) {
     return false
   }
 
-  // Escape closes the topmost layer within the Skills tab.
-  createEffect(() => {
-    if (!selectedName()) return
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return
-      if (closeTopLayer()) {
-        event.preventDefault()
-        event.stopPropagation()
-      }
+  // Handle Escape only for events originating inside the Skills tab.
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key !== 'Escape') return
+    if (saving() || removing()) return
+    if (closeTopLayer()) {
+      event.preventDefault()
+      event.stopPropagation()
     }
-    window.addEventListener('keydown', onKeyDown, true)
-    onCleanup(() => window.removeEventListener('keydown', onKeyDown, true))
-  })
+  }
 
   const otherFilesWarning = () => {
     const count = selectedRow()?.other_files ?? 0
@@ -243,182 +328,195 @@ export function SkillsTab(props: { companion: Companion }) {
   }
 
   return (
-    <Switch fallback={<p class="text-[12.5px] text-[var(--text-muted)]" role="status">Loading skills…</p>}>
-      <Match when={skills()?.status === 'unsupported'}>
-        <p class="text-[12.5px] text-[var(--text-muted)]">Skills need a newer Verde.</p>
-      </Match>
-      <Match when={skills()?.status === 'error'}>
-        <p class="cursor-text select-text text-[12.5px] text-[var(--warning)]" role="alert">Could not load skills.</p>
-      </Match>
-      <Match when={skills()?.status === 'ok'}>
-        <Show when={notice()}>
-          {(message) => (
-            <div role="status" class="mb-2 flex items-center gap-2 rounded-[8px] border border-[var(--border-muted)] bg-[var(--chat-black)] px-2.5 py-2 text-[12px] text-[var(--text-muted)]">
-              <span class="min-w-0 flex-1 cursor-text select-text">{message()}</span>
-              <button
-                type="button"
-                aria-label="Dismiss notice"
-                class={`shrink-0 cursor-pointer rounded px-1 text-[11.5px] text-[var(--text-subtle)] hover:text-[var(--text)] ${FOCUS}`}
-                onClick={() => setNotice(null)}
-              >
-                Dismiss
-              </button>
-            </div>
-          )}
-        </Show>
-
-        <Show
-          when={selectedName()}
-          fallback={
-            <Show
-              when={list().length > 0}
-              fallback={
-                <p class="cursor-text select-text text-[12.5px] text-[var(--text-muted)]">
-                  {props.companion.name} has no skills yet. Ask {props.companion.name} to turn something it does well into a skill.
-                </p>
-              }
-            >
-              <ul class="flex flex-col gap-1.5" aria-label="Skills">
-                <For each={list()}>
-                  {(skill) => {
-                    const problemNote = () => skillProblemLabel(skill.problem)
-                    return (
-                      <li>
-                        <button
-                          type="button"
-                          class={`flex w-full cursor-pointer flex-col gap-0.5 rounded-[10px] border border-[var(--border-muted)] bg-[var(--chat-black)] p-2.5 text-left text-[12.5px] hover:bg-[var(--accent-hover)] ${FOCUS}`}
-                          aria-label={`Open skill ${skill.name}`}
-                          onClick={() => void openSkill(skill.name)}
-                        >
-                          <span class="font-medium text-[var(--text)]">{skill.name}</span>
-                          <Show when={skill.description}>
-                            <span class="line-clamp-2 text-[12px] text-[var(--text-muted)]">{skill.description}</span>
-                          </Show>
-                          <Show when={problemNote()}>
-                            {(note) => <span class="text-[11.5px] text-[var(--warning)]">{note()}</span>}
-                          </Show>
-                        </button>
-                      </li>
-                    )
-                  }}
-                </For>
-              </ul>
-            </Show>
-          }
-        >
-          {(name) => (
-            <div class="flex flex-col gap-2">
-              <div class="flex items-center gap-2">
+    <div ref={(node) => { rootEl = node }} onKeyDown={onKeyDown}>
+      <Switch fallback={<p class="text-[12.5px] text-[var(--text-muted)]" role="status">Loading skills…</p>}>
+        <Match when={skills()?.status === 'unsupported'}>
+          <p class="text-[12.5px] text-[var(--text-muted)]">Skills need a newer Verde.</p>
+        </Match>
+        <Match when={skills()?.status === 'error'}>
+          <p class="cursor-text select-text text-[12.5px] text-[var(--warning)]" role="alert">Could not load skills.</p>
+        </Match>
+        <Match when={skills()?.status === 'ok'}>
+          <Show when={notice()}>
+            {(message) => (
+              <div role="status" class="mb-2 flex items-center gap-2 rounded-[8px] border border-[var(--border-muted)] bg-[var(--chat-black)] px-2.5 py-2 text-[12px] text-[var(--text-muted)]">
+                <span class="min-w-0 flex-1 cursor-text select-text">{message()}</span>
                 <button
                   type="button"
-                  class={BUTTON}
-                  aria-label="Back to skills list"
-                  onClick={backToList}
+                  aria-label="Dismiss notice"
+                  class={`shrink-0 cursor-pointer rounded px-1 text-[11.5px] text-[var(--text-subtle)] hover:text-[var(--text)] ${FOCUS}`}
+                  onClick={() => setNotice(null)}
                 >
-                  ← Skills
+                  Dismiss
                 </button>
-                <h2 class="min-w-0 flex-1 truncate text-[13px] font-semibold text-[var(--text)]">{name()}</h2>
               </div>
+            )}
+          </Show>
 
-              <Show when={loadingSkill()}>
-                <p class="text-[12.5px] text-[var(--text-muted)]" role="status">Loading skill…</p>
+          <Show
+            when={selectedName()}
+            fallback={
+              <Show
+                when={list().length > 0}
+                fallback={
+                  <p class="cursor-text select-text text-[12.5px] text-[var(--text-muted)]">
+                    {props.companion.name} has no skills yet. Ask {props.companion.name} to turn something it does well into a skill.
+                  </p>
+                }
+              >
+                <ul class="flex flex-col gap-1.5" aria-label="Skills">
+                  <For each={list()}>
+                    {(skill) => {
+                      const problemNote = () => skillProblemLabel(skill.problem)
+                      return (
+                        <li>
+                          <button
+                            type="button"
+                            data-skill-row={skill.name}
+                            class={`flex w-full cursor-pointer flex-col gap-0.5 rounded-[10px] border border-[var(--border-muted)] bg-[var(--chat-black)] p-2.5 text-left text-[12.5px] hover:bg-[var(--accent-hover)] ${FOCUS}`}
+                            aria-label={`Open skill ${skill.name}`}
+                            onClick={() => void openSkill(skill.name)}
+                          >
+                            <span class="font-medium text-[var(--text)]">{skill.name}</span>
+                            <Show when={skill.description}>
+                              <span class="line-clamp-2 text-[12px] text-[var(--text-muted)]">{skill.description}</span>
+                            </Show>
+                            <Show when={problemNote()}>
+                              {(note) => <span class="text-[11.5px] text-[var(--warning)]">{note()}</span>}
+                            </Show>
+                          </button>
+                        </li>
+                      )
+                    }}
+                  </For>
+                </ul>
               </Show>
-
-              <Show when={!loadingSkill() && readError()}>
-                {(message) => (
-                  <div class="flex flex-col gap-2">
-                    <p class="cursor-text select-text text-[12.5px] text-[var(--warning)]" role="alert">{message()}</p>
-                    <div class="flex gap-1.5">
-                      <button type="button" class={DANGER} onClick={() => setConfirmRemove(true)}>Remove</button>
-                    </div>
-                  </div>
-                )}
-              </Show>
-
-              <Show when={!loadingSkill() && opened()}>
-                {(current) => (
-                  <Show
-                    when={editing()}
-                    fallback={
-                      <>
-                        <pre class="max-h-[50vh] min-h-[6rem] cursor-text overflow-auto whitespace-pre-wrap rounded-[8px] bg-[var(--chat-black)] p-2.5 font-[inherit] text-[12.5px] select-text">
-                          {current().content || 'Empty.'}
-                        </pre>
-                        <div class="flex gap-1.5">
-                          <button type="button" class={BUTTON} onClick={startEdit}>Edit</button>
-                          <button type="button" class={DANGER} onClick={() => { setRemoveError(null); setConfirmRemove(true) }}>Remove</button>
-                        </div>
-                      </>
-                    }
+            }
+          >
+            {(name) => (
+              <div class="flex flex-col gap-2">
+                <div class="flex items-center gap-2">
+                  <button
+                    ref={(node) => { backButton = node }}
+                    type="button"
+                    class={BUTTON}
+                    aria-label="Back to skills list"
+                    onClick={backToList}
                   >
-                    <textarea
-                      class={`min-h-[12rem] w-full cursor-text resize-y rounded-[8px] border border-[var(--border-muted)] bg-[var(--chat-black)] p-2.5 text-[12.5px] outline-none focus:border-[var(--accent)] ${FOCUS}`}
-                      aria-label={`Edit ${current().name}`}
-                      value={draft()}
-                      onInput={(event) => {
-                        setDraft(event.currentTarget.value)
-                        if (saveError() && !conflict()) setSaveError(null)
-                      }}
-                    />
-                    <Show when={tooBig()}>
-                      <p class="cursor-text select-text text-[11.5px] text-[var(--warning)]" role="alert">Too long: skills are capped at 64 KB.</p>
+                    ← Skills
+                  </button>
+                  <h2 class="min-w-0 flex-1 truncate text-[13px] font-semibold text-[var(--text)]">{name()}</h2>
+                </div>
+
+                <Show when={loadingSkill()}>
+                  <p class="text-[12.5px] text-[var(--text-muted)]" role="status">Loading skill…</p>
+                </Show>
+
+                <Show when={!loadingSkill() && readError()}>
+                  {(message) => (
+                    <div class="flex flex-col gap-2">
+                      <p class="cursor-text select-text text-[12.5px] text-[var(--warning)]" role="alert">{message()}</p>
+                      <div class="flex gap-1.5">
+                        <button type="button" class={DANGER} onClick={openConfirmRemove}>Remove</button>
+                      </div>
+                    </div>
+                  )}
+                </Show>
+
+                <Show when={!loadingSkill() && opened()}>
+                  {(current) => (
+                    <Show
+                      when={editing()}
+                      fallback={
+                        <>
+                          <pre class="max-h-[50vh] min-h-[6rem] cursor-text overflow-auto whitespace-pre-wrap rounded-[8px] bg-[var(--chat-black)] p-2.5 font-[inherit] text-[12.5px] select-text">
+                            {current().content || 'Empty.'}
+                          </pre>
+                          <div class="flex gap-1.5">
+                            <button ref={(node) => { editButton = node }} type="button" class={BUTTON} onClick={startEdit}>Edit</button>
+                            <button type="button" class={DANGER} onClick={openConfirmRemove}>Remove</button>
+                          </div>
+                        </>
+                      }
+                    >
+                      <textarea
+                        ref={(node) => { editorEl = node }}
+                        readOnly={saving() || reloading()}
+                        aria-busy={saving() || reloading()}
+                        class={`min-h-[12rem] w-full cursor-text resize-y rounded-[8px] border border-[var(--border-muted)] bg-[var(--chat-black)] p-2.5 text-[12.5px] outline-none focus:border-[var(--accent)] read-only:opacity-60 ${FOCUS}`}
+                        aria-label={`Edit ${current().name}`}
+                        value={draft()}
+                        onInput={(event) => {
+                          if (saving() || reloading()) return
+                          setDraft(event.currentTarget.value)
+                          if (saveError() && !conflict()) setSaveError(null)
+                        }}
+                      />
+                      <Show when={tooBig()}>
+                        <p class="cursor-text select-text text-[11.5px] text-[var(--warning)]" role="alert">Too long: skills are capped at 64 KB.</p>
+                      </Show>
+                      <Show when={saveError()}>
+                        {(message) => (
+                          <div role="alert" class="flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--warning)]">
+                            <span class="cursor-text select-text">{message()}</span>
+                            <Show when={conflict()}>
+                              <button type="button" class={BUTTON} disabled={reloading() || saving()} onClick={() => void reloadSkill()}>
+                                {reloading() ? 'Reloading…' : 'Reload'}
+                              </button>
+                            </Show>
+                          </div>
+                        )}
+                      </Show>
+                      <div class="flex gap-1.5">
+                        <button type="button" class={PRIMARY} disabled={saving() || reloading() || tooBig()} onClick={() => void save()}>Save</button>
+                        <button
+                          type="button"
+                          class={BUTTON}
+                          disabled={saving()}
+                          onClick={cancelEdit}
+                        >
+                          Cancel
+                        </button>
+                      </div>
                     </Show>
-                    <Show when={saveError()}>
-                      {(message) => (
-                        <div role="alert" class="flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--warning)]">
-                          <span class="cursor-text select-text">{message()}</span>
-                          <Show when={conflict()}>
-                            <button type="button" class={BUTTON} disabled={reloading() || saving()} onClick={() => void reloadSkill()}>
-                              {reloading() ? 'Reloading…' : 'Reload'}
-                            </button>
-                          </Show>
-                        </div>
-                      )}
+                  )}
+                </Show>
+
+                <Show when={confirmRemove()}>
+                  <section
+                    role="alertdialog"
+                    aria-label={`Remove ${name()}`}
+                    class="rounded-[10px] border border-[color-mix(in_srgb,var(--danger)_55%,var(--border-muted))] bg-[var(--chat-black)] p-2.5 text-[12.5px]"
+                  >
+                    <p class="cursor-text select-text">
+                      Remove <b>{name()}</b>?{otherFilesWarning()}
+                    </p>
+                    <Show when={removeError()}>
+                      {(message) => <p class="mt-1 cursor-text select-text text-[11.5px] text-[var(--warning)]" role="alert">{message()}</p>}
                     </Show>
-                    <div class="flex gap-1.5">
-                      <button type="button" class={PRIMARY} disabled={saving() || tooBig()} onClick={() => void save()}>Save</button>
+                    <div class="mt-2 flex gap-1.5">
+                      <button type="button" class={DANGER} disabled={removing()} onClick={() => void confirmDelete()}>Remove</button>
                       <button
+                        ref={(node) => { keepButton = node }}
                         type="button"
                         class={BUTTON}
-                        disabled={saving()}
-                        onClick={() => { setEditing(false); setConflict(false); setSaveError(null) }}
+                        disabled={removing()}
+                        onClick={() => {
+                          setConfirmRemove(false)
+                          setRemoveError(null)
+                          focusSoon(() => (editing() ? editorEl : editButton ?? backButton))
+                        }}
                       >
-                        Cancel
+                        Keep
                       </button>
                     </div>
-                  </Show>
-                )}
-              </Show>
-
-              <Show when={confirmRemove()}>
-                <section
-                  role="alertdialog"
-                  aria-label={`Remove ${name()}`}
-                  class="rounded-[10px] border border-[color-mix(in_srgb,var(--danger)_55%,var(--border-muted))] bg-[var(--chat-black)] p-2.5 text-[12.5px]"
-                >
-                  <p class="cursor-text select-text">
-                    Remove <b>{name()}</b>?{otherFilesWarning()}
-                  </p>
-                  <Show when={removeError()}>
-                    {(message) => <p class="mt-1 cursor-text select-text text-[11.5px] text-[var(--warning)]" role="alert">{message()}</p>}
-                  </Show>
-                  <div class="mt-2 flex gap-1.5">
-                    <button type="button" class={DANGER} disabled={removing()} onClick={() => void confirmDelete()}>Remove</button>
-                    <button
-                      type="button"
-                      class={BUTTON}
-                      disabled={removing()}
-                      onClick={() => { setConfirmRemove(false); setRemoveError(null) }}
-                    >
-                      Keep
-                    </button>
-                  </div>
-                </section>
-              </Show>
-            </div>
-          )}
-        </Show>
-      </Match>
-    </Switch>
+                  </section>
+                </Show>
+              </div>
+            )}
+          </Show>
+        </Match>
+      </Switch>
+    </div>
   )
 }

@@ -4,7 +4,7 @@ import {
   SKILL_MAX_BYTES, acceptMention, attentionOf, companionRoutines, companionsHere, crewByWorkspace, crewFromLinks, fetchActivity,
   fetchCrewIndex, fetchSkills, mentionAtCaret, mentionCandidates, nextUp, parseAsk, parseCrewEntries, parseMemory, parseNeedsCards,
   parseOpenedSkill, parseSkillRemoveResult, parseSkillWriteResult, parseSkills, readSkill, rememberedEntries, removeSkill,
-  saveSkillDraft, skillProblemLabel, startedBy, stripMemoryMarkers, utf8ByteLength, workspacesWorkingIn, writeSkill,
+  saveSkillDraft, skillProblemLabel, skillReplyTarget, startedBy, stripMemoryMarkers, utf8ByteLength, workspacesWorkingIn, writeSkill,
 } from './companion_r2'
 
 const comp = (id, extra = {}) => parseCompanion({ id, name: id[0].toUpperCase() + id.slice(1), thread_id: `t-${id}`, workspace_id: 'verde-companions', ...extra })
@@ -305,5 +305,12 @@ describe('companion skills', () => {
   test('removeSkill parses legacy_remains', async () => {
     const result = await removeSkill(async () => ok({ revision: 9, name: 'triage', legacy_remains: true }), 'moss', 'triage')
     expect(result).toEqual({ revision: 9, name: 'triage', legacy_remains: true })
+  })
+
+  test('skillReplyTarget routes late replies safely across skill/companion changes', () => {
+    expect(skillReplyTarget({ companionId: 'moss', skillName: 'triage' }, { companionId: 'moss', skillName: 'triage' })).toBe('active')
+    expect(skillReplyTarget({ companionId: 'moss', skillName: 'triage' }, { companionId: 'moss', skillName: 'other' })).toBe('same_companion')
+    expect(skillReplyTarget({ companionId: 'moss', skillName: 'triage' }, { companionId: 'moss', skillName: null })).toBe('same_companion')
+    expect(skillReplyTarget({ companionId: 'moss', skillName: 'triage' }, { companionId: 'juniper', skillName: 'triage' })).toBe('stale')
   })
 })
