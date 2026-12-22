@@ -14,6 +14,7 @@ pub const repo_identity = @import("repo_identity.zig");
 pub const issue_context = @import("issue_context.zig");
 pub const file_citation = @import("file_citation.zig");
 pub const mentions = @import("mentions.zig");
+pub const skill_use = @import("skill_use.zig");
 
 test {
     _ = connection;
@@ -30,4 +31,5 @@ test {
     _ = issue_context;
     _ = file_citation;
     _ = mentions;
+    _ = skill_use;
 }
