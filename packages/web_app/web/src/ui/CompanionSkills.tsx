@@ -491,13 +491,13 @@ export function SkillsTab(props: { companion: Companion }) {
                     class="rounded-[10px] border border-[color-mix(in_srgb,var(--danger)_55%,var(--border-muted))] bg-[var(--chat-black)] p-2.5 text-[12.5px]"
                   >
                     <p class="cursor-text select-text">
-                      Remove <b>{name()}</b>?{otherFilesWarning()}
+                      Remove <b>{name()}</b>?{otherFilesWarning()} This can't be undone.
                     </p>
                     <Show when={removeError()}>
                       {(message) => <p class="mt-1 cursor-text select-text text-[11.5px] text-[var(--warning)]" role="alert">{message()}</p>}
                     </Show>
                     <div class="mt-2 flex gap-1.5">
-                      <button type="button" class={DANGER} disabled={removing()} onClick={() => void confirmDelete()}>Remove</button>
+                      <button type="button" class={DANGER} disabled={removing()} onClick={() => void confirmDelete()}>Remove skill</button>
                       <button
                         ref={(node) => { keepButton = node }}
                         type="button"
@@ -509,7 +509,7 @@ export function SkillsTab(props: { companion: Companion }) {
                           focusSoon(() => (editing() ? editorEl : editButton ?? backButton))
                         }}
                       >
-                        Keep
+                        Keep it
                       </button>
                     </div>
                   </section>
