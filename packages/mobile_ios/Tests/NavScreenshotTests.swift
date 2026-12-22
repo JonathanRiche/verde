@@ -145,6 +145,8 @@ final class NavScreenshotTests: XCTestCase {
                 """.utf8)
             case .linksList: return Data(#"{"links":[]}"#.utf8)
             case .skillsRefresh, .skillOpen: return Data("{}".utf8)
+            // The companion wrote the file while it was being edited.
+            case .skillWrite: throw CompanionRPCError.remote(code: "skill_conflict")
             default: throw CompanionRPCError.remote(code: "unscripted")
             }
         }
@@ -337,6 +339,11 @@ final class NavScreenshotTests: XCTestCase {
                 XCTAssertTrue(state.editing)
                 try await waitUntil("editor sheet", timeout: 10) { sheets(window) == 2 }
                 try await capture("editor")
+                // The file changed while it was open: the save is refused and the draft stays.
+                state.setText(opened.content + "\n5. Ask which build they are on when the report doesn't say.\n")
+                await state.save()
+                XCTAssertTrue(state.conflict, "the fake host refuses the save as changed")
+                try await capture("editor-conflict")
                 state.discard()
                 try await waitUntil("editor closed", timeout: 10) { sheets(window) == 1 }
                 state.close()
