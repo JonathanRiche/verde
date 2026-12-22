@@ -336,10 +336,14 @@ final class CompanionSkillsTests: XCTestCase {
             // A refused call finishes without failing, but it changed nothing.
             row("7", "verde · create_skill", output: #"{"ok":false,"error":{"code":"skill_exists"}}"#),
             row("8", "verde · update_soul", output: #"{"content":[{"type":"text","text":"{\"ok\":false}"}]}"#),
+            // Codex rows carry the input as plain text; the result names the skill.
+            row("9", "verde.update_skill", input: "verde.update_skill\nname: \"triage\"",
+                output: #"{"ok": true, "result": {"companion_id": "cmp_1", "name": "triage"}}"#),
         ])
-        XCTAssertEqual(chips.map(\.text), ["🧩 Created skill: triage", "🧩 Updated a skill", "🧩 Removed skill: triage", "✏️ Updated personality"])
-        XCTAssertEqual(chips.map(\.skillsLink), [true, true, true, false])
-        XCTAssertEqual(chips.map(\.memoryLink), [false, false, false, true])
+        XCTAssertEqual(chips.map(\.text), ["🧩 Created skill: triage", "🧩 Updated a skill", "🧩 Removed skill: triage", "✏️ Updated personality",
+                                          "🧩 Updated skill: triage"])
+        XCTAssertEqual(chips.map(\.skillsLink), [true, true, true, false, true])
+        XCTAssertEqual(chips.map(\.memoryLink), [false, false, false, true, false])
         XCTAssertEqual(chips[0].spoken, "Created skill: triage")
         XCTAssertEqual(chips[0].change?.title, "Created skill: triage")
     }

@@ -155,15 +155,23 @@ struct SelfToolChip: Equatable, Identifiable {
     var spoken: String { text.replacingOccurrences(of: "✏️ ", with: "").replacingOccurrences(of: "🧩 ", with: "") }
 }
 
+private func skillName(in output: String?) -> String? {
+    guard let head = output.map({ String($0.prefix(1000)) }),
+          let field = head.range(of: #"\\?"name\\?"\s*:\s*\\?"[a-z0-9-]{1,64}\\?""#, options: .regularExpression) else { return nil }
+    let value = head[field].drop { $0 != ":" }
+    return value.range(of: "[a-z0-9-]+", options: .regularExpression).map { String(value[$0]) }
+}
+
 /// "🧩 Created skill: triage" for a finished `create_skill`, `update_skill` or `remove_skill` call, else nil.
-private func skillToolChipText(_ name: String, status: String, input: String) -> String? {
+private func skillToolChipText(_ name: String, status: String, input: String, output: String?) -> String? {
     let verb: String
     if name.contains("create_skill") { verb = "Created" }
     else if name.contains("update_skill") { verb = "Updated" }
     else if name.contains("remove_skill") { verb = "Removed" }
     else { return nil }
     guard !["failed", "error", "running", "pending", "in_progress", "cancelled"].contains(status.lowercased()) else { return nil }
-    guard let skill = jsonString("name", in: input), !skill.isEmpty else { return "🧩 \(verb) a skill" }
+    // Some providers don't send their input as JSON; the result names the skill too.
+    guard let skill = jsonString("name", in: input) ?? skillName(in: output), !skill.isEmpty else { return "🧩 \(verb) a skill" }
     return "🧩 \(verb) skill: \(skill)"
 }
 
@@ -179,7 +187,7 @@ func selfToolChips(_ rows: [ChatRow]) -> [SelfToolChip] {
         guard let tool = row.tool, tool.error?.isEmpty ?? true, tool.status != "failed", !toolRefused(tool.output) else { return nil }
         let name = [tool.title ?? "", tool.kind, tool.summary ?? ""].joined(separator: " ").lowercased()
         let input = tool.input ?? ""
-        if let text = skillToolChipText(name, status: tool.status, input: input) {
+        if let text = skillToolChipText(name, status: tool.status, input: input, output: tool.output) {
             return SelfToolChip(id: row.id, text: text, memoryLink: false, change: companionChangeRef(row, title: text), skillsLink: true)
         }
         let chip: (String, Bool)?
