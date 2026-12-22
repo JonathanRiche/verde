@@ -47,6 +47,7 @@ pub const Sink = struct {
     on_input_tokens: ?*const fn (?*anyopaque, i64) void = null,
     on_failure: ?*const fn (?*anyopaque, []const u8) void = null,
     on_should_stop: ?*const fn (?*anyopaque) bool = null,
+    on_user_stop: ?*const fn (?*anyopaque) bool = null,
     on_approval_request: ?*const fn (?*anyopaque, harness.ApprovalRequest) harness.ApprovalDecision = null,
 };
 
@@ -152,6 +153,7 @@ pub fn run(allocator: std.mem.Allocator, request: Request, sink: Sink) !Result {
         .on_input_tokens = sink.on_input_tokens,
         .on_failure = sink.on_failure,
         .on_should_stop = sink.on_should_stop,
+        .on_user_stop = sink.on_user_stop,
         .on_approval_request = sink.on_approval_request,
     });
 

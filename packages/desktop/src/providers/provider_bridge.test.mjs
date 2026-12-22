@@ -9,7 +9,7 @@ const source = readFileSync(new URL('./provider_bridge.ts', import.meta.url), 'u
   .replace(/main\(\)\.catch\([\s\S]*$/, '');
 function bridge() {
   const events = [];
-  const context = vm.createContext({ process: { env: {}, stdout: { write: line => events.push(JSON.parse(line)) } } });
+  const context = vm.createContext({ setTimeout, execFile: (_file, _args, _options, done) => done(null, context.processTable?.() ?? ''), process: { pid: 1, env: {}, stdout: { write: line => events.push(JSON.parse(line)) } } });
   vm.runInContext(source, context);
   return { context, events };
 }
@@ -772,4 +772,80 @@ test('mid-task replies are isolated and an add-on rides the next step without be
   assert.equal(backgrounded, 1);
   assert.equal((await input.next()).value.priority, 'now');
   channel.close();
+});
+
+// Runs a turn whose SDK query stays open until Verde kills Claude Code.
+function interruptedTurn({ before = [], after = [], interrupt = async () => {}, processTable }) {
+  const { context, events } = bridge();
+  context.processTable = processTable;
+  const calls = [];
+  let interrupted;
+  const gate = new Promise(resolve => { interrupted = resolve; });
+  const run = (async function* ({ prompt }) {
+    const input = prompt[Symbol.asyncIterator]();
+    await input.next();
+    void input.next().then(() => calls.push('input closed'));
+    yield* before;
+    context.handleInputLine(JSON.stringify({ type: 'interrupt' }));
+    await gate;
+    yield* after;
+    await new Promise(() => {});
+  });
+  void context.handleClaudeSendPrompt({ query(args) {
+    const generator = run(args);
+    generator.interrupt = async () => { calls.push('interrupt'); interrupted(); await interrupt(); };
+    generator.stopTask = async id => { calls.push(`stop ${id}`); };
+    return generator;
+  } }, { prompt: 'test' });
+  return { events, calls };
+}
+const until = async (check) => { while (!check()) await new Promise(resolve => setTimeout(resolve, 5)); };
+const answered = events => events.some(e => e.type === 'interrupted');
+const aborted = { type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['[ede_diagnostic]'] };
+
+test('Stop interrupts the turn and answers once Claude is idle', { timeout: 2000 }, async () => {
+  const { events, calls } = interruptedTurn({ before: [state('running')], after: [aborted, state('idle')] });
+  await until(() => answered(events));
+  assert.deepEqual(calls, ['interrupt']);
+  assert.equal(events.filter(e => e.type === 'error' || e.type === 'result').length, 0);
+});
+
+test('Stop answers from the result when Claude reports no states', { timeout: 2000 }, async () => {
+  const { events } = interruptedTurn({ after: [aborted] });
+  await until(() => answered(events));
+});
+
+test('Stop ends background agents and leaves background commands to run', { timeout: 2000 }, async () => {
+  const tasks = [{ task_id: 'server', task_type: 'local_bash' }, { task_id: 'agent', task_type: 'local_agent' }];
+  const { events, calls } = interruptedTurn({
+    // Only background work is left, so no further result or idle follows.
+    before: [state('running'), { type: 'system', subtype: 'background_tasks_changed', tasks }, turn, state('idle')],
+  });
+  await until(() => answered(events));
+  assert.deepEqual(calls, ['interrupt', 'stop agent']);
+});
+
+test('Stop answers when Claude rejects the interrupt or has not started', { timeout: 2000 }, async () => {
+  const { events } = interruptedTurn({ interrupt: async () => { throw new Error('closed'); } });
+  await until(() => answered(events));
+  const idle = bridge();
+  idle.context.handleInputLine(JSON.stringify({ type: 'interrupt' }));
+  await until(() => answered(idle.events));
+});
+
+test('Stop waits for the waited-for command, not for background commands or helpers', { timeout: 2000 }, async () => {
+  // bridge 1 > Claude Code 2 > MCP server 3, background shell 4, waited-for
+  // shell 5, whose program 6 ignores SIGTERM and is adopted by init.
+  const table = '  2 1 1 Sl\n  3 2 1 Sl\n  4 2 4 Ss\n 40 4 4 S\n  9 0 9 Ss\n';
+  const command = ['  5 2 5 Ss\n  6 5 6 S\n', '  5 2 5 Z\n  6 0 6 S\n', '  6 0 6 S\n', ''];
+  let reads = 0;
+  const { events } = interruptedTurn({
+    before: [state('running'), { type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'server', task_type: 'local_bash' }] }],
+    after: [aborted, state('idle')],
+    processTable: () => table + (command[reads++] ?? ''),
+  });
+  await until(() => reads === 3);
+  assert.equal(answered(events), false);
+  await until(() => answered(events));
+  assert.equal(reads, 4);
 });

@@ -2,6 +2,7 @@
 
 import readline from "node:readline";
 import { Buffer } from "node:buffer";
+import { execFile } from "node:child_process";
 import { closeSync, openSync, readSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
@@ -118,6 +119,20 @@ let nextApprovalRequestId = 1;
 const pendingApprovals = new Map();
 let activeClaudePromptChannel = null;
 let activeClaudeQuery = null;
+let activeClaudeBackground = null;
+// While Verde stops the turn: called with the first sign that it has ended.
+let claudeInterruptSettled = null;
+let claudeTurnEnded = false;
+
+// Longest wait for `idle` after the interrupted turn's result.
+const CLAUDE_INTERRUPT_IDLE_WAIT_MS = 250;
+// Claude reports the turn as over before its commands are gone. It kills one
+// that ignores SIGTERM after 1.5 s.
+const CLAUDE_COMMAND_EXIT_WAIT_MS = 2_000;
+const CLAUDE_COMMAND_EXIT_POLL_MS = 20;
+// Tasks that run inside Claude Code itself, so they always end with it. Shell
+// commands are separate processes and can carry on.
+const CLAUDE_IN_PROCESS_TASKS = new Set(["local_agent", "local_workflow", "in_process_teammate"]);
 
 // Delivers a steer without waiting for the running tool. `now` makes the
 // steer its own user turn (as `next` it rides on the next tool result as a
@@ -129,6 +144,80 @@ function steerClaude(prompt) {
   if (!activeClaudePromptChannel?.push(prompt, "now")) return false;
   activeClaudeQuery?.backgroundTasks?.()?.catch?.(() => {});
   return true;
+}
+
+// Live processes as { pid, ppid, pgid }, or null when `ps` does not answer.
+function readProcesses() {
+  return new Promise((resolve) => {
+    execFile("ps", ["-A", "-o", "pid=,ppid=,pgid=,stat="], { maxBuffer: 16 * 1024 * 1024 }, (err, stdout) => {
+      if (err) return resolve(null);
+      resolve(stdout.split("\n").map((line) => line.trim().split(/\s+/))
+        .filter(([, , , stat]) => stat && !stat.startsWith("Z"))
+        .map(([pid, ppid, pgid]) => ({ pid, ppid, pgid })));
+    });
+  });
+}
+
+// The shell commands running under `rootPid`, each as the set of process
+// groups in its tree. Claude Code starts a command as a group leader, unlike
+// MCP servers and other helpers, and its shell may give the program another.
+function runningCommands(processes, rootPid) {
+  const commands = [];
+  const visit = (parent, command) => {
+    for (const { pid, ppid, pgid } of processes) {
+      if (ppid !== parent) continue;
+      let current = command;
+      if (!current && pid === pgid) commands.push(current = new Set());
+      current?.add(pgid);
+      visit(pid, current);
+    }
+  };
+  visit(String(rootPid), null);
+  return commands;
+}
+
+// Waits until only background commands are left of `commands`. A command is
+// followed to its last process: one that ignores SIGTERM outlives its shell.
+async function waitForClaudeCommandsToEnd(commands) {
+  const deadline = Date.now() + CLAUDE_COMMAND_EXIT_WAIT_MS;
+  while (Date.now() < deadline) {
+    const background = (activeClaudeBackground?.liveBackgroundTasks ?? []).filter((task) => task?.task_type === "local_bash").length;
+    const processes = await readProcesses();
+    if (processes) {
+      const live = new Set(processes.map(({ pgid }) => pgid));
+      if (commands.filter((groups) => [...groups].some((group) => live.has(group))).length <= background) return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, CLAUDE_COMMAND_EXIT_POLL_MS));
+  }
+}
+
+// Stops the turn the way Claude Code's own Esc does: the commands it was
+// waiting for end, and commands it started in the background keep running.
+// Killing Claude Code instead leaves every command running. Background agents
+// are stopped first so that their commands do not outlive them. Verde kills
+// Claude Code when it reads `interrupted`; exiting normally would also end the
+// background commands.
+async function interruptClaude() {
+  const query = activeClaudeQuery;
+  try {
+    if (query) {
+      // Windows needs no wait: Verde ends the whole job there, background
+      // commands included.
+      const processes = process.platform === "win32" ? [] : await readProcesses();
+      const settled = claudeTurnEnded ? null : new Promise((resolve) => { claudeInterruptSettled = resolve; });
+      claudeInterruptSettled ??= () => {};
+      const agents = (activeClaudeBackground?.liveBackgroundTasks ?? []).filter((task) => CLAUDE_IN_PROCESS_TASKS.has(task?.task_type));
+      await Promise.all([
+        query.interrupt?.(),
+        ...agents.map((task) => query.stopTask?.(task.task_id)?.catch?.(() => {})),
+      ]);
+      await settled;
+      await waitForClaudeCommandsToEnd(runningCommands(processes ?? [], process.pid));
+    }
+  } catch {
+    // Verde ends the process either way.
+  }
+  write({ type: "interrupted" });
 }
 
 function handleInputLine(line) {
@@ -150,6 +239,10 @@ function handleInputLine(line) {
       accepted = false;
     }
     write({ type: "steer_response", request_id: message.request_id, accepted });
+    return;
+  }
+  if (message?.type === "interrupt") {
+    void interruptClaude();
     return;
   }
   if (message?.type !== "approval_response" || typeof message.request_id !== "number") return;
@@ -1755,6 +1848,7 @@ async function handleClaudeSendPrompt(sdk, request) {
     options,
   });
   activeClaudeQuery = query;
+  claudeTurnEnded = false;
 
   try {
     let sessionId = request.thread_id ?? null;
@@ -1763,12 +1857,23 @@ async function handleClaudeSendPrompt(sdk, request) {
     let emittedText = "";
     let pendingBlockSeparator = "";
     const backgroundState = { trackedToolUseIds: new Set(), scheduledToolUseIds: new Set(), pendingBackgrounds: [], taskToolUseIds: new Map(), liveBackgroundTasks: [], resumedSubagentIds: new Set(), subagentTitles: new Map() };
+    activeClaudeBackground = backgroundState;
     const backgroundWorkDone = () => backgroundState.trackedToolUseIds.size === 0 && backgroundState.liveBackgroundTasks.length === 0;
     // With session state events, input closes on `idle` after a result that
     // no later steer has superseded. Older CLIs fall back to the result.
     let sessionStateSeen = false;
     let resultInputGeneration = null;
     for await (const message of query) {
+      if (message?.type === "result") claudeTurnEnded = true;
+      if (message?.type === "system" && message?.subtype === "session_state_changed") claudeTurnEnded = message.state === "idle";
+      if (claudeInterruptSettled) {
+        // The turn is being stopped: its result is not a failure, and closing
+        // the input now would end the background commands.
+        if (message?.subtype === "background_tasks_changed") backgroundState.liveBackgroundTasks = message.tasks ?? [];
+        else if (message?.type === "result") setTimeout(claudeInterruptSettled, CLAUDE_INTERRUPT_IDLE_WAIT_MS);
+        else if (claudeTurnEnded) claudeInterruptSettled();
+        continue;
+      }
       const rateLimitFailure = claudeRejectedRateLimitMessage(message);
       if (rateLimitFailure) throw new Error(rateLimitFailure);
       const signedOutFailure = claudeSignedOutMessage(message);
@@ -1864,7 +1969,10 @@ async function handleClaudeSendPrompt(sdk, request) {
   } finally {
     finishInput();
     if (activeClaudePromptChannel === promptChannel) activeClaudePromptChannel = null;
-    if (activeClaudeQuery === query) activeClaudeQuery = null;
+    if (activeClaudeQuery === query) {
+      activeClaudeQuery = null;
+      activeClaudeBackground = null;
+    }
   }
 }
 

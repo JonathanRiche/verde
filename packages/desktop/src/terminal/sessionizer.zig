@@ -30814,6 +30814,7 @@ fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
             .on_input_tokens = chatSinkInputTokens,
             .on_failure = chatSinkFailure,
             .on_should_stop = chatSinkShouldStop,
+            .on_user_stop = chatSinkUserStop,
             .on_approval_request = chatSinkApproval,
         });
         lockTurn(turn);
@@ -33238,6 +33239,13 @@ fn chatSinkShouldStop(context: ?*anyopaque) bool {
     lockTurn(turn);
     defer turn.mutex.unlock();
     return turn.suspend_requested or turn.cancel_requested or turn.status == .aborted;
+}
+
+fn chatSinkUserStop(context: ?*anyopaque) bool {
+    const turn = chatTurnFromContext(context) orelse return false;
+    lockTurn(turn);
+    defer turn.mutex.unlock();
+    return turn.cancel_requested;
 }
 
 fn chatSinkApproval(context: ?*anyopaque, request: harness.ApprovalRequest) harness.ApprovalDecision {

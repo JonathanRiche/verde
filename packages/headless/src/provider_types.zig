@@ -338,6 +338,9 @@ pub const SendPromptRequest = struct {
     on_input_tokens: ?*const fn (?*anyopaque, i64) void = null,
     on_failure: ?*const fn (?*anyopaque, []const u8) void = null,
     on_should_stop: ?*const fn (?*anyopaque) bool = null,
+    /// True when `on_should_stop` is a user's Stop, not a turn that is
+    /// suspended until the daemon is back.
+    on_user_stop: ?*const fn (?*anyopaque) bool = null,
     on_approval_request: ?*const fn (?*anyopaque, ApprovalRequest) ApprovalDecision = null,
 };
 

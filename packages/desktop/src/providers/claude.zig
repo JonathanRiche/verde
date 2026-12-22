@@ -11,6 +11,10 @@ const runtime_log = @import("../runtime/log.zig");
 
 const MAX_BRIDGE_LINE_BYTES = 8 * 1024 * 1024;
 const BRIDGE_STOP_POLL_MS = 20;
+/// Claude Code normally ends a stopped turn's commands within milliseconds,
+/// and one that ignores SIGTERM after 1.5 s. After this the bridge is ended
+/// without waiting for it.
+const BRIDGE_INTERRUPT_WAIT_MS: u64 = 5_000;
 const BRIDGE_STEER_RESPONSE_WAIT_MS = 500;
 /// `claude auth status` reads local credentials; a wedged CLI must not hold a
 /// readiness check open past the UI's patience.
@@ -35,6 +39,7 @@ const Mutex = struct {
 
 const ActiveBridge = struct {
     child: ?*platform_process.OwnedChild = null,
+    stop_monitor: ?*BridgeStopMonitor = null,
     thread_id: ?[]u8 = null,
     pending_steer_request_id: ?u64 = null,
     steer_response_request_id: ?u64 = null,
@@ -53,6 +58,11 @@ const BridgeStopMonitor = struct {
     request: ?provider_types.SendPromptRequest,
     target: *anyopaque,
     terminate: *const fn (*anyopaque) void,
+    /// Asks for a graceful stop; false when the request could not be sent.
+    interrupt: *const fn (*anyopaque) bool,
+    interrupt_wait_ms: u64 = BRIDGE_INTERRUPT_WAIT_MS,
+    /// Set by `interruptThread`, which only a user's Stop reaches.
+    user_stop: std.atomic.Value(bool) = .init(false),
     finished: std.atomic.Value(bool) = .init(false),
     cancelled: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
@@ -75,15 +85,43 @@ const BridgeStopMonitor = struct {
         const request = self.request orelse return;
         const should_stop = request.on_should_stop orelse return;
         while (!self.finished.load(.acquire)) {
-            if (should_stop(request.stream_context)) {
+            // Read after `should_stop`: both come from the same Stop.
+            const stopping = should_stop(request.stream_context);
+            const user_stop = self.user_stop.load(.acquire) or
+                if (request.on_user_stop) |callback| callback(request.stream_context) else false;
+            if (stopping or user_stop) {
                 self.cancelled.store(true, .release);
+                // Only a user's Stop ends the turn's commands. A turn that is
+                // suspended for a daemon restart carries on afterwards.
+                if (user_stop and self.interrupt(self.target) and self.waitForInterrupt()) return;
                 self.terminate(self.target);
                 return;
             }
             platform_runtime.sleepMillis(BRIDGE_STOP_POLL_MS);
         }
     }
+
+    /// True once the bridge has ended.
+    fn waitForInterrupt(self: *BridgeStopMonitor) bool {
+        const deadline = platform_runtime.monotonicTimestampNs() + self.interrupt_wait_ms * std.time.ns_per_ms;
+        while (!self.finished.load(.acquire)) {
+            if (platform_runtime.monotonicTimestampNs() >= deadline) return false;
+            platform_runtime.sleepMillis(BRIDGE_STOP_POLL_MS);
+        }
+        return true;
+    }
 };
+
+fn interruptBridgeChild(context: *anyopaque) bool {
+    const child: *platform_process.OwnedChild = @ptrCast(@alignCast(context));
+    active_process_state.mutex.lock();
+    defer active_process_state.mutex.unlock();
+    // An unregistered child is already being reaped.
+    if (activeBridgeIndexForChildLocked(child) == null) return true;
+    const stdin = child.child.stdin orelse return false;
+    writeJsonLine(std.heap.page_allocator, stdin, .{ .type = "interrupt" }) catch return false;
+    return true;
+}
 
 fn terminateBridgeChild(context: *anyopaque) void {
     const child: *platform_process.OwnedChild = @ptrCast(@alignCast(context));
@@ -458,7 +496,13 @@ pub const Client = struct {
         active_process_state.mutex.lock();
         defer active_process_state.mutex.unlock();
         const index = activeBridgeIndexForThreadLocked(request.thread_id) orelse return;
-        const child = active_process_state.bridges.items[index].child orelse return;
+        const bridge = active_process_state.bridges.items[index];
+        const child = bridge.child orelse return;
+        // The turn's own monitor stops it, so its commands end with it.
+        if (bridge.stop_monitor) |monitor| {
+            monitor.user_stop.store(true, .release);
+            return;
+        }
         child.terminateTree();
     }
 
@@ -552,13 +596,15 @@ pub const Client = struct {
             .scope = if (stream_request != null) .agent else null,
         });
         errdefer child.kill(threaded.io());
-        try registerActiveChild(&child, if (stream_request) |request| request.thread_id else null);
-        defer unregisterActiveChild(&child);
         var stop_monitor: BridgeStopMonitor = .{
             .request = stream_request,
             .target = &child,
             .terminate = terminateBridgeChild,
+            .interrupt = interruptBridgeChild,
         };
+        const watched = if (stream_request) |request| request.on_should_stop != null else false;
+        try registerActiveChild(&child, if (watched) &stop_monitor else null, if (stream_request) |request| request.thread_id else null);
+        defer unregisterActiveChild(&child);
         try stop_monitor.start();
         defer stop_monitor.finish();
 
@@ -644,6 +690,13 @@ pub const Client = struct {
                     }
                 }
             }
+            parsed.deinit();
+            return;
+        }
+        if (std.mem.eql(u8, kind, "interrupted")) {
+            // The turn's commands have ended. SIGKILL, because Claude Code
+            // ends its background commands too when it exits by itself.
+            child.forceTerminateTree();
             parsed.deinit();
             return;
         }
@@ -760,13 +813,14 @@ fn takeBridgeLineAlloc(allocator: std.mem.Allocator, reader: *std.Io.Reader) !?[
     return try writer.toOwnedSlice();
 }
 
-fn registerActiveChild(child: *platform_process.OwnedChild, thread_id: ?[]const u8) !void {
+fn registerActiveChild(child: *platform_process.OwnedChild, stop_monitor: ?*BridgeStopMonitor, thread_id: ?[]const u8) !void {
     active_process_state.mutex.lock();
     defer active_process_state.mutex.unlock();
     const owned_thread_id = if (thread_id) |value| try std.heap.page_allocator.dupe(u8, value) else null;
     errdefer if (owned_thread_id) |value| std.heap.page_allocator.free(value);
     try active_process_state.bridges.append(std.heap.page_allocator, .{
         .child = child,
+        .stop_monitor = stop_monitor,
         .thread_id = owned_thread_id,
     });
 }
@@ -1318,4 +1372,54 @@ test "usage read keeps the bridge's last answer line and ignores noise" {
         \\{"type":"error","message":"boom"}
     , lastBridgeAnswerLine(std.testing.allocator, "{\"type\":\"error\",\"message\":\"boom\"}\r\n").?);
     try std.testing.expect(lastBridgeAnswerLine(std.testing.allocator, "") == null);
+}
+
+test "only a user's Stop interrupts Claude, and an unanswered interrupt still ends it" {
+    const Stop = struct {
+        user: bool,
+        answers: bool,
+        interrupts: std.atomic.Value(usize) = .init(0),
+        terminations: std.atomic.Value(usize) = .init(0),
+        monitor: ?*BridgeStopMonitor = null,
+
+        fn shouldStop(_: ?*anyopaque) bool {
+            return true;
+        }
+        fn userStop(context: ?*anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            return self.user;
+        }
+        fn interrupt(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            _ = self.interrupts.fetchAdd(1, .monotonic);
+            // The bridge ends as soon as it has answered.
+            if (self.answers) self.monitor.?.finished.store(true, .release);
+            return true;
+        }
+        fn terminate(context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            _ = self.terminations.fetchAdd(1, .monotonic);
+        }
+    };
+    for ([_]struct { user: bool, answers: bool, interrupts: usize, terminations: usize }{
+        .{ .user = true, .answers = true, .interrupts = 1, .terminations = 0 },
+        .{ .user = true, .answers = false, .interrupts = 1, .terminations = 1 },
+        // A daemon restart suspends the turn; its commands are left alone.
+        .{ .user = false, .answers = true, .interrupts = 0, .terminations = 1 },
+    }) |case| {
+        var stop: Stop = .{ .user = case.user, .answers = case.answers };
+        var monitor: BridgeStopMonitor = .{
+            .request = .{ .prompt = "", .stream_context = &stop, .on_should_stop = Stop.shouldStop, .on_user_stop = Stop.userStop },
+            .target = &stop,
+            .terminate = Stop.terminate,
+            .interrupt = Stop.interrupt,
+            .interrupt_wait_ms = 50,
+        };
+        stop.monitor = &monitor;
+        // On this thread: `watch` returns once the turn has been stopped.
+        monitor.watch();
+        try std.testing.expect(monitor.cancelled.load(.acquire));
+        try std.testing.expectEqual(case.interrupts, stop.interrupts.load(.monotonic));
+        try std.testing.expectEqual(case.terminations, stop.terminations.load(.monotonic));
+    }
 }
