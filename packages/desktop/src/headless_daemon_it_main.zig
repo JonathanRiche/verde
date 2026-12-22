@@ -1819,7 +1819,8 @@ fn runForcedAcquireOverTransportScenario(allocator: std.mem.Allocator, io: std.I
     defer decode_arena.deinit();
     var typed_transport: sessionizer.HeadlessTransport = .{ .allocator = decode_arena.allocator(), .pref_path = pref_path };
     var typed_client = sessionizer.headlessClient(decode_arena.allocator(), &typed_transport);
-    const resources = [_][]const u8{"build"};
+    // "build" is leased per command, so two commands only conflict over a shared resource.
+    const resources = [_][]const u8{"db"};
 
     // Distinct commands so the notification body can discriminate forcer vs incumbent.
     const incumbent_command = "incumbent-build";
