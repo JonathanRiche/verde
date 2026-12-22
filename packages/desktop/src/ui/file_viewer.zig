@@ -792,15 +792,17 @@ fn renderPlaceholder(state: *runtime.AppState, doc: *const Document, geometry: *
     const open_label = "Open externally";
     const retry_label = "Retry";
     const button_pad = theme.scaledUi(14.0);
-    const open_w = text_measure.textWidth(.ui_bold, font, open_label) + button_pad * 2.0;
+    // A skill is read through its chat, so no other app can open it.
+    const external = !doc.isSkill();
+    const open_w = if (external) text_measure.textWidth(.ui_bold, font, open_label) + button_pad * 2.0 else 0.0;
     const retry_w = if (retry) text_measure.textWidth(.ui_bold, font, retry_label) + button_pad * 2.0 else 0.0;
-    const total_w = open_w + if (retry) retry_w + gap else 0.0;
+    const total_w = open_w + retry_w + if (external and retry) gap else 0.0;
     var x = cx - total_w * 0.5;
     if (retry) {
         renderTextButton(state, geometry, .retry, .{ .x = x, .y = y, .w = retry_w, .h = button_h }, retry_label, font, clip);
         x += retry_w + gap;
     }
-    renderTextButton(state, geometry, .open_external, .{ .x = x, .y = y, .w = open_w, .h = button_h }, open_label, font, clip);
+    if (external) renderTextButton(state, geometry, .open_external, .{ .x = x, .y = y, .w = open_w, .h = button_h }, open_label, font, clip);
 }
 
 fn renderTextButton(state: *runtime.AppState, geometry: *PaneGeometry, action: Action, rect: palette.Rect, label: []const u8, font: f32, clip: palette.Rect) void {
@@ -2197,6 +2199,19 @@ test "an opened skill is read through its chat, read-only, and a late answer ope
         try std.testing.expectEqual(viewer.DocumentStatus.failed, doc.status);
         try std.testing.expectEqualStrings(case[1], doc.message);
         try std.testing.expect(!doc.has_content);
+        // The error screen offers only Retry, centred.
+        state.palette_overlay_batch.clear();
+        layout_ui.renderRoot(&state, 1600.0, 960.0);
+        const failed = geometryFor(pane).?;
+        var retry: ?palette.Rect = null;
+        for (failed.buttons[0..failed.button_count]) |hit| {
+            try std.testing.expect(hit.action != .open_external);
+            if (hit.action == .retry) retry = hit.rect;
+        }
+        try std.testing.expectApproxEqAbs(failed.body.x + failed.body.w * 0.5, retry.?.x + retry.?.w * 0.5, 0.5);
+        for (state.palette_overlay_batch.commands.items) |command| {
+            if (command.kind == .text) try std.testing.expect(std.mem.indexOf(u8, command.text, "Open externally") == null);
+        }
     }
 
     // Closed before the answer came: nothing opens and focus stays put.
