@@ -669,7 +669,7 @@ struct CompanionSkillEditor: View {
                 }
                 if state.conflict {
                     Button { Task { await state.reload() } } label: {
-                        Text(state.busy == .reloading ? "Reloading…" : "Reload and replace my text")
+                        Text(state.busy == .reloading ? "Reloading…" : "Reload, drop my draft")
                     }
                     .buttonStyle(TonalButtonStyle(fullWidth: false))
                     .disabled(state.busy != nil)

@@ -203,6 +203,7 @@ describe('Revision R5: onboarding and self tools', () => {
     expect(selfToolChip(call('update_profile', '{"look":"leo"}')).label).toBe('✏️ Changed look')
     expect(selfToolChip(call('verde.finish_setup', '{"summary":"ok"}'))).toEqual({ kind: 'setup_done', label: '✅ Setup done' })
     expect(selfToolChip(call('verde.finish_setup', '{}', 'failed'))).toBeNull()
+    expect(selfToolChip({ role: 'system', author: 'verde.update_soul', tool_call_status: 'completed', body: 'Input:\n{}\n\nOutput:\n{"ok":false,"error":{"code":"not_companion_thread"}}' })).toBeNull()
     expect(selfToolChip(call('Ran command', 'echo hi'))).toBeNull()
     expect(selfToolChip({ role: 'assistant', author: 'update_soul', body: '' })).toBeNull()
   })

@@ -9,6 +9,7 @@
 /// `schedule.list` for routines).
 
 import { crewStatusPill, type Companion, type CrewLink } from './companion'
+import { toolRefused } from './companion_change'
 import { unwrapResult } from './live'
 import type { RpcEnvelope } from './types'
 
@@ -752,7 +753,7 @@ export function selfToolChip(message: { role: string; author: string; body: stri
   if (message.role !== 'system' || message.tool_call_status === 'failed') return null
   const header = `${message.author}\n${message.body.slice(0, 240)}`.toLowerCase()
   const tool = SELF_TOOLS.find((name) => new RegExp(`(^|[^a-z])${name}(?![a-z_])`).test(header))
-  if (!tool) return null
+  if (!tool || toolRefused(message)) return null
   if (tool === 'finish_setup') return { kind: 'setup_done', label: '✅ Setup done' }
   if (tool === 'update_soul') return { kind: 'personality', label: '✏️ Updated personality' }
   if (tool === 'update_user') return { kind: 'personality', label: `✏️ Updated what ${name} knows about you` }

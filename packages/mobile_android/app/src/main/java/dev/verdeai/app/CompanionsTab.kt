@@ -92,15 +92,22 @@ internal fun setupNote(entry: CompanionEntry): String? =
 internal data class SelfChip(val rowId: String, val text: String, val memory: Boolean, val atMs: Long?, val skills: Boolean = false)
 
 private fun toolName(tool: ChatTool) = listOfNotNull(tool.title, tool.kind, tool.summary).joinToString(" ").lowercase()
-private fun hasTool(name: String, tool: String) = Regex("(^|[^a-z_])${tool}($|[^a-z_])").containsMatchIn(name)
+// `mcp__verde__update_skill` counts, `my_update_skill` does not.
+private fun hasTool(name: String, tool: String) = Regex("(^|[^a-z_]|__)${tool}($|[^a-z_])").containsMatchIn(name)
+
+// Verde answered a finished call with `{"ok":false,...}` (quotes may be escaped in MCP content): nothing changed.
+private val REFUSED = Regex("""\\?"ok\\?"\s*:\s*false""")
+internal fun toolRefused(output: String?): Boolean = output != null && REFUSED.containsMatchIn(output.take(200))
 
 /** The R5 self tools (`update_soul`, `update_user`, `update_profile`, `finish_setup`, `set_autonomy`, `set_scope`) and skill tools as chips. */
 internal fun selfChipFrom(row: ChatRow): SelfChip? {
     val tool = row.tool ?: return null
-    if (tool.status == "failed" || tool.error != null) return null
+    if (tool.status == "failed" || tool.error != null || toolRefused(tool.output)) return null
     val name = toolName(tool)
     val input = try { CoreJson.parseToJsonElement(tool.input.orEmpty()) as? kotlinx.serialization.json.JsonObject } catch (_: Exception) { null }
     fun str(key: String) = (input?.get(key) as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() }
+    val running = tool.status.lowercase() in setOf("running", "pending", "in_progress", "cancelled", "error")
+    fun skill(verb: String) = if (running) null else Triple(str("name")?.let { "\uD83E\uDDE9 $verb skill: $it" } ?: "\uD83E\uDDE9 $verb a skill", false, true)
     val text = when {
         hasTool(name, "update_soul") -> Triple("\u270f\ufe0f Updated personality", true, false)
         hasTool(name, "update_user") -> Triple("\u270f\ufe0f Updated what it knows about you", true, false)
@@ -108,9 +115,9 @@ internal fun selfChipFrom(row: ChatRow): SelfChip? {
         hasTool(name, "finish_setup") -> Triple("\u2713 Finished setting up", true, false)
         hasTool(name, "set_autonomy") -> Triple("\u270f\ufe0f Autonomy: ${str("level") ?: "changed"}", false, false)
         hasTool(name, "set_scope") -> Triple("\u270f\ufe0f Works across: ${if (str("scope") == "selected") "selected workspaces" else "all workspaces"}", false, false)
-        hasTool(name, "create_skill") -> Triple("Created a skill", false, true)
-        hasTool(name, "update_skill") -> Triple("Updated a skill", false, true)
-        hasTool(name, "remove_skill") -> Triple("Removed a skill", false, true)
+        hasTool(name, "create_skill") -> skill("Created") ?: return null
+        hasTool(name, "update_skill") -> skill("Updated") ?: return null
+        hasTool(name, "remove_skill") -> skill("Removed") ?: return null
         else -> return null
     }
     return SelfChip(row.id, text.first, text.second, row.created_at_ms, text.third)
@@ -1490,7 +1497,7 @@ internal fun AskedChips(asked: List<CompanionOrigin>) {
     }
 }
 
-/** "✏️ Updated personality", "Created a skill", etc.; memory chips open Memory and skill chips open Skills. */
+/** "✏️ Updated personality", "🧩 Created skill: triage", etc.; memory chips open Memory and skill chips open Skills. */
 @Composable
 internal fun SelfToolChip(chip: SelfChip, onOpen: (() -> Unit)?, onShow: (() -> Unit)? = null, openLabel: String = "Open memory") {
     Box(Modifier.padding(vertical = 2.dp)) {

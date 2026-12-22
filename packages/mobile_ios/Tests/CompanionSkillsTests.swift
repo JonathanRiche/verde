@@ -322,9 +322,9 @@ final class CompanionSkillsTests: XCTestCase {
     // MARK: Chat chips
 
     func testSkillToolChips() {
-        func row(_ id: String, _ title: String, input: String = "{}", status: String = "completed") -> ChatRow {
+        func row(_ id: String, _ title: String, input: String = "{}", status: String = "completed", output: String = "{}") -> ChatRow {
             ChatRow(id: id, role: "assistant", kind: "tool", body: "",
-                    tool: ChatTool(id: "c" + id, kind: "mcp", status: status, title: title, input: input, output: "{}"))
+                    tool: ChatTool(id: "c" + id, kind: "mcp", status: status, title: title, input: input, output: output))
         }
         let chips = selfToolChips([
             row("1", "verde · create_skill", input: #"{"name":"triage"}"#),
@@ -333,6 +333,9 @@ final class CompanionSkillsTests: XCTestCase {
             row("4", "verde · create_skill", status: "failed"),
             row("5", "verde · create_skill", status: "running"),
             row("6", "verde · update_soul"),
+            // A refused call finishes without failing, but it changed nothing.
+            row("7", "verde · create_skill", output: #"{"ok":false,"error":{"code":"skill_exists"}}"#),
+            row("8", "verde · update_soul", output: #"{"content":[{"type":"text","text":"{\"ok\":false}"}]}"#),
         ])
         XCTAssertEqual(chips.map(\.text), ["🧩 Created skill: triage", "🧩 Updated a skill", "🧩 Removed skill: triage", "✏️ Updated personality"])
         XCTAssertEqual(chips.map(\.skillsLink), [true, true, true, false])

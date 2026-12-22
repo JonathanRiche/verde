@@ -167,10 +167,16 @@ private func skillToolChipText(_ name: String, status: String, input: String) ->
     return "🧩 \(verb) skill: \(skill)"
 }
 
+/// Verde answered a finished call with `{"ok":false,...}` (quotes may be escaped in MCP content): nothing changed.
+func toolRefused(_ output: String?) -> Bool {
+    guard let output else { return false }
+    return String(output.prefix(200)).range(of: #"\\?"ok\\?"\s*:\s*false"#, options: .regularExpression) != nil
+}
+
 /// The self tool chips among `rows` (only completed calls).
 func selfToolChips(_ rows: [ChatRow]) -> [SelfToolChip] {
     rows.compactMap { row in
-        guard let tool = row.tool, tool.error?.isEmpty ?? true, tool.status != "failed" else { return nil }
+        guard let tool = row.tool, tool.error?.isEmpty ?? true, tool.status != "failed", !toolRefused(tool.output) else { return nil }
         let name = [tool.title ?? "", tool.kind, tool.summary ?? ""].joined(separator: " ").lowercased()
         let input = tool.input ?? ""
         if let text = skillToolChipText(name, status: tool.status, input: input) {

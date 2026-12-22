@@ -30,13 +30,13 @@ class CompanionSkillsTest {
             "Moss has no skills yet. Ask Moss to turn something it does well into a skill.",
             skillEmptyText("Moss"),
         )
-        assertEquals("Remove triage?", skillRemoveConfirmText("triage", 0L))
+        assertEquals("Remove triage? This can't be undone.", skillRemoveConfirmText("triage", 0L))
         assertEquals(
-            "Remove triage? 1 other file in its folder will be deleted too.",
+            "Remove triage? 1 other file in its folder will be deleted too. This can't be undone.",
             skillRemoveConfirmText("triage", 1L),
         )
         assertEquals(
-            "Remove triage? 3 other files in its folder will be deleted too.",
+            "Remove triage? 3 other files in its folder will be deleted too. This can't be undone.",
             skillRemoveConfirmText("triage", 3L),
         )
     }
@@ -66,25 +66,31 @@ class CompanionSkillsTest {
     }
 
     @Test fun skillToolCallsProduceSelfChipsLinkedToSkills() {
-        fun toolRow(id: String, title: String, status: String = "completed") = ChatRow(
+        fun toolRow(id: String, title: String, status: String = "completed", input: String? = null, output: String? = null) = ChatRow(
             id = id,
             role = "system",
             kind = "tool",
             body = "",
             created_at_ms = 100L,
-            tool = ChatTool(id = "call-$id", kind = title, title = title, status = status),
+            tool = ChatTool(id = "call-$id", kind = title, title = title, status = status, input = input, output = output),
         )
 
-        val created = selfChipFrom(toolRow("1", "verde.create_skill"))
-        assertEquals(SelfChip("1", "Created a skill", memory = false, atMs = 100L, skills = true), created)
+        val created = selfChipFrom(toolRow("1", "verde.create_skill", input = """{"name":"triage"}"""))
+        assertEquals(SelfChip("1", "\uD83E\uDDE9 Created skill: triage", memory = false, atMs = 100L, skills = true), created)
 
         val updated = selfChipFrom(toolRow("2", "mcp__verde__update_skill"))
-        assertEquals(SelfChip("2", "Updated a skill", memory = false, atMs = 100L, skills = true), updated)
+        assertEquals(SelfChip("2", "\uD83E\uDDE9 Updated a skill", memory = false, atMs = 100L, skills = true), updated)
 
         val removed = selfChipFrom(toolRow("3", "remove_skill"))
-        assertEquals(SelfChip("3", "Removed a skill", memory = false, atMs = 100L, skills = true), removed)
+        assertEquals(SelfChip("3", "\uD83E\uDDE9 Removed a skill", memory = false, atMs = 100L, skills = true), removed)
 
         assertNull(selfChipFrom(toolRow("4", "create_skill", status = "failed")))
+        assertNull(selfChipFrom(toolRow("5", "create_skill", status = "in_progress")))
+        assertNull(selfChipFrom(toolRow("6", "my_create_skill")))
+        // A refused call finishes without failing, but it changed nothing.
+        assertNull(selfChipFrom(toolRow("7", "create_skill", output = """{"ok":false,"error":{"code":"skill_exists"}}""")))
+        assertNull(selfChipFrom(toolRow("8", "update_soul", output = """{"content":[{"type":"text","text":"{\"ok\":false}"}]}""")))
+        assertEquals("9", selfChipFrom(toolRow("9", "update_skill", input = """{"content":"{\"ok\":false}"}""", output = """{"ok":true}"""))?.rowId)
     }
 
     @Test fun skillsTabSitsDirectlyAfterMemory() {

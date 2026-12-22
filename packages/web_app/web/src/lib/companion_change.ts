@@ -55,6 +55,12 @@ export function toolSections(body: string): { input: Record<string, unknown>; ou
   return { input: parseSection(body), output: {} }
 }
 
+/// True when Verde refused a finished call (`{"ok":false,"error":...}`): nothing changed.
+export function toolRefused(message: { body: string }): boolean {
+  const { output } = toolSections(message.body)
+  return output.ok === false || Boolean(output.error)
+}
+
 const CHANGE_ID = /\\?"change_id\\?"\s*:\s*\\?"([A-Za-z0-9_-]{1,64})\\?"/
 
 /// The `change_id` a self-tool result carries (top level, nested in MCP text
@@ -100,9 +106,9 @@ export function extraChangeChip(message: { role: string; author: string; body: s
     return { kind, label: level ? `✏️ Autonomy set to ${level.charAt(0).toUpperCase()}${level.slice(1)}` : '✏️ Changed autonomy' }
   }
   if (kind === 'skill') {
-    if (name === 'create_skill') return { kind, label: 'Created a skill' }
-    if (name === 'update_skill') return { kind, label: 'Updated a skill' }
-    return { kind, label: 'Removed a skill' }
+    const verb = name === 'create_skill' ? 'Created' : name === 'update_skill' ? 'Updated' : 'Removed'
+    const skill = text(record(output.result).name) || text(output.name) || text(input.name)
+    return { kind, label: skill ? `${verb} skill: ${skill}` : `${verb} a skill` }
   }
   return { kind, label: '✏️ Changed where it works' }
 }

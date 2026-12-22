@@ -747,11 +747,23 @@ pub const SelfToolCall = struct {
     name: []const u8 = "",
 };
 
+/// True when Verde answered a finished tool call with `{"ok":false,...}`: the
+/// call ran, but nothing changed. Quotes may be escaped inside MCP text content.
+fn toolRefused(body: []const u8) bool {
+    const marker = "Output:\n";
+    const start = if (std.mem.startsWith(u8, body, marker)) marker.len else (std.mem.indexOf(u8, body, "\n" ++ marker) orelse return false) + marker.len + 1;
+    const output = body[start..@min(body.len, start + 200)];
+    inline for (.{ "\"ok\":false", "\"ok\": false", "\\\"ok\\\":false", "\\\"ok\\\": false" }) |refused| {
+        if (std.mem.indexOf(u8, output, refused) != null) return true;
+    }
+    return false;
+}
+
 /// Recognizes a self tool row (`update_soul`, `update_user`,
 /// `update_profile`, `finish_setup`, and for R10 `set_autonomy`,
 /// `set_scope`, `forget`, and the skill tools) the way `parseRemembered` does.
 pub fn parseSelfTool(role_is_system: bool, author: []const u8, body: []const u8, failed: bool) ?SelfToolCall {
-    if (!role_is_system or failed) return null;
+    if (!role_is_system or failed or toolRefused(body)) return null;
     const head = body[0..@min(body.len, 200)];
     const names = [_]struct { token: []const u8, tool: SelfTool }{
         .{ .token = "update_soul", .tool = .soul },
@@ -1416,6 +1428,12 @@ test "self tool rows map to their chips" {
     try std.testing.expectEqual(SelfTool.remove_skill, skill.tool);
     try std.testing.expectEqualStrings("weekly-report", skill.name);
     try std.testing.expect(parseSelfTool(true, "Read", "{}", false) == null);
+    // A refused call finishes without failing, but it changed nothing.
+    const refused = "{\"ok\":false,\"error\":{\"code\":\"skill_exists\"}}";
+    try std.testing.expect(parseSelfTool(true, "MCP tool", "Input:\nverde.create_skill\n\nOutput:\n" ++ refused, false) == null);
+    try std.testing.expect(parseSelfTool(true, "verde.update_soul", "Output:\n{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"ok\\\":false}\"}]}", false) == null);
+    // Only the result counts, not what the companion wrote.
+    try std.testing.expect(parseSelfTool(true, "verde.update_skill", "Input:\n" ++ refused ++ "\n\nOutput:\n{\"ok\":true}", false) != null);
 }
 
 test "decision needs-you card parses metadata and dispatches snooze and dismiss" {

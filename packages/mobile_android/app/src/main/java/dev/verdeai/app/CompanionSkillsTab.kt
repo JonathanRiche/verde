@@ -64,9 +64,9 @@ internal fun skillEmptyText(companionName: String): String =
     "$companionName has no skills yet. Ask $companionName to turn something it does well into a skill."
 
 internal fun skillRemoveConfirmText(name: String, otherFiles: Long): String = when {
-    otherFiles <= 0L -> "Remove $name?"
-    otherFiles == 1L -> "Remove $name? 1 other file in its folder will be deleted too."
-    else -> "Remove $name? $otherFiles other files in its folder will be deleted too."
+    otherFiles <= 0L -> "Remove $name? This can't be undone."
+    otherFiles == 1L -> "Remove $name? 1 other file in its folder will be deleted too. This can't be undone."
+    else -> "Remove $name? $otherFiles other files in its folder will be deleted too. This can't be undone."
 }
 
 internal fun isSkillConflict(result: CompanionSave): Boolean =
@@ -285,7 +285,8 @@ internal fun SkillsTab(companion: CompanionModel, entry: CompanionEntry) {
                 val tooBig = isSkillTooLarge(draft)
                 AlertDialog(
                     onDismissRequest = {
-                        if (!saving) {
+                        // A tap outside or Back never throws away typed text; Cancel does that on purpose.
+                        if (!saving && (opened == null || draft == opened.content)) {
                             editing = false
                             conflict = false
                             saveError = null
@@ -339,7 +340,7 @@ internal fun SkillsTab(companion: CompanionModel, entry: CompanionEntry) {
                                     enabled = !saving && !awaitingReload,
                                     shape = MaterialTheme.shapes.small,
                                     modifier = Modifier.named("Reload $name").testTag("skill-reload-button"),
-                                ) { Text(if (awaitingReload) "Reloading\u2026" else "Reload") }
+                                ) { Text(if (awaitingReload) "Reloading\u2026" else "Reload, drop my draft") }
                             }
                         }
                     },
