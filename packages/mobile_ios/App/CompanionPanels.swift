@@ -312,7 +312,7 @@ struct CompanionMemoryEditor: View {
                 TextEditor(text: $draft.text).font(VerdeTheme.mono(13)).padding(.horizontal, 8)
                     .accessibilityLabel(draft.base.title)
                     .accessibilityIdentifier("companion-memory-editor")
-                Text("\(draft.text.utf8.count / 1024) of 64 KB").font(VerdeTheme.ui(11)).foregroundStyle(VerdeTheme.subtle)
+                Text(companionEditorSizeText(draft.text)).font(VerdeTheme.ui(11)).foregroundStyle(VerdeTheme.subtle)
                     .frame(maxWidth: .infinity, alignment: .trailing).padding(8)
             }
             .background(VerdeTheme.background)

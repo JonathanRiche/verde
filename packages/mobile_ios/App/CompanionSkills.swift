@@ -18,6 +18,10 @@ let companionSkillLimit = 64 * 1024
 
 func companionSkillTooLarge(_ text: String) -> Bool { text.utf8.count > companionSkillLimit }
 
+/// The size counter under the Skills and Memory editors. Rounds up, so any text reads at least
+/// "1 of 64 KB" and the counter never shows less than is used; only an empty file reads "0 of 64 KB".
+func companionEditorSizeText(_ text: String) -> String { "\((text.utf8.count + 1023) / 1024) of 64 KB" }
+
 /// The note under a skill the host reports a `problem` for; nil when it is fine.
 func companionSkillProblemText(_ problem: String?) -> String? {
     switch problem {
@@ -623,7 +627,7 @@ struct CompanionSkillEditor: View {
                                    label: "\(draft.name), SKILL.md", identifier: "companion-skill-editor",
                                    onSave: save, onCancel: cancel)
                     .opacity(state.busy == nil ? 1 : 0.6)
-                Text("\(draft.text.utf8.count / 1024) of 64 KB").font(VerdeTheme.ui(11))
+                Text(companionEditorSizeText(draft.text)).font(VerdeTheme.ui(11))
                     .foregroundStyle(draft.tooLarge ? VerdeTheme.danger : VerdeTheme.subtle)
                     .frame(maxWidth: .infinity, alignment: .trailing).padding(8)
             }

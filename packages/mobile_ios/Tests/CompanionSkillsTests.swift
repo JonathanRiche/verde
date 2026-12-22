@@ -80,6 +80,17 @@ final class CompanionSkillsTests: XCTestCase {
         XCTAssertTrue(companionSkillTooLarge(exact + "a"))
     }
 
+    /// Small files no longer read "0 of 64 KB": the counter rounds up, and only an empty file shows 0.
+    func testEditorSizeRoundsUp() {
+        XCTAssertEqual(companionEditorSizeText(""), "0 of 64 KB")
+        XCTAssertEqual(companionEditorSizeText("a"), "1 of 64 KB")
+        XCTAssertEqual(companionEditorSizeText(String(repeating: "a", count: 1024)), "1 of 64 KB")
+        XCTAssertEqual(companionEditorSizeText(String(repeating: "a", count: 1025)), "2 of 64 KB")
+        XCTAssertEqual(companionEditorSizeText("😀"), "1 of 64 KB")
+        XCTAssertEqual(companionEditorSizeText(String(repeating: "a", count: companionSkillLimit)), "64 of 64 KB")
+        XCTAssertEqual(companionEditorSizeText(String(repeating: "a", count: companionSkillLimit + 1)), "65 of 64 KB")
+    }
+
     func testPhases() {
         let failed = LocalError(code: "failed", message: "x")
         XCTAssertEqual(companionSkillsPhase(nil, ready: true, loadCode: nil), .loading)
