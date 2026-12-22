@@ -137,7 +137,12 @@ final class CompanionNavigationTests: XCTestCase {
     }
 
     private func openLoadedConversation(_ shell: Shell) async throws -> TranscriptModel {
+        // SwiftUI can drop a push made while the launch stack is still moving.
+        try await settle(shell, "launched")
         shell.navigation.openCompanion(host: companionRoute.host)
+        try await waitUntil("Juniper pushed", timeout: 10) {
+            shell.navigation.path == [self.companionRoute] && self.stackSettled(shell)
+        }
         // ChatCore only publishes the thread and composer after the screen's onAppear sends focus.
         // Give navigation and the subsequent asynchronous decode separate bounded waits.
         try await waitUntil("Juniper presented and focused", timeout: 10) {
