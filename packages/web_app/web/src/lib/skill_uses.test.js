@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 
-import { SKILL_UNREACHABLE, loadSkillPreview, parseSkillUses, skillReadProblem, updatedSkillUses } from './skill_uses'
+import { SKILL_UNREACHABLE, loadSkillPreview, parseSkillUses, skillReadProblem, splitSkillHeader, updatedSkillUses } from './skill_uses'
 import { mapTranscriptRows } from './store'
 import { mergeTranscriptPage } from './transcript_history'
 
@@ -41,6 +41,27 @@ describe('skill uses', () => {
     const gained = { ...row, skill_uses: [council] }
     expect(mergeTranscriptPage([row], [gained])[0]).toBe(gained)
     expect(mergeTranscriptPage([gained], [{ ...row, skill_uses: [{ ...council }] }])[0]).toBe(gained)
+  })
+})
+
+describe('SKILL.md header', () => {
+  test('splits a leading closed block and leaves the body unchanged', () => {
+    expect(splitSkillHeader('---\nname: x\ndescription: <b>y</b>\n---\n\n# X\n')).toEqual({ header: 'name: x\ndescription: <b>y</b>', body: '\n# X\n' })
+    expect(splitSkillHeader('---\nname: x\n---')).toEqual({ header: 'name: x', body: '' })
+  })
+
+  test('accepts CRLF', () => {
+    expect(splitSkillHeader('---\r\nname: x\r\ndescription: y\r\n---\r\n# X\r\n')).toEqual({ header: 'name: x\ndescription: y', body: '# X\r\n' })
+  })
+
+  test('stops at the first closing line, so a later rule stays in the body', () => {
+    expect(splitSkillHeader('---\nname: a --- b\n---\none\n\n---\n\ntwo')).toEqual({ header: 'name: a --- b', body: 'one\n\n---\n\ntwo' })
+  })
+
+  test('leaves text without a closed leading block alone', () => {
+    for (const source of ['', '# X', '# X\n\n---\n\nmore\n---\n', '\n---\nname: x\n---\n', '---\nname: x\n# X', '---\nname: x\n----\n', '--- name\n---\n']) {
+      expect(splitSkillHeader(source)).toBeNull()
+    }
   })
 })
 

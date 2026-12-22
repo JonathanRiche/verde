@@ -1,10 +1,11 @@
-import { Match, Show, Switch, createEffect, createResource, createSignal, onCleanup, onMount } from 'solid-js'
+import { Match, Show, Switch, createEffect, createMemo, createResource, createSignal, onCleanup, onMount } from 'solid-js'
 
 import { fileCitationName, filePathFromHref } from '../lib/citations'
 import { isOfficePreviewPath, loadFilePreview, loadVideo, mediaKind, revokeFilePreview, type FilePreview } from '../lib/file_preview'
 import { workspaceFileUrl } from '../lib/live'
 import type { AttachedVideo } from '../lib/media_preview'
 import { renderMarkdown } from '../lib/markdown'
+import { splitSkillHeader } from '../lib/skill_uses'
 import { Icon } from './Icons'
 import { containModalFocus } from './Overlays'
 import { PdfPages } from './PdfPages'
@@ -153,10 +154,7 @@ export function FileViewer() {
                   </Match>
                   <Match when={preview()?.kind === 'markdown'}>
                     <div class="h-full overflow-y-auto scrollbar-thin">
-                      <div
-                        class="markdown px-5 py-4"
-                        innerHTML={renderMarkdown((preview() as { text: string }).text)}
-                      />
+                      <MarkdownFile text={(preview() as { text: string }).text} skill={'skill' in target()} />
                     </div>
                   </Match>
                   <Match when={preview()?.kind === 'text'}>
@@ -190,6 +188,25 @@ export function FileViewer() {
         )
       }}
     </Show>
+  )
+}
+
+/// A skill's `---` header shows as plain text between two rules, as on desktop.
+function MarkdownFile(props: { text: string; skill: boolean }) {
+  const split = createMemo(() => (props.skill ? splitSkillHeader(props.text) : null))
+  return (
+    <div class="px-5 py-4">
+      <Show when={split()}>
+        {(parts) => (
+          <div class="markdown">
+            <hr class="mb-3 border-[var(--border-muted)]" />
+            <div class="cursor-text whitespace-pre-wrap break-words select-text">{parts().header}</div>
+            <hr class="my-3 border-[var(--border-muted)]" />
+          </div>
+        )}
+      </Show>
+      <div class="markdown" innerHTML={renderMarkdown(split()?.body ?? props.text)} />
+    </div>
   )
 }
 

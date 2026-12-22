@@ -40,6 +40,14 @@ export function updatedSkillUses(raw: unknown, previous: SkillUse[] | undefined)
   return next.length > 0 ? next : previous ?? []
 }
 
+/// A SKILL.md's leading `---` block and the text after it; null without a
+/// closed block. Markdown would read the closing `---` as a heading underline.
+export function splitSkillHeader(source: string): { header: string; body: string } | null {
+  const match = /^---[ \t]*\r?\n([\s\S]*?)(?:(?<=\n)---[ \t]*(?:\r?\n|$))/.exec(source)
+  if (!match) return null
+  return { header: match[1]!.replace(/\r\n/g, '\n').trimEnd(), body: source.slice(match[0].length) }
+}
+
 export interface SkillUseTarget {
   workspace_id: string
   local_thread_id: string
