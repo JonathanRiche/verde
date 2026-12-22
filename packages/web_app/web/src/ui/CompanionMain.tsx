@@ -1,5 +1,5 @@
 import {
-  For, Match, Show, Switch, createEffect, createMemo, createResource, createSignal, on, onCleanup, type JSX,
+  For, Match, Show, Switch, createEffect, createMemo, createResource, createSignal, on, onCleanup, untrack, type JSX,
 } from 'solid-js'
 
 import { COMPANIONS_WORKSPACE_ID, companionBrainFromPane, diffPatch, type Companion } from '../lib/companion'
@@ -134,8 +134,10 @@ export function CompanionMainArea() {
   return (
     <div class="companion-ui flex min-h-0 flex-1 flex-col bg-[var(--chat-black)]">
       <Show when={companion.mainView() === 'needs'} fallback={
-        <Show when={companion.active()} keyed fallback={<NoCompanion />}>
-          {(row) => <CompanionView companion={row} />}
+        <Show when={companion.active()?.id} keyed fallback={<NoCompanion />}>
+          {/* Keyed by id: a changed row (status, model…) must not remount the
+              view and drop an open tab or an unsaved Skills or Memory draft. */}
+          {(_id) => <CompanionView companion={untrack(companion.active)!} />}
         </Show>
       }>
         <NeedsYouView />
@@ -162,7 +164,7 @@ function NoCompanion() {
 type RailTab = 'chat' | 'needs' | 'activity' | 'crew' | 'routines' | 'memory' | 'skills' | 'rules' | 'settings'
 
 function CompanionView(props: { companion: Companion }) {
-  // `props.companion` is keyed by object; read the live row by id.
+  // `props.companion` is the row at mount; read the live row by id.
   const row = () => companion.companions().find((item) => item.id === props.companion.id) ?? props.companion
   const wide = useWide()
   const [tab, setTab] = createSignal<RailTab>('needs')

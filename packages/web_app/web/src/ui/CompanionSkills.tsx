@@ -18,6 +18,9 @@ const PRIMARY = `min-h-[32px] cursor-pointer rounded-[7px] bg-[var(--accent)] px
 const DANGER = `min-h-[32px] cursor-pointer rounded-[7px] border border-[color-mix(in_srgb,var(--danger)_55%,var(--border-muted))] px-2.5 text-[12.5px] text-[var(--danger)] hover:bg-[color-mix(in_srgb,var(--danger)_12%,transparent)] disabled:cursor-default disabled:opacity-40 ${FOCUS}`
 
 export function SkillsTab(props: { companion: Companion }) {
+  // `props.companion` is a new object on every companion list refresh; only a
+  // real change of companion may reset the tab, or a refresh drops the draft.
+  const activeId = createMemo(() => props.companion.id)
   const [skills, { refetch }] = createResource(
     () => ({ id: props.companion.id, rev: store.companionsRevision() }),
     (key) => fetchSkills(call, key.id),
@@ -56,7 +59,7 @@ export function SkillsTab(props: { companion: Companion }) {
   }
 
   // Reset only when switching to a different companion; never on background list refresh.
-  createEffect(on(() => props.companion.id, () => {
+  createEffect(on(activeId, () => {
     loadTicket += 1
     saveTicket += 1
     removeTicket += 1
@@ -213,12 +216,10 @@ export function SkillsTab(props: { companion: Companion }) {
       focusSoon(() => editButton ?? backButton)
       return
     }
-    if (outcome.status === 'conflict') {
-      setConflict(true)
-      setSaveError(outcome.message)
-      return
-    }
+    if (outcome.status === 'conflict') setConflict(true)
     setSaveError(outcome.message)
+    // Save was disabled while sending, which dropped the keyboard focus.
+    focusSoon(() => editorEl)
   }
 
   const confirmDelete = async () => {
@@ -299,7 +300,8 @@ export function SkillsTab(props: { companion: Companion }) {
       return true
     }
     if (editing()) {
-      cancelEdit()
+      // Escape never throws away typed text; Cancel does that on purpose.
+      if (draft() === opened()?.content) cancelEdit()
       return true
     }
     if (selectedName()) {
