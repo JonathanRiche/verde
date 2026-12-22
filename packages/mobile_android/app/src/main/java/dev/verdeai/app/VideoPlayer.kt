@@ -1,6 +1,8 @@
 package dev.verdeai.app
 
+import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
 import android.view.ViewGroup
 import androidx.annotation.OptIn
 import androidx.compose.foundation.layout.Box
@@ -69,15 +71,24 @@ internal class MediaBodySource(private val source: android.media.MediaDataSource
     override fun close() { if (uri != null) { uri = null; transferEnded() } }
 }
 
+/** A Live, internet or phone call owns the phone's audio. */
+internal fun callOwnsAudio(mode: Int) = mode == AudioManager.MODE_IN_COMMUNICATION || mode == AudioManager.MODE_IN_CALL
+
+/** Media audio plays with the ringer on silent, like other video apps. */
+@UnstableApi
+private val VIDEO_AUDIO = AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build()
+
 /** Standard player controls. Paused until played unless the user already tapped a play tile. */
 @OptIn(UnstableApi::class)
 @Composable
 internal fun VideoFile(body: FileBody, play: Boolean) {
     val context = LocalContext.current
     var failed by remember(body) { mutableStateOf(false) }
+    val audio = remember(context) { context.getSystemService(AudioManager::class.java) }
     val player = remember(body) {
         ExoPlayer.Builder(context).setHandleAudioBecomingNoisy(true)
-            .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
+            // During a call the video plays alongside it and never takes its audio focus.
+            .setAudioAttributes(VIDEO_AUDIO, !callOwnsAudio(audio?.mode ?: AudioManager.MODE_NORMAL))
             .build().apply {
                 val source = body.audioSource
                 val factory: DataSource.Factory = if (source != null) DataSource.Factory { MediaBodySource(source) } else DefaultDataSource.Factory(context)
@@ -91,6 +102,15 @@ internal fun VideoFile(body: FileBody, play: Boolean) {
         val listener = object : Player.Listener { override fun onPlayerError(error: PlaybackException) { failed = true } }
         player.addListener(listener)
         onDispose { player.removeListener(listener); player.release() }
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) DisposableEffect(player, audio) {
+        val listener = AudioManager.OnModeChangedListener { mode ->
+            // Pause first: giving up focus handling would otherwise resume the video into the call.
+            if (callOwnsAudio(mode)) player.pause()
+            player.setAudioAttributes(VIDEO_AUDIO, !callOwnsAudio(mode))
+        }
+        audio?.addOnModeChangedListener(context.mainExecutor, listener)
+        onDispose { audio?.removeOnModeChangedListener(listener) }
     }
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { player.pause() }
     if (failed) Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {

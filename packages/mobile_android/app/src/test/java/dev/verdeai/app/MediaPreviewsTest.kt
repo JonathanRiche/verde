@@ -74,4 +74,9 @@ class MediaPreviewsTest {
         val opened = path(file("My trip.mp4", "video/mp4"))!!
         assertEquals(opened, resolveFilePath(opened, "/w")); assertEquals(ViewerKind.Video, viewerKind(opened)); assertEquals("My trip.mp4", basename(opened))
     }
+
+    @Test fun onlyACallKeepsTheAudioFromAVideo() {
+        assertTrue(callOwnsAudio(android.media.AudioManager.MODE_IN_COMMUNICATION)); assertTrue(callOwnsAudio(android.media.AudioManager.MODE_IN_CALL))
+        assertFalse(callOwnsAudio(android.media.AudioManager.MODE_NORMAL)); assertFalse(callOwnsAudio(android.media.AudioManager.MODE_RINGTONE))
+    }
 }
