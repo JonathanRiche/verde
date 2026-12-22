@@ -93,6 +93,12 @@ pub const HitAction = enum {
     memory_text,
     /// Memory editor Save.
     memory_save,
+    /// Skills tab: a skill in the list (index into the list).
+    skill_row,
+    /// Skills tab button (index is a `companion_skills_panel.Control`).
+    skill_control,
+    /// The open skill's text (click places the caret; drag selects).
+    skill_text,
     /// R9 Rules tab control (index encodes control and item, see `companion_rules_panel`).
     rule_control,
     /// R9 rule editor text field.
@@ -827,6 +833,8 @@ pub const FullTab = enum {
     crew,
     routines,
     memory,
+    /// The companion's private skills.
+    skills,
     /// R9: standing rules and commitments.
     rules,
     settings,
@@ -838,6 +846,7 @@ pub const FullTab = enum {
             .crew => "Crew",
             .routines => "Routines",
             .memory => "Memory",
+            .skills => "Skills",
             .rules => "Rules",
             .settings => "⚙︎",
         };

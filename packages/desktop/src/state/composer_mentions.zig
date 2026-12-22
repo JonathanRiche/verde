@@ -739,17 +739,17 @@ pub fn parseRemembered(role_is_system: bool, author: []const u8, body: []const u
 }
 
 /// R5 self tools a companion calls on its own thread.
-pub const SelfTool = enum { soul, user, rename, look, finish, forget, autonomy, scope };
+pub const SelfTool = enum { soul, user, rename, look, finish, forget, autonomy, scope, create_skill, update_skill, remove_skill };
 
 pub const SelfToolCall = struct {
     tool: SelfTool,
-    /// New name for `rename` (still JSON-escaped).
+    /// New name for `rename`, or the skill's name (still JSON-escaped).
     name: []const u8 = "",
 };
 
 /// Recognizes a self tool row (`update_soul`, `update_user`,
 /// `update_profile`, `finish_setup`, and for R10 `set_autonomy`,
-/// `set_scope`, `forget`) the way `parseRemembered` does.
+/// `set_scope`, `forget`, and the skill tools) the way `parseRemembered` does.
 pub fn parseSelfTool(role_is_system: bool, author: []const u8, body: []const u8, failed: bool) ?SelfToolCall {
     if (!role_is_system or failed) return null;
     const head = body[0..@min(body.len, 200)];
@@ -760,6 +760,9 @@ pub fn parseSelfTool(role_is_system: bool, author: []const u8, body: []const u8,
         .{ .token = "finish_setup", .tool = .finish },
         .{ .token = "set_autonomy", .tool = .autonomy },
         .{ .token = "set_scope", .tool = .scope },
+        .{ .token = "create_skill", .tool = .create_skill },
+        .{ .token = "update_skill", .tool = .update_skill },
+        .{ .token = "remove_skill", .tool = .remove_skill },
     };
     // "forget" is a common word: only the tool title (or a body that starts with it) counts.
     if (std.ascii.findIgnoreCase(author, "forget") != null or std.ascii.startsWithIgnoreCase(head, "forget")) {
@@ -775,7 +778,10 @@ pub fn parseSelfTool(role_is_system: bool, author: []const u8, body: []const u8,
         if (entry.tool == .look) {
             if (jsonStringField(body, "name")) |name| if (name.len > 0) return .{ .tool = .rename, .name = name };
         }
-        return .{ .tool = entry.tool };
+        switch (entry.tool) {
+            .create_skill, .update_skill, .remove_skill => return .{ .tool = entry.tool, .name = jsonStringField(body, "name") orelse "" },
+            else => return .{ .tool = entry.tool },
+        }
     }
     return null;
 }
@@ -1406,6 +1412,9 @@ test "self tool rows map to their chips" {
     try std.testing.expectEqual(SelfTool.look, (parseSelfTool(true, "verde · update_profile", "{\"look\":\"moss\"}", false) orelse return error.TestExpectedEqual).tool);
     try std.testing.expectEqual(SelfTool.finish, (parseSelfTool(true, "verde · finish_setup", "{}", false) orelse return error.TestExpectedEqual).tool);
     try std.testing.expect(parseSelfTool(true, "verde · finish_setup", "{}", true) == null);
+    const skill = parseSelfTool(true, "verde · remove_skill", "{\"name\":\"weekly-report\"}", false) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(SelfTool.remove_skill, skill.tool);
+    try std.testing.expectEqualStrings("weekly-report", skill.name);
     try std.testing.expect(parseSelfTool(true, "Read", "{}", false) == null);
 }
 

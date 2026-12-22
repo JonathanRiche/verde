@@ -95,6 +95,7 @@ const COMPANION_PRIMARY_TABS = [_]CompanionPrimaryTab{
     .{ .tab = .crew, .label = "Crew" },
     .{ .tab = .routines, .label = "Routines" },
     .{ .tab = .memory, .label = "Memory" },
+    .{ .tab = .skills, .label = "Skills" },
 };
 
 const CompanionMenuItem = union(enum) {

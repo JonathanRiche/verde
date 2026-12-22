@@ -22,6 +22,7 @@ const companion_art = @import("companion_art.zig");
 const companion_art_data = @import("companion_art_data.zig");
 const rules_panel = @import("companion_rules_panel.zig");
 const memory_panel = @import("companion_memory_panel.zig");
+const skills_panel = @import("companion_skills_panel.zig");
 const file_icons = @import("file_icons.zig");
 const mentions = @import("verde_remote").mentions;
 const builtin = @import("builtin");
@@ -299,6 +300,9 @@ pub fn refreshHits(state: *runtime.AppState, width: f32, height: f32) void {
     if (!state.isCompanionEnabled()) {
         if (state.live_voice.engine != null) state.live_voice.stop(state);
         state.reconcileCompanionAvailability();
+        // Still collects answers: a paired host's one request slot stays
+        // taken until they are.
+        skills_panel.tick(state, false);
         return;
     }
     state.syncCompanionProjection();
@@ -309,6 +313,7 @@ pub fn refreshHits(state: *runtime.AppState, width: f32, height: f32) void {
     if (schedules.ran) state.setSidebarNotice("Scheduled task started.");
     if (schedules.changed) state.markDirty();
     rules_panel.tick(state);
+    skills_panel.tick(state, inspectorTabShown(state, .skills));
     companion.frame_width = width;
     companion.frame_height = height;
     const geometry = computeGeometry(state, width, height);
@@ -330,6 +335,7 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
         if (state.handleMentionChipMouseButton(.companion, x, y, down)) return true;
     }
     if (inspectorTabShown(state, .memory) and memory_panel.handleMenuPointer(state, inspectorTabBody(state), x, y, button, down)) return true;
+    if (inspectorTabShown(state, .skills) and skills_panel.handleMenuPointer(state, inspectorTabBody(state), x, y, button, down)) return true;
     const result = state.companion_controller.handlePointerButton(x, y, button, down);
     if (button == 1 and !down) {
         if (state.companion_controller.endDockPress()) |was_click| {
@@ -344,11 +350,17 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
         return true;
     }
     if (button == 1 and !down and memory_panel.endDrag()) return true;
+    if (button == 1 and !down and skills_panel.endDrag()) return true;
     if (button == 1 and !down and rules_panel.endFieldDrag()) return true;
     // Any other click takes the keyboard from the text (Save leaves it there).
     if (down and result.action != .memory_text and result.action != .memory_save) memory_panel.blur();
+    if (down and result.action != .skill_text and result.action != .skill_control) skills_panel.blur();
     if (down and button == 3 and companion.menu == .none and companion.hitAt(x, y) == .memory_text) {
         memory_panel.openMenu(state, x, y);
+        return true;
+    }
+    if (down and button == 3 and companion.menu == .none and companion.hitAt(x, y) == .skill_text) {
+        skills_panel.openMenu(state, x, y);
         return true;
     }
     if (down and !result.consumed) rules_panel.blurField();
@@ -420,6 +432,9 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
             .card_action => handleCardAction(state, result.index / 4, @intCast(result.index % 4)),
             .memory_file, .memory_text, .memory_save => if (down and button == 1) {
                 memory_panel.press(state, inspectorTabBody(state), action, result.index, x, y, clicks);
+            },
+            .skill_row, .skill_control, .skill_text => if (down and button == 1) {
+                skills_panel.press(state, inspectorTabBody(state), action, result.index, x, y, clicks);
             },
             .rule_control, .rule_field, .rule_scope, .rule_pick => if (down and button == 1) {
                 const main = mainViewGeometry(state) orelse computeGeometry(state, companion.frame_width, companion.frame_height);
@@ -592,6 +607,7 @@ pub fn handleMouseMotion(state: *runtime.AppState, x: f32, y: f32, dragging: boo
         return true;
     }
     if (inspectorTabShown(state, .memory) and memory_panel.dragTo(state, inspectorTabBody(state), x, y)) return true;
+    if (inspectorTabShown(state, .skills) and skills_panel.dragTo(state, inspectorTabBody(state), x, y)) return true;
     {
         const main = mainViewGeometry(state) orelse computeGeometry(state, companion.frame_width, companion.frame_height);
         if (rules_panel.dragField(state, main.tab_body, x, y)) return true;
@@ -641,6 +657,11 @@ pub fn handleWheel(state: *runtime.AppState, x: f32, y: f32, wheel_y: f32) bool 
     if (companion.menu == .none and wheel_geometry.right_panel.w > 0.0 and companion.full_tab == .memory and pointInRect(wheel_geometry.tab_body, x, y)) {
         memory_panel.scrollBy(state, delta);
         state.markDirty();
+        return true;
+    }
+    if (companion.menu == .none and wheel_geometry.right_panel.w > 0.0 and companion.full_tab == .skills and pointInRect(wheel_geometry.tab_body, x, y)) {
+        skills_panel.scrollBy(delta);
+        refreshAfterKey(state);
         return true;
     }
     if (companion.menu == .none and wheel_geometry.right_panel.w > 0.0 and companion.full_tab == .rules and pointInRect(wheel_geometry.tab_body, x, y)) {
@@ -729,11 +750,13 @@ pub fn systemCursorAt(state: *runtime.AppState, x: f32, y: f32) ?palette.platfor
         if (state.mentionChipWantsPointerAt(.companion, x, y)) return .pointer;
     }
     if (inspectorTabShown(state, .memory) and companion.menu == .none) if (memory_panel.ownsPointer(state)) if (memory_panel.cursorAt(state, inspectorTabBody(state), x, y)) |cursor| return cursor;
+    if (inspectorTabShown(state, .skills) and companion.menu == .none and skills_panel.ownsPointer()) if (skills_panel.cursorAt(state, inspectorTabBody(state), x, y)) |cursor| return cursor;
     const action = companion.hitAt(x, y) orelse return null;
     return switch (action) {
         .menu_dismiss, .live_pill, .sheet_backdrop, .sheet_body => .default,
         .sheet_name_field, .rule_field => .text,
         .memory_text => memory_panel.cursorAt(state, inspectorTabBody(state), x, y) orelse .default,
+        .skill_text => skills_panel.cursorAt(state, inspectorTabBody(state), x, y) orelse .default,
         .body => if (companion.menu == .none and companion.view == .conversation and conversationMentionHitAt(x, y) != null)
             .pointer
         else if (companion.menu == .none and (overConversationText(state, x, y) or overScheduleText(state, x, y)))
@@ -4957,6 +4980,7 @@ fn registerFullViewHits(state: *runtime.AppState, geometry: Geometry) void {
             addTabHit(companion, layout.freely, .routines_freely, 0);
         },
         .memory => memory_panel.registerHits(state, geometry.tab_body),
+        .skills => skills_panel.registerHits(state, geometry.tab_body),
         .rules => rules_panel.registerHits(state, geometry.tab_body),
         .activity => {},
     }
@@ -5046,8 +5070,11 @@ pub fn handleMainViewKeyDown(state: *runtime.AppState, event: *const palette.eve
                 const main = mainViewGeometry(state) orelse computeGeometry(state, companion.frame_width, companion.frame_height);
                 rules_panel.revealFocus(companion.main_stops[next].rect, main.tab_body);
             }
+            revealSkillRow(state);
         },
-        .escape => if (rules_panel.isControl(companion.main_focus.?.action) and rules_panel.cancelEditorFromKeyboard(state)) {
+        .escape => if (companion.full_tab == .skills and skills_panel.isControl(companion.main_focus.?.action) and skills_panel.escape(state)) {
+            // One layer closed: a question, the editor, or the open skill.
+        } else if (rules_panel.isControl(companion.main_focus.?.action) and rules_panel.cancelEditorFromKeyboard(state)) {
             // R9: Escape closes the rule editor first; focus returns to the tab strip.
             companion.main_focus = for (companion.main_stops[0..companion.main_stop_count]) |stop| {
                 if (stop.action == .full_tab) break stop;
@@ -5076,6 +5103,13 @@ pub fn handleMainViewKeyDown(state: *runtime.AppState, event: *const palette.eve
                 }
             }
             if (event.key == .home or event.key == .end) return true;
+            if (companion.main_focus.?.action == .skill_row) {
+                skills_panel.moveRow(state, event.key == .down);
+                revealSkillRow(state);
+                refreshAfterKey(state);
+                companion.main_focus_visible = true;
+                return true;
+            }
             if (companion.main_focus.?.action != .rule_pick) return true;
             rules_panel.movePick(state, event.key == .down);
         },
@@ -5106,6 +5140,12 @@ pub fn handleMainViewKeyDown(state: *runtime.AppState, event: *const palette.eve
     companion.main_focus_visible = true;
     refreshAfterKey(state);
     return true;
+}
+
+/// Scrolls the focused skill into view.
+fn revealSkillRow(state: *runtime.AppState) void {
+    const focus = state.companion_controller.main_focus orelse return;
+    if (focus.action == .skill_row) skills_panel.revealFocus(focus.rect, inspectorTabBody(state));
 }
 
 fn refreshAfterKey(state: *runtime.AppState) void {
@@ -5143,6 +5183,7 @@ fn runMainAction(state: *runtime.AppState, action: controller.HitAction, index: 
             if (companion.handleScheduleAction(.schedule_expand, index)) |intent| _ = state.companion_schedules.submit(intent);
         },
         .memory_file, .memory_save, .memory_text => memory_panel.activate(state, action, index),
+        .skill_row, .skill_control, .skill_text => skills_panel.activate(state, action, index),
         // Scope chips are one stop; arrows pick, Enter/Space do nothing more.
         .rule_scope => {},
         .rule_control, .rule_field => rules_panel.activate(state, action, index),
@@ -5460,7 +5501,7 @@ fn fullTabLayout(state: *runtime.AppState, geometry: Geometry) FullTabLayout {
         .routines => {
             _ = layoutCards(state, &layout, body, body.y, proposalCard);
         },
-        .activity, .memory, .rules => {},
+        .activity, .memory, .skills, .rules => {},
     }
     if (companion.full_tab == .crew) if (nextRoutine(state)) |schedule| {
         const card_h = 96.0 * s;
@@ -5643,6 +5684,7 @@ fn renderRightPanel(state: *runtime.AppState, geometry: Geometry) void {
         },
         .activity => renderActivityTab(state, body),
         .memory => memory_panel.render(state, body),
+        .skills => skills_panel.render(state, body),
         .rules => rules_panel.render(state, body),
         .settings => {
             renderTabMessage(state, .{ .x = body.x, .y = body.y, .w = body.w, .h = 60.0 * s }, "Appearance, which workspaces it works in, autonomy, and brain.");
@@ -5845,7 +5887,7 @@ fn renderSectionHeading(state: *runtime.AppState, rect: palette.Rect, text: []co
 
 /// A friendly empty state: a title and a muted explanation, centered in
 /// the upper part of the tab.
-fn renderTabEmpty(state: *runtime.AppState, body: palette.Rect, title: []const u8, text: []const u8) void {
+pub fn renderTabEmpty(state: *runtime.AppState, body: palette.Rect, title: []const u8, text: []const u8) void {
     const s = companionScale();
     const chrome = theme.companionChrome();
     const top = body.y + @min(48.0 * s, body.h * 0.15);
@@ -6054,25 +6096,32 @@ fn inspectorTabBody(state: *runtime.AppState) palette.Rect {
 fn releaseHiddenInspectorInput(state: *runtime.AppState) bool {
     const visible = inspectorFieldsVisible(state);
     if (!inspectorTabShown(state, .memory)) memory_panel.blur();
+    if (!inspectorTabShown(state, .skills)) skills_panel.blur();
     if (!inspectorTabShown(state, .rules)) rules_panel.blurField();
     return visible;
 }
 
 /// Keeps platform text input on while a right-panel text field is focused.
 pub fn inspectorWantsTextInput(state: *const runtime.AppState) bool {
-    return inspectorFieldsVisible(state) and (rules_panel.wantsTextInput(state) or memory_panel.wantsTextInput(state));
+    return inspectorFieldsVisible(state) and (rules_panel.wantsTextInput(state) or memory_panel.wantsTextInput(state) or skills_panel.wantsTextInput(state));
 }
 
-/// Keys for the focused text field of the Rules or Memory tab.
+/// Keys for the focused text field of the Rules, Memory or Skills tab.
 pub fn handleInspectorKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEvent) bool {
     if (!releaseHiddenInspectorInput(state)) return false;
     if (rules_panel.handleKeyDown(state, event)) return true;
+    if (inspectorTabShown(state, .skills)) {
+        if (!skills_panel.handleKey(state, inspectorTabBody(state), event)) return false;
+        refreshAfterKey(state);
+        return true;
+    }
     return inspectorTabShown(state, .memory) and memory_panel.handleKey(state, inspectorTabBody(state), event);
 }
 
 pub fn handleInspectorTextInput(state: *runtime.AppState, text: []const u8) bool {
     if (!releaseHiddenInspectorInput(state)) return false;
     if (rules_panel.handleTextInput(state, text)) return true;
+    if (inspectorTabShown(state, .skills)) return skills_panel.handleTextInput(state, text);
     return inspectorTabShown(state, .memory) and memory_panel.handleTextInput(state, text);
 }
 
@@ -10193,6 +10242,288 @@ test "memory drafts survive reads, failed saves and companion switches, and part
     try std.testing.expect(docs.saving == null);
     render(&state, 2000.0, 900.0);
     try std.testing.expect(batchHasText(&state.palette_overlay_batch, "over the 64 KB limit"));
+}
+
+const skill_store = @import("../state/companion_skills.zig");
+
+/// A frame: ticks the panel (which sends or applies requests) and lays it out.
+fn skillsFrame(state: *runtime.AppState) void {
+    skills_panel.tick(state, inspectorTabShown(state, .skills));
+    registerHits(state, computeGeometry(state, 2000.0, 900.0));
+    state.palette_overlay_batch.clear();
+    render(state, 2000.0, 900.0);
+}
+
+fn expectSkillsText(state: *runtime.AppState, needle: []const u8) !void {
+    if (batchHasText(&state.palette_overlay_batch, needle)) return;
+    std.debug.print("not drawn: {s}\n", .{needle});
+    return error.TestExpectedEqual;
+}
+
+fn pressSkillControl(state: *runtime.AppState, control: skills_panel.Control) !void {
+    const companion = &state.companion_controller;
+    const hit = for (companion.hits[0..companion.hit_count]) |hit| {
+        if (hit.action == .skill_control and hit.index == @backingInt(control)) break hit;
+    } else return error.TestControlMissing;
+    const x = hit.rect.x + hit.rect.w * 0.5;
+    const y = hit.rect.y + hit.rect.h * 0.5;
+    try std.testing.expectEqual(@as(?palette.platform.CursorShape, .pointer), systemCursorAt(state, x, y));
+    try std.testing.expectEqual(@as(?controller.HitAction, .skill_control), companion.hitAt(x, y));
+    skills_panel.press(state, inspectorTabBody(state), hit.action, hit.index, x, y, 1);
+    skillsFrame(state);
+}
+
+const TEST_SKILL_LIST =
+    \\{"result":{"skills":[{"name":"deploy","description":"Ships the site","path":"/s/deploy/SKILL.md","legacy":false,"other_files":2,"fingerprint":"f1","problem":null},
+    \\{"name":"odd","description":"","path":"/s/odd/SKILL.md","legacy":false,"other_files":0,"fingerprint":"g1","problem":"name_mismatch"}],"total":2}}
+;
+
+/// The Skills tab in the sidecar with `TEST_SKILL_LIST` loaded.
+fn openSkillsTab(allocator: std.mem.Allocator, state: *runtime.AppState) !void {
+    addTestCompanion(state, 0, "cmp_a", "Juniper");
+    openTestPanel(state, 2000.0, 900.0);
+    state.companion_controller.identity.name.set("Juniper");
+    state.companion_controller.expanded = true;
+    state.companion_controller.full_tab = .skills;
+    skills_panel.reset(allocator);
+    skill_store.reset();
+    skill_store.captureRequests();
+    skillsFrame(state);
+    try expectSkillsText(state, "Loading skills");
+    skill_store.deliver(TEST_SKILL_LIST);
+    skillsFrame(state);
+}
+
+fn openTestSkill(state: *runtime.AppState, content: []const u8) !void {
+    skills_panel.activate(state, .skill_row, 0);
+    skillsFrame(state);
+    try std.testing.expectEqual(skill_store.Kind.read, skill_store.lastRequest().?.kind);
+    try deliverSkill(content, "f1");
+    skillsFrame(state);
+    try std.testing.expectEqualStrings(content, skills_panel.editorText());
+}
+
+fn deliverSkill(content: []const u8, fingerprint: []const u8) !void {
+    const json = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .result = .{ .name = "deploy", .path = "p", .legacy = false, .content = content, .fingerprint = fingerprint } }, .{});
+    defer std.testing.allocator.free(json);
+    skill_store.deliver(json);
+}
+
+test "skills tab lists skills, opens them from the keyboard, and reports problems, empty and old daemons" {
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+    defer skill_store.reset();
+    defer skills_panel.reset(allocator);
+    try openSkillsTab(allocator, &state);
+    const companion = &state.companion_controller;
+    try expectSkillsText(&state, "Ships the site");
+    try expectSkillsText(&state, "The name inside the file");
+    try std.testing.expectEqual(@as(usize, 2), countHits(&state, .skill_row));
+
+    companion.main_focus = for (companion.main_stops[0..companion.main_stop_count]) |stop| {
+        if (stop.action == .skill_row) break stop;
+    } else return error.TestStopMissing;
+    companion.main_focus_visible = true;
+    const down: palette.event.KeyEvent = .{ .key = .down };
+    const up: palette.event.KeyEvent = .{ .key = .up };
+    const enter: palette.event.KeyEvent = .{ .key = .@"return" };
+    const escape: palette.event.KeyEvent = .{ .key = .escape };
+    try std.testing.expect(handleMainViewKeyDown(&state, &down));
+    try std.testing.expectEqual(@as(usize, 1), companion.main_focus.?.index);
+    try std.testing.expect(handleMainViewKeyDown(&state, &up));
+    try std.testing.expect(handleMainViewKeyDown(&state, &enter));
+    try std.testing.expectEqual(controller.HitAction.skill_control, companion.main_focus.?.action);
+    skillsFrame(&state);
+    try deliverSkill("---\nname: deploy\n---\nPush it.\n", "f1");
+    skillsFrame(&state);
+    try expectSkillsText(&state, "Push it.");
+    // Text is selectable but takes no typing until Edit.
+    skills_panel.activate(&state, .skill_text, 0);
+    try std.testing.expect(!inspectorWantsTextInput(&state));
+    _ = handleInspectorTextInput(&state, "x");
+    try std.testing.expectEqualStrings("---\nname: deploy\n---\nPush it.\n", skills_panel.editorText());
+    // Escape: text, then back to the list's row, then out.
+    try std.testing.expect(handleInspectorKeyDown(&state, &escape));
+    try std.testing.expect(handleMainViewKeyDown(&state, &escape));
+    try std.testing.expectEqual(controller.HitAction.skill_row, companion.main_focus.?.action);
+    try std.testing.expect(handleMainViewKeyDown(&state, &escape));
+    try std.testing.expect(companion.main_focus == null);
+
+    skill_store.requestRefresh();
+    skillsFrame(&state);
+    skill_store.deliver("{\"result\":{\"skills\":[],\"total\":0}}");
+    skillsFrame(&state);
+    try expectSkillsText(&state, "No skills yet");
+    skill_store.requestRefresh();
+    skillsFrame(&state);
+    skill_store.deliver("{\"error\":{\"code\":\"skill_unreadable\",\"message\":\"The skills folder can't be read.\"}}");
+    skillsFrame(&state);
+    try expectSkillsText(&state, "The skills folder can't be read.");
+    try pressSkillControl(&state, .retry);
+    skill_store.deliver("{\"error\":{\"code\":\"unknown_method\",\"message\":\"\"}}");
+    skillsFrame(&state);
+    try expectSkillsText(&state, "update");
+    try std.testing.expectEqual(@as(usize, 0), countHits(&state, .skill_row));
+}
+
+test "skill drafts survive refreshes, conflicts and companion switches, and saves name the opened version" {
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+    defer skill_store.reset();
+    defer skills_panel.reset(allocator);
+    try openSkillsTab(allocator, &state);
+    addTestCompanion(&state, 1, "cmp_b", "Otto");
+    try openTestSkill(&state, "one");
+    try pressSkillControl(&state, .edit);
+    try std.testing.expect(inspectorWantsTextInput(&state));
+    try std.testing.expect(handleInspectorTextInput(&state, "my "));
+
+    // The file changes underneath: the refresh re-reads it but keeps the draft.
+    const changed = try std.mem.replaceOwned(u8, allocator, TEST_SKILL_LIST, "\"f1\"", "\"f2\"");
+    defer allocator.free(changed);
+    skill_store.requestRefresh();
+    skillsFrame(&state);
+    skill_store.deliver(changed);
+    skillsFrame(&state);
+    skillsFrame(&state);
+    try std.testing.expectEqual(skill_store.Kind.read, skill_store.lastRequest().?.kind);
+    try deliverSkill("two", "f2");
+    skillsFrame(&state);
+    try std.testing.expectEqualStrings("my one", skills_panel.editorText());
+    try expectSkillsText(&state, "changed since you opened it");
+
+    // Saving still names the version the draft started from, so it is refused.
+    try pressSkillControl(&state, .save);
+    try std.testing.expectEqual(skill_store.Kind.write, skill_store.lastRequest().?.kind);
+    try std.testing.expectEqualStrings("{\"id\":\"cmp_a\",\"name\":\"deploy\",\"content\":\"my one\",\"expected_fingerprint\":\"f1\"}", skill_store.lastRequest().?.params_json);
+    skill_store.deliver("{\"error\":{\"code\":\"skill_conflict\",\"message\":\"This skill changed.\"}}");
+    skillsFrame(&state);
+    try std.testing.expectEqualStrings("my one", skills_panel.editorText());
+    try std.testing.expect(skills_panel.isEditing());
+
+    // Another companion never shows the draft; coming back restores it.
+    state.companion_roster.active_index = 1;
+    skillsFrame(&state);
+    try std.testing.expectEqualStrings("", skills_panel.editorText());
+    skill_store.deliver("{\"result\":{\"skills\":[],\"total\":0}}");
+    state.companion_roster.active_index = 0;
+    skillsFrame(&state);
+    skillsFrame(&state);
+    skill_store.deliver(changed);
+    skillsFrame(&state);
+    try expectSkillsText(&state, "Unsaved draft");
+    skills_panel.activate(&state, .skill_row, 0);
+    skillsFrame(&state);
+    try deliverSkill("two", "f2");
+    skillsFrame(&state);
+    skillsFrame(&state);
+    try std.testing.expectEqualStrings("my one", skills_panel.editorText());
+
+    // Reload is the user's choice; after it an edit saves over the new version.
+    try pressSkillControl(&state, .reload);
+    try std.testing.expectEqualStrings("my one", skills_panel.editorText());
+    try deliverSkill("two", "f2");
+    skillsFrame(&state);
+    try std.testing.expectEqualStrings("two", skills_panel.editorText());
+    try pressSkillControl(&state, .edit);
+    try std.testing.expect(handleInspectorTextInput(&state, "x"));
+    // Cancel asks before dropping changes.
+    try pressSkillControl(&state, .cancel);
+    try std.testing.expect(skills_panel.isEditing());
+    try expectSkillsText(&state, "Discard changes?");
+    // Going back to the text withdraws the question; Ctrl+S saves from there.
+    skills_panel.activate(&state, .skill_text, 0);
+    skillsFrame(&state);
+    try std.testing.expect(!batchHasText(&state.palette_overlay_batch, "Discard changes?"));
+    const save_key: palette.event.KeyEvent = .{ .key = .s, .mod = .{ .ctrl = true } };
+    try std.testing.expect(handleInspectorKeyDown(&state, &save_key));
+    skillsFrame(&state);
+    try std.testing.expect(std.mem.indexOf(u8, skill_store.lastRequest().?.params_json, "\"expected_fingerprint\":\"f2\"") != null);
+    skill_store.deliver("{\"result\":{\"revision\":3,\"name\":\"deploy\",\"fingerprint\":\"f3\"}}");
+    skillsFrame(&state);
+    try std.testing.expect(!skills_panel.isEditing());
+    try std.testing.expectEqualStrings("xtwo", skills_panel.editorText());
+}
+
+test "removing a skill asks first, names its other files, and tells when an older copy takes over" {
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+    defer skill_store.reset();
+    defer skills_panel.reset(allocator);
+    try openSkillsTab(allocator, &state);
+    try openTestSkill(&state, "one");
+    try pressSkillControl(&state, .remove);
+    try std.testing.expect(skill_store.lastRequest().?.kind != .remove);
+    try expectSkillsText(&state, "Remove the skill “deploy” from Juniper?");
+    try expectSkillsText(&state, "2 other files");
+    try pressSkillControl(&state, .keep);
+    try pressSkillControl(&state, .remove);
+    try pressSkillControl(&state, .remove_confirm);
+    try std.testing.expectEqualStrings("{\"id\":\"cmp_a\",\"name\":\"deploy\"}", skill_store.lastRequest().?.params_json);
+    try std.testing.expectEqual(skill_store.Kind.remove, skill_store.lastRequest().?.kind);
+    skill_store.deliver("{\"result\":{\"revision\":4,\"name\":\"deploy\",\"legacy_remains\":true}}");
+    skillsFrame(&state);
+    try expectSkillsText(&state, "An older copy of it is now in use.");
+    try std.testing.expectEqual(@as(usize, 0), countHits(&state, .skill_text));
+}
+
+test "skills tab lays out inside narrow and wide panels, scrolls, and follows a remote companion's host" {
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+    defer skill_store.reset();
+    defer skills_panel.reset(allocator);
+    try openSkillsTab(allocator, &state);
+    const companion = &state.companion_controller;
+    var rows: std.ArrayList(u8) = .empty;
+    defer rows.deinit(allocator);
+    try rows.appendSlice(allocator, "{\"result\":{\"skills\":[");
+    for (0..64) |index| try rows.print(allocator, "{s}{{\"name\":\"skill-{d}\",\"description\":\"Does a rather long thing in many words, again and again, so that it wraps\",\"path\":\"p\",\"other_files\":0,\"fingerprint\":\"f\"}}", .{ if (index > 0) "," else "", index });
+    try rows.appendSlice(allocator, "],\"total\":70}}");
+    skill_store.requestRefresh();
+    skillsFrame(&state);
+    skill_store.deliver(rows.items);
+    skillsFrame(&state);
+    const body = inspectorTabBody(&state);
+    for ([_]f32{ 220.0, 700.0 }) |width| {
+        companion.hit_count = 0;
+        companion.main_stop_count = 0;
+        const area: palette.Rect = .{ .x = body.x, .y = body.y, .w = width, .h = 300.0 };
+        skills_panel.registerHits(&state, area);
+        try std.testing.expect(companion.hit_count > 0);
+        for (companion.hits[0..companion.hit_count]) |hit| {
+            try std.testing.expect(hit.rect.x >= area.x and hit.rect.x + hit.rect.w <= area.x + area.w + 0.5);
+            try std.testing.expect(hit.rect.y >= area.y and hit.rect.y + hit.rect.h <= area.y + area.h + 0.5);
+        }
+        // Every row is reachable with the keyboard, also below the fold.
+        try std.testing.expectEqual(@as(usize, 64), companion.main_stop_count);
+    }
+    skillsFrame(&state);
+    try std.testing.expect(handleWheel(&state, body.x + 20.0, body.y + 20.0, -500.0));
+    skillsFrame(&state);
+    try expectSkillsText(&state, "skill-63");
+    try expectSkillsText(&state, "Showing 64 of 70 skills.");
+
+    // The same id on a paired host is another companion: ask that host only.
+    state.companion_roster.entries[0].is_remote = true;
+    state.companion_roster.entries[0].profile_id.set("host-1");
+    skillsFrame(&state);
+    try std.testing.expectEqualStrings("host-1", skill_store.lastRequest().?.target.host.slice());
+    try std.testing.expectEqual(@as(usize, 0), countHits(&state, .skill_row));
+    skill_store.deliver("{\"error\":{\"code\":\"forbidden\",\"message\":\"\"}}");
+    skillsFrame(&state);
+    try expectSkillsText(&state, "needs a newer Verde");
 }
 
 test "companion main view uses only the unified inspector geometry" {

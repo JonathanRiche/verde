@@ -1453,7 +1453,7 @@ fn renderSearch(state: *runtime.AppState, box: palette.Rect, clip: palette.Rect)
     }
 }
 
-fn toneColor(tone: Tone) [4]f32 {
+pub fn toneColor(tone: Tone) [4]f32 {
     const chrome = theme.companionChrome();
     return switch (tone) {
         .normal => chrome.text,

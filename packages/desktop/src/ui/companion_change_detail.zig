@@ -1,6 +1,6 @@
 //! Companions v2 R10: the "what changed" popover for a companion's
 //! self-change chips (personality, what it knows about you, Remembered,
-//! Forgot, profile, autonomy, scope, rules) in its own thread.
+//! Forgot, profile, autonomy, scope, rules, skills) in its own thread.
 //!
 //! The popover floats over the transcript next to its chip, so the
 //! transcript's layout and scroll offset never change when it opens or
@@ -8,7 +8,7 @@
 //! header (what, when), `+` added lines in green, `−` removed lines in red
 //! (a replacement is a −/+ pair), loading / error / unavailable / legacy
 //! states, and Copy, the chip's old action (Open Memory, Edit look, Open
-//! Rules) and Close. Text is selectable (`line_selection`); Escape, a click
+//! Rules, Open Skills) and Close. Text is selectable (`line_selection`); Escape, a click
 //! outside, or the chip again closes it. Data: `state/companion_changes.zig`.
 
 const std = @import("std");
@@ -41,7 +41,7 @@ const BUTTON_H_CSS: f32 = 28.0;
 const MAX_VISUAL: usize = 512;
 
 /// What the chip's secondary button does (the chip's pre-R10 action).
-pub const Secondary = enum { none, memory, edit_look, rules };
+pub const Secondary = enum { none, memory, edit_look, rules, skills };
 
 pub const Button = enum { copy, secondary, retry, close };
 
@@ -308,6 +308,7 @@ fn buttonLabel(button: Button) []const u8 {
             .memory => "Open Memory",
             .edit_look => "Edit look",
             .rules => "Open Rules",
+            .skills => "Open Skills",
             .none => "",
         },
         .retry => "Retry",
@@ -624,6 +625,10 @@ fn runSecondary(state: *runtime.AppState, secondary: Secondary) void {
         .rules => {
             companion_ui.openFullView(state, index, .rules);
             @import("companion_rules_panel.zig").showRules(state);
+        },
+        .skills => {
+            companion_ui.openFullView(state, index, .skills);
+            @import("companion_skills_panel.zig").showSkills(state);
         },
     }
 }

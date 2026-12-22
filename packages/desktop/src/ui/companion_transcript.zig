@@ -570,6 +570,17 @@ pub fn selfToolLabel(state: *runtime.AppState, call: composer_mentions.SelfToolC
         .forget => "🧹 Forgot a memory",
         .autonomy => "✏️ Changed autonomy",
         .scope => "✏️ Changed where it works",
+        .create_skill, .update_skill, .remove_skill => blk: {
+            const verb = switch (call.tool) {
+                .create_skill => "Created",
+                .remove_skill => "Removed",
+                else => "Updated",
+            };
+            var buf: [96]u8 = undefined;
+            const skill = composer_mentions.unescapeInto(call.name, &buf);
+            if (skill.len == 0) break :blk std.fmt.allocPrint(arena, "🧩 {s} a skill", .{verb}) catch "🧩 Changed a skill";
+            break :blk std.fmt.allocPrint(arena, "🧩 {s} skill: {s}", .{ verb, skill }) catch "🧩 Changed a skill";
+        },
     };
 }
 
@@ -805,6 +816,7 @@ fn toggleChangeDetail(state: *runtime.AppState, kind: companion_chat_bits.HitKin
                 .look => .edit_look,
                 .soul, .user, .rename, .forget, .finish => .memory,
                 .autonomy, .scope => .none,
+                .create_skill, .update_skill, .remove_skill => .skills,
             };
         },
         .rule => {
