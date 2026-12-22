@@ -24,6 +24,9 @@ const CachedImageTexture = @import("ui_types.zig").CachedImageTexture;
 
 const page = std.heap.page_allocator;
 
+/// Owner only; Windows folders take the access list of their parent.
+const PRIVATE_DIR_PERMISSIONS: std.Io.File.Permissions = if (builtin.os.tag == .windows) .default_dir else .fromMode(0o700);
+
 pub const MAX_PER_MESSAGE: usize = 12;
 const MAX_JOBS: usize = 2;
 const MAX_IMAGE_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -557,7 +560,7 @@ fn exposeStored(allocator: std.mem.Allocator, stored: []const u8, name: []const 
     const cwd = std.Io.Dir.cwd();
     const extension = storedVideoExtension(stored) orelse return error.NotAVideo;
     cwd.deleteTree(io, dir) catch {};
-    try cwd.createDir(io, dir, .fromMode(0o700));
+    try cwd.createDir(io, dir, PRIVATE_DIR_PERMISSIONS);
     const suffix: []const u8 = if (kindForPath(name) == .video) "" else extension;
     const target = try std.fmt.allocPrint(allocator, "{s}{c}{s}{s}{s}", .{ dir, std.fs.path.sep, name, if (suffix.len > 0) "." else "", suffix });
     errdefer allocator.free(target);
@@ -612,7 +615,7 @@ fn quickLookFrame(path: []const u8) ?Pixels {
     const temp = if (std.c.getenv("TMPDIR")) |value| std.mem.span(value) else "/tmp";
     var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dir = std.fmt.bufPrint(&dir_buf, "{s}/verde-preview-{x}", .{ std.mem.trimEnd(u8, temp, "/"), &random }) catch return null;
-    cwd.createDir(io, dir, .fromMode(0o700)) catch return null;
+    cwd.createDir(io, dir, PRIVATE_DIR_PERMISSIONS) catch return null;
     defer cwd.deleteTree(io, dir) catch {};
     // Quick Look goes by extension, which a stored attachment lacks.
     var named_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
