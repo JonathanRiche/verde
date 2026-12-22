@@ -150,7 +150,7 @@ final class CompanionNavigationTests: XCTestCase {
             try await settleSteadily(shell)
             shell.navigation.openCompanion(host: companionRoute.host)
             pushed = await poll(seconds: 5) { shell.navigation.path == [self.companionRoute] && self.stackSettled(shell) }
-            if !pushed { shell.navigation.path = [] }
+            if !pushed { print("companion nav: push not shown after 5 s; \(diagnosis(shell))"); shell.navigation.path = [] }
         }
         XCTAssertTrue(pushed, "Juniper pushed; \(diagnosis(shell))")
         // ChatCore only publishes the thread and composer after the screen's onAppear sends focus.
@@ -193,7 +193,8 @@ final class CompanionNavigationTests: XCTestCase {
     /// What the stack, the scene's windows and the app-lock read look like, for a failure message.
     private func diagnosis(_ shell: Shell) -> String {
         let stacks = navigationControllers(in: shell.window.rootViewController)
-            .map { "\($0.viewControllers.count)\($0.transitionCoordinator == nil ? "" : "+moving")" }
+            .map { "\($0.viewControllers.count)\($0.transitionCoordinator == nil ? "" : "+moving")\($0.transitionCoordinator?.isInteractive == true ? " interactive" : "")"
+                + " top \($0.topViewController.map { String(describing: type(of: $0)).prefix(60) } ?? "none")" }
         let windows = (shell.window.windowScene?.windows ?? [])
             .map { "\(type(of: $0))@\($0.windowLevel.rawValue)\($0.isHidden ? " hidden" : "")\($0.isKeyWindow ? " key" : "")" }
         let lock: String
@@ -344,7 +345,11 @@ final class CompanionNavigationTests: XCTestCase {
         // Beside the list → one stack → beside the list again (an iPad split or a rotated phone).
         for width: CGFloat in [390, 700, 1024] {
             shell.window.frame = CGRect(x: 0, y: 0, width: width, height: 900)
-            try await Task.sleep(for: .milliseconds(500))
+            // The root has laid out at the new width and its stack shows the route, not a fixed sleep.
+            try await waitUntil("laid out at \(width)", timeout: 10) {
+                shell.window.rootViewController?.view.bounds.width == width
+            }
+            try await settleSteadily(shell)
             XCTAssertEqual(shell.navigation.path, [companionRoute], "the route stays at \(width)")
             assertNoSheet(shell, "width \(width)")
             XCTAssertTrue(conversation(shell) === model, "the same conversation at \(width)")
@@ -354,9 +359,12 @@ final class CompanionNavigationTests: XCTestCase {
 
         // Closed and opened again: the same surface (tabs, draft, reading position).
         shell.navigation.path = []
-        try await Task.sleep(for: .milliseconds(300))
+        try await waitUntil("closed", timeout: 10) { shell.navigation.path.isEmpty && self.stackSettled(shell) }
+        try await settleSteadily(shell)
         shell.navigation.openCompanion(host: "alpha")
-        try await Task.sleep(for: .milliseconds(300))
+        try await waitUntil("opened again", timeout: 10) {
+            shell.navigation.path == [self.companionRoute] && self.stackSettled(shell)
+        }
         XCTAssertEqual(shell.navigation.companionSurface.tabs["juniper"], .memory)
         XCTAssertTrue(conversation(shell) === model)
         XCTAssertEqual(model.input.text, "Half-written thought")
