@@ -463,7 +463,7 @@ export function SkillsTab(props: { companion: Companion }) {
                             <span class="cursor-text select-text">{message()}</span>
                             <Show when={conflict()}>
                               <button type="button" class={BUTTON} disabled={reloading() || saving()} onClick={() => void reloadSkill()}>
-                                {reloading() ? 'Reloading…' : 'Reload'}
+                                {reloading() ? 'Reloading…' : 'Reload, drop my draft'}
                               </button>
                             </Show>
                           </div>
