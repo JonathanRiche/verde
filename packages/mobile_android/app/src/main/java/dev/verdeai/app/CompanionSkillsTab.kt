@@ -134,6 +134,7 @@ internal fun SkillsTab(companion: CompanionModel, entry: CompanionEntry) {
     var selectedName by rememberSaveable(entry.id) { mutableStateOf<String?>(null) }
     var editing by kept("editing", false)
     var draft by kept("draft", "")
+    var baseText by kept("baseText", "")
     var baseFingerprint by kept("baseFingerprint", "")
     var saving by kept("saving", false)
     var awaitingReload by kept("awaitingReload", false)
@@ -185,6 +186,7 @@ internal fun SkillsTab(companion: CompanionModel, entry: CompanionEntry) {
                 saveError = skillErrorText(opened.error.code)
             } else {
                 draft = opened.content
+                baseText = opened.content
                 baseFingerprint = opened.fingerprint
                 conflict = false
                 saveError = null
@@ -270,6 +272,7 @@ internal fun SkillsTab(companion: CompanionModel, entry: CompanionEntry) {
                         TextButton(
                             onClick = {
                                 draft = opened.content
+                                baseText = opened.content
                                 baseFingerprint = opened.fingerprint
                                 conflict = false
                                 saveError = null
@@ -309,17 +312,20 @@ internal fun SkillsTab(companion: CompanionModel, entry: CompanionEntry) {
 
             if (editing) {
                 val tooBig = isSkillTooLarge(draft)
+                var confirmDiscard by rememberSaveable { mutableStateOf(false) }
+                val closeEditor: () -> Unit = {
+                    editing = false
+                    conflict = false
+                    saveError = null
+                    awaitingReload = false
+                    sawReloadLoading = false
+                }
+                // Cancel, Back and a tap outside. A draft being reloaded was already given up.
+                val cancel: () -> Unit = {
+                    if (!saving) { if (draft != baseText && !awaitingReload) confirmDiscard = true else closeEditor() }
+                }
                 AlertDialog(
-                    onDismissRequest = {
-                        // A tap outside or Back never throws away typed text; Cancel does that on purpose.
-                        if (!saving && draft == opened?.content) {
-                            editing = false
-                            conflict = false
-                            saveError = null
-                            awaitingReload = false
-                            sawReloadLoading = false
-                        }
-                    },
+                    onDismissRequest = cancel,
                     title = { LiveOverModal(); Text("Edit $name") },
                     text = {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -408,18 +414,14 @@ internal fun SkillsTab(companion: CompanionModel, entry: CompanionEntry) {
                     },
                     dismissButton = {
                         TextButton(
-                            onClick = {
-                                editing = false
-                                conflict = false
-                                saveError = null
-                                awaitingReload = false
-                                sawReloadLoading = false
-                            },
+                            onClick = cancel,
                             enabled = !saving,
                             modifier = Modifier.named("Cancel editing $name"),
                         ) { Text("Cancel") }
                     },
                 )
+                // After the editor, so it opens on top of it.
+                if (confirmDiscard) DiscardDraftDialog(onKeep = { confirmDiscard = false }, onDiscard = closeEditor)
             }
 
             if (confirmRemove) {

@@ -14,6 +14,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -49,9 +50,22 @@ internal fun isMemoryTooLarge(text: String): Boolean = text.toByteArray(Charsets
 internal fun isMemoryConflict(result: CompanionSave): Boolean =
     result is CompanionSave.Failed && result.code == "memory_conflict"
 
+/** Asks before a changed Skills or Memory draft goes away; the same question as iOS and the file editor. */
+@Composable
+internal fun DiscardDraftDialog(onKeep: () -> Unit, onDiscard: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onKeep,
+        title = { LiveOverModal(); Text("Discard your changes?") },
+        confirmButton = {
+            TextButton(onClick = onDiscard, modifier = Modifier.testTag("draft-discard")) { Text("Discard", color = MaterialTheme.colorScheme.error) }
+        },
+        dismissButton = { TextButton(onClick = onKeep, modifier = Modifier.testTag("draft-keep")) { Text("Keep editing") } },
+    )
+}
+
 /**
  * Edits one memory file. The save names the version the draft started from, so it can't replace
- * something the companion wrote meanwhile, and the draft stays until it is saved or cancelled.
+ * something the companion wrote meanwhile, and a changed draft stays until it is saved or the user agrees to discard it.
  */
 @Composable
 internal fun MemoryEditDialog(companion: CompanionModel, entry: CompanionEntry, view: CompanionMemoryView?, edit: MemoryEdit, onClose: () -> Unit) {
@@ -64,9 +78,11 @@ internal fun MemoryEditDialog(companion: CompanionModel, entry: CompanionEntry, 
     val tooBig = isMemoryTooLarge(text)
     // The core reads memory again after a refused save; until that lands there is nothing newer to show.
     val newer = view?.let { memoryFile(it, file) ?: MemoryFile(file, "", "") }?.takeIf { it.fingerprint != base.fingerprint }
+    var confirmDiscard by rememberSaveable { mutableStateOf(false) }
+    // Cancel, Back and a tap outside.
+    val cancel: () -> Unit = { if (!saving) { if (text != base.body) confirmDiscard = true else onClose() } }
     AlertDialog(
-        // A tap outside or Back never throws away typed text; Cancel does that on purpose.
-        onDismissRequest = { if (!saving && text == base.body) onClose() },
+        onDismissRequest = cancel,
         title = { LiveOverModal(); Text("Edit $file") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -116,6 +132,8 @@ internal fun MemoryEditDialog(companion: CompanionModel, entry: CompanionEntry, 
                 modifier = Modifier.named("Save $file").testTag("memory-save-button"),
             ) { Text("Save") }
         },
-        dismissButton = { TextButton(onClick = onClose, enabled = !saving) { Text("Cancel") } },
+        dismissButton = { TextButton(onClick = cancel, enabled = !saving) { Text("Cancel") } },
     )
+    // After the editor, so it opens on top of it.
+    if (confirmDiscard) DiscardDraftDialog(onKeep = { confirmDiscard = false }, onDiscard = onClose)
 }
