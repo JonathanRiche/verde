@@ -168,7 +168,13 @@ function CompanionView(props: { companion: Companion }) {
   const row = () => companion.companions().find((item) => item.id === props.companion.id) ?? props.companion
   const wide = useWide()
   const [tab, setTab] = createSignal<RailTab>('needs')
-  createEffect(on(wide, (isWide) => { if (!isWide && tab() !== 'chat') setTab('chat'); if (isWide && tab() === 'chat') setTab('needs') }))
+  // Narrow windows show one tab at a time, starting on Chat, unless a text is
+  // being edited: leaving its tab would drop the draft.
+  const editingInRail = () => document.querySelector('#companion-rail-panel textarea') !== null
+  createEffect(on(wide, (isWide) => {
+    if (!isWide && tab() !== 'chat' && !editingInRail()) setTab('chat')
+    if (isWide && tab() === 'chat') setTab('needs')
+  }))
   const crew = createMemo(() => companion.crewIndex().filter((entry) => entry.companion_id === row().id))
   const [routines, { refetch: refetchRoutines }] = createResource(
     () => (store.connected() ? { id: row().id, thread_id: row().thread_id, rev: store.companionsRevision() } : null),
