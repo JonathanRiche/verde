@@ -197,6 +197,8 @@ if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database -q "$PREFIX/share/applications" >/dev/null 2>&1 || true
 fi
 if command -v xdg-mime >/dev/null 2>&1; then
+  # xdg-mime writes mimeapps.list here but does not create the directory.
+  mkdir -p -m 700 "${XDG_CONFIG_HOME:-$HOME/.config}" || true
   xdg-mime default verde-url-handler.desktop x-scheme-handler/verde || true
 fi
 if command -v xdg-desktop-menu >/dev/null 2>&1; then
