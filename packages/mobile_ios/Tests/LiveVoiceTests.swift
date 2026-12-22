@@ -2,6 +2,23 @@ import XCTest
 @testable import VerdeApp
 
 final class LiveProtocolTests: XCTestCase {
+    func testLiveSupportIsDecodedOnlyWhenTheSnapshotChanges() {
+        func snapshot(_ supported: Bool, voices: Int = 2) -> Data {
+            let providers = (0..<voices).map { #"{"id":"p\#($0)","label":"P","protocol":"openai_realtime","voices":["a","b"]}"# }
+            return Data(#"{"data":{"supported":\#(supported),"default_provider":"","providers":[\#(providers.joined(separator: ","))]}}"#.utf8)
+        }
+        var memo = LiveSupportMemo()
+        XCTAssertTrue(memo.supported(nil), "true until the host reports")
+        XCTAssertEqual(memo.decodes, 0)
+        let off = snapshot(false)
+        XCTAssertFalse(memo.supported(off))
+        for _ in 0..<50 { XCTAssertFalse(memo.supported(off)) }
+        XCTAssertEqual(memo.decodes, 1, "redraws reuse the value")
+        XCTAssertTrue(memo.supported(snapshot(true, voices: 3)))
+        XCTAssertEqual(memo.decodes, 2)
+        XCTAssertTrue(memo.supported(nil), "host switch without a snapshot")
+    }
+
     func testOpenAIEvents() {
         let proto = RealtimeProtocol(protocolName: "openai_realtime", provider: "openai")
         let pcm = Data([0, 1, 2, 3]).base64EncodedString()

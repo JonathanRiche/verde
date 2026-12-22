@@ -59,7 +59,9 @@ final class LiveVoice {
 
     var active: Bool { phase == .connecting || phase == .live }
     /// The host's live-voice support flag from the core's `voice` projection (defaults true until loaded).
-    var supported: Bool { LiveVoiceClient(browse: companion.browse).view?.supported != false }
+    /// Reads the snapshot (so views observe it) but decodes it only when it changed.
+    var supported: Bool { supportMemo.supported(companion.browse.session?.store.snapshots["voice"]) }
+    @ObservationIgnored private var supportMemo = LiveSupportMemo()
     /// Companion targeted by the active/connecting live voice session.
     private(set) var activeCompanionID: String?
     /// Injectable microphone-permission request (for deterministic tests).

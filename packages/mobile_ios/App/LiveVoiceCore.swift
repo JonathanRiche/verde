@@ -216,6 +216,23 @@ func decodeLiveVoiceView(_ data: Data?) -> LiveVoiceView? {
     return (try? JSONDecoder().decode(LiveVoiceQuery.self, from: data))?.data
 }
 
+/// `supported` from the last `voice` snapshot. Views read it on every redraw (once per Companions
+/// row), so the snapshot is decoded again only when its bytes change.
+struct LiveSupportMemo {
+    private var snapshot: Data?
+    private var value = true
+    /// Decodes so far (tests).
+    private(set) var decodes = 0
+
+    mutating func supported(_ data: Data?) -> Bool {
+        guard data != snapshot else { return value }
+        snapshot = data
+        value = decodeLiveVoiceView(data)?.supported != false
+        if data != nil { decodes += 1 }
+        return value
+    }
+}
+
 // MARK: - Intents
 
 enum LiveVoiceIntent {
