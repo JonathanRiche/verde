@@ -9,66 +9,26 @@
 // Additionally, you should also exclude this file from your linter and/or formatter to prevent it from being checked or modified.
 
 import { Route as rootRouteImport } from './routes/__root'
-import { Route as SitemapDotxmlRouteImport } from './routes/sitemap[.]xml'
-import { Route as PrivacyRouteImport } from './routes/privacy'
-import { Route as LlmsDottxtRouteImport } from './routes/llms[.]txt'
-import { Route as LlmsFullDottxtRouteImport } from './routes/llms-full[.]txt'
-import { Route as InstallDotshRouteImport } from './routes/install[.]sh'
-import { Route as InstallDotps1RouteImport } from './routes/install[.]ps1'
-import { Route as ConfigDotschemaDotjsonRouteImport } from './routes/config[.]schema[.]json'
-import { Route as CompareDotmdRouteImport } from './routes/compare[.]md'
-import { Route as CompareRouteImport } from './routes/compare'
-import { Route as AboutRouteImport } from './routes/about'
 import { Route as IndexRouteImport } from './routes/index'
-import { Route as DocsIndexRouteImport } from './routes/docs/index'
-import { Route as ThemesSlugRouteImport } from './routes/themes/$slug'
-import { Route as DocsSlugRouteImport } from './routes/docs/$slug'
-import { Route as ApiInstallStatsRouteImport } from './routes/api/install-stats'
+import { Route as AboutRouteImport } from './routes/about'
+import { Route as CompareRouteImport } from './routes/compare'
+import { Route as CompareDotmdRouteImport } from './routes/compare[.]md'
+import { Route as ConfigDotschemaDotjsonRouteImport } from './routes/config[.]schema[.]json'
+import { Route as InstallDotps1RouteImport } from './routes/install[.]ps1'
+import { Route as InstallDotshRouteImport } from './routes/install[.]sh'
+import { Route as LlmsFullDottxtRouteImport } from './routes/llms-full[.]txt'
+import { Route as LlmsDottxtRouteImport } from './routes/llms[.]txt'
+import { Route as PrivacyRouteImport } from './routes/privacy'
+import { Route as SitemapDotxmlRouteImport } from './routes/sitemap[.]xml'
 import { Route as ApiInstallPingRouteImport } from './routes/api/install-ping'
+import { Route as ApiInstallStatsRouteImport } from './routes/api/install-stats'
+import { Route as DocsIndexRouteImport } from './routes/docs/index'
+import { Route as DocsSlugRouteImport } from './routes/docs/$slug'
+import { Route as ThemesSlugRouteImport } from './routes/themes/$slug'
 
-const SitemapDotxmlRoute = SitemapDotxmlRouteImport.update({
-  id: '/sitemap.xml',
-  path: '/sitemap.xml',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const PrivacyRoute = PrivacyRouteImport.update({
-  id: '/privacy',
-  path: '/privacy',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const LlmsDottxtRoute = LlmsDottxtRouteImport.update({
-  id: '/llms.txt',
-  path: '/llms.txt',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const LlmsFullDottxtRoute = LlmsFullDottxtRouteImport.update({
-  id: '/llms-full.txt',
-  path: '/llms-full.txt',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const InstallDotshRoute = InstallDotshRouteImport.update({
-  id: '/install.sh',
-  path: '/install.sh',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const InstallDotps1Route = InstallDotps1RouteImport.update({
-  id: '/install.ps1',
-  path: '/install.ps1',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const ConfigDotschemaDotjsonRoute = ConfigDotschemaDotjsonRouteImport.update({
-  id: '/config.schema.json',
-  path: '/config.schema.json',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const CompareDotmdRoute = CompareDotmdRouteImport.update({
-  id: '/compare.md',
-  path: '/compare.md',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const CompareRoute = CompareRouteImport.update({
-  id: '/compare',
-  path: '/compare',
+const IndexRoute = IndexRouteImport.update({
+  id: '/',
+  path: '/',
   getParentRoute: () => rootRouteImport,
 } as any)
 const AboutRoute = AboutRouteImport.update({
@@ -76,24 +36,54 @@ const AboutRoute = AboutRouteImport.update({
   path: '/about',
   getParentRoute: () => rootRouteImport,
 } as any)
-const IndexRoute = IndexRouteImport.update({
-  id: '/',
-  path: '/',
+const CompareRoute = CompareRouteImport.update({
+  id: '/compare',
+  path: '/compare',
   getParentRoute: () => rootRouteImport,
 } as any)
-const DocsIndexRoute = DocsIndexRouteImport.update({
-  id: '/docs/',
-  path: '/docs/',
+const CompareDotmdRoute = CompareDotmdRouteImport.update({
+  id: '/compare.md',
+  path: '/compare.md',
   getParentRoute: () => rootRouteImport,
 } as any)
-const ThemesSlugRoute = ThemesSlugRouteImport.update({
-  id: '/themes/$slug',
-  path: '/themes/$slug',
+const ConfigDotschemaDotjsonRoute = ConfigDotschemaDotjsonRouteImport.update({
+  id: '/config.schema.json',
+  path: '/config.schema.json',
   getParentRoute: () => rootRouteImport,
 } as any)
-const DocsSlugRoute = DocsSlugRouteImport.update({
-  id: '/docs/$slug',
-  path: '/docs/$slug',
+const InstallDotps1Route = InstallDotps1RouteImport.update({
+  id: '/install.ps1',
+  path: '/install.ps1',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const InstallDotshRoute = InstallDotshRouteImport.update({
+  id: '/install.sh',
+  path: '/install.sh',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const LlmsFullDottxtRoute = LlmsFullDottxtRouteImport.update({
+  id: '/llms-full.txt',
+  path: '/llms-full.txt',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const LlmsDottxtRoute = LlmsDottxtRouteImport.update({
+  id: '/llms.txt',
+  path: '/llms.txt',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const PrivacyRoute = PrivacyRouteImport.update({
+  id: '/privacy',
+  path: '/privacy',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SitemapDotxmlRoute = SitemapDotxmlRouteImport.update({
+  id: '/sitemap.xml',
+  path: '/sitemap.xml',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiInstallPingRoute = ApiInstallPingRouteImport.update({
+  id: '/api/install-ping',
+  path: '/api/install-ping',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiInstallStatsRoute = ApiInstallStatsRouteImport.update({
@@ -101,9 +91,19 @@ const ApiInstallStatsRoute = ApiInstallStatsRouteImport.update({
   path: '/api/install-stats',
   getParentRoute: () => rootRouteImport,
 } as any)
-const ApiInstallPingRoute = ApiInstallPingRouteImport.update({
-  id: '/api/install-ping',
-  path: '/api/install-ping',
+const DocsIndexRoute = DocsIndexRouteImport.update({
+  id: '/docs/',
+  path: '/docs/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DocsSlugRoute = DocsSlugRouteImport.update({
+  id: '/docs/$slug',
+  path: '/docs/$slug',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ThemesSlugRoute = ThemesSlugRouteImport.update({
+  id: '/themes/$slug',
+  path: '/themes/$slug',
   getParentRoute: () => rootRouteImport,
 } as any)
 
@@ -240,67 +240,11 @@ export interface RootRouteChildren {
 
 declare module '@tanstack/solid-router' {
   interface FileRoutesByPath {
-    '/sitemap.xml': {
-      id: '/sitemap.xml'
-      path: '/sitemap.xml'
-      fullPath: '/sitemap.xml'
-      preLoaderRoute: typeof SitemapDotxmlRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/privacy': {
-      id: '/privacy'
-      path: '/privacy'
-      fullPath: '/privacy'
-      preLoaderRoute: typeof PrivacyRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/llms.txt': {
-      id: '/llms.txt'
-      path: '/llms.txt'
-      fullPath: '/llms.txt'
-      preLoaderRoute: typeof LlmsDottxtRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/llms-full.txt': {
-      id: '/llms-full.txt'
-      path: '/llms-full.txt'
-      fullPath: '/llms-full.txt'
-      preLoaderRoute: typeof LlmsFullDottxtRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/install.sh': {
-      id: '/install.sh'
-      path: '/install.sh'
-      fullPath: '/install.sh'
-      preLoaderRoute: typeof InstallDotshRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/install.ps1': {
-      id: '/install.ps1'
-      path: '/install.ps1'
-      fullPath: '/install.ps1'
-      preLoaderRoute: typeof InstallDotps1RouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/config.schema.json': {
-      id: '/config.schema.json'
-      path: '/config.schema.json'
-      fullPath: '/config.schema.json'
-      preLoaderRoute: typeof ConfigDotschemaDotjsonRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/compare.md': {
-      id: '/compare.md'
-      path: '/compare.md'
-      fullPath: '/compare.md'
-      preLoaderRoute: typeof CompareDotmdRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/compare': {
-      id: '/compare'
-      path: '/compare'
-      fullPath: '/compare'
-      preLoaderRoute: typeof CompareRouteImport
+    '/': {
+      id: '/'
+      path: '/'
+      fullPath: '/'
+      preLoaderRoute: typeof IndexRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/about': {
@@ -310,32 +254,74 @@ declare module '@tanstack/solid-router' {
       preLoaderRoute: typeof AboutRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/': {
-      id: '/'
-      path: '/'
-      fullPath: '/'
-      preLoaderRoute: typeof IndexRouteImport
+    '/compare': {
+      id: '/compare'
+      path: '/compare'
+      fullPath: '/compare'
+      preLoaderRoute: typeof CompareRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/docs/': {
-      id: '/docs/'
-      path: '/docs'
-      fullPath: '/docs/'
-      preLoaderRoute: typeof DocsIndexRouteImport
+    '/compare.md': {
+      id: '/compare.md'
+      path: '/compare.md'
+      fullPath: '/compare.md'
+      preLoaderRoute: typeof CompareDotmdRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/themes/$slug': {
-      id: '/themes/$slug'
-      path: '/themes/$slug'
-      fullPath: '/themes/$slug'
-      preLoaderRoute: typeof ThemesSlugRouteImport
+    '/config.schema.json': {
+      id: '/config.schema.json'
+      path: '/config.schema.json'
+      fullPath: '/config.schema.json'
+      preLoaderRoute: typeof ConfigDotschemaDotjsonRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/docs/$slug': {
-      id: '/docs/$slug'
-      path: '/docs/$slug'
-      fullPath: '/docs/$slug'
-      preLoaderRoute: typeof DocsSlugRouteImport
+    '/install.ps1': {
+      id: '/install.ps1'
+      path: '/install.ps1'
+      fullPath: '/install.ps1'
+      preLoaderRoute: typeof InstallDotps1RouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/install.sh': {
+      id: '/install.sh'
+      path: '/install.sh'
+      fullPath: '/install.sh'
+      preLoaderRoute: typeof InstallDotshRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/llms-full.txt': {
+      id: '/llms-full.txt'
+      path: '/llms-full.txt'
+      fullPath: '/llms-full.txt'
+      preLoaderRoute: typeof LlmsFullDottxtRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/llms.txt': {
+      id: '/llms.txt'
+      path: '/llms.txt'
+      fullPath: '/llms.txt'
+      preLoaderRoute: typeof LlmsDottxtRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/privacy': {
+      id: '/privacy'
+      path: '/privacy'
+      fullPath: '/privacy'
+      preLoaderRoute: typeof PrivacyRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/sitemap.xml': {
+      id: '/sitemap.xml'
+      path: '/sitemap.xml'
+      fullPath: '/sitemap.xml'
+      preLoaderRoute: typeof SitemapDotxmlRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/install-ping': {
+      id: '/api/install-ping'
+      path: '/api/install-ping'
+      fullPath: '/api/install-ping'
+      preLoaderRoute: typeof ApiInstallPingRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/install-stats': {
@@ -345,11 +331,25 @@ declare module '@tanstack/solid-router' {
       preLoaderRoute: typeof ApiInstallStatsRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/api/install-ping': {
-      id: '/api/install-ping'
-      path: '/api/install-ping'
-      fullPath: '/api/install-ping'
-      preLoaderRoute: typeof ApiInstallPingRouteImport
+    '/docs/': {
+      id: '/docs/'
+      path: '/docs'
+      fullPath: '/docs/'
+      preLoaderRoute: typeof DocsIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/docs/$slug': {
+      id: '/docs/$slug'
+      path: '/docs/$slug'
+      fullPath: '/docs/$slug'
+      preLoaderRoute: typeof DocsSlugRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/themes/$slug': {
+      id: '/themes/$slug'
+      path: '/themes/$slug'
+      fullPath: '/themes/$slug'
+      preLoaderRoute: typeof ThemesSlugRouteImport
       parentRoute: typeof rootRouteImport
     }
   }
