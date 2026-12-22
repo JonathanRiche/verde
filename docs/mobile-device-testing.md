@@ -6,7 +6,7 @@ this machine's Verde runtime over Tailscale.
 ## 1. Phone setup (once)
 
 1. Install the Tailscale app on the phone and sign in to the same tailnet as
-   the host. The host (`richetech`) must appear in the device list.
+   the host. The host (`<host>`) must appear in the device list.
 2. Settings → About phone → tap **Build number** 7 times to enable Developer
    options.
 3. Settings → Developer options → enable **USB debugging**. For cable-free
@@ -54,19 +54,19 @@ must not restart Verde, so the owner does this.
    mise run web-app    # rebuild
    ./zig-out/bin/verde-web --static dist --host 127.0.0.1 --port 6783 \
      --token-file ~/.local/share/verde/web/token \
-     --trusted-proxy-origin https://richetech.tailc28f01.ts.net
+     --trusted-proxy-origin https://<host>.<tailnet>.ts.net
    ```
 
-   Tailscale Serve already maps `https://richetech.tailc28f01.ts.net` to
+   Tailscale Serve already maps `https://<host>.<tailnet>.ts.net` to
    `127.0.0.1:6783`; check with `tailscale serve status`.
 
 ## 4. Pair
 
 1. Desktop: **Settings → Connections → Pair a phone**.
-2. Paste `https://richetech.tailc28f01.ts.net` as the gateway URL, keep the
+2. Paste `https://<host>.<tailnet>.ts.net` as the gateway URL, keep the
    **Full** preset, and create the link.
 3. In the app, scan the QR code (or paste the link), confirm the host, then tap
-   **Use richetech** to open Home.
+   **Use &lt;host&gt;** to open Home.
 
 Tailscale must be connected on the phone whenever the app is used.
 
@@ -84,7 +84,7 @@ Android 11+ can install over Wi-Fi.
 
 - `adb devices` shows `unauthorized`: unlock the phone and accept the prompt.
 - Pairing fails: confirm the phone's Tailscale is connected, and that
-  `https://richetech.tailc28f01.ts.net` opens in the phone's browser.
+  `https://<host>.<tailnet>.ts.net` opens in the phone's browser.
 - Collect logs: `adb logcat | grep -i verde` (the app never logs tokens,
   URLs or pair links).
 
@@ -93,7 +93,7 @@ Android 11+ can install over Wi-Fi.
 A local emulator replaces the phone for install and UI checks. It needs no
 Tailscale app, because its traffic goes out through the host's network stack.
 
-### One-time setup (already done on `richetech`)
+### One-time setup (already done on the Linux host)
 
 Everything is user-level under `~/Android/Sdk`; the AVD lives in
 `~/.android/avd`. `/dev/kvm` must be readable and writable by your user
@@ -157,15 +157,15 @@ This writes `Screenshot_<time>.png` (1080×2400) into that directory. Use
 Verified on 2026-09-26 with `verde-pixel` (API 35, google_apis):
 
 - The emulator uses the host's resolver (systemd-resolved `127.0.0.53`), which
-  forwards `*.tailc28f01.ts.net` to Tailscale MagicDNS. Inside the emulator,
-  `richetech.tailc28f01.ts.net` resolves to `100.105.26.102` and responds to
+  forwards `*.<tailnet>.ts.net` to Tailscale MagicDNS. Inside the emulator,
+  `<host>.<tailnet>.ts.net` resolves to `<tailscale-ip>` and responds to
   ping. `100.100.100.100` is reachable too.
-- Chrome in the emulator opens `https://richetech.tailc28f01.ts.net`, is
+- Chrome in the emulator opens `https://<host>.<tailnet>.ts.net`, is
   redirected to the verde-web `/login` page, and shows "Connection is secure".
   The Tailscale Let's Encrypt certificate is trusted by the Android system
   store. The app's TLS probe uses the same trust store.
 - No `-dns-server` flag, Play Store image or Tailscale app is needed. Pair with
-  the same gateway URL as a phone, `https://richetech.tailc28f01.ts.net`.
+  the same gateway URL as a phone, `https://<host>.<tailnet>.ts.net`.
   Section 4 applies unchanged, except that you paste the pair link: the
   emulator's default camera is a virtual scene and can't scan the desktop QR
   code.
