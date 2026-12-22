@@ -65,8 +65,15 @@ export const UI_KEYS = [
   'workspace_scroll_threshold',
   'unzoom_on_pane_navigation',
   'reduced_motion',
+  'reduced_motion_parts',
   'workspace_tabs',
+  'workspace_tabs_chosen',
+  'workspace_new_tab_pane',
   'companion_enabled',
+  'companion_match_theme_colors',
+  'companion_sidebar_entry',
+  'companion_palette_commands',
+  'companion_header_details',
   'companion_character',
 ] as const
 
@@ -101,7 +108,7 @@ export const OPEN_KEYS = [
 
 export const BROWSER_KEYS = ['scroll_speed', 'fast_scrolling'] as const
 
-export const TERMINAL_KEYS = ['font_size', 'profiles'] as const
+export const TERMINAL_KEYS = ['font_size', 'program_resume', 'profiles'] as const
 
 export const TRANSCRIPT_KEYS = [
   'tool_call_groups',
@@ -121,6 +128,12 @@ export const CHAT_KEYS = [
   'custom_acp_agents',
   'auto_resume_interrupted_threads',
   'mid_task_replies',
+  'commit_message_provider',
+  'commit_message_model',
+  'commit_default_action',
+  'last_provider',
+  'disabled_providers',
+  'remembered_models',
 ] as const
 
 export const UPDATES_KEYS = ['check_automatically'] as const
@@ -565,14 +578,60 @@ const uiSchema = closedObject(
       description: 'Pane count that activates automatic scrolling. Range 1–64; default 3.',
     },
     unzoom_on_pane_navigation: { type: 'boolean' },
-    reduced_motion: { type: 'boolean' },
+    reduced_motion: {
+      type: 'boolean',
+      description: '`true` turns every animation area off. `reduced_motion_parts` refines it.',
+    },
+    reduced_motion_parts: closedObject(
+      {
+        pane_scroll: { type: 'boolean', default: true },
+        pane_layout: { type: 'boolean', default: false },
+        status_pulse: { type: 'boolean', default: false },
+        chat: { type: 'boolean', default: false },
+        chrome: { type: 'boolean', default: false },
+        companion: { type: 'boolean', default: false },
+      },
+      'Reduced motion per area. `true` turns that area’s animation off.',
+    ),
     workspace_tabs: {
       type: 'string',
       enum: ['automatic', 'always', 'disabled'],
+      default: 'always',
+      description: '`automatic` only takes effect when `workspace_tabs_chosen` is `true`.',
+    },
+    workspace_tabs_chosen: {
+      type: 'boolean',
+      description: 'Internal. Marks `workspace_tabs` as your own choice rather than an old default.',
+    },
+    workspace_new_tab_pane: {
+      type: 'string',
+      enum: ['chat', 'terminal'],
+      default: 'chat',
+      description: 'Pane kind the tab strip’s + button opens.',
     },
     companion_enabled: {
       type: 'boolean',
       description: 'Show the Companion sidecar. Off by default.',
+    },
+    companion_match_theme_colors: {
+      type: 'boolean',
+      default: true,
+      description: 'Companions set to Auto color follow the theme.',
+    },
+    companion_sidebar_entry: {
+      type: 'boolean',
+      default: true,
+      description: 'Pin the Companions row at the top of the sidebar.',
+    },
+    companion_palette_commands: {
+      type: 'boolean',
+      default: true,
+      description: 'List companion commands in the command palette.',
+    },
+    companion_header_details: {
+      type: 'boolean',
+      default: false,
+      description: 'Show the workspace scope in the companion header.',
     },
     companion_character: {
       type: 'string',
@@ -660,6 +719,11 @@ const terminalSchema = closedObject(
       default: 18,
       description: 'Terminal font size. Range 13.5–60; default 18.',
     },
+    program_resume: {
+      type: 'boolean',
+      default: false,
+      description: 'Resume local terminal programs after a restart.',
+    },
     profiles: {
       type: 'array',
       items: closedObject(
@@ -698,6 +762,16 @@ const transcriptSchema = closedObject(
   'Chat transcript presentation.',
 )
 
+const rememberedModel = closedObject(
+  {
+    model: { type: 'string', minLength: 1 },
+    reasoning: { type: ['string', 'null'] },
+    fast: { type: 'boolean', default: false },
+  },
+  undefined,
+  ['model'],
+)
+
 const chatSchema = closedObject(
   {
     automatic_titles: { type: 'boolean', default: true },
@@ -716,6 +790,35 @@ const chatSchema = closedObject(
       enum: CHAT_TITLE_PROVIDERS,
     },
     title_model: { type: 'string' },
+    commit_message_provider: {
+      type: 'string',
+      enum: ['auto', ...CHAT_TITLE_PROVIDERS],
+      default: 'auto',
+    },
+    commit_message_model: {
+      type: 'string',
+      minLength: 1,
+      description: 'Used only when `commit_message_provider` is not `auto`.',
+    },
+    commit_default_action: {
+      type: 'string',
+      enum: ['commit', 'commit_and_push'],
+      default: 'commit',
+    },
+    last_provider: {
+      type: 'string',
+      enum: CHAT_PROVIDERS,
+      description: 'Internal. The provider last used for a chat.',
+    },
+    disabled_providers: {
+      type: 'array',
+      items: { type: 'string', enum: CHAT_PROVIDERS },
+      description: 'Providers hidden from the model picker and new-chat defaults.',
+    },
+    remembered_models: closedObject(
+      Object.fromEntries(CHAT_PROVIDERS.map((provider) => [provider, rememberedModel])),
+      'Internal. The last model and options used with each provider.',
+    ),
     default_provider: {
       type: 'string',
       enum: CHAT_PROVIDERS,
