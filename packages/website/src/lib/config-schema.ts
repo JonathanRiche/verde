@@ -119,6 +119,8 @@ export const CHAT_KEYS = [
   'favorite_models',
   'new_pane_behavior',
   'custom_acp_agents',
+  'auto_resume_interrupted_threads',
+  'mid_task_replies',
 ] as const
 
 export const UPDATES_KEYS = ['check_automatically'] as const
@@ -699,6 +701,16 @@ const transcriptSchema = closedObject(
 const chatSchema = closedObject(
   {
     automatic_titles: { type: 'boolean', default: true },
+    auto_resume_interrupted_threads: {
+      type: 'boolean',
+      default: true,
+      description: 'Continue interrupted chat turns when the session daemon starts again.',
+    },
+    mid_task_replies: {
+      type: 'boolean',
+      default: true,
+      description: 'Let a message ask about a running turn without steering it.',
+    },
     title_provider: {
       type: 'string',
       enum: CHAT_TITLE_PROVIDERS,
