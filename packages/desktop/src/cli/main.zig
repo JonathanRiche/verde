@@ -26,6 +26,7 @@ const db_types = @import("../db/types.zig");
 const daemon_client = @import("../daemon/client.zig");
 const terminal = @import("../terminal/terminal.zig");
 const app_config = @import("../app/config.zig");
+const provider_models = @import("../state/provider_models.zig");
 const chat_threads = @import("../chat/threads.zig");
 const mcp_http = @import("../mcp/http_server.zig");
 const mcp_telemetry = @import("../mcp/telemetry.zig");
@@ -2318,7 +2319,7 @@ fn liveFlagAllowed(argv: []const []const u8, flag: []const u8) bool {
             if (std.mem.eql(u8, draft_command, "set") or std.mem.eql(u8, draft_command, "append")) return flagIn(flag, &.{ "--workspace", "--project", "--pane", "--focused", "--thread", "--text" });
             return false;
         }
-        if (std.mem.eql(u8, subcommand, "send")) return flagIn(flag, &.{ "--workspace", "--project", "--pane", "--focused", "--prompt", "--text", "--thread", "--path", "--turn", "--issue" });
+        if (std.mem.eql(u8, subcommand, "send")) return flagIn(flag, &.{ "--workspace", "--project", "--pane", "--focused", "--prompt", "--text", "--thread", "--path", "--turn", "--issue", "--reasoning", "--reasoning-variant", "--parent-thread-id" });
         if (std.mem.eql(u8, subcommand, "followup")) return flagIn(flag, &.{ "--workspace", "--project", "--pane", "--prompt", "--text" });
         if (std.mem.eql(u8, subcommand, "approve")) return flagIn(flag, &.{ "--workspace", "--project", "--pane", "--focused", "--turn", "--call", "--decision" });
         if (std.mem.eql(u8, subcommand, "review")) return flagIn(flag, &.{ "--workspace", "--project", "--thread", "--parent-thread-id" });
@@ -3570,7 +3571,9 @@ fn handleLiveChat(allocator: std.mem.Allocator, out: output.Output, io: std.Io, 
         } else |err| {
             try out.stderr("warning: chat opened but could not link it to parent {s}: {s}\n", .{ parent_thread_id.?, @errorName(err) });
         }
-        const response = try presentDaemonChatOpenAlloc(allocator, io, durable, target_pane_id, open_params.axis, open_params.focus, placement);
+        const presented = try presentDaemonChatOpenAlloc(allocator, io, durable, target_pane_id, open_params.axis, open_params.focus, placement);
+        defer allocator.free(presented);
+        const response = try chatOpenWithReasoningAlloc(allocator, presented, parsed.value);
         defer allocator.free(response);
         if (json) {
             try out.stdout("{s}\n", .{response});
@@ -3665,7 +3668,19 @@ fn handleLiveChat(allocator: std.mem.Allocator, out: output.Output, io: std.Io, 
             const project_path = args.optionValue(argv, "--path") orelse
                 try currentWorkingDirectoryAlloc(allocator);
             defer if (args.optionValue(argv, "--path") == null) allocator.free(project_path);
+            for ([_][]const u8{ "--reasoning", "--reasoning-variant" }) |flag| {
+                if (!args.hasFlag(argv, flag) or args.optionValue(argv, flag) != null) continue;
+                try out.stderr("{s} requires a value\n", .{flag});
+                std.process.exit(2);
+            }
+            const reasoning_effort = args.optionValue(argv, "--reasoning");
+            const reasoning_variant = args.optionValue(argv, "--reasoning-variant");
             const response = chatDaemonSendWithIssueAlloc(allocator, io, issue, .{
+                .reasoning_effort = reasoning_effort,
+                .reasoning_variant = reasoning_variant,
+                // Only proves who changes the effort; a CLI send never links.
+                .reasoning_parent_thread_id = args.optionValue(argv, "--parent-thread-id"),
+                .reasoning_caller_token = getenvSlice("VERDE_CALLER_TOKEN"),
                 .workspace_id = workspace_id,
                 .local_thread_id = local_thread_id,
                 .prompt = prompt_text,
@@ -3676,6 +3691,10 @@ fn handleLiveChat(allocator: std.mem.Allocator, out: output.Output, io: std.Io, 
             try out.stdout("{s}\n", .{response});
             exitIfResponseFailed(response);
             return;
+        }
+        if (args.hasFlag(argv, "--reasoning") or args.hasFlag(argv, "--reasoning-variant")) {
+            try out.stderr("verde live chat send --reasoning requires --thread and --workspace\n", .{});
+            std.process.exit(2);
         }
         if (args.optionValue(argv, "--issue") != null) {
             try out.stderr("verde live chat send --issue requires --thread and --workspace\n", .{});
@@ -5469,6 +5488,28 @@ fn mcpLinkOpenedChat(allocator: std.mem.Allocator, io: std.Io, response: []const
     return try std.json.Stringify.valueAlloc(allocator, applied, .{});
 }
 
+/// An open response with `result.reasoning_choices` from the check that allowed
+/// it, plus `result.reasoning_note` when the chat was left on Auto (owned copy).
+fn chatOpenWithReasoningAlloc(allocator: std.mem.Allocator, response: []const u8, check: std.json.Value) ![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{}) catch return allocator.dupe(u8, response);
+    if (parsed != .object or !(jsonBool(parsed.object.get("ok") orelse .null) orelse false)) return allocator.dupe(u8, response);
+    const result = parsed.object.getPtr("result") orelse return allocator.dupe(u8, response);
+    if (result.* != .object) return allocator.dupe(u8, response);
+    const checked = if (check == .object) check.object.get("result") orelse .null else .null;
+    const choices_value = if (checked == .object) checked.object.get("reasoning_choices") orelse .null else .null;
+    const on_auto = (result.object.get("reasoning_effort") orelse .null) == .null and (result.object.get("reasoning_variant") orelse .null) == .null;
+    if (std.json.parseFromValueLeaky(provider_models.ReasoningChoices, arena, choices_value, .{})) |choices| {
+        try result.object.put(arena, "reasoning_choices", choices_value);
+        if (on_auto) try result.object.put(arena, "reasoning_note", .{ .string = try provider_models.autoReasoningNoteAlloc(arena, choices) });
+    } else |_| {
+        if (on_auto) try result.object.put(arena, "reasoning_note", .{ .string = "No effort was chosen, so this chat is on Auto. Pass reasoning_effort with your next send_chat_message to set one." });
+    }
+    return std.json.Stringify.valueAlloc(allocator, parsed, .{});
+}
+
 /// `response` with `result.rule_applied` set from `applied` (owned copy).
 fn mcpWithRuleAppliedAlloc(allocator: std.mem.Allocator, response: []const u8, applied: ?[]const u8) ![]u8 {
     const applied_json = applied orelse return allocator.dupe(u8, response);
@@ -5817,7 +5858,7 @@ fn mcpToolsList(allocator: std.mem.Allocator, out: output.Output, id_value: std.
         .{ .name = "kind", .type_name = "string", .description = "chat or terminal; omit to use the user's configured default." },
         .{ .name = "workspace", .type_name = "string", .description = "Optional workspace id, index, path, or current; defaults to the desktop-selected workspace." },
     });
-    try writeMcpTypedTool(&s, "open_chat", "Create a durable chat thread in an explicitly selected Verde workspace and return its stable ids. The workspace row must already exist in the session daemon store (the desktop dual-write creates it; open_chat never creates workspaces). With the desktop GUI running the chat runs in the background, listed in the sidebar with no pane and no focus change, unless present is true (or target_pane_id is set) to open it in a tabspace; with no GUI it is created daemon-direct.", &OPEN_CHAT_MCP_INPUTS);
+    try writeMcpTypedTool(&s, "open_chat", "Create a durable chat thread in an explicitly selected Verde workspace and return its stable ids. The workspace row must already exist in the session daemon store (the desktop dual-write creates it; open_chat never creates workspaces). With the desktop GUI running the chat runs in the background, listed in the sidebar with no pane and no focus change, unless present is true (or target_pane_id is set) to open it in a tabspace; with no GUI it is created daemon-direct. Choose an explicit reasoning_effort for the task: low or medium suits most work, high suits complex work. Without one the chat runs on Auto, and the result says so and lists the valid values (reasoning_choices).", &OPEN_CHAT_MCP_INPUTS);
     try writeMcpTypedTool(&s, "present_chat", "Present an existing durable chat thread in the desktop GUI without changing focus. Use this to recover a headless or deferred open_chat result.", &CHAT_PRESENT_MCP_INPUTS);
     try writeMcpTypedTool(&s, "set_chat_draft", "Stage or append a composer draft without sending it. Address either a live pane_id or a durable local_thread_id.", &CHAT_DRAFT_SET_MCP_INPUTS);
     try writeMcpTypedTool(&s, "get_chat_draft", "Read a staged composer draft without sending it. Address either a live pane_id or a durable local_thread_id.", &CHAT_DRAFT_GET_MCP_INPUTS);
@@ -5850,8 +5891,8 @@ fn mcpToolsList(allocator: std.mem.Allocator, out: output.Output, id_value: std.
     try writeMcpTypedTool(&s, "list_linked_chats", "List chats delegated by a parent conversation and their current status.", &CHAT_LINKS_MCP_INPUTS);
     try writeMcpTypedTool(&s, "clear_linked_chats", "Unlink a specific linked chat (link_id from list_linked_chats), or every finished link when link_id is omitted: it leaves the panel and stops notifying the parent. Does not cancel work or delete the chat; delegating to it again relinks it.", &CHAT_LINKS_MCP_INPUTS);
     try writeMcpTypedTool(&s, "mark_reviewed", "Mark a finished delegated chat you started or own as reviewed/done so it moves straight to Done without surfacing in the human's 'to review' list. Only the chat's parent, creator, or owning companion may call this; newer activity resurfaces the chat unless marked reviewed again.", &CHAT_REVIEW_MCP_INPUTS);
-    try writeMcpTypedTool(&s, "send_chat_message", "Send a prompt on an existing chat thread daemon-direct (no GUI required) and return the accepted turn_id. The thread and its workspace row must already exist in the daemon store (open_chat creates the thread, the desktop dual-write creates the workspace). Task-capable clients receive an asynchronous task handle; subscribe through subscriptions/listen for completion and input-needed notifications. Set parent_thread_id for automatic Verde parent delivery. Legacy clients can read tail_chat_turn. When the thread already has a running turn, the prompt is queued (status \"queued\") and starts as the next turn, with the returned turn_id, once that turn ends.", &CHAT_SEND_MCP_INPUTS);
-    try writeMcpTypedTool(&s, "queue_chat_followup", "Steer a running chat pane daemon-direct. Reuse steer_id after an ambiguous response; idle or unsupported panes return invalid_state.", &CHAT_FOLLOWUP_MCP_INPUTS);
+    try writeMcpTypedTool(&s, "send_chat_message", "Send a prompt on an existing chat thread daemon-direct (no GUI required) and return the accepted turn_id. The thread and its workspace row must already exist in the daemon store (open_chat creates the thread, the desktop dual-write creates the workspace). Task-capable clients receive an asynchronous task handle; subscribe through subscriptions/listen for completion and input-needed notifications. Set parent_thread_id for automatic Verde parent delivery. Legacy clients can read tail_chat_turn. When the thread already has a running turn, the prompt is queued (status \"queued\") and starts as the next turn, with the returned turn_id, once that turn ends. Pass reasoning_effort to change the effort of a chat you run, starting with this turn.", &CHAT_SEND_MCP_INPUTS);
+    try writeMcpTypedTool(&s, "queue_chat_followup", "Steer a running chat pane daemon-direct. Reuse steer_id after an ambiguous response; idle or unsupported panes return invalid_state. A running turn keeps its effort; to change it from the next turn, use send_chat_message with reasoning_effort.", &CHAT_FOLLOWUP_MCP_INPUTS);
     try writeMcpTypedTool(&s, "tail_chat_turn", "Read streamed events and status. Accepted steering is kind=steer with steer_id, message_id, title, body, and images; terminal status follows durable commit.", &CHAT_TAIL_MCP_INPUTS);
     try writeMcpTypedTool(&s, "approve_chat_turn", "Approve or deny a chat turn's pending tool approval daemon-direct. Returns not_found both for an unknown turn and for a turn with no pending approval matching call_id; re-check tail_chat_turn before retrying.", &CHAT_APPROVE_MCP_INPUTS);
     try writeMcpTypedTool(&s, "stop_chat_turn", "Stop a running chat turn daemon-direct. The interruption still commits durably. Stopping an already-terminal turn is an accepted no-op, not an error.", &CHAT_STOP_MCP_INPUTS);
@@ -6152,10 +6193,10 @@ const OPEN_CHAT_MCP_INPUTS = [_]McpToolInput{
     .{ .name = "parent_thread_id", .type_name = "string", .description = "Your Verde local thread id; show the new regular crew child in your linked chats panel." },
     .{ .name = "caller_token", .type_name = "string", .description = "Companions: your caller token from your instructions, so your standing rules apply. Others omit it." },
     .{ .name = "workspace_id", .type_name = "string", .description = "Required workspace id, index, or path. Pass a stable id to avoid desktop-selection dependence.", .required = true },
-    .{ .name = "provider", .type_name = "string", .description = "GUI provider: opencode, codex, claude, or cursor.", .required = true },
+    .{ .name = "provider", .type_name = "string", .description = "Provider: codex, claude, antigravity, opencode, cursor, pi, fx, grok, or muse.", .required = true },
     .{ .name = "model", .type_name = "string", .description = "Optional model id; defaults to the provider's current default." },
-    .{ .name = "reasoning_effort", .type_name = "string", .description = "Optional reasoning effort such as low, medium, or high; validated for the selected provider and model." },
-    .{ .name = "reasoning_variant", .type_name = "string", .description = "Optional provider/model-specific reasoning variant; cannot be combined with reasoning_effort." },
+    .{ .name = "reasoning_effort", .type_name = "string", .description = "Effort for this task. Always choose one: low or medium suits most work, high suits complex work; when omitted the chat runs on Auto. Typical values: low, medium, high, xhigh, max. An unsupported value is refused with the valid ones for the model. OpenCode and Cursor take reasoning_variant instead." },
+    .{ .name = "reasoning_variant", .type_name = "string", .description = "Effort for OpenCode and Cursor models, which use model-specific values (list_models shows them); cannot be combined with reasoning_effort." },
     .{ .name = "fast_mode", .type_name = "boolean", .description = "Optional explicit Fast setting. Pass false to guarantee Fast is off." },
     .{ .name = "target_pane_id", .type_name = "integer", .description = "Optional pane beside which to place the chat; defaults to the workspace's focused pane." },
     .{ .name = "axis", .type_name = "string", .description = "Optional split axis: horizontal or vertical; defaults to horizontal." },
@@ -6212,6 +6253,8 @@ const CHAT_SEND_MCP_INPUTS = [_]McpToolInput{
     .{ .name = "issue", .type_name = "string", .description = "Optional GitHub issue or pull request of the workspace's own repository: a number, #N, owner/repo#N, or URL. Its text (framed as untrusted, at most 32 KiB) is appended to the prompt, and the chat is linked to it so Create pull request pre-fills Closes #N." },
     .{ .name = "project_path", .type_name = "string", .description = "Optional provider working directory; defaults to VERDE_WORKSPACE_PATH. Required when that environment variable is absent." },
     .{ .name = "turn_id", .type_name = "string", .description = "Optional stable turn id for idempotent retry; minted when omitted." },
+    .{ .name = "reasoning_effort", .type_name = "string", .description = "Optional: change the chat's effort from this turn on (low, medium, high, xhigh, max...; checked against its model). Only for a chat you started or orchestrate, so also pass parent_thread_id or caller_token. Omit to keep its current effort." },
+    .{ .name = "reasoning_variant", .type_name = "string", .description = "The same change for OpenCode and Cursor chats, which use model-specific values; cannot be combined with reasoning_effort." },
     .{ .name = "title", .type_name = "string", .description = "Optional short title for this task (single line, at most 200 bytes). Set it when reusing a child chat for a new task so the chat list and orchestration drawer show the current task instead of the first one." },
     .{ .name = "link", .type_name = "boolean", .description = "true: link this chat under you (it joins your crew and reports back when it finishes or needs input). false: never link (an existing link is kept). Omit for the default (link when parent_thread_id is given). Use crew links for regular delegated threads; consult other companions directly without linking by default." },
     .{ .name = "caller_token", .type_name = "string", .description = "Companions: your caller token from your instructions, so the message is shown as sent by you. Others omit it." },
@@ -7192,6 +7235,10 @@ fn mcpToolsCall(
         if (mcpArgIsNonNull(arguments, "issue") and (issue == null or std.mem.trim(u8, issue.?, " \t\r\n").len == 0)) {
             return try mcpError(allocator, out, id_value, -32602, "send_chat_message issue must be a non-empty string");
         }
+        inline for (.{ "reasoning_effort", "reasoning_variant" }) |field| {
+            if (mcpArgIsNonNull(arguments, field) and mcpArgString(arguments, field) == null)
+                return try mcpError(allocator, out, id_value, -32602, "send_chat_message " ++ field ++ " must be a string");
+        }
         const prompt = mcpArgString(arguments, "prompt") orelse if (issue != null) "" else return try mcpError(allocator, out, id_value, -32602, "send_chat_message requires prompt");
         const host = mcpArgRemoteHost(arguments) catch
             return try mcpError(allocator, out, id_value, -32602, "host must be a string");
@@ -7215,6 +7262,8 @@ fn mcpToolsCall(
             .title = mcpArgString(arguments, "title"),
             .caller_token = mcpCallerToken(arguments),
             .link = mcpArgBool(arguments, "link"),
+            .reasoning_effort = mcpArgString(arguments, "reasoning_effort"),
+            .reasoning_variant = mcpArgString(arguments, "reasoning_variant"),
         }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
         defer allocator.free(response);
         if (mcpTasksSupported(params)) {
@@ -7521,7 +7570,9 @@ fn mcpToolsCall(
                         placement,
                     ) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
                     defer allocator.free(presented);
-                    const reported = try mcpWithRuleAppliedAlloc(allocator, presented, rule_applied);
+                    const noted = try chatOpenWithReasoningAlloc(allocator, presented, validation_parsed.value);
+                    defer allocator.free(noted);
+                    const reported = try mcpWithRuleAppliedAlloc(allocator, noted, rule_applied);
                     defer allocator.free(reported);
                     return try mcpToolTextResult(allocator, out, id_value, reported, tool_name);
                 }
@@ -7529,6 +7580,19 @@ fn mcpToolsCall(
             // No GUI: return through mcpToolTextResult directly so a daemon
             // store-capability rejection in the envelope is not re-attributed
             // by the Live capability rewriting in mcpToolLiveTextResult.
+            // The daemon checks effort in the GUI's place.
+            const reasoning_check = chatDaemonCallEnvelopeAlloc(allocator, io, "chat.reasoning.check", .{
+                .provider = provider,
+                .model = model,
+                .reasoning_effort = creation_settings.reasoning_effort,
+                .reasoning_variant = creation_settings.reasoning_variant,
+            }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
+            defer allocator.free(reasoning_check);
+            if ((creation_settings.reasoning_effort != null or creation_settings.reasoning_variant != null) and !envelopeOk(allocator, reasoning_check))
+                return try mcpToolTextResult(allocator, out, id_value, reasoning_check, tool_name);
+            var reasoning_parsed = std.json.parseFromSlice(std.json.Value, allocator, reasoning_check, .{}) catch |err|
+                return try mcpError(allocator, out, id_value, -32000, @errorName(err));
+            defer reasoning_parsed.deinit();
             const open_caller_token = mcpAuthoritativeCallerToken(arguments);
             const open_parent_thread_id = mcpArgString(arguments, "parent_thread_id");
             const daemon_response = chatDaemonOpenThreadEnvelopeAlloc(allocator, io, .{
@@ -7545,7 +7609,9 @@ fn mcpToolsCall(
             const rule_applied = mcpLinkOpenedChat(allocator, io, daemon_response, open_parent_thread_id, open_caller_token) catch |err|
                 return try mcpChatDaemonError(allocator, out, id_value, err);
             defer if (rule_applied) |value| allocator.free(value);
-            const reported = try mcpWithRuleAppliedAlloc(allocator, daemon_response, rule_applied);
+            const noted = try chatOpenWithReasoningAlloc(allocator, daemon_response, reasoning_parsed.value);
+            defer allocator.free(noted);
+            const reported = try mcpWithRuleAppliedAlloc(allocator, noted, rule_applied);
             defer allocator.free(reported);
             return try mcpToolTextResult(allocator, out, id_value, reported, tool_name);
         }
@@ -8529,6 +8595,12 @@ const ChatDaemonSendArgs = struct {
     turn_id: ?[]const u8 = null,
     /// Explicit thread title for this task; replaces the current title.
     title: ?[]const u8 = null,
+    /// Changes the chat's effort from this turn on (at most one of the two).
+    reasoning_effort: ?[]const u8 = null,
+    reasoning_variant: ?[]const u8 = null,
+    /// Proves the caller runs the chat when it changes effort without linking.
+    reasoning_parent_thread_id: ?[]const u8 = null,
+    reasoning_caller_token: ?[]const u8 = null,
 };
 
 /// Daemon-direct chat send: read the durable thread for its provider/model
@@ -8563,6 +8635,24 @@ fn chatDaemonSendEnvelopeAlloc(allocator: std.mem.Allocator, io: std.Io, send: C
     // Pass the daemon's structured error through (not_found and friends).
     if (!get.response.isOk()) return try daemonResponseEnvelopeAlloc(allocator, &get);
     const thread = (try client.decodeThreadGet(&get)).thread;
+
+    const reasoning_changed = send.reasoning_effort != null or send.reasoning_variant != null;
+    if (reasoning_changed) {
+        // Checked before anything is sent: a refused effort sends nothing. An
+        // older daemon answers method_not_found instead of ignoring the change.
+        var check = try client.call("chat.reasoning.check", .{
+            .workspace_id = send.workspace_id,
+            .local_thread_id = send.local_thread_id,
+            .caller_token = send.caller_token orelse send.reasoning_caller_token,
+            .parent_thread_id = send.parent_thread_id orelse send.reasoning_parent_thread_id,
+            .reasoning_effort = send.reasoning_effort,
+            .reasoning_variant = send.reasoning_variant,
+        });
+        defer check.deinit();
+        if (!check.response.isOk()) return try daemonResponseEnvelopeAlloc(allocator, &check);
+    }
+    const reasoning_effort = if (reasoning_changed) send.reasoning_effort else thread.reasoning_effort;
+    const reasoning_variant = if (reasoning_changed) send.reasoning_variant else thread.reasoning_variant;
 
     const turn_id = send.turn_id orelse try mintChatIdAlloc(arena, io, "cli-turn-");
     const fast_mode = if (thread.fast_mode) |value| std.mem.eql(u8, value, "on") else false;
@@ -8604,8 +8694,9 @@ fn chatDaemonSendEnvelopeAlloc(allocator: std.mem.Allocator, io: std.Io, send: C
         .provider = thread.provider,
         .harness = thread.harness,
         .model_ref = thread.model_ref,
-        .reasoning_effort = thread.reasoning_effort,
-        .opencode_reasoning_variant = thread.reasoning_variant,
+        .reasoning_effort = reasoning_effort,
+        .opencode_reasoning_variant = reasoning_variant,
+        .reasoning_changed = reasoning_changed,
         .fast_mode = fast_mode,
         .provider_thread_id = thread.provider_thread_id,
         .access_mode = thread.access_mode,
@@ -8636,6 +8727,8 @@ fn chatDaemonSendEnvelopeAlloc(allocator: std.mem.Allocator, io: std.Io, send: C
         .local_thread_id = send.local_thread_id,
         .created = created,
         .status = if (queued) "queued" else "accepted",
+        .reasoning_effort = reasoning_effort,
+        .reasoning_variant = reasoning_variant,
         // The parent turn links children from tool results; an explicit
         // `link: false` must survive into the result so it is not linked.
         .link = if (send.link == false) @as(?bool, false) else null,
@@ -11219,6 +11312,38 @@ fn resolvePersistedThread(threads: []const db_types.PersistedThread, ref: []cons
 
 fn prefPath(allocator: std.mem.Allocator) ![]u8 {
     return platform_paths.sdlPrefPathFallback(allocator, "verde", "Native");
+}
+
+test "an open result lists effort choices and says when the chat is on Auto" {
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const check = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"ok":true,"result":{"reasoning_choices":{"field":"reasoning_effort","values":["low","high"]}}}
+    , .{});
+    const run = struct {
+        fn result(a: std.mem.Allocator, response: []const u8, checked: std.json.Value) !std.json.ObjectMap {
+            const text = try chatOpenWithReasoningAlloc(a, response, checked);
+            return (try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{})).object.get("result").?.object;
+        }
+    }.result;
+    const auto = try run(arena, "{\"ok\":true,\"result\":{\"reasoning_effort\":null}}", check);
+    try std.testing.expect(std.mem.indexOf(u8, auto.get("reasoning_note").?.string, "on Auto") != null);
+    try std.testing.expect(std.mem.indexOf(u8, auto.get("reasoning_note").?.string, "Valid values: low, high.") != null);
+    try std.testing.expectEqual(@as(usize, 2), auto.get("reasoning_choices").?.object.get("values").?.array.items.len);
+    const chosen = try run(arena, "{\"ok\":true,\"result\":{\"reasoning_effort\":\"low\"}}", check);
+    try std.testing.expect(chosen.get("reasoning_note") == null);
+    // A GUI that sends no choices still gets the reminder.
+    const older = try run(arena, "{\"ok\":true,\"result\":{}}", .null);
+    try std.testing.expect(older.get("reasoning_note") != null);
+    const failed = try chatOpenWithReasoningAlloc(arena, "{\"ok\":false,\"error\":{}}", check);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":{}}", failed);
+}
+
+test "live chat send accepts effort flags" {
+    const argv = [_][]const u8{ "chat", "send", "--thread", "t", "--workspace", "w", "--prompt", "p", "--reasoning", "high", "--parent-thread-id", "me" };
+    try std.testing.expect(unknownLiveFlag(&argv) == null);
 }
 
 test "live chat open parses reasoning and explicit fast mode" {

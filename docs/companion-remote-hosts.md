@@ -28,7 +28,7 @@ A Verde companion running on machine **A** (the origin daemon) can discover mach
 | `list_chat_threads` | `chat.thread.list` | `chat:read` |
 | `read_chat_thread` | `chat.thread.get` | `chat:read` |
 | `open_chat` | `chat.thread.upsert` (+ `providers.status` / `provider.models.list`) | `chat:write` |
-| `send_chat_message` | `chat.turn.start` | `chat:write` |
+| `send_chat_message` | `chat.turn.start` (+ `chat.thread.get`; `provider.models.list` when changing effort) | `chat:write` |
 | `tail_chat_turn` | `chat.turn.tail` | `chat:read` |
 | `approve_chat_turn` | `chat.turn.approve` | `chat:write` |
 | `stop_chat_turn` | `chat.turn.cancel` | `chat:write` |

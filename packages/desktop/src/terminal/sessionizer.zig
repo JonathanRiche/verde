@@ -3653,6 +3653,7 @@ pub const Daemon = struct {
         if (std.mem.startsWith(u8, method, "remote.hosts.")) return try remoteHostsResponse(self, id_value, method, params);
         if (std.mem.eql(u8, method, METHOD_CHAT_MESSAGE_REACT)) return try chatMessageReactResponse(self, id_value, params);
         if (std.mem.eql(u8, method, METHOD_CHAT_THREAD_AGENT_REVIEW)) return try chatThreadAgentReviewResponse(self, id_value, params);
+        if (std.mem.eql(u8, method, METHOD_CHAT_REASONING_CHECK)) return try chatReasoningCheckResponse(self, id_value, params);
         if (std.mem.startsWith(u8, method, "schedule.")) return try scheduleResponse(self, id_value, method, params);
         if (std.mem.startsWith(u8, method, "voice.")) return try voiceResponse(self, id_value, method, params);
         if (std.mem.eql(u8, method, "chat.turn.start")) return try self.chatTurnStartResponse(id_value, params);
@@ -9745,6 +9746,7 @@ pub const Daemon = struct {
             return response;
         }
         const Refusal = struct { code: []const u8, message: []const u8 };
+        var reasoning_revision: ?u64 = null;
         const refusal: ?Refusal = blk: {
             lockStoreService(service);
             defer service.mutex.unlock();
@@ -9770,6 +9772,19 @@ pub const Daemon = struct {
                 if (turn.parent_thread_id) |parent| try chat_links.setOrigin(conn, turn.turn_id, parent);
             }
             publishCrewChange(self, service, turn.workspace_id, turn.local_thread_id);
+            // An idle start stores its settings when it is accepted. Store a
+            // queued change now too, so a later send does not read the old one.
+            if (jsonBool(params.object.get("reasoning_changed") orelse .null) orelse false) {
+                reasoning_revision = service.store.setThreadReasoning(
+                    turn.workspace_id,
+                    turn.local_thread_id,
+                    if (turn.request.reasoning_effort) |effort| @tagName(effort) else null,
+                    turn.request.opencode_reasoning_variant,
+                ) catch |err| failed: {
+                    log.warn("queued effort change not stored early turn_id={s}: {s}", .{ turn.turn_id, @errorName(err) });
+                    break :failed null;
+                };
+            }
             break :blk null;
         };
         if (refusal) |refused| {
@@ -9777,6 +9792,7 @@ pub const Daemon = struct {
             turn.deinit(self.allocator);
             return response;
         }
+        if (reasoning_revision) |revision| self.appendJournalEntry(.chat_thread, turn.local_thread_id, turn.workspace_id, .{ .store = revision });
         const response = try okValueResponse(self.allocator, id_value, .{ .turn_id = turn.turn_id, .created = false, .queued = true });
         errdefer self.allocator.free(response);
         try prepareQueuedChatTurn(self, turn, params, claim);
@@ -17190,7 +17206,9 @@ fn methodRunsUnlocked(method: []const u8) bool {
         // Message reactions and agent review acks take short lockDaemon/store
         // windows and check accepting_mutations/draining themselves.
         std.mem.eql(u8, method, METHOD_CHAT_MESSAGE_REACT) or
-        std.mem.eql(u8, method, METHOD_CHAT_THREAD_AGENT_REVIEW);
+        std.mem.eql(u8, method, METHOD_CHAT_THREAD_AGENT_REVIEW) or
+        // Reads the provider's model catalog, which may start its CLI.
+        std.mem.eql(u8, method, METHOD_CHAT_REASONING_CHECK);
 }
 
 fn isClientInfoMethod(method: []const u8) bool {
@@ -20019,6 +20037,15 @@ fn remoteOpenChatResponse(
         } else |_| {}
     }
 
+    // Check effort against B's own catalog: its provider versions decide.
+    const reasoning = switch (try remoteReasoningCheck(daemon, arena, resolved, host_runtime_id, provider, model, reasoning_effort, reasoning_variant)) {
+        .ok => |choices| choices,
+        .refused => |message| {
+            auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, "open_chat", workspace_id, null, "invalid_params", "unsupported_reasoning");
+            return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, message);
+        },
+    };
+
     // Mint durable thread id and create the thread on B via `chat.thread.upsert`.
     var rand_bytes: [8]u8 = undefined;
     std.Io.Threaded.global_single_threaded.io().random(&rand_bytes);
@@ -20093,10 +20120,77 @@ fn remoteOpenChatResponse(
         .model = model,
         .reasoning_effort = reasoning_effort,
         .reasoning_variant = reasoning_variant,
+        .reasoning_choices = reasoning,
+        .reasoning_note = if (reasoning_effort == null and reasoning_variant == null) try provider_models.autoReasoningNoteAlloc(arena, reasoning) else null,
         .fast_mode = fast_mode,
         .presented = false,
         .rule_applied = link_rule_applied,
     });
+}
+
+/// `checkReasoningAlloc` with host B's `provider.models.list`, falling back to
+/// Verde's built-in table when B cannot answer.
+fn remoteReasoningCheck(
+    daemon: *Daemon,
+    arena: std.mem.Allocator,
+    resolved: remote_hosts.ResolvedHost,
+    host_runtime_id: []const u8,
+    provider_name: []const u8,
+    model_ref: ?[]const u8,
+    effort: ?[]const u8,
+    variant: ?[]const u8,
+) !provider_models.ReasoningCheck {
+    const provider = std.meta.stringToEnum(provider_models.Provider, provider_name) orelse
+        return .{ .ok = .{ .field = .reasoning_effort, .values = &.{} } };
+    const model = canonicalReasoningModel(provider, if (model_ref) |value| (if (value.len > 0) value else provider_models.defaultModelRef(provider)) else provider_models.defaultModelRef(provider));
+    var option = staticModelOption(provider, model);
+    var params: std.json.ObjectMap = .empty;
+    try params.put(arena, "provider", .{ .string = provider_name });
+    try params.put(arena, "include_static", .{ .bool = true });
+    if (daemon.remote_hosts.call(.foreground, resolved.profile_id, host_runtime_id, null, "provider.models.list", .{ .object = params })) |outcome| {
+        var listed = outcome;
+        defer listed.deinit(daemon.allocator);
+        if (listed.rpc_error_code == null) {
+            if (std.json.parseFromSliceLeaky(std.json.Value, arena, listed.json, .{ .allocate = .alloc_always })) |parsed| {
+                if (try listedModelOptionIn(arena, parsed, model)) |row| option = row;
+            } else |_| {}
+        }
+    } else |err| log.info("remote reasoning check uses the built-in catalog provider={s} err={s}", .{ provider_name, @errorName(err) });
+    return provider_models.checkReasoningAlloc(arena, provider, model, option, effort, variant);
+}
+
+/// The row for `model` in a `provider.models.list` response, or null.
+fn listedModelOptionIn(arena: std.mem.Allocator, response: std.json.Value, model: []const u8) !?provider_models.ModelOption {
+    if (response != .object) return null;
+    const result = response.object.get("result") orelse response;
+    if (result != .object) return null;
+    const models = result.object.get("models") orelse return null;
+    if (models != .array) return null;
+    for (models.array.items) |row| {
+        if (row != .object) continue;
+        if (!std.mem.eql(u8, jsonString(row.object.get("model_id") orelse .null) orelse continue, model)) continue;
+        return provider_models.listedModelOption(arena, row) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidListedModel => return null,
+        };
+    }
+    return null;
+}
+
+/// Carries a remote chat's stored settings into its next turn. The host takes
+/// a turn's settings as the chat's settings, so an omitted model, effort, speed
+/// or access mode would reset it there. An explicit effort or variant replaces
+/// the stored choice.
+fn putRemoteTurnSettings(arena: std.mem.Allocator, start_params: *std.json.ObjectMap, thread: std.json.ObjectMap, effort: ?[]const u8, variant: ?[]const u8) !void {
+    const changed = effort != null or variant != null;
+    const stored_effort = jsonString(thread.get("reasoning_effort") orelse .null);
+    const stored_variant = jsonString(thread.get("reasoning_variant") orelse .null);
+    if (jsonString(thread.get("model_ref") orelse .null)) |value| try start_params.put(arena, "model_ref", .{ .string = value });
+    if (if (changed) effort else stored_effort) |value| try start_params.put(arena, "reasoning_effort", .{ .string = value });
+    if (if (changed) variant else stored_variant) |value| try start_params.put(arena, "opencode_reasoning_variant", .{ .string = value });
+    if (jsonString(thread.get("fast_mode") orelse .null)) |value| try start_params.put(arena, "fast_mode", .{ .bool = std.mem.eql(u8, value, "on") });
+    if (jsonString(thread.get("access_mode") orelse .null)) |value| try start_params.put(arena, "access_mode", .{ .string = value });
+    if (changed) try start_params.put(arena, "reasoning_changed", .{ .bool = true });
 }
 
 fn remoteSendChatMessageResponse(
@@ -20156,6 +20250,9 @@ fn remoteSendChatMessageResponse(
     // Resolve thread provider/title and workspace default repository_id on B (never send A-local paths).
     var thread_provider: []const u8 = "codex";
     var thread_title: []const u8 = title_arg orelse "Remote Chat";
+    var remote_thread: std.json.ObjectMap = .empty;
+    const reasoning_effort = jsonString(args_obj.get("reasoning_effort") orelse .null);
+    const reasoning_variant = jsonString(args_obj.get("reasoning_variant") orelse .null);
     {
         var get_params: std.json.ObjectMap = .empty;
         try get_params.put(arena, "workspace_id", .{ .string = workspace_id });
@@ -20164,11 +20261,13 @@ fn remoteSendChatMessageResponse(
             var out = out_val;
             defer out.deinit(allocator);
             if (out.rpc_error_code == null) {
-                if (std.json.parseFromSliceLeaky(std.json.Value, arena, out.json, .{})) |parsed| {
+                // `remote_thread` outlives `out`, so own every string.
+                if (std.json.parseFromSliceLeaky(std.json.Value, arena, out.json, .{ .allocate = .alloc_always })) |parsed| {
                     if (parsed == .object) {
                         if (parsed.object.get("result")) |res| {
                             if (res == .object) {
                                 const thr = if (res.object.get("thread")) |t| (if (t == .object) t.object else res.object) else res.object;
+                                remote_thread = thr;
                                 if (jsonString(thr.get("provider") orelse .null)) |p| if (p.len > 0) {
                                     thread_provider = p;
                                 };
@@ -20186,6 +20285,26 @@ fn remoteSendChatMessageResponse(
             const err_info = try mapRemoteCallError(arena, err, resolved.label, .chat_write);
             auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, "send_chat_message", workspace_id, local_thread_id, err_info.code.wireName(), @errorName(err));
             return try remoteHostErrorResponse(allocator, id_value, err_info);
+        }
+    }
+
+    if (reasoning_effort != null or reasoning_variant != null) {
+        const linked = blk: {
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            break :blk try remote_hosts_store.companionHasLink(svc.store.conn, companion.id, host_runtime_id, workspace_id, local_thread_id);
+        };
+        const refusal: ?struct { code: []const u8, message: []const u8 } = if (!linked)
+            .{ .code = "access_denied", .message = "you can change effort only on a chat you started or orchestrate; send the message without it" }
+        else if (remote_thread.count() == 0)
+            .{ .code = headless.protocol.ERR_INVALID_STATE, .message = "the chat's settings could not be read on that host, so its effort was not changed; nothing was sent" }
+        else switch (try remoteReasoningCheck(daemon, arena, resolved, host_runtime_id, thread_provider, jsonString(remote_thread.get("model_ref") orelse .null), reasoning_effort, reasoning_variant)) {
+            .ok => null,
+            .refused => |message| .{ .code = headless.protocol.ERR_INVALID_PARAMS, .message = message },
+        };
+        if (refusal) |refused| {
+            auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, "send_chat_message", workspace_id, local_thread_id, refused.code, "effort_change");
+            return try errorResponseAlloc(allocator, id_value, refused.code, refused.message);
         }
     }
 
@@ -20241,6 +20360,7 @@ fn remoteSendChatMessageResponse(
     try start_params.put(arena, "provider", .{ .string = thread_provider });
     try start_params.put(arena, "harness", .{ .string = "local_cli" });
     try start_params.put(arena, "task_owner", .{ .string = "remote" });
+    try putRemoteTurnSettings(arena, &start_params, remote_thread, reasoning_effort, reasoning_variant);
 
     // Phase 6: attach display-only `on_behalf_of` ONLY when B advertises `access.actor.v1`.
     if (remote_hosts.containsString(resolved.capabilities, headless.protocol.ACCESS_ACTOR_CAPABILITY)) {
@@ -23953,6 +24073,7 @@ fn chatAttachmentVideoResponse(daemon: *Daemon, id_value: std.json.Value, params
 
 const METHOD_CHAT_MESSAGE_REACT = "chat.message.react";
 const METHOD_CHAT_THREAD_AGENT_REVIEW = "chat.thread.agent_review";
+const METHOD_CHAT_REASONING_CHECK = "chat.reasoning.check";
 
 fn canAgentReviewThread(
     conn: zqlite.Conn,
@@ -24183,6 +24304,138 @@ fn chatThreadAgentReviewResponse(daemon: *Daemon, id_value: std.json.Value, para
         .reviewed_at_ms = ack_ms,
         .reviewed_by = reviewer_name,
     });
+}
+
+/// The catalog row for `model_ref`: the provider's live list, else Verde's
+/// built-in table. Null when neither names the model. Lives in `arena`.
+fn reasoningModelOption(daemon: *Daemon, arena: std.mem.Allocator, provider: provider_models.Provider, model_ref: []const u8, project_path: []const u8) !?provider_models.ModelOption {
+    const harness_provider = std.meta.stringToEnum(harness.Provider, @tagName(provider)) orelse return null;
+    if (!daemon.test_force_chat_stub) {
+        if (send_runner.listModels(daemon.allocator, harness_provider, project_path)) |models| {
+            defer harness.freeModelInfos(daemon.allocator, models);
+            for (models) |model| {
+                if (!std.mem.eql(u8, model.model_id, model_ref)) continue;
+                const json = try std.json.Stringify.valueAlloc(arena, model, .{});
+                const row = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});
+                return provider_models.listedModelOption(arena, row) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidListedModel => break,
+                };
+            }
+        } else |err| log.info("reasoning check uses the built-in catalog provider={s} err={s}", .{ @tagName(provider), @errorName(err) });
+    }
+    return staticModelOption(provider, model_ref);
+}
+
+fn staticModelOption(provider: provider_models.Provider, model_ref: []const u8) ?provider_models.ModelOption {
+    const harness_provider = std.meta.stringToEnum(harness.Provider, @tagName(provider)) orelse return null;
+    for (staticModelOptionsForProvider(harness_provider)) |option| {
+        if (option.value) |value| if (std.mem.eql(u8, value, model_ref)) return option;
+    }
+    return null;
+}
+
+fn canonicalReasoningModel(provider: provider_models.Provider, model_ref: []const u8) []const u8 {
+    return if (provider == .claude) provider_models.canonicalClaudeModelRef(model_ref) else model_ref;
+}
+
+/// `chat.reasoning.check {provider?, model?, reasoning_effort?,
+/// reasoning_variant?, workspace_id?, local_thread_id?, caller_token?,
+/// parent_thread_id?}` -> `{provider, model, reasoning_effort,
+/// reasoning_variant, reasoning_choices}`. Checks an agent's effort choice
+/// against the provider's model and names the valid values when refusing it.
+/// With `local_thread_id` it covers changing that chat: provider and model come
+/// from the stored thread, and only the chat's parent, creator, or owning
+/// companion may ask. Changes nothing.
+fn chatReasoningCheckResponse(daemon: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+    const allocator = daemon.allocator;
+    if (params != .object) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "params must be an object");
+    const object = params.object;
+    for ([_][]const u8{ "reasoning_effort", "reasoning_variant" }) |field| {
+        const value = object.get(field) orelse continue;
+        if (value != .null and value != .string) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "reasoning_effort and reasoning_variant must be strings");
+    }
+    const effort = jsonString(object.get("reasoning_effort") orelse .null);
+    const variant = jsonString(object.get("reasoning_variant") orelse .null);
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var provider_name = jsonString(object.get("provider") orelse .null);
+    var model_ref = jsonString(object.get("model") orelse .null);
+    var project_path: []const u8 = ".";
+    if (jsonString(object.get("local_thread_id") orelse .null)) |local_thread_id| {
+        const workspace_id = jsonString(object.get("workspace_id") orelse .null) orelse
+            return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "workspace_id is required");
+        lockDaemon(daemon);
+        const service = daemon.store_service;
+        if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+        daemon.mutex.unlock();
+        const svc = service orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_STORE_UNAVAILABLE, "store is unavailable");
+        defer _ = svc.in_flight.fetchSub(1, .monotonic);
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        const conn = svc.store.conn;
+
+        var caller_workspace: []const u8 = "";
+        var caller_thread: []const u8 = "";
+        const token = jsonString(object.get("caller_token") orelse .null) orelse "";
+        const parent = jsonString(object.get("parent_thread_id") orelse .null) orelse "";
+        if (token.len > 0) {
+            const verified = (caller_token.verifyAlloc(arena, token) catch null) orelse
+                return try errorResponseAlloc(allocator, id_value, "access_denied", "invalid caller_token");
+            caller_workspace = verified.workspace_id;
+            caller_thread = verified.thread_id;
+        } else if (parent.len > 0) {
+            caller_workspace = (chat_links.resolveParentWorkspace(conn, arena, workspace_id, parent) catch null) orelse
+                return try errorResponseAlloc(allocator, id_value, "access_denied", "parent thread not found");
+            caller_thread = parent;
+        } else return try errorResponseAlloc(allocator, id_value, "access_denied", "changing a chat's effort requires your parent_thread_id (or caller_token), so Verde can check that you run this chat");
+
+        const row = (conn.row(
+            "select t.provider, t.model_ref, coalesce(t.cwd, w.path) from threads t join workspaces w on w.id = t.workspace_id where w.workspace_id = ?1 and t.local_thread_id = ?2",
+            .{ workspace_id, local_thread_id },
+        ) catch return try storeErrorResponse(allocator, id_value, error.StoreUnavailable)) orelse
+            return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_RESOURCE_NOT_FOUND, "thread not found");
+        defer row.deinit();
+        const allowed = (canAgentReviewThread(conn, arena, caller_workspace, caller_thread, workspace_id, local_thread_id) catch
+            return try storeErrorResponse(allocator, id_value, error.StoreUnavailable)) and
+            // A companion's effort belongs to its own settings.
+            !(companions.isCompanionThread(conn, workspace_id, local_thread_id) catch true);
+        if (!allowed) return try errorResponseAlloc(allocator, id_value, "access_denied", "you can change effort only on a chat you started or orchestrate; send the message without it");
+        provider_name = providerNameFromCode(row.int(0));
+        model_ref = if (row.nullableText(1)) |value| try arena.dupe(u8, value) else null;
+        project_path = try arena.dupe(u8, row.text(2));
+    }
+    const provider = std.meta.stringToEnum(provider_models.Provider, provider_name orelse "") orelse
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "unknown provider");
+
+    if (model_ref == null or model_ref.?.len == 0) model_ref = try newChatModelAlloc(daemon, arena, provider);
+    const model = canonicalReasoningModel(provider, model_ref.?);
+    const option = try reasoningModelOption(daemon, arena, provider, model, project_path);
+    return switch (try provider_models.checkReasoningAlloc(arena, provider, model, option, effort, variant)) {
+        .refused => |message| try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, message),
+        .ok => |choices| try okValueResponse(allocator, id_value, .{
+            .provider = @tagName(provider),
+            .model = model,
+            .reasoning_effort = effort,
+            .reasoning_variant = variant,
+            .reasoning_choices = choices,
+        }),
+    };
+}
+
+/// The model a turn without one runs on: the new-chat default (see
+/// `applyNewChatDefaults`), else the provider's own default.
+fn newChatModelAlloc(daemon: *Daemon, arena: std.mem.Allocator, provider: provider_models.Provider) ![]const u8 {
+    const config_provider = app_config.ChatProvider.parse(@tagName(provider)) orelse return provider_models.defaultModelRef(provider);
+    daemon.config_mutex.lock();
+    defer daemon.config_mutex.unlock();
+    var config = app_config.loadAppConfig(daemon.allocator) catch return provider_models.defaultModelRef(provider);
+    defer config.deinit(daemon.allocator);
+    const configured = config.newChatDefault(config_provider).model orelse return provider_models.defaultModelRef(provider);
+    return if (configured.len == 0) provider_models.defaultModelRef(provider) else try arena.dupe(u8, configured);
 }
 
 /// `chat.message.react {message_id?, emoji, on?, workspace_id?, thread_id?,
@@ -30336,7 +30589,7 @@ fn providerTurnPromptAlloc(daemon: *Daemon, allocator: std.mem.Allocator, turn: 
     else
         turn.request.provider_thread_id == null or turn.request.provider_thread_id.?.len == 0;
     if (full_orchestration) {
-        return std.fmt.allocPrint(allocator, "{s}\n\n<verde_orchestration>\nYour Verde workspace_id is {s}; this chat's thread id is {s}; your current turn_id is {s}. When you delegate with open_chat or send_chat_message, pass this chat's thread id as parent_thread_id so the child links back here. Verde delivers child completion and input-needed status automatically; no timed wait loop is necessary. Wait on your own subagents and commands through their background completion notices, never a foreground polling or sleep loop. When the user sends a message mid-turn, answer it in visible text before your next tool call. Once you no longer need a child's updates, call clear_linked_chats with its link_id to unlink it. When your turn consumes a delegated chat's completed result, Verde marks that chat reviewed for you; call mark_reviewed (with workspace_id, local_thread_id, and parent_thread_id) only for a child you verified some other way, so it moves straight to Done without landing in the user's \"to review\" list. For a structured choice or short form, call ask_user with this thread_id and turn_id. It records the decision and waits for the answer. Never also call record_decision for the same form. For other blockers in a delegated chat, call report_chat_blocked with your turn_id and the precise reason, then yield. As a companion reviewing a crew blocker, follow the private crew guidance instead. When you point the user to a file, place user-facing reports or screenshots inside the workspace (never in private scratch folders outside the workspace) and write its full absolute path in backticks, one per file (never a bare file name under a folder heading), so it opens from Verde's desktop and mobile apps.\n</verde_orchestration>", .{ user_prompt, turn.workspace_id, turn.local_thread_id, turn.turn_id }) catch null;
+        return std.fmt.allocPrint(allocator, "{s}\n\n<verde_orchestration>\nYour Verde workspace_id is {s}; this chat's thread id is {s}; your current turn_id is {s}. When you delegate with open_chat or send_chat_message, pass this chat's thread id as parent_thread_id so the child links back here. Choose an explicit reasoning_effort for each chat you open: low or medium suits most work, high suits complex work; without one the chat runs on Auto. To change the effort of a chat you run, pass reasoning_effort with your next send_chat_message. Verde delivers child completion and input-needed status automatically; no timed wait loop is necessary. Wait on your own subagents and commands through their background completion notices, never a foreground polling or sleep loop. When the user sends a message mid-turn, answer it in visible text before your next tool call. Once you no longer need a child's updates, call clear_linked_chats with its link_id to unlink it. When your turn consumes a delegated chat's completed result, Verde marks that chat reviewed for you; call mark_reviewed (with workspace_id, local_thread_id, and parent_thread_id) only for a child you verified some other way, so it moves straight to Done without landing in the user's \"to review\" list. For a structured choice or short form, call ask_user with this thread_id and turn_id. It records the decision and waits for the answer. Never also call record_decision for the same form. For other blockers in a delegated chat, call report_chat_blocked with your turn_id and the precise reason, then yield. As a companion reviewing a crew blocker, follow the private crew guidance instead. When you point the user to a file, place user-facing reports or screenshots inside the workspace (never in private scratch folders outside the workspace) and write its full absolute path in backticks, one per file (never a bare file name under a folder heading), so it opens from Verde's desktop and mobile apps.\n</verde_orchestration>", .{ user_prompt, turn.workspace_id, turn.local_thread_id, turn.turn_id }) catch null;
     }
     return std.fmt.allocPrint(allocator, "{s}\n\n<verde_orchestration>\nworkspace_id={s}; thread_id={s}; turn_id={s} (earlier Verde orchestration rules still apply).\n</verde_orchestration>", .{ user_prompt, turn.workspace_id, turn.local_thread_id, turn.turn_id }) catch null;
 }
@@ -32568,6 +32821,11 @@ fn staticModelOptionsForProvider(provider: harness.Provider) []const provider_mo
     };
 }
 
+/// `ModelInfo` takes some value lists as mutable slices.
+fn mutableValues(arena: std.mem.Allocator, values: ?[]const [:0]const u8) !?[][:0]const u8 {
+    return if (values) |list| try arena.dupe([:0]const u8, list) else null;
+}
+
 fn staticProviderModelsResponse(allocator: std.mem.Allocator, id_value: std.json.Value, provider: harness.Provider, provider_name: []const u8) ![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
@@ -32584,8 +32842,12 @@ fn staticProviderModelsResponse(allocator: std.mem.Allocator, id_value: std.json
             .description = opt.description,
             .reasoning_supported = opt.reasoning_supported,
             .cursor_fast_supported = opt.cursor_fast_supported,
+            .cursor_reasoning_param_id = opt.cursor_reasoning_param_id,
+            .cursor_reasoning_values = try mutableValues(arena, opt.cursor_reasoning_values),
+            .cursor_reasoning_requires_thinking = opt.cursor_reasoning_requires_thinking,
             .claude_effort_values = opt.claude_effort_values,
             .codex_effort_values = opt.codex_effort_values,
+            .grok_effort_values = try mutableValues(arena, opt.grok_effort_values),
         });
     }
     return try okValueResponse(allocator, id_value, .{
@@ -32619,7 +32881,12 @@ fn staticAllProviderModelsResponse(allocator: std.mem.Allocator, id_value: std.j
                 .description = opt.description,
                 .reasoning_supported = opt.reasoning_supported,
                 .cursor_fast_supported = opt.cursor_fast_supported,
+                .cursor_reasoning_param_id = opt.cursor_reasoning_param_id,
+                .cursor_reasoning_values = try mutableValues(arena, opt.cursor_reasoning_values),
+                .cursor_reasoning_requires_thinking = opt.cursor_reasoning_requires_thinking,
                 .claude_effort_values = opt.claude_effort_values,
+                .codex_effort_values = opt.codex_effort_values,
+                .grok_effort_values = try mutableValues(arena, opt.grok_effort_values),
             });
         }
         try entries.append(arena, .{ .provider = pname, .models = infos.items });
@@ -43003,6 +43270,156 @@ test "chat.thread.upsert pin round-trip persists through get and list and preser
     }))).get("thread").?.object;
     try std.testing.expect(rev2.get("reviewed_at_ms").? == .null);
     try std.testing.expect(rev2.get("reviewed_by").? == .null);
+}
+
+test "agents can check and change effort only on chats they run, and a queued change sticks" {
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    daemon.test_force_chat_stub = true;
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+
+    const client_id = (try testIssueResult(try testPrRpc(&daemon, arena, "daemon.client.register", .{
+        .client_kind = "desktop",
+        .client_label = "test",
+        .client_instance_id = "reasoning-check-test",
+    }))).get("client_id").?.string;
+    const ws = "ws-reasoning";
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "workspace.upsert", .{
+        .mutation = .{ .request_key = "ws-rc", .client_id = client_id },
+        .workspace = .{ .workspace_id = ws, .label = "RC", .path = root },
+    }));
+    inline for (.{ "r-parent", "r-child", "r-other" }) |tid| {
+        _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.upsert", .{
+            .mutation = .{ .request_key = "up-" ++ tid, .client_id = client_id },
+            .workspace_id = ws,
+            .thread = .{
+                .local_thread_id = tid,
+                .title = tid,
+                .committed = true,
+                .last_activity_at = @as(i64, 1700000000),
+                .provider = "claude",
+                .harness = "local_cli",
+                .model_ref = "opus",
+                .reasoning_effort = "low",
+            },
+        }));
+    }
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.links.create", .{
+        .workspace_id = ws,
+        .parent_thread_id = "r-parent",
+        .local_thread_id = "r-child",
+    }));
+
+    const allowed = try testIssueResult(try testPrRpc(&daemon, arena, "chat.reasoning.check", .{
+        .workspace_id = ws,
+        .local_thread_id = "r-child",
+        .parent_thread_id = "r-parent",
+        .reasoning_effort = "high",
+    }));
+    try std.testing.expectEqualStrings("high", allowed.get("reasoning_effort").?.string);
+    try std.testing.expectEqual(@as(usize, 5), allowed.get("reasoning_choices").?.object.get("values").?.array.items.len);
+
+    // Unsupported values are refused with the valid ones.
+    const refused = try testPrRpc(&daemon, arena, "chat.reasoning.check", .{
+        .workspace_id = ws,
+        .local_thread_id = "r-child",
+        .parent_thread_id = "r-parent",
+        .reasoning_effort = "ultra",
+    });
+    try std.testing.expectEqualStrings("invalid_params", testPrErrorCode(refused));
+    try std.testing.expect(std.mem.indexOf(u8, refused.object.get("error").?.object.get("message").?.string, "valid values: low, medium, high, xhigh, max") != null);
+
+    // Unrelated chats, the chat itself, and unnamed callers are refused.
+    const Denied = struct { thread: []const u8, parent: ?[]const u8 };
+    for ([_]Denied{
+        .{ .thread = "r-other", .parent = "r-parent" },
+        .{ .thread = "r-parent", .parent = "r-child" },
+        .{ .thread = "r-child", .parent = "r-child" },
+        .{ .thread = "r-child", .parent = null },
+    }) |case| {
+        const denied = try testPrRpc(&daemon, arena, "chat.reasoning.check", .{
+            .workspace_id = ws,
+            .local_thread_id = case.thread,
+            .parent_thread_id = case.parent,
+            .reasoning_effort = "high",
+        });
+        try std.testing.expectEqualStrings("access_denied", testPrErrorCode(denied));
+    }
+
+    // Opening a chat checks a provider and model without a thread.
+    const open_refused = try testPrRpc(&daemon, arena, "chat.reasoning.check", .{ .provider = "antigravity", .model = "gemini-4-neon", .reasoning_effort = "max" });
+    try std.testing.expect(std.mem.indexOf(u8, open_refused.object.get("error").?.object.get("message").?.string, "valid values: low, medium, high, xhigh") != null);
+    const open_cursor = try testIssueResult(try testPrRpc(&daemon, arena, "chat.reasoning.check", .{ .provider = "cursor", .model = "grok-4.7-medium", .reasoning_variant = "high" }));
+    try std.testing.expectEqualStrings("reasoning_variant", open_cursor.get("reasoning_choices").?.object.get("field").?.string);
+
+    // A change queued behind a running turn is stored at once and frozen in
+    // the queued turn.
+    const running = try allocator.create(ChatTurn);
+    running.* = .{
+        .allocator = allocator,
+        .turn_id = try allocator.dupe(u8, "r-running"),
+        .workspace_id = try allocator.dupe(u8, ws),
+        .local_thread_id = try allocator.dupe(u8, "r-child"),
+        .request = .{ .provider = .claude, .harness_kind = .local_cli, .project_path = try allocator.dupe(u8, root), .prompt = try allocator.dupe(u8, "busy"), .thread_title = try allocator.dupe(u8, "r-child"), .reasoning_effort = .low },
+        .owned_image_paths = try allocator.alloc([]const u8, 0),
+        .status = .running,
+        .started_at_ms = nowMs(),
+    };
+    try daemon.chat_turns.append(allocator, running);
+    const queued = try testIssueResult(try testPrRpc(&daemon, arena, "chat.turn.start", .{
+        .turn_id = "r-queued",
+        .workspace_id = ws,
+        .local_thread_id = "r-child",
+        .project_path = root,
+        .prompt = "next",
+        .thread_title = "r-child",
+        .provider = "claude",
+        .model_ref = "opus",
+        .reasoning_effort = "high",
+        .reasoning_changed = true,
+    }));
+    try std.testing.expect(queued.get("queued").?.bool);
+    try std.testing.expectEqual(harness.ReasoningEffort.high, daemon.queued_agent_prompts.items[0].turn.request.reasoning_effort.?);
+    const stored = (try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.get", .{ .workspace_id = ws, .local_thread_id = "r-child" }))).get("thread").?.object;
+    try std.testing.expectEqualStrings("high", stored.get("reasoning_effort").?.string);
+}
+
+test "a remote chat's next turn keeps its stored settings unless effort changes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const thread = (try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"model_ref":"opus","reasoning_effort":"medium","reasoning_variant":null,"fast_mode":"off","access_mode":"supervised"}
+    , .{})).object;
+    var kept: std.json.ObjectMap = .empty;
+    try putRemoteTurnSettings(arena, &kept, thread, null, null);
+    try std.testing.expectEqualStrings("opus", kept.get("model_ref").?.string);
+    try std.testing.expectEqualStrings("medium", kept.get("reasoning_effort").?.string);
+    try std.testing.expectEqualStrings("supervised", kept.get("access_mode").?.string);
+    try std.testing.expect(!kept.get("fast_mode").?.bool);
+    var changed: std.json.ObjectMap = .empty;
+    try putRemoteTurnSettings(arena, &changed, thread, "high", null);
+    try std.testing.expectEqualStrings("high", changed.get("reasoning_effort").?.string);
+    try std.testing.expect(changed.get("reasoning_changed").?.bool);
+
+    // The host's own catalog row decides the valid values.
+    const listed = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"result":{"models":[{"model_id":"opus","claude_effort_values":["low","high"]}]}}
+    , .{});
+    const option = (try listedModelOptionIn(arena, listed, "opus")).?;
+    try std.testing.expect(try provider_models.checkReasoningAlloc(arena, .claude, "opus", option, "max", null) == .refused);
+    try std.testing.expect(try listedModelOptionIn(arena, listed, "sonnet") == null);
 }
 
 test "chat.thread.agent_review enforces parent/companion ownership, records reviewed_by, and allows human undo" {

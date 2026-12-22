@@ -567,6 +567,7 @@ pub fn sessionStartAlloc(allocator: std.mem.Allocator, inputs: Inputs) ![]u8 {
     if (snapshot.len > 0) try w.print("Your last verified state (re-check before relying on anything time-sensitive):\n{s}\n", .{snapshot});
     try w.print(
         \\Tool guide (the Verde MCP schemas list the tools; this is what they do not say):
+        \\- Choose an explicit reasoning_effort for every open_chat: low or medium suits most work, high suits complex work.
         \\- Call list_models before guessing a provider model ID for open_chat; use read_chat_thread with last_n and include_tools: false for long threads.
         \\- link: true on send_chat_message / queue_chat_followup when you hand a chat work you will watch (it joins
         \\  your crew and reports back); link: false for a one-off note to a chat that is not yours; omit otherwise.
@@ -872,7 +873,7 @@ fn baselinePersonaAlloc(allocator: std.mem.Allocator, companion: companions.Comp
         \\Verde MCP tools you have:
         \\- See the machine: list_workspaces, list_panes, list_processes, list_chat_threads (search titles and
         \\  descriptions across workspaces, including closed chats), read_chat_thread, list_linked_chats.
-        \\- Crew: open_chat (pick the workspace, provider and model that fit the task), send_chat_message,
+        \\- Crew: open_chat (pick the workspace, provider, model and effort that fit the task), send_chat_message,
         \\  queue_chat_followup, tail_chat_turn, approve_chat_turn, stop_chat_turn, clear_linked_chats, mark_reviewed.
         \\  Pass link: true to send_chat_message or queue_chat_followup when you hand a chat work you will watch: it
         \\  joins your crew and reports back when it finishes or needs input. Pass link: false for a one-off note to a

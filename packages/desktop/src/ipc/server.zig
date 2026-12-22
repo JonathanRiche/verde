@@ -19,6 +19,7 @@ const loop_wakeup = @import("loop_wakeup");
 const platform_ipc = @import("../platform/ipc.zig");
 const live_endpoint = @import("../platform/live_endpoint.zig");
 const platform_runtime = @import("platform_runtime");
+const provider_models = @import("../state/provider_models.zig");
 const provider_types = @import("../providers/types.zig");
 const terminal = @import("../terminal/terminal.zig");
 const daemon_client = @import("../daemon/client.zig");
@@ -1271,52 +1272,13 @@ fn parseChatOpenSettings(params: std.json.Value) error{
     };
 }
 
-/// One `provider.models.list` row, as `listed_model` on chat.open carries it.
-const ListedModelRow = struct {
-    model_id: []const u8,
-    model_name: []const u8 = "",
-    reasoning_supported: bool = true,
-    reasoning_variant_keys: ?[]const []const u8 = null,
-    cursor_fast_supported: bool = false,
-    cursor_reasoning_param_id: ?[]const u8 = null,
-    cursor_reasoning_values: ?[]const []const u8 = null,
-    cursor_reasoning_requires_thinking: bool = false,
-    claude_effort_values: ?[]const []const u8 = null,
-    codex_effort_values: ?[]const []const u8 = null,
-    grok_effort_values: ?[]const []const u8 = null,
-};
-
 /// The daemon-listed row for the requested model (see `OpenChatRequest.listed_model`);
 /// null when absent. Strings live in `arena`.
 fn parseListedModel(arena: std.mem.Allocator, params: std.json.Value) error{ InvalidListedModel, OutOfMemory }!?app_state.ModelOption {
     if (params != .object) return null;
     const value = params.object.get("listed_model") orelse return null;
     if (value == .null) return null;
-    const row = std.json.parseFromValueLeaky(ListedModelRow, arena, value, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidListedModel,
-    };
-    if (row.model_id.len == 0) return error.InvalidListedModel;
-    return .{
-        .label = try arena.dupeSentinel(u8, if (row.model_name.len > 0) row.model_name else row.model_id, 0),
-        .value = try arena.dupeSentinel(u8, row.model_id, 0),
-        .reasoning_supported = row.reasoning_supported,
-        .reasoning_variant_keys = try sentinelList(arena, row.reasoning_variant_keys),
-        .cursor_fast_supported = row.cursor_fast_supported,
-        .cursor_reasoning_param_id = if (row.cursor_reasoning_param_id) |id| try arena.dupeSentinel(u8, id, 0) else null,
-        .cursor_reasoning_values = try sentinelList(arena, row.cursor_reasoning_values),
-        .cursor_reasoning_requires_thinking = row.cursor_reasoning_requires_thinking,
-        .claude_effort_values = try sentinelList(arena, row.claude_effort_values),
-        .codex_effort_values = try sentinelList(arena, row.codex_effort_values),
-        .grok_effort_values = try sentinelList(arena, row.grok_effort_values),
-    };
-}
-
-fn sentinelList(arena: std.mem.Allocator, values: ?[]const []const u8) error{OutOfMemory}!?[][:0]const u8 {
-    const list = values orelse return null;
-    const out = try arena.alloc([:0]const u8, list.len);
-    for (list, out) |value, *slot| slot.* = try arena.dupeSentinel(u8, value, 0);
-    return out;
+    return try provider_models.listedModelOption(arena, value);
 }
 
 fn chatOpenResponse(allocator: std.mem.Allocator, id_value: std.json.Value, state: *app_state.AppState, params: std.json.Value, validate_only: bool) ![]u8 {
@@ -1382,14 +1344,22 @@ fn chatOpenResponse(allocator: std.mem.Allocator, id_value: std.json.Value, stat
         if (!listed and !state.providerSupportsModel(provider, selected_model)) {
             return try errorResponseAlloc(allocator, id_value, "invalid_model", "model is not available for the requested provider (call list_models to see valid model IDs)");
         }
-        const settings = state.resolveChatCreationSettings(.{
+        const request: app_state.OpenChatRequest = .{
             .provider = provider,
             .model_ref = selected_model,
             .reasoning_effort = creation_settings.reasoning_effort,
             .reasoning_variant = creation_settings.reasoning_variant,
             .fast_mode = creation_settings.fast_mode,
             .listed_model = listed_model,
-        }, selected_model) catch |err| return try errorResponseAlloc(allocator, id_value, "unsupported_combination", @errorName(err));
+        };
+        const reasoning = switch (try state.checkChatReasoningAlloc(listed_arena.allocator(), request, selected_model)) {
+            .ok => |choices| choices,
+            .refused => |message| return try errorResponseAlloc(allocator, id_value, "unsupported_combination", message),
+        };
+        const settings = state.resolveChatCreationSettings(request, selected_model) catch |err| return try errorResponseAlloc(allocator, id_value, "unsupported_combination", switch (err) {
+            error.UnsupportedFastMode => "fast_mode is not supported by the requested provider and model",
+            else => @errorName(err),
+        });
         return try okValueResponse(allocator, id_value, .{
             .workspace_id = state.project_controller.projects.items[project_index].id,
             .provider = @tagName(provider),
@@ -1397,6 +1367,7 @@ fn chatOpenResponse(allocator: std.mem.Allocator, id_value: std.json.Value, stat
             .reasoning_effort = if (settings.reasoning_effort) |value| @tagName(value) else null,
             .reasoning_variant = settings.reasoning_variant,
             .fast_mode = settings.fast_mode == .on,
+            .reasoning_choices = reasoning,
             .target_pane_id = target_pane_id,
             .axis = axis_name,
             .focus = focus,

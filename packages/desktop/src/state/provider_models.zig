@@ -566,6 +566,213 @@ pub fn codexEffortSupported(option: ?ModelOption, model_ref: ?[]const u8, effort
     return false;
 }
 
+/// Which chat field carries a provider's reasoning choice.
+pub const ReasoningField = enum { reasoning_effort, reasoning_variant };
+
+/// The explicit reasoning values one provider/model accepts. Empty `values`
+/// means the model has no such setting.
+pub const ReasoningChoices = struct {
+    field: ReasoningField,
+    values: []const []const u8,
+};
+
+pub const ReasoningCheck = union(enum) {
+    ok: ReasoningChoices,
+    /// Why the request was refused, naming the valid values.
+    refused: []const u8,
+};
+
+pub fn reasoningField(provider: Provider) ReasoningField {
+    return switch (provider) {
+        .opencode, .cursor => .reasoning_variant,
+        else => .reasoning_effort,
+    };
+}
+
+pub fn defaultModelRef(provider: Provider) []const u8 {
+    return switch (provider) {
+        .codex => DEFAULT_CODEX_MODEL,
+        .opencode => DEFAULT_OPENCODE_MODEL,
+        .claude => DEFAULT_CLAUDE_MODEL,
+        .cursor => DEFAULT_CURSOR_MODEL,
+        .pi => DEFAULT_PI_MODEL,
+        .fx => DEFAULT_FX_MODEL,
+        .grok => DEFAULT_GROK_MODEL,
+        .antigravity => DEFAULT_ANTIGRAVITY_MODEL,
+        .muse => DEFAULT_MUSE_MODEL,
+        .custom_acp => "default",
+    };
+}
+
+/// True when `provider` accepts `effort` for the model described by `option`
+/// (its catalog row, null when no catalog names it).
+pub fn effortSupported(provider: Provider, model_ref: []const u8, option: ?ModelOption, effort: ReasoningEffort) bool {
+    const catalog_values: ?[]const [:0]const u8 = if (option) |row| row.grok_effort_values else null;
+    return switch (provider) {
+        .codex => codexEffortSupported(option, model_ref, effort),
+        .claude => {
+            const row = option orelse return false;
+            if (!row.reasoning_supported) return false;
+            for (row.claude_effort_values orelse CLAUDE_STANDARD_EFFORT_VALUES[0..]) |value| {
+                if (parseReasoningEffort(value) == effort) return true;
+            }
+            return false;
+        },
+        // Pi accepts Verde's standard effort tags as thinking levels.
+        .pi => piEffortSupported(effort),
+        // These take a model-specific variant instead (`reasoningField`).
+        .opencode, .cursor, .custom_acp => false,
+        // fx tiers follow the probed catalog for the model.
+        .fx => fxEffortSupported(option, effort),
+        // agy thinking tiers follow the model's catalog.
+        .antigravity => antigravityEffortSupported(catalog_values, effort),
+        // grok reasoning efforts stop at xhigh and follow the model's catalog.
+        .grok => grokEffortSupported(catalog_values, effort),
+        .muse => museEffortSupported(model_ref, effort),
+    };
+}
+
+/// Every explicit reasoning value `provider` accepts for this model, lowest first.
+pub fn reasoningChoicesAlloc(arena: std.mem.Allocator, provider: Provider, model_ref: []const u8, option: ?ModelOption) !ReasoningChoices {
+    var values: std.ArrayList([]const u8) = .empty;
+    switch (reasoningField(provider)) {
+        .reasoning_variant => if (option) |row| {
+            const listed: []const [:0]const u8 = (if (provider == .cursor) row.cursor_reasoning_values else row.reasoning_variant_keys) orelse &.{};
+            for (listed) |value| try values.append(arena, try arena.dupe(u8, value));
+        },
+        .reasoning_effort => for (std.enums.values(ReasoningEffort)) |effort| {
+            if (effortSupported(provider, model_ref, option, effort)) try values.append(arena, @tagName(effort));
+        },
+    }
+    return .{ .field = reasoningField(provider), .values = values.items };
+}
+
+/// Checks a requested effort or variant (at most one) against the model.
+pub fn checkReasoningAlloc(
+    arena: std.mem.Allocator,
+    provider: Provider,
+    model_ref: []const u8,
+    option: ?ModelOption,
+    effort: ?[]const u8,
+    variant: ?[]const u8,
+) !ReasoningCheck {
+    const choices = try reasoningChoicesAlloc(arena, provider, model_ref, option);
+    if (effort != null and variant != null) return .{ .refused = "reasoning_effort and reasoning_variant cannot both be set" };
+    const requested = effort orelse variant orelse return .{ .ok = choices };
+    const field: ReasoningField = if (effort != null) .reasoning_effort else .reasoning_variant;
+    if (field == choices.field) for (choices.values) |value| {
+        if (std.mem.eql(u8, value, requested)) return .{ .ok = choices };
+    };
+    return .{ .refused = try unsupportedReasoningAlloc(arena, provider, model_ref, choices, field, requested) };
+}
+
+/// Tells an agent that a chat was opened without an effort, and what it can pass.
+pub fn autoReasoningNoteAlloc(arena: std.mem.Allocator, choices: ReasoningChoices) ![]const u8 {
+    if (choices.values.len == 0) return "This chat runs on Auto: Verde knows no effort setting for this model.";
+    return std.fmt.allocPrint(arena, "No effort was chosen, so this chat is on Auto. Pick one for the task (low or medium suits most work, high suits complex work) by passing {s} with your next send_chat_message. Valid values: {s}.", .{
+        @tagName(choices.field),
+        try std.mem.join(arena, ", ", choices.values),
+    });
+}
+
+fn unsupportedReasoningAlloc(arena: std.mem.Allocator, provider: Provider, model_ref: []const u8, choices: ReasoningChoices, field: ReasoningField, requested: []const u8) ![]const u8 {
+    const name = @tagName(provider);
+    if (choices.values.len == 0)
+        return std.fmt.allocPrint(arena, "{s} is not supported: no effort setting is known for {s} model {s}; omit it", .{ @tagName(field), name, model_ref });
+    const valid = try std.mem.join(arena, ", ", choices.values);
+    if (field != choices.field)
+        return std.fmt.allocPrint(arena, "{s} takes {s}, not {s}; valid {s} values for model {s}: {s}", .{ name, @tagName(choices.field), @tagName(field), @tagName(choices.field), model_ref, valid });
+    return std.fmt.allocPrint(arena, "{s} \"{s}\" is not supported by {s} model {s}; valid values: {s}", .{ @tagName(field), requested, name, model_ref, valid });
+}
+
+/// One `provider.models.list` row as JSON.
+const ListedModelRow = struct {
+    model_id: []const u8,
+    model_name: []const u8 = "",
+    reasoning_supported: bool = true,
+    reasoning_variant_keys: ?[]const []const u8 = null,
+    cursor_fast_supported: bool = false,
+    cursor_reasoning_param_id: ?[]const u8 = null,
+    cursor_reasoning_values: ?[]const []const u8 = null,
+    cursor_reasoning_requires_thinking: bool = false,
+    claude_effort_values: ?[]const []const u8 = null,
+    codex_effort_values: ?[]const []const u8 = null,
+    grok_effort_values: ?[]const []const u8 = null,
+};
+
+/// The model option a `provider.models.list` row describes. Strings live in `arena`.
+pub fn listedModelOption(arena: std.mem.Allocator, value: std.json.Value) error{ InvalidListedModel, OutOfMemory }!ModelOption {
+    const row = std.json.parseFromValueLeaky(ListedModelRow, arena, value, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidListedModel,
+    };
+    if (row.model_id.len == 0) return error.InvalidListedModel;
+    return .{
+        .label = try arena.dupeSentinel(u8, if (row.model_name.len > 0) row.model_name else row.model_id, 0),
+        .value = try arena.dupeSentinel(u8, row.model_id, 0),
+        .reasoning_supported = row.reasoning_supported,
+        .reasoning_variant_keys = try sentinelList(arena, row.reasoning_variant_keys),
+        .cursor_fast_supported = row.cursor_fast_supported,
+        .cursor_reasoning_param_id = if (row.cursor_reasoning_param_id) |id| try arena.dupeSentinel(u8, id, 0) else null,
+        .cursor_reasoning_values = try sentinelList(arena, row.cursor_reasoning_values),
+        .cursor_reasoning_requires_thinking = row.cursor_reasoning_requires_thinking,
+        .claude_effort_values = try sentinelList(arena, row.claude_effort_values),
+        .codex_effort_values = try sentinelList(arena, row.codex_effort_values),
+        .grok_effort_values = try sentinelList(arena, row.grok_effort_values),
+    };
+}
+
+fn sentinelList(arena: std.mem.Allocator, values: ?[]const []const u8) error{OutOfMemory}!?[][:0]const u8 {
+    const list = values orelse return null;
+    const out = try arena.alloc([:0]const u8, list.len);
+    for (list, out) |value, *slot| slot.* = try arena.dupeSentinel(u8, value, 0);
+    return out;
+}
+
+test "reasoning checks accept each provider's values and name them when refusing" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const find = struct {
+        fn option(options: []const ModelOption, id: []const u8) ModelOption {
+            for (options) |row| if (row.value) |value| if (std.mem.eql(u8, value, id)) return row;
+            unreachable;
+        }
+    }.option;
+
+    const opus = find(CLAUDE_MODEL_OPTIONS[0..], "opus");
+    const neon = find(ANTIGRAVITY_MODEL_OPTIONS[0..], "gemini-4-neon");
+    const grok = find(CURSOR_MODEL_OPTIONS[0..], "grok-4.7-medium");
+    var keys = [_][:0]const u8{ "low", "thinking" };
+    const opencode: ModelOption = .{ .label = "OC", .value = "oc/m", .reasoning_variant_keys = &keys };
+
+    try std.testing.expect(try checkReasoningAlloc(arena, .claude, "opus", opus, "max", null) == .ok);
+    try std.testing.expectEqualStrings(
+        "reasoning_effort \"ultra\" is not supported by claude model opus; valid values: low, medium, high, xhigh, max",
+        (try checkReasoningAlloc(arena, .claude, "opus", opus, "ultra", null)).refused,
+    );
+    try std.testing.expectEqualStrings(
+        "reasoning_effort \"persistent\" is not supported by codex model gpt-6.2-sol; valid values: low, medium, high, xhigh, max, ultra",
+        (try checkReasoningAlloc(arena, .codex, "gpt-6.2-sol", null, "persistent", null)).refused,
+    );
+    try std.testing.expect(try checkReasoningAlloc(arena, .antigravity, "gemini-4-neon", neon, "xhigh", null) == .ok);
+    try std.testing.expectEqualStrings(
+        "reasoning_effort \"max\" is not supported by antigravity model gemini-4-neon; valid values: low, medium, high, xhigh",
+        (try checkReasoningAlloc(arena, .antigravity, "gemini-4-neon", neon, "max", null)).refused,
+    );
+    // OpenCode and Cursor use a variant; the refusal says so.
+    try std.testing.expect(try checkReasoningAlloc(arena, .opencode, "oc/m", opencode, null, "thinking") == .ok);
+    try std.testing.expectEqualStrings(
+        "opencode takes reasoning_variant, not reasoning_effort; valid reasoning_variant values for model oc/m: low, thinking",
+        (try checkReasoningAlloc(arena, .opencode, "oc/m", opencode, "low", null)).refused,
+    );
+    try std.testing.expect(try checkReasoningAlloc(arena, .cursor, "grok-4.7-medium", grok, null, "high") == .ok);
+    try std.testing.expect(try checkReasoningAlloc(arena, .cursor, "auto", null, null, "high") == .refused);
+    try std.testing.expect(try checkReasoningAlloc(arena, .claude, "opus", opus, "low", "low") == .refused);
+    // Auto is accepted and still reports the choices.
+    try std.testing.expectEqual(@as(usize, 5), (try checkReasoningAlloc(arena, .claude, "opus", opus, null, null)).ok.values.len);
+}
+
 pub fn codexReasoningGauge(
     option: ?ModelOption,
     model_ref: ?[]const u8,
