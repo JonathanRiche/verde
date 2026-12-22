@@ -221,7 +221,7 @@ internal fun FileViewerScreen(
                 modifier = buttonModifier.named(if (fullWidth) "Readable width" else "Full width").testTag(FILE_WIDTH_TOGGLE_TAG),
             ) { Text(if (fullWidth) "Readable" else "Full width") }
             if (toggle != null) TextButton(onClick = { formatted = !formatted; if (model.kind == ViewerKind.Html) ViewerPreferences.htmlPreview = formatted }, modifier = buttonModifier.named(if (formatted) "Show source" else "Preview").testTag(FILE_MODE_TOGGLE_TAG)) { Text(toggle) }
-            if (model.path != null && state.problem != FileProblem.GatewayTooLarge) {
+            if (model.canDownload && state.problem != FileProblem.GatewayTooLarge) {
                 if (saving) CircularProgressIndicator(Modifier.padding(12.dp).size(24.dp).testTag("file-saving"), strokeWidth = 2.dp)
                 else IconButton(onClick = download, modifier = Modifier.named("Download file")) { Icon(DownloadIcon, contentDescription = null) }
             }
@@ -238,7 +238,7 @@ internal fun FileViewerScreen(
                         onLoadFull = if (model.canLoadFullForEdit(state) || state.loadingFullForEdit) model::loadFullAndStartEdit else null,
                         loadingFull = state.loadingFullForEdit,
                         loadFullError = state.loadFullError,
-                        onDownload = if (model.path != null) download else null,
+                        onDownload = if (model.canDownload) download else null,
                         saving = saving,
                     )
                 }
@@ -255,15 +255,15 @@ internal fun FileViewerScreen(
                                 Text("No preview for this file type", style = MaterialTheme.typography.titleMedium)
                                 Text("${entrySize(content.size)} · ${content.type}", textAlign = TextAlign.Center)
                             } }
-                            Button(onClick = download, enabled = !saving, modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)) { Text("Download file") }
+                            if (model.canDownload) Button(onClick = download, enabled = !saving, modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)) { Text("Download file") }
                         }
                         is FileContent.Svg -> if (formatted) SvgFile(content.base64) else TextFile(content.source, target)
                         is FileContent.Pdf -> PdfFile(content.document)
                     }
                 }
             }
-            problem != null -> ProblemState(problem, model.limit, if (state.retryable) model::retry else null,
-                if (model.path != null && problem in DOWNLOADABLE_PROBLEMS) download else null, saving)
+            problem != null -> ProblemState(state.message ?: problemText(problem, model.limit), if (state.retryable) model::retry else null,
+                if (model.canDownload && problem in DOWNLOADABLE_PROBLEMS) download else null, saving)
             else -> Centered { CircularProgressIndicator(Modifier.testTag("file-loading")) }
         }
     }
@@ -463,8 +463,8 @@ private fun PartialBanner(
 }
 
 @Composable
-private fun ProblemState(problem: FileProblem, limit: Long, onRetry: (() -> Unit)?, onDownload: (() -> Unit)?, saving: Boolean) {
-    val (title, detail) = problemText(problem, limit)
+private fun ProblemState(message: Pair<String, String>, onRetry: (() -> Unit)?, onDownload: (() -> Unit)?, saving: Boolean) {
+    val (title, detail) = message
     Centered {
         SelectionContainer(modifier = Modifier.pointerHoverIcon(PointerIcon.Text)) { Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(title, Modifier.testTag(FILE_PROBLEM_TAG), style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)

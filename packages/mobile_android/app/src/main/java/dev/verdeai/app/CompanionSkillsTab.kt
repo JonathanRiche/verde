@@ -94,6 +94,9 @@ internal fun isSkillConflict(result: CompanionSave): Boolean =
 internal fun legacyCopyRemains(skills: List<CompanionSkill>, removedName: String): Boolean =
     skills.any { it.name == removedName }
 
+/** The core opens only names like these; a chip may carry any folder name. */
+internal fun isSkillName(name: String): Boolean = name.isNotEmpty() && name.all { it in 'a'..'z' || it in '0'..'9' || it == '-' }
+
 internal fun shouldAutoOpenSkill(
     loaded: Boolean,
     selectedName: String?,
@@ -136,6 +139,8 @@ internal fun SkillsTab(companion: CompanionModel, entry: CompanionEntry) {
     var draft by kept("draft", "")
     var baseText by kept("baseText", "")
     var baseFingerprint by kept("baseFingerprint", "")
+    /** The skill [draft] belongs to: the selection doesn't outlive this screen, the draft does. */
+    var draftName by kept("draftName", "")
     var saving by kept("saving", false)
     var awaitingReload by kept("awaitingReload", false)
     var sawReloadLoading by kept("sawReloadLoading", false)
@@ -158,6 +163,34 @@ internal fun SkillsTab(companion: CompanionModel, entry: CompanionEntry) {
 
     val opened = mine?.opened?.takeIf { it.name == selectedName }
     val selectedRow = selectedName?.let { name -> mine?.skills?.firstOrNull { it.name == name } }
+
+    val select: (String) -> Unit = { name ->
+        writeToken += 1
+        removeToken += 1
+        selectedName = name
+        autoOpenedName = name
+        editing = false
+        saving = false
+        conflict = false
+        saveError = null
+        awaitingReload = false
+        sawReloadLoading = false
+        confirmRemove = false
+        removing = false
+        removeError = null
+        legacyNotice = null
+        companion.openSkill(entry.id, name)
+    }
+    // A "Using skill" chip names a skill to open here. An editor left open comes back first: a save
+    // in flight finishes, and a changed draft of another skill is asked about below.
+    val request = companion.skillRequest?.takeIf { it.companionId == entry.id }
+    val unsaved = editing && draft != baseText && !awaitingReload
+    LaunchedEffect(entry.id, request, saving, unsaved) {
+        if (editing && selectedName == null && draftName.isNotEmpty()) selectedName = draftName
+        if (request == null || saving) return@LaunchedEffect
+        if (!unsaved) select(request.name) else if (draftName != request.name) return@LaunchedEffect
+        companion.skillRequest = null
+    }
 
     // Reopen a restored or reconnected selection once the list is loaded, without looping on
     // failure or touching an active draft.
@@ -278,12 +311,14 @@ internal fun SkillsTab(companion: CompanionModel, entry: CompanionEntry) {
                                 saveError = null
                                 awaitingReload = false
                                 sawReloadLoading = false
+                                draftName = name
                                 editing = true
                             },
                             modifier = Modifier.named("Edit $name").testTag("skill-edit-button"),
                         ) { Text("Edit") }
                     }
-                    if (state.canEdit) {
+                    // A skill that is gone has nothing to remove.
+                    if (state.canEdit && selectedRow != null) {
                         TextButton(
                             onClick = { removeError = null; confirmRemove = true },
                             modifier = Modifier.named("Remove $name").testTag("skill-remove-button"),
@@ -292,6 +327,7 @@ internal fun SkillsTab(companion: CompanionModel, entry: CompanionEntry) {
                 }
                 HorizontalDivider(color = VerdeColors.Border)
                 when {
+                    opened == null && !isSkillName(name) -> SkillsNote(skillErrorText("skill_name_invalid"))
                     opened == null || opened.loading ->
                         Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
                     opened.error != null ->
@@ -421,7 +457,9 @@ internal fun SkillsTab(companion: CompanionModel, entry: CompanionEntry) {
                     },
                 )
                 // After the editor, so it opens on top of it.
-                if (confirmDiscard) DiscardDraftDialog(onKeep = { confirmDiscard = false }, onDiscard = closeEditor)
+                if (request != null && unsaved && !saving && request.name != draftName)
+                    DiscardDraftDialog(onKeep = { companion.skillRequest = null }, onDiscard = { companion.skillRequest = null; select(request.name) })
+                else if (confirmDiscard) DiscardDraftDialog(onKeep = { confirmDiscard = false }, onDiscard = closeEditor)
             }
 
             if (confirmRemove) {
@@ -493,23 +531,7 @@ internal fun SkillsTab(companion: CompanionModel, entry: CompanionEntry) {
             companionName = entry.displayName,
             notice = legacyNotice,
             onDismissNotice = { legacyNotice = null },
-            onSelect = { skill ->
-                writeToken += 1
-                removeToken += 1
-                selectedName = skill.name
-                autoOpenedName = skill.name
-                editing = false
-                saving = false
-                conflict = false
-                saveError = null
-                awaitingReload = false
-                sawReloadLoading = false
-                confirmRemove = false
-                removing = false
-                removeError = null
-                legacyNotice = null
-                companion.openSkill(entry.id, skill.name)
-            },
+            onSelect = { skill -> select(skill.name) },
         )
     }
 }

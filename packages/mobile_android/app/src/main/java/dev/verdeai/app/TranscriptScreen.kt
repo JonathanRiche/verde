@@ -262,7 +262,8 @@ internal fun TranscriptScreen(
         onDispose { model.setVisible(false) }
     }
     val items = remember(state.thread, state.removed) {
-        state.thread?.let(::transcriptItems).orEmpty().filterNot { it is TranscriptItem.Message && it.row.id in state.removed }
+        val shown = state.thread?.let(::transcriptItems).orEmpty().filterNot { it is TranscriptItem.Message && it.row.id in state.removed }
+        withSkillUses(shown, model.mediaOrigin.hostId, model.workspaceId, model.threadId)
     }
     // Keep the timer in view while reading earlier messages or asking a question.
     val working = items.lastOrNull() as? TranscriptItem.Working

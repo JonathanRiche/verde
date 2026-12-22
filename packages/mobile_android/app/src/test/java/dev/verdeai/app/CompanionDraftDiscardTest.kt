@@ -1,6 +1,9 @@
 package dev.verdeai.app
 
 import androidx.activity.ComponentDialog
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import dev.verdeai.core.*
@@ -91,6 +94,53 @@ class CompanionDraftDiscardTest {
         }
         compose.onNodeWithTag("skill-edit-button").performClick()
         compose.onNodeWithTag(SKILL_EDITOR).assertTextContains(skillText)
+    }
+
+    @Test fun aSkillChipAsksBeforeDroppingAnotherSkillsDraft() {
+        val companion = model()
+        compose.setContent { VerdeTheme { SkillsTab(companion, moss) } }
+        compose.runOnIdle { companion.skillRequest = SkillRequest("m", "triage") }
+        compose.onNodeWithTag("companion-skill-detail").assertExists()
+        compose.runOnIdle { assertNull(companion.skillRequest) }
+
+        compose.onNodeWithTag("skill-edit-button").performClick()
+        compose.onNodeWithTag(SKILL_EDITOR).performTextReplacement("$skillText\nmine")
+        // The same skill: its draft just stays open.
+        compose.runOnIdle { companion.skillRequest = SkillRequest("m", "triage") }
+        prompt().assertDoesNotExist()
+        compose.onNodeWithTag(SKILL_EDITOR).assertTextContains("$skillText\nmine")
+        compose.runOnIdle { assertNull(companion.skillRequest) }
+
+        compose.runOnIdle { companion.skillRequest = SkillRequest("m", "deploy") }
+        prompt().assertExists()
+        compose.onNodeWithText("Keep editing").performClick()
+        prompt().assertDoesNotExist()
+        compose.onNodeWithTag(SKILL_EDITOR).assertTextContains("$skillText\nmine")
+        compose.runOnIdle { assertNull(companion.skillRequest) }
+
+        compose.runOnIdle { companion.skillRequest = SkillRequest("m", "deploy") }
+        compose.onNodeWithText("Discard").performClick()
+        prompt().assertDoesNotExist()
+        compose.onNodeWithTag(SKILL_EDITOR).assertDoesNotExist()
+        compose.onNodeWithText("deploy").assertExists()
+    }
+
+    @Test fun aDraftLeftBehindComesBackWithTheQuestionAndAnotherCompanionsRequestWaits() {
+        val companion = model()
+        var shown by mutableStateOf(true)
+        compose.setContent { VerdeTheme { if (shown) SkillsTab(companion, moss) } }
+        compose.onNodeWithTag("companion-skill-row-triage").performClick()
+        compose.onNodeWithTag("skill-edit-button").performClick()
+        compose.onNodeWithTag(SKILL_EDITOR).performTextReplacement("$skillText\nmine")
+        compose.runOnIdle { shown = false }
+        compose.runOnIdle { companion.skillRequest = SkillRequest("m", "deploy"); shown = true }
+        prompt().assertExists()
+        compose.onNodeWithText("Keep editing").performClick()
+        compose.onNodeWithTag(SKILL_EDITOR).assertTextContains("$skillText\nmine")
+
+        compose.runOnIdle { companion.skillRequest = SkillRequest("other", "deploy") }
+        prompt().assertDoesNotExist()
+        compose.runOnIdle { assertEquals(SkillRequest("other", "deploy"), companion.skillRequest) }
     }
 
     private fun prompt() = compose.onNodeWithText("Discard your changes?")

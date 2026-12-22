@@ -593,7 +593,9 @@ internal fun CompanionConversation(model: TranscriptModel, active: CompanionEntr
     }
     // Collected here, not by the screen around it: each streamed delta recomposes only the conversation.
     val state by model.state.collectAsState()
-    val rows = remember(state.thread) { state.thread?.let(::transcriptItems).orEmpty() }
+    val rows = remember(state.thread) {
+        withSkillUses(state.thread?.let(::transcriptItems).orEmpty(), model.mediaOrigin.hostId, model.workspaceId, model.threadId)
+    }
     val merged = remember(rows, inline) { inline(rows) }
     // R8: while a turn runs, its tool rows fold into one compact live status (expandable).
     val live = remember(merged) { liveTurnSplit(merged) }

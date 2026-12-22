@@ -222,7 +222,7 @@ internal fun RuleNoticeChip(chip: RuleChip, onOpen: () -> Unit, onShow: (() -> U
     Box(Modifier.padding(vertical = 2.dp)) {
         Box(Modifier.testTag("rule-chip").heightIn(min = 32.dp).clip(RoundedCornerShape(16.dp)).background(VerdeColors.PanelAlt)
             // R10: rule edits show what changed (the sheet links on to the Rules tab).
-            .then(if (onShow != null) Modifier.changeChip(chip.text, onShow) else Modifier.clickable(role = Role.Button, onClickLabel = "Open rules", onClick = onOpen).nameOnly(chip.text))
+            .then(if (onShow != null) Modifier.changeChip(chip.text, onShow = onShow) else Modifier.clickable(role = Role.Button, onClickLabel = "Open rules", onClick = onOpen).nameOnly(chip.text))
             .padding(horizontal = 10.dp, vertical = 5.dp), contentAlignment = Alignment.CenterStart) {
             Text(chip.text, style = MaterialTheme.typography.labelMedium, color = VerdeColors.Muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }

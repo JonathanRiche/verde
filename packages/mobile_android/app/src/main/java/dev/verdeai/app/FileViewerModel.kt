@@ -297,6 +297,8 @@ internal data class FileViewState(
     val loadingFullForEdit: Boolean = false,
     /** Inline error if upgrading a truncated preview to full source failed (never opens truncated editor). */
     val loadFullError: String? = null,
+    /** Title and detail shown instead of [problem]'s own text. */
+    val message: Pair<String, String>? = null,
 )
 
 /**
@@ -431,6 +433,8 @@ internal class FileViewerModel(
     private val fullReader: (suspend (CoreHost) -> Any?)? = null,
     /** Lazy resolver for authorized secondary workspace roots when Files has not been visited yet. */
     private val targetResolver: (suspend (CoreHost) -> WorkspaceFileTarget?)? = null,
+    /** False when [path] is only a name, not a file the host would serve (a skill). */
+    downloadable: Boolean = true,
 ) : ViewModel(), HighlightSource {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mutableState = MutableStateFlow(FileViewState(loading = path != null,
@@ -438,6 +442,7 @@ internal class FileViewerModel(
     val state = mutableState.asStateFlow()
     val kind = path?.let(::viewerKind) ?: ViewerKind.Text
     val limit = viewerLimit(kind)
+    val canDownload = path != null && downloadable
     private var core: CoreHost? = null
     private var job: Job? = null
     private var fullLoadJob: Job? = null

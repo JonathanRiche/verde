@@ -1,5 +1,8 @@
 package dev.verdeai.app
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import dev.verdeai.core.*
 import kotlinx.coroutines.*
@@ -742,6 +745,9 @@ internal class CompanionModel(
     /** The selected host's scheduled tasks (the companion header's count and the Scheduled sheet). */
     val schedules = mutableSchedules.asStateFlow()
     private var planner: ScheduleController? = null
+
+    /** The skill a "Using skill" chip asked for, until the Skills tab takes it. Main thread only. */
+    var skillRequest by mutableStateOf<SkillRequest?>(null)
 
     private val editorState = HashMap<String, androidx.compose.runtime.MutableState<*>>()
     /**

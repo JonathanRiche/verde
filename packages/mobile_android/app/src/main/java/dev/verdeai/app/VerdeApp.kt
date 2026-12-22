@@ -62,6 +62,11 @@ internal object Routes {
     const val NEW_TERMINAL = "terminal-new/{ws}"
     /** D-12 viewer; the path is one encoded segment, 0 means "no line", and optional `host` pins the target device. */
     const val FILE = "file/{ws}/{line}/{end}/{path}?host={host}"
+    /** A skill opened from a "Using skill" chip: the recorded use, and its host path for display. */
+    const val SKILL = "skill/{ws}/{thread}/{call}/{name}?path={path}&host={host}"
+    fun skill(target: SkillUseTarget) =
+        "skill/${Uri.encode(target.workspaceId)}/${Uri.encode(target.threadId)}/${Uri.encode(target.toolCallId)}/${Uri.encode(target.name)}" +
+            "?path=${Uri.encode(target.path)}&host=${Uri.encode(target.hostId.orEmpty())}"
     const val SECURITY = "settings/security"
     const val CHANGES = "changes/{ws}"
     const val FILES = "files/{ws}"
@@ -600,6 +605,17 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             is FileCitationResolution.Ambiguous -> ambiguousFile = resolved
         }
     }
+    val openSkillUse: (SkillUseTarget) -> Unit = open@{ target ->
+        val owner = target.companionId
+        if (owner == null) { nav.navigate(Routes.skill(target)) { launchSingleTop = true }; return@open }
+        val host = target.hostId ?: browseState.hostId ?: return@open
+        companion.skillRequest = SkillRequest(owner, target.name)
+        if (routeCompanionHost != host || routeCompanionId != owner) openCompanionTarget(host, owner)
+    }
+    // Leaving the companion drops a request it hasn't taken yet.
+    LaunchedEffect(route, routeCompanionId) {
+        if (route != null && companion.skillRequest?.companionId != routeCompanionId) companion.skillRequest = null
+    }
     val appContext = LocalContext.current.applicationContext
     val previews: MediaPreviews = viewModel(factory = viewModelFactory { initializer { MediaPreviews(hosts) { MediaPreviews.isMetered(appContext) } } })
     val mediaPreviews = remember(previews, devices.devices) {
@@ -690,7 +706,8 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         }
     }
     CompositionLocalProvider(LocalQuestionDetails provides questionDetails, LocalHiddenThreads provides companionThreads, LocalWorkspaceLabels provides workspaceNames,
-        LocalCompanionDirectory provides companionDirectory, LocalChatContext provides chatContext, LocalMediaPreviews provides mediaPreviews) {
+        LocalCompanionDirectory provides companionDirectory, LocalChatContext provides chatContext, LocalMediaPreviews provides mediaPreviews,
+        LocalOpenSkillUse provides openSkillUse) {
     // The optional bubble floats only over the phone list, never over the keyboard or a dialog.
     val topLevel = route == Routes.HOME
     val imeUp = WindowInsets.isImeVisible
@@ -1154,6 +1171,13 @@ private fun Graph(nav: NavHostController, hosts: HostsModel, browse: BrowseModel
                 hostId = targetHost, devices = devices,
                 onCitation = { openCitation(targetHost, ws, it) },
                 onOpenThread = { childWs, child -> nav.navigate(Routes.thread(childWs, child, targetHost)) }) { nav.popBackStack() }
+        }
+        composable(Routes.SKILL, arguments = listOf("path", "host").map { navArgument(it) { defaultValue = "" } }) { entry ->
+            val args = entry.arguments
+            val target = SkillUseTarget(args?.getString("host")?.takeIf { it.isNotEmpty() }, args?.getString("ws").orEmpty(), args?.getString("thread").orEmpty(),
+                args?.getString("call").orEmpty(), args?.getString("name").orEmpty(), args?.getString("path").orEmpty())
+            SkillRoute(hosts, browse, target, onCitation = { openCitation(target.hostId, target.workspaceId, it) },
+                onOpenThread = { ws, chat -> nav.navigate(Routes.thread(ws, chat, target.hostId)) }) { nav.popBackStack() }
         }
         composable(Routes.CHANGES) { entry ->
             val ws = entry.arguments?.getString("ws").orEmpty()

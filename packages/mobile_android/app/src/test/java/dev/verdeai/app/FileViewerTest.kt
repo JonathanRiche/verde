@@ -466,6 +466,82 @@ class FileViewerTest {
         compose.onNodeWithTag(FILE_WIDTH_TOGGLE_TAG).assertDoesNotExist()
     }
 
+    // ---- A skill opened from a "Using skill" chip ----
+
+    private val skill=SkillUseTarget("alpha", "ws", "t", "call-1", "game-council", "/h/skills/game-council/SKILL.md")
+
+    private fun openSkill(target: SkillUseTarget = skill, waitMs: Long = SKILL_WAIT_MS): FileViewerModel {
+        lateinit var model: FileViewerModel
+        compose.runOnUiThread {
+            model=ViewModelProvider(models, object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T = skillViewerModel(hosts, target, waitMs) as T
+            })["file-${opened++}", FileViewerModel::class.java]
+            current=model to null
+        }
+        return model
+    }
+
+    @Test fun aSkillShowsItsTextAsMarkdownReadOnlyWithoutFetchingAPath() {
+        start()
+        openSkill()
+        await { compose.onAllNodesWithTag(FILE_MARKDOWN_TAG).fetchSemanticsNodes().isNotEmpty() }
+        val asked=core.events.filterIsInstance<EventSkillOpen>().single()
+        assertEquals(listOf("ws", "t", "call-1", "game-council"), listOf(asked.workspace_id, asked.thread_id, asked.tool_call_id, asked.name))
+        // The core lets go of the text once this screen has it.
+        await { core.events.any { it is EventSkillClose } }
+        assertTrue(core.events.none { it is EventFileOpen || it is EventWorkspaceFileRead })
+        assertFalse(editButton())
+        compose.onNodeWithContentDescription("Download file").assertDoesNotExist()
+        compose.onNodeWithTag(FILE_MODE_TOGGLE_TAG).performClick()
+        await { exists("# Council") }
+    }
+
+    @Test fun aSkillFailureUsesTheSkillWordingAndRetriesOnlyWhenItCanHelp() {
+        start()
+        core.skillFailure="not_found"
+        val model=openSkill()
+        await { exists("This skill is no longer there.") }
+        exists("Couldn't open this skill").let(::assertTrue)
+        core.skillFailure=null
+        compose.onNodeWithText("Retry").performClick()
+        await { model.state.value.content is FileContent.Markdown }
+
+        core.skillFailure="forbidden"
+        openSkill()
+        await { exists("You don't have access to this skill.") }
+        compose.onNodeWithText("Retry").assertDoesNotExist()
+        compose.onNodeWithText("Download file").assertDoesNotExist()
+    }
+
+    @Test fun aSkillThatNeverAnswersTimesOutAndIsClosed() {
+        start()
+        core.holdSkills=true
+        openSkill(waitMs=40)
+        await { exists("The computer didn't answer in time. Try again.") }
+        await { core.events.any { it is EventSkillClose } }
+    }
+
+    @Test fun leavingBeforeTheReplyClosesThatReadAndTheNextOneGetsItsOwnText() {
+        start()
+        core.holdSkills=true
+        val left=ViewModelStore()
+        compose.runOnUiThread {
+            ViewModelProvider(left, object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T = skillViewerModel(hosts, skill.copy(name="old")) as T
+            })["left", FileViewerModel::class.java]
+        }
+        await { core.events.any { it is EventSkillOpen } }
+        compose.runOnUiThread { left.clear() }
+        core.holdSkills=false
+        openSkill()
+        await { compose.onAllNodesWithTag(FILE_MARKDOWN_TAG).fetchSemanticsNodes().isNotEmpty() }
+        // Close always lands before the next open, so it can't drop the new skill.
+        assertEquals(listOf("open old", "close", "open game-council"), core.events.mapNotNull {
+            when (it) { is EventSkillOpen -> "open " + it.name; is EventSkillClose -> "close"; else -> null } }.take(3))
+    }
+
     private class Store : SecureStore {
         val values=ConcurrentHashMap<String,String>()
         override suspend fun get(key: String): String? = values[key]
@@ -486,6 +562,9 @@ class FileViewerTest {
         private var sequence=0
         /** Failure codes for the next `workspace_file_save` intents, in order. */
         val saveFailures=ConcurrentLinkedQueue<String>()
+        @Volatile var skillFailure: String?=null
+        @Volatile var holdSkills=false
+        @Volatile private var skill: OpenedSkill?=null
         /** Leaves saves pending until [releaseSaves]. */
         @Volatile var holdSaves=false
         private val heldSaves=CopyOnWriteArrayList<EventWorkspaceFileSave>()
@@ -511,6 +590,14 @@ class FileViewerTest {
                 if (holdSaves) { heldSaves.add(decoded); operations[decoded.intent_id]=Operation(decoded.intent_id, "pending", null) }
                 else settleSave(decoded)
             }
+            if (decoded is EventSkillClose) skill=null
+            if (decoded is EventSkillOpen) {
+                val error=skillFailure?.let { LocalError(domain="skills", code=it, message="raw core text") }
+                skill=OpenedSkill(decoded.workspace_id, decoded.thread_id, decoded.tool_call_id, decoded.name,
+                    status=if (holdSkills) "loading" else if (error != null) "failed" else "ready",
+                    content=if (holdSkills || error != null) null else "# Council\n\nSee main.\n", error=error)
+                operations[decoded.intent_id]=Operation(decoded.intent_id, if (holdSkills) "pending" else if (error != null) "failed" else "succeeded", error)
+            }
             if (decoded is EventFileOpen) {
                 val failure=if (lifecycle != Lifecycle.foreground) "cancelled" else failures[decoded.path]
                 val body=files[decoded.path]
@@ -528,6 +615,7 @@ class FileViewerTest {
             selector == "hosts" -> CoreJson.encodeToString(HostsQuery(1,"1",HostsView(listOf(HostView(saved.id,saved.label,null,null,null,
                 "ready",lifecycle,auth,"ready",emptyList(),emptyList(),null,null,false,null)),operations.values.toList()),null))
             selector == "operations" -> CoreJson.encodeToString(OperationsQuery(1,"1",OperationsView(operations.values.toList()),null))
+            selector == "opened_skill" -> CoreJson.encodeToString(OpenedSkillQuery(1,"1",OpenedSkillView(skill),null))
             selector == "workspace_file_save" -> CoreJson.encodeToString(ExplorerSaveQuery(1,"1",saveView,null))
             selector.startsWith("{") -> utility(Json.parseToJsonElement(selector).jsonObject)
             else -> """{"api_version":1,"revision":"1","data":null,"error":{"domain":"input","code":"not_found","message":""}}"""

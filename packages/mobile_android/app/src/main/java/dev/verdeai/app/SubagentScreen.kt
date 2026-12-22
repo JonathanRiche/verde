@@ -131,7 +131,7 @@ internal fun SubagentScreen(
         }
     }
     val items = remember(syntheticThread) {
-        syntheticThread?.let(::transcriptItems).orEmpty()
+        withSkillUses(syntheticThread?.let(::transcriptItems).orEmpty(), model.mediaOrigin.hostId, model.workspaceId, model.threadId)
     }
     val listState = remember(state, syntheticThread) {
         state.copy(

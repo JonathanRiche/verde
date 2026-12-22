@@ -200,9 +200,9 @@ private fun ChangeLineRow(line: ChangeLine) {
     }
 }
 
-/** A tappable chip (button role, Enter/Space, "Show what changed"). */
-internal fun Modifier.changeChip(text: String, onShow: () -> Unit): Modifier =
+/** A tappable chip named [text] (button role, Enter/Space, "Show what changed"). */
+internal fun Modifier.changeChip(text: String, actionLabel: String = "Show what changed", onShow: () -> Unit): Modifier =
     this.onPreviewKeyEvent { e ->
         if (e.type == KeyEventType.KeyUp && (e.key == Key.Spacebar || e.key == Key.Enter || e.key == Key.NumPadEnter)) { onShow(); true }
         else e.key == Key.Spacebar || e.key == Key.Enter || e.key == Key.NumPadEnter
-    }.clickable(role = Role.Button, onClickLabel = "Show what changed", onClick = onShow).nameOnly(text)
+    }.clickable(role = Role.Button, onClickLabel = actionLabel, onClick = onShow).nameOnly(text)

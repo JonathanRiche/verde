@@ -88,6 +88,7 @@ class CompanionDockNavigationTest {
         catalogByHost: Map<String, Triple<String, String, String>> = emptyMap(),
         question: ChatQuestionCard? = null,
         history: List<ChatQuestionCard> = emptyList(),
+        toolRows: List<ChatRow> = emptyList(),
     ) {
         val store = Store()
         store.values[HostsModel.CATALOG_KEY] = CoreJson.encodeToString(HostCatalog(savedHosts, activeHost))
@@ -109,7 +110,7 @@ class CompanionDockNavigationTest {
                             activeCompanionId = initial.firstOrNull { it.id == activeCompanionId }?.id ?: initial.firstOrNull()?.id.orEmpty(),
                             requireFocusBeforeThread = requireFocusBeforeThread,
                             initialCompanions = initial,
-                            question = question, history = history,
+                            question = question, history = history, toolRows = toolRows,
                             defaultProvider = cat?.first ?: "codex",
                             defaultModel = cat?.second ?: "gpt-5",
                             defaultModelLabel = cat?.third ?: "GPT-5",
@@ -368,6 +369,70 @@ class CompanionDockNavigationTest {
         restoration.emulateSavedInstanceStateRestore()
         assertFullSizeCompanion()
         compose.onNodeWithTag("companion-tab-Needs").assertIsSelected()
+    }
+
+    // ---- "Using skill" chips ----
+
+    private fun skillRow(id: String, vararg uses: ChatSkillUse) = ChatRow(id = id, role = "system", kind = "tool", body = "cat SKILL.md",
+        tool = ChatTool(id = "call-$id", kind = "execute", title = "Ran command", status = "completed"), skill_uses = uses.toList())
+    private val council = ChatSkillUse("game-council", "/h/skills/game-council/SKILL.md", open = "file")
+
+    private fun openFirstChat() {
+        await { compose.onAllNodes(hasTestTagPrefix("list-row-")).fetchSemanticsNodes().isNotEmpty() }
+        val tag = compose.onAllNodes(hasTestTagPrefix("list-row-")).fetchSemanticsNodes().first().config[androidx.compose.ui.semantics.SemanticsProperties.TestTag]
+        compose.onNodeWithTag(tag).performClick()
+        await { compose.onAllNodesWithContentDescription("Open skill game-council").fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    @Test fun aSkillChipOpensTheViewerWhichSurvivesFoldingAndGoesBackToTheChat() {
+        val restoration = StateRestorationTester(compose)
+        launch(restoration, toolRows = listOf(skillRow("s1"), skillRow("s2", council)))
+        openFirstChat()
+        compose.onNodeWithContentDescription("Open skill game-council").performClick()
+        await { compose.onAllNodesWithText(SKILL_TEXT).fetchSemanticsNodes().isNotEmpty() }
+        assertEquals("call-s2", core.events.filterIsInstance<EventSkillOpen>().single().tool_call_id)
+        width = 412.dp
+        restoration.emulateSavedInstanceStateRestore()
+        await { compose.onAllNodesWithText(SKILL_TEXT).fetchSemanticsNodes().isNotEmpty() }
+        width = null
+        restoration.emulateSavedInstanceStateRestore()
+        await { compose.onAllNodesWithText(SKILL_TEXT).fetchSemanticsNodes().isNotEmpty() }
+        backPress()
+        await { compose.onAllNodesWithContentDescription("Open skill game-council").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText(SKILL_TEXT).assertDoesNotExist()
+    }
+
+    @Test fun aSkillReplyAfterLeavingOpensNothing() {
+        launch(toolRows = listOf(skillRow("s1", council)))
+        core.holdSkill = true
+        openFirstChat()
+        compose.onNodeWithContentDescription("Open skill game-council").performClick()
+        await { exists("file-loading") && core.events.any { it is EventSkillOpen } }
+        backPress()
+        await { !exists("file-loading") && core.events.any { it is EventSkillClose } }
+        core.answerSkill()
+        compose.runOnIdle { signals.network.value = NetworkState(true, "net-2") }
+        compose.waitForIdle()
+        compose.onNodeWithText(SKILL_TEXT).assertDoesNotExist()
+        compose.onNodeWithContentDescription("Open skill game-council").assertExists()
+    }
+
+    @Test fun aCompanionsOwnSkillOpensInItsSkillsTab() {
+        launch(toolRows = listOf(skillRow("s1", ChatSkillUse("deploy", "/p/deploy/SKILL.md", ASTRA, "companion")),
+            skillRow("s2", ChatSkillUse("private-notes", companion_id = JUNIPER, open = "none"))))
+        compose.onNode(avatar).performClick()
+        assertFullSizeCompanion()
+        await { compose.onAllNodesWithContentDescription("Open skill deploy").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithContentDescription("Using skill: private-notes").assertHasNoClickAction()
+        compose.onNodeWithContentDescription("Open skill deploy").performClick()
+        await { compose.onAllNodesWithText("Own deploy text").fetchSemanticsNodes().isNotEmpty() }
+        assertTrue(exists("companion-skill-detail"))
+        assertEquals(listOf(ASTRA to "deploy"), core.events.filterIsInstance<EventCompanionSkillOpen>().map { it.id to it.name }.distinct())
+        assertTrue(core.events.none { it is EventSkillOpen })
+        // Coming back to the chat and the tab later opens nothing by itself.
+        compose.onNodeWithTag("companion-tab-Chat").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("companion-tab-Chat").assertIsSelected()
     }
 
     @Test fun theDraftAndTranscriptSurviveFoldUnfoldAndRotation() {
@@ -1135,6 +1200,7 @@ class CompanionDockNavigationTest {
         ),
         private var question: ChatQuestionCard? = null,
         private val history: List<ChatQuestionCard> = emptyList(),
+        toolRows: List<ChatRow> = emptyList(),
         private val defaultProvider: String = "codex",
         private val defaultModel: String = "gpt-5",
         private val defaultModelLabel: String = "GPT-5",
@@ -1147,7 +1213,16 @@ class CompanionDockNavigationTest {
         @Volatile private var lastCreated: CompanionCreated? = null
         private val companions = CopyOnWriteArrayList(initialCompanions)
         @Volatile private var focusedThread: String? = null
-        private val extraRows = CopyOnWriteArrayList<ChatRow>()
+        private val extraRows = CopyOnWriteArrayList(toolRows)
+        /** Leaves `skill_open` pending until [answerSkill]. */
+        @Volatile var holdSkill = false
+        @Volatile private var openedSkill: OpenedSkill? = null
+        @Volatile private var skillIntent: String? = null
+        @Volatile private var companionSkills = CompanionSkillsView()
+        fun answerSkill() {
+            openedSkill = openedSkill?.copy(status = "ready", content = SKILL_TEXT)
+            skillIntent?.let { operations[it] = Operation(it, "succeeded", null) }
+        }
         @Volatile private var row = HostView(saved.id, saved.label, null, null, null, "idle", Lifecycle.background, "paired", "empty",
             if (question != null || history.isNotEmpty()) listOf("chat.questions.v1") else emptyList(),
             if (question != null || history.isNotEmpty()) listOf("chat:read", "chat:write") else emptyList(), null, null, false, null)
@@ -1201,6 +1276,17 @@ class CompanionDockNavigationTest {
                     }
                     operations[decoded.intent_id] = Operation(decoded.intent_id, "succeeded", null)
                 }
+                is EventSkillOpen -> {
+                    openedSkill = OpenedSkill(decoded.workspace_id, decoded.thread_id, decoded.tool_call_id, decoded.name)
+                    skillIntent = decoded.intent_id
+                    operations[decoded.intent_id] = Operation(decoded.intent_id, "pending", null)
+                    if (!holdSkill) answerSkill()
+                }
+                is EventSkillClose -> { openedSkill = null; skillIntent = null }
+                is EventCompanionSkillsRefresh -> companionSkills = companionSkills.copy(companion_id = decoded.id, loaded = true, supported = true, total = 2,
+                    skills = listOf(CompanionSkill(name = "deploy", fingerprint = "1"), CompanionSkill(name = "triage", fingerprint = "2")))
+                is EventCompanionSkillOpen -> companionSkills = companionSkills.copy(companion_id = decoded.id,
+                    opened = CompanionOpenedSkill(name = decoded.name, content = "Own ${decoded.name} text", fingerprint = "1"))
                 is EventCompanionCreate -> {
                     val newId = "cmp_${decoded.name.lowercase()}_${sequence++}"
                     val newThread = "th_$newId"
@@ -1233,7 +1319,7 @@ class CompanionDockNavigationTest {
                 else -> Unit
             }
             val threadIds = companions.map { it.thread_id }.filter { it.isNotEmpty() }
-            effects.add(EffectStateChanged("s${sequence++}", "1", "1", listOf("hosts", "home", "workspaces", "manage", "voice", COMPANION_SELECTOR, "operations") +
+            effects.add(EffectStateChanged("s${sequence++}", "1", "1", listOf("hosts", "home", "workspaces", "manage", "voice", COMPANION_SELECTOR, "operations", "companion_skills") +
                 threadIds.flatMap { listOf(chatSelector("thread", COMPANIONS_WS, it), chatSelector("composer", COMPANIONS_WS, it)) } + extraSelectors))
             return CoreJson.encodeToString(EffectBatch(1, "1", effects)).encodeToByteArray()
         }
@@ -1241,6 +1327,8 @@ class CompanionDockNavigationTest {
             selector.startsWith("questions:") -> """{"data":${replies.getValue(selector.removePrefix("questions:"))}}"""
             selector.startsWith("thread:") -> companionThread(selector)
             selector.startsWith("composer:") -> composer(selector)
+            selector == "opened_skill" -> CoreJson.encodeToString(OpenedSkillQuery(1, "1", OpenedSkillView(openedSkill), null))
+            selector == "companion_skills" -> CoreJson.encodeToString(CompanionSkillsQuery(1, "1", companionSkills, null))
             selector == "operations" -> CoreJson.encodeToString(OperationsQuery(1, "1", OperationsView(operations.values.toList()), null))
             else -> query(selector)
         }.encodeToByteArray()
@@ -1305,6 +1393,7 @@ class CompanionDockNavigationTest {
 
     private companion object {
         const val NOW = 1_700_000_100_000L
+        const val SKILL_TEXT = "Council instructions"
         const val HOST = "h"
         const val JUNIPER = "cmp_juniper"
         const val ASTRA = "cmp_astra"

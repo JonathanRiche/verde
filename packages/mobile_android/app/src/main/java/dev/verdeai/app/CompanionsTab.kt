@@ -700,6 +700,10 @@ internal fun CompanionScreen(
     LaunchedEffect(details, id) {
         if (details?.companionId == id) tab = CompanionTab.Chat
     }
+    // A "Using skill" chip: the Skills tab takes the request from here. A Memory draft stays in the model.
+    LaunchedEffect(companion.skillRequest, id) {
+        if (companion.skillRequest?.companionId == id) tab = CompanionTab.Skills
+    }
     // R9: an older host refuses both rules and commitments; the Rules tab then disappears.
     val rulesView by companion.rules.collectAsState()
     val commitmentsView by companion.commitments.collectAsState()
@@ -1464,7 +1468,7 @@ internal fun RememberedChip(r: Remembered, undone: Boolean, enabled: Boolean, on
     Row(Modifier.testTag("remembered-${r.memoryId}").fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(Modifier.weight(1f, fill = false).clip(RoundedCornerShape(10.dp)).background(VerdeColors.AccentWash)
-            .then(if (onShow != null) Modifier.testTag("remembered-show").changeChip((if (undone) "Forgot: " else "Remembered: ") + r.text, onShow) else Modifier)
+            .then(if (onShow != null) Modifier.testTag("remembered-show").changeChip((if (undone) "Forgot: " else "Remembered: ") + r.text, onShow = onShow) else Modifier)
             .padding(horizontal = 10.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically) {
             SelectionContainer {
@@ -1508,7 +1512,7 @@ internal fun SelfToolChip(chip: SelfChip, onOpen: (() -> Unit)?, onShow: (() -> 
         Box(Modifier.testTag("self-chip").heightIn(min = 32.dp).clip(CircleShape).background(VerdeColors.PanelAlt)
             .then(when {
                 // R10: the chip shows what changed (the sheet links on to Memory or Skills).
-                onShow != null -> Modifier.changeChip(chip.text, onShow)
+                onShow != null -> Modifier.changeChip(chip.text, onShow = onShow)
                 onOpen != null -> Modifier.clickable(role = Role.Button, onClickLabel = openLabel, onClick = onOpen).nameOnly(chip.text)
                 else -> Modifier.nameOnly(chip.text)
             })
