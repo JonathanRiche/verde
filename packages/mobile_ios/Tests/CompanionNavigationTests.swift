@@ -124,11 +124,16 @@ final class CompanionNavigationTests: XCTestCase {
         window.frame = CGRect(x: 0, y: 0, width: width, height: 900)
         window.rootViewController = UIHostingController(rootView: RootView(hosts: harness.hosts, browse: harness.browse, push: push,
                                                                            companion: companion, companionVoice: voice, live: live,
-                                                                           navigation: navigation))
+                                                                           navigation: navigation,
+                                                                           lock: AppLock(storage: MemoryStorage())))
         window.makeKeyAndVisible()
         self.window = window
-        try await waitUntil("companion roster", timeout: 10) { companion.active != nil }
-        return Shell(harness: harness, navigation: navigation, companion: companion, window: window)
+        let shell = Shell(harness: harness, navigation: navigation, companion: companion, window: window)
+        // The first root-view launch in a full run can take well over 10 s to show the roster (the
+        // roster arrives, just late); the screenshot tests allow 30 s for the same first launch.
+        let roster = await poll(seconds: 30) { companion.active != nil }
+        if !roster { XCTFail("deadline: companion roster; \(diagnosis(shell))") }
+        return shell
     }
 
     /// Observe the screen's model without creating one before SwiftUI presents the destination.
@@ -137,12 +142,17 @@ final class CompanionNavigationTests: XCTestCase {
     }
 
     private func openLoadedConversation(_ shell: Shell) async throws -> TranscriptModel {
-        // SwiftUI can drop a push made while the launch stack is still moving.
-        try await settle(shell, "launched")
-        shell.navigation.openCompanion(host: companionRoute.host)
-        try await waitUntil("Juniper pushed", timeout: 10) {
-            shell.navigation.path == [self.companionRoute] && self.stackSettled(shell)
+        // SwiftUI can drop a push made while the root view is still applying launch updates (the
+        // roster arriving re-renders it), and the stack can look settled in between. Wait for it to
+        // stay settled, and if the push is still dropped, go back to the list and push again.
+        var pushed = false
+        for _ in 0..<3 where !pushed {
+            try await settleSteadily(shell)
+            shell.navigation.openCompanion(host: companionRoute.host)
+            pushed = await poll(seconds: 5) { shell.navigation.path == [self.companionRoute] && self.stackSettled(shell) }
+            if !pushed { shell.navigation.path = [] }
         }
+        XCTAssertTrue(pushed, "Juniper pushed; \(diagnosis(shell))")
         // ChatCore only publishes the thread and composer after the screen's onAppear sends focus.
         // Give navigation and the subsequent asynchronous decode separate bounded waits.
         try await waitUntil("Juniper presented and focused", timeout: 10) {
@@ -178,6 +188,45 @@ final class CompanionNavigationTests: XCTestCase {
         let stacks = navigationControllers(in: shell.window.rootViewController)
         guard let content = stacks.max(by: { $0.viewControllers.count < $1.viewControllers.count }) else { return false }
         return stacks.allSatisfy { $0.transitionCoordinator == nil } && content.viewControllers.count == shell.navigation.path.count + 1
+    }
+
+    /// What the stack, the scene's windows and the app-lock read look like, for a failure message.
+    private func diagnosis(_ shell: Shell) -> String {
+        let stacks = navigationControllers(in: shell.window.rootViewController)
+            .map { "\($0.viewControllers.count)\($0.transitionCoordinator == nil ? "" : "+moving")" }
+        let windows = (shell.window.windowScene?.windows ?? [])
+            .map { "\(type(of: $0))@\($0.windowLevel.rawValue)\($0.isHidden ? " hidden" : "")\($0.isKeyWindow ? " key" : "")" }
+        let lock: String
+        do { lock = try KeychainStorage().get("ios/1/app-lock") == nil ? "none" : "saved" } catch { lock = "error \(error)" }
+        return "path \(shell.navigation.path.count), stacks \(stacks), windows \(windows), lock read \(lock), "
+            + "state \(UIApplication.shared.applicationState.rawValue), roster \(shell.companion.active != nil)"
+    }
+
+    /// Whether `condition` holds within `seconds`, without recording a failure.
+    private func poll(seconds: TimeInterval, _ condition: () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !condition() {
+            guard Date() < deadline else { return false }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return true
+    }
+
+    /// The stack stays settled for half a second (a moment between two updates is not enough).
+    private func settleSteadily(_ shell: Shell, file: StaticString = #filePath, line: UInt = #line) async throws {
+        let deadline = Date().addingTimeInterval(20)
+        var since: Date?
+        while Date() < deadline {
+            if stackSettled(shell) {
+                let start = since ?? Date()
+                if Date().timeIntervalSince(start) >= 0.5 { return }
+                since = start
+            } else {
+                since = nil
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("deadline: stack settled for 0.5 s", file: file, line: line)
     }
 
     private func settle(_ shell: Shell, _ message: String, file: StaticString = #filePath, line: UInt = #line) async throws {
@@ -239,6 +288,8 @@ final class CompanionNavigationTests: XCTestCase {
     }
 
     func testDraftTranscriptAndTabsSurviveSizeClassChanges() async throws {
+        // Often the first root-view launch of a full run (see launch), plus three widths.
+        executionTimeAllowance = 120
         let shell = try await launch(width: 1024)
         let model = try await openLoadedConversation(shell)
         model.input.edit("Half-written thought", selection: NSRange(location: 20, length: 0))

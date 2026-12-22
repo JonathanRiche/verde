@@ -96,7 +96,7 @@ struct RootView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var monitor = NetworkMonitor()
     @State private var grace = GraceBackgroundTask()
-    @State private var lock = AppLock()
+    @State private var lock: AppLock
     @State private var appearance = AppearanceSettings.shared
     /// Settings is a sheet at every width (no second, embedded copy).
     @State private var settings = false
@@ -120,7 +120,7 @@ struct RootView: View {
 
     @MainActor
     init(hosts: HostsModel, browse: BrowseModel, push: PushRegistry, companion: CompanionModel, companionVoice: CompanionVoice,
-         live: LiveVoice, navigation: AppNavigation? = nil) {
+         live: LiveVoice, navigation: AppNavigation? = nil, lock: AppLock? = nil) {
         self.hosts = hosts
         self.browse = browse
         self.push = push
@@ -128,6 +128,9 @@ struct RootView: View {
         self.companionVoice = companionVoice
         self.live = live
         _navigation = State(initialValue: navigation ?? AppNavigation())
+        // Tests pass a lock over temporary storage: the simulator keychain can refuse the read,
+        // and the lock then fails closed (covered, hosts in the background).
+        _lock = State(initialValue: lock ?? AppLock())
     }
 
     private var filterBinding: Binding<ChatListFilter> {
