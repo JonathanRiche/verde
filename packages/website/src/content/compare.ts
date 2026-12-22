@@ -199,7 +199,7 @@ export const verdeGaps: readonly CompareItem[] = [
   },
   {
     title: 'A reboot still interrupts running work.',
-    body: 'The daemon survives closing the app, not a reboot of the machine. When Verde next starts it continues interrupted chat turns, up to two tries each, unless you turn that off. Programs in terminal panes are gone.',
+    body: 'The daemon survives closing the app, not a reboot of the machine. When Verde next starts it continues interrupted chat turns, up to two tries each, unless you turn that off. Programs in terminal panes stop.',
   },
 ]
 
