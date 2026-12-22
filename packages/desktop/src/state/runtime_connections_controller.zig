@@ -2930,8 +2930,8 @@ test "pair link default name is the host's first label" {
     var buffer: [URL_CAPACITY]u8 = undefined;
     const grant = &@as([32]u8, @splat('6'));
     const code = &@as([64]u8, @splat('7'));
-    try std.testing.expectEqualStrings("richetech", pairLinkDefaultLabel(
-        "verde://pair?host=https%3A%2F%2Frichetech.tailc28f01.ts.net&grant_id=" ++ grant ++ "#code=" ++ code,
+    try std.testing.expectEqualStrings("runtime", pairLinkDefaultLabel(
+        "verde://pair?host=https%3A%2F%2Fruntime.example.ts.net&grant_id=" ++ grant ++ "#code=" ++ code,
         &buffer,
     ).?);
     try std.testing.expectEqualStrings("buildbox", pairLinkDefaultLabel(
@@ -2947,9 +2947,9 @@ test "pair link default name is the host's first label" {
 
     // A typed name is never replaced; an empty one is filled from the link.
     var rc: State = .{};
-    fillZ(&rc.control_plane_url_storage, "verde://pair?host=https%3A%2F%2Frichetech.tailc28f01.ts.net&grant_id=" ++ grant ++ "#code=" ++ code);
+    fillZ(&rc.control_plane_url_storage, "verde://pair?host=https%3A%2F%2Fruntime.example.ts.net&grant_id=" ++ grant ++ "#code=" ++ code);
     applyPairLinkDefaultLabel(&rc);
-    try std.testing.expectEqualStrings("richetech", rc.fieldValue(.label));
+    try std.testing.expectEqualStrings("runtime", rc.fieldValue(.label));
     fillZ(&rc.label_storage, "Office box");
     applyPairLinkDefaultLabel(&rc);
     try std.testing.expectEqualStrings("Office box", rc.fieldValue(.label));

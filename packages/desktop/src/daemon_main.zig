@@ -1274,15 +1274,15 @@ fn pairLinkAlloc(allocator: std.mem.Allocator, host: []const u8, grant_id: []con
 
 test "pair link encodes the host and carries the code only in the fragment" {
     const allocator = std.testing.allocator;
-    try std.testing.expect(validPairLinkHost("https://richetech.tailc28f01.ts.net"));
+    try std.testing.expect(validPairLinkHost("https://runtime.example.ts.net"));
     try std.testing.expect(validPairLinkHost("https://runtime.example:8443/"));
     try std.testing.expect(!validPairLinkHost("http://runtime.example"));
     try std.testing.expect(!validPairLinkHost("https://runtime.example/path"));
     try std.testing.expect(!validPairLinkHost("https://user@runtime.example"));
-    const link = try pairLinkAlloc(allocator, "https://richetech.tailc28f01.ts.net/", &@as([32]u8, @splat('6')), &@as([64]u8, @splat('7')));
+    const link = try pairLinkAlloc(allocator, "https://runtime.example.ts.net/", &@as([32]u8, @splat('6')), &@as([64]u8, @splat('7')));
     defer allocator.free(link);
     try std.testing.expectEqualStrings(
-        "verde://pair?host=https%3A%2F%2Frichetech.tailc28f01.ts.net&grant_id=" ++ &@as([32]u8, @splat('6')) ++ "#code=" ++ &@as([64]u8, @splat('7')),
+        "verde://pair?host=https%3A%2F%2Fruntime.example.ts.net&grant_id=" ++ &@as([32]u8, @splat('6')) ++ "#code=" ++ &@as([64]u8, @splat('7')),
         link,
     );
 }

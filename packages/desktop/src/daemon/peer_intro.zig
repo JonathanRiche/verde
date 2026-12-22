@@ -583,11 +583,11 @@ test "peer intro: endpoint selection skips unknown future transports and validat
         \\[
         \\  {"kind":"hosted_relay_v2","https_url":"https://relay.verdeai.dev/r/abc"},
         \\  {"kind":"direct_https","https_url":"http://insecure.example.com"},
-        \\  {"kind":"direct_https","https_url":"https://richetech.tailc28f01.ts.net/"}
+        \\  {"kind":"direct_https","https_url":"https://runtime.example.ts.net/"}
         \\]
     , .{});
     const chosen = (try selectSupportedEndpointAlloc(arena, parsed)).?;
     try std.testing.expectEqualStrings("direct_https", chosen.kind);
-    try std.testing.expectEqualStrings("https://richetech.tailc28f01.ts.net", chosen.https_url);
-    try std.testing.expectEqualStrings("wss://richetech.tailc28f01.ts.net/ws", chosen.wss_url.?);
+    try std.testing.expectEqualStrings("https://runtime.example.ts.net", chosen.https_url);
+    try std.testing.expectEqualStrings("wss://runtime.example.ts.net/ws", chosen.wss_url.?);
 }
