@@ -103,6 +103,7 @@ test {
     _ = @import("state/message_reactions.zig");
     _ = @import("ui/reaction_picker.zig");
     _ = @import("ui/skill_use_chips.zig");
+    _ = @import("ui/file_viewer.zig");
     _ = @import("ui/companion_chat_bits.zig");
     _ = @import("ui/needs_you_view.zig");
     _ = @import("state/questions.zig");
