@@ -1199,7 +1199,8 @@ pub fn spawnPosixDaemon(allocator: std.mem.Allocator, pref_path: []const u8, dae
         _ = std.c.execve(daemon_exe_z.ptr, &child_argv, std.c.environ);
         std.c._exit(127);
     }
-    _ = own_scope.moveToOwnScope(allocator, fork_result);
+    _ = own_scope.moveToOwnScope(allocator, fork_result, .daemon) catch |err|
+        log.warn("session daemon stays in its launcher's systemd unit: {s}", .{@errorName(err)});
     _ = std.c.write(gate[1], "1", 1);
 }
 
