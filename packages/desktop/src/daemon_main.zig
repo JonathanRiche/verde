@@ -2240,6 +2240,7 @@ test {
     _ = @import("terminal/program_resume_session.zig");
     _ = @import("compile_tests/windows_conpty.zig");
     _ = @import("daemon/client.zig");
+    _ = @import("daemon/own_scope.zig");
     _ = @import("daemon/features.zig");
     _ = @import("daemon/chat_links.zig");
     _ = @import("daemon/companions.zig");
