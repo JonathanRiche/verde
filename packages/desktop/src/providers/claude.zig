@@ -549,6 +549,7 @@ pub const Client = struct {
             .stderr = .inherit,
             .cwd = if (self.config.cwd) |path| .{ .path = path } else .inherit,
             .environ_map = &env_map,
+            .scope = if (stream_request != null) .agent else null,
         });
         errdefer child.kill(threaded.io());
         try registerActiveChild(&child, if (stream_request) |request| request.thread_id else null);

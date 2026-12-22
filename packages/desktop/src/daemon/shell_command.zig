@@ -55,6 +55,7 @@ pub fn run(allocator: std.mem.Allocator, command: []const u8, cwd: []const u8, o
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
+        .scope = .agent,
     });
     // Readers own the pipe ends so reaping the child cannot close them early.
     var stdout_capture: Capture = .{ .allocator = allocator, .file = child.child.stdout.?, .limit = options.max_stream_bytes };

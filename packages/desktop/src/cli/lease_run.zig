@@ -20,7 +20,7 @@ const output = @import("output.zig");
 const platform_ipc = @import("../platform/ipc.zig");
 const live_endpoint = @import("../platform/live_endpoint.zig");
 const daemon_client = @import("../daemon/client.zig");
-const own_scope = @import("../daemon/own_scope.zig");
+const own_scope = @import("../platform/own_scope.zig");
 const platform_paths = @import("platform_paths");
 const platform_runtime = @import("platform_runtime");
 
@@ -44,8 +44,6 @@ const LIVE_TIMEOUT_MS: u32 = 5_000;
 const MAX_RECORD_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LISTED_CHANGES: usize = 12;
 const RUNS_DIR = "lease-runs";
-/// Hidden command: `verde __scoped-exec <command> [args...]`.
-pub const SCOPED_EXEC_COMMAND = "__scoped-exec";
 
 pub const usage =
     \\Usage: verde lease run [options] -- <command> [args...]
@@ -1072,31 +1070,15 @@ const ChildWaiter = struct {
 
 /// Spawns the command in its own systemd scope where there is one, so running
 /// out of memory ends the build and not the daemon or agent that started it.
-/// The child is this executable, which moves itself and then becomes the
-/// command: same PID and process group, and nothing it forks is left behind.
 fn spawnCommand(allocator: std.mem.Allocator, io: std.Io, options: std.process.SpawnOptions) !std.process.Child {
     if (own_scope.available(allocator)) scoped: {
-        const argv = allocator.alloc([]const u8, options.argv.len + 2) catch break :scoped;
+        const argv = own_scope.execArgv(allocator, .build, options.argv) catch break :scoped;
         defer allocator.free(argv);
-        // Still this version's file after an update replaced it on disk.
-        argv[0] = "/proc/self/exe";
-        argv[1] = SCOPED_EXEC_COMMAND;
-        @memcpy(argv[2..], options.argv);
         var scoped_options = options;
         scoped_options.argv = argv;
         return std.process.spawn(io, scoped_options) catch break :scoped;
     }
     return std.process.spawn(io, options);
-}
-
-/// The child's half of `spawnCommand`. Returns only when the command cannot be
-/// started. A failed move is not reported: this is the command's own output.
-pub fn execInOwnScope(allocator: std.mem.Allocator, io: std.Io, out: output.Output, argv: []const []const u8) u8 {
-    if (builtin.os.tag == .windows or argv.len == 0) return 2;
-    _ = own_scope.moveToOwnScope(allocator, std.c.getpid(), .build) catch {};
-    const err = std.process.replace(io, .{ .argv = argv });
-    out.stderr("verde lease: could not start `{s}`: {s}\n", .{ argv[0], @errorName(err) }) catch {};
-    return 127;
 }
 
 fn runUnleased(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8) !u8 {

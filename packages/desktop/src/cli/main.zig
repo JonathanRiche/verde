@@ -17,6 +17,7 @@ const platform_ipc = @import("../platform/ipc.zig");
 const live_endpoint = @import("../platform/live_endpoint.zig");
 const platform_paths = @import("platform_paths");
 const platform_runtime = @import("platform_runtime");
+const own_scope = @import("../platform/own_scope.zig");
 const process_env = @import("../platform/env.zig");
 const provider_hooks = @import("../providers/hooks.zig");
 const spec = @import("spec.zig");
@@ -72,7 +73,7 @@ fn dispatchArgs(allocator: std.mem.Allocator, io: std.Io, argv: []const []const 
 
     const out: output.Output = .{ .io = io };
     // Before parsing: everything after it belongs to the command.
-    if (std.mem.eql(u8, argv[1], lease_run.SCOPED_EXEC_COMMAND)) std.process.exit(lease_run.execInOwnScope(allocator, io, out, argv[2..]));
+    if (own_scope.runCommand(allocator, io, argv[1..])) |code| std.process.exit(code);
     const parsed = args.parse(argv);
     if (std.mem.eql(u8, parsed.command, "app")) return .launch_app;
     if (std.mem.eql(u8, parsed.command, "--help") or std.mem.eql(u8, parsed.command, "-h") or std.mem.eql(u8, parsed.command, "help")) {

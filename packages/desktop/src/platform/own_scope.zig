@@ -1,11 +1,11 @@
-//! Gives the session daemon, and each `verde lease run` command, its own
-//! systemd scope.
+//! Gives the session daemon, each chat agent and terminal it starts, and each
+//! `verde lease run` command its own systemd scope.
 //!
 //! systemd ends a unit by killing everything in its cgroup, and `setsid` does
 //! not leave a cgroup. Without this, a daemon started on demand died with
 //! whatever unit its caller ran in: a oneshot timer job, or an app that
 //! `systemd-oomd` killed. `systemd-oomd` also picks whole units, so a build
-//! that eats the memory must not share one with the daemon that started it.
+//! or agent that eats the memory must not share one with the daemon.
 //! The move is best effort; a process that cannot be moved runs where its
 //! caller does.
 
@@ -17,17 +17,111 @@ const CALL_TIMEOUT_MS: i64 = 1_000;
 const MOVE_WAIT_MS: u64 = 500;
 const MOVE_POLL_MS: u64 = 2;
 
+/// Hidden commands of `verde` and `verde-daemon`, handled by `runCommand`.
+/// `__scoped-exec <kind> <command> [args...]` moves itself, then becomes the
+/// command: same PID and process group, and nothing it forks is left behind.
+const EXEC_COMMAND = "__scoped-exec";
+/// `__scope-parent <kind> <pid>` moves the process that started it.
+const MOVE_PARENT_COMMAND = "__scope-parent";
+/// Still this version's file after an update replaced it on disk.
+const SELF_EXE = "/proc/self/exe";
+
 pub const Kind = enum {
     daemon,
     build,
+    agent,
+    terminal,
 
     fn description(kind: Kind) []const u8 {
         return switch (kind) {
             .daemon => "Verde session daemon",
             .build => "Verde lease run command",
+            .agent => "Verde chat agent",
+            .terminal => "Verde terminal session",
+        };
+    }
+
+    /// How the scope follows the user unit its launcher is in. A build ends
+    /// with it, as it did inside it: the wrapper holding its lease is gone by
+    /// then. Agents and terminals end when that unit is stopped, but what they
+    /// leave running still outlives a daemon that exits.
+    fn launcherDependency(kind: Kind) ?[]const u8 {
+        return switch (kind) {
+            .daemon => null,
+            .build => "BindsTo",
+            .agent, .terminal => "PartOf",
         };
     }
 };
+
+var children_enabled = false;
+
+/// Turns on `childArgv` and `moveForkedChild`. Only for an executable that
+/// calls `runCommand`; a test binary would run its tests again instead.
+pub fn enableForChildren(allocator: std.mem.Allocator) void {
+    if (comptime builtin.os.tag != .linux) return;
+    var threaded: std.Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    var cgroup_buffer: [4096]u8 = undefined;
+    const cgroup = readCgroup(threaded.io(), std.c.getpid(), &cgroup_buffer) catch return;
+    // Outside the user manager, stopping the daemon's unit could no longer
+    // reach what it started.
+    children_enabled = userUnit(cgroup) != null and available(allocator);
+}
+
+/// The argv that starts `argv` in a scope of its own, or null to start it
+/// plainly. The caller frees the slice, not its strings.
+pub fn childArgv(allocator: std.mem.Allocator, kind: Kind, argv: []const []const u8) ?[]const []const u8 {
+    if (!children_enabled) return null;
+    return execArgv(allocator, kind, argv) catch null;
+}
+
+pub fn execArgv(allocator: std.mem.Allocator, kind: Kind, argv: []const []const u8) ![]const []const u8 {
+    const scoped = try allocator.alloc([]const u8, argv.len + 3);
+    scoped[0..3].* = .{ SELF_EXE, EXEC_COMMAND, @tagName(kind) };
+    @memcpy(scoped[3..], argv);
+    return scoped;
+}
+
+/// Moves the calling process, forked from the daemon and about to exec. Only
+/// async-signal-safe calls: other threads' locks are held forever here.
+pub fn moveForkedChild(comptime kind: Kind) void {
+    if (comptime builtin.os.tag != .linux) return;
+    if (!children_enabled) return;
+    var pid_buffer: [16]u8 = undefined;
+    const pid_text = std.fmt.bufPrintSentinel(&pid_buffer, "{d}", .{std.c.getpid()}, 0) catch return;
+    const helper = std.c.fork();
+    if (helper < 0) return;
+    if (helper == 0) {
+        const argv: [4:null]?[*:0]const u8 = .{ SELF_EXE, MOVE_PARENT_COMMAND, @tagName(kind), pid_text.ptr };
+        _ = std.c.execve(SELF_EXE, &argv, std.c.environ);
+        std.c._exit(127);
+    }
+    var status: c_int = 0;
+    while (std.c.waitpid(helper, &status, 0) < 0 and std.c.errno(-1) == .INTR) {}
+}
+
+/// Runs one of the hidden commands and returns its exit code, or null when
+/// `args` (without the executable) is something else.
+pub fn runCommand(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) ?u8 {
+    if (comptime builtin.os.tag == .windows) return null;
+    if (args.len < 2) return null;
+    const exec = std.mem.eql(u8, args[0], EXEC_COMMAND);
+    if (!exec and !std.mem.eql(u8, args[0], MOVE_PARENT_COMMAND)) return null;
+    const kind = std.meta.stringToEnum(Kind, args[1]) orelse return 2;
+    if (args.len < 3) return 2;
+    const pid = if (exec) std.c.getpid() else std.c.getppid();
+    // The parent may be gone already, and its number with it.
+    if (!exec and pid != std.fmt.parseInt(std.posix.pid_t, args[2], 10) catch return 2) return 1;
+    // A failed move is not reported: this is the command's own output.
+    _ = moveToOwnScope(allocator, pid, kind) catch {};
+    if (!exec) return 0;
+    const err = std.process.replace(io, .{ .argv = args[2..] });
+    var buffer: [512]u8 = undefined;
+    const message = std.fmt.bufPrint(&buffer, "verde: could not start `{s}`: {s}\n", .{ args[2], @errorName(err) }) catch "verde: could not start the command\n";
+    std.Io.File.stderr().writeStreamingAll(io, message) catch {};
+    return 127;
+}
 
 /// Moves `pid`, which has not started its work yet, into a new scope of the
 /// user's systemd manager. Returns whether it moved; false means there is
@@ -82,9 +176,8 @@ fn startScope(
         "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "StartTransientUnit",
         "ssa(sv)a(sa(sv))",         unit,                        "fail",
     });
-    // A build ends with the unit it was started from, as it did inside it: the
-    // wrapper holding its lease is gone by then.
-    const launcher = if (kind == .build and properties == .full) userUnit(launcher_cgroup) else null;
+    const dependency = if (properties == .full) kind.launcherDependency() else null;
+    const launcher = if (dependency != null) userUnit(launcher_cgroup) else null;
     argv.appendAssumeCapacity(if (properties == .basic) "3" else if (launcher == null) "4" else "5");
     argv.appendSliceAssumeCapacity(&.{
         "Description", "s",  kind.description(),
@@ -95,7 +188,7 @@ fn startScope(
     // When the kernel kills one process for memory, systemd's default is to
     // stop the whole unit: one oversized agent would end the daemon.
     if (properties == .full) argv.appendSliceAssumeCapacity(&.{ "OOMPolicy", "s", "continue" });
-    if (launcher) |name| argv.appendSliceAssumeCapacity(&.{ "BindsTo", "as", "1", name });
+    if (launcher) |name| argv.appendSliceAssumeCapacity(&.{ dependency.?, "as", "1", name });
     argv.appendAssumeCapacity("0");
 
     const result = try std.process.run(allocator, io, .{
@@ -184,14 +277,30 @@ test "a build is bound to the user unit it was started from" {
     try std.testing.expect(userUnit("0::/user.slice/user-1000.slice/user@1000.service/app.slice\n") == null);
 }
 
-test "a process moved for a build leaves the caller's unit" {
+test "a moved process leaves the caller's unit" {
     if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
     if (!available(std.testing.allocator)) return error.SkipZigTest;
     const io = std.testing.io;
-    var child = try std.process.spawn(io, .{ .argv = &.{ "sleep", "30" } });
-    defer child.kill(io);
-    try std.testing.expect(try moveToOwnScope(std.testing.allocator, child.id.?, .build));
-    var buffer: [4096]u8 = undefined;
-    const cgroup = try readCgroup(io, child.id.?, &buffer);
-    try std.testing.expect(std.mem.indexOf(u8, cgroup, "/verde-build-") != null);
+    inline for (.{ Kind.build, Kind.agent, Kind.terminal }) |kind| {
+        var child = try std.process.spawn(io, .{ .argv = &.{ "sleep", "30" } });
+        defer child.kill(io);
+        try std.testing.expect(try moveToOwnScope(std.testing.allocator, child.id.?, kind));
+        var buffer: [4096]u8 = undefined;
+        const cgroup = try readCgroup(io, child.id.?, &buffer);
+        try std.testing.expect(std.mem.indexOf(u8, cgroup, "/verde-" ++ @tagName(kind) ++ "-") != null);
+    }
+}
+
+test "children are wrapped only once enabled" {
+    const allocator = std.testing.allocator;
+    try std.testing.expect(childArgv(allocator, .agent, &.{"true"}) == null);
+    const argv = try execArgv(allocator, .agent, &.{ "codex", "app-server" });
+    defer allocator.free(argv);
+    try std.testing.expectEqual(5, argv.len);
+    try std.testing.expectEqualStrings("agent", argv[2]);
+    try std.testing.expectEqualStrings("codex", argv[3]);
+    if (comptime builtin.os.tag != .windows) {
+        try std.testing.expect(runCommand(allocator, std.testing.io, &.{ "status", "--json" }) == null);
+        try std.testing.expectEqual(2, runCommand(allocator, std.testing.io, &.{ EXEC_COMMAND, "nonsense", "true" }).?);
+    }
 }

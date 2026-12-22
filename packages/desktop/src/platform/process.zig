@@ -3,6 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const process_env = @import("../platform/env.zig");
+const own_scope = @import("own_scope.zig");
 
 const windows = std.os.windows;
 
@@ -17,6 +18,10 @@ pub const SpawnOptions = struct {
     request_resource_usage_statistics: bool = false,
     own_process_tree: bool = true,
     hide_window: bool = true,
+    /// Gives the child a systemd scope of its own where the daemon has one, so
+    /// running out of memory ends it alone. For agents and what they run; a
+    /// short query is not worth the extra start.
+    scope: ?own_scope.Kind = null,
 };
 
 /// A spawned child plus the platform resource that owns its descendants.
@@ -308,8 +313,11 @@ pub fn spawn(
         if (job) |handle| windows.CloseHandle(handle);
     };
 
+    const scoped_argv = if (options.scope) |kind| own_scope.childArgv(allocator, kind, argv) else null;
+    defer if (scoped_argv) |scoped| allocator.free(scoped);
+
     var child = try std.process.spawn(io, .{
-        .argv = argv,
+        .argv = scoped_argv orelse argv,
         .cwd = options.cwd,
         .environ_map = env_map,
         .stdin = options.stdin,

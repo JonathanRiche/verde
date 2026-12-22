@@ -387,6 +387,7 @@ fn spawnAgent(allocator: std.mem.Allocator, agent: custom_agents.Agent, cwd: ?[]
         .stderr = .inherit,
         .cwd = if (cwd) |path| .{ .path = path } else .inherit,
         .environ_map = &env_map,
+        .scope = .agent,
     });
     errdefer child.kill(threaded.io());
 

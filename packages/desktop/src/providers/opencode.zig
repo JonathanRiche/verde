@@ -1003,6 +1003,7 @@ fn startBackgroundService(allocator: std.mem.Allocator, config: Config) !void {
         .stdout = .ignore,
         .stderr = .inherit,
         .environ_map = &env_map,
+        .scope = .agent,
         // The service must outlive Verde; keep it out of any Verde-owned tree.
         .own_process_tree = false,
     });

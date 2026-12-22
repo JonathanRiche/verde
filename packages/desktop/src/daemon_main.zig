@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const headless = @import("headless");
 
+const own_scope = @import("platform/own_scope.zig");
 const platform_paths = @import("platform_paths");
 const platform_runtime = @import("platform_runtime");
 const cli = @import("cli/main.zig");
@@ -362,6 +363,9 @@ fn run(allocator: std.mem.Allocator, io: std.Io, process_args: std.process.Args)
     defer argv.deinit(allocator);
     while (iterator.next()) |arg| try argv.append(allocator, arg);
 
+    // Before parsing: everything after it belongs to the command.
+    if (argv.items.len > 1) if (own_scope.runCommand(allocator, io, argv.items[1..])) |code| return code;
+
     const options = parseArgs(argv.items) catch |err| {
         try writeParseError(io, err);
         try printHelp(io, true);
@@ -422,7 +426,10 @@ fn execute(
     data_dir: []const u8,
 ) !void {
     switch (options.command) {
-        .session_daemon_compat, .serve => try handleServe(allocator, io, data_dir, options.command),
+        .session_daemon_compat, .serve => {
+            own_scope.enableForChildren(allocator);
+            try handleServe(allocator, io, data_dir, options.command);
+        },
         .init => try handleInit(allocator, io, data_dir, options.json),
         .status => try handleStatus(allocator, io, data_dir, options.json),
         .providers_status => try handleProvidersStatus(allocator, io, data_dir, options.json),
@@ -2240,7 +2247,7 @@ test {
     _ = @import("terminal/program_resume_session.zig");
     _ = @import("compile_tests/windows_conpty.zig");
     _ = @import("daemon/client.zig");
-    _ = @import("daemon/own_scope.zig");
+    _ = @import("platform/own_scope.zig");
     _ = @import("daemon/features.zig");
     _ = @import("daemon/chat_links.zig");
     _ = @import("daemon/companions.zig");

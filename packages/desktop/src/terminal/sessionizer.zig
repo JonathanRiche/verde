@@ -24,6 +24,7 @@ const db_schema = @import("../db/schema.zig");
 const db_types = @import("../db/types.zig");
 const process_registry = @import("../daemon/process_registry.zig");
 const repository_path = @import("../daemon/repository_path.zig");
+const own_scope = @import("../platform/own_scope.zig");
 const shell_command = @import("../daemon/shell_command.zig");
 const bang_commands = @import("../workspace/bang_commands.zig");
 const workspace_file_search = @import("../daemon/workspace_file_search.zig");
@@ -1400,6 +1401,8 @@ const PosixPtyBackend = if (builtin.os.tag == .windows) struct {} else struct {
             _ = setenv("LANG", lang.ptr, 1);
         }
 
+        // Before anything runs: whatever it starts belongs to this scope.
+        own_scope.moveForkedChild(.terminal);
         if (identity.launch) |launch| launch.supervise();
         var argv: [64:null]?[*:0]const u8 = @splat(null);
         const count = @min(command.len, argv.len - 1);

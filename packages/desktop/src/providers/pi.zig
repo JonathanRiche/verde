@@ -340,6 +340,7 @@ pub const Client = struct {
             .stderr = .inherit,
             .cwd = if (cwd) |path| .{ .path = path } else .inherit,
             .environ_map = &env_map,
+            .scope = .agent,
         });
         errdefer child.kill(threaded.io());
         try registerActiveChild(&child, request.thread_id);

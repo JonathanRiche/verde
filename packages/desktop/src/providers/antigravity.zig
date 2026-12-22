@@ -1025,6 +1025,7 @@ pub const Client = struct {
             .stderr = .inherit,
             .cwd = if (self.config.cwd) |path| .{ .path = path } else .inherit,
             .environ_map = &env_map,
+            .scope = .agent,
         });
         errdefer child.kill(threaded.io());
 

@@ -1118,6 +1118,7 @@ pub const Client = struct {
             // carried explicitly by each thread/list/start/resume RPC.
             .cwd = .inherit,
             .environ_map = &env_map,
+            .scope = .agent,
         }) catch |err| {
             runtime_log.diagnostic("codex.spawnWebSocketServer process.spawn failed: {s}", .{@errorName(err)});
             return err;
