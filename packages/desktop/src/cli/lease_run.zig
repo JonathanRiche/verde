@@ -32,6 +32,11 @@ const HEARTBEAT_STALE_MS: i64 = 30_000;
 const WAIT_TICK_MS: u64 = 1_000;
 const TAIL_TICK_MS: u64 = 250;
 const INPUTS_REFRESH_MS: i64 = 2_000;
+const BUSY_RETRY_TICK_MS: u64 = 250;
+/// How long Verde may keep answering "busy" before the wrapper gives up.
+const BUSY_RETRY_LIMIT_MS: i64 = 60_000;
+/// Releasing is worth a short wait: a lost release blocks others for the TTL.
+const RELEASE_ATTEMPTS: usize = 8;
 /// Successful finished runs younger than this can be reused without rerunning.
 const REUSE_WINDOW_MS: i64 = 30 * std.time.ms_per_min;
 const RECORD_RETENTION_MS: i64 = 24 * std.time.ms_per_hour;
@@ -490,11 +495,15 @@ const Live = struct {
     }
 
     fn release(self: *Live, arena: std.mem.Allocator, workspace_id: []const u8, owner: []const u8, lease_id: ?[]const u8) void {
-        _ = self.daemonCall(arena, "lease.release", .{
-            .workspace = .{ .workspace_id = workspace_id },
-            .owner = owner,
-            .lease_id = lease_id,
-        });
+        for (0..RELEASE_ATTEMPTS) |_| {
+            const response = self.daemonCall(arena, "lease.release", .{
+                .workspace = .{ .workspace_id = workspace_id },
+                .owner = owner,
+                .lease_id = lease_id,
+            }) orelse return;
+            if (!daemon_client.isBusyReply(response)) return;
+            platform_runtime.sleepMillis(BUSY_RETRY_TICK_MS);
+        }
     }
 
     fn renew(self: *Live, arena: std.mem.Allocator, workspace_id: []const u8, owner: []const u8, lease_id: []const u8) bool {
@@ -536,7 +545,24 @@ fn intField(object: std.json.Value, name: []const u8) ?i64 {
     return if (value == .integer) value.integer else null;
 }
 
-const Acquire = union(enum) { acquired: []const u8, busy: []const u8, failed: []const u8 };
+const Acquire = union(enum) { acquired: []const u8, busy: []const u8, saturated, failed: []const u8 };
+
+/// Verde answering that all its transport workers are taken. That passes in
+/// moments, so it is retried, but not forever: a stuck daemon must not hang
+/// the caller.
+const BusyRetry = struct {
+    since_ms: ?i64 = null,
+
+    fn again(self: *BusyRetry, now_ms: i64) bool {
+        const since = self.since_ms orelse now_ms;
+        self.since_ms = since;
+        return now_ms - since < BUSY_RETRY_LIMIT_MS;
+    }
+
+    fn clear(self: *BusyRetry) void {
+        self.since_ms = null;
+    }
+};
 
 /// Takes the lease straight from the session daemon, which arbitrates real
 /// leases. The app's process view is consulted first only for builds started
@@ -571,6 +597,7 @@ fn acquire(
         .ttl_ms = LEASE_TTL_MS,
     }) orelse return .{ .busy = "the Verde session daemon is not answering" };
     if (response != .object) return .{ .failed = "invalid daemon response" };
+    if (daemon_client.isBusyReply(response)) return .saturated;
     if (response.object.get("error")) |err| {
         const code = if (err == .object) stringField(err, "code") orelse "" else "";
         if (std.mem.eql(u8, code, "conflict")) return .{ .busy = daemonHoldersAlloc(arena, err) };
@@ -681,6 +708,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, out: output.Output, rest: [
     // Resolve the workspace id and the full resource set (explicit plus the
     // one the app infers from the command) without taking anything yet. A
     // checkout usually sits inside the workspace folder, so walk up from cwd.
+    var reporter: Reporter = .{ .out = out };
+    var busy_retry: BusyRetry = .{};
     const check_result = while (true) {
         const check = live.call(arena, "workspace.checkCommand", .{
             .workspace = workspace,
@@ -692,6 +721,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, out: output.Output, rest: [
             try out.stderr("verde lease: Verde is not reachable, so no lease is taken; running `{s}` directly.\n", .{command});
             return runUnleased(allocator, io, options.argv);
         };
+        if (daemon_client.isBusyReply(check)) {
+            if (!busy_retry.again(platform_runtime.unixTimestampMs())) return gaveUpBusy(out);
+            try reporter.saturated();
+            platform_runtime.sleepMillis(BUSY_RETRY_TICK_MS);
+            continue;
+        }
+        busy_retry.clear();
         if (resultObject(check)) |result| break result;
         const parent = if (explicit_workspace == null) std.fs.path.dirname(workspace) else null;
         if (parent == null or parent.?.len == workspace.len) {
@@ -738,7 +774,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, out: output.Output, rest: [
     var keep_record = false;
     defer if (!keep_record) runs.remove(allocator, io, run_id);
 
-    var reporter: Reporter = .{ .out = out };
     var last_heartbeat_ms = queued_ms;
     installStopHandlers();
 
@@ -797,7 +832,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, out: output.Output, rest: [
 
         const lease_id = switch (try acquire(tick, &live, workspace_id, owner, command, cwd, resources, now_ms)) {
             .acquired => |id| try arena.dupe(u8, id),
+            .saturated => {
+                if (!busy_retry.again(now_ms)) return gaveUpBusy(out);
+                try reporter.saturated();
+                platform_runtime.sleepMillis(BUSY_RETRY_TICK_MS);
+                continue;
+            },
             .busy => |holders| {
+                busy_retry.clear();
                 try reporter.busy(holders);
                 platform_runtime.sleepMillis(WAIT_TICK_MS);
                 continue;
@@ -810,6 +852,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, out: output.Output, rest: [
         keep_record = true;
         return runLeased(allocator, io, out, runs, &live, &me, lease_id, cwd, options.argv, now_ms - queued_ms);
     }
+}
+
+fn gaveUpBusy(out: output.Output) !u8 {
+    try out.stderr("verde lease: Verde stayed too busy to answer for {d}s; giving up without running the command.\n", .{@divTrunc(BUSY_RETRY_LIMIT_MS, 1000)});
+    return 2;
 }
 
 const FollowOutcome = union(enum) { reused: u8, stopped: u8, rerun };
@@ -1129,6 +1176,10 @@ const Reporter = struct {
         try self.report(line);
     }
 
+    fn saturated(self: *Reporter) !void {
+        try self.report("Verde is busy; retrying.");
+    }
+
     fn unreachable_app(self: *Reporter) !void {
         try self.report("Verde is not answering; retrying.");
     }
@@ -1256,4 +1307,25 @@ test "lease run lets different command-scoped build commands acquire in parallel
     try std.testing.expectEqual(Decision.acquire, decide(unit_test, &.{dev_build}, now, true, &stale));
     try std.testing.expectEqualStrings("build", displayResource("build:1111111111111111"));
     try std.testing.expectEqualStrings("deps", displayResource("deps"));
+}
+
+test "lease run retries a busy Verde for a bounded time" {
+    const allocator = std.testing.allocator;
+    const saturated = try std.json.parseFromSlice(std.json.Value, allocator, platform_ipc.BUSY_RESPONSE, .{});
+    defer saturated.deinit();
+    try std.testing.expect(daemon_client.isBusyReply(saturated.value));
+    // A held lease is waited for without a limit; it is not this case.
+    const held = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\{"id":1,"error":{"code":"conflict","message":"held","data":{"conflicts":[]}}}
+    , .{});
+    defer held.deinit();
+    try std.testing.expect(!daemon_client.isBusyReply(held.value));
+
+    var retry: BusyRetry = .{};
+    try std.testing.expect(retry.again(1_000));
+    try std.testing.expect(retry.again(1_000 + BUSY_RETRY_LIMIT_MS - 1));
+    try std.testing.expect(!retry.again(1_000 + BUSY_RETRY_LIMIT_MS));
+    // Any other answer starts the limit over.
+    retry.clear();
+    try std.testing.expect(retry.again(1_000 + BUSY_RETRY_LIMIT_MS));
 }

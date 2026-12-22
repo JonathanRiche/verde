@@ -734,8 +734,14 @@ fn waitForSpawnedDaemon(allocator: std.mem.Allocator, pref_path: []const u8, io:
 fn isDaemonBusyResponse(allocator: std.mem.Allocator, response: []const u8) bool {
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{}) catch return false;
     defer parsed.deinit();
-    if (parsed.value != .object) return false;
-    const err_value = parsed.value.object.get("error") orelse return false;
+    return isBusyReply(parsed.value);
+}
+
+/// `isDaemonBusyResponse` for an already parsed reply. The desktop app's live
+/// endpoint shares the transport and answers the same way.
+pub fn isBusyReply(reply: std.json.Value) bool {
+    if (reply != .object) return false;
+    const err_value = reply.object.get("error") orelse return false;
     if (err_value != .object) return false;
     const code = jsonString(err_value.object.get("code") orelse .null) orelse return false;
     if (!std.mem.eql(u8, code, headless.registry.ERR_INVALID_STATE)) return false;
