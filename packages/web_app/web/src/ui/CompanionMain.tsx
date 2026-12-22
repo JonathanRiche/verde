@@ -237,6 +237,9 @@ function CompanionView(props: { companion: Companion }) {
   return (
     <div class="flex min-h-0 flex-1 flex-col">
       <CompanionHeader companion={row()} onEdit={() => setTab('settings')} />
+      {/* Narrow screens show one tab at a time, so the strip sits above the
+          chat too; inside the rail it would be out of reach from Chat. */}
+      <Show when={!wide()}><RailTabs tabs={tabs()} value={tab()} onChange={setTab} /></Show>
       <div class="flex min-h-0 flex-1">
         <Show when={wide() || tab() === 'chat'}>
           <div class="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -259,7 +262,7 @@ function CompanionView(props: { companion: Companion }) {
         </Show>
         <Show when={wide() || tab() !== 'chat'}>
           <aside class={`flex min-h-0 flex-col border-l border-[var(--border-muted)] bg-[var(--panel)] ${wide() ? 'w-[360px] shrink-0' : 'min-w-0 flex-1'}`}>
-            <RailTabs tabs={tabs()} value={tab()} onChange={setTab} />
+            <Show when={wide()}><RailTabs tabs={tabs()} value={tab()} onChange={setTab} /></Show>
             <div id="companion-rail-panel" role="tabpanel" class="min-h-0 flex-1 overflow-y-auto p-3 scrollbar-thin">
               <Switch>
                 <Match when={tab() === 'needs'}>
