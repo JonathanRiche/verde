@@ -22,6 +22,8 @@ final class CompanionModel {
     /// Set when this host answered that it doesn't know the companion methods.
     private(set) var unsupportedHost: String?
     @ObservationIgnored private var boundHost: String?
+    /// The Skills tab's state per host and companion. It outlives the screen, so a draft survives a rebuilt view.
+    @ObservationIgnored var skillsStates: [String: CompanionSkillsState] = [:]
     @ObservationIgnored private var channel: (host: String, sessionID: ObjectIdentifier, rpc: CompanionRPC)?
 
     /// Scheduled tasks on this host (the sheet's "Scheduled" entry).
@@ -58,6 +60,9 @@ final class CompanionModel {
 
     /// The core's `companion` view; the core keeps it current from the daemon's `companions` topic.
     private var coreView: CompanionViewState? { coreView(for: browse.hostID) }
+
+    /// This device may change companions right now (connected, and not read-only).
+    var canEdit: Bool { coreView?.can_edit ?? false }
 
     /// Live updates: whichever of the core view and the last read is newer.
     /// Never returns a snapshot captured for a previous host after switching hosts.

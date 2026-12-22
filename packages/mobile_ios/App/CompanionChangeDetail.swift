@@ -197,7 +197,7 @@ func companionChangeRef(_ row: ChatRow, title: String) -> CompanionChangeRef {
     // A forgotten memory's text is never shown again (R10 privacy), not even as the request.
     let forget = name.contains("forget")
     let clean = title.replacingOccurrences(of: "✏️ ", with: "").replacingOccurrences(of: "📌 ", with: "")
-        .replacingOccurrences(of: "🧹 ", with: "")
+        .replacingOccurrences(of: "🧹 ", with: "").replacingOccurrences(of: "🧩 ", with: "")
     return CompanionChangeRef(title: clean, toolCallID: row.tool?.id ?? "",
                               changeID: companionChangeID(fromToolOutput: row.tool?.output) ?? "",
                               createdAtMs: row.created_at_ms,

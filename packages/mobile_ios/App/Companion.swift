@@ -806,6 +806,11 @@ enum CompanionMethod: String {
     case crewIndexRefresh = "companion.crew.list"
     case memoryWrite = "companion.memory.write"
     case memoryUndo = "companion.memory.undo"
+    /// The companion's private skills (SKILL.md files in its own folder).
+    case skillsRefresh = "companion.skill.list"
+    case skillOpen = "companion.skill.read"
+    case skillWrite = "companion.skill.write"
+    case skillRemove = "companion.skill.remove"
     case routineResolve = "companion.routine.resolve"
     case accessResolve = "companion.access.resolve"
     /// R5: Approve/Deny on a `self_change` card.

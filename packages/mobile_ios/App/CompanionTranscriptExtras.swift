@@ -141,13 +141,30 @@ func rememberedEntries(_ rows: [ChatRow]) -> [RememberedEntry] {
 }
 
 /// R5: a self tool call (`update_soul`, `update_user`, `update_profile`, `set_autonomy`, `set_scope`,
-/// `finish_setup`) as a transcript chip. Edits to its files link to the Memory tab.
+/// `finish_setup`) or skill tool call (`create_skill`, `update_skill`, `remove_skill`) as a transcript
+/// chip. Edits to its files link to the Memory tab, skill changes to the Skills tab.
 struct SelfToolChip: Equatable, Identifiable {
     var id: String
     var text: String
     var memoryLink: Bool
     /// R10: the event behind the chip; nil for chips that change nothing (finish_setup).
     var change: CompanionChangeRef? = nil
+    var skillsLink = false
+
+    /// The text without its emoji, for VoiceOver.
+    var spoken: String { text.replacingOccurrences(of: "✏️ ", with: "").replacingOccurrences(of: "🧩 ", with: "") }
+}
+
+/// "🧩 Created skill: triage" for a finished `create_skill`, `update_skill` or `remove_skill` call, else nil.
+private func skillToolChipText(_ name: String, status: String, input: String) -> String? {
+    let verb: String
+    if name.contains("create_skill") { verb = "Created" }
+    else if name.contains("update_skill") { verb = "Updated" }
+    else if name.contains("remove_skill") { verb = "Removed" }
+    else { return nil }
+    guard !["failed", "error", "running", "pending", "in_progress", "cancelled"].contains(status.lowercased()) else { return nil }
+    guard let skill = jsonString("name", in: input), !skill.isEmpty else { return "🧩 \(verb) a skill" }
+    return "🧩 \(verb) skill: \(skill)"
 }
 
 /// The self tool chips among `rows` (only completed calls).
@@ -156,6 +173,9 @@ func selfToolChips(_ rows: [ChatRow]) -> [SelfToolChip] {
         guard let tool = row.tool, tool.error?.isEmpty ?? true, tool.status != "failed" else { return nil }
         let name = [tool.title ?? "", tool.kind, tool.summary ?? ""].joined(separator: " ").lowercased()
         let input = tool.input ?? ""
+        if let text = skillToolChipText(name, status: tool.status, input: input) {
+            return SelfToolChip(id: row.id, text: text, memoryLink: false, change: companionChangeRef(row, title: text), skillsLink: true)
+        }
         let chip: (String, Bool)?
         if name.contains("update_soul") { chip = ("✏️ Updated personality", true) }
         else if name.contains("update_user") { chip = ("✏️ Updated what it knows about you", true) }
@@ -245,8 +265,8 @@ struct RememberedChip: View {
 
 /// What the extras for `row` depend on, as one string (see `CompanionTranscriptExtras.key`).
 func companionTranscriptExtrasKey(row: CompanionRow, crew: [CompanionCrewEntry], opened: [String: Int64], cards: [String],
-                                  memoryLink: Bool, rulesLink: Bool = false) -> String {
-    var parts = [row.id, row.name, row.thread_id, memoryLink ? "m" : "", rulesLink ? "r" : ""]
+                                  memoryLink: Bool, rulesLink: Bool = false, skillsLink: Bool = false) -> String {
+    var parts = [row.id, row.name, row.thread_id, memoryLink ? "m" : "", rulesLink ? "r" : "", skillsLink ? "s" : ""]
     parts += crew.map { "\($0.id):\($0.title):\($0.status):\($0.attention):\($0.updated_at_ms)" }
     parts += opened.sorted { $0.key < $1.key }.map { "\($0.key)@\($0.value)" }
     parts += cards
@@ -259,7 +279,8 @@ func companionTranscriptExtrasKey(row: CompanionRow, crew: [CompanionCrewEntry],
 @MainActor
 func companionTranscriptExtras(model: CompanionModel, row: CompanionRow, open: @escaping (BrowseRoute) -> Void,
                                report: @escaping (String?) -> Void = { _ in },
-                               openMemory: (() -> Void)? = nil, openRules: (() -> Void)? = nil) -> CompanionTranscriptExtras {
+                               openMemory: (() -> Void)? = nil, openRules: (() -> Void)? = nil,
+                               openSkills: (() -> Void)? = nil) -> CompanionTranscriptExtras {
     let crew = model.crewEntries(for: row)
     let labels = model.workspaceLabels
     // R9.1 rule chips name their scope by id; labels resolve when they render.
@@ -278,7 +299,7 @@ func companionTranscriptExtras(model: CompanionModel, row: CompanionRow, open: @
                                                workspaceID: row.workspace_id.isEmpty ? "verde-companions" : row.workspace_id,
                                                threadID: row.thread_id)
     let key = companionTranscriptExtrasKey(row: row, crew: crew, opened: openedAt, cards: approvals.map(\.cardKey),
-                                           memoryLink: openMemory != nil, rulesLink: openRules != nil)
+                                           memoryLink: openMemory != nil, rulesLink: openRules != nil, skillsLink: openSkills != nil)
     return CompanionTranscriptExtras(key: key) { item, from, until, timed in
         let parsed = CompanionChipCache.shared.chips(transcriptItemRows(item))
         let remembered = parsed.remembered
@@ -288,7 +309,8 @@ func companionTranscriptExtras(model: CompanionModel, row: CompanionRow, open: @
         guard !remembered.isEmpty || !selfChips.isEmpty || !ruleChips.isEmpty || !started.isEmpty else { return nil }
         return AnyView(VStack(alignment: .leading, spacing: 6) {
             ForEach(selfChips) { chip in
-                SelfToolChipView(chip: chip, openMemory: chip.memoryLink ? openMemory : nil, change: changeContext)
+                SelfToolChipView(chip: chip, openMemory: chip.memoryLink ? openMemory : nil, change: changeContext,
+                                 openSkills: chip.skillsLink ? openSkills : nil)
             }
             ForEach(ruleChips) { chip in
                 RuleToolChipView(chip: chip, scopeLabel: ruleChipScopeLabel(chip, workspaces: workspaces), openRules: openRules,
@@ -310,17 +332,22 @@ func companionTranscriptExtras(model: CompanionModel, row: CompanionRow, open: @
     }
 }
 
-/// One self tool chip; edits to SOUL/USER and renames open the Memory tab when it is reachable.
+/// One self tool chip; edits to SOUL/USER and renames open the Memory tab, and skill changes the
+/// Skills tab, when it is reachable.
 struct SelfToolChipView: View {
     let chip: SelfToolChip
     let openMemory: (() -> Void)?
-    /// R10: set in the companion's own thread; the chip then opens "what changed" (Memory moves into it).
+    /// R10: set in the companion's own thread; the chip then opens "what changed" (Memory or Skills moves into it).
     var change: CompanionChangeContext? = nil
+    var openSkills: (() -> Void)? = nil
+
+    private var target: String { chip.skillsLink ? "Skills" : "Memory" }
+    private var openTarget: (() -> Void)? { chip.skillsLink ? openSkills : openMemory }
 
     var body: some View {
         if let change, let ref = chip.change {
-            CompanionChangeChipButton(ref: ref, context: change, spoken: chip.text.replacingOccurrences(of: "✏️ ", with: ""),
-                                      actionLabel: openMemory == nil ? nil : "Open Memory", action: openMemory,
+            CompanionChangeChipButton(ref: ref, context: change, spoken: chip.spoken,
+                                      actionLabel: openTarget == nil ? nil : "Open " + target, action: openTarget,
                                       identifier: "companion-self-chip") {
                 CompanionChangeChipLabel(text: chip.text)
             }
@@ -333,14 +360,14 @@ struct SelfToolChipView: View {
         let label = Text(chip.text).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted).lineLimit(1)
             .padding(.horizontal, 10).padding(.vertical, 5)
             .background(VerdeTheme.accent.opacity(0.08), in: Capsule())
-        if let openMemory {
-            Button(action: openMemory) { label.frame(minHeight: 44).contentShape(Rectangle()) }
+        if let openTarget {
+            Button(action: openTarget) { label.frame(minHeight: 44).contentShape(Rectangle()) }
                 .buttonStyle(.plain)
-                .accessibilityLabel(chip.text.replacingOccurrences(of: "✏️ ", with: ""))
-                .accessibilityHint("Opens Memory.")
+                .accessibilityLabel(chip.spoken)
+                .accessibilityHint("Opens \(target).")
                 .accessibilityIdentifier("companion-self-chip")
         } else {
-            label.accessibilityLabel(chip.text.replacingOccurrences(of: "✏️ ", with: ""))
+            label.accessibilityLabel(chip.spoken)
                 .accessibilityIdentifier("companion-self-chip")
         }
     }
