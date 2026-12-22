@@ -30328,6 +30328,7 @@ fn providerFailureReasonForError(
 /// user what to do; everything else keeps its error name.
 fn providerErrorText(err: anyerror) []const u8 {
     if (err == error.CodexThreadActiveWriter) return "Another Codex process still has this thread open, so Verde can't resume it: a Codex session you have open, or one left over from before a restart that is still finishing. Close it or let it finish, then send again.";
+    if (err == error.AcpAgentExited) return "The agent stopped before it finished its reply. Send a message to continue.";
     return @errorName(err);
 }
 
@@ -30736,6 +30737,36 @@ fn providerTurnPromptAlloc(daemon: *Daemon, allocator: std.mem.Allocator, turn: 
     return std.fmt.allocPrint(allocator, "{s}\n\n<verde_orchestration>\nworkspace_id={s}; thread_id={s}; turn_id={s} (earlier Verde orchestration rules still apply).\n</verde_orchestration>", .{ user_prompt, turn.workspace_id, turn.local_thread_id, turn.turn_id }) catch null;
 }
 
+/// Set from the daemon's SIGTERM/SIGINT handler. The daemon always exits then.
+pub var termination_signalled: std.atomic.Value(bool) = .init(false);
+const TERMINATION_SIGNAL_WAIT_MS: u64 = 200;
+
+/// Whether the daemon is being ended by a signal, waiting briefly for one: a
+/// stop of the whole unit or session signals its processes one by one.
+fn terminationSignalArrives() bool {
+    var waited: u64 = 0;
+    while (!termination_signalled.load(.acquire)) : (waited += 10) {
+        if (waited >= TERMINATION_SIGNAL_WAIT_MS) return false;
+        sleepMs(10);
+    }
+    return true;
+}
+
+test "a daemon that is told to stop is noticed after its agent is gone" {
+    try std.testing.expect(!terminationSignalArrives());
+    const signal = try std.Thread.spawn(.{}, struct {
+        fn run() void {
+            sleepMs(30);
+            termination_signalled.store(true, .release);
+        }
+    }.run, .{});
+    defer {
+        signal.join();
+        termination_signalled.store(false, .release);
+    }
+    try std.testing.expect(terminationSignalArrives());
+}
+
 fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
     defer markChatTurnWorkerExited(turn);
     const allocator = daemon.allocator;
@@ -30817,7 +30848,14 @@ fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
             .on_user_stop = chatSinkUserStop,
             .on_approval_request = chatSinkApproval,
         });
+        const stopped_together = if (result) |_| false else |_| terminationSignalArrives();
         lockTurn(turn);
+        // The daemon and its agents were told to stop at the same time, and the
+        // agent was gone first: the turn resumes like any other.
+        if (stopped_together and !turn.cancel_requested and turn.committed_store_revision == null) {
+            turn.suspend_requested = true;
+            turn.title_stop = true;
+        }
         if (turn.suspend_requested or turn.committed_store_revision != null) {
             // A suspended turn stays running for replay. A previously
             // committed visible answer is immutable during provider drain.

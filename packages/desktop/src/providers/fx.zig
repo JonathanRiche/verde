@@ -750,7 +750,7 @@ pub const Client = struct {
                     return error.CodexTurnInterrupted;
                 }
             }
-        }
+        } else return acp.agentExitError(&state);
 
         clearRegistration(&proc.process);
         if (state.capabilities.close_session) {
@@ -1431,4 +1431,14 @@ test "parseStatusAuthState and parseSessionForkIdAlloc decode fx CLI JSON" {
     defer allocator.free(forked);
     try std.testing.expectEqualStrings("s-2", forked);
     try std.testing.expect(parseSessionForkIdAlloc(allocator, "{\"kind\":\"other\"}") == null);
+}
+
+test "fx turn fails when its agent is killed mid-reply" {
+    try acp.expectAgentExitFailsTurn(struct {
+        pub fn run(allocator: std.mem.Allocator, executable: []const u8, cwd: []const u8) !provider_types.SendPromptResult {
+            var client = try Client.init(allocator, .{ .executable = executable, .cwd = cwd });
+            defer client.deinit();
+            return client.sendPrompt(allocator, .{ .prompt = "hi" });
+        }
+    });
 }

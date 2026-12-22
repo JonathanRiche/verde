@@ -339,6 +339,12 @@ pub const ProcessDeadline = struct {
     }
 };
 
+/// The error for a turn whose agent closed its output before it answered the
+/// prompt: it crashed or was killed, so the text so far is not a whole reply.
+pub fn agentExitError(state: *const SendPromptState) error{ AcpFailed, AcpAgentExited } {
+    return if (state.session_id == null) error.AcpFailed else error.AcpAgentExited;
+}
+
 /// Reads one newline-delimited JSON-RPC message, returning null at EOF.
 pub fn takeLineAlloc(allocator: std.mem.Allocator, reader: anytype) !?[]u8 {
     var writer: std.Io.Writer.Allocating = .init(allocator);
@@ -3491,4 +3497,57 @@ test "ACP parses fork capability, builds session/fork, and reports inputTokens" 
     try std.testing.expectEqual(@as(i64, 11674), capture.tokens[0]);
     try std.testing.expectEqual(@as(i64, 11650), capture.tokens[1]);
     try std.testing.expectEqual(@as(i64, 19244), capture.tokens[2]);
+}
+
+/// Test agent that streams "partial" for each prompt and then runs `ending`.
+pub fn writeTestAgentAlloc(allocator: std.mem.Allocator, dir: std.Io.Dir, comptime ending: []const u8) ![]u8 {
+    const script =
+        \\#!/bin/sh
+        \\while IFS= read -r line; do
+        \\  id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+        \\  case "$line" in
+        \\    *'"method":"initialize"'*)
+        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"authMethods":[{"id":"cached_token","name":"x"}]}}\n' "$id" ;;
+        \\    *'"method":"session/new"'*)
+        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-1"}}\n' "$id" ;;
+        \\    *'"method":"session/prompt"'*)
+        \\      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"partial"}}}}'
+        \\      
+    ++ ending ++
+        \\ ;;
+        \\    *'"id":'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+        \\  esac
+        \\done
+        \\
+    ;
+    const io = std.testing.io;
+    try dir.writeFile(io, .{ .sub_path = "test-agent", .data = script });
+    const dir_path = try dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir_path);
+    const path = try std.fs.path.joinZ(allocator, &.{ dir_path, "test-agent" });
+    defer allocator.free(path);
+    if (std.c.chmod(path, 0o755) != 0) return error.ChmodFailed;
+    return try allocator.dupe(u8, path);
+}
+
+/// A killed agent fails the turn; one that answers the prompt completes it.
+/// `Send.run` sends one prompt through the provider under test.
+pub fn expectAgentExitFailsTurn(comptime Send: type) !void {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    inline for (.{ "kill -9 $$", "printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"stopReason\":\"end_turn\"}}\\n' \"$id\"" }, .{ false, true }) |ending, completes| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const executable = try writeTestAgentAlloc(allocator, tmp.dir, ending);
+        defer allocator.free(executable);
+        const result = Send.run(allocator, executable, std.fs.path.dirname(executable).?);
+        if (completes) {
+            const reply = try result;
+            defer allocator.free(reply.thread_id);
+            defer allocator.free(reply.reply_text);
+            try std.testing.expectEqualStrings("partial", reply.reply_text);
+        } else {
+            try std.testing.expectError(error.AcpAgentExited, result);
+        }
+    }
 }

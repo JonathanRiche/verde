@@ -386,7 +386,7 @@ pub const Client = struct {
                     return error.CodexTurnInterrupted;
                 }
             }
-        }
+        } else return acp.agentExitError(&state);
 
         active_process_state.unregister(&proc.process);
         try proc.closeStdin();
@@ -1051,4 +1051,14 @@ test "Grok's agent link is not mistaken for Cursor Agent" {
     try std.testing.expect(provider_cli_version.isGrokAgentPath("C:\\Users\\u\\.grok\\bin\\agent.exe"));
     try std.testing.expect(!provider_cli_version.isGrokAgentPath("/home/u/.local/bin/agent"));
     try std.testing.expect(!provider_cli_version.isGrokAgentPath("/home/u/.grokker/bin/agent"));
+}
+
+test "cursor turn fails when its agent is killed mid-reply" {
+    try acp.expectAgentExitFailsTurn(struct {
+        pub fn run(allocator: std.mem.Allocator, executable: []const u8, cwd: []const u8) !provider_types.SendPromptResult {
+            var client = try Client.init(allocator, .{ .executable = executable, .cwd = cwd });
+            defer client.deinit();
+            return client.sendPrompt(allocator, .{ .prompt = "hi" });
+        }
+    });
 }

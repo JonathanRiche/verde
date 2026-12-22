@@ -26,7 +26,7 @@ const SIGNAL_EXIT_DEADLINE_MS: i64 = 30_000;
 const signal_log = std.log.scoped(.daemon_signal);
 extern "c" fn getpgrp() std.c.pid_t;
 
-var termination_signal_requested = std.atomic.Value(bool).init(false);
+const termination_signal_requested = &sessionizer.termination_signalled;
 /// Async-signal-safe self-pipe write end (-1 when inactive) so the POSIX
 /// termination watcher blocks in `poll()` with zero idle wakeups instead of
 /// polling every 25ms.

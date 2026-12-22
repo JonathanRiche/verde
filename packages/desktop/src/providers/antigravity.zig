@@ -870,7 +870,7 @@ pub const Client = struct {
                     return error.CodexTurnInterrupted;
                 }
             }
-        }
+        } else return acp.agentExitError(&state);
 
         clearRegistration(&proc.process);
         if (state.capabilities.close_session) {
@@ -1968,4 +1968,14 @@ test "antigravity readThread and listThreads wait for initialize before sending 
     try std.testing.expectEqual(@as(usize, 2), read_result.messages.len);
     try std.testing.expectEqualStrings("hello", read_result.messages[0].body);
     try std.testing.expectEqualStrings("world", read_result.messages[1].body);
+}
+
+test "antigravity turn fails when its agent is killed mid-reply" {
+    try acp.expectAgentExitFailsTurn(struct {
+        pub fn run(allocator: std.mem.Allocator, executable: []const u8, cwd: []const u8) !provider_types.SendPromptResult {
+            var client = try Client.init(allocator, .{ .executable = executable, .cwd = cwd });
+            defer client.deinit();
+            return client.sendPrompt(allocator, .{ .prompt = "hi" });
+        }
+    });
 }

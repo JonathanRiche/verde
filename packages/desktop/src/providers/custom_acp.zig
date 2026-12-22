@@ -319,7 +319,7 @@ pub const Client = struct {
                     return error.CodexTurnInterrupted;
                 }
             }
-        }
+        } else return acp.agentExitError(&state);
 
         active_process_state.unregister(&proc.process);
         try proc.closeStdin();
@@ -426,4 +426,16 @@ fn mapAcpError(err: anyerror) anyerror {
         error.AcpAttachmentsUnsupported => error.CustomAcpAttachmentsUnsupported,
         else => err,
     };
+}
+
+test "custom agent turn fails when its agent is killed mid-reply" {
+    try acp.expectAgentExitFailsTurn(struct {
+        pub fn run(allocator: std.mem.Allocator, executable: []const u8, cwd: []const u8) !provider_types.SendPromptResult {
+            var client = try Client.init(allocator, .{ .cwd = cwd });
+            defer client.deinit();
+            var id = "test".*;
+            const agent: custom_agents.Agent = .{ .id = &id, .name = &id, .command = @constCast(executable) };
+            return client.sendPromptAcp(allocator, agent, null, .{ .prompt = "hi" });
+        }
+    });
 }

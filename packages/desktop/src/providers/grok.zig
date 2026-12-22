@@ -737,7 +737,7 @@ pub const Client = struct {
                     return error.CodexTurnInterrupted;
                 }
             }
-        }
+        } else return acp.agentExitError(&state);
 
         clearRegistration(&proc.process);
         if (state.capabilities.close_session) {
@@ -1247,4 +1247,14 @@ test "grok concurrent session registry tracks independent turns" {
     try std.testing.expectEqual(&first, sessionForIdLocked("grok-s1").?.child);
     try std.testing.expectEqual(&second, sessionForIdLocked("grok-s2").?.child);
     try std.testing.expect(sessionForIdLocked("grok-s1").?.generation != sessionForIdLocked("grok-s2").?.generation);
+}
+
+test "grok turn fails when its agent is killed mid-reply" {
+    try acp.expectAgentExitFailsTurn(struct {
+        pub fn run(allocator: std.mem.Allocator, executable: []const u8, cwd: []const u8) !provider_types.SendPromptResult {
+            var client = try Client.init(allocator, .{ .executable = executable, .cwd = cwd });
+            defer client.deinit();
+            return client.sendPrompt(allocator, .{ .prompt = "hi" });
+        }
+    });
 }
