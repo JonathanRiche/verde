@@ -1159,6 +1159,9 @@ test "paired RPC scope policy is exact and fails closed" {
         webSocketBootstrapScopeMask(),
         requiredScopeMaskForRpc("core.snapshot").?,
     );
+    // A skill a chat opened is read with the same access as its messages.
+    try std.testing.expectEqual(scopeBit(.chat_read), requiredScopeMaskForRpc("chat.skill.read").?);
+    try std.testing.expectEqual(requiredScopeMaskForRpc("chat.message.list").?, requiredScopeMaskForRpc("chat.skill.read").?);
     // Issue intake: reads like pr_prepare, links like other chat metadata.
     try std.testing.expectEqual(scopeBit(.repository_read), requiredScopeMaskForRpc("issue.list").?);
     try std.testing.expectEqual(scopeBit(.repository_read), requiredScopeMaskForRpc("issue.view").?);
