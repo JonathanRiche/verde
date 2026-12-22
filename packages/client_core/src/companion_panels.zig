@@ -55,7 +55,9 @@ pub const ActivityView = struct {
     events: []const ActivityEvent = &.{},
     @"error": ?h.LocalError = null,
 };
-pub const MemoryTopic = struct { name: []const u8, body: []const u8 = "" };
+pub const MemoryTopic = struct { name: []const u8, body: []const u8 = "", fingerprint: []const u8 = "" };
+/// Fingerprints of SOUL.md, USER.md and MEMORY.md; empty on a host without them.
+pub const MemoryFingerprints = struct { soul: []const u8 = "", user: []const u8 = "", memory: []const u8 = "" };
 pub const JournalEntry = struct { date: []const u8, body: []const u8 = "" };
 /// The companion's memory folder: SOUL.md, USER.md, MEMORY.md, topics and the newest 14 journal days.
 pub const MemoryView = struct {
@@ -67,6 +69,7 @@ pub const MemoryView = struct {
     memory: []const u8 = "",
     topics: []const MemoryTopic = &.{},
     journal: []const JournalEntry = &.{},
+    fingerprints: MemoryFingerprints = .{},
     @"error": ?h.LocalError = null,
 };
 /// One of the companion's private skills. `problem` (`invalid_frontmatter`, `name_mismatch`,
@@ -221,7 +224,7 @@ const writes = [_][]const u8{ "companion_memory_write", "companion_memory_undo",
 const ActivityRefresh = struct { id: []const u8, limit: ?u32 = null, before_ms: ?i64 = null };
 const Id = struct { id: []const u8 };
 const NeedsRefresh = struct { id: ?[]const u8 = null };
-const MemoryWrite = struct { id: []const u8, file: []const u8, body: []const u8 };
+const MemoryWrite = struct { id: []const u8, file: []const u8, body: []const u8, expected_fingerprint: ?[]const u8 = null };
 const MemoryUndo = struct { id: []const u8, memory_id: []const u8 };
 const SkillName = struct { id: []const u8, name: []const u8 };
 const SkillWrite = struct { id: []const u8, name: []const u8, content: []const u8, expected_fingerprint: ?[]const u8 = null };
@@ -242,7 +245,7 @@ pub fn receiptFields(context: []const u8) ?[]const u8 {
     if (eq(context, "companion_memory_refresh")) return "id";
     if (eq(context, "companion_needs_you_refresh")) return "id";
     if (eq(context, "companion_crew_index_refresh")) return "";
-    if (eq(context, "companion_memory_write")) return "id file body";
+    if (eq(context, "companion_memory_write")) return "id file body expected_fingerprint";
     if (eq(context, "companion_memory_undo")) return "id memory_id";
     if (eq(context, "companion_skills_refresh")) return "id";
     if (eq(context, "companion_skill_open") or eq(context, "companion_skill_remove")) return "id name";
@@ -355,6 +358,7 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, id: []const u8, event: V) E!v
         if (r.body.len > MAX_MEMORY_BODY or !std.unicode.utf8ValidateSlice(r.body)) return c.receipt(tx, id, "failed", c.failure("invalid_params", "Keep each memory file under 64 KB."));
         try params.put(a, "file", .{ .string = r.file });
         try params.put(a, "body", .{ .string = r.body });
+        if (r.expected_fingerprint) |fingerprint| try params.put(a, "expected_fingerprint", .{ .string = fingerprint });
         rpc_id = try rpc.request(tx, "companion.memory.write", V{ .object = params }, c.write);
     } else if (eq(tag, "companion_memory_undo")) {
         const r = try h.decode(MemoryUndo, a, event);
@@ -447,7 +451,9 @@ pub fn mutated(tx: *h.Transaction, op: c.Op, result: rpc.Result) E!void {
     }
     if (result.@"error") |e| {
         if (c.unsupported(e)) s.view.supported = false;
-        c.receipt(tx, op.intent_id, "failed", c.named(e));
+        var failure = c.named(e);
+        if (eq(failure.code, "memory_conflict")) failure.message = "This memory file changed since you opened it. Reload it before saving.";
+        c.receipt(tx, op.intent_id, "failed", failure);
         // The card or memory line may already be gone: show the daemon's current state.
         markAfterWrite(ps, op);
         s.dirty = true;
@@ -675,7 +681,7 @@ fn memoryRead(tx: *h.Transaction, r: rpc.Result) E!void {
         if (topics.len >= MAX_TOPICS) break;
         const name = p.s(row, "name");
         if (name.len == 0) continue;
-        try add(MemoryTopic, a, &topics, .{ .name = name, .body = p.s(row, "body") });
+        try add(MemoryTopic, a, &topics, .{ .name = name, .body = p.s(row, "body"), .fingerprint = p.s(row, "fingerprint") });
     }
     var journal: []const JournalEntry = &.{};
     for (p.rows(p.get(v, "journal"))) |row| {
@@ -687,6 +693,8 @@ fn memoryRead(tx: *h.Transaction, r: rpc.Result) E!void {
     ps.memory.soul = p.s(v, "soul");
     ps.memory.user = p.s(v, "user");
     ps.memory.memory = p.s(v, "memory");
+    const prints = p.get(v, "fingerprints");
+    ps.memory.fingerprints = .{ .soul = p.s(prints, "soul"), .user = p.s(prints, "user"), .memory = p.s(prints, "memory") };
     ps.memory.topics = topics;
     ps.memory.journal = journal;
     ps.memory.loaded = true;

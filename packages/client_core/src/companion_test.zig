@@ -485,6 +485,16 @@ test "memory reads every file, validates writes and re-reads after one" {
     _ = try f.reply("companion.memory.write", "{\"ok\":true}");
     try eql("succeeded", (try f.receipt(id)).state);
     try expect(f.pending("companion.memory.read") == 1);
+    // The re-read carries fingerprints, and a save names the one it started from.
+    _ = try f.reply("companion.memory.read", "{\"soul\":\"curious\",\"user\":\"\",\"memory\":\"\",\"topics\":[{\"name\":\"verde\",\"body\":\"x\",\"fingerprint\":\"t1\"}],\"journal\":[],\"fingerprints\":{\"soul\":\"s1\",\"user\":\"u1\",\"memory\":\"m1\"}}");
+    const read = try f.panel("companion_memory");
+    try eql("s1", p.s(p.get(read, "fingerprints"), "soul"));
+    try eql("t1", p.s(p.rows(p.get(read, "topics"))[0], "fingerprint"));
+    const stale = try f.intent("companion_memory_write", .{ .id = "cmp_a", .file = "soul", .body = "mine", .expected_fingerprint = "s1" });
+    try eql("s1", p.s(try f.params("companion.memory.write"), "expected_fingerprint"));
+    _ = try f.fail("companion.memory.write", "memory_conflict");
+    try eql("memory_conflict", (try f.receipt(stale)).@"error".?.code);
+    try expect(f.pending("companion.memory.read") == 1);
     const undo = try f.intent("companion_memory_undo", .{ .id = "cmp_a", .memory_id = "0123456789abcdef" });
     try eql("0123456789abcdef", p.s(try f.params("companion.memory.undo"), "memory_id"));
     _ = try f.fail("companion.memory.undo", "not_found");

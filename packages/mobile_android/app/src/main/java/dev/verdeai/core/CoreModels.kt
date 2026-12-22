@@ -1713,6 +1713,7 @@ data class EventCompanionMemoryWrite(
     val `id`: String,
     val `file`: String,
     val `body`: String,
+    val `expected_fingerprint`: String? = null,
 ) : Event()
 
 @Serializable
@@ -3866,12 +3867,20 @@ data class CompanionActivityQuery(
 data class CompanionMemoryTopic(
     val `name`: String,
     val `body`: String = "",
+    val `fingerprint`: String = "",
 )
 
 @Serializable
 data class CompanionJournalEntry(
     val `date`: String,
     val `body`: String = "",
+)
+
+@Serializable
+data class CompanionMemoryViewFingerprints(
+    val `soul`: String = "",
+    val `user`: String = "",
+    val `memory`: String = "",
 )
 
 @Serializable
@@ -3884,6 +3893,7 @@ data class CompanionMemoryView(
     val `memory`: String = "",
     val `topics`: List<CompanionMemoryTopic> = emptyList(),
     val `journal`: List<CompanionJournalEntry> = emptyList(),
+    val `fingerprints`: CompanionMemoryViewFingerprints = CompanionMemoryViewFingerprints(`soul` = "", `user` = "", `memory` = ""),
     val `error`: LocalError? = null,
 )
 

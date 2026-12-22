@@ -7,7 +7,7 @@ import {
   ATTENTION_DOT, ATTENTION_LABEL, MEMORY_MAX_BYTES, activityLabel, answerApproval, crewByWorkspace, fetchActivity,
   crewStartedAt, fetchMemory, fetchNeeds, fetchRoutines, nextUp, relativeTime, rememberedFromMessage, resolveSelfChange, selfToolChip, rememberedEntries, stripMemoryMarkers, undoMemory, updateDecision, resolveAccess, resolveRoutine, runRoutine, setRoutineEnabled,
   visibleNeeds,
-  writeMemory, type ActivityEvent, type CrewEntry, type MemoryFile, type NeedsCard, type R2Read, type Routine,
+  isMemoryConflict, writeMemory, type ActivityEvent, type CrewEntry, type MemoryFile, type NeedsCard, type R2Read, type Routine,
 } from '../lib/companion_r2'
 import { call, companion } from '../lib/companion_state'
 import { questions } from '../lib/question_state'
@@ -1034,7 +1034,7 @@ function RoutinesTab(props: { companion: Companion; result: R2Read<Routine[]> | 
 
 // ---- Memory ----------------------------------------------------------------------------
 
-type MemoryPage = { file: MemoryFile | null; label: string; body: string }
+type MemoryPage = { file: MemoryFile | null; label: string; body: string; fingerprint: string }
 
 function MemoryTab(props: { companion: Companion }) {
   const [memory, { refetch }] = createResource(() => ({ id: props.companion.id, rev: store.companionsRevision() }), (key) => fetchMemory(call, key.id))
@@ -1043,11 +1043,11 @@ function MemoryTab(props: { companion: Companion }) {
     if (result?.status !== 'ok') return []
     const value = result.value
     return [
-      { file: 'soul', label: 'SOUL', body: value.soul },
-      { file: 'user', label: 'USER', body: value.user },
-      { file: 'memory', label: 'MEMORY', body: value.memory },
-      ...value.topics.map((topic) => ({ file: `topics/${topic.name}` as MemoryFile, label: `topics/${topic.name}`, body: topic.body })),
-      ...value.journal.map((entry) => ({ file: null, label: `journal/${entry.date}`, body: entry.body })),
+      { file: 'soul', label: 'SOUL', body: value.soul, fingerprint: value.fingerprints.soul },
+      { file: 'user', label: 'USER', body: value.user, fingerprint: value.fingerprints.user },
+      { file: 'memory', label: 'MEMORY', body: value.memory, fingerprint: value.fingerprints.memory },
+      ...value.topics.map((topic) => ({ file: `topics/${topic.name}` as MemoryFile, label: `topics/${topic.name}`, body: topic.body, fingerprint: topic.fingerprint })),
+      ...value.journal.map((entry) => ({ file: null, label: `journal/${entry.date}`, body: entry.body, fingerprint: '' })),
     ]
   })
   const [page, setPage] = createSignal('SOUL')
@@ -1060,11 +1060,39 @@ function MemoryTab(props: { companion: Companion }) {
   const save = async () => {
     const row = current()
     if (!row?.file || tooBig()) return
-    const ok = await action.run(() => writeMemory(call, props.companion.id, row.file!, draft()), 'Could not save memory')
-    if (ok) {
+  // The version the draft started from. A background read may bring a newer
+  // file while the user types, so this never follows the page.
+  const [base, setBase] = createSignal('')
+  const [conflict, setConflict] = createSignal(false)
+  let editor: HTMLTextAreaElement | undefined
+    let refused = false
+    const ok = await action.run(async () => {
+      try {
+        await writeMemory(call, props.companion.id, row.file!, draft(), base())
+      } catch (error) {
+        if (!isMemoryConflict(error)) throw error
+        refused = true
+      }
+    }, 'Could not save memory')
+    if (current()?.file !== row.file) return
+    setConflict(refused)
+    if (ok && !refused) {
       setEditing(false)
+  const startEdit = (row: MemoryPage) => {
+    setDraft(row.body)
+    setBase(row.fingerprint)
+    setConflict(false)
+    setEditing(true)
+  }
       void refetch()
-    }
+    } else editor?.focus()
+  }
+  const reload = async () => {
+    const file = current()?.file
+    await refetch()
+    const row = current()
+    if (row?.file && row.file === file && memory()?.status === 'ok') startEdit(row)
+    editor?.focus()
   }
   return (
     <Switch fallback={<p class="text-[12.5px] text-[var(--text-muted)]" role="status">Loading memory…</p>}>
@@ -1113,7 +1141,7 @@ function MemoryTab(props: { companion: Companion }) {
                     </ul>
                   </Show>
                   <Show when={row().file}>
-                    <button type="button" class={`${BUTTON} mt-2`} onClick={() => { setDraft(row().body); setEditing(true) }}>Edit</button>
+                    <button type="button" class={`${BUTTON} mt-2`} onClick={() => startEdit(row())}>Edit</button>
                   </Show>
                 </>
               }
@@ -1125,12 +1153,18 @@ function MemoryTab(props: { companion: Companion }) {
                 onInput={(event) => setDraft(event.currentTarget.value)}
               />
               <Show when={tooBig()}><p class="text-[11.5px] text-[var(--warning)]" role="alert">Too long: memory files are capped at 64 KB.</p></Show>
+                ref={(node) => { editor = node }}
+                readOnly={action.busy()}
               <div class="mt-2 flex gap-1.5">
                 <button type="button" class={PRIMARY} disabled={action.busy() || tooBig()} onClick={() => void save()}>Save</button>
                 <button type="button" class={BUTTON} onClick={() => setEditing(false)}>Cancel</button>
               </div>
             </Show>
           )}
+              <Show when={conflict()}>
+                <p class="mt-1 cursor-text select-text text-[11.5px] text-[var(--warning)]" role="alert">This file changed since you opened it, so it was not saved. Your draft is still here.</p>
+                <button type="button" class={`${BUTTON} mt-1 text-[var(--warning)]`} disabled={action.busy()} onClick={() => void reload()}>Reload, drop my draft</button>
+              </Show>
         </Show>
       </Match>
     </Switch>

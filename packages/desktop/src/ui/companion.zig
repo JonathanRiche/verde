@@ -10108,10 +10108,14 @@ test "full view needs-you cards carry their actions and activity and memory rend
 
 /// The body of the newest `companion.memory.write` request.
 fn sentMemoryBody(state: *runtime.AppState, arena: std.mem.Allocator) ![]const u8 {
+    return sentMemoryField(state, arena, "body");
+}
+
+fn sentMemoryField(state: *runtime.AppState, arena: std.mem.Allocator, name: []const u8) ![]const u8 {
     const sync = &state.companion_sync;
     const json = if (sync.queue_len > 0) sync.queue[sync.queue_len - 1].params_json else (sync.job orelse return error.TestNothingSent).params_json;
     const params = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});
-    return params.object.get("body").?.string;
+    return params.object.get(name).?.string;
 }
 
 test "memory editor loads, edits and saves files past 16 KB byte for byte" {
@@ -10246,6 +10250,34 @@ test "memory drafts survive reads, failed saves and companion switches, and part
     state.applyCompanionRead(.memory, "cmp_a", first);
     memory_panel.sync(&state);
     try std.testing.expectEqualStrings("my one", editor.value());
+
+    // The companion wrote to the file meanwhile: Save sends nothing until the
+    // user reloads, and offers to copy the draft first.
+    const newer = "{\"soul\":\"one, and more\",\"user\":\"\",\"memory\":\"\"}";
+    const fits = "{\"soul\":\"my one\",\"user\":\"\",\"memory\":\"\"}";
+    state.applyCompanionRead(.memory, "cmp_a", newer);
+    memory_panel.save(&state);
+    try std.testing.expect(docs.saving == null);
+    try std.testing.expectEqualStrings("my one", editor.value());
+    registerHits(&state, computeGeometry(&state, 2000.0, 900.0));
+    try std.testing.expectEqual(@as(usize, 3), countHits(&state, .memory_save));
+    state.palette_overlay_batch.clear();
+    render(&state, 2000.0, 900.0);
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Reload, drop my draft"));
+    memory_panel.activate(&state, .memory_save, 2);
+    try std.testing.expectEqualStrings("one, and more", editor.value());
+    registerHits(&state, computeGeometry(&state, 2000.0, 900.0));
+    try std.testing.expectEqual(@as(usize, 1), countHits(&state, .memory_save));
+    try std.testing.expect(handleInspectorTextInput(&state, "x"));
+    memory_panel.save(&state);
+    try std.testing.expect(docs.saving != null);
+    const expected = @import("../daemon/companion_log.zig").fingerprint("one, and more");
+    try std.testing.expectEqualStrings(&expected, try sentMemoryField(&state, arena, "expected_fingerprint"));
+    docs.finishSave(false, "Refused.");
+    state.applyCompanionRead(.memory, "cmp_a", fits);
+    memory_panel.sync(&state);
+    memory_panel.activate(&state, .memory_save, 2);
+    try std.testing.expect(handleInspectorTextInput(&state, "y"));
 
     // Once saved, the next read replaces the text again.
     memory_panel.save(&state);

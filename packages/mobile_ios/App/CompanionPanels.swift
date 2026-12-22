@@ -174,16 +174,43 @@ struct CompanionMemoryFile: Identifiable, Equatable {
     var file: String
     var title: String
     var body: String
+    /// The version `body` is; empty on a host that doesn't report one.
+    var fingerprint = ""
     var id: String { file }
+
+    /// The same file as `view` has it now (empty when a topic is gone).
+    func current(in view: CompanionMemoryView) -> CompanionMemoryFile {
+        var now = self
+        switch file {
+        case "soul": (now.body, now.fingerprint) = (view.soul, view.fingerprints.soul)
+        case "user": (now.body, now.fingerprint) = (view.user, view.fingerprints.user)
+        case "memory": (now.body, now.fingerprint) = (view.memory, view.fingerprints.memory)
+        default:
+            let topic = view.topics.first { "topics/\($0.name)" == file }
+            (now.body, now.fingerprint) = (topic?.body ?? "", topic?.fingerprint ?? "")
+        }
+        return now
+    }
+
+    /// `companion_memory_write` fields: the text, and the version it was edited from when known.
+    func params(companionID: String, text: String) -> [String: JSONValue] {
+        var params: [String: JSONValue] = ["id": .string(companionID), "file": .string(file), "body": .string(text)]
+        if !fingerprint.isEmpty { params["expected_fingerprint"] = .string(fingerprint) }
+        return params
+    }
 }
 
-/// Read and edit one memory file (`companion.memory.write`, at most 64 KB).
+/// Read and edit one memory file (`companion.memory.write`, at most 64 KB). The save names the version
+/// the draft started from, so it can't replace something the companion wrote meanwhile.
 struct CompanionMemoryEditor: View {
     let model: CompanionModel
     let companionID: String
     let file: CompanionMemoryFile
     @State private var text = ""
+    /// What the draft started from; background reads never move it.
+    @State private var base: CompanionMemoryFile?
     @State private var saving = false
+    @State private var conflict = false
     @State private var error: String?
     @Environment(\.dismiss) private var dismiss
 
@@ -195,6 +222,12 @@ struct CompanionMemoryEditor: View {
                 if let error {
                     Text(error).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.warning).textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                }
+                if conflict {
+                    Button("Reload, drop my draft") { Task { await reload() } }
+                        .buttonStyle(TonalButtonStyle(fullWidth: false)).disabled(saving)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.bottom, 8)
+                        .accessibilityIdentifier("companion-memory-reload")
                 }
                 TextEditor(text: $text).font(VerdeTheme.mono(13)).padding(.horizontal, 8)
                     .accessibilityLabel(file.title)
@@ -210,21 +243,50 @@ struct CompanionMemoryEditor: View {
                 ToolbarItem(placement: .confirmationAction) {
                     BarButton("Save", bold: true) { Task { await save() } }
                         .keyboardShortcut("s", modifiers: .command)
-                        .disabled(saving || text == file.body || text.utf8.count > Self.limit)
+                        .disabled(saving || text == (base ?? file).body || text.utf8.count > Self.limit)
                 }
             }
-            .onAppear { text = file.body }
+            .onAppear {
+                guard base == nil else { return }
+                base = file
+                text = file.body
+            }
         }
         .tint(VerdeTheme.accent)
+        .interactiveDismissDisabled(text != (base ?? file).body)
     }
 
     private func save() async {
         saving = true
         defer { saving = false }
-        error = await model.writeMemory(companionID, file: file.file, body: text)
-        if error == nil {
+        let code = await model.writeMemory(companionID, base ?? file, text: text)
+        conflict = code == "memory_conflict"
+        error = code.map { companionErrorText($0) }
+        if code == nil {
             _ = await model.perform(.memoryRefresh, ["id": .string(companionID)])
             dismiss()
         }
+    }
+
+    /// Replaces the draft with the file as the companion left it.
+    private func reload() async {
+        saving = true
+        defer { saving = false }
+        if let failed = await model.perform(.memoryRefresh, ["id": .string(companionID)]) {
+            error = failed
+            return
+        }
+        // The view can trail the finished read by a moment.
+        var now = file
+        for _ in 0..<20 {
+            guard let view = model.memoryView, view.companion_id == companionID, view.loaded else { return }
+            now = file.current(in: view)
+            if now.fingerprint != base?.fingerprint { break }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        base = now
+        text = now.body
+        conflict = false
+        error = nil
     }
 }

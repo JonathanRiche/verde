@@ -22279,14 +22279,16 @@ fn companionOpsResponse(daemon: *Daemon, id_value: std.json.Value, method: []con
             const file = str(object, "file") orelse return try fail(allocator, id_value, "file is required: soul, user, memory or topics/<name>");
             const body = str(object, "body") orelse return try fail(allocator, id_value, "body is required");
             const file_before = companionFileText(io, arena, pref_path, companion.id, file);
-            const memory_id = companion_memory.write(io, arena, pref_path, companion.id, file, body, now) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            const expected = companions.optionalString(object, "expected_fingerprint") catch return try fail(allocator, id_value, "expected_fingerprint must be a string");
+            const memory_id = companion_memory.writeExpecting(io, arena, pref_path, companion.id, file, body, expected, now) catch |err| return try companionErrorResponse(allocator, id_value, err);
             // R10: memories the user removed vanish from change history too.
             if (companion_changes.removedMemoryNeedles(arena, file_before, body) catch null) |needles| {
                 _ = companion_changes.redactMatching(conn, arena, companion.id, needles, now) catch 0;
             }
             const next = companions.touch(conn) catch |err| return try companionErrorResponse(allocator, id_value, err);
             publishCompanionsChange(daemon, svc, companion.id);
-            return try okValueResponse(allocator, id_value, .{ .revision = next, .memory_id = memory_id[0..] });
+            const saved = companion_log.fingerprint(body);
+            return try okValueResponse(allocator, id_value, .{ .revision = next, .memory_id = memory_id[0..], .fingerprint = saved[0..] });
         } else if (std.mem.eql(u8, method, companion_ops.METHOD_MEMORY_UNDO)) {
             const memory_id = str(object, "memory_id") orelse return try fail(allocator, id_value, "memory_id is required");
             const undo_before = companion_memory.read(io, arena, pref_path, companion.id) catch null;
@@ -22355,6 +22357,7 @@ fn companionErrorResponse(allocator: std.mem.Allocator, id_value: std.json.Value
             error.StaleRevision => "companions changed; re-read and retry",
             error.NotCompanionThread => "companion tools work only on a companion's own thread; pass your thread id",
             error.MemoryFull => "that memory file is full (64 KB); edit or forget entries first",
+            error.MemoryConflict => "that memory file changed since it was opened; read it again before saving",
             else => "invalid companion params",
         };
         return try errorResponseAlloc(allocator, id_value, code, message);
@@ -42165,6 +42168,17 @@ test "companion skills: RPCs publish companions, link tool calls and refuse othe
     try rpc.fails("skill_not_found", companion_skills.METHOD_READ, .{ .id = otto.id, .name = "notes" });
     try rpc.fails("not_found", companion_skills.METHOD_LIST, .{ .id = "cmp_ghost" });
     try rpc.expectPublished(null);
+    // Memory files are guarded the same way, and a refused save changes nothing.
+    const memory = try rpc.ok(companion_ops.METHOD_MEMORY_READ, .{ .id = juniper.id });
+    const user_print = memory.get("fingerprints").?.object.get("user").?.string;
+    const saved = try rpc.ok(companion_ops.METHOD_MEMORY_WRITE, .{ .id = juniper.id, .file = "user", .body = "Likes tea.", .expected_fingerprint = user_print });
+    try rpc.expectPublished(juniper.id);
+    try rpc.fails("memory_conflict", companion_ops.METHOD_MEMORY_WRITE, .{ .id = juniper.id, .file = "user", .body = "Stale.", .expected_fingerprint = user_print });
+    try rpc.fails("invalid_params", companion_ops.METHOD_MEMORY_WRITE, .{ .id = juniper.id, .file = "user", .body = "Stale.", .expected_fingerprint = 7 });
+    try rpc.expectPublished(null);
+    const kept = try rpc.ok(companion_ops.METHOD_MEMORY_READ, .{ .id = juniper.id });
+    try std.testing.expectEqualStrings("Likes tea.", kept.get("user").?.string);
+    try std.testing.expectEqualStrings(saved.get("fingerprint").?.string, kept.get("fingerprints").?.object.get("user").?.string);
     const removed = try rpc.ok(companion_skills.METHOD_REMOVE, .{ .id = juniper.id, .name = "notes" });
     try std.testing.expect(!removed.get("legacy_remains").?.bool);
     try rpc.expectPublished(juniper.id);

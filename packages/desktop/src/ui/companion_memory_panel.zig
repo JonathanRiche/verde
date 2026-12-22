@@ -2,12 +2,14 @@
 //! in an editable field (Ctrl/Cmd+S or Save writes); "Topics & journal" is a
 //! read-only view. Each file keeps its own draft: a background read, another
 //! file, another companion or a failed save never drops one. A file that is
-//! not held completely is read-only and says why.
+//! not held completely is read-only and says why. A save names the version its
+//! draft started from, so it never replaces something the companion wrote since.
 
 const std = @import("std");
 const palette = @import("palette");
 
 const controller = @import("../state/companion_controller.zig");
+const companion_log = @import("../daemon/companion_log.zig");
 const memory_docs = @import("../state/companion_memory.zig");
 const draw = @import("companion_rules_panel.zig");
 const Editor = @import("companion_text_editor.zig");
@@ -26,6 +28,14 @@ const STATUS_LINE_H: f32 = 16.0;
 const MAX_STATUS_LINES: usize = 4;
 const SAVE_W: f32 = 72.0;
 const SAVE_H: f32 = 28.0;
+/// Indexes of the `.memory_save` controls.
+const SAVE = 0;
+const COPY_DRAFT = 1;
+const RELOAD = 2;
+const CONFLICT_LABELS = [_][]const u8{ "Copy my draft", "Reload, drop my draft" };
+const CHANGED = "This file changed since you started editing, so it was not saved over. Your draft is still here. Reloading shows the newer text and drops the draft, so copy it first if you need it.";
+/// The daemon's version of a file body.
+const Fingerprint = [16]u8;
 
 var editors: [LABELS.len]Editor = blk: {
     var all: [LABELS.len]Editor = @splat(Editor.init(memory_docs.MAX_FILE_BYTES));
@@ -38,15 +48,15 @@ var owner: memory_docs.CompanionId = .{};
 var generations: [LABELS.len]?u32 = @splat(null);
 /// Editor revision that matches the file; anything else is a draft.
 var clean: [LABELS.len]u64 = @splat(0);
-/// Hash of the file body each draft started from.
-var bases: [LABELS.len]u64 = @splat(0);
+/// Version of the file body each draft started from; every save sends it.
+var bases: [LABELS.len]Fingerprint = @splat(@splat(0));
 var save_errors: [FILE_COUNT][]const u8 = @splat("");
 /// Copy and editor revision of the save in flight.
 var sent: std.ArrayListUnmanaged(u8) = .empty;
 var sent_revision: u64 = 0;
 
 /// Drafts of companions that are not on screen.
-const Stash = struct { owner: memory_docs.CompanionId, file: usize, base: u64, text: []u8 };
+const Stash = struct { owner: memory_docs.CompanionId, file: usize, base: Fingerprint, text: []u8 };
 var stashes: std.ArrayListUnmanaged(Stash) = .empty;
 
 /// Drops all text, drafts included (tests).
@@ -76,8 +86,28 @@ fn dirty(file: usize) bool {
     return editors[file].revision != clean[file];
 }
 
-fn hash(text: []const u8) u64 {
-    return std.hash.Wyhash.hash(0, text);
+const hash = companion_log.fingerprint;
+
+/// `file` holds a draft and is no longer the text the draft started from.
+fn conflicted(state: *const runtime.AppState, file: usize) bool {
+    const docs = &state.companion_controller.memory_docs;
+    if (file >= FILE_COUNT or !dirty(file) or docs.saving != null or !docs.loadedFor(owner.slice())) return false;
+    return !std.mem.eql(u8, &bases[file], &hash(docs.bodies[file].items));
+}
+
+/// Shows the file as it is now instead of the draft.
+fn reload(state: *runtime.AppState, file: usize) void {
+    const docs = &state.companion_controller.memory_docs;
+    if (!conflicted(state, file)) return;
+    editors[file].load(state.allocator, docs.bodies[file].items) catch |err| {
+        log.err("could not reload a memory file: {s}", .{@errorName(err)});
+        return;
+    };
+    clean[file] = editors[file].revision;
+    bases[file] = hash(docs.bodies[file].items);
+    save_errors[file] = "";
+    state.companion_controller.main_focus = null;
+    focus(state);
 }
 
 /// Follows the active companion, a finished save and the last read.
@@ -162,6 +192,7 @@ fn refusal(state: *const runtime.AppState, file: usize) []const u8 {
     if (generations[file] == null or !owner.eql(active.id.slice()) or !docs.loadedFor(owner.slice())) return "This file has not loaded completely yet, so it can't be saved.";
     if (docs.problems[file] != .none) return docs.problems[file].reason();
     if (editors[file].value().len > memory_docs.MAX_FILE_BYTES) return memory_docs.Problem.too_large.reason();
+    if (conflicted(state, file)) return CHANGED;
     return "";
 }
 
@@ -178,7 +209,7 @@ pub fn save(state: *runtime.AppState) void {
         return;
     };
     sent_revision = editors[file].revision;
-    if (!state.writeCompanionMemory(file, sent.items)) save_errors[file] = "Too many companion changes at once. Try again in a moment.";
+    if (!state.writeCompanionMemory(file, sent.items, &bases[file])) save_errors[file] = "Too many companion changes at once. Try again in a moment.";
 }
 
 const Status = struct { text: []const u8, warning: bool = false };
@@ -187,13 +218,11 @@ fn status(state: *runtime.AppState, file: usize) Status {
     const docs = &state.companion_controller.memory_docs;
     if (file == NOTES) return .{ .text = "Read-only" };
     if (docs.problems[file] != .none) return .{ .text = docs.problems[file].reason(), .warning = true };
+    if (conflicted(state, file)) return .{ .text = CHANGED, .warning = true };
     if (save_errors[file].len > 0) return .{ .text = draw.frameText(state, "Not saved. {s}", .{save_errors[file]}), .warning = true };
     if (editors[file].refused) return .{ .text = "That text would go over the 64 KB limit, so it was not added.", .warning = true };
     if (docs.saving) |saving| if (saving.file == file and saving.id.eql(owner.slice())) return .{ .text = "Saving…" };
-    if (dirty(file)) {
-        if (bases[file] != hash(docs.bodies[file].items)) return .{ .text = "This file changed since you started editing. Saving replaces the newer text.", .warning = true };
-        return .{ .text = "Unsaved changes · Ctrl+S saves" };
-    }
+    if (dirty(file)) return .{ .text = "Unsaved changes · Ctrl+S saves" };
     return .{ .text = draw.frameText(state, "{s}.md", .{LABELS[file]}) };
 }
 
@@ -204,11 +233,13 @@ const Layout = struct {
     editor: palette.Rect,
     status: palette.Rect,
     save: palette.Rect,
+    /// `CONFLICT_LABELS`; empty unless the file has a conflict.
+    conflict: [CONFLICT_LABELS.len]palette.Rect = @splat(.{}),
 };
 
 fn layoutTab(state: *runtime.AppState, body: palette.Rect) Layout {
     const s = theme.displayScaleFactor();
-    var out: Layout = undefined;
+    var out: Layout = .{ .chips = undefined, .editor = undefined, .status = undefined, .save = undefined };
     var x = body.x;
     var y = body.y;
     for (LABELS, &out.chips) |label, *chip| {
@@ -231,7 +262,24 @@ fn layoutTab(state: *runtime.AppState, body: palette.Rect) Layout {
     out.status.y = footer_y + (footer_h - out.status.h) * 0.5;
     out.save = .{ .x = body.x + body.w - save_w, .y = footer_y, .w = save_w, .h = SAVE_H * s };
     const top = y + (CHIP_H + 8.0) * s;
-    out.editor = .{ .x = body.x, .y = top, .w = body.w, .h = @max(footer_y - 8.0 * s - top, 0.0) };
+    var bottom = footer_y - 8.0 * s;
+    if (conflicted(state, file)) {
+        // Above the footer, wrapping when the panel is narrow.
+        var row_x = body.x;
+        var row: f32 = 0.0;
+        for (CONFLICT_LABELS, &out.conflict) |label, *rect| {
+            const w = @min(text_measure.textWidth(.ui_bold, draw.BUTTON_FONT * s, label) + 16.0 * s, body.w);
+            if (row_x + w > body.x + body.w and row_x > body.x) {
+                row_x = body.x;
+                row += 1.0;
+            }
+            rect.* = .{ .x = row_x, .y = row * (SAVE_H + 4.0) * s, .w = w, .h = SAVE_H * s };
+            row_x += w + 6.0 * s;
+        }
+        bottom -= (row + 1.0) * (SAVE_H + 4.0) * s;
+        for (&out.conflict) |*rect| rect.y += bottom + 4.0 * s;
+    }
+    out.editor = .{ .x = body.x, .y = top, .w = body.w, .h = @max(bottom - top, 0.0) };
     return out;
 }
 
@@ -254,7 +302,8 @@ pub fn registerHits(state: *runtime.AppState, body: palette.Rect) void {
     for (tab.chips, 0..) |rect, index| draw.addControl(companion, rect, .memory_file, index);
     if (!ready(state)) return;
     draw.addControl(companion, tab.editor, .memory_text, 0);
-    draw.addControl(companion, tab.save, .memory_save, 0);
+    if (conflicted(state, currentFile(state))) for (tab.conflict, 0..) |rect, index| draw.addControl(companion, rect, .memory_save, COPY_DRAFT + index);
+    draw.addControl(companion, tab.save, .memory_save, SAVE);
 }
 
 // ---- input -----------------------------------------------------------------------------
@@ -266,7 +315,11 @@ pub fn activate(state: *runtime.AppState, action: controller.HitAction, index: u
             blur();
             state.companion_controller.memory_file = @min(index, NOTES);
         },
-        .memory_save => save(state),
+        .memory_save => switch (index) {
+            COPY_DRAFT => state.setSidebarNotice(if (state.setClipboardText(editors[currentFile(state)].value())) "Copied your draft." else "Failed to copy your draft."),
+            RELOAD => reload(state, currentFile(state)),
+            else => save(state),
+        },
         .memory_text => focus(state),
         else => {},
     }
@@ -389,6 +442,7 @@ pub fn render(state: *runtime.AppState, body: palette.Rect) void {
         const line: palette.Rect = .{ .x = tab.status.x, .y = tab.status.y + @as(f32, @floatFromInt(index)) * STATUS_LINE_H * s, .w = tab.status.w, .h = STATUS_LINE_H * s };
         draw.drawText(state, line, note.text[range.start..range.end], if (note.warning) chrome.warning else chrome.text_subtle, STATUS_FONT * s, .ui, body);
     }
+    if (conflicted(state, file)) for (CONFLICT_LABELS, tab.conflict) |label, rect| draw.panelButton(state, rect, label, .normal, body);
     if (file != NOTES) draw.panelButton(state, tab.save, "Save", if (dirty(file) and refusal(state, file).len == 0) .primary else .muted, body);
     editor.renderMenu(state, tab.editor);
 }

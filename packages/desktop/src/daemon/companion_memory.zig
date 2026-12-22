@@ -2,7 +2,9 @@
 //! MEMORY.md, `topics/<name>.md` and `journal/YYYY-MM-DD.md`. The daemon is
 //! the only writer. Remembered entries are single lines tagged with their
 //! content fingerprint (`- text <!-- mem:<id> -->`) so Undo and `forget` can
-//! find them again; every change is appended to `memory-log.jsonl`.
+//! find them again; every change is appended to `memory-log.jsonl`. Reads
+//! carry each file's fingerprint, and a client's save names the one it was
+//! based on so it can't replace something the companion wrote since.
 
 const std = @import("std");
 const companion_log = @import("companion_log.zig");
@@ -13,7 +15,7 @@ pub const JOURNAL_DAYS: usize = 14;
 const MAX_TOPIC_NAME: usize = 64;
 const DIR_NAME = "companions";
 
-pub const Topic = struct { name: []const u8, body: []const u8 };
+pub const Topic = struct { name: []const u8, body: []const u8, fingerprint: []const u8 };
 pub const JournalDay = struct { date: []const u8, body: []const u8 };
 
 /// `companion.memory.read` result.
@@ -23,7 +25,11 @@ pub const Snapshot = struct {
     memory: []const u8,
     topics: []const Topic,
     journal: []const JournalDay,
+    /// `companion_log.fingerprint` of each body above; topics carry their own.
+    fingerprints: Fingerprints,
 };
+
+pub const Fingerprints = struct { soul: []const u8, user: []const u8, memory: []const u8 };
 
 pub const Remembered = struct {
     memory_id: [16]u8,
@@ -96,12 +102,20 @@ pub fn read(io: std.Io, arena: std.mem.Allocator, pref_path: []const u8, id: []c
     }.lessThan);
     const pages = try arena.alloc(JournalDay, @min(days.items.len, JOURNAL_DAYS));
     for (pages, days.items[0..pages.len]) |*slot, day| slot.* = .{ .date = day.name, .body = day.body };
+    const soul = try readOptional(io, arena, try std.fs.path.join(arena, &.{ dir, "SOUL.md" }));
+    const user = try readOptional(io, arena, try std.fs.path.join(arena, &.{ dir, "USER.md" }));
+    const memory = try readOptional(io, arena, try std.fs.path.join(arena, &.{ dir, "MEMORY.md" }));
     return .{
-        .soul = try readOptional(io, arena, try std.fs.path.join(arena, &.{ dir, "SOUL.md" })),
-        .user = try readOptional(io, arena, try std.fs.path.join(arena, &.{ dir, "USER.md" })),
-        .memory = try readOptional(io, arena, try std.fs.path.join(arena, &.{ dir, "MEMORY.md" })),
+        .soul = soul,
+        .user = user,
+        .memory = memory,
         .topics = topics.items,
         .journal = pages,
+        .fingerprints = .{
+            .soul = try fingerprintAlloc(arena, soul),
+            .user = try fingerprintAlloc(arena, user),
+            .memory = try fingerprintAlloc(arena, memory),
+        },
     };
 }
 
@@ -116,8 +130,25 @@ fn listMarkdown(io: std.Io, arena: std.mem.Allocator, dir_path: []const u8, out:
     while (try it.next(io)) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".md")) continue;
         const body = dir.readFileAlloc(io, entry.name, arena, .limited(MAX_FILE_BYTES * 2)) catch continue;
-        try out.append(arena, .{ .name = try arena.dupe(u8, entry.name[0 .. entry.name.len - 3]), .body = body });
+        try out.append(arena, .{ .name = try arena.dupe(u8, entry.name[0 .. entry.name.len - 3]), .body = body, .fingerprint = try fingerprintAlloc(arena, body) });
     }
+}
+
+fn fingerprintAlloc(arena: std.mem.Allocator, body: []const u8) ![]const u8 {
+    return arena.dupe(u8, &companion_log.fingerprint(body));
+}
+
+/// `write` for a client's editor: `error.MemoryConflict`, writing nothing,
+/// when the file is no longer the one with fingerprint `expected`. A null
+/// `expected` (older clients) replaces whatever is there. The caller holds
+/// the store lock, as every companion memory tool does.
+pub fn writeExpecting(io: std.Io, arena: std.mem.Allocator, pref_path: []const u8, id: []const u8, file: []const u8, body: []const u8, expected: ?[]const u8, now_ms: i64) ![16]u8 {
+    if (expected) |fingerprint| {
+        const dir = try companionDir(arena, pref_path, id);
+        const current = try readOptional(io, arena, try std.fs.path.join(arena, &.{ dir, try relativePath(arena, file) }));
+        if (!std.mem.eql(u8, fingerprint, &companion_log.fingerprint(current))) return error.MemoryConflict;
+    }
+    return write(io, arena, pref_path, id, file, body, now_ms);
 }
 
 /// Replaces one file's body (64 KB cap) and logs an `edit`.
@@ -327,4 +358,38 @@ test "companion memory: write caps files and logs an edit; journal pages are new
 
     const log_bytes = try tmp.dir.readFileAlloc(io, "companions/cmp_a/memory-log.jsonl", arena, .limited(1 << 20));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, log_bytes, "\"op\":\"edit\""));
+}
+
+test "companion memory: a save based on an older version is refused" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const pref = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+
+    // A file that does not exist yet has a fingerprint too.
+    const empty = try read(io, arena, pref, "cmp_a");
+    _ = try writeExpecting(io, arena, pref, "cmp_a", "memory", "# Memory\n", empty.fingerprints.memory, 1);
+    const opened = try read(io, arena, pref, "cmp_a");
+    try std.testing.expect(!std.mem.eql(u8, opened.fingerprints.memory, empty.fingerprints.memory));
+
+    // The companion remembers something while the file is open in an editor.
+    _ = try remember(io, arena, pref, "cmp_a", "Ships on Fridays", null, 2);
+    try std.testing.expectError(error.MemoryConflict, writeExpecting(io, arena, pref, "cmp_a", "memory", "mine", opened.fingerprints.memory, 3));
+    var now = try read(io, arena, pref, "cmp_a");
+    try std.testing.expect(std.mem.indexOf(u8, now.memory, "Ships on Fridays") != null);
+    _ = try writeExpecting(io, arena, pref, "cmp_a", "memory", "mine", now.fingerprints.memory, 4);
+
+    _ = try remember(io, arena, pref, "cmp_a", "Uses fish", "tools", 5);
+    now = try read(io, arena, pref, "cmp_a");
+    _ = try writeExpecting(io, arena, pref, "cmp_a", "topics/tools", "edited", now.topics[0].fingerprint, 6);
+    try std.testing.expectError(error.MemoryConflict, writeExpecting(io, arena, pref, "cmp_a", "topics/tools", "stale", now.topics[0].fingerprint, 7));
+    // Older clients name no version and still save.
+    _ = try writeExpecting(io, arena, pref, "cmp_a", "topics/tools", "older client", null, 8);
+    now = try read(io, arena, pref, "cmp_a");
+    try std.testing.expectEqualStrings("mine", now.memory);
+    try std.testing.expectEqualStrings("older client", now.topics[0].body);
 }

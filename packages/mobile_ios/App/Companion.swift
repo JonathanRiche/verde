@@ -444,6 +444,7 @@ func companionErrorText(_ code: String?) -> String {
     case "companion_busy"?: return "Your companion is working right now. Try again when its current turn finishes."
     case "busy"?: return "Still saving your last change. Try again in a moment."
     case "offline"?: return "Connect to the computer to change your companions."
+    case "memory_conflict"?: return "This file changed since you opened it, so it was not saved. Your draft is still here."
     case "stale_revision"?, "conflict"?: return "Another device changed your companions. Try again."
     default: return "Couldn't reach your companion. It will retry shortly."
     }

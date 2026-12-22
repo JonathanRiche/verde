@@ -83,6 +83,7 @@ pub fn errorCode(err: anyerror) ?[]const u8 {
         error.StaleRevision => "stale_revision",
         error.NotCompanionThread => "not_companion_thread",
         error.MemoryFull => "invalid_params",
+        error.MemoryConflict => "memory_conflict",
         else => null,
     };
 }

@@ -615,9 +615,9 @@ final class CompanionModel {
         }
     }
 
-    /// Saves one memory file (`soul`, `user`, `memory` or `topics/<name>`).
-    func writeMemory(_ id: String, file: String, body: String) async -> String? {
-        await perform(.memoryWrite, ["id": .string(id), "file": .string(file), "body": .string(body)])
+    /// Saves `text` over `file` as it was opened; returns the failure code (`memory_conflict` when it changed since).
+    func writeMemory(_ id: String, _ file: CompanionMemoryFile, text: String) async -> String? {
+        await performCode(.memoryWrite, file.params(companionID: id, text: text))
     }
 
     /// Undoes a "Remembered" entry.

@@ -14641,6 +14641,7 @@ pub const AppState = struct {
             .{ .code = "stale_revision", .text = "Another device changed this companion first. Try again." },
             .{ .code = "companion_busy", .text = "Wait for the companion's current turn to finish first." },
             .{ .code = "invalid_params", .text = "The daemon couldn't use that value." },
+            .{ .code = "memory_conflict", .text = "The file changed since you started editing." },
         };
         for (messages) |entry| if (std.mem.eql(u8, entry.code, code)) return entry.text;
         return "The daemon refused that change.";
@@ -15768,12 +15769,13 @@ pub const AppState = struct {
     };
 
     /// Memory tab Save: writes SOUL.md, USER.md or MEMORY.md, then re-reads.
+    /// `expected_fingerprint` is the version `body` was edited from.
     /// `memory_docs` carries the outcome. False when nothing was queued.
-    pub fn writeCompanionMemory(self: *AppState, file_index: usize, body: []const u8) bool {
+    pub fn writeCompanionMemory(self: *AppState, file_index: usize, body: []const u8, expected_fingerprint: []const u8) bool {
         const docs = &self.companion_controller.memory_docs;
         const companion = self.companion_roster.activeConst() orelse return false;
         if (file_index >= companion_memory_mod.FILES.len or companion.is_remote or docs.saving != null) return false;
-        if (!self.companion_sync.enqueue(.memory_write, .{ .id = companion.id.slice(), .file = companion_memory_mod.FILES[file_index], .body = body })) return false;
+        if (!self.companion_sync.enqueue(.memory_write, .{ .id = companion.id.slice(), .file = companion_memory_mod.FILES[file_index], .body = body, .expected_fingerprint = expected_fingerprint })) return false;
         docs.saving = .{ .id = .{}, .file = file_index };
         docs.saving.?.id.set(companion.id.slice());
         self.companion_sync.requestRead(.memory, companion.id.slice());

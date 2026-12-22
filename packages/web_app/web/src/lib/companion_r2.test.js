@@ -4,7 +4,7 @@ import {
   SKILL_MAX_BYTES, acceptMention, attentionOf, companionRoutines, companionsHere, crewByWorkspace, crewFromLinks, fetchActivity,
   fetchCrewIndex, fetchSkills, mentionAtCaret, mentionCandidates, nextUp, parseAsk, parseCrewEntries, parseMemory, parseNeedsCards,
   parseOpenedSkill, parseSkillRemoveResult, parseSkillWriteResult, parseSkills, readSkill, rememberedEntries, removeSkill,
-  saveSkillDraft, skillProblemLabel, skillReplyTarget, startedBy, stripMemoryMarkers, utf8ByteLength, workspacesWorkingIn, writeSkill,
+  saveSkillDraft, skillProblemLabel, skillReplyTarget, startedBy, stripMemoryMarkers, utf8ByteLength, workspacesWorkingIn, writeMemory, writeSkill, isMemoryConflict,
 } from './companion_r2'
 
 const comp = (id, extra = {}) => parseCompanion({ id, name: id[0].toUpperCase() + id.slice(1), thread_id: `t-${id}`, workspace_id: 'verde-companions', ...extra })
@@ -118,7 +118,8 @@ describe('needs, activity, memory, routines, budget', () => {
 
   test('memory parses files, topics and journal', () => {
     const memory = parseMemory({ soul: 'S', user: 'U', memory: 'M', topics: [{ name: 'release', body: 'x' }, { body: 'no name' }], journal: [{ date: '2026-12-02', body: 'j' }] })
-    expect(memory.topics).toEqual([{ name: 'release', body: 'x' }])
+    expect(memory.topics).toEqual([{ name: 'release', body: 'x', fingerprint: '' }])
+    expect(memory.fingerprints).toEqual({ soul: '', user: '', memory: '' })
     expect(memory.journal[0].date).toBe('2026-12-02')
   })
 
@@ -134,6 +135,17 @@ describe('needs, activity, memory, routines, budget', () => {
     expect(list[0].repeat).toBe('Daily at 02:00')
     expect(list[1].repeat).toBe('Every hour')
     expect(nextUp(list).id).toBe('3')
+  })
+
+  test('memory saves name the version they started from', async () => {
+    const sent = []
+    const call = async (method, params) => { sent.push(params); return { id: 1, error: { code: 'memory_conflict', message: 'changed' } } }
+    const refused = await writeMemory(call, 'j', 'memory', 'mine', 'm1').catch((error) => error)
+    expect(isMemoryConflict(refused)).toBe(true)
+    expect(sent[0]).toEqual({ id: 'j', file: 'memory', body: 'mine', expected_fingerprint: 'm1' })
+    // A daemon without fingerprints still saves.
+    await writeMemory(call, 'j', 'memory', 'mine', '').catch(() => {})
+    expect('expected_fingerprint' in sent[1]).toBe(false)
   })
 
   test('remembered entries carry their memory ids', () => {

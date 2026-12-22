@@ -7159,6 +7159,7 @@ struct EventCompanionMemoryWrite: Codable {
     var `id`: String
     var `file`: String
     var `body`: String
+    var `expected_fingerprint`: String? = nil
 }
 
 extension EventCompanionMemoryWrite {
@@ -7170,6 +7171,7 @@ extension EventCompanionMemoryWrite {
         case `id`
         case `file`
         case `body`
+        case `expected_fingerprint`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -7182,6 +7184,9 @@ extension EventCompanionMemoryWrite {
         self.`id` = try c.decode(String.self, forKey: .`id`)
         self.`file` = try c.decode(String.self, forKey: .`file`)
         self.`body` = try c.decode(String.self, forKey: .`body`)
+        if !c.contains(.`expected_fingerprint`) { self.`expected_fingerprint` = nil } else {
+        self.`expected_fingerprint` = try c.decodeIfPresent(String.self, forKey: .`expected_fingerprint`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -7192,6 +7197,7 @@ extension EventCompanionMemoryWrite {
         try c.encode(self.`id`, forKey: .`id`)
         try c.encode(self.`file`, forKey: .`file`)
         try c.encode(self.`body`, forKey: .`body`)
+        try c.encode(self.`expected_fingerprint`, forKey: .`expected_fingerprint`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
         try tag.encode("companion_memory_write", forKey: .type)
     }
@@ -15966,12 +15972,14 @@ extension CompanionActivityQuery {
 struct CompanionMemoryTopic: Codable {
     var `name`: String
     var `body`: String = ""
+    var `fingerprint`: String = ""
 }
 
 extension CompanionMemoryTopic {
     private enum CodingKeys: String, CodingKey {
         case `name`
         case `body`
+        case `fingerprint`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -15979,11 +15987,15 @@ extension CompanionMemoryTopic {
         if !c.contains(.`body`) { self.`body` = "" } else {
         self.`body` = try c.decode(String.self, forKey: .`body`)
         }
+        if !c.contains(.`fingerprint`) { self.`fingerprint` = "" } else {
+        self.`fingerprint` = try c.decode(String.self, forKey: .`fingerprint`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(self.`name`, forKey: .`name`)
         try c.encode(self.`body`, forKey: .`body`)
+        try c.encode(self.`fingerprint`, forKey: .`fingerprint`)
     }
 }
 
@@ -16011,6 +16023,38 @@ extension CompanionJournalEntry {
     }
 }
 
+struct CompanionMemoryViewFingerprints: Codable {
+    var `soul`: String = ""
+    var `user`: String = ""
+    var `memory`: String = ""
+}
+
+extension CompanionMemoryViewFingerprints {
+    private enum CodingKeys: String, CodingKey {
+        case `soul`
+        case `user`
+        case `memory`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`soul`) { self.`soul` = "" } else {
+        self.`soul` = try c.decode(String.self, forKey: .`soul`)
+        }
+        if !c.contains(.`user`) { self.`user` = "" } else {
+        self.`user` = try c.decode(String.self, forKey: .`user`)
+        }
+        if !c.contains(.`memory`) { self.`memory` = "" } else {
+        self.`memory` = try c.decode(String.self, forKey: .`memory`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`soul`, forKey: .`soul`)
+        try c.encode(self.`user`, forKey: .`user`)
+        try c.encode(self.`memory`, forKey: .`memory`)
+    }
+}
+
 struct CompanionMemoryView: Codable {
     var `companion_id`: String = ""
     var `loaded`: Bool = false
@@ -16020,6 +16064,7 @@ struct CompanionMemoryView: Codable {
     var `memory`: String = ""
     var `topics`: [CompanionMemoryTopic] = []
     var `journal`: [CompanionJournalEntry] = []
+    var `fingerprints`: CompanionMemoryViewFingerprints = CompanionMemoryViewFingerprints(`soul`: "", `user`: "", `memory`: "")
     var `error`: LocalError? = nil
 }
 
@@ -16033,6 +16078,7 @@ extension CompanionMemoryView {
         case `memory`
         case `topics`
         case `journal`
+        case `fingerprints`
         case `error`
     }
     init(from decoder: Decoder) throws {
@@ -16061,6 +16107,9 @@ extension CompanionMemoryView {
         if !c.contains(.`journal`) { self.`journal` = [] } else {
         self.`journal` = try c.decode([CompanionJournalEntry].self, forKey: .`journal`)
         }
+        if !c.contains(.`fingerprints`) { self.`fingerprints` = CompanionMemoryViewFingerprints(`soul`: "", `user`: "", `memory`: "") } else {
+        self.`fingerprints` = try c.decode(CompanionMemoryViewFingerprints.self, forKey: .`fingerprints`)
+        }
         if !c.contains(.`error`) { self.`error` = nil } else {
         self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
         }
@@ -16075,6 +16124,7 @@ extension CompanionMemoryView {
         try c.encode(self.`memory`, forKey: .`memory`)
         try c.encode(self.`topics`, forKey: .`topics`)
         try c.encode(self.`journal`, forKey: .`journal`)
+        try c.encode(self.`fingerprints`, forKey: .`fingerprints`)
         try c.encode(self.`error`, forKey: .`error`)
     }
 }

@@ -120,7 +120,7 @@ pub const Event = union(enum) {
     companion_memory_refresh: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, id: []const u8 },
     companion_needs_you_refresh: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, id: ?[]const u8 = null },
     companion_crew_index_refresh: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8 },
-    companion_memory_write: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, id: []const u8, file: []const u8, body: []const u8 },
+    companion_memory_write: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, id: []const u8, file: []const u8, body: []const u8, expected_fingerprint: ?[]const u8 = null },
     companion_memory_undo: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, id: []const u8, memory_id: []const u8 },
     companion_skills_refresh: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, id: []const u8 },
     companion_skill_open: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, id: []const u8, name: []const u8 },

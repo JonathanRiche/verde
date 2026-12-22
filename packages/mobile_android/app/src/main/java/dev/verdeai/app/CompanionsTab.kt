@@ -1082,7 +1082,7 @@ private fun MemoryTab(companion: CompanionModel, entry: CompanionEntry) {
     val view by companion.memory.collectAsState()
     LaunchedEffect(entry.id) { companion.refreshMemory(entry.id) }
     val mine = view?.takeIf { it.companion_id == entry.id }
-    var editing by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var editing by remember(entry.id) { mutableStateOf<MemoryFile?>(null) }
     val state by companion.state.collectAsState()
     when {
         mine == null || (!mine.loaded && mine.error == null) -> Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
@@ -1090,22 +1090,16 @@ private fun MemoryTab(companion: CompanionModel, entry: CompanionEntry) {
         else -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp).testTag("companion-memory")) {
             listOf(Triple("soul", "Persona (SOUL.md)", mine.soul), Triple("user", "About you (USER.md)", mine.user),
                 Triple("memory", "Memory (MEMORY.md)", mine.memory)).forEach { (file, title, body) ->
-                MemorySection(title, body, state.canEdit) { editing = file to body }
+                MemorySection(title, body, state.canEdit) { editing = memoryFile(mine, file) }
             }
-            mine.topics.forEach { t -> MemorySection("Topic: ${t.name}", t.body, state.canEdit) { editing = "topics/${t.name}" to t.body } }
+            mine.topics.forEach { t -> MemorySection("Topic: ${t.name}", t.body, state.canEdit) { editing = memoryFile(mine, "topics/${t.name}") } }
             if (mine.journal.isNotEmpty()) {
                 VerdeSection("Journal")
                 mine.journal.forEach { j -> MemorySection(j.date, j.body, editable = false) {} }
             }
         }
     }
-    editing?.let { (file, body) ->
-        var text by remember(file) { mutableStateOf(body) }
-        AlertDialog(onDismissRequest = { editing = null }, title = { LiveOverModal(); Text("Edit $file") },
-            text = { OutlinedTextField(text, { text = it.take(64 * 1024) }, minLines = 6, maxLines = 14, modifier = Modifier.fillMaxWidth().testTag("memory-editor")) },
-            confirmButton = { TextButton(onClick = { companion.writeMemory(entry.id, file, text) { companion.refreshMemory(entry.id) }; editing = null }) { Text("Save") } },
-            dismissButton = { TextButton(onClick = { editing = null }) { Text("Cancel") } })
-    }
+    editing?.let { file -> MemoryEditDialog(companion, entry, mine, file) { editing = null } }
 }
 
 @Composable

@@ -949,7 +949,10 @@ struct CompanionMainScreen: View {
     }
 
     private func memoryFile(_ row: CompanionRow, title: String, file: String, body: String) -> some View {
-        Button { editingMemory = CompanionMemoryFile(file: file, title: title, body: body) } label: {
+        Button {
+            let shown = CompanionMemoryFile(file: file, title: title, body: body)
+            editingMemory = model.memoryView.map { shown.current(in: $0) } ?? shown
+        } label: {
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text(title).font(VerdeTheme.ui(14, bold: true))

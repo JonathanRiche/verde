@@ -274,7 +274,7 @@ Optional values below may be null. These are new local names, not RPC names.
 | `companion_memory_refresh` | `id`; `companion.memory.read` into `companion_memory`. Needs `chat:read`. |
 | `companion_needs_you_refresh` | `id?` (absent = all companions). Reads `companion.needs_you.list` into `companion_needs_you`. The core excludes private blockers and, with `chat.questions.v1`, decisions already served by `question_list`. Needs `chat:read`. |
 | `companion_crew_index_refresh` | No extra fields; `companion.crew.list` into `companion_crew_index`. Needs `chat:read`. |
-| `companion_memory_write` | `id,file(soul|user|memory|topics/<[a-z0-9_-]{1,64}>),body(≤ 64 KB)`; `companion.memory.write`, then re-reads a loaded memory panel. Needs `chat:write`. |
+| `companion_memory_write` | `id,file(soul|user|memory|topics/<[a-z0-9_-]{1,64}>),body(≤ 64 KB),expected_fingerprint?`; `companion.memory.write`, then re-reads a loaded memory panel. Pass the fingerprint the edit started from (`companion_memory.fingerprints`, or the topic's own; empty on older hosts, then omit it): `memory_conflict` means the file changed since and nothing was written. Needs `chat:write`. |
 | `companion_memory_undo` | `id,memory_id`; `companion.memory.undo`. Needs `chat:write`. |
 | `companion_skills_refresh` | `id`; `companion.skill.list` into `companion_skills`. Without `companion.skills.v1` it fails `unsupported` and sends nothing, as do the next three. Needs `chat:read`. |
 | `companion_skill_open` | `id,name`; `companion.skill.read` into `companion_skills.opened`. Opening the open skill again reloads it, replacing its content. Fails `skill_not_found`, `skill_too_large`, `skill_content_invalid` (not text) or `skill_symlink`. Needs `chat:read`. |

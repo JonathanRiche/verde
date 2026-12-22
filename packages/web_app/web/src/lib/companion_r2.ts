@@ -403,21 +403,23 @@ export interface CompanionMemory {
   soul: string
   user: string
   memory: string
-  topics: Array<{ name: string; body: string }>
+  topics: Array<{ name: string; body: string; fingerprint: string }>
   journal: Array<{ date: string; body: string }>
 }
+  /// Version of each file above; empty on a daemon that doesn't report them.
+  fingerprints: { soul: string; user: string; memory: string }
 
 export function parseMemory(result: unknown): CompanionMemory {
   const root = record(result)
-  const list = (value: unknown, key: 'name' | 'date') => (Array.isArray(value) ? value : [])
-    .map((raw) => ({ [key]: text(record(raw)[key]), body: text(record(raw).body) }))
-    .filter((row) => row[key])
+  const rows = (value: unknown) => (Array.isArray(value) ? value : []).map(record)
+  const prints = record(root.fingerprints)
   return {
     soul: text(root.soul),
     user: text(root.user),
     memory: text(root.memory),
-    topics: list(root.topics, 'name') as Array<{ name: string; body: string }>,
-    journal: list(root.journal, 'date') as Array<{ date: string; body: string }>,
+    topics: rows(root.topics).map((row) => ({ name: text(row.name), body: text(row.body), fingerprint: text(row.fingerprint) })).filter((row) => row.name),
+    journal: rows(root.journal).map((row) => ({ date: text(row.date), body: text(row.body) })).filter((row) => row.date),
+    fingerprints: { soul: text(prints.soul), user: text(prints.user), memory: text(prints.memory) },
   }
 }
 
@@ -437,8 +439,11 @@ export function rememberedEntries(body: string): Array<{ memory_id: string; text
 export const stripMemoryMarkers = (body: string) => body.replace(/\s*<!--\s*mem:[0-9a-f]{6,32}\s*-->/gi, '')
 
 export const fetchMemory = (call: Call, id: string) => read(call, 'companion.memory.read', { id }, parseMemory)
-export const writeMemory = (call: Call, id: string, file: MemoryFile, body: string) =>
-  write(call, 'companion.memory.write', { id, file, body }, 'Could not save memory')
+/// `expected_fingerprint` is the version the edit started from: the daemon
+/// refuses the save (`memory_conflict`) when the file changed since.
+export const writeMemory = (call: Call, id: string, file: MemoryFile, body: string, expected_fingerprint: string) =>
+  write(call, 'companion.memory.write', { id, file, body, ...(expected_fingerprint ? { expected_fingerprint } : {}) }, 'Could not save memory')
+export const isMemoryConflict = (error: unknown): boolean => error instanceof RpcError && error.code === 'memory_conflict'
 export const undoMemory = (call: Call, id: string, memory_id: string) =>
   write(call, 'companion.memory.undo', { id, memory_id }, 'Could not undo')
 
