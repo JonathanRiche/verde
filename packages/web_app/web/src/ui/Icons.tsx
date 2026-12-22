@@ -37,6 +37,9 @@ export function VerdeLogo(props: { class?: string }) {
   )
 }
 
+/// Logos drawn in white for dark themes; a light theme needs them dark.
+const WHITE_LOGOS = new Set([openaiUrl, cursorUrl, grokUrl, piUrl, fxUrl])
+
 export function ProviderGlyph(props: { provider?: string; class?: string }) {
   const src = () => {
     switch ((props.provider ?? '').toLowerCase()) {
@@ -75,7 +78,12 @@ export function ProviderGlyph(props: { provider?: string; class?: string }) {
       fallback={<Icon name="chat" class={props.class ?? 'h-[22px] w-[22px] text-[var(--text-subtle)]'} />}
     >
       {(href) => (
-        <img src={href()} alt="" class={props.class ?? 'h-[18px] w-[18px] object-contain opacity-90'} />
+        <img
+          src={href()}
+          alt=""
+          class={props.class ?? 'h-[18px] w-[18px] object-contain opacity-90'}
+          style={{ filter: !themeTone().dark && WHITE_LOGOS.has(href()) ? 'invert(1)' : undefined }}
+        />
       )}
     </Show>
   )
