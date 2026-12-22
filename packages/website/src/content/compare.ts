@@ -13,9 +13,9 @@
 
 import { SITE_ORIGIN } from '../lib/seo'
 
-export const COMPARE_LAST_CHECKED = 'November 23, 2026'
+export const COMPARE_LAST_CHECKED = 'December 22, 2026'
 /** Verde release the Verde column and Verde-side text describe. */
-export const COMPARE_VERDE_VERSION = 'v0.1.131'
+export const COMPARE_VERDE_VERSION = 'v0.1.134'
 export const COMPARE_ISSUES_URL = 'https://github.com/JonathanRiche/verde/issues/new'
 export const COMPARE_TITLE = 'Verde compared with other agent workspaces'
 export const COMPARE_DESCRIPTION =
@@ -57,7 +57,7 @@ export const compareRows: readonly CompareRow[] = [
   {
     label: 'Telemetry by default',
     cells: [
-      'None',
+      'None in the app; the install script counts installs (opt-out)',
       'On (opt-out)',
       'On (opt-out)',
       'On (opt-out)',
@@ -75,9 +75,9 @@ export const compareRows: readonly CompareRow[] = [
       'Local workspaces: no. Cloud workspaces: yes',
       'Yes (terminal sessions; not across a reboot)',
       'Only with "Keep daemon running after quit" enabled',
-      NC,
-      NC,
-      NC,
+      'Yes (terminal sessions)',
+      'Only with tmux sessions enabled',
+      'Yes (terminal sessions; not across a reboot)',
     ],
   },
   {
@@ -99,11 +99,11 @@ export const compareRows: readonly CompareRow[] = [
       'Web client; iOS and Android in private beta',
       'Web, iOS, Android',
       'iOS app',
-      'iOS and Android companion',
+      'iOS, Android',
       'Web, iOS, Android',
-      'Mobile on the Pro plan',
+      'iOS and Android on paid plans',
       NC,
-      'Phone app in stores',
+      'iOS, Android',
     ],
   },
   {
@@ -111,10 +111,10 @@ export const compareRows: readonly CompareRow[] = [
     cells: [
       'MIT, free',
       'MIT, free',
-      'Proprietary; free locally, paid plans for cloud',
+      'Proprietary; cloud workspaces need a paid plan',
       'MIT, free',
       'Apache-2.0, free (hosted Hub has a paid Pro plan)',
-      'MIT; free for 1 user, Pro $20/user/month',
+      'MIT; free for 1 user, Pro $20/user/month billed monthly',
       'Apache-2.0, free',
       'Apache-2.0, free',
     ],
@@ -129,24 +129,25 @@ export const compareRows: readonly CompareRow[] = [
   },
   {
     label: 'Issue intake (GitHub, Linear, …)',
-    cells: ['GitHub Issues only (desktop app and web client)', 'Yes', 'Yes', 'Yes', NC, 'Yes (Linear on Pro)', 'Yes', NC],
+    cells: ['GitHub Issues only (desktop app and web client)', 'Yes', 'Yes', 'Yes', 'GitHub issues; Linear through Paseo Hub', 'Yes (Linear on paid plans)', 'Yes', NC],
   },
   {
     label: 'Rewind a turn / checkpoints',
-    cells: ['Claude chats on the desktop app only', 'Yes', 'Yes', NC, 'Yes', NC, NC, NC],
+    cells: ['Claude chats on the desktop app only', 'Yes', 'Checkpoints show each turn’s changes; restoring not checked', 'Yes (chat view)', 'Yes', NC, NC, NC],
   },
 ]
 
 /** Details behind the table cells: opt-out switches, renames, caveats. */
 export const compareNotes: readonly string[] = [
-  'Telemetry opt-outs. T3 Code uses PostHog (`T3CODE_TELEMETRY_ENABLED=false`). Conductor uses PostHog, with an in-app toggle since v0.97.0. Orca uses PostHog (Settings, or `DO_NOT_TRACK=1`). Paradev uses PostHog and Sentry, with an in-app toggle. Emdash uses PostHog (`TELEMETRY_ENABLED=false`). The herdr desktop app sends a daily report (`HERDR_TELEMETRY=0`); we found no telemetry code in the herdr TUI.',
-  'Verde has no analytics or crash-reporting service. It writes a local `mcp-events.jsonl` log of MCP call outcomes on your machine and does not send it anywhere. It also looks up the latest Verde release on GitHub and each agent CLI’s public latest-version document; those are version checks, not usage reports. The agent CLIs you run keep their own telemetry settings.',
-  'Conductor moved from Tauri to Electron in v0.95.0 (November 16, 2026).',
-  'T3 Code: when the desktop app hosts the backend, it stops with the app on Windows and Linux. The T3 Connect relay is free for 3 machines.',
+  'Telemetry opt-outs. T3 Code sends usage events to its own service (Settings, `T3CODE_TELEMETRY_ENABLED=false`, or `DO_NOT_TRACK=1`). Conductor uses PostHog, with an in-app setting since v0.97.0. Orca uses PostHog (Settings, or `DO_NOT_TRACK=1`). Paradev uses PostHog and Sentry (Settings, or `DO_NOT_TRACK`). Emdash uses PostHog (`TELEMETRY_ENABLED=false`). The herdr desktop app sends a daily report (Settings, `HERDR_TELEMETRY=0`, or `DO_NOT_TRACK=1`); we found no telemetry code in the herdr TUI.',
+  'The Verde app has no analytics or crash-reporting service. The `install.sh` script for Linux and macOS sends one anonymous message after a successful install or update: a random install ID, OS, architecture, version, and whether it was new. Set `VERDE_NO_TELEMETRY=1` or `DO_NOT_TRACK=1` to skip it; the [privacy page](https://verdeai.dev/privacy) has the details. The app writes a local `mcp-events.jsonl` log of MCP call outcomes on your machine and does not send it anywhere. It also looks up the latest Verde release on GitHub and each agent CLI’s public latest-version document; those are version checks, not usage reports. The agent CLIs you run keep their own telemetry settings.',
+  'Conductor moved from Tauri to Electron in v0.95.0 (November 16, 2026). It is now part of Meta. Its announcement first said Conductor Cloud would shut down, then withdrew that and said development continues.',
+  'T3 Code: when the desktop app runs the server itself, quitting the app stops it. T3 Connect is free for up to 3 host machines.',
   'Orca’s daemon keeps terminal sessions alive through quit, crash, and update, but not a reboot.',
-  'Paradev was called Superset until October 26, 2026. It has been MIT-licensed since November 4, 2026 (Elastic License 2.0 before). The Pro plan gates remote access, automations, Linear and Slack integration, and mobile.',
-  'Emdash here means “Emdash Classic”, the open-source desktop app. New development has moved to the cloud-first Emdash 2.0, which this page does not cover.',
-  'herdr is a Rust terminal multiplexer (TUI); herdr-app is its native desktop app.',
+  'Paseo’s regular desktop app is Electron. Its nightly builds include an experimental native client (GPUI) for Linux and macOS.',
+  'Paradev was called Superset until October 26, 2026. It has been MIT-licensed since November 4, 2026 (Elastic License 2.0 before). Remote access, automations, Linear and Slack integration, cloud workspaces, and the phone apps need a paid plan.',
+  'Emdash here means “Emdash Classic”, the open-source desktop app. It still gets fixes, but new development has moved to the cloud-first Emdash 2.0, which this page does not cover.',
+  'herdr is a Rust terminal multiplexer (TUI); herdr-app is its native desktop app. The phone app works with the desktop app’s core, not with the TUI.',
   'Verde release builds are Linux x86_64, macOS, and Windows x64. Its iOS and Android apps are a private beta and are not in the app stores.',
 ]
 
@@ -155,19 +156,19 @@ export interface CompareItem {
   body: string
 }
 
-/** The three differences that hold up against every product on the page. */
+/** The main differences, with the products that share them named. */
 export const compareHighlights: readonly CompareItem[] = [
   {
     title: 'Native, not Electron.',
     body: 'Verde is a Zig app on its own GPU UI framework, Palette, and its browser pane uses the system webview instead of a bundled Chromium. T3 Code, Conductor, Orca, Paseo, Paradev, and Emdash are Electron apps. herdr’s desktop app is the other native one here (Rust + GPUI).',
   },
   {
-    title: 'No telemetry.',
-    body: 'Verde has no analytics or crash reporting. T3 Code, Conductor, Orca, Paradev, Emdash, and the herdr desktop app collect telemetry by default; each lets you turn it off. Paseo has none either.',
+    title: 'No telemetry in the app.',
+    body: 'The Verde app has no analytics or crash reporting. The `install.sh` script sends one anonymous install count, which you can turn off. T3 Code, Conductor, Orca, Paradev, Emdash, and the herdr desktop app collect telemetry by default; each lets you turn it off. Paseo says it collects none either.',
   },
   {
     title: 'Agents keep running after you quit.',
-    body: 'A headless session daemon owns every chat turn and terminal, so closing Verde does not stop your agents, and that is the default. Conductor’s local sessions end when the app closes, Paseo needs an opt-in setting, and T3 Code needs its server running as a background service. Orca’s daemon also keeps terminal sessions alive through quit.',
+    body: 'A headless session daemon owns every chat turn and terminal, so closing Verde does not stop your agents, and that is the default. Conductor’s local sessions end when the app closes, Paseo needs an opt-in setting, and T3 Code needs its server running as a background service. Orca, Paradev, and herdr also keep terminal sessions running after you quit; Emdash does with its tmux option.',
   },
 ]
 
@@ -197,8 +198,8 @@ export const verdeGaps: readonly CompareItem[] = [
     body: 'The iOS and Android apps are a private beta. The web client works today.',
   },
   {
-    title: 'A reboot still stops running turns.',
-    body: 'The daemon survives closing the app, restarts, and upgrades, not a reboot of the machine.',
+    title: 'A reboot still interrupts running work.',
+    body: 'The daemon survives closing the app, not a reboot of the machine. When Verde next starts it continues interrupted chat turns, up to two tries each, unless you turn that off. Programs in terminal panes are gone.',
   },
 ]
 
@@ -209,23 +210,23 @@ export const pickSomethingElse: readonly CompareItem[] = [
   },
   {
     title: 'Your pull requests are not on GitHub.',
-    body: 'Verde’s pull request, checks, and merge flow works with GitHub only. T3 Code, Conductor, Orca, Paseo, Paradev, and Emdash cover checks and merge inside the app; we did not check which Git hosts they support.',
+    body: 'Verde’s pull request, checks, and merge flow works with GitHub only. T3 Code, Conductor, Orca, Paseo, Paradev, and Emdash cover checks and merge inside the app. T3 Code, Orca, and Paseo also handle GitLab, and T3 Code supports Bitbucket and Azure DevOps; we did not check the others.',
   },
   {
     title: 'Your work starts from a tracker other than GitHub Issues.',
-    body: 'Verde reads GitHub issues only. T3 Code, Conductor, Orca, and Emdash take issues in directly; Paradev does too, with Linear on its Pro plan.',
+    body: 'Verde reads GitHub issues only. T3 Code, Conductor, Orca, and Emdash take Linear issues; Paradev does on its paid plans, and Paseo through Paseo Hub.',
   },
   {
     title: 'You rely on rewinding agents other than Claude to an earlier turn.',
-    body: 'Verde rewinds Claude chats only. T3 Code, Conductor, and Paseo have checkpoints.',
+    body: 'Verde rewinds Claude chats only. T3 Code, Orca, and Paseo can rewind other agents too; support varies by agent.',
   },
   {
     title: 'You need a phone app from the app stores today.',
-    body: 'T3 Code, Orca, Paseo, and herdr have one; Conductor on iOS; Paradev on its Pro plan.',
+    body: 'T3 Code, Orca, Paseo, and herdr have one; Conductor on iOS; Paradev on its paid plans.',
   },
   {
     title: 'You want agents running on hosted machines while your laptop is off.',
-    body: 'Conductor’s cloud workspaces (paid plans) keep going after you close the app. Verde only connects to machines you run yourself.',
+    body: 'Conductor’s cloud workspaces keep going after you close the app, and Paradev has cloud workspaces too; both need a paid plan. Verde only connects to machines you run yourself.',
   },
   {
     title: 'You want a terminal multiplexer, not a GUI.',
