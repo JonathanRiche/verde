@@ -12,7 +12,10 @@ import { PdfPages } from './PdfPages'
 /// `path` is a host file; an `image` is a chat attachment the gateway already
 /// serves at `url` (it has no workspace path), as is `video`. `play` starts a video at once:
 /// set only when the user pressed a play button.
-type ViewerTarget = { path: string; play?: boolean } | { image: string; name: string } | { video: AttachedVideo; name: string; play: boolean }
+type ViewerTarget = { path: string; play?: boolean } | { image: string; name: string } | { video: AttachedVideo; name: string; play: boolean } | SkillTarget
+/// A skill an agent opened, often outside every workspace: the caller reads
+/// it over RPC, so there is no file route and no download. `path` is display only.
+interface SkillTarget { skill: string; path: string; load: () => Promise<FilePreview> }
 
 // Module-level signal so transcript rows can open the viewer without
 // threading state through the pane tree.
@@ -33,6 +36,10 @@ export function openVideoViewer(video: AttachedVideo, play: boolean): void {
   setViewerTarget({ video, name: video.name, play })
 }
 
+export function openSkillViewer(name: string, path: string, load: () => Promise<FilePreview>): void {
+  setViewerTarget({ skill: name, path, load })
+}
+
 /// Delegated click handler for markdown bodies: file chips and absolute
 /// workspace links open the in-app viewer instead of a JSON 404 page.
 export function handleFileCitationClick(event: MouseEvent): void {
@@ -51,6 +58,7 @@ export function FileViewer() {
   const [preview] = createResource(viewerTarget, async (target): Promise<FilePreview> =>
     'image' in target ? { kind: 'image', url: target.image }
       : 'video' in target ? loadVideo(target.video.url)
+      : 'skill' in target ? target.load()
       : loadFilePreview(target.path))
   const close = () => setViewerTarget(null)
   let panel: HTMLDivElement | undefined
@@ -75,17 +83,18 @@ export function FileViewer() {
   return (
     <Show when={viewerTarget()}>
       {(target) => {
-        const path = () => { const current = target(); return 'path' in current ? current.path : current.name }
-        const subtitle = () => { const current = target(); return 'path' in current ? current.path : 'Chat attachment' }
-        const downloadUrl = () => { const current = target(); return 'image' in current ? current.image : 'video' in current ? current.video.download : workspaceFileUrl(current.path, true) }
-        const play = () => { const current = target(); return !('image' in current) && current.play === true }
+        const path = () => { const current = target(); return 'skill' in current ? 'SKILL.md' : 'path' in current ? current.path : current.name }
+        const title = () => { const current = target(); return 'skill' in current ? current.skill : fileCitationName(path()) }
+        const subtitle = () => { const current = target(); return 'path' in current ? current.path || 'Skill' : 'Chat attachment' }
+        const downloadUrl = () => { const current = target(); return 'image' in current ? current.image : 'video' in current ? current.video.download : 'skill' in current ? '' : workspaceFileUrl(current.path, true) }
+        const play = () => { const current = target(); return 'play' in current && current.play === true }
         return (
-        <div class="anim-fade fixed inset-0 z-40 bg-black/55" onClick={close}>
+        <div class="anim-fade fixed inset-0 z-50 bg-black/55" onClick={close}>
           <div
             ref={(node) => { panel = node }}
             role="dialog"
             aria-modal="true"
-            aria-label={fileCitationName(path())}
+            aria-label={title()}
             tabindex="-1"
             class={`file-viewer anim-pop outline-none mx-auto mt-[6vh] flex h-[86vh] flex-col overflow-hidden rounded-[10px] border border-[var(--border-muted)] bg-[var(--panel)] shadow-[0_24px_80px_rgba(0,0,0,0.55)] ${
               preview()?.kind === 'video' || extLooksWide(path())
@@ -96,16 +105,18 @@ export function FileViewer() {
           >
             <header class="flex shrink-0 items-center gap-2 border-b border-[var(--border-muted)] px-4 py-2.5">
               <div class="min-w-0 flex-1">
-                <div class="truncate text-[14px] font-medium">{fileCitationName(path())}</div>
+                <div class="truncate text-[14px] font-medium">{title()}</div>
                 <div class="mono truncate text-[11px] text-[var(--text-subtle)]">{subtitle()}</div>
               </div>
-              <a
-                class="shrink-0 rounded-[7px] border border-[var(--border-muted)] px-3 py-1.5 text-[12px] text-[var(--text-muted)] hover:bg-[var(--accent-hover)] hover:text-[var(--text)]"
-                href={downloadUrl()}
-                download={fileCitationName(path())}
-              >
-                Download
-              </a>
+              <Show when={downloadUrl()}>
+                <a
+                  class="shrink-0 rounded-[7px] border border-[var(--border-muted)] px-3 py-1.5 text-[12px] text-[var(--text-muted)] hover:bg-[var(--accent-hover)] hover:text-[var(--text)]"
+                  href={downloadUrl()}
+                  download={fileCitationName(path())}
+                >
+                  Download
+                </a>
+              </Show>
               <button
                 type="button"
                 class="grid h-8 w-8 shrink-0 place-items-center rounded-[7px] text-[var(--text-muted)] hover:bg-[var(--accent-hover)] hover:text-[var(--text)]"
@@ -156,16 +167,18 @@ export function FileViewer() {
                   <Match when={preview()?.kind === 'none'}>
                     <div class="grid h-full place-items-center p-6 text-center">
                       <div>
-                        <p class="text-[14px] text-[var(--text-muted)]">
+                        <p class="text-[14px] text-[var(--text-muted)]" role="status">
                           {(preview() as { reason: string }).reason}
                         </p>
-                        <a
-                          class="mt-3 inline-block rounded-[7px] bg-[var(--accent)] px-4 py-2 text-[13px] text-[#06210f]"
-                          href={downloadUrl()}
-                          download={fileCitationName(path())}
-                        >
-                          Download file
-                        </a>
+                        <Show when={downloadUrl()}>
+                          <a
+                            class="mt-3 inline-block rounded-[7px] bg-[var(--accent)] px-4 py-2 text-[13px] text-[#06210f]"
+                            href={downloadUrl()}
+                            download={fileCitationName(path())}
+                          >
+                            Download file
+                          </a>
+                        </Show>
                       </div>
                     </div>
                   </Match>

@@ -191,6 +191,17 @@ function CompanionView(props: { companion: Companion }) {
   createEffect(on(questions.detailsRequest, (request) => {
     if (request?.companion_id === row().id && !wide()) setTab('chat')
   }, { defer: true }))
+  // A "Using skill" chip: the Skills tab opens the named skill, unless another
+  // tab holds an unsaved edit that leaving would drop.
+  createEffect(() => {
+    if (companion.skillRequest()?.companion_id !== row().id) return
+    untrack(() => {
+      if (tab() !== 'skills' && editingInRail()) {
+        companion.clearSkillRequest()
+        store.setNotice('Save or cancel your edit before opening the skill.')
+      } else setTab('skills')
+    })
+  })
   // Crew cards sit in the transcript at the time each crew chat started.
   const [activity] = createResource(
     () => (store.connected() ? { id: row().id, crew: crew().length, rev: store.companionsRevision() } : null),

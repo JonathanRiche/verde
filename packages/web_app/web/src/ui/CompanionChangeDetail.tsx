@@ -18,7 +18,9 @@ import type { Message } from '../lib/types'
 const cache = createChangeCache(call)
 const [openKey, setOpenKey] = createSignal<string | null>(null)
 
-const CHIP = 'companion-ui mt-1.5 flex w-fit max-w-full items-center gap-1.5 rounded-full border border-[var(--border-muted)] bg-[var(--panel)] px-2.5 py-1 text-left text-[12px] hover:bg-[var(--accent-hover)]'
+/// The chat's notice chip, shared with "Using skill" chips.
+export const CHIP = 'companion-ui mt-1.5 flex w-fit max-w-full items-center gap-1.5 rounded-full border border-[var(--border-muted)] bg-[var(--panel)] px-2.5 py-1 text-left text-[12px]'
+export const CHIP_BUTTON = `${CHIP} hover:bg-[var(--accent-hover)]`
 const LINK = 'shrink-0 text-[12px] text-[var(--accent)] underline underline-offset-2'
 
 const when = (ms: number) => (ms ? new Date(ms).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '')
@@ -109,7 +111,7 @@ export function ChangeChip(props: ChangeChipProps) {
         <button
           ref={(node) => { chip = node }}
           type="button"
-          class={CHIP}
+          class={CHIP_BUTTON}
           aria-expanded={open()}
           aria-controls={detailId()}
           aria-label={`${props.label}. Show what changed`}

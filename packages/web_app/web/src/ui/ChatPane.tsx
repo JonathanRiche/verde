@@ -32,6 +32,7 @@ import { Reactable } from './Reactions'
 import { companion } from '../lib/companion_state'
 import { AskedChips, StartedBy } from './CompanionChatBits'
 import { RoutineEventRow } from './RoutineEventRow'
+import { SkillUseChips } from './SkillUseChips'
 import { copyText, decorateCodeBlocks } from '../lib/highlight'
 import { DiffLayoutToggle, DiffPatch } from './DiffView'
 import { SidePanelToggle } from './SidePanel'
@@ -195,10 +196,13 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
     | { kind: 'row'; message: Message }
     | { kind: 'group'; items: Message[]; groupKind: 'tool' | 'subagent' }
     | { kind: 'extra'; extra: TranscriptExtra }
+    /// The "Using skill" chips of folded live tool rows, kept in their place.
+    | { kind: 'skills'; items: Message[] }
   const itemKey = (item: RenderItem) =>
     item.kind === 'row' ? `r:${item.message.message_id}`
       : item.kind === 'extra' ? `x:${item.extra.key}`
-        : `g:${item.groupKind}:${item.items[0]?.message_id ?? ''}`
+        : item.kind === 'skills' ? `s:${item.items[0]?.message_id ?? ''}`
+          : `g:${item.groupKind}:${item.items[0]?.message_id ?? ''}`
   const itemTime = (item: RenderItem) =>
     item.kind === 'row' ? item.message.created_at_ms : item.kind === 'group' ? item.items[0]?.created_at_ms : null
   const allItems = createMemo<RenderItem[]>((prev) => {
@@ -237,11 +241,15 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
     const live = props.embedded?.liveAvatar ? liveTurnPrefix(messages()) : null
     if (live) {
       const hidden: Message[] = []
-      const kept = out.filter((item) => {
+      const kept = out.flatMap((item): RenderItem[] => {
         const rows = item.kind === 'row' ? [item.message] : item.kind === 'group' ? item.items : []
         const isLiveTool = rows.length > 0 && rows.every((row) => row.message_id.startsWith(live) && isCommandCardRow(row))
         if (isLiveTool) hidden.push(...rows)
-        return !isLiveTool || liveDetails()
+        if (!isLiveTool || liveDetails()) return [item]
+        // Not anchored to the status row like other notices: that row is
+        // replaced on every delta, which would drop a chip's focus or click.
+        const opened = rows.filter((row) => row.skill_uses?.length)
+        return opened.length > 0 ? [{ kind: 'skills', items: opened }] : []
       })
       setLiveHidden(hidden)
       out.splice(0, out.length, ...kept)
@@ -280,7 +288,7 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
       if (old.kind === 'extra' && item.kind === 'extra') {
         return old.extra.version === item.extra.version ? old : item
       }
-      if (old.kind === 'group' && item.kind === 'group') {
+      if ((old.kind === 'group' && item.kind === 'group') || (old.kind === 'skills' && item.kind === 'skills')) {
         const same =
           old.items.length === item.items.length && old.items.every((m, i) => m === item.items[i])
         if (same) return old
@@ -467,6 +475,8 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
             {(item) => <div data-transcript-item={itemKey(item)}>
               {item.kind === 'extra'
                 ? item.extra.render()
+                : item.kind === 'skills'
+                  ? <SkillUseChips messages={item.items} pane={props.pane} />
                 : item.kind === 'row' && props.embedded?.liveAvatar && item.message.message_id.endsWith('-stream')
                   ? <CompanionLiveRow
                       message={item.message}
@@ -484,6 +494,9 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
                 : item.kind === 'group'
                   ? <ToolCallGroup items={item.items} workingSince={workingSince()} groupKind={item.groupKind} pane={props.pane} />
                   : <TranscriptRow message={item.message} pane={props.pane} />}
+              {item.kind === 'row' || item.kind === 'group'
+                ? <SkillUseChips messages={item.kind === 'row' ? [item.message] : item.items} pane={props.pane} />
+                : null}
               <Show when={props.embedded?.annotate && item.kind !== 'extra'}>
                 <For each={annotationTargets(item, liveDetails() ? [] : liveHidden())}>
                   {(message) => props.embedded!.annotate!(message)}

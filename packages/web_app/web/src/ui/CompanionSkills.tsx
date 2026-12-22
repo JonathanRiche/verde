@@ -1,11 +1,11 @@
-import { For, Match, Show, Switch, createEffect, createMemo, createResource, createSignal, on } from 'solid-js'
+import { For, Match, Show, Switch, createEffect, createMemo, createResource, createSignal, on, untrack } from 'solid-js'
 
 import type { Companion } from '../lib/companion'
 import {
   SKILL_MAX_BYTES, fetchSkills, readSkill, removeSkill, saveSkillDraft, skillProblemLabel, skillReplyTarget, utf8ByteLength,
   type CompanionSkill, type OpenedSkill,
 } from '../lib/companion_r2'
-import { call } from '../lib/companion_state'
+import { call, companion } from '../lib/companion_state'
 import { store } from '../lib/store'
 
 /// Companion Skills tab: lists private skills, reads full SKILL.md content,
@@ -123,6 +123,21 @@ export function SkillsTab(props: { companion: Companion }) {
       setReadError(result.message)
     }
   }
+
+  // A "Using skill" chip names a skill to open here, once the list has settled.
+  createEffect(() => {
+    const request = companion.skillRequest()
+    if (!request || request.companion_id !== activeId() || !skills()) return
+    untrack(() => {
+      companion.clearSkillRequest()
+      if (skills()?.status !== 'ok') return
+      if (saving() || removing() || (editing() && draft() !== opened()?.content)) {
+        store.setNotice('Save or cancel your edit before opening the skill.')
+        return
+      }
+      void openSkill(request.name)
+    })
+  })
 
   const startEdit = () => {
     const current = opened()
@@ -418,9 +433,12 @@ export function SkillsTab(props: { companion: Companion }) {
                   {(message) => (
                     <div class="flex flex-col gap-2">
                       <p class="cursor-text select-text text-[12.5px] text-[var(--warning)]" role="alert">{message()}</p>
-                      <div class="flex gap-1.5">
-                        <button type="button" class={DANGER} onClick={openConfirmRemove}>Remove</button>
-                      </div>
+                      {/* A skill that is gone has nothing to remove. */}
+                      <Show when={selectedRow()}>
+                        <div class="flex gap-1.5">
+                          <button type="button" class={DANGER} onClick={openConfirmRemove}>Remove</button>
+                        </div>
+                      </Show>
                     </div>
                   )}
                 </Show>

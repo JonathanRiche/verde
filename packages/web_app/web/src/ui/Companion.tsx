@@ -30,6 +30,7 @@ import { ComposerSuggest, type ComposerSuggestControls } from './ComposerSuggest
 import { Icon, Spinner } from './Icons'
 import { MentionComposerChips } from './MentionChips'
 import { containModalFocus } from './Overlays'
+import { SkillUseChips } from './SkillUseChips'
 import { expandDraftMentions, mentionRefKey, type DraftChip } from '../lib/mentions'
 
 /// Live updates arrive on the `companions` journal topic; this slow poll only
@@ -730,7 +731,18 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
                 </button>
               </Show>
               <Show when={pane()}>
-                {(live) => <For each={visible()}>{(message) => <TranscriptRow message={message} pane={live()} />}</For>}
+                {(live) => (
+                  <For each={visible()}>
+                    {(message) => (
+                      <Show when={message.skill_uses?.length} fallback={<TranscriptRow message={message} pane={live()} />}>
+                        <div class="min-w-0">
+                          <TranscriptRow message={message} pane={live()} />
+                          <SkillUseChips messages={[message]} pane={live()} />
+                        </div>
+                      </Show>
+                    )}
+                  </For>
+                )}
               </Show>
               <Show when={transcript() && !transcript()!.loaded && messages().length === 0}>
                 <p class="text-center text-[12px] text-[var(--text-muted)]" role="status">

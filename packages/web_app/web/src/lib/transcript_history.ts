@@ -32,7 +32,8 @@ export function mergeTranscriptPage(existing: Message[], page: Message[], before
     return cached && cached.role === row.role && cached.author === row.author && cached.body === row.body &&
       cached.created_at_ms === row.created_at_ms && cached.tool_call_id === row.tool_call_id &&
       cached.tool_call_kind === row.tool_call_kind && cached.tool_call_status === row.tool_call_status &&
-      JSON.stringify(cached.images ?? []) === JSON.stringify(row.images ?? []) ? cached : row
+      JSON.stringify(cached.images ?? []) === JSON.stringify(row.images ?? []) &&
+      JSON.stringify(cached.skill_uses ?? []) === JSON.stringify(row.skill_uses ?? []) ? cached : row
   })
   return [...existing.slice(0, index).filter(row => !ids.has(row.message_id)), ...rows, ...existing.slice(index).filter(row => !ids.has(row.message_id))]
 }

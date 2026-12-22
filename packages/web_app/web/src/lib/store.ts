@@ -13,6 +13,7 @@ import {
 } from './keybinds'
 import { parseSender, tailUserRow } from './message_sender'
 import { parseReactions, type Reaction } from './reactions'
+import { parseSkillUses, updatedSkillUses } from './skill_uses'
 import { COMPANIONS_WORKSPACE_ID, selectableWorkspaceId, userWorkspaces } from './companion_ids'
 import { dynamicModelOptions, type DynamicModelRow, type ModelOption } from './models'
 import { writePane } from './pty'
@@ -408,7 +409,8 @@ function sameMessage(a: Message, b: Message): boolean {
     a.author === b.author &&
     a.body === b.body &&
     JSON.stringify(a.images ?? []) === JSON.stringify(b.images ?? []) &&
-    JSON.stringify(a.files ?? []) === JSON.stringify(b.files ?? [])
+    JSON.stringify(a.files ?? []) === JSON.stringify(b.files ?? []) &&
+    JSON.stringify(a.skill_uses ?? []) === JSON.stringify(b.skill_uses ?? [])
   )
 }
 
@@ -725,6 +727,7 @@ export function mapTranscriptRows(raw: unknown, fallbackId: string): Message[] {
     const body = record.body ?? record.content ?? record.text ?? record.prompt ?? ''
     const images = transcriptAttachments(record)
     const files = transcriptFiles(record)
+    const skill_uses = parseSkillUses(record.skill_uses)
     return {
       message_id: typeof record.message_id === 'string' && record.message_id.length > 0 ? record.message_id : `${fallbackId}-${record.sort_index ?? index}`,
       role: String(record.role ?? 'assistant'),
@@ -738,6 +741,7 @@ export function mapTranscriptRows(raw: unknown, fallbackId: string): Message[] {
       created_at_ms: typeof record.created_at_ms === 'number' ? record.created_at_ms : null,
       ...(parseSender(record.sender) ? { sender: parseSender(record.sender) } : {}),
       ...(Array.isArray(record.reactions) && record.reactions.length > 0 ? { reactions: parseReactions(record.reactions) } : {}),
+      ...(skill_uses.length > 0 ? { skill_uses } : {}),
     }
   })
 }
@@ -2849,6 +2853,8 @@ export function createAppStore() {
         ]
           .filter(Boolean)
           .join('\n\n') || author
+      const existing = call_id ? tail.tool_rows.get(call_id) : undefined
+      const skill_uses = updatedSkillUses(payload.skill_uses, existing?.skill_uses)
       const row: Message = {
         message_id: `${tail.turn_id}-tool-${call_id}`,
         role: 'system',
@@ -2857,10 +2863,10 @@ export function createAppStore() {
         tool_call_id: call_id || null,
         tool_call_kind: tool_kind,
         tool_call_status: status,
+        ...(skill_uses.length > 0 ? { skill_uses } : {}),
       }
       // Lifecycle updates reuse the call id; update the row in place so a
       // started call flips to completed/failed instead of duplicating.
-      const existing = call_id ? tail.tool_rows.get(call_id) : undefined
       if (existing) {
         const index = tail.parts.indexOf(existing)
         if (index >= 0) tail.parts[index] = row
@@ -5634,6 +5640,7 @@ export function createAppStore() {
     slashCommandState,
     groupHistory,
     owningWorkspaceId: paneOwningWorkspaceId,
+    paneRpc,
     inheritsConnection: (pane: LivePane) => !routeThread(pane).profile_id && !routeThread(pane).committed && !routeThread(pane).provider_thread_id,
     client,
     source,

@@ -9,7 +9,7 @@ import type { Message } from './types'
 /// Rows whose notices (Remembered, self-tool chips) render right after an
 /// item: its own rows, and for the live status row the folded tool rows.
 export function annotationTargets(
-  item: { kind: 'row'; message: Message } | { kind: 'group'; items: Message[] } | { kind: 'extra' },
+  item: { kind: 'row'; message: Message } | { kind: 'group'; items: Message[] } | { kind: 'extra' } | { kind: 'skills' },
   folded: Message[],
 ): Message[] {
   if (item.kind === 'row') return item.message.message_id.endsWith('-stream') ? folded : [item.message]

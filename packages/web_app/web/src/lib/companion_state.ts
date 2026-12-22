@@ -194,6 +194,7 @@ function createCompanionState() {
 
   /// Opens the full view: a companion (made active) or the Needs-you list.
   const openMain = async (target: MainView = 'companion', id?: string) => {
+    clearSkillRequest()
     if (!snapshot()) await refresh()
     if (id) void select(id)
     setPanelOpen(false)
@@ -201,6 +202,14 @@ function createCompanionState() {
     void refreshCrewIndex()
   }
   const closeMain = () => setMainView(null)
+
+  /// A "Using skill" chip's target; the Skills tab takes it once it can show it.
+  const [skillRequest, setSkillRequest] = createSignal<{ companion_id: string; name: string } | null>(null)
+  const openSkill = async (companion_id: string, name: string) => {
+    await openMain('companion', companion_id)
+    setSkillRequest({ companion_id, name })
+  }
+  const clearSkillRequest = () => setSkillRequest(null)
 
   /// "Asked <Name>" chips per originating chat (this session).
   const [asked, setAsked] = createSignal<Record<string, Array<{ id: string; text: string }>>>({})
@@ -222,7 +231,7 @@ function createCompanionState() {
   return {
     snapshot, companions, active, unavailable, loadError, panelOpen, view, setView, crew, saving,
     refresh, refreshCrew, mutate, select, update, startNewConversation, remove, open, close, threadWorkspace,
-    mainView, openMain, closeMain, crewIndex, refreshCrewIndex, askedFrom, ask,
+    mainView, openMain, closeMain, openSkill, skillRequest, clearSkillRequest, crewIndex, refreshCrewIndex, askedFrom, ask,
   }
 }
 

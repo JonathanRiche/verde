@@ -1,5 +1,6 @@
 import type { MessageSender } from './message_sender'
 import type { Reaction } from './reactions'
+import type { SkillUse } from './skill_uses'
 export type Source = 'daemon' | 'live' | 'mock'
 
 export type Surface = 'chat' | 'terminals' | 'more'
@@ -31,6 +32,8 @@ export interface Message {
   sender?: MessageSender | null
   /// Reaction chips (Revision R8).
   reactions?: Reaction[]
+  /// Skills this tool row opened, decided by the daemon; absent means none.
+  skill_uses?: SkillUse[]
 }
 
 export type FollowupKind = 'queue' | 'steer'

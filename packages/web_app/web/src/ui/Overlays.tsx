@@ -32,6 +32,10 @@ export function containModalFocus(open: () => boolean, panel: () => HTMLElement 
     })
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Tab' || event.isComposing) return
+      // A dialog opened over this one (the file viewer above the companion
+      // panel) owns the key.
+      const top = document.activeElement?.closest('[aria-modal="true"]')
+      if (top && panel() && !top.contains(panel()!) && !panel()!.contains(top)) return
       // The app maps plain Tab on buttons to focus_prompt. Modal navigation
       // owns this key even when native focus movement needs no wrapping.
       event.stopPropagation()
