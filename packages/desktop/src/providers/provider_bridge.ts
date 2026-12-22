@@ -893,12 +893,87 @@ function claudeSubagentLaunchedAsync(message, resultText) {
   return typeof resultText === "string" && resultText.trimStart().startsWith("Async agent launched");
 }
 
-function emitClaudeToolEvents(message, commandByToolUseId, mcpByToolUseId, subagentByToolUseId, query, backgroundState) {
+// Calls that may open a skill become tool rows with a real outcome, so the
+// daemon can show "Using skill": Claude's `Skill` tool, a `Read` of a SKILL.md
+// and a shell command that names one. Other Reads stay hidden and other
+// commands stay "Ran command" messages.
+function skillCallFromClaudeToolUse(item) {
+  if (item?.type !== "tool_use" || typeof item.id !== "string") return null;
+  const input = item.input && typeof item.input === "object" ? item.input : {};
+  const text = (value) => (typeof value === "string" && value.trim().length > 0 ? value.trim() : null);
+  if (item.name === "Skill") {
+    const name = text(input.skill) ?? text(input.command);
+    return name ? { kind: "read", title: `Skill ${name}`, input: jsonText(item.input), skill: name } : null;
+  }
+  if (item.name === "Read") {
+    const path = text(input.file_path);
+    return path && /[\\/]SKILL\.md$/.test(path) ? { kind: "read", title: `Read ${path}`, input: jsonText(item.input) } : null;
+  }
+  const command = commandFromClaudeToolUse(item);
+  if (typeof command !== "string" || !command.includes("SKILL.md")) return null;
+  // Background commands report through their own notifications.
+  if (backgroundCommandMode(command) !== null || input.run_in_background === true) return null;
+  return { kind: "execute", title: "", input: command };
+}
+
+function finishClaudeSkillCall(callId, call, failed, result, path) {
+  write({
+    type: "tool_call_event",
+    call_id: callId,
+    title: call.title,
+    kind: call.kind,
+    status: failed ? "failed" : "completed",
+    output: failed ? undefined : truncateChildText(result),
+    error_text: failed ? truncateChildText(result) || "Failed" : undefined,
+    locations: path ? JSON.stringify([{ path }]) : undefined,
+  });
+}
+
+const CLAUDE_SKILL_DIR_PREFIX = "Base directory for this skill: ";
+
+// A `Skill` result only says "Launching skill: X". The skill's text follows at
+// once as a synthetic user message that starts with its folder, so launched
+// calls wait for it; any message that is not the user's ends the wait.
+function settleClaudeSkills(message, skillState) {
+  if (skillState.launched.length === 0) return;
+  if (message?.type !== "user") {
+    for (const call of skillState.launched.splice(0)) finishClaudeSkillCall(call.id, call, false, call.result, null);
+    return;
+  }
+  if (message.parent_tool_use_id) return;
+  const text = textFromContent(message?.message?.content ?? message?.content);
+  if (!text.startsWith(CLAUDE_SKILL_DIR_PREFIX)) return;
+  const dir = text.slice(CLAUDE_SKILL_DIR_PREFIX.length).split("\n", 1)[0].trim().replace(/[\\/]+$/, "");
+  if (dir.length === 0) return;
+  const folder = dir.split(/[\\/]/).pop();
+  const source = message.sourceToolUseID ?? message.source_tool_use_id;
+  let index = skillState.launched.findIndex((call) => call.id === source);
+  if (index < 0) index = skillState.launched.findIndex((call) => call.skill.split(":").pop() === folder);
+  if (index < 0) index = 0;
+  const [call] = skillState.launched.splice(index, 1);
+  finishClaudeSkillCall(call.id, call, false, call.result, `${dir}/SKILL.md`);
+}
+
+function emitClaudeToolEvents(message, commandByToolUseId, mcpByToolUseId, subagentByToolUseId, query, backgroundState, skillState) {
   const content = message?.message?.content ?? message?.content;
   if (!Array.isArray(content)) return;
   for (const item of content) {
     const diff = diffFromClaudeToolUse(item);
     if (diff) write({ type: "diff_event", files: [diff] });
+
+    const skillCall = skillCallFromClaudeToolUse(item);
+    if (skillCall) {
+      skillState.calls.set(item.id, skillCall);
+      write({
+        type: "tool_call_event",
+        call_id: item.id,
+        title: skillCall.title,
+        kind: skillCall.kind,
+        status: "in_progress",
+        input: skillCall.input,
+      });
+      continue;
+    }
 
     const rawCommand = commandFromClaudeToolUse(item);
     const command = typeof item?.id === "string" && commandByToolUseId.has(item.id)
@@ -943,6 +1018,15 @@ function emitClaudeToolEvents(message, commandByToolUseId, mcpByToolUseId, subag
     }
 
     if (item?.type === "tool_result" && typeof item.tool_use_id === "string") {
+      const finishedCall = skillState.calls.get(item.tool_use_id);
+      if (finishedCall) {
+        skillState.calls.delete(item.tool_use_id);
+        const result = claudeToolResultText(item) ?? "";
+        const failed = item.is_error === true;
+        if (finishedCall.skill && !failed) skillState.launched.push({ ...finishedCall, id: item.tool_use_id, result });
+        else finishClaudeSkillCall(item.tool_use_id, finishedCall, failed, result, null);
+        continue;
+      }
       const completedMcpName = mcpByToolUseId.get(item.tool_use_id);
       if (completedMcpName) {
         const result = claudeToolResultText(item);
@@ -1833,6 +1917,7 @@ async function handleClaudeSendPrompt(sdk, request) {
   const mcpByToolUseId = new Map();
   const subagentByToolUseId = new Map();
   const nestedAncestorByToolUseId = new Map();
+  const skillState = { calls: new Map(), launched: [] };
   const options = buildClaudeOptions(request);
   options.stderr = (data) => {
     if (typeof data === "string" && data.length > 0) stderrChunks.push(data);
@@ -1864,6 +1949,8 @@ async function handleClaudeSendPrompt(sdk, request) {
     let sessionStateSeen = false;
     let resultInputGeneration = null;
     for await (const message of query) {
+      // Before the Stop check: a skill that had loaded still ends its row.
+      settleClaudeSkills(message, skillState);
       if (message?.type === "result") claudeTurnEnded = true;
       if (message?.type === "system" && message?.subtype === "session_state_changed") claudeTurnEnded = message.state === "idle";
       if (claudeInterruptSettled) {
@@ -1942,7 +2029,7 @@ async function handleClaudeSendPrompt(sdk, request) {
       nameResumedClaudeSubagent(message, subagentByToolUseId, backgroundState);
       emitClaudeTaskNotification(message, commandByToolUseId, backgroundState, subagentByToolUseId);
       emitClaudeSdkMessage(message);
-      emitClaudeToolEvents(message, commandByToolUseId, mcpByToolUseId, subagentByToolUseId, query, backgroundState);
+      emitClaudeToolEvents(message, commandByToolUseId, mcpByToolUseId, subagentByToolUseId, query, backgroundState, skillState);
       const delta = textFromContent(message?.message?.content ?? message?.content);
       if (message?.type === "assistant" && delta) {
         const unstreamed = claudeUnstreamedText(delta, streamedText);
@@ -1959,8 +2046,10 @@ async function handleClaudeSendPrompt(sdk, request) {
       await Promise.allSettled(backgroundState.pendingBackgrounds);
     }
 
+    settleClaudeSkills(null, skillState);
     write({ type: "result", thread_id: sessionId, reply_text: reply });
   } catch (err) {
+    settleClaudeSkills(null, skillState);
     finishInput();
     const stderr = stderrChunks.join("").trim();
     // The GUI matches the sign-in text exactly to offer a sign-in action.

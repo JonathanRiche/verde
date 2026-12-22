@@ -1128,6 +1128,8 @@ fn getOptionalObjectInt(value: std.json.Value, field: []const u8) ?i64 {
 fn bridgeToolCallKind(value: []const u8) provider_types.ToolCallKind {
     if (std.mem.eql(u8, value, "mcp")) return .mcp;
     if (std.mem.eql(u8, value, "subagent")) return .subagent;
+    if (std.mem.eql(u8, value, "read")) return .read;
+    if (std.mem.eql(u8, value, "execute")) return .execute;
     return .other;
 }
 
@@ -1153,6 +1155,7 @@ fn emitBridgeToolCallEvent(root: std.json.Value, request: provider_types.SendPro
         .input = getOptionalObjectString(root, "input"),
         .output = getOptionalObjectString(root, "output"),
         .error_text = getOptionalObjectString(root, "error_text"),
+        .locations = getOptionalObjectString(root, "locations"),
         .transcript = getOptionalObjectString(root, "transcript"),
         .transcript_delta = getOptionalObjectString(root, "transcript_delta"),
     } });
@@ -1166,6 +1169,7 @@ const ClaudeTestToolCapture = struct {
     status: ?provider_types.ToolCallStatus = null,
     input: ?[]const u8 = null,
     output: ?[]const u8 = null,
+    locations: ?[]const u8 = null,
     transcript: ?[]const u8 = null,
     transcript_delta: ?[]const u8 = null,
     count: usize = 0,
@@ -1180,6 +1184,7 @@ const ClaudeTestToolCapture = struct {
                 self.status = tool_call.status;
                 self.input = tool_call.input;
                 self.output = tool_call.output;
+                self.locations = tool_call.locations;
                 self.transcript = tool_call.transcript;
                 self.transcript_delta = tool_call.transcript_delta;
                 self.count += 1;
@@ -1321,6 +1326,33 @@ test "Claude bridge MCP events preserve input and output" {
     try std.testing.expectEqual(provider_types.ToolCallStatus.completed, capture.status.?);
     try std.testing.expectEqualStrings("{\"workspace\":\"current\"}", capture.input.?);
     try std.testing.expectEqualStrings("{\"ok\":true}", capture.output.?);
+}
+
+test "Claude bridge skill calls keep their kind and the skill's path" {
+    const Case = struct { line: []const u8, kind: provider_types.ToolCallKind, locations: ?[]const u8 };
+    for ([_]Case{
+        .{
+            .line =
+            \\{"type":"tool_call_event","call_id":"s1","title":"Skill tiny","kind":"read","status":"completed","output":"Launching skill: tiny","locations":"[{\"path\":\"/s/tiny/SKILL.md\"}]"}
+            ,
+            .kind = .read,
+            .locations = "[{\"path\":\"/s/tiny/SKILL.md\"}]",
+        },
+        .{
+            .line =
+            \\{"type":"tool_call_event","call_id":"b1","title":"","kind":"execute","status":"in_progress","input":"cat a/SKILL.md"}
+            ,
+            .kind = .execute,
+            .locations = null,
+        },
+    }) |case| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, case.line, .{});
+        defer parsed.deinit();
+        var capture: ClaudeTestToolCapture = .{};
+        try std.testing.expect(emitBridgeToolCallEvent(parsed.value, .{ .prompt = "", .stream_context = &capture, .on_stream_event = ClaudeTestToolCapture.handle }));
+        try std.testing.expectEqual(case.kind, capture.kind.?);
+        if (case.locations) |locations| try std.testing.expectEqualStrings(locations, capture.locations.?) else try std.testing.expect(capture.locations == null);
+    }
 }
 
 test "Claude bridge subagent transcript chunks and deltas reach the stream without a status" {

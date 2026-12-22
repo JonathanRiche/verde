@@ -849,3 +849,112 @@ test('Stop waits for the waited-for command, not for background commands or help
   await until(() => answered(events));
   assert.equal(reads, 4);
 });
+
+// ---- skills ----
+
+const toolResult = (id, content, is_error = false) => ({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content, is_error }] } });
+const skillText = (dir, extra = {}) => ({ type: 'user', isSynthetic: true, message: { role: 'user', content: [{ type: 'text', text: `Base directory for this skill: ${dir}\n\n# Skill` }] }, ...extra });
+async function rowsFor(messages) {
+  const { context, events } = bridge();
+  await context.handleClaudeSendPrompt({ async *query({ prompt }) {
+    await prompt[Symbol.asyncIterator]().next();
+    yield* messages;
+    yield turn;
+  } }, { prompt: 'test' });
+  return { events, rows: events.filter(e => e.type === 'tool_call_event') };
+}
+
+test('a skill that loaded just before Stop still ends its row', { timeout: 2000 }, async () => {
+  const { events } = interruptedTurn({
+    before: [tool('Skill', { skill: 'tiny' }, 's1'), toolResult('s1', 'Launching skill: tiny')],
+    after: [skillText('/s/tiny'), aborted, state('idle')],
+  });
+  await until(() => answered(events));
+  const done = events.findIndex(e => e.type === 'tool_call_event' && e.status === 'completed');
+  assert.deepEqual(JSON.parse(events[done].locations), [{ path: '/s/tiny/SKILL.md' }]);
+  assert.ok(done < events.findIndex(e => e.type === 'interrupted'));
+});
+
+test('a Skill call becomes a row that ends with the skill folder', { timeout: 2000 }, async () => {
+  const { rows, events } = await rowsFor([
+    tool('Skill', { skill: 'tiny-probe' }, 's1'),
+    toolResult('s1', 'Launching skill: tiny-probe'),
+    skillText('/work/.claude/skills/tiny-probe'),
+  ]);
+  assert.deepEqual(rows.map(r => [r.call_id, r.title, r.kind, r.status]), [['s1', 'Skill tiny-probe', 'read', 'in_progress'], ['s1', 'Skill tiny-probe', 'read', 'completed']]);
+  assert.deepEqual(JSON.parse(rows[0].input), { skill: 'tiny-probe' });
+  assert.equal(rows[1].output, 'Launching skill: tiny-probe');
+  assert.deepEqual(JSON.parse(rows[1].locations), [{ path: '/work/.claude/skills/tiny-probe/SKILL.md' }]);
+  assert.ok(events.indexOf(rows[1]) < events.findIndex(e => e.type === 'result'));
+});
+
+test('parallel Skill calls keep their own folders', { timeout: 2000 }, async () => {
+  const { rows } = await rowsFor([
+    tool('Skill', { skill: 'one' }, 's1'),
+    tool('Skill', { skill: 'plugin:two' }, 's2'),
+    tool('Skill', { skill: 'three' }, 's3'),
+    toolResult('s1', 'Launching skill: one'),
+    toolResult('s2', 'Launching skill: plugin:two'),
+    toolResult('s3', 'Launching skill: three'),
+    skillText('/s/two'),
+    skillText('/s/renamed', { sourceToolUseID: 's3' }),
+    skillText('/s/one'),
+  ]);
+  const done = Object.fromEntries(rows.filter(r => r.status === 'completed').map(r => [r.call_id, JSON.parse(r.locations)[0].path]));
+  assert.deepEqual(done, { s1: '/s/one/SKILL.md', s2: '/s/two/SKILL.md', s3: '/s/renamed/SKILL.md' });
+});
+
+test('a Skill call ends without a folder when none follows, and fails when Claude says so', { timeout: 2000 }, async () => {
+  const { rows } = await rowsFor([
+    tool('Skill', { skill: 'forked' }, 's1'),
+    toolResult('s1', 'Skill "forked" completed'),
+    { type: 'assistant', message: { content: [{ type: 'text', text: 'Next.' }] } },
+    skillText('/s/forked'),
+    tool('Skill', { skill: 'gone' }, 's2'),
+    toolResult('s2', '<tool_use_error>Unknown skill: gone</tool_use_error>', true),
+    tool('Skill', { skill: 'last' }, 's3'),
+    toolResult('s3', 'Launching skill: last'),
+  ]);
+  assert.deepEqual(rows.filter(r => r.status !== 'in_progress').map(r => [r.call_id, r.status, r.locations]), [['s1', 'completed', undefined], ['s2', 'failed', undefined], ['s3', 'completed', undefined]]);
+  assert.match(rows.find(r => r.status === 'failed').error_text, /Unknown skill/);
+});
+
+test('only a Read of a SKILL.md becomes a row', { timeout: 2000 }, async () => {
+  const long = 'x'.repeat(9000);
+  const { rows } = await rowsFor([
+    tool('Read', { file_path: '/s/my skills/tiny/SKILL.md' }, 'r1'),
+    toolResult('r1', long),
+    tool('Read', { file_path: '/s/notes.md' }, 'r2'),
+    toolResult('r2', 'mentions SKILL.md'),
+    tool('Read', { file_path: '/s/gone/SKILL.md' }, 'r3'),
+    toolResult('r3', 'File does not exist.', true),
+  ]);
+  assert.deepEqual(rows.map(r => [r.call_id, r.title, r.kind, r.status]), [
+    ['r1', 'Read /s/my skills/tiny/SKILL.md', 'read', 'in_progress'],
+    ['r1', 'Read /s/my skills/tiny/SKILL.md', 'read', 'completed'],
+    ['r3', 'Read /s/gone/SKILL.md', 'read', 'in_progress'],
+    ['r3', 'Read /s/gone/SKILL.md', 'read', 'failed'],
+  ]);
+  assert.ok(rows[1].output.length < 4100);
+});
+
+test('a shell command naming a SKILL.md reports its outcome; others stay as they were', { timeout: 5000 }, async () => {
+  const { rows, events } = await rowsFor([
+    tool('Bash', { command: 'cat /s/tiny/SKILL.md' }, 'b1'),
+    toolResult('b1', 'text'),
+    tool('Bash', { command: 'cat /s/gone/SKILL.md' }, 'b2'),
+    toolResult('b2', 'Exit code 1\ncat: no such file', true),
+    tool('Bash', { command: 'ls' }, 'b3'),
+    toolResult('b3', 'Exit code 2', true),
+    // Background commands keep their own notifications.
+    tool('Bash', { command: 'tail -f /s/tiny/SKILL.md' }, 'b4'),
+    toolResult('b4', 'started'),
+  ]);
+  assert.deepEqual(rows.map(r => [r.call_id, r.kind, r.status, r.input ?? null, r.output ?? r.error_text ?? null]), [
+    ['b1', 'execute', 'in_progress', 'cat /s/tiny/SKILL.md', null],
+    ['b1', 'execute', 'completed', null, 'text'],
+    ['b2', 'execute', 'in_progress', 'cat /s/gone/SKILL.md', null],
+    ['b2', 'execute', 'failed', null, 'Exit code 1\ncat: no such file'],
+  ]);
+  assert.deepEqual(events.filter(e => e.type === 'stream_event').map(e => [e.title, e.body.split('\n')[0]]), [['Ran command', 'ls'], ['Command failed', 'ls'], ['Ran command', 'tail -f /s/tiny/SKILL.md']]);
+});
