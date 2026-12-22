@@ -61,6 +61,7 @@ const agent_prompt_queue = @import("../daemon/agent_prompt_queue.zig");
 const message_reactions = @import("../daemon/message_reactions.zig");
 const message_replies = @import("../daemon/message_replies.zig");
 const message_files = @import("../daemon/message_files.zig");
+const skill_uses = @import("../daemon/skill_uses.zig");
 const companion_rules = @import("../daemon/companion_rules.zig");
 const companion_skills = @import("../daemon/companion_skills.zig");
 const chat_questions = @import("../daemon/chat_questions.zig");
@@ -87,6 +88,7 @@ const platform_runtime = @import("platform_runtime");
 const directory_browser = @import("../daemon/directory_browser.zig");
 const repo_origin = @import("../daemon/repo_origin.zig");
 const repo_identity = @import("verde_remote").repo_identity;
+const skill_use = @import("verde_remote").skill_use;
 const workspace_files = @import("../daemon/workspace_files.zig");
 const workspace_files_protocol = headless.workspace_files_protocol;
 const process_env = @import("../platform/env.zig");
@@ -2155,6 +2157,9 @@ const ChatTurn = struct {
     mutex: ParkingMutex = .{},
     worker_thread: ?std.Thread = null,
     events: std.ArrayList(ChatEvent) = .empty,
+    /// Skills this turn's calls opened (`chat.skill_uses.v1`), one per skill;
+    /// `chat.skill.read` finds them here until the turn commits. Owned.
+    opened_skills: std.ArrayList(skill_uses.Recorded) = .empty,
     /// Request identities retained for the life of the turn so an ambiguous
     /// steering response can be retried without contacting the provider twice.
     steers: std.ArrayList(SteerAudit) = .empty,
@@ -2273,6 +2278,8 @@ const ChatTurn = struct {
         if (self.owned_images.len > 0) allocator.free(self.owned_images);
         for (self.events.items) |*event| event.deinit(allocator);
         self.events.deinit(allocator);
+        for (self.opened_skills.items) |item| skill_uses.freeRecorded(allocator, item);
+        self.opened_skills.deinit(allocator);
         for (self.steers.items) |*steer| steer.deinit(allocator);
         self.steers.deinit(allocator);
         if (self.user_message_id) |value| allocator.free(value);
@@ -3646,6 +3653,7 @@ pub const Daemon = struct {
             !std.mem.startsWith(u8, method, "remote.hosts.") and
             !std.mem.startsWith(u8, method, "schedule.") and
             !std.mem.eql(u8, method, "chat.attachment.read") and
+            !std.mem.eql(u8, method, skill_uses.METHOD_READ) and
             !std.mem.eql(u8, method, headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_VIDEO) and
             !std.mem.startsWith(u8, method, "voice.") and
             !std.mem.eql(u8, method, "session.kill") and
@@ -3694,6 +3702,7 @@ pub const Daemon = struct {
         if (std.mem.startsWith(u8, method, "chat.links.") or std.mem.startsWith(u8, method, "chat.tasks.")) return try self.chatOrchestrationResponse(id_value, method, params);
         if (std.mem.startsWith(u8, method, "browser.history.")) return try browserHistoryResponse(self, id_value, method, params);
         if (std.mem.eql(u8, method, "companion.brain.switch")) return try companionBrainSwitchResponse(self, id_value, params);
+        if (std.mem.eql(u8, method, skill_uses.METHOD_READ)) return try chatSkillReadResponse(self, id_value, params);
         if (std.mem.eql(u8, method, attachment_store.METHOD_READ)) return try chatAttachmentReadResponse(self, id_value, params);
         if (std.mem.eql(u8, method, headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_VIDEO)) return try chatAttachmentVideoResponse(self, id_value, params);
         if (isCompanionMethod(method)) return try companionResponse(self, id_value, method, params);
@@ -14909,8 +14918,8 @@ const MESSAGE_REACTIONS_GUARDED_COL =
     "from (select * from message_reactions where message_id = m.message_id order by created_at_ms, rowid) r " ++
     "left join companions c on r.reactor_kind = 'companion' and c.id = r.reactor_id) else null end\n";
 
-const MESSAGE_SELECT_WITH_REACTIONS = MESSAGE_SELECT_BASE_COLS ++ MESSAGE_REACTIONS_GUARDED_COL ++ "," ++ message_files.FILES_JSON_COLUMN ++ MESSAGE_SELECT_JOINS;
-const MESSAGE_SELECT_NO_REACTIONS = MESSAGE_SELECT_BASE_COLS ++ "       null,\n" ++ message_files.FILES_JSON_COLUMN ++ MESSAGE_SELECT_JOINS;
+const MESSAGE_SELECT_WITH_REACTIONS = MESSAGE_SELECT_BASE_COLS ++ MESSAGE_REACTIONS_GUARDED_COL ++ "," ++ message_files.FILES_JSON_COLUMN ++ "," ++ skill_uses.JSON_COLUMN ++ MESSAGE_SELECT_JOINS;
+const MESSAGE_SELECT_NO_REACTIONS = MESSAGE_SELECT_BASE_COLS ++ "       null,\n" ++ message_files.FILES_JSON_COLUMN ++ "," ++ skill_uses.JSON_COLUMN ++ MESSAGE_SELECT_JOINS;
 
 fn storeHasAnyReactions(store: *const daemon_store.Store) bool {
     if (store.has_message_reactions) |cached| return cached;
@@ -15163,6 +15172,7 @@ fn freeOwnedMessage(allocator: std.mem.Allocator, message: store_protocol.Messag
     message_reactions.freeReactions(allocator, message.reactions);
     if (message.reply_to) |reply| message_replies.free(allocator, reply);
     message_files.freeSlice(allocator, message.files);
+    skill_uses.freeSlice(allocator, message.skill_uses);
 }
 
 /// Decode one owned message from the shared transcript-column projection.
@@ -15242,6 +15252,12 @@ fn decodeOwnedMessage(
         message_files.parseColumnAlloc(allocator, row.nullableText(25)) catch return error.OutOfMemory
     else
         &.{};
+    errdefer message_files.freeSlice(allocator, files);
+    const uses: []const store_protocol.MessageSkillUse = if (row.columnCount() > 26)
+        skill_uses.parseColumnAlloc(allocator, row.nullableText(26)) catch return error.OutOfMemory
+    else
+        &.{};
+    errdefer skill_uses.freeSlice(allocator, uses);
     return .{
         .sort_index = std.math.cast(usize, row.int(0)) orelse return error.StoreCorrupt,
         .message_id = message_id,
@@ -15259,6 +15275,7 @@ fn decodeOwnedMessage(
         .reactions = reactions,
         .reply_to = reply_to,
         .files = files,
+        .skill_uses = uses,
     };
 }
 
@@ -15694,6 +15711,7 @@ fn transcriptMessageWireBytes(message: store_protocol.Message) usize {
     total += 2 * (message.body.len + message.author.len + message.role.len + message.message_id.len);
     if (message.tool_call_id) |value| total += 2 * value.len;
     for (message.images) |image| total += 128 + 2 * (image.path.len + image.mime.len);
+    for (message.skill_uses) |use| total += 64 + 2 * (use.name.len + use.path.len + use.companion_id.len);
     if (message.reply_to) |reply| total += 128 + 2 * (reply.host_id.len + reply.workspace_id.len + reply.thread_id.len + reply.message_id.len + reply.quote.len + reply.author.len);
     return total;
 }
@@ -17168,8 +17186,9 @@ fn methodRunsUnlocked(method: []const u8) bool {
         // Scheduled tasks are short store work plus, for schedule.run, a chat
         // turn start that owns its own lock windows.
         std.mem.startsWith(u8, method, "schedule.") or
-        // Image reads are file I/O after one short store lookup.
+        // Image and skill reads are file I/O after one short store lookup.
         std.mem.eql(u8, method, "chat.attachment.read") or
+        std.mem.eql(u8, method, skill_uses.METHOD_READ) or
         std.mem.eql(u8, method, headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_VIDEO) or
         // Voice session minting waits on a provider HTTPS call with no lock held.
         std.mem.startsWith(u8, method, "voice.") or
@@ -18705,7 +18724,7 @@ fn compactChatEventPayloadAlloc(allocator: std.mem.Allocator, kind: []const u8, 
 
     if (std.mem.eql(u8, kind, "tool_call")) {
         try s.beginObject();
-        inline for (.{ "call_id", "title", "kind", "status", "error_text", "locations" }) |field| {
+        inline for (.{ "call_id", "title", "kind", "status", "error_text", "locations", "skill_uses" }) |field| {
             if (obj.get(field)) |val| {
                 try s.objectField(field);
                 try s.write(val);
@@ -24176,6 +24195,63 @@ fn chatAttachmentReadResponse(daemon: *Daemon, id_value: std.json.Value, params:
     const encoded = try arena.alloc(u8, encoder.calcSize(chunk.data.len));
     _ = encoder.encode(encoded, chunk.data);
     return try okValueResponse(allocator, id_value, .{ .mime = resolved.mime, .total_bytes = chunk.total, .offset = offset, .data = encoded });
+}
+
+/// `chat.skill.read` {workspace_id, local_thread_id, tool_call_id, name} →
+/// {name, path, content}. Serves only a skill a call in that chat opened, from
+/// the path recorded then, and never another companion's private skill.
+fn chatSkillReadResponse(daemon: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+    const allocator = daemon.allocator;
+    var parsed = parseDaemonParams(store_protocol.SkillReadRequest, allocator, params) catch
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "workspace_id, local_thread_id, tool_call_id and name are required");
+    defer parsed.deinit();
+    const request = parsed.value;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var recorded: ?store_protocol.MessageSkillUse = null;
+    const service, const pref_path = blk: {
+        lockDaemon(daemon);
+        defer daemon.mutex.unlock();
+        // A turn that has not committed yet is newer than the store.
+        for (daemon.chat_turns.items) |turn| {
+            if (!std.mem.eql(u8, turn.workspace_id, request.workspace_id) or !std.mem.eql(u8, turn.local_thread_id, request.local_thread_id)) continue;
+            lockTurn(turn);
+            defer turn.mutex.unlock();
+            if (turn.committed_store_revision != null) continue;
+            for (turn.opened_skills.items) |item| {
+                if (!std.mem.eql(u8, item.call_id, request.tool_call_id) or !std.mem.eql(u8, item.opened.use.name, request.name)) continue;
+                recorded = try skill_uses.dupeUse(arena, item.opened.use);
+            }
+        }
+        const pref = try arena.dupe(u8, daemon.pref_path);
+        if (daemon.store_service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+        break :blk .{ daemon.store_service, pref };
+    };
+    const svc = service orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_STORE_UNAVAILABLE, "store is unavailable");
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+    const viewer: skill_uses.Viewer = blk: {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        if (recorded == null) recorded = skill_uses.find(svc.store.conn, arena, request) catch
+            return try storeErrorResponse(allocator, id_value, error.StoreUnavailable);
+        const companion_id = companions.idForThread(svc.store.conn, arena, request.workspace_id, request.local_thread_id) catch
+            return try storeErrorResponse(allocator, id_value, error.StoreUnavailable);
+        break :blk .{ .pref_path = pref_path, .companion_id = companion_id orelse "" };
+    };
+    const use = recorded orelse return try skillReadErrorResponse(allocator, id_value, error.SkillNotFound);
+    if (use.companion_id.len > 0 and !std.mem.eql(u8, use.companion_id, viewer.companion_id)) return try skillReadErrorResponse(allocator, id_value, error.SkillForbidden);
+    const content = skill_uses.read(std.Io.Threaded.global_single_threaded.io(), arena, viewer, use.path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return try skillReadErrorResponse(allocator, id_value, err),
+    };
+    return try okValueResponse(allocator, id_value, store_protocol.SkillReadResult{ .name = use.name, .path = use.path, .content = content });
+}
+
+fn skillReadErrorResponse(allocator: std.mem.Allocator, id_value: std.json.Value, err: skill_uses.ReadError) ![]u8 {
+    const code, const message = skill_uses.describeError(err);
+    return try errorResponseAlloc(allocator, id_value, code, message);
 }
 
 /// `chat.attachment.video` {workspace_id, local_thread_id, attachment_id} →
@@ -33157,6 +33233,96 @@ fn captureChildToolValue(daemon: *Daemon, turn: *ChatTurn, value: std.json.Value
     }
 }
 
+/// Skills a completed call opened, checked against this host's files, in
+/// `arena`. Runs before the event is appended: the turn lock is held only to
+/// collect the call's earlier events (providers often send the input only with
+/// the first) and the store lock only to learn whose chat this is.
+fn chatTurnOpenedSkills(arena: std.mem.Allocator, turn: *ChatTurn, tool_call: harness.ToolCallUpdate, payload: []const u8) ![]const skill_uses.Opened {
+    if (tool_call.status != .completed) return &.{};
+    const daemon = turn.daemon orelse return &.{};
+    // Events live as long as the turn, so the slices outlast the lock.
+    var payloads: std.ArrayList([]const u8) = .empty;
+    if (try skill_uses.callPrefixAlloc(arena, tool_call.call_id)) |prefix| {
+        lockTurn(turn);
+        defer turn.mutex.unlock();
+        for (turn.events.items) |event| {
+            if (std.mem.eql(u8, event.kind, "tool_call") and std.mem.startsWith(u8, event.payload_json, prefix))
+                try payloads.append(arena, event.payload_json);
+        }
+    }
+    try payloads.append(arena, payload);
+    if (!skill_uses.mayOpenSkill(payloads.items)) return &.{};
+
+    const found = try skill_use.detect(arena, try skill_uses.fold(arena, payloads.items), .{
+        .cwd = turn.request.cwd orelse turn.request.project_path,
+        .home = if (std.c.getenv("HOME")) |value| std.mem.span(value) else "",
+    });
+    if (found.len == 0) return &.{};
+    const pref_path = blk: {
+        lockDaemon(daemon);
+        defer daemon.mutex.unlock();
+        break :blk try arena.dupe(u8, daemon.pref_path);
+    };
+    const companion_id = blk: {
+        const svc = gitChangesPinStore(daemon) orelse break :blk "";
+        defer _ = svc.in_flight.fetchSub(1, .monotonic);
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        break :blk (try companions.idForThread(svc.store.conn, arena, turn.workspace_id, turn.local_thread_id)) orelse "";
+    };
+    const opened = try skill_uses.resolve(std.Io.Threaded.global_single_threaded.io(), arena, .{ .pref_path = pref_path, .companion_id = companion_id }, found);
+    // `chat.skill.read` needs the call's id.
+    if (tool_call.call_id.len == 0) for (@constCast(opened)) |*item| {
+        item.use.open = skill_uses.OPEN_NONE;
+    };
+    return opened;
+}
+
+/// The payload with the skills this turn has not shown yet, which it records;
+/// null when there are none. Caller holds the turn lock.
+fn recordOpenedSkills(allocator: std.mem.Allocator, turn: *ChatTurn, call_id: []const u8, opened: []const skill_uses.Opened, payload: []const u8) !?[]u8 {
+    var fresh: std.ArrayList(store_protocol.MessageSkillUse) = .empty;
+    defer fresh.deinit(allocator);
+    const before = turn.opened_skills.items.len;
+    errdefer while (turn.opened_skills.items.len > before) skill_uses.freeRecorded(allocator, turn.opened_skills.pop().?);
+    for (opened) |item| {
+        if (skill_uses.isRepeat(turn.opened_skills.items, item)) continue;
+        try fresh.append(allocator, item.use);
+        try turn.opened_skills.ensureUnusedCapacity(allocator, 1);
+        turn.opened_skills.appendAssumeCapacity(try skill_uses.recordedDupe(allocator, call_id, item));
+    }
+    if (fresh.items.len == 0) return null;
+    return try skill_uses.withUsesAlloc(allocator, payload, fresh.items);
+}
+
+fn toolCallPayloadAlloc(allocator: std.mem.Allocator, tool_call: harness.ToolCallUpdate) ![]u8 {
+    var writer: std.Io.Writer.Allocating = .init(allocator);
+    defer writer.deinit();
+    var s: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
+    try s.beginObject();
+    // First, so a call's events can be found by prefix (skill_uses.zig).
+    try s.objectField("call_id");
+    try s.write(tool_call.call_id);
+    try s.objectField("title");
+    try s.write(tool_call.title);
+    if (tool_call.kind) |kind| {
+        try s.objectField("kind");
+        try s.write(@tagName(kind));
+    }
+    if (tool_call.status) |status| {
+        try s.objectField("status");
+        try s.write(@tagName(status));
+    }
+    inline for (.{ "input", "output", "error_text", "locations", "raw", "transcript", "transcript_delta" }) |field_name| {
+        if (@field(tool_call, field_name)) |text| {
+            try s.objectField(field_name);
+            try s.write(text);
+        }
+    }
+    try s.endObject();
+    return try writer.toOwnedSlice();
+}
+
 fn chatSinkEvent(context: ?*anyopaque, event: harness.StreamEvent) void {
     const turn = chatTurnFromContext(context) orelse return;
     // A tool call proves the provider accepted the turn; plain messages may
@@ -33175,6 +33341,14 @@ fn chatSinkEvent(context: ?*anyopaque, event: harness.StreamEvent) void {
     // Attribution hints outlive the visible answer: providers may keep
     // editing while they drain after an early commit.
     if (turn.daemon) |daemon| gitChangesRecordEventHints(daemon, turn, event);
+    const tool_payload: []const u8 = if (event == .tool_call) (toolCallPayloadAlloc(allocator, event.tool_call) catch return) else "";
+    defer allocator.free(tool_payload);
+    var skills_arena = std.heap.ArenaAllocator.init(allocator);
+    defer skills_arena.deinit();
+    const opened: []const skill_uses.Opened = if (event == .tool_call) chatTurnOpenedSkills(skills_arena.allocator(), turn, event.tool_call, tool_payload) catch |err| blk: {
+        log.warn("skill use check failed: {s}", .{@errorName(err)});
+        break :blk &.{};
+    } else &.{};
     lockTurn(turn);
     defer turn.mutex.unlock();
     if (turn.committed_store_revision != null) return;
@@ -33194,33 +33368,9 @@ fn chatSinkEvent(context: ?*anyopaque, event: harness.StreamEvent) void {
             turn.appendEvent(allocator, "message", payload);
         },
         .tool_call => |tool_call| {
-            var writer: std.Io.Writer.Allocating = .init(allocator);
-            defer writer.deinit();
-            var s: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
-            s.beginObject() catch return;
-            s.objectField("call_id") catch return;
-            s.write(tool_call.call_id) catch return;
-            s.objectField("title") catch return;
-            s.write(tool_call.title) catch return;
-            if (tool_call.kind) |kind| {
-                s.objectField("kind") catch return;
-                s.write(@tagName(kind)) catch return;
-            }
-            if (tool_call.status) |status| {
-                s.objectField("status") catch return;
-                s.write(@tagName(status)) catch return;
-            }
-            inline for (.{ "input", "output", "error_text", "locations", "raw", "transcript", "transcript_delta" }) |field_name| {
-                const value = @field(tool_call, field_name);
-                if (value) |text| {
-                    s.objectField(field_name) catch return;
-                    s.write(text) catch return;
-                }
-            }
-            s.endObject() catch return;
-            const payload = writer.toOwnedSlice() catch return;
-            defer allocator.free(payload);
-            turn.appendEvent(allocator, "tool_call", payload);
+            const with_skills = recordOpenedSkills(allocator, turn, tool_call.call_id, opened, tool_payload) catch null;
+            defer if (with_skills) |payload| allocator.free(payload);
+            turn.appendEvent(allocator, "tool_call", with_skills orelse tool_payload);
         },
         .diff => |diff| {
             const payload = chatDiffPayloadAlloc(allocator, diff.files, diff.scope) catch return;
@@ -39353,6 +39503,9 @@ test "rewind end to end: another client's stale state save cannot bring the rewo
             \\       ('rt2', 'ws-rewind', 't-rw', 'completed', 200, 'claude', 'u2', 'uuid-2', 1, 'none')
         );
     }
+    // The second reply opened a skill.
+    const skill: store_protocol.SkillReadRequest = .{ .workspace_id = ws, .local_thread_id = "t-rw", .tool_call_id = "c1", .name = "build" };
+    try skill_uses.record(daemon.store_service.?.store.conn, "turn:rt2:msg:1", ws, "t-rw", "c1", &.{.{ .name = "build", .open = "file" }}, 21);
     const before = try testRewindTranscript(&daemon, arena, ws, "t-rw");
     try std.testing.expectEqualStrings("u1:first prompt|turn:rt1:msg:1:first reply|u2:second prompt|turn:rt2:msg:1:second reply|", before);
 
@@ -39369,6 +39522,7 @@ test "rewind end to end: another client's stale state save cannot bring the rewo
     const cut = try testRewindTranscript(&daemon, arena, ws, "t-rw");
     try std.testing.expect(std.mem.startsWith(u8, cut, "u1:first prompt|turn:rt1:msg:1:first reply|rewind-"));
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, cut, "|"));
+    try std.testing.expect(try skill_uses.find(daemon.store_service.?.store.conn, arena, skill) == null);
 
     // The GUI saves the projection it built before it saw the rewind, under
     // the current revision: rewound rows, the old session, no timestamps.
@@ -39398,6 +39552,8 @@ test "rewind end to end: another client's stale state save cannot bring the rewo
     try testRewindStaleSave(&daemon, arena, client_id, ws, root, "rw-stale-2", &cut_rows, "session-2");
     try std.testing.expectEqualStrings(before, try testRewindTranscript(&daemon, arena, ws, "t-rw"));
     const restored = (try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.get", .{ .workspace_id = ws, .local_thread_id = "t-rw" }))).get("thread").?.object;
+    try std.testing.expectEqualStrings("build", restored.get("messages").?.array.items[3].object.get("skill_uses").?.array.items[0].object.get("name").?.string);
+    try std.testing.expect(try skill_uses.find(daemon.store_service.?.store.conn, arena, skill) != null);
     try std.testing.expectEqualStrings("session-1", restored.get("provider_thread_id").?.string);
 }
 
@@ -42248,6 +42404,220 @@ test "companion skills: RPCs publish companions, link tool calls and refuse othe
     const removed = try rpc.ok(companion_skills.METHOD_REMOVE, .{ .id = juniper.id, .name = "notes" });
     try std.testing.expect(!removed.get("legacy_remains").?.bool);
     try rpc.expectPublished(juniper.id);
+}
+
+test "opened skills: one chip per skill, the same live and stored, readable, and private to their companion" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    // An older database has every table but this one: opening it adds it.
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    try daemon.store_service.?.store.conn.execNoArgs("drop table message_skill_uses");
+    detachTestStoreService(&daemon);
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const service = daemon.store_service.?;
+    const juniper, const otto = blk: {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        const first = try companions.create(&service.store, std.testing.io, arena, root, .{ .name = "Juniper", .provider = "claude", .model = "sonnet" }, 1);
+        const second = try companions.create(&service.store, std.testing.io, arena, root, .{ .name = "Otto", .provider = "claude", .model = "sonnet" }, 2);
+        break :blk .{ first.companion, second.companion };
+    };
+
+    const H = struct {
+        daemon: *Daemon,
+        arena: std.mem.Allocator,
+        root: []const u8,
+        dir: std.Io.Dir,
+
+        fn write(self: *@This(), sub: []const u8, content: []const u8) ![]const u8 {
+            try self.dir.createDirPath(std.testing.io, std.fs.path.dirname(sub).?);
+            try self.dir.writeFile(std.testing.io, .{ .sub_path = sub, .data = content });
+            return try self.path(sub);
+        }
+        fn path(self: *@This(), sub: []const u8) ![]const u8 {
+            return std.fs.path.join(self.arena, &.{ self.root, sub });
+        }
+        fn turn(self: *@This(), id: []const u8, workspace_id: []const u8, thread_id: []const u8) !*ChatTurn {
+            const a = self.daemon.allocator;
+            const made = try appendTestChatTurn(self.daemon, a, id, workspace_id, self.root, "Chat", "hi", .running, nowMs());
+            a.free(made.local_thread_id);
+            made.local_thread_id = try a.dupe(u8, thread_id);
+            made.daemon = self.daemon;
+            return made;
+        }
+        fn commit(self: *@This(), made: *ChatTurn) !void {
+            made.status = .completed;
+            made.worker_done = true;
+            made.finished_at_ms = nowMs();
+            made.result_reply_text = try self.daemon.allocator.dupe(u8, "Done.");
+            try commitChatTurnDurable(self.daemon, made);
+        }
+        fn shell(self: *@This(), made: *ChatTurn, call_id: []const u8, command: []const u8, status: harness.ToolCallStatus) void {
+            _ = self;
+            chatSinkEvent(made, .{ .tool_call = .{ .call_id = call_id, .title = "", .kind = .execute, .status = .in_progress, .input = command } });
+            chatSinkEvent(made, .{ .tool_call = .{ .call_id = call_id, .title = "", .status = status, .output = "text" } });
+        }
+        /// `call:name:open` of every use, in order, live and stored.
+        fn live(self: *@This(), made: *ChatTurn) ![]const u8 {
+            var out: std.ArrayList(u8) = .empty;
+            for (made.events.items) |event| {
+                const payload = try std.json.parseFromSliceLeaky(std.json.Value, self.arena, event.payload_json, .{});
+                const uses = payload.object.get("skill_uses") orelse continue;
+                for (uses.array.items) |use| try out.print(self.arena, "{s}:{s}:{s}|", .{ payload.object.get("call_id").?.string, use.object.get("name").?.string, use.object.get("open").?.string });
+            }
+            return out.items;
+        }
+        fn rows(self: *@This(), method: []const u8, workspace_id: []const u8, thread_id: []const u8) ![]const std.json.Value {
+            const result = try testIssueResult(try testPrRpc(self.daemon, self.arena, method, .{ .workspace_id = workspace_id, .local_thread_id = thread_id, .limit = 100 }));
+            const holder = if (result.get("thread")) |thread| thread.object else result;
+            return holder.get("messages").?.array.items;
+        }
+        fn stored(self: *@This(), workspace_id: []const u8, thread_id: []const u8) ![]const u8 {
+            var both: [2]std.ArrayList(u8) = .{ .empty, .empty };
+            for ([_][]const u8{ "chat.thread.get", "chat.message.list" }, &both) |method, *out| for (try self.rows(method, workspace_id, thread_id)) |row| {
+                const uses = row.object.get("skill_uses") orelse continue;
+                for (uses.array.items) |use| try out.print(self.arena, "{s}:{s}:{s}|", .{ row.object.get("tool_call_id").?.string, use.object.get("name").?.string, use.object.get("open").?.string });
+            };
+            try std.testing.expectEqualStrings(both[0].items, both[1].items);
+            return both[0].items;
+        }
+        fn read(self: *@This(), workspace_id: []const u8, thread_id: []const u8, call_id: []const u8, name: []const u8) !std.json.Value {
+            return testPrRpc(self.daemon, self.arena, skill_uses.METHOD_READ, .{ .workspace_id = workspace_id, .local_thread_id = thread_id, .tool_call_id = call_id, .name = name });
+        }
+        fn expectText(self: *@This(), workspace_id: []const u8, thread_id: []const u8, call_id: []const u8, name: []const u8, content: []const u8) !void {
+            const result = try testIssueResult(try self.read(workspace_id, thread_id, call_id, name));
+            try std.testing.expectEqualStrings(name, result.get("name").?.string);
+            try std.testing.expectEqualStrings(content, result.get("content").?.string);
+        }
+        fn expectRefused(self: *@This(), workspace_id: []const u8, thread_id: []const u8, call_id: []const u8, name: []const u8, code: []const u8) !void {
+            const reply = try self.read(workspace_id, thread_id, call_id, name);
+            try std.testing.expectEqualStrings(code, testPrErrorCode(reply));
+            try std.testing.expect(reply.object.get("result") == null);
+        }
+    };
+    var h: H = .{ .daemon = &daemon, .arena = arena, .root = root, .dir = tmp.dir };
+    const home = companions.HOME_WORKSPACE_ID;
+    const build = try h.write("my skills/build/SKILL.md", "build skill");
+    const private = try h.write(try std.fmt.allocPrint(arena, "companions/{s}/skills/deploy/SKILL.md", .{juniper.id}), "juniper only");
+    try tmp.dir.symLink(std.testing.io, std.fs.path.dirname(build).?, "linked", .{});
+    try tmp.dir.symLink(std.testing.io, std.fs.path.dirname(private).?, "borrowed", .{});
+
+    const advertised = (try testIssueResult(try testPrRpc(&daemon, arena, "core.capabilities", .{ .client = "test" }))).get("runtime_capabilities").?.array.items;
+    try std.testing.expect(for (advertised) |name| {
+        if (std.mem.eql(u8, name.string, headless.protocol.CHAT_SKILL_USES_CAPABILITY)) break true;
+    } else false);
+
+    // An ordinary chat, relative to the turn's folder.
+    const plain = try h.turn("turn-plain", "ws-1", "plain");
+    h.shell(plain, "c1", "/usr/bin/bash -lc \"cat 'my skills/build/SKILL.md'\"", .completed);
+    h.shell(plain, "c2", "sed -n '40,80p' 'my skills/build/SKILL.md'", .completed);
+    h.shell(plain, "c3", "cat linked/SKILL.md", .completed);
+    chatSinkEvent(plain, .{ .tool_call = .{ .call_id = "c1", .title = "", .status = .completed, .output = "again" } });
+    h.shell(plain, "c4", "cat gone/SKILL.md; rg name 'my skills/build/SKILL.md'", .completed);
+    h.shell(plain, "c5", try std.fmt.allocPrint(arena, "cat '{s}'", .{private}), .failed);
+    h.shell(plain, "c6", try std.fmt.allocPrint(arena, "cat '{s}'", .{private}), .cancelled);
+    try std.testing.expectEqualStrings("c1:build:file|", try h.live(plain));
+    // Another companion's skill, by its path and through a link.
+    h.shell(plain, "c7", "cat borrowed/SKILL.md", .completed);
+    h.shell(plain, "c8", try std.fmt.allocPrint(arena, "cat '{s}'", .{private}), .completed);
+    chatSinkEvent(plain, .{ .tool_call = .{ .call_id = "c9", .title = "Skill pdf", .kind = .read, .status = .completed, .input = "{\"skill\":\"pdf\"}", .output = "Launching skill: pdf" } });
+    const plain_uses = "c1:build:file|c7:borrowed:none|c9:pdf:none|";
+    try std.testing.expectEqualStrings(plain_uses, try h.live(plain));
+
+    // Readable while the turn runs, by recorded use only.
+    try h.expectText("ws-1", "plain", "c1", "build", "build skill");
+    try h.expectRefused("ws-1", "plain", "c7", "borrowed", "forbidden");
+    try h.expectRefused("ws-1", "plain", "c9", "pdf", "not_found");
+    try h.expectRefused("ws-1", "plain", "c2", "build", "not_found");
+    try h.expectRefused("ws-1", "plain", "c1", "deploy", "not_found");
+    try h.expectRefused("ws-1", "other", "c1", "build", "not_found");
+    try std.testing.expectEqualStrings(headless.protocol.ERR_INVALID_PARAMS, testPrErrorCode(try testPrRpc(&daemon, arena, skill_uses.METHOD_READ, .{ .workspace_id = "ws-1", .local_thread_id = "plain", .path = build })));
+
+    // The stored transcript agrees, and a retried commit changes nothing.
+    try h.commit(plain);
+    try std.testing.expectEqualStrings(plain_uses, try h.stored("ws-1", "plain"));
+    plain.committed_store_revision = null;
+    plain.durability_pending = true;
+    try commitChatTurnDurable(&daemon, plain);
+    try std.testing.expectEqualStrings(plain_uses, try h.stored("ws-1", "plain"));
+    for (try h.rows("chat.message.list", "ws-1", "plain")) |row| {
+        const uses = row.object.get("skill_uses") orelse continue;
+        const use = uses.array.items[0].object;
+        if (std.mem.eql(u8, use.get("name").?.string, "build")) try std.testing.expectEqualStrings(build, use.get("path").?.string);
+        if (std.mem.eql(u8, use.get("name").?.string, "borrowed")) try std.testing.expectEqualStrings(juniper.id, use.get("companion_id").?.string);
+    }
+    try h.expectText("ws-1", "plain", "c1", "build", "build skill");
+    try h.expectRefused("ws-1", "plain", "c7", "borrowed", "forbidden");
+
+    // Every read looks at the file as it is now.
+    _ = try h.write("my skills/build/SKILL.md", try arena.dupe(u8, &@as([skill_uses.MAX_FILE_BYTES + 1]u8, @splat('x'))));
+    try h.expectRefused("ws-1", "plain", "c1", "build", "skill_too_large");
+    _ = try h.write("my skills/build/SKILL.md", "\xff");
+    try h.expectRefused("ws-1", "plain", "c1", "build", "skill_unreadable");
+    try tmp.dir.deleteTree(std.testing.io, "my skills/build");
+    try h.expectRefused("ws-1", "plain", "c1", "build", "not_found");
+    // The recorded folder now leads into a companion's.
+    try tmp.dir.symLink(std.testing.io, std.fs.path.dirname(private).?, "my skills/build", .{});
+    try h.expectRefused("ws-1", "plain", "c1", "build", "forbidden");
+
+    // The companion's own chat opens its skill; the other companion's does not.
+    const own = try h.turn("turn-own", home, juniper.thread_id);
+    const other = try h.turn("turn-other", home, otto.thread_id);
+    for ([_]*ChatTurn{ own, other }) |made| h.shell(made, "k1", try std.fmt.allocPrint(arena, "cat '{s}'", .{private}), .completed);
+    h.shell(other, "k2", "cat borrowed/SKILL.md", .completed);
+    try std.testing.expectEqualStrings("k1:deploy:companion|", try h.live(own));
+    try std.testing.expectEqualStrings("k1:deploy:none|", try h.live(other));
+    for (0..2) |pass| {
+        try h.expectText(home, juniper.thread_id, "k1", "deploy", "juniper only");
+        try h.expectRefused(home, otto.thread_id, "k1", "deploy", "forbidden");
+        if (pass == 0) for ([_]*ChatTurn{ own, other }) |made| try h.commit(made);
+    }
+    try std.testing.expectEqualStrings("k1:deploy:none|", try h.stored(home, otto.thread_id));
+
+    // Only the daemon records uses: a client's are dropped, and a row that
+    // reuses a message id elsewhere does not show them.
+    const client_id = try registerTestClientId(&daemon, allocator);
+    defer allocator.free(client_id);
+    const forged_id = for (try h.rows("chat.message.list", home, juniper.thread_id)) |row| {
+        if (row.object.get("skill_uses") != null) break row.object.get("message_id").?.string;
+    } else return error.TestUnexpectedResult;
+    for ([_][]const u8{ "mine", forged_id }) |message_id| {
+        const forged: store_protocol.Message = .{ .message_id = message_id, .role = "system", .author = "Read", .body = "x", .tool_call_id = "f1", .skill_uses = &.{.{ .name = "deploy", .path = private, .open = "file" }} };
+        _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.message.append", .{
+            .mutation = .{ .request_key = message_id, .client_id = client_id },
+            .workspace_id = "ws-1",
+            .thread_id = "plain",
+            .message = forged,
+        }));
+    }
+    try std.testing.expectEqualStrings(plain_uses, try h.stored("ws-1", "plain"));
+    try h.expectRefused("ws-1", "plain", "f1", "deploy", "not_found");
+    try h.expectRefused("ws-1", "plain", "k1", "deploy", "not_found");
+
+    // Deleting the companion purges its chat's uses.
+    lockStoreService(service);
+    defer service.mutex.unlock();
+    const conn = service.store.conn;
+    var kept = (try conn.row("select count(*) from message_skill_uses where workspace_id=?", .{home})).?;
+    try std.testing.expectEqual(@as(i64, 2), kept.int(0));
+    kept.deinit();
+    _ = try companions.delete(&service.store, std.testing.io, arena, root, juniper.id);
+    var left = (try conn.row("select count(*) from message_skill_uses where workspace_id=?1 and thread_id=?2", .{ home, juniper.thread_id })).?;
+    defer left.deinit();
+    try std.testing.expectEqual(@as(i64, 0), left.int(0));
 }
 
 test "voice durable handoff tail recovers exact turn findings after eviction and replay" {

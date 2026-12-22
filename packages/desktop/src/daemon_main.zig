@@ -2264,6 +2264,7 @@ test {
     _ = @import("daemon/message_reactions.zig");
     _ = @import("daemon/message_replies.zig");
     _ = @import("daemon/message_files.zig");
+    _ = @import("daemon/skill_uses.zig");
     _ = @import("daemon/companion_rules.zig");
     _ = @import("daemon/companion_decisions.zig");
     _ = @import("daemon/companion_changes.zig");

@@ -339,6 +339,8 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     .{ .method = "chat.links.list", .scope_mask = CHAT_READ },
     // Image previews: only images a message in the named thread carries.
     .{ .method = "chat.attachment.read", .scope_mask = CHAT_READ },
+    // Skill text: only skills a tool call in the named thread opened.
+    .{ .method = "chat.skill.read", .scope_mask = CHAT_READ },
     // The machine Companions: who the user's companions are, their looks,
     // brains, scope, standing orders, and which thread each one talks through.
     .{ .method = "companion.list", .scope_mask = CHAT_READ },

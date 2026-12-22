@@ -421,6 +421,7 @@ pub const RUNTIME_CAPABILITY_NAMES = RUNTIME_CAPABILITY_NAMES_BASE ++
         CHAT_QUESTIONS_CAPABILITY,
         CHAT_PIN_CAPABILITY,
         CHAT_REVIEW_CAPABILITY,
+        CHAT_SKILL_USES_CAPABILITY,
     };
 
 // Mobile capability names. Advertising a name promises the feature works;
@@ -461,6 +462,9 @@ pub const ACCESS_ACTOR_CAPABILITY: []const u8 = "access.actor.v1";
 /// `chat.turn.steer` and `chat.followup`, stored beside the user message and
 /// returned on reads (store_protocol.MessageReplyTo); store-backed.
 pub const CHAT_REPLY_TO_CAPABILITY: []const u8 = "chat.reply_to.v1";
+/// `skill_uses` on tool rows and live `tool_call` events, and `chat.skill.read`
+/// (store_protocol.MessageSkillUse); store-backed.
+pub const CHAT_SKILL_USES_CAPABILITY: []const u8 = "chat.skill_uses.v1";
 /// `device.client_info.report`: a paired phone reports its app version, build
 /// and allowlisted troubleshooting settings (gateway-bound to the device);
 /// store-backed. Clients report only when the host advertises this.

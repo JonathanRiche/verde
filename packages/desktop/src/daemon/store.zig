@@ -14,6 +14,7 @@ const db_types = @import("../db/types.zig");
 const schema = @import("../db/schema.zig");
 const access_store = @import("access_store.zig");
 const connect_store = @import("connect_store.zig");
+const skill_uses = @import("skill_uses.zig");
 const transcript_apply = @import("../chat/transcript_apply.zig");
 const workspace_layout = @import("../state/workspace_layout.zig");
 const platform_runtime = @import("platform_runtime");
@@ -2198,8 +2199,7 @@ pub const Store = struct {
         local_thread_id: []const u8,
         message: store_protocol.Message,
     ) !?MessageKeyStatus {
-        const fingerprint = self.fingerprintValue(message) catch |err| return err;
-        defer self.allocator.free(fingerprint);
+        const fingerprint = try messageFingerprint(message);
         const thread_row = (try self.conn.row(
             "select t.id from threads t join workspaces w on w.id = t.workspace_id where w.workspace_id = ?1 and t.local_thread_id = ?2",
             .{ workspace_id, local_thread_id },
@@ -2216,7 +2216,7 @@ pub const Store = struct {
         if (stored_revision < 0) return error.StoreCorrupt;
         return .{
             .store_revision = @intCast(stored_revision),
-            .conflict = !std.mem.eql(u8, stored_fingerprint, fingerprint),
+            .conflict = !std.mem.eql(u8, stored_fingerprint, &fingerprint),
         };
     }
 
@@ -2365,6 +2365,14 @@ pub const Store = struct {
         var stringify: std.json.Stringify = .{ .writer = &sha_writer.interface, .options = .{} };
         stringify.write(value) catch return error.Internal;
         return sha_writer.finish();
+    }
+
+    /// Fingerprint of a message row for `client_message_keys`. Skill uses are
+    /// the daemon's own record beside the row, which snapshots do not carry.
+    fn messageFingerprint(message: store_protocol.Message) StoreError![FINGERPRINT_LEN]u8 {
+        var row = message;
+        row.skill_uses = &.{};
+        return fingerprintValueBuf(row);
     }
 
     fn fingerprintValue(self: *const Self, value: anytype) StoreError![]u8 {
@@ -2970,7 +2978,7 @@ pub const Store = struct {
             const expected_sort: i64 = @intCast(message_offset + matched_count);
             if (row.int(0) != expected_sort) return false;
             if (!std.mem.eql(u8, row.text(1), message.message_id)) return false;
-            const fingerprint = try fingerprintValueBuf(message);
+            const fingerprint = try messageFingerprint(message);
             if (!std.mem.eql(u8, row.text(2), &fingerprint)) return false;
             matched_count += 1;
         }
@@ -5510,14 +5518,13 @@ pub const Store = struct {
         const sort_index = next_sort.int(0);
         try self.insertMessage(thread_id, sort_index, request.message);
 
-        const message_fingerprint = self.fingerprintValue(request.message) catch |err| return err;
-        defer self.allocator.free(message_fingerprint);
+        const message_fingerprint = try messageFingerprint(request.message);
         try self.conn.exec(
             "insert into client_message_keys (thread_id, message_id, message_fingerprint, sort_index, created_at_ms, updated_at_ms, store_revision) values (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             .{
                 thread_id,
                 request.message.message_id,
-                message_fingerprint,
+                &message_fingerprint,
                 sort_index,
                 request.message.created_at_ms,
                 request.message.updated_at_ms,
@@ -5571,15 +5578,30 @@ pub const Store = struct {
                                 false;
                             if (!is_user_row) return error.Conflict;
                         }
+                        self.recordTurnSkillUses(request, stored_message);
                         continue;
                     }
                 } else |err| return err;
 
                 try self.insertMessage(thread_id, next_sort, stored_message);
                 try self.insertMessageKey(thread_id, next_sort, stored_message, store_revision);
+                self.recordTurnSkillUses(request, stored_message);
             }
             next_sort += 1;
         }
+    }
+
+    /// Decoration beside a tool row: losing it must not lose the turn.
+    fn recordTurnSkillUses(self: *Self, request: TurnCommitRequest, message: store_protocol.Message) void {
+        skill_uses.record(
+            self.conn,
+            message.message_id,
+            request.workspace_id,
+            request.local_thread_id,
+            message.tool_call_id orelse "",
+            message.skill_uses,
+            request.finished_at_ms orelse request.started_at_ms,
+        ) catch |err| log.warn("skill uses not recorded turn_id={s} err={s}", .{ request.turn_id, @errorName(err) });
     }
 
     fn insertTurnLedger(self: *Self, request: TurnCommitRequest, store_revision: i64) !void {
@@ -5923,15 +5945,14 @@ pub const Store = struct {
         message: store_protocol.Message,
         store_revision: i64,
     ) !void {
-        const fingerprint = self.fingerprintValue(message) catch |err| return err;
-        defer self.allocator.free(fingerprint);
+        const fingerprint = try messageFingerprint(message);
         // M5-P4 Amendment 1: same duplicate-id tolerance as the message row —
         // the key table's (thread_id, message_id) primary key must follow the
         // refreshed row instead of failing the replace.
         try self.conn.exec(
             "insert into client_message_keys (thread_id, message_id, message_fingerprint, sort_index, created_at_ms, updated_at_ms, store_revision) values (?1, ?2, ?3, ?4, ?5, ?6, ?7) " ++
                 "on conflict(thread_id, message_id) do update set message_fingerprint = excluded.message_fingerprint, sort_index = excluded.sort_index, created_at_ms = excluded.created_at_ms, updated_at_ms = excluded.updated_at_ms, store_revision = excluded.store_revision",
-            .{ thread_row_id, message.message_id, fingerprint, sort_index, message.created_at_ms, message.updated_at_ms, store_revision },
+            .{ thread_row_id, message.message_id, &fingerprint, sort_index, message.created_at_ms, message.updated_at_ms, store_revision },
         );
     }
 
