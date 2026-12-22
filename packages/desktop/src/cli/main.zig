@@ -6549,7 +6549,7 @@ const RULE_FLAG_INPUTS = [_]McpToolInput{
 /// Standing rules, commitments and checkpoints (contract R9). Each needs the
 /// companion's caller token; the transport's token fills it in when omitted.
 fn writeMcpCompanionR9Tools(s: *std.json.Stringify) !void {
-    try writeMcpTypedTool(s, "add_rule", "Companions only: record a standing rule the user gave you for everywhere, a workspace or a chat (for example \"for Richetech: manual checks only, no watch or crew link\"). Verde enforces the flags: blocked actions fail with rule_blocked, forbidden links are skipped with rule_applied. Confirm it to the user in one line. Returns the rule with its id.", &([_]McpToolInput{
+    try writeMcpTypedTool(s, "add_rule", "Companions only: record a standing rule the user gave you for everywhere, a workspace or a chat (for example \"for the website: manual checks only, no watch or crew link\"). Verde enforces the flags: blocked actions fail with rule_blocked, forbidden links are skipped with rule_applied. Confirm it to the user in one line. Returns the rule with its id.", &([_]McpToolInput{
         COMPANION_CALLER_INPUT,
         .{ .name = "text", .type_name = "string", .description = "The rule in the user's words, one line, at most 500 bytes.", .required = true },
         .{ .name = "scope", .type_name = "string", .enum_values = &.{ "global", "workspace", "thread" }, .description = "global (everywhere), workspace, or thread (one chat).", .required = true },

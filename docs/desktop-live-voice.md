@@ -180,8 +180,8 @@ The daemon (`daemon/voice.zig`) decides everything below. Desktop
   shorter. It goes to clients as
   `reasoning_effort` in the `voice.session.create` result, and is omitted
   when empty.
-- **Keyterms:** `XAI_KEYTERMS` (Verde, Moss, Juniper, Lightning, Richetech)
-  plus the companion names, built by `keytermsAlloc`. Duplicates are dropped
+- **Keyterms:** `XAI_KEYTERMS` (product names only: Verde) plus the
+  user's own companion names, built by `keytermsAlloc`. Duplicates are dropped
   ignoring case (the first spelling wins). At most 100 terms of at most 50
   bytes each. They are sent as `keyterms` in the session result. Clients that
   predate the field ignore it.

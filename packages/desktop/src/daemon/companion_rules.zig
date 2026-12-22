@@ -45,7 +45,7 @@ const MAX_ID_BYTES: usize = 512;
 /// Persona bullets for the R9 tools, for the persona builder to include
 /// (one bullet per line).
 pub const PERSONA_TOOLS_NOTE =
-    \\- Standing rules: when the user states a lasting constraint for a project or a chat ("for Richetech: manual checks only, no watch or crew link"), record it right away with `add_rule` (scope global, workspace or thread, by id; set manual_only / no_watch / no_link to match) and confirm in one line. Fix or drop one with `update_rule` / `remove_rule`. Verde enforces them: a blocked action returns `rule_blocked`, and a link the rule forbids is skipped (`rule_applied`); tell the user instead of working around it.
+    \\- Standing rules: when the user states a lasting constraint for a project or a chat ("for the website: manual checks only, no watch or crew link"), record it right away with `add_rule` (scope global, workspace or thread, by id; set manual_only / no_watch / no_link to match) and confirm in one line. Fix or drop one with `update_rule` / `remove_rule`. Verde enforces them: a blocked action returns `rule_blocked`, and a link the rule forbids is skipped (`rule_applied`); tell the user instead of working around it.
     \\- Commitments: when you promise the user a later update ("I'll tell you when the Android release is out"), record it with `commit`; when you deliver it (or it no longer applies), call `resolve_commitment` with done or dropped.
     \\- Checkpoints: after you verify something material (a build passed, a release finished, a fix confirmed), call `checkpoint` with the task and the verified state, so you can pick up from it after a model switch or context compaction.
 ;
