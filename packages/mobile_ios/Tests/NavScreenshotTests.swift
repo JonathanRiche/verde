@@ -434,6 +434,54 @@ final class NavScreenshotTests: XCTestCase {
         FocusClaim.owner = nil
     }
 
+    /// The Memory editor after a save refused because the companion wrote the file meanwhile: the
+    /// warning, the kept draft and "Reload, drop my draft", presented as the sheet the Companions
+    /// screen uses, in light and dark. Files are `<size>-<scheme>-memory-editor-conflict.png`.
+    func testCaptureMemoryConflict() async throws {
+        guard let dir = ProcessInfo.processInfo.environment["VERDE_NAV_SHOTS"], !dir.isEmpty else {
+            throw XCTSkip("Set TEST_RUNNER_VERDE_NAV_SHOTS to a folder to capture the Memory conflict.")
+        }
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
+            throw XCTSkip("No window scene in the test host.")
+        }
+        let screen = scene.coordinateSpace.bounds.size
+        let sizes: [(String, CGSize)] = UIDevice.current.userInterfaceIdiom == .pad
+            ? [("ipad", screen), ("ipad-split-narrow", CGSize(width: 680, height: screen.height))]
+            : [("iphone", screen)]
+        let body = """
+        # Juniper
+
+        Calm, direct and brief. Lead with the answer, then the detail.
+        Ask before anything that can't be undone.
+        """
+        let schemes: [(String, UIUserInterfaceStyle)] = [("light", .light), ("dark", .dark)]
+        for (size, frame) in sizes {
+            for (scheme, style) in schemes {
+                let draft = CompanionMemoryDraft(file: CompanionMemoryFile(file: "soul", title: "Soul", body: body, fingerprint: "s1"),
+                                                 write: { _, _ in "memory_conflict" }, refresh: { nil }, current: { nil })
+                let window = UIWindow(windowScene: scene)
+                window.frame = CGRect(origin: .zero, size: frame)
+                window.windowLevel = .alert + 1
+                window.overrideUserInterfaceStyle = style
+                window.rootViewController = UIHostingController(rootView: VerdeTheme.background.ignoresSafeArea()
+                    .sheet(isPresented: .constant(true)) { CompanionMemoryEditor(draft: draft) })
+                window.makeKeyAndVisible()
+                try await waitUntil("editor sheet", timeout: 10) {
+                    window.rootViewController?.presentedViewController.map { !$0.isBeingPresented } ?? false
+                }
+                draft.text = body + "\nKeep weekend messages short.\n"
+                let saved = await draft.save()
+                XCTAssertFalse(saved)
+                XCTAssertTrue(draft.conflict, "the fake host refuses the save as changed")
+                try await Task.sleep(for: .seconds(1.5))
+                try snap(window, URL(fileURLWithPath: dir).appendingPathComponent("\(size)-\(scheme)-memory-editor-conflict.png"))
+                window.rootViewController?.dismiss(animated: false)
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+        }
+    }
+
     /// How many sheets are stacked over the window's root.
     private func sheets(_ window: UIWindow) -> Int {
         var count = 0
