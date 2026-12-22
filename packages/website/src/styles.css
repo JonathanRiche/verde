@@ -2656,6 +2656,7 @@ thead .comp-rowhead { background: transparent; }
   background: rgba(var(--accent-rgb), 0.06);
   padding: 0.12rem 0.38rem;
   color: var(--accent-strong);
+  overflow-wrap: break-word;
 }
 
 .docs-markdown table {
