@@ -41,18 +41,34 @@ pub const Kind = enum {
         };
     }
 
-    /// How the scope follows the user unit its launcher is in. A build ends
-    /// with it, as it did inside it: the wrapper holding its lease is gone by
-    /// then. Agents and terminals end when that unit is stopped, but what they
-    /// leave running still outlives a daemon that exits.
-    fn launcherDependency(kind: Kind) ?[]const u8 {
+    /// How the scope follows `launcher`, the user unit its process was started
+    /// from. A build ends with it, as it did inside it: the wrapper holding its
+    /// lease is gone by then. Agents and terminals keep to what happened inside
+    /// the unit too. A service ends everything it started, however it ends. An
+    /// on-demand daemon's scope only does when it is stopped: what they leave
+    /// running outlives a daemon that exits.
+    fn launcherDependency(kind: Kind, launcher: []const u8) ?[]const u8 {
         return switch (kind) {
             .daemon => null,
             .build => "BindsTo",
-            .agent, .terminal => "PartOf",
+            .agent, .terminal => if (isService(launcher)) "BindsTo" else "PartOf",
+        };
+    }
+
+    /// Whether `launcher` is stopped before this scope, as `KillMode=mixed` did
+    /// in the daemon's service: it can then mark its turns for resuming and end
+    /// their agents itself. systemd stops units in reverse start order.
+    fn stopsAfterLauncher(kind: Kind, launcher: []const u8) bool {
+        return switch (kind) {
+            .daemon, .build => false,
+            .agent, .terminal => isService(launcher),
         };
     }
 };
+
+fn isService(unit: []const u8) bool {
+    return std.mem.endsWith(u8, unit, ".service");
+}
 
 var children_enabled = false;
 
@@ -66,7 +82,55 @@ pub fn enableForChildren(allocator: std.mem.Allocator) void {
     const cgroup = readCgroup(threaded.io(), std.c.getpid(), &cgroup_buffer) catch return;
     // Outside the user manager, stopping the daemon's unit could no longer
     // reach what it started.
-    children_enabled = userUnit(cgroup) != null and available(allocator);
+    const unit = userUnit(cgroup) orelse return;
+    children_enabled = available(allocator);
+    if (children_enabled and isService(unit)) stopLeftovers(allocator, threaded.io(), unit) catch {};
+}
+
+/// Stops the agent and terminal scopes an earlier run of the service `unit`
+/// left. systemd does not pass a restart on to scopes, and a resumed turn may
+/// start the same commands again.
+fn stopLeftovers(allocator: std.mem.Allocator, io: std.Io, unit: []const u8) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var bus_buffer: [64]u8 = undefined;
+    const bus = userBus(io, &bus_buffer) orelse return;
+    const address = try std.fmt.allocPrint(arena, "--address=unix:path={s}", .{bus});
+    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(CALL_TIMEOUT_MS), .clock = .awake } };
+    const bound = try std.process.run(arena, io, .{
+        .argv = &.{
+            "busctl",                   address,                         "--timeout=1",                   "get-property",
+            "org.freedesktop.systemd1", try unitObjectPath(arena, unit), "org.freedesktop.systemd1.Unit", "BoundBy",
+        },
+        .timeout = timeout,
+    });
+    // `as 2 "verde-agent-7.scope" "verde-terminal-8.scope"`
+    var names = std.mem.tokenizeAny(u8, bound.stdout, " \"\n");
+    while (names.next()) |name| {
+        if (!std.mem.startsWith(u8, name, "verde-agent-") and !std.mem.startsWith(u8, name, "verde-terminal-")) continue;
+        _ = try std.process.run(arena, io, .{
+            .argv = &.{
+                "busctl",                   address,                     "--timeout=1",                      "call",
+                "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "StopUnit",
+                "ss",                       name,                        "replace",
+            },
+            .timeout = timeout,
+        });
+    }
+}
+
+/// systemd writes every byte but ASCII letters and digits as `_xx`.
+fn unitObjectPath(allocator: std.mem.Allocator, unit: []const u8) ![]u8 {
+    var path: std.Io.Writer.Allocating = .init(allocator);
+    errdefer path.deinit();
+    try path.writer.writeAll("/org/freedesktop/systemd1/unit/");
+    for (unit, 0..) |byte, index| {
+        if (std.ascii.isAlphabetic(byte) or (std.ascii.isDigit(byte) and index != 0)) {
+            try path.writer.writeByte(byte);
+        } else try path.writer.print("_{x:0>2}", .{byte});
+    }
+    return path.toOwnedSlice();
 }
 
 /// The argv that starts `argv` in a scope of its own, or null to start it
@@ -176,9 +240,10 @@ fn startScope(
         "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "StartTransientUnit",
         "ssa(sv)a(sa(sv))",         unit,                        "fail",
     });
-    const dependency = if (properties == .full) kind.launcherDependency() else null;
-    const launcher = if (dependency != null) userUnit(launcher_cgroup) else null;
-    argv.appendAssumeCapacity(if (properties == .basic) "3" else if (launcher == null) "4" else "5");
+    const launcher = if (properties == .full) userUnit(launcher_cgroup) else null;
+    const dependency = if (launcher) |name| kind.launcherDependency(name) else null;
+    const ordered = if (launcher) |name| kind.stopsAfterLauncher(name) else false;
+    argv.appendAssumeCapacity(if (properties == .basic) "3" else if (dependency == null) "4" else if (!ordered) "5" else "6");
     argv.appendSliceAssumeCapacity(&.{
         "Description", "s",  kind.description(),
         "CollectMode", "s",  "inactive-or-failed",
@@ -188,7 +253,8 @@ fn startScope(
     // When the kernel kills one process for memory, systemd's default is to
     // stop the whole unit: one oversized agent would end the daemon.
     if (properties == .full) argv.appendSliceAssumeCapacity(&.{ "OOMPolicy", "s", "continue" });
-    if (launcher) |name| argv.appendSliceAssumeCapacity(&.{ dependency.?, "as", "1", name });
+    if (dependency) |name| argv.appendSliceAssumeCapacity(&.{ name, "as", "1", launcher.? });
+    if (ordered) argv.appendSliceAssumeCapacity(&.{ "Before", "as", "1", launcher.? });
     argv.appendAssumeCapacity("0");
 
     const result = try std.process.run(allocator, io, .{
@@ -303,4 +369,16 @@ test "children are wrapped only once enabled" {
         try std.testing.expect(runCommand(allocator, std.testing.io, &.{ "status", "--json" }) == null);
         try std.testing.expectEqual(2, runCommand(allocator, std.testing.io, &.{ EXEC_COMMAND, "nonsense", "true" }).?);
     }
+}
+
+test "agents and terminals follow a service as if they ran inside it" {
+    for ([_]Kind{ .agent, .terminal }) |kind| {
+        try std.testing.expectEqualStrings("BindsTo", kind.launcherDependency("verde-daemon.service").?);
+        try std.testing.expect(kind.stopsAfterLauncher("verde-daemon.service"));
+        try std.testing.expectEqualStrings("PartOf", kind.launcherDependency("verde-daemon-7.scope").?);
+        try std.testing.expect(!kind.stopsAfterLauncher("verde-daemon-7.scope"));
+    }
+    const path = try unitObjectPath(std.testing.allocator, "verde-daemon.service");
+    defer std.testing.allocator.free(path);
+    try std.testing.expectEqualStrings("/org/freedesktop/systemd1/unit/verde_2ddaemon_2eservice", path);
 }
