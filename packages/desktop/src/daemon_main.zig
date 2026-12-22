@@ -2291,6 +2291,8 @@ test {
     _ = @import("daemon/provider_usage.zig");
     _ = @import("providers/acp.zig");
     _ = @import("providers/claude.zig");
+    _ = @import("providers/codex.zig");
+    _ = @import("providers/codex_stop.zig");
     _ = @import("providers/cursor.zig");
     _ = @import("providers/diagnostics.zig");
     _ = @import("providers/fx.zig");

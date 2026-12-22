@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const provider_diagnostics = @import("diagnostics.zig");
 const codex_orphans = @import("codex_orphans.zig");
+const codex_stop = @import("codex_stop.zig");
 const platform_process = @import("../platform/process.zig");
 const platform_runtime = @import("platform_runtime");
 const process_env = @import("../platform/env.zig");
@@ -1550,10 +1551,12 @@ pub const Client = struct {
         var saw_turn_activity = false;
         var saw_mcp_tool_call = false;
         var stop_grace: StopGrace = .{};
-        var awaited_commands: AwaitedCommands = .{ .allocator = self.allocator };
-        defer awaited_commands.deinit();
+        var running_commands: codex_stop.RunningCommands = .{ .allocator = self.allocator };
+        defer running_commands.deinit();
+        // After a reply, `sendPrompt` lists them.
+        errdefer self.listCommandsAfterStop(thread_id, request);
         // On every exit: a stopped turn can end as interrupted, idle or failed.
-        defer self.endAwaitedCommands(thread_id, &awaited_commands, request);
+        defer self.endAwaitedCommands(thread_id, started_turn_id, &running_commands, request);
         var last_delta_item_id: ?[]u8 = null;
         defer if (last_delta_item_id) |id| allocator.free(id);
         var had_non_text_item_since_delta = false;
@@ -1621,7 +1624,7 @@ pub const Client = struct {
                 }
             }
 
-            try awaited_commands.observe(root, thread_id, platform_runtime.monotonicTimestampNs());
+            try running_commands.observe(root, thread_id, platform_runtime.unixTimestampMs());
 
             if (try emitCollabChildNotification(self.allocator, &collab_agents, root, request)) continue;
             if (try self.handleCollabChildItemsResponse(&collab_agents, root, request)) continue;
@@ -1689,26 +1692,60 @@ pub const Client = struct {
     fn endAwaitedCommands(
         self: *Client,
         thread_id: []const u8,
-        commands: *const AwaitedCommands,
+        turn_id: ?[]const u8,
+        commands: *const codex_stop.RunningCommands,
         request: provider_types.SendPromptRequest,
     ) void {
-        const user_stop = request.on_user_stop orelse return;
-        if (!user_stop(request.stream_context) or !commands.anyAwaited()) return;
-        // Not over the turn's own connection: a cancelled read may have cost it
-        // part of a message, and Codex drops requests of a closed one.
-        var config = self.config;
-        config.launch_on_connect = false;
-        var client = Client.init(self.allocator, config) catch |err| {
-            runtime_log.diagnostic("failed to connect to end stopped Codex commands: {s}", .{@errorName(err)});
-            return;
+        if (!userStopped(request) or commands.items.items.len == 0) return;
+        self.tryEndAwaitedCommands(thread_id, turn_id orelse return, commands) catch |err| {
+            runtime_log.diagnostic("failed to end stopped Codex commands: {s}", .{@errorName(err)});
         };
+    }
+
+    fn tryEndAwaitedCommands(
+        self: *Client,
+        thread_id: []const u8,
+        turn_id: []const u8,
+        commands: *const codex_stop.RunningCommands,
+    ) !void {
+        var client = try self.connectAfterStop();
         defer client.deinit();
+        var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const payload = try client.callRpcForResultAlloc("thread/read", .{ .threadId = thread_id, .includeTurns = false });
+        defer self.allocator.free(payload);
+        const result = try std.json.parseFromSliceLeaky(std.json.Value, arena, payload, .{});
+        const thread = getObjectField(result, "thread") orelse return;
+        const path = getOptionalObjectString(thread, "path") orelse return;
+        const calls = try codex_stop.readCutOffCalls(arena, path, turn_id);
         for (commands.items.items) |command| {
-            if (command.moved_on) continue;
+            if (!commands.wasAwaited(command, calls)) continue;
             client.terminateBackgroundTerminal(thread_id, command.process_id) catch |err| {
                 runtime_log.diagnostic("failed to end a stopped Codex command: {s}", .{@errorName(err)});
             };
         }
+    }
+
+    /// Shows the commands that keep running after a Stop, as after any reply.
+    fn listCommandsAfterStop(self: *Client, thread_id: []const u8, request: provider_types.SendPromptRequest) void {
+        if (!userStopped(request)) return;
+        var client = self.connectAfterStop() catch return;
+        defer client.deinit();
+        client.emitBackgroundTerminals(thread_id, request) catch |err| {
+            runtime_log.diagnostic("codex background terminal list unavailable: {s}", .{@errorName(err)});
+        };
+    }
+
+    /// Not the turn's own connection: a cancelled read may have cost it part of
+    /// a message, and Codex drops requests of a closed one.
+    fn connectAfterStop(self: *Client) !Client {
+        var config = self.config;
+        config.launch_on_connect = false;
+        var client = try Client.init(self.allocator, config);
+        errdefer client.deinit();
+        try client.ensureConnected();
+        return client;
     }
 
     fn emitHydratedMcpToolOutputs(
@@ -2746,6 +2783,11 @@ fn streamRead(stream: std.Io.net.Stream, buffer: []u8) !usize {
     if (buffer.len == 0) return 0;
     var threaded = std.Io.Threaded.init_single_threaded;
     return streamReadWithIo(threaded.io(), stream, buffer);
+}
+
+fn userStopped(request: provider_types.SendPromptRequest) bool {
+    const user_stop = request.on_user_stop orelse return false;
+    return user_stop(request.stream_context);
 }
 
 fn readWaitShouldStop(wait: ReadWait) bool {
@@ -5334,93 +5376,6 @@ fn extractTurnIdFromStartedNotification(root: std.json.Value, thread_id: []const
     return getOptionalObjectString(turn, "id");
 }
 
-/// The turn's running commands, and which of them Codex has moved on from.
-/// Codex does not say whether it waits for a command or left it running on
-/// purpose, such as a dev server. It counts as left once Codex starts another
-/// step. Messages do not: "still building" comes between two waits. Neither
-/// does looking up processes with Verde's tools, which is how Codex may check
-/// on the command. Other tools do: one may open the server that was started.
-const AwaitedCommands = struct {
-    allocator: std.mem.Allocator,
-    items: std.ArrayListUnmanaged(Command) = .empty,
-
-    const Command = struct {
-        process_id: []u8,
-        started_ns: u64,
-        moved_on: bool = false,
-    };
-
-    /// Codex gets control back from a command after 250 ms at the earliest, so
-    /// a step that starts sooner was requested together with it.
-    const PARALLEL_START_NS: u64 = 250 * std.time.ns_per_ms;
-
-    fn deinit(self: *AwaitedCommands) void {
-        for (self.items.items) |command| self.allocator.free(command.process_id);
-        self.items.deinit(self.allocator);
-    }
-
-    fn find(self: *const AwaitedCommands, process_id: []const u8) ?usize {
-        for (self.items.items, 0..) |command, index| {
-            if (std.mem.eql(u8, command.process_id, process_id)) return index;
-        }
-        return null;
-    }
-
-    fn anyAwaited(self: *const AwaitedCommands) bool {
-        for (self.items.items) |command| {
-            if (!command.moved_on) return true;
-        }
-        return false;
-    }
-
-    fn observe(self: *AwaitedCommands, root: std.json.Value, thread_id: []const u8, now_ns: u64) !void {
-        const method = getOptionalObjectString(root, "method") orelse return;
-        const params = getObjectField(root, "params") orelse return;
-        if (!std.mem.eql(u8, getOptionalObjectString(params, "threadId") orelse return, thread_id)) return;
-
-        // Codex looked at the command again, or is still waiting for it.
-        if (std.mem.eql(u8, method, "item/commandExecution/terminalInteraction")) {
-            const index = self.find(getOptionalObjectString(params, "processId") orelse return) orelse return;
-            self.items.items[index].moved_on = false;
-            return;
-        }
-
-        const started = std.mem.eql(u8, method, "item/started");
-        if (!started and !std.mem.eql(u8, method, "item/completed")) return;
-        const item = getObjectField(params, "item") orelse return;
-        const item_type = getOptionalObjectString(item, "type") orelse return;
-        const process_id = if (std.mem.eql(u8, item_type, "commandExecution")) getOptionalObjectString(item, "processId") else null;
-        if (!started) {
-            const index = self.find(process_id orelse return) orelse return;
-            self.allocator.free(self.items.swapRemove(index).process_id);
-            return;
-        }
-
-        for ([_][]const u8{ "agentMessage", "reasoning", "userMessage", "hookPrompt", "contextCompaction" }) |passive| {
-            if (std.mem.eql(u8, item_type, passive)) return;
-        }
-        if (isProcessLookup(item, item_type)) return;
-        for (self.items.items) |*command| {
-            if (now_ns -| command.started_ns >= PARALLEL_START_NS) command.moved_on = true;
-        }
-        const id = process_id orelse return;
-        if (self.find(id) != null) return;
-        const owned = try self.allocator.dupe(u8, id);
-        errdefer self.allocator.free(owned);
-        try self.items.append(self.allocator, .{ .process_id = owned, .started_ns = now_ns });
-    }
-
-    fn isProcessLookup(item: std.json.Value, item_type: []const u8) bool {
-        if (!std.mem.eql(u8, item_type, "mcpToolCall")) return false;
-        if (!std.mem.eql(u8, getOptionalObjectString(item, "server") orelse return false, "verde")) return false;
-        const tool = getOptionalObjectString(item, "tool") orelse return false;
-        for ([_][]const u8{ "list_processes", "inspect_process", "tail_process_logs", "wait_for_process", "check_command" }) |lookup| {
-            if (std.mem.eql(u8, tool, lookup)) return true;
-        }
-        return false;
-    }
-};
-
 test "only a user's Stop lets a Codex turn read on, and only briefly" {
     const Stop = struct {
         fn yes(_: ?*anyopaque) bool {
@@ -5438,67 +5393,6 @@ test "only a user's Stop lets a Codex turn read on, and only briefly" {
     try std.testing.expect(!readWaitShouldStop(.{ .request = request, .stop_grace = &grace }));
     try std.testing.expect(!grace.over(grace.since_ns.? + StopGrace.LIMIT_NS - 1));
     try std.testing.expect(grace.over(grace.since_ns.? + StopGrace.LIMIT_NS));
-}
-
-test "Stop ends only the commands Codex was still waiting for" {
-    const allocator = std.testing.allocator;
-    const Step = struct { ms: u64, json: []const u8 };
-    const started = "{\"method\":\"item/started\",\"params\":{\"threadId\":\"t\",\"item\":{\"type\":";
-    const command = started ++ "\"commandExecution\",\"processId\":";
-    const message: Step = .{ .ms = 900, .json = started ++ "\"agentMessage\"}}}" };
-    const cases = [_]struct { steps: []const Step, awaited: []const []const u8 }{
-        // A server is left running, then a build is waited for.
-        .{ .steps = &.{
-            .{ .ms = 0, .json = command ++ "\"server\"}}}" },
-            message,
-            .{ .ms = 1000, .json = command ++ "\"build\"}}}" },
-            message,
-        }, .awaited = &.{"build"} },
-        // Two commands of one step are both waited for.
-        .{ .steps = &.{
-            .{ .ms = 0, .json = command ++ "\"a\"}}}" },
-            .{ .ms = 20, .json = command ++ "\"b\"}}}" },
-            message,
-        }, .awaited = &.{ "a", "b" } },
-        // Codex edits a file while a build runs, then waits for the build.
-        .{ .steps = &.{
-            .{ .ms = 0, .json = command ++ "\"build\"}}}" },
-            .{ .ms = 1000, .json = started ++ "\"fileChange\"}}}" },
-            .{ .ms = 2000, .json = "{\"method\":\"item/commandExecution/terminalInteraction\",\"params\":{\"threadId\":\"t\",\"processId\":\"build\"}}" },
-        }, .awaited = &.{"build"} },
-        // Codex checks on the build with Verde's process list.
-        .{ .steps = &.{
-            .{ .ms = 0, .json = command ++ "\"build\"}}}" },
-            .{ .ms = 5000, .json = started ++ "\"mcpToolCall\",\"server\":\"verde\",\"tool\":\"list_processes\"}}}" },
-        }, .awaited = &.{"build"} },
-        // Codex opens the server it started in a browser.
-        .{ .steps = &.{
-            .{ .ms = 0, .json = command ++ "\"server\"}}}" },
-            .{ .ms = 5000, .json = started ++ "\"mcpToolCall\",\"server\":\"verde\",\"tool\":\"navigate_browser\"}}}" },
-        }, .awaited = &.{} },
-        // Finished commands and other chats' commands do not count.
-        .{ .steps = &.{
-            .{ .ms = 0, .json = command ++ "\"done\"}}}" },
-            .{ .ms = 500, .json = "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t\",\"item\":{\"type\":\"commandExecution\",\"processId\":\"done\"}}}" },
-            .{ .ms = 600, .json = "{\"method\":\"item/started\",\"params\":{\"threadId\":\"other\",\"item\":{\"type\":\"commandExecution\",\"processId\":\"theirs\"}}}" },
-        }, .awaited = &.{} },
-    };
-    for (cases) |case| {
-        var commands: AwaitedCommands = .{ .allocator = allocator };
-        defer commands.deinit();
-        for (case.steps) |step| {
-            var parsed = try std.json.parseFromSlice(std.json.Value, allocator, step.json, .{});
-            defer parsed.deinit();
-            try commands.observe(parsed.value, "t", step.ms * std.time.ns_per_ms);
-        }
-        var awaited: usize = 0;
-        for (commands.items.items) |item| {
-            if (item.moved_on) continue;
-            try std.testing.expectEqualStrings(case.awaited[awaited], item.process_id);
-            awaited += 1;
-        }
-        try std.testing.expectEqual(case.awaited.len, awaited);
-    }
 }
 
 fn detectTurnTerminalState(root: std.json.Value, thread_id: []const u8, turn_id: ?[]const u8) ?TurnTerminalState {
