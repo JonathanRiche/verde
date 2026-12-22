@@ -319,6 +319,9 @@ pub const mcp_chat_tools = [_][]const u8{
     "list_decisions",
     "update_decision",
     "resolve_decision",
+    "create_skill",
+    "update_skill",
+    "remove_skill",
 };
 
 pub const pane_commands = [_][]const u8{

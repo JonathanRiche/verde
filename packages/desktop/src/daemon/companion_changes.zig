@@ -1,8 +1,8 @@
 //! Companion change history (contract R10, "change-chip detail"). Every
 //! self-modifying companion tool (`update_soul`, `update_user`, `remember`,
 //! `forget`, `journal`, `update_profile`, `set_autonomy`, `set_scope`,
-//! `add_rule` / `update_rule` / `remove_rule`) writes one row at the moment
-//! it runs, holding that event's exact change: a bounded line diff for
+//! `add_rule` / `update_rule` / `remove_rule`, `create_skill` /
+//! `update_skill` / `remove_skill`) writes one row at the moment it runs, holding that event's exact change: a bounded line diff for
 //! files, or before/after values for fields. Rows are computed from the real
 //! before/after, so later edits never change them. Forgotten memories are
 //! redacted from every earlier row. The table lives in the daemon
@@ -349,6 +349,27 @@ pub fn recordFile(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []c
         .detail_json = try std.json.Stringify.valueAlloc(arena, detail, .{}),
     }, now_ms);
 }
+
+/// Records a skill change. Creating and removing say so in the summary: a
+/// bare line count would read like an edit of a skill that is still there.
+pub fn recordSkill(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []const u8, origin: Origin, tool: []const u8, op: SkillOp, name: []const u8, file: []const u8, before: []const u8, after: []const u8, now_ms: i64) ![]const u8 {
+    const detail = try diffAlloc(arena, file, before, after);
+    return record(conn, arena, .{
+        .companion_id = companion_id,
+        .origin = origin,
+        .tool = tool,
+        .target = "skill",
+        .op = @tagName(op),
+        .summary = switch (op) {
+            .add => try std.fmt.allocPrint(arena, "Created the skill {s}", .{name}),
+            .replace => try fileSummaryAlloc(arena, detail),
+            .remove => try std.fmt.allocPrint(arena, "Removed the skill {s}", .{name}),
+        },
+        .detail_json = try std.json.Stringify.valueAlloc(arena, detail, .{}),
+    }, now_ms);
+}
+
+pub const SkillOp = enum { add, replace, remove };
 
 /// Records a field change. Null (no row) when no field changed.
 pub fn recordFields(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []const u8, origin: Origin, tool: []const u8, target: []const u8, op: []const u8, detail: FieldsDetail, now_ms: i64) !?[]const u8 {

@@ -7,10 +7,16 @@
 const std = @import("std");
 const zqlite = @import("zqlite");
 const companions = @import("companions.zig");
+const caller_token = @import("caller_token.zig");
+const companion_changes = @import("companion_changes.zig");
 const companion_decisions = @import("companion_decisions.zig");
+const companion_log = @import("companion_log.zig");
+const companion_skills = @import("companion_skills.zig");
 const schedules = @import("schedules.zig");
 const push = @import("push.zig");
 const remote_hosts_store = @import("remote_hosts_store.zig");
+
+const log = std.log.scoped(.companion_ops);
 
 const Companion = companions.Companion;
 const HOME = companions.HOME_WORKSPACE_ID;
@@ -1055,6 +1061,155 @@ pub fn senderForCallerToken(conn: zqlite.Conn, arena: std.mem.Allocator, token: 
     return .{ .companion_id = companion.id, .name = companion.name };
 }
 
+/// The companion behind a request's `caller_token`. The token is the only
+/// proof: ids sent beside it never pick a companion, and naming another one
+/// is refused.
+fn requireCaller(conn: zqlite.Conn, arena: std.mem.Allocator, object: std.json.ObjectMap) !Companion {
+    const token = (companions.optionalString(object, "caller_token") catch null) orelse return error.NotCompanionThread;
+    const caller = (try caller_token.verifyAlloc(arena, token)) orelse return error.NotCompanionThread;
+    const companion = (try companions.findByThread(conn, arena, caller.workspace_id, caller.thread_id)) orelse return error.NotCompanionThread;
+    const claims = [_][2][]const u8{
+        .{ "id", companion.id },
+        .{ "companion_id", companion.id },
+        .{ "thread_id", companion.thread_id },
+        .{ "workspace_id", HOME },
+    };
+    for (claims) |claim| {
+        const value = object.get(claim[0]) orelse continue;
+        if (value == .null) continue;
+        if (value != .string or !std.mem.eql(u8, value.string, claim[1])) return error.CallerMismatch;
+    }
+    return companion;
+}
+
+// ---- skills --------------------------------------------------------------------
+
+/// One `companion.skill.*` or `companion.self.*_skill` request.
+pub const SkillRequest = struct {
+    method: []const u8,
+    object: std.json.ObjectMap,
+    /// Names the bad field when a call fails with `error.InvalidParams`.
+    invalid: []const u8 = "invalid companion skill params",
+
+    fn is(self: *const SkillRequest, method: []const u8) bool {
+        return std.mem.eql(u8, self.method, method);
+    }
+
+    fn string(self: *SkillRequest, comptime name: []const u8) ![]const u8 {
+        return (try self.optional(name)) orelse {
+            self.invalid = name ++ " is required";
+            return error.InvalidParams;
+        };
+    }
+
+    fn optional(self: *SkillRequest, comptime name: []const u8) !?[]const u8 {
+        return companions.optionalString(self.object, name) catch {
+            self.invalid = name ++ " must be a string";
+            return error.InvalidParams;
+        };
+    }
+};
+
+/// Results as they go on the wire.
+pub const SkillResult = union(enum) {
+    listing: companion_skills.Listing,
+    content: companion_skills.Content,
+    written: struct { revision: i64, name: []const u8, fingerprint: []const u8 },
+    removed: struct { revision: i64, name: []const u8, legacy_remains: bool },
+    self_saved: struct { companion_id: []const u8, name: []const u8, path: []const u8, fingerprint: []const u8, change_id: ?[]const u8 },
+    self_removed: struct { companion_id: []const u8, name: []const u8, legacy_remains: bool, change_id: ?[]const u8 },
+};
+
+pub const SkillFailure = struct { code: []const u8, message: []const u8 };
+
+/// The wire error for a failed skill request, null for store failures.
+pub fn skillFailure(request: *const SkillRequest, err: anyerror) ?SkillFailure {
+    if (companion_skills.errorCode(err)) |code| return .{ .code = code, .message = companion_skills.errorMessage(err).? };
+    const message: []const u8 = switch (err) {
+        error.InvalidParams => request.invalid,
+        error.NotFound => "companion not found",
+        error.NotCompanionThread => "caller_token did not verify to a companion's thread",
+        error.CallerMismatch => return .{ .code = companions.errorCode(error.NotCompanionThread).?, .message = "the request names another companion or thread than its caller_token" },
+        else => return null,
+    };
+    return .{ .code = companions.errorCode(err).?, .message = message };
+}
+
+/// Whose skills a request is about: the proven caller for the companion's own
+/// tools, `id` for a user client. Caller holds the store mutex.
+pub fn skillCompanion(conn: zqlite.Conn, arena: std.mem.Allocator, request: *SkillRequest) !Companion {
+    for (companion_skills.SELF_METHODS) |method| if (request.is(method)) return requireCaller(conn, arena, request.object);
+    return (try companions.find(conn, arena, try request.string("id"))) orelse error.NotFound;
+}
+
+/// `companion.skill.list|read`. Only touches files: no lock needed.
+pub fn readSkills(io: std.Io, arena: std.mem.Allocator, pref_path: []const u8, companion: Companion, request: *SkillRequest) !SkillResult {
+    if (request.is(companion_skills.METHOD_LIST)) return .{ .listing = try companion_skills.list(io, arena, pref_path, companion.id, .{}) };
+    if (request.is(companion_skills.METHOD_READ)) return .{ .content = try companion_skills.read(io, arena, pref_path, companion.id, try request.string("name")) };
+    return error.InvalidParams;
+}
+
+/// A skill edit: changes the files, bumps the companions revision and, for
+/// the companion's own tools, records the change and an activity line.
+/// Caller holds the store mutex and publishes `companions` on success.
+pub fn changeSkills(conn: zqlite.Conn, io: std.Io, arena: std.mem.Allocator, pref_path: []const u8, companion: Companion, request: *SkillRequest, origin: companion_changes.Origin, now_ms: i64) !SkillResult {
+    const name = try request.string("name");
+    if (request.is(companion_skills.METHOD_WRITE)) {
+        const saved = try companion_skills.write(io, arena, pref_path, companion.id, .{
+            .name = name,
+            .content = try request.string("content"),
+            .expected_fingerprint = try request.optional("expected_fingerprint"),
+        });
+        return .{ .written = .{ .revision = try companions.touch(conn), .name = saved.name, .fingerprint = saved.fingerprint } };
+    }
+    if (request.is(companion_skills.METHOD_REMOVE)) {
+        const removed = try companion_skills.remove(io, arena, pref_path, companion.id, name);
+        return .{ .removed = .{ .revision = try companions.touch(conn), .name = removed.name, .legacy_remains = removed.legacy_remains } };
+    }
+
+    const self_change: SelfSkillChange = .{ .conn = conn, .io = io, .arena = arena, .pref_path = pref_path, .companion = companion, .origin = origin, .now_ms = now_ms };
+    if (request.is(companion_skills.METHOD_SELF_REMOVE)) {
+        const removed = try companion_skills.remove(io, arena, pref_path, companion.id, name);
+        const change_id = self_change.record("remove_skill", .remove, "Removed", removed.name, removed.file, removed.before, "");
+        return .{ .self_removed = .{ .companion_id = companion.id, .name = removed.name, .legacy_remains = removed.legacy_remains, .change_id = change_id } };
+    }
+    const creating = request.is(companion_skills.METHOD_SELF_CREATE);
+    if (!creating and !request.is(companion_skills.METHOD_SELF_UPDATE)) return error.InvalidParams;
+    const saved = if (creating)
+        try companion_skills.create(io, arena, pref_path, companion.id, .{
+            .name = name,
+            .description = try request.string("description"),
+            .instructions = try request.string("instructions"),
+        })
+    else
+        try companion_skills.write(io, arena, pref_path, companion.id, .{ .name = name, .content = try request.string("content") });
+    const change_id = self_change.record(if (creating) "create_skill" else "update_skill", if (creating) .add else .replace, if (creating) "Created" else "Updated", saved.name, saved.file, saved.before, saved.after);
+    return .{ .self_saved = .{ .companion_id = companion.id, .name = saved.name, .path = saved.path, .fingerprint = saved.fingerprint, .change_id = change_id } };
+}
+
+const SelfSkillChange = struct {
+    conn: zqlite.Conn,
+    io: std.Io,
+    arena: std.mem.Allocator,
+    pref_path: []const u8,
+    companion: Companion,
+    origin: companion_changes.Origin,
+    now_ms: i64,
+
+    /// The bookkeeping of a tool call whose files already changed. Never
+    /// fails it: a recording error only drops the change id.
+    fn record(self: SelfSkillChange, tool: []const u8, op: companion_changes.SkillOp, verb: []const u8, name: []const u8, file: []const u8, before: []const u8, after: []const u8) ?[]const u8 {
+        _ = companions.touch(self.conn) catch |err| log.warn("companions revision bump failed: {s}", .{@errorName(err)});
+        if (std.fmt.allocPrint(self.arena, "{s} the skill {s}", .{ verb, name })) |summary| {
+            companion_log.appendActivity(self.io, self.arena, self.pref_path, self.companion.id, .{ .ts_ms = self.now_ms, .kind = .self_update, .summary = summary, .thread_id = self.companion.thread_id });
+        } else |_| {}
+        return companion_changes.recordSkill(self.conn, self.arena, self.companion.id, self.origin, tool, op, name, file, before, after, self.now_ms) catch |err| {
+            log.warn("companion change record failed: {s}", .{@errorName(err)});
+            return null;
+        };
+    }
+};
+
 // ---- push notifications -------------------------------------------------------
 
 /// Gives a push about a companion's thread (or a crew chat under one) its
@@ -1205,4 +1360,184 @@ test "companion ops: crewList populates provider and omits it in JSON when unkno
     const json_none = try std.json.Stringify.valueAlloc(arena, entries[2], .{});
     const parsed_none = try std.json.parseFromSliceLeaky(std.json.Value, arena, json_none, .{});
     try std.testing.expect(parsed_none.object.get("provider") == null);
+}
+
+const SkillTest = struct {
+    const Store = @import("store.zig").Store;
+    const FORGED = "vct1.Zm9v.YmFy.00000000000000000000000000000000";
+
+    tmp: std.testing.TmpDir,
+    pref: []const u8,
+    store: Store,
+    arena_state: std.heap.ArenaAllocator,
+
+    fn init(self: *SkillTest) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        self.arena_state = .init(std.testing.allocator);
+        errdefer self.arena_state.deinit();
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        self.pref = try self.arena().dupe(u8, buffer[0..try self.tmp.dir.realPath(std.testing.io, &buffer)]);
+        self.store = try Store.init(std.testing.allocator, try std.fs.path.join(self.arena(), &.{ self.pref, "state.sqlite" }));
+    }
+
+    fn deinit(self: *SkillTest) void {
+        self.store.deinit();
+        self.arena_state.deinit();
+        self.tmp.cleanup();
+    }
+
+    fn arena(self: *SkillTest) std.mem.Allocator {
+        return self.arena_state.allocator();
+    }
+
+    fn add(self: *SkillTest, name: []const u8) !Companion {
+        return (try companions.create(&self.store, std.testing.io, self.arena(), self.pref, .{ .name = name, .provider = "codex", .model = "gpt-5" }, 1_000)).companion;
+    }
+
+    fn token(self: *SkillTest, workspace_id: []const u8, thread_id: []const u8) ![]const u8 {
+        return caller_token.mintAlloc(self.arena(), workspace_id, thread_id);
+    }
+
+    /// Runs one request the way the daemon does.
+    fn call(self: *SkillTest, method: []const u8, params: anytype) !SkillResult {
+        var request = try self.requestFor(method, params);
+        return self.run(&request);
+    }
+
+    fn requestFor(self: *SkillTest, method: []const u8, params: anytype) !SkillRequest {
+        const json = try std.json.Stringify.valueAlloc(self.arena(), params, .{});
+        return .{ .method = method, .object = (try std.json.parseFromSliceLeaky(std.json.Value, self.arena(), json, .{ .allocate = .alloc_always })).object };
+    }
+
+    fn run(self: *SkillTest, request: *SkillRequest) !SkillResult {
+        const companion = try skillCompanion(self.store.conn, self.arena(), request);
+        for (companion_skills.READ_METHODS) |read| if (request.is(read)) return readSkills(std.testing.io, self.arena(), self.pref, companion, request);
+        return changeSkills(self.store.conn, std.testing.io, self.arena(), self.pref, companion, request, .{ .workspace_id = HOME, .thread_id = companion.thread_id, .tool_call_id = "call-1" }, 5_000);
+    }
+
+    fn expectFailure(self: *SkillTest, code: []const u8, message: ?[]const u8, method: []const u8, params: anytype) !void {
+        var request = try self.requestFor(method, params);
+        if (self.run(&request)) |_| return error.TestExpectedError else |err| {
+            const failure = skillFailure(&request, err) orelse return err;
+            try std.testing.expectEqualStrings(code, failure.code);
+            if (message) |text| try std.testing.expectEqualStrings(text, failure.message);
+        }
+    }
+
+    fn revision(self: *SkillTest) !i64 {
+        return companions.revision(self.store.conn);
+    }
+};
+
+test "companion ops: skill client methods list, read, write and remove with stable errors" {
+    var t: SkillTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const juniper = try t.add("Juniper");
+    const otto = try t.add("Otto");
+    const id = juniper.id;
+    _ = try t.call(companion_skills.METHOD_SELF_CREATE, .{ .caller_token = try t.token(HOME, juniper.thread_id), .name = "deploy", .description = "Ship it", .instructions = "Step one." });
+
+    const listing = (try t.call(companion_skills.METHOD_LIST, .{ .id = id })).listing;
+    try std.testing.expectEqual(@as(usize, 1), listing.total);
+    try std.testing.expectEqualStrings("deploy", listing.skills[0].name);
+    try std.testing.expectEqual(@as(usize, 0), (try t.call(companion_skills.METHOD_LIST, .{ .id = otto.id })).listing.total);
+    const opened = (try t.call(companion_skills.METHOD_READ, .{ .id = id, .name = "deploy" })).content;
+    try std.testing.expectEqualStrings(listing.skills[0].fingerprint.?, opened.fingerprint);
+
+    // A save bumps the companions revision; one based on an old copy conflicts.
+    const before = try t.revision();
+    const edit = "---\nname: deploy\ndescription: Ship it safely\n---\n\nStep two.\n";
+    const written = (try t.call(companion_skills.METHOD_WRITE, .{ .id = id, .name = "deploy", .content = edit, .expected_fingerprint = opened.fingerprint })).written;
+    try std.testing.expectEqual(before + 1, written.revision);
+    const reread = (try t.call(companion_skills.METHOD_READ, .{ .id = id, .name = "deploy" })).content;
+    try std.testing.expectEqualStrings(edit, reread.content);
+    try std.testing.expectEqualStrings(written.fingerprint, reread.fingerprint);
+    try t.expectFailure("skill_conflict", companion_skills.errorMessage(error.SkillConflict), companion_skills.METHOD_WRITE, .{ .id = id, .name = "deploy", .content = edit, .expected_fingerprint = opened.fingerprint });
+
+    const huge = try t.arena().alloc(u8, companion_skills.MAX_FILE_BYTES + 1);
+    @memset(huge, 'x');
+    try t.expectFailure("skill_too_large", companion_skills.errorMessage(error.SkillTooLarge), companion_skills.METHOD_WRITE, .{ .id = id, .name = "deploy", .content = huge });
+    for ([_][]const u8{ "no frontmatter", "---\nname: other\ndescription: x\n---\n", "---\nname: deploy\n---\n" }) |bad| {
+        try t.expectFailure("skill_content_invalid", null, companion_skills.METHOD_WRITE, .{ .id = id, .name = "deploy", .content = bad });
+    }
+    // Writing never creates, and another companion's skill is not found.
+    try t.expectFailure("skill_not_found", companion_skills.errorMessage(error.SkillNotFound), companion_skills.METHOD_WRITE, .{ .id = id, .name = "ghost", .content = "---\nname: ghost\ndescription: x\n---\n" });
+    try t.expectFailure("skill_not_found", null, companion_skills.METHOD_READ, .{ .id = otto.id, .name = "deploy" });
+    try t.expectFailure("skill_name_invalid", null, companion_skills.METHOD_READ, .{ .id = id, .name = "../deploy" });
+    try t.expectFailure("not_found", "companion not found", companion_skills.METHOD_LIST, .{ .id = "cmp_ghost" });
+    try t.expectFailure("invalid_params", "id is required", companion_skills.METHOD_LIST, .{ .companion_id = id });
+    try t.expectFailure("invalid_params", "name is required", companion_skills.METHOD_READ, .{ .id = id });
+    try t.expectFailure("invalid_params", "content is required", companion_skills.METHOD_WRITE, .{ .id = id, .name = "deploy" });
+    try t.expectFailure("invalid_params", "expected_fingerprint must be a string", companion_skills.METHOD_WRITE, .{ .id = id, .name = "deploy", .content = edit, .expected_fingerprint = 7 });
+    try std.testing.expectEqual(written.revision, try t.revision());
+
+    const removed = (try t.call(companion_skills.METHOD_REMOVE, .{ .id = id, .name = "deploy" })).removed;
+    try std.testing.expectEqual(written.revision + 1, removed.revision);
+    try std.testing.expect(!removed.legacy_remains);
+    try t.expectFailure("skill_not_found", null, companion_skills.METHOD_REMOVE, .{ .id = id, .name = "deploy" });
+}
+
+test "companion ops: skill tools act only for the companion their token proves" {
+    var t: SkillTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const conn = t.store.conn;
+    const juniper = try t.add("Juniper");
+    const otto = try t.add("Otto");
+    const token = try t.token(HOME, juniper.thread_id);
+    const otto_token = try t.token(HOME, otto.thread_id);
+    const chat_token = try t.token("ws-1", "plain-chat");
+    const lookalike = try t.token("ws-1", juniper.thread_id);
+
+    // No proof, a forged one, or an ordinary chat's: refused, ids or not.
+    const start = try t.revision();
+    const refused = "not_companion_thread";
+    for (companion_skills.SELF_METHODS) |method| {
+        try t.expectFailure(refused, null, method, .{ .name = "deploy", .thread_id = juniper.thread_id, .id = juniper.id, .companion_id = juniper.id });
+        for ([_][]const u8{ "", SkillTest.FORGED, chat_token, lookalike }) |bad| {
+            try t.expectFailure(refused, null, method, .{ .caller_token = bad, .name = "deploy", .thread_id = juniper.thread_id });
+        }
+        // A real token beside somebody else's id is a contradiction.
+        try t.expectFailure(refused, null, method, .{ .caller_token = otto_token, .name = "deploy", .thread_id = juniper.thread_id });
+        try t.expectFailure(refused, null, method, .{ .caller_token = otto_token, .name = "deploy", .companion_id = juniper.id });
+        try t.expectFailure(refused, null, method, .{ .caller_token = otto_token, .name = "deploy", .id = juniper.id });
+        try t.expectFailure(refused, null, method, .{ .caller_token = token, .name = "deploy", .workspace_id = "ws-1" });
+    }
+    try std.testing.expectEqual(start, try t.revision());
+    try std.testing.expectEqual(@as(usize, 0), (try t.call(companion_skills.METHOD_LIST, .{ .id = juniper.id })).listing.total);
+
+    // Create, update, remove: files, revision, change row and activity line.
+    const created = (try t.call(companion_skills.METHOD_SELF_CREATE, .{ .caller_token = token, .thread_id = juniper.thread_id, .name = "deploy", .description = "Ship it", .instructions = "Step one." })).self_saved;
+    try std.testing.expectEqualStrings(juniper.id, created.companion_id);
+    const updated = (try t.call(companion_skills.METHOD_SELF_UPDATE, .{ .caller_token = token, .name = "deploy", .content = "---\nname: \"deploy\"\ndescription: \"Ship it\"\n---\n\nStep two.\n" })).self_saved;
+    // Another companion's own token never reaches this skill.
+    try t.expectFailure("skill_not_found", null, companion_skills.METHOD_SELF_REMOVE, .{ .caller_token = otto_token, .name = "deploy" });
+    const removed = (try t.call(companion_skills.METHOD_SELF_REMOVE, .{ .caller_token = token, .name = "deploy" })).self_removed;
+    try std.testing.expectEqual(start + 3, try t.revision());
+
+    const expected = [_]struct { id: []const u8, tool: []const u8, op: []const u8, summary: []const u8 }{
+        .{ .id = created.change_id.?, .tool = "create_skill", .op = "add", .summary = "Created the skill deploy" },
+        .{ .id = updated.change_id.?, .tool = "update_skill", .op = "replace", .summary = "Changed skills/deploy/SKILL.md (+1 −1)" },
+        .{ .id = removed.change_id.?, .tool = "remove_skill", .op = "remove", .summary = "Removed the skill deploy" },
+    };
+    for (expected) |want| {
+        const change = (try companion_changes.get(conn, t.arena(), juniper.id, want.id)).?;
+        try std.testing.expectEqualStrings(want.tool, change.tool);
+        try std.testing.expectEqualStrings("skill", change.target);
+        try std.testing.expectEqualStrings(want.op, change.op);
+        try std.testing.expectEqualStrings(want.summary, change.summary);
+        try std.testing.expectEqualStrings("skills/deploy/SKILL.md", change.detail.?.object.get("file").?.string);
+    }
+    const events = try companion_log.listActivity(std.testing.io, t.arena(), t.pref, juniper.id, 10, null);
+    try std.testing.expectEqual(@as(usize, 3), events.len);
+
+    // The tools answer with the same codes as the client methods.
+    _ = try t.call(companion_skills.METHOD_SELF_CREATE, .{ .caller_token = token, .name = "a", .description = "d", .instructions = "i" });
+    try t.expectFailure("skill_exists", null, companion_skills.METHOD_SELF_CREATE, .{ .caller_token = token, .name = "a", .description = "d", .instructions = "i" });
+    try t.expectFailure("skill_content_invalid", null, companion_skills.METHOD_SELF_CREATE, .{ .caller_token = token, .name = "b", .description = " ", .instructions = "i" });
+    try t.expectFailure("skill_content_invalid", null, companion_skills.METHOD_SELF_UPDATE, .{ .caller_token = token, .name = "a", .content = "text" });
+    try t.expectFailure("invalid_params", "description is required", companion_skills.METHOD_SELF_CREATE, .{ .caller_token = token, .name = "b" });
+    try std.testing.expectEqual(@as(usize, 1), (try t.call(companion_skills.METHOD_LIST, .{ .id = juniper.id })).listing.total);
 }

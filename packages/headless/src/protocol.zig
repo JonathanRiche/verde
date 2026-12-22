@@ -415,6 +415,7 @@ pub const RUNTIME_CAPABILITY_NAMES = RUNTIME_CAPABILITY_NAMES_BASE ++
         DEVICE_CLIENT_INFO_CAPABILITY,
         PEER_INTRODUCE_CAPABILITY,
         COMPANION_DECISIONS_CAPABILITY,
+        COMPANION_SKILLS_CAPABILITY,
         CHAT_INTERRUPTED_RESUME_CAPABILITY,
         CHAT_MID_TASK_REPLY_CAPABILITY,
         CHAT_QUESTIONS_CAPABILITY,
@@ -452,6 +453,8 @@ pub const PR_CHECKS_CAPABILITY: []const u8 = "git.changes.pr_checks.v1";
 pub const COMPANION_REMOTE_HOSTS_CAPABILITY: []const u8 = "companion.remote_hosts.v1";
 /// Companion durable pending user decisions (`companion.decision.*` and Needs you `decision` cards).
 pub const COMPANION_DECISIONS_CAPABILITY: []const u8 = "companion.decisions.v1";
+/// A companion's private skills (`companion.skill.list|read|write|remove`); store-backed.
+pub const COMPANION_SKILLS_CAPABILITY: []const u8 = "companion.skills.v1";
 /// Destination gateway actor stamp and untrusted display-only `on_behalf_of`.
 pub const ACCESS_ACTOR_CAPABILITY: []const u8 = "access.actor.v1";
 /// Optional `reply_to` (a quoted passage) on `chat.turn.start`,

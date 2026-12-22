@@ -579,6 +579,7 @@ pub fn sessionStartAlloc(allocator: std.mem.Allocator, inputs: Inputs) ![]u8 {
         \\  browser work. Routines: propose_routine with thread_id "{s}".
         \\- Memory and self: save durable facts (SSH routes, device names, preferences) with remember; use forget / journal,
         \\  update_soul / update_user, update_profile, set_autonomy and set_scope (lowering applies now; raising asks the user), request_workspace.
+        \\- Your skills: save a repeatable procedure with create_skill, change it with update_skill; never write to global skill folders.
         \\- Phone app questions (version, missing notifications): get_client_info; all: true for every paired device.
         \\
     , .{thread_id});

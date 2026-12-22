@@ -48,6 +48,12 @@ const MUTATING_METHODS = [_][]const u8{
     "companion.decision.update",
     "companion.decision.resolve",
     "companion.decision.settings.set",
+    // Companion private skills.
+    "companion.skill.write",
+    "companion.skill.remove",
+    "companion.self.create_skill",
+    "companion.self.update_skill",
+    "companion.self.remove_skill",
     "companion.brain.switch",
     "schedule.create",
     "schedule.update",

@@ -6139,6 +6139,7 @@ fn mcpToolAnnotations(name: []const u8) McpToolAnnotations {
         std.mem.eql(u8, name, "capture_browser_screenshot");
     const destructive = std.mem.eql(u8, name, "stop_process") or
         std.mem.eql(u8, name, "delete_schedule") or
+        std.mem.eql(u8, name, "remove_skill") or
         std.mem.eql(u8, name, "restart_process") or
         std.mem.eql(u8, name, "stop_chat_turn") or
         std.mem.eql(u8, name, "close_pane") or
@@ -6535,6 +6536,7 @@ fn writeMcpCompanionTools(s: *std.json.Stringify) !void {
         .{ .name = "summary", .type_name = "string", .description = "One-line summary of what you set up." },
     });
     try writeMcpCompanionR9Tools(s);
+    try writeMcpCompanionSkillTools(s);
 }
 
 const COMPANION_CALLER_INPUT: McpToolInput = .{ .name = "caller_token", .type_name = "string", .description = "Your caller token from your instructions (required: proves the record is yours).", .required = true };
@@ -6632,6 +6634,35 @@ fn writeMcpCompanionR9Tools(s: *std.json.Stringify) !void {
     });
 }
 
+const SKILL_CALLER_INPUT: McpToolInput = .{ .name = "caller_token", .type_name = "string", .description = "Your caller token from your instructions (required: the skill goes to the companion it proves).", .required = true };
+const SKILL_PRIVACY_NOTE = " Skills are private to you. Never write skills into ~/.agents/skills or any other global folder: every agent on this machine loads those.";
+
+/// A companion's own skills. The caller token alone picks whose they are.
+fn writeMcpCompanionSkillTools(s: *std.json.Stringify) !void {
+    try writeMcpTypedTool(s, "create_skill", "Companions only: save a new skill, a repeatable procedure you load when a task matches its description. No approval needed." ++ SKILL_PRIVACY_NOTE, &.{
+        SKILL_CALLER_INPUT,
+        .{ .name = "name", .type_name = "string", .description = "Skill name: lowercase letters, digits and dashes, at most 64 characters.", .required = true },
+        .{ .name = "description", .type_name = "string", .description = "What it does and when to use it, in one or two sentences.", .required = true },
+        .{ .name = "instructions", .type_name = "string", .description = "The skill's Markdown body, without frontmatter.", .required = true },
+    });
+    try writeMcpTypedTool(s, "update_skill", "Companions only: replace the SKILL.md of one of your skills. Read the current file first and keep what still applies. No approval needed." ++ SKILL_PRIVACY_NOTE, &.{
+        SKILL_CALLER_INPUT,
+        .{ .name = "name", .type_name = "string", .description = "The skill's name.", .required = true },
+        .{ .name = "content", .type_name = "string", .description = "The full new SKILL.md, 64 KB at most: frontmatter between --- lines with the same name and a description, then the instructions.", .required = true },
+    });
+    try writeMcpTypedTool(s, "remove_skill", "Companions only: delete one of your private skills and every file in its folder. Use it only when the user asked for that skill to be removed.", &.{
+        SKILL_CALLER_INPUT,
+        .{ .name = "name", .type_name = "string", .description = "The skill's name.", .required = true },
+    });
+}
+
+fn mcpCompanionSkillTool(tool_name: []const u8) bool {
+    for ([_][]const u8{ "create_skill", "update_skill", "remove_skill" }) |name| {
+        if (std.mem.eql(u8, tool_name, name)) return true;
+    }
+    return false;
+}
+
 fn mcpCompanionR9Tool(tool_name: []const u8) bool {
     for ([_][]const u8{ "add_rule", "update_rule", "remove_rule", "commit", "resolve_commitment", "checkpoint", "record_decision", "list_decisions", "update_decision", "resolve_decision" }) |name| {
         if (std.mem.eql(u8, tool_name, name)) return true;
@@ -6663,6 +6694,9 @@ fn mcpCompanionMethod(tool_name: []const u8) ?[]const u8 {
         .{ "list_decisions", "companion.decision.list" },
         .{ "update_decision", "companion.decision.update" },
         .{ "resolve_decision", "companion.decision.resolve" },
+        .{ "create_skill", "companion.self.create_skill" },
+        .{ "update_skill", "companion.self.update_skill" },
+        .{ "remove_skill", "companion.self.remove_skill" },
     };
     for (pairs) |pair| if (std.mem.eql(u8, tool_name, pair[0])) return pair[1];
     return null;
@@ -7175,6 +7209,13 @@ fn mcpToolsCall(
                     return try mcpError(allocator, out, id_value, -32602, "resolve_commitment status must be done or dropped");
                 }
             }
+        }
+        // Skills belong to whoever the token proves, so the transport's token
+        // wins over an argument. Ids stay: the daemon refuses a mismatch.
+        if (mcpCompanionSkillTool(tool_name)) {
+            const token = mcpAuthoritativeCallerToken(arguments) orelse "";
+            if (token.len == 0) return try mcpError(allocator, out, id_value, -32602, "this tool requires caller_token (companions only)");
+            try forwarded.put(allocator, "caller_token", .{ .string = token });
         }
         const response = chatDaemonCallEnvelopeAlloc(allocator, io, method, std.json.Value{ .object = forwarded }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
         defer allocator.free(response);
@@ -11942,6 +11983,50 @@ test "MCP companion R9 tools: listed, caller-token only, argument checks" {
     const merged = try mcpWithRuleAppliedAlloc(a, "{\"ok\":true,\"result\":{\"local_thread_id\":\"c\"}}", "{\"rule_id\":\"rule_1\",\"effect\":\"not_linked\"}");
     defer a.free(merged);
     try std.testing.expectEqualStrings("{\"ok\":true,\"result\":{\"local_thread_id\":\"c\",\"rule_applied\":{\"rule_id\":\"rule_1\",\"effect\":\"not_linked\"}}}", merged);
+}
+
+test "MCP companion skill tools: listed, mapped, caller-token only" {
+    const a = std.testing.allocator;
+    const expected = [_]struct { name: []const u8, method: []const u8, required: []const []const u8 }{
+        .{ .name = "create_skill", .method = "companion.self.create_skill", .required = &.{ "caller_token", "name", "description", "instructions" } },
+        .{ .name = "update_skill", .method = "companion.self.update_skill", .required = &.{ "caller_token", "name", "content" } },
+        .{ .name = "remove_skill", .method = "companion.self.remove_skill", .required = &.{ "caller_token", "name" } },
+    };
+    var writer: std.Io.Writer.Allocating = .init(a);
+    defer writer.deinit();
+    try mcpToolsList(a, .{ .io = std.testing.io, .stdout_writer = &writer.writer }, .{ .integer = 1 });
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, writer.written(), .{});
+    defer parsed.deinit();
+    const tools = parsed.value.object.get("result").?.object.get("tools").?.array.items;
+    for (expected) |want| {
+        const tool = for (tools) |tool| {
+            if (std.mem.eql(u8, tool.object.get("name").?.string, want.name)) break tool.object;
+        } else return error.TestToolNotListed;
+        const required = tool.get("inputSchema").?.object.get("required").?.array.items;
+        try std.testing.expectEqual(want.required.len, required.len);
+        for (want.required, required) |field, listed| try std.testing.expectEqualStrings(field, listed.string);
+        const description = tool.get("description").?.string;
+        const is_remove = std.mem.eql(u8, want.name, "remove_skill");
+        try std.testing.expect(std.mem.indexOf(u8, description, if (is_remove) "only when the user asked" else "~/.agents/skills") != null);
+        try std.testing.expect(std.mem.indexOf(u8, description, "private") != null);
+        try std.testing.expectEqual(is_remove, tool.get("annotations").?.object.get("destructiveHint").?.bool);
+        try std.testing.expectEqualStrings(want.method, mcpCompanionMethod(want.name).?);
+        try std.testing.expect(for (spec.mcp_chat_tools) |entry| {
+            if (std.mem.eql(u8, entry, want.name)) break true;
+        } else false);
+
+        // Refused before any daemon call without a token; ids are no proof.
+        for ([_][]const u8{ "{\"name\":\"x\"}", "{\"name\":\"x\",\"caller_token\":\"\",\"thread_id\":\"t\",\"companion_id\":\"cmp_a\"}" }) |arguments| {
+            const request = try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"{s}\",\"arguments\":{s}}}}}", .{ want.name, arguments });
+            defer a.free(request);
+            var refused: std.Io.Writer.Allocating = .init(a);
+            defer refused.deinit();
+            try std.testing.expect(try handleMcpMessage(a, .{ .io = std.testing.io, .stdout_writer = &refused.writer }, std.testing.io, request, null, "test-owner"));
+            var reply = try std.json.parseFromSlice(std.json.Value, a, refused.written(), .{});
+            defer reply.deinit();
+            try std.testing.expectEqual(@as(i64, -32602), reply.value.object.get("error").?.object.get("code").?.integer);
+        }
+    }
 }
 
 test "MCP exposes durable chat search and explicitly addressed pane closure" {

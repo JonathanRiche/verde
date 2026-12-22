@@ -61,6 +61,7 @@ const message_reactions = @import("../daemon/message_reactions.zig");
 const message_replies = @import("../daemon/message_replies.zig");
 const message_files = @import("../daemon/message_files.zig");
 const companion_rules = @import("../daemon/companion_rules.zig");
+const companion_skills = @import("../daemon/companion_skills.zig");
 const chat_questions = @import("../daemon/chat_questions.zig");
 const decision_cards = @import("../daemon/decision_cards.zig");
 const companion_decisions = @import("../daemon/companion_decisions.zig");
@@ -19145,6 +19146,7 @@ fn resolveChatExecutionRoute(
 fn companionResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u8, params: std.json.Value) ![]u8 {
     if (isCompanionOpsMethod(method)) return try companionOpsResponse(daemon, id_value, method, params);
     if (isCompanionRulesMethod(method)) return try companionRulesResponse(daemon, id_value, method, params);
+    if (isCompanionSkillsMethod(method)) return try companionSkillsResponse(daemon, id_value, method, params);
     if (isCompanionDecisionsMethod(method)) return try companionDecisionsResponse(daemon, id_value, method, params);
     if (isAnyOf(&companion_changes.READ_METHODS, method)) return try companionChangesResponse(daemon, id_value, method, params);
     const allocator = daemon.allocator;
@@ -22329,6 +22331,7 @@ fn companionForSchedule(arena: std.mem.Allocator, conn: zqlite.Conn, schedule: s
 fn isCompanionMethod(method: []const u8) bool {
     if (isCompanionOpsMethod(method)) return true;
     if (isCompanionRulesMethod(method)) return true;
+    if (isCompanionSkillsMethod(method)) return true;
     if (isCompanionDecisionsMethod(method)) return true;
     if (isAnyOf(&companion_changes.READ_METHODS, method)) return true;
     for ([_][]const u8{ companions.METHOD_LIST, companions.METHOD_CREATE, companions.METHOD_UPDATE, companions.METHOD_DELETE, companions.METHOD_SET_ACTIVE, companions.METHOD_NEW_CONVERSATION }) |name| {
@@ -22378,6 +22381,9 @@ fn companionToolName(method: []const u8) ?[]const u8 {
         .{ companion_ops.METHOD_SELF_UPDATE_PROFILE, "update_profile" },
         .{ companion_ops.METHOD_SELF_SET_AUTONOMY, "set_autonomy" },
         .{ companion_ops.METHOD_SELF_SET_SCOPE, "set_scope" },
+        .{ companion_skills.METHOD_SELF_CREATE, "create_skill" },
+        .{ companion_skills.METHOD_SELF_UPDATE, "update_skill" },
+        .{ companion_skills.METHOD_SELF_REMOVE, "remove_skill" },
     };
     for (pairs) |pair| if (std.mem.eql(u8, method, pair[0])) return pair[1];
     return null;
@@ -22784,6 +22790,75 @@ fn companionRulesResponse(daemon: *Daemon, id_value: std.json.Value, method: []c
         return try okValueResponseOmitNull(allocator, id_value, .{ .snapshot = snapshot });
     }
     return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_UNKNOWN_METHOD, "unknown companion method");
+}
+
+// ---- companion private skills ---------------------------------------------------
+
+fn isCompanionSkillsMethod(method: []const u8) bool {
+    return isAnyOf(&companion_skills.READ_METHODS, method) or isAnyOf(&companion_skills.MUTATING_METHODS, method);
+}
+
+/// `companion.skill.*` (a user client, by companion `id`) and
+/// `companion.self.*_skill` (the companion's own tools, by `caller_token`).
+fn companionSkillsResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u8, params: std.json.Value) ![]u8 {
+    const allocator = daemon.allocator;
+    const mutating = isAnyOf(&companion_skills.MUTATING_METHODS, method);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    lockDaemon(daemon);
+    const service = daemon.store_service;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    const accepting = daemon.accepting_mutations;
+    const pref_copy = arena.dupe(u8, daemon.pref_path);
+    daemon.mutex.unlock();
+    const svc = service orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_STORE_UNAVAILABLE, "store is unavailable");
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+    const pref_path = try pref_copy;
+    if (mutating and !accepting) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_STATE, "daemon is preparing shutdown and is not accepting mutations");
+    if (params != .object) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "params must be an object");
+
+    var threaded: std.Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var request: companion_ops.SkillRequest = .{ .method = method, .object = params.object };
+    const result = (if (mutating)
+        changeCompanionSkills(daemon, svc, io, arena, pref_path, &request)
+    else
+        readCompanionSkills(svc, io, arena, pref_path, &request)) catch |err| {
+        const failure = companion_ops.skillFailure(&request, err) orelse return try companionErrorResponse(allocator, id_value, err);
+        return try errorResponseAlloc(allocator, id_value, failure.code, failure.message);
+    };
+    return switch (result) {
+        inline .self_saved, .self_removed => |value| try okValueResponseOmitNull(allocator, id_value, value),
+        inline else => |value| try okValueResponse(allocator, id_value, value),
+    };
+}
+
+/// Reads files without the store lock: a listing may walk many folders.
+fn readCompanionSkills(svc: *StoreService, io: std.Io, arena: std.mem.Allocator, pref_path: []const u8, request: *companion_ops.SkillRequest) !companion_ops.SkillResult {
+    const companion = blk: {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        break :blk try companion_ops.skillCompanion(svc.store.conn, arena, request);
+    };
+    return try companion_ops.readSkills(io, arena, pref_path, companion, request);
+}
+
+fn changeCompanionSkills(daemon: *Daemon, svc: *StoreService, io: std.Io, arena: std.mem.Allocator, pref_path: []const u8, request: *companion_ops.SkillRequest) !companion_ops.SkillResult {
+    // R10: the live tool call behind a companion's edit (before the store lock).
+    const live_origin: ?companion_changes.Origin = origin: {
+        const tool = companionToolName(request.method) orelse break :origin null;
+        const token = (companions.optionalString(request.object, "caller_token") catch null) orelse break :origin null;
+        const caller = (try caller_token.verifyAlloc(arena, token)) orelse break :origin null;
+        break :origin liveCompanionToolOrigin(daemon, arena, caller.thread_id, tool);
+    };
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    const companion = try companion_ops.skillCompanion(svc.store.conn, arena, request);
+    const result = try companion_ops.changeSkills(svc.store.conn, io, arena, pref_path, companion, request, companionChangeOrigin(live_origin, companion), nowMs());
+    publishCompanionsChange(daemon, svc, companion.id);
+    return result;
 }
 
 // ---- companion pending user decisions ------------------------------------------
@@ -41962,6 +42037,137 @@ test "companion change history: event-time diffs, for_tool, forget redaction and
         defer row.deinit();
         try std.testing.expectEqual(@as(i64, 0), row.int(0));
     }
+}
+
+test "companion skills: RPCs publish companions, link tool calls and refuse other callers" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const service = daemon.store_service.?;
+    const juniper, const otto = blk: {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        const first = try companions.create(&service.store, std.testing.io, arena, root, .{ .name = "Juniper", .provider = "claude", .model = "sonnet" }, 1);
+        const second = try companions.create(&service.store, std.testing.io, arena, root, .{ .name = "Otto", .provider = "claude", .model = "sonnet" }, 2);
+        break :blk .{ first.companion, second.companion };
+    };
+    const token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, juniper.thread_id);
+    const Rpc = struct {
+        daemon: *Daemon,
+        arena: std.mem.Allocator,
+        cursor: i64,
+
+        fn ok(self: *@This(), method: []const u8, params: anytype) !std.json.ObjectMap {
+            const reply = try testPrRpc(self.daemon, self.arena, method, params);
+            try std.testing.expectEqualStrings("", testPrErrorCode(reply));
+            return reply.object.get("result").?.object;
+        }
+        fn fails(self: *@This(), code: []const u8, method: []const u8, params: anytype) !void {
+            try std.testing.expectEqualStrings(code, testPrErrorCode(try testPrRpc(self.daemon, self.arena, method, params)));
+        }
+        /// Companions named by `companions` changes since the last call.
+        fn published(self: *@This()) ![]const []const u8 {
+            const changes = try self.ok("core.changes", .{ .cursor = self.cursor, .wait_ms = 0 });
+            self.cursor = changes.get("next_cursor").?.integer;
+            var ids: std.ArrayList([]const u8) = .empty;
+            for (changes.get("entries").?.array.items) |entry| {
+                if (std.mem.eql(u8, entry.object.get("topic").?.string, "companions")) try ids.append(self.arena, entry.object.get("resource_id").?.string);
+            }
+            return ids.items;
+        }
+        fn expectPublished(self: *@This(), id: ?[]const u8) !void {
+            const ids = try self.published();
+            try std.testing.expectEqual(@as(usize, if (id == null) 0 else 1), ids.len);
+            if (id) |wanted| try std.testing.expectEqualStrings(wanted, ids[0]);
+        }
+    };
+    var rpc: Rpc = .{ .daemon = &daemon, .arena = arena, .cursor = 0 };
+    rpc.cursor = (try rpc.ok("core.changes", .{ .wait_ms = 0 })).get("next_cursor").?.integer;
+
+    // The capability is advertised by the daemon that serves the methods.
+    const advertised = (try rpc.ok("core.capabilities", .{ .client = "test" })).get("runtime_capabilities").?.array.items;
+    try std.testing.expect(for (advertised) |name| {
+        if (std.mem.eql(u8, name.string, headless.protocol.COMPANION_SKILLS_CAPABILITY)) break true;
+    } else false);
+
+    // Refused calls change and publish nothing.
+    const chat_token = try caller_token.mintAlloc(arena, "ws-1", "plain-chat");
+    for (companion_skills.SELF_METHODS) |method| {
+        try rpc.fails("not_companion_thread", method, .{ .name = "deploy", .thread_id = juniper.thread_id, .companion_id = juniper.id });
+        try rpc.fails("not_companion_thread", method, .{ .name = "deploy", .caller_token = "vct1.Zm9v.YmFy.00000000000000000000000000000000" });
+        try rpc.fails("not_companion_thread", method, .{ .name = "deploy", .caller_token = chat_token });
+        try rpc.fails("not_companion_thread", method, .{ .name = "deploy", .caller_token = token, .companion_id = otto.id });
+    }
+    try rpc.expectPublished(null);
+
+    // Each tool's change links to the live tool call that made it.
+    const turn = try appendTestChatTurn(&daemon, allocator, "turn-skills", companions.HOME_WORKSPACE_ID, root, "Juniper", "hi", .running, 5);
+    allocator.free(turn.local_thread_id);
+    turn.local_thread_id = try allocator.dupe(u8, juniper.thread_id);
+    const steps = [_]struct { tool: []const u8, method: []const u8 }{
+        .{ .tool = "create_skill", .method = companion_skills.METHOD_SELF_CREATE },
+        .{ .tool = "update_skill", .method = companion_skills.METHOD_SELF_UPDATE },
+        .{ .tool = "remove_skill", .method = companion_skills.METHOD_SELF_REMOVE },
+    };
+    for (steps) |step| {
+        const call_id = try std.fmt.allocPrint(arena, "call-{s}", .{step.tool});
+        turn.appendEvent(allocator, "tool_call", try std.fmt.allocPrint(arena, "{{\"call_id\":\"{s}\",\"title\":\"mcp__verde__{s}\",\"status\":\"in_progress\"}}", .{ call_id, step.tool }));
+        const result = try rpc.ok(step.method, .{
+            .caller_token = token,
+            .name = "deploy",
+            .description = "Ship it",
+            .instructions = "Step one.",
+            .content = "---\nname: deploy\ndescription: Ship it\n---\n\nStep two.\n",
+        });
+        turn.appendEvent(allocator, "tool_call", try std.fmt.allocPrint(arena, "{{\"call_id\":\"{s}\",\"title\":\"mcp__verde__{s}\",\"status\":\"completed\"}}", .{ call_id, step.tool }));
+        try rpc.expectPublished(juniper.id);
+        const change = (try rpc.ok(companion_changes.METHOD_FOR_TOOL, .{ .companion_id = juniper.id, .thread_id = juniper.thread_id, .tool_call_id = call_id })).get("change").?.object;
+        try std.testing.expectEqualStrings(result.get("change_id").?.string, change.get("id").?.string);
+        try std.testing.expectEqualStrings(step.tool, change.get("tool").?.string);
+        try std.testing.expectEqualStrings("skill", change.get("target").?.string);
+        try std.testing.expectEqualStrings("turn-skills", change.get("turn_id").?.string);
+    }
+    {
+        lockTurn(turn);
+        defer turn.mutex.unlock();
+        turn.status = .completed;
+        turn.worker_done = true;
+    }
+
+    // The user's client: wire shapes, publication, and what reads never do.
+    _ = try rpc.ok(companion_skills.METHOD_SELF_CREATE, .{ .caller_token = token, .name = "notes", .description = "Take notes", .instructions = "Write." });
+    try rpc.expectPublished(juniper.id);
+    const listing = try rpc.ok(companion_skills.METHOD_LIST, .{ .id = juniper.id });
+    try std.testing.expectEqual(@as(i64, 1), listing.get("total").?.integer);
+    const listed = listing.get("skills").?.array.items[0].object;
+    for ([_][]const u8{ "name", "description", "path", "legacy", "other_files", "fingerprint", "problem" }) |field| try std.testing.expect(listed.contains(field));
+    try std.testing.expect(listed.get("problem").? == .null);
+    const opened = try rpc.ok(companion_skills.METHOD_READ, .{ .id = juniper.id, .name = "notes" });
+    try rpc.expectPublished(null);
+    const edit = "---\nname: notes\ndescription: Take better notes\n---\n\nWrite more.\n";
+    const written = try rpc.ok(companion_skills.METHOD_WRITE, .{ .id = juniper.id, .name = "notes", .content = edit, .expected_fingerprint = opened.get("fingerprint").?.string });
+    try std.testing.expect(written.get("revision").?.integer > 0);
+    try rpc.expectPublished(juniper.id);
+    try rpc.fails("skill_conflict", companion_skills.METHOD_WRITE, .{ .id = juniper.id, .name = "notes", .content = edit, .expected_fingerprint = opened.get("fingerprint").?.string });
+    try rpc.fails("skill_content_invalid", companion_skills.METHOD_WRITE, .{ .id = juniper.id, .name = "notes", .content = "plain" });
+    try rpc.fails("skill_not_found", companion_skills.METHOD_READ, .{ .id = otto.id, .name = "notes" });
+    try rpc.fails("not_found", companion_skills.METHOD_LIST, .{ .id = "cmp_ghost" });
+    try rpc.expectPublished(null);
+    const removed = try rpc.ok(companion_skills.METHOD_REMOVE, .{ .id = juniper.id, .name = "notes" });
+    try std.testing.expect(!removed.get("legacy_remains").?.bool);
+    try rpc.expectPublished(juniper.id);
 }
 
 test "voice durable handoff tail recovers exact turn findings after eviction and replay" {

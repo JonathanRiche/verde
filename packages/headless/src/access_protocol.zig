@@ -354,6 +354,9 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     // Pending user decisions (missed-decision follow-up).
     .{ .method = "companion.decision.list", .scope_mask = CHAT_READ },
     .{ .method = "companion.decision.settings.get", .scope_mask = CHAT_READ },
+    // A companion's private skills.
+    .{ .method = "companion.skill.list", .scope_mask = CHAT_READ },
+    .{ .method = "companion.skill.read", .scope_mask = CHAT_READ },
     // Change-chip detail: what one self-change did (contract R10).
     .{ .method = "companion.change.get", .scope_mask = CHAT_READ },
     .{ .method = "companion.change.for_tool", .scope_mask = CHAT_READ },
@@ -413,6 +416,12 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     .{ .method = "companion.decision.update", .scope_mask = CHAT_WRITE },
     .{ .method = "companion.decision.resolve", .scope_mask = CHAT_WRITE },
     .{ .method = "companion.decision.settings.set", .scope_mask = CHAT_WRITE },
+    // A companion's private skills: the user's edits and its own tools.
+    .{ .method = "companion.skill.write", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.skill.remove", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.self.create_skill", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.self.update_skill", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.self.remove_skill", .scope_mask = CHAT_WRITE },
     // Moves a companion's conversation to another provider with a handoff.
     .{ .method = "companion.brain.switch", .scope_mask = CHAT_WRITE },
     .{ .method = "schedule.create", .scope_mask = CHAT_WRITE },

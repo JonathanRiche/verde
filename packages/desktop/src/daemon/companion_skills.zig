@@ -9,6 +9,20 @@
 const std = @import("std");
 const companion_log = @import("companion_log.zig");
 
+// User clients, addressed by companion `id`.
+pub const METHOD_LIST = "companion.skill.list";
+pub const METHOD_READ = "companion.skill.read";
+pub const METHOD_WRITE = "companion.skill.write";
+pub const METHOD_REMOVE = "companion.skill.remove";
+// The companion's own tools, addressed only by a verified `caller_token`.
+pub const METHOD_SELF_CREATE = "companion.self.create_skill";
+pub const METHOD_SELF_UPDATE = "companion.self.update_skill";
+pub const METHOD_SELF_REMOVE = "companion.self.remove_skill";
+
+pub const READ_METHODS = [_][]const u8{ METHOD_LIST, METHOD_READ };
+pub const MUTATING_METHODS = [_][]const u8{ METHOD_WRITE, METHOD_REMOVE } ++ SELF_METHODS;
+pub const SELF_METHODS = [_][]const u8{ METHOD_SELF_CREATE, METHOD_SELF_UPDATE, METHOD_SELF_REMOVE };
+
 pub const MAX_FILE_BYTES: usize = 64 * 1024;
 /// Skills returned by one `list`.
 pub const MAX_SKILLS: usize = 64;
@@ -139,6 +153,25 @@ pub fn errorMessage(err: anyerror) ?[]const u8 {
         error.SkillDescriptionMissing => "A skill needs a description.",
         error.SkillInstructionsMissing => "A skill needs instructions.",
         error.CompanionHomeMissing => "This companion has no home folder.",
+        else => null,
+    };
+}
+
+/// The wire code for this module's errors (stable API), else null.
+pub fn errorCode(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.InvalidSkillName => "skill_name_invalid",
+        error.SkillNotFound, error.CompanionHomeMissing => "skill_not_found",
+        error.SkillExists => "skill_exists",
+        error.SkillConflict => "skill_conflict",
+        error.SkillTooLarge => "skill_too_large",
+        error.SkillInvalidUtf8,
+        error.InvalidFrontmatter,
+        error.SkillNameMismatch,
+        error.SkillDescriptionMissing,
+        error.SkillInstructionsMissing,
+        => "skill_content_invalid",
+        error.SkillSymlink => "skill_symlink",
         else => null,
     };
 }
@@ -941,6 +974,31 @@ test "companion skills: both locations are listed by name and the canonical copy
     const capped = try t.listAll();
     try std.testing.expectEqual(MAX_SKILLS, capped.skills.len);
     try std.testing.expectEqual(MAX_SKILLS + 3, capped.total);
+}
+
+test "companion skills: every method is paired with the right scope and mutations drain" {
+    const headless = @import("headless");
+    const access = headless.access_protocol;
+    for (READ_METHODS) |method| {
+        try std.testing.expectEqual(access.scopeBit(.chat_read), access.requiredScopeMaskForRpc(method) orelse return error.PairedMethodUnreachable);
+        try std.testing.expect(!headless.isMutatingMethod(method));
+    }
+    for (MUTATING_METHODS) |method| {
+        try std.testing.expectEqual(access.scopeBit(.chat_write), access.requiredScopeMaskForRpc(method) orelse return error.PairedMethodUnreachable);
+        try std.testing.expect(headless.isMutatingMethod(method));
+    }
+}
+
+test "companion skills: every module error has a code and a sentence" {
+    const errors = [_]anyerror{
+        error.InvalidSkillName, error.SkillNotFound,      error.SkillExists,       error.SkillConflict,           error.SkillTooLarge,            error.SkillInvalidUtf8,
+        error.SkillSymlink,     error.InvalidFrontmatter, error.SkillNameMismatch, error.SkillDescriptionMissing, error.SkillInstructionsMissing, error.CompanionHomeMissing,
+    };
+    for (errors) |err| {
+        try std.testing.expect(errorCode(err) != null);
+        try std.testing.expect(errorMessage(err) != null);
+    }
+    try std.testing.expect(errorCode(error.AccessDenied) == null);
 }
 
 test "companion skills: names, ids and traversal are refused everywhere" {
