@@ -281,7 +281,9 @@ pub const Client = struct {
 
         if (request.thread_id != null) {
             if (request.thread_title) |thread_title| {
-                try self.ensureSessionTitle(session_id, thread_title);
+                self.ensureSessionTitle(session_id, thread_title) catch |err| {
+                    log.warn("failed to set OpenCode session title: {s}", .{@errorName(err)});
+                };
             }
             // The model lives on the session in v2, so re-apply the request's
             // selection before each turn on an existing thread.
@@ -357,19 +359,26 @@ pub const Client = struct {
     fn ensureSessionTitle(self: *Client, session_id: []const u8, title: []const u8) !void {
         const trimmed = std.mem.trim(u8, title, &std.ascii.whitespace);
         if (trimmed.len == 0) return;
-
-        const path = try self.apiPathAlloc("/session/{s}/rename", .{session_id}, null);
-        defer self.allocator.free(path);
-
         const body = try stringifyAlloc(self.allocator, .{ .title = trimmed });
         defer self.allocator.free(body);
 
-        const response = try self.requestJson(.POST, path, body);
-        defer self.allocator.free(response.body);
+        const path = try self.apiPathAlloc("/session/{s}", .{session_id}, null);
+        defer self.allocator.free(path);
+        const status = try self.requestStatus(.PATCH, path, body);
+        if (status == .ok or status == .no_content) return;
+        if (status != .not_found and status != .method_not_allowed) return error.OpencodeRequestFailed;
 
-        if (response.status != .ok and response.status != .no_content) {
-            return error.OpencodeRequestFailed;
-        }
+        // Older OpenCode versions rename through a separate route.
+        const old_path = try self.apiPathAlloc("/session/{s}/rename", .{session_id}, null);
+        defer self.allocator.free(old_path);
+        const old_status = try self.requestStatus(.POST, old_path, body);
+        if (old_status != .ok and old_status != .no_content) return error.OpencodeRequestFailed;
+    }
+
+    fn requestStatus(self: *Client, method: std.http.Method, path: []const u8, body: []const u8) !std.http.Status {
+        const response = try self.requestJson(method, path, body);
+        self.allocator.free(response.body);
+        return response.status;
     }
 
     fn applySessionModel(self: *Client, session_id: []const u8, request: provider_types.SendPromptRequest) !void {
@@ -443,6 +452,7 @@ pub const Client = struct {
         var last_task_summary: ?[]u8 = null;
         defer if (last_task_summary) |summary| self.allocator.free(summary);
 
+        var prompt_listed = false;
         var attempt: usize = 0;
         while (attempt < MAX_POLL_ATTEMPTS) : (attempt += 1) {
             // Stop must end the turn even when OpenCode never acknowledges
@@ -455,7 +465,7 @@ pub const Client = struct {
                 return error.OpencodeTurnInterrupted;
             }
             const has_pending_permissions = try self.handlePendingPermissions(session_id, request, &handled_permission_ids);
-            var latest_snapshot = try self.fetchAssistantSnapshot(self.allocator, session_id, user_message_id);
+            var latest_snapshot = try self.fetchAssistantSnapshot(self.allocator, session_id, user_message_id, &prompt_listed);
             defer latest_snapshot.deinit(self.allocator);
 
             const stream_terminal = if (event_stream_context) |context| eventStreamReachedTerminal(context) else false;
@@ -495,7 +505,7 @@ pub const Client = struct {
 
         try self.emitDiffProgress(request, baseline_diff_payload, &last_diff_payload);
 
-        var final_snapshot = try self.fetchAssistantSnapshot(allocator, session_id, user_message_id);
+        var final_snapshot = try self.fetchAssistantSnapshot(allocator, session_id, user_message_id, &prompt_listed);
         defer final_snapshot.deinit(allocator);
 
         if (std.mem.trim(u8, final_snapshot.text, &std.ascii.whitespace).len > 0) {
@@ -736,6 +746,7 @@ pub const Client = struct {
         allocator: std.mem.Allocator,
         session_id: []const u8,
         user_message_id: ?[]const u8,
+        prompt_listed: *bool,
     ) !AssistantSnapshot {
         const query = try std.fmt.allocPrint(self.allocator, "order=desc&limit={d}", .{MESSAGE_POLL_LIMIT});
         defer self.allocator.free(query);
@@ -751,6 +762,11 @@ pub const Client = struct {
         defer parsed.deinit();
 
         const messages = getObjectField(parsed.value, "data") orelse .null;
+        // OpenCode can accept a prompt shortly before it lists it. Until then
+        // the newest reply and idle row are the previous turn's. Once seen,
+        // the prompt may scroll off this page during a long turn.
+        if (!prompt_listed.*) prompt_listed.* = user_message_id == null or listsMessage(messages, user_message_id.?);
+        if (!prompt_listed.*) return .{ .text = try allocator.dupe(u8, "") };
         var snapshot: AssistantSnapshot = if (findPrimaryAssistantAfterUser(messages, user_message_id)) |latest| .{
             .message_id = if (getOptionalObjectString(latest, "id")) |id| try allocator.dupe(u8, id) else null,
             .text = try extractAssistantTextAlloc(allocator, latest),
@@ -898,6 +914,9 @@ pub const Client = struct {
             .location = .{ .url = url },
             .method = method,
             .payload = payload,
+            // The client reads a 204 without a length until the connection
+            // ends, which OpenCode otherwise leaves open for seconds.
+            .keep_alive = false,
             .response_writer = &body_writer.writer,
             .extra_headers = headers_storage[0..header_count],
         });
@@ -1739,6 +1758,14 @@ fn extractAssistantTaskSummaryAlloc(allocator: std.mem.Allocator, value: std.jso
 /// Index of the anchoring user message in a newest-first window: the message
 /// with `user_message_id`, else the newest user message. When the anchor has
 /// already scrolled out of the window, every message in it belongs to the turn.
+fn listsMessage(messages: std.json.Value, id: []const u8) bool {
+    if (messages != .array) return false;
+    for (messages.array.items) |item| {
+        if (std.mem.eql(u8, getOptionalObjectString(item, "id") orelse continue, id)) return true;
+    }
+    return false;
+}
+
 fn findUserBoundary(items_desc: []const std.json.Value, user_message_id: ?[]const u8) usize {
     for (items_desc, 0..) |item, index| {
         if (!messageIs(item, "user")) continue;
@@ -3214,6 +3241,9 @@ const FakeOpenCodeService = struct {
     stopping: std.atomic.Value(bool) = .init(false),
     interrupts: std.atomic.Value(usize) = .init(0),
     messages_body: []const u8,
+    /// Served for the first requests instead, while `earlier_polls` lasts.
+    earlier_messages_body: []const u8 = "",
+    earlier_polls: usize = 0,
     active_body: []const u8,
 
     fn start(self: *FakeOpenCodeService) !void {
@@ -3259,9 +3289,11 @@ const FakeOpenCodeService = struct {
             break :blk "{}";
         } else if (std.mem.endsWith(u8, path, "/permission"))
             "{\"data\":[]}"
-        else if (std.mem.endsWith(u8, path, "/message"))
-            self.messages_body
-        else if (std.mem.eql(u8, path, "/api/session/active"))
+        else if (std.mem.endsWith(u8, path, "/message")) blk: {
+            if (self.earlier_polls == 0) break :blk self.messages_body;
+            self.earlier_polls -= 1;
+            break :blk self.earlier_messages_body;
+        } else if (std.mem.eql(u8, path, "/api/session/active"))
             self.active_body
         else
             "{}";
@@ -3388,6 +3420,28 @@ test "OpenCode stop ends a turn the service never finishes" {
         client.waitForPromptResult(std.testing.allocator, "ses_1", "msg_user", "", request, &stream_context),
     );
     try std.testing.expectEqual(@as(usize, 1), service.interrupts.load(.acquire));
+}
+
+test "OpenCode follow-up waits for its own prompt instead of taking the last reply" {
+    var service: FakeOpenCodeService = .{
+        .threaded = .init(std.testing.allocator, .{}),
+        .earlier_polls = 3,
+        .earlier_messages_body =
+        \\{"data":[{"id":"idle_1","type":"idle","outcome":"succeeded"},{"id":"msg_a1","type":"assistant","finish":"stop","content":[{"type":"text","text":"old reply"}]},{"id":"msg_u1","type":"user","text":"first"}]}
+        ,
+        .messages_body =
+        \\{"data":[{"id":"idle_2","type":"idle","outcome":"succeeded"},{"id":"msg_a2","type":"assistant","finish":"stop","content":[{"type":"text","text":"new reply"}]},{"id":"msg_u2","type":"user","text":"second"},{"id":"idle_1","type":"idle","outcome":"succeeded"}]}
+        ,
+        .active_body = "{\"data\":{\"ses_1\":{}}}",
+    };
+    try service.start();
+    defer service.stop();
+    var client = try fakeOpenCodeClient(&service);
+    defer client.deinit();
+
+    const reply = try client.waitForPromptResult(std.testing.allocator, "ses_1", "msg_u2", "", .{ .prompt = "second" }, null);
+    defer std.testing.allocator.free(reply);
+    try std.testing.expectEqualStrings("new reply", reply);
 }
 
 test "OpenCode turn ends when the session goes idle without a terminal event" {
