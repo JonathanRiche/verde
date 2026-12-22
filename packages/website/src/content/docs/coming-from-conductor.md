@@ -17,7 +17,7 @@ does, and this page lists them below so you can decide before you switch.
 
 **Last checked: December 22, 2026.** Statements about Conductor come from its
 own docs and changelog on that date. Statements about Verde describe Verde
-v0.1.134. If something here is wrong or out of date,
+v0.1.135. If something here is wrong or out of date,
 [open a GitHub issue](https://github.com/JonathanRiche/verde/issues/new).
 For the wider picture, see [Verde compared with other agent workspaces](/compare).
 

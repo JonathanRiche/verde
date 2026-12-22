@@ -266,6 +266,35 @@ characters, models, standing orders) show up in the desktop app, the web
 client, and the mobile apps, and a message sent from your phone gets the same
 orchestrator. The feature stays experimental and is off by default.
 
+### Skills
+
+A skill is a set of instructions a companion follows for a certain kind of task,
+such as how you like release notes written. Ask your companion to turn something
+into a skill, and it saves one. It can also update its skills, and remove one
+when you ask. For this, turn on **Settings → Agents → Enable Verde MCP**.
+
+Each companion has its own skills, and Verde only tells a companion about its
+own. The **Skills** tab in the companion's side panel, on the desktop and the
+web, lists them. Open one to read or edit it, or to remove it. If the companion
+changed the skill while you were editing, your save is refused and your draft
+stays, so neither version is lost.
+
+Each skill is a `SKILL.md` file of up to 64 KB in the companion's own folder: a
+name and a description between two `---` lines, then the instructions. Names use
+lowercase letters, digits, and dashes. Verde does not keep a skill private from
+other programs on your computer, so do not put passwords or keys in one.
+
+Skills need Verde v0.1.135 or later on the computer the companion lives on.
+
+### Memory
+
+The **Memory** tab holds what a companion keeps between conversations: `SOUL`
+(who it is), `USER` (what it knows about you), and `MEMORY` (what it has
+learned). You can edit each one, up to 64 KB. If the companion changed the file
+while you were editing, Verde does not save over it: your draft stays, and you
+can copy it or load the newer version. **Topics & journal** is read-only on the
+desktop.
+
 ### Live voice
 
 On Linux with PipeWire you can talk to the companion from the desktop app.
