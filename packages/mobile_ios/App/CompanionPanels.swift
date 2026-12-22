@@ -200,93 +200,143 @@ struct CompanionMemoryFile: Identifiable, Equatable {
     }
 }
 
-/// Read and edit one memory file (`companion.memory.write`, at most 64 KB). The save names the version
-/// the draft started from, so it can't replace something the companion wrote meanwhile.
-struct CompanionMemoryEditor: View {
-    let model: CompanionModel
-    let companionID: String
-    let file: CompanionMemoryFile
-    @State private var text = ""
-    /// What the draft started from; background reads never move it.
-    @State private var base: CompanionMemoryFile?
-    @State private var saving = false
-    @State private var conflict = false
-    @State private var error: String?
-    @Environment(\.dismiss) private var dismiss
+/// The draft of one memory file being edited. Saves name the version the draft started from, so a
+/// save can't replace something the companion wrote meanwhile; that refusal keeps the draft.
+@MainActor @Observable final class CompanionMemoryDraft {
+    typealias Write = (_ base: CompanionMemoryFile, _ text: String) async -> String?
+    typealias Refresh = () async -> String?
+    /// The file as the loaded view has it now; nil while that view is missing or loading.
+    typealias Current = () -> CompanionMemoryFile?
 
     static let limit = 64 * 1024
 
-    var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                if let error {
-                    Text(error).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.warning).textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading).padding(12)
-                }
-                if conflict {
-                    Button("Reload, drop my draft") { Task { await reload() } }
-                        .buttonStyle(TonalButtonStyle(fullWidth: false)).disabled(saving)
-                        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.bottom, 8)
-                        .accessibilityIdentifier("companion-memory-reload")
-                }
-                TextEditor(text: $text).font(VerdeTheme.mono(13)).padding(.horizontal, 8)
-                    .accessibilityLabel(file.title)
-                    .accessibilityIdentifier("companion-memory-editor")
-                Text("\(text.utf8.count / 1024) of 64 KB").font(VerdeTheme.ui(11)).foregroundStyle(VerdeTheme.subtle)
-                    .frame(maxWidth: .infinity, alignment: .trailing).padding(8)
-            }
-            .background(VerdeTheme.background)
-            .navigationTitle(file.title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { BarButton("Cancel") { dismiss() }.keyboardShortcut(.cancelAction) }
-                ToolbarItem(placement: .confirmationAction) {
-                    BarButton("Save", bold: true) { Task { await save() } }
-                        .keyboardShortcut("s", modifiers: .command)
-                        .disabled(saving || text == (base ?? file).body || text.utf8.count > Self.limit)
-                }
-            }
-            .onAppear {
-                guard base == nil else { return }
-                base = file
-                text = file.body
-            }
-        }
-        .tint(VerdeTheme.accent)
-        .interactiveDismissDisabled(text != (base ?? file).body)
+    var text: String
+    /// What the draft started from; background reads never move it.
+    private(set) var base: CompanionMemoryFile
+    private(set) var saving = false
+    private(set) var conflict = false
+    private(set) var error: String?
+    @ObservationIgnored private let write: Write
+    @ObservationIgnored private let refresh: Refresh
+    @ObservationIgnored private let current: Current
+    @ObservationIgnored private let step: Duration
+
+    init(file: CompanionMemoryFile, step: Duration = .milliseconds(50),
+         write: @escaping Write, refresh: @escaping Refresh, current: @escaping Current) {
+        base = file
+        text = file.body
+        self.step = step
+        self.write = write
+        self.refresh = refresh
+        self.current = current
     }
 
-    private func save() async {
+    convenience init(model: CompanionModel, companionID: String, file: CompanionMemoryFile) {
+        self.init(file: file, write: { base, text in await model.writeMemory(companionID, base, text: text) },
+                  refresh: { await model.perform(.memoryRefresh, ["id": .string(companionID)]) },
+                  current: {
+                      guard let view = model.memoryView, view.companion_id == companionID, view.loaded else { return nil }
+                      return file.current(in: view)
+                  })
+    }
+
+    /// Text typed but not saved.
+    var unsaved: Bool { text != base.body }
+    var canSave: Bool { !saving && unsaved && text.utf8.count <= Self.limit }
+
+    /// Saves the draft; true once it is saved (the editor then closes).
+    func save() async -> Bool {
         saving = true
         defer { saving = false }
-        let code = await model.writeMemory(companionID, base ?? file, text: text)
+        let code = await write(base, text)
         conflict = code == "memory_conflict"
         error = code.map { companionErrorText($0) }
-        if code == nil {
-            _ = await model.perform(.memoryRefresh, ["id": .string(companionID)])
-            dismiss()
-        }
+        guard code == nil else { return false }
+        _ = await refresh()
+        return true
     }
 
     /// Replaces the draft with the file as the companion left it.
-    private func reload() async {
+    func reload() async {
         saving = true
         defer { saving = false }
-        if let failed = await model.perform(.memoryRefresh, ["id": .string(companionID)]) {
+        if let failed = await refresh() {
             error = failed
             return
         }
         // The view can trail the finished read by a moment.
-        var now = file
+        var now = base
         for _ in 0..<20 {
-            guard let view = model.memoryView, view.companion_id == companionID, view.loaded else { return }
-            now = file.current(in: view)
-            if now.fingerprint != base?.fingerprint { break }
-            try? await Task.sleep(for: .milliseconds(50))
+            guard let shown = current() else { return }
+            now = shown
+            if now.fingerprint != base.fingerprint { break }
+            try? await Task.sleep(for: step)
         }
         base = now
         text = now.body
         conflict = false
         error = nil
+    }
+}
+
+/// Read and edit one memory file (`companion.memory.write`, at most 64 KB). The save names the version
+/// the draft started from, so it can't replace something the companion wrote meanwhile. Unsaved text
+/// only goes away through Save, Reload or a confirmed Cancel.
+struct CompanionMemoryEditor: View {
+    @State private var draft: CompanionMemoryDraft
+    @State private var confirmDiscard = false
+    @Environment(\.dismiss) private var dismiss
+
+    init(model: CompanionModel, companionID: String, file: CompanionMemoryFile) {
+        _draft = State(initialValue: CompanionMemoryDraft(model: model, companionID: companionID, file: file))
+    }
+
+    init(draft: CompanionMemoryDraft) {
+        _draft = State(initialValue: draft)
+    }
+
+    var body: some View {
+        @Bindable var draft = draft
+        NavigationStack {
+            VStack(spacing: 0) {
+                if let error = draft.error {
+                    Text(error).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.warning).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                }
+                if draft.conflict {
+                    Button("Reload, drop my draft") { Task { await draft.reload() } }
+                        .buttonStyle(TonalButtonStyle(fullWidth: false)).disabled(draft.saving)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.bottom, 8)
+                        .accessibilityIdentifier("companion-memory-reload")
+                }
+                TextEditor(text: $draft.text).font(VerdeTheme.mono(13)).padding(.horizontal, 8)
+                    .accessibilityLabel(draft.base.title)
+                    .accessibilityIdentifier("companion-memory-editor")
+                Text("\(draft.text.utf8.count / 1024) of 64 KB").font(VerdeTheme.ui(11)).foregroundStyle(VerdeTheme.subtle)
+                    .frame(maxWidth: .infinity, alignment: .trailing).padding(8)
+            }
+            .background(VerdeTheme.background)
+            .navigationTitle(draft.base.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { BarButton("Cancel", action: cancel).keyboardShortcut(.cancelAction) }
+                ToolbarItem(placement: .confirmationAction) {
+                    BarButton("Save", bold: true) { Task { if await draft.save() { dismiss() } } }
+                        .keyboardShortcut("s", modifiers: .command)
+                        .disabled(!draft.canSave)
+                }
+            }
+            .alert("Discard your changes?", isPresented: $confirmDiscard) {
+                Button("Discard", role: .destructive) { dismiss() }
+                Button("Keep Editing", role: .cancel) {}
+            }
+        }
+        .tint(VerdeTheme.accent)
+        // Swiping the sheet down must not drop unsaved text.
+        .interactiveDismissDisabled(draft.unsaved)
+    }
+
+    private func cancel() {
+        if draft.unsaved { confirmDiscard = true } else { dismiss() }
     }
 }
