@@ -46,6 +46,7 @@ test {
     _ = @import("state/browser_controller.zig");
     _ = @import("state/browser_runtime_access.zig");
     _ = @import("state/chat_controller.zig");
+    _ = @import("state/daemon_recovery.zig");
     _ = @import("state/sidebar_reviews.zig");
     _ = @import("state/side_panel_controller.zig");
     _ = @import("state/muse_tui.zig");

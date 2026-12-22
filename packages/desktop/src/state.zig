@@ -31,6 +31,7 @@ const slash_commands = @import("chat/slash_commands.zig");
 const stack_config = @import("workspace/stack.zig");
 const stb_image = @import("media/stb_image.zig");
 const daemon_client = @import("daemon/client.zig");
+const daemon_recovery = @import("state/daemon_recovery.zig");
 const headless = @import("headless");
 const provider_types = headless.provider_types;
 const providers_protocol = headless.providers_protocol;
@@ -233,6 +234,8 @@ pub const ChangeCursorLoopState = struct {
     refresh_apply_outcome: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
     requested_projection_revision: ?u64 = null,
     unavailable_projection_revision: ?u64 = null,
+    /// Starts a daemon if none is running; returns whether it did.
+    start_daemon_if_gone: *const fn (storage: *const Storage) anyerror!bool = daemon_recovery.startDaemonIfGone,
 
     pub const ProjectionRequestStatus = enum { applied, pending, refresh_unavailable };
 
@@ -630,7 +633,7 @@ fn fetchCompositeSnapshotSeed(storage: *const Storage, loop: *ChangeCursorLoopSt
 /// `daemon_client.pendingUpgrade`), off the frame thread, so an old daemon is
 /// replaced soon after its terminals and turns end. A refusal costs one
 /// immediate RPC; an accepted drain starts this build's daemon. Never starts
-/// a daemon when none answers (storage owns that).
+/// a daemon when none answers (`daemon_recovery` owns that).
 fn maintainDaemonUpgrade(storage: *const Storage, force_check: bool) void {
     // Unit tests never drain or replace a daemon (an inherited endpoint
     // override could name the developer's own).
@@ -664,7 +667,7 @@ fn refreshDaemonFeatures(storage: *const Storage) void {
     if (daemon_features.publish(availability)) loop_wakeup.notify();
 }
 
-fn changeCursorLoopMain(storage: *const Storage, loop: *ChangeCursorLoopState) void {
+pub fn changeCursorLoopMain(storage: *const Storage, loop: *ChangeCursorLoopState) void {
     log.info("change-cursor loop started", .{});
     // Once per launch, off the frame thread: notice an older daemon (and
     // replace it when idle) even if nothing else has asked for the daemon yet.
@@ -676,6 +679,7 @@ fn changeCursorLoopMain(storage: *const Storage, loop: *ChangeCursorLoopState) v
     var seed_failures: u64 = 0;
     var poll_failures: u64 = 0;
     var pending_spins: u64 = 0;
+    var recovery: daemon_recovery.DaemonRecovery = .{};
     while (!loop.shutdown.load(.acquire)) {
         maintainDaemonUpgrade(storage, false);
         if (loop.takeRefreshApplication()) |applied| {
@@ -709,10 +713,15 @@ fn changeCursorLoopMain(storage: *const Storage, loop: *ChangeCursorLoopState) v
                         .{ requested_revision, fetch_reason },
                     );
                     loop.markProjectionRefreshUnavailable(requested_revision);
+                    if (recovery.noteFailure(storage, loop, daemon_client.nowMs())) {
+                        backoff_ms = CHANGE_CURSOR_RETRY_MIN_MS;
+                        continue;
+                    }
                     changeCursorSleep(loop, backoff_ms);
                     backoff_ms = @min(backoff_ms * 2, CHANGE_CURSOR_RETRY_MAX_MS);
                     continue;
                 };
+                recovery.noteAnswered();
                 refresh.requested_projection_revision = requested_revision;
                 if (!loop.publishRefresh(refresh)) {
                     refresh.deinit();
@@ -725,6 +734,7 @@ fn changeCursorLoopMain(storage: *const Storage, loop: *ChangeCursorLoopState) v
         }
         if (storage.currentChangeCursorForPoll()) |cursor| {
             const outcome = pollCoreChangesOnce(storage, loop, cursor);
+            if (outcome != .unavailable) recovery.noteAnswered();
             if (outcome != .unavailable and poll_failures != 0) {
                 log.info("core.changes poll recovered after {d} failed attempts", .{poll_failures});
                 poll_failures = 0;
@@ -744,6 +754,10 @@ fn changeCursorLoopMain(storage: *const Storage, loop: *ChangeCursorLoopState) v
                     if (poll_failures == 1 or poll_failures % 24 == 0) {
                         log.warn("core.changes poll unavailable (attempt {d})", .{poll_failures});
                     }
+                    if (recovery.noteFailure(storage, loop, daemon_client.nowMs())) {
+                        backoff_ms = CHANGE_CURSOR_RETRY_MIN_MS;
+                        continue;
+                    }
                     changeCursorSleep(loop, backoff_ms);
                     backoff_ms = @min(backoff_ms * 2, CHANGE_CURSOR_RETRY_MAX_MS);
                 },
@@ -751,6 +765,7 @@ fn changeCursorLoopMain(storage: *const Storage, loop: *ChangeCursorLoopState) v
         } else {
             var seed_reason: []const u8 = "";
             if (fetchCompositeSnapshotSeed(storage, loop, &seed_reason)) {
+                recovery.noteAnswered();
                 refreshDaemonFeatures(storage);
                 // Wait for the frame's application report before resetting.
                 if (seed_failures != 0) {
@@ -764,6 +779,10 @@ fn changeCursorLoopMain(storage: *const Storage, loop: *ChangeCursorLoopState) v
                         "change-cursor bootstrap failing (attempt {d}): {s}",
                         .{ seed_failures, seed_reason },
                     );
+                }
+                if (recovery.noteFailure(storage, loop, daemon_client.nowMs())) {
+                    backoff_ms = CHANGE_CURSOR_RETRY_MIN_MS;
+                    continue;
                 }
                 changeCursorSleep(loop, backoff_ms);
                 backoff_ms = @min(backoff_ms * 2, CHANGE_CURSOR_RETRY_MAX_MS);
