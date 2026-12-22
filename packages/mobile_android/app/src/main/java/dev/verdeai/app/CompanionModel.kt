@@ -597,11 +597,14 @@ internal class CompanionSession(private val core: CompanionCore, private val sco
 
     val activity = panel("companion_activity") { CoreJson.decodeFromJsonElement<CompanionActivityQuery>(it).data }
     val memory = panel("companion_memory") { CoreJson.decodeFromJsonElement<CompanionMemoryQuery>(it).data }
+    val skills = panel("companion_skills") { CoreJson.decodeFromJsonElement<CompanionSkillsQuery>(it).data }
     val needsYou = panel("companion_needs_you") { CoreJson.decodeFromJsonElement<CompanionNeedsYouQuery>(it).data }
     val crewIndex = panel("companion_crew_index") { CoreJson.decodeFromJsonElement<CompanionCrewIndexQuery>(it).data }
 
     suspend fun refreshActivity(id: String) { dispatch { n, w, rid -> EventCompanionActivityRefresh(now_ms = n, wall_time_ms = w, intent_id = rid, id = id) } }
     suspend fun refreshMemory(id: String) { dispatch { n, w, rid -> EventCompanionMemoryRefresh(now_ms = n, wall_time_ms = w, intent_id = rid, id = id) } }
+    suspend fun refreshSkills(id: String) { dispatch { n, w, rid -> EventCompanionSkillsRefresh(now_ms = n, wall_time_ms = w, intent_id = rid, id = id) } }
+    suspend fun openSkill(id: String, name: String) { dispatch { n, w, rid -> EventCompanionSkillOpen(now_ms = n, wall_time_ms = w, intent_id = rid, id = id, name = name) } }
     suspend fun refreshNeedsYou(id: String?) { dispatch { n, w, rid -> EventCompanionNeedsYouRefresh(now_ms = n, wall_time_ms = w, intent_id = rid, id = id) } }
     suspend fun refreshCrewIndex() { dispatch { n, w, rid -> EventCompanionCrewIndexRefresh(now_ms = n, wall_time_ms = w, intent_id = rid) } }
 
@@ -609,6 +612,20 @@ internal class CompanionSession(private val core: CompanionCore, private val sco
         mutate { n, w, rid -> EventCompanionMemoryWrite(now_ms = n, wall_time_ms = w, intent_id = rid, id = id, file = file, body = body) }.second
     suspend fun undoMemory(id: String, memoryId: String): CompanionSave =
         mutate { n, w, rid -> EventCompanionMemoryUndo(now_ms = n, wall_time_ms = w, intent_id = rid, id = id, memory_id = memoryId) }.second
+    suspend fun writeSkill(id: String, name: String, content: String, expectedFingerprint: String?): CompanionSave =
+        mutate { n, w, rid ->
+            EventCompanionSkillWrite(
+                now_ms = n,
+                wall_time_ms = w,
+                intent_id = rid,
+                id = id,
+                name = name,
+                content = content,
+                expected_fingerprint = expectedFingerprint,
+            )
+        }.second
+    suspend fun removeSkill(id: String, name: String): CompanionSave =
+        mutate { n, w, rid -> EventCompanionSkillRemove(now_ms = n, wall_time_ms = w, intent_id = rid, id = id, name = name) }.second
     suspend fun resolveRoutine(id: String, scheduleId: String, approve: Boolean): CompanionSave =
         mutate { n, w, rid -> EventCompanionRoutineResolve(now_ms = n, wall_time_ms = w, intent_id = rid, id = id, schedule_id = scheduleId, approve = approve) }.second
     suspend fun resolveAccess(id: String, requestId: String, action: String): CompanionSave =
@@ -1034,17 +1051,35 @@ internal class CompanionModel(
         sessionFlow.flatMapLatest { s -> s?.let(pick) ?: flowOf(null) }.stateIn(scope, SharingStarted.Eagerly, null)
     val activity: StateFlow<CompanionActivityView?> = panelOf { it.activity }
     val memory: StateFlow<CompanionMemoryView?> = panelOf { it.memory }
+    val skills: StateFlow<CompanionSkillsView?> = panelOf { it.skills }
     val needsYouCards: StateFlow<CompanionNeedsYouView?> = panelOf { it.needsYou }
     val crewIndex: StateFlow<CompanionCrewIndexView?> = panelOf { it.crewIndex }
 
     fun refreshActivity(id: String) { val s = session ?: return; scope.launch { s.refreshActivity(id) } }
     fun refreshMemory(id: String) { val s = session ?: return; scope.launch { s.refreshMemory(id) } }
+    fun refreshSkills(id: String) { val s = session ?: return; scope.launch { s.refreshSkills(id) } }
+    fun openSkill(id: String, name: String) { val s = session ?: return; scope.launch { s.openSkill(id, name) } }
     fun refreshNeedsYou(id: String?) { val s = session ?: return; scope.launch { s.refreshNeedsYou(id) } }
     fun refreshCrewIndex() { val s = session ?: return; scope.launch { s.refreshCrewIndex() } }
     fun refreshCrew(workspaceId: String, threadId: String) { val s = session ?: return; scope.launch { s.refreshCrew(workspaceId, threadId) } }
     fun makeLead(id: String) = save({ it.update(id, CompanionPatch(lead = true)) })
     fun writeMemory(id: String, file: String, body: String, onSaved: () -> Unit = {}) = save({ it.writeMemory(id, file, body) }) { onSaved() }
     fun undoMemory(id: String, memoryId: String, onSaved: () -> Unit = {}) = save({ it.undoMemory(id, memoryId) }) { onSaved() }
+
+    /** Skill writes return the full [CompanionSave] so callers keep error codes (e.g. `skill_conflict`). */
+    private fun skillWrite(work: suspend (CompanionSession) -> CompanionSave, onDone: (CompanionSave) -> Unit) {
+        val s = session ?: return onDone(CompanionSave.Failed("Connect to the host first.", "offline"))
+        scope.launch {
+            val result = try { work(s) }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { CompanionSave.Failed("Couldn't reach the host. Try again.", "failed") }
+            onDone(result)
+        }
+    }
+    fun writeSkill(id: String, name: String, content: String, expectedFingerprint: String?, onDone: (CompanionSave) -> Unit = {}) =
+        skillWrite({ it.writeSkill(id, name, content, expectedFingerprint) }, onDone)
+    fun removeSkill(id: String, name: String, onDone: (CompanionSave) -> Unit = {}) =
+        skillWrite({ it.removeSkill(id, name) }, onDone)
     fun removeLead(id: String) = save({ it.update(id, CompanionPatch(lead = false)) })
     fun resolveRoutine(id: String, scheduleId: String, approve: Boolean) = save({ it.resolveRoutine(id, scheduleId, approve) })
     fun resolveAccess(id: String, requestId: String, action: String) = save({ it.resolveAccess(id, requestId, action) })

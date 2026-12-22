@@ -1,0 +1,174 @@
+package dev.verdeai.app
+
+import dev.verdeai.core.*
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonElement
+import org.junit.Assert.*
+import org.junit.Test
+
+/** Unit tests for the companion Skills tab helpers, chips, and core session wiring. */
+class CompanionSkillsTest {
+
+    @Test fun problemLabelsMatchPlainNotes() {
+        assertNull(skillProblemLabel(null))
+        assertNull(skillProblemLabel(""))
+        assertEquals("Its header needs fixing", skillProblemLabel("invalid_frontmatter"))
+        assertEquals("Its name doesn't match its folder", skillProblemLabel("name_mismatch"))
+        assertEquals("Too large to open", skillProblemLabel("too_large"))
+        assertEquals("Can't be read", skillProblemLabel("invalid_utf8"))
+        assertEquals("Can't be read", skillProblemLabel("unreadable"))
+        assertEquals("Can't be read", skillProblemLabel("unknown_future_problem"))
+    }
+
+    @Test fun emptyStateAndRemoveConfirmUseCompanionAndSkillNames() {
+        assertEquals(
+            "Moss has no skills yet. Ask Moss to turn something it does well into a skill.",
+            skillEmptyText("Moss"),
+        )
+        assertEquals("Remove triage?", skillRemoveConfirmText("triage", 0L))
+        assertEquals(
+            "Remove triage? 1 other file in its folder will be deleted too.",
+            skillRemoveConfirmText("triage", 1L),
+        )
+        assertEquals(
+            "Remove triage? 3 other files in its folder will be deleted too.",
+            skillRemoveConfirmText("triage", 3L),
+        )
+    }
+
+    @Test fun sizeLimitCountsUtf8BytesNotCharacters() {
+        // 20,000 4-byte emoji = 80,000 UTF-8 bytes (> 64 KB) while String.length is 40,000.
+        val emojiOver = "\uD83D\uDE00".repeat(20_000)
+        assertTrue(emojiOver.length < SKILL_MAX_BYTES)
+        assertTrue(skillUtf8Bytes(emojiOver) > SKILL_MAX_BYTES)
+        assertTrue(isSkillTooLarge(emojiOver))
+
+        val exact = "a".repeat(SKILL_MAX_BYTES)
+        assertEquals(SKILL_MAX_BYTES, skillUtf8Bytes(exact))
+        assertFalse(isSkillTooLarge(exact))
+        assertTrue(isSkillTooLarge(exact + "a"))
+    }
+
+    @Test fun conflictAndLegacyCopyDetection() {
+        assertTrue(isSkillConflict(CompanionSave.Failed("changed", "skill_conflict")))
+        assertFalse(isSkillConflict(CompanionSave.Failed("too large", "skill_too_large")))
+        assertFalse(isSkillConflict(CompanionSave.Saved()))
+
+        val remaining = listOf(CompanionSkill(name = "triage", legacy = true))
+        assertTrue(legacyCopyRemains(remaining, "triage"))
+        assertFalse(legacyCopyRemains(remaining, "other"))
+        assertFalse(legacyCopyRemains(emptyList(), "triage"))
+    }
+
+    @Test fun skillToolCallsProduceSelfChipsLinkedToSkills() {
+        fun toolRow(id: String, title: String, status: String = "completed") = ChatRow(
+            id = id,
+            role = "system",
+            kind = "tool",
+            body = "",
+            created_at_ms = 100L,
+            tool = ChatTool(id = "call-$id", kind = title, title = title, status = status),
+        )
+
+        val created = selfChipFrom(toolRow("1", "verde.create_skill"))
+        assertEquals(SelfChip("1", "Created a skill", memory = false, atMs = 100L, skills = true), created)
+
+        val updated = selfChipFrom(toolRow("2", "mcp__verde__update_skill"))
+        assertEquals(SelfChip("2", "Updated a skill", memory = false, atMs = 100L, skills = true), updated)
+
+        val removed = selfChipFrom(toolRow("3", "remove_skill"))
+        assertEquals(SelfChip("3", "Removed a skill", memory = false, atMs = 100L, skills = true), removed)
+
+        assertNull(selfChipFrom(toolRow("4", "create_skill", status = "failed")))
+    }
+
+    @Test fun skillsTabSitsDirectlyAfterMemory() {
+        val entries = CompanionTab.entries
+        assertEquals(entries.indexOf(CompanionTab.Memory) + 1, entries.indexOf(CompanionTab.Skills))
+        assertEquals("Skills", CompanionTab.Skills.label)
+    }
+
+    @Test fun sessionDecodesSkillsSelectorAndPreservesConflictCode() = runBlocking {
+        val core = object : CompanionCore {
+            override val views = MutableStateFlow<Map<String, JsonElement>>(emptyMap())
+            override val operations = MutableStateFlow<OperationsQuery?>(null)
+            val sent = mutableListOf<Event>()
+            override suspend fun query(selector: String) = views.value[selector] ?: error("missing")
+            override suspend fun send(event: (Long, Long) -> Event) {
+                val e = event(1, 2)
+                sent += e
+                when (e) {
+                    is EventCompanionSkillWrite -> operations.value = OperationsQuery(
+                        1,
+                        "1",
+                        OperationsView(listOf(Operation(e.intent_id, "failed", LocalError(code = "skill_conflict", message = "This skill changed since you opened it.")))),
+                        null,
+                    )
+                    is EventCompanionSkillRemove -> operations.value = OperationsQuery(
+                        1,
+                        "2",
+                        OperationsView(listOf(Operation(e.intent_id, "succeeded", null))),
+                        null,
+                    )
+                    else -> {}
+                }
+            }
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            core.views.value = mapOf(
+                COMPANION_SELECTOR to CoreJson.encodeToJsonElement(
+                    CompanionQuery.serializer(),
+                    CompanionQuery(
+                        1,
+                        "1",
+                        CompanionView(loaded = true, can_edit = true, companions = listOf(CompanionEntry("m", "Moss")), crew = CompanionCrew()),
+                        null,
+                    ),
+                ),
+                "companion_skills" to CoreJson.encodeToJsonElement(
+                    CompanionSkillsQuery.serializer(),
+                    CompanionSkillsQuery(
+                        1,
+                        "1",
+                        CompanionSkillsView(
+                            companion_id = "m",
+                            loaded = true,
+                            supported = true,
+                            skills = listOf(CompanionSkill(name = "triage", description = "Triage bugs", fingerprint = "fp1")),
+                            total = 1,
+                        ),
+                        null,
+                    ),
+                ),
+            )
+            val session = CompanionSession(core, scope)
+            assertEquals("triage", session.skills.value?.skills?.single()?.name)
+
+            session.refreshSkills("m")
+            assertEquals("m", core.sent.filterIsInstance<EventCompanionSkillsRefresh>().single().id)
+
+            session.openSkill("m", "triage")
+            val open = core.sent.filterIsInstance<EventCompanionSkillOpen>().single()
+            assertEquals("m", open.id)
+            assertEquals("triage", open.name)
+
+            val writeResult = session.writeSkill("m", "triage", "---\nname: triage\n---", "fp1")
+            assertTrue(isSkillConflict(writeResult))
+            val write = core.sent.filterIsInstance<EventCompanionSkillWrite>().single()
+            assertEquals("fp1", write.expected_fingerprint)
+
+            val removeResult = session.removeSkill("m", "triage")
+            assertEquals(CompanionSave.Saved(), removeResult)
+            val remove = core.sent.filterIsInstance<EventCompanionSkillRemove>().single()
+            assertEquals("triage", remove.name)
+        } finally {
+            scope.cancel()
+        }
+    }
+}

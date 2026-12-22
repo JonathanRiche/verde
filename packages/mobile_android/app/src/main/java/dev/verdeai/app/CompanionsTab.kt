@@ -88,13 +88,13 @@ internal fun companionStatusLine(needsTitle: String?, workingIn: List<String>, s
 internal fun setupNote(entry: CompanionEntry): String? =
     if (entry.setup_state.name == "pending") "Setting up \u00b7 ${entry.displayName} is getting to know you" else null
 
-/** R5: a self-tool call shown as a chip; [memory] chips open the Memory tab. */
-internal data class SelfChip(val rowId: String, val text: String, val memory: Boolean, val atMs: Long?)
+/** R5: a self-tool call shown as a chip; [memory] opens Memory and [skills] opens Skills. */
+internal data class SelfChip(val rowId: String, val text: String, val memory: Boolean, val atMs: Long?, val skills: Boolean = false)
 
 private fun toolName(tool: ChatTool) = listOfNotNull(tool.title, tool.kind, tool.summary).joinToString(" ").lowercase()
 private fun hasTool(name: String, tool: String) = Regex("(^|[^a-z_])${tool}($|[^a-z_])").containsMatchIn(name)
 
-/** The R5 self tools (`update_soul`, `update_user`, `update_profile`, `finish_setup`, `set_autonomy`, `set_scope`) as chips. */
+/** The R5 self tools (`update_soul`, `update_user`, `update_profile`, `finish_setup`, `set_autonomy`, `set_scope`) and skill tools as chips. */
 internal fun selfChipFrom(row: ChatRow): SelfChip? {
     val tool = row.tool ?: return null
     if (tool.status == "failed" || tool.error != null) return null
@@ -102,15 +102,18 @@ internal fun selfChipFrom(row: ChatRow): SelfChip? {
     val input = try { CoreJson.parseToJsonElement(tool.input.orEmpty()) as? kotlinx.serialization.json.JsonObject } catch (_: Exception) { null }
     fun str(key: String) = (input?.get(key) as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() }
     val text = when {
-        hasTool(name, "update_soul") -> "\u270f\ufe0f Updated personality" to true
-        hasTool(name, "update_user") -> "\u270f\ufe0f Updated what it knows about you" to true
-        hasTool(name, "update_profile") -> (str("name")?.let { "\u270f\ufe0f Renamed to $it" } ?: "\u270f\ufe0f Updated its profile") to true
-        hasTool(name, "finish_setup") -> "\u2713 Finished setting up" to true
-        hasTool(name, "set_autonomy") -> "\u270f\ufe0f Autonomy: ${str("level") ?: "changed"}" to false
-        hasTool(name, "set_scope") -> "\u270f\ufe0f Works across: ${if (str("scope") == "selected") "selected workspaces" else "all workspaces"}" to false
+        hasTool(name, "update_soul") -> Triple("\u270f\ufe0f Updated personality", true, false)
+        hasTool(name, "update_user") -> Triple("\u270f\ufe0f Updated what it knows about you", true, false)
+        hasTool(name, "update_profile") -> Triple(str("name")?.let { "\u270f\ufe0f Renamed to $it" } ?: "\u270f\ufe0f Updated its profile", true, false)
+        hasTool(name, "finish_setup") -> Triple("\u2713 Finished setting up", true, false)
+        hasTool(name, "set_autonomy") -> Triple("\u270f\ufe0f Autonomy: ${str("level") ?: "changed"}", false, false)
+        hasTool(name, "set_scope") -> Triple("\u270f\ufe0f Works across: ${if (str("scope") == "selected") "selected workspaces" else "all workspaces"}", false, false)
+        hasTool(name, "create_skill") -> Triple("Created a skill", false, true)
+        hasTool(name, "update_skill") -> Triple("Updated a skill", false, true)
+        hasTool(name, "remove_skill") -> Triple("Removed a skill", false, true)
         else -> return null
     }
-    return SelfChip(row.id, text.first, text.second, row.created_at_ms)
+    return SelfChip(row.id, text.first, text.second, row.created_at_ms, text.third)
 }
 
 internal fun selfChipsIn(items: List<TranscriptItem>): List<SelfChip> = items.flatMap { item ->
@@ -145,8 +148,8 @@ internal fun crewEntryStatus(entry: CompanionCrewEntry): ChildStatus =
 internal fun companionStartedChat(index: CompanionCrewIndexView?, workspaceId: String, threadId: String): String? =
     index?.crew.orEmpty().firstOrNull { it.thread_id == threadId && it.workspace_id == workspaceId }?.companion_id
 
-/** The tabs of the companion screen, in the mockup's order; Memory and Crew may scroll into view. */
-internal enum class CompanionTab(val label: String) { Chat("Chat"), Needs("Needs you"), Activity("Activity"), Routines("Routines"), Memory("Memory"), Rules("Rules"), Crew("Crew") }
+/** The tabs of the companion screen, in the mockup's order; Memory, Skills and Crew may scroll into view. */
+internal enum class CompanionTab(val label: String) { Chat("Chat"), Needs("Needs you"), Activity("Activity"), Routines("Routines"), Memory("Memory"), Skills("Skills"), Rules("Rules"), Crew("Crew") }
 
 /** Crew rows grouped by workspace label, in first-seen order ("Crew by workspace"). */
 internal fun crewByWorkspace(crew: List<CrewRow>, label: (String) -> String): List<Pair<String, List<CrewRow>>> =
@@ -810,7 +813,7 @@ internal fun CompanionScreen(
                 CompanionTab.Chat -> Column(Modifier.fillMaxSize()) {
                     // Crew pills, Remembered chips and cards sit among the messages, at their time.
                     val inline = rememberCompanionInlines(companion, entry, crew, myCards, ::label, onOpenChat, onMemory = { tab = CompanionTab.Memory },
-                        onRules = { tab = CompanionTab.Rules }, ruleLabels = RuleLabels.of(workspaces))
+                        onRules = { tab = CompanionTab.Rules }, ruleLabels = RuleLabels.of(workspaces), onSkills = { tab = CompanionTab.Skills })
                     // S9: a failed call explains itself here and offers its repair.
                     if (live != null && isActive && liveUi?.phase == LivePhase.Failed) LiveFailureCard(liveUi,
                         onSettings = { live.dismissError(); onLiveSettings() }, onRetry = onLive, onClose = live::dismissError)
@@ -849,6 +852,7 @@ internal fun CompanionScreen(
                     onManage = onRoutines,
                 )
                 CompanionTab.Memory -> MemoryTab(companion, entry)
+                CompanionTab.Skills -> SkillsTab(companion, entry)
                 CompanionTab.Rules -> RulesTab(companion, entry, workspaces, onOpenChat)
                 CompanionTab.Crew -> CrewTab(crew, ::label, onOpenChat)
             }
@@ -1365,7 +1369,7 @@ internal fun inlineCards(cards: List<CompanionNeedsYouCard>, ownThreadId: String
 @Composable
 internal fun rememberCompanionInlines(companion: CompanionModel, entry: CompanionEntry, crew: List<CrewRow>, cards: List<CompanionNeedsYouCard>,
     label: (String) -> String, onOpenChat: (String, String) -> Unit, onMemory: () -> Unit = {}, onRules: () -> Unit = {},
-    ruleLabels: RuleLabels = RuleLabels({ null }, { _, _ -> null })): (List<TranscriptItem>) -> List<TranscriptItem> {
+    ruleLabels: RuleLabels = RuleLabels({ null }, { _, _ -> null }), onSkills: () -> Unit = {}): (List<TranscriptItem>) -> List<TranscriptItem> {
     val activity by companion.activity.collectAsState()
     val state by companion.state.collectAsState()
     val undone = remember(entry.id) { mutableStateListOf<String>() }
@@ -1376,9 +1380,11 @@ internal fun rememberCompanionInlines(companion: CompanionModel, entry: Companio
     val labelNow = rememberUpdatedState(label)
     val openNow = rememberUpdatedState(onOpenChat)
     val memoryNow = rememberUpdatedState(onMemory)
+    val skillsNow = rememberUpdatedState(onSkills)
     val label: (String) -> String = { labelNow.value(it) }
     val onOpenChat: (String, String) -> Unit = { ws, t -> openNow.value(ws, t) }
     val onMemory: () -> Unit = { memoryNow.value() }
+    val onSkills: () -> Unit = { skillsNow.value() }
     val rulesNow = rememberUpdatedState(onRules)
     val onRules: () -> Unit = { rulesNow.value() }
     val labelsNow = rememberUpdatedState(ruleLabels)
@@ -1414,10 +1420,16 @@ internal fun rememberCompanionInlines(companion: CompanionModel, entry: Companio
             })
         }
         selfChipsIn(items).forEach { chip ->
+            val target = when {
+                chip.memory -> "Open memory" to onMemory
+                chip.skills -> "Open skills" to onSkills
+                else -> null
+            }
             extras += InlineAt(afterRowId = chip.rowId, atMs = chip.atMs,
                 item = TranscriptItem.Extra("self:" + chip.rowId) {
-                    SelfToolChip(chip, if (chip.memory) onMemory else null,
-                        onShow = toolRows[chip.rowId]?.let { row -> { showChange(row, chip.text, if (chip.memory) "Open memory" to onMemory else null) } })
+                    SelfToolChip(chip, target?.second,
+                        onShow = toolRows[chip.rowId]?.let { row -> { showChange(row, chip.text, target) } },
+                        openLabel = target?.first ?: "Open memory")
                 })
         }
         // R9: rule and commitment notices, anchored like the R8 self chips.
@@ -1484,15 +1496,15 @@ internal fun AskedChips(asked: List<CompanionOrigin>) {
     }
 }
 
-/** "✏️ Updated personality" etc.; memory chips open the Memory tab. */
+/** "✏️ Updated personality", "Created a skill", etc.; memory chips open Memory and skill chips open Skills. */
 @Composable
-internal fun SelfToolChip(chip: SelfChip, onOpen: (() -> Unit)?, onShow: (() -> Unit)? = null) {
+internal fun SelfToolChip(chip: SelfChip, onOpen: (() -> Unit)?, onShow: (() -> Unit)? = null, openLabel: String = "Open memory") {
     Box(Modifier.padding(vertical = 2.dp)) {
         Box(Modifier.testTag("self-chip").heightIn(min = 32.dp).clip(CircleShape).background(VerdeColors.PanelAlt)
             .then(when {
-                // R10: the chip shows what changed (the sheet links on to Memory).
+                // R10: the chip shows what changed (the sheet links on to Memory or Skills).
                 onShow != null -> Modifier.changeChip(chip.text, onShow)
-                onOpen != null -> Modifier.clickable(role = Role.Button, onClickLabel = "Open memory", onClick = onOpen).nameOnly(chip.text)
+                onOpen != null -> Modifier.clickable(role = Role.Button, onClickLabel = openLabel, onClick = onOpen).nameOnly(chip.text)
                 else -> Modifier.nameOnly(chip.text)
             })
             .padding(horizontal = 10.dp, vertical = 5.dp), contentAlignment = Alignment.Center) {
