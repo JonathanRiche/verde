@@ -196,6 +196,8 @@ const ToolUpdate = struct {
     locations: ?[]const u8 = null,
     raw: ?[]const u8 = null,
     transcript: ?[]const u8 = null,
+    /// Skills the call opened, attached by the daemon (skill_use.zig).
+    skill_uses: ?std.json.Value = null,
 
     /// `transcript_delta` is deliberately absent: partial child text is live
     /// display only, and the block it belongs to arrives again as a complete
@@ -212,6 +214,7 @@ const ToolUpdate = struct {
             .locations = jsonString(object, "locations"),
             .raw = jsonString(object, "raw"),
             .transcript = jsonString(object, "transcript"),
+            .skill_uses = object.get("skill_uses"),
         };
     }
 
@@ -429,6 +432,7 @@ fn upsertTool(
     row.tool_locations = try dupeOptional(allocator, update.locations);
     row.tool_raw = try dupeOptional(allocator, update.raw);
     row.tool_transcript = try dupeOptional(allocator, update.transcript);
+    try setSkillUses(allocator, &row.message, update.skill_uses);
 }
 
 fn mergeTool(allocator: std.mem.Allocator, row: *Row, update: ToolUpdate) !void {
@@ -442,6 +446,7 @@ fn mergeTool(allocator: std.mem.Allocator, row: *Row, update: ToolUpdate) !void 
     if (update.transcript) |value| try appendOptional(allocator, &row.tool_transcript, value);
     if (update.kind) |value| try replaceMessageOptional(allocator, &row.message.tool_call_kind, value);
     if (update.status) |value| try replaceMessageOptional(allocator, &row.message.tool_call_status, value);
+    try setSkillUses(allocator, &row.message, update.skill_uses);
 
     const kind = row.message.tool_call_kind orelse "other";
     const status = row.message.tool_call_status orelse "unknown";
@@ -464,6 +469,49 @@ fn mergeTool(allocator: std.mem.Allocator, row: *Row, update: ToolUpdate) !void 
     allocator.free(row.message.body);
     row.message.author = try allocator.dupe(u8, author);
     row.message.body = try allocator.dupe(u8, body);
+}
+
+/// Replaces the row's uses with an event's; an event without any changes nothing.
+fn setSkillUses(allocator: std.mem.Allocator, message: *store_protocol.Message, value: ?std.json.Value) !void {
+    const items = switch (value orelse return) {
+        .array => |array| array.items,
+        else => return,
+    };
+    var uses: std.ArrayList(store_protocol.MessageSkillUse) = .empty;
+    errdefer {
+        for (uses.items) |use| freeSkillUse(allocator, use);
+        uses.deinit(allocator);
+    }
+    for (items) |item| {
+        if (item != .object) continue;
+        const name = jsonString(item.object, "name") orelse continue;
+        try uses.ensureUnusedCapacity(allocator, 1);
+        const owned_name = try allocator.dupe(u8, name);
+        errdefer allocator.free(owned_name);
+        const path = try allocator.dupe(u8, jsonString(item.object, "path") orelse "");
+        errdefer allocator.free(path);
+        const companion_id = try allocator.dupe(u8, jsonString(item.object, "companion_id") orelse "");
+        errdefer allocator.free(companion_id);
+        const open = try allocator.dupe(u8, jsonString(item.object, "open") orelse "none");
+        uses.appendAssumeCapacity(.{ .name = owned_name, .path = path, .companion_id = companion_id, .open = open });
+    }
+    if (uses.items.len == 0) return;
+    const owned = try uses.toOwnedSlice(allocator);
+    freeSkillUses(allocator, message.skill_uses);
+    message.skill_uses = owned;
+}
+
+fn freeSkillUse(allocator: std.mem.Allocator, use: store_protocol.MessageSkillUse) void {
+    allocator.free(use.name);
+    allocator.free(use.path);
+    allocator.free(use.companion_id);
+    allocator.free(use.open);
+}
+
+fn freeSkillUses(allocator: std.mem.Allocator, uses: []const store_protocol.MessageSkillUse) void {
+    if (uses.len == 0) return;
+    for (uses) |use| freeSkillUse(allocator, use);
+    allocator.free(uses);
 }
 
 fn replaceOptional(allocator: std.mem.Allocator, target: *?[]u8, value: []const u8) !void {
@@ -725,6 +773,7 @@ fn freeMessage(allocator: std.mem.Allocator, message: *store_protocol.Message) v
     if (message.tool_call_id) |value| allocator.free(value);
     if (message.tool_call_kind) |value| allocator.free(value);
     if (message.tool_call_status) |value| allocator.free(value);
+    freeSkillUses(allocator, message.skill_uses);
     message.* = undefined;
 }
 
@@ -807,4 +856,28 @@ test "lingering tools downgrade and content-less think is transient" {
     try std.testing.expectEqualStrings("think", messages[1].tool_call_kind.?);
     try std.testing.expectEqualStrings("completed", messages[1].tool_call_status.?);
     try std.testing.expect(std.mem.indexOf(u8, messages[1].body, "reason") != null);
+}
+
+test "skill uses land on the tool row and survive later updates" {
+    const allocator = std.testing.allocator;
+    const use = "\"skill_uses\":[{\"name\":\"tiny\",\"path\":\"/s/tiny/SKILL.md\",\"companion_id\":\"\",\"open\":\"file\"}]";
+    const events = [_]ChatEvent{
+        .{ .kind = "tool_call", .payload_json = "{\"call_id\":\"c1\",\"kind\":\"read\",\"status\":\"in_progress\",\"input\":\"x\"}" },
+        .{ .kind = "tool_call", .payload_json = "{\"call_id\":\"c1\",\"status\":\"completed\"," ++ use ++ "}" },
+        .{ .kind = "tool_call", .payload_json = "{\"call_id\":\"c1\",\"status\":\"completed\",\"output\":\"late\"}" },
+        // The first event a client sees may already carry them.
+        .{ .kind = "tool_call", .payload_json = "{\"kind\":\"read\",\"status\":\"completed\",\"input\":\"y\"," ++ use ++ "}" },
+        .{ .kind = "tool_call", .payload_json = "{\"call_id\":\"c3\",\"kind\":\"read\",\"status\":\"completed\",\"input\":\"z\",\"skill_uses\":[7,{}]}" },
+    };
+    const messages = try apply(allocator, &events, .{ .status = .completed, .provider = "codex" });
+    defer freeMessages(allocator, messages);
+    try std.testing.expectEqual(@as(usize, 3), messages.len);
+    for (messages[0..2]) |message| {
+        try std.testing.expectEqual(@as(usize, 1), message.skill_uses.len);
+        try std.testing.expectEqualStrings("tiny", message.skill_uses[0].name);
+        try std.testing.expectEqualStrings("/s/tiny/SKILL.md", message.skill_uses[0].path);
+        try std.testing.expectEqualStrings("file", message.skill_uses[0].open);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, messages[0].body, "late") != null);
+    try std.testing.expectEqual(@as(usize, 0), messages[2].skill_uses.len);
 }

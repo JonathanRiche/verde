@@ -343,17 +343,20 @@ pub const Message = struct {
     reply_to: ?MessageReplyTo = null,
     /// Non-image files attached to a user message (e.g. PDFs). Omitted when empty.
     files: []const MessageFile = &.{},
+    /// Skills this tool row opened (`chat.skill_uses.v1`), recorded by the
+    /// daemon; values sent by a client are ignored. Omitted when empty.
+    skill_uses: []const MessageSkillUse = &.{},
 
     /// Same JSON as the default struct encoding, except that a null `sender`
-    /// or `reply_to` and empty `reactions` or `files` are omitted, so message
-    /// fingerprints from before R6 still match.
+    /// or `reply_to` and empty `reactions`, `files` or `skill_uses` are
+    /// omitted, so message fingerprints from before R6 still match.
     pub fn jsonStringify(self: Message, s: anytype) !void {
         try s.beginObject();
         inline for (@typeInfo(Message).@"struct".field_names, @typeInfo(Message).@"struct".field_types) |field_name, field_type| {
             const value = @field(self, field_name);
             const skip = if (comptime std.mem.eql(u8, field_name, "sender") or std.mem.eql(u8, field_name, "reply_to"))
                 value == null
-            else if (comptime std.mem.eql(u8, field_name, "reactions") or std.mem.eql(u8, field_name, "files"))
+            else if (comptime std.mem.eql(u8, field_name, "reactions") or std.mem.eql(u8, field_name, "files") or std.mem.eql(u8, field_name, "skill_uses"))
                 value.len == 0
             else if (comptime @typeInfo(field_type) == .optional)
                 value == null and !s.options.emit_null_optional_fields
@@ -396,7 +399,40 @@ test "message JSON omits a null sender and keeps the pre-R6 encoding" {
     const replied_back = try std.json.parseFromSlice(Message, allocator, replied, .{});
     defer replied_back.deinit();
     try std.testing.expectEqualStrings("a passage", replied_back.value.reply_to.?.quote);
+    const uses = [_]MessageSkillUse{.{ .name = "tiny", .path = "/s/tiny/SKILL.md", .open = "file" }};
+    const used = try encode(allocator, Message{ .message_id = "m", .role = "system", .author = "Read", .body = "x", .skill_uses = &uses });
+    defer allocator.free(used);
+    try std.testing.expect(std.mem.endsWith(u8, used, ",\"skill_uses\":[{\"name\":\"tiny\",\"path\":\"/s/tiny/SKILL.md\",\"companion_id\":\"\",\"open\":\"file\"}]}"));
 }
+
+/// One skill a tool call opened (`chat.skill_uses.v1`): the same object on
+/// stored rows and in the live `tool_call` event's `skill_uses`.
+pub const MessageSkillUse = struct {
+    /// The skill's folder name, or the provider's name for it.
+    name: []const u8,
+    /// Host path of its SKILL.md for display, "" when unknown. Clients never
+    /// send it back: `chat.skill.read` names the recorded use.
+    path: []const u8 = "",
+    /// Companion whose private folder holds the skill, else "".
+    companion_id: []const u8 = "",
+    /// "companion" (this companion's own skill: its Skills tab) | "file"
+    /// (`chat.skill.read` returns it) | "none" (not tappable).
+    open: []const u8 = "none",
+};
+
+/// `chat.skill.read`: the current text of a skill a recorded call opened.
+pub const SkillReadRequest = struct {
+    workspace_id: []const u8,
+    local_thread_id: []const u8,
+    tool_call_id: []const u8,
+    name: []const u8,
+};
+
+pub const SkillReadResult = struct {
+    name: []const u8,
+    path: []const u8,
+    content: []const u8,
+};
 
 /// A quoted passage a user message replies to (`chat.reply_to.v1`). The
 /// same object is the `reply_to` param of `chat.turn.start` / `chat.turn.steer`
