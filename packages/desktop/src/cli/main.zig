@@ -71,6 +71,8 @@ fn dispatchArgs(allocator: std.mem.Allocator, io: std.Io, argv: []const []const 
     if (argv.len <= 1) return .launch_app;
 
     const out: output.Output = .{ .io = io };
+    // Before parsing: everything after it belongs to the command.
+    if (std.mem.eql(u8, argv[1], lease_run.SCOPED_EXEC_COMMAND)) std.process.exit(lease_run.execInOwnScope(allocator, io, out, argv[2..]));
     const parsed = args.parse(argv);
     if (std.mem.eql(u8, parsed.command, "app")) return .launch_app;
     if (std.mem.eql(u8, parsed.command, "--help") or std.mem.eql(u8, parsed.command, "-h") or std.mem.eql(u8, parsed.command, "help")) {
