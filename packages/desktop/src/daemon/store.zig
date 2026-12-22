@@ -1815,7 +1815,9 @@ pub const Store = struct {
         }
         if (request.thread) |thread| {
             inserted.thread = self.insertChatTurnThreadIfMissing(request.workspace_id, thread) catch |err| return mapStoreError(err);
-            self.updateTurnExecutionSettings(request.workspace_id, thread) catch |err| return mapStoreError(err);
+            const keep_settings = !inserted.thread and
+                (self.turnAcceptedForProvider(request.turn_id, request.workspace_id, thread) catch |err| return mapStoreError(err));
+            if (!keep_settings) self.updateTurnExecutionSettings(request.workspace_id, thread) catch |err| return mapStoreError(err);
             self.updateTurnPresentationMetadata(request.workspace_id, thread) catch |err| return mapStoreError(err);
         }
         if (request.generated_title) |generated_title| {
@@ -4698,6 +4700,26 @@ pub const Store = struct {
         else
             false;
         return non_primary or thread.repository_cwd != null;
+    }
+
+    /// Whether acceptance already recorded this turn's settings on its thread. The row then holds
+    /// them, or newer choices made while the turn ran or was stopping, which its commit must not
+    /// undo. A provider changed meanwhile is reverted by the commit (`updateTurnProviderIdentity`),
+    /// so its settings go back with it.
+    fn turnAcceptedForProvider(
+        self: *Self,
+        turn_id: []const u8,
+        workspace_id: []const u8,
+        thread: store_protocol.Thread,
+    ) !bool {
+        const row = (try self.conn.row(
+            "select t.provider from chat_turns c join workspaces w on w.workspace_id = c.workspace_id " ++
+                "join threads t on t.workspace_id = w.id and t.local_thread_id = c.local_thread_id " ++
+                "where c.turn_id = ?1 and c.workspace_id = ?2 and c.local_thread_id = ?3",
+            .{ turn_id, workspace_id, thread.local_thread_id },
+        )) orelse return false;
+        defer row.deinit();
+        return row.int(0) == try providerCode(thread.provider);
     }
 
     fn updateTurnExecutionSettings(
@@ -8416,6 +8438,66 @@ test "turn acceptance atomically creates owners journals one revision and replay
     const after_replay = (try store.conn.row("select count(*) from workspaces", .{})).?;
     defer after_replay.deinit();
     try std.testing.expectEqual(@as(i64, 0), after_replay.int(0));
+}
+
+test "a turn's commit keeps settings changed while it ran or was stopping" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testDbPath(&tmp);
+    defer std.testing.allocator.free(db_path);
+    var store = try Store.init(std.testing.allocator, db_path);
+    defer store.deinit();
+
+    const workspace = testWorkspace("settings-workspace", "Settings");
+    const started: store_protocol.Thread = .{
+        .local_thread_id = "settings-thread",
+        .title = "Settings thread",
+        .provider = "claude",
+        .model_ref = "opus",
+        .fast_mode = "off",
+        .access_mode = "full_access",
+    };
+    _ = try store.acceptTurn(.{
+        .mutation = testHeader("settings-accept", 0),
+        .turn_id = "settings-turn",
+        .workspace = workspace,
+        .thread = started,
+        .started_at_ms = 10,
+        .provider = "claude",
+        .harness = "local_cli",
+        .user_message = .{ .message_id = "settings-user", .role = "user", .author = "You", .body = "go" },
+    });
+    // Web and desktop write picks to the row at once, even while the turn is stopping.
+    var changed = started;
+    changed.model_ref = "sonnet";
+    changed.reasoning_effort = "medium";
+    changed.fast_mode = "on";
+    changed.access_mode = "supervised";
+    _ = try store.upsertThread(.{
+        .mutation = testHeader("settings-change", null),
+        .workspace_id = workspace.workspace_id,
+        .thread = changed,
+    });
+    _ = try store.commitTurn(.{
+        .turn_id = "settings-turn",
+        .workspace_id = workspace.workspace_id,
+        .local_thread_id = started.local_thread_id,
+        .status = .aborted,
+        .started_at_ms = 10,
+        .finished_at_ms = 20,
+        .provider = "claude",
+        .workspace = workspace,
+        .thread = started,
+    });
+    const kept = (try store.conn.row(
+        "select model_ref, reasoning_effort, fast_mode, access_mode from threads where local_thread_id = ?1",
+        .{started.local_thread_id},
+    )).?;
+    defer kept.deinit();
+    try std.testing.expectEqualStrings("sonnet", kept.text(0));
+    try std.testing.expectEqual(try reasoningEffortCode("medium"), kept.int(1));
+    try std.testing.expectEqual(try fastModeCode("on"), kept.int(2));
+    try std.testing.expectEqual(try accessModeCode("supervised"), kept.int(3));
 }
 
 test "turn acceptance failure rolls back missing owners receipt ledger and revision" {

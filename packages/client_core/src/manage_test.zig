@@ -230,6 +230,22 @@ test "new_chat_select pre-fills the desktop's new-chat defaults and keeps explic
     try eql("low", p.s(selection, "effort"));
 }
 
+test "new_chat_select pre-fills a remembered Claude `default` as the opus row with its effort" {
+    const configured =
+        \\{"store_revision":5,"snapshot":{"workspaces":[
+        \\ {"workspace_id":"ws-1","label":"One","path":"/home/u/src/one","provider":"claude","archived":false,"threads":[]}
+        \\]},"config":{"chat":{"new_chat_provider":"claude","new_chat_defaults":[
+        \\ {"provider":"claude","model":"default","reasoning":"medium","fast":false}
+        \\]}}}
+    ;
+    var f = try Fixture.initWith(all_scopes, &.{}, configured);
+    defer f.deinit();
+    _ = try f.intent("new_chat_select", .{ .workspace_id = "ws-1" });
+    const selection = p.get(p.get(try f.view(), "new_chat"), "selection");
+    try eql("opus", p.s(selection, "model"));
+    try eql("medium", p.s(selection, "effort"));
+}
+
 test "workspace_create asks the host to resolve the folder and adopts the id it returns" {
     var f = try Fixture.init(all_scopes, &.{});
     defer f.deinit();

@@ -46,6 +46,8 @@ pub const Thread = struct {
     metadata: store.Thread,
     cwd: []const u8,
     saved: Saved = .{},
+    /// Settings a send is writing to the host, until sync lists them (see `reconcileSelection`).
+    selection_sent: ?m.Selection = null,
     loaded: bool = false,
     edited: bool = false,
     dirty: bool = false,
@@ -105,7 +107,7 @@ fn decimal(a: A, n: u64) E![]const u8 {
     return std.fmt.allocPrint(a, "{d}", .{n});
 }
 fn err(code: []const u8) h.LocalError {
-    return .{ .domain = "lifecycle", .code = code, .message = "Chat action could not be completed.", .retryable = true };
+    return .{ .domain = "lifecycle", .code = code, .message = if (eq(code, "invalid_selection")) "That option isn't available for this model." else "Chat action could not be completed.", .retryable = true };
 }
 fn operation(tx: *h.Transaction, id: []const u8, state: []const u8, failure: ?h.LocalError) void {
     for (@constCast(tx.state.receipts)) |*receipt| if (eq(receipt.operation.intent_id, id)) {
@@ -287,7 +289,7 @@ fn insert(tx: *h.Transaction, ws: []const u8, id: []const u8, meta: store.Thread
     return i;
 }
 fn hostSelection(meta: store.Thread) m.Selection {
-    return .{ .provider = meta.provider, .model = meta.model_ref, .effort = meta.reasoning_effort orelse meta.reasoning_variant, .access = meta.access_mode, .speed = meta.fast_mode };
+    return .{ .provider = meta.provider, .model = c.canonicalModel(meta.provider, meta.model_ref), .effort = meta.reasoning_effort orelse meta.reasoning_variant, .access = meta.access_mode, .speed = meta.fast_mode };
 }
 fn sameSelection(left: m.Selection, right: m.Selection) bool {
     inline for (@typeInfo(m.Selection).@"struct".field_names) |field_name| {
@@ -298,28 +300,49 @@ fn sameSelection(left: m.Selection, right: m.Selection) bool {
     }
     return true;
 }
-/// Local choices survive unchanged host settings. A newer host choice wins;
-/// legacy drafts have no baseline and must not override authoritative settings.
+/// Merges the host's settings into the composer's one setting at a time: a local pick survives
+/// until the host changes that same setting, then the newer host choice wins. Legacy drafts have
+/// no baseline and must not override authoritative settings.
 fn reconcileSelection(tx: *h.Transaction, i: usize, latest: store.Thread) E!void {
     const t = &tx.state.chat.threads[i];
     const selection = hostSelection(latest);
     if (t.saved.selection_base) |base| if (sameSelection(base, selection)) return;
+    const merged = try mergeSelection(tx.allocator(), t, selection);
     t.saved.selection_base = selection;
-    if (!sameSelection(t.saved.selection, selection)) {
+    t.selection_sent = null;
+    if (!sameSelection(t.saved.selection, merged)) {
         if (t.saved.revision == std.math.maxInt(u64)) return error.ResourceLimit;
         t.saved.revision += 1;
-        const provider_changed = !eq(t.saved.selection.provider orelse "", selection.provider orelse "");
-        t.saved.selection = selection;
+        const provider_changed = !eq(t.saved.selection.provider orelse "", merged.provider orelse "");
+        t.saved.selection = merged;
         if (provider_changed) {
             t.catalog_epoch += 1;
             t.dynamic_models = .null;
             t.slash = .null;
-            if (online(tx) and scope(tx, "runtime:read") and c.supportsModelDiscovery(selection.provider orelse latest.provider)) try call(tx, i, .model_list, "provider.models.list", .{ .provider = selection.provider orelse latest.provider, .project_path = t.cwd }, false, "");
+            if (online(tx) and scope(tx, "runtime:read") and c.supportsModelDiscovery(merged.provider orelse latest.provider)) try call(tx, i, .model_list, "provider.models.list", .{ .provider = merged.provider orelse latest.provider, .project_path = t.cwd }, false, "");
         }
         t.confirmation = null;
     }
     tx.changed = true;
     try persist(tx, i);
+}
+fn mergeSelection(a: A, t: *const Thread, latest: m.Selection) E!m.Selection {
+    const base = t.saved.selection_base orelse return latest;
+    var merged = t.saved.selection;
+    inline for (@typeInfo(m.Selection).@"struct".field_names) |name| {
+        const now = @field(latest, name);
+        // Our own send coming back is not another client's choice: a pick made since then stays.
+        const echo = if (t.selection_sent) |sent| optEq(now, @field(sent, name)) else false;
+        if (!echo and !optEq(now, @field(base, name))) @field(merged, name) = now;
+    }
+    if (!optEq(merged.provider, t.saved.selection.provider)) return latest;
+    if (!optEq(merged.model, t.saved.selection.model)) {
+        // Another client moved the chat to a model that may not offer the local effort or speed.
+        const catalogs = try c.catalogs(a, merged, t.dynamic_models, .null);
+        if (!c.contains(catalogs.efforts, merged.effort)) merged.effort = latest.effort;
+        if (!c.contains(catalogs.speeds, merged.speed)) merged.speed = latest.speed;
+    }
+    return merged;
 }
 fn persist(tx: *h.Transaction, i: usize) E!void {
     const t = &tx.state.chat.threads[i];
@@ -469,7 +492,7 @@ fn needsUpsert(t: *const Thread, settings: store.Thread) bool {
     if (t.metadata.draft.len > 0) return true;
     if (!eq(t.metadata.provider, settings.provider)) return true;
     if (!eq(t.metadata.title, settings.title)) return true;
-    if (!optEq(t.metadata.model_ref, settings.model_ref)) return true;
+    if (!optEq(c.canonicalModel(t.metadata.provider, t.metadata.model_ref), settings.model_ref)) return true;
     if (!optEq(t.metadata.reasoning_effort, settings.reasoning_effort)) return true;
     if (!optEq(t.metadata.reasoning_variant, settings.reasoning_variant)) return true;
     if (!optEq(t.metadata.access_mode, settings.access_mode)) return true;
@@ -492,6 +515,8 @@ fn beginSend(tx: *h.Transaction, i: usize, intent_id: []const u8, followup: bool
     const message_id = try std.fmt.allocPrint(a, "{s}:user", .{turn_id});
     t.send = .{ .intent = intent_id, .revision = t.saved.revision, .text = if (followup) t.saved.followup.?.text else if (std.mem.startsWith(u8, t.saved.text, "!!")) t.saved.text[1..] else t.saved.text, .inputs = if (followup) t.saved.followup_inputs else t.saved.inputs, .settings = if (followup) t.saved.followup_settings.? else metadata(t), .turn_id = turn_id, .message_id = message_id, .followup = followup, .voice = voice, .reply = if (followup) t.saved.followup_reply else t.saved.reply };
     t.send_intent = intent_id;
+    const sending = hostSelection(t.send.?.settings);
+    if (t.saved.selection_base) |base| t.selection_sent = if (sameSelection(base, sending)) null else sending;
     t.overlay = &.{};
     try add(m.Row, a, &t.overlay, .{ .id = message_id, .role = "user", .body = t.send.?.text, .delivery = "optimistic", .created_at_ms = tx.state.wall_time_ms, .attachments = try attachments(a, t.send.?.inputs), .reply_to = if (t.send.?.reply) |reply| replyRow(t, reply) else null });
     if (needsUpsert(t, t.send.?.settings)) try upsert(tx, i) else try uploadNext(tx, i);
@@ -914,9 +939,19 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
         var selection = try h.decode(m.Selection, tx.allocator(), event);
         if (selection.effort != null and selection.effort.?.len == 0) selection.effort = null;
         if (selection.provider == null) selection.provider = t.saved.selection.provider;
-        const same_provider = eq(selection.provider orelse "", t.saved.selection.provider orelse "");
+        const picked = selection.model;
+        selection.model = c.canonicalModel(selection.provider, picked);
+        const current = t.saved.selection;
+        const same_provider = eq(selection.provider orelse "", current.provider orelse "");
+        // Only what changes must be on offer. Hosts retire models, so a chat can already run one
+        // that is no longer listed; that must not block its other settings.
+        const same_model = same_provider and optEq(selection.model, current.model);
         const catalogs = try c.catalogs(tx.allocator(), selection, if (same_provider) t.dynamic_models else .null, .null);
-        if (!c.contains(catalogs.models, selection.model) or catalogs.models.len == 0 or !c.contains(catalogs.efforts, selection.effort) or !c.contains(catalogs.access, selection.access) or !c.contains(catalogs.speeds, selection.speed)) {
+        if (catalogs.models.len == 0 or !(same_model or c.contains(catalogs.models, selection.model) or c.contains(catalogs.models, picked)) or
+            !(c.contains(catalogs.efforts, selection.effort) or (same_model and optEq(selection.effort, current.effort))) or
+            !(c.contains(catalogs.access, selection.access) or optEq(selection.access, current.access)) or
+            !(c.contains(catalogs.speeds, selection.speed) or (same_model and optEq(selection.speed, current.speed))))
+        {
             reject(tx, id, "invalid_selection");
             return true;
         }
@@ -1288,6 +1323,9 @@ pub fn complete(tx: *h.Transaction, pending: h.Pending, event: V) E!bool {
                     f.can_retry = eq(f.delivery, "uncertain") or (eq(f.delivery, "unsent") and !eq(f.state, "not_delivered"));
                 }
             }
+            // Drafts saved before `default` became `opus` compare equal to the host's settings.
+            t.saved.selection.model = c.canonicalModel(t.saved.selection.provider, t.saved.selection.model);
+            if (t.saved.selection_base) |*base| base.model = c.canonicalModel(base.provider, base.model);
             try reconcileSelection(tx, i, t.metadata);
             t.loaded = true;
             if (t.dirty) try persist(tx, i);

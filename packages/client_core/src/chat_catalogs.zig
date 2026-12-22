@@ -169,6 +169,13 @@ fn fallback(provider: []const u8) []const []const u8 {
     if (eq(provider, "cursor")) return &.{ "auto", "grok-4.7-medium", "composer-2.5", "cursor-grok-4.5-high", "claude-opus-4-8-thinking-high", "gpt-5.6-sol-medium", "gpt-5.5-medium", "claude-fable-5-thinking-high", "claude-sonnet-5-thinking-high", "gpt-5.6-terra-medium", "gpt-5.6-luna-medium", "gpt-5.4-medium", "gemini-3.1-pro", "gemini-3.5-flash", "kimi-k3", "glm-5.2-high" };
     return &.{};
 }
+/// Claude refs as Verde runs them. Verde stored Claude Code's `default` as its own default before
+/// switching to `opus`, and hosts no longer list that row; the host resolves it the same way at
+/// send time (desktop: `canonicalClaudeModelRef`).
+pub fn canonicalModel(provider: ?[]const u8, model: ?[]const u8) ?[]const u8 {
+    const ref = model orelse return null;
+    return if (eq(provider orelse "", "claude") and eq(ref, "default")) "opus" else ref;
+}
 pub fn contains(items: []const m.Choice, value: ?[]const u8) bool {
     const v = value orelse return true;
     for (items) |item| if (eq(item.id, v) and item.enabled) return true;

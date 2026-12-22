@@ -552,7 +552,10 @@ fn seed(a: A, state: *const h.State, selection: *m.Selection, dynamic: V) E!bool
     var next = selection.*;
     next.model = try a.dupe(u8, model);
     const catalogs = try c.catalogs(a, next, dynamic, .null);
-    if (!c.contains(catalogs.models, next.model)) return false;
+    if (!c.contains(catalogs.models, next.model)) {
+        next.model = c.canonicalModel(provider, next.model);
+        if (!c.contains(catalogs.models, next.model)) return false;
+    }
     const reasoning = p.s(row, "reasoning");
     if (reasoning.len > 0 and c.contains(catalogs.efforts, reasoning)) next.effort = try a.dupe(u8, reasoning);
     if (p.yes(p.get(row, "fast")) and c.contains(catalogs.speeds, "on")) next.speed = "on";

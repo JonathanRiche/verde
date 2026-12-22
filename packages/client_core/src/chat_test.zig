@@ -3702,3 +3702,151 @@ test "Claude host catalog leads with Verde's opus default and offers no Claude C
     try expect(out.efforts.len == 5);
     try eql("max", out.efforts[4].id);
 }
+
+// ---- composer settings: picks survive Stop, send, leaving the chat and host write-backs ----
+
+/// The host lists the fixture thread with these fields changed, and the chat pumps.
+fn hostWrites(f: *Fixture, fields: anytype) !void {
+    var tx = try h.Transaction.init(&f.host);
+    defer tx.deinit();
+    var meta = try h.parse(tx.allocator(), try h.encode(f.a(), tx.state.sync.catalog[0]));
+    const patch = try h.parse(tx.allocator(), try h.encode(f.a(), fields));
+    var it = patch.object.iterator();
+    while (it.next()) |entry| try meta.object.put(tx.allocator(), entry.key_ptr.*, entry.value_ptr.*);
+    tx.state.sync.catalog = try tx.allocator().dupe(V, &.{meta});
+    try chat.pump(&tx);
+    f.a().free(try tx.commit(&f.host, f.a()));
+}
+fn drainStorage(f: *Fixture) !void {
+    while (f.host.state.chat.threads[0].storage_id != null) _ = try f.storage(null, false);
+}
+/// Picks settings as the apps do: the whole shown selection with one field changed.
+fn pick(f: *Fixture, change: anytype) !void {
+    var next = f.host.state.chat.threads[0].saved.selection;
+    inline for (@typeInfo(@TypeOf(change)).@"struct".field_names) |name| @field(next, name) = @field(change, name);
+    const id = try std.fmt.allocPrint(f.a(), "intent-{d}", .{f.serial});
+    _ = try f.intent("composer_select", next);
+    try expect(!h.eq("failed", receiptState(f, id).?));
+    try drainStorage(f);
+}
+fn shownSelection(f: *Fixture) !m.Selection {
+    return std.json.parseFromValueLeaky(m.Selection, f.a(), p.get(p.get(try f.query("composer"), "data"), "selection"), .{});
+}
+/// Claude's live list since Verde's default became `opus`: no `default` row.
+const claude_live = .{ .models = .{
+    .{ .model_id = "opus", .model_name = "Default (Opus 5.6)", .claude_effort_values = .{ "low", "medium", "high" } },
+    .{ .model_id = "sonnet", .model_name = "Sonnet 5.6", .claude_effort_values = .{ "low", "medium", "high" } },
+} };
+fn openClaude(f: *Fixture, model: []const u8) !void {
+    try hostWrites(f, .{ .provider = "claude", .model_ref = model });
+    _ = try f.intent("thread_open", .{});
+    _ = try f.storage(null, false);
+    try f.recorded("chat.message.list", @embedFile("fixtures/chat/page-0.json"));
+    try f.reply("provider.models.list", claude_live);
+    try drainStorage(f);
+}
+
+test "Stop, change effort, send, leave and return keeps the effort in a chat stored on Claude's old default" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try openClaude(&f, "default");
+    // The stored `default` is Verde's default, `opus`, and is shown and picked as that row.
+    try eql("opus", (try shownSelection(&f)).model.?);
+    try f.seedTurn();
+    _ = try f.intent("turn_cancel", .{ .turn_id = "fixture-turn" });
+    try pick(&f, .{ .effort = @as(?[]const u8, "medium") });
+    try pick(&f, .{ .access = @as(?[]const u8, "supervised") });
+    // The stop lands and the stopped turn's commit re-lists the row with its own settings.
+    try f.tail(.{ .status = "aborted", .events = .{} });
+    try f.recorded("chat.message.list", @embedFile("fixtures/chat/committed.json"));
+    try hostWrites(&f, .{ .fast_mode = "off", .last_activity_at = 5 });
+    try eql("medium", (try shownSelection(&f)).effort.?);
+    try f.draft("Continue");
+    _ = try f.intent("send", .{ .draft_revision = try draftRevision(&f) });
+    if (countRpc(&f, "daemon.client.register") > 0) try f.reply("daemon.client.register", .{ .client_id = "client" });
+    if (countRpc(&f, "chat.thread.upsert") > 0) {
+        try eql("medium", p.s(p.get(try f.params("chat.thread.upsert"), "thread"), "reasoning_effort"));
+        try f.reply("chat.thread.upsert", .{ .store_revision = 2 });
+    }
+    const start = try f.params("chat.turn.start");
+    try eql("medium", p.s(start, "reasoning_effort"));
+    try eql("supervised", p.s(start, "access_mode"));
+    try eql("opus", p.s(start, "model_ref"));
+    try f.reply("chat.turn.start", .{ .turn_id = p.s(start, "turn_id") });
+    try drainStorage(&f);
+    try focusAway(&f);
+    try hostWrites(&f, .{ .model_ref = "opus", .reasoning_effort = "medium", .access_mode = "supervised" });
+    _ = try f.intent("thread_open", .{});
+    try eql("medium", (try shownSelection(&f)).effort.?);
+    try eql("supervised", (try shownSelection(&f)).access.?);
+}
+
+test "a chat on a model the host no longer lists still changes its other settings" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try openClaude(&f, "claude-retired-4");
+    try pick(&f, .{ .effort = @as(?[]const u8, "high") });
+    try pick(&f, .{ .access = @as(?[]const u8, "supervised") });
+    try eql("claude-retired-4", (try shownSelection(&f)).model.?);
+    try eql("high", (try shownSelection(&f)).effort.?);
+    // Picking an unlisted model, or an effort the model lacks, is still refused, with a reason.
+    const before = f.serial;
+    _ = try f.intent("composer_select", m.Selection{ .provider = "claude", .model = "claude-retired-3", .effort = "high" });
+    _ = try f.intent("composer_select", m.Selection{ .provider = "claude", .model = "sonnet", .effort = "ultra" });
+    for (before..f.serial) |n| {
+        const id = try std.fmt.allocPrint(f.a(), "intent-{d}", .{n});
+        try eql("failed", receiptState(&f, id).?);
+        for (f.host.state.receipts) |r| if (h.eq(r.operation.intent_id, id)) try eql("That option isn't available for this model.", r.operation.@"error".?.message);
+    }
+    try eql("high", (try shownSelection(&f)).effort.?);
+}
+
+test "an older host's listed `default` can still be picked for Claude" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try hostWrites(&f, .{ .provider = "claude", .model_ref = "sonnet" });
+    _ = try f.intent("thread_open", .{});
+    _ = try f.storage(null, false);
+    try f.recorded("chat.message.list", @embedFile("fixtures/chat/page-0.json"));
+    try f.reply("provider.models.list", .{ .models = .{ .{ .model_id = "default", .model_name = "Default (Opus 5.6)" }, .{ .model_id = "sonnet", .model_name = "Sonnet 5.6" } } });
+    try drainStorage(&f);
+    try pick(&f, .{ .model = @as(?[]const u8, "default") });
+    try eql("opus", (try shownSelection(&f)).model.?);
+}
+
+test "host changes to one setting keep the phone's unsent pick of another" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try hostWrites(&f, .{ .fast_mode = null });
+    try openClaude(&f, "opus");
+    try pick(&f, .{ .effort = @as(?[]const u8, "medium") });
+    // A turn start records `off` where the row had no speed yet; another client changes access.
+    try hostWrites(&f, .{ .fast_mode = "off" });
+    try hostWrites(&f, .{ .access_mode = "supervised" });
+    try eql("medium", (try shownSelection(&f)).effort.?);
+    try eql("supervised", (try shownSelection(&f)).access.?);
+    // A newer host choice of the same setting wins.
+    try hostWrites(&f, .{ .reasoning_effort = "high" });
+    try eql("high", (try shownSelection(&f)).effort.?);
+    // A model picked elsewhere drops an effort that model does not offer.
+    try hostWrites(&f, .{ .reasoning_effort = null });
+    try pick(&f, .{ .effort = @as(?[]const u8, "low") });
+    try hostWrites(&f, .{ .provider = "codex", .model_ref = "gpt-5.5" });
+    try expect((try shownSelection(&f)).effort == null);
+}
+
+test "the host echoing a send does not undo a setting picked right after it" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try openClaude(&f, "opus");
+    try pick(&f, .{ .effort = @as(?[]const u8, "medium") });
+    try f.draft("go");
+    _ = try f.intent("send", .{ .draft_revision = try draftRevision(&f) });
+    try pick(&f, .{ .effort = @as(?[]const u8, "high") });
+    try hostWrites(&f, .{ .reasoning_effort = "medium" });
+    try eql("high", (try shownSelection(&f)).effort.?);
+    // Once echoed, a later host choice wins again.
+    try hostWrites(&f, .{ .reasoning_effort = "low" });
+    try hostWrites(&f, .{ .reasoning_effort = "medium" });
+    try eql("medium", (try shownSelection(&f)).effort.?);
+}
