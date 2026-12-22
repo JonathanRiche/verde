@@ -1575,7 +1575,7 @@ fn runSlowConfigDoesNotBlockTailScenario(allocator: std.mem.Allocator, io: std.I
     while (shutdown_attempt < 100) : (shutdown_attempt += 1) {
         var cleaned = try client.call("session.cleanup", .{});
         defer cleaned.deinit();
-        var shutdown = try client.call("daemon.prepareShutdown", .{});
+        var shutdown = try prepareShutdown(&client);
         defer shutdown.deinit();
         if (shutdown.response.isOk()) {
             shutdown_accepted = true;
@@ -1939,7 +1939,7 @@ fn runPrepareGateScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     defer created.deinit();
     if (!created.response.isOk()) return error.PrepareGateSessionCreateFailed;
 
-    var refused = try client.call("daemon.prepareShutdown", .{});
+    var refused = try prepareShutdown(&client);
     defer refused.deinit();
     const session_error = refused.response.err orelse return error.PrepareGateSessionNotRefused;
     if (!std.mem.eql(u8, session_error.code, headless.protocol.ERR_INVALID_STATE)) return error.PrepareGateWrongSessionError;
@@ -1982,7 +1982,7 @@ fn runPrepareGateScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     const lease_id = if (lease_result == .object) jsonStringValue(lease_result.object.get("lease_id") orelse .null) else null;
     const owned_lease_id = lease_id orelse return error.PrepareGateLeaseIdMissing;
 
-    var lease_refused = try client.call("daemon.prepareShutdown", .{});
+    var lease_refused = try prepareShutdown(&client);
     defer lease_refused.deinit();
     const lease_error = lease_refused.response.err orelse return error.PrepareGateLeaseNotRefused;
     const lease_data = lease_error.data orelse return error.PrepareGateLeaseDataMissing;
@@ -1998,7 +1998,7 @@ fn runPrepareGateScenario(allocator: std.mem.Allocator, io: std.Io) !void {
 
     // Keep-alive turns remain pinned by the inline gate test; the existing
     // graceful-replace scenario also exercises the empty-daemon success path.
-    var accepted = try client.call("daemon.prepareShutdown", .{});
+    var accepted = try prepareShutdown(&client);
     defer accepted.deinit();
     if (!accepted.response.isOk()) return error.PrepareGateFinalPrepareFailed;
     var attempts: usize = 0;
@@ -3657,7 +3657,7 @@ fn runStoreDurableReopenScenario(allocator: std.mem.Allocator, io: std.Io) !void
         if (!first_result.applied) return error.StoreDurableUpsertNotApplied;
         persisted_revision = first_result.store_revision;
 
-        var prepare_parsed = try client.call("daemon.prepareShutdown", .{});
+        var prepare_parsed = try prepareShutdown(&client);
         defer prepare_parsed.deinit();
         if (!prepare_parsed.response.isOk()) return error.StoreDurablePrepareNotAccepted;
         const prepare_result = prepare_parsed.arena_parsed.value.object.get("result") orelse
@@ -4478,7 +4478,7 @@ fn runM5DaemonReplacementCursorScenario(allocator: std.mem.Allocator, io: std.Io
         first_nonce = try allocator.dupe(u8, boot_result.envelope.instance_nonce);
         first_cursor = boot_result.next_cursor;
 
-        var prepare = try client.call("daemon.prepareShutdown", .{});
+        var prepare = try prepareShutdown(&client);
         defer prepare.deinit();
         if (!prepare.response.isOk()) return error.M5ReplacePrepareFailed;
         const prepare_result = prepare.arena_parsed.value.object.get("result") orelse
@@ -4932,7 +4932,7 @@ fn runM5LongPollWakeScenario(allocator: std.mem.Allocator, io: std.Io) !void {
         if (waiter.completed_ms - waiter.started_ms >= 3_500) return error.M5LongPollWaiterTimedOutInstead;
     }
 
-    var prepare = try client.call("daemon.prepareShutdown", .{});
+    var prepare = try prepareShutdown(&client);
     defer prepare.deinit();
     if (!prepare.response.isOk()) return error.M5LongPollPrepareFailed;
     kill_on_unwind = false;
@@ -4989,7 +4989,7 @@ fn runM5LongPollDrainScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     // Let the waiter connect and park before drain begins.
     std.Io.sleep(io, .fromMilliseconds(500), .awake) catch {};
 
-    var prepare = try client.call("daemon.prepareShutdown", .{});
+    var prepare = try prepareShutdown(&client);
     defer prepare.deinit();
     if (!prepare.response.isOk()) return error.M5DrainPrepareFailed;
     kill_on_unwind = false;
@@ -5213,7 +5213,7 @@ fn runM5P4DesktopCursorPlumbingScenario(allocator: std.mem.Allocator, io: std.Io
             if (storage.currentStoreRevision() != 8) return error.M5P4CursorResumeStoreRevision;
         }
 
-        var prepare = try client.call("daemon.prepareShutdown", .{});
+        var prepare = try prepareShutdown(&client);
         defer prepare.deinit();
         if (!prepare.response.isOk()) return error.M5P4CursorPrepareFailed;
         const prepare_result = prepare.arena_parsed.value.object.get("result") orelse
@@ -5576,7 +5576,7 @@ fn runM5P4WorkspaceBeltScenario(allocator: std.mem.Allocator, io: std.Io) !void 
     }
 
     // Prepare + exit so the RO reopen below sees the finalized store.
-    var prepare = try client.call("daemon.prepareShutdown", .{});
+    var prepare = try prepareShutdown(&client);
     defer prepare.deinit();
     if (!prepare.response.isOk()) return error.M5P4BeltPrepareFailed;
     kill_on_unwind = false;
@@ -5970,7 +5970,7 @@ fn runM5P5CliIndependentCursorScenario(allocator: std.mem.Allocator, io: std.Io)
         }
     }
 
-    var prepare = try client.call("daemon.prepareShutdown", .{});
+    var prepare = try prepareShutdown(&client);
     defer prepare.deinit();
     if (!prepare.response.isOk()) return error.M5P5PrepareFailed;
     kill_on_unwind = false;
@@ -6808,6 +6808,46 @@ fn waitChatTurnTerminal(
     return error.ChatTurnDidNotFinish;
 }
 
+/// Asks the daemon to shut down, and again while it only finishes background
+/// writes, such as the backfill of a daemon that has just started. A refusal
+/// for sessions, processes, turns or leases is returned at once.
+fn prepareShutdown(client: *headless.Client) !headless.ParsedResponse {
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        var parsed = try client.call("daemon.prepareShutdown", .{});
+        if (attempt == 400 or !onlyBackgroundWritesBlock(parsed.response)) return parsed;
+        parsed.deinit();
+        platform_runtime.sleepMillis(25);
+    }
+}
+
+/// `prepareShutdown` for a test that reads the raw reply.
+fn requestPrepareShutdown(allocator: std.mem.Allocator, pref_path: []const u8, id: u64) ![]u8 {
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        const reply = try sessionizer.requestAlloc(allocator, pref_path, "daemon.prepareShutdown", .{}, id);
+        errdefer allocator.free(reply);
+        var parsed = try headless.parseResponse(allocator, reply);
+        defer parsed.deinit();
+        if (attempt == 400 or !onlyBackgroundWritesBlock(parsed.response)) return reply;
+        allocator.free(reply);
+        platform_runtime.sleepMillis(25);
+    }
+}
+
+fn onlyBackgroundWritesBlock(response: headless.Response) bool {
+    const data = (response.err orelse return false).data orelse return false;
+    if (data != .object) return false;
+    var background = false;
+    var fields = data.object.iterator();
+    while (fields.next()) |field| {
+        if (field.value_ptr.* != .integer or field.value_ptr.integer == 0) continue;
+        background = std.mem.eql(u8, field.key_ptr.*, "store_writes_in_flight") or std.mem.eql(u8, field.key_ptr.*, "registry_jobs");
+        if (!background) return false;
+    }
+    return background;
+}
+
 fn consumeChatTurn(client: *headless.Client, turn_id: []const u8) !void {
     var parsed = try client.call("chat.turn.consume", .{ .turn_id = turn_id });
     defer parsed.deinit();
@@ -7070,7 +7110,7 @@ fn runChatDisconnectedCommitScenario(allocator: std.mem.Allocator, io: std.Io) !
     try consumeChatTurn(&client, "turn-disc-1");
 
     // Prepare + exit so the store is finalized before RO reopen.
-    var prepare = try client.call("daemon.prepareShutdown", .{});
+    var prepare = try prepareShutdown(&client);
     defer prepare.deinit();
     if (!prepare.response.isOk()) return error.ChatDisconnectPrepareFailed;
     kill_on_unwind = false;
@@ -7169,7 +7209,7 @@ fn runChatDuplicateCommitReceiptScenario(allocator: std.mem.Allocator, io: std.I
         first_revision = first.committed_store_revision orelse return error.ChatDupMissingRevision;
         try consumeChatTurn(&client, "turn-dup-1");
 
-        var prepare = try client.call("daemon.prepareShutdown", .{});
+        var prepare = try prepareShutdown(&client);
         defer prepare.deinit();
         if (!prepare.response.isOk()) return error.ChatDupPrepareFailed;
         kill_on_unwind = false;
@@ -7205,7 +7245,7 @@ fn runChatDuplicateCommitReceiptScenario(allocator: std.mem.Allocator, io: std.I
         defer status.deinit();
         if (!status.response.isOk()) return error.ChatDupStatusFailed;
 
-        var prepare2 = try client2.call("daemon.prepareShutdown", .{});
+        var prepare2 = try prepareShutdown(&client2);
         defer prepare2.deinit();
         if (!prepare2.response.isOk()) return error.ChatDupPrepare2Failed;
         kill_on_unwind = false;
@@ -7357,7 +7397,7 @@ fn runChatKillMidTurnScenario(allocator: std.mem.Allocator, io: std.Io) !void {
         if (retried.committed_store_revision == null) return error.ChatKillRetryMissingRevision;
         try consumeChatTurn(&client2, "turn-kill-retry-1");
 
-        var prepare = try client2.call("daemon.prepareShutdown", .{});
+        var prepare = try prepareShutdown(&client2);
         defer prepare.deinit();
         if (!prepare.response.isOk()) return error.ChatKillPrepareFailed;
         kill_on_unwind = false;
@@ -7505,7 +7545,7 @@ fn runChatFailedAbortedCommitScenario(allocator: std.mem.Allocator, io: std.Io) 
         if (!saw_interrupt_row) return error.ChatAbortMissingInterruptRow;
     }
 
-    var prepare = try client.call("daemon.prepareShutdown", .{});
+    var prepare = try prepareShutdown(&client);
     defer prepare.deinit();
     if (!prepare.response.isOk()) return error.ChatFailPrepareFailed;
     kill_on_unwind = false;
@@ -7654,7 +7694,7 @@ fn runChatCommitFaultRetryScenario(allocator: std.mem.Allocator, io: std.Io) !vo
         if (completion_entries != 1) return error.ChatCommitFaultCompletionJournalCount;
     }
 
-    var prepare = try client.call("daemon.prepareShutdown", .{});
+    var prepare = try prepareShutdown(&client);
     defer prepare.deinit();
     if (!prepare.response.isOk()) return error.ChatCommitFaultPrepareFailed;
     kill_on_unwind = false;
@@ -7745,7 +7785,7 @@ fn runChatSlowCommitDoesNotStallSessionTailScenario(allocator: std.mem.Allocator
     var cleanup = try client.call("session.cleanup", .{});
     defer cleanup.deinit();
 
-    var prepare = try client.call("daemon.prepareShutdown", .{});
+    var prepare = try prepareShutdown(&client);
     defer prepare.deinit();
     if (!prepare.response.isOk()) return error.ChatSlowPrepareFailed;
     kill_on_unwind = false;
@@ -7880,7 +7920,7 @@ fn runWireConcurrentTailDuringSlowStoreCommitScenario(allocator: std.mem.Allocat
         var cleanup = try client.call("session.cleanup", .{});
         defer cleanup.deinit();
         if (!cleanup.response.isOk()) return error.M5WireCleanupFailed;
-        var prepare = try client.call("daemon.prepareShutdown", .{});
+        var prepare = try prepareShutdown(&client);
         defer prepare.deinit();
         if (prepare.response.isOk()) {
             const result = prepare.response.result orelse return error.M5WirePrepareShape;
@@ -7969,7 +8009,7 @@ fn runChatTypedDtoRoundTripScenario(allocator: std.mem.Allocator, io: std.Io) !v
     if (listed.threads.len == 0) return error.ChatDtoListEmpty;
 
     try consumeChatTurn(&client, "turn-dto-1");
-    var prepare = try client.call("daemon.prepareShutdown", .{});
+    var prepare = try prepareShutdown(&client);
     defer prepare.deinit();
     if (!prepare.response.isOk()) return error.ChatDtoPrepareFailed;
     kill_on_unwind = false;
@@ -8181,7 +8221,7 @@ fn runChatTurnParityScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     }
 
     try consumeChatTurn(&client, turn_id);
-    var prepare = try client.call("daemon.prepareShutdown", .{});
+    var prepare = try prepareShutdown(&client);
     defer prepare.deinit();
     if (!prepare.response.isOk()) return error.ChatParityPrepareFailed;
     kill_on_unwind = false;
@@ -8391,7 +8431,7 @@ fn runChatDaemonCommitStaleSnapshotConflictScenario(allocator: std.mem.Allocator
     }
 
     try consumeChatTurn(&client, "turn-conflict-1");
-    var prepare = try client.call("daemon.prepareShutdown", .{});
+    var prepare = try prepareShutdown(&client);
     defer prepare.deinit();
     if (!prepare.response.isOk()) return error.ChatConflictPrepareFailed;
     kill_on_unwind = false;
@@ -8453,7 +8493,7 @@ fn runChatAuthorityFlipPrepareAndCrashObserveScenario(allocator: std.mem.Allocat
         }
 
         // Prepare accepts with committed unconsumed turn present (gate flip).
-        var prepare = try client.call("daemon.prepareShutdown", .{});
+        var prepare = try prepareShutdown(&client);
         defer prepare.deinit();
         if (!prepare.response.isOk()) return error.ChatAuthPrepareUnconsumedFailed;
         kill_on_unwind = false;
@@ -8493,7 +8533,7 @@ fn runChatAuthorityFlipPrepareAndCrashObserveScenario(allocator: std.mem.Allocat
         const committed_thread = try client2.decodeThreadGet(&get);
         if (committed_thread.thread.messages.len < 2) return error.ChatAuthTranscriptMissing;
 
-        var prepare2 = try client2.call("daemon.prepareShutdown", .{});
+        var prepare2 = try prepareShutdown(&client2);
         defer prepare2.deinit();
         if (!prepare2.response.isOk()) return error.ChatAuthPrepare2Failed;
         kill_on_unwind = false;
@@ -8579,7 +8619,7 @@ fn runChatCloseBeforeConsumeReopenScenario(allocator: std.mem.Allocator, io: std
         first_revision = turn.committed_store_revision orelse return error.ChatCloseMissingRevision;
 
         // Close without consume: prepare accepts (authority flip).
-        var prepare = try client.call("daemon.prepareShutdown", .{});
+        var prepare = try prepareShutdown(&client);
         defer prepare.deinit();
         if (!prepare.response.isOk()) return error.ChatClosePrepareFailed;
         kill_on_unwind = false;
@@ -8629,7 +8669,7 @@ fn runChatCloseBeforeConsumeReopenScenario(allocator: std.mem.Allocator, io: std
         } else return error.ChatCloseReopenMissingRevision;
 
         // list should not require consume for durability; prepare still accepts.
-        var prepare2 = try client2.call("daemon.prepareShutdown", .{});
+        var prepare2 = try prepareShutdown(&client2);
         defer prepare2.deinit();
         if (!prepare2.response.isOk()) return error.ChatCloseReopenPrepareFailed;
         kill_on_unwind = false;
@@ -8728,7 +8768,7 @@ fn runChatFocusedCompletionClearScenario(allocator: std.mem.Allocator, io: std.I
     }
 
     try consumeChatTurn(&client, "turn-focus-1");
-    var prepare = try client.call("daemon.prepareShutdown", .{});
+    var prepare = try prepareShutdown(&client);
     defer prepare.deinit();
     if (!prepare.response.isOk()) return error.ChatFocusPrepareFailed;
     kill_on_unwind = false;
@@ -8773,7 +8813,7 @@ fn runChatCompletedTurnReplayRejectScenario(allocator: std.mem.Allocator, io: st
         try waitChatTurnTerminal(io, &client, "turn-replay-1", true);
         try consumeChatTurn(&client, "turn-replay-1");
 
-        var prepare = try client.call("daemon.prepareShutdown", .{});
+        var prepare = try prepareShutdown(&client);
         defer prepare.deinit();
         if (!prepare.response.isOk()) return error.ChatReplayPrepare1Failed;
         kill_on_unwind = false;
@@ -8818,7 +8858,7 @@ fn runChatCompletedTurnReplayRejectScenario(allocator: std.mem.Allocator, io: st
         }
 
         // No wedge: prepareShutdown accepts (no durability_pending live turn).
-        var prepare2 = try client2.call("daemon.prepareShutdown", .{});
+        var prepare2 = try prepareShutdown(&client2);
         defer prepare2.deinit();
         if (!prepare2.response.isOk()) return error.ChatReplayPrepareWedged;
         kill_on_unwind = false;
@@ -8888,7 +8928,7 @@ fn runChatDurableCommitFailAlwaysScenario(allocator: std.mem.Allocator, io: std.
     }
 
     // durability_pending keeps prepare refused (gate still includes pending).
-    var prepare = try client.call("daemon.prepareShutdown", .{});
+    var prepare = try prepareShutdown(&client);
     defer prepare.deinit();
     if (prepare.response.isOk()) return error.ChatFailAlwaysPrepareShouldRefuse;
 
@@ -9136,7 +9176,7 @@ fn runChatMcpCliFlipNoGuiScenario(allocator: std.mem.Allocator, io: std.Io) !voi
         }
 
         // Exit without any consume: M4-P4 gate accepts committed unconsumed turns.
-        var prepare = try client.call("daemon.prepareShutdown", .{});
+        var prepare = try prepareShutdown(&client);
         defer prepare.deinit();
         if (!prepare.response.isOk()) return error.ChatFlipPrepareFailed;
         kill_on_unwind = false;
@@ -9202,7 +9242,7 @@ fn runChatMcpCliFlipNoGuiScenario(allocator: std.mem.Allocator, io: std.Io) !voi
         if (!std.mem.eql(u8, stop_turn2.status, "aborted")) return error.ChatFlipRestartStopStatus;
         if (stop_turn2.committed_store_revision == null) return error.ChatFlipRestartStopRevision;
 
-        var prepare2 = try client2.call("daemon.prepareShutdown", .{});
+        var prepare2 = try prepareShutdown(&client2);
         defer prepare2.deinit();
         if (!prepare2.response.isOk()) return error.ChatFlipRestartPrepareFailed;
         kill_on_unwind = false;
@@ -10064,7 +10104,7 @@ fn runChatMcpToolLayerScenario(allocator: std.mem.Allocator, io: std.Io) !void {
                 .pref_path = pref_path,
             };
             var client = sessionizer.headlessClient(decode_arena.allocator(), &transport);
-            var prepare = try client.call("daemon.prepareShutdown", .{});
+            var prepare = try prepareShutdown(&client);
             defer prepare.deinit();
             if (!prepare.response.isOk()) return error.McpDaemonPrepareFailed;
         }
@@ -10121,7 +10161,7 @@ fn runChatMcpToolLayerScenario(allocator: std.mem.Allocator, io: std.Io) !void {
         defer decode_arena.deinit();
         var transport: sessionizer.HeadlessTransport = .{ .allocator = decode_arena.allocator(), .pref_path = pref_path };
         var client = sessionizer.headlessClient(decode_arena.allocator(), &transport);
-        var prepare = try client.call("daemon.prepareShutdown", .{});
+        var prepare = try prepareShutdown(&client);
         defer prepare.deinit();
         if (!prepare.response.isOk()) return error.McpDaemonPrepareFailed;
         kill_daemon_on_unwind = false;
@@ -10177,7 +10217,7 @@ fn runChatMcpToolLayerScenario(allocator: std.mem.Allocator, io: std.Io) !void {
                 .pref_path = pref_path,
             };
             var client = sessionizer.headlessClient(decode_arena.allocator(), &transport);
-            var prepare = try client.call("daemon.prepareShutdown", .{});
+            var prepare = try prepareShutdown(&client);
             defer prepare.deinit();
             if (!prepare.response.isOk()) return error.McpDaemonPrepareFailed;
         }
@@ -10399,7 +10439,7 @@ fn runChatAdoptionRetryDurabilityScenario(allocator: std.mem.Allocator, io: std.
             try captured_ids.append(allocator, captured);
         }
 
-        var prepare = try client.call("daemon.prepareShutdown", .{});
+        var prepare = try prepareShutdown(&client);
         defer prepare.deinit();
         if (!prepare.response.isOk()) return error.AdoptPrepareFailed;
         kill_on_unwind = false;
@@ -10437,7 +10477,7 @@ fn runChatAdoptionRetryDurabilityScenario(allocator: std.mem.Allocator, io: std.
             }
         }
 
-        var prepare = try client.call("daemon.prepareShutdown", .{});
+        var prepare = try prepareShutdown(&client);
         defer prepare.deinit();
         if (!prepare.response.isOk()) return error.AdoptReopenPrepareFailed;
         kill_on_unwind = false;
@@ -10600,7 +10640,7 @@ fn runChatTranscriptGapAdoptionScenario(allocator: std.mem.Allocator, io: std.Io
     if (adopt_self.dirty) return error.GapAdoptionMarkedDirty;
     try gapItExpectProjectionMatchesDurable(&client, workspace_id, local_thread_id, &thread);
 
-    var prepare = try client.call("daemon.prepareShutdown", .{});
+    var prepare = try prepareShutdown(&client);
     defer prepare.deinit();
     if (!prepare.response.isOk()) return error.GapPrepareFailed;
     kill_on_unwind = false;
@@ -10875,7 +10915,7 @@ fn runLifecyclePrepareShutdownWithLivePty(allocator: std.mem.Allocator, io: std.
         }
     }
 
-    const prepare = try sessionizer.requestAlloc(allocator, pref_path, "daemon.prepareShutdown", .{}, 2);
+    const prepare = try requestPrepareShutdown(allocator, pref_path, 2);
     defer allocator.free(prepare);
     if (std.mem.indexOf(u8, prepare, "\"code\":\"invalid_state\"") == null and
         std.mem.indexOf(u8, prepare, "\"code\": \"invalid_state\"") == null)
@@ -11068,7 +11108,7 @@ fn runLifecycleGracefulReplaceWithTransfer(allocator: std.mem.Allocator, io: std
         std.Io.sleep(io, .fromMilliseconds(1_100), .awake) catch {};
 
         // Store active + unexpired lease must NOT block prepare (transfer path).
-        var prepare_parsed = try client.call("daemon.prepareShutdown", .{});
+        var prepare_parsed = try prepareShutdown(&client);
         defer prepare_parsed.deinit();
         if (!prepare_parsed.response.isOk()) return error.TransferPrepareNotAccepted;
         const prepare_result = prepare_parsed.arena_parsed.value.object.get("result") orelse
@@ -11178,7 +11218,7 @@ fn runLifecycleGracefulReplace(allocator: std.mem.Allocator, io: std.Io) !void {
         }
     }
 
-    const prepare = try sessionizer.requestAlloc(allocator, pref_path, "daemon.prepareShutdown", .{}, 1);
+    const prepare = try requestPrepareShutdown(allocator, pref_path, 1);
     defer allocator.free(prepare);
     if (std.mem.indexOf(u8, prepare, "\"accepted\":true") == null and
         std.mem.indexOf(u8, prepare, "\"accepted\": true") == null)
@@ -11289,7 +11329,7 @@ fn version_skew_blocked_replacement_is_read_only_without_fallback(allocator: std
     }
 
     // Live PTY blocks prepare — the version-skew replacement path cannot drain.
-    const prepare = try sessionizer.requestAlloc(allocator, pref_path, "daemon.prepareShutdown", .{}, 2);
+    const prepare = try requestPrepareShutdown(allocator, pref_path, 2);
     defer allocator.free(prepare);
     if (std.mem.indexOf(u8, prepare, "invalid_state") == null) return error.VersionSkewPrepareShouldRefuse;
 
@@ -12943,7 +12983,7 @@ fn runCompanionMcpReactionScenario(allocator: std.mem.Allocator, io: std.Io) !vo
 
     // 4. Clean shutdown drain semantics.
     {
-        var prep = try client.call("daemon.prepareShutdown", .{});
+        var prep = try prepareShutdown(&client);
         defer prep.deinit();
         if (!prep.response.isOk()) return error.ReactionItPrepareShutdownFailed;
         if (!(jsonObjectField(prep.response.result.?, "accepted").?.bool)) return error.ReactionItPrepareShutdownRefused;
