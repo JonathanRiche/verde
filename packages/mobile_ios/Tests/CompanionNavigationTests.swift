@@ -287,6 +287,51 @@ final class CompanionNavigationTests: XCTestCase {
         assertNoSheet(shell, "companion-thread notification at \(width)")
     }
 
+    /// A notification tapped while a push or pop is still sliding opens its screen once the slide ends,
+    /// instead of being dropped (the route set but the stack never showing it, or the route lost).
+    func testNotificationTappedDuringASlideStillOpensOnPhone() async throws {
+        try await checkNotificationTappedDuringASlideStillOpens(width: 390)
+    }
+
+    func testNotificationTappedDuringASlideStillOpensBesideTheList() async throws {
+        try await checkNotificationTappedDuringASlideStillOpens(width: 1024)
+    }
+
+    private func checkNotificationTappedDuringASlideStillOpens(width: CGFloat) async throws {
+        let companionTap = PushTarget(hostID: "alpha", workspaceID: chatWS, threadID: chatThread, turnID: nil,
+                                      kind: "turn_completed", action: .open, companionID: "juniper")
+        let chatTap = PushTarget(hostID: "alpha", workspaceID: "fixture-ws", threadID: "layout-thread", turnID: nil,
+                                 kind: "turn_completed", action: .open, companionID: nil)
+        let shell = try await launch(width: width)
+        try await settleSteadily(shell)
+
+        // Tapped while a chat is sliding in: the companion replaces it.
+        shell.navigation.path = [chat]
+        // On a phone the chat slides in; beside the list it replaces the detail, so tap mid-update.
+        if width < 700 { try await waitUntil("push sliding", timeout: 5) { self.sliding(shell) } }
+        PushInbox.shared.open(companionTap)
+        try await waitUntil("companion opens after the push", timeout: 10) {
+            shell.navigation.path == [self.companionRoute] && self.stackSettled(shell)
+        }
+        try await settleSteadily(shell)
+        assertNoSheet(shell, "tap during a push")
+
+        // Tapped while Back is sliding the companion out: the chat opens.
+        shell.navigation.path = []
+        if width < 700 { try await waitUntil("pop sliding", timeout: 5) { self.sliding(shell) } }
+        PushInbox.shared.open(chatTap)
+        try await waitUntil("chat opens after the pop", timeout: 10) {
+            shell.navigation.path == [self.chat] && self.stackSettled(shell)
+        }
+        try await settleSteadily(shell)
+        XCTAssertEqual(shell.navigation.path, [chat], "the opened chat stays open")
+    }
+
+    /// A push or pop is running in one of the window's navigation stacks.
+    private func sliding(_ shell: Shell) -> Bool {
+        navigationControllers(in: shell.window.rootViewController).contains { $0.transitionCoordinator != nil }
+    }
+
     func testDraftTranscriptAndTabsSurviveSizeClassChanges() async throws {
         // Often the first root-view launch of a full run (see launch), plus three widths.
         executionTimeAllowance = 120

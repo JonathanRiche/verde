@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import VerdeClient
 
 enum ClientCore {
@@ -724,7 +725,7 @@ struct RootView: View {
             Task { await companion.select(companionID) }
             // Match regular chat notifications (below) and Android: a notification replaces the detail so Back returns to the list.
             let route = HostRoute(host: target.hostID, route: .companion)
-            if navigation.path != [route] { navigation.path = [route] }
+            openWhenStackIsFree([route])
             return
         }
         guard let workspace = target.workspaceID, let thread = target.threadID else { return }
@@ -739,10 +740,24 @@ struct RootView: View {
         case .open, .question: break
         }
         let route = HostRoute(host: target.hostID, route: .thread(workspace: workspace, thread: thread))
-        if path.last == route {
-            NotificationCenter.default.post(name: .verdeChatHandoff, object: nil)
-        } else {
-            path = [route]
+        openWhenStackIsFree([route], handoff: true)
+    }
+
+    /// Shows a notification's route. SwiftUI drops a path change made in the same frame as another
+    /// one (a Back or close just made), leaving the stack out of step with `path`, so the change waits
+    /// for the next main-queue turn and, while a push or pop is sliding, for that slide to end. With
+    /// `handoff`, a chat already on top takes the approval or reply instead of being pushed again.
+    private func openWhenStackIsFree(_ target: [HostRoute], handoff: Bool = false) {
+        DispatchQueue.main.async {
+            if let slide = NavigationSlide.running(),
+               slide.animate(alongsideTransition: nil, completion: { _ in MainActor.assumeIsolated { openWhenStackIsFree(target, handoff: handoff) } }) {
+                return
+            }
+            if handoff, let route = target.last, navigation.path.last == route {
+                NotificationCenter.default.post(name: .verdeChatHandoff, object: nil)
+            } else if navigation.path != target {
+                navigation.path = target
+            }
         }
     }
 
@@ -945,5 +960,26 @@ final class GraceBackgroundTask {
         guard task != .invalid else { return }
         UIApplication.shared.endBackgroundTask(task)
         task = .invalid
+    }
+}
+
+/// A push or pop sliding in one of the app's navigation stacks, in any visible window.
+@MainActor enum NavigationSlide {
+    static func running() -> UIViewControllerTransitionCoordinator? {
+        for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
+            for window in scene.windows where !window.isHidden {
+                if let slide = running(in: window.rootViewController) { return slide }
+            }
+        }
+        return nil
+    }
+
+    private static func running(in controller: UIViewController?) -> UIViewControllerTransitionCoordinator? {
+        guard let controller else { return nil }
+        if let stack = controller as? UINavigationController, let slide = stack.transitionCoordinator { return slide }
+        for child in controller.children {
+            if let slide = running(in: child) { return slide }
+        }
+        return running(in: controller.presentedViewController)
     }
 }
