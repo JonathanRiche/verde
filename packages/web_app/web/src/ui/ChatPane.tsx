@@ -764,7 +764,7 @@ function CommandCard(props: { message: Message; child?: boolean; pane?: LivePane
 
   return (
     <div
-      class={`min-w-0 border ${props.child ? 'rounded-[8px] bg-[#0b0f10] border-[rgba(60,71,76,0.73)]' : 'rounded-[10px] bg-[var(--panel-alt)] border-[var(--border-muted)]'} ${failed() ? '!border-[var(--danger)]' : ''} ${subagent() ? '!border-[color-mix(in_srgb,var(--accent)_45%,var(--border-muted))]' : ''}`}
+      class={`min-w-0 border ${props.child ? 'rounded-[8px] bg-[var(--chat-black)] border-[var(--border-muted)]' : 'rounded-[10px] bg-[var(--panel-alt)] border-[var(--border-muted)]'} ${failed() ? '!border-[var(--danger)]' : ''} ${subagent() ? '!border-[color-mix(in_srgb,var(--accent)_45%,var(--border-muted))]' : ''}`}
     >
       <button
         type="button"
@@ -802,7 +802,7 @@ function CommandCard(props: { message: Message; child?: boolean; pane?: LivePane
           <Show when={truncated()}>
             <button
               type="button"
-              class="mt-1.5 rounded-[5px] bg-[rgba(56,57,62,0.34)] px-2.5 py-1 text-[11px] text-[var(--text-muted)] hover:text-white"
+              class="mt-1.5 rounded-[5px] bg-[var(--panel-muted)] px-2.5 py-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--text)]"
               onClick={toggleShowAll}
             >
               Show all {lineCount()} lines
@@ -859,7 +859,7 @@ function ToolCallGroup(props: { items: Message[]; workingSince: number | null; g
   }
   return (
     <div
-      class="min-w-0 rounded-[10px] border bg-[rgba(40,41,46,0.92)]"
+      class="min-w-0 rounded-[10px] border bg-[var(--panel-alt)]"
       style={{
         'border-color':
           counts().running > 0 && counts().failed === 0 ? 'var(--accent)' : 'var(--border-muted)',
