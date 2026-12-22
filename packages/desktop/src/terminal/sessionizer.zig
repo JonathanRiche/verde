@@ -1236,6 +1236,9 @@ const PosixPtyBackend = if (builtin.os.tag == .windows) struct {} else struct {
             _ = std.c.close(owned_master);
         }
         try setNonBlocking(owned_master);
+        // An agent that inherited it could use this terminal, and its shell
+        // would outlive a killed daemon for as long as that agent runs.
+        _ = std.c.fcntl(owned_master, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
         return .{
             .master_fd = owned_master,
             .child_pid = @intCast(fork_result),
@@ -34893,6 +34896,20 @@ fn testSessionRpc(daemon: *Daemon, request: []const u8) ![]u8 {
     const owned = try daemon.allocator.dupe(u8, request);
     defer daemon.allocator.free(owned);
     return handleSessionizerRequestBytes(daemon, owned);
+}
+
+test "other children do not inherit a terminal's handle" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const session = try PtySession.create(allocator, .{
+        .session_id = "handle-test",
+        .cwd = "/",
+        .pref_path = "/tmp/verde-handle-test",
+        .command = &.{ "/bin/sh", "-c", "exit 0" },
+    });
+    defer session.deinit(allocator);
+    const flags = std.c.fcntl(session.backend.master_fd, std.c.F.GETFD, @as(c_int, 0));
+    try std.testing.expect(flags >= 0 and flags & std.c.FD_CLOEXEC != 0);
 }
 
 test "session.kill ends PTY children that ignore SIGTERM" {
