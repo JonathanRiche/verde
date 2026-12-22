@@ -39,7 +39,14 @@ pub const Reaction = struct { emoji: []const u8, count: u32 = 0, mine: bool = fa
 /// `workspace_id`/`thread_id`, written by `author`. `host_id` is the host's runtime ID (null on
 /// optimistic rows). The row's `body` is the user's own text only.
 pub const ReplyTo = struct { host_id: ?[]const u8 = null, workspace_id: []const u8 = "", thread_id: []const u8 = "", message_id: []const u8, quote: []const u8, author: []const u8 = "" };
-pub const Row = struct { id: []const u8, role: []const u8, kind: []const u8 = "message", author: []const u8 = "", body: []const u8, created_at_ms: ?i64 = null, delivery: []const u8 = "committed", attachments: []const Attachment = &.{}, tool: ?Tool = null, message_id: ?[]const u8 = null, background: ?Background = null, updated_at_ms: ?i64 = null, sender: ?Sender = null, reactions: []const Reaction = &.{}, reply_to: ?ReplyTo = null };
+/// A skill this tool row opened (`chat.skill_uses.v1`), for a "🧩 Using skill: <name>" chip; show it
+/// even while the tool rows are folded. Tapping depends on `open`: `companion` opens that skill in
+/// the Skills tab of `companion_id` (`companion_skill_open {id: companion_id, name}`); `file` sends
+/// `skill_open` with the row's `tool.id` and this `name`; `none` (or anything newer) is a plain
+/// label. `path` is the host path for display, "" when unknown.
+pub const SkillUse = struct { name: []const u8, path: []const u8 = "", companion_id: []const u8 = "", open: []const u8 = "none" };
+/// `skill_uses`: one entry per skill, on the row that first opened it in its turn.
+pub const Row = struct { id: []const u8, role: []const u8, kind: []const u8 = "message", author: []const u8 = "", body: []const u8, created_at_ms: ?i64 = null, delivery: []const u8 = "committed", attachments: []const Attachment = &.{}, tool: ?Tool = null, message_id: ?[]const u8 = null, background: ?Background = null, updated_at_ms: ?i64 = null, sender: ?Sender = null, reactions: []const Reaction = &.{}, reply_to: ?ReplyTo = null, skill_uses: []const SkillUse = &.{} };
 pub const Turn = struct { turn_id: []const u8, status: []const u8, after_seq: []const u8 = "0", started_at_ms: ?i64 = null, elapsed_ms: i64 = 0, stop_pending: bool = false };
 pub const Approval = struct { turn_id: []const u8, call_id: []const u8, title: []const u8, body: []const u8, resolution: []const u8 = "idle", @"error": ?h.LocalError = null };
 pub const Followup = struct { id: []const u8, kind: []const u8, state: []const u8 = "pending", delivery: []const u8 = "unsent", turn_id: []const u8, steer_id: []const u8, next_turn_id: []const u8, text: []const u8, attachments: []const Attachment = &.{}, voice: bool = false, paused: bool = false, can_retry: bool = false, can_pull_back: bool = true, can_dismiss: bool = false, can_send_again: bool = false, checking: bool = false, @"error": ?h.LocalError = null };

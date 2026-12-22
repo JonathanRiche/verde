@@ -1390,7 +1390,9 @@ fn messageRow(a: A, message: store.Message, fallback: []const u8, delivery: []co
     };
     // Non-image files persisted in `message_files` render as file chips without image read indices.
     for (message.files) |file| try add(m.Attachment, a, &items, .{ .local_id = file.path, .name = if (file.name.len > 0) file.name else baseName(file.path), .mime = file.mime, .byte_size = try decimal(a, file.byte_size), .reference = file.path, .status = "committed", .index = null });
-    return .{ .message_id = if (message.message_id.len > 0) message.message_id else null, .id = if (message.message_id.len > 0) message.message_id else fallback, .role = message.role, .author = message.author, .body = message.body, .delivery = delivery, .created_at_ms = message.created_at_ms, .updated_at_ms = message.updated_at_ms, .attachments = items, .kind = if (message.tool_call_id != null) "tool" else "message", .tool = if (message.tool_call_id) |id| try toolView(a, id, message) else null, .sender = if (message.sender) |s| senderFrom(s.kind, s.companion_id, s.name, s.schedule_id) else null };
+    var uses: []const m.SkillUse = &.{};
+    for (message.skill_uses) |use| try add(m.SkillUse, a, &uses, .{ .name = use.name, .path = use.path, .companion_id = use.companion_id, .open = use.open });
+    return .{ .skill_uses = uses, .message_id = if (message.message_id.len > 0) message.message_id else null, .id = if (message.message_id.len > 0) message.message_id else fallback, .role = message.role, .author = message.author, .body = message.body, .delivery = delivery, .created_at_ms = message.created_at_ms, .updated_at_ms = message.updated_at_ms, .attachments = items, .kind = if (message.tool_call_id != null) "tool" else "message", .tool = if (message.tool_call_id) |id| try toolView(a, id, message) else null, .sender = if (message.sender) |s| senderFrom(s.kind, s.companion_id, s.name, s.schedule_id) else null };
 }
 /// R6 `sender` (`{kind, companion_id, name}`) on a stored message, steer event or the tail's
 /// `user_sender`; null when absent (a human row).

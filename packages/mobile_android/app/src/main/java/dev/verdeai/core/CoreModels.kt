@@ -162,6 +162,14 @@ data class ChatReplyTo(
 )
 
 @Serializable
+data class ChatSkillUse(
+    val `name`: String,
+    val `path`: String = "",
+    val `companion_id`: String = "",
+    val `open`: String = "none",
+)
+
+@Serializable
 data class ChatRow(
     val `id`: String,
     val `role`: String,
@@ -178,6 +186,7 @@ data class ChatRow(
     val `sender`: ChatSender? = null,
     val `reactions`: List<ChatReaction> = emptyList(),
     val `reply_to`: ChatReplyTo? = null,
+    val `skill_uses`: List<ChatSkillUse> = emptyList(),
 )
 
 @Serializable
@@ -2022,6 +2031,28 @@ data class EventAttachmentRelease(
     val `wall_time_ms`: Long,
     val `intent_id`: String,
     val `key`: String,
+) : Event()
+
+@Serializable
+@SerialName("skill_open")
+data class EventSkillOpen(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `workspace_id`: String,
+    val `thread_id`: String,
+    val `tool_call_id`: String,
+    val `name`: String,
+) : Event()
+
+@Serializable
+@SerialName("skill_close")
+data class EventSkillClose(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
 ) : Event()
 
 @Serializable
@@ -4374,6 +4405,31 @@ data class AttachmentsQuery(
     val `api_version`: Long,
     val `revision`: String,
     val `data`: AttachmentsView?,
+    val `error`: LocalError?,
+)
+
+@Serializable
+data class OpenedSkill(
+    val `workspace_id`: String,
+    val `thread_id`: String,
+    val `tool_call_id`: String,
+    val `name`: String,
+    val `path`: String = "",
+    val `status`: String = "loading",
+    val `content`: String? = null,
+    val `error`: LocalError? = null,
+)
+
+@Serializable
+data class OpenedSkillView(
+    val `skill`: OpenedSkill? = null,
+)
+
+@Serializable
+data class OpenedSkillQuery(
+    val `api_version`: Long,
+    val `revision`: String,
+    val `data`: OpenedSkillView?,
     val `error`: LocalError?,
 )
 

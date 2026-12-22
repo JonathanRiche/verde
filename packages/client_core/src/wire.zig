@@ -146,6 +146,8 @@ pub const Event = union(enum) {
     companion_brain_switch: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, companion_id: ?[]const u8 = null, provider: []const u8, model: []const u8, effort: ?[]const u8 = null, speed: ?[]const u8 = null, brief: ?bool = null },
     attachment_fetch: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, workspace_id: []const u8, thread_id: []const u8, message_id: []const u8, index: u32 },
     attachment_release: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, key: []const u8 },
+    skill_open: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, workspace_id: []const u8, thread_id: []const u8, tool_call_id: []const u8, name: []const u8 },
+    skill_close: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8 },
     peer_intro_status: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8 },
     peer_intro_grant: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, peer_runtime_id: []const u8, peer_label: []const u8, preset: ?[]const u8 = null, force_reintroduce: bool = false },
     peer_intro_accept: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, target_runtime_id: []const u8, target_instance_id: ?[]const u8 = null, target_label: []const u8, grant_id: []const u8, pairing_token: []const u8, expires_at_ms: ?i64 = null, endpoints: []const peer_intro.Endpoint, force_reintroduce: bool = false },

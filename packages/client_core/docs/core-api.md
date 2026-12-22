@@ -299,6 +299,8 @@ Schedule mutations run concurrently (up to 8, else `busy`); each settles its rec
 | `voice_session_create` | `provider?,model?,voice?,companion_id?`; `voice.session.create` (45 s timeout). It immediately replaces `voice.session` with `{intent_id,status:pending}`, dropping any previous token; on success `status:ready` with the short-lived token, else `status:failed,error_code` (`voice_not_configured`, `voice_key_rejected`, `voice_provider_unavailable`, …). Needs `chat:write`. |
 | `attachment_fetch` | `workspace_id,thread_id,message_id,index`; reads one transcript image with `chat.attachment.read` (`local_thread_id`, `offset`, `length` ≤ 512 KiB and within the runtime response cap) chunk by chunk until `total_bytes` (at most 16 MiB) into the `attachments` view under the key `<workspace_id>\|<thread_id>\|<message_id>\|<index>`. Concurrent fetches of one key share a request; at most 4 run at once. `resource_not_found` → `unavailable`, other errors → `failed` with `error_code`. Bytes never enter the cloned state or receipts (the host keeps them beside it) and are never logged. Needs `chat:read`. |
 | `attachment_release` | `key`; drops that image's bytes and entry (after the app cached it). Only the 4 most recently completed images stay in memory anyway. |
+| `skill_open` | `workspace_id,thread_id,tool_call_id,name`: the chat, the row's `tool.id` and the `name` of one of its `skill_uses` with `open:"file"`. Reads the SKILL.md with `chat.skill.read` (at most 64 KB) into `opened_skill`; the host uses the path it recorded, so no path is sent. Another skill replaces it, and opening the same one again reloads it. Works while the turn is running. Fails `not_found`, `skill_too_large`, `skill_unreadable` or `forbidden` (another companion's private skill). Needs `chat:read`. |
+| `skill_close` | No extra fields; clears `opened_skill`. |
 
 `AttachmentInput` (new local type) is `{local_id,name,mime,byte_size,
 bytes_base64}`. Platform reads picker data before the event; the core never
@@ -353,6 +355,7 @@ Fields marked `?` mean nullable, not unspecified data.
 | `schedules` | `{loaded,loading,saving,supported,can_edit,workspace_id?,now_ms,schedules:[ScheduleEntry],busy_ids:[string],last_run?:{intent_id,schedule_id,workspace_id,thread_id,turn_id?},error?}`. `ScheduleEntry` is the daemon schedule flattened: `{id,name,prompt,target_kind:thread|new_chat,target_workspace_id,target_thread_id,target_provider,target_model,repeat_kind:once|interval|daily,repeat_at_ms?,repeat_every_minutes?,repeat_time,repeat_weekdays:[0-6],enabled,parent_workspace_id,parent_thread_id,created_by,next_run_ms?,last_run_ms?,last_status?:ok|queued|failed|late,last_error?,last_thread_id,run_count,created_at_ms,updated_at_ms}` (empty strings mean unset), in daemon order (next run first, disabled last). `now_ms` is the daemon clock of the last list, for skew-free "next run in". `busy_ids` are schedules with a write in flight; `saving` is true while any write runs. Rows without an id are dropped. |
 | `voice` | `{loaded,loading,configuring,supported,default_provider?,providers:[{id,label,protocol:openai_realtime|gemini_live,configured,key_source:none|environment|verde,model,voice,voices,voice_options:[{id,name,description}]}],session?:{intent_id,status:pending|ready|failed,error_code?,provider,protocol,model,voice,token,expires_at_ms,websocket_url,auth:bearer|query,reasoning_effort,keyterms:[string],instructions,tools:[{name,description,parameters}],companion:{id,name,workspace_id,thread_id}},error?}`. Real-time voice: keys stay on the desktop; `token` is memory-only and is cleared when the app leaves the foreground or the credential is removed. Tool `parameters` is the JSON schema as raw JSON text. `voice_options` are the picker rows in display order (`description` is a short hint such as "Female · multilingual", possibly empty); hosts that send only the `voices` ids get one row per id, named by it. The host always lists the saved `voice`. `reasoning_effort` (xAI `reasoning.effort`, `""` when the host omits it) and `keyterms` (xAI transcription hints, empty strings dropped, at most 100) feed the platform's xAI `session.update`; both are empty for other providers and for older hosts. The platform opens `websocket_url` itself (`bearer`: `Authorization: Bearer <token>`; `query`: the token is already in the URL). |
 | `attachments` | `{items:[{key,status:loading|ready|failed|unavailable,mime,total_bytes,data_base64?,error_code?}]}`; `data_base64` only when `ready`. Transcript rows carry `message_id` (stored ID; null for optimistic rows) and each image attachment its `index` within that message, which together form the key. |
+| `opened_skill` | `{skill?:{workspace_id,thread_id,tool_call_id,name,path,status:loading|ready|failed,content?,error?}}`: the skill read by `skill_open`, one at a time. `content` is the whole SKILL.md (Markdown), only when `ready`; `path` is for display. |
 | `terminal:<id>` | `{terminal_id,workspace_id,label,session_status,attached,cols,rows,next_offset:string?,grid_revision,stale,error:Error?}`; grid cells come from the independent VT snapshot below. |
 
 Supporting shapes:
@@ -376,8 +379,13 @@ Supporting shapes:
   wire seconds timestamp to milliseconds. Buckets use injected wall time.
 - `Row`: `{id,role,kind,body,created_at_ms?,delivery:optimistic|streaming|committed|failed,
   attachments:[Attachment],tool:{id,kind,status}?,subagent:{thread_id,title}?,
-  citation:{path,line?}?}`. K-11 parses `body` through utility queries; unknown
+  citation:{path,line?}?,skill_uses:[SkillUse]}`. K-11 parses `body` through utility queries; unknown
   provider content falls back to readable text, never silently disappears.
+- `SkillUse`: `{name,path,companion_id,open:companion|file|none}` (host capability
+  `chat.skill_uses.v1`): a skill this row opened, for a "🧩 Using skill: <name>" chip, listed once
+  per turn and shown even while tool rows are folded. `companion` opens it in that companion's
+  Skills tab (`companion_skill_open {id:companion_id,name}`), `file` sends `skill_open`, `none` and
+  anything newer is a plain label.
 - `Attachment`: `{local_id,name,mime,byte_size,attachment_id?,reference?,
   uploaded_bytes,status,error?}`; `reference` is daemon-returned, not a phone path.
 - `Turn`: `{turn_id,status,after_seq,started_at_ms?,elapsed_ms,stop_pending}`.

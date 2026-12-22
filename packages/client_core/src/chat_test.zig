@@ -190,6 +190,35 @@ test "chat model discovery failure leaves the loaded chat readable" {
     try expect(t.rows.len > 0);
 }
 
+test "chat rows carry the skills a call opened, live and stored" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try f.seedTurn();
+    const uses = "\"skill_uses\":[{\"name\":\"build\",\"path\":\"/s/build/SKILL.md\",\"companion_id\":\"\",\"open\":\"file\"},{\"name\":\"deploy\",\"path\":\"\",\"companion_id\":\"cmp_a\",\"open\":\"companion\"}]";
+    try f.tail(.{ .status = "running", .events = .{
+        .{ .seq = 1, .kind = "tool_call", .payload_json = "{\"call_id\":\"c1\",\"title\":\"\",\"kind\":\"execute\",\"status\":\"in_progress\",\"input\":\"cat a/SKILL.md\"}" },
+        .{ .seq = 2, .kind = "tool_call", .payload_json = "{\"call_id\":\"c1\",\"title\":\"\",\"status\":\"completed\"," ++ uses ++ "}" },
+    } });
+    const live = f.host.state.chat.threads[0].overlay[0];
+    try eql("c1", live.tool.?.id);
+
+    var g = try Fixture.init();
+    defer g.deinit();
+    _ = try g.intent("thread_open", .{});
+    _ = try g.storage(null, false);
+    try g.recorded("chat.message.list", "{\"messages\":[{\"sort_index\":0,\"message_id\":\"turn:t:msg:0\",\"role\":\"system\",\"author\":\"Ran command\",\"body\":\"Input:\\ncat a/SKILL.md\",\"images\":[],\"image\":null,\"tool_call_id\":\"c1\",\"tool_call_kind\":\"execute\",\"tool_call_status\":\"completed\",\"created_at_ms\":1,\"updated_at_ms\":1," ++ uses ++ "}],\"next_cursor\":null}");
+    const stored = g.host.state.chat.threads[0].rows[0];
+    for ([_]m.Row{ live, stored }) |row| {
+        try expect(row.skill_uses.len == 2);
+        try eql("build", row.skill_uses[0].name);
+        try eql("/s/build/SKILL.md", row.skill_uses[0].path);
+        try eql("file", row.skill_uses[0].open);
+        try eql("cmp_a", row.skill_uses[1].companion_id);
+        try eql("companion", row.skill_uses[1].open);
+    }
+}
+
 test "chat send freezes draft, stages ordered chunks, and preserves newer typing" {
     var f = try Fixture.init();
     defer f.deinit();

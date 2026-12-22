@@ -169,6 +169,7 @@ test {
     _ = @import("schedules_test.zig");
     _ = @import("voice_test.zig");
     _ = @import("attachments_test.zig");
+    _ = @import("opened_skill_test.zig");
     _ = @import("files_test.zig");
     _ = @import("model_contract_test.zig");
     _ = @import("auth_harness.zig");

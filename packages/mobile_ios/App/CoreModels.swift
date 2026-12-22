@@ -673,6 +673,42 @@ extension ChatReplyTo {
     }
 }
 
+struct ChatSkillUse: Codable {
+    var `name`: String
+    var `path`: String = ""
+    var `companion_id`: String = ""
+    var `open`: String = "none"
+}
+
+extension ChatSkillUse {
+    private enum CodingKeys: String, CodingKey {
+        case `name`
+        case `path`
+        case `companion_id`
+        case `open`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`name` = try c.decode(String.self, forKey: .`name`)
+        if !c.contains(.`path`) { self.`path` = "" } else {
+        self.`path` = try c.decode(String.self, forKey: .`path`)
+        }
+        if !c.contains(.`companion_id`) { self.`companion_id` = "" } else {
+        self.`companion_id` = try c.decode(String.self, forKey: .`companion_id`)
+        }
+        if !c.contains(.`open`) { self.`open` = "none" } else {
+        self.`open` = try c.decode(String.self, forKey: .`open`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`name`, forKey: .`name`)
+        try c.encode(self.`path`, forKey: .`path`)
+        try c.encode(self.`companion_id`, forKey: .`companion_id`)
+        try c.encode(self.`open`, forKey: .`open`)
+    }
+}
+
 struct ChatRow: Codable {
     var `id`: String
     var `role`: String
@@ -689,6 +725,7 @@ struct ChatRow: Codable {
     var `sender`: ChatSender? = nil
     var `reactions`: [ChatReaction] = []
     var `reply_to`: ChatReplyTo? = nil
+    var `skill_uses`: [ChatSkillUse] = []
 }
 
 extension ChatRow {
@@ -708,6 +745,7 @@ extension ChatRow {
         case `sender`
         case `reactions`
         case `reply_to`
+        case `skill_uses`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -750,6 +788,9 @@ extension ChatRow {
         if !c.contains(.`reply_to`) { self.`reply_to` = nil } else {
         self.`reply_to` = try c.decodeIfPresent(ChatReplyTo.self, forKey: .`reply_to`)
         }
+        if !c.contains(.`skill_uses`) { self.`skill_uses` = [] } else {
+        self.`skill_uses` = try c.decode([ChatSkillUse].self, forKey: .`skill_uses`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -768,6 +809,7 @@ extension ChatRow {
         try c.encode(self.`sender`, forKey: .`sender`)
         try c.encode(self.`reactions`, forKey: .`reactions`)
         try c.encode(self.`reply_to`, forKey: .`reply_to`)
+        try c.encode(self.`skill_uses`, forKey: .`skill_uses`)
     }
 }
 
@@ -2258,6 +2300,8 @@ enum Event: Codable {
     case `companion_brain_switch`(EventCompanionBrainSwitch)
     case `attachment_fetch`(EventAttachmentFetch)
     case `attachment_release`(EventAttachmentRelease)
+    case `skill_open`(EventSkillOpen)
+    case `skill_close`(EventSkillClose)
     case `peer_intro_status`(EventPeerIntroStatus)
     case `peer_intro_grant`(EventPeerIntroGrant)
     case `peer_intro_accept`(EventPeerIntroAccept)
@@ -2399,6 +2443,8 @@ enum Event: Codable {
         case "companion_brain_switch": self = .`companion_brain_switch`(try EventCompanionBrainSwitch(from: decoder))
         case "attachment_fetch": self = .`attachment_fetch`(try EventAttachmentFetch(from: decoder))
         case "attachment_release": self = .`attachment_release`(try EventAttachmentRelease(from: decoder))
+        case "skill_open": self = .`skill_open`(try EventSkillOpen(from: decoder))
+        case "skill_close": self = .`skill_close`(try EventSkillClose(from: decoder))
         case "peer_intro_status": self = .`peer_intro_status`(try EventPeerIntroStatus(from: decoder))
         case "peer_intro_grant": self = .`peer_intro_grant`(try EventPeerIntroGrant(from: decoder))
         case "peer_intro_accept": self = .`peer_intro_accept`(try EventPeerIntroAccept(from: decoder))
@@ -2541,6 +2587,8 @@ enum Event: Codable {
         case .`companion_brain_switch`(let value): try value.encode(to: encoder)
         case .`attachment_fetch`(let value): try value.encode(to: encoder)
         case .`attachment_release`(let value): try value.encode(to: encoder)
+        case .`skill_open`(let value): try value.encode(to: encoder)
+        case .`skill_close`(let value): try value.encode(to: encoder)
         case .`peer_intro_status`(let value): try value.encode(to: encoder)
         case .`peer_intro_grant`(let value): try value.encode(to: encoder)
         case .`peer_intro_accept`(let value): try value.encode(to: encoder)
@@ -8448,6 +8496,90 @@ extension EventAttachmentRelease {
         try c.encode(self.`key`, forKey: .`key`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
         try tag.encode("attachment_release", forKey: .type)
+    }
+}
+
+struct EventSkillOpen: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `workspace_id`: String
+    var `thread_id`: String
+    var `tool_call_id`: String
+    var `name`: String
+}
+
+extension EventSkillOpen {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `workspace_id`
+        case `thread_id`
+        case `tool_call_id`
+        case `name`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        self.`thread_id` = try c.decode(String.self, forKey: .`thread_id`)
+        self.`tool_call_id` = try c.decode(String.self, forKey: .`tool_call_id`)
+        self.`name` = try c.decode(String.self, forKey: .`name`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`thread_id`, forKey: .`thread_id`)
+        try c.encode(self.`tool_call_id`, forKey: .`tool_call_id`)
+        try c.encode(self.`name`, forKey: .`name`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("skill_open", forKey: .type)
+    }
+}
+
+struct EventSkillClose: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+}
+
+extension EventSkillClose {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("skill_close", forKey: .type)
     }
 }
 
@@ -18372,6 +18504,110 @@ extension AttachmentsQuery {
         self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
         self.`revision` = try c.decode(String.self, forKey: .`revision`)
         self.`data` = try c.decodeIfPresent(AttachmentsView.self, forKey: .`data`)
+        self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`revision`, forKey: .`revision`)
+        try c.encode(self.`data`, forKey: .`data`)
+        try c.encode(self.`error`, forKey: .`error`)
+    }
+}
+
+struct OpenedSkill: Codable {
+    var `workspace_id`: String
+    var `thread_id`: String
+    var `tool_call_id`: String
+    var `name`: String
+    var `path`: String = ""
+    var `status`: String = "loading"
+    var `content`: String? = nil
+    var `error`: LocalError? = nil
+}
+
+extension OpenedSkill {
+    private enum CodingKeys: String, CodingKey {
+        case `workspace_id`
+        case `thread_id`
+        case `tool_call_id`
+        case `name`
+        case `path`
+        case `status`
+        case `content`
+        case `error`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        self.`thread_id` = try c.decode(String.self, forKey: .`thread_id`)
+        self.`tool_call_id` = try c.decode(String.self, forKey: .`tool_call_id`)
+        self.`name` = try c.decode(String.self, forKey: .`name`)
+        if !c.contains(.`path`) { self.`path` = "" } else {
+        self.`path` = try c.decode(String.self, forKey: .`path`)
+        }
+        if !c.contains(.`status`) { self.`status` = "loading" } else {
+        self.`status` = try c.decode(String.self, forKey: .`status`)
+        }
+        if !c.contains(.`content`) { self.`content` = nil } else {
+        self.`content` = try c.decodeIfPresent(String.self, forKey: .`content`)
+        }
+        if !c.contains(.`error`) { self.`error` = nil } else {
+        self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`thread_id`, forKey: .`thread_id`)
+        try c.encode(self.`tool_call_id`, forKey: .`tool_call_id`)
+        try c.encode(self.`name`, forKey: .`name`)
+        try c.encode(self.`path`, forKey: .`path`)
+        try c.encode(self.`status`, forKey: .`status`)
+        try c.encode(self.`content`, forKey: .`content`)
+        try c.encode(self.`error`, forKey: .`error`)
+    }
+}
+
+struct OpenedSkillView: Codable {
+    var `skill`: OpenedSkill? = nil
+}
+
+extension OpenedSkillView {
+    private enum CodingKeys: String, CodingKey {
+        case `skill`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`skill`) { self.`skill` = nil } else {
+        self.`skill` = try c.decodeIfPresent(OpenedSkill.self, forKey: .`skill`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`skill`, forKey: .`skill`)
+    }
+}
+
+struct OpenedSkillQuery: Codable {
+    var `api_version`: UInt32
+    var `revision`: String
+    var `data`: OpenedSkillView?
+    var `error`: LocalError?
+}
+
+extension OpenedSkillQuery {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `revision`
+        case `data`
+        case `error`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        self.`revision` = try c.decode(String.self, forKey: .`revision`)
+        self.`data` = try c.decodeIfPresent(OpenedSkillView.self, forKey: .`data`)
         self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
     }
     func encode(to encoder: Encoder) throws {
