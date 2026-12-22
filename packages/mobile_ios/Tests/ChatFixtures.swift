@@ -71,6 +71,9 @@ final class ChatCore: HostCore {
     var extraRows: [ChatRow] = []
     var holdSelection = false
     var rejectSelection = false
+    /// The `companion_skills` view this core answers; nil answers not found.
+    var companionSkills: CompanionSkillsView? { get { locked { _companionSkills } } set { locked { _companionSkills = newValue } } }
+    private var _companionSkills: CompanionSkillsView?
     private var heldSelection: EventComposerSelect?
     private var _afterFocus: String?
     private var _missing = false
@@ -231,6 +234,9 @@ final class ChatCore: HostCore {
         case "manage": return try encoded(ManageQuery(api_version: 1, revision: String(sequence), data: manageView, error: nil))
         case "home": return try encoded(K09.homeLive)
         case "workspaces": return try encoded(K09.workspacesLive)
+        case "companion_skills":
+            guard let view = _companionSkills else { return Self.notFound }
+            return try encoded(CompanionSkillsQuery(api_version: 1, revision: String(sequence), data: view, error: nil))
         default:
             if selector.hasPrefix("thread:") {
                 guard _ensured else { return Self.notFound }

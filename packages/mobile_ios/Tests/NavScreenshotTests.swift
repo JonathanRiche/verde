@@ -144,6 +144,7 @@ final class NavScreenshotTests: XCTestCase {
                  "workspace_id":"\(chatWS)","thread_id":"\(chatThread)","sort_index":1}]}
                 """.utf8)
             case .linksList: return Data(#"{"links":[]}"#.utf8)
+            case .skillsRefresh, .skillOpen: return Data("{}".utf8)
             default: throw CompanionRPCError.remote(code: "unscripted")
             }
         }
@@ -204,6 +205,161 @@ final class NavScreenshotTests: XCTestCase {
         }
         await hosts.close()
         FocusClaim.owner = nil
+    }
+
+    /// The companion's Skills tab (companion screen → Companions sheet → the companion → Skills) with
+    /// fake skills: the list, an open skill, the editor, and the empty and error states, in light and
+    /// dark, on whatever device runs it (iPhone, or iPad full width and a narrow split). Files are
+    /// `<size>-<scheme>-skills-<state>.png`.
+    func testCaptureSkillsScreens() async throws {
+        guard let dir = ProcessInfo.processInfo.environment["VERDE_NAV_SHOTS"], !dir.isEmpty else {
+            throw XCTSkip("Set TEST_RUNNER_VERDE_NAV_SHOTS to a folder to capture the Skills screens.")
+        }
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
+            throw XCTSkip("No window scene in the test host.")
+        }
+        let screen = scene.coordinateSpace.bounds.size
+        let sizes: [(String, CGSize)] = UIDevice.current.userInterfaceIdiom == .pad
+            ? [("ipad", screen), ("ipad-split-narrow", CGSize(width: 680, height: screen.height))]
+            : [("iphone", screen)]
+        CompanionModel.makeRPC = { _, _ in OneCompanionRPC() }
+        let appearance = AppearanceSettings.shared
+        let savedMode = appearance.mode
+        defer {
+            CompanionModel.makeRPC = CompanionModel.liveRPC
+            appearance.mode = savedMode
+        }
+        let skillMD = """
+        ---
+        name: triage
+        description: Sorts new bug reports by area and severity, and drafts the first reply.
+        ---
+
+        # Triage
+
+        When a new issue arrives:
+
+        1. Read the report and any linked logs. Never paste tokens or user content into the reply.
+        2. Pick one area label: `ios`, `android`, `desktop`, `daemon` or `web`.
+        3. Pick a severity:
+           - **S1** data loss, crash on launch, or a security problem
+           - **S2** a feature is broken with no workaround
+           - **S3** everything else
+        4. Draft a first reply that thanks the reporter, restates the problem in one sentence and
+           asks for the one missing detail (version, device, steps), if any.
+
+        Keep replies under 80 words. Don't promise dates.
+        """
+        let listed = [
+            CompanionSkill(name: "triage", description: "Sorts new bug reports by area and severity, and drafts the first reply.",
+                           path: "skills/triage", other_files: 2, fingerprint: "fp-triage"),
+            CompanionSkill(name: "release-notes", description: "Writes release notes from merged commits since the last tag.",
+                           path: "skills/release-notes", fingerprint: "fp-notes"),
+            CompanionSkill(name: "weekly-review",
+                           description: "Every Friday, reads the week's merged work, open reviews and failing checks across every workspace, "
+                               + "then writes a short summary with what shipped, what is stuck and who it is waiting on, plus a list of "
+                               + "follow-ups for Monday morning so nothing slips over the weekend.",
+                           path: "skills/weekly-review", fingerprint: "fp-weekly"),
+            CompanionSkill(name: "deploy-checklist", path: "skills/deploy-checklist", problem: "invalid_frontmatter"),
+        ]
+        let opened = CompanionOpenedSkill(name: "triage", path: "skills/triage", content: skillMD, fingerprint: "fp-triage")
+        let full = CompanionSkillsView(companion_id: "juniper", loaded: true, supported: true, skills: listed,
+                                       total: Int64(listed.count), opened: opened)
+        let empty = CompanionSkillsView(companion_id: "juniper", loaded: true, supported: true)
+        let failed = CompanionSkillsView(companion_id: "juniper", supported: true,
+                                         error: LocalError(code: "timeout", message: "The computer didn't answer."))
+
+        let storage = MemoryStorage()
+        storage.set(HostsModel.catalogKey, try encoded(HostCatalog(hosts: [SavedHost(id: "alpha", label: "Lightning")], active: "alpha")))
+        var core: ChatCore?
+        let hosts = HostsModel(storage: storage, cache: nil, deviceLabel: "Test phone") { saved, store in
+            let made = ChatCore(saved)
+            core = made
+            return CoreHost(core: made, store: store, transport: NullTransport(), storage: HostScopedStorage(base: storage, hostID: saved.id))
+        }
+        let browse = BrowseModel(hosts: hosts)
+        hosts.foreground(true)
+        hosts.network(NetworkState(available: true, id: "net-1"))
+        hosts.begin()
+        try await waitUntil("device ready", timeout: 10) { hosts.rows.first?.view?.phase == "ready" }
+        let store = try XCTUnwrap(hosts.session("alpha")?.store)
+        let fake = try XCTUnwrap(core)
+        /// What the core holds and has published: the screen reads the snapshot, a call's wait asks the core.
+        func show(_ view: CompanionSkillsView) throws {
+            fake.companionSkills = view
+            store.apply(["companion_skills": try encoded(CompanionSkillsQuery(api_version: 1, revision: "1", data: view, error: nil))],
+                        notifications: [])
+        }
+        // A connected device that may edit (Edit and Remove show).
+        store.apply(["companion": Data(#"{"api_version":1,"revision":"1","data":{"supported":true,"can_edit":true}}"#.utf8)],
+                    notifications: [])
+        let push = PushRegistry(config: PushConfig(relayURL: nil, environment: "sandbox"), storage: MemoryStorage(), system: QuietPush())
+        let schemes: [(String, AppearanceMode, UIUserInterfaceStyle)] = [("light", .light, .light), ("dark", .dark, .dark)]
+        for (size, frame) in sizes {
+            for (scheme, mode, style) in schemes {
+                appearance.mode = mode
+                try show(full)
+                let companion = CompanionModel(browse: browse)
+                let voice = CompanionVoice()
+                let navigation = AppNavigation()
+                // The Companions sheet reopens on its last companion and tab.
+                navigation.companionSurface.browserPath = ["juniper"]
+                navigation.companionSurface.tabs["juniper"] = .skills
+                let window = UIWindow(windowScene: scene)
+                window.frame = CGRect(origin: .zero, size: frame)
+                window.windowLevel = .alert + 1
+                window.overrideUserInterfaceStyle = style
+                window.rootViewController = UIHostingController(rootView: RootView(
+                    hosts: hosts, browse: browse, push: push, companion: companion, companionVoice: voice,
+                    live: LiveVoice(companion: companion, speech: voice), navigation: navigation))
+                window.makeKeyAndVisible()
+                // The first launch on a fresh simulator can take a while to load the roster.
+                try await waitUntil("companion roster", timeout: 30) { companion.active != nil }
+                navigation.openCompanion(host: "alpha")
+                try await waitUntil("companion screen", timeout: 10) { navigation.companionOnTop }
+                try await Task.sleep(for: .seconds(1))
+                navigation.companionSurface.companionsOpen = true
+                try await waitUntil("Skills tab shown", timeout: 10) { !companion.skillsStates.isEmpty }
+                let state = companion.skillsState(for: "juniper")
+                let prefix = "\(size)-\(scheme)-skills-"
+                func capture(_ name: String) async throws {
+                    // Let the push and sheet animations finish before drawing.
+                    try await Task.sleep(for: .seconds(1.5))
+                    try snap(window, URL(fileURLWithPath: dir).appendingPathComponent(prefix + name + ".png"))
+                }
+                try await capture("list")
+
+                await state.select("triage")
+                XCTAssertNil(state.openError, "the fake skill opens")
+                try await capture("open")
+
+                state.edit(opened)
+                XCTAssertTrue(state.editing)
+                try await waitUntil("editor sheet", timeout: 10) { sheets(window) == 2 }
+                try await capture("editor")
+                state.discard()
+                try await waitUntil("editor closed", timeout: 10) { sheets(window) == 1 }
+                state.close()
+
+                try show(empty)
+                try await capture("empty")
+                try show(failed)
+                try await capture("error")
+
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+        }
+        await hosts.close()
+        FocusClaim.owner = nil
+    }
+
+    /// How many sheets are stacked over the window's root.
+    private func sheets(_ window: UIWindow) -> Int {
+        var count = 0
+        var top = window.rootViewController?.presentedViewController
+        while let shown = top, !shown.isBeingDismissed { count += 1; top = shown.presentedViewController }
+        return count
     }
 
     private func snap(_ window: UIWindow, _ url: URL) throws {
