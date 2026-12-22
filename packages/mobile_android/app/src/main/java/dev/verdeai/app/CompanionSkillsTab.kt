@@ -63,10 +63,29 @@ internal fun skillProblemLabel(problem: String?): String? = when (problem) {
 internal fun skillEmptyText(companionName: String): String =
     "$companionName has no skills yet. Ask $companionName to turn something it does well into a skill."
 
-internal fun skillRemoveConfirmText(name: String, otherFiles: Long): String = when {
-    otherFiles <= 0L -> "Remove $name? This can't be undone."
-    otherFiles == 1L -> "Remove $name? 1 other file in its folder will be deleted too. This can't be undone."
-    else -> "Remove $name? $otherFiles other files in its folder will be deleted too. This can't be undone."
+/** What removing deletes besides SKILL.md; null [otherFiles] when the list doesn't say. */
+internal fun skillRemoveConfirmText(otherFiles: Long?): String = when {
+    otherFiles == null -> "Any other files in its folder will be deleted too. This can't be undone."
+    otherFiles <= 0L -> "This can't be undone."
+    otherFiles == 1L -> "1 other file in its folder will be deleted too. This can't be undone."
+    else -> "$otherFiles other files in its folder will be deleted too. This can't be undone."
+}
+
+/** Readable text for a failed skill call; the same wording as iOS. */
+internal fun skillErrorText(code: String?): String = when (code) {
+    "skill_conflict" -> "This skill changed since you opened it."
+    "skill_not_found" -> "This companion no longer has that skill."
+    "skill_too_large" -> "Too long: skills are capped at 64 KB."
+    "skill_content_invalid" -> "Start SKILL.md with a name and a description between two --- lines. The name must match the skill."
+    "skill_name_invalid" -> "Skill names use lowercase letters, digits and dashes."
+    "skill_symlink" -> "This skill is behind a symbolic link, which Verde does not follow."
+    "unsupported" -> "Skills need a newer Verde."
+    "insufficient_scope" -> "This device isn't allowed to do that on the computer."
+    "not_found" -> "That companion was removed on another device."
+    "busy" -> "Still saving earlier changes. Try again in a moment."
+    "offline", "cancelled" -> "Connect to the computer to use skills."
+    "timeout" -> "The computer didn't answer in time. Try again."
+    else -> "Couldn't reach the computer. Try again."
 }
 
 internal fun isSkillConflict(result: CompanionSave): Boolean =
@@ -108,15 +127,19 @@ internal fun SkillsTab(companion: CompanionModel, entry: CompanionEntry) {
     LaunchedEffect(entry.id) { companion.refreshSkills(entry.id) }
     val mine = view?.takeIf { it.companion_id == entry.id }
 
+    // The open editor lives in the model, so rotating or folding the phone keeps the draft.
+    @Composable
+    fun <T> kept(name: String, initial: T) = remember(entry.id) { companion.editorState("skill/${entry.id}/$name", initial) }
+
     var selectedName by rememberSaveable(entry.id) { mutableStateOf<String?>(null) }
-    var editing by remember(entry.id) { mutableStateOf(false) }
-    var draft by remember(entry.id) { mutableStateOf("") }
-    var baseFingerprint by remember(entry.id) { mutableStateOf("") }
-    var saving by remember(entry.id) { mutableStateOf(false) }
-    var awaitingReload by remember(entry.id) { mutableStateOf(false) }
-    var sawReloadLoading by remember(entry.id) { mutableStateOf(false) }
-    var conflict by remember(entry.id) { mutableStateOf(false) }
-    var saveError by remember(entry.id) { mutableStateOf<String?>(null) }
+    var editing by kept("editing", false)
+    var draft by kept("draft", "")
+    var baseFingerprint by kept("baseFingerprint", "")
+    var saving by kept("saving", false)
+    var awaitingReload by kept("awaitingReload", false)
+    var sawReloadLoading by kept("sawReloadLoading", false)
+    var conflict by kept("conflict", false)
+    var saveError by kept<String?>("error", null)
 
     var confirmRemove by remember(entry.id) { mutableStateOf(false) }
     var removing by remember(entry.id) { mutableStateOf(false) }
@@ -127,7 +150,7 @@ internal fun SkillsTab(companion: CompanionModel, entry: CompanionEntry) {
     var legacyNotice by remember(entry.id) { mutableStateOf<String?>(null) }
 
     var autoOpenedName by remember(entry.id) { mutableStateOf<String?>(null) }
-    var writeToken by remember(entry.id) { mutableIntStateOf(0) }
+    var writeToken by kept("token", 0)
     var removeToken by remember(entry.id) { mutableIntStateOf(0) }
     val currentCompanionId by rememberUpdatedState(entry.id)
     val currentSelectedName by rememberUpdatedState(selectedName)
@@ -159,7 +182,7 @@ internal fun SkillsTab(companion: CompanionModel, entry: CompanionEntry) {
             awaitingReload = false
             sawReloadLoading = false
             if (opened.error != null) {
-                saveError = companionError(opened.error)
+                saveError = skillErrorText(opened.error.code)
             } else {
                 draft = opened.content
                 baseFingerprint = opened.fingerprint
@@ -194,7 +217,10 @@ internal fun SkillsTab(companion: CompanionModel, entry: CompanionEntry) {
         currentView != null && !currentView.supported -> SkillsNote("Skills need a newer Verde.")
         mine == null || (!mine.loaded && mine.error == null) ->
             Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
-        !mine.loaded -> SkillsNote("${entry.displayName}'s skills aren't available: ${companionError(mine.error)}")
+        !mine.loaded -> Column {
+            SkillsNote(skillErrorText(mine.error?.code))
+            TextButton(onClick = { companion.refreshSkills(entry.id) }, modifier = Modifier.padding(horizontal = 12.dp).testTag("skills-retry")) { Text("Try again") }
+        }
         currentSelected != null -> {
             val name = currentSelected
             val closeDetail = {
@@ -266,7 +292,7 @@ internal fun SkillsTab(companion: CompanionModel, entry: CompanionEntry) {
                     opened == null || opened.loading ->
                         Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
                     opened.error != null ->
-                        SkillsNote(companionError(opened.error))
+                        SkillsNote(skillErrorText(opened.error.code))
                     else -> Column(
                         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp),
                     ) {
@@ -286,7 +312,7 @@ internal fun SkillsTab(companion: CompanionModel, entry: CompanionEntry) {
                 AlertDialog(
                     onDismissRequest = {
                         // A tap outside or Back never throws away typed text; Cancel does that on purpose.
-                        if (!saving && (opened == null || draft == opened.content)) {
+                        if (!saving && draft == opened?.content) {
                             editing = false
                             conflict = false
                             saveError = null
@@ -309,7 +335,8 @@ internal fun SkillsTab(companion: CompanionModel, entry: CompanionEntry) {
                                 minLines = 6,
                                 maxLines = 14,
                                 isError = tooBig,
-                                modifier = Modifier.fillMaxWidth().named("Edit $name").testTag(SKILL_EDITOR),
+                                // Short windows shrink the text first, so the message and Reload stay visible.
+                                modifier = Modifier.weight(1f, fill = false).fillMaxWidth().named("Edit $name").testTag(SKILL_EDITOR),
                             )
                             if (tooBig) {
                                 SelectionContainer {
@@ -367,10 +394,10 @@ internal fun SkillsTab(companion: CompanionModel, entry: CompanionEntry) {
                                         }
                                         isSkillConflict(result) -> {
                                             conflict = true
-                                            saveError = "This skill changed since you opened it."
+                                            saveError = skillErrorText("skill_conflict")
                                         }
                                         result is CompanionSave.Failed -> {
-                                            saveError = result.message
+                                            saveError = skillErrorText(result.code)
                                         }
                                     }
                                 }
@@ -402,7 +429,7 @@ internal fun SkillsTab(companion: CompanionModel, entry: CompanionEntry) {
                     text = {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             SelectionContainer {
-                                Text(skillRemoveConfirmText(name, selectedRow?.other_files ?: 0L))
+                                Text(skillRemoveConfirmText(selectedRow?.other_files))
                             }
                             removeError?.let { message ->
                                 SelectionContainer {
@@ -440,21 +467,21 @@ internal fun SkillsTab(companion: CompanionModel, entry: CompanionEntry) {
                                             sawRemoveRefreshLoading = false
                                             pendingRemovedName = sentSkill
                                         }
-                                        is CompanionSave.Failed -> removeError = result.message
+                                        is CompanionSave.Failed -> removeError = skillErrorText(result.code)
                                         CompanionSave.Unchanged -> confirmRemove = false
                                     }
                                 }
                             },
                             enabled = !removing,
                             modifier = Modifier.named("Confirm remove $name").testTag("skill-confirm-remove"),
-                        ) { Text("Remove", color = MaterialTheme.colorScheme.error) }
+                        ) { Text("Remove skill", color = MaterialTheme.colorScheme.error) }
                     },
                     dismissButton = {
                         TextButton(
                             onClick = { confirmRemove = false; removeError = null },
                             enabled = !removing,
                             modifier = Modifier.named("Keep $name"),
-                        ) { Text("Keep") }
+                        ) { Text("Keep it") }
                     },
                 )
             }

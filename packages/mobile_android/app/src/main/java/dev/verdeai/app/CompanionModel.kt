@@ -743,6 +743,15 @@ internal class CompanionModel(
     val schedules = mutableSchedules.asStateFlow()
     private var planner: ScheduleController? = null
 
+    private val editorState = HashMap<String, androidx.compose.runtime.MutableState<*>>()
+    /**
+     * Editor state that outlives the screen: rotating or folding rebuilds it, and typed text must
+     * stay. Too large for saved instance state (a draft can be 64 KB). Main thread only.
+     */
+    @Suppress("UNCHECKED_CAST")
+    fun <T> editorState(key: String, initial: T): androidx.compose.runtime.MutableState<T> =
+        editorState.getOrPut(key) { androidx.compose.runtime.mutableStateOf(initial) } as androidx.compose.runtime.MutableState<T>
+
     init {
         scope.launch {
             combine(browse.map { it.hostId }.distinctUntilChanged(), hosts.sessionVersions) { id, versions ->

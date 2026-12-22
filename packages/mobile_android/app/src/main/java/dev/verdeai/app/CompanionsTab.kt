@@ -99,6 +99,10 @@ private fun hasTool(name: String, tool: String) = Regex("(^|[^a-z_]|__)${tool}($
 private val REFUSED = Regex("""\\?"ok\\?"\s*:\s*false""")
 internal fun toolRefused(output: String?): Boolean = output != null && REFUSED.containsMatchIn(output.take(200))
 
+// Some providers don't send their input as JSON; the result names the skill too.
+private val SKILL_NAME = Regex("""\\?"name\\?"\s*:\s*\\?"([a-z0-9-]{1,64})\\?"""")
+internal fun skillNameIn(output: String?): String? = output?.let { SKILL_NAME.find(it.take(1000))?.groupValues?.get(1) }
+
 /** The R5 self tools (`update_soul`, `update_user`, `update_profile`, `finish_setup`, `set_autonomy`, `set_scope`) and skill tools as chips. */
 internal fun selfChipFrom(row: ChatRow): SelfChip? {
     val tool = row.tool ?: return null
@@ -107,7 +111,7 @@ internal fun selfChipFrom(row: ChatRow): SelfChip? {
     val input = try { CoreJson.parseToJsonElement(tool.input.orEmpty()) as? kotlinx.serialization.json.JsonObject } catch (_: Exception) { null }
     fun str(key: String) = (input?.get(key) as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() }
     val running = tool.status.lowercase() in setOf("running", "pending", "in_progress", "cancelled", "error")
-    fun skill(verb: String) = if (running) null else Triple(str("name")?.let { "\uD83E\uDDE9 $verb skill: $it" } ?: "\uD83E\uDDE9 $verb a skill", false, true)
+    fun skill(verb: String) = if (running) null else Triple((str("name") ?: skillNameIn(tool.output))?.let { "\uD83E\uDDE9 $verb skill: $it" } ?: "\uD83E\uDDE9 $verb a skill", false, true)
     val text = when {
         hasTool(name, "update_soul") -> Triple("\u270f\ufe0f Updated personality", true, false)
         hasTool(name, "update_user") -> Triple("\u270f\ufe0f Updated what it knows about you", true, false)
@@ -1089,7 +1093,7 @@ private fun MemoryTab(companion: CompanionModel, entry: CompanionEntry) {
     val view by companion.memory.collectAsState()
     LaunchedEffect(entry.id) { companion.refreshMemory(entry.id) }
     val mine = view?.takeIf { it.companion_id == entry.id }
-    var editing by remember(entry.id) { mutableStateOf<MemoryFile?>(null) }
+    var editing by remember(entry.id) { companion.editorState<MemoryEdit?>("memory/${entry.id}", null) }
     val state by companion.state.collectAsState()
     when {
         mine == null || (!mine.loaded && mine.error == null) -> Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
@@ -1097,16 +1101,16 @@ private fun MemoryTab(companion: CompanionModel, entry: CompanionEntry) {
         else -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp).testTag("companion-memory")) {
             listOf(Triple("soul", "Persona (SOUL.md)", mine.soul), Triple("user", "About you (USER.md)", mine.user),
                 Triple("memory", "Memory (MEMORY.md)", mine.memory)).forEach { (file, title, body) ->
-                MemorySection(title, body, state.canEdit) { editing = memoryFile(mine, file) }
+                MemorySection(title, body, state.canEdit) { editing = memoryFile(mine, file)?.let(::MemoryEdit) }
             }
-            mine.topics.forEach { t -> MemorySection("Topic: ${t.name}", t.body, state.canEdit) { editing = memoryFile(mine, "topics/${t.name}") } }
+            mine.topics.forEach { t -> MemorySection("Topic: ${t.name}", t.body, state.canEdit) { editing = memoryFile(mine, "topics/${t.name}")?.let(::MemoryEdit) } }
             if (mine.journal.isNotEmpty()) {
                 VerdeSection("Journal")
                 mine.journal.forEach { j -> MemorySection(j.date, j.body, editable = false) {} }
             }
         }
     }
-    editing?.let { file -> MemoryEditDialog(companion, entry, mine, file) { editing = null } }
+    editing?.let { edit -> key(edit) { MemoryEditDialog(companion, entry, mine, edit) { if (editing === edit) editing = null } } }
 }
 
 @Composable
@@ -1415,22 +1419,22 @@ internal fun rememberCompanionInlines(companion: CompanionModel, entry: Companio
             // R8: anchored at its tool call (or the collapsed group holding it), never the bottom.
             extras += InlineAt(afterRowId = r.rowId, atMs = r.atMs, item = TranscriptItem.Extra("mem:" + r.rowId) {
                 RememberedChip(r, undone = r.memoryId in undone, enabled = canEdit.value,
-                    onShow = toolRows[r.rowId]?.let { row -> { showChange(row, "Remembered: " + r.text, "Open memory" to onMemory) } }) {
+                    onShow = toolRows[r.rowId]?.let { row -> { showChange(row, "Remembered: " + r.text, "Open Memory" to onMemory) } }) {
                     companion.undoMemory(entry.id, r.memoryId) { undone += r.memoryId }
                 }
             })
         }
         selfChipsIn(items).forEach { chip ->
             val target = when {
-                chip.memory -> "Open memory" to onMemory
-                chip.skills -> "Open skills" to onSkills
+                chip.memory -> "Open Memory" to onMemory
+                chip.skills -> "Open Skills" to onSkills
                 else -> null
             }
             extras += InlineAt(afterRowId = chip.rowId, atMs = chip.atMs,
                 item = TranscriptItem.Extra("self:" + chip.rowId) {
                     SelfToolChip(chip, target?.second,
                         onShow = toolRows[chip.rowId]?.let { row -> { showChange(row, chip.text, target) } },
-                        openLabel = target?.first ?: "Open memory")
+                        openLabel = target?.first ?: "Open Memory")
                 })
         }
         // R9: rule and commitment notices, anchored like the R8 self chips.
@@ -1499,7 +1503,7 @@ internal fun AskedChips(asked: List<CompanionOrigin>) {
 
 /** "✏️ Updated personality", "🧩 Created skill: triage", etc.; memory chips open Memory and skill chips open Skills. */
 @Composable
-internal fun SelfToolChip(chip: SelfChip, onOpen: (() -> Unit)?, onShow: (() -> Unit)? = null, openLabel: String = "Open memory") {
+internal fun SelfToolChip(chip: SelfChip, onOpen: (() -> Unit)?, onShow: (() -> Unit)? = null, openLabel: String = "Open Memory") {
     Box(Modifier.padding(vertical = 2.dp)) {
         Box(Modifier.testTag("self-chip").heightIn(min = 32.dp).clip(CircleShape).background(VerdeColors.PanelAlt)
             .then(when {
@@ -1514,7 +1518,7 @@ internal fun SelfToolChip(chip: SelfChip, onOpen: (() -> Unit)?, onShow: (() -> 
     }
 }
 
-/** R10: a chip's change detail request; [open] is the sheet's onward link ("Open memory"). */
+/** R10: a chip's change detail request; [open] is the sheet's onward link ("Open Memory"). */
 internal data class ChangeDetailRequest(val ref: ChangeRef, val open: Pair<String, () -> Unit>?)
 
 /** Tool rows by row id, inside collapsed groups too (to find a chip's tool call). */

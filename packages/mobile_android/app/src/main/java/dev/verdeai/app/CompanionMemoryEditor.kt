@@ -34,6 +34,16 @@ internal fun memoryFile(view: CompanionMemoryView, file: String): MemoryFile? = 
     else -> view.topics.firstOrNull { "topics/${it.name}" == file }?.let { MemoryFile(file, it.body, it.fingerprint) }
 }
 
+/** One open Memory editor. Kept in [CompanionModel], so rotating or folding the phone keeps the draft. */
+internal class MemoryEdit(opened: MemoryFile) {
+    val file = opened.file
+    val base = mutableStateOf(opened)
+    val text = mutableStateOf(opened.body)
+    val saving = mutableStateOf(false)
+    val conflict = mutableStateOf(false)
+    val error = mutableStateOf<String?>(null)
+}
+
 internal fun isMemoryTooLarge(text: String): Boolean = text.toByteArray(Charsets.UTF_8).size > MEMORY_MAX_BYTES
 
 internal fun isMemoryConflict(result: CompanionSave): Boolean =
@@ -44,13 +54,13 @@ internal fun isMemoryConflict(result: CompanionSave): Boolean =
  * something the companion wrote meanwhile, and the draft stays until it is saved or cancelled.
  */
 @Composable
-internal fun MemoryEditDialog(companion: CompanionModel, entry: CompanionEntry, view: CompanionMemoryView?, opened: MemoryFile, onClose: () -> Unit) {
-    val file = opened.file
-    var base by remember(file) { mutableStateOf(opened) }
-    var text by remember(file) { mutableStateOf(opened.body) }
-    var saving by remember(file) { mutableStateOf(false) }
-    var conflict by remember(file) { mutableStateOf(false) }
-    var error by remember(file) { mutableStateOf<String?>(null) }
+internal fun MemoryEditDialog(companion: CompanionModel, entry: CompanionEntry, view: CompanionMemoryView?, edit: MemoryEdit, onClose: () -> Unit) {
+    val file = edit.file
+    var base by edit.base
+    var text by edit.text
+    var saving by edit.saving
+    var conflict by edit.conflict
+    var error by edit.error
     val tooBig = isMemoryTooLarge(text)
     // The core reads memory again after a refused save; until that lands there is nothing newer to show.
     val newer = view?.let { memoryFile(it, file) ?: MemoryFile(file, "", "") }?.takeIf { it.fingerprint != base.fingerprint }
@@ -60,8 +70,9 @@ internal fun MemoryEditDialog(companion: CompanionModel, entry: CompanionEntry, 
         title = { LiveOverModal(); Text("Edit $file") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                // Short windows shrink the text first, so the message and Reload stay visible.
                 OutlinedTextField(text, { if (!saving) { text = it; if (!conflict) error = null } }, readOnly = saving, isError = tooBig,
-                    minLines = 6, maxLines = 14, modifier = Modifier.fillMaxWidth().named("Edit $file").testTag("memory-editor"))
+                    minLines = 6, maxLines = 14, modifier = Modifier.weight(1f, fill = false).fillMaxWidth().named("Edit $file").testTag("memory-editor"))
                 (if (tooBig) "Too long: memory files are capped at 64 KB." else error)?.let {
                     SelectionContainer { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
                 }

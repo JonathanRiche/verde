@@ -30,14 +30,14 @@ class CompanionSkillsTest {
             "Moss has no skills yet. Ask Moss to turn something it does well into a skill.",
             skillEmptyText("Moss"),
         )
-        assertEquals("Remove triage? This can't be undone.", skillRemoveConfirmText("triage", 0L))
+        assertEquals("This can't be undone.", skillRemoveConfirmText(0L))
         assertEquals(
-            "Remove triage? 1 other file in its folder will be deleted too. This can't be undone.",
-            skillRemoveConfirmText("triage", 1L),
+            "1 other file in its folder will be deleted too. This can't be undone.",
+            skillRemoveConfirmText(1L),
         )
         assertEquals(
-            "Remove triage? 3 other files in its folder will be deleted too. This can't be undone.",
-            skillRemoveConfirmText("triage", 3L),
+            "3 other files in its folder will be deleted too. This can't be undone.",
+            skillRemoveConfirmText(3L),
         )
     }
 
@@ -84,6 +84,10 @@ class CompanionSkillsTest {
         val removed = selfChipFrom(toolRow("3", "remove_skill"))
         assertEquals(SelfChip("3", "\uD83E\uDDE9 Removed a skill", memory = false, atMs = 100L, skills = true), removed)
 
+        // Codex rows carry the input as plain text; the result names the skill.
+        assertEquals("\uD83E\uDDE9 Updated skill: triage", selfChipFrom(toolRow("2b", "verde.update_skill", input = "verde.update_skill\nname: \"triage\"",
+            output = "{\n  \"ok\": true,\n  \"result\": {\"companion_id\": \"cmp_1\", \"name\": \"triage\"}\n}"))?.text)
+
         assertNull(selfChipFrom(toolRow("4", "create_skill", status = "failed")))
         assertNull(selfChipFrom(toolRow("5", "create_skill", status = "in_progress")))
         assertNull(selfChipFrom(toolRow("6", "my_create_skill")))
@@ -91,6 +95,12 @@ class CompanionSkillsTest {
         assertNull(selfChipFrom(toolRow("7", "create_skill", output = """{"ok":false,"error":{"code":"skill_exists"}}""")))
         assertNull(selfChipFrom(toolRow("8", "update_soul", output = """{"content":[{"type":"text","text":"{\"ok\":false}"}]}""")))
         assertEquals("9", selfChipFrom(toolRow("9", "update_skill", input = """{"content":"{\"ok\":false}"}""", output = """{"ok":true}"""))?.rowId)
+    }
+
+    @Test fun failuresReadLikeIos() {
+        assertEquals("This skill changed since you opened it.", skillErrorText("skill_conflict"))
+        assertEquals("Too long: skills are capped at 64 KB.", skillErrorText("skill_too_large"))
+        assertEquals("Couldn't reach the computer. Try again.", skillErrorText("internal"))
     }
 
     @Test fun skillsTabSitsDirectlyAfterMemory() {
