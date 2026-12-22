@@ -392,10 +392,13 @@ struct LiveVoiceSettings: View {
     }
 }
 
-private struct LiveProviderEditor: View {
+struct LiveProviderEditor: View {
     let browse: BrowseModel
     let provider: LiveVoiceProvider
     let isDefault: Bool
+    /// Sends the changed fields (provider, key, model, voice, default; nil = unchanged) and returns
+    /// an error message. Tests replace it; by default it goes to the desktop.
+    var save: ((String, String?, String?, String?, Bool?) async -> String?)?
     @State private var apiKey = ""
     @State private var voice = ""
     @State private var model = ""
@@ -439,10 +442,12 @@ private struct LiveProviderEditor: View {
                 Task {
                     saving = true
                     let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let error = await LiveVoiceClient(browse: browse).configure(
-                        provider: provider.id, apiKey: key.isEmpty ? nil : key,
-                        model: model == provider.model ? nil : model, voice: voice == provider.selectedVoiceID ? nil : voice,
-                        makeDefault: makeDefault == isDefault ? nil : makeDefault)
+                    let fields = (provider.id, key.isEmpty ? nil : key, model == provider.model ? nil : model,
+                                  voice == provider.selectedVoiceID ? nil : voice, makeDefault == isDefault ? nil : makeDefault)
+                    let error = if let save { await save(fields.0, fields.1, fields.2, fields.3, fields.4) } else {
+                        await LiveVoiceClient(browse: browse).configure(provider: fields.0, apiKey: fields.1, model: fields.2,
+                                                                        voice: fields.3, makeDefault: fields.4)
+                    }
                     apiKey = "" // Never kept on the phone.
                     saving = false
                     message = error ?? "Saved."
