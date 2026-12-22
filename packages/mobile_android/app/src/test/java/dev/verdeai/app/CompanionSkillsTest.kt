@@ -93,6 +93,41 @@ class CompanionSkillsTest {
         assertEquals("Skills", CompanionTab.Skills.label)
     }
 
+    @Test fun autoOpenRecoversMissingOpenedSkillWithoutLoopingOrClobberingDraft() {
+        assertTrue(shouldAutoOpenSkill(loaded = true, selectedName = "triage", opened = null, editing = false, lastRequestedName = null))
+        assertTrue(
+            shouldAutoOpenSkill(
+                loaded = true,
+                selectedName = "triage",
+                opened = CompanionOpenedSkill(name = "other"),
+                editing = false,
+                lastRequestedName = null,
+            ),
+        )
+        // Never loops after requesting once or when already opened (even with an error).
+        assertFalse(shouldAutoOpenSkill(loaded = true, selectedName = "triage", opened = null, editing = false, lastRequestedName = "triage"))
+        assertFalse(
+            shouldAutoOpenSkill(
+                loaded = true,
+                selectedName = "triage",
+                opened = CompanionOpenedSkill(name = "triage", error = LocalError(code = "skill_not_found", message = "missing")),
+                editing = false,
+                lastRequestedName = null,
+            ),
+        )
+        // Never touches an active draft or an unloaded view.
+        assertFalse(shouldAutoOpenSkill(loaded = true, selectedName = "triage", opened = null, editing = true, lastRequestedName = null))
+        assertFalse(shouldAutoOpenSkill(loaded = false, selectedName = "triage", opened = null, editing = false, lastRequestedName = null))
+    }
+
+    @Test fun callbackGuardRejectsStaleSkillOrCompanionReplies() {
+        assertTrue(isCurrentSkillCallback("moss", "triage", "moss", "triage", 1, 1))
+        assertFalse(isCurrentSkillCallback("moss", "triage", "moss", "other", 1, 1))
+        assertFalse(isCurrentSkillCallback("moss", "triage", "moss", null, 1, 1))
+        assertFalse(isCurrentSkillCallback("moss", "triage", "juniper", "triage", 1, 1))
+        assertFalse(isCurrentSkillCallback("moss", "triage", "moss", "triage", 1, 2))
+    }
+
     @Test fun sessionDecodesSkillsSelectorAndPreservesConflictCode() = runBlocking {
         val core = object : CompanionCore {
             override val views = MutableStateFlow<Map<String, JsonElement>>(emptyMap())

@@ -31,6 +31,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.verdeai.core.CompanionEntry
+import dev.verdeai.core.CompanionOpenedSkill
 import dev.verdeai.core.CompanionSkill
 import dev.verdeai.core.CompanionSkillsView
 
@@ -74,6 +75,30 @@ internal fun isSkillConflict(result: CompanionSave): Boolean =
 internal fun legacyCopyRemains(skills: List<CompanionSkill>, removedName: String): Boolean =
     skills.any { it.name == removedName }
 
+internal fun shouldAutoOpenSkill(
+    loaded: Boolean,
+    selectedName: String?,
+    opened: CompanionOpenedSkill?,
+    editing: Boolean,
+    lastRequestedName: String?,
+): Boolean {
+    if (!loaded || selectedName.isNullOrEmpty() || editing) return false
+    if (opened != null && opened.name == selectedName) return false
+    return lastRequestedName != selectedName
+}
+
+internal fun isCurrentSkillCallback(
+    sentCompanionId: String,
+    sentSkillName: String,
+    currentCompanionId: String,
+    currentSkillName: String?,
+    sentToken: Int,
+    currentToken: Int,
+): Boolean =
+    sentCompanionId == currentCompanionId &&
+        sentSkillName == currentSkillName &&
+        sentToken == currentToken
+
 // ---- UI ----
 
 @Composable
@@ -101,8 +126,27 @@ internal fun SkillsTab(companion: CompanionModel, entry: CompanionEntry) {
     var preRemoveSkills by remember(entry.id) { mutableStateOf<List<CompanionSkill>?>(null) }
     var legacyNotice by remember(entry.id) { mutableStateOf<String?>(null) }
 
+    var autoOpenedName by remember(entry.id) { mutableStateOf<String?>(null) }
+    var writeToken by remember(entry.id) { mutableIntStateOf(0) }
+    var removeToken by remember(entry.id) { mutableIntStateOf(0) }
+    val currentCompanionId by rememberUpdatedState(entry.id)
+    val currentSelectedName by rememberUpdatedState(selectedName)
+
     val opened = mine?.opened?.takeIf { it.name == selectedName }
     val selectedRow = selectedName?.let { name -> mine?.skills?.firstOrNull { it.name == name } }
+
+    // Reopen a restored or reconnected selection once the list is loaded, without looping on
+    // failure or touching an active draft.
+    LaunchedEffect(entry.id, mine?.loaded) {
+        if (mine?.loaded != true) autoOpenedName = null
+    }
+    LaunchedEffect(entry.id, mine?.loaded, selectedName, opened?.name, editing) {
+        val name = selectedName
+        if (name != null && shouldAutoOpenSkill(mine?.loaded == true, name, opened, editing, autoOpenedName)) {
+            autoOpenedName = name
+            companion.openSkill(entry.id, name)
+        }
+    }
 
     // Apply a deliberate Reload once the core's re-read settles; background refreshes never touch draft.
     LaunchedEffect(awaitingReload, opened?.loading, opened?.fingerprint, opened?.content, opened?.error) {
@@ -154,13 +198,18 @@ internal fun SkillsTab(companion: CompanionModel, entry: CompanionEntry) {
         currentSelected != null -> {
             val name = currentSelected
             val closeDetail = {
+                writeToken += 1
+                removeToken += 1
                 selectedName = null
+                autoOpenedName = null
                 editing = false
+                saving = false
                 conflict = false
                 saveError = null
                 awaitingReload = false
                 sawReloadLoading = false
                 confirmRemove = false
+                removing = false
                 removeError = null
             }
             BackHandler(enabled = !editing && !confirmRemove) { closeDetail() }
@@ -250,9 +299,12 @@ internal fun SkillsTab(companion: CompanionModel, entry: CompanionEntry) {
                             OutlinedTextField(
                                 value = draft,
                                 onValueChange = {
-                                    draft = it
-                                    if (saveError != null && !conflict) saveError = null
+                                    if (!saving && !awaitingReload) {
+                                        draft = it
+                                        if (saveError != null && !conflict) saveError = null
+                                    }
                                 },
+                                readOnly = saving || awaitingReload,
                                 minLines = 6,
                                 maxLines = 14,
                                 isError = tooBig,
@@ -294,11 +346,17 @@ internal fun SkillsTab(companion: CompanionModel, entry: CompanionEntry) {
                     confirmButton = {
                         TextButton(
                             onClick = {
-                                if (saving || tooBig) return@TextButton
+                                if (saving || tooBig || awaitingReload) return@TextButton
+                                val sentCompanion = entry.id
+                                val sentSkill = name
+                                val token = ++writeToken
                                 saving = true
                                 conflict = false
                                 saveError = null
-                                companion.writeSkill(entry.id, name, draft, baseFingerprint) { result ->
+                                companion.writeSkill(sentCompanion, sentSkill, draft, baseFingerprint) { result ->
+                                    if (!isCurrentSkillCallback(sentCompanion, sentSkill, currentCompanionId, currentSelectedName, token, writeToken)) {
+                                        return@writeSkill
+                                    }
                                     saving = false
                                     when {
                                         result is CompanionSave.Saved -> {
@@ -360,19 +418,26 @@ internal fun SkillsTab(companion: CompanionModel, entry: CompanionEntry) {
                         TextButton(
                             onClick = {
                                 if (removing) return@TextButton
+                                val sentCompanion = entry.id
+                                val sentSkill = name
+                                val token = ++removeToken
                                 removing = true
                                 removeError = null
                                 val snapshot = mine.skills
-                                companion.removeSkill(entry.id, name) { result ->
+                                companion.removeSkill(sentCompanion, sentSkill) { result ->
+                                    if (!isCurrentSkillCallback(sentCompanion, sentSkill, currentCompanionId, currentSelectedName, token, removeToken)) {
+                                        return@removeSkill
+                                    }
                                     removing = false
                                     when (result) {
                                         is CompanionSave.Saved -> {
                                             confirmRemove = false
                                             editing = false
                                             selectedName = null
+                                            autoOpenedName = null
                                             preRemoveSkills = snapshot
                                             sawRemoveRefreshLoading = false
-                                            pendingRemovedName = name
+                                            pendingRemovedName = sentSkill
                                         }
                                         is CompanionSave.Failed -> removeError = result.message
                                         CompanionSave.Unchanged -> confirmRemove = false
@@ -399,13 +464,18 @@ internal fun SkillsTab(companion: CompanionModel, entry: CompanionEntry) {
             notice = legacyNotice,
             onDismissNotice = { legacyNotice = null },
             onSelect = { skill ->
+                writeToken += 1
+                removeToken += 1
                 selectedName = skill.name
+                autoOpenedName = skill.name
                 editing = false
+                saving = false
                 conflict = false
                 saveError = null
                 awaitingReload = false
                 sawReloadLoading = false
                 confirmRemove = false
+                removing = false
                 removeError = null
                 legacyNotice = null
                 companion.openSkill(entry.id, skill.name)
