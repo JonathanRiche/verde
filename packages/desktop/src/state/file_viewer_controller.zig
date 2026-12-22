@@ -16,6 +16,8 @@
 //! AppState API (`self` is `*AppState`):
 //! - `openFileInViewer(abs_path)`: focus the tab already showing `abs_path`,
 //!   or open a new file tab. Paths outside every root get a notice instead.
+//! - `openSkillInViewer(target)`: a skill a chat opened, read-only through
+//!   `chat.skill.read` on that chat's host (never from the local disk).
 //! - `openFileInSidePanel(abs_path)`: the same as a tab in the focused tab's
 //!   side panel (a docked file pane; see `side_panel_controller`).
 //! - `fileViewerDocument(pane_id)`: per-pane document, created (and its load
@@ -39,9 +41,13 @@ const utils = @import("../utils.zig");
 const platform_runtime = @import("platform_runtime");
 const stb_image = @import("../media/stb_image.zig");
 const workspace_layout = @import("workspace_layout.zig");
+const chat_types = @import("chat_types.zig");
 const ui_types = @import("ui_types.zig");
 const chat_markdown = @import("../ui/chat_markdown.zig");
 const file_explorer = @import("file_explorer.zig");
+const skill_uses = @import("skill_uses.zig");
+const runtime_service = @import("../runtime/service.zig");
+const daemon_features = @import("../daemon/features.zig");
 const workspace_tabs = @import("workspace_tabs.zig");
 pub const file_editor = @import("file_editor.zig");
 
@@ -227,7 +233,9 @@ pub fn messageForError(code: ?[]const u8, message: []const u8) []const u8 {
 // Worker calls
 // ------------------------------------------------------------------
 
-const CallKind = enum { roots, read, list, search, write };
+const CallKind = enum { roots, read, list, search, write, skill };
+
+const METHOD_SKILL_READ = "chat.skill.read";
 
 const Call = struct {
     kind: CallKind,
@@ -282,6 +290,8 @@ const Loaded = struct {
     /// Hash of the whole file on complete text/markdown reads: the base a
     /// save must name.
     sha256: ?[]const u8 = null,
+    /// Where a skill lives on its host; display only.
+    skill_path: []const u8 = "",
 };
 
 fn workerMain(call: *Call) void {
@@ -302,7 +312,7 @@ fn runCall(call: *Call) void {
         .pref_path = call.pref_path,
         .timeout_ms = switch (call.kind) {
             .roots => ROOTS_TIMEOUT_MS,
-            .read => READ_TIMEOUT_MS,
+            .read, .skill => READ_TIMEOUT_MS,
             .list => LIST_TIMEOUT_MS,
             .search => SEARCH_TIMEOUT_MS,
             .write => WRITE_TIMEOUT_MS,
@@ -314,6 +324,7 @@ fn runCall(call: *Call) void {
         .read => proto.METHOD_READ,
         .search => headless.store_protocol.METHOD_WORKSPACE_FILES_SEARCH,
         .write => proto.METHOD_WRITE,
+        .skill => METHOD_SKILL_READ,
     };
     var parsed = client.call(method, params.value) catch {
         call.err_message = "Could not reach the Verde daemon, or it took too long to answer.";
@@ -382,7 +393,18 @@ fn runCall(call: *Call) void {
             };
             call.write_sha = result.sha256;
         },
+        .skill => call.loaded = parseSkill(arena, value) catch {
+            call.err_message = "The daemon returned an unexpected response.";
+            return;
+        },
     }
+}
+
+/// `chat.skill.read` result as a read-only Markdown document: without a hash
+/// the viewer never offers to edit it.
+fn parseSkill(arena: std.mem.Allocator, value: std.json.Value) !Loaded {
+    const result = try std.json.parseFromValueLeaky(struct { name: []const u8, path: []const u8 = "", content: []const u8 }, arena, value, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    return .{ .name = result.name, .kind = .markdown, .size = result.content.len, .text = result.content, .skill_path = result.path };
 }
 
 /// `workspace.files.search` result fields the explorer uses.
@@ -582,12 +604,18 @@ pub const Document = struct {
 
     /// Display path (bare for home, "<root name>/<rel>" otherwise).
     pub fn displayPath(self: *const Document, allocator: std.mem.Allocator) ![]u8 {
+        if (self.isSkill()) return allocator.dupe(u8, if (self.loaded.skill_path.len > 0) self.loaded.skill_path else self.name());
         if (self.root_id.len == 0) return allocator.dupe(u8, self.path);
         return displayPathFor(allocator, self.root_id, self.root_name, self.relative);
     }
 
     pub fn name(self: *const Document) []const u8 {
         return std.fs.path.basename(self.path);
+    }
+
+    /// A skill a chat opened, read through that chat: view only.
+    pub fn isSkill(self: *const Document) bool {
+        return skill_uses.isPanePath(self.path);
     }
 };
 
@@ -601,6 +629,8 @@ pub const State = struct {
     explorers: std.ArrayList(*file_explorer.Explorer) = .empty,
     /// File link clicked before its workspace's roots arrived (`openFileLink`).
     pending_link: ?PendingLink = null,
+    /// Skill reads on paired hosts (`startSkillLoad`).
+    skill_reads: std.ArrayList(SkillRead) = .empty,
 
     /// Joins every worker (bounded by request timeouts) and frees all data.
     /// Textures are left to the GPU teardown.
@@ -621,6 +651,26 @@ pub const State = struct {
         self.explorers.deinit(page);
         if (self.pending_link) |*link| link.deinit();
         self.pending_link = null;
+        for (self.skill_reads.items) |*read| read.deinit();
+        self.skill_reads.deinit(page);
+    }
+};
+
+/// One skill read on a paired host. The host's request slot is shared, so it
+/// may wait to be sent, and its answer is collected even when the pane that
+/// asked is gone.
+const SkillRead = struct {
+    /// Which document asked; all page-owned.
+    workspace_id: []u8,
+    pane_id: WorkspacePaneId,
+    path: []u8,
+    generation: u32,
+    since_ms: i64,
+    ticket: ?runtime_service.RpcTicket = null,
+
+    fn deinit(self: *SkillRead) void {
+        page.free(self.workspace_id);
+        page.free(self.path);
     }
 };
 
@@ -863,6 +913,31 @@ fn openFilePane(self: anytype, abs_path: []const u8, placement: FileOpenPlacemen
     const project_index = selectedProjectIndex(self) orelse return null;
     const normalized = viewablePath(self, project_index, abs_path) orelse return null;
     defer self.allocator.free(normalized);
+    return openPanePath(self, project_index, normalized, placement);
+}
+
+/// Opens a skill a chat used, read-only. The tab shows at once and fills in
+/// when the answer comes, so a late one can't open or focus anything.
+pub fn openSkillInViewer(self: anytype, target: skill_uses.Target) void {
+    if (target.tool_call_id.len == 0) return;
+    const project_index = selectedProjectIndex(self) orelse {
+        self.setSidebarNotice("Open a workspace to read this skill.");
+        return;
+    };
+    const path = skill_uses.panePathAlloc(self.allocator, target) catch return;
+    defer self.allocator.free(path);
+    const known = self.project_controller.projects.items[project_index].workspace_layout.filePaneIdForPath(path) != null;
+    const pane_id = openPanePath(self, project_index, path, .auto) orelse return;
+    // From a companion's chat: the tab lives in the user's own workspace.
+    if (self.project_controller.selected_index != project_index) {
+        self.focusWorkspaceOpenPaneFromSidebar(project_index, pane_id);
+        focusFilePane(self);
+    }
+    if (known) reloadFileViewerDocument(self, pane_id);
+}
+
+/// `openFilePane` for a path that is already known to be showable.
+fn openPanePath(self: anytype, project_index: usize, normalized: []const u8, placement: FileOpenPlacement) ?WorkspacePaneId {
     const layout = &self.project_controller.projects.items[project_index].workspace_layout;
 
     // One pane per file, so two editors never hold diverging copies.
@@ -1072,6 +1147,7 @@ pub fn reloadFileViewerDocument(self: anytype, pane_id: WorkspacePaneId) void {
 }
 
 fn startLoad(self: anytype, doc: *Document) void {
+    if (doc.isSkill()) return startSkillLoad(self, doc);
     const entry = rootsEntry(self, doc.workspace_id) orelse {
         doc.status = if (doc.has_content) doc.status else .waiting_roots;
         refreshRoots(self, doc.workspace_id);
@@ -1132,6 +1208,145 @@ fn startLoad(self: anytype, doc: *Document) void {
     if (!doc.has_content) doc.status = .loading;
 }
 
+const SKILL_HOST_UNREACHABLE = "Could not reach this chat's device.";
+
+/// Reads a skill on the chat's own host. The request names the recorded use;
+/// the file is never read from this computer's disk directly.
+fn startSkillLoad(self: anytype, doc: *Document) void {
+    var arena_state: std.heap.ArenaAllocator = .init(page);
+    defer arena_state.deinit();
+    const target = (skill_uses.parsePanePath(arena_state.allocator(), doc.path) catch return failDocument(doc, "Not enough memory.")) orelse
+        return failDocument(doc, "Could not open this skill.");
+    doc.load_generation +%= 1;
+    const workspace_id = page.dupe(u8, doc.workspace_id) catch return failDocument(doc, "Not enough memory.");
+    const path = page.dupe(u8, doc.path) catch {
+        page.free(workspace_id);
+        return failDocument(doc, "Not enough memory.");
+    };
+    if (std.mem.eql(u8, target.profile_id, chat_types.LOCAL_RUNTIME_PROFILE_ID)) {
+        if (!startCall(self, .{
+            .kind = .skill,
+            .workspace_id = workspace_id,
+            .pane_id = doc.pane_id,
+            .path = path,
+            .generation = doc.load_generation,
+            .pref_path = &.{},
+            .params_json = &.{},
+        }, skillRequest(target))) {
+            page.free(workspace_id);
+            page.free(path);
+            return failDocument(doc, "Could not start a daemon request.");
+        }
+    } else {
+        self.file_viewer.skill_reads.append(page, .{
+            .workspace_id = workspace_id,
+            .pane_id = doc.pane_id,
+            .path = path,
+            .generation = doc.load_generation,
+            .since_ms = platform_runtime.unixTimestampMs(),
+        }) catch {
+            page.free(workspace_id);
+            page.free(path);
+            return failDocument(doc, "Not enough memory.");
+        };
+    }
+    doc.loading = true;
+    if (!doc.has_content) doc.status = .loading;
+}
+
+fn skillRequest(target: skill_uses.Target) headless.store.SkillReadRequest {
+    return .{ .workspace_id = target.workspace_id, .local_thread_id = target.thread_id, .tool_call_id = target.tool_call_id, .name = target.name };
+}
+
+/// Sends waiting skill reads and collects finished ones.
+fn pollSkillReads(self: anytype) bool {
+    var changed = false;
+    var index: usize = 0;
+    while (index < self.file_viewer.skill_reads.items.len) {
+        const read = &self.file_viewer.skill_reads.items[index];
+        if (!stepSkillRead(self, read, platform_runtime.unixTimestampMs())) {
+            index += 1;
+            continue;
+        }
+        read.deinit();
+        _ = self.file_viewer.skill_reads.orderedRemove(index);
+        changed = true;
+    }
+    return changed;
+}
+
+/// True once the read is over.
+fn stepSkillRead(self: anytype, read: *SkillRead, now_ms: i64) bool {
+    const service = self.runtime_service orelse {
+        finishSkillRead(self, read, null);
+        return true;
+    };
+    if (read.ticket) |ticket| {
+        var result = (service.takeRpcResult(ticket) catch {
+            finishSkillRead(self, read, null);
+            return true;
+        }) orelse return false;
+        defer result.deinit();
+        finishSkillRead(self, read, if (result == .response) result.response.json else null);
+        return true;
+    }
+    // Not sent yet and nobody is waiting any more.
+    const doc = findDocument(self, read.workspace_id, read.pane_id, read.path) orelse return true;
+    if (doc.load_generation != read.generation) return true;
+    var arena_state: std.heap.ArenaAllocator = .init(page);
+    defer arena_state.deinit();
+    const target = (skill_uses.parsePanePath(arena_state.allocator(), read.path) catch null) orelse return true;
+    read.ticket = service.beginRpc(target.profile_id, METHOD_SKILL_READ, skillRequest(target)) catch |err| switch (err) {
+        error.RuntimeRpcBusy, error.RuntimeRpcResultPending => {
+            if (now_ms - read.since_ms < READ_TIMEOUT_MS) return false;
+            finishSkillRead(self, read, null);
+            return true;
+        },
+        else => {
+            finishSkillRead(self, read, null);
+            return true;
+        },
+    };
+    return false;
+}
+
+/// Hands a host's answer (null: none came) to the document that asked.
+fn finishSkillRead(self: anytype, read: *const SkillRead, envelope: ?[]const u8) void {
+    var call: Call = .{ .kind = .skill, .workspace_id = read.workspace_id, .pane_id = read.pane_id, .path = read.path, .generation = read.generation, .pref_path = &.{}, .params_json = &.{} };
+    defer call.arena.deinit();
+    readSkillEnvelope(&call, envelope);
+    applyCall(self, &call);
+}
+
+fn readSkillEnvelope(call: *Call, envelope: ?[]const u8) void {
+    const arena = call.arena.allocator();
+    call.err_message = SKILL_HOST_UNREACHABLE;
+    const parsed = std.json.parseFromSlice(std.json.Value, page, envelope orelse return, .{}) catch return;
+    defer parsed.deinit();
+    if (parsed.value != .object) return;
+    if (parsed.value.object.get("error")) |err| if (err == .object) {
+        const code = err.object.get("code") orelse std.json.Value.null;
+        const message = err.object.get("message") orelse std.json.Value.null;
+        call.err_code = if (code == .string) arena.dupe(u8, code.string) catch "error" else "error";
+        call.err_message = if (message == .string) arena.dupe(u8, message.string) catch "" else "";
+        return;
+    };
+    call.loaded = parseSkill(arena, parsed.value.object.get("result") orelse return) catch return;
+    call.err_message = "";
+}
+
+/// The host's own sentence for a skill it won't show; codes that carry a
+/// developer message get ours.
+fn skillErrorMessage(code: ?[]const u8, message: []const u8) []const u8 {
+    const value = code orelse return message;
+    if (std.mem.eql(u8, value, "method_not_found") or std.mem.eql(u8, value, "unknown_method")) return daemon_features.UPDATE_NEEDED_REASON;
+    for ([_][]const u8{ "not_found", "skill_too_large", "skill_unreadable", "forbidden" }) |known| {
+        if (std.mem.eql(u8, value, known) and message.len > 0) return message;
+    }
+    if (std.mem.eql(u8, value, "insufficient_scope") or std.mem.eql(u8, value, "scope_denied")) return "You don't have access to this skill.";
+    return "Could not open this skill.";
+}
+
 fn failDocument(doc: *Document, message: []const u8) void {
     doc.loading = false;
     doc.status = .failed;
@@ -1160,13 +1375,14 @@ pub fn pollFileViewer(self: anytype) void {
         _ = state.calls.orderedRemove(index);
         call.thread.join();
         switch (call.kind) {
-            .roots, .read => applyCall(self, call),
+            .roots, .read, .skill => applyCall(self, call),
             .list, .search => applyExplorerCall(self, call),
             .write => applyWriteCall(self, call),
         }
         call.destroy();
         changed = true;
     }
+    if (pollSkillReads(self)) changed = true;
     if (pruneDocuments(self)) changed = true;
     if (startDueSearches(self)) changed = true;
     syncDrafts(self, platform_runtime.unixTimestampMs(), false);
@@ -1204,7 +1420,7 @@ fn applyCall(self: anytype, call: *Call) void {
                 }
             }
         },
-        .read => {
+        .read, .skill => {
             const doc = findDocument(self, call.workspace_id, call.pane_id, call.path) orelse return;
             if (call.generation != doc.load_generation) return;
             doc.loading = false;
@@ -1222,7 +1438,7 @@ fn applyCall(self: anytype, call: *Call) void {
                 doc.has_content = false;
                 doc.loaded = .{};
                 doc.status = .failed;
-                doc.message = messageForError(call.err_code, call.err_message);
+                doc.message = if (call.kind == .skill) skillErrorMessage(call.err_code, call.err_message) else messageForError(call.err_code, call.err_message);
                 // Error text from the daemon lives in the call arena.
                 if (doc.message.ptr == call.err_message.ptr) {
                     doc.message = doc.arena.allocator().dupe(u8, call.err_message) catch "Could not load this file.";
@@ -1299,7 +1515,7 @@ fn applyExplorerCall(self: anytype, call: *Call) void {
             }
             explorer.rows_dirty = true;
         },
-        .roots, .read, .write => {},
+        .roots, .read, .write, .skill => {},
     }
 }
 
@@ -1313,7 +1529,7 @@ fn explorerErrorMessage(code: ?[]const u8, message: []const u8) []const u8 {
 
 fn hasReadInFlight(self: anytype, doc: *const Document) bool {
     for (self.file_viewer.calls.items) |call| {
-        if (call.kind == .read and call.pane_id == doc.pane_id and std.mem.eql(u8, call.workspace_id, doc.workspace_id)) return true;
+        if ((call.kind == .read or call.kind == .skill) and call.pane_id == doc.pane_id and std.mem.eql(u8, call.workspace_id, doc.workspace_id)) return true;
     }
     return false;
 }
@@ -1804,6 +2020,7 @@ fn findPaneRef(self: anytype, workspace_id: []const u8, pane_id: WorkspacePaneId
 /// Opens the tab's file with the system default application.
 pub fn openFileViewerExternally(self: anytype, pane_id: WorkspacePaneId) void {
     const ref = filePaneRef(self, pane_id) orelse return;
+    if (skill_uses.isPanePath(ref.path)) return;
     utils.openPathWithSystemHandler(self.allocator, ref.path) catch |err| {
         log.warn("failed to open file externally: {s}", .{@errorName(err)});
         self.setSidebarNotice("Failed to open file with the system default app.");
@@ -1817,7 +2034,7 @@ const EXTERNAL_OPEN_CLOSE_SUPPRESS_MS: i64 = 2000;
 
 /// The header offers Edit: the tab shows text or markdown read from disk.
 pub fn fileViewerEditable(doc: *const Document) bool {
-    return doc.has_content and (doc.loaded.kind == .text or doc.loaded.kind == .markdown);
+    return doc.has_content and !doc.isSkill() and (doc.loaded.kind == .text or doc.loaded.kind == .markdown);
 }
 
 /// Opens the tab's file in Neovim in a new workspace terminal pane, at the
@@ -1825,6 +2042,7 @@ pub fn fileViewerEditable(doc: *const Document) bool {
 /// read-only; its reload button (or returning to the tab) shows the saved file.
 pub fn editFileViewerInNeovim(self: anytype, pane_id: WorkspacePaneId) void {
     const ref = filePaneRef(self, pane_id) orelse return;
+    if (skill_uses.isPanePath(ref.path)) return;
     var location: utils.FileLocation = .{};
     if (fileViewerDocument(self, pane_id)) |doc| {
         if (doc.selection) |selection| location.line = @as(usize, selection.first()) + 1;
@@ -2093,6 +2311,21 @@ pub fn testFinishRead(self: anytype, pane_id: WorkspacePaneId, text: []const u8,
         .sha256 = try arena.dupe(u8, sha),
     });
     applyCall(self, call);
+}
+
+/// Answers skill pane `pane_id`'s read with a host's JSON envelope (null: the
+/// host never answered). `age` 1 answers the read before the latest one.
+pub fn testFinishSkill(self: anytype, workspace_id: []const u8, pane_id: WorkspacePaneId, path: []const u8, envelope: ?[]const u8, age: u32) !void {
+    const doc = findDocument(self, workspace_id, pane_id, path);
+    var read: SkillRead = .{
+        .workspace_id = try page.dupe(u8, workspace_id),
+        .pane_id = pane_id,
+        .path = try page.dupe(u8, path),
+        .generation = if (doc) |value| value.load_generation -% age else 0,
+        .since_ms = 0,
+    };
+    defer read.deinit();
+    finishSkillRead(self, &read, envelope);
 }
 
 /// Completes the pane's save in flight: `err_code` null succeeds with `sha`.

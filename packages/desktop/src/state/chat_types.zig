@@ -12,6 +12,7 @@ const platform_runtime = @import("platform_runtime");
 const runtime_log = @import("../runtime/log.zig");
 const thread_binding = @import("../runtime/thread_binding.zig");
 const provider_models = @import("provider_models.zig");
+const skill_uses = @import("skill_uses.zig");
 const state_sync = @import("sync.zig");
 
 const log = std.log.scoped(.native_shell);
@@ -96,6 +97,8 @@ pub const TranscriptLayoutItem = struct {
     orchestration_updates: u32 = 0,
     /// The summary row stands in for the whole [message_index, group_end) span.
     orchestration_collapsed: bool = false,
+    /// The row itself is not shown; only the skills it opened are.
+    row_hidden: bool = false,
 };
 
 pub const ChatMessage = struct {
@@ -107,6 +110,8 @@ pub const ChatMessage = struct {
     tool_call_id: ?[]const u8 = null,
     tool_call_kind: ?provider_types.ToolCallKind = null,
     tool_call_status: ?provider_types.ToolCallStatus = null,
+    /// Skills this tool call opened, drawn as chips under the row. Owned.
+    skill_uses: []const skill_uses.SkillUse = &.{},
     /// Actual transcript update time; absent for legacy records.
     updated_at_ms: ?i64 = null,
     /// Durable transcript identity (M4-P4): the acceptance-staged client id on
@@ -123,6 +128,7 @@ pub const ChatMessage = struct {
         allocator.free(self.body);
         if (self.tool_call_id) |call_id| allocator.free(call_id);
         if (self.message_id) |message_id| allocator.free(message_id);
+        skill_uses.free(allocator, self.skill_uses);
         if (self.image) |image| image.deinit(allocator);
         for (self.extra_images) |image| image.deinit(allocator);
         allocator.free(self.extra_images);
@@ -662,6 +668,8 @@ pub const ChatThread = struct {
             errdefer allocator.free(body);
             const call_id = if (row.tool_call_id) |id| try allocator.dupe(u8, id) else null;
             errdefer if (call_id) |id| allocator.free(id);
+            const uses = try skill_uses.dupe(allocator, row.skill_uses);
+            errdefer skill_uses.free(allocator, uses);
             try self.messages.append(allocator, .{
                 .role = row.role,
                 .author = author,
@@ -669,6 +677,7 @@ pub const ChatThread = struct {
                 .tool_call_id = call_id,
                 .tool_call_kind = row.tool_call_kind,
                 .tool_call_status = row.tool_call_status,
+                .skill_uses = uses,
             });
         }
         self.committed = true;
@@ -1158,6 +1167,8 @@ pub const PendingTimelineEvent = struct {
     tool_call_id: ?[]u8 = null,
     tool_call_kind: ?provider_types.ToolCallKind = null,
     tool_call_status: ?provider_types.ToolCallStatus = null,
+    /// Skills this tool call opened, drawn as chips under the row. Owned.
+    skill_uses: []const skill_uses.SkillUse = &.{},
     /// Actual transcript update time; absent for legacy records.
     updated_at_ms: ?i64 = null,
     tool_call_title: ?[]u8 = null,
@@ -1188,6 +1199,7 @@ pub const PendingTimelineEvent = struct {
         for (self.images.items) |*image| image.deinit(allocator);
         self.images.deinit(allocator);
         if (self.message_id) |value| allocator.free(value);
+        skill_uses.free(allocator, self.skill_uses);
         if (self.tool_call_id) |value| allocator.free(value);
         if (self.tool_call_title) |value| allocator.free(value);
         if (self.tool_call_input) |value| allocator.free(value);

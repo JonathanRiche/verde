@@ -102,6 +102,7 @@ test {
     _ = @import("state/message_videos.zig");
     _ = @import("state/message_reactions.zig");
     _ = @import("ui/reaction_picker.zig");
+    _ = @import("ui/skill_use_chips.zig");
     _ = @import("ui/companion_chat_bits.zig");
     _ = @import("ui/needs_you_view.zig");
     _ = @import("state/questions.zig");
@@ -129,6 +130,8 @@ test {
     _ = @import("state/workspace_changes_controller.zig");
     _ = @import("state/diff_comment.zig");
     _ = @import("state/issue_controller.zig");
+    _ = @import("state/skill_uses.zig");
+    _ = @import("state/protocol_projection.zig");
     _ = @import("state/daemon_upgrade_controller.zig");
     _ = @import("ui/commit_sheet.zig");
     _ = @import("ui/workspace_strip.zig");

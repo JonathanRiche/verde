@@ -16,18 +16,20 @@ const runtime = @import("runtime.zig");
 const theme = @import("theme.zig");
 const text_measure = @import("text_measure.zig");
 const companion_ui = @import("companion.zig");
+const skill_use_chips = @import("skill_use_chips.zig");
 const composer_mentions = @import("../state/composer_mentions.zig");
 
 /// Strip height in CSS px (mockup `.here`: 8px padding around 20px chips).
 const STRIP_H_CSS: f32 = 36.0;
 const CHIP_H_CSS: f32 = 24.0;
-const MAX_HITS: usize = 256;
+const MAX_HITS: usize = 512;
 const MAX_ASKED_CHIPS: usize = 3;
 
 /// Strip chips, the header's "↩ Back to <Name>" pill, and the buttons of a
 /// companion thread's inline transcript items (`companion_transcript`).
+/// `skill_use` is a "🧩 Using skill" chip of any chat (`skill_use_chips`).
 /// `change` is a Remembered chip's "🧠 Remembered" label (R10: opens what changed).
-pub const HitKind = enum { here, asked, back, crew, undo, approve, deny, open_chat, self_tool, live_status, reaction, react_add, rule, change };
+pub const HitKind = enum { here, asked, back, crew, undo, approve, deny, open_chat, self_tool, live_status, reaction, react_add, rule, change, skill_use };
 
 pub const Hit = struct {
     rect: palette.Rect,
@@ -58,6 +60,7 @@ var keyboard_focus: ?Focus = null;
 /// Cleared with the chat header hits at the start of each workspace pass.
 pub fn resetHits() void {
     hit_count = 0;
+    skill_use_chips.resetFrame();
 }
 
 pub fn chipHits() []const Hit {
@@ -81,11 +84,15 @@ pub fn registerBackPill(state: *runtime.AppState, rect: palette.Rect, companion_
 }
 
 /// Draws the ring for a live transcript item stop (they register mid-pass).
+/// Skill chips draw their own: live rows come after this pass.
 pub fn drawItemFocusRing(state: *runtime.AppState) void {
     for (hits[0..hit_count]) |hit| {
-        if (!hit.live or hit.clip == null) continue;
-        drawFocusRing(state, &.{hit});
+        if (hit.clip != null and hit.kind != .skill_use) drawHitFocusRing(state, hit);
     }
+}
+
+pub fn drawHitFocusRing(state: *runtime.AppState, hit: Hit) void {
+    if (hit.live) drawFocusRing(state, &.{hit});
 }
 
 /// What the strip shows for the chat being rendered.
@@ -231,6 +238,7 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32) bool {
 fn activate(state: *runtime.AppState, hit: Hit) void {
     switch (hit.kind) {
         .here, .asked, .back => companion_ui.openFullView(state, hit.index, null),
+        .skill_use => skill_use_chips.activate(state, hit.index),
         .reaction, .react_add => @import("reaction_picker.zig").activate(state, hit.kind, hit.index, hit.rect),
         else => @import("companion_transcript.zig").activate(state, hit.kind, hit.index),
     }
@@ -247,7 +255,25 @@ fn liveStops(out: *[MAX_HITS]Hit) usize {
         out[count] = hit;
         count += 1;
     }
+    // Several passes register transcript items, so Tab follows the page: the
+    // chrome first, then top to bottom.
+    std.mem.sort(Hit, out[0..count], {}, stopBefore);
     return count;
+}
+
+fn stopBefore(_: void, a: Hit, b: Hit) bool {
+    if (a.clip == null or b.clip == null) return a.clip == null and b.clip != null;
+    return if (a.rect.y != b.rect.y) a.rect.y < b.rect.y else a.rect.x < b.rect.x;
+}
+
+/// Where F6 enters: the first stop on screen, so a long chat doesn't jump
+/// back to its oldest item.
+fn entryStop(stops: []const Hit) Hit {
+    for (stops) |hit| {
+        const visible = hit.visibleRect();
+        if (visible.w > 0.0 and visible.h > 0.0) return hit;
+    }
+    return stops[stops.len - 1];
 }
 
 fn focusPosition(stops: []const Hit) ?usize {
@@ -274,8 +300,9 @@ pub fn handleKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEv
         if (event.key != .f6 or event.mod.shift or event.mod.primary() or event.mod.alt) return false;
         if (!state.composer_controller.focused or stops.len == 0) return false;
         if (event.repeat) return true;
-        keyboard_focus = .{ .kind = stops[0].kind, .index = stops[0].index };
-        scrollIntoView(state, stops[0]);
+        const entry = entryStop(stops);
+        keyboard_focus = .{ .kind = entry.kind, .index = entry.index };
+        scrollIntoView(state, entry);
         state.blurPaletteComposer();
         state.markDirty();
         return true;
@@ -310,7 +337,7 @@ pub fn handleKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEv
             if (event.repeat) return true;
             const hit = stops[current];
             // Item buttons keep focus (the transcript stays); chips leave for the companion.
-            if (hit.clip == null or hit.kind == .crew or hit.kind == .open_chat) keyboard_focus = null;
+            if (hit.clip == null or hit.kind == .crew or hit.kind == .open_chat or hit.kind == .skill_use) keyboard_focus = null;
             activate(state, hit);
             state.markDirty();
         },

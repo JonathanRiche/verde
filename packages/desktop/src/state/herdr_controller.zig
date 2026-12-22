@@ -8,6 +8,7 @@ const project_state = @import("project.zig");
 const provider_models = @import("provider_models.zig");
 const terminal_controller = @import("terminal_controller.zig");
 const workspace_layout = @import("workspace_layout.zig");
+const skill_uses = @import("skill_uses.zig");
 
 const Provider = provider_models.Provider;
 const Project = project_state.Project;
@@ -636,7 +637,7 @@ fn herdrPaneDescriptor(self: anytype, project_index: usize, pane: *const Workspa
         // file's directory.
         .file => |file_ref| blk: {
             const title = try std.fmt.allocPrint(self.allocator, "File: {s}", .{std.fs.path.basename(file_ref.path)});
-            break :blk .{ .provider = .unknown, .presentation = .unknown, .cwd = std.fs.path.dirname(file_ref.path) orelse default_cwd, .title = title };
+            break :blk .{ .provider = .unknown, .presentation = .unknown, .cwd = if (skill_uses.isPanePath(file_ref.path)) default_cwd else std.fs.path.dirname(file_ref.path) orelse default_cwd, .title = title };
         },
     };
 }

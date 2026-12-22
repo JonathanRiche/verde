@@ -6,6 +6,7 @@ const std = @import("std");
 const palette = @import("palette");
 const roster_model = @import("companion_roster.zig");
 const memory_model = @import("companion_memory.zig");
+const skill_uses = @import("skill_uses.zig");
 
 const Self = @This();
 
@@ -93,6 +94,8 @@ pub const HitAction = enum {
     memory_text,
     /// Memory editor Save.
     memory_save,
+    /// Conversation: a skill the companion opened (index into the activity).
+    skill_use,
     /// Skills tab: a skill in the list (index into the list).
     skill_row,
     /// Skills tab button (index is a `companion_skills_panel.Control`).
@@ -545,8 +548,17 @@ pub const ActivityKind = enum {
     assistant,
     system,
     tool,
+    /// "🧩 Using skill: X" under the tool row that opened it.
+    skill,
     process,
     streaming,
+};
+
+/// What a skill row's click needs; `open == .none` is a plain label.
+pub const SkillRef = struct {
+    tool_call_id: roster_model.Text(256) = .{},
+    companion_id: roster_model.Text(64) = .{},
+    open: skill_uses.Open = .none,
 };
 
 pub const ActivityItem = struct {
@@ -556,6 +568,14 @@ pub const ActivityItem = struct {
     kind: ActivityKind = .system,
     status: ?OperationStatus = null,
     sequence: i64 = 0,
+    /// Place among items of one sequence: a tool row, then its skills.
+    order: u8 = 0,
+    skill: SkillRef = .{},
+
+    fn before(self: *const ActivityItem, other: *const ActivityItem) bool {
+        if (self.sequence != other.sequence) return self.sequence < other.sequence;
+        return self.order < other.order;
+    }
 };
 
 pub const ActiveCounts = struct {
@@ -694,7 +714,7 @@ pub const Frame = struct {
         while (index < self.activity_count) : (index += 1) {
             const value = self.activity[index];
             var insertion = index;
-            while (insertion > 0 and value.sequence < self.activity[insertion - 1].sequence) : (insertion -= 1) {
+            while (insertion > 0 and value.before(&self.activity[insertion - 1])) : (insertion -= 1) {
                 self.activity[insertion] = self.activity[insertion - 1];
             }
             self.activity[insertion] = value;

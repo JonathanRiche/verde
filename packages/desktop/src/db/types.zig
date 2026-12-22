@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const provider_types = @import("headless").provider_types;
+const store_protocol = @import("headless").store;
 
 pub const ReasoningEffort = provider_types.ReasoningEffort;
 
@@ -215,6 +216,9 @@ pub const PersistedMessage = struct {
     tool_call_id: ?[]const u8 = null,
     tool_call_kind: ?provider_types.ToolCallKind = null,
     tool_call_status: ?provider_types.ToolCallStatus = null,
+    /// Skills the call opened. Read-only here: the daemon records them and
+    /// ignores any a client writes back.
+    skill_uses: []const store_protocol.MessageSkillUse = &.{},
     /// Actual transcript update time; absent for legacy records.
     updated_at_ms: ?i64 = null,
     /// Durable transcript identity (M4-P4). Daemon-minted (`turn:{id}:msg:{n}`)

@@ -4,6 +4,7 @@ const std = @import("std");
 const message_senders = @import("message_senders.zig");
 const message_reactions = @import("message_reactions.zig");
 const message_videos = @import("message_videos.zig");
+const skill_uses = @import("skill_uses.zig");
 const builtin = @import("builtin");
 const headless = @import("headless");
 const provider_types = headless.provider_types;
@@ -6709,6 +6710,7 @@ pub fn applyDaemonChatEventLocked(self: anytype, send_state: *SendState, kind: [
             flushPendingAssistantTextLocked(send_state, std.heap.page_allocator);
         }
         try upsertPendingToolCallEvent(std.heap.page_allocator, &send_state.pending_events, update);
+        try adoptPendingSkillUses(send_state.pending_events.items, update.call_id, object.get("skill_uses"));
     } else if (std.mem.eql(u8, kind, "diff")) {
         try applyDaemonDiffEventLocked(send_state, payload_json);
     } else if (std.mem.eql(u8, kind, "thread_id")) {
@@ -6722,6 +6724,16 @@ pub fn applyDaemonChatEventLocked(self: anytype, send_state: *SendState, kind: [
             try replacePageOwned(&send_state.active_turn_id, turn_id);
         }
     }
+}
+
+/// Attaches the skills a tool event says it opened to that call's live row.
+fn adoptPendingSkillUses(events: []PendingTimelineEvent, call_id: []const u8, value: ?std.json.Value) !void {
+    if (value == null or events.len == 0) return;
+    // Id-less events are append-only, so theirs is the newest row.
+    const target = if (call_id.len == 0) &events[events.len - 1] else for (events) |*event| {
+        if (std.mem.eql(u8, event.tool_call_id orelse continue, call_id)) break event;
+    } else return;
+    _ = try skill_uses.adopt(std.heap.page_allocator, &target.skill_uses, value);
 }
 
 pub fn applyDaemonDiffEventLocked(send_state: *SendState, payload_json: []const u8) !void {
@@ -7212,11 +7224,14 @@ pub fn pollThreadSend(self: anytype, project_index: usize, thread_index: usize, 
 }
 
 fn projectionHasMessageId(thread: *const ChatThread, message_id: []const u8) bool {
-    for (thread.messages.items) |message| {
-        const existing = message.message_id orelse continue;
-        if (std.mem.eql(u8, existing, message_id)) return true;
+    return threadHasMessageId(thread, message_id);
+}
+
+fn projectionMessageById(thread: *ChatThread, message_id: []const u8) ?*ChatMessage {
+    for (thread.messages.items) |*message| {
+        if (std.mem.eql(u8, message.message_id orelse continue, message_id)) return message;
     }
-    return false;
+    return null;
 }
 
 /// M4-P5 fix amendment: adoption result. `incomplete` marks any attempt that
@@ -7322,7 +7337,13 @@ fn adoptTranscriptIdentitiesFromStoreMessages(
         }
         const store_id = jsonValueString(message_value.object.get("message_id") orelse .null) orelse continue;
         if (store_id.len == 0) continue;
-        if (projectionHasMessageId(thread, store_id)) continue;
+        if (projectionMessageById(thread, store_id)) |row| {
+            // A row adopted before the host recorded the skills it opened.
+            skill_uses.fillCommitted(self.allocator, &row.skill_uses, message_value.object.get("skill_uses")) catch {
+                unresolved = true;
+            };
+            continue;
+        }
         while (projection_index < thread.messages.items.len and thread.messages.items[projection_index].message_id != null) {
             projection_index += 1;
         }
@@ -7353,6 +7374,9 @@ fn adoptTranscriptIdentitiesFromStoreMessages(
             const row = &thread.messages.items[matched];
             row.message_id = self.allocator.dupe(u8, store_id) catch null;
             if (row.message_id == null) unresolved = true;
+            skill_uses.fillCommitted(self.allocator, &row.skill_uses, message_value.object.get("skill_uses")) catch {
+                unresolved = true;
+            };
             projection_index = matched + 1;
         } else {
             unresolved = true;
@@ -7497,6 +7521,8 @@ fn appendStoreMessageToThread(
     else
         null;
     errdefer if (message_id) |value| allocator.free(value);
+    const uses = try skill_uses.parse(allocator, object.get("skill_uses"));
+    errdefer skill_uses.free(allocator, uses);
     if (message_id) |value| {
         message_senders.noteJson(value, object.get("sender"));
         message_reactions.noteJson(value, object.get("reactions"), false);
@@ -7519,6 +7545,7 @@ fn appendStoreMessageToThread(
             parseToolCallStatus(value)
         else
             null,
+        .skill_uses = uses,
         .message_id = message_id,
         .updated_at_ms = blk: {
             if (object.get("updated_at_ms")) |value| {
@@ -7991,6 +8018,54 @@ fn adoptionRefreshTurnMatch(
         if (match != .missing) return match;
     }
     return .missing;
+}
+
+test "a live tool row keeps its skills through later events and an adopted row gains them" {
+    var send: SendState = .{ .provider = .claude, .status = .pending };
+    defer freePendingTimelineEventsLocked(std.heap.page_allocator, &send.pending_events);
+    try applyDaemonChatEventLocked({}, &send, "tool_call",
+        \\{"call_id":"c1","title":"Read","kind":"read","status":"in_progress","input":"SKILL.md"}
+    );
+    try applyDaemonChatEventLocked({}, &send, "tool_call",
+        \\{"call_id":"c2","title":"Read","kind":"read","status":"in_progress","input":"other"}
+    );
+    try applyDaemonChatEventLocked({}, &send, "tool_call",
+        \\{"call_id":"c1","status":"completed","skill_uses":[{"name":"tiny","path":"/s/tiny/SKILL.md","companion_id":"","open":"file"}]}
+    );
+    // An event that leaves the field out, or sends it empty, clears nothing.
+    try applyDaemonChatEventLocked({}, &send, "tool_call", "{\"call_id\":\"c1\",\"output\":\"done\"}");
+    try applyDaemonChatEventLocked({}, &send, "tool_call", "{\"call_id\":\"c1\",\"status\":\"completed\",\"skill_uses\":[]}");
+    const rows = send.pending_events.items;
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try std.testing.expectEqual(@as(usize, 1), rows[0].skill_uses.len);
+    try std.testing.expectEqualStrings("tiny", rows[0].skill_uses[0].name);
+    try std.testing.expectEqual(@as(usize, 0), rows[1].skill_uses.len);
+
+    // Saved rows: one still without identity, one adopted earlier.
+    const allocator = std.testing.allocator;
+    const Adopter = struct { allocator: std.mem.Allocator };
+    var adopter: Adopter = .{ .allocator = allocator };
+    var thread = try ChatThread.init(allocator, "Skills");
+    defer thread.deinit(allocator);
+    for ([_]?[]const u8{ "turn:t:msg:0", null }) |id| try thread.messages.append(allocator, .{
+        .role = .system,
+        .author = try allocator.dupeSentinel(u8, "Read", 0),
+        .body = try allocator.dupeSentinel(u8, "SKILL.md", 0),
+        .message_id = if (id) |value| try allocator.dupe(u8, value) else null,
+    });
+    var store = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\[{"message_id":"turn:t:msg:0","sort_index":0,"role":"system","author":"Read","body":"SKILL.md","skill_uses":[{"name":"one","open":"file"}]},
+        \\ {"message_id":"turn:t:msg:1","sort_index":1,"role":"system","author":"Read","body":"SKILL.md","skill_uses":[{"name":"two","open":"none"},{"name":"three","open":"file"}]},
+        \\ {"message_id":"turn:t:msg:2","sort_index":2,"role":"system","author":"Read","body":"x","tool_call_id":"c9","skill_uses":[{"name":"four","companion_id":"cmp","open":"companion"}]}]
+    , .{});
+    defer store.deinit();
+    for (0..2) |_| {
+        try std.testing.expectEqual(AdoptionOutcome.complete, adoptTranscriptIdentitiesFromStoreMessages(&adopter, &thread, store.value.array.items));
+        try std.testing.expectEqual(@as(usize, 3), thread.messages.items.len);
+        try std.testing.expectEqualStrings("one", thread.messages.items[0].skill_uses[0].name);
+        try std.testing.expectEqual(@as(usize, 2), thread.messages.items[1].skill_uses.len);
+        try std.testing.expectEqualStrings("cmp", thread.messages.items[2].skill_uses[0].companion_id);
+    }
 }
 
 test "mid-task messages render inline without consuming the main turn reply" {
@@ -10234,6 +10309,8 @@ fn appendPendingTimelineEvent(self: anytype, thread: *ChatThread, event: Pending
     errdefer if (owned_tool_call_id) |call_id| self.allocator.free(call_id);
     const owned_message_id = if (event.message_id) |id| self.allocator.dupe(u8, id) catch null else null;
     errdefer if (owned_message_id) |id| self.allocator.free(id);
+    const owned_skill_uses = try skill_uses.dupe(self.allocator, event.skill_uses);
+    errdefer skill_uses.free(self.allocator, owned_skill_uses);
     const first_image: ?*const ChatImageAttachment = if (event.images.items.len > 0) &event.images.items[0] else null;
     const extra_images: []const ChatImageAttachment = if (event.images.items.len > 1) event.images.items[1..] else &.{};
     // The batch owns the persistence decision. Calling the durable append
@@ -10244,6 +10321,7 @@ fn appendPendingTimelineEvent(self: anytype, thread: *ChatThread, event: Pending
     message.tool_call_id = owned_tool_call_id;
     message.tool_call_kind = event.tool_call_kind;
     message.tool_call_status = event.tool_call_status;
+    message.skill_uses = owned_skill_uses;
     message.updated_at_ms = event.updated_at_ms;
     message.message_id = owned_message_id;
 }
@@ -10282,6 +10360,7 @@ pub fn applySendFailure(
             .tool_call_id = if (event.tool_call_id) |call_id| try self.allocator.dupe(u8, call_id) else null,
             .tool_call_kind = event.tool_call_kind,
             .tool_call_status = event.tool_call_status,
+            .skill_uses = try skill_uses.dupe(self.allocator, event.skill_uses),
             .updated_at_ms = event.updated_at_ms orelse now_ms,
             .message_id = if (event.message_id) |id| self.allocator.dupe(u8, id) catch null else null,
         });

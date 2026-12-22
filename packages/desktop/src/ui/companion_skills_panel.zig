@@ -76,6 +76,9 @@ var target: store.Target = .{};
 /// Text of the save in flight.
 var sent: std.ArrayListUnmanaged(u8) = .empty;
 var stashes: std.ArrayListUnmanaged(Stash) = .empty;
+/// A skill asked for from outside the tab, opened once the tab is on its
+/// companion (`requestOpen`).
+var requested: ?struct { target: store.Target, name: store.Name } = null;
 /// Outcome of the last removal, above the list.
 var notice: @FieldType(store.Outcome, "message") = .{};
 var scroll_y: f32 = 0.0;
@@ -90,6 +93,7 @@ pub fn reset(allocator: std.mem.Allocator) void {
     stashes.deinit(allocator);
     stashes = .empty;
     doc = null;
+    requested = null;
     target = .{};
     notice = .{};
     scroll_y = 0.0;
@@ -128,6 +132,7 @@ pub fn tick(state: *runtime.AppState, shown: bool) void {
         target = wanted;
         state.markDirty();
     }
+    openRequested(state);
     const changed = store.tick(.{
         .pref_path = if (@import("builtin").is_test) "" else state.storage.pref_path,
         .service = state.runtime_service,
@@ -136,6 +141,31 @@ pub fn tick(state: *runtime.AppState, shown: bool) void {
     if (store.takeOutcome()) |outcome| applyOutcome(state, &outcome);
     refreshDoc(state);
     if (changed) state.markDirty();
+}
+
+/// Opens skill `name` of roster entry `index` in this tab; the caller shows
+/// the tab. Other text being edited is kept, see `openRequested`.
+pub fn requestOpen(state: *runtime.AppState, index: usize, name: []const u8) void {
+    const entry = &state.companion_roster.entries[index];
+    var wanted: store.Target = .{};
+    wanted.companion.set(entry.id.slice());
+    if (entry.is_remote) wanted.host.set(entry.profile_id.slice());
+    requested = .{ .target = wanted, .name = .{} };
+    requested.?.name.set(name);
+    state.markDirty();
+}
+
+fn openRequested(state: *runtime.AppState) void {
+    const wanted = requested orelse return;
+    // Another companion was picked instead: the click is over.
+    requested = null;
+    if (!target.eql(&wanted.target)) return;
+    if (doc) |value| if (value.name.eql(wanted.name.slice())) return;
+    // Unsaved text waits for its own skill, as when switching companions.
+    const kept = dirty();
+    if (!stashDraft(state.allocator)) return state.setSidebarNotice("Save or cancel your edit before opening the skill.");
+    if (kept) state.setSidebarNotice(draw.frameText(state, "Your unsaved edit to “{s}” is kept. Open that skill to continue.", .{doc.?.name.slice()}));
+    openNamed(state, wanted.name.slice());
 }
 
 /// Keeps an unsaved draft (or one whose save has no answer yet). False when
@@ -290,8 +320,12 @@ pub fn showSkills(state: *runtime.AppState) void {
 
 fn openSkill(state: *runtime.AppState, index: usize) void {
     if (index >= store.skills().len) return;
+    openNamed(state, store.skills()[index].name);
+}
+
+fn openNamed(state: *runtime.AppState, wanted: []const u8) void {
     var name: store.Name = .{};
-    name.set(store.skills()[index].name);
+    name.set(wanted);
     notice.set("");
     editor.load(state.allocator, "") catch {};
     editor.read_only = true;

@@ -80,6 +80,7 @@ const diff_comment = @import("state/diff_comment.zig");
 const workspace_controller = @import("state/workspace_controller.zig");
 const lifecycle_controller = @import("state/lifecycle_controller.zig");
 const chat_controller = @import("state/chat_controller.zig");
+pub const skill_uses = @import("state/skill_uses.zig");
 const provider_controller = @import("state/provider_controller.zig");
 const project_controller = @import("state/project_controller.zig");
 const file_search_controller = @import("state/file_search_controller.zig");
@@ -1419,6 +1420,8 @@ fn cloneProjectionMessage(allocator: std.mem.Allocator, source: ChatMessage) !Ch
     const tool_call_id = try cloneProjectionOptionalSlice(allocator, source.tool_call_id);
     errdefer if (tool_call_id) |value| allocator.free(value);
     const message_id = try cloneProjectionOptionalSlice(allocator, source.message_id);
+    errdefer if (message_id) |value| allocator.free(value);
+    const uses = try skill_uses.dupe(allocator, source.skill_uses);
     return .{
         .role = source.role,
         .author = author,
@@ -1428,6 +1431,7 @@ fn cloneProjectionMessage(allocator: std.mem.Allocator, source: ChatMessage) !Ch
         .tool_call_id = tool_call_id,
         .tool_call_kind = source.tool_call_kind,
         .tool_call_status = source.tool_call_status,
+        .skill_uses = uses,
         .message_id = message_id,
         .transcript_card_started_ms = source.transcript_card_started_ms,
         .updated_at_ms = source.updated_at_ms,
@@ -1435,13 +1439,7 @@ fn cloneProjectionMessage(allocator: std.mem.Allocator, source: ChatMessage) !Ch
 }
 
 fn deinitProjectionMessage(allocator: std.mem.Allocator, message: ChatMessage) void {
-    allocator.free(message.author);
-    allocator.free(message.body);
-    if (message.image) |attachment| attachment.deinit(allocator);
-    for (message.extra_images) |attachment| attachment.deinit(allocator);
-    allocator.free(message.extra_images);
-    if (message.tool_call_id) |value| allocator.free(value);
-    if (message.message_id) |value| allocator.free(value);
+    message.deinit(allocator);
 }
 
 fn deinitProjectionMessages(allocator: std.mem.Allocator, messages: []const ChatMessage) void {
@@ -10630,6 +10628,7 @@ pub const AppState = struct {
         self.allocator.free(message.body);
         if (message.tool_call_id) |call_id| self.allocator.free(call_id);
         if (message.message_id) |message_id| self.allocator.free(message_id);
+        skill_uses.free(self.allocator, message.skill_uses);
         if (message.image) |image| {
             self.evictCachedImageTexture(image.path);
             var owned_image = image;
@@ -11438,6 +11437,7 @@ pub const AppState = struct {
         else
             null;
         errdefer if (message_id) |owned| self.allocator.free(owned);
+        const uses = try skill_uses.dupe(self.allocator, message.skill_uses);
         return .{
             .role = message.role,
             .author = author,
@@ -11447,6 +11447,7 @@ pub const AppState = struct {
             .tool_call_id = tool_call_id,
             .tool_call_kind = message.tool_call_kind,
             .tool_call_status = message.tool_call_status,
+            .skill_uses = uses,
             .message_id = message_id,
         };
     }
@@ -11471,15 +11472,7 @@ pub const AppState = struct {
         defer prepended.deinit(self.allocator);
         var ownership_transferred = false;
         defer if (!ownership_transferred) {
-            for (prepended.items) |message| {
-                self.allocator.free(message.author);
-                self.allocator.free(message.body);
-                if (message.image) |owned| owned.deinit(self.allocator);
-                for (message.extra_images) |*owned| owned.deinit(self.allocator);
-                if (message.extra_images.len > 0) self.allocator.free(message.extra_images);
-                if (message.tool_call_id) |owned| self.allocator.free(owned);
-                if (message.message_id) |owned| self.allocator.free(owned);
-            }
+            for (prepended.items) |message| message.deinit(self.allocator);
         };
         // A turn tail can hydrate its durable user row while the compact
         // projection still counts that row in persisted_message_offset. The
@@ -12424,6 +12417,7 @@ pub const AppState = struct {
     pub const consumeSuppressedBrowserClosedEvent = browser_controller.consumeSuppressedBrowserClosedEvent;
     pub const unfocusBrowserPane = browser_controller.unfocusBrowserPane;
     pub const openFileInViewer = file_viewer_controller.openFileInViewer;
+    pub const openSkillInViewer = file_viewer_controller.openSkillInViewer;
     pub const openFileInSidePanel = file_viewer_controller.openFileInSidePanel;
     pub const pollFileViewer = file_viewer_controller.pollFileViewer;
     pub const fileViewerDocument = file_viewer_controller.fileViewerDocument;
@@ -13953,6 +13947,28 @@ pub const AppState = struct {
         frame.appendActivity(activity);
     }
 
+    /// The skills a tool row opened, each its own item right under it. They
+    /// stay visible while the running turn's tool rows are folded away.
+    fn appendCompanionSkills(frame: *companion_controller.Frame, call_id: []const u8, uses: []const skill_uses.SkillUse, sequence: i64) void {
+        for (uses[0..@min(uses.len, std.math.maxInt(u8))], 0..) |use, index| {
+            var number_buf: [8]u8 = undefined;
+            const number = std.fmt.bufPrint(&number_buf, "{d}", .{index}) catch continue;
+            var item: companion_controller.ActivityItem = .{
+                .kind = .skill,
+                .sequence = sequence,
+                .order = @intCast(index + 1),
+                .skill = .{ .open = skill_uses.openKind(use) },
+            };
+            if (!item.identity.setIdentity("skill", &.{ number, call_id })) continue;
+            item.author.set(use.name);
+            item.skill.tool_call_id.set(call_id);
+            item.skill.companion_id.set(use.companion_id);
+            // The host is asked by exact name and call; a cut one is a label.
+            if (!std.mem.eql(u8, item.author.slice(), use.name) or !item.skill.tool_call_id.eql(call_id)) item.skill.open = .none;
+            frame.appendActivity(item);
+        }
+    }
+
     fn appendCompanionActivity(
         frame: *companion_controller.Frame,
         identity: []const u8,
@@ -13977,6 +13993,7 @@ pub const AppState = struct {
                 .tool_call_id = message.tool_call_id,
                 .tool_call_kind = message.tool_call_kind,
                 .tool_call_status = message.tool_call_status,
+                .skill_uses = message.skill_uses,
             }, @intCast(index));
         }
     }
@@ -13988,6 +14005,7 @@ pub const AppState = struct {
         tool_call_id: ?[]const u8 = null,
         tool_call_kind: ?provider_types.ToolCallKind = null,
         tool_call_status: ?provider_types.ToolCallStatus = null,
+        skill_uses: []const skill_uses.SkillUse = &.{},
     };
 
     /// One durable transcript row into the panel frame. Shared by the local
@@ -14027,6 +14045,7 @@ pub const AppState = struct {
         }
         if (message.tool_call_id) |call_id| {
             appendCompanionTool(frame, call_id, message.author, message.body, message.tool_call_kind, message.tool_call_status, sequence, null);
+            appendCompanionSkills(frame, call_id, message.skill_uses, sequence);
             return;
         }
         const kind: companion_controller.ActivityKind = if (steer) .user else switch (message.role) {
@@ -14073,6 +14092,7 @@ pub const AppState = struct {
     ) void {
         for (chat.messages[0..chat.message_count], 0..) |*message, index| {
             const role = std.meta.stringToEnum(@FieldType(ChatMessage, "role"), message.role.slice()) orelse .system;
+            var uses_buf: [remote_companion_sync_mod.MAX_REMOTE_SKILL_USES]skill_uses.SkillUse = undefined;
             projectCompanionRow(frame, .{
                 .role = role,
                 .author = message.author.slice(),
@@ -14080,6 +14100,7 @@ pub const AppState = struct {
                 .tool_call_id = if (message.tool_call_id.isEmpty()) null else message.tool_call_id.slice(),
                 .tool_call_kind = std.meta.stringToEnum(provider_types.ToolCallKind, message.tool_call_kind.slice()),
                 .tool_call_status = std.meta.stringToEnum(provider_types.ToolCallStatus, message.tool_call_status.slice()),
+                .skill_uses = message.skillUses(&uses_buf),
             }, @intCast(index));
         }
         // An empty remote page is a loading or unreachable host, not a new
@@ -14102,6 +14123,7 @@ pub const AppState = struct {
             const sequence = base_sequence + @as(i64, @intCast(index));
             if (event.tool_call_id) |call_id| {
                 appendCompanionTool(frame, call_id, event.author, event.body, event.tool_call_kind, event.tool_call_status, sequence, &event);
+                appendCompanionSkills(frame, call_id, event.skill_uses, sequence);
             } else {
                 const steer = event.role == .system and std.mem.eql(u8, event.author, COMPANION_STEER_AUTHOR);
                 const kind: companion_controller.ActivityKind = if (steer) .user else switch (event.role) {
@@ -14929,6 +14951,10 @@ pub const AppState = struct {
                 fold.int(@intFromPtr(bytes.ptr));
                 fold.int(bytes.len);
             }
+            fn skills(fold: *@This(), uses: []const skill_uses.SkillUse) void {
+                fold.int(uses.len);
+                if (uses.len > 0) fold.int(@intFromPtr(uses.ptr));
+            }
             fn toolStatus(fold: *@This(), value: ?provider_types.ToolCallStatus) void {
                 fold.int(if (value) |status| @as(u64, @backingInt(status)) + 1 else 0);
             }
@@ -14945,6 +14971,7 @@ pub const AppState = struct {
             fold.slice(message.body);
             fold.slice(message.tool_call_id);
             fold.toolStatus(message.tool_call_status);
+            fold.skills(message.skill_uses);
             if (index + 4 >= messages.len) fold.hasher.update(message.body);
         }
         fold.int(@backingInt(send_state.status));
@@ -14955,6 +14982,7 @@ pub const AppState = struct {
         for (send_state.pending_events.items) |event| {
             fold.slice(event.body);
             fold.toolStatus(event.tool_call_status);
+            fold.skills(event.skill_uses);
         }
         fold.int(@intFromBool(send_state.pending_approval != null));
         if (send_state.pending_approval) |approval| {
@@ -22886,6 +22914,51 @@ fn pixelLuma(pixel: *const [4]u8) f32 {
     const g: f32 = @floatFromInt(pixel[1]);
     const b: f32 = @floatFromInt(pixel[2]);
     return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
+}
+
+test "companion panel lists each opened skill under its tool row, once, live and saved" {
+    const allocator = std.testing.allocator;
+    const uses = [_]skill_uses.SkillUse{ .{ .name = "mail", .companion_id = "cmp", .open = "companion" }, .{ .name = "plan", .open = "none" } };
+    var thread = try ChatThread.init(allocator, "Juniper");
+    defer thread.deinit(allocator);
+    try thread.messages.append(allocator, .{
+        .role = .system,
+        .author = try allocator.dupeSentinel(u8, "Read", 0),
+        .body = try allocator.dupeSentinel(u8, "SKILL.md", 0),
+        .tool_call_id = try allocator.dupe(u8, "c1"),
+        .tool_call_status = .completed,
+        .skill_uses = try skill_uses.dupe(allocator, &uses),
+    });
+    try thread.messages.append(allocator, .{ .role = .assistant, .author = try allocator.dupeSentinel(u8, "Juniper", 0), .body = try allocator.dupeSentinel(u8, "Done.", 0) });
+    const page = std.heap.page_allocator;
+    var send_state: SendState = .{ .status = .pending };
+    defer utils.freePendingTimelineEvents(page, &send_state.pending_events);
+    // The same call still in the live turn, and a new one whose status the
+    // panel has no tool row for.
+    for ([_][]const u8{ "c1", "c2" }) |id| try send_state.pending_events.append(page, .{
+        .role = .system,
+        .author = try page.dupe(u8, "Read"),
+        .body = try page.dupe(u8, "SKILL.md"),
+        .tool_call_id = try page.dupe(u8, id),
+        .tool_call_status = if (std.mem.eql(u8, id, "c2")) .unknown else .completed,
+        .skill_uses = try skill_uses.dupe(page, uses[0..if (std.mem.eql(u8, id, "c2")) 1 else 2]),
+    });
+    const frame = try allocator.create(companion_controller.Frame);
+    defer allocator.destroy(frame);
+    frame.* = .{ .has_thread = true };
+    _ = frame.setOwner("ws", "chat");
+    AppState.projectCompanionTranscript(frame, &thread);
+    AppState.projectCompanionPending(frame, &send_state);
+    frame.sortActivity();
+    var kinds: [8]companion_controller.ActivityKind = undefined;
+    for (frame.activity[0..frame.activity_count], kinds[0..frame.activity_count]) |*item, *kind| kind.* = item.kind;
+    const tail: []const companion_controller.ActivityKind = kinds[0..frame.activity_count];
+    try std.testing.expectEqualSlices(companion_controller.ActivityKind, &.{ .tool, .skill, .skill, .assistant }, tail[0..4]);
+    try std.testing.expectEqual(companion_controller.ActivityKind.skill, tail[tail.len - 1]);
+    try std.testing.expectEqualStrings("mail", frame.activity[1].author.slice());
+    try std.testing.expectEqual(skill_uses.Open.companion, frame.activity[1].skill.open);
+    try std.testing.expectEqualStrings("c1", frame.activity[1].skill.tool_call_id.slice());
+    try std.testing.expectEqual(skill_uses.Open.none, frame.activity[2].skill.open);
 }
 
 test "companion stream projection shows only the revealed prefix" {

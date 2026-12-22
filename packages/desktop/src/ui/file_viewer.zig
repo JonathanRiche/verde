@@ -319,8 +319,9 @@ fn renderHeader(state: *runtime.AppState, doc: *Document, geometry: *PaneGeometr
         break :blk zoom_x - gap - control;
     };
     const open_rect: palette.Rect = .{ .x = open_x, .y = control_y, .w = control, .h = control };
-    renderIconButton(state, geometry, .open_external, open_rect, NF_COD_LINK_EXTERNAL, clip);
-    const reload_rect: palette.Rect = .{ .x = open_rect.x - gap - control, .y = control_y, .w = control, .h = control };
+    // A skill is only what its host says it is: there is no file to hand on.
+    if (!doc.isSkill()) renderIconButton(state, geometry, .open_external, open_rect, NF_COD_LINK_EXTERNAL, clip);
+    const reload_rect: palette.Rect = .{ .x = if (doc.isSkill()) open_rect.x else open_rect.x - gap - control, .y = control_y, .w = control, .h = control };
     renderIconButton(state, geometry, .reload, reload_rect, NF_COD_REFRESH, clip);
     var leftmost = reload_rect.x;
     if (viewer.fileViewerEditable(doc)) {
@@ -354,7 +355,7 @@ fn renderHeader(state: *runtime.AppState, doc: *Document, geometry: *PaneGeometr
     const font = theme.scaledUi(HEADER_FONT_CSS);
     const text_clip = intersect(clip, .{ .x = header.x, .y = header.y, .w = @max(leftmost - gap - header.x, 0.0), .h = header.h });
     const name = doc.name();
-    const icon = file_icons.forFile(name);
+    const icon = file_icons.forFile(if (doc.isSkill()) "SKILL.md" else name);
     const icon_w = text_measure.textWidth(.icon, icon_size, icon.glyph);
     var x = header.x + pad;
     queueRoleText(state, .{ .x = x, .y = header.y + (header.h - icon_size * 1.3) * 0.5, .w = icon_w, .h = icon_size * 1.3 }, icon.glyph, theme.legibleOn(icon.color, theme.COLOR_PANEL_ALT), icon_size, .icon, text_clip);
@@ -2099,4 +2100,112 @@ test "native file opens land in the active tabspace; edits save, guard closes an
     var it = drafts.iterate();
     while (try it.next(std.testing.io)) |_| remaining += 1;
     try std.testing.expectEqual(@as(usize, 0), remaining);
+}
+
+test "an opened skill is read through its chat, read-only, and a late answer opens nothing" {
+    const storage_mod = @import("../state/storage.zig");
+    const app_config = @import("../app/config.zig");
+    const layout_ui = @import("layout.zig");
+    const native_state = @import("../state.zig");
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, app_config.AppConfig{}, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    viewer.test_hold_requests = true;
+    defer {
+        viewer.test_hold_requests = false;
+        viewer.testResetRequests();
+        md_selection = null;
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    for (state.project_controller.projects.items) |*project| project.deinit(allocator);
+    state.project_controller.projects.clearRetainingCapacity();
+    try state.project_controller.projects.append(allocator, try native_state.Project.init(allocator, "ws_skill", "Skills", "/tmp/verde-skill-ws", 0));
+    state.project_controller.selected_index = 0;
+    state.createThreadForProject(0);
+    state.selectThreadForProject(0, 0);
+    const layout = &state.project_controller.projects.items[0].workspace_layout;
+    const chat_pane = layout.visibleChatPaneIdForThread(0).?;
+    _ = state.focusCurrentProjectWorkspacePane(chat_pane);
+
+    const skill_uses = native_state.skill_uses;
+    const target: skill_uses.Target = .{ .profile_id = "local", .workspace_id = "ws_chat", .thread_id = "thr", .tool_call_id = "call/7", .name = "deploy", .open = .file };
+    state.openSkillInViewer(target);
+    const path = try skill_uses.panePathAlloc(allocator, target);
+    defer allocator.free(path);
+    const pane = layout.filePaneIdForPath(path).?;
+    const doc = state.fileViewerDocument(pane).?;
+    // The tab is there at once, titled by the skill, and asks by recorded
+    // use: no path is sent and no workspace folder is needed.
+    try std.testing.expectEqual(viewer.DocumentStatus.loading, doc.status);
+    try std.testing.expectEqualStrings("deploy", doc.name());
+    try std.testing.expectEqual(@as(usize, 1), viewer.test_requests.items.len);
+    try std.testing.expect(viewer.test_requests.items[0].kind == .skill);
+    try std.testing.expectEqualStrings("{\"workspace_id\":\"ws_chat\",\"local_thread_id\":\"thr\",\"tool_call_id\":\"call/7\",\"name\":\"deploy\"}", viewer.test_requests.items[0].params_json);
+
+    // An answer to an older request changes nothing.
+    try viewer.testFinishSkill(&state, "ws_skill", pane, path, "{\"result\":{\"name\":\"deploy\",\"path\":\"/s\",\"content\":\"old\"}}", 1);
+    try std.testing.expect(!doc.has_content);
+    try viewer.testFinishSkill(&state, "ws_skill", pane, path, "{\"result\":{\"name\":\"deploy\",\"path\":\"/srv/skills/deploy/SKILL.md\",\"content\":\"# Deploy\\n\\nShip it.\\n\"}}", 0);
+    try std.testing.expectEqual(viewer.DocumentStatus.ready, doc.status);
+    try std.testing.expectEqual(viewer.ContentKind.markdown, doc.loaded.kind);
+    state.palette_overlay_batch.clear();
+    layout_ui.renderRoot(&state, 1600.0, 960.0);
+    const geometry = geometryFor(pane).?;
+    var saw_text = false;
+    var saw_folder = false;
+    for (state.palette_overlay_batch.commands.items) |command| {
+        if (command.kind != .text) continue;
+        if (std.mem.indexOf(u8, command.text, "Ship it.") != null) saw_text = true;
+        if (std.mem.indexOf(u8, command.text, "/srv/skills/deploy") != null) saw_folder = true;
+    }
+    try std.testing.expect(saw_text and saw_folder);
+    for (geometry.buttons[0..geometry.button_count]) |hit| {
+        try std.testing.expect(hit.action != .edit_inline and hit.action != .edit_neovim and hit.action != .open_external);
+    }
+    const edit_key: palette.event.KeyEvent = .{ .key = .e };
+    _ = handleKeyDown(&state, &edit_key);
+    try std.testing.expect(!state.beginFileViewerEdit(pane) and doc.edit == null);
+    // Selecting and copying work as for any Markdown file.
+    const all: palette.event.KeyEvent = .{ .key = .a, .mod = .{ .ctrl = true } };
+    try std.testing.expect(handleKeyDown(&state, &all));
+    try std.testing.expect(md_selection != null);
+
+    // Opening it again reads the current text in the same tab; what the host
+    // refuses replaces the text with its own sentence.
+    state.openSkillInViewer(target);
+    try std.testing.expectEqual(pane, layout.filePaneIdForPath(path).?);
+    try std.testing.expectEqual(@as(usize, 2), viewer.test_requests.items.len);
+    const cases = [_]struct { ?[]const u8, []const u8 }{
+        .{ "{\"error\":{\"code\":\"forbidden\",\"message\":\"This skill belongs to a companion and opens only in its own chat.\"}}", "This skill belongs to a companion and opens only in its own chat." },
+        .{ "{\"error\":{\"code\":\"not_found\",\"message\":\"This skill file is no longer there.\"}}", "This skill file is no longer there." },
+        .{ "{\"error\":{\"code\":\"skill_too_large\",\"message\":\"SKILL.md is larger than 64 KB.\"}}", "SKILL.md is larger than 64 KB." },
+        .{ "{\"error\":{\"code\":\"skill_unreadable\",\"message\":\"SKILL.md could not be read as text.\"}}", "SKILL.md could not be read as text." },
+        .{ "{\"error\":{\"code\":\"unknown_method\",\"message\":\"x\"}}", @import("../daemon/features.zig").UPDATE_NEEDED_REASON },
+        .{ null, "Could not reach this chat's device." },
+    };
+    for (cases) |case| {
+        try viewer.testFinishSkill(&state, "ws_skill", pane, path, case[0], 0);
+        try std.testing.expectEqual(viewer.DocumentStatus.failed, doc.status);
+        try std.testing.expectEqualStrings(case[1], doc.message);
+        try std.testing.expect(!doc.has_content);
+    }
+
+    // Closed before the answer came: nothing opens and focus stays put.
+    state.reloadFileViewerDocument(pane);
+    _ = state.closeWorkspacePane(0, pane);
+    _ = state.focusCurrentProjectWorkspacePane(chat_pane);
+    const panes_before = layout.panes.items.len;
+    try viewer.testFinishSkill(&state, "ws_skill", pane, path, "{\"result\":{\"name\":\"deploy\",\"path\":\"/s\",\"content\":\"late\"}}", 0);
+    state.pollFileViewer();
+    try std.testing.expectEqual(panes_before, layout.panes.items.len);
+    try std.testing.expectEqual(chat_pane, layout.focused_pane_id.?);
 }

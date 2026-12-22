@@ -525,14 +525,28 @@ fn renderRule(state: *runtime.AppState, extra: Extra, extra_index: usize, rect: 
     const call = companion_rules.parseToolRow(true, message.author, message.body, false) orelse return;
     const font = theme.scaledUi(13.0);
     const chip_label = companion_rules_panel.chipLabel(state, call, font, rect.w - theme.scaledUi(28.0));
-    const chip = snap(.{ .x = rect.x, .y = rect.y, .w = @min(textWidth(font, chip_label) + theme.scaledUi(28.0), rect.w), .h = rect.h });
+    const chip = chipRect(rect, chip_label);
     companion_chat_bits.registerHit(.{ .rect = chip, .kind = .rule, .index = extra_index, .live = live, .clip = clip });
     if (!visible) return;
-    const hovered = contains(intersect(chip, clip), state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
+    const hovered = pointerOver(state, chip, clip);
     companion_change_detail.chipHint(state, chip, hovered, .rule, extra_index);
     const lit = hovered or companion_change_detail.isOpenFor(.rule, extra_index);
-    panelClipped(state, chip, theme.mix(theme.background(), theme.accent(), if (lit) 0.16 else 0.1), theme.mix(theme.background(), theme.accent(), 0.3), chip.h * 0.5, clip);
+    drawChip(state, chip, chip_label, hovered, lit, clip);
+}
+
+/// A one-line chip's pill inside `rect`, as wide as its label.
+pub fn chipRect(rect: palette.Rect, chip_label: []const u8) palette.Rect {
+    return snap(.{ .x = rect.x, .y = rect.y, .w = @min(textWidth(theme.scaledUi(13.0), chip_label) + theme.scaledUi(28.0), rect.w), .h = rect.h });
+}
+
+pub fn drawChip(state: *runtime.AppState, chip: palette.Rect, chip_label: []const u8, hovered: bool, lit: bool, clip: palette.Rect) void {
+    const font = theme.scaledUi(13.0);
+    panelClipped(state, chip, theme.mix(theme.background(), theme.accent(), if (hovered or lit) 0.16 else 0.1), theme.mix(theme.background(), theme.accent(), 0.3), chip.h * 0.5, clip);
     label(state, .{ .x = chip.x + theme.scaledUi(14.0), .y = chip.y + (chip.h - font * 1.4) * 0.5, .w = chip.w - theme.scaledUi(20.0), .h = font * 1.4 }, chip_label, if (hovered) theme.COLOR_WHITE else theme.mix(theme.COLOR_WHITE, theme.COLOR_TEXT_MUTED, 0.2), font, clip);
+}
+
+pub fn pointerOver(state: *const runtime.AppState, chip: palette.Rect, clip: palette.Rect) bool {
+    return contains(intersect(chip, clip), state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
 }
 
 /// R5 "✏️ Updated personality" / "✏️ Renamed to X" / "✅ Setup done": a
@@ -544,15 +558,13 @@ fn renderSelfTool(state: *runtime.AppState, extra: Extra, extra_index: usize, re
     const message = messages[extra.ref];
     const call = composer_mentions.parseSelfTool(true, message.author, message.body, false) orelse return;
     const chip_label = selfToolLabel(state, call);
-    const font = theme.scaledUi(13.0);
-    const chip = snap(.{ .x = rect.x, .y = rect.y, .w = @min(textWidth(font, chip_label) + theme.scaledUi(28.0), rect.w), .h = rect.h });
+    const chip = chipRect(rect, chip_label);
     companion_chat_bits.registerHit(.{ .rect = chip, .kind = .self_tool, .index = extra_index, .live = live, .clip = clip });
     if (!visible) return;
-    const hovered = contains(intersect(chip, clip), state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
+    const hovered = pointerOver(state, chip, clip);
     if (call.tool != .finish) companion_change_detail.chipHint(state, chip, hovered, .self_tool, extra_index);
     const lit = hovered or companion_change_detail.isOpenFor(.self_tool, extra_index);
-    panelClipped(state, chip, theme.mix(theme.background(), theme.accent(), if (lit) 0.16 else 0.1), theme.mix(theme.background(), theme.accent(), 0.3), chip.h * 0.5, clip);
-    label(state, .{ .x = chip.x + theme.scaledUi(14.0), .y = chip.y + (chip.h - font * 1.4) * 0.5, .w = chip.w - theme.scaledUi(20.0), .h = font * 1.4 }, chip_label, if (hovered) theme.COLOR_WHITE else theme.mix(theme.COLOR_WHITE, theme.COLOR_TEXT_MUTED, 0.2), font, clip);
+    drawChip(state, chip, chip_label, hovered, lit, clip);
 }
 
 pub fn selfToolLabel(state: *runtime.AppState, call: composer_mentions.SelfToolCall) []const u8 {

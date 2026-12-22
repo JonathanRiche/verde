@@ -12,6 +12,7 @@ const Self = @This();
 const std = @import("std");
 const roster_mod = @import("companion_roster.zig");
 const runtime_service_mod = @import("../runtime/service.zig");
+const skill_uses = @import("skill_uses.zig");
 
 const log = std.log.scoped(.remote_companion_sync);
 
@@ -165,6 +166,24 @@ pub const RemoteMessage = struct {
     tool_call_id: roster_mod.Text(96) = .{},
     tool_call_kind: roster_mod.Text(32) = .{},
     tool_call_status: roster_mod.Text(32) = .{},
+    skill_uses: [MAX_REMOTE_SKILL_USES]RemoteSkillUse = @as([MAX_REMOTE_SKILL_USES]RemoteSkillUse, @splat(.{})),
+    skill_use_count: usize = 0,
+
+    /// The row's skills; `out` holds the entries, the text stays here.
+    pub fn skillUses(self: *const RemoteMessage, out: *[MAX_REMOTE_SKILL_USES]skill_uses.SkillUse) []const skill_uses.SkillUse {
+        for (self.skill_uses[0..self.skill_use_count], out[0..self.skill_use_count]) |*use, *slot| {
+            slot.* = .{ .name = use.name.slice(), .companion_id = use.companion_id.slice(), .open = @tagName(use.open) };
+        }
+        return out[0..self.skill_use_count];
+    }
+};
+
+pub const MAX_REMOTE_SKILL_USES: usize = 8;
+
+pub const RemoteSkillUse = struct {
+    name: roster_mod.Text(128) = .{},
+    companion_id: roster_mod.Text(64) = .{},
+    open: skill_uses.Open = .none,
 };
 
 pub const MAX_REMOTE_MESSAGES: usize = 64;
@@ -1040,8 +1059,26 @@ fn applyRemoteMessages(self: *Self, val: std.json.Value) void {
         if (item.object.get("tool_call_id")) |v| if (v == .string) out.tool_call_id.set(v.string);
         if (item.object.get("tool_call_kind")) |v| if (v == .string) out.tool_call_kind.set(v.string);
         if (item.object.get("tool_call_status")) |v| if (v == .string) out.tool_call_status.set(v.string);
+        applyRemoteSkillUses(&out, item.object);
         self.active_remote_chat.messages[self.active_remote_chat.message_count] = out;
         self.active_remote_chat.message_count += 1;
+    }
+}
+
+fn applyRemoteSkillUses(out: *RemoteMessage, row: std.json.ObjectMap) void {
+    const list = row.get("skill_uses") orelse return;
+    if (list != .array) return;
+    const call_id = if (row.get("tool_call_id")) |value| (if (value == .string) value.string else "") else "";
+    for (list.array.items) |entry| {
+        if (out.skill_use_count == out.skill_uses.len) return;
+        const use = skill_uses.view(entry) orelse continue;
+        const slot = &out.skill_uses[out.skill_use_count];
+        slot.* = .{ .open = skill_uses.openKind(use) };
+        slot.name.set(use.name);
+        slot.companion_id.set(use.companion_id);
+        // A shortened name or id would ask the host for something else.
+        if (!slot.name.eql(use.name) or !slot.companion_id.eql(use.companion_id) or !out.tool_call_id.eql(call_id)) slot.open = .none;
+        out.skill_use_count += 1;
     }
 }
 
@@ -1327,4 +1364,28 @@ test "remote workspace and thread list caching filters companions/subagents/arch
 
     sync.purgeRemoteHostChats("prof-mac");
     try std.testing.expectEqual(@as(usize, 0), sync.remoteChats().len);
+}
+
+test "a remote companion's rows keep the skills they opened, and a cut id is never sent back" {
+    const sync = try std.testing.allocator.create(Self);
+    defer std.testing.allocator.destroy(sync);
+    sync.* = .{};
+    const long_id: [200]u8 = @splat('x');
+    const json = try std.fmt.allocPrint(std.testing.allocator,
+        \\{{"messages":[{{"role":"system","author":"Read","body":"a","tool_call_id":"c1","skill_uses":[{{"name":"tiny","path":"/p","open":"file"}},{{"name":"mail","companion_id":"cmp_r","open":"companion"}}]}},
+        \\{{"role":"system","author":"Read","body":"b","tool_call_id":"{s}","skill_uses":[{{"name":"tiny","open":"file"}}]}},
+        \\{{"role":"system","author":"Read","body":"c","tool_call_id":"c3"}}]}}
+    , .{&long_id});
+    defer std.testing.allocator.free(json);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+    defer parsed.deinit();
+    applyRemoteMessages(sync, parsed.value);
+    var buf: [MAX_REMOTE_SKILL_USES]skill_uses.SkillUse = undefined;
+    const uses = sync.active_remote_chat.messages[0].skillUses(&buf);
+    try std.testing.expectEqual(@as(usize, 2), uses.len);
+    try std.testing.expectEqualStrings("tiny", uses[0].name);
+    try std.testing.expectEqual(skill_uses.Open.file, skill_uses.openKind(uses[0]));
+    try std.testing.expectEqualStrings("cmp_r", uses[1].companion_id);
+    try std.testing.expectEqual(skill_uses.Open.none, sync.active_remote_chat.messages[1].skill_uses[0].open);
+    try std.testing.expectEqual(@as(usize, 0), sync.active_remote_chat.messages[2].skill_use_count);
 }

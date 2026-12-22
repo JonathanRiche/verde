@@ -13,6 +13,7 @@ const chat_types = @import("chat_types.zig");
 const herdr_types = @import("herdr_types.zig");
 const project_state = @import("project.zig");
 const project_controller = @import("project_controller.zig");
+const skill_uses = @import("skill_uses.zig");
 const test_backend = if (@import("builtin").is_test) @import("desktop_test_root").test_backend else struct {};
 
 const log = std.log.scoped(.native_shell);
@@ -455,6 +456,7 @@ fn persistedMessageSnapshot(
         .tool_call_id = try dupeOptionalSlice(allocator, message.tool_call_id),
         .tool_call_kind = message.tool_call_kind,
         .tool_call_status = message.tool_call_status,
+        .skill_uses = try skill_uses.dupe(allocator, message.skill_uses),
         .updated_at_ms = message.updated_at_ms,
         // Identity carriage (M4-P4): the flush must never re-mint an id the
         // projection already knows (daemon-adopted or client-staged).
@@ -804,6 +806,7 @@ pub fn buildThreadFromPersisted(allocator: std.mem.Allocator, persisted_thread: 
             .tool_call_id = try dupeOptionalSlice(allocator, message.tool_call_id),
             .tool_call_kind = message.tool_call_kind,
             .tool_call_status = message.tool_call_status,
+            .skill_uses = try skill_uses.dupe(allocator, message.skill_uses),
             .updated_at_ms = message.updated_at_ms,
             .message_id = try dupeOptionalNonEmptySlice(allocator, message.message_id),
         });
@@ -1249,6 +1252,7 @@ pub fn applyPersistedReusing(
                         .tool_call_id = try dupeOptionalSlice(self.allocator, message.tool_call_id),
                         .tool_call_kind = message.tool_call_kind,
                         .tool_call_status = message.tool_call_status,
+                        .skill_uses = try skill_uses.dupe(self.allocator, message.skill_uses),
                         .updated_at_ms = message.updated_at_ms,
                         .message_id = try dupeOptionalNonEmptySlice(self.allocator, message.message_id),
                     });
@@ -1293,6 +1297,7 @@ pub fn applyPersistedReusing(
                     .tool_call_id = try dupeOptionalSlice(self.allocator, message.tool_call_id),
                     .tool_call_kind = message.tool_call_kind,
                     .tool_call_status = message.tool_call_status,
+                    .skill_uses = try skill_uses.dupe(self.allocator, message.skill_uses),
                     .updated_at_ms = message.updated_at_ms,
                     .message_id = try dupeOptionalNonEmptySlice(self.allocator, message.message_id),
                 });
@@ -1323,6 +1328,7 @@ pub fn applyPersistedReusing(
                     .tool_call_id = try dupeOptionalSlice(self.allocator, message.tool_call_id),
                     .tool_call_kind = message.tool_call_kind,
                     .tool_call_status = message.tool_call_status,
+                    .skill_uses = try skill_uses.dupe(self.allocator, message.skill_uses),
                     .updated_at_ms = message.updated_at_ms,
                     .message_id = try dupeOptionalNonEmptySlice(self.allocator, message.message_id),
                 });
@@ -1530,6 +1536,7 @@ fn cloneMessages(allocator: std.mem.Allocator, messages: []const PersistedMessag
             .tool_call_id = try cloneOptionalSlice(allocator, message.tool_call_id),
             .tool_call_kind = message.tool_call_kind,
             .tool_call_status = message.tool_call_status,
+            .skill_uses = try skill_uses.dupe(allocator, message.skill_uses),
             .updated_at_ms = message.updated_at_ms,
             .message_id = try cloneOptionalSlice(allocator, message.message_id),
         };

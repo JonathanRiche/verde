@@ -45,6 +45,7 @@ fn snapshotMessageToPersisted(
         .tool_call_id = message.tool_call_id,
         .tool_call_kind = snapshotOptionalEnum(headless.provider_types.ToolCallKind, message.tool_call_kind),
         .tool_call_status = snapshotOptionalEnum(headless.provider_types.ToolCallStatus, message.tool_call_status),
+        .skill_uses = message.skill_uses,
         .updated_at_ms = message.updated_at_ms orelse message.created_at_ms,
         .message_id = if (message.message_id.len == 0) null else message.message_id,
     };
@@ -188,4 +189,16 @@ pub fn snapshotToPersisted(
         .draft = snapshot.draft,
         .messages = if (snapshot.messages) |messages| try messagesToPersisted(allocator, messages) else null,
     };
+}
+
+test "stored rows keep the skills they opened" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const uses = [_]headless.store.MessageSkillUse{.{ .name = "tiny", .open = "file" }};
+    const rows = try messagesToPersisted(arena.allocator(), &.{
+        .{ .message_id = "m1", .role = "system", .author = "Read", .body = "x", .skill_uses = &uses },
+        .{ .message_id = "m2", .role = "system", .author = "Read", .body = "y" },
+    });
+    try std.testing.expectEqualStrings("tiny", rows[0].skill_uses[0].name);
+    try std.testing.expectEqual(@as(usize, 0), rows[1].skill_uses.len);
 }

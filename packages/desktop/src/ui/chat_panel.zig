@@ -11,6 +11,8 @@ const message_senders = @import("../state/message_senders.zig");
 const message_reactions = @import("../state/message_reactions.zig");
 const message_videos = @import("../state/message_videos.zig");
 const reaction_picker = @import("reaction_picker.zig");
+const skill_use_chips = @import("skill_use_chips.zig");
+const skill_uses = @import("../state/skill_uses.zig");
 const composer_mentions = @import("../state/composer_mentions.zig");
 const mentions = @import("verde_remote").mentions;
 const palette = @import("palette");
@@ -3673,14 +3675,14 @@ fn resolveTranscriptBodyTarget(state: *app_state.AppState, mouse_x: f32, mouse_y
     const content_offset_y = mouse_y - column.y + scroll_y;
     const estimated_height = estimatedPartialTranscriptHeight(thread);
     if (transcriptLayoutItemAtContentY(thread.transcript_layout_items.items, estimated_height, content_offset_y)) |item| {
-        if (layoutItemInRange(item, thread.messages.items.len) and !item.orchestration_collapsed and !commandGroupRendersGrouped(thread.messages.items, item.message_index, item.group_end)) {
+        if (layoutItemInRange(item, thread.messages.items.len) and !item.orchestration_collapsed and !item.row_hidden and !commandGroupRendersGrouped(thread.messages.items, item.message_index, item.group_end)) {
             const message = thread.messages.items[item.message_index];
             const header = orchestrationHeaderOffset(item);
             if (!(message.role == .system and shouldRenderPaletteCommandRow(message.author, message.body))) {
                 return .{
                     .column = column,
                     .y = column.y - scroll_y + estimated_height + item.top + header,
-                    .height = item.height - header,
+                    .height = item.height - header - skill_use_chips.blockHeight(thread.messages.items, item.message_index, item.group_end),
                     .role = message.role,
                     .author = message.author,
                     .body_raw = message.body,
@@ -5719,11 +5721,13 @@ fn renderTranscriptContent(state: *app_state.AppState, rect: palette.Rect, lane:
     const hit_marks = StateHitMarks.take(state);
     var content_y = renderCommittedTranscript(state, thread, column, scroll_y, clip);
     if (active_geometry) companion_transcript.drawRevealHighlight(state, thread, column, scroll_y, estimatedPartialTranscriptHeight(thread), clip);
+    const chips: skill_use_chips.Pass = .{ .register = options.register_hits, .live = active_geometry };
     if (options.register_hits) {
         companion_transcript.refreshData(state, thread);
+        renderSkillUses(state, thread, column, scroll_y, clip, chips);
         renderCompanionTranscriptItems(state, thread, column, scroll_y, clip, active_geometry);
         renderAnsweredQuestionRows(state, thread, column, scroll_y, clip);
-    }
+    } else renderSkillUses(state, thread, column, scroll_y, clip, chips);
     // Companion items after the newest row (crew opened since, the latest
     // remember) follow the committed rows like the pending rows below.
     content_y = if (options.register_hits)
@@ -5736,7 +5740,7 @@ fn renderTranscriptContent(state: *app_state.AppState, rect: palette.Rect, lane:
     }
 
     content_y = renderPendingSlashCommand(state, column, content_y, clip);
-    renderPendingTranscriptStream(state, thread, column, content_y, clip, strip, thread.messages.items.len);
+    renderPendingTranscriptStream(state, thread, column, content_y, clip, strip, thread.messages.items.len, chips);
     hit_marks.clipSince(state, clip);
     // Content continues below the viewport: fade it out above the composer
     // so a clipped card reads as "more below", not as cut off.
@@ -5911,6 +5915,9 @@ fn transcriptLayoutVariantHash(state: *app_state.AppState) u64 {
     // R8: rows gain or lose their reaction strip.
     const reactions_revision = message_reactions.currentRevision();
     hasher.update(std.mem.asBytes(&reactions_revision));
+    // A saved row learned which skills it opened.
+    const skills_revision = skill_uses.currentRevision();
+    hasher.update(std.mem.asBytes(&skills_revision));
     // Companion thread items (crew cards, Remembered chips, approvals) and
     // answered question rows add height after their anchor rows; moving them relayouts.
     const companion_items = companion_transcript.layoutHash(state);
@@ -5996,7 +6003,7 @@ fn tryPatchToggledCardLayout(
     // Folding or unfolding an orchestration run changes which rows exist, so
     // only a reset can rebuild it; a card inside an expanded run's header row
     // still patches (with the header re-added below).
-    if (item.orchestration_collapsed) return false;
+    if (item.orchestration_collapsed or item.row_hidden) return false;
     const header_updates = expandedOrchestrationHeaderUpdates(state, messages, item.message_index, orchestrationKeepsReplies(state, thread));
     if (header_updates != item.orchestration_updates) return false;
     // Mirror the build loop's measurement exactly so patched and rebuilt
@@ -6005,6 +6012,7 @@ fn tryPatchToggledCardLayout(
         toolCallGroupHeight(state, messages, item.message_index, item.group_end, 0, width)
     else
         transcriptCommittedMessageHeight(state, item.message_index, messages[item.message_index], width)) + orchestrationHeaderOffset(item) +
+        skill_use_chips.blockHeight(messages, item.message_index, item.group_end) +
         companion_transcript.rowExtrasHeight(state, thread, item.message_index, item.group_end) +
         needs_you_view.answeredRowsHeight(state, thread, item.message_index, item.group_end);
     const estimate_before = estimatedPartialTranscriptHeight(thread);
@@ -6113,7 +6121,7 @@ fn ensureTranscriptLayout(
         // or not) all belong to the summary item.
         if (orchestrationRunEndingAt(thread.messages.items, before, orchestrationKeepsReplies(state, thread))) |run| {
             if (!state.isCardExpanded(orchestrationRunKey(thread.messages.items[run.start].body))) {
-                const height = orchestrationSummaryRowHeight() + needs_you_view.answeredRowsHeight(state, thread, run.start, before);
+                const height = orchestrationSummaryRowHeight() + skill_use_chips.blockHeight(thread.messages.items, run.start, before) + needs_you_view.answeredRowsHeight(state, thread, run.start, before);
                 const committed_height = thread.transcript_layout_committed_height + height + theme.scaledUi(12.0);
                 thread.transcript_layout_items.append(state.allocator, .{
                     .message_index = run.start,
@@ -6135,6 +6143,20 @@ fn ensureTranscriptLayout(
             (previous.role == .assistant and quiet_markers.isSuppressedQuietAssistant(previous.body, false)) or
             needs_you_view.isSyntheticQuestionPrompt(previous))
         {
+            // The skill it opened still shows.
+            const chips_h = skill_use_chips.blockHeight(thread.messages.items, previous_index, before);
+            if (chips_h > 0.0) {
+                const committed_height = thread.transcript_layout_committed_height + chips_h + theme.scaledUi(12.0);
+                thread.transcript_layout_items.append(state.allocator, .{
+                    .message_index = previous_index,
+                    .group_end = before,
+                    .top = -committed_height,
+                    .height = chips_h,
+                    .row_hidden = true,
+                }) catch return;
+                thread.transcript_layout_committed_height = committed_height;
+                if (committed_height >= visible_height) thread.transcript_layout_visible_ready = true;
+            }
             thread.transcript_layout_first_message_index = previous_index;
             thread.transcript_layout_message_count += 1;
             rows_built += 1;
@@ -6161,7 +6183,8 @@ fn ensureTranscriptLayout(
         // notification so it can be folded again.
         const orchestration_updates = expandedOrchestrationHeaderUpdates(state, thread.messages.items, message_index, orchestrationKeepsReplies(state, thread));
         if (orchestration_updates > 0) height += orchestrationHeaderHeight();
-        height += companion_transcript.rowExtrasHeight(state, thread, message_index, group_end) +
+        height += skill_use_chips.blockHeight(thread.messages.items, message_index, group_end) +
+            companion_transcript.rowExtrasHeight(state, thread, message_index, group_end) +
             needs_you_view.answeredRowsHeight(state, thread, message_index, group_end);
         const committed_height = thread.transcript_layout_committed_height + height + theme.scaledUi(12.0);
         // Store tail-relative, newest-first positions. Extending older history
@@ -6432,13 +6455,52 @@ fn renderCompanionTranscriptItems(state: *app_state.AppState, thread: anytype, c
         if (last_item == item_index) continue;
         last_item = item_index;
         const item = items[item_index];
-        if (item.orchestration_collapsed) continue;
+        if (item.orchestration_collapsed or item.row_hidden) continue;
         // Trailing items render after the rows (`renderTrailing`).
         const end = @min(item.group_end, companion_transcript.trailingStart(thread.messages.items.len));
         if (end <= item.message_index) continue;
         const row_bottom = column.y - scroll_y + estimated_height + item.top + item.height;
         companion_transcript.renderBlock(state, extras, item.message_index, end, column, row_bottom, clip, live);
     }
+}
+
+/// "🧩 Using skill" chips under the rows on screen. The live pane also
+/// registers a few beyond each edge, so Tab can scroll on to them.
+fn renderSkillUses(state: *app_state.AppState, thread: *const app_state.ChatThread, column: palette.Rect, scroll_y: f32, clip: palette.Rect, chips: skill_use_chips.Pass) void {
+    const items = thread.transcript_layout_items.items;
+    const estimated_height = estimatedPartialTranscriptHeight(thread);
+    const visible_bottom = scroll_y + column.h - estimated_height;
+    const first = oldestVisibleTranscriptLayoutItem(items, scroll_y - estimated_height);
+    // Rows are newest first: [newest, oldest) is on screen.
+    const oldest = if (first) |index| index + 1 else 0;
+    var newest = oldest;
+    while (newest > 0 and items[newest - 1].top <= visible_bottom) newest -= 1;
+    for (items[newest..oldest]) |item| _ = renderItemSkillUses(state, thread, item, column, scroll_y, clip, chips);
+    if (!chips.register or !chips.live) return;
+    var beyond: usize = 0;
+    for (items[oldest..]) |item| {
+        if (renderItemSkillUses(state, thread, item, column, scroll_y, clip, chips)) beyond += 1;
+        if (beyond >= MAX_OFFSCREEN_SKILL_ROWS) break;
+    }
+    beyond = 0;
+    while (newest > 0 and beyond < MAX_OFFSCREEN_SKILL_ROWS) {
+        newest -= 1;
+        if (renderItemSkillUses(state, thread, items[newest], column, scroll_y, clip, chips)) beyond += 1;
+    }
+}
+
+const MAX_OFFSCREEN_SKILL_ROWS: usize = 24;
+
+fn renderItemSkillUses(state: *app_state.AppState, thread: *const app_state.ChatThread, item: chat_types.TranscriptLayoutItem, column: palette.Rect, scroll_y: f32, clip: palette.Rect, chips: skill_use_chips.Pass) bool {
+    if (!layoutItemInRange(item, thread.messages.items.len)) return false;
+    const chips_h = skill_use_chips.blockHeight(thread.messages.items, item.message_index, item.group_end);
+    if (chips_h <= 0.0) return false;
+    // Hidden and folded rows reserve no companion items.
+    const companion_h = if (item.orchestration_collapsed or item.row_hidden) 0.0 else companion_transcript.rowExtrasHeight(state, thread, item.message_index, item.group_end);
+    const answered_h = if (item.row_hidden) 0.0 else needs_you_view.answeredRowsHeight(state, thread, item.message_index, item.group_end);
+    const bottom = column.y - scroll_y + estimatedPartialTranscriptHeight(thread) + item.top + item.height - companion_h - answered_h;
+    skill_use_chips.renderBlock(state, thread, thread.messages.items, item.message_index, item.group_end, column, bottom - chips_h, clip, chips);
+    return true;
 }
 
 fn renderAnsweredQuestionRows(state: *app_state.AppState, thread: anytype, column: palette.Rect, scroll_y: f32, clip: palette.Rect) void {
@@ -6449,7 +6511,7 @@ fn renderAnsweredQuestionRows(state: *app_state.AppState, thread: anytype, colum
     while (true) {
         const item = items[layout_index];
         if (item.top > visible_bottom) break;
-        const answered_h = needs_you_view.answeredRowsHeight(state, thread, item.message_index, item.group_end);
+        const answered_h = if (item.row_hidden) 0.0 else needs_you_view.answeredRowsHeight(state, thread, item.message_index, item.group_end);
         if (answered_h > 0.0) {
             const companion_h = if (item.orchestration_collapsed) 0.0 else companion_transcript.rowExtrasHeight(state, thread, item.message_index, item.group_end);
             const top_y = column.y - scroll_y + estimated_height + item.top + item.height - companion_h - answered_h;
@@ -6499,6 +6561,7 @@ fn renderCommittedTranscript(
         // Companion thread items and answered question rows take the bottom of the row (drawn after).
         if (!item.orchestration_collapsed) item_height -= companion_transcript.rowExtrasHeight(state, thread, item.message_index, item.group_end);
         item_height -= needs_you_view.answeredRowsHeight(state, thread, item.message_index, item.group_end);
+        item_height -= skill_use_chips.blockHeight(thread.messages.items, item.message_index, item.group_end);
         const message = thread.messages.items[item.message_index];
         if (item.orchestration_updates > 0) {
             renderOrchestrationSummaryRow(state, column, content_y, item, message.body, clip);
@@ -6508,6 +6571,8 @@ fn renderCommittedTranscript(
         }
         if (item.orchestration_collapsed) {
             // The summary row stands in for every folded message.
+        } else if (item.row_hidden) {
+            // Only its skill chips show (drawn after).
         } else if (commandGroupRendersGrouped(thread.messages.items, item.message_index, item.group_end)) {
             const last = thread.messages.items[item.group_end - 1];
             const batch_start = transcriptBatchStart(state);
@@ -6817,10 +6882,12 @@ fn transcriptPendingStreamHeight(state: *app_state.AppState, thread: *const app_
             (event.role == .assistant and quiet_markers.isSuppressedQuietAssistant(event.body, false)) or
             needs_you_view.isSyntheticQuestionPromptBody(event.role, event.body))
         {
+            total += skill_use_chips.aloneHeight(send_state.pending_events.items, pi, pi + 1);
             pi += 1;
             continue;
         }
         if (live) |status| if (status.folded and isPendingToolEvent(event)) {
+            total += skill_use_chips.aloneHeight(send_state.pending_events.items, pi, pi + 1);
             folded = false;
             pi += 1;
             continue;
@@ -6830,14 +6897,14 @@ fn transcriptPendingStreamHeight(state: *app_state.AppState, thread: *const app_
         else
             pi + 1;
         if (commandGroupRendersGrouped(send_state.pending_events.items, pi, group_end)) {
-            total += pendingToolCallGroupHeight(state, send_state.pending_events.items, pi, group_end, base, column_width, send_state.started_at_ms, variant_hash) + theme.scaledUi(12.0);
+            total += pendingToolCallGroupHeight(state, send_state.pending_events.items, pi, group_end, base, column_width, send_state.started_at_ms, variant_hash) + skill_use_chips.blockHeight(send_state.pending_events.items, pi, group_end) + theme.scaledUi(12.0);
             folded = pendingStreamFoldsIntoGroup(send_state.pending_events.items, pi, group_end, stream_text.len);
             pi = group_end;
             continue;
         }
         folded = pendingStreamFoldsIntoRow(send_state.pending_events.items, pi, stream_text.len);
         const msg_idx = base + pi;
-        total += pendingSingleRowHeight(state, event, send_state.started_at_ms, msg_idx, column_width, variant_hash) + theme.scaledUi(12.0);
+        total += pendingSingleRowHeight(state, event, send_state.started_at_ms, msg_idx, column_width, variant_hash) + skill_use_chips.blockHeight(send_state.pending_events.items, pi, pi + 1) + theme.scaledUi(12.0);
         pi += 1;
     }
     if (!folded and (send_state.local_command or stream_text.len > 0)) {
@@ -6941,7 +7008,7 @@ fn renderCompanionLiveStatus(state: *app_state.AppState, send_state: anytype, st
 }
 
 /// Paint the live transcript followed by its fixed timer strip.
-fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_state.ChatThread, column: palette.Rect, content_y: f32, clip: palette.Rect, strip_clip: palette.Rect, base_message_index: usize) void {
+fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_state.ChatThread, column: palette.Rect, content_y: f32, clip: palette.Rect, strip_clip: palette.Rect, base_message_index: usize, chips: skill_use_chips.Pass) void {
     const send_state = thread.send_state;
     send_state.mutex.lock();
     defer send_state.mutex.unlock();
@@ -6982,10 +7049,14 @@ fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_
             (event.role == .assistant and quiet_markers.isSuppressedQuietAssistant(event.body, false)) or
             needs_you_view.isSyntheticQuestionPromptBody(event.role, event.body))
         {
+            skill_use_chips.renderBlock(state, thread, send_state.pending_events.items, pi, pi + 1, column, y, clip, chips);
+            y += skill_use_chips.aloneHeight(send_state.pending_events.items, pi, pi + 1);
             pi += 1;
             continue;
         }
         if (live) |status| if (status.folded and isPendingToolEvent(event)) {
+            skill_use_chips.renderBlock(state, thread, send_state.pending_events.items, pi, pi + 1, column, y, clip, chips);
+            y += skill_use_chips.aloneHeight(send_state.pending_events.items, pi, pi + 1);
             folded = false;
             pi += 1;
             continue;
@@ -7022,7 +7093,9 @@ fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_
                     entrance_opacity,
                 );
             }
-            y += item_h + theme.scaledUi(12.0);
+            y += item_h;
+            skill_use_chips.renderBlock(state, thread, send_state.pending_events.items, pi, group_end, column, y, clip, chips);
+            y += skill_use_chips.blockHeight(send_state.pending_events.items, pi, group_end) + theme.scaledUi(12.0);
             pi = group_end;
             continue;
         }
@@ -7092,7 +7165,9 @@ fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_
             batch_start,
             pendingTranscriptCardOpacity(event, now_ms, state.app_config.reduced_motion.chat),
         );
-        y += item_h + theme.scaledUi(12.0);
+        y += item_h;
+        skill_use_chips.renderBlock(state, thread, send_state.pending_events.items, pi, pi + 1, column, y, clip, chips);
+        y += skill_use_chips.blockHeight(send_state.pending_events.items, pi, pi + 1) + theme.scaledUi(12.0);
         pi += 1;
     }
 
@@ -15513,7 +15588,7 @@ const CursorBenchFixture = struct {
             .clip = self.column,
             .scroll_y = scroll_y,
         });
-        renderPendingTranscriptStream(state, thread, self.column, self.column.y - scroll_y, self.column, .{}, thread.messages.items.len);
+        renderPendingTranscriptStream(state, thread, self.column, self.column.y - scroll_y, self.column, .{}, thread.messages.items.len, .{ .register = false });
     }
 
     fn deinit(self: *CursorBenchFixture, allocator: std.mem.Allocator) void {
@@ -16207,4 +16282,212 @@ test "linked files get a preview strip that measures and draws alike" {
     }
     try std.testing.expectEqual(@as(usize, 0), mediaTiles(state, 0, message).count);
     try std.testing.expectEqual(@as(usize, 0), mediaTiles(state, 0, sent).count);
+}
+
+const SkillChipTest = struct {
+    const Use = skill_uses.SkillUse;
+
+    fn addRow(allocator: std.mem.Allocator, thread: *app_state.ChatThread, author: []const u8, body: []const u8, call_id: ?[]const u8, uses: []const Use) !void {
+        try thread.messages.append(allocator, .{
+            .role = if (call_id != null) .system else .assistant,
+            .author = try allocator.dupeSentinel(u8, author, 0),
+            .body = try allocator.dupeSentinel(u8, body, 0),
+            .tool_call_id = if (call_id) |id| try allocator.dupe(u8, id) else null,
+            .tool_call_kind = if (call_id != null) .read else null,
+            .tool_call_status = if (call_id != null) .completed else null,
+            .skill_uses = try skill_uses.dupe(allocator, uses),
+        });
+    }
+
+    fn addLive(thread: *app_state.ChatThread, body: []const u8, call_id: []const u8, uses: []const Use) !void {
+        const page = std.heap.page_allocator;
+        try thread.send_state.pending_events.append(page, .{
+            .role = .system,
+            .author = try page.dupe(u8, "Read"),
+            .body = try page.dupe(u8, body),
+            .tool_call_id = try page.dupe(u8, call_id),
+            .tool_call_kind = .read,
+            .tool_call_status = .completed,
+            .skill_uses = try skill_uses.dupe(page, uses),
+        });
+    }
+
+    fn frame(state: *app_state.AppState, rect: palette.Rect) void {
+        state.palette_overlay_batch.clear();
+        state.palette_frame_text.clearRetainingCapacity();
+        _ = state.palette_frame_text_arena.reset(.retain_capacity);
+        resetTranscriptHitCache();
+        resetWorkspaceHeaderHitCache();
+        _ = renderTranscriptContent(state, rect, .{ .layout_width = rect.w }, .{ .pane_id = null, .active_geometry = true, .register_hits = true, .request_hydration = false });
+    }
+
+    fn textY(state: *app_state.AppState, needle: []const u8) ?f32 {
+        for (state.palette_overlay_batch.commands.items) |command| {
+            if (command.kind == .text and std.mem.indexOf(u8, command.text, needle) != null) return command.rect.y;
+        }
+        return null;
+    }
+
+    fn hit(nth: usize) !companion_chat_bits.Hit {
+        var left = nth;
+        for (companion_chat_bits.chipHits()) |candidate| {
+            if (candidate.kind != .skill_use) continue;
+            if (left == 0) return candidate;
+            left -= 1;
+        }
+        return error.TestExpectedHit;
+    }
+};
+
+test "skill chips show under a folded tool group, live and saved, and keep the layout exact" {
+    const allocator = std.testing.allocator;
+    const T = SkillChipTest;
+    var fixture = try CursorBenchFixture.init(allocator, 0, 0);
+    defer fixture.deinit(allocator);
+    const state = fixture.state;
+    const thread = state.currentThreadMutable();
+    const rect: palette.Rect = .{ .x = 0.0, .y = 0.0, .w = 900.0, .h = 900.0 };
+    const file = [_]T.Use{ .{ .name = "deploy", .open = "file" }, .{ .name = "secret", .open = "none" } };
+
+    // Live: two tool rows fold into one group; the chips sit below it.
+    try T.addLive(thread, "SKILL.md", "c1", &file);
+    try T.addLive(thread, "notes.txt", "c2", &.{});
+    const with = transcriptPendingStreamHeight(state, thread, 600.0);
+    const uses = thread.send_state.pending_events.items[0].skill_uses;
+    thread.send_state.pending_events.items[0].skill_uses = &.{};
+    const without = transcriptPendingStreamHeight(state, thread, 600.0);
+    thread.send_state.pending_events.items[0].skill_uses = uses;
+    try std.testing.expectApproxEqAbs(theme.scaledUi(72.0), with - without, 0.01);
+    T.frame(state, rect);
+    const live_y = T.textY(state, "Using skill: deploy") orelse return error.TestExpectedChip;
+    try std.testing.expect(T.textY(state, "Using skill: secret").? > live_y);
+    try std.testing.expect(T.textY(state, "notes.txt") == null);
+    const live_hit = try T.hit(0);
+
+    // Saved: same chips, same identity, still folded.
+    for (thread.send_state.pending_events.items) |*event| event.deinit(std.heap.page_allocator);
+    thread.send_state.pending_events.clearRetainingCapacity();
+    thread.send_state.status = .idle;
+    try T.addRow(allocator, thread, "Read", "SKILL.md", "c1", &file);
+    try T.addRow(allocator, thread, "Read", "notes.txt", "c2", &.{});
+    try T.addRow(allocator, thread, "Claude", "Deployed.", null, &.{});
+    T.frame(state, rect);
+    const chip_y = T.textY(state, "Using skill: deploy") orelse return error.TestExpectedChip;
+    try std.testing.expect(T.textY(state, "notes.txt") == null);
+    try std.testing.expect(chip_y < T.textY(state, "Deployed.").?);
+    try std.testing.expectEqual(live_hit.index, (try T.hit(0)).index);
+    // The unopenable one is plain text: no button, no hand cursor.
+    try std.testing.expectError(error.TestExpectedHit, T.hit(1));
+    const button = try T.hit(0);
+    try std.testing.expect(companion_chat_bits.wantsPointerAt(button.rect.x + 4.0, button.rect.y + 4.0));
+    try std.testing.expect(!companion_chat_bits.wantsPointerAt(button.rect.x + 4.0, button.rect.y + theme.scaledUi(40.0)));
+
+    // The rows' stored heights stay contiguous and exact.
+    const items = thread.transcript_layout_items.items;
+    try std.testing.expectEqual(@as(usize, 2), items.len);
+    try std.testing.expectApproxEqAbs(items[0].top - theme.scaledUi(12.0), items[1].top + items[1].height, 0.01);
+
+    // Unfolding the group patches one height; the result equals a rebuild.
+    state.setCardExpanded(toolCallGroupKey(0), true);
+    T.frame(state, rect);
+    const patched = thread.transcript_layout_committed_height;
+    try std.testing.expect(T.textY(state, "Using skill: deploy") != null);
+    thread.transcript_layout_width = 0.0; // forces a rebuild
+    T.frame(state, rect);
+    try std.testing.expectApproxEqAbs(thread.transcript_layout_committed_height, patched, 0.01);
+
+    // A row that is itself hidden still shows what it opened.
+    try T.addRow(allocator, thread, "Skill", "completed", "c3", &.{.{ .name = "hidden-row", .open = "file" }});
+    T.frame(state, rect);
+    try std.testing.expect(T.textY(state, "Using skill: hidden-row") != null);
+
+    // Narrow panes shorten the name and stay inside.
+    try T.addRow(allocator, thread, "Read", "SKILL.md", "c4", &.{.{ .name = "a-very-long-skill-name-that-cannot-possibly-fit-in-here", .open = "file" }});
+    T.frame(state, .{ .x = 0.0, .y = 0.0, .w = 320.0, .h = 900.0 });
+    try std.testing.expect(T.textY(state, "cannot-possibly-fit-in-here") == null);
+    try std.testing.expect(T.textY(state, "Using skill: a-very") != null);
+    for (companion_chat_bits.chipHits()) |hit| try std.testing.expect(hit.rect.x >= 0.0 and hit.rect.x + hit.rect.w <= 320.0);
+}
+
+test "a companion's folded live tools still show skill chips, reached and opened from the keyboard" {
+    const allocator = std.testing.allocator;
+    const T = SkillChipTest;
+    const viewer = @import("../state/file_viewer_controller.zig");
+    const skills_panel = @import("companion_skills_panel.zig");
+    var fixture = try CursorBenchFixture.init(allocator, 0, 0);
+    defer fixture.deinit(allocator);
+    const state = fixture.state;
+    viewer.test_hold_requests = true;
+    defer {
+        viewer.test_hold_requests = false;
+        viewer.testResetRequests();
+        skills_panel.reset(allocator);
+    }
+    // A pane loads when it is first drawn.
+    const drawnSkillPane = struct {
+        fn load(s: *app_state.AppState) bool {
+            const pane = s.focusedFilePaneId() orelse return false;
+            return (s.fileViewerDocument(pane) orelse return false).isSkill();
+        }
+    }.load;
+    // The user's own workspace next to the companion's.
+    try state.project_controller.projects.append(allocator, try app_state.Project.init(allocator, "ws_mine", "Mine", "/tmp/mine", 0));
+    const project = &state.project_controller.projects.items[0];
+    const home_id = try allocator.dupeSentinel(u8, companion_roster.HOME_WORKSPACE_ID, 0);
+    allocator.free(project.id);
+    project.id = home_id;
+    state.app_config.companion_enabled = true;
+    state.companion_roster = .{ .loaded = true, .count = 1 };
+    const entry = &state.companion_roster.entries[0];
+    entry.id.set("cmp_j");
+    entry.name.set("Juniper");
+    entry.home_workspace_id.set(companion_roster.HOME_WORKSPACE_ID);
+    entry.thread_id.set(state.currentThread().local_thread_id);
+
+    const thread = state.currentThreadMutable();
+    try T.addLive(thread, "SKILL.md", "c1", &.{.{ .name = "mail", .companion_id = "cmp_j", .open = "companion" }});
+    try T.addLive(thread, "SKILL.md", "c2", &.{.{ .name = "deploy", .open = "file" }});
+    const rect: palette.Rect = .{ .x = 0.0, .y = 0.0, .w = 900.0, .h = 900.0 };
+    T.frame(state, rect);
+    try std.testing.expect(T.textY(state, "Working") != null or T.textY(state, "Thinking") != null);
+    try std.testing.expect(T.textY(state, "SKILL.md") == null);
+    try std.testing.expect(T.textY(state, "Using skill: mail").? < T.textY(state, "Using skill: deploy").?);
+
+    // F6 enters, Tab walks down the page to the second chip, Enter opens it.
+    state.composer_controller.focused = true;
+    const f6: palette.event.KeyEvent = .{ .key = .f6 };
+    const tab: palette.event.KeyEvent = .{ .key = .tab };
+    const enter: palette.event.KeyEvent = .{ .key = .@"return" };
+    try std.testing.expect(companion_chat_bits.handleKeyDown(state, &f6));
+    try std.testing.expect(companion_chat_bits.handleKeyDown(state, &tab));
+    try std.testing.expectEqual((try T.hit(0)).index, companion_chat_bits.keyboardFocus().?.index);
+    const before_ring = state.palette_overlay_batch.commands.items.len;
+    T.frame(state, rect);
+    try std.testing.expect(state.palette_overlay_batch.commands.items.len > before_ring);
+    try std.testing.expect(companion_chat_bits.handleKeyDown(state, &tab));
+    try std.testing.expectEqual((try T.hit(1)).index, companion_chat_bits.keyboardFocus().?.index);
+    try std.testing.expect(companion_chat_bits.handleKeyDown(state, &enter));
+    try std.testing.expect(companion_chat_bits.keyboardFocus() == null);
+    try std.testing.expect(drawnSkillPane(state));
+    try std.testing.expectEqual(@as(usize, 1), viewer.test_requests.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, viewer.test_requests.items[0].params_json, "\"tool_call_id\":\"c2\",\"name\":\"deploy\"") != null);
+    // The tab belongs to the user's workspace, which is now in view.
+    try std.testing.expectEqualStrings("ws_mine", state.currentProject().id);
+
+    // A click on the companion's own skill opens it in the Skills tab.
+    state.project_controller.selected_index = 0;
+    T.frame(state, rect);
+    const mail = try T.hit(0);
+    try std.testing.expect(companion_chat_bits.handleMouseButton(state, mail.rect.x + 4.0, mail.rect.y + 4.0));
+    try std.testing.expect(state.companion_controller.full_tab == .skills);
+    try std.testing.expectEqual(@as(usize, 1), viewer.test_requests.items.len);
+
+    // Without that companion the chat itself is asked, on the same terms.
+    state.companion_roster.count = 0;
+    companion_chat_bits.resetHits();
+    skill_use_chips.open(state, .{ .profile_id = "local", .workspace_id = "w", .thread_id = "t", .tool_call_id = "c1", .name = "mail", .companion_id = "cmp_j", .open = .companion });
+    try std.testing.expect(drawnSkillPane(state));
+    try std.testing.expectEqual(@as(usize, 2), viewer.test_requests.items.len);
+    skill_use_chips.open(state, .{ .profile_id = "local", .workspace_id = "w", .thread_id = "t", .tool_call_id = "c1", .name = "mail", .open = .none });
+    try std.testing.expectEqual(@as(usize, 2), viewer.test_requests.items.len);
 }

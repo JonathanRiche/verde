@@ -16,6 +16,7 @@ const needs_view = @import("needs_you_view.zig");
 const daemon_features = @import("../daemon/features.zig");
 const theme = @import("theme.zig");
 const text_measure = @import("text_measure.zig");
+const tooltip = @import("tooltip.zig");
 const context_menu = @import("context_menu.zig");
 const text_edit = @import("text_edit.zig");
 const companion_art = @import("companion_art.zig");
@@ -23,6 +24,9 @@ const companion_art_data = @import("companion_art_data.zig");
 const rules_panel = @import("companion_rules_panel.zig");
 const memory_panel = @import("companion_memory_panel.zig");
 const skills_panel = @import("companion_skills_panel.zig");
+const skill_use_chips = @import("skill_use_chips.zig");
+const skill_uses = @import("../state/skill_uses.zig");
+const chat_types = @import("../state/chat_types.zig");
 const file_icons = @import("file_icons.zig");
 const mentions = @import("verde_remote").mentions;
 const builtin = @import("builtin");
@@ -128,6 +132,9 @@ const LIVE_STATUS_H: f32 = 34.0;
 /// Pending (in-flight) frame rows start at this sequence (`projectCompanionPending`).
 const PENDING_SEQUENCE: i64 = 1_000_000;
 const NOTE_ROW_HEIGHT: f32 = 24.0;
+/// A "🧩 Using skill" chip under the tool row that opened it.
+const SKILL_ROW_HEIGHT: f32 = 30.0;
+const SKILL_FONT: f32 = 12.5;
 /// Smaller UI text (schedule details) keeps the compact panel leading.
 const LINE_HEIGHT_FACTOR: f32 = 1.45;
 /// Reading column cap, matching chat_panel CHAT_CONTENT_MAX_WIDTH; matters
@@ -465,6 +472,7 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
             .brain_model => state.setCompanionBrain(result.index),
             .brain_reasoning => state.setCompanionReasoning(result.index),
             .brain_speed => state.setCompanionFast(result.index == 1),
+            .skill_use => if (down and button == 1) openSkillItem(state, result.index),
             .live_status => state.companion_controller.live_details_open = !state.companion_controller.live_details_open,
             .text_copy => {
                 copyConversationSelection(state);
@@ -1451,6 +1459,7 @@ fn registerHits(state: *runtime.AppState, geometry: Geometry) void {
             registerCrewHits(state, geometry);
             if (companion.view == .schedules or routinesTabShown(state, geometry)) registerScheduleHits(state, geometry);
             if (geometry.full) registerFullViewHits(state, geometry);
+            registerSkillHits(state, geometry);
             registerCrewStripHits(state, geometry);
             if (companion.view == .conversation and companion.presentation.activity_count == 0) {
                 const layout = emptyStateLayout(geometry.conversation);
@@ -3489,6 +3498,8 @@ fn conversationItemHeight(state: *runtime.AppState, item: *const controller.Acti
         },
         // R8: while the turn runs its tool rows fold under the live status.
         .tool, .process => if (item.sequence >= PENDING_SEQUENCE and state.companion_controller.presentation.working and !state.companion_controller.live_details_open) 0.0 else TRACE_ROW_HEIGHT * s,
+        // A skill it opened stays in view, folded tools or not.
+        .skill => SKILL_ROW_HEIGHT * s,
         .system => if (std.mem.trim(u8, item.body.slice(), " \t\r\n").len == 0) 0.0 else NOTE_ROW_HEIGHT * s,
     };
 }
@@ -3604,7 +3615,73 @@ fn renderFade(state: *runtime.AppState, conversation: palette.Rect, top: bool) v
     }
 }
 
+/// "🧩 Using skill: X", like the transcript's chips in the panel's type size.
+fn skillChip(state: *runtime.AppState, item: *const controller.ActivityItem, conversation: palette.Rect, y: f32) struct { rect: palette.Rect, label: skill_use_chips.Label } {
+    const s = companionScale();
+    const w = conversationWidths(conversation).text;
+    const pad = 24.0 * s;
+    const label = skill_use_chips.fitLabelFont(state, item.author.slice(), w - pad, SKILL_FONT * s);
+    const chip_w = @min(text_measure.textWidth(.ui, SKILL_FONT * s, label.text) + pad, w);
+    return .{ .label = label, .rect = .{ .x = @round(columnX(conversation)), .y = @round(y + 2.0 * s), .w = @round(chip_w), .h = @round((SKILL_ROW_HEIGHT - 6.0) * s) } };
+}
+
+fn renderSkillChip(state: *runtime.AppState, item: *const controller.ActivityItem, conversation: palette.Rect, y: f32) void {
+    const s = companionScale();
+    const chrome = theme.companionChrome();
+    const chip = skillChip(state, item, conversation, y);
+    const over = if (intersectRect(chip.rect, conversation)) |visible| headerButtonHovered(state, visible) else false;
+    const lit = over and skillTarget(state, item).clickable();
+    queuePanelClipped(state, chip.rect, color(opaqueOver(surface(), theme.withAlpha(chrome.accent, if (lit) 41 else 26))), color(opaqueOver(surface(), theme.withAlpha(chrome.accent, 76))), chip.rect.h * 0.5, 1.0 * s, conversation);
+    const line_h = SKILL_FONT * 1.4 * s;
+    queueText(state, .{ .x = chip.rect.x + 12.0 * s, .y = chip.rect.y + (chip.rect.h - line_h) * 0.5, .w = chip.rect.w - 16.0 * s, .h = line_h }, chip.label.text, color(if (lit) chrome.text else chrome.text_muted), SKILL_FONT * s, conversation);
+    if (over and chip.label.cut) tooltip.queue(state, chip.rect, framePrint(state, "{s}", .{item.author.slice()}));
+}
+
+/// What the chip of one activity item opens, on the device its chat runs on.
+fn skillTarget(state: *runtime.AppState, item: *const controller.ActivityItem) skill_uses.Target {
+    const presentation = &state.companion_controller.presentation;
+    const remote = if (state.companion_roster.activeConst()) |entry| entry.is_remote else false;
+    const chat = &state.remote_companion_sync.active_remote_chat;
+    return .{
+        .profile_id = if (remote) chat.host_id.slice() else chat_types.LOCAL_RUNTIME_PROFILE_ID,
+        .workspace_id = if (remote) chat.workspace_id.slice() else presentation.workspace_id.slice(),
+        .thread_id = presentation.thread_id.slice(),
+        .tool_call_id = item.skill.tool_call_id.slice(),
+        .name = item.author.slice(),
+        .companion_id = item.skill.companion_id.slice(),
+        .open = item.skill.open,
+    };
+}
+
+fn openSkillItem(state: *runtime.AppState, index: usize) void {
+    const presentation = &state.companion_controller.presentation;
+    if (index >= presentation.activity_count) return;
+    const item = &presentation.activity[index];
+    if (item.kind != .skill) return;
+    // Opening replaces the presentation these strings live in.
+    const target = skillTarget(state, item).dupe(state.palette_frame_text_arena.allocator()) catch return;
+    skill_use_chips.open(state, target);
+}
+
+/// Click targets and keyboard stops of the chips in view.
+fn registerSkillHits(state: *runtime.AppState, geometry: Geometry) void {
+    const companion = &state.companion_controller;
+    if (companion.view != .conversation) return;
+    var conversation = geometry.conversation;
+    conversation.h = @max(conversation.h - liveStatusRect(state, geometry).h, 0.0);
+    if (conversation.w <= 0.0 or conversation.h <= 0.0) return;
+    var y = conversationItemTop(state, conversation, 0);
+    for (companion.presentation.activity[0..companion.presentation.activity_count], 0..) |*item, index| {
+        const height = conversationItemHeight(state, item, conversation);
+        defer y += height;
+        if (item.kind != .skill or !skillTarget(state, item).clickable()) continue;
+        const visible = intersectRect(skillChip(state, item, conversation, y).rect, conversation) orelse continue;
+        addTabHit(companion, visible, .skill_use, index);
+    }
+}
+
 fn renderConversationItem(state: *runtime.AppState, item_index: usize, item: *const controller.ActivityItem, conversation: palette.Rect, y: f32) void {
+    if (item.kind == .skill) return renderSkillChip(state, item, conversation, y);
     const s = companionScale();
     const chrome = theme.companionChrome();
     const layout = itemTextLayout(state, item, conversation, y);
@@ -3616,7 +3693,7 @@ fn renderConversationItem(state: *runtime.AppState, item_index: usize, item: *co
     if (layout.live_note_icon) |icon| queueWaveform(state, icon, color(chrome.text_subtle), conversation);
     const text_color = switch (item.kind) {
         .user, .assistant, .streaming => chrome.text,
-        .tool, .process, .system => chrome.text_muted,
+        .tool, .process, .system, .skill => chrome.text_muted,
     };
     if (item.kind == .tool or item.kind == .process) {
         const status = item.status orelse .completed;
@@ -3787,6 +3864,8 @@ fn itemTextLayout(state: *runtime.AppState, item: *const controller.ActivityItem
             layout.lines[0] = .{ .x = x + 18.0 * s, .y = y + 4.0 * s, .w = text_w, .h = TRACE_LINE_HEIGHT * s, .text = layout.text, .offset = 0, .role = .mono, .font = TRACE_FONT * s };
             layout.count = 1;
         },
+        // A chip, not selectable text.
+        .skill => {},
         .system => {
             if (std.mem.trim(u8, item.body.slice(), " \t\r\n").len == 0) return layout;
             // Live notes lead with the waveform, like the phones' VoiceNote.
@@ -5163,6 +5242,11 @@ fn runMainAction(state: *runtime.AppState, action: controller.HitAction, index: 
             companion.openMenu(.scope);
         },
         .full_more => companion.openMenu(.more),
+        .skill_use => {
+            companion.main_focus = null;
+            companion.main_focus_visible = false;
+            openSkillItem(state, index);
+        },
         .live_status => companion.live_details_open = !companion.live_details_open,
         .brain_menu => companion.openMenu(.brain),
         .card_action => handleCardAction(state, index / 4, @intCast(index % 4)),
@@ -11041,4 +11125,74 @@ test "sidebar and header companion avatar ring uses live crew for active and cre
     state.sidebar_pulse_animating = false;
     drawSidebarAvatarRing(&state, 0, .{ .x = 10.0, .y = 10.0, .w = 22.0, .h = 22.0 }, .{ .x = 0.0, .y = 0.0, .w = 200.0, .h = 200.0 });
     try std.testing.expect(state.sidebar_pulse_animating);
+}
+
+test "opened skills are chips in the side panel: folded tools keep them, and a click keeps unsaved text" {
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+    defer skill_store.reset();
+    defer skills_panel.reset(allocator);
+    openTestPanel(&state, 1360.0, 860.0);
+    const names = [_][]const u8{ "deploy", "a-skill-name-much-too-long-for-the-narrow-side-panel-of-a-companion-to-show-in-one-line-of-text", "secret" };
+    const opens = [_]skill_uses.Open{ .companion, .file, .none };
+    var frame: controller.Frame = .{ .has_thread = true, .working = true };
+    _ = frame.setOwner("companion-ui", "chat-1");
+    var tool: controller.ActivityItem = .{ .kind = .tool, .status = .completed, .sequence = PENDING_SEQUENCE };
+    tool.author.set("Read");
+    tool.body.set("folded-away.md");
+    frame.appendActivity(tool);
+    for (names, opens, 1..) |name, kind, order| {
+        var item: controller.ActivityItem = .{ .kind = .skill, .sequence = PENDING_SEQUENCE, .order = @intCast(order), .skill = .{ .open = kind } };
+        item.author.set(name);
+        item.skill.tool_call_id.set("c1");
+        item.skill.companion_id.set("cmp_a");
+        frame.appendActivity(item);
+    }
+    state.companion_controller.setFrame(frame);
+    render(&state, 1360.0, 860.0);
+    const batch = &state.palette_overlay_batch;
+    try std.testing.expect(batchHasText(batch, "🧩 Using skill: deploy"));
+    try std.testing.expect(batchHasText(batch, "🧩 Using skill: secret"));
+    try std.testing.expect(batchHasText(batch, "🧩 Using skill: a-skill-name"));
+    try std.testing.expect(!batchHasText(batch, "one-line-of-text"));
+    try std.testing.expect(!batchHasText(batch, "folded-away.md"));
+
+    // Two buttons with a hand cursor and a keyboard stop; the third is text.
+    registerHits(&state, computeGeometry(&state, 1360.0, 860.0));
+    const companion = &state.companion_controller;
+    try std.testing.expectEqual(@as(usize, 2), countHits(&state, .skill_use));
+    var stops: usize = 0;
+    for (companion.main_stops[0..companion.main_stop_count]) |stop| {
+        if (stop.action != .skill_use) continue;
+        stops += 1;
+        try std.testing.expectEqual(@as(?palette.platform.CursorShape, .pointer), systemCursorAt(&state, stop.rect.x + 6.0, stop.rect.y + 6.0));
+        try std.testing.expect(stop.rect.x + stop.rect.w <= 1360.0);
+    }
+    try std.testing.expectEqual(@as(usize, 2), stops);
+
+    // Another skill asked for while one has unsaved text: that text is kept
+    // and comes back with its skill.
+    try openSkillsTab(allocator, &state);
+    try openTestSkill(&state, "one");
+    try pressSkillControl(&state, .edit);
+    try std.testing.expect(handleInspectorTextInput(&state, "my "));
+    skills_panel.requestOpen(&state, 0, "deploy");
+    skillsFrame(&state);
+    try std.testing.expectEqualStrings("my one", skills_panel.editorText());
+    skills_panel.requestOpen(&state, 0, "odd");
+    skillsFrame(&state);
+    try std.testing.expectEqual(skill_store.Kind.read, skill_store.lastRequest().?.kind);
+    try std.testing.expectEqualStrings("{\"id\":\"cmp_a\",\"name\":\"odd\"}", skill_store.lastRequest().?.params_json);
+    skill_store.deliver("{\"result\":{\"name\":\"odd\",\"path\":\"p\",\"content\":\"odd text\",\"fingerprint\":\"g1\"}}");
+    skillsFrame(&state);
+    try std.testing.expectEqualStrings("odd text", skills_panel.editorText());
+    skills_panel.requestOpen(&state, 0, "deploy");
+    skillsFrame(&state);
+    try deliverSkill("one", "f1");
+    skillsFrame(&state);
+    try std.testing.expectEqualStrings("my one", skills_panel.editorText());
+    try std.testing.expect(skills_panel.isEditing());
 }
