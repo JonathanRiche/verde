@@ -4,7 +4,8 @@
 
 import { filePathFromHref } from './citations'
 import { mediaKind } from './file_preview'
-import { workspaceFileUrl } from './live'
+import { attachedVideoUrl, workspaceFileUrl } from './live'
+import type { Attachment } from './types'
 
 export const MAX_PREVIEWS_PER_MESSAGE = 12
 export const MAX_IMAGE_BYTES = 16 * 1024 * 1024
@@ -38,6 +39,30 @@ export function mediaPathsFromHtml(html: string, origin = location.origin, parse
     if (out.size >= MAX_PREVIEWS_PER_MESSAGE) break
   }
   return [...out]
+}
+
+const VIDEO_MIMES = new Set(['video/mp4', 'video/x-m4v', 'video/quicktime', 'video/webm'])
+
+/// The store id of a video the user attached, or null for any other file. Only
+/// a stored reference qualifies; a path never does.
+export function attachedVideoId(file: Attachment): string | null {
+  const id = /^verde-attachment:([0-9a-f]{32})$/.exec(file.path)?.[1]
+  if (!id) return null
+  const mime = file.mime.toLowerCase()
+  const video = VIDEO_MIMES.has(mime) || (mime === 'application/octet-stream' && mediaKind(file.name ?? '') === 'video')
+  return video ? id : null
+}
+
+export type AttachedVideo = { name: string; url: string; download: string }
+
+export function attachedVideo(file: Attachment, workspace_id: string, thread_id: string | undefined): AttachedVideo | null {
+  const id = attachedVideoId(file)
+  if (!id || !thread_id) return null
+  return {
+    name: file.name || 'Video',
+    url: attachedVideoUrl(workspace_id, thread_id, id),
+    download: attachedVideoUrl(workspace_id, thread_id, id, true),
+  }
 }
 
 /// The media box is always 160 tall; its width follows the picture.
@@ -117,7 +142,8 @@ export function cachedThumbnail(scope: string, path: string): Thumbnail | undefi
   return cache.get(cacheKey(scope, path))
 }
 
-export function loadThumbnail(scope: string, path: string): Promise<Thumbnail> {
+/// `video_url` streams an attached video; `path` is then only its cache key.
+export function loadThumbnail(scope: string, path: string, video_url?: string): Promise<Thumbnail> {
   const key = cacheKey(scope, path)
   const known = cache.get(key)
   if (known) return Promise.resolve(known)
@@ -125,7 +151,7 @@ export function loadThumbnail(scope: string, path: string): Promise<Thumbnail> {
   if (running) return running
   const job = limited(async () => {
     try {
-      const made = mediaKind(path) === 'video' ? await videoThumbnail(path) : await imageThumbnail(path)
+      const made = video_url || mediaKind(path) === 'video' ? await videoThumbnail(video_url ?? workspaceFileUrl(path)) : await imageThumbnail(path)
       cache.put(key, made.thumb, made.bytes)
       return made.thumb
     } catch {
@@ -185,8 +211,7 @@ async function imageThumbnail(path: string): Promise<Made> {
   }
 }
 
-async function videoThumbnail(path: string): Promise<Made> {
-  const url = workspaceFileUrl(path)
+async function videoThumbnail(url: string): Promise<Made> {
   if (refused(await fetch(url, { method: 'HEAD', credentials: 'same-origin' }))) return MISSING
   // The browser decides how far it reads ahead for a poster, so on mobile data
   // nothing is read until the user taps play.

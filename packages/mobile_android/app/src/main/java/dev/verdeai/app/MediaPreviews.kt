@@ -114,6 +114,28 @@ internal fun mediaTarget(citation: FileCitation, origin: MediaOrigin, devices: L
 /** The host and workspace a rendered message belongs to. */
 internal data class MediaOrigin(val hostId: String?, val workspaceId: String)
 
+internal const val ATTACHMENT_REFERENCE = "verde-attachment:"
+private val VIDEO_MIMES = mapOf("video/mp4" to "mp4", "video/x-m4v" to "m4v", "video/quicktime" to "mov")
+
+/**
+ * The viewer path of a video the user attached: `verde-attachment:<workspace>/<chat>/<id>/<name>`.
+ * The host looks it up by chat and id; the name only carries its type and title. Null when the
+ * attachment isn't a playable video of a sent message, which keeps the plain file chip.
+ */
+internal fun attachedVideoPath(row: ChatRow, a: ChatAttachment, workspaceId: String, threadId: String): String? {
+    if (row.role != "user" || row.message_id == null || workspaceId.isEmpty() || threadId.isEmpty()) return null
+    val id = a.reference?.removePrefix(ATTACHMENT_REFERENCE)?.takeIf { it != a.reference && Regex("[0-9a-f]{32}").matches(it) } ?: return null
+    val name = fileAttachmentDisplayName(a.name, a.mime).replace('/', '_')
+    val type = VIDEO_MIMES[a.mime.lowercase()]
+    val titled = when {
+        type == null && !a.mime.equals("application/octet-stream", true) -> return null
+        mediaKind(name) == MediaKind.Video -> name
+        type != null -> "$name.$type"
+        else -> return null
+    }
+    return "$ATTACHMENT_REFERENCE$workspaceId/$threadId/$id/$titled"
+}
+
 // ---- Loader ----
 
 internal sealed interface MediaPreview {
@@ -253,6 +275,23 @@ internal fun MediaPreviewStrip(citations: List<FileCitation>, origin: MediaOrigi
             MediaTile(target, message, host, onMissing = { missing[target.path] = true }) { host.open(target, citation) }
         }
     }
+}
+
+/** An attached video's tile, or [chip] until its host (which may be older) proves it can play it. */
+@Composable
+internal fun AttachedVideo(row: ChatRow, a: ChatAttachment, ctx: TranscriptContext, chip: @Composable () -> Unit) {
+    val host = LocalMediaPreviews.current
+    val model = ctx.model
+    val origin = model.mediaOrigin
+    val path = remember(row.role, row.message_id, a, model.workspaceId, model.threadId) { attachedVideoPath(row, a, model.workspaceId, model.threadId) }
+    val device = host?.devices?.find { it.hostId == origin?.hostId }
+    if (host == null || path == null || device == null) return chip()
+    val target = MediaTarget(device.hostId, model.workspaceId, path, device.row?.view?.phase == "ready")
+    var ready by remember(target.hostId, path) { mutableStateOf(host.previews.cached(target, 0) != null) }
+    LaunchedEffect(target.hostId, path, target.online) {
+        if (!ready && target.online) ready = host.previews.load(target, 0) is MediaPreview.Video
+    }
+    if (ready) MediaTile(target, 0, host, onMissing = { ready = false }) { host.open(target, FileCitation(path)) } else chip()
 }
 
 @Composable

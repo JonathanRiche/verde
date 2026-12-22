@@ -144,6 +144,38 @@ pub fn isValidFileMime(value: []const u8) bool {
     return true;
 }
 
+/// Gateway-to-daemon lookup of one attached video by `{workspace_id,
+/// local_thread_id, attachment_id}`. Host-private: the answer names a daemon
+/// file, so gateways never forward it to a client.
+pub const METHOD_CHAT_ATTACHMENT_VIDEO = "chat.attachment.video";
+/// Leading bytes `sniffVideoMime` needs.
+pub const VIDEO_SNIFF_BYTES: usize = 12;
+
+/// Whether an attached file is labelled as a video verde plays: by its media
+/// type or, for a picker that only said "binary", by its name.
+pub fn labelledVideo(mime: []const u8, name: []const u8) bool {
+    for ([_][]const u8{ "video/mp4", "video/x-m4v", "video/quicktime", "video/webm" }) |known| {
+        if (std.ascii.eqlIgnoreCase(mime, known)) return true;
+    }
+    if (!std.ascii.eqlIgnoreCase(mime, "application/octet-stream")) return false;
+    for ([_][]const u8{ ".mp4", ".m4v", ".mov", ".webm" }) |extension| {
+        if (std.ascii.endsWithIgnoreCase(name, extension)) return true;
+    }
+    return false;
+}
+
+/// The media type a video's own leading bytes name. Client labels are never
+/// trusted for a response: still images and audio share the MP4 container.
+pub fn sniffVideoMime(bytes: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, bytes, "\x1a\x45\xdf\xa3")) return "video/webm";
+    if (bytes.len < VIDEO_SNIFF_BYTES or !std.mem.eql(u8, bytes[4..8], "ftyp")) return null;
+    const brand = bytes[8..12];
+    for ([_][]const u8{ "heic", "heix", "heim", "heis", "hevc", "hevx", "mif1", "msf1", "avif", "avis", "M4A ", "M4B ", "M4P " }) |other| {
+        if (std.mem.eql(u8, brand, other)) return null;
+    }
+    return if (std.mem.eql(u8, brand, "qt  ")) "video/quicktime" else "video/mp4";
+}
+
 /// A display name safe to echo into a prompt and a transcript: one line of
 /// valid UTF-8 with no path separators or control bytes.
 pub fn isValidAttachmentName(name: []const u8) bool {
@@ -193,6 +225,18 @@ test "file attachments validate their mime, name and extension" {
     try std.testing.expectEqual(MAX_FILE_ATTACHMENT_BYTES, maxStagedBytes(false, 50 * 1024 * 1024));
     try std.testing.expectEqual(@as(usize, 25 * 1024 * 1024), MAX_FILE_ATTACHMENT_BYTES);
     try std.testing.expectEqual(@as(usize, 8 * 1024 * 1024), maxStagedBytes(false, 8 * 1024 * 1024));
+}
+
+test "attached videos need a video label and video bytes" {
+    try std.testing.expect(labelledVideo("video/mp4", "Attached file"));
+    try std.testing.expect(labelledVideo("application/octet-stream", "Clip.MOV"));
+    try std.testing.expect(!labelledVideo("application/pdf", "clip.mp4"));
+    try std.testing.expect(!labelledVideo("text/html", "page.html"));
+    try std.testing.expectEqualStrings("video/mp4", sniffVideoMime("\x00\x00\x00\x18ftypisom").?);
+    try std.testing.expectEqualStrings("video/quicktime", sniffVideoMime("\x00\x00\x00\x14ftypqt  ").?);
+    try std.testing.expectEqualStrings("video/webm", sniffVideoMime("\x1a\x45\xdf\xa3").?);
+    for ([_][]const u8{ "\x00\x00\x00\x18ftypheic", "\x00\x00\x00\x18ftypM4A ", "<html><body>", "ftyp", "" }) |bytes|
+        try std.testing.expect(sniffVideoMime(bytes) == null);
 }
 
 test "attachment id validation accepts only 32 lowercase hex chars" {

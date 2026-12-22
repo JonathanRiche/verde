@@ -544,9 +544,14 @@ struct FileViewer: View {
     @State private var activeEditTarget: FileEditTarget?
     @State private var linkedFile: ViewerRequest?
     @State private var ambiguousLink: AmbiguousFileChoice?
-    private var path: String? { resolveFilePath(citation.path, root: browse.state.workspaces?.items.first { $0.workspace_id == workspaceID }?.path) }
+    private var path: String? {
+        // An attached video is named by id: never resolved against a workspace.
+        if isAttachedVideoPath(citation.path) { return citation.path }
+        return resolveFilePath(citation.path, root: browse.state.workspaces?.items.first { $0.workspace_id == workspaceID }?.path)
+    }
     private var resolvedEditTarget: FileEditTarget? {
         if let editTarget { return editTarget }
+        if isAttachedVideoPath(citation.path) { return nil }
         return resolveWorkspaceFileTarget(
             absPath: path,
             preferredWorkspaceID: workspaceID,

@@ -1,17 +1,18 @@
 import { Match, Show, Switch, createEffect, createResource, createSignal, onCleanup, onMount } from 'solid-js'
 
 import { fileCitationName, filePathFromHref } from '../lib/citations'
-import { isOfficePreviewPath, loadFilePreview, mediaKind, revokeFilePreview, type FilePreview } from '../lib/file_preview'
+import { isOfficePreviewPath, loadFilePreview, loadVideo, mediaKind, revokeFilePreview, type FilePreview } from '../lib/file_preview'
 import { workspaceFileUrl } from '../lib/live'
+import type { AttachedVideo } from '../lib/media_preview'
 import { renderMarkdown } from '../lib/markdown'
 import { Icon } from './Icons'
 import { containModalFocus } from './Overlays'
 import { PdfPages } from './PdfPages'
 
 /// `path` is a host file; an `image` is a chat attachment the gateway already
-/// serves at `url` (it has no workspace path). `play` starts a video at once:
+/// serves at `url` (it has no workspace path), as is `video`. `play` starts a video at once:
 /// set only when the user pressed a play button.
-type ViewerTarget = { path: string; play?: boolean } | { image: string; name: string }
+type ViewerTarget = { path: string; play?: boolean } | { image: string; name: string } | { video: AttachedVideo; name: string; play: boolean }
 
 // Module-level signal so transcript rows can open the viewer without
 // threading state through the pane tree.
@@ -26,6 +27,10 @@ export function openFileViewer(path: string, play = false): void {
 
 export function openImageViewer(url: string, name: string): void {
   setViewerTarget({ image: url, name })
+}
+
+export function openVideoViewer(video: AttachedVideo, play: boolean): void {
+  setViewerTarget({ video, name: video.name, play })
 }
 
 /// Delegated click handler for markdown bodies: file chips and absolute
@@ -44,7 +49,9 @@ export function handleFileCitationClick(event: MouseEvent): void {
 
 export function FileViewer() {
   const [preview] = createResource(viewerTarget, async (target): Promise<FilePreview> =>
-    'image' in target ? { kind: 'image', url: target.image } : loadFilePreview(target.path))
+    'image' in target ? { kind: 'image', url: target.image }
+      : 'video' in target ? loadVideo(target.video.url)
+      : loadFilePreview(target.path))
   const close = () => setViewerTarget(null)
   let panel: HTMLDivElement | undefined
   containModalFocus(fileViewerOpen, () => panel, () => panel)
@@ -68,10 +75,10 @@ export function FileViewer() {
   return (
     <Show when={viewerTarget()}>
       {(target) => {
-        const path = () => { const current = target(); return 'image' in current ? current.name : current.path }
-        const subtitle = () => { const current = target(); return 'image' in current ? 'Chat attachment' : current.path }
-        const downloadUrl = () => { const current = target(); return 'image' in current ? current.image : workspaceFileUrl(current.path, true) }
-        const play = () => { const current = target(); return 'path' in current && current.play === true }
+        const path = () => { const current = target(); return 'path' in current ? current.path : current.name }
+        const subtitle = () => { const current = target(); return 'path' in current ? current.path : 'Chat attachment' }
+        const downloadUrl = () => { const current = target(); return 'image' in current ? current.image : 'video' in current ? current.video.download : workspaceFileUrl(current.path, true) }
+        const play = () => { const current = target(); return !('image' in current) && current.play === true }
         return (
         <div class="anim-fade fixed inset-0 z-40 bg-black/55" onClick={close}>
           <div
@@ -81,7 +88,7 @@ export function FileViewer() {
             aria-label={fileCitationName(path())}
             tabindex="-1"
             class={`file-viewer anim-pop outline-none mx-auto mt-[6vh] flex h-[86vh] flex-col overflow-hidden rounded-[10px] border border-[var(--border-muted)] bg-[var(--panel)] shadow-[0_24px_80px_rgba(0,0,0,0.55)] ${
-              extLooksWide(path())
+              preview()?.kind === 'video' || extLooksWide(path())
                 ? 'w-[min(1360px,calc(100vw-1.5rem))]'
                 : 'w-[min(920px,calc(100vw-1.5rem))]'
             }`}
@@ -128,7 +135,7 @@ export function FileViewer() {
                     </div>
                   </Match>
                   <Match when={preview()?.kind === 'video'}>
-                    <VideoFile url={(preview() as { url: string }).url} path={path()} play={play()} />
+                    <VideoFile url={(preview() as { url: string }).url} path={path()} download={downloadUrl()} play={play()} />
                   </Match>
                   <Match when={preview()?.kind === 'pdf' || preview()?.kind === 'office'}>
                     <PdfPages data={(preview() as { data: ArrayBuffer }).data} />
@@ -154,7 +161,7 @@ export function FileViewer() {
                         </p>
                         <a
                           class="mt-3 inline-block rounded-[7px] bg-[var(--accent)] px-4 py-2 text-[13px] text-[#06210f]"
-                          href={workspaceFileUrl(path(), true)}
+                          href={downloadUrl()}
                           download={fileCitationName(path())}
                         >
                           Download file
@@ -174,7 +181,7 @@ export function FileViewer() {
 }
 
 /// Streams from the gateway; the browser asks for byte ranges as it plays.
-function VideoFile(props: { url: string; path: string; play: boolean }) {
+function VideoFile(props: { url: string; path: string; download: string; play: boolean }) {
   let video: HTMLVideoElement | undefined
   const [failed, setFailed] = createSignal(false)
   onMount(() => {
@@ -197,7 +204,7 @@ function VideoFile(props: { url: string; path: string; play: boolean }) {
             <p class="text-[14px] text-[var(--text-muted)]">This browser can't play this video. Download it to open it in another app.</p>
             <a
               class="mt-3 inline-block rounded-[7px] bg-[var(--accent)] px-4 py-2 text-[13px] text-[#06210f]"
-              href={workspaceFileUrl(props.path, true)}
+              href={props.download}
               download={fileCitationName(props.path)}
             >
               Download file

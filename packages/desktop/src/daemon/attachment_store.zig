@@ -6,13 +6,15 @@
 //! carries it: `chat.attachment.read` never accepts a path, and resolves the
 //! file from that message's own durable row — a `verde-attachment:<id>` token
 //! maps into this store; a desktop-local absolute path is served as-is only
-//! because the row already references it.
+//! because the row already references it. Attached videos are kept here too and
+//! resolve by attachment id within their own chat (`resolveVideo`).
 
 const std = @import("std");
 const builtin = @import("builtin");
 const zqlite = @import("zqlite");
 const attachment_protocol = @import("headless").attachment_protocol;
 const image_type = @import("../chat/image_type.zig");
+const message_files = @import("message_files.zig");
 
 const log = std.log.scoped(.attachment_store);
 
@@ -105,7 +107,51 @@ fn persistClaimedOrError(allocator: std.mem.Allocator, pref_path: []const u8, id
     try writer.interface.flush();
 }
 
-/// Deletes stored images older than the retention window.
+/// Copies a claimed staged video into the durable store so chats can play it
+/// after staging is wiped. Files that are not really videos are left alone.
+/// Best effort, like `persistClaimed`.
+pub fn persistClaimedVideo(allocator: std.mem.Allocator, pref_path: []const u8, id: []const u8, staged_path: []const u8) void {
+    if (pref_path.len == 0 or !validId(id) or sniffVideoFile(staged_path) == null) return;
+    const target = storePathAlloc(allocator, pref_path, id) catch return;
+    defer allocator.free(target);
+    var threaded = std.Io.Threaded.init_single_threaded;
+    const cwd = std.Io.Dir.cwd();
+    cwd.copyFile(staged_path, cwd, target, threaded.io(), .{
+        .make_path = true,
+        .permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600),
+    }) catch |err| log.warn("could not keep chat video {s}: {s}", .{ id, @errorName(err) });
+}
+
+fn sniffVideoFile(path: []const u8) ?[]const u8 {
+    var threaded = std.Io.Threaded.init_single_threaded;
+    const io = threaded.io();
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    defer file.close(io);
+    var bytes: [attachment_protocol.VIDEO_SNIFF_BYTES]u8 = undefined;
+    const count = file.readPositionalAll(io, &bytes, 0) catch return null;
+    return attachment_protocol.sniffVideoMime(bytes[0..count]);
+}
+
+pub const Video = struct { path: []u8, mime: []const u8, name: []u8 };
+
+/// The stored video behind attachment `id`, only when a message in the named
+/// chat carries it. Null for another chat's id, a file that is not a video,
+/// or one no longer kept. Results are owned by `allocator` (an arena).
+pub fn resolveVideo(conn: zqlite.Conn, allocator: std.mem.Allocator, pref_path: []const u8, workspace_id: []const u8, local_thread_id: []const u8, id: []const u8) !?Video {
+    if (!attachment_protocol.isValidAttachmentId(id)) return error.InvalidParams;
+    const reference = try std.mem.concat(allocator, u8, &.{ REFERENCE_PREFIX, id });
+    var row = (try conn.row(
+        "select f.mime, f.name from message_files f join messages m on m.message_id = f.message_id join threads t on t.id = m.thread_id join workspaces w on w.id = t.workspace_id where f.workspace_id = ?1 and f.thread_id = ?2 and w.workspace_id = ?1 and t.local_thread_id = ?2 and f.path = ?3",
+        .{ workspace_id, local_thread_id, reference },
+    )) orelse return null;
+    defer row.deinit();
+    if (!attachment_protocol.labelledVideo(row.text(0), row.text(1))) return null;
+    const path = try storePathAlloc(allocator, pref_path, id);
+    const mime = sniffVideoFile(path) orelse return null;
+    return .{ .path = path, .mime = mime, .name = try allocator.dupe(u8, row.text(1)) };
+}
+
+/// Deletes stored images and videos older than the retention window.
 pub fn prune(allocator: std.mem.Allocator, pref_path: []const u8, now_ms: i64) void {
     if (pref_path.len == 0) return;
     const dir_path = std.fs.path.join(allocator, &.{ pref_path, DIR_NAME }) catch return;
@@ -237,6 +283,61 @@ test "message images resolve only through their own message row" {
     try std.testing.expect((try resolveForMessage(conn, allocator, "/pref", "ws", "chat-1", "m2", 1)) == null); // not an image
     try std.testing.expect((try resolveForMessage(conn, allocator, "/pref", "ws", "other", "m1", 0)) == null);
     try std.testing.expectError(error.InvalidParams, storePathAlloc(allocator, "/pref", "../escape"));
+}
+
+test "attached videos resolve only by id within their own chat" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const mp4 = "\x00\x00\x00\x18ftypisom rest of the clip";
+    const clip = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const html = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const gone = "cccccccccccccccccccccccccccccccc";
+    try tmp.dir.writeFile(io, .{ .sub_path = "staged.mp4", .data = mp4 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "staged.html", .data = "<html>not a clip</html>" });
+    persistClaimedVideo(arena, root, clip, try std.fs.path.join(arena, &.{ root, "staged.mp4" }));
+    persistClaimedVideo(arena, root, html, try std.fs.path.join(arena, &.{ root, "staged.html" }));
+    persistClaimedVideo(arena, root, "../escape", try std.fs.path.join(arena, &.{ root, "staged.mp4" }));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, DIR_NAME ++ "/" ++ html, .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "escape", .{}));
+    // Even stored bytes are refused unless both the label and the bytes say video.
+    try tmp.dir.writeFile(io, .{ .sub_path = DIR_NAME ++ "/" ++ html, .data = "<html>not a clip</html>" });
+
+    var conn = try zqlite.open(":memory:", zqlite.OpenFlags.Create | zqlite.OpenFlags.EXResCode);
+    defer conn.close();
+    try conn.execNoArgs("create table workspaces (id integer primary key, workspace_id text)");
+    try conn.execNoArgs("create table threads (id integer primary key, workspace_id integer, local_thread_id text)");
+    try conn.execNoArgs("create table messages (id integer primary key, thread_id integer, message_id text)");
+    try message_files.initialize(conn);
+    try conn.execNoArgs("insert into workspaces values (1,'ws'),(2,'ws2')");
+    try conn.execNoArgs("insert into threads values (1,1,'chat-1'),(2,1,'chat-2'),(3,2,'chat-1')");
+    try conn.execNoArgs("insert into messages values (1,1,'m1'),(2,2,'m2')");
+    try message_files.record(conn, "m1", "ws", "chat-1", &.{
+        .{ .path = REFERENCE_PREFIX ++ clip, .name = "Trip.mp4", .mime = "video/mp4", .byte_size = mp4.len },
+        .{ .path = REFERENCE_PREFIX ++ html, .name = "page.mp4", .mime = "video/mp4", .byte_size = 1 },
+        .{ .path = REFERENCE_PREFIX ++ gone, .name = "old.mp4", .mime = "video/mp4", .byte_size = 1 },
+    }, 0);
+    try message_files.record(conn, "m2", "ws", "chat-2", &.{.{ .path = REFERENCE_PREFIX ++ "dddddddddddddddddddddddddddddddd", .name = "q.pdf", .mime = "application/pdf", .byte_size = 1 }}, 0);
+    try tmp.dir.writeFile(io, .{ .sub_path = DIR_NAME ++ "/" ++ "dddddddddddddddddddddddddddddddd", .data = mp4 });
+
+    const video = (try resolveVideo(conn, arena, root, "ws", "chat-1", clip)).?;
+    try std.testing.expectEqualStrings("video/mp4", video.mime);
+    try std.testing.expectEqualStrings("Trip.mp4", video.name);
+    try std.testing.expectEqualStrings(mp4, try std.Io.Dir.cwd().readFileAlloc(io, video.path, arena, .limited(1024)));
+    // Another chat, the same chat id in another workspace, and unknown ids.
+    try std.testing.expect(try resolveVideo(conn, arena, root, "ws", "chat-2", clip) == null);
+    try std.testing.expect(try resolveVideo(conn, arena, root, "ws2", "chat-1", clip) == null);
+    try std.testing.expect(try resolveVideo(conn, arena, root, "ws", "chat-1", "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee") == null);
+    // Not a video: by bytes, by label; and a copy that was pruned.
+    try std.testing.expect(try resolveVideo(conn, arena, root, "ws", "chat-1", html) == null);
+    try std.testing.expect(try resolveVideo(conn, arena, root, "ws", "chat-2", "dddddddddddddddddddddddddddddddd") == null);
+    try std.testing.expect(try resolveVideo(conn, arena, root, "ws", "chat-1", gone) == null);
+    for ([_][]const u8{ "../../../../etc/passwd", "../" ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "/etc/passwd", "", clip ++ "/.." }) |id|
+        try std.testing.expectError(error.InvalidParams, resolveVideo(conn, arena, root, "ws", "chat-1", id));
 }
 
 test "queued snapshots keep an extension providers can type" {

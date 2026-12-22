@@ -15,6 +15,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const loop_wakeup = @import("loop_wakeup");
+const headless = @import("headless");
 const process_env = @import("../platform/env.zig");
 const stb_image = @import("../media/stb_image.zig");
 const chat_markdown = @import("../ui/chat_markdown.zig");
@@ -60,6 +61,8 @@ pub const Entry = struct {
     /// Normalized absolute path and the workspace root holding it.
     path: [:0]u8,
     root: []u8,
+    /// Shown name of an attached video, whose stored file is named by id.
+    name: []u8 = &.{},
     kind: Kind,
     status: Status = .hidden,
     texture: CachedImageTexture = .{},
@@ -69,6 +72,10 @@ pub const Entry = struct {
     used_ms: i64 = 0,
     /// Queued or running: at most one job per entry.
     busy: bool = false,
+
+    pub fn label(self: *const Entry) []const u8 {
+        return if (self.name.len > 0) self.name else std.fs.path.basename(self.path);
+    }
 
     fn textureBytes(self: *const Entry) usize {
         if (!self.texture.valid) return 0;
@@ -125,6 +132,7 @@ pub const State = struct {
         while (it.next()) |entry| {
             page.free(entry.*.path);
             page.free(entry.*.root);
+            page.free(entry.*.name);
             page.destroy(entry.*);
         }
         self.entries.deinit(page);
@@ -160,6 +168,19 @@ pub const State = struct {
             true;
         entry.used_ms = now_ms;
         if (due) self.enqueue(.probe, entry);
+        return entry;
+    }
+
+    /// The entry for video `id` in the attachment store under `pref_path`.
+    pub fn touchStored(self: *State, pref_path: []const u8, id: []const u8, name: []const u8, now_ms: i64) ?*Entry {
+        const separator = [_]u8{std.fs.path.sep};
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const root = std.fmt.bufPrint(&buf, "{s}{s}{s}", .{
+            std.mem.trimEnd(u8, pref_path, "/\\"), separator, headless.attachment_protocol.ATTACHMENT_STORE_DIR_NAME,
+        }) catch return null;
+        const path = std.fmt.bufPrint(buf[root.len..], "{s}{s}{s}", .{ root, separator, id }) catch return null;
+        const entry = self.touch(path, root, .video, now_ms) orelse return null;
+        if (entry.name.len == 0) entry.name = page.dupe(u8, name) catch &.{};
         return entry;
     }
 
@@ -375,6 +396,8 @@ fn probe(path: []const u8, root: []const u8, kind: Kind) ?Stamp {
     const stat = cwd.statFile(io, real, .{ .follow_symlinks = false }) catch return null;
     if (stat.kind != .file or stat.size == 0) return null;
     if (kind == .image and stat.size > MAX_IMAGE_FILE_BYTES) return null;
+    // A stored attachment has no extension: its bytes must name a video.
+    if (std.fs.path.extension(real).len == 0 and storedVideoExtension(real) == null) return null;
     return .{ .size = stat.size, .mtime_ns = @intCast(stat.mtime.nanoseconds) };
 }
 
@@ -506,7 +529,48 @@ fn demuxer(path: []const u8) ?[]const u8 {
     if (std.ascii.eqlIgnoreCase(ext, ".webp")) return "webp_pipe";
     if (std.ascii.eqlIgnoreCase(ext, ".webm")) return "matroska";
     if (kindForPath(path) == .video) return "mov";
-    return null;
+    if (ext.len > 0) return null;
+    return if (std.mem.eql(u8, storedVideoExtension(path) orelse return null, "webm")) "matroska" else "mov";
+}
+
+/// The extension an extensionless video deserves, from its leading bytes.
+fn storedVideoExtension(path: []const u8) ?[]const u8 {
+    var threaded = std.Io.Threaded.init(page, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    defer file.close(io);
+    var head: [12]u8 = undefined;
+    if ((file.readPositionalAll(io, &head, 0) catch return null) < head.len) return null;
+    if (std.mem.eql(u8, head[0..4], "\x1a\x45\xdf\xa3")) return "webm";
+    if (!std.mem.eql(u8, head[4..8], "ftyp")) return null;
+    return if (std.mem.eql(u8, head[8..12], "qt  ")) "mov" else "mp4";
+}
+
+/// Links (or copies) a stored video into the private folder `dir` under a
+/// name players and Quick Look recognize; the store keeps its own name.
+/// Earlier files there are removed: an open player keeps reading its own.
+fn exposeStored(allocator: std.mem.Allocator, stored: []const u8, name: []const u8, dir: []const u8) ![]u8 {
+    var threaded = std.Io.Threaded.init(page, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    const extension = storedVideoExtension(stored) orelse return error.NotAVideo;
+    cwd.deleteTree(io, dir) catch {};
+    try cwd.createDir(io, dir, .fromMode(0o700));
+    const suffix: []const u8 = if (kindForPath(name) == .video) "" else extension;
+    const target = try std.fmt.allocPrint(allocator, "{s}{c}{s}{s}{s}", .{ dir, std.fs.path.sep, name, if (suffix.len > 0) "." else "", suffix });
+    errdefer allocator.free(target);
+    cwd.hardLink(stored, cwd, target, io, .{}) catch try cwd.copyFile(stored, cwd, target, io, .{});
+    return target;
+}
+
+/// The path to hand the system player for `entry`; free with `allocator`.
+pub fn playablePath(allocator: std.mem.Allocator, pref_path: []const u8, entry: *const Entry) ![]u8 {
+    if (entry.name.len == 0) return allocator.dupe(u8, entry.path);
+    const dir = try std.fs.path.join(allocator, &.{ pref_path, "attachment-open" });
+    defer allocator.free(dir);
+    return exposeStored(allocator, entry.path, entry.name, dir);
 }
 
 fn toolFrame(path: []const u8) ?Pixels {
@@ -550,10 +614,16 @@ fn quickLookFrame(path: []const u8) ?Pixels {
     const dir = std.fmt.bufPrint(&dir_buf, "{s}/verde-preview-{x}", .{ std.mem.trimEnd(u8, temp, "/"), &random }) catch return null;
     cwd.createDir(io, dir, .fromMode(0o700)) catch return null;
     defer cwd.deleteTree(io, dir) catch {};
-    const log_text = runTool(&.{ "/usr/bin/qlmanage", "-t", "-s", std.fmt.comptimePrint("{d}", .{THUMB_W}), "-o", dir, path }) orelse return null;
+    // Quick Look goes by extension, which a stored attachment lacks.
+    var named_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const named_dir = std.fmt.bufPrint(&named_buf, "{s}/named", .{dir}) catch return null;
+    const named: ?[]u8 = if (std.fs.path.extension(path).len == 0) exposeStored(page, path, "Video", named_dir) catch return null else null;
+    defer if (named) |value| page.free(value);
+    const source: []const u8 = named orelse path;
+    const log_text = runTool(&.{ "/usr/bin/qlmanage", "-t", "-s", std.fmt.comptimePrint("{d}", .{THUMB_W}), "-o", dir, source }) orelse return null;
     page.free(log_text);
     var file_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const file = std.fmt.bufPrint(&file_buf, "{s}/{s}.png", .{ dir, std.fs.path.basename(path) }) catch return null;
+    const file = std.fmt.bufPrint(&file_buf, "{s}/{s}.png", .{ dir, std.fs.path.basename(source) }) catch return null;
     return loadImage(file);
 }
 
@@ -766,4 +836,44 @@ test "old textures are released above the memory budget" {
     try std.testing.expectEqual(Status.present, state.entries.get("/none/0.png").?.status);
     try std.testing.expectEqual(Status.ready, state.entries.get("/none/7.png").?.status);
     try std.testing.expectEqual(revision, state.revision);
+}
+
+test "stored videos preview and open under their own name" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var base_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const pref = base_buf[0..try tmp.dir.realPath(io, &base_buf)];
+    const store = headless.attachment_protocol.ATTACHMENT_STORE_DIR_NAME;
+    try tmp.dir.createDir(io, store, .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = store ++ "/aa", .data = "\x00\x00\x00\x18ftypmp42rest" });
+    try tmp.dir.writeFile(io, .{ .sub_path = store ++ "/bb", .data = "#!/bin/sh not a video" });
+
+    var app: TestApp = .{};
+    defer app.media_previews.deinit();
+    const state = &app.media_previews;
+    const video = state.touchStored(pref, "aa", "Trip.mp4", 0).?;
+    const fake = state.touchStored(pref, "bb", "x.mp4", 0).?;
+    const gone = state.touchStored(pref, "cc", "y.mp4", 0).?;
+    testSettle(&app, 1);
+    try std.testing.expectEqual(Status.present, video.status);
+    try std.testing.expectEqual(Status.hidden, fake.status);
+    try std.testing.expectEqual(Status.hidden, gone.status);
+    try std.testing.expectEqualStrings("Trip.mp4", video.label());
+    try std.testing.expectEqualStrings("mov", demuxer(video.path).?);
+
+    const first = try playablePath(allocator, pref, video);
+    defer allocator.free(first);
+    try std.testing.expectEqualStrings("Trip.mp4", std.fs.path.basename(first));
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, first, allocator, .limited(64));
+    defer allocator.free(bytes);
+    try std.testing.expect(std.mem.endsWith(u8, bytes, "ftypmp42rest"));
+    // A name without a video extension gets the container's; the last one goes.
+    const dir = std.fs.path.dirname(first).?;
+    const second = try exposeStored(allocator, video.path, "Video", dir);
+    defer allocator.free(second);
+    try std.testing.expectEqualStrings("Video.mp4", std.fs.path.basename(second));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, first, .{}));
+    _ = try std.Io.Dir.cwd().statFile(io, video.path, .{});
 }

@@ -55,4 +55,23 @@ class MediaPreviewsTest {
         val target = mediaTarget(FileCitation("/w/a.png"), MediaOrigin("a", "ws"), listOf(device("a", "ready")))
         assertEquals(MediaTarget("a", "ws", "/w/a.png", online = false), target)
     }
+
+    @Test fun attachedVideosAreReadByIdFromSentUserMessagesOnly() {
+        val id = "0123456789abcdef0123456789abcdef"
+        fun file(name: String, mime: String, reference: String? = "verde-attachment:$id") =
+            ChatAttachment(local_id = "l", name = name, mime = mime, byte_size = "9", reference = reference)
+        val row = ChatRow(id = "m", role = "user", body = "", message_id = "m")
+        fun path(a: ChatAttachment, r: ChatRow = row) = attachedVideoPath(r, a, "ws", "chat")
+        assertEquals("verde-attachment:ws/chat/$id/My trip.mp4", path(file("My trip.mp4", "video/mp4")))
+        assertEquals("verde-attachment:ws/chat/$id/Attached file.mov", path(file("verde-attachment:$id", "video/quicktime")))
+        assertEquals("verde-attachment:ws/chat/$id/a.MOV", path(file("a.MOV", "application/octet-stream")))
+        // The stored original stays a chip: other types, unsent messages, and references that aren't ids.
+        assertNull(path(file("a.pdf", "application/pdf"))); assertNull(path(file("a.bin", "application/octet-stream")))
+        assertNull(path(file("a.webm", "video/webm"))); assertNull(path(file("a.mp4", "video/mp4", null)))
+        assertNull(path(file("a.mp4", "video/mp4", "/home/u/a.mp4"))); assertNull(path(file("a.mp4", "video/mp4", "verde-attachment:../../etc/passwd")))
+        assertNull(path(file("a.mp4", "video/mp4"), row.copy(message_id = null))); assertNull(path(file("a.mp4", "video/mp4"), row.copy(role = "assistant")))
+        // It opens in the player as it is, never against a workspace folder.
+        val opened = path(file("My trip.mp4", "video/mp4"))!!
+        assertEquals(opened, resolveFilePath(opened, "/w")); assertEquals(ViewerKind.Video, viewerKind(opened)); assertEquals("My trip.mp4", basename(opened))
+    }
 }

@@ -3,6 +3,7 @@
 const std = @import("std");
 const message_senders = @import("message_senders.zig");
 const message_reactions = @import("message_reactions.zig");
+const message_videos = @import("message_videos.zig");
 const builtin = @import("builtin");
 const headless = @import("headless");
 const provider_types = headless.provider_types;
@@ -7499,6 +7500,7 @@ fn appendStoreMessageToThread(
     if (message_id) |value| {
         message_senders.noteJson(value, object.get("sender"));
         message_reactions.noteJson(value, object.get("reactions"), false);
+        message_videos.noteJson(value, object.get("files"));
         message_senders.noteRoutineJson(object.get("sender"), body);
     }
 

@@ -1501,6 +1501,11 @@ fn handleApi(
         return;
     }
 
+    if (std.mem.eql(u8, split.path, ATTACHED_VIDEO_PATH)) {
+        try handleAttachedVideo(allocator, io, daemon, auth, auth_context, split, request);
+        return;
+    }
+
     // Non-image chat files (PDFs, documents, archives, ...) are stored on the
     // gateway host under their original name. The web composer inserts the
     // returned path into the prompt, and the agent reads the file from there.
@@ -1690,6 +1695,81 @@ fn handleWorkspaceFile(
     };
     const download_headers = headers ++ [_]std.http.Header{.{ .name = "x-frame-options", .value = "DENY" }};
     try file_response.respond(io, request, file, stat, if (download) &download_headers else &headers);
+}
+
+const ATTACHED_VIDEO_PATH = "/api/attachment/video";
+
+/// A video attached to a chat message, named by chat and attachment id. The
+/// daemon decides whether that chat carries it; no path is accepted.
+fn handleAttachedVideo(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    daemon: *daemon_mod.Daemon,
+    auth: *auth_mod.Service,
+    auth_context: AuthContext,
+    split: SplitTarget,
+    request: *std.http.Server.Request,
+) !void {
+    if (!try authorizeApiContext(allocator, daemon, auth, auth_context, headless.access_protocol.scopeBit(.chat_read), request)) return;
+    if (request.head.method != .GET and request.head.method != .HEAD) return respondMethodNotAllowed(request);
+    const workspace_id = try decodeQueryComponent(allocator, queryValue(split.query, "workspace_id") orelse "");
+    defer allocator.free(workspace_id);
+    const thread_id = try decodeQueryComponent(allocator, queryValue(split.query, "thread_id") orelse "");
+    defer allocator.free(thread_id);
+    const id = queryValue(split.query, "id") orelse "";
+    if (workspace_id.len == 0 or thread_id.len == 0 or !headless.attachment_protocol.isValidAttachmentId(id))
+        return respondJson(request, .bad_request, "{\"ok\":false,\"error\":\"invalid_attachment\"}");
+    const result = callMethodTargetedAfterBootstrap(allocator, daemon, headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_VIDEO, .{
+        .workspace_id = workspace_id,
+        .local_thread_id = thread_id,
+        .attachment_id = id,
+    }) catch |err| switch (err) {
+        error.Canceled, error.OutOfMemory => return err,
+        else => return respondDaemonUnavailable(request),
+    };
+    defer allocator.free(result.json);
+    try respondAttachedVideo(allocator, io, id, result.json, queryValue(split.query, "download") != null, request);
+}
+
+fn respondAttachedVideo(allocator: std.mem.Allocator, io: std.Io, id: []const u8, reply: []const u8, download: bool, request: *std.http.Server.Request) !void {
+    const missing = "{\"ok\":false,\"error\":\"attachment_not_found\"}";
+    var parsed = headless.parseResponse(allocator, reply) catch return respondDaemonUnavailable(request);
+    defer parsed.deinit();
+    // Refusals and daemons without the method look the same: nothing to play.
+    const fields = switch (parsed.response.result orelse .null) {
+        .object => |object| object,
+        else => return respondJson(request, .not_found, missing),
+    };
+    const path = jsonString(fields.get("path") orelse .null) orelse return respondJson(request, .not_found, missing);
+    const name = jsonString(fields.get("name") orelse .null) orelse "video";
+    // The store names files by id; anything else is not an attachment.
+    const dir = std.fs.path.dirname(path) orelse "";
+    if (!std.fs.path.isAbsolute(path) or !std.mem.eql(u8, std.fs.path.basename(path), id) or
+        !std.mem.eql(u8, std.fs.path.basename(dir), headless.attachment_protocol.ATTACHMENT_STORE_DIR_NAME))
+        return respondJson(request, .not_found, missing);
+    const file = std.Io.Dir.openFileAbsolute(io, path, .{ .follow_symlinks = false, .allow_directory = false }) catch |err| switch (err) {
+        error.Canceled => return err,
+        else => return respondJson(request, .not_found, missing),
+    };
+    defer file.close(io);
+    const stat = file.stat(io) catch return respondJson(request, .not_found, missing);
+    if (stat.kind != .file) return respondJson(request, .not_found, missing);
+    // The type comes from the bytes being served, never from a stored label.
+    var head: [headless.attachment_protocol.VIDEO_SNIFF_BYTES]u8 = undefined;
+    const count = file.readPositionalAll(io, &head, 0) catch return respondJson(request, .not_found, missing);
+    const mime = headless.attachment_protocol.sniffVideoMime(head[0..count]) orelse return respondJson(request, .not_found, missing);
+    const disposition = if (download) try attachmentDisposition(allocator, name) else try allocator.dupe(u8, "inline");
+    defer allocator.free(disposition);
+    try file_response.respond(io, request, file, stat, &.{
+        .{ .name = "content-security-policy", .value = CSP },
+        .{ .name = "x-content-type-options", .value = "nosniff" },
+        .{ .name = "x-frame-options", .value = "DENY" },
+        .{ .name = "referrer-policy", .value = "no-referrer" },
+        .{ .name = "cross-origin-resource-policy", .value = "same-origin" },
+        .{ .name = "content-type", .value = mime },
+        .{ .name = "content-disposition", .value = disposition },
+        .{ .name = "cache-control", .value = "no-store" },
+    });
 }
 
 const WorkspaceRootLister = struct {
@@ -2986,6 +3066,8 @@ fn isApiPath(path: []const u8) bool {
 
 fn blockedRpcMethod(method: []const u8) bool {
     return std.mem.eql(u8, method, "web.directory.list") or
+        // Answers with a host path; clients use GET /api/attachment/video.
+        std.mem.eql(u8, method, headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_VIDEO) or
         headless.connect_protocol.isMethod(method) or
         std.mem.eql(u8, method, headless.access_protocol.METHOD_DAEMON_PAIRING_GRANT_CREATE) or
         std.mem.eql(u8, method, headless.access_protocol.METHOD_DAEMON_PAIRING_GRANT_LIST) or
@@ -4430,4 +4512,61 @@ test "workspace file route integrates confinement errors metadata and streaming"
             }
         }
     }
+}
+
+test "attached video route serves only stored video bytes by id" {
+    const t = std.testing;
+    const io = t.io;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const store = headless.attachment_protocol.ATTACHMENT_STORE_DIR_NAME;
+    const clip = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const page = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const link = "cccccccccccccccccccccccccccccccc";
+    const bytes = "\x00\x00\x00\x18ftypisom0123456789";
+    try tmp.dir.createDirPath(io, store);
+    try tmp.dir.writeFile(io, .{ .sub_path = store ++ "/" ++ clip, .data = bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = store ++ "/" ++ page, .data = "<html>not a video</html>" });
+    try tmp.dir.writeFile(io, .{ .sub_path = clip, .data = bytes });
+    try tmp.dir.symLink(io, clip, store ++ "/" ++ link, .{});
+    const Case = struct { method: []const u8 = "GET", id: []const u8, path: ?[]const u8, range: []const u8 = "", download: bool = false, status: []const u8, header: []const u8 = "", body: []const u8 };
+    const missing = "{\"ok\":false,\"error\":\"attachment_not_found\"}";
+    for ([_]Case{
+        .{ .id = clip, .path = store ++ "/" ++ clip, .status = "200 OK", .header = "content-type: video/mp4\r\n", .body = bytes },
+        .{ .id = clip, .path = store ++ "/" ++ clip, .range = "Range: bytes=12-14\r\n", .status = "206 Partial Content", .header = "content-range: bytes 12-14/22\r\n", .body = "012" },
+        .{ .id = clip, .path = store ++ "/" ++ clip, .range = "Range: bytes=99-\r\n", .status = "416 Range Not Satisfiable", .body = "invalid_range\n" },
+        .{ .id = clip, .path = store ++ "/" ++ clip, .method = "HEAD", .status = "200 OK", .header = "content-length: 22\r\n", .body = "" },
+        .{ .id = clip, .path = store ++ "/" ++ clip, .download = true, .status = "200 OK", .header = "content-disposition: attachment; filename=\"My trip.mp4\"\r\n", .body = bytes },
+        // Refused by the daemon (another chat's id), not a video, a symlink,
+        // a name that is not the id, and a file outside the store.
+        .{ .id = clip, .path = null, .status = "404 Not Found", .body = missing },
+        .{ .id = page, .path = store ++ "/" ++ page, .status = "404 Not Found", .body = missing },
+        .{ .id = link, .path = store ++ "/" ++ link, .status = "404 Not Found", .body = missing },
+        .{ .id = page, .path = store ++ "/" ++ clip, .status = "404 Not Found", .body = missing },
+        .{ .id = clip, .path = clip, .status = "404 Not Found", .body = missing },
+    }) |case| {
+        const reply = if (case.path) |relative|
+            try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"path\":\"{s}/{s}\",\"mime\":\"text/html\",\"name\":\"My trip.mp4\"}}}}", .{ root, relative })
+        else
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":\"resource_not_found\",\"message\":\"video not found\"}}";
+        const wire = try std.fmt.allocPrint(arena, "{s} {s} HTTP/1.1\r\nHost: localhost\r\n{s}\r\n", .{ case.method, ATTACHED_VIDEO_PATH, case.range });
+        var input = std.Io.Reader.fixed(wire);
+        var output: std.Io.Writer.Allocating = .init(arena);
+        var server = std.http.Server.init(&input, &output.writer);
+        var request = try server.receiveHead();
+        try respondAttachedVideo(arena, io, case.id, reply, case.download, &request);
+        const response = output.written();
+        try t.expect(std.mem.indexOf(u8, response, case.status) != null);
+        try t.expect(std.mem.indexOf(u8, response, case.header) != null);
+        try t.expect(std.mem.indexOf(u8, response, "x-content-type-options: nosniff\r\n") != null);
+        try t.expectEqualStrings(case.body, response[std.mem.indexOf(u8, response, "\r\n\r\n").? + 4 ..]);
+    }
+    // The host-path lookup never crosses the generic RPC forwarders.
+    try t.expect(blockedRpcMethod(headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_VIDEO));
+    const all = try headless.access_protocol.scopeMask(&headless.access_protocol.DEFAULT_SCOPE_NAMES);
+    try t.expectEqual(PairedRpcPolicy.forbidden, pairedRpcPolicy(headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_VIDEO, all));
 }

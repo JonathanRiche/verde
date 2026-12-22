@@ -114,6 +114,29 @@ test "file_open emits an authenticated, pinned, bounded fetch and succeeds witho
     try eql("https://host.example/api/file?download=1&path=/home/u/icon.svg", find(download.batch, "file_fetch").?.object.get("url").?.string);
 }
 
+test "file_open plays an attached video by chat and id" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const id = "0123456789abcdef0123456789abcdef";
+    const play = try f.open("verde-attachment:ws 1/chat&2/" ++ id ++ "/My trip.mp4", "audio", 1024);
+    const fetch = find(play.batch, "file_fetch").?;
+    try eql("https://host.example/api/attachment/video?workspace_id=ws%201&thread_id=chat%262&id=" ++ id, fetch.object.get("url").?.string);
+    try eql("bytes=0-0", fetch.object.get("headers").?.array.items[1].object.get("value").?.string);
+    const save = try f.open("verde-attachment:ws/chat/" ++ id ++ "/My trip.mp4", "download", 1024);
+    try eql("https://host.example/api/attachment/video?download=1&workspace_id=ws&thread_id=chat&id=" ++ id, find(save.batch, "file_fetch").?.object.get("url").?.string);
+    for ([_][2][]const u8{
+        .{ "verde-attachment:" ++ id, "audio" },
+        .{ "verde-attachment:ws/chat/../a.mp4", "audio" },
+        .{ "verde-attachment:ws/chat/" ++ id ++ "/", "audio" },
+        .{ "verde-attachment:/chat/" ++ id ++ "/a.mp4", "audio" },
+        .{ "verde-attachment:ws/chat/" ++ id ++ "/a.html", "file" },
+    }) |bad| {
+        const opened = try f.open(bad[0], bad[1], 1024);
+        try expect(find(opened.batch, "file_fetch") == null);
+        try eql("invalid_path", f.op(opened.id).@"error".?.code);
+    }
+}
+
 test "file_open rejects invalid paths, offline hosts and excess concurrency without a request" {
     var f = try Fixture.init();
     defer f.deinit();

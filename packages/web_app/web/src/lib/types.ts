@@ -20,6 +20,8 @@ export interface Message {
   author: string
   body: string
   images?: Attachment[]
+  /// Non-image files the user attached.
+  files?: Attachment[]
   tool_call_id?: string | null
   tool_call_kind?: string | null
   tool_call_status?: string | null

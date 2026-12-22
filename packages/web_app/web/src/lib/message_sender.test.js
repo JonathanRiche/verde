@@ -110,3 +110,10 @@ describe('routine senders', () => {
     expect(tailUserRow({ user_prompt: 'x', user_sender: { kind: 'routine', schedule_id: 's', name: '' } }, 't9').message_id).toBe('t9-user')
   })
 })
+
+test('files a user attached are kept apart from images', () => {
+  const rows = mapTranscriptRows({ messages: [{ message_id: 'm1', role: 'user', body: '', files: [
+    { path: 'verde-attachment:0123456789abcdef0123456789abcdef', name: 'a.mp4', mime: 'video/mp4', byte_size: 3 }, { name: 'no path' }] }] }, 't')
+  expect(rows[0].files).toEqual([{ path: 'verde-attachment:0123456789abcdef0123456789abcdef', name: 'a.mp4', mime: 'video/mp4' }])
+  expect(rows[0].images).toBeUndefined()
+})

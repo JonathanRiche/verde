@@ -42,10 +42,7 @@ export async function loadFilePreview(path: string): Promise<FilePreview> {
     return await loadBinary(workspaceFileUrl(path), { kind: 'image', mime: imageMime(ext) })
   }
   if (VIDEO_EXTS.has(ext)) {
-    // The media element cannot say why it failed, so ask for the status first.
-    const response = await fetch(workspaceFileUrl(path), { method: 'HEAD', credentials: 'same-origin' })
-    if (!response.ok) return { kind: 'none', reason: headFailure(response.status) }
-    return { kind: 'video', url: workspaceFileUrl(path) }
+    return await loadVideo(workspaceFileUrl(path))
   }
   if (ext === 'svg') {
     // An <img> never runs SVG scripts or loads its external resources.
@@ -62,6 +59,12 @@ export async function loadFilePreview(path: string): Promise<FilePreview> {
   const text = await response.text()
   if (text.includes('\u0000')) return { kind: 'none', reason: 'No preview for binary files.' }
   return { kind: MARKDOWN_EXTS.has(ext) ? 'markdown' : 'text', text }
+}
+
+export async function loadVideo(url: string): Promise<FilePreview> {
+  // The media element cannot say why it failed, so ask for the status first.
+  const response = await fetch(url, { method: 'HEAD', credentials: 'same-origin' })
+  return response.ok ? { kind: 'video', url } : { kind: 'none', reason: headFailure(response.status) }
 }
 
 export function revokeFilePreview(preview: FilePreview | undefined): void {

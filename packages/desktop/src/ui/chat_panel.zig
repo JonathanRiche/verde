@@ -9,6 +9,7 @@ const companion_roster = @import("../state/companion_roster.zig");
 const companion_controller = @import("../state/companion_controller.zig");
 const message_senders = @import("../state/message_senders.zig");
 const message_reactions = @import("../state/message_reactions.zig");
+const message_videos = @import("../state/message_videos.zig");
 const reaction_picker = @import("reaction_picker.zig");
 const composer_mentions = @import("../state/composer_mentions.zig");
 const mentions = @import("verde_remote").mentions;
@@ -9725,14 +9726,16 @@ const MediaTiles = struct {
     }
 };
 
-/// Image and video files a settled chat message links to that can be shown:
+/// Videos the user attached, then image and video files a settled chat message links to that can be shown:
 /// the chat runs on this machine and the file is inside the workspace's
 /// folders. What is shown changes only between frames, so measuring and
 /// drawing a row agree.
 fn mediaTiles(state: *app_state.AppState, message_index: usize, message: app_state.ChatMessage) MediaTiles {
     var tiles: MediaTiles = .{};
     if (!transcriptBodyUsesMarkdown(message.role, false)) return tiles;
-    if (!media_previews.mayMentionMedia(message.body)) return tiles;
+    const attached: message_videos.Videos = if (message.role == .user) message_videos.get(message.message_id) else .{};
+    const may_link = media_previews.mayMentionMedia(message.body);
+    if (attached.count == 0 and !may_link) return tiles;
     // Agent notes and cards are not chat prose.
     if (needs_you_view.isDecisionResolvedPrompt(message.role, message.body) or
         childNotificationBatch(message.role, message.body) != null or
@@ -9741,12 +9744,19 @@ fn mediaTiles(state: *app_state.AppState, message_index: usize, message: app_sta
         issueCardCount(message.role, message.body) != null) return tiles;
     // The same path on another host is another file.
     if (!std.mem.eql(u8, state.currentThread().selectedRuntimeRoute().profile_id, chat_types.LOCAL_RUNTIME_PROFILE_ID)) return tiles;
+    const now_ms = unixTimestampMs();
+    for (attached.slice()) |*video| {
+        const entry = state.media_previews.touchStored(state.storage.pref_path, &video.id, video.name.slice(), now_ms) orelse continue;
+        if (entry.status == .hidden) continue;
+        tiles.entries[tiles.count] = entry;
+        tiles.count += 1;
+    }
+    if (!may_link) return tiles;
     const roots = state.fileViewerRoots();
     if (roots.len == 0) return tiles;
     const effective = if (message.role == .assistant) quiet_markers.stripAssistantQuietMarker(message.body, false) else message.body;
     const view = state.transcriptMarkdownBodyView(message_index, std.mem.trim(u8, effective, "\n\r\t ")) orelse return tiles;
 
-    const now_ms = unixTimestampMs();
     var references: [media_previews.MAX_PER_MESSAGE * 2][]const u8 = undefined;
     var seen: MediaTiles = .{};
     for (media_previews.collectReferences(view.*, &references)) |reference| {
@@ -9756,7 +9766,7 @@ fn mediaTiles(state: *app_state.AppState, message_index: usize, message: app_sta
         const kind = media_previews.kindForPath(path) orelse continue;
         const entry = state.media_previews.touch(path, located.root.path, kind, now_ms) orelse continue;
         if (std.mem.indexOfScalar(*media_previews.Entry, seen.slice(), entry) != null) continue;
-        if (seen.count == seen.entries.len) break;
+        if (seen.count == seen.entries.len or tiles.count == tiles.entries.len) break;
         seen.entries[seen.count] = entry;
         seen.count += 1;
         if (entry.status == .hidden) continue;
@@ -9869,7 +9879,7 @@ fn renderMediaTile(state: *app_state.AppState, tile: palette.Rect, entry: *const
     }
     var label_buf: [256]u8 = undefined;
     const font = theme.scaledUi(12.0);
-    const label = truncateRoleLabel(&label_buf, std.fs.path.basename(entry.path), media.w, font, .prose_bold);
+    const label = truncateRoleLabel(&label_buf, entry.label(), media.w, font, .prose_bold);
     queueText(state, snapRect(.{ .x = media.x, .y = media.y + media.h + theme.scaledUi(4.0), .w = media.w, .h = font * 1.3 }), label, paletteColor(theme.COLOR_TEXT_MUTED), font, clip);
     if (focused) {
         const ring_gap = theme.ui.focusRingGap();
@@ -9906,6 +9916,12 @@ fn renderVideoMarks(state: *app_state.AppState, media: palette.Rect, entry: *con
 fn openMediaTile(state: *app_state.AppState, entry: *const media_previews.Entry) void {
     state.blurPaletteComposer();
     state.clearTranscriptMarkdownSelection();
+    if (entry.name.len > 0) {
+        const path = media_previews.playablePath(state.allocator, state.storage.pref_path, entry) catch
+            return state.setSidebarNotice("This video is no longer available.");
+        defer state.allocator.free(path);
+        return state.openFilePathExternally(path);
+    }
     state.openTranscriptFileReferenceWith(entry.path, if (entry.kind == .video) .system_handler else .default);
 }
 
@@ -16156,6 +16172,28 @@ test "linked files get a preview strip that measures and draws alike" {
     try std.testing.expect(!handleMediaTileKey(state, &tab));
     try std.testing.expect(media_tile_focus == null);
 
+    // A video the user attached shows from the attachment store, without a
+    // folder to look in or a path in the text.
+    message_videos.reset();
+    defer message_videos.reset();
+    const video_id = "0123456789abcdef0123456789abcdef";
+    const store_dir = try std.fs.path.join(allocator, &.{ state.storage.pref_path, "attachment-store" });
+    defer allocator.free(store_dir);
+    try std.Io.Dir.cwd().createDirPath(io, store_dir);
+    const stored = try std.fs.path.join(allocator, &.{ store_dir, video_id });
+    defer allocator.free(stored);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = stored, .data = "\x00\x00\x00\x18ftypmp42" });
+    message_videos.note("sent-1", &.{.{ .path = "verde-attachment:" ++ video_id, .name = "Trip.mp4", .mime = "video/mp4" }});
+    var sent = message;
+    sent.role = .user;
+    sent.body = "look";
+    sent.message_id = "sent-1";
+    _ = mediaTiles(state, 0, sent);
+    media_previews.testSettle(state, unixTimestampMs());
+    const attached_tiles = mediaTiles(state, 0, sent);
+    try std.testing.expectEqual(@as(usize, 1), attached_tiles.count);
+    try std.testing.expectEqualStrings("Trip.mp4", attached_tiles.entries[0].label());
+
     // The same paths in a chat on another host are not this machine's files.
     const local = thread.runtime_route;
     thread.runtime_route = try .initDraft(state.allocator, .{
@@ -16168,4 +16206,5 @@ test "linked files get a preview strip that measures and draws alike" {
         thread.runtime_route = local;
     }
     try std.testing.expectEqual(@as(usize, 0), mediaTiles(state, 0, message).count);
+    try std.testing.expectEqual(@as(usize, 0), mediaTiles(state, 0, sent).count);
 }

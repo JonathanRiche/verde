@@ -416,6 +416,8 @@ struct AttachmentStrip: View {
                     if isImageAttachment(attachment) {
                         AttachmentThumbnail(browse: browse, workspaceID: workspaceID, threadID: threadID,
                                             messageID: attachmentMessageID(row), index: attachment.index.map { Int($0) } ?? index, attachment: attachment, longest: longest)
+                    } else if let path = attachedVideoPath(attachment, row: row, workspaceID: workspaceID, threadID: threadID) {
+                        AttachedVideoPreview(browse: browse, workspaceID: workspaceID, attachment: attachment, path: path)
                     } else {
                         FileAttachmentChip(attachment: attachment)
                     }
