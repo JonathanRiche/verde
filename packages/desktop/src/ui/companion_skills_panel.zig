@@ -510,7 +510,7 @@ fn buttonWidth(label: []const u8) f32 {
 fn problemNote(state: *runtime.AppState, problem: store.Problem) []const u8 {
     const name = state.companion_controller.identity.name.slice();
     return switch (problem) {
-        .invalid_frontmatter => draw.frameText(state, "Its name and description can't be read, so {s} may not use it. Open it to fix the lines between the two ---.", .{name}),
+        .invalid_frontmatter => draw.frameText(state, "Its name and description can't be read, so {s} may not use it. Open it to fix the name and description at the top.", .{name}),
         .name_mismatch => "The name inside the file doesn't match its folder. Open it to make them the same.",
         .too_large => "The file is over the 64 KB limit, so it can't be shown or edited here.",
         .invalid_utf8 => "The file isn't valid text, so it can't be shown or edited here.",

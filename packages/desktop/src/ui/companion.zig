@@ -6255,7 +6255,9 @@ fn renderFocusRing(state: *runtime.AppState, rect: palette.Rect, radius: f32) vo
     const left = @round(rect.x - gap);
     const top = @round(rect.y - gap);
     const ring: palette.Rect = .{ .x = left, .y = top, .w = @round(rect.x + rect.w + gap) - left, .h = @round(rect.y + rect.h + gap) - top };
-    queuePanel(state, ring, color(.{ 0.0, 0.0, 0.0, 0.0 }), color(chrome.accent), radius + gap, width);
+    // An outline, not a panel: a panel's stroke fills its whole rect and would
+    // hide the control inside the ring.
+    state.palette_overlay_batch.rectBorder(state.allocator, ring, color(chrome.accent), radius + gap, width) catch |err| log.warn("failed to queue focus ring: {s}", .{@errorName(err)});
 }
 
 /// Clips everything queued since `mark` to `clip` (avatars draw unclipped).
@@ -7334,7 +7336,13 @@ pub fn handleSheetTextInput(state: *runtime.AppState, text: []const u8) bool {
 /// Companion menu actions, shared by clicks and Enter/Space.
 fn runMenuAction(state: *runtime.AppState, action: controller.HitAction, index: usize) void {
     switch (action) {
-        .menu_select_companion => state.selectCompanion(index),
+        .menu_select_companion => {
+            // The main view's chat follows the header; left behind, a message
+            // meant for one companion would go to the other.
+            const main_view = state.companionMainViewActive();
+            state.selectCompanion(index);
+            if (main_view) openFullView(state, state.companion_roster.active_index, null);
+        },
         .menu_new_companion => openCreateSheet(state),
         .menu_new_conversation => state.startNewCompanionConversation(),
         .menu_edit => openEditSheet(state),
@@ -8625,6 +8633,24 @@ test "conversation renders user bubbles, wrapped replies, and tool lines" {
     try std.testing.expect(batchHasText(&state.palette_overlay_batch, "• It is running the build"));
     try std.testing.expect(batchHasText(&state.palette_overlay_batch, "open_chat · codex in verde"));
     try std.testing.expect(!batchHasText(&state.palette_overlay_batch, "**"));
+}
+
+test "focus rings outline the control instead of covering it" {
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+
+    renderFocusRing(&state, .{ .x = 100.0, .y = 50.0, .w = 60.0, .h = 24.0 }, 6.0);
+    const commands = state.palette_overlay_batch.commands.items;
+    try std.testing.expectEqual(@as(usize, 1), commands.len);
+    const ring = commands[0];
+    // No fill: a painted fill or a stroke drawn as a full rect hides the label.
+    try std.testing.expectEqual(@as(f32, 0.0), ring.color.a);
+    try std.testing.expect(ring.border_width > 0.0);
+    try std.testing.expect(ring.border_color != null);
+    try std.testing.expect(ring.rect.x < 100.0 and ring.rect.x + ring.rect.w > 160.0);
 }
 
 test "menus register their rows above a dismiss layer" {
