@@ -1247,3 +1247,193 @@ test "companion_crew_index projects provider, started_at_ms, and per-companion s
     try expect(f.pending("companion.crew.list") == 1);
     for (f.host.state.pending) |pending| try expect(pending.kind != .timer);
 }
+
+// ---- Skills ----
+
+const skills_reply = "{\"skills\":[{\"name\":\"deploy\",\"description\":\"Ship it\",\"path\":\"/h/skills/deploy/SKILL.md\",\"legacy\":false,\"other_files\":2,\"fingerprint\":\"f1\",\"problem\":null},{\"name\":\"old\",\"legacy\":true,\"fingerprint\":null,\"problem\":\"too_large\"},{\"description\":\"no name\"}],\"total\":70}";
+const deploy_reply = "{\"name\":\"deploy\",\"path\":\"/h/skills/deploy/SKILL.md\",\"legacy\":false,\"content\":\"v1\",\"fingerprint\":\"f1\"}";
+
+fn setSkillsCapability(f: *Fixture, supported: bool) !void {
+    var tx = try h.Transaction.init(&f.host);
+    defer tx.deinit();
+    tx.state.rpc.runtime_capabilities = if (supported) &.{"companion.skills.v1"} else &.{};
+    std.testing.allocator.free(try tx.commit(&f.host, std.testing.allocator));
+}
+
+fn withSkills() !Fixture {
+    var f = try Fixture.init(all_scopes);
+    errdefer f.deinit();
+    try setSkillsCapability(&f, true);
+    try loadedR2(&f);
+    _ = try f.intent("companion_skills_refresh", .{ .id = "cmp_a" });
+    _ = try f.reply("companion.skill.list", skills_reply);
+    return f;
+}
+
+fn openDeploy(f: *Fixture) !void {
+    _ = try f.intent("companion_skill_open", .{ .id = "cmp_a", .name = "deploy" });
+    _ = try f.reply("companion.skill.read", deploy_reply);
+}
+
+fn expectOpened(f: *Fixture, content: []const u8, fingerprint: []const u8) !void {
+    const opened = p.get(try f.panel("companion_skills"), "opened");
+    try eql(content, p.s(opened, "content"));
+    try eql(fingerprint, p.s(opened, "fingerprint"));
+}
+
+test "skills on a host without the capability are unsupported and send nothing" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loadedR2(&f);
+    const events = [_][]const u8{
+        try f.intent("companion_skills_refresh", .{ .id = "cmp_a" }),
+        try f.intent("companion_skill_open", .{ .id = "cmp_a", .name = "deploy" }),
+        try f.intent("companion_skill_write", .{ .id = "cmp_a", .name = "deploy", .content = "x" }),
+        try f.intent("companion_skill_remove", .{ .id = "cmp_a", .name = "deploy" }),
+    };
+    for (events) |id| try eql("unsupported", (try f.receipt(id)).@"error".?.code);
+    try f.topic();
+    for ([_][]const u8{ "list", "read", "write", "remove" }) |name| {
+        try expect(f.pending(try std.fmt.allocPrint(f.a(), "companion.skill.{s}", .{name})) == 0);
+    }
+    const view = try f.panel("companion_skills");
+    try expect(!p.yes(p.get(view, "supported")) and !p.yes(p.get(view, "loaded")));
+    // Companions themselves still work there.
+    try expect(p.yes(p.get(try f.view(), "supported")));
+    try setSkillsCapability(&f, true);
+    try expect(p.yes(p.get(try f.panel("companion_skills"), "supported")));
+}
+
+test "skills list, open, save and remove" {
+    var f = try withSkills();
+    defer f.deinit();
+    var view = try f.panel("companion_skills");
+    try expect(p.yes(p.get(view, "loaded")) and p.yes(p.get(view, "supported")));
+    try eql("cmp_a", p.s(view, "companion_id"));
+    const rows = p.rows(p.get(view, "skills"));
+    try expect(rows.len == 2 and p.num(p.get(view, "total")).? == 70);
+    try eql("f1", p.s(rows[0], "fingerprint"));
+    try expect(p.num(p.get(rows[0], "other_files")).? == 2 and p.get(rows[0], "problem") == .null);
+    try expect(p.get(rows[1], "fingerprint") == .null and p.yes(p.get(rows[1], "legacy")));
+    try eql("too_large", p.s(rows[1], "problem"));
+    try expect(p.get(view, "opened") == .null);
+
+    const open = try f.intent("companion_skill_open", .{ .id = "cmp_a", .name = "deploy" });
+    try expect(p.yes(p.get(p.get(try f.panel("companion_skills"), "opened"), "loading")));
+    try eql("deploy", p.s(try f.params("companion.skill.read"), "name"));
+    _ = try f.reply("companion.skill.read", deploy_reply);
+    try eql("succeeded", (try f.receipt(open)).state);
+    try expectOpened(&f, "v1", "f1");
+
+    // Local checks first, then a save on the opened version.
+    try eql("skill_name_invalid", (try f.receipt(try f.intent("companion_skill_open", .{ .id = "cmp_a", .name = "../x" }))).@"error".?.code);
+    const big = try f.a().alloc(u8, @import("companion_panels.zig").MAX_SKILL_CONTENT + 1);
+    @memset(big, 'x');
+    try eql("skill_too_large", (try f.receipt(try f.intent("companion_skill_write", .{ .id = "cmp_a", .name = "deploy", .content = big }))).@"error".?.code);
+    try expect(f.pending("companion.skill.write") == 0);
+    const save = try f.intent("companion_skill_write", .{ .id = "cmp_a", .name = "deploy", .content = "v2", .expected_fingerprint = "f1" });
+    const sent = try f.params("companion.skill.write");
+    try eql("cmp_a", p.s(sent, "id"));
+    try eql("v2", p.s(sent, "content"));
+    try eql("f1", p.s(sent, "expected_fingerprint"));
+    try expectOpened(&f, "v1", "f1");
+    _ = try f.reply("companion.skill.write", "{\"revision\":12,\"name\":\"deploy\",\"fingerprint\":\"f2\"}");
+    try eql("succeeded", (try f.receipt(save)).state);
+    try expectOpened(&f, "v2", "f2");
+    try expect(f.pending("companion.skill.list") == 1);
+    _ = try f.reply("companion.skill.list", skills_reply);
+
+    // Removing closes the open skill; one already gone counts as removed.
+    const remove = try f.intent("companion_skill_remove", .{ .id = "cmp_a", .name = "deploy" });
+    try eql("deploy", p.s(try f.params("companion.skill.remove"), "name"));
+    _ = try f.reply("companion.skill.remove", "{\"revision\":13,\"name\":\"deploy\",\"legacy_remains\":false}");
+    try eql("succeeded", (try f.receipt(remove)).state);
+    view = try f.panel("companion_skills");
+    try expect(p.get(view, "opened") == .null);
+    try expect(f.pending("companion.skill.list") == 1);
+    const again = try f.intent("companion_skill_remove", .{ .id = "cmp_a", .name = "deploy" });
+    _ = try f.fail("companion.skill.remove", "skill_not_found");
+    try eql("succeeded", (try f.receipt(again)).state);
+    // Neither touched the companion itself.
+    try expect((try f.companions()).len == 2);
+}
+
+test "a skill changed on the host never replaces the open copy by itself" {
+    var f = try withSkills();
+    defer f.deinit();
+    try openDeploy(&f);
+    // The change re-reads the list only; its new fingerprint is the hint.
+    try f.topic();
+    try expect(f.pending("companion.skill.list") == 1 and f.pending("companion.skill.read") == 0);
+    _ = try f.reply("companion.skill.list", "{\"skills\":[{\"name\":\"deploy\",\"fingerprint\":\"f9\"}],\"total\":1}");
+    try expectOpened(&f, "v1", "f1");
+    try eql("f9", p.s(p.rows(p.get(try f.panel("companion_skills"), "skills"))[0], "fingerprint"));
+    // Gone from the host: still there to copy from.
+    try f.topic();
+    _ = try f.reply("companion.skill.list", "{\"skills\":[],\"total\":0}");
+    try expectOpened(&f, "v1", "f1");
+
+    // Saving on the old version conflicts and keeps the user's base.
+    const save = try f.intent("companion_skill_write", .{ .id = "cmp_a", .name = "deploy", .content = "mine", .expected_fingerprint = "f1" });
+    _ = try f.fail("companion.skill.write", "skill_conflict");
+    const refused = (try f.receipt(save)).@"error".?;
+    try eql("skill_conflict", refused.code);
+    try expect(std.mem.indexOf(u8, refused.message, "host text") == null and std.mem.indexOf(u8, refused.message, "Reload") != null);
+    try expectOpened(&f, "v1", "f1");
+    try expect(f.pending("companion.skill.list") == 1);
+
+    // Opening it again is the reload; a failed one keeps the text.
+    _ = try f.intent("companion_skill_open", .{ .id = "cmp_a", .name = "deploy" });
+    try expectOpened(&f, "v1", "f1");
+    _ = try f.fail("companion.skill.read", "skill_not_found");
+    try expectOpened(&f, "v1", "f1");
+    try eql("skill_not_found", p.s(p.get(p.get(try f.panel("companion_skills"), "opened"), "error"), "code"));
+    _ = try f.intent("companion_skill_open", .{ .id = "cmp_a", .name = "deploy" });
+    // A save that lands while a reload runs leaves the open copy to the reload.
+    _ = try f.intent("companion_skill_write", .{ .id = "cmp_a", .name = "deploy", .content = "forced" });
+    try expect(p.get(try f.params("companion.skill.write"), "expected_fingerprint") == .null);
+    _ = try f.reply("companion.skill.write", "{\"revision\":14,\"name\":\"deploy\",\"fingerprint\":\"f3\"}");
+    try expectOpened(&f, "v1", "f1");
+    _ = try f.reply("companion.skill.read", "{\"name\":\"deploy\",\"content\":\"forced\",\"fingerprint\":\"f3\"}");
+    try expectOpened(&f, "forced", "f3");
+    try expect(p.get(p.get(try f.panel("companion_skills"), "opened"), "error") == .null);
+}
+
+test "late skill replies never replace the companion or skill on screen" {
+    var f = try withSkills();
+    defer f.deinit();
+    // Another skill was opened before the first one arrived.
+    const first = try f.intent("companion_skill_open", .{ .id = "cmp_a", .name = "deploy" });
+    const late_skill = try f.find("companion.skill.read");
+    _ = try f.intent("companion_skill_open", .{ .id = "cmp_a", .name = "old" });
+    try eql("succeeded", (try f.receipt(first)).state);
+    const body = struct {
+        fn of(fx: *Fixture, call: rpc.Call, result: []const u8) ![]const u8 {
+            return std.fmt.allocPrint(fx.a(), "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{s}}}", .{ call.id, result });
+        }
+    }.of;
+    _ = try f.respond(late_skill, try body(&f, late_skill, deploy_reply));
+    var opened = p.get(try f.panel("companion_skills"), "opened");
+    try eql("old", p.s(opened, "name"));
+    try eql("", p.s(opened, "content"));
+    try expect(p.yes(p.get(opened, "loading")));
+
+    // Another companion was chosen while its list, skill and save were on their way.
+    _ = try f.intent("companion_skills_refresh", .{ .id = "cmp_a" });
+    const late_list = try f.find("companion.skill.list");
+    const late_open = try f.find("companion.skill.read");
+    const save = try f.intent("companion_skill_write", .{ .id = "cmp_a", .name = "old", .content = "mine" });
+    _ = try f.intent("companion_skill_open", .{ .id = "cmp_b", .name = "old" });
+    try expect(f.pending("companion.skill.read") == 2);
+    _ = try f.respond(late_list, try body(&f, late_list, skills_reply));
+    try eql("companion.skill.read", late_open.method);
+    _ = try f.respond(late_open, try body(&f, late_open, deploy_reply));
+    _ = try f.reply("companion.skill.write", "{\"revision\":15,\"name\":\"old\",\"fingerprint\":\"f5\"}");
+    try eql("succeeded", (try f.receipt(save)).state);
+    const view = try f.panel("companion_skills");
+    try eql("cmp_b", p.s(view, "companion_id"));
+    try expect(!p.yes(p.get(view, "loaded")) and p.rows(p.get(view, "skills")).len == 0);
+    opened = p.get(view, "opened");
+    try eql("old", p.s(opened, "name"));
+    try eql("", p.s(opened, "content"));
+}

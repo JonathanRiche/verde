@@ -1,8 +1,9 @@
 //! Companions R2 side panels for the companion screen: activity, memory,
-//! needs-you cards and the all-companion crew index, each its own selector
-//! (`companion_activity`, `companion_memory`, `companion_needs_you`,
-//! `companion_crew_index`), plus the R2 actions (memory
-//! write/undo, routine and workspace-access decisions, ask). Reads coalesce
+//! needs-you cards, private skills and the all-companion crew index, each its
+//! own selector (`companion_activity`, `companion_memory`,
+//! `companion_needs_you`, `companion_skills`, `companion_crew_index`), plus the
+//! R2 actions (memory write/undo, skill write/remove, routine and
+//! workspace-access decisions, ask). Reads coalesce
 //! per key; a `companions` change re-reads every panel the platform has loaded.
 //! Results share the `@companion` RPC tag; `companion.zig` forwards them here.
 //! Sans-IO: every step is an owned `/api/rpc` call.
@@ -12,6 +13,7 @@ const rpc = @import("rpc.zig");
 const p = @import("projection.zig");
 const clone = @import("state_clone.zig");
 const c = @import("companion.zig");
+const SKILLS_CAPABILITY = @import("headless").protocol.COMPANION_SKILLS_CAPABILITY;
 const add = @import("chat_catalogs.zig").append;
 const A = std.mem.Allocator;
 const V = std.json.Value;
@@ -28,6 +30,9 @@ pub const MAX_JOURNAL = 14;
 pub const MAX_CARDS = 200;
 pub const MAX_CREW = 512;
 pub const MAX_ASK_BYTES = 16 * 1024;
+pub const MAX_SKILLS = 64;
+pub const MAX_SKILL_NAME = 64;
+pub const MAX_SKILL_CONTENT = 64 * 1024;
 
 /// One activity line (`activity/*.jsonl`), newest first. Empty strings mean "not set".
 pub const ActivityEvent = struct {
@@ -62,6 +67,45 @@ pub const MemoryView = struct {
     memory: []const u8 = "",
     topics: []const MemoryTopic = &.{},
     journal: []const JournalEntry = &.{},
+    @"error": ?h.LocalError = null,
+};
+/// One of the companion's private skills. `problem` (`invalid_frontmatter`, `name_mismatch`,
+/// `too_large`, `invalid_utf8`, `unreadable`, or newer) marks a file that needs fixing.
+pub const Skill = struct {
+    name: []const u8,
+    description: []const u8 = "",
+    path: []const u8 = "",
+    /// Lives in the companion's older `.agents/skills` folder.
+    legacy: bool = false,
+    /// Files in the skill folder besides SKILL.md.
+    other_files: i64 = 0,
+    /// Null when the host could not read the file whole.
+    fingerprint: ?[]const u8 = null,
+    problem: ?[]const u8 = null,
+};
+/// The SKILL.md on screen. Only `companion_skill_open` and this phone's own save replace its
+/// `content` and `fingerprint`; when the listed skill's `fingerprint` differs (or the skill is
+/// gone), the file changed on the host and the platform offers a reload (open it again).
+/// `fingerprint` is empty until the content arrived.
+pub const OpenedSkill = struct {
+    name: []const u8,
+    path: []const u8 = "",
+    legacy: bool = false,
+    content: []const u8 = "",
+    fingerprint: []const u8 = "",
+    loading: bool = false,
+    @"error": ?h.LocalError = null,
+};
+/// `total` counts every skill on the host, including those past the first 64.
+/// `supported` is false on a host without `companion.skills.v1`: nothing is requested there.
+pub const SkillsView = struct {
+    companion_id: []const u8 = "",
+    loaded: bool = false,
+    loading: bool = false,
+    supported: bool = false,
+    skills: []const Skill = &.{},
+    total: i64 = 0,
+    opened: ?OpenedSkill = null,
     @"error": ?h.LocalError = null,
 };
 /// One needs-you card. `kind` is `approval`, `routine_proposal`, `workspace_request`,
@@ -149,27 +193,38 @@ const Read = struct {
     limit: u32 = DEFAULT_ACTIVITY_LIMIT,
 };
 
+/// A skill save or removal in flight. For a save, `base` is the open copy's fingerprint when it was sent: the save
+/// becomes the open copy only if nothing else replaced that in the meantime.
+const SkillEdit = struct { intent_id: []const u8, name: []const u8, content: []const u8, base: []const u8 };
+
 pub const State = struct {
     activity: ActivityView = .{},
     memory: MemoryView = .{},
+    /// `supported` is filled in by `skillsView`.
+    skills: SkillsView = .{},
+    skill_edits: []const SkillEdit = &.{},
     needs_you: NeedsYouView = .{},
     crew_index: CrewIndexView = .{},
     /// Asks in flight, by intent id.
     asks: []const Asked = &.{},
     activity_read: Read = .{},
     memory_read: Read = .{},
+    skills_read: Read = .{},
+    skill_open: Read = .{},
     needs_read: Read = .{},
     crew_read: Read = .{},
 };
 
-const reads = [_][]const u8{ "companion_activity_refresh", "companion_memory_refresh", "companion_needs_you_refresh", "companion_crew_index_refresh" };
-const writes = [_][]const u8{ "companion_memory_write", "companion_memory_undo", "companion_routine_resolve", "companion_access_resolve", "companion_self_change_resolve", "companion_decision_update", "companion_ask" };
+const reads = [_][]const u8{ "companion_activity_refresh", "companion_memory_refresh", "companion_needs_you_refresh", "companion_crew_index_refresh", "companion_skills_refresh", "companion_skill_open" };
+const writes = [_][]const u8{ "companion_memory_write", "companion_memory_undo", "companion_skill_write", "companion_skill_remove", "companion_routine_resolve", "companion_access_resolve", "companion_self_change_resolve", "companion_decision_update", "companion_ask" };
 
 const ActivityRefresh = struct { id: []const u8, limit: ?u32 = null, before_ms: ?i64 = null };
 const Id = struct { id: []const u8 };
 const NeedsRefresh = struct { id: ?[]const u8 = null };
 const MemoryWrite = struct { id: []const u8, file: []const u8, body: []const u8 };
 const MemoryUndo = struct { id: []const u8, memory_id: []const u8 };
+const SkillName = struct { id: []const u8, name: []const u8 };
+const SkillWrite = struct { id: []const u8, name: []const u8, content: []const u8, expected_fingerprint: ?[]const u8 = null };
 const RoutineResolve = struct { id: []const u8, schedule_id: []const u8, approve: bool };
 const SelfChangeResolve = struct { id: []const u8, request_id: []const u8, approve: bool };
 const AccessResolve = struct { id: []const u8, request_id: []const u8, action: []const u8 };
@@ -189,6 +244,9 @@ pub fn receiptFields(context: []const u8) ?[]const u8 {
     if (eq(context, "companion_crew_index_refresh")) return "";
     if (eq(context, "companion_memory_write")) return "id file body";
     if (eq(context, "companion_memory_undo")) return "id memory_id";
+    if (eq(context, "companion_skills_refresh")) return "id";
+    if (eq(context, "companion_skill_open") or eq(context, "companion_skill_remove")) return "id name";
+    if (eq(context, "companion_skill_write")) return "id name content expected_fingerprint";
     if (eq(context, "companion_routine_resolve")) return "id schedule_id approve";
     if (eq(context, "companion_access_resolve")) return "id request_id action";
     if (eq(context, "companion_self_change_resolve")) return "id request_id approve";
@@ -200,8 +258,12 @@ pub fn receiptFields(context: []const u8) ?[]const u8 {
 pub fn validate(a: A, tag: []const u8, event: V) E!void {
     if (eq(tag, "companion_activity_refresh")) {
         _ = try h.decode(ActivityRefresh, a, event);
-    } else if (eq(tag, "companion_memory_refresh")) {
+    } else if (eq(tag, "companion_memory_refresh") or eq(tag, "companion_skills_refresh")) {
         _ = try h.decode(Id, a, event);
+    } else if (eq(tag, "companion_skill_open") or eq(tag, "companion_skill_remove")) {
+        _ = try h.decode(SkillName, a, event);
+    } else if (eq(tag, "companion_skill_write")) {
+        _ = try h.decode(SkillWrite, a, event);
     } else if (eq(tag, "companion_needs_you_refresh")) {
         _ = try h.decode(NeedsRefresh, a, event);
     } else if (eq(tag, "companion_memory_write")) {
@@ -246,6 +308,26 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, id: []const u8, event: V) E!v
             if (!eq(ps.memory.companion_id, r.id)) ps.memory = .{ .companion_id = r.id };
             return requestMemory(tx, id);
         }
+        if (eq(tag, "companion_skills_refresh")) {
+            const r = try h.decode(Id, a, event);
+            if (!c.ref(r.id)) return c.receipt(tx, id, "failed", c.failure("not_found", "This companion no longer exists."));
+            showSkills(tx, r.id);
+            if (!skillsSupported(&tx.state)) return c.receipt(tx, id, "failed", SKILLS_UNSUPPORTED);
+            if (ps.skills_read.rpc_id != null) return c.receipt(tx, id, "succeeded", null);
+            return requestSkills(tx, id);
+        }
+        if (eq(tag, "companion_skill_open")) {
+            const r = try h.decode(SkillName, a, event);
+            if (!c.ref(r.id)) return c.receipt(tx, id, "failed", c.failure("not_found", "This companion no longer exists."));
+            if (!isValidSkillName(r.name)) return c.receipt(tx, id, "failed", skillFailure("skill_name_invalid"));
+            showSkills(tx, r.id);
+            if (!skillsSupported(&tx.state)) return c.receipt(tx, id, "failed", SKILLS_UNSUPPORTED);
+            const same = ps.skills.opened != null and eq(ps.skills.opened.?.name, r.name);
+            if (same and ps.skill_open.rpc_id != null) return c.receipt(tx, id, "succeeded", null);
+            // Opening the skill on screen again reloads it; its text stays until the reply.
+            if (!same) ps.skills.opened = .{ .name = r.name };
+            return requestSkill(tx, id);
+        }
         // companion_activity_refresh
         const r = try h.decode(ActivityRefresh, a, event);
         if (!c.ref(r.id)) return c.receipt(tx, id, "failed", c.failure("not_found", "This companion no longer exists."));
@@ -279,6 +361,25 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, id: []const u8, event: V) E!v
         if (!c.ref(r.memory_id) or r.memory_id.len > 64) return c.receipt(tx, id, "failed", c.failure("invalid_params", "That memory can't be undone."));
         try params.put(a, "memory_id", .{ .string = r.memory_id });
         rpc_id = try rpc.request(tx, "companion.memory.undo", V{ .object = params }, c.write);
+    } else if (eq(tag, "companion_skill_write")) {
+        const r = try h.decode(SkillWrite, a, event);
+        if (!skillsSupported(&tx.state)) return c.receipt(tx, id, "failed", SKILLS_UNSUPPORTED);
+        if (!isValidSkillName(r.name)) return c.receipt(tx, id, "failed", skillFailure("skill_name_invalid"));
+        if (r.content.len > MAX_SKILL_CONTENT) return c.receipt(tx, id, "failed", skillFailure("skill_too_large"));
+        if (!std.unicode.utf8ValidateSlice(r.content)) return c.receipt(tx, id, "failed", skillFailure("skill_content_invalid"));
+        try params.put(a, "name", .{ .string = r.name });
+        try params.put(a, "content", .{ .string = r.content });
+        if (r.expected_fingerprint) |fingerprint| try params.put(a, "expected_fingerprint", .{ .string = fingerprint });
+        rpc_id = try rpc.request(tx, "companion.skill.write", V{ .object = params }, c.write);
+        if (openedSkill(ps, companion_id, r.name)) |opened|
+            try add(SkillEdit, a, &ps.skill_edits, .{ .intent_id = id, .name = r.name, .content = r.content, .base = opened.fingerprint });
+    } else if (eq(tag, "companion_skill_remove")) {
+        const r = try h.decode(SkillName, a, event);
+        if (!skillsSupported(&tx.state)) return c.receipt(tx, id, "failed", SKILLS_UNSUPPORTED);
+        if (!isValidSkillName(r.name)) return c.receipt(tx, id, "failed", skillFailure("skill_name_invalid"));
+        try params.put(a, "name", .{ .string = r.name });
+        rpc_id = try rpc.request(tx, "companion.skill.remove", V{ .object = params }, c.write);
+        try add(SkillEdit, a, &ps.skill_edits, .{ .intent_id = id, .name = r.name, .content = "", .base = "" });
     } else if (eq(tag, "companion_routine_resolve")) {
         const r = try h.decode(RoutineResolve, a, event);
         if (!c.ref(r.schedule_id)) return c.receipt(tx, id, "failed", c.failure("invalid_params", "That routine proposal can't be found."));
@@ -335,6 +436,7 @@ pub fn mutated(tx: *h.Transaction, op: c.Op, result: rpc.Result) E!void {
     const s = &tx.state.companion;
     const ps = &s.panels;
     const a = tx.allocator();
+    if (eq(op.kind, "companion_skill_write") or eq(op.kind, "companion_skill_remove")) return skillMutated(tx, op, result);
     var asked: ?Asked = null;
     if (eq(op.kind, "companion_ask")) {
         var rest: []const Asked = &.{};
@@ -381,6 +483,10 @@ pub fn readResult(tx: *h.Transaction, r: rpc.Result) E!bool {
         try activityRead(tx, r);
     } else if (ps.memory_read.rpc_id != null and ps.memory_read.rpc_id.? == r.id) {
         try memoryRead(tx, r);
+    } else if (ps.skills_read.rpc_id != null and ps.skills_read.rpc_id.? == r.id) {
+        try skillsRead(tx, r);
+    } else if (ps.skill_open.rpc_id != null and ps.skill_open.rpc_id.? == r.id) {
+        skillRead(tx, r);
     } else if (ps.needs_read.rpc_id != null and ps.needs_read.rpc_id.? == r.id) {
         try needsRead(tx, r);
     } else if (ps.crew_read.rpc_id != null and ps.crew_read.rpc_id.? == r.id) {
@@ -389,11 +495,13 @@ pub fn readResult(tx: *h.Transaction, r: rpc.Result) E!bool {
     return true;
 }
 
-/// Live sync: a `companions` change re-reads every loaded panel.
+/// Live sync: a `companions` change re-reads every loaded panel. The open skill is left
+/// alone: an editor may be on it, and the re-read list shows that it changed.
 pub fn topicChanged(tx: *h.Transaction) void {
     const ps = &tx.state.companion.panels;
     ps.activity_read.dirty = true;
     ps.memory_read.dirty = true;
+    ps.skills_read.dirty = true;
     ps.needs_read.dirty = true;
     ps.crew_read.dirty = true;
 }
@@ -408,6 +516,7 @@ pub fn relistIfDirty(tx: *h.Transaction) E!void {
         try requestActivity(tx, "", @max(shown, DEFAULT_ACTIVITY_LIMIT), null);
     }
     if (settle(&ps.memory_read, ps.memory.loaded, ready)) try requestMemory(tx, "");
+    if (settle(&ps.skills_read, ps.skills.loaded, ready and skillsSupported(&tx.state))) try requestSkills(tx, "");
     if (settle(&ps.needs_read, ps.needs_you.loaded, ready)) try requestNeeds(tx, "");
     if (settle(&ps.crew_read, ps.crew_index.loaded, ready)) try requestCrew(tx, "");
 }
@@ -424,13 +533,14 @@ fn settle(r: *Read, loaded: bool, ready: bool) bool {
 
 pub fn active(s: *const c.State) bool {
     const ps = &s.panels;
-    return ps.activity.loaded or ps.memory.loaded or ps.needs_you.loaded or ps.crew_index.loaded or ps.activity_read.rpc_id != null or ps.memory_read.rpc_id != null or ps.needs_read.rpc_id != null or ps.crew_read.rpc_id != null or ps.crew_index.last_asked != null;
+    return ps.activity.loaded or ps.memory.loaded or ps.skills.companion_id.len > 0 or ps.needs_you.loaded or ps.crew_index.loaded or ps.activity_read.rpc_id != null or ps.memory_read.rpc_id != null or ps.needs_read.rpc_id != null or ps.crew_read.rpc_id != null or ps.crew_index.last_asked != null;
 }
 
 pub fn query(a: A, state: *const h.State, selector: []const u8) E!?V {
     const ps = &state.companion.panels;
     if (eq(selector, "companion_activity")) return try h.parseLimit(a, try h.encode(a, ps.activity), h.MAX_HTTP_INPUT);
     if (eq(selector, "companion_memory")) return try h.parseLimit(a, try h.encode(a, ps.memory), h.MAX_HTTP_INPUT);
+    if (eq(selector, "companion_skills")) return try h.parseLimit(a, try h.encode(a, skillsView(state)), h.MAX_HTTP_INPUT);
     if (eq(selector, "companion_needs_you")) return try h.parseLimit(a, try h.encode(a, ps.needs_you), h.MAX_HTTP_INPUT);
     if (eq(selector, "companion_crew_index")) return try h.parseLimit(a, try h.encode(a, ps.crew_index), h.MAX_HTTP_INPUT);
     return null;
@@ -441,6 +551,7 @@ pub fn scopes(a: A, before: *const h.State, after: *const h.State, host_changed:
     const y = &after.companion.panels;
     if (host_changed or !clone.equal(ActivityView, x.activity, y.activity)) try add([]const u8, a, out, "companion_activity");
     if (host_changed or !clone.equal(MemoryView, x.memory, y.memory)) try add([]const u8, a, out, "companion_memory");
+    if (host_changed or !clone.equal(SkillsView, skillsView(before), skillsView(after))) try add([]const u8, a, out, "companion_skills");
     if (host_changed or !clone.equal(NeedsYouView, x.needs_you, y.needs_you)) try add([]const u8, a, out, "companion_needs_you");
     if (host_changed or !clone.equal(CrewIndexView, x.crew_index, y.crew_index)) try add([]const u8, a, out, "companion_crew_index");
 }
@@ -712,7 +823,184 @@ fn summarizeCrewIndex(a: A, crew: []const CrewEntry) E![]const CompanionCrewSumm
     return summaries.items;
 }
 
+// ---- Skills ----
+
+const SKILLS_UNSUPPORTED = c.failure("unsupported", "Update verde on the computer to manage skills.");
+
+fn skillsSupported(state: *const h.State) bool {
+    for (state.rpc.runtime_capabilities) |name| if (eq(name, SKILLS_CAPABILITY)) return true;
+    return false;
+}
+
+fn skillsView(state: *const h.State) SkillsView {
+    var view = state.companion.panels.skills;
+    view.supported = skillsSupported(state);
+    return view;
+}
+
+/// The open skill, when it is `name` of `companion_id`.
+fn openedSkill(ps: *State, companion_id: []const u8, name: []const u8) ?*OpenedSkill {
+    if (ps.skills.opened == null or !eq(ps.skills.companion_id, companion_id)) return null;
+    const opened = &ps.skills.opened.?;
+    return if (eq(opened.name, name)) opened else null;
+}
+
+/// Points the panel at `companion_id`. Replies still on their way for another one are dropped.
+fn showSkills(tx: *h.Transaction, companion_id: []const u8) void {
+    const ps = &tx.state.companion.panels;
+    if (eq(ps.skills.companion_id, companion_id)) return;
+    drop(tx, &ps.skills_read);
+    drop(tx, &ps.skill_open);
+    ps.skills = .{ .companion_id = companion_id };
+    tx.changed = true;
+}
+
+/// Forgets a read in flight; its late reply matches nothing.
+fn drop(tx: *h.Transaction, rd: *Read) void {
+    c.receipt(tx, rd.intent_id, "succeeded", null);
+    rd.* = .{};
+}
+
+fn requestSkills(tx: *h.Transaction, intent_id: []const u8) E!void {
+    const ps = &tx.state.companion.panels;
+    begin(tx, &ps.skills_read, intent_id);
+    ps.skills.loading = true;
+    ps.skills_read.rpc_id = try rpc.request(tx, "companion.skill.list", .{ .id = ps.skills.companion_id }, c.read);
+}
+
+fn requestSkill(tx: *h.Transaction, intent_id: []const u8) E!void {
+    const ps = &tx.state.companion.panels;
+    const opened = &ps.skills.opened.?;
+    begin(tx, &ps.skill_open, intent_id);
+    opened.loading = true;
+    ps.skill_open.rpc_id = try rpc.request(tx, "companion.skill.read", .{ .id = ps.skills.companion_id, .name = opened.name }, c.read);
+}
+
+/// Like `finish`, but a refused skill read says nothing about companions as a whole.
+fn finishSkill(tx: *h.Transaction, rd: *Read, r: rpc.Result, loading: *bool, err_slot: *?h.LocalError) ?[]const u8 {
+    const id = rd.intent_id;
+    rd.rpc_id = null;
+    rd.intent_id = "";
+    loading.* = false;
+    err_slot.* = if (r.@"error") |e| namedSkill(e) else null;
+    if (err_slot.* == null) return id;
+    c.receipt(tx, id, "failed", err_slot.*);
+    return null;
+}
+
+fn skillsRead(tx: *h.Transaction, r: rpc.Result) E!void {
+    const ps = &tx.state.companion.panels;
+    const id = finishSkill(tx, &ps.skills_read, r, &ps.skills.loading, &ps.skills.@"error") orelse return;
+    const v = r.value orelse .null;
+    if (p.get(v, "skills") != .array) return unreadable(tx, id, &ps.skills.@"error");
+    var skills: []const Skill = &.{};
+    for (p.rows(p.get(v, "skills"))) |row| {
+        if (skills.len >= MAX_SKILLS) break;
+        const name = p.s(row, "name");
+        if (name.len == 0) continue;
+        try add(Skill, tx.allocator(), &skills, .{
+            .name = name,
+            .description = p.s(row, "description"),
+            .path = p.s(row, "path"),
+            .legacy = p.yes(p.get(row, "legacy")),
+            .other_files = p.num(p.get(row, "other_files")) orelse 0,
+            .fingerprint = nonEmpty(p.s(row, "fingerprint")),
+            .problem = nonEmpty(p.s(row, "problem")),
+        });
+    }
+    ps.skills.skills = skills;
+    ps.skills.total = @max(p.num(p.get(v, "total")) orelse 0, @as(i64, @intCast(skills.len)));
+    ps.skills.loaded = true;
+    c.receipt(tx, id, "succeeded", null);
+}
+
+fn skillRead(tx: *h.Transaction, r: rpc.Result) void {
+    const ps = &tx.state.companion.panels;
+    // Closing or switching the skill drops the read, so this reply is for the one on screen.
+    const opened = &ps.skills.opened.?;
+    const id = finishSkill(tx, &ps.skill_open, r, &opened.loading, &opened.@"error") orelse return;
+    const v = r.value orelse .null;
+    if (p.get(v, "content") != .string or p.s(v, "fingerprint").len == 0) return unreadable(tx, id, &opened.@"error");
+    opened.path = p.s(v, "path");
+    opened.legacy = p.yes(p.get(v, "legacy"));
+    opened.content = p.s(v, "content");
+    opened.fingerprint = p.s(v, "fingerprint");
+    c.receipt(tx, id, "succeeded", null);
+}
+
+fn skillMutated(tx: *h.Transaction, op: c.Op, result: rpc.Result) E!void {
+    const s = &tx.state.companion;
+    const ps = &s.panels;
+    var sent: ?SkillEdit = null;
+    var rest: []const SkillEdit = &.{};
+    for (ps.skill_edits) |item| {
+        if (eq(item.intent_id, op.intent_id)) sent = item else try add(SkillEdit, tx.allocator(), &rest, item);
+    }
+    ps.skill_edits = rest;
+    // Right or wrong, show the daemon's current list.
+    if (eq(ps.skills.companion_id, op.companion_id)) ps.skills_read.dirty = true;
+    const removing = eq(op.kind, "companion_skill_remove");
+    if (result.@"error") |e| {
+        const err = namedSkill(e);
+        // Removing something already gone is what the user wanted.
+        if (!removing or !eq(err.code, "skill_not_found")) return c.receipt(tx, op.intent_id, "failed", err);
+    }
+    const v = result.value orelse .null;
+    if (p.num(p.get(v, "revision"))) |revision| if (revision > s.view.revision) {
+        s.view.revision = revision;
+    };
+    if (sent) |edit| if (openedSkill(ps, op.companion_id, edit.name)) |opened| {
+        if (removing) {
+            drop(tx, &ps.skill_open);
+            ps.skills.opened = null;
+        } else if (ps.skill_open.rpc_id == null and eq(opened.fingerprint, edit.base) and p.s(v, "fingerprint").len > 0) {
+            opened.content = edit.content;
+            opened.fingerprint = p.s(v, "fingerprint");
+            opened.@"error" = null;
+        }
+    };
+    c.receipt(tx, op.intent_id, "succeeded", null);
+}
+
+/// The daemon's skill codes with this phone's own words (host text is never shown).
+fn namedSkill(e: h.LocalError) h.LocalError {
+    var out = c.named(e);
+    if (c.unsupported(e)) {
+        out.message = SKILLS_UNSUPPORTED.message;
+    } else if (skillMessage(out.code)) |message| out.message = message;
+    return out;
+}
+
+fn skillFailure(code: []const u8) h.LocalError {
+    return c.failure(code, skillMessage(code).?);
+}
+
+fn skillMessage(code: []const u8) ?[]const u8 {
+    const messages = [_][2][]const u8{
+        .{ "skill_not_found", "This companion no longer has that skill." },
+        .{ "skill_conflict", "This skill changed since you opened it. Reload it before saving." },
+        .{ "skill_too_large", "Keep SKILL.md under 64 KB." },
+        .{ "skill_content_invalid", "Start SKILL.md with a name and a description between two --- lines. The name must match the skill." },
+        .{ "skill_name_invalid", "Skill names use lowercase letters, digits and dashes." },
+        .{ "skill_symlink", "This skill is behind a symbolic link, which Verde does not follow." },
+        .{ "invalid_params", "The host rejected this skill request." },
+    };
+    for (messages) |entry| if (eq(code, entry[0])) return entry[1];
+    return null;
+}
+
+fn nonEmpty(text: []const u8) ?[]const u8 {
+    return if (text.len == 0) null else text;
+}
+
 // ---- Local rules ----
+
+/// 1..64 of `[a-z0-9-]` (the daemon's rule).
+pub fn isValidSkillName(name: []const u8) bool {
+    if (name.len == 0 or name.len > MAX_SKILL_NAME) return false;
+    for (name) |b| if (!((b >= 'a' and b <= 'z') or (b >= '0' and b <= '9') or b == '-')) return false;
+    return true;
+}
 
 /// `soul`, `user`, `memory` or `topics/<name>` with `name` 1..64 of `[a-z0-9_-]` (the daemon's rule).
 pub fn isValidMemoryFile(file: []const u8) bool {

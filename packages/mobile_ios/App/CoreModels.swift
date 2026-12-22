@@ -2234,6 +2234,10 @@ enum Event: Codable {
     case `companion_crew_index_refresh`(EventCompanionCrewIndexRefresh)
     case `companion_memory_write`(EventCompanionMemoryWrite)
     case `companion_memory_undo`(EventCompanionMemoryUndo)
+    case `companion_skills_refresh`(EventCompanionSkillsRefresh)
+    case `companion_skill_open`(EventCompanionSkillOpen)
+    case `companion_skill_write`(EventCompanionSkillWrite)
+    case `companion_skill_remove`(EventCompanionSkillRemove)
     case `companion_routine_resolve`(EventCompanionRoutineResolve)
     case `companion_access_resolve`(EventCompanionAccessResolve)
     case `companion_self_change_resolve`(EventCompanionSelfChangeResolve)
@@ -2371,6 +2375,10 @@ enum Event: Codable {
         case "companion_crew_index_refresh": self = .`companion_crew_index_refresh`(try EventCompanionCrewIndexRefresh(from: decoder))
         case "companion_memory_write": self = .`companion_memory_write`(try EventCompanionMemoryWrite(from: decoder))
         case "companion_memory_undo": self = .`companion_memory_undo`(try EventCompanionMemoryUndo(from: decoder))
+        case "companion_skills_refresh": self = .`companion_skills_refresh`(try EventCompanionSkillsRefresh(from: decoder))
+        case "companion_skill_open": self = .`companion_skill_open`(try EventCompanionSkillOpen(from: decoder))
+        case "companion_skill_write": self = .`companion_skill_write`(try EventCompanionSkillWrite(from: decoder))
+        case "companion_skill_remove": self = .`companion_skill_remove`(try EventCompanionSkillRemove(from: decoder))
         case "companion_routine_resolve": self = .`companion_routine_resolve`(try EventCompanionRoutineResolve(from: decoder))
         case "companion_access_resolve": self = .`companion_access_resolve`(try EventCompanionAccessResolve(from: decoder))
         case "companion_self_change_resolve": self = .`companion_self_change_resolve`(try EventCompanionSelfChangeResolve(from: decoder))
@@ -2509,6 +2517,10 @@ enum Event: Codable {
         case .`companion_crew_index_refresh`(let value): try value.encode(to: encoder)
         case .`companion_memory_write`(let value): try value.encode(to: encoder)
         case .`companion_memory_undo`(let value): try value.encode(to: encoder)
+        case .`companion_skills_refresh`(let value): try value.encode(to: encoder)
+        case .`companion_skill_open`(let value): try value.encode(to: encoder)
+        case .`companion_skill_write`(let value): try value.encode(to: encoder)
+        case .`companion_skill_remove`(let value): try value.encode(to: encoder)
         case .`companion_routine_resolve`(let value): try value.encode(to: encoder)
         case .`companion_access_resolve`(let value): try value.encode(to: encoder)
         case .`companion_self_change_resolve`(let value): try value.encode(to: encoder)
@@ -7224,6 +7236,180 @@ extension EventCompanionMemoryUndo {
         try c.encode(self.`memory_id`, forKey: .`memory_id`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
         try tag.encode("companion_memory_undo", forKey: .type)
+    }
+}
+
+struct EventCompanionSkillsRefresh: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `id`: String
+}
+
+extension EventCompanionSkillsRefresh {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `id`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`id` = try c.decode(String.self, forKey: .`id`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`id`, forKey: .`id`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("companion_skills_refresh", forKey: .type)
+    }
+}
+
+struct EventCompanionSkillOpen: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `id`: String
+    var `name`: String
+}
+
+extension EventCompanionSkillOpen {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `id`
+        case `name`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`id` = try c.decode(String.self, forKey: .`id`)
+        self.`name` = try c.decode(String.self, forKey: .`name`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`id`, forKey: .`id`)
+        try c.encode(self.`name`, forKey: .`name`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("companion_skill_open", forKey: .type)
+    }
+}
+
+struct EventCompanionSkillWrite: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `id`: String
+    var `name`: String
+    var `content`: String
+    var `expected_fingerprint`: String? = nil
+}
+
+extension EventCompanionSkillWrite {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `id`
+        case `name`
+        case `content`
+        case `expected_fingerprint`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`id` = try c.decode(String.self, forKey: .`id`)
+        self.`name` = try c.decode(String.self, forKey: .`name`)
+        self.`content` = try c.decode(String.self, forKey: .`content`)
+        if !c.contains(.`expected_fingerprint`) { self.`expected_fingerprint` = nil } else {
+        self.`expected_fingerprint` = try c.decodeIfPresent(String.self, forKey: .`expected_fingerprint`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`id`, forKey: .`id`)
+        try c.encode(self.`name`, forKey: .`name`)
+        try c.encode(self.`content`, forKey: .`content`)
+        try c.encode(self.`expected_fingerprint`, forKey: .`expected_fingerprint`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("companion_skill_write", forKey: .type)
+    }
+}
+
+struct EventCompanionSkillRemove: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `id`: String
+    var `name`: String
+}
+
+extension EventCompanionSkillRemove {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `id`
+        case `name`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`id` = try c.decode(String.self, forKey: .`id`)
+        self.`name` = try c.decode(String.self, forKey: .`name`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`id`, forKey: .`id`)
+        try c.encode(self.`name`, forKey: .`name`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("companion_skill_remove", forKey: .type)
     }
 }
 
@@ -15912,6 +16098,206 @@ extension CompanionMemoryQuery {
         self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
         self.`revision` = try c.decode(String.self, forKey: .`revision`)
         self.`data` = try c.decodeIfPresent(CompanionMemoryView.self, forKey: .`data`)
+        self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`revision`, forKey: .`revision`)
+        try c.encode(self.`data`, forKey: .`data`)
+        try c.encode(self.`error`, forKey: .`error`)
+    }
+}
+
+struct CompanionSkill: Codable {
+    var `name`: String
+    var `description`: String = ""
+    var `path`: String = ""
+    var `legacy`: Bool = false
+    var `other_files`: Int64 = 0
+    var `fingerprint`: String? = nil
+    var `problem`: String? = nil
+}
+
+extension CompanionSkill {
+    private enum CodingKeys: String, CodingKey {
+        case `name`
+        case `description`
+        case `path`
+        case `legacy`
+        case `other_files`
+        case `fingerprint`
+        case `problem`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`name` = try c.decode(String.self, forKey: .`name`)
+        if !c.contains(.`description`) { self.`description` = "" } else {
+        self.`description` = try c.decode(String.self, forKey: .`description`)
+        }
+        if !c.contains(.`path`) { self.`path` = "" } else {
+        self.`path` = try c.decode(String.self, forKey: .`path`)
+        }
+        if !c.contains(.`legacy`) { self.`legacy` = false } else {
+        self.`legacy` = try c.decode(Bool.self, forKey: .`legacy`)
+        }
+        if !c.contains(.`other_files`) { self.`other_files` = 0 } else {
+        self.`other_files` = try c.decode(Int64.self, forKey: .`other_files`)
+        }
+        if !c.contains(.`fingerprint`) { self.`fingerprint` = nil } else {
+        self.`fingerprint` = try c.decodeIfPresent(String.self, forKey: .`fingerprint`)
+        }
+        if !c.contains(.`problem`) { self.`problem` = nil } else {
+        self.`problem` = try c.decodeIfPresent(String.self, forKey: .`problem`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`name`, forKey: .`name`)
+        try c.encode(self.`description`, forKey: .`description`)
+        try c.encode(self.`path`, forKey: .`path`)
+        try c.encode(self.`legacy`, forKey: .`legacy`)
+        try c.encode(self.`other_files`, forKey: .`other_files`)
+        try c.encode(self.`fingerprint`, forKey: .`fingerprint`)
+        try c.encode(self.`problem`, forKey: .`problem`)
+    }
+}
+
+struct CompanionOpenedSkill: Codable {
+    var `name`: String
+    var `path`: String = ""
+    var `legacy`: Bool = false
+    var `content`: String = ""
+    var `fingerprint`: String = ""
+    var `loading`: Bool = false
+    var `error`: LocalError? = nil
+}
+
+extension CompanionOpenedSkill {
+    private enum CodingKeys: String, CodingKey {
+        case `name`
+        case `path`
+        case `legacy`
+        case `content`
+        case `fingerprint`
+        case `loading`
+        case `error`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`name` = try c.decode(String.self, forKey: .`name`)
+        if !c.contains(.`path`) { self.`path` = "" } else {
+        self.`path` = try c.decode(String.self, forKey: .`path`)
+        }
+        if !c.contains(.`legacy`) { self.`legacy` = false } else {
+        self.`legacy` = try c.decode(Bool.self, forKey: .`legacy`)
+        }
+        if !c.contains(.`content`) { self.`content` = "" } else {
+        self.`content` = try c.decode(String.self, forKey: .`content`)
+        }
+        if !c.contains(.`fingerprint`) { self.`fingerprint` = "" } else {
+        self.`fingerprint` = try c.decode(String.self, forKey: .`fingerprint`)
+        }
+        if !c.contains(.`loading`) { self.`loading` = false } else {
+        self.`loading` = try c.decode(Bool.self, forKey: .`loading`)
+        }
+        if !c.contains(.`error`) { self.`error` = nil } else {
+        self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`name`, forKey: .`name`)
+        try c.encode(self.`path`, forKey: .`path`)
+        try c.encode(self.`legacy`, forKey: .`legacy`)
+        try c.encode(self.`content`, forKey: .`content`)
+        try c.encode(self.`fingerprint`, forKey: .`fingerprint`)
+        try c.encode(self.`loading`, forKey: .`loading`)
+        try c.encode(self.`error`, forKey: .`error`)
+    }
+}
+
+struct CompanionSkillsView: Codable {
+    var `companion_id`: String = ""
+    var `loaded`: Bool = false
+    var `loading`: Bool = false
+    var `supported`: Bool = false
+    var `skills`: [CompanionSkill] = []
+    var `total`: Int64 = 0
+    var `opened`: CompanionOpenedSkill? = nil
+    var `error`: LocalError? = nil
+}
+
+extension CompanionSkillsView {
+    private enum CodingKeys: String, CodingKey {
+        case `companion_id`
+        case `loaded`
+        case `loading`
+        case `supported`
+        case `skills`
+        case `total`
+        case `opened`
+        case `error`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`companion_id`) { self.`companion_id` = "" } else {
+        self.`companion_id` = try c.decode(String.self, forKey: .`companion_id`)
+        }
+        if !c.contains(.`loaded`) { self.`loaded` = false } else {
+        self.`loaded` = try c.decode(Bool.self, forKey: .`loaded`)
+        }
+        if !c.contains(.`loading`) { self.`loading` = false } else {
+        self.`loading` = try c.decode(Bool.self, forKey: .`loading`)
+        }
+        if !c.contains(.`supported`) { self.`supported` = false } else {
+        self.`supported` = try c.decode(Bool.self, forKey: .`supported`)
+        }
+        if !c.contains(.`skills`) { self.`skills` = [] } else {
+        self.`skills` = try c.decode([CompanionSkill].self, forKey: .`skills`)
+        }
+        if !c.contains(.`total`) { self.`total` = 0 } else {
+        self.`total` = try c.decode(Int64.self, forKey: .`total`)
+        }
+        if !c.contains(.`opened`) { self.`opened` = nil } else {
+        self.`opened` = try c.decodeIfPresent(CompanionOpenedSkill.self, forKey: .`opened`)
+        }
+        if !c.contains(.`error`) { self.`error` = nil } else {
+        self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`companion_id`, forKey: .`companion_id`)
+        try c.encode(self.`loaded`, forKey: .`loaded`)
+        try c.encode(self.`loading`, forKey: .`loading`)
+        try c.encode(self.`supported`, forKey: .`supported`)
+        try c.encode(self.`skills`, forKey: .`skills`)
+        try c.encode(self.`total`, forKey: .`total`)
+        try c.encode(self.`opened`, forKey: .`opened`)
+        try c.encode(self.`error`, forKey: .`error`)
+    }
+}
+
+struct CompanionSkillsQuery: Codable {
+    var `api_version`: UInt32
+    var `revision`: String
+    var `data`: CompanionSkillsView?
+    var `error`: LocalError?
+}
+
+extension CompanionSkillsQuery {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `revision`
+        case `data`
+        case `error`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        self.`revision` = try c.decode(String.self, forKey: .`revision`)
+        self.`data` = try c.decodeIfPresent(CompanionSkillsView.self, forKey: .`data`)
         self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
     }
     func encode(to encoder: Encoder) throws {

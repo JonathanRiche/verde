@@ -1727,6 +1727,51 @@ data class EventCompanionMemoryUndo(
 ) : Event()
 
 @Serializable
+@SerialName("companion_skills_refresh")
+data class EventCompanionSkillsRefresh(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `id`: String,
+) : Event()
+
+@Serializable
+@SerialName("companion_skill_open")
+data class EventCompanionSkillOpen(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `id`: String,
+    val `name`: String,
+) : Event()
+
+@Serializable
+@SerialName("companion_skill_write")
+data class EventCompanionSkillWrite(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `id`: String,
+    val `name`: String,
+    val `content`: String,
+    val `expected_fingerprint`: String? = null,
+) : Event()
+
+@Serializable
+@SerialName("companion_skill_remove")
+data class EventCompanionSkillRemove(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `id`: String,
+    val `name`: String,
+) : Event()
+
+@Serializable
 @SerialName("companion_routine_resolve")
 data class EventCompanionRoutineResolve(
     val `api_version`: Long = 1,
@@ -3847,6 +3892,48 @@ data class CompanionMemoryQuery(
     val `api_version`: Long,
     val `revision`: String,
     val `data`: CompanionMemoryView?,
+    val `error`: LocalError?,
+)
+
+@Serializable
+data class CompanionSkill(
+    val `name`: String,
+    val `description`: String = "",
+    val `path`: String = "",
+    val `legacy`: Boolean = false,
+    val `other_files`: Long = 0,
+    val `fingerprint`: String? = null,
+    val `problem`: String? = null,
+)
+
+@Serializable
+data class CompanionOpenedSkill(
+    val `name`: String,
+    val `path`: String = "",
+    val `legacy`: Boolean = false,
+    val `content`: String = "",
+    val `fingerprint`: String = "",
+    val `loading`: Boolean = false,
+    val `error`: LocalError? = null,
+)
+
+@Serializable
+data class CompanionSkillsView(
+    val `companion_id`: String = "",
+    val `loaded`: Boolean = false,
+    val `loading`: Boolean = false,
+    val `supported`: Boolean = false,
+    val `skills`: List<CompanionSkill> = emptyList(),
+    val `total`: Long = 0,
+    val `opened`: CompanionOpenedSkill? = null,
+    val `error`: LocalError? = null,
+)
+
+@Serializable
+data class CompanionSkillsQuery(
+    val `api_version`: Long,
+    val `revision`: String,
+    val `data`: CompanionSkillsView?,
     val `error`: LocalError?,
 )
 
