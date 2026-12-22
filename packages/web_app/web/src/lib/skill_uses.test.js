@@ -72,6 +72,7 @@ describe('chat.skill.read', () => {
     const unreachable = { kind: 'none', reason: SKILL_UNREACHABLE }
     expect(await loadSkillPreview(async () => { throw new Error('Failed to fetch') }, target)).toEqual(unreachable)
     expect(await loadSkillPreview(async () => ({ ok: false, error: 'daemon_unavailable' }), target)).toEqual(unreachable)
+    expect(await loadSkillPreview(async () => ({ ok: false, error: { message: 'RemoteConnectionFailed' } }), target)).toEqual(unreachable)
     expect((await loadSkillPreview(async () => ({ result: {} }), target)).kind).toBe('none')
   })
 })

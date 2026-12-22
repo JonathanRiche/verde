@@ -78,8 +78,11 @@ export async function loadSkillPreview(
   }
   if (response.error || response.ok === false) {
     // The gateway's own failures carry a bare string instead of {code}.
+    // A saved connection that failed has only its Zig error name as message.
     const error = response.error as unknown
-    const code = typeof error === 'string' ? error : text((error as { code?: unknown } | null | undefined)?.code)
+    const fields = (error && typeof error === 'object' ? error : {}) as { code?: unknown; message?: unknown }
+    const code = typeof error === 'string' ? error
+      : text(fields.code) || (/^(Remote|Runtime)[A-Z]\w+$/.test(text(fields.message)) ? 'unavailable' : '')
     return { kind: 'none', reason: skillReadProblem(code) }
   }
   const content = unwrapResult<{ content?: unknown }>(response)?.content
