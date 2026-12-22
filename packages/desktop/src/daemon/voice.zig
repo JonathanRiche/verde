@@ -26,9 +26,10 @@ const TOKEN_SECONDS: i64 = 600;
 /// the server choose, which is "high"). One constant: phones and the desktop
 /// send what the daemon puts in `voice.session.create`.
 pub const XAI_REASONING_EFFORT = "high";
-/// Words xAI's transcriber should spell this way (product and companion
-/// names). Companion names are added per session; see `keytermsAlloc`.
-pub const XAI_KEYTERMS = [_][]const u8{ "Verde", "Moss", "Juniper", "Lightning", "Richetech" };
+/// Words xAI's transcriber should spell this way for every user: product
+/// names only. The user's own companion names are added per session; see
+/// `keytermsAlloc`.
+pub const XAI_KEYTERMS = [_][]const u8{"Verde"};
 /// xAI limits for `audio.input.transcription.keyterms`.
 pub const MAX_KEYTERMS: usize = 100;
 pub const MAX_KEYTERM_BYTES: usize = 50;
@@ -1070,11 +1071,13 @@ test "keyterms add companion names, dedupe case-insensitively, and respect xAI l
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var too_long: [MAX_KEYTERM_BYTES + 1]u8 = @splat('a');
-    const terms = try keytermsAlloc(arena, &.{ " Fern ", "moss", "", &too_long, "Fern", "Bad\nName" });
-    try std.testing.expectEqual(XAI_KEYTERMS.len + 1, terms.len);
-    try std.testing.expectEqualStrings("Verde", terms[0]);
-    try std.testing.expectEqualStrings("Moss", terms[1]);
-    try std.testing.expectEqualStrings("Fern", terms[terms.len - 1]);
+    const terms = try keytermsAlloc(arena, &.{ " Fern ", "verde", "", &too_long, "fern", "Bad\nName", "Otto" });
+    try std.testing.expectEqual(3, terms.len);
+    for ([_][]const u8{ "Verde", "Fern", "Otto" }, terms) |expected, term| try std.testing.expectEqualStrings(expected, term);
+    // Without companions only product names leave the machine.
+    const bare = try keytermsAlloc(arena, &.{});
+    try std.testing.expectEqual(1, bare.len);
+    try std.testing.expectEqualStrings("Verde", bare[0]);
 
     var many: [150][]const u8 = undefined;
     for (&many, 0..) |*slot, index| slot.* = try std.fmt.allocPrint(arena, "Name{d}", .{index});
