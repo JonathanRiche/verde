@@ -2077,7 +2077,8 @@ fn publishSideReply(daemon: *Daemon, turn: *ChatTurn, arena: std.mem.Allocator, 
     }
     // Preserve both rows for interrupted-turn replay. Only a change already
     // sent to the live provider belongs in the resumed provider prompt.
-    const svc = daemon.store_service orelse return;
+    const svc = gitChangesPinStore(daemon) orelse return;
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
     const payload = try std.json.Stringify.valueAlloc(arena, .{ .side_user = user, .side_reply = reply, .resume_change = delivery == .steering or delivery == .pending }, .{});
     lockStoreService(svc);
     defer svc.mutex.unlock();
@@ -3044,6 +3045,8 @@ pub const Daemon = struct {
     }
 
     pub fn deinit(self: *Daemon) void {
+        // Workers use shared daemon state until they exit; join before freeing any.
+        self.joinChatTurnWorkers();
         self.file_search_indexes.deinit(self.allocator);
         self.voice_catalog.deinit();
         self.git_changes.deinit();
@@ -3069,6 +3072,38 @@ pub const Daemon = struct {
         self.journal.deinit(self.allocator);
         self.pairing_requests.deinit();
         self.remote_hosts.deinit();
+    }
+
+    /// Cancel and join every turn worker, without holding a lock it may need.
+    fn joinChatTurnWorkers(self: *Daemon) void {
+        lockDaemon(self);
+        self.accepting_mutations = false;
+        self.mutex.unlock();
+        while (true) {
+            lockDaemon(self);
+            const turn = for (self.chat_turns.items) |candidate| {
+                lockTurn(candidate);
+                if (candidate.worker_thread == null and candidate.side_worker == null) {
+                    candidate.mutex.unlock();
+                    continue;
+                }
+                candidate.cancel_requested = true;
+                // Pin against reclaim by another worker while this one is joined.
+                candidate.steering_requests += 1;
+                candidate.mutex.unlock();
+                break candidate;
+            } else {
+                self.mutex.unlock();
+                return;
+            };
+            self.mutex.unlock();
+            if (turn.worker_thread) |worker| worker.join();
+            joinSideWorker(turn);
+            lockTurn(turn);
+            turn.worker_thread = null;
+            turn.steering_requests -= 1;
+            turn.mutex.unlock();
+        }
     }
 
     fn pollSessions(self: *Daemon) void {
@@ -13854,7 +13889,8 @@ fn recoveryParams(arena: std.mem.Allocator, turn: *const ChatTurn, message_id: [
 }
 
 fn rememberAcceptedSteer(daemon: *Daemon, turn: *ChatTurn, steer_id: []const u8, human: bool) !void {
-    const svc = daemon.store_service orelse return;
+    const svc = gitChangesPinStore(daemon) orelse return;
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
     lockStoreService(svc);
     defer svc.mutex.unlock();
     const payload = blk: {
@@ -17748,9 +17784,13 @@ fn finalizeSessionizerStore(context: *SessionizerServerContext) void {
         };
     }
 
-    // Drain writes and read-side lifetime pins before destroy so no captured
-    // service pointer can outlive store.deinit. On timeout, deliberately leak
-    // the service rather than risk use-after-free.
+    drainAndCloseStore(context.daemon.allocator, service);
+}
+
+/// Close a store already detached from the daemon. Drains writes and read-side
+/// lifetime pins first so no captured service pointer can outlive store.deinit.
+/// On timeout, deliberately leak the service rather than risk use-after-free.
+fn drainAndCloseStore(allocator: std.mem.Allocator, service: *StoreService) void {
     {
         const drain_deadline = nowMs() + 2000;
         while (service.in_flight.load(.monotonic) != 0 or
@@ -17772,7 +17812,7 @@ fn finalizeSessionizerStore(context: *SessionizerServerContext) void {
 
     service.read_pool.closeAll();
     service.store.deinit();
-    context.daemon.allocator.destroy(service);
+    allocator.destroy(service);
 }
 
 /// Copy registry transfer state into arena-owned store records. Caller holds
@@ -35957,11 +35997,32 @@ fn attachTestRuntimeStoreService(daemon: *Daemon, db_path: []const u8) !void {
 }
 
 fn detachTestStoreService(daemon: *Daemon) void {
-    if (daemon.store_service) |service| {
-        service.store.deinit();
-        daemon.allocator.destroy(service);
-        daemon.store_service = null;
+    lockDaemon(daemon);
+    const service = daemon.store_service;
+    daemon.store_service = null;
+    daemon.mutex.unlock();
+    // A finished turn's worker may still be delivering; close like production.
+    if (service) |svc| drainAndCloseStore(daemon.allocator, svc);
+}
+
+/// Wait until every turn worker has exited and deliveries are idle. A worker
+/// still wakes decisions and dispatches deliveries after `worker_done`.
+fn waitTestTurnsSettled(daemon: *Daemon) !void {
+    const deadline = nowMs() + 10_000;
+    while (nowMs() < deadline) {
+        var active = daemon.delivering.load(.acquire);
+        lockDaemon(daemon);
+        for (daemon.chat_turns.items) |turn| {
+            lockTurn(turn);
+            if (!turn.worker_done or turn.durability_pending or
+                (turn.worker_thread != null and !turn.worker_exited)) active = true;
+            turn.mutex.unlock();
+        }
+        daemon.mutex.unlock();
+        if (!active) return;
+        sleepMs(10);
     }
+    return error.TestTurnsDidNotSettle;
 }
 
 fn testStoreDbPath(tmp: *std.testing.TmpDir) ![]u8 {
@@ -36601,6 +36662,61 @@ test "seed raises next_terminal_generation above imported outcome generations" {
     }, .{});
     try std.testing.expect(tracked.generation >= 8);
     try std.testing.expect(std.mem.indexOf(u8, tracked.process_id, ":8") != null or tracked.generation > 7);
+}
+
+test "store close and daemon deinit wait for a turn worker still using them" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+
+    const Worker = struct {
+        pinned: std.atomic.Value(bool) = .init(false),
+        store_ok: bool = false,
+        identity_ok: bool = false,
+
+        fn run(self: *@This(), daemon: *Daemon, turn: *ChatTurn) void {
+            const svc = gitChangesPinStore(daemon).?;
+            self.pinned.store(true, .release);
+            // Outlast the close request, then use the store like a late delivery.
+            while (daemonStoreIsOpen(daemon)) sleepMs(1);
+            sleepMs(30);
+            lockStoreService(svc);
+            if (svc.store.conn.row("select 1", .{}) catch null) |row| {
+                row.deinit();
+                self.store_ok = true;
+            }
+            svc.mutex.unlock();
+            _ = svc.in_flight.fetchSub(1, .monotonic);
+            while (!chatSinkShouldStop(turn)) sleepMs(1);
+            sleepMs(30);
+            self.identity_ok = std.mem.eql(u8, daemon.instance_id, "worker-identity");
+        }
+    };
+    var worker: Worker = .{};
+    {
+        var daemon = Daemon.init(allocator);
+        defer daemon.deinit();
+        allocator.free(daemon.instance_id);
+        daemon.instance_id = try allocator.dupe(u8, "worker-identity");
+        try attachTestStoreService(&daemon, db_path);
+        defer detachTestStoreService(&daemon);
+        var params = try std.json.parseFromSlice(std.json.Value, allocator,
+            \\{"turn_id":"late-worker","workspace_id":"ws","local_thread_id":"t","thread_title":"T","project_path":"/tmp","provider":"codex","prompt":"hi"}
+        , .{});
+        defer params.deinit();
+        const turn = try createChatTurnFromParams(allocator, params.value, null, null);
+        turn.daemon = &daemon;
+        daemon.chat_turns.append(allocator, turn) catch |err| {
+            turn.deinit(allocator);
+            return err;
+        };
+        turn.worker_thread = try std.Thread.spawn(.{}, Worker.run, .{ &worker, &daemon, turn });
+        while (!worker.pinned.load(.acquire)) sleepMs(1);
+    }
+    try std.testing.expect(worker.store_ok);
+    try std.testing.expect(worker.identity_ok);
 }
 
 test "prepare shutdown refuses while store writes are in flight" {
@@ -39986,26 +40102,8 @@ test "structured ask_user questions survive MCP timeout, resurface in pending_de
         fn count(reply: std.json.Value) !usize {
             return (try result(reply)).get("items").?.array.items.len;
         }
-        fn waitTurnsDone(d: *Daemon) void {
-            const deadline = nowMs() + 5_000;
-            while (nowMs() < deadline) {
-                var active = false;
-                lockDaemon(d);
-                for (d.chat_turns.items) |t| {
-                    lockTurn(t);
-                    if (!t.worker_done or t.durability_pending) active = true;
-                    t.mutex.unlock();
-                }
-                d.mutex.unlock();
-                if (!active) return;
-                sleepMs(10);
-            }
-        }
     };
-    defer {
-        H.waitTurnsDone(&daemon);
-        detachTestStoreService(&daemon);
-    }
+    defer detachTestStoreService(&daemon);
 
     const svc = daemon.store_service.?;
     const store = &svc.store;
@@ -40088,7 +40186,7 @@ test "structured ask_user questions survive MCP timeout, resurface in pending_de
     };
     const answered1 = try H.result(try testPrRpc(&daemon, arena, "chat.question.answer", .{ .id = q1_id, .answers = answers1 }));
     try std.testing.expectEqualStrings("resolved", answered1.get("status").?.string);
-    H.waitTurnsDone(&daemon);
+    try waitTestTurnsSettled(&daemon);
     try std.testing.expectEqual(@as(usize, 0), try H.count(try testPrRpc(&daemon, arena, "chat.question.list", .{})));
     try std.testing.expectEqual(@as(usize, 1), try H.count(try testPrRpc(&daemon, arena, "chat.question.list", .{ .thread_id = owner.thread_id })));
 
@@ -40179,7 +40277,7 @@ test "structured ask_user questions survive MCP timeout, resurface in pending_de
 
     try std.testing.expectEqual(@as(usize, 1), try H.count(try testPrRpc(&daemon, arena, "chat.question.list", .{})));
     _ = try H.result(try testPrRpc(&daemon, arena, "chat.question.answer", .{ .id = crew_q_id, .answers = .{.{ .id = "go", .selected = .{"yes"} }} }));
-    H.waitTurnsDone(&daemon);
+    try waitTestTurnsSettled(&daemon);
     const d_crew = (try companion_decisions.findDecisionRow(store.conn, arena, owner.id, null, crew_q_id)).?;
     try std.testing.expectEqualStrings("dispatched", d_crew.continuation_state);
     const crew_cont_id = try std.fmt.allocPrint(arena, "decision:{s}", .{crew_q_id});
@@ -40324,7 +40422,7 @@ test "structured ask_user questions survive MCP timeout, resurface in pending_de
     }
     wakeDecisionContinuationsForThread(&daemon, companions.HOME_WORKSPACE_ID, owner.thread_id);
     dispatchDecisionContinuationsForTest(&daemon);
-    H.waitTurnsDone(&daemon);
+    try waitTestTurnsSettled(&daemon);
     const d8_done = (try companion_decisions.findDecisionRow(store.conn, arena, owner.id, null, q8_id)).?;
     try std.testing.expectEqualStrings("dispatched", d8_done.continuation_state);
     const cont8_id = try std.fmt.allocPrint(arena, "decision:{s}", .{q8_id});
@@ -40571,21 +40669,6 @@ test "companion decisions local continuation crash recovery: claim-before-delive
             }
             return value.object.get("result").?.object;
         }
-        fn waitTurnsDone(d: *Daemon) void {
-            const deadline = nowMs() + 5_000;
-            while (nowMs() < deadline) {
-                var active = false;
-                lockDaemon(d);
-                for (d.chat_turns.items) |t| {
-                    lockTurn(t);
-                    if (!t.worker_done or t.durability_pending) active = true;
-                    t.mutex.unlock();
-                }
-                d.mutex.unlock();
-                if (!active) return;
-                sleepMs(10);
-            }
-        }
     };
 
     var saved_runtime_id: []const u8 = "";
@@ -40707,16 +40790,13 @@ test "companion decisions local continuation crash recovery: claim-before-delive
         allocator.free(daemon.instance_id);
         daemon.instance_id = try allocator.dupe(u8, saved_instance_id);
         try attachTestRuntimeStoreService(&daemon, db_path);
-        defer {
-            H.waitTurnsDone(&daemon);
-            detachTestStoreService(&daemon);
-        }
+        defer detachTestStoreService(&daemon);
         const svc = daemon.store_service.?;
         const token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, juniper_thread);
 
         try std.testing.expect(decisionContinuationsDue(&daemon));
         dispatchDecisionContinuationsForTest(&daemon);
-        H.waitTurnsDone(&daemon);
+        try waitTestTurnsSettled(&daemon);
 
         // 1) Crash-before-delivery was recovered and started ONCE!
         const d1 = (try companion_decisions.findDecision(svc.store.conn, arena, juniper_id, null, dec_crash_before_id)).?;
@@ -40758,7 +40838,7 @@ test "companion decisions local continuation crash recovery: claim-before-delive
         try std.testing.expect(dup_res.get("already_resolved").?.bool);
         try std.testing.expect(dup_res.get("continuation_dispatched").?.bool);
         try std.testing.expectEqualStrings("already_started", dup_res.get("continuation_outcome").?.string);
-        H.waitTurnsDone(&daemon);
+        try waitTestTurnsSettled(&daemon);
         var count1_after = (try svc.store.conn.row("select count(*) from chat_turns where workspace_id='ws-local' and local_thread_id='crew-before'", .{})).?;
         defer count1_after.deinit();
         try std.testing.expectEqual(@as(i64, 1), count1_after.int(0));
