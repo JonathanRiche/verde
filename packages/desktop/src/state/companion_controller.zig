@@ -5,6 +5,7 @@
 const std = @import("std");
 const palette = @import("palette");
 const roster_model = @import("companion_roster.zig");
+const memory_model = @import("companion_memory.zig");
 
 const Self = @This();
 
@@ -739,8 +740,6 @@ pub const MAX_CREW_INDEX: usize = 48;
 pub const MAX_MAIN_STOPS: usize = 256;
 pub const MAX_CARDS: usize = 16;
 pub const MAX_ACTIVITY_EVENTS: usize = 40;
-pub const MEMORY_TEXT_CAPACITY: usize = 16 * 1024;
-pub const MEMORY_FILE_CAPACITY: usize = 16 * 1024;
 
 /// `companion.crew.list` row: which companion started which chat.
 pub const CrewIndexRow = struct {
@@ -1373,18 +1372,10 @@ card_count: usize = 0,
 activity_events: [MAX_ACTIVITY_EVENTS]ActivityEvent = @as([MAX_ACTIVITY_EVENTS]ActivityEvent, @splat(.{})),
 activity_event_count: usize = 0,
 activity_loaded: bool = false,
-/// Companion memory as one read-only text (SOUL, USER, MEMORY, topics, journal).
-memory_text: [MEMORY_TEXT_CAPACITY]u8 = undefined,
-memory_len: usize = 0,
-memory_loaded: bool = false,
-memory_scroll_y: f32 = 0.0,
+/// Memory files of the active companion, on the heap (freed by `AppState.deinit`).
+memory_docs: memory_model = .{},
 /// Memory tab: the file being viewed/edited (0 SOUL, 1 USER, 2 MEMORY, 3 topics & journal).
 memory_file: usize = 2,
-/// Editable bodies of SOUL.md, USER.md and MEMORY.md from the last read.
-memory_bodies: [3][MEMORY_FILE_CAPACITY]u8 = undefined,
-memory_body_lens: [3]usize = .{ 0, 0, 0 },
-/// Bumped on every memory read so the editor reloads an unedited file.
-memory_generation: u32 = 0,
 /// Collapsed COMPANIONS section in the sidebar.
 sidebar_collapsed: bool = false,
 /// "Delete X?" armed in the companion menu.

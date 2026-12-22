@@ -42,7 +42,7 @@ const BODY_LINE_H: f32 = 18.0;
 const META_FONT: f32 = theme.ui.FONT_META;
 const META_H: f32 = 16.0;
 const BUTTON_H: f32 = theme.ui.CONTROL_SM;
-const BUTTON_FONT: f32 = theme.ui.FONT_META;
+pub const BUTTON_FONT: f32 = theme.ui.FONT_META;
 const PILL_H: f32 = 18.0;
 const PILL_FONT: f32 = 10.5;
 const CHIP_H: f32 = 24.0;
@@ -163,7 +163,7 @@ pub fn showRules(state: *runtime.AppState) void {
 
 const ElementKind = enum { heading, card, label, text_line, pill, link, button, chip, field, search, pick, note };
 
-const Tone = enum { normal, muted, subtle, accent, danger, warning, primary };
+pub const Tone = enum { normal, muted, subtle, accent, danger, warning, primary };
 
 const Element = struct {
     kind: ElementKind,
@@ -184,7 +184,7 @@ const Element = struct {
 var elements: [MAX_ELEMENTS]Element = undefined;
 var element_count: usize = 0;
 
-const Range = struct { start: usize, end: usize };
+pub const Range = struct { start: usize, end: usize };
 
 fn scale() f32 {
     return theme.displayScaleFactor();
@@ -197,7 +197,7 @@ fn push(element: Element) ?usize {
     return element_count - 1;
 }
 
-fn frameText(state: *runtime.AppState, comptime format: []const u8, args: anytype) []const u8 {
+pub fn frameText(state: *runtime.AppState, comptime format: []const u8, args: anytype) []const u8 {
     return std.fmt.allocPrint(state.palette_frame_text_arena.allocator(), format, args) catch "";
 }
 
@@ -749,7 +749,7 @@ fn unescape(raw: []const u8, out: []u8) []const u8 {
 
 /// Measured greedy wrap into byte ranges of `text`. `trim` drops the spaces
 /// at line breaks (display); the field keeps contiguous ranges for its caret.
-fn wrap(text: []const u8, width: f32, role: palette.FontRole, font: f32, out: []Range, trim: bool) usize {
+pub fn wrap(text: []const u8, width: f32, role: palette.FontRole, font: f32, out: []Range, trim: bool) usize {
     var count: usize = 0;
     var start: usize = 0;
     while (start < text.len and count < out.len) {
@@ -799,7 +799,7 @@ fn utf8Floor(text: []const u8, index: usize) usize {
     return at;
 }
 
-fn truncate(state: *runtime.AppState, role: palette.FontRole, font: f32, max_w: f32, text: []const u8) []const u8 {
+pub fn truncate(state: *runtime.AppState, role: palette.FontRole, font: f32, max_w: f32, text: []const u8) []const u8 {
     if (textWidth(role, font, text) <= max_w) return text;
     const ellipsis = "…";
     var end = text.len;
@@ -890,10 +890,35 @@ pub fn registerHits(state: *runtime.AppState, body: palette.Rect) void {
     }
 }
 
-fn addStop(companion: *controller, rect: palette.Rect, action: controller.HitAction, index: usize) void {
+pub fn addStop(companion: *controller, rect: palette.Rect, action: controller.HitAction, index: usize) void {
     if (companion.main_stop_count >= companion.main_stops.len or rect.w <= 0.0 or rect.h <= 0.0) return;
     companion.main_stops[companion.main_stop_count] = .{ .action = action, .index = index, .rect = rect };
     companion.main_stop_count += 1;
+}
+
+/// A right-panel control that never scrolls: its hit and its keyboard stop.
+pub fn addControl(companion: *controller, rect: palette.Rect, action: controller.HitAction, index: usize) void {
+    if (rect.w <= 0.0 or rect.h <= 0.0) return;
+    companion.addIndexedHit(rect, action, index);
+    addStop(companion, rect, action, index);
+}
+
+/// Hands the keyboard from a text field back to the tab's stops: its own
+/// stop, or the one before or after it.
+pub fn focusStop(companion: *controller, action: controller.HitAction, index: usize, move: enum { same, next, previous }) void {
+    const stops = companion.main_stops[0..companion.main_stop_count];
+    for (stops, 0..) |stop, position| {
+        if (stop.action != action or stop.index != index) continue;
+        companion.main_focus = stops[
+            switch (move) {
+                .same => position,
+                .next => (position + 1) % stops.len,
+                .previous => (position + stops.len - 1) % stops.len,
+            }
+        ];
+        companion.main_focus_visible = true;
+        return;
+    }
 }
 
 pub fn isControl(action: controller.HitAction) bool {
@@ -1309,24 +1334,8 @@ pub fn render(state: *runtime.AppState, body: palette.Rect) void {
                     fillRect(state, .{ .x = element.rect.x, .y = @round(element.rect.y + element.rect.h - stroke), .w = textWidth(.ui, element.font, element.text), .h = stroke }, chrome.accent_hi, body);
                 }
             },
-            .button => {
-                const primary = element.tone == .primary or (element.on and element.tone == .danger);
-                const fill = if (element.on and element.tone == .danger) chrome.danger else if (primary) chrome.accent else if (hovered) opaqueOver(chrome.surface, chrome.menu_hover) else chrome.surface;
-                const stroke = if (primary) fill else chrome.border;
-                panel(state, element.rect, fill, stroke, 7.0 * s, body);
-                const label_color = if (primary) chrome.accent_fg else switch (element.tone) {
-                    .danger => chrome.danger,
-                    .accent => chrome.accent,
-                    .muted => chrome.text_muted,
-                    else => chrome.text,
-                };
-                centered(state, element.rect, element.text, label_color, BUTTON_FONT * s, body);
-            },
-            .chip => {
-                const fill = if (element.on) opaqueOver(chrome.surface, chrome.menu_selected) else if (hovered) opaqueOver(chrome.surface, chrome.menu_hover) else chrome.surface;
-                panel(state, element.rect, fill, if (element.on) chrome.accent else chrome.hairline, element.rect.h * 0.5, body);
-                centered(state, element.rect, element.text, if (element.on or hovered) chrome.text else chrome.text_muted, BUTTON_FONT * s, body);
-            },
+            .button => drawButton(state, element.rect, element.text, element.tone, element.on, hovered, body),
+            .chip => drawChip(state, element.rect, element.text, element.on, hovered, body),
             .field => renderField(state, element.rect, body),
             .search => renderSearch(state, element.rect, body),
             .pick => {
@@ -1339,6 +1348,51 @@ pub fn render(state: *runtime.AppState, body: palette.Rect) void {
         }
     }
     selection.drawMenu(state);
+}
+
+fn drawButton(state: *runtime.AppState, rect: palette.Rect, label: []const u8, tone: Tone, armed: bool, hovered: bool, clip: palette.Rect) void {
+    const s = scale();
+    const chrome = theme.companionChrome();
+    const primary = tone == .primary or (armed and tone == .danger);
+    const fill = if (armed and tone == .danger) chrome.danger else if (primary) chrome.accent else if (hovered) opaqueOver(chrome.surface, chrome.menu_hover) else chrome.surface;
+    panel(state, rect, fill, if (primary) fill else chrome.border, 7.0 * s, clip);
+    const label_color = if (primary) chrome.accent_fg else switch (tone) {
+        .danger => chrome.danger,
+        .accent => chrome.accent,
+        .muted => chrome.text_muted,
+        else => chrome.text,
+    };
+    centered(state, rect, label, label_color, BUTTON_FONT * s, clip);
+}
+
+fn drawChip(state: *runtime.AppState, rect: palette.Rect, label: []const u8, on: bool, hovered: bool, clip: palette.Rect) void {
+    const chrome = theme.companionChrome();
+    const fill = if (on) opaqueOver(chrome.surface, chrome.menu_selected) else if (hovered) opaqueOver(chrome.surface, chrome.menu_hover) else chrome.surface;
+    panel(state, rect, fill, if (on) chrome.accent else chrome.hairline, rect.h * 0.5, clip);
+    centered(state, rect, label, if (on or hovered) chrome.text else chrome.text_muted, BUTTON_FONT * scale(), clip);
+}
+
+fn hoveredAt(state: *const runtime.AppState, rect: palette.Rect) bool {
+    return state.companion_controller.menu == .none and contains(rect, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
+}
+
+/// Button and chip in the panel's style for the other right-panel tabs.
+pub fn panelButton(state: *runtime.AppState, rect: palette.Rect, label: []const u8, tone: Tone, clip: palette.Rect) void {
+    drawButton(state, rect, label, tone, false, hoveredAt(state, rect), clip);
+}
+
+pub fn panelChip(state: *runtime.AppState, rect: palette.Rect, label: []const u8, on: bool, clip: palette.Rect) void {
+    drawChip(state, rect, label, on, hoveredAt(state, rect), clip);
+}
+
+/// A muted, wrapped message in place of a tab's content.
+pub fn panelMessage(state: *runtime.AppState, body: palette.Rect, text: []const u8) void {
+    const s = scale();
+    var ranges: [MAX_TEXT_LINES]Range = undefined;
+    const count = wrap(text, body.w, .ui, BODY_FONT * s, &ranges, true);
+    for (ranges[0..count], 0..) |range, index| {
+        drawText(state, .{ .x = body.x, .y = body.y + @as(f32, @floatFromInt(index)) * BODY_LINE_H * s, .w = body.w, .h = BODY_LINE_H * s }, text[range.start..range.end], theme.companionChrome().text_muted, BODY_FONT * s, .ui, body);
+    }
 }
 
 fn renderField(state: *runtime.AppState, box: palette.Rect, clip: palette.Rect) void {
@@ -1411,7 +1465,7 @@ fn toneColor(tone: Tone) [4]f32 {
     };
 }
 
-fn opaqueOver(backdrop: [4]f32, layer: [4]f32) [4]f32 {
+pub fn opaqueOver(backdrop: [4]f32, layer: [4]f32) [4]f32 {
     return theme.mix(backdrop, .{ layer[0], layer[1], layer[2], 1.0 }, layer[3]);
 }
 
@@ -1419,7 +1473,7 @@ fn color(value: [4]f32) palette.Color {
     return .{ .r = value[0], .g = value[1], .b = value[2], .a = value[3] };
 }
 
-fn drawText(state: *runtime.AppState, area: palette.Rect, value: []const u8, fill: [4]f32, font: f32, role: palette.FontRole, clip: palette.Rect) void {
+pub fn drawText(state: *runtime.AppState, area: palette.Rect, value: []const u8, fill: [4]f32, font: f32, role: palette.FontRole, clip: palette.Rect) void {
     if (value.len == 0) return;
     const owned = state.palette_frame_text_arena.allocator().dupe(u8, value) catch return;
     const visible = intersect(area, clip);
@@ -1427,13 +1481,13 @@ fn drawText(state: *runtime.AppState, area: palette.Rect, value: []const u8, fil
     state.palette_overlay_batch.roleText(state.allocator, area, owned, color(fill), font, role, null, visible) catch |err| log.warn("failed to queue text: {s}", .{@errorName(err)});
 }
 
-fn centered(state: *runtime.AppState, area: palette.Rect, value: []const u8, fill: [4]f32, font: f32, clip: palette.Rect) void {
+pub fn centered(state: *runtime.AppState, area: palette.Rect, value: []const u8, fill: [4]f32, font: f32, clip: palette.Rect) void {
     const w = textWidth(.ui_bold, font, value);
     const h = font * 1.4;
     drawText(state, .{ .x = area.x + @max((area.w - w) * 0.5, 0.0), .y = area.y + @max((area.h - h) * 0.5, 0.0), .w = @min(w + 1.0, area.w), .h = @min(h, area.h) }, value, fill, font, .ui_bold, clip);
 }
 
-fn fillRect(state: *runtime.AppState, area: palette.Rect, fill: [4]f32, clip: palette.Rect) void {
+pub fn fillRect(state: *runtime.AppState, area: palette.Rect, fill: [4]f32, clip: palette.Rect) void {
     const visible = intersect(snapped(area), clip);
     if (visible.w <= 0.0 or visible.h <= 0.0) return;
     state.palette_overlay_batch.rect(state.allocator, visible, color(fill)) catch {};
@@ -1441,7 +1495,7 @@ fn fillRect(state: *runtime.AppState, area: palette.Rect, fill: [4]f32, clip: pa
 
 /// One bordered surface: whole-pixel stroke and edges (crisp chrome); a
 /// clipped panel draws the stroke as an underlay with the fill inset.
-fn panel(state: *runtime.AppState, area: palette.Rect, fill: [4]f32, stroke: [4]f32, radius_in: f32, clip: palette.Rect) void {
+pub fn panel(state: *runtime.AppState, area: palette.Rect, fill: [4]f32, stroke: [4]f32, radius_in: f32, clip: palette.Rect) void {
     const box = snapped(area);
     if (box.w <= 0.0 or box.h <= 0.0) return;
     const visible = intersect(box, clip);
@@ -1458,17 +1512,17 @@ fn panel(state: *runtime.AppState, area: palette.Rect, fill: [4]f32, stroke: [4]
     if (inner.w > 0.0 and inner.h > 0.0) batch.roundedRectClipped(state.allocator, inner, color(fill), @max(radius - width, 0.0), snapped(clip)) catch {};
 }
 
-fn snapped(area: palette.Rect) palette.Rect {
+pub fn snapped(area: palette.Rect) palette.Rect {
     const x = @round(area.x);
     const y = @round(area.y);
     return .{ .x = x, .y = y, .w = @max(@round(area.x + area.w) - x, 0.0), .h = @max(@round(area.y + area.h) - y, 0.0) };
 }
 
-fn contains(area: palette.Rect, x: f32, y: f32) bool {
+pub fn contains(area: palette.Rect, x: f32, y: f32) bool {
     return area.w > 0.0 and area.h > 0.0 and x >= area.x and y >= area.y and x < area.x + area.w and y < area.y + area.h;
 }
 
-fn intersect(a: palette.Rect, b: palette.Rect) palette.Rect {
+pub fn intersect(a: palette.Rect, b: palette.Rect) palette.Rect {
     const x = @max(a.x, b.x);
     const y = @max(a.y, b.y);
     return .{ .x = x, .y = y, .w = @max(@min(a.x + a.w, b.x + b.w) - x, 0.0), .h = @max(@min(a.y + a.h, b.y + b.h) - y, 0.0) };

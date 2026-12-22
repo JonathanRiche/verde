@@ -21,6 +21,7 @@ const text_edit = @import("text_edit.zig");
 const companion_art = @import("companion_art.zig");
 const companion_art_data = @import("companion_art_data.zig");
 const rules_panel = @import("companion_rules_panel.zig");
+const memory_panel = @import("companion_memory_panel.zig");
 const file_icons = @import("file_icons.zig");
 const mentions = @import("verde_remote").mentions;
 const builtin = @import("builtin");
@@ -328,6 +329,7 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
         if (handleCompanionMentionPopupClick(state, x, y, down)) return true;
         if (state.handleMentionChipMouseButton(.companion, x, y, down)) return true;
     }
+    if (inspectorTabShown(state, .memory) and memory_panel.handleMenuPointer(state, inspectorTabBody(state), x, y, button, down)) return true;
     const result = state.companion_controller.handlePointerButton(x, y, button, down);
     if (button == 1 and !down) {
         if (state.companion_controller.endDockPress()) |was_click| {
@@ -341,12 +343,14 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
         name_dragging = false;
         return true;
     }
-    if (button == 1 and !down and memory_dragging) {
-        memory_dragging = false;
+    if (button == 1 and !down and memory_panel.endDrag()) return true;
+    if (button == 1 and !down and rules_panel.endFieldDrag()) return true;
+    // Any other click takes the keyboard from the text (Save leaves it there).
+    if (down and result.action != .memory_text and result.action != .memory_save) memory_panel.blur();
+    if (down and button == 3 and companion.menu == .none and companion.hitAt(x, y) == .memory_text) {
+        memory_panel.openMenu(state, x, y);
         return true;
     }
-    if (button == 1 and !down and rules_panel.endFieldDrag()) return true;
-    if (down and !result.consumed) memory_focused = false;
     if (down and !result.consumed) rules_panel.blurField();
     if (button == 1 and !down and companion.text_dragging) {
         companion.endTextDrag();
@@ -411,13 +415,11 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
             .full_more => state.companion_controller.openMenu(.more),
             .full_tab => if (result.index < FULL_TAB_COUNT) {
                 state.companion_controller.full_tab = @fromBackingInt(@intCast(result.index));
-                state.companion_controller.memory_scroll_y = 0.0;
                 state.requestCompanionReads();
             },
             .card_action => handleCardAction(state, result.index / 4, @intCast(result.index % 4)),
             .memory_file, .memory_text, .memory_save => if (down and button == 1) {
-                const main = mainViewGeometry(state) orelse computeGeometry(state, companion.frame_width, companion.frame_height);
-                pressMemory(state, main, action, result.index, x, y, clicks);
+                memory_panel.press(state, inspectorTabBody(state), action, result.index, x, y, clicks);
             },
             .rule_control, .rule_field, .rule_scope, .rule_pick => if (down and button == 1) {
                 const main = mainViewGeometry(state) orelse computeGeometry(state, companion.frame_width, companion.frame_height);
@@ -589,12 +591,7 @@ pub fn handleMouseMotion(state: *runtime.AppState, x: f32, y: f32, dragging: boo
         state.markDirty();
         return true;
     }
-    if (memory_dragging) {
-        const main = mainViewGeometry(state) orelse computeGeometry(state, companion.frame_width, companion.frame_height);
-        memory_field.moveTo(memoryOffsetAt(memoryLayout(main.tab_body).editor, x, y), true);
-        state.markDirty();
-        return true;
-    }
+    if (inspectorTabShown(state, .memory) and memory_panel.dragTo(state, inspectorTabBody(state), x, y)) return true;
     {
         const main = mainViewGeometry(state) orelse computeGeometry(state, companion.frame_width, companion.frame_height);
         if (rules_panel.dragField(state, main.tab_body, x, y)) return true;
@@ -642,7 +639,7 @@ pub fn handleWheel(state: *runtime.AppState, x: f32, y: f32, wheel_y: f32) bool 
     const geometry = computeGeometry(state, companion.frame_width, companion.frame_height);
     const wheel_geometry = mainViewGeometry(state) orelse geometry;
     if (companion.menu == .none and wheel_geometry.right_panel.w > 0.0 and companion.full_tab == .memory and pointInRect(wheel_geometry.tab_body, x, y)) {
-        state_memory_scroll = @max(state_memory_scroll + delta, 0.0);
+        memory_panel.scrollBy(state, delta);
         state.markDirty();
         return true;
     }
@@ -731,10 +728,12 @@ pub fn systemCursorAt(state: *runtime.AppState, x: f32, y: f32) ?palette.platfor
         if (companionMentionPopupWantsPointerAt(state, x, y)) return .pointer;
         if (state.mentionChipWantsPointerAt(.companion, x, y)) return .pointer;
     }
+    if (inspectorTabShown(state, .memory) and companion.menu == .none) if (memory_panel.ownsPointer(state)) if (memory_panel.cursorAt(state, inspectorTabBody(state), x, y)) |cursor| return cursor;
     const action = companion.hitAt(x, y) orelse return null;
     return switch (action) {
         .menu_dismiss, .live_pill, .sheet_backdrop, .sheet_body => .default,
-        .sheet_name_field, .memory_text, .rule_field => .text,
+        .sheet_name_field, .rule_field => .text,
+        .memory_text => memory_panel.cursorAt(state, inspectorTabBody(state), x, y) orelse .default,
         .body => if (companion.menu == .none and companion.view == .conversation and conversationMentionHitAt(x, y) != null)
             .pointer
         else if (companion.menu == .none and (overConversationText(state, x, y) or overScheduleText(state, x, y)))
@@ -4957,7 +4956,7 @@ fn registerFullViewHits(state: *runtime.AppState, geometry: Geometry) void {
             addTabHit(companion, layout.budget_inc, .budget_step, 1);
             addTabHit(companion, layout.freely, .routines_freely, 0);
         },
-        .memory => registerMemoryHits(state, geometry.tab_body),
+        .memory => memory_panel.registerHits(state, geometry.tab_body),
         .rules => rules_panel.registerHits(state, geometry.tab_body),
         .activity => {},
     }
@@ -5143,18 +5142,12 @@ fn runMainAction(state: *runtime.AppState, action: controller.HitAction, index: 
             companion.full_tab = .routines;
             if (companion.handleScheduleAction(.schedule_expand, index)) |intent| _ = state.companion_schedules.submit(intent);
         },
-        .memory_file => companion.memory_file = @min(index, MEMORY_FILES.len - 1),
-        .memory_save => saveMemory(state),
+        .memory_file, .memory_save, .memory_text => memory_panel.activate(state, action, index),
         // Scope chips are one stop; arrows pick, Enter/Space do nothing more.
         .rule_scope => {},
         .rule_control, .rule_field => rules_panel.activate(state, action, index),
         // The picker's rows are one stop: Enter/Space pick the highlighted chat.
         .rule_pick => rules_panel.pickHighlighted(state),
-        .memory_text => {
-            memory_focused = true;
-            companion.main_focus = null;
-            companion.main_focus_visible = false;
-        },
         else => {},
     }
 }
@@ -5649,7 +5642,7 @@ fn renderRightPanel(state: *runtime.AppState, geometry: Geometry) void {
             renderSchedules(state, geometry);
         },
         .activity => renderActivityTab(state, body),
-        .memory => renderMemoryEditor(state, body),
+        .memory => memory_panel.render(state, body),
         .rules => rules_panel.render(state, body),
         .settings => {
             renderTabMessage(state, .{ .x = body.x, .y = body.y, .w = body.w, .h = 60.0 * s }, "Appearance, which workspaces it works in, autonomy, and brain.");
@@ -5842,36 +5835,6 @@ fn formatAgo(buffer: []u8, ts_ms: i64, now_ms: i64) []const u8 {
     if (minutes < 60) return std.fmt.bufPrint(buffer, "{d}m ago", .{minutes}) catch "";
     if (minutes < 24 * 60) return std.fmt.bufPrint(buffer, "{d}h ago", .{@divFloor(minutes, 60)}) catch "";
     return std.fmt.bufPrint(buffer, "{d}d ago", .{@divFloor(minutes, 24 * 60)}) catch "";
-}
-
-// Memory: SOUL, USER, MEMORY, topics, and the journal, read-only, scrolled
-// with the wheel. Editing stays in the companion's folder for now.
-fn renderMemoryTab(state: *runtime.AppState, body: palette.Rect) void {
-    const s = companionScale();
-    const chrome = theme.companionChrome();
-    const companion = &state.companion_controller;
-    if (!companion.memory_loaded) return renderTabMessage(state, body, "Loading memory…");
-    const text = companion.memory_text[0..companion.memory_len];
-    const line_h = 16.0 * s;
-    var y = body.y - companion.memory_scroll_y;
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |raw| {
-        const heading = raw.len > 0 and (std.mem.eql(u8, raw, "SOUL") or std.mem.eql(u8, raw, "USER") or std.mem.eql(u8, raw, "MEMORY") or std.mem.startsWith(u8, raw, "TOPIC · ") or std.mem.startsWith(u8, raw, "JOURNAL · "));
-        const wrapped = wrapText(raw, body.w, if (heading) .ui_bold else .ui, 11.5 * s, 12);
-        if (raw.len == 0) y += line_h * 0.6;
-        for (wrapped.lines[0..wrapped.count]) |line| {
-            if (y + line_h > body.y and y < body.y + body.h) {
-                if (heading) {
-                    queueBoldText(state, .{ .x = body.x, .y = y, .w = body.w, .h = line_h }, line, color(chrome.text_subtle), 10.5 * s, body);
-                } else {
-                    queueText(state, .{ .x = body.x, .y = y, .w = body.w, .h = line_h }, line, color(chrome.text), 11.5 * s, body);
-                }
-            }
-            y += line_h;
-        }
-    }
-    const content_h = y + companion.memory_scroll_y - body.y;
-    companion.memory_scroll_y = std.math.clamp(companion.memory_scroll_y, 0.0, @max(content_h - body.h, 0.0));
 }
 
 /// Small caps section heading ("CREW BY WORKSPACE", "NEXT UP").
@@ -6068,204 +6031,7 @@ fn renderMoreMenu(state: *runtime.AppState, geometry: Geometry) void {
     }
 }
 
-// ---- memory tab editor ----------------------------------------------------------
-//
-// SOUL, USER and MEMORY open in an editable, selectable multi-line field
-// (click places the caret, drag/double/triple click select, Ctrl+C/X/V/A,
-// Enter inserts a newline, Ctrl+S or Save writes). "Topics & journal" is
-// the read-only combined view.
-
-const MEMORY_FILES = [_][]const u8{ "SOUL", "USER", "MEMORY", "Topics & journal" };
-const MEMORY_FONT: f32 = 11.5;
-const MEMORY_LINE_H: f32 = 16.0;
-const MAX_MEMORY_LINES: usize = 1024;
-
-var memory_field: text_edit.Field = .{ .multiline = true, .max_bytes = controller.MEMORY_FILE_CAPACITY };
-var memory_field_file: usize = std.math.maxInt(usize);
-var memory_field_generation: u32 = 0;
-var memory_field_dirty: bool = false;
-var memory_focused: bool = false;
-var memory_dragging: bool = false;
-
-const MemoryLine = struct { start: usize, end: usize, y: f32 };
-const MemoryLayout = struct {
-    chips: [MEMORY_FILES.len]palette.Rect,
-    editor: palette.Rect,
-    save: palette.Rect,
-};
-
-fn memoryLayout(body: palette.Rect) MemoryLayout {
-    const s = companionScale();
-    var layout: MemoryLayout = undefined;
-    var x = body.x;
-    for (MEMORY_FILES, 0..) |label, index| {
-        const w = text_measure.textWidth(.ui_bold, 11.0 * s, label) + 16.0 * s;
-        layout.chips[index] = .{ .x = x, .y = body.y, .w = w, .h = 24.0 * s };
-        x += w + 4.0 * s;
-    }
-    const top = body.y + 32.0 * s;
-    const save_h = 28.0 * s;
-    layout.save = .{ .x = body.x + body.w - 72.0 * s, .y = body.y + body.h - save_h, .w = 72.0 * s, .h = save_h };
-    layout.editor = .{ .x = body.x, .y = top, .w = body.w, .h = @max(layout.save.y - 8.0 * s - top, 0.0) };
-    return layout;
-}
-
-/// Keeps the field in step with the selected file and the last read,
-/// unless the user has unsaved edits.
-fn syncMemoryField(state: *runtime.AppState) void {
-    const companion = &state.companion_controller;
-    const file = companion.memory_file;
-    if (file >= 3) return;
-    const reload = memory_field_file != file or (!memory_field_dirty and memory_field_generation != companion.memory_generation);
-    if (!reload) return;
-    memory_field.setText(state.allocator, companion.memory_bodies[file][0..companion.memory_body_lens[file]]) catch return;
-    memory_field.moveTo(0, false);
-    memory_field_file = file;
-    memory_field_generation = companion.memory_generation;
-    memory_field_dirty = false;
-}
-
-/// Wrapped lines of the field (byte ranges into its text), top-aligned.
-fn memoryLines(editor: palette.Rect, out: []MemoryLine) []MemoryLine {
-    const s = companionScale();
-    const text = memory_field.value();
-    var count: usize = 0;
-    var y = editor.y + 6.0 * s - state_memory_scroll;
-    var start: usize = 0;
-    while (start <= text.len and count < out.len) {
-        const end = std.mem.indexOfScalarPos(u8, text, start, '\n') orelse text.len;
-        const logical = text[start..end];
-        const wrapped = wrapText(logical, @max(editor.w - 16.0 * s, 20.0 * s), .ui, MEMORY_FONT * s, MAX_WRAP_LINES);
-        if (wrapped.count == 0 or logical.len == 0) {
-            out[count] = .{ .start = start, .end = start, .y = y };
-            count += 1;
-            y += MEMORY_LINE_H * s;
-        } else for (wrapped.lines[0..wrapped.count]) |line| {
-            if (count == out.len) break;
-            const offset = start + (sliceOffset(logical, line) orelse 0);
-            out[count] = .{ .start = offset, .end = offset + line.len, .y = y };
-            count += 1;
-            y += MEMORY_LINE_H * s;
-        }
-        if (end == text.len) break;
-        start = end + 1;
-    }
-    return out[0..count];
-}
-
-var state_memory_scroll: f32 = 0.0;
-
-fn memoryOffsetAt(editor: palette.Rect, x: f32, y: f32) usize {
-    var buffer: [MAX_MEMORY_LINES]MemoryLine = undefined;
-    const lines = memoryLines(editor, &buffer);
-    if (lines.len == 0) return 0;
-    const s = companionScale();
-    var line = lines[lines.len - 1];
-    for (lines) |candidate| {
-        if (y < candidate.y + MEMORY_LINE_H * s) {
-            line = candidate;
-            break;
-        }
-    }
-    const text = memory_field.value();
-    return line.start + text_edit.offsetAtX(text[line.start..line.end], x - editor.x - 8.0 * s, MEMORY_FONT * s, memoryMeasure);
-}
-
-fn memoryMeasure(font: f32, text: []const u8, end: usize) f32 {
-    return text_measure.textPrefixWidth(.ui, text, font, end);
-}
-
-fn renderMemoryEditor(state: *runtime.AppState, body: palette.Rect) void {
-    const s = companionScale();
-    const chrome = theme.companionChrome();
-    const companion = &state.companion_controller;
-    const layout = memoryLayout(body);
-    for (MEMORY_FILES, layout.chips, 0..) |label, rect, index| {
-        const selected = index == companion.memory_file;
-        queuePanel(state, rect, color(if (selected) opaqueOver(surface(), chrome.menu_selected) else headerButtonFill(headerButtonHovered(state, rect))), color(if (selected) chrome.accent else hairline()), rect.h * 0.5, 1.0 * s);
-        queueCenteredText(state, rect, label, color(if (selected) chrome.text else chrome.text_muted), 11.0 * s, .ui_bold, body);
-    }
-    if (!companion.memory_loaded) return renderTabMessage(state, layout.editor, "Loading memory…");
-    if (companion.memory_file >= 3) {
-        // Topics and journal: the combined read-only view.
-        const text = companion.memory_text[0..companion.memory_len];
-        const start = std.mem.indexOf(u8, text, "TOPIC · ") orelse std.mem.indexOf(u8, text, "JOURNAL · ") orelse text.len;
-        return renderTabMessage(state, layout.editor, if (start < text.len) text[start..] else "No topics or journal entries yet.");
-    }
-    syncMemoryField(state);
-    queuePanel(state, layout.editor, color(chrome.surface_deep), color(if (memory_focused) chrome.accent else chrome.border), 8.0 * s, 1.0 * s);
-    var buffer: [MAX_MEMORY_LINES]MemoryLine = undefined;
-    const lines = memoryLines(layout.editor, &buffer);
-    const text = memory_field.value();
-    const font = MEMORY_FONT * s;
-    const clip = layout.editor;
-    const selection = memory_field.selection();
-    for (lines) |line| {
-        if (line.y + MEMORY_LINE_H * s < clip.y or line.y > clip.y + clip.h) continue;
-        const x0 = layout.editor.x + 8.0 * s;
-        if (selection) |range| if (range.end > line.start and range.start < line.end or (range.start <= line.start and range.end > line.end)) {
-            const a = @max(range.start, line.start);
-            const b = @min(range.end, line.end);
-            const sx = x0 + text_measure.textPrefixWidth(.ui, text[line.start..line.end], font, a - line.start);
-            const ex = x0 + text_measure.textPrefixWidth(.ui, text[line.start..line.end], font, b - line.start);
-            queueRoundedRectClipped(state, .{ .x = sx, .y = line.y, .w = @max(ex - sx, 3.0 * s), .h = MEMORY_LINE_H * s }, color(chrome.selection), 2.0 * s, clip);
-        };
-        queueText(state, .{ .x = x0, .y = line.y, .w = layout.editor.w - 16.0 * s, .h = MEMORY_LINE_H * s }, text[line.start..line.end], color(chrome.text), font, clip);
-        if (memory_focused and memory_field.cursor >= line.start and memory_field.cursor <= line.end and (memory_field.cursor < line.end or line.end == text.len or (line.end < text.len and text[line.end] == '\n'))) {
-            const cx = x0 + text_measure.textPrefixWidth(.ui, text[line.start..line.end], font, memory_field.cursor - line.start);
-            queueRect(state, .{ .x = @round(cx), .y = line.y + 1.0 * s, .w = @max(@round(1.0 * s), 1.0), .h = MEMORY_LINE_H * s - 2.0 * s }, color(chrome.text));
-        }
-    }
-    const save_hover = headerButtonHovered(state, layout.save);
-    queuePanel(state, layout.save, color(if (memory_field_dirty) chrome.accent else headerButtonFill(save_hover)), color(if (memory_field_dirty) chrome.accent else chrome.border), 7.0 * s, 1.0 * s);
-    queueCenteredText(state, layout.save, "Save", color(if (memory_field_dirty) chrome.accent_fg else chrome.text_muted), 11.5 * s, .ui_bold, body);
-    queueText(state, .{ .x = body.x, .y = layout.save.y + 6.0 * s, .w = layout.save.x - body.x - 8.0 * s, .h = 16.0 * s }, if (memory_field_dirty) "Unsaved changes · Ctrl+S saves" else framePrint(state, "{s}.md", .{MEMORY_FILES[companion.memory_file]}), color(chrome.text_subtle), 11.0 * s, body);
-}
-
-fn registerMemoryHits(state: *runtime.AppState, body: palette.Rect) void {
-    const companion = &state.companion_controller;
-    const layout = memoryLayout(body);
-    for (layout.chips, 0..) |rect, index| addTabHit(companion, rect, .memory_file, index);
-    if (companion.memory_file < 3) {
-        addTabHit(companion, layout.editor, .memory_text, 0);
-        addTabHit(companion, layout.save, .memory_save, 0);
-    }
-}
-
-fn pressMemory(state: *runtime.AppState, geometry: Geometry, action: controller.HitAction, index: usize, x: f32, y: f32, clicks: u8) void {
-    const companion = &state.companion_controller;
-    switch (action) {
-        .memory_file => {
-            companion.memory_file = @min(index, MEMORY_FILES.len - 1);
-            memory_focused = false;
-            state_memory_scroll = 0.0;
-        },
-        .memory_save => saveMemory(state),
-        .memory_text => {
-            memory_focused = true;
-            state.blurPaletteComposer();
-            const offset = memoryOffsetAt(memoryLayout(geometry.tab_body).editor, x, y);
-            if (clicks >= 3) {
-                memory_field.selectLineAt(offset);
-            } else if (clicks == 2) {
-                memory_field.selectWordAt(offset);
-            } else {
-                memory_field.moveTo(offset, false);
-                memory_field.anchor = offset;
-                memory_dragging = true;
-            }
-        },
-        else => {},
-    }
-    state.markDirty();
-}
-
-fn saveMemory(state: *runtime.AppState) void {
-    const file = state.companion_controller.memory_file;
-    if (file >= 3) return;
-    state.writeCompanionMemory(file, memory_field.value());
-    memory_field_dirty = false;
-}
+// ---- right-panel text input -----------------------------------------------------
 
 // Closing the inspector or changing its page hands input back immediately,
 // without discarding an unsaved memory draft or an open rule editor.
@@ -6275,63 +6041,39 @@ fn inspectorFieldsVisible(state: *const runtime.AppState) bool {
     return state.companion_controller.visibility == .sidecar_open;
 }
 
+/// `tab` is on screen in the sidecar or the main view's inspector.
+fn inspectorTabShown(state: *const runtime.AppState, tab: controller.FullTab) bool {
+    return state.companion_controller.full_tab == tab and inspectorFieldsVisible(state);
+}
+
+fn inspectorTabBody(state: *runtime.AppState) palette.Rect {
+    const companion = &state.companion_controller;
+    return (mainViewGeometry(state) orelse computeGeometry(state, companion.frame_width, companion.frame_height)).tab_body;
+}
+
 fn releaseHiddenInspectorInput(state: *runtime.AppState) bool {
     const visible = inspectorFieldsVisible(state);
-    if (!visible or state.companion_controller.full_tab != .memory) {
-        memory_focused = false;
-        memory_dragging = false;
-    }
-    if (!visible or state.companion_controller.full_tab != .rules) rules_panel.blurField();
+    if (!inspectorTabShown(state, .memory)) memory_panel.blur();
+    if (!inspectorTabShown(state, .rules)) rules_panel.blurField();
     return visible;
 }
 
-/// R9: keeps platform text input on while the rule editor's field is focused.
-pub fn rulesWantTextInput(state: *const runtime.AppState) bool {
-    return inspectorFieldsVisible(state) and rules_panel.wantsTextInput(state);
+/// Keeps platform text input on while a right-panel text field is focused.
+pub fn inspectorWantsTextInput(state: *const runtime.AppState) bool {
+    return inspectorFieldsVisible(state) and (rules_panel.wantsTextInput(state) or memory_panel.wantsTextInput(state));
 }
 
-/// Keys for the focused memory editor; Escape leaves it.
-pub fn handleMemoryKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEvent) bool {
+/// Keys for the focused text field of the Rules or Memory tab.
+pub fn handleInspectorKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEvent) bool {
     if (!releaseHiddenInspectorInput(state)) return false;
-    // R9: the Rules tab's text field shares this route.
     if (rules_panel.handleKeyDown(state, event)) return true;
-    if (!memory_focused or !event.down) return false;
-    if (state.companion_controller.full_tab != .memory) {
-        memory_focused = false;
-        return false;
-    }
-    if (event.key == .escape) {
-        memory_focused = false;
-        state.markDirty();
-        return true;
-    }
-    if (event.mod.primary() and event.key == .s) {
-        saveMemory(state);
-        return true;
-    }
-    if (event.key == .@"return" or event.key == .kp_enter) {
-        if (memory_field.insert(state.allocator, "\n") catch false) memory_field_dirty = true;
-        state.markDirty();
-        return true;
-    }
-    const chord = event.mod.primary() or event.mod.alt;
-    const result = memory_field.handleKeyWithClipboard(state, event.key, event.mod) catch return true;
-    switch (result) {
-        .changed => memory_field_dirty = true,
-        .moved, .submit, .cancel => {},
-        .unhandled => if (chord) return false,
-    }
-    state.markDirty();
-    return true;
+    return inspectorTabShown(state, .memory) and memory_panel.handleKey(state, inspectorTabBody(state), event);
 }
 
-pub fn handleMemoryTextInput(state: *runtime.AppState, text: []const u8) bool {
+pub fn handleInspectorTextInput(state: *runtime.AppState, text: []const u8) bool {
     if (!releaseHiddenInspectorInput(state)) return false;
     if (rules_panel.handleTextInput(state, text)) return true;
-    if (!memory_focused or state.companion_controller.full_tab != .memory) return false;
-    if (memory_field.insert(state.allocator, text) catch false) memory_field_dirty = true;
-    state.markDirty();
-    return true;
+    return inspectorTabShown(state, .memory) and memory_panel.handleTextInput(state, text);
 }
 
 // ---- create / edit sheets ---------------------------------------------------
@@ -8687,9 +8429,20 @@ fn deinitTestState(allocator: std.mem.Allocator, state: *runtime.AppState) void 
     state.codex_model_options.deinit(allocator);
     for (state.project_controller.projects.items) |*project| project.deinit(allocator);
     state.project_controller.projects.deinit(allocator);
+    state.companion_sync.deinit();
+    state.companion_controller.memory_docs.deinit(allocator);
     state.companion_composer.deinit(allocator);
     state.palette_overlay_batch.deinit(allocator);
     state.palette_frame_text_arena.deinit();
+}
+
+fn addTestCompanion(state: *runtime.AppState, index: usize, id: []const u8, name: []const u8) void {
+    const roster = &state.companion_roster;
+    roster.entries[index] = .{};
+    roster.entries[index].id.set(id);
+    roster.entries[index].name.set(name);
+    roster.count = @max(roster.count, index + 1);
+    roster.loaded = true;
 }
 
 fn expectBatchInsideWindow(batch: *const palette.RenderBatch, window: palette.Rect) !void {
@@ -10267,21 +10020,179 @@ test "full view needs-you cards carry their actions and activity and memory rend
 
     companion.full_tab = .memory;
     companion.memory_file = 0;
-    const text = "Calm and brief.";
-    @memcpy(companion.memory_bodies[0][0..text.len], text);
-    companion.memory_body_lens[0] = text.len;
-    companion.memory_generation +%= 1;
-    companion.memory_loaded = true;
-    defer {
-        memory_field.deinit(allocator);
-        memory_field_file = std.math.maxInt(usize);
-    }
+    addTestCompanion(&state, 0, "cmp_j", "Juniper");
+    defer memory_panel.reset(allocator);
+    state.applyCompanionRead(.memory, "cmp_j", "{\"soul\":\"Calm and brief.\",\"user\":\"\",\"memory\":\"\"}");
     registerHits(&state, computeGeometry(&state, 2000.0, 900.0));
     try std.testing.expectEqual(@as(usize, 1), countHits(&state, .memory_text));
     state.palette_overlay_batch.clear();
     render(&state, 2000.0, 900.0);
     try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Calm and brief."));
     try std.testing.expect(batchHasText(&state.palette_overlay_batch, "SOUL.md"));
+}
+
+/// The body of the newest `companion.memory.write` request.
+fn sentMemoryBody(state: *runtime.AppState, arena: std.mem.Allocator) ![]const u8 {
+    const sync = &state.companion_sync;
+    const json = if (sync.queue_len > 0) sync.queue[sync.queue_len - 1].params_json else (sync.job orelse return error.TestNothingSent).params_json;
+    const params = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});
+    return params.object.get("body").?.string;
+}
+
+test "memory editor loads, edits and saves files past 16 KB byte for byte" {
+    const storage_mod = @import("../state/storage.zig");
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+
+    // Multibyte text straddling the old 16 KB cap, exactly 64 KB, and more
+    // lines than the old layout held (with tabs and CRLF line endings).
+    var straddling: std.ArrayList(u8) = .empty;
+    try straddling.appendNTimes(arena, 'a', 16 * 1024 - 1);
+    try straddling.appendSlice(arena, "é€🦊 after the old limit\n");
+    try straddling.appendNTimes(arena, 'b', 9_000);
+    const full = try arena.alloc(u8, 64 * 1024);
+    for (full, 0..) |*byte, index| byte.* = if (index % 80 == 79) '\n' else 'c';
+    var many: std.ArrayList(u8) = .empty;
+    for (0..3000) |index| try many.print(arena, "\t{d} ü\r\n", .{index});
+
+    for ([_][]const u8{ straddling.items, full, many.items }, 0..) |body, file| {
+        var state: runtime.AppState = undefined;
+        try testState(allocator, &state);
+        defer deinitTestState(allocator, &state);
+        defer memory_panel.reset(allocator);
+        state.storage = &storage;
+        addTestCompanion(&state, 0, "cmp_j", "Juniper");
+        openTestPanel(&state, 2000.0, 900.0);
+        const companion = &state.companion_controller;
+        companion.expanded = true;
+        companion.full_tab = .memory;
+        companion.memory_file = file;
+        const key = ([_][]const u8{ "soul", "user", "memory" })[file];
+        var reply: std.json.ObjectMap = .empty;
+        for ([_][]const u8{ "soul", "user", "memory" }) |name| try reply.put(arena, name, .{ .string = "" });
+        try reply.put(arena, key, .{ .string = body });
+        state.applyCompanionRead(.memory, "cmp_j", try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = reply }, .{}));
+        registerHits(&state, computeGeometry(&state, 2000.0, 900.0));
+        const editor = memory_panel.editorFor(file);
+        try std.testing.expectEqualStrings(body, editor.value());
+
+        // Edit in place (one byte at the start keeps the 64 KB file at its
+        // cap), scroll to the end, and draw the last line.
+        editor.field.moveTo(0, false);
+        editor.field.moveTo(1, true);
+        memory_panel.activate(&state, .memory_text, 0);
+        try std.testing.expect(inspectorWantsTextInput(&state));
+        try std.testing.expect(handleInspectorTextInput(&state, "Z"));
+        const end_key: palette.event.KeyEvent = .{ .key = .end, .mod = .{ .ctrl = true } };
+        try std.testing.expect(handleInspectorKeyDown(&state, &end_key));
+        render(&state, 2000.0, 900.0);
+        const last = std.mem.trimEnd(u8, body, "\r\n");
+        try std.testing.expect(batchHasText(&state.palette_overlay_batch, last[last.len - 6 ..]));
+
+        const edited = try arena.dupe(u8, body);
+        edited[0] = 'Z';
+        const save_key: palette.event.KeyEvent = .{ .key = .s, .mod = .{ .ctrl = true } };
+        try std.testing.expect(handleInspectorKeyDown(&state, &save_key));
+        try std.testing.expectEqualStrings(edited, try sentMemoryBody(&state, arena));
+
+        // At the cap more text is refused, never clipped.
+        if (body.len == full.len) {
+            _ = handleInspectorTextInput(&state, "€");
+            try std.testing.expectEqualStrings(edited, editor.value());
+            try std.testing.expect(editor.refused);
+        }
+    }
+}
+
+test "memory drafts survive reads, failed saves and companion switches, and partial files are never saved" {
+    const storage_mod = @import("../state/storage.zig");
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+    defer memory_panel.reset(allocator);
+    state.storage = &storage;
+    addTestCompanion(&state, 0, "cmp_a", "Juniper");
+    addTestCompanion(&state, 1, "cmp_b", "Otto");
+    openTestPanel(&state, 2000.0, 900.0);
+    const companion = &state.companion_controller;
+    companion.expanded = true;
+    companion.full_tab = .memory;
+    companion.memory_file = 0;
+    const docs = &companion.memory_docs;
+    const first = "{\"soul\":\"one\",\"user\":\"\",\"memory\":\"\"}";
+    state.applyCompanionRead(.memory, "cmp_a", first);
+    memory_panel.sync(&state);
+    const editor = memory_panel.editorFor(0);
+    memory_panel.activate(&state, .memory_text, 0);
+    try std.testing.expect(handleInspectorTextInput(&state, "my "));
+
+    // A background read and a refused save both leave the draft.
+    state.applyCompanionRead(.memory, "cmp_a", first);
+    memory_panel.sync(&state);
+    try std.testing.expectEqualStrings("my one", editor.value());
+    memory_panel.save(&state);
+    try std.testing.expect(docs.saving != null);
+    docs.finishSave(false, "Refused.");
+    state.applyCompanionRead(.memory, "cmp_a", first);
+    memory_panel.sync(&state);
+    try std.testing.expectEqualStrings("my one", editor.value());
+
+    // Another companion never shows or saves it; coming back restores it.
+    state.companion_roster.active_index = 1;
+    memory_panel.sync(&state);
+    memory_panel.save(&state);
+    try std.testing.expect(docs.saving == null);
+    try std.testing.expectEqualStrings("", editor.value());
+    state.applyCompanionRead(.memory, "cmp_b", "{\"soul\":\"otto\",\"user\":\"\",\"memory\":\"\"}");
+    memory_panel.sync(&state);
+    try std.testing.expectEqualStrings("otto", editor.value());
+    state.companion_roster.active_index = 0;
+    memory_panel.sync(&state);
+    state.applyCompanionRead(.memory, "cmp_a", first);
+    memory_panel.sync(&state);
+    try std.testing.expectEqualStrings("my one", editor.value());
+
+    // Once saved, the next read replaces the text again.
+    memory_panel.save(&state);
+    docs.finishSave(true, "");
+    memory_panel.sync(&state);
+    state.applyCompanionRead(.memory, "cmp_a", "{\"soul\":\"two\",\"user\":\"\",\"memory\":\"\"}");
+    memory_panel.sync(&state);
+    try std.testing.expectEqualStrings("two", editor.value());
+
+    // Over the cap: shown whole, read-only, and Save says why.
+    const big = try arena.alloc(u8, 64 * 1024 + 1);
+    @memset(big, 'x');
+    state.applyCompanionRead(.memory, "cmp_a", try std.json.Stringify.valueAlloc(arena, .{ .soul = big, .user = "", .memory = "" }, .{}));
+    memory_panel.sync(&state);
+    try std.testing.expectEqualStrings(big, editor.value());
+    editor.focused = true;
+    _ = handleInspectorTextInput(&state, "y");
+    try std.testing.expectEqualStrings(big, editor.value());
+    memory_panel.save(&state);
+    try std.testing.expect(docs.saving == null);
+    render(&state, 2000.0, 900.0);
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "over the 64 KB limit"));
 }
 
 test "companion main view uses only the unified inspector geometry" {
@@ -10316,8 +10227,8 @@ test "companion main view uses only the unified inspector geometry" {
         try std.testing.expectEqual(@as(f32, 0), paneReserve(&state, inspector_body));
         try std.testing.expect(!floatingDockVisible(&state));
         state.companion_controller.full_tab = .memory;
-        memory_focused = true;
-        memory_dragging = true;
+        memory_panel.editorFor(state.companion_controller.memory_file).focused = true;
+        memory_panel.editorFor(state.companion_controller.memory_file).dragging = true;
         panel.open = false;
         // Closing the inspector hides the tab body and releases memory focus,
         // while keeping the single 56px center header (Juniper ▾ + ⋯) visible.
@@ -10325,9 +10236,9 @@ test "companion main view uses only the unified inspector geometry" {
         try std.testing.expect(closed_geometry.header.w > 0);
         try std.testing.expectEqual(@as(f32, 0), closed_geometry.right_panel.w);
         var hidden_key: palette.event.KeyEvent = .{ .key = .@"return" };
-        try std.testing.expect(!handleMemoryKeyDown(&state, &hidden_key));
-        try std.testing.expect(!handleMemoryTextInput(&state, "hidden"));
-        try std.testing.expect(!memory_focused and !memory_dragging);
+        try std.testing.expect(!handleInspectorKeyDown(&state, &hidden_key));
+        try std.testing.expect(!handleInspectorTextInput(&state, "hidden"));
+        try std.testing.expect(!memory_panel.editorFor(state.companion_controller.memory_file).focused and !memory_panel.editorFor(state.companion_controller.memory_file).dragging);
     }
 }
 
@@ -10411,11 +10322,11 @@ test "R9 rules tab: rules and commitments render as hits and stops, the editor s
 
     // Add rule: the field takes typing; Enter saves through companion.rule.upsert.
     rules_panel.activate(&state, .rule_control, rules_panel.code(.add, 0));
-    try std.testing.expect(rulesWantTextInput(&state));
-    try std.testing.expect(handleMemoryTextInput(&state, "Ask before pushing"));
+    try std.testing.expect(inspectorWantsTextInput(&state));
+    try std.testing.expect(handleInspectorTextInput(&state, "Ask before pushing"));
     const enter: palette.event.KeyEvent = .{ .key = .@"return" };
-    try std.testing.expect(handleMemoryKeyDown(&state, &enter));
-    try std.testing.expect(!rulesWantTextInput(&state));
+    try std.testing.expect(handleInspectorKeyDown(&state, &enter));
+    try std.testing.expect(!inspectorWantsTextInput(&state));
     // Delete arms first, then deletes; Done resolves the commitment.
     rules_panel.activate(&state, .rule_control, rules_panel.code(.delete, 1));
     rules_panel.activate(&state, .rule_control, rules_panel.code(.delete, 1));
@@ -10440,7 +10351,7 @@ test "R9 rules tab: rules and commitments render as hits and stops, the editor s
     try std.testing.expectEqual(@as(usize, 1), scope_stops);
     try std.testing.expect(countHits(&state, .rule_scope) >= 2);
     const escape: palette.event.KeyEvent = .{ .key = .escape };
-    try std.testing.expect(handleMemoryKeyDown(&state, &escape));
+    try std.testing.expect(handleInspectorKeyDown(&state, &escape));
     registerHits(&state, computeGeometry(&state, 2000.0, 900.0));
     try std.testing.expectEqual(@as(usize, 0), countHits(&state, .rule_field));
 
@@ -10451,7 +10362,7 @@ test "R9 rules tab: rules and commitments render as hits and stops, the editor s
     companion.crew[0].title.set("Release checks");
     companion.crew_count = 1;
     rules_panel.activate(&state, .rule_control, rules_panel.code(.add, 0));
-    try std.testing.expect(handleMemoryTextInput(&state, "No watch on releases"));
+    try std.testing.expect(handleInspectorTextInput(&state, "No watch on releases"));
     rules_panel.moveScope(&state, false);
     registerHits(&state, computeGeometry(&state, 2000.0, 900.0));
     try std.testing.expectEqual(@as(usize, 2), countHits(&state, .rule_field));
@@ -10465,12 +10376,12 @@ test "R9 rules tab: rules and commitments render as hits and stops, the editor s
     rules_panel.activate(&state, .rule_control, rules_panel.code(.save, 0));
     try std.testing.expectEqual(@as(usize, 3), rules_store.capturedRequests().len);
     rules_panel.activate(&state, .rule_field, 1);
-    try std.testing.expect(rulesWantTextInput(&state));
-    try std.testing.expect(handleMemoryTextInput(&state, "release"));
+    try std.testing.expect(inspectorWantsTextInput(&state));
+    try std.testing.expect(handleInspectorTextInput(&state, "release"));
     var found: [rules_panel.MAX_PICKS]rules_panel.Pick = undefined;
     try std.testing.expectEqual(@as(usize, 1), rules_panel.picks(&state, &found));
     try std.testing.expect(found[0].crew);
-    try std.testing.expect(handleMemoryKeyDown(&state, &enter));
+    try std.testing.expect(handleInspectorKeyDown(&state, &enter));
     rules_panel.activate(&state, .rule_control, rules_panel.code(.save, 0));
     const chat_sent = rules_store.capturedRequests();
     try std.testing.expectEqual(@as(usize, 4), chat_sent.len);

@@ -90,6 +90,8 @@ test {
     _ = @import("state/linked_chats_controller.zig");
     _ = @import("state/companion_roster.zig");
     _ = @import("state/companion_sync.zig");
+    _ = @import("state/companion_memory.zig");
+    _ = @import("ui/companion_text_editor.zig");
     _ = @import("state/remote_companion_sync.zig");
     _ = @import("state/companion_rules.zig");
     _ = @import("state/schedules_sync.zig");

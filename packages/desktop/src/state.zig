@@ -62,6 +62,7 @@ const acknowledgement_controller = @import("state/acknowledgement_controller.zig
 const composer_controller = @import("state/composer_controller.zig");
 const companion_controller = @import("state/companion_controller.zig");
 const companion_roster_mod = @import("state/companion_roster.zig");
+const companion_memory_mod = @import("state/companion_memory.zig");
 const companion_sync_mod = @import("state/companion_sync.zig");
 const remote_companion_sync_mod = @import("state/remote_companion_sync.zig");
 const schedules_sync_mod = @import("state/schedules_sync.zig");
@@ -14350,6 +14351,10 @@ pub const AppState = struct {
             },
             .mutated => |mutated| {
                 defer self.allocator.free(mutated.json);
+                if (mutated.mutation == .memory_write) {
+                    self.companion_controller.memory_docs.finishSave(true, "");
+                    self.markDirty();
+                }
                 if (mutated.mutation == .create) {
                     var id_buffer: [96]u8 = undefined;
                     if (companion_roster_mod.companionIdFromResult(self.allocator, mutated.json, &id_buffer)) |id| {
@@ -14364,9 +14369,12 @@ pub const AppState = struct {
             .failed => |mutation| if (mutation) |value| self.noteCompanionFailure(value, "Could not reach the daemon. Your change was not saved."),
             .read => |read| {
                 defer self.allocator.free(read.json);
-                self.applyCompanionRead(read.read, read.json);
+                self.applyCompanionRead(read.read, read.id.slice(), read.json);
             },
-            .read_failed => {},
+            .read_failed => |read| if (read == .memory and !self.companion_controller.memory_docs.read_failed) {
+                self.companion_controller.memory_docs.read_failed = true;
+                self.markDirty();
+            },
         }
         self.companion_sync.pump(self.storage.pref_path, roster.loaded, unixTimestampMs());
         if (self.runtime_service) |service| {
@@ -14427,7 +14435,8 @@ pub const AppState = struct {
         self.companion_sync.requestRead(.needs_you, id);
         switch (self.companion_controller.full_tab) {
             .activity => self.companion_sync.requestRead(.activity, id),
-            .memory => self.companion_sync.requestRead(.memory, id),
+            // Another device's memory is not on this daemon.
+            .memory => if (!active.is_remote) self.companion_sync.requestRead(.memory, id),
             else => {},
         }
     }
@@ -14437,7 +14446,8 @@ pub const AppState = struct {
         return if (value == .string) value.string else "";
     }
 
-    fn applyCompanionRead(self: *AppState, read: companion_sync_mod.Read, json: []const u8) void {
+    /// `id` is the companion the read was sent for.
+    pub fn applyCompanionRead(self: *AppState, read: companion_sync_mod.Read, id: []const u8, json: []const u8) void {
         const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, json, .{}) catch return;
         defer parsed.deinit();
         if (parsed.value != .object) return;
@@ -14523,46 +14533,15 @@ pub const AppState = struct {
                 }
             },
             .memory => {
-                panel.memory_loaded = true;
-                var len: usize = 0;
-                const out = &panel.memory_text;
-                const sections = [_]struct { key: []const u8, title: []const u8 }{
-                    .{ .key = "soul", .title = "SOUL" },
-                    .{ .key = "user", .title = "USER" },
-                    .{ .key = "memory", .title = "MEMORY" },
+                panel.memory_docs.apply(self.allocator, id, root) catch |err| {
+                    log.err("could not hold companion memory: {s}", .{@errorName(err)});
+                    panel.memory_docs.read_failed = true;
                 };
-                for (sections, 0..) |section, index| {
-                    len = appendMemorySection(out, len, section.title, jsonString(root, section.key));
-                    const body = jsonString(root, section.key);
-                    const n = @min(body.len, panel.memory_bodies[index].len);
-                    @memcpy(panel.memory_bodies[index][0..n], body[0..n]);
-                    panel.memory_body_lens[index] = n;
-                }
-                panel.memory_generation +%= 1;
-                inline for (.{ .{ "topics", "name", "TOPIC · " }, .{ "journal", "date", "JOURNAL · " } }) |group| {
-                    if (root.get(group[0])) |list| if (list == .array) for (list.array.items) |item| {
-                        if (item != .object) continue;
-                        var title_buf: [96]u8 = undefined;
-                        const title = std.fmt.bufPrint(&title_buf, "{s}{s}", .{ group[2], jsonString(item.object, group[1]) }) catch group[2];
-                        len = appendMemorySection(out, len, title, jsonString(item.object, "body"));
-                    };
-                }
-                panel.memory_len = len;
+                self.markDirty();
             },
         }
         // Companion crew/needs/activity/memory reads populate transient UI
         // state only; do not trigger a full `state.snapshot.replace` write.
-    }
-
-    fn appendMemorySection(out: []u8, start: usize, title: []const u8, body: []const u8) usize {
-        var len = start;
-        const trimmed = std.mem.trim(u8, body, " \t\r\n");
-        for ([_][]const u8{ if (len > 0) "\n\n" else "", title, "\n", if (trimmed.len > 0) trimmed else "(empty)" }) |part| {
-            const n = @min(part.len, out.len - len);
-            @memcpy(out[len..][0..n], part[0..n]);
-            len += n;
-        }
-        return len;
     }
 
     /// A needs-you card's button: 0 is the primary action (Approve, Allow once,
@@ -14617,6 +14596,8 @@ pub const AppState = struct {
 
     fn noteCompanionFailure(self: *AppState, mutation: companion_sync_mod.Mutation, message: []const u8) void {
         const panel = &self.companion_controller;
+        // The Memory tab keeps the draft and shows why it was not saved.
+        if (mutation == .memory_write) panel.memory_docs.finishSave(false, message);
         if (mutation == .create and panel.menu == .create) {
             panel.sheet.submitting = false;
             panel.sheet.error_text.set(message);
@@ -15768,16 +15749,18 @@ pub const AppState = struct {
     };
 
     /// Memory tab Save: writes SOUL.md, USER.md or MEMORY.md, then re-reads.
-    pub fn writeCompanionMemory(self: *AppState, file_index: usize, body: []const u8) void {
-        const companion = self.companion_roster.activeConst() orelse return;
-        const files = [_][]const u8{ "soul", "user", "memory" };
-        if (file_index >= files.len) return;
-        if (!self.companion_sync.enqueue(.memory_write, .{ .id = companion.id.slice(), .file = files[file_index], .body = body })) {
-            self.companion_controller.ui_error = "Too many companion changes at once. Try again in a moment.";
-        }
+    /// `memory_docs` carries the outcome. False when nothing was queued.
+    pub fn writeCompanionMemory(self: *AppState, file_index: usize, body: []const u8) bool {
+        const docs = &self.companion_controller.memory_docs;
+        const companion = self.companion_roster.activeConst() orelse return false;
+        if (file_index >= companion_memory_mod.FILES.len or companion.is_remote or docs.saving != null) return false;
+        if (!self.companion_sync.enqueue(.memory_write, .{ .id = companion.id.slice(), .file = companion_memory_mod.FILES[file_index], .body = body })) return false;
+        docs.saving = .{ .id = .{}, .file = file_index };
+        docs.saving.?.id.set(companion.id.slice());
         self.companion_sync.requestRead(.memory, companion.id.slice());
         self.companion_sync.pump(self.storage.pref_path, self.companion_roster.loaded, unixTimestampMs());
         self.markDirty();
+        return true;
     }
 
     /// ⚙︎ / Edit: daily background-turn limit, in steps of 5 (1..1000).
@@ -19169,6 +19152,7 @@ pub const AppState = struct {
         // Join linked-chat fetch workers before any owner they read from goes away.
         self.linked_chats.deinit(self.allocator);
         self.companion_sync.deinit();
+        self.companion_controller.memory_docs.deinit(self.allocator);
         self.remote_companion_sync.deinit(self.allocator);
         self.companion_schedules.deinit();
         self.live_voice.deinit();

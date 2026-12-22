@@ -2080,8 +2080,8 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                     return true;
                 }
             }
-            if (companion_ui.handleMemoryKeyDown(state, key_event)) {
-                // Companion memory editor (main view, Memory tab).
+            if (companion_ui.handleInspectorKeyDown(state, key_event)) {
+                // Companion right-panel text (Rules and Memory tabs).
                 transient_keys.capture(key_event);
                 syncWindowTextInput(window, state);
                 return true;
@@ -2477,7 +2477,7 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 syncWindowTextInput(window, state);
                 return true;
             }
-            if (companion_ui.handleMemoryTextInput(state, text_input)) {
+            if (companion_ui.handleInspectorTextInput(state, text_input)) {
                 syncWindowTextInput(window, state);
                 return true;
             }
@@ -3038,8 +3038,8 @@ fn syncWindowTextInput(window: *palette.platform.Window, state: *AppState) void 
         state.prefix_help_search_active or
         state.composer_controller.composer.focused or
         (state.isCompanionEnabled() and state.companion_composer.focused) or
-        // R9: the companion Rules tab's rule text field.
-        companion_ui.rulesWantTextInput(state) or
+        // Text fields of the companion's Rules and Memory tabs.
+        companion_ui.inspectorWantsTextInput(state) or
         // The model picker's embedded search field consumes typed characters
         // while the popover is open.
         state.composer_controller.model_picker.isOpen() or

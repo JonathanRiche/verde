@@ -11,6 +11,7 @@ const Self = @This();
 const std = @import("std");
 const loop_wakeup = @import("loop_wakeup");
 const daemon_client = @import("../daemon/client.zig");
+const roster_model = @import("companion_roster.zig");
 
 const log = std.log.scoped(.companion_sync);
 
@@ -102,6 +103,8 @@ pub const ErrorCode = struct {
     }
 };
 
+pub const ReadId = roster_model.Text(96);
+
 const Job = struct {
     kind: JobKind,
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -112,6 +115,8 @@ const Job = struct {
     result_json: ?[]u8 = null,
     error_code: ErrorCode = .{},
     failed: bool = false,
+    /// Companion a read is for; empty for the crew index.
+    read_id: ReadId = .{},
 
     fn destroy(self: *Job) void {
         const page = std.heap.page_allocator;
@@ -136,7 +141,7 @@ pub const Outcome = union(enum) {
     /// No answer (daemon down or a transport error).
     failed: ?Mutation,
     /// An R2 read landed (result object, owned by the caller's allocator).
-    read: struct { read: Read, json: []u8 },
+    read: struct { read: Read, id: ReadId, json: []u8 },
     /// An R2 read failed (older daemon: `unknown_method`); the view degrades.
     read_failed: Read,
 };
@@ -238,6 +243,7 @@ pub fn pump(self: *Self, pref_path: []const u8, loaded: bool, now_ms: i64) void 
             };
             if (read != .crew and id.len == 0) return;
             self.job = spawn(.{ .read = read }, pref_path, params);
+            if (self.job) |job| job.read_id.set(id);
             return;
         }
     }
@@ -260,7 +266,7 @@ pub fn poll(self: *Self, allocator: std.mem.Allocator) Outcome {
         const read = job.kind.read;
         if (job.failed or job.error_code.len > 0) return .{ .read_failed = read };
         const json = allocator.dupe(u8, job.result_json orelse return .{ .read_failed = read }) catch return .{ .read_failed = read };
-        return .{ .read = .{ .read = read, .json = json } };
+        return .{ .read = .{ .read = read, .id = job.read_id, .json = json } };
     }
     const mutation: ?Mutation = switch (job.kind) {
         .list, .read => null,
