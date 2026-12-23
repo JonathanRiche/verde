@@ -5,7 +5,7 @@ Tailscale or Connect flow, start with [Verde Serve, Pair, and
 Connect](serve-pair-connect.md). A manually administered runtime does not
 require a Verde account or hosted control plane.
 
-The standalone `verde-daemon` and secured, loopback-only `verde-web` gateway are implemented. Tailscale Serve can terminate direct private HTTPS in front of that loopback listener; an SSH local forward remains an advanced/recovery path. A non-root container image and Compose example package the same artifacts for a dedicated Linux VM. The native desktop can add, edit, and remove non-secret connections from Settings › Runtimes & connections or the runtime picker (direct HTTPS Pair, SSH with an administrator token, or a Connect control plane), choose workspace defaults, require explicit runtime/instance trust, show Local and configured runtimes with live state, surface repository bindings and provider readiness reported by the verified runtime, and run text-only native chat through an exactly pinned runtime. Remote attachments, PTYs/TUIs, guided provider login, and desktop repository add/clone are not complete yet.
+The standalone `verde-daemon` and secured, loopback-only `verde-web` gateway are implemented. Tailscale Serve can terminate direct private HTTPS in front of that loopback listener; an SSH local forward remains an advanced/recovery path. A non-root container image and Compose example package the same artifacts for a dedicated Linux VM. The native desktop can add, edit, and remove non-secret connections from Settings → Machines or the runtime picker (direct HTTPS Pair, SSH with an administrator token, or a Connect control plane), choose workspace defaults, require explicit runtime/instance trust, show Local and configured runtimes with live state, surface repository bindings and provider readiness reported by the verified runtime, and run text-only native chat through an exactly pinned runtime. Remote attachments, PTYs/TUIs, guided provider login, and desktop repository add/clone are not complete yet.
 
 ## Security and process model
 
@@ -451,7 +451,7 @@ This manual fixed-port `ssh -L` workflow trusts the client machine's local-user 
 
 ### Prepare and use a native desktop profile
 
-On the desktop machine, either the Settings › **Runtimes & connections** card (or **Add connection…** in the runtime picker under the prompt) or the offline CLI creates the non-secret connection profile. Both paths hold the same cross-process lock across the complete load-modify-save transaction and reread the document before adopting it. If you used the systemd unit above, its remote gateway port is `7420`:
+On the desktop machine, either **Settings → Machines** (the **Runtimes & connections** card, or **Add connection…** in the runtime picker under the prompt) or the offline CLI creates the non-secret connection profile. Both paths hold the same cross-process lock across the complete load-modify-save transaction and reread the document before adopting it. If you used the systemd unit above, its remote gateway port is `7420`:
 
 ```bash
 verde runtime add-ssh \
@@ -471,8 +471,7 @@ Once the profile reports Connected, send a text-only prompt normally. The thread
 
 ### Recover a desktop connection
 
-The runtime control below the prompt and **Settings › Runtimes &
-connections** show the same typed status and recovery actions:
+The runtime control below the prompt and **Settings → Machines** show the same typed status and recovery actions:
 
 - **Offline**, **Unreachable**, and other transient transport failures retry with
   bounded backoff. **Connect**, **Retry**, or **Reconnect** starts an immediate
@@ -511,7 +510,7 @@ verde runtime default \
 verde runtime default --workspace <workspace-id> --json
 ```
 
-The desktop command palette also provides **Use Current Chat Runtime as Workspace Default** and **Use Local as Workspace Runtime Default**, and each row in Settings › Runtimes & connections has **Use as default**. None of these rewrites an existing thread. Editing a saved connection's host, user, or ports clears its persisted runtime/instance pin and disconnects it; the next connect asks for trust again. Removing a connection leaves already-pinned chats locked and marked unavailable. `verde runtime default --workspace <workspace-id> --clear` removes the saved mapping, making Local the effective fallback. If a saved profile is later removed, new drafts fall back to Local while the CLI reports the stale preference.
+The desktop command palette also provides **Use Current Chat Runtime as Workspace Default** and **Use Local as Workspace Runtime Default**, and each row in Settings → Machines has **Use as default**. None of these rewrites an existing thread. Editing a saved connection's host, user, or ports clears its persisted runtime/instance pin and disconnects it; the next connect asks for trust again. Removing a connection leaves already-pinned chats locked and marked unavailable. `verde runtime default --workspace <workspace-id> --clear` removes the saved mapping, making Local the effective fallback. If a saved profile is later removed, new drafts fall back to Local while the CLI reports the stale preference.
 
 Keep the forward bound to `127.0.0.1`, not `0.0.0.0`. Do not disable SSH host-key checking. Verde's desktop connection manager uses an observable, continuously owned listener plus an exact, bounded `ssh -W` process for each permitted call. Heartbeat and every post-trust RPC are targeted to the persisted runtime/instance pair and rejected before dispatch if that pair changes.
 

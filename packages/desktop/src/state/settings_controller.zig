@@ -151,7 +151,7 @@ pub const Category = enum(u8) {
             .usage => "Usage",
             .terminal => "Terminal",
             .browser => "Browser",
-            .connections => "Connections",
+            .connections => "Machines",
             .agents => "Agents",
             .app => "App",
         };

@@ -462,7 +462,7 @@ fn sidebarDockWidth(state: *const runtime.AppState, width: f32) f32 {
 }
 
 /// One drawer width for every page so switching categories never resizes the
-/// panel; Connections rows wrap their buttons when the width runs short.
+/// panel; Machines rows wrap their buttons when the width runs short.
 const PANEL_W_UI: f32 = 640.0;
 /// Dims the whole window behind the drawer (sidebar, workspace, Companion),
 /// as strongly as the command palette; clicks there dismiss (see registerHits).
@@ -591,7 +591,7 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) SettingsLayo
         .h = @max(modal.h - header.h, 0.0),
     };
     const content_w = content.w;
-    // Only the Connections page shows the phone card; measuring it elsewhere is wasted shaping.
+    // Only the Machines page shows the phone card; measuring it elsewhere is wasted shaping.
     const phone_h = if (category == .connections) phoneCard(state, .{ .x = 0, .y = 0, .w = content_w, .h = 0 }, .{ .x = 0, .y = 0, .w = 0, .h = 0 }, false, null) else 0.0;
     const runtimes_w = content_w;
     const runtimes_h = planRuntimeCard(state, 0.0, 0.0, runtimes_w, m).height;
@@ -4878,13 +4878,13 @@ fn drawRuntimeRow(state: *runtime.AppState, row_plan: *const RuntimeRowPlan, cli
 }
 
 // ---------------------------------------------------------------------------
-// Connections page: shared row primitives
+// Machines page: shared row primitives
 // ---------------------------------------------------------------------------
 
 const QueueHitFn = *const fn (*runtime.AppState, palette.Rect, runtime.PaletteModalAction, usize) void;
 const ZERO_RECT: palette.Rect = .{ .x = 0.0, .y = 0.0, .w = 0.0, .h = 0.0 };
 
-/// Status tones on the Connections page: green only when something works
+/// Status tones on the Machines page: green only when something works
 /// (connected, signed in, ready), neutral for idle states (available, not
 /// installed, checking), amber only for a problem the user can fix, red for
 /// failures and revocations.
@@ -4916,7 +4916,7 @@ fn detailTone(tone: @FieldType(DetailLine, "tone")) ConnTone {
     };
 }
 
-/// Geometry tokens shared by Connections rows (runtimes, machines, paired
+/// Geometry tokens shared by Machines rows (runtimes, machines, paired
 /// devices): a title line over a dot-led status line, compact buttons.
 const ConnMetrics = struct {
     pad_x: f32,
@@ -4960,7 +4960,7 @@ fn connLineHeight(font: f32) f32 {
     return @round(font * 1.3);
 }
 
-/// Direct-mapped memo of Connections text widths. Rows are measured for
+/// Direct-mapped memo of Machines text widths. Rows are measured for
 /// layout, hit testing and drawing every frame and their "·" lines take the
 /// GPU shaping path, so uncached measurement made the page lag on hover.
 const ConnWidthSlot = struct { key: u64 = 0, width: f32 = 0.0 };
@@ -5041,7 +5041,7 @@ const ConnButton = struct {
     }
 };
 
-/// One walk over a Connections section that measures it (`draw` false,
+/// One walk over a Machines section that measures it (`draw` false,
 /// no `queue_hit`), registers its hits and Tab stops in visual order, or
 /// draws it, so the three can never disagree. `y` advances as it goes.
 const ConnPass = struct {
@@ -5236,7 +5236,7 @@ fn queuePanelClipped(state: *runtime.AppState, rect: palette.Rect, fill: [4]f32,
     };
 }
 
-/// "Details" disclosures open on the Connections page, keyed by a hash of
+/// "Details" disclosures open on the Machines page, keyed by a hash of
 /// the runtime profile or paired device id so they follow the item.
 var open_details: [16]u64 = @splat(0);
 
@@ -6536,7 +6536,7 @@ const REMOTE_BLOCKER_ACTION: usize = REMOTE_SWITCH_ACTION + 1;
 /// "Details" disclosure of runtime row `r`: `RUNTIME_DETAILS_ACTION + r`. It
 /// rides the phone action space because it only changes this page's view.
 const RUNTIME_DETAILS_ACTION: usize = 1 << 21;
-/// Selectable text blocks in the Connections page (settings_text_selection).
+/// Selectable text blocks in the Machines page (settings_text_selection).
 const REMOTE_STATUS_BLOCK: u32 = 1;
 const REMOTE_BLOCKER_BLOCK: u32 = 2;
 const REMOTE_DETAIL_BLOCK: u32 = 3;

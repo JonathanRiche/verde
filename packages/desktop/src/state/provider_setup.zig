@@ -91,7 +91,7 @@ pub const RowNote = enum {
     }
 };
 
-/// Runtime tools set up from Settings > Connections with the same dialog and
+/// Runtime tools set up from Settings > Machines with the same dialog and
 /// terminal as providers (see `remote_github.zig`); never a dialog row.
 pub const Tool = enum {
     github,
@@ -150,7 +150,7 @@ pub const Setup = struct {
     /// Bumped on every target change so stale remote status is discarded.
     target_generation: u32 = 0,
     pin: Pin = .auto,
-    /// The runtime Settings > Connections opened the dialog for (`.runtime`).
+    /// The runtime Settings > Machines opened the dialog for (`.runtime`).
     pinned_profile_id: ?[]u8 = null,
     /// Carries `dock`'s command when it runs on `target_profile_id`.
     remote: ?*remote_terminal.Pump = null,
@@ -164,7 +164,7 @@ pub const Setup = struct {
     /// `remote_auth_probe.zig`); at most one runs at a time.
     auth_probes: std.ArrayList(auth_probe.Entry) = .empty,
     active_probe: ?ActiveProbe = null,
-    /// The running command was launched from Settings > Connections, so a
+    /// The running command was launched from Settings > Machines, so a
     /// successful finish returns there.
     origin_settings: bool = false,
     /// When a successful remote sign-in returns to where it started; 0 when
@@ -626,7 +626,7 @@ fn oneOf(value: []const u8, candidates: []const []const u8) bool {
     return false;
 }
 
-/// Settings > Connections: opens the dialog on runtime `profile_id` and runs
+/// Settings > Machines: opens the dialog on runtime `profile_id` and runs
 /// `provider`'s install (when `missing`) or sign-in there.
 pub fn openForRuntime(self: anytype, profile_id: []const u8, provider: Provider, missing: bool) void {
     const sc = &self.settings_controller;
@@ -646,7 +646,7 @@ pub fn openForRuntime(self: anytype, profile_id: []const u8, provider: Provider,
     self.markDirty();
 }
 
-/// Settings > Connections: opens the dialog on runtime `profile_id` and runs
+/// Settings > Machines: opens the dialog on runtime `profile_id` and runs
 /// the GitHub CLI's install (when `missing`) or sign-in there. Finishing,
 /// Done, and Back return to Settings.
 pub fn openGithubForRuntime(self: anytype, profile_id: []const u8, missing: bool) void {
@@ -673,7 +673,7 @@ pub fn openGithubForRuntime(self: anytype, profile_id: []const u8, missing: bool
 }
 
 /// Back / Not now / Escape from the setup view: returns to where the flow
-/// started, Settings > Connections or the provider list.
+/// started, Settings > Machines or the provider list.
 pub fn back(self: anytype) void {
     finishFlow(self);
 }
@@ -891,7 +891,7 @@ fn startRemoteCommand(self: anytype, profile_id: []const u8, provider: Provider,
     const allocator = self.allocator;
     const service = self.runtime_service orelse return failRemoteStart(self, "Remote runtimes are unavailable right now.");
     const live = service.snapshot(profile_id) orelse return failRemoteStart(self, "That runtime is no longer configured.");
-    if (!live.execution_ready) return failRemoteStart(self, "Connect this runtime in Settings > Connections, then try again.");
+    if (!live.execution_ready) return failRemoteStart(self, "Connect this runtime in Settings > Machines, then try again.");
     const label = modeLabel(mode);
     const now_ms = platform_runtime.unixTimestampMs();
     var id_buf: [96]u8 = undefined;
@@ -963,7 +963,7 @@ fn rememberSignIn(self: anytype, profile_id: []const u8, provider: Provider) voi
 }
 
 /// Whether a sign-in for `provider` on runtime `profile_id` exited 0 in this
-/// app session (Settings > Connections shows the same fact).
+/// app session (Settings > Machines shows the same fact).
 pub fn signedInThisSession(setup: *const Setup, profile_id: []const u8, provider: Provider) bool {
     for (setup.remote_sign_ins.items) |entry| {
         if (entry.provider == provider and std.mem.eql(u8, entry.profile_id, profile_id)) return true;
@@ -1079,7 +1079,7 @@ fn pollRemoteReadiness(self: anytype, now_ms: i64) void {
                 }
                 const after_command = setup.awaited_generation != 0 and rr.ticket_seq >= setup.awaited_generation;
                 resolveRemoteNotes(setup, effectiveRemoteSnapshot(setup), rr.ticket_seq);
-                // Settings > Connections lists the same runtime's providers.
+                // Settings > Machines lists the same runtime's providers.
                 if (after_command) runtime_connections_controller.invalidateReadiness(self, profile_id);
                 self.markDirty();
             };
@@ -1183,7 +1183,7 @@ fn pollFinish(self: anytype, now_ms: i64) void {
 }
 
 /// Returns to where the sign-in started: the provider list, or Settings >
-/// Connections (its runtime row stays expanded) when launched from there.
+/// Machines (its runtime row stays expanded) when launched from there.
 pub fn finishFlow(self: anytype) void {
     const setup = &self.settings_controller.provider_setup;
     setup.complete_at_ms = 0;
@@ -1263,7 +1263,7 @@ fn probeDue(setup: *const Setup, profile_id: []const u8, provider: Provider, now
 
 /// The next due probe for a runtime the user is looking at: installed
 /// providers on the remote provider dialog's target, or on the expanded
-/// Settings > Connections row, then that row's GitHub CLI (or the dialog's,
+/// Settings > Machines row, then that row's GitHub CLI (or the dialog's,
 /// while it runs a GitHub command).
 fn nextProbe(self: anytype, now_ms: i64) ?ProbeTarget {
     const sc = &self.settings_controller;

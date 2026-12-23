@@ -432,7 +432,7 @@ exact question and stop. Report: commit sha, files changed, verification output,
   - Read `packages/desktop/AGENTS.md` first.
 - **Done when:** `mise run dev-build` passes. The owner relaunches and
   checks that the QR code shows and revoke works (human-verify).
-- **Done (b7499bdf, b5a0d579).** Desktop **Settings → Connections → Pair a phone** shows a QR code and link with a countdown and an explicit Copy link button. A preset picker offers Full (the default), Chat and Monitor, and requests send only `preset`. The picker locks while a link is shown, so the QR always matches the chosen preset. The Paired devices list shows each device's preset and access cap ("Custom / legacy" and "No cap" when empty) and can revoke with confirmation. `dev-build` passes and the focused tests pass 8/8. The owner still needs to check it visually and with a real device.
+- **Done (b7499bdf, b5a0d579).** Desktop **Settings → Machines → Pair a phone** shows a QR code and link with a countdown and an explicit Copy link button. A preset picker offers Full (the default), Chat and Monitor, and requests send only `preset`. The picker locks while a link is shown, so the QR always matches the chosen preset. The Paired devices list shows each device's preset and access cap ("Custom / legacy" and "No cap" when empty) and can revoke with confirmation. `dev-build` passes and the focused tests pass 8/8. The owner still needs to check it visually and with a real device.
 
 #### A-08 · Web Settings paired-devices list
 - **depends:** A-04 · **touches:** `packages/web_app/web/src/ui/Overlays.tsx`

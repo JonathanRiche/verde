@@ -5434,7 +5434,7 @@ pub const AppState = struct {
     /// router and keybind dispatch need.
     command_controller: command_controller.State,
     settings_controller: settings_controller.State,
-    /// Settings › Runtimes & connections card and SSH wizard state.
+    /// Settings › Machines (Runtimes & connections) card and SSH wizard state.
     runtime_connections: runtime_connections_controller.State = .{},
     /// "<device> wants to connect · Allow / Deny" prompts for this machine.
     pairing_approvals: pairing_approvals.State = .{},
@@ -6166,7 +6166,7 @@ pub const AppState = struct {
             "Saved. New chats in this workspace start on this runtime.");
     }
 
-    /// Routes to global Runtimes & connections instead of duplicating
+    /// Routes to global Settings › Machines instead of duplicating
     /// connection management inside workspace settings.
     pub fn openManageConnectionsFromWorkspaceSettings(self: *AppState) void {
         self.closeWorkspaceSettings();

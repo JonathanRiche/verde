@@ -1,4 +1,4 @@
-//! Connect control-plane accounts for Settings › Connections and the
+//! Connect control-plane accounts for Settings › Machines and the
 //! composer runtime picker. Each linked machine stays its own Connect
 //! profile (own pin, link and runtime-local device credential); this module
 //! only groups those profiles by control plane, keeps one long-lived Connect

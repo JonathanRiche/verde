@@ -62,7 +62,7 @@ must not restart Verde, so the owner does this.
 
 ## 4. Pair
 
-1. Desktop: **Settings → Connections → Pair a phone**.
+1. Desktop: **Settings → Machines → Pair a phone**.
 2. Paste `https://<host>.<tailnet>.ts.net` as the gateway URL, keep the
    **Full** preset, and create the link.
 3. In the app, scan the QR code (or paste the link), confirm the host, then tap

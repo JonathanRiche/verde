@@ -163,7 +163,7 @@ const STATIC_COMMANDS = [_]Command{
     .{ .id = "workspace.scrolling_reset_column_width", .title = "Reset scrolling pane widths", .keywords = "niri panes resize default per view", .section = .workspaces, .run = runResetScrollingColumnWidth, .enabled = hasCustomScrollingColumnWidth },
     .{ .id = "workspace.runtime_default_current", .title = "Use current chat runtime as workspace default", .keywords = "local remote new chat thread route", .section = .workspaces, .run = runUseCurrentRuntimeDefault, .enabled = hasFocusedGuiChat },
     .{ .id = "workspace.runtime_default_local", .title = "Use Local as workspace runtime default", .keywords = "remote new chat thread route reset", .section = .workspaces, .run = runUseLocalRuntimeDefault, .enabled = hasProjects },
-    .{ .id = "workspace.open_settings", .title = "Workspace: Open settings", .keywords = "default runtime local remote profile connections configure", .section = .workspaces, .run = runOpenWorkspaceSettings, .enabled = hasCommandTargetProject },
+    .{ .id = "workspace.open_settings", .title = "Workspace: Open settings", .keywords = "default runtime local remote profile machines connections configure", .section = .workspaces, .run = runOpenWorkspaceSettings, .enabled = hasCommandTargetProject },
     .{ .id = "workspace.add", .title = "Add workspace", .keywords = "new project folder directory create", .section = .workspaces, .run = runAddWorkspace },
     .{ .id = "workspace.rename", .title = "Rename workspace", .keywords = "label", .section = .workspaces, .run = runRenameWorkspace, .enabled = hasProjects },
     .{ .id = "workspace.close", .title = "Close workspace", .keywords = "archive remove project save state", .section = .workspaces, .keybind = .workspace_close_current, .run = runCloseWorkspace, .enabled = workspaceNotBusy },
@@ -186,6 +186,7 @@ const STATIC_COMMANDS = [_]Command{
     .{ .id = "app.navigate_forward", .title = "Go forward", .keywords = "next history navigate recent chat workspace mouse", .section = .app, .keybind = .navigate_forward, .run = runNavigateForward, .enabled = canNavigateForward },
     .{ .id = "app.history", .title = "History: This workspace", .keywords = "saved chats threads search recent", .section = .app, .run = runHistoryThisWorkspace, .enabled = hasProjects, .keeps_open = true },
     .{ .id = "app.settings", .title = "Open settings", .keywords = "preferences config options", .section = .app, .keybind = .settings, .run = runSettings },
+    .{ .id = "app.machines", .title = "Open Machines settings", .keywords = "connections paired devices remote access runtimes phone pair", .section = .app, .run = runShowMachines },
     .{ .id = "app.restart_background_service", .title = "Restart background service now (ends running terminals and turns)", .keywords = "daemon update upgrade new features restart session service", .section = .app, .run = runRestartBackgroundService, .enabled = backgroundServiceRestartAvailable },
     .{ .id = "app.usage", .title = "Show usage", .keywords = "plan limits quota rate reset credits claude codex providers", .section = .app, .run = runShowUsage },
     .{ .id = "app.report_bug", .title = "Report a bug\u{2026}", .keywords = "issue feedback problem crash logs triage github support diagnose", .section = .app, .run = runReportBug },
@@ -2122,6 +2123,11 @@ fn runRestartBackgroundService(state: *runtime.AppState) void {
     state.restartDaemonNow();
 }
 
+/// Settings > Machines: paired devices, remote access, and remote runtimes.
+fn runShowMachines(state: *runtime.AppState) void {
+    state.openSettingsToCategory(.connections);
+}
+
 /// Settings > Usage: every provider's plan limits at once.
 fn runShowUsage(state: *runtime.AppState) void {
     state.openSettingsToCategory(.usage);
@@ -3311,7 +3317,7 @@ fn computeIssueLayout(state: *runtime.AppState, width: f32, height: f32) void {
         issue_retry_rect = .{ .x = right - retry_w, .y = status_y, .w = retry_w, .h = status_h };
         right -= retry_w + theme.scaledUi(6.0);
         if (issue_controller.errorNeedsSettings(picker.err_code)) {
-            const settings_w = issueButtonWidth("Settings \u{203A} Connections");
+            const settings_w = issueButtonWidth("Settings \u{203A} Machines");
             issue_settings_rect = .{ .x = right - settings_w, .y = status_y, .w = settings_w, .h = status_h };
             right -= settings_w + theme.scaledUi(6.0);
         }
@@ -3468,7 +3474,7 @@ fn renderIssueStatus(state: *runtime.AppState) void {
         queueText(state, text_rect, ellipsizeToWidth(&fitted, line, font, text_rect.w), paletteColor(theme.COLOR_TEXT_SUBTLE), font, modal_rect);
     }
     if (issue_refresh_rect) |rect| renderIssueButton(state, rect, "Refresh");
-    if (issue_settings_rect) |rect| renderIssueButton(state, rect, "Settings \u{203A} Connections");
+    if (issue_settings_rect) |rect| renderIssueButton(state, rect, "Settings \u{203A} Machines");
     if (issue_retry_rect) |rect| renderIssueButton(state, rect, "Retry");
 }
 
@@ -4067,4 +4073,55 @@ test "sidebar review filters preserve pins and separate reading from review" {
     openNeedsInputSearch(&state);
     rebuildResults(&state);
     try std.testing.expectEqual(@as(usize, 0), result_count);
+}
+
+test "searching command palette for connections or machines opens Machines settings" {
+    const storage_mod = @import("../state/storage.zig");
+    const settings_controller = @import("../state/settings_controller.zig");
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, @import("../app/config.zig").AppConfig{}, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+
+    try std.testing.expectEqualStrings("Machines", settings_controller.Category.connections.label());
+
+    var machines_index: ?usize = null;
+    for (STATIC_COMMANDS, 0..) |command, index| {
+        if (std.mem.eql(u8, command.id, "app.machines")) {
+            machines_index = index;
+            break;
+        }
+    }
+    try std.testing.expect(machines_index != null);
+    try std.testing.expectEqualStrings("Open Machines settings", STATIC_COMMANDS[machines_index.?].title);
+
+    for ([_][]const u8{ "connections", "machines" }) |query| {
+        state.openCommandPalette(null);
+        @memcpy(state.command_controller.query_storage[0..query.len], query);
+        state.command_controller.query_storage[query.len] = 0;
+        rebuildResults(&state);
+        var found = false;
+        for (results[0..result_count]) |item| {
+            if (item.ref == .command and item.ref.command == machines_index.?) {
+                found = true;
+                break;
+            }
+        }
+        try std.testing.expect(found);
+        state.closeCommandPalette();
+    }
+
+    STATIC_COMMANDS[machines_index.?].run(&state);
+    try std.testing.expect(state.settings_controller.modal_visible);
+    try std.testing.expectEqual(settings_controller.Category.connections, state.settings_controller.active_category);
+    settings_controller.cancelSettingsModal(&state);
+    result_count = 0;
 }

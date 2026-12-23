@@ -1,4 +1,4 @@
-//! Desktop-owned state and actions for the Settings › Runtimes & connections
+//! Desktop-owned state and actions for the Settings › Machines
 //! surface and the method-first connection wizard (SSH administrator token,
 //! account-free Pair, or a Connect control plane). The controller talks only
 //! to the shared runtime Service (profile store, manager, RPC); it never

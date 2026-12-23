@@ -1,5 +1,5 @@
 //! GitHub CLI (`gh`) on a remote runtime: the status probe, the user-space
-//! installer, and the sign-in command Settings > Connections offers under a
+//! installer, and the sign-in command Settings > Machines offers under a
 //! runtime's providers.
 //!
 //! Everything runs on the runtime over the terminal RPC lane, so it works

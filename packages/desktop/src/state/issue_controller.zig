@@ -195,7 +195,7 @@ pub fn pastedIssueUrl(clipboard: []const u8) ?[]const u8 {
     return std.mem.trim(u8, clipboard, " \t\r\n<>");
 }
 
-/// Error codes that point the user at Settings > Connections.
+/// Error codes that point the user at Settings > Machines.
 pub fn errorNeedsSettings(code: ?[]const u8) bool {
     const value = code orelse return false;
     return std.mem.eql(u8, value, proto.ERR_GH_MISSING) or std.mem.eql(u8, value, proto.ERR_GH_UNAUTHENTICATED);

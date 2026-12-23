@@ -1949,7 +1949,7 @@ fn handleWorkspaceSettingsWheel(state: *runtime.AppState, width: f32, height: f3
 
 // Workspace Settings modal body: workspace-identifying title, single-choice
 // default-runtime list with the current default marked, scope explainer, and
-// Manage connections / Close actions.
+// Machines / Close actions.
 fn renderWorkspaceSettingsModal(state: *runtime.AppState, width: f32, height: f32) void {
     if (!state.workspaceSettingsOpen()) return;
     const project = state.workspaceSettingsProject() orelse {
@@ -2094,7 +2094,7 @@ fn renderWorkspaceSettingsModal(state: *runtime.AppState, width: f32, height: f3
         queuePaletteText(state, .{ .x = layout.modal.x + pad, .y = layout.notice_y, .w = content_w, .h = theme.scaledUi(18.0) }, notice, paletteColor(theme.COLOR_GREEN), theme.scaledUi(12.5), layout.modal);
     }
     drawActionButton(state, layout.folders_button, "Folders…", theme.COLOR_PANEL_ALT);
-    drawActionButton(state, layout.manage_button, "Connections", theme.COLOR_PANEL_ALT);
+    drawActionButton(state, layout.manage_button, "Machines", theme.COLOR_PANEL_ALT);
     drawActionButton(state, layout.close_button, "Close", theme.accent());
 }
 
