@@ -3069,6 +3069,8 @@ fn blockedRpcMethod(method: []const u8) bool {
         // Answers with a host path; clients use GET /api/attachment/video.
         std.mem.eql(u8, method, headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_VIDEO) or
         headless.connect_protocol.isMethod(method) or
+        // Only the person at the host answers these, never through a gateway.
+        headless.connection_approval_protocol.isMethod(method) or
         std.mem.eql(u8, method, headless.access_protocol.METHOD_DAEMON_PAIRING_GRANT_CREATE) or
         std.mem.eql(u8, method, headless.access_protocol.METHOD_DAEMON_PAIRING_GRANT_LIST) or
         std.mem.eql(u8, method, headless.access_protocol.METHOD_DAEMON_PAIRING_GRANT_REVOKE) or
@@ -3793,6 +3795,11 @@ test "target query parsing and blocked internal RPC methods" {
     try std.testing.expect(blockedRpcMethod(headless.access_protocol.METHOD_DAEMON_DEVICE_AUTHORIZE));
     try std.testing.expect(blockedRpcMethod(headless.connect_protocol.METHOD_LOGIN));
     try std.testing.expect(blockedRpcMethod(headless.connect_protocol.METHOD_BOOTSTRAP_CONSUME));
+    for (headless.connection_approval_protocol.METHODS) |method| {
+        try std.testing.expect(blockedRpcMethod(method));
+        try std.testing.expectEqual(PairedRpcPolicy.forbidden, pairedRpcPolicy(method, 0xffff));
+    }
+    try std.testing.expect(blockedRpcMethod(headless.connection_approval_protocol.METHOD_PREFIX ++ "added_later"));
     try std.testing.expect(!blockedRpcMethod("core.status"));
 }
 

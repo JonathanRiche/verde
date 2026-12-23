@@ -2279,6 +2279,9 @@ test {
     _ = @import("chat/image_type.zig");
     _ = @import("daemon/change_journal.zig");
     _ = @import("daemon/pairing_requests.zig");
+    _ = @import("daemon/connection_approval_text.zig");
+    _ = @import("daemon/connection_approvals.zig");
+    _ = @import("daemon/connection_approval_rpc.zig");
     _ = @import("daemon/process_registry.zig");
     _ = @import("daemon/store.zig");
     _ = @import("daemon/checkpoint_store.zig");

@@ -62,6 +62,8 @@ const message_reactions = @import("../daemon/message_reactions.zig");
 const message_replies = @import("../daemon/message_replies.zig");
 const message_files = @import("../daemon/message_files.zig");
 const skill_uses = @import("../daemon/skill_uses.zig");
+const connection_approvals = @import("../daemon/connection_approvals.zig");
+const connection_approval_rpc = @import("../daemon/connection_approval_rpc.zig");
 const companion_rules = @import("../daemon/companion_rules.zig");
 const companion_skills = @import("../daemon/companion_skills.zig");
 const chat_questions = @import("../daemon/chat_questions.zig");
@@ -2943,6 +2945,7 @@ pub const Daemon = struct {
     /// Nothing takes it while holding the store or daemon locks.
     pairing_requests: pairing_requests.Queue = .{},
     pairing_requests_mutex: ParkingMutex = .{},
+    connection_approvals: connection_approvals.Book = .{},
     /// M5-P3 long-poll park state. `changes_signal` is a futex word bumped by
     /// every journal append (after the leaf lock is RELEASED) and by drain;
     /// parked `core.changes` waiters sleep on it holding NO locks. The
@@ -3540,6 +3543,8 @@ pub const Daemon = struct {
         const params = parsed.value.object.get("params") orelse .null;
         defer eraseAccessSecretParams(method, params);
         defer eraseConnectSecretParams(method, params);
+        // Before target handling: naming a target is already a reason to refuse.
+        if (connection_approval_rpc.isMethod(method)) return try connectionApprovalResponse(self, id_value, parsed.value);
         if (try self.requestTargetRejection(id_value, parsed.value.object.get("target"))) |response| {
             return response;
         }
@@ -17176,6 +17181,8 @@ const ServerRequestClass = enum { slow_registry, store_snapshot_replace, store, 
 
 fn methodRunsUnlocked(method: []const u8) bool {
     if (std.mem.eql(u8, method, "session.create")) return true;
+    // Pins the store and checks the drain flag through its own gate.
+    if (connection_approval_rpc.isMethod(method)) return true;
     // M4-P4: ledger identity guard on accept must read SQLite under the store
     // mutex only; the `.normal` outer lockDaemon window cannot nest that work.
     return std.mem.eql(u8, method, "links.open") or std.mem.eql(u8, method, "workspace.create") or std.mem.eql(u8, method, "workspace.close") or std.mem.eql(u8, method, "chat.subagent.open") or
@@ -17641,6 +17648,7 @@ fn drainSessionsThread(context: DrainThreadContext) void {
         // lockDaemon, so it lives outside the locked bookkeeping above and
         // rate-limits itself with a due timestamp instead of every 20ms tick.
         _ = daemon.maybeSweepStagedChatAttachments(now_ms);
+        connectionApprovals(daemon).tick();
         if (should_exit) {
             context.stop_requested.store(true, .release);
             daemon.signalBackgroundThreads();
@@ -21811,6 +21819,41 @@ fn syncCompanionThreadPrefs(daemon: *Daemon, svc: *StoreService, workspace_id: [
 /// keeps it from becoming a human request, so point the agent upward.
 const DELEGATED_TASK_QUESTION_REFUSAL = "This chat is a delegated task with no owning companion, so it cannot ask the user directly. " ++
     "Report the question to your parent with report_chat_blocked (your turn_id and the precise question), then yield.";
+
+/// Approvals for connected accounts, for daemon code. Each call opens the
+/// store itself: hold neither the daemon lock nor the store lock.
+fn connectionApprovals(daemon: *Daemon) connection_approvals.Approvals {
+    return .{
+        .book = &daemon.connection_approvals,
+        .gate = .{ .context = daemon, .open = openConnectionApprovalStore, .close = closeConnectionApprovalStore },
+    };
+}
+
+fn openConnectionApprovalStore(context: *anyopaque, new_work: bool) ?connection_approvals.Gate.Opened {
+    const daemon: *Daemon = @ptrCast(@alignCast(context));
+    lockDaemon(daemon);
+    const service = if (new_work and !daemon.accepting_mutations) null else daemon.store_service;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    daemon.mutex.unlock();
+    const svc = service orelse return null;
+    lockStoreService(svc);
+    return .{ .conn = svc.store.conn, .token = svc };
+}
+
+fn closeConnectionApprovalStore(_: *anyopaque, token: *anyopaque) void {
+    const svc: *StoreService = @ptrCast(@alignCast(token));
+    svc.mutex.unlock();
+    _ = svc.in_flight.fetchSub(1, .monotonic);
+}
+
+fn connectionApprovalResponse(daemon: *Daemon, id: std.json.Value, envelope: std.json.Value) ![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(daemon.allocator);
+    defer arena_state.deinit();
+    return switch (connection_approval_rpc.answer(connectionApprovals(daemon), arena_state.allocator(), envelope)) {
+        .refused => |refused| errorResponseAlloc(daemon.allocator, id, refused.code, refused.message),
+        inline else => |result| okValueResponseOmitNull(daemon.allocator, id, result),
+    };
+}
 
 fn questionResponse(daemon: *Daemon, id: std.json.Value, method: []const u8, params: std.json.Value) ![]u8 {
     const allocator = daemon.allocator;
@@ -39094,6 +39137,109 @@ fn testPrRpc(daemon: *Daemon, arena: std.mem.Allocator, method: []const u8, para
 fn testPrErrorCode(reply: std.json.Value) []const u8 {
     const err = reply.object.get("error") orelse return "";
     return err.object.get("code").?.string;
+}
+
+test "connection approvals answer only an unmarked local request" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var daemon = Daemon.init(allocator);
+    defer daemon.deinit();
+    try attachTestStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const wire = connection_approval_rpc.wire;
+
+    const chat: connection_approvals.Chat = .{ .workspace_id = "ws", .thread_id = "chat" };
+    const asked = try connectionApprovals(&daemon).ask(.{
+        .connection_id = "conn-fake",
+        .account_id = "account-1",
+        .account_label = "me@example.test",
+        .kind = .send,
+        .summary = "PLANTEDsummary",
+        .action = "PLANTEDbody",
+        .chat = chat,
+    });
+    const digest = (try connectionApprovals(&daemon).get(arena, &asked.id)).digest.?;
+
+    const params = [_][]const u8{
+        "",
+        try std.fmt.allocPrint(arena, "\"id\":\"{s}\"", .{asked.id}),
+        try std.fmt.allocPrint(arena, "\"id\":\"{s}\",\"digest\":\"{s}\",\"decision\":\"approve\"", .{ asked.id, digest }),
+    };
+    const marks = [_][]const u8{
+        "via_mcp",     "via_agent",    "caller_token", "chat_key",     "client_id", "_gateway_actor",
+        "device_id",   "on_behalf_of", "mutation",     "workspace_id", "thread_id", "companion_id",
+        "added_later",
+    };
+    const values = [_][]const u8{ "true", "false", "null", "\"\"", "\"x\"", "0", "{}", "[]" };
+    const envelopes = [_][]const u8{
+        "\"target\":null",
+        try std.fmt.allocPrint(arena, "\"target\":{{\"runtime_id\":\"{s}\",\"instance_id\":\"{s}\"}}", .{ daemon.runtime_id, daemon.instance_id }),
+        "\"target\":{\"runtime_id\":\"other\",\"instance_id\":\"other\"}",
+        "\"_gateway_actor\":null",
+        "\"via_mcp\":false",
+        "\"caller_token\":\"\"",
+        "\"jsonrpc\":\"2.0\"",
+    };
+    const Send = struct {
+        fn expect(d: *Daemon, a: std.mem.Allocator, request: []const u8, code: []const u8) !void {
+            // The server's own path, so lock ownership is checked as well.
+            const response = try handleSessionizerRequestBytes(d, try a.dupe(u8, request));
+            defer d.allocator.free(response);
+            const reply = try std.json.parseFromSliceLeaky(std.json.Value, a, response, .{ .allocate = .alloc_always });
+            errdefer std.debug.print("\nrequest {s}\nanswer {s}\n", .{ request, response });
+            try std.testing.expectEqualStrings(code, testPrErrorCode(reply));
+            if (code.len > 0) try std.testing.expect(std.mem.indexOf(u8, response, "PLANTED") == null);
+        }
+    };
+    for (wire.METHODS, params) |method, fields| {
+        try std.testing.expect(methodRunsUnlocked(method));
+        const comma = if (fields.len > 0) "," else "";
+        for (marks) |mark| for (values) |value|
+            try Send.expect(&daemon, arena, try std.fmt.allocPrint(arena, "{{\"id\":1,\"method\":\"{s}\",\"params\":{{{s}{s}\"{s}\":{s}}}}}", .{ method, fields, comma, mark, value }), "access_denied");
+        for (envelopes) |extra|
+            try Send.expect(&daemon, arena, try std.fmt.allocPrint(arena, "{{\"id\":1,\"method\":\"{s}\",\"params\":{{{s}}},{s}}}", .{ method, fields, extra }), "access_denied");
+        try Send.expect(&daemon, arena, try std.fmt.allocPrint(arena, "{{\"id\":1,\"method\":\"{s}\",\"params\":\"x\"}}", .{method}), "access_denied");
+    }
+    try Send.expect(&daemon, arena, "{\"id\":1,\"method\":\"connection.approval.create\",\"params\":{}}", "method_not_found");
+    try Send.expect(&daemon, arena, "{\"id\":1,\"method\":\"connection.approval.decide\",\"params\":{}}", "invalid_params");
+    // None of that touched the request.
+    try std.testing.expectEqual(connection_approvals.State.pending, (try connectionApprovals(&daemon).collect(arena, &asked.id, chat)).state);
+
+    // The desktop app's own shape works, end to end.
+    const listed = try testPrRpc(&daemon, arena, wire.METHOD_LIST, .{});
+    try std.testing.expectEqual(1, listed.object.get("result").?.object.get("items").?.array.items.len);
+    const card = (try testPrRpc(&daemon, arena, wire.METHOD_GET, .{ .id = &asked.id })).object.get("result").?.object;
+    try std.testing.expectEqualStrings("PLANTEDbody", card.get("action").?.string);
+    try std.testing.expectEqualStrings(digest, card.get("digest").?.string);
+    try std.testing.expectEqualStrings("digest_mismatch", testPrErrorCode(try testPrRpc(&daemon, arena, wire.METHOD_DECIDE, .{ .id = &asked.id, .digest = "00", .decision = "approve" })));
+    // `chat.turn.approve` is another path and does not reach it.
+    try std.testing.expect(testPrErrorCode(try testPrRpc(&daemon, arena, "chat.turn.approve", .{ .turn_id = &asked.id, .call_id = &asked.id, .decision = "approve" })).len > 0);
+    daemon.accepting_mutations = false;
+    try std.testing.expectEqualStrings("store_unavailable", testPrErrorCode(try testPrRpc(&daemon, arena, wire.METHOD_DECIDE, .{ .id = &asked.id, .digest = digest, .decision = "approve" })));
+    daemon.accepting_mutations = true;
+    const decided = try testPrRpc(&daemon, arena, wire.METHOD_DECIDE, .{ .id = &asked.id, .digest = digest, .decision = "approve" });
+    try std.testing.expectEqualStrings("approved", decided.object.get("result").?.object.get("state").?.string);
+    try std.testing.expectEqualStrings("invalid_state", testPrErrorCode(try testPrRpc(&daemon, arena, wire.METHOD_DECIDE, .{ .id = &asked.id, .digest = digest, .decision = "deny" })));
+}
+
+test "connection approvals are not advertised and need a store" {
+    const allocator = std.testing.allocator;
+    var daemon = Daemon.init(allocator);
+    defer daemon.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    connectionApprovals(&daemon).tick();
+    try std.testing.expectEqualStrings("store_unavailable", testPrErrorCode(try testPrRpc(&daemon, arena, connection_approval_rpc.wire.METHOD_LIST, .{})));
+    const capabilities = try daemon.handleRequest("{\"id\":1,\"method\":\"core.capabilities\",\"params\":{}}");
+    defer allocator.free(capabilities);
+    try std.testing.expect(std.mem.indexOf(u8, capabilities, "connection") == null);
 }
 
 test "report tools accept a turn id from before a Verde restart" {
