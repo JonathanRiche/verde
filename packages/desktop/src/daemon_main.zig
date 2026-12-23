@@ -2253,6 +2253,8 @@ test {
     _ = @import("daemon/companions.zig");
     _ = @import("daemon/companion_prompt.zig");
     _ = @import("daemon/companion_log.zig");
+    _ = @import("daemon/connection_key_store.zig");
+    _ = @import("daemon/connection_vault.zig");
     _ = @import("daemon/companion_memory.zig");
     _ = @import("daemon/companion_skills.zig");
     _ = @import("daemon/companion_ops.zig");

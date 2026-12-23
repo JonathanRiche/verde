@@ -268,7 +268,13 @@ pub fn build(b: *std.Build) void {
     fff.addFffLink(daemon_exe, target.result.os.tag, fff_lib_dir, fff_import_lib);
     switch (target.result.os.tag) {
         .linux => daemon_exe.root_module.addRPathSpecial("$ORIGIN"),
-        .macos => daemon_exe.root_module.addRPathSpecial("@executable_path"),
+        .macos => {
+            daemon_exe.root_module.addRPathSpecial("@executable_path");
+            // The key for saved account sign-ins lives in the login keychain
+            // (`daemon/connection_key_store.zig`).
+            daemon_exe.root_module.linkFramework("Security", .{});
+            daemon_exe.root_module.linkFramework("CoreFoundation", .{});
+        },
         else => {},
     }
     gui_exe.root_module.link_libc = true;
@@ -673,6 +679,9 @@ pub fn build(b: *std.Build) void {
         }
         headless_daemon_it_exe.root_module.linkFramework("AppKit", .{});
         headless_daemon_it_exe.root_module.linkFramework("WebKit", .{});
+        // The daemon's key store; see `daemon_exe`.
+        headless_daemon_it_exe.root_module.linkFramework("Security", .{});
+        headless_daemon_it_exe.root_module.linkFramework("CoreFoundation", .{});
     } else if (target.result.os.tag == .windows) {
         addWindowsIntegrations(b, headless_daemon_it_exe);
         addWindowsWebView2(b, headless_daemon_it_exe, .{

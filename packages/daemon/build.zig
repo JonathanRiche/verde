@@ -152,6 +152,32 @@ pub fn build(b: *std.Build) void {
     fff.addFffLink(daemon_tests, target.result.os.tag, lib_dir, import_lib);
     const daemon_test_step = b.step("daemon-test", "Run GUI-free Verde daemon tests");
     addTestArtifact(b, daemon_test_step, daemon_tests, target);
+
+    // Run by hand on each system; never installed with Verde.
+    const store_check = b.addExecutable(.{
+        .name = "connection-store-check",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("../desktop/src/connection_store_check.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    linkKeyStore(store_check, target.result.os.tag);
+    const store_check_step = b.step("connection-store-check", "Build the by-hand check of the real key store");
+    store_check_step.dependOn(&b.addInstallArtifact(store_check, .{}).step);
+}
+
+/// What `daemon/connection_key_store.zig` calls. Linux runs `secret-tool`.
+fn linkKeyStore(compile: *std.Build.Step.Compile, os_tag: std.Target.Os.Tag) void {
+    switch (os_tag) {
+        .macos => {
+            compile.root_module.linkFramework("Security", .{});
+            compile.root_module.linkFramework("CoreFoundation", .{});
+        },
+        .windows => compile.root_module.linkSystemLibrary("advapi32", .{}),
+        else => {},
+    }
 }
 
 fn configureDaemonArtifact(compile: *std.Build.Step.Compile, os_tag: std.Target.Os.Tag) void {
@@ -164,6 +190,7 @@ fn configureDaemonArtifact(compile: *std.Build.Step.Compile, os_tag: std.Target.
         else => {},
     }
     if (os_tag == .linux) compile.root_module.linkSystemLibrary("util", .{});
+    linkKeyStore(compile, os_tag);
 }
 
 fn addTestArtifact(
