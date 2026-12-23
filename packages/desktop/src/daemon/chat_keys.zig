@@ -97,6 +97,15 @@ pub const Registry = struct {
         self.removeLocked(allocator, .{ .chat = chat, .turn_id = null });
     }
 
+    /// Whether the chat holds a stable key, so its agent can be asked for it.
+    pub fn hasChatKey(self: *Registry, chat: Chat) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var owners = self.owners.valueIterator();
+        while (owners.next()) |owner| if (owner.turn_id == null and owner.chat.eql(chat)) return true;
+        return false;
+    }
+
     /// The chat and turn behind `text`, or null for anything that proves
     /// nothing: not a key, not one of ours, or no such turn running.
     ///
@@ -240,6 +249,8 @@ test "a chat key works in every turn of its chat and never between them" {
 
     const key = try registry.issueForChat(testing.allocator, alpha);
     const turn_key = try registry.issueForTurn(testing.allocator, alpha, "a1");
+    _ = try registry.issueForTurn(testing.allocator, beta, "b1");
+    try testing.expect(registry.hasChatKey(alpha) and !registry.hasChatKey(beta));
     for ([_][]const u8{ "a1", "a2" }) |turn_id| {
         const running: TestTurns = .{ .turns = &.{ .{ .chat = beta, .turn_id = "b1" }, .{ .chat = alpha, .turn_id = turn_id } } };
         const live = (try registry.resolve(arena, &key, running, TestTurns.liveTurn)).?;
@@ -259,6 +270,8 @@ test "a chat key works in every turn of its chat and never between them" {
     try testing.expect((try registry.resolve(arena, &key, running, TestTurns.liveTurn)) == null);
     try testing.expect((try registry.resolve(arena, &replaced, running, TestTurns.liveTurn)) != null);
     registry.forgetChat(testing.allocator, alpha);
+    registry.endTurn(testing.allocator, beta, "b1");
+    try testing.expect(!registry.hasChatKey(alpha));
     try testing.expect((try registry.resolve(arena, &replaced, running, TestTurns.liveTurn)) == null);
     try testing.expectEqual(@as(u32, 0), registry.owners.count());
 }

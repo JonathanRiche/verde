@@ -692,6 +692,25 @@ fn callMcpTool(
     return .{ .is_error = is_err, .payload = payload, .raw_text = text };
 }
 
+/// A turn of the companion's own on A, open until `releaseCompanion`.
+fn holdCompanionAtWork(io: std.Io, client: *headless.Client, thread_id: []const u8, turn_id: []const u8) !void {
+    var started = try client.call("chat.turn.start", .{ .turn_id = turn_id, .workspace_id = "verde-companions", .local_thread_id = thread_id, .project_path = "/tmp", .thread_title = "Juniper", .provider = "codex", .harness = "local_cli", .prompt = "orchestration approval" });
+    if (!started.response.isOk()) return error.CompanionTurnNotStarted;
+    const deadline = platform_runtime.unixTimestampMs() + 10_000;
+    while (true) {
+        const tail = try client.call("chat.turn.tail", .{ .turn_id = turn_id });
+        if (tail.response.isOk()) if (std.mem.eql(u8, jsonStr(jsonObjField(tail.response.result, "status")) orelse "", "waiting_approval")) return;
+        if (platform_runtime.unixTimestampMs() >= deadline) return error.CompanionTurnNotPaused;
+        try io.sleep(.fromMilliseconds(15), .awake);
+    }
+}
+
+fn releaseCompanion(io: std.Io, client: *headless.Client, turn_id: []const u8) !void {
+    const answered = try client.call("chat.turn.approve", .{ .turn_id = turn_id, .call_id = "orch-approval", .decision = "approve" });
+    if (!answered.response.isOk()) return error.CompanionTurnNotReleased;
+    try waitTurnTerminalOnClient(io, client, turn_id);
+}
+
 /// The JSON-RPC reply to a `tasks/cancel`, which is not a tool call.
 fn callTaskCancel(arena: std.mem.Allocator, io: std.Io, task_id: []const u8, caller_tok: ?[]const u8) !std.json.Value {
     const body = try std.json.Stringify.valueAlloc(arena, .{
@@ -1275,7 +1294,7 @@ pub fn run(
 
         // Only the companion that sent the turn may answer it: not a chat with
         // no token, a plain chat, or another companion, by turn id or by host.
-        // None of them reach B, and neither does a turn Verde has no task for.
+        // None of them reach B.
         {
             const approvals_before = bridge.approvals_to_b_count.load(.acquire);
             const other_token = try caller_token.mintAlloc(arena, "verde-companions", "companion-thread-not-this-one");
@@ -1285,11 +1304,26 @@ pub fn run(
                 const by_host = try callMcpTool(arena, io, "approve_chat_turn", .{ .host = "lightning", .turn_id = t4a, .call_id = "orch-approval", .decision = "approve" }, token);
                 if (!by_host.is_error) return error.T4aWrongCallerByHostNotRefused;
             }
+            if (bridge.approvals_to_b_count.load(.acquire) != approvals_before) return error.T4aRefusedApprovalReachedB;
+        }
+        // She may use the id she picked as well as the one she got back.
+        // Her token proves nothing while she is not at work: it may be a copy.
+        // It does during a turn of hers, as her agent (Codex) carries no key.
+        {
+            const approvals_before = bridge.approvals_to_b_count.load(.acquire);
+            const idle = try callMcpTool(arena, io, "approve_chat_turn", .{ .turn_id = t4a, .call_id = "orch-approval", .decision = "approve" }, cmp_token);
+            const idle_by_host = try callMcpTool(arena, io, "approve_chat_turn", .{ .host = "lightning", .turn_id = t4a, .call_id = "orch-approval", .decision = "approve" }, cmp_token);
+            if (!idle.is_error or !idle_by_host.is_error) return error.T4aIdleTokenNotRefused;
+            if (bridge.approvals_to_b_count.load(.acquire) != approvals_before) return error.T4aRefusedApprovalReachedB;
+        }
+        try holdCompanionAtWork(io, &client_a, cmp_thread, "juniper-works-1");
+        // Even then a turn Verde has no task for is not hers.
+        {
+            const approvals_before = bridge.approvals_to_b_count.load(.acquire);
             const untracked = try callMcpTool(arena, io, "approve_chat_turn", .{ .host = "lightning", .turn_id = "turn-of-a-person-on-b", .call_id = "c1", .decision = "approve" }, cmp_token);
             if (!untracked.is_error or !std.mem.eql(u8, errorCodeOf(untracked) orelse "", "access_denied")) return error.T4aUntrackedTurnNotRefused;
             if (bridge.approvals_to_b_count.load(.acquire) != approvals_before) return error.T4aRefusedApprovalReachedB;
         }
-        // She may use the id she picked as well as the one she got back.
         const appr_mcp = try callMcpTool(arena, io, "approve_chat_turn", .{
             .turn_id = t4a_sent,
             .call_id = "orch-approval",
@@ -1297,6 +1331,7 @@ pub fn run(
         }, cmp_token);
         if (bridge.approvals_to_b_count.load(.acquire) == 0) return error.T4aApprovalCounterBroken;
         if (appr_mcp.is_error) return error.T4aApproveMcpFailed;
+        try releaseCompanion(io, &client_a, "juniper-works-1");
         try waitTurnTerminalOnClient(io, &client_b, t4a);
         try waitRemoteTaskState(io, runner_a.daemon(), conn_a, t4a, "completed");
         try waitDeliveryCount(io, conn_a, t4a, "completed", 1);
@@ -1333,12 +1368,14 @@ pub fn run(
         }, cmp_token);
         if (s4c.is_error) return error.T4cSendFailed;
         try waitRemoteTaskState(io, runner_a.daemon(), conn_a, t4c, "waiting_approval");
+        try holdCompanionAtWork(io, &client_a, cmp_thread, "juniper-works-2");
         const deny_mcp = try callMcpTool(arena, io, "approve_chat_turn", .{
             .turn_id = t4c,
             .call_id = "orch-approval",
             .decision = "deny",
         }, cmp_token);
         if (deny_mcp.is_error) return error.T4cDenyFailed;
+        try releaseCompanion(io, &client_a, "juniper-works-2");
         try waitTurnTerminalOnClient(io, &client_b, t4c);
         try waitRemoteTaskState(io, runner_a.daemon(), conn_a, t4c, "completed");
         const tail_4c = try client_b.call("chat.turn.tail", .{ .turn_id = t4c });
@@ -1397,6 +1434,8 @@ pub fn run(
             try io.sleep(.fromMilliseconds(15), .awake);
         }
 
+        // She is at work, so nothing but the turn itself stands in the way.
+        try holdCompanionAtWork(io, &client_a, cmp_thread, "juniper-works-3");
         // Into the person's own chat and into one of hers, twice each: a retry claims nothing either.
         for ([_][]const u8{ person_chat, remote_thread_t3 }) |thread| for (0..2) |_| {
             const claim = try callMcpTool(arena, io, "send_chat_message", .{ .host = "lightning", .workspace_id = "ws-b", .local_thread_id = thread, .parent_thread_id = cmp_thread, .turn_id = person_turn, .prompt = "hi" }, cmp_token);
@@ -1405,6 +1444,7 @@ pub fn run(
             const by_turn = try callMcpTool(arena, io, "approve_chat_turn", .{ .turn_id = person_turn, .call_id = "orch-approval", .decision = "approve" }, cmp_token);
             if (!by_host.is_error or !by_turn.is_error) return error.T4eApprovedPersonsTurn;
         };
+        try releaseCompanion(io, &client_a, "juniper-works-3");
         var claimed = (try conn_a.row("select count(*) from remote_tasks where turn_id=?", .{person_turn})).?;
         defer claimed.deinit();
         if (claimed.int(0) != 0) return error.T4ePersonsTurnTracked;

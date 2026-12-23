@@ -7,6 +7,7 @@ const mcp_endpoint = @import("../mcp/endpoint.zig");
 const process_env = @import("../platform/env.zig");
 const provider_cli_version = @import("cli_version.zig");
 const providers_protocol = @import("headless").providers_protocol;
+const provider_types = @import("headless").provider_types;
 const chat_keys = @import("../daemon/chat_keys.zig");
 
 const log = std.log.scoped(.provider_mcp);
@@ -91,6 +92,19 @@ test "turn caller token is per thread and cleared on null" {
 threadlocal var turn_chat_key: ?chat_keys.Key = null;
 
 pub const CHAT_KEY_HEADER = chat_keys.HEADER;
+
+/// Whether an agent of this provider gets the chat key and sends it with every
+/// tool call. From such an agent a caller token alone is no proof: the token
+/// is in its prompt, so it may be a copy. An agent that cannot carry the key
+/// yet still proves its chat with the token while its turn runs.
+pub fn carriesChatKey(provider: provider_types.Provider) bool {
+    return switch (provider) {
+        .claude, .grok, .cursor, .antigravity, .fx, .muse => true,
+        // Codex keeps one connection for all its chats, OpenCode shares its
+        // server, and the others get no `verde` connection from Verde.
+        .codex, .opencode, .pi, .custom_acp => false,
+    };
+}
 
 pub fn setTurnChatKey(key: ?*const chat_keys.Key) void {
     if (turn_chat_key) |*old| std.crypto.secureZero(u8, old);

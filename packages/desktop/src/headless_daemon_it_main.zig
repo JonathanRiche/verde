@@ -9767,6 +9767,9 @@ fn runChatMcpToolLayerScenario(allocator: std.mem.Allocator, io: std.Io) !void {
         defer allocator.free(starter_token);
         const other_token = try caller_token.mintAlloc(allocator, "ws-mcp", "mcp-other");
         defer allocator.free(other_token);
+        var hold_transport: sessionizer.HeadlessTransport = .{ .allocator = allocator, .pref_path = pref_path };
+        var hold_client = sessionizer.headlessClient(allocator, &hold_transport);
+        try holdChatAtWork(io, &hold_client, "ws-mcp", "mcp-starter", pref_path, "mcp-starter-turn");
         {
             const request = try mcpToolCallRequestAlloc(allocator, next_id, "open_chat", .{
                 .workspace_id = "ws-mcp",
@@ -10030,6 +10033,7 @@ fn runChatMcpToolLayerScenario(allocator: std.mem.Allocator, io: std.Io) !void {
                 return error.McpApproveWrongCode;
             }
         }
+        try releaseChat(io, &hold_client, "mcp-starter-turn");
 
         // stop_chat_turn on a second (slow-stub) turn: aborted + accepted
         // no-op on the re-issue after terminal.
@@ -12190,17 +12194,20 @@ fn runChatOrchestrationScenario(allocator: std.mem.Allocator, io: std.Io) !void 
         .workspace = .{ .workspace_id = "orch", .label = "Orchestration", .path = pref },
     });
     if (!workspace.response.isOk()) return error.OrchestrationWorkspace;
-    // "parent" proves itself when it opens "approval-child". Every other chat
-    // is only linked, so "parent" may not answer for it.
+    // "starter" proves itself when it opens "approval-child", which reports to
+    // "parent". "parent" is only linked, so it may not answer for it.
     caller_token.useIntegrationTestKey(itCallerKey(pref));
-    const parent_token = try caller_token.mintAlloc(arena, "orch", "parent");
-    for ([_][]const u8{ "parent", "child", "blocked-child", "approval-child", "cancel-child", "live-child", "restart-child", "busy-parent", "busy-child", "image-child", "other-parent", "queued-parent" }) |id| {
+    const starter_token = try caller_token.mintAlloc(arena, "orch", "starter");
+    for ([_][]const u8{ "starter", "parent", "child", "blocked-child", "approval-child", "cancel-child", "live-child", "restart-child", "busy-parent", "busy-child", "image-child", "other-parent", "queued-parent" }) |id| {
+        const opened_by_starter = std.mem.eql(u8, id, "approval-child");
+        if (opened_by_starter) try holdChatAtWork(io, &client, "orch", "starter", pref, "starter-opens");
         var thread = try client.call(headless.store.METHOD_CHAT_THREAD_UPSERT, .{
             .mutation = .{ .request_key = id, .client_id = client_id },
             .workspace_id = "orch",
             .thread = .{ .local_thread_id = id, .title = id, .provider = "codex", .harness = "local_cli" },
-            .caller_token = if (std.mem.eql(u8, id, "approval-child")) parent_token else null,
+            .caller_token = if (opened_by_starter) starter_token else null,
         });
+        if (opened_by_starter) try releaseChat(io, &client, "starter-opens");
         if (!thread.response.isOk()) return error.OrchestrationThread;
     }
     var runtime_status = try client.call("core.status", @as(struct {}, .{}));
@@ -12443,9 +12450,10 @@ fn runChatOrchestrationScenario(allocator: std.mem.Allocator, io: std.Io) !void 
                 try io.sleep(.fromMilliseconds(10), .awake);
             }
             const update = try std.json.Stringify.valueAlloc(arena, .{ .jsonrpc = "2.0", .id = 2, .method = "tasks/update", .params = .{ ._meta = meta, .taskId = id, .inputResponses = .{ .@"orch-approval" = .{ .result = .{ .action = "accept", .content = .{} } } } } }, .{});
-            // Without a token, with the paused chat's own and with another
-            // chat's, the answer is refused and the request keeps waiting.
-            for ([_]?[]const u8{ null, try caller_token.mintAlloc(arena, "orch", id), try caller_token.mintAlloc(arena, "orch", "other-parent") }) |token| {
+            // Without a token, with the paused chat's own, with another chat's
+            // and with the starter's while the starter is not at work, the
+            // answer is refused and the request keeps waiting.
+            for ([_]?[]const u8{ null, try caller_token.mintAlloc(arena, "orch", id), try caller_token.mintAlloc(arena, "orch", "other-parent"), try caller_token.mintAlloc(arena, "orch", "parent"), starter_token }) |token| {
                 var refused_context = context;
                 refused_context.caller_token = token;
                 const refused = (try cli_main.handleMcpHttpRequest(arena, io, update, refused_context)).?;
@@ -12455,10 +12463,12 @@ fn runChatOrchestrationScenario(allocator: std.mem.Allocator, io: std.Io) !void 
                 if (!std.mem.eql(u8, jsonObjectField(still.response.result.?, "status").?.string, "input_required")) return error.OrchestrationRefusedApprovalAnswered;
             }
             var starter_context = context;
-            starter_context.caller_token = parent_token;
+            starter_context.caller_token = starter_token;
+            try holdChatAtWork(io, &client, "orch", "starter", pref, "starter-answers");
             const reply = (try cli_main.handleMcpHttpRequest(arena, io, update, starter_context)).?;
             const ack = try std.json.parseFromSlice(std.json.Value, arena, reply, .{});
             if (jsonObjectField(ack.value, "result") == null) return error.OrchestrationApprovalAck;
+            try releaseChat(io, &client, "starter-answers");
             try waitChatTurnTerminal(io, &client, id, true);
         } else {
             const cancel = try std.json.Stringify.valueAlloc(arena, .{ .jsonrpc = "2.0", .id = 3, .method = "tasks/cancel", .params = .{ ._meta = meta, .taskId = id } }, .{});
@@ -12811,6 +12821,29 @@ const ChatKeyIt = struct {
 /// Two ordinary chats at once, each answering only for the chats it started,
 /// through the connection its own agent was given; and nothing of a key after
 /// its turn or anywhere outside that connection.
+/// A caller token alone proves a chat only while that chat is at work with an
+/// agent that carries no key: gives it such a turn, open until `releaseChat`.
+fn holdChatAtWork(io: std.Io, client: *headless.Client, workspace_id: []const u8, thread_id: []const u8, project_path: []const u8, turn_id: []const u8) !void {
+    var started = try client.call("chat.turn.start", .{ .turn_id = turn_id, .workspace_id = workspace_id, .local_thread_id = thread_id, .project_path = project_path, .thread_title = thread_id, .provider = "codex", .harness = "local_cli", .prompt = "orchestration approval" });
+    defer started.deinit();
+    if (!started.response.isOk()) return error.HoldChatStart;
+    const deadline = platform_runtime.unixTimestampMs() + 10_000;
+    while (true) {
+        var tail = try client.call("chat.turn.tail", .{ .turn_id = turn_id });
+        defer tail.deinit();
+        if (tail.response.isOk()) if (std.mem.eql(u8, jsonObjectField(tail.response.result.?, "status").?.string, "waiting_approval")) return;
+        if (platform_runtime.unixTimestampMs() >= deadline) return error.HoldChatNotPaused;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+}
+
+fn releaseChat(io: std.Io, client: *headless.Client, turn_id: []const u8) !void {
+    var answered = try client.call("chat.turn.approve", .{ .turn_id = turn_id, .call_id = "orch-approval", .decision = "approve" });
+    defer answered.deinit();
+    if (!answered.response.isOk()) return error.ReleaseChat;
+    try waitChatTurnTerminal(io, client, turn_id, true);
+}
+
 fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     // The agent is a shell script and its settings folders are Linux's.
     if (builtin.os.tag != .linux) return;

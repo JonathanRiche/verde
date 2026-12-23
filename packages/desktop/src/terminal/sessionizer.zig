@@ -2328,6 +2328,14 @@ const ChatTurn = struct {
         return seq;
     }
 
+    /// Whether its agent may still act for it, also while it waits for an
+    /// approval or an answer. Takes the turn's lock.
+    fn isAtWork(self: *ChatTurn) bool {
+        lockTurn(self);
+        defer self.mutex.unlock();
+        return (self.status == .running or self.status == .waiting_approval) and !self.cancel_requested and !self.suspend_requested;
+    }
+
     fn appendEvent(self: *ChatTurn, allocator: std.mem.Allocator, kind: []const u8, payload_json: []const u8) void {
         _ = self.appendEventFallible(allocator, kind, payload_json) catch return;
     }
@@ -12370,12 +12378,26 @@ pub const Daemon = struct {
         for (self.chat_turns.items) |turn| {
             if (!chat.eql(.{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id })) continue;
             if (turn_id) |id| if (!std.mem.eql(u8, id, turn.turn_id)) continue;
-            lockTurn(turn);
-            const live = (turn.status == .running or turn.status == .waiting_approval) and !turn.cancel_requested and !turn.suspend_requested;
-            turn.mutex.unlock();
-            if (live) return try arena.dupe(u8, turn.turn_id);
+            if (turn.isAtWork()) return try arena.dupe(u8, turn.turn_id);
         }
         return null;
+    }
+
+    /// Whether a caller token by itself proves `chat`. Any agent that reads
+    /// the token can send it, so it counts only while the chat is at work with
+    /// an agent that has no key to show instead.
+    fn tokenAloneProves(self: *Daemon, chat: chat_keys.Chat) bool {
+        if (self.chat_keys.hasChatKey(chat)) return false;
+        lockDaemon(self);
+        defer self.mutex.unlock();
+        var at_work = false;
+        for (self.chat_turns.items) |turn| {
+            if (!chat.eql(.{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id })) continue;
+            if (!turn.isAtWork()) continue;
+            if (provider_mcp.carriesChatKey(turn.request.provider)) return false;
+            at_work = true;
+        }
+        return at_work;
     }
 
     /// Daemon lock held. Agents keep the turn_id from their original prompt
@@ -21687,9 +21709,10 @@ const ProvenStart = struct {
 };
 
 /// The one chat an agent's call provably comes from: the chat its turn's key
-/// names (chat_keys.zig), or the one its caller token names. Null without
-/// proof, when the two name different chats, and for a key that is not good
-/// (any more), whatever the token says: the turn it came from is over.
+/// names (chat_keys.zig), or, only where the agent has no key to show, the one
+/// its caller token names (`Daemon.tokenAloneProves`). Null without proof, when
+/// the two name different chats, and for a key that is not good (any more),
+/// whatever the token says: the turn it came from is over.
 ///
 /// Opt in: only answering tool requests and starting chats read the key.
 /// Take no lock before calling. Strings live in `arena`.
@@ -21697,7 +21720,10 @@ fn provenCaller(daemon: *Daemon, arena: std.mem.Allocator, params: std.json.Obje
     const token = params.get("caller_token") orelse .null;
     const by_token = if (token == .string) caller_token.verifyAlloc(arena, token.string) catch return error.OutOfMemory else null;
     const key = params.get(chat_keys.FIELD) orelse .null;
-    if (key == .null) return by_token;
+    if (key == .null) {
+        const named = by_token orelse return null;
+        return if (daemon.tokenAloneProves(named)) named else null;
+    }
     if (key != .string) return null;
     const live = (try daemon.chat_keys.resolve(arena, key.string, daemon, Daemon.liveChatTurn)) orelse return null;
     if (by_token) |named| if (!named.eql(live.chat)) return null;
@@ -31230,6 +31256,7 @@ test "a daemon that is told to stop is noticed after its agent is gone" {
 /// Gives the agent this worker is about to run its proof of which chat it is.
 /// Best effort: without a key the turn runs and proves nothing.
 fn beginTurnChatKey(daemon: *Daemon, turn: *ChatTurn) void {
+    if (!provider_mcp.carriesChatKey(turn.request.provider)) return;
     var key = daemon.chat_keys.issueForTurn(daemon.allocator, .{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id }, turn.turn_id) catch |err| {
         log.warn("chat key not issued turn_id={s}: {s}", .{ turn.turn_id, @errorName(err) });
         return;
@@ -43519,6 +43546,13 @@ const ApprovalTest = struct {
         });
         try std.testing.expectEqualStrings("", testPrErrorCode(reply));
     }
+    /// Puts a chat to work with an agent that carries no key, so that its
+    /// token alone still proves it.
+    fn atWork(d: *Daemon, turn_id: []const u8, workspace_id: []const u8, thread_id: []const u8) !*ChatTurn {
+        const turn = try paused(d, turn_id, workspace_id, thread_id);
+        turn.request.provider = .codex;
+        return turn;
+    }
     fn starter(d: *Daemon, a: std.mem.Allocator, thread_id: []const u8) !?chat_starters.Chat {
         const svc = d.store_service.?;
         lockStoreService(svc);
@@ -43630,9 +43664,10 @@ test "a turn's key proves which chat an agent speaks for, only while the turn ru
     for ([_][]const u8{ "turn-boss", "turn-mixed", "turn-peer", "no-such-turn" }) |turn|
         try H.refused(&daemon, arena, turn, .{ .via_mcp = true, .chat_key = boss.key });
 
-    // A companion answers with its token, its key or both, but never with
-    // proof of two chats.
-    try H.accepted(&daemon, arena, "turn-crew", .{ .via_mcp = true, .caller_token = juniper_token });
+    // A companion answers with its key, with or without its token, but not
+    // with the token alone, which another agent may have read somewhere, and
+    // never with proof of two chats.
+    try H.refused(&daemon, arena, "turn-crew", .{ .via_mcp = true, .caller_token = juniper_token });
     try H.accepted(&daemon, arena, "turn-crew", .{ .via_mcp = true, .chat_key = helper.key });
     try H.accepted(&daemon, arena, "turn-crew", .{ .via_mcp = true, .chat_key = helper.key, .caller_token = juniper_token });
     for ([_][]const u8{ "turn-crew", "turn-boss-child" }) |turn|
@@ -43761,6 +43796,8 @@ test "an agent answers a tool request only for a chat it is proven to have start
     };
     const juniper_token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, juniper.thread_id);
     const otto_token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, otto.thread_id);
+    const juniper_works = try H.atWork(&daemon, "juniper-works", companions.HOME_WORKSPACE_ID, juniper.thread_id);
+    _ = try H.atWork(&daemon, "otto-works", companions.HOME_WORKSPACE_ID, otto.thread_id);
 
     // Juniper opens a chat. Writing it again with another token changes nothing.
     try H.open(&daemon, arena, client_id, "child", juniper_token, juniper.thread_id);
@@ -43789,10 +43826,37 @@ test "an agent answers a tool request only for a chat it is proven to have start
 
     const child_token = try caller_token.mintAlloc(arena, "ws", "child");
     for ([_][]const u8{ "child", "mine", "forged" }) |thread|
-        _ = try H.paused(&daemon, try std.fmt.allocPrint(arena, "turn-{s}", .{thread}), "ws", thread);
+        _ = try H.atWork(&daemon, try std.fmt.allocPrint(arena, "turn-{s}", .{thread}), "ws", thread);
 
     try H.accepted(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = juniper_token });
     try H.accepted(&daemon, arena, "turn-child", .{ .via_agent = true, .caller_token = juniper_token });
+    // Whoever reads her token can send it. It is worth nothing once she is not
+    // at work, or works with an agent that has a key to show.
+    for ([_]ChatTurnStatus{ .completed, .failed, .aborted }) |status| {
+        juniper_works.status = status;
+        try H.refused(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = juniper_token });
+    }
+    juniper_works.status = .running;
+    try H.accepted(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = juniper_token });
+    for (std.enums.values(harness.Provider)) |provider| {
+        juniper_works.request.provider = provider;
+        const unkeyed = switch (provider) {
+            .codex, .pi, .opencode, .custom_acp => true,
+            .claude, .grok, .cursor, .antigravity, .fx, .muse => false,
+        };
+        const marks = .{ .via_mcp = true, .caller_token = juniper_token };
+        if (unkeyed) try H.accepted(&daemon, arena, "turn-child", marks) else try H.refused(&daemon, arena, "turn-child", marks);
+        const opened = try std.fmt.allocPrint(arena, "by-token-{s}", .{@tagName(provider)});
+        // The chat opens either way; only proof is recorded.
+        try H.open(&daemon, arena, client_id, opened, juniper_token, juniper.thread_id);
+        try std.testing.expectEqual(unkeyed, try H.starter(&daemon, arena, opened) != null);
+    }
+    juniper_works.request.provider = .codex;
+    // Once Codex holds a stable key it too must show it.
+    const stable = try daemon.chat_keys.issueForChat(allocator, .{ .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = juniper.thread_id });
+    try H.refused(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = juniper_token });
+    try H.accepted(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = juniper_token, .chat_key = @as([]const u8, &stable) });
+    daemon.chat_keys.forgetChat(allocator, .{ .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = juniper.thread_id });
     try H.refused(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = child_token });
     try H.refused(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = otto_token });
     try H.refused(&daemon, arena, "turn-child", .{ .via_mcp = true });
@@ -43819,7 +43883,7 @@ test "an agent answers a tool request only for a chat it is proven to have start
     }
     const sub_starter = (try H.starter(&daemon, arena, "sub")).?;
     try std.testing.expect(sub_starter.eql(.{ .workspace_id = "ws", .thread_id = "mine" }));
-    _ = try H.paused(&daemon, "turn-sub", "ws", "sub");
+    _ = try H.atWork(&daemon, "turn-sub", "ws", "sub");
     try H.accepted(&daemon, arena, "turn-sub", .{ .via_mcp = true, .caller_token = mine_token });
     try H.refused(&daemon, arena, "turn-sub", .{ .via_mcp = true, .caller_token = otto_token });
     // The chat that started the chat that started it is not its starter.
@@ -43875,6 +43939,7 @@ test "an agent answers a tool request only for a chat it is proven to have start
         break :blk (try companions.newConversation(&service.store, std.testing.io, arena, root, juniper.id, 3)).companion;
     };
     const fresh_token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, fresh.thread_id);
+    _ = try H.atWork(&daemon, "fresh-works", companions.HOME_WORKSPACE_ID, fresh.thread_id);
     try H.accepted(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = fresh_token });
     try H.accepted(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = juniper_token });
     for ([_][]const u8{ "turn-mine", "turn-forged", "turn-sub" }) |turn|
