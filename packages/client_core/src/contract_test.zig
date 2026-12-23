@@ -1504,8 +1504,8 @@ test "K-14 contract: real core pairs, syncs, runs an approval turn, and signs ou
     try std.testing.expect(core.store.get("vc/1/contract/profile") == null);
     {
         const devices = items(get(try world.deviceList(core.scratch.allocator()), "devices"));
-        try std.testing.expectEqual(@as(usize, 1), devices.len);
-        try std.testing.expect(get(devices[0], "revoked_at_ms") == .integer);
+        // Revoking deletes the device record.
+        try std.testing.expectEqual(@as(usize, 0), devices.len);
     }
     try std.testing.expectEqual(@as(u32, 0), core.pin_violations);
 

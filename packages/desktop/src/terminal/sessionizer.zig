@@ -21966,7 +21966,8 @@ fn orchestratingChanged(daemon: *Daemon) bool {
         hasher.update("\x00");
         hasher.update(std.mem.asBytes(&chat.working_children));
     }
-    const fingerprint = hasher.final();
+    // None hashes to the initial value, so a fresh daemon announces nothing.
+    const fingerprint = if (chats.len == 0) 0 else hasher.final();
     return daemon.orchestrating_fingerprint.swap(fingerprint, .acq_rel) != fingerprint;
 }
 
@@ -44678,6 +44679,10 @@ test "core.snapshot marks orchestrating chats and core.changes announces them" {
         }
     };
     var h: H = .{ .daemon = &daemon, .arena = arena };
+    // A fresh daemon where nothing orchestrates has nothing to announce.
+    try std.testing.expectEqual(@as(i64, 0), try h.working());
+    publishOrchestratingChange(&daemon);
+    try std.testing.expect(!try h.announced());
     _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.links.create", .{ .workspace_id = ws, .parent_thread_id = "orchestrator", .local_thread_id = "worker" }));
     try std.testing.expectEqual(@as(i64, 0), try h.working());
 
