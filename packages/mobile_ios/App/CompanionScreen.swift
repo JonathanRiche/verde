@@ -181,27 +181,7 @@ struct CompanionSheet: View {
     }
 
     var body: some View {
-        mainBody
-            .toolbar {
-                if !navBarHidden {
-                    ChatLeadingToolbar(toggle: adaptive.tier.docked ? sidebarToggle : nil,
-                                       face: resolvedEntry.map { identityButton($0, maxWidth: barIdentityWidth) })
-                }
-            }
-            .task(id: "\(targetHostID ?? "")/\(effectiveCompanionID ?? "")/\(browse.hostID ?? "")/\(model.active?.id ?? "")") {
-                guard !targetHostRevoked, !targetHostMissing else { return }
-                if let targetHostID, browse.hostID != targetHostID {
-                    _ = browse.hosts.select(targetHostID)
-                    return
-                }
-                if let wanted = effectiveCompanionID, model.companions.contains(where: { $0.id == wanted }), model.active?.id != wanted {
-                    await model.select(wanted)
-                }
-            }
-            .background(VerdeTheme.background)
-            .tint(VerdeTheme.accent)
-            .foregroundStyle(VerdeTheme.text)
-            .font(VerdeTheme.ui())
+        framed
             .accessibleSheet(isPresented: $settings) { CompanionSettings(model: model, browse: browse, startAtBrain: settingsBrain, focusLiveVoice: settingsLive) }
             .accessibleSheet(isPresented: $brainPicker) { CompanionBrainSheet(model: model, browse: browse) }
             .accessibleSheet(isPresented: $creating) {
@@ -250,6 +230,39 @@ struct CompanionSheet: View {
                 creating = false
                 if request.voiceSettings { settingsBrain = false; settingsLive = true; settings = true } else { settings = false }
             }
+    }
+
+    /// The screen, its bar and styling; `body` adds the sheets. Split so each type-checks quickly.
+    private var framed: some View {
+        mainBody
+            .toolbar { leadingBar }
+            .task(id: "\(targetHostID ?? "")/\(effectiveCompanionID ?? "")/\(browse.hostID ?? "")/\(model.active?.id ?? "")") {
+                guard !targetHostRevoked, !targetHostMissing else { return }
+                if let targetHostID, browse.hostID != targetHostID {
+                    _ = browse.hosts.select(targetHostID)
+                    return
+                }
+                if let wanted = effectiveCompanionID, model.companions.contains(where: { $0.id == wanted }), model.active?.id != wanted {
+                    await model.select(wanted)
+                }
+            }
+            .background(VerdeTheme.background)
+            .tint(VerdeTheme.accent)
+            .foregroundStyle(VerdeTheme.text)
+            .font(VerdeTheme.ui())
+    }
+
+    /// Back, the docked sidebar toggle, then the avatar and name; typed apart from `body` to keep its
+    /// type-checking quick.
+    @ToolbarContentBuilder
+    private var leadingBar: some ToolbarContent {
+        if !navBarHidden {
+            ChatLeadingToolbar(toggle: adaptive.tier.docked ? sidebarToggle : nil, face: barIdentity)
+        }
+    }
+
+    private var barIdentity: CompanionIdentityButton? {
+        resolvedEntry.map { identityButton($0, maxWidth: barIdentityWidth) }
     }
 
     @ViewBuilder

@@ -442,8 +442,10 @@ final class CompanionNavigationTests: XCTestCase {
         return try XCTUnwrap(found, message).accessibilityFrame
     }
 
-    private func identified(_ id: String) -> (NSObject) -> Bool {
-        { ($0 as? UIAccessibilityIdentification)?.accessibilityIdentifier == id }
+    /// Juniper's item in the top bar: the face in a chat's bar, or the avatar + name in its own. SwiftUI's
+    /// accessibility nodes don't report identifiers in process, so this goes by label and place.
+    private func juniperInBar(_ window: UIWindow) -> (NSObject) -> Bool {
+        { ($0.accessibilityLabel ?? "").hasPrefix("Juniper, ") && $0.accessibilityFrame.midY < window.frame.minY + 120 }
     }
 
     /// Tapping the companion in a chat's bar opens its chat with the icon in the same place and size.
@@ -453,23 +455,29 @@ final class CompanionNavigationTests: XCTestCase {
         try await settleSteadily(shell)
         shell.navigation.path = under + [chat]
         try await settleSteadily(shell)
-        let inChat = try await frame(shell, "companion in the chat's bar at \(width)", identified("companion-header"))
+        let inChat = try await frame(shell, "companion in the chat's bar at \(width)", juniperInBar(shell.window))
         let agents = try await frame(shell, "Agents at \(width)") { $0.accessibilityLabel == "Show linked agents" }
         XCTAssertEqual(inChat.width, CompanionBarFace.slot, accuracy: 1)
         XCTAssertEqual(inChat.height, CompanionBarFace.slot, accuracy: 1)
         XCTAssertLessThan(inChat.midX, shell.window.frame.minX + width / 2, "leading, after Back")
         XCTAssertGreaterThan(agents.minX, inChat.maxX, "Agents stays on the right")
 
-        setAccessibilityAutomation(true)
-        let button = element(in: shell.window, identified("companion-header"))
-        XCTAssertEqual(button?.accessibilityActivate(), true)
-        setAccessibilityAutomation(false)
-        try await waitUntil("the companion opens at \(width)", timeout: 20) {
-            isCompanionRoute(shell.navigation.path.last?.route) && self.stackSettled(shell)
+        // A loaded simulator can take over 10 s to finish the push. SwiftUI can also drop a push made
+        // while the bar is still settling (see openLoadedConversation): then go back and tap again.
+        var opened = false
+        for _ in 0..<3 where !opened {
+            try await settleSteadily(shell)
+            setAccessibilityAutomation(true)
+            let button = element(in: shell.window, juniperInBar(shell.window))
+            XCTAssertEqual(button?.accessibilityActivate(), true)
+            setAccessibilityAutomation(false)
+            opened = await poll(seconds: 20) { isCompanionRoute(shell.navigation.path.last?.route) && self.stackSettled(shell) }
+            if !opened { print("companion nav: tap not shown after 20 s; \(diagnosis(shell))"); shell.navigation.path = under + [chat] }
         }
+        XCTAssertTrue(opened, "the companion opens at \(width); \(diagnosis(shell))")
         try await settleSteadily(shell)
         // The face is the leading 44-point slot of the avatar + name button.
-        let own = try await frame(shell, "companion in its own bar at \(width)", identified("companion-switcher-trigger"))
+        let own = try await frame(shell, "companion in its own bar at \(width)", juniperInBar(shell.window))
         XCTAssertEqual(own.minX, inChat.minX, accuracy: 1, "same x at \(width)")
         XCTAssertEqual(own.midY, inChat.midY, accuracy: 1, "same y at \(width)")
         XCTAssertEqual(own.height, inChat.height, accuracy: 1, "same height at \(width)")

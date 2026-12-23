@@ -559,6 +559,115 @@ final class NavScreenshotTests: XCTestCase {
         return nil
     }
 
+    /// An ordinary chat's top bar and the companion's own, opened from it, with a short and a 32-byte
+    /// companion name, in light and dark: iPhone, and on iPad with the list shown, hidden with Back,
+    /// and hidden with the chat opened straight from the list (no Back). Also the companion switcher
+    /// opened from the companion's bar. Uses only APIs older builds have, so the same test gives before
+    /// and after shots. Files are `<layout>-<scheme>-<name>-{chat,companion,switcher}.png`.
+    func testCaptureChatAndCompanionHeaders() async throws {
+        guard let dir = ProcessInfo.processInfo.environment["VERDE_NAV_SHOTS"], !dir.isEmpty else {
+            throw XCTSkip("Set TEST_RUNNER_VERDE_NAV_SHOTS to a folder to capture the chat and companion headers.")
+        }
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
+            throw XCTSkip("No window scene in the test host.")
+        }
+        let screen = scene.coordinateSpace.bounds.size
+        let workspace = HostRoute(host: "alpha", route: .workspace("fixture-ws"))
+        let chat = HostRoute(host: "alpha", route: .thread(workspace: "fixture-ws", thread: "layout-thread"))
+        // (name, list hidden, path under the chat)
+        let layouts: [(String, Bool, [HostRoute])] = UIDevice.current.userInterfaceIdiom == .pad
+            ? [("ipad-list", false, []), ("ipad-hidden-back", true, [workspace]), ("ipad-hidden-direct", true, [])]
+            : [("iphone", false, [workspace])]
+        let names = [("short", "Juniper"), ("long", "Maximilian Featherstonehaugh III")]
+        let schemes: [(String, AppearanceMode, UIUserInterfaceStyle)] = [("light", .light, .light), ("dark", .dark, .dark)]
+        let appearance = AppearanceSettings.shared
+        let savedMode = appearance.mode
+        defer {
+            CompanionModel.makeRPC = CompanionModel.liveRPC
+            appearance.mode = savedMode
+            UserDefaults.standard.removeObject(forKey: "layout.sidebar.collapsed")
+        }
+        let storage = MemoryStorage()
+        storage.set(HostsModel.catalogKey, try encoded(HostCatalog(hosts: [SavedHost(id: "alpha", label: "Lightning")], active: "alpha")))
+        let hosts = HostsModel(storage: storage, cache: nil, deviceLabel: "Test phone") { saved, store in
+            CoreHost(core: ChatCore(saved), store: store, transport: NullTransport(),
+                     storage: HostScopedStorage(base: storage, hostID: saved.id))
+        }
+        let browse = BrowseModel(hosts: hosts)
+        hosts.foreground(true)
+        hosts.network(NetworkState(available: true, id: "net-1"))
+        hosts.begin()
+        try await waitUntil("device ready", timeout: 10) { hosts.rows.first?.view?.phase == "ready" }
+        let push = PushRegistry(config: PushConfig(relayURL: nil, environment: "sandbox"), storage: MemoryStorage(), system: QuietPush())
+        for (layout, hidden, under) in layouts {
+            UserDefaults.standard.set(hidden, forKey: "layout.sidebar.collapsed")
+            for (nameKey, name) in names {
+                // The companion's own chat is another one, so the shown chat is an ordinary chat.
+                CompanionModel.makeRPC = { _, _ in OneCompanionRPC(name: name, threadID: "juniper-thread") }
+                for (scheme, mode, style) in schemes {
+                    appearance.mode = mode
+                    let companion = CompanionModel(browse: browse)
+                    let voice = CompanionVoice()
+                    let navigation = AppNavigation()
+                    let window = UIWindow(windowScene: scene)
+                    window.frame = CGRect(origin: .zero, size: screen)
+                    window.windowLevel = .alert + 1
+                    window.overrideUserInterfaceStyle = style
+                    window.rootViewController = UIHostingController(rootView: RootView(
+                        hosts: hosts, browse: browse, push: push, companion: companion, companionVoice: voice,
+                        live: LiveVoice(companion: companion, speech: voice), navigation: navigation))
+                    window.makeKeyAndVisible()
+                    try await waitUntil("companion roster", timeout: 30) { companion.active != nil }
+                    try await Task.sleep(for: .seconds(1.5))
+                    navigation.path = under + [chat]
+                    try await Task.sleep(for: .seconds(3))
+                    let prefix = URL(fileURLWithPath: dir).appendingPathComponent("\(layout)-\(scheme)-\(nameKey)-").path
+                    try snap(window, URL(fileURLWithPath: prefix + "chat.png"))
+                    navigation.openCompanion(host: "alpha")
+                    try await waitUntil("companion screen", timeout: 10) { navigation.companionOnTop }
+                    // The path changes before the push finishes; a busy simulator takes a few seconds.
+                    try await Task.sleep(for: .seconds(5))
+                    try snap(window, URL(fileURLWithPath: prefix + "companion.png"))
+                    if nameKey == "short" {
+                        // Identifiers don't reach in-process accessibility; the trigger is the one with this hint.
+                        let trigger = accessible(in: window) { $0.accessibilityHint == "Switch companion or add a new one." }
+                        if trigger?.accessibilityActivate() == true {
+                            try await Task.sleep(for: .seconds(2))
+                            try snap(window, URL(fileURLWithPath: prefix + "switcher.png"))
+                            window.rootViewController?.dismiss(animated: false)
+                        } else {
+                            print("header shots: no switcher trigger in \(layout)-\(scheme)")
+                        }
+                    }
+                    window.isHidden = true
+                    window.rootViewController = nil
+                }
+            }
+        }
+        await hosts.close()
+        FocusClaim.owner = nil
+    }
+
+    /// The first accessibility element under `root` that `match` accepts, with the tree on for the search.
+    private func accessible(in root: NSObject, _ match: (NSObject) -> Bool) -> NSObject? {
+        setAccessibilityAutomation(true)
+        defer { setAccessibilityAutomation(false) }
+        var stack: [NSObject] = [root]
+        var seen = Set<ObjectIdentifier>()
+        while let next = stack.popLast() {
+            guard seen.insert(ObjectIdentifier(next)).inserted else { continue }
+            if next.isAccessibilityElement, match(next) { return next }
+            if let view = next as? UIView, view.isHidden { continue }
+            if let children = next.accessibilityElements as? [NSObject] { stack.append(contentsOf: children) }
+            let count = next.accessibilityElementCount()
+            if count != NSNotFound, count > 0 {
+                stack.append(contentsOf: (0..<count).compactMap { next.accessibilityElement(at: $0) as? NSObject })
+            }
+            if let view = next as? UIView { stack.append(contentsOf: view.subviews) }
+        }
+        return nil
+    }
+
     /// A companion name at the 32-byte limit in the companion screen's header and in the Companions
     /// sheet's centred title, beside the Live pill: it must end in an ellipsis, not run into the pill.
     /// Files are `<size>-<scheme>-long-name-{screen,sheet}.png`.
