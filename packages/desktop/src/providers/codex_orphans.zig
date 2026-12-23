@@ -357,9 +357,9 @@ test "orphaned app-servers are reaped only when their Verde owner is gone" {
     // Pre-marker server in our own session: keep.
     try std.testing.expectEqual(Verdict.keep, classify(.{ .args = &verde_args, .owner = null, .session_id = 100 }, me, 100, testAlwaysAlive, testLeaderDead));
 
-    // A password on the socket changes none of this, and is no reason to
-    // take an unmarked server for Verde's.
-    const locked = [_][]const u8{ "app-server", "--listen", "ws://127.0.0.1:47403", "--ws-auth", "capability-token", "--ws-token-sha256", "6162" };
+    // A password on the socket, on a port that Codex picks, changes none of
+    // this, and is no reason to take an unmarked server for Verde's.
+    const locked = [_][]const u8{ "app-server", "--listen", "ws://127.0.0.1:0", "--ws-auth", "capability-token", "--ws-token-sha256", "6162" };
     try std.testing.expectEqual(Verdict.keep, classify(.{ .args = &locked, .owner = me, .session_id = 100 }, me, 100, testNeverAlive, testLeaderDead));
     try std.testing.expectEqual(Verdict.keep, classify(.{ .args = &locked, .owner = .{ .pid = 7, .start_time = 1 }, .session_id = 7 }, me, 100, testAlwaysAlive, testLeaderDead));
     try std.testing.expectEqual(Verdict.reap, classify(.{ .args = &locked, .owner = .{ .pid = 7, .start_time = 1 }, .session_id = 7 }, me, 100, testNeverAlive, testLeaderAlive));
@@ -406,7 +406,7 @@ test "proc bytes parse into an app-server candidate with its owner marker" {
     const unmarked = parseCandidate(cmdline, "PATH=/usr/bin\x00", 6, &storage).?;
     try std.testing.expect(unmarked.owner == null);
     // The whole command line of a server with a socket password still fits.
-    const locked = "/usr/bin/codex\x00app-server\x00--listen\x00ws://127.0.0.1:47403\x00--ws-auth\x00capability-token\x00--ws-token-sha256\x006162\x00";
+    const locked = "/usr/bin/codex\x00app-server\x00--listen\x00ws://127.0.0.1:0\x00--ws-auth\x00capability-token\x00--ws-token-sha256\x006162\x00";
     const locked_candidate = parseCandidate(locked, environ, 6, &storage).?;
     try std.testing.expectEqual(@as(usize, 7), locked_candidate.args.len);
     try std.testing.expectEqual(@as(?Identity, .{ .pid = 6, .start_time = 71191760 }), locked_candidate.owner);
