@@ -6,9 +6,11 @@
 //!   `via_agent`) and carries neither a `caller_token` nor a `chat_key` counts
 //!   as a person. The desktop, web and phone apps, including old ones, and
 //!   paired machines passing on their person's answer send exactly that.
-//! - An agent must prove which chat it is, with the key its running turn got
-//!   (chat_keys.zig) or a companion's caller token (caller_token.zig), and may
-//!   answer only for a chat it is proven to have started
+//! - An agent must prove which chat it is with the key its running turn got
+//!   (chat_keys.zig). A companion's caller token (caller_token.zig) is no proof
+//!   by itself, since whoever read it can send it; it counts only during a turn
+//!   of hers whose agent cannot carry a key. An agent may answer only for a
+//!   chat it is proven to have started
 //!   (chat_starters.zig), or for a turn on a paired machine that
 //!   `remote_tasks` holds for its companion. It may never answer for its own
 //!   chat. Links and task origins prove nothing: any agent can write them.
@@ -21,6 +23,8 @@
 //! determined to pose as a person. Calls to the daemon's or the desktop's
 //! socket without the marks pass as a person's, and so does whatever gets
 //! past `platform/agent_origin.zig`.
+//!
+//! Stopping the turn that asks ends its request, and is not covered here.
 //!
 //! `REFUSAL` is the only answer a refused agent gets, whether the turn exists
 //! or not, so it learns nothing about other chats.

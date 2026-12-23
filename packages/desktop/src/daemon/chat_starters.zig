@@ -2,11 +2,10 @@
 //!
 //! `chat_links` and `chat_task_origins` say who a chat reports to, and any
 //! agent can write those by naming a parent. This ledger holds only what the
-//! daemon proved: a row is written when a call that proved its chat, by its
-//! running turn's key (chat_keys.zig) or a caller token (caller_token.zig),
-//! created the chat. The first row stands,
-//! so nobody can take a chat over later, and a chat that already existed (or
-//! that nobody proved starting) never gets one.
+//! daemon proved: a row is written when a call that proved its chat (see
+//! approval_policy.zig) created the chat. The first row stands, so nobody can
+//! take a chat over later, and a chat that already existed (or that nobody
+//! proved starting) never gets one.
 //!
 //! A companion keeps its identity across conversations, and each conversation
 //! is a new chat, so a row also names the companion that was talking.

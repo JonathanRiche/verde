@@ -89,8 +89,10 @@ Full parameter lists: [references/mcp-tools.md](references/mcp-tools.md) and
    - `approve_chat_turn` (`turn_id`, `call_id`, `decision`) works only for a chat
      you opened with `open_chat`, never your own, and only when the approval is
      within what the user already authorized. Verde checks which chat you are
-     (companions also pass `caller_token`). On `access_denied`, tell the user the
-     request waits for them; don't look for another way to answer it.
+     (companions also pass `caller_token`), so use this tool, not the CLI. On
+     `access_denied`, tell the user the request waits for them; don't look for
+     another way to answer it. Stopping a waiting turn ends its request too:
+     don't use that to get past a refusal.
    - `queue_chat_followup` steers a **running** child pane; `invalid_state` means
      it is idle or the provider cannot steer, so use `send_chat_message` instead.
    - `stop_chat_turn` cancels; `read_chat_thread` reads the transcript.

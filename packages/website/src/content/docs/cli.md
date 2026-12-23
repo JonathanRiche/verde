@@ -264,9 +264,9 @@ verde live chat approve --pane <pane-id> --decision approve|deny [--call <id>] [
   other provider harnesses return a structured unsupported error.
 - `stop` aborts the current send for that chat thread.
 - `approve` resolves the current pending approval. `--decision` accepts `approve` or `deny`.
-  When an agent runs it, it only works for a chat that agent is proven to have
-  started (its caller token is in `VERDE_CALLER_TOKEN`). Any other request
-  returns `access_denied` and waits for you.
+  When an agent runs it, it usually returns `access_denied` and the request
+  waits for you: a shell can't prove which chat it belongs to. Agents use the
+  `approve_chat_turn` tool instead.
 
 Chat turns run in the session daemon, so an accepted turn keeps running and
 lands durably even if the desktop window is closed or restarted mid-turn.
@@ -514,9 +514,9 @@ discovery.
   changes, and no silent draft staging when the turn is idle.
 - `approve_chat_turn` answers only for chats the calling agent is proven to
   have started. For any other chat, and always for the agent's own, it returns
-  `access_denied` and the request waits for you. Companions can prove that, and
-  so can chats running on Claude (2.1.326 or newer), Grok, Cursor, Antigravity,
-  fx or Muse with Verde's MCP integration on.
+  `access_denied` and the request waits for you. Chats running on Claude
+  (2.1.326 or newer), Grok, Cursor, Antigravity, fx or Muse can prove that with
+  Verde's MCP integration on, and so can companions on Codex, OpenCode and Pi.
 - Capabilities are granular: a tool that cannot run in the current
   configuration returns `capability_unavailable` instead of failing
   ambiguously. Discover the active surface with `verde capabilities --json`.

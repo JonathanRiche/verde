@@ -74,8 +74,10 @@ agent can only answer for a chat it is proven to have started:
 
 - Verde can tell which chat it is. The daemon gives the agent of each turn a
   random key on that chat's own `verde` MCP connection (`X-Verde-Chat-Key`), so
-  there is nothing to pass or to see. Companions can also use their caller
-  token. A call whose key and token name different chats proves nothing.
+  there is nothing to pass or to see. A companion's caller token by itself is
+  no proof, because any agent that has read it could send it. It counts only
+  while the companion has a turn running and only if her agent cannot carry a
+  key yet. A call whose key and token name different chats proves nothing.
 - It opened that chat itself with `open_chat`, with that proof. Opening is when
   it is recorded, once. A `parent_thread_id`, a link or an existing chat it
   wrote to later proves nothing.
@@ -88,6 +90,11 @@ for the user, and approval-needed events still reach every parent. The rule is
 `packages/desktop/src/daemon/approval_policy.zig`, which also lists what it
 cannot see, and the proof is kept by `daemon/chat_starters.zig`.
 
+Stopping a waiting turn ends its request. `stop_chat_turn`, MCP `tasks/cancel`
+and `verde live chat stop` are not covered by this rule: an agent that may not
+deny a request on this machine can still stop the turn that asks, and the
+request is gone with it.
+
 A key works only while its turn runs, waiting for an answer included. It ends
 when the turn is done, fails, is stopped, or the daemon stops, so a subagent
 that outlives its turn can no longer prove its chat: it cannot answer a tool
@@ -99,8 +106,17 @@ Claude, Grok, Cursor, Antigravity, fx and Muse chats get a key when Verde's MCP
 integration is on for that agent. Claude needs Claude Code 2.1.326 or newer and
 Verde's own user-level `verde` entry: where a project or a policy replaces,
 restricts or turns off that server, the chat keeps exactly that and gets no
-key. For Codex, OpenCode, Pi, Amp, custom agents, terminal agents and Claude
-slash commands the user answers, unless a companion passes its caller token.
+key. In those chats, with an older Claude Code and in side replies the user
+answers, also for a companion. For Codex, OpenCode, Pi and custom agents the
+user answers, unless a companion passes its caller token while it works. For
+Amp and terminal agents the user answers.
+
+Verde takes caller tokens and chat keys out of what agents say: tool calls and
+their results, messages, errors, tool requests, imported history, and messages
+an agent sends to another chat. They read `vct1.***`. Replies from the daemon
+are checked again, so older rows and transcripts of paired machines show none
+either; the rows themselves are not rewritten. Files, diffs, terminals and web
+pages are shown as they are (`daemon/secret_text.zig`).
 
 A child that delegates to its own linked chats and yields has not finished its
 parent's task. Its task stays `working` and the parent is not woken by the
