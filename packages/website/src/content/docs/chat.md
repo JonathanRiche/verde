@@ -206,14 +206,14 @@ instructions you trust.
 
 Consecutive tool calls collapse into a summary row showing the number of calls
 and their completed, failed, or running state. Click the row to inspect the
-individual calls. A group containing a failure opens by default so the error is
-not hidden.
+individual calls. The row names a failure even while it is closed. A row you open
+yourself stays open when you leave the chat and come back, until Verde restarts.
 
 Choose the default under **Settings → Transcript → Tool call groups**:
 
-- **Collapsed** — start each group closed unless it failed.
+- **Collapsed** — start every group and call closed, including failed ones.
 - **Expanded** — start each group open.
-- **Remember last** — reuse the last state you chose.
+- **Remember last** — reuse the last state you chose. Failed groups still open.
 
 The same preference is available as `transcript.tool_call_groups` in
 [`verde.json`](/docs/config#verdejson).

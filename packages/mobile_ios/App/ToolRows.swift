@@ -155,11 +155,11 @@ struct ToolCard: View {
     private var standardToolCard: some View {
         let key = "\(row.id):tool"
         let failed = commandFailed(row)
-        let expanded = disclosure.flag(key, failed)
+        let expanded = disclosure.flag(key)
         let parts = toolParts(row)
         VStack(alignment: .leading, spacing: 0) {
             ToolHeader(parts: parts, failed: failed, running: commandRunning(row), expanded: expanded, compact: compact,
-                       toggle: { disclosure.toggle(key, failed) }, copy: { toolCopyText(row) })
+                       toggle: { disclosure.toggle(key) }, copy: { toolCopyText(row) })
             if expanded {
                 ToolDetails(parts: parts, rowID: row.id, disclosure: disclosure, source: source)
                     .padding(.horizontal, compact ? 2 : 12).padding(.bottom, 10)
@@ -332,7 +332,6 @@ func toolDiffText(_ text: String) -> AttributedString {
 
 /// Two or more calls (or subagents) behind one header: a few kind icons, "4 tool calls · 1 failed".
 struct ToolGroupCard: View {
-    let id: String
     let rows: [ChatRow]
     let subagent: Bool
     let turnStartedAt: Int64?
@@ -352,9 +351,11 @@ struct ToolGroupCard: View {
     @ViewBuilder
     private var groupCard: some View {
         let counts = toolCounts(rows)
-        let expanded = disclosure.flag(id, counts.failed > 0)
+        // Collapsed until the user opens it, a failure included (the header shows it).
+        let key = disclosure.groupKey(rows, subagent: subagent)
+        let expanded = disclosure.flag(key)
         VStack(alignment: .leading, spacing: 0) {
-            Button { disclosure.toggle(id, counts.failed > 0) } label: { header(counts, expanded: expanded) }
+            Button { disclosure.toggle(key) } label: { header(counts, expanded: expanded) }
                 .buttonStyle(.plain)
                 // S35/S38: one element; the ✓ and kind icons are artwork, never "Selected".
                 .accessibilityElement(children: .ignore)

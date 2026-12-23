@@ -198,10 +198,11 @@ private fun compactToolColor(row: ChatRow) = when {
 @Composable
 internal fun CompactToolRow(row: ChatRow, indent: Boolean = false) {
     @Suppress("DEPRECATION") val clipboard = LocalClipboardManager.current
-    var expanded by rememberSaveable(row.id) { mutableStateOf(commandFailed(row)) }
+    val disclosure = rememberDisclosure("tool:" + row.id, false)
+    val expanded = disclosure.expanded
     Column(Modifier.fillMaxWidth().padding(start = if (indent) 12.dp else 0.dp)) {
-        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
-            .clickable(onClickLabel = if (expanded) "Hide output" else "Show output") { expanded = !expanded }
+        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).then(disclosure.track)
+            .clickable(onClickLabel = if (expanded) "Hide output" else "Show output") { disclosure.toggle() }
             .padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             StatusPip(compactToolColor(row), toolStatusLabel(row), commandRunning(row), size = 8.dp, command = true)
             val display = remember(row) { toolDisplay(row) }
@@ -228,12 +229,13 @@ private const val COMPACT_OUTPUT_LINES = 20
 @Composable
 private fun CompactToolGroupRow(item: TranscriptItem.ToolGroup, ctx: TranscriptContext) {
     val counts = remember(item.rows) { toolCounts(item.rows) }
-    var expanded by rememberSaveable(item.key) { mutableStateOf(counts.failed > 0) }
+    val disclosure = rememberGroupDisclosure(item)
+    val expanded = disclosure.expanded
     val elapsed = ctx.turnStartedAt?.let { elapsedLabel(it, ctx.now) }
     val color = when { counts.failed > 0 -> MaterialTheme.colorScheme.error; counts.running > 0 -> MaterialTheme.colorScheme.primary; else -> VerdeColors.Subtle }
     Column(Modifier.fillMaxWidth()) {
-        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
-            .clickable(onClickLabel = if (expanded) "Collapse" else "Expand") { expanded = !expanded }.padding(horizontal = 4.dp),
+        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).then(disclosure.track)
+            .clickable(onClickLabel = if (expanded) "Collapse" else "Expand") { disclosure.toggle() }.padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             StatusPip(color, if (counts.failed > 0) "Some failed" else if (counts.running > 0) "Running" else "Completed",
                 active = counts.running > 0 && counts.failed == 0, size = 8.dp, command = true)

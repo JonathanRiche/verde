@@ -111,7 +111,7 @@ struct SubagentScreen: View {
         }
         .onAppear {
             if model == nil || model?.closed == true {
-                let next = TranscriptModel(browse: browse, workspaceID: workspaceID, threadID: threadID)
+                let next = TranscriptModel(browse: browse, workspaceID: workspaceID, threadID: threadID, cardView: refs)
                 model = next
                 next.start()
             }

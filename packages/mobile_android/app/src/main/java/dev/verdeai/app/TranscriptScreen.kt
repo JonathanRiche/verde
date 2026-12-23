@@ -516,7 +516,8 @@ private const val PREFETCH_ITEMS = 5
 
 @Composable
 internal fun TranscriptList(items: List<TranscriptItem>, state: TranscriptState, ctx: TranscriptContext, renderers: TranscriptRenderers,
-    spacing: Dp = 8.dp, contentPadding: PaddingValues = PaddingValues(horizontal = 12.dp, vertical = 8.dp), jump: TranscriptJump? = null) {
+    spacing: Dp = 8.dp, contentPadding: PaddingValues = PaddingValues(horizontal = 12.dp, vertical = 8.dp), jump: TranscriptJump? = null,
+    cardView: List<String> = emptyList()) {
     // Newest first + reverseLayout: index 0 sits at the bottom, so growth of the streaming row
     // and older pages prepended at the top both leave the reading position alone.
     val reversed = remember(items, state.inbox, state.openQuestions, state.resolvedQuestions, state.recentlyResolvedQuestions) {
@@ -624,7 +625,10 @@ internal fun TranscriptList(items: List<TranscriptItem>, state: TranscriptState,
             }
     }
     val anchor = remember(list, scope) { DisclosureAnchor(list, scope) }
-    val disclosures = rememberSaveable(saver = DisclosureStore.Saver) { DisclosureStore() }
+    val hostId = ctx.model.mediaOrigin.hostId
+    val disclosures = remember(hostId, ctx.model.workspaceId, ctx.model.threadId, cardView) {
+        OpenedCards.of(hostId, ctx.model.workspaceId, ctx.model.threadId, cardView)
+    }
     // A2-6: "Jump to latest" takes its own strip under the transcript instead of floating over text.
     Column(Modifier.fillMaxSize()) {
     Box(Modifier.weight(1f).fillMaxWidth()) {

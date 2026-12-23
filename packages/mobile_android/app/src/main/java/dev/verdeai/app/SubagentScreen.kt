@@ -84,6 +84,7 @@ internal fun SubagentRoute(
         onCitation = onCitation,
         onMention = onMention,
         onOpenNestedSubagent = onOpenSubagent?.let { open -> { nestedRef -> open(refs + nestedRef) } },
+        refs = refs,
     )
 }
 
@@ -97,6 +98,7 @@ internal fun SubagentScreen(
     onCitation: (FileCitation) -> Unit = {},
     onMention: (MentionRef) -> Unit = {},
     onOpenNestedSubagent: ((String) -> Unit)? = null,
+    refs: List<String> = emptyList(),
 ) {
     val colors = MaterialTheme.colorScheme
     val title = view?.title?.takeIf { it.isNotBlank() } ?: "Subagent"
@@ -211,6 +213,8 @@ internal fun SubagentScreen(
                         state = listState,
                         ctx = context,
                         renderers = TranscriptRenderers.Default,
+                        // Child rows are numbered, so each subagent keeps its own opened cards.
+                        cardView = refs,
                     )
                 }
             }

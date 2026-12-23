@@ -40,7 +40,7 @@ enum TranscriptItem: Identifiable {
         case .message(let row), .tool(let row), .think(let row), .diff(let row), .notice(let row), .usage(let row, _),
              .childNotification(let row, _), .routine(let row), .decisionResolved(let row, _):
             return "r:" + row.id
-        case .toolGroup(let rows, let subagent): return "g:\(subagent ? "subagent" : "tool"):" + (rows.first?.id ?? "")
+        case .toolGroup(let rows, let subagent): return toolGroupKey(rows.first?.id ?? "", subagent: subagent)
         case .working: return "working"
         case .approval(let approval): return "approval:\(approval.turn_id):\(approval.call_id)"
         case .background(let rows): return "b:" + (rows.first?.id ?? "")
@@ -674,3 +674,6 @@ func isSyntheticQuestionPrompt(_ row: ChatRow) -> Bool {
 func isSteerRow(_ row: ChatRow) -> Bool {
     parentSteerBody(role: row.role, body: row.body) != nil || row.id.contains(":steer:") || (row.message_id ?? "").contains(":steer:")
 }
+
+/// A tool group's identity: its kind and first row.
+func toolGroupKey(_ firstRowID: String, subagent: Bool) -> String { "g:\(subagent ? "subagent" : "tool"):" + firstRowID }

@@ -230,12 +230,12 @@ internal class Disclosure(private val state: MutableState<Boolean>, private val 
 }
 
 /**
- * Expanded / collapsed choices for one transcript, kept outside its rows. A lazy row that shrinks
- * past the list's anchor is disposed and recreated, and its own saved state could come back at
- * the default (A5-1: a failed group sprang open again on every collapse).
+ * The cards the user opened or closed in one chat, kept outside its rows: a lazy row that shrinks
+ * past the list's anchor is disposed and recreated, and its own saved state could come back at the
+ * default (A5-1). Anything not in here shows at its default, which for tool calls is collapsed.
  */
-internal class DisclosureStore(initial: Map<String, Boolean> = emptyMap()) {
-    val choices = androidx.compose.runtime.snapshots.SnapshotStateMap<String, Boolean>().apply { putAll(initial) }
+internal class DisclosureStore {
+    val choices = androidx.compose.runtime.snapshots.SnapshotStateMap<String, Boolean>()
     fun state(key: String, initial: Boolean): MutableState<Boolean> = object : MutableState<Boolean> {
         override var value: Boolean
             get() = choices[key] ?: initial
@@ -244,10 +244,22 @@ internal class DisclosureStore(initial: Map<String, Boolean> = emptyMap()) {
         override fun component2(): (Boolean) -> Unit = { value = it }
     }
 
-    companion object {
-        val Saver = androidx.compose.runtime.saveable.Saver<DisclosureStore, HashMap<String, Boolean>>(
-            save = { HashMap(it.choices) }, restore = { DisclosureStore(it) })
-    }
+    /** The key a group was toggled under: older history can change which row is first, and so the group's own key. */
+    fun heldKey(keys: List<String>): String? = if (choices.isEmpty()) null else keys.firstOrNull { it in choices }
+}
+
+/**
+ * Each chat's opened cards while the app runs, so a card the user opened is still open when they
+ * come back to that chat by any route. In memory only: a restarted app starts every card collapsed.
+ */
+internal object OpenedCards {
+    private val chats = HashMap<List<String>, DisclosureStore>()
+
+    /** [view] names a view with its own rows inside the chat (a subagent's transcript). */
+    @Synchronized fun of(hostId: String?, workspaceId: String, threadId: String, view: List<String> = emptyList()): DisclosureStore =
+        chats.getOrPut(listOf(hostId.orEmpty(), workspaceId, threadId) + view) { DisclosureStore() }
+
+    @Synchronized fun clear() = chats.clear()
 }
 
 internal val LocalDisclosureStore = staticCompositionLocalOf<DisclosureStore?> { null }
@@ -259,6 +271,13 @@ internal fun rememberDisclosure(key: String, initial: Boolean): Disclosure {
     val anchor = LocalDisclosureAnchor.current
     val index = LocalTranscriptIndex.current
     return remember(state, anchor) { Disclosure(state, anchor) }.also { it.index = index }
+}
+
+/** A tool group's disclosure: collapsed until the user opens it, a failure included (its header shows it). */
+@Composable
+internal fun rememberGroupDisclosure(item: TranscriptItem.ToolGroup): Disclosure {
+    val key = LocalDisclosureStore.current?.heldKey(item.rows.map { toolGroupKey(item.subagent, it) }) ?: item.key
+    return rememberDisclosure(key, false)
 }
 
 // ---- Rows ----
@@ -300,7 +319,7 @@ internal fun ToolRow(row: ChatRow, child: Boolean, onOpenSubagent: ((String) -> 
         return
     }
     val display = remember(row) { toolDisplay(row) }
-    val disclosure = rememberDisclosure("tool:" + row.id, commandFailed(row))
+    val disclosure = rememberDisclosure("tool:" + row.id, false)
     val colors = MaterialTheme.colorScheme
     val failed = commandFailed(row)
     val shape = RoundedCornerShape(10.dp)
@@ -484,7 +503,7 @@ internal fun ToolGroupCard(item: TranscriptItem.ToolGroup, ctx: TranscriptContex
         return
     }
     val counts = remember(item.rows) { toolCounts(item.rows) }
-    val disclosure = rememberDisclosure(item.key, counts.failed > 0)
+    val disclosure = rememberGroupDisclosure(item)
     val tabbing = rememberGroupTab(disclosure.expanded)
     val colors = MaterialTheme.colorScheme
     val elapsed = ctx.turnStartedAt?.let { elapsedLabel(it, ctx.now) }

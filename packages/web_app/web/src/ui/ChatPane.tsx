@@ -27,6 +27,7 @@ import { parseUsageSummary } from '../lib/usage'
 import { interleaveByTime, parseAsk } from '../lib/companion_r2'
 import { attributeRow } from '../lib/message_sender'
 import { annotationTargets, liveTurnPrefix } from '../lib/transcript_anchor'
+import { cardKey, cardOpen, cardRowId, groupCardKey, setCardOpen } from '../lib/opened_cards'
 import { CompanionAvatar } from './CompanionAvatar'
 import { Reactable } from './Reactions'
 import { companion } from '../lib/companion_state'
@@ -44,10 +45,6 @@ import { parseMentions } from '../lib/mentions'
 // Shared 1s ticker driving working timers and group elapsed labels.
 const [nowMs, setNowMs] = createSignal(Date.now())
 window.setInterval(() => setNowMs(Date.now()), 1000)
-
-// Card expand/collapse survives row remounts (live overlay rows are rebuilt
-// on every streamed event), mirroring the desktop's per-card state keys.
-const cardExpanded = new Map<string, boolean>()
 
 // Focus requests are events, not durable state. Remember the last one handled
 // across composer remounts so an old request can never refocus a replacement
@@ -265,22 +262,9 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
     }
     if (!prev?.length) return out
     const prevByKey = new Map<string, RenderItem>()
-    const prevGroupByMessage = new Map<string, Extract<RenderItem, { kind: 'group' }>>()
-    for (const item of prev) {
-      prevByKey.set(itemKey(item), item)
-      if (item.kind === 'group') for (const message of item.items) prevGroupByMessage.set(message.message_id, item)
-    }
+    for (const item of prev) prevByKey.set(itemKey(item), item)
     return out.map((item) => {
       const old = prevByKey.get(itemKey(item))
-      if (!old && item.kind === 'group') {
-        // Earlier pages can extend the first group. Keep an expanded group
-        // expanded so its existing child remains available as a scroll anchor.
-        const prior = item.items.map((message) => prevGroupByMessage.get(message.message_id)).find(Boolean)
-        if (prior && prior.groupKind === item.groupKind) {
-          const expanded = cardExpanded.get(`group:${prior.groupKind}:${prior.items[0]?.message_id ?? ''}`) ?? prior.items.some(commandFailed)
-          cardExpanded.set(`group:${item.groupKind}:${item.items[0]?.message_id ?? ''}`, expanded)
-        }
-      }
       if (!old || old.kind !== item.kind) return item
       if (old.kind === 'row' && item.kind === 'row') {
         return old.message === item.message ? old : item
@@ -677,12 +661,14 @@ function formatElapsed(startedAtMs: number, now: number): string {
   return hours > 0 ? `${hours}:${mm}:${ss}` : `${minutes}:${ss}`
 }
 
-function usePersistedFlag(key: () => string, fallback: () => boolean) {
-  const [value, setValue] = createSignal(cardExpanded.get(key()) ?? fallback())
+/// A card's open state. It outlives the row (live rows are rebuilt on every
+/// streamed event) and the pane, so returning to a chat finds it again.
+function useCardOpen(key: () => string) {
+  const [value, setValue] = createSignal(cardOpen(key()))
   const toggle = () => {
     const next = !value()
     setValue(next)
-    cardExpanded.set(key(), next)
+    setCardOpen(key(), next)
   }
   return [value, toggle] as const
 }
@@ -726,18 +712,12 @@ function CopyPill(props: { payload: string; label?: string; class?: string }) {
   )
 }
 
-function CommandCard(props: { message: Message; child?: boolean; pane?: LivePane }) {
+function CommandCard(props: { message: Message; child?: boolean; pane: LivePane }) {
   const failed = () => commandFailed(props.message)
   const running = () => commandRunning(props.message)
   const subagent = createMemo(() => isSubagentCardRow(props.message))
-  const [expanded, toggleExpanded] = usePersistedFlag(
-    () => `cmd:${props.message.message_id}`,
-    failed,
-  )
-  const [showAll, toggleShowAll] = usePersistedFlag(
-    () => `cmd-more:${props.message.message_id}`,
-    () => false,
-  )
+  const [expanded, toggleExpanded] = useCardOpen(() => cardKey(props.pane, 'cmd', cardRowId(props.message)))
+  const [showAll, toggleShowAll] = useCardOpen(() => cardKey(props.pane, 'cmd-more', cardRowId(props.message)))
   const label = () => props.message.author || 'Ran command'
   const preview = createMemo(() => commandPreview(props.message.body))
   const leading = createMemo(() => takeLeadingLines(props.message.body, TOOL_OUTPUT_COLLAPSED_LINES))
@@ -751,7 +731,6 @@ function CommandCard(props: { message: Message; child?: boolean; pane?: LivePane
   const openSubagent = (event: MouseEvent) => {
     event.stopPropagation()
     const pane = props.pane
-    if (!pane) return
     // A desktop-tiled chat opens the child as its own pane; otherwise show
     // the subagent's full transcript right here.
     if (pane.native_pane_id == null) {
@@ -784,7 +763,7 @@ function CommandCard(props: { message: Message; child?: boolean; pane?: LivePane
         <Show when={preview().length === 0}>
           <span class="min-w-0 flex-1" />
         </Show>
-        <Show when={subagent() && props.pane}>
+        <Show when={subagent()}>
           <button
             type="button"
             class="shrink-0 rounded-[5px] bg-[color-mix(in_srgb,var(--accent)_16%,transparent)] px-2.5 py-1 text-[11px] text-[var(--accent)] hover:bg-[color-mix(in_srgb,var(--accent)_28%,transparent)] hover:text-white"
@@ -825,10 +804,7 @@ function ToolCallGroup(props: { items: Message[]; workingSince: number | null; g
     }
     return { count: props.items.length, failed, running, completed: props.items.length - failed - running }
   })
-  const [expanded, toggleExpanded] = usePersistedFlag(
-    () => `group:${props.groupKind}:${props.items[0]?.message_id ?? ''}`,
-    () => counts().failed > 0,
-  )
+  const [expanded, toggleExpanded] = useCardOpen(() => groupCardKey(props.pane, props.groupKind, props.items))
   const summary = () => {
     const { count, failed, running, completed } = counts()
     const noun =
@@ -964,10 +940,7 @@ function parseDiffSummary(body: string): DiffFileEntry[] | null {
 }
 
 function DiffFileRow(props: { file: DiffFileEntry; cardId: string; pane: LivePane }) {
-  const [expanded, toggleExpanded] = usePersistedFlag(
-    () => `diff:${props.cardId}:${props.file.path}`,
-    () => false,
-  )
+  const [expanded, toggleExpanded] = useCardOpen(() => cardKey(props.pane, `diff:${props.cardId}`, props.file.path))
   let row_el: HTMLDivElement | undefined
   // Toggling a tall patch changes the transcript height by hundreds of pixels;
   // Solid updates the DOM synchronously, so measuring the row before and after

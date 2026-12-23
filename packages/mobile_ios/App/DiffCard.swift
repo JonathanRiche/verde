@@ -12,8 +12,8 @@ private let diffChunkRows = 80
 /// Very large pasteboard writes are refused, never truncated (Android parity).
 let diffMaxCopyUnits = 256 * 1024
 
-/// Disclosure state for transcript cards. Lives in the transcript model so it survives lazy cell
-/// recycling; keys are `<row id>:<part>`.
+/// One chat's opened and closed transcript cards; keys are `<row id>:<part>`. Anything not in here
+/// shows at its default, which for tool calls is collapsed.
 @MainActor
 @Observable
 final class DisclosureStore {
@@ -27,6 +27,12 @@ final class DisclosureStore {
     func binding(_ key: String, _ fallback: Bool = false) -> Binding<Bool> {
         Binding(get: { self.flag(key, fallback) }, set: { self.setFlag(key, $0) })
     }
+    /// The key a tool group's state is held under: whichever member the user toggled it under, else
+    /// its first row. Older history can change which row is first.
+    func groupKey(_ rows: [ChatRow], subagent: Bool) -> String {
+        let held = flags.isEmpty ? nil : rows.first { flags[toolGroupKey($0.id, subagent: subagent)] != nil }
+        return toolGroupKey((held ?? rows.first)?.id ?? "", subagent: subagent)
+    }
     func number(_ key: String, _ fallback: Int) -> Int { numbers[key] ?? fallback }
     func setNumber(_ key: String, _ value: Int) { numbers[key] = value }
     func members(_ key: String) -> Set<Int> { sets[key] ?? [] }
@@ -35,6 +41,25 @@ final class DisclosureStore {
         if set.contains(member) { set.remove(member) } else { set.insert(member) }
         sets[key] = set
     }
+}
+
+/// Each chat's opened cards while the app runs: every visit to a chat builds a new transcript model,
+/// so a card the user opened is still open when they come back by any route. In memory only: a
+/// restarted app starts every card collapsed.
+@MainActor
+enum OpenedCards {
+    private static var chats: [[String]: DisclosureStore] = [:]
+
+    /// `view` names a view with its own rows inside the chat (a subagent's transcript).
+    static func of(host: String?, workspace: String, thread: String, view: [String] = []) -> DisclosureStore {
+        let key = [host ?? "", workspace, thread] + view
+        if let store = chats[key] { return store }
+        let store = DisclosureStore()
+        chats[key] = store
+        return store
+    }
+
+    static func clear() { chats = [:] }
 }
 
 /// The diff palette, shared by the patch view, diff cards and transcript Edit output.

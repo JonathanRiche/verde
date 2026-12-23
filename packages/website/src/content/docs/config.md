@@ -257,9 +257,10 @@ Windows updater exits the running app, installs the release, and relaunches it.
 ## Transcript preferences
 
 `transcript.tool_call_groups` controls how consecutive transcript tool calls
-open: `collapsed`, `expanded`, or `remember_last`. Failed groups open so their
-error remains visible. With `remember_last`, Verde also maintains its internal
-last-expanded state for the next group. See [Chat, models & runs](/docs/chat).
+open: `collapsed`, `expanded`, or `remember_last`. With `collapsed`, every group
+and call starts closed, including failed ones. With the other two, failures open
+so their error remains visible. With `remember_last`, Verde also maintains its
+internal last-expanded state for the next group. See [Chat, models & runs](/docs/chat).
 
 ## verde.toml stack config
 

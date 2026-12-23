@@ -977,7 +977,7 @@ struct TranscriptRow: View {
         case .message(let row): MessageRow(row: row, model: model)
         case .tool(let row): ToolCard(row: row, child: false, disclosure: model.disclosure, source: model)
         case .toolGroup(let rows, let subagent):
-            ToolGroupCard(id: item.id, rows: rows, subagent: subagent, turnStartedAt: turnStartedAt, disclosure: model.disclosure, source: model)
+            ToolGroupCard(rows: rows, subagent: subagent, turnStartedAt: turnStartedAt, disclosure: model.disclosure, source: model)
         case .think(let row): ThinkCard(row: row, model: model)
         case .diff(let row): DiffCard(id: row.id, text: row.body, source: model, disclosure: model.disclosure)
         case .notice(let row):

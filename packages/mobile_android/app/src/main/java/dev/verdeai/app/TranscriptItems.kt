@@ -16,7 +16,7 @@ internal sealed interface TranscriptItem {
     data class Tool(val row: ChatRow) : TranscriptItem { override val key get() = "r:" + row.id }
     /** Consecutive tool calls (2+) or subagent calls (1+), collapsed behind a summary. */
     data class ToolGroup(val rows: List<ChatRow>, val subagent: Boolean) : TranscriptItem {
-        override val key get() = "g:${if (subagent) "subagent" else "tool"}:" + rows.first().id
+        override val key get() = toolGroupKey(subagent, rows.first())
     }
     /** Model reasoning (`think` tool rows). */
     data class Think(val row: ChatRow) : TranscriptItem { override val key get() = "r:" + row.id }
@@ -62,6 +62,8 @@ internal sealed interface TranscriptItem {
      */
     class Extra(override val key: String, val content: @androidx.compose.runtime.Composable () -> Unit) : TranscriptItem
 }
+
+internal fun toolGroupKey(subagent: Boolean, first: ChatRow) = "g:${if (subagent) "subagent" else "tool"}:" + first.id
 
 /**
  * Where an inline item goes: right after the item showing row [afterRowId] (a tool call, or the

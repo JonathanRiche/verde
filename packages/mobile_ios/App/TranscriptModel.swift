@@ -211,8 +211,12 @@ final class TranscriptModel: DiffRenderSource {
     private(set) var stopSending = false
     private(set) var fatal = false
     @ObservationIgnored private(set) var approvals: ApprovalController!
-    /// Card disclosure state; survives lazy cell reuse.
-    let disclosure = DisclosureStore()
+    /// The cards the user opened in this chat; outlives this model (see `OpenedCards`).
+    var disclosure: DisclosureStore {
+        OpenedCards.of(host: boundHostID ?? browse.hostID, workspace: workspaceID, thread: threadID, view: cardView)
+    }
+    /// Set when this model shows a subagent: its rows are numbered, so each keeps its own opened cards.
+    @ObservationIgnored private let cardView: [String]
     let questions = QuestionFeed()
     @ObservationIgnored lazy var input = ComposerModel(chat: self)
 
@@ -267,8 +271,9 @@ final class TranscriptModel: DiffRenderSource {
     }
 
     init(browse: BrowseModel, workspaceID: String, threadID: String, unfocusDelay: TimeInterval = TranscriptModel.unfocusDelay,
-         outcomeDelay: TimeInterval = ApprovalController.outcomeDelay) {
+         outcomeDelay: TimeInterval = ApprovalController.outcomeDelay, cardView: [String] = []) {
         self.browse = browse
+        self.cardView = cardView
         self.workspaceID = workspaceID
         self.threadID = threadID
         self.unfocusDelay = unfocusDelay

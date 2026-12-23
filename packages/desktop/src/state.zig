@@ -20520,7 +20520,7 @@ pub const AppState = struct {
             if (target.task) |task| {
                 switch (hit.action) {
                     .stop => _ = self.stopBackgroundTask(hit.project_index, thread, task),
-                    .output => self.openBackgroundTaskOutput(hit.project_index, task, hit.message_index),
+                    .output => self.openBackgroundTaskOutput(hit.project_index, thread, task, hit.message_index),
                 }
                 return true;
             }
@@ -20548,7 +20548,7 @@ pub const AppState = struct {
                     }
                 },
                 .output => {
-                    self.setCardExpanded(commandCardKey(hit.message_index), true);
+                    self.openCommandCard(hit.project_index, thread, hit.message_index);
                     self.setSidebarNotice("Background command details are shown in the expanded card.");
                     self.markDirty();
                 },
@@ -20785,10 +20785,9 @@ pub const AppState = struct {
         return true;
     }
 
-    fn openBackgroundTaskOutput(self: *AppState, project_index: usize, task: *BackgroundTask, message_index: usize) void {
+    fn openBackgroundTaskOutput(self: *AppState, project_index: usize, thread: *ChatThread, task: *BackgroundTask, message_index: usize) void {
         const log_path = task.log_path orelse {
-            const key = commandCardKey(message_index);
-            self.setCardExpanded(key, true);
+            self.openCommandCard(project_index, thread, message_index);
             self.setSidebarNotice("Codex process details are shown in the expanded card; retained live output is not exposed by this API.");
             self.markDirty();
             return;
@@ -20807,11 +20806,62 @@ pub const AppState = struct {
         self.markDirty();
     }
 
-    pub fn commandCardKey(message_index: usize) u64 {
+    pub fn commandCardKey(self: *const AppState, message_index: usize) u64 {
+        return self.toolCardKey("command_card", message_index);
+    }
+
+    /// Card state key for a row of the selected chat (panes select their chat
+    /// while they render). The durable position, not the index into the loaded
+    /// rows, so older history loading above keeps it; the chat is part of it,
+    /// so a card opened in one chat never opens another chat's.
+    pub fn transcriptRowKey(self: *const AppState, card: []const u8, message_index: usize) u64 {
+        const project = self.currentProject();
+        const thread = project.currentThread();
+        return transcriptRowKeyIn(project.id, thread, card, message_index);
+    }
+
+    fn transcriptRowKeyIn(workspace_id: []const u8, thread: *const ChatThread, card: []const u8, message_index: usize) u64 {
         var hasher = std.hash.Wyhash.init(0xC0DEC0DEC0DEC0DE);
-        hasher.update(std.mem.asBytes(&message_index));
-        hasher.update("command_card");
+        for ([_][]const u8{ workspace_id, thread.local_thread_id, card }) |part| {
+            hasher.update(std.mem.asBytes(&part.len));
+            hasher.update(part);
+        }
+        const position = thread.persisted_message_offset + message_index;
+        hasher.update(std.mem.asBytes(&position));
         return hasher.final();
+    }
+
+    /// `transcriptRowKey` for a tool call, which also carries its call id: a
+    /// row that lands elsewhere when the turn is saved closes rather than
+    /// opening its neighbour. Call ids alone repeat within a chat. For an
+    /// in-flight row the caller holds the send-state mutex.
+    pub fn toolCardKey(self: *const AppState, card: []const u8, message_index: usize) u64 {
+        const project = self.currentProject();
+        return toolCardKeyIn(project.id, project.currentThread(), card, message_index);
+    }
+
+    fn toolCardKeyIn(workspace_id: []const u8, thread: *const ChatThread, card: []const u8, message_index: usize) u64 {
+        const saved = thread.messages.items;
+        const live = thread.send_state.pending_events.items;
+        const call_id: ?[]const u8 = if (message_index < saved.len)
+            saved[message_index].tool_call_id
+        else if (message_index - saved.len < live.len)
+            live[message_index - saved.len].tool_call_id
+        else
+            null;
+        var hasher = std.hash.Wyhash.init(transcriptRowKeyIn(workspace_id, thread, card, message_index));
+        hasher.update(call_id orelse "");
+        return hasher.final();
+    }
+
+    /// Opens a command card from a click, outside pane rendering.
+    fn openCommandCard(self: *AppState, project_index: usize, thread: *ChatThread, message_index: usize) void {
+        const key = blk: {
+            thread.send_state.mutex.lock();
+            defer thread.send_state.mutex.unlock();
+            break :blk toolCardKeyIn(self.project_controller.projects.items[project_index].id, thread, "command_card", message_index);
+        };
+        self.setCardExpanded(key, true);
     }
 
     fn backgroundLogFollowCommandAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {

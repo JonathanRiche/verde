@@ -3809,7 +3809,7 @@ fn hitTestTranscriptBodyTarget(
     mouse_y: f32,
 ) TranscriptBodyHitResult {
     if (childNotification(target.role, target.body_raw)) |notification| {
-        if (!childNotificationView(state, childNotificationKey(target.message_index), notification).expanded) return .{};
+        if (!childNotificationView(state, childNotificationKey(state, target.message_index), notification).expanded) return .{};
     }
     const kind = transcriptSelectableBodyKind(target.role, target.author, target.body_raw, target.muted_body, false) orelse return .{};
     if (mode == .link and kind != .markdown) return .{};
@@ -7480,27 +7480,39 @@ fn commandEventFailed(author: []const u8) bool {
         std.mem.eql(u8, author, "Failed to background command");
 }
 
+/// "Collapse" means collapsed, failures included: the header already shows
+/// the failure. The other preferences open failed groups to show the error.
 fn toolCallGroupDefaultExpanded(state: *const app_state.AppState, failed: bool) bool {
-    if (failed) return true;
     return switch (state.app_config.tool_call_group_preference) {
         .collapsed => false,
         .expanded => true,
-        .remember_last => state.app_config.tool_call_groups_last_expanded,
+        .remember_last => failed or state.app_config.tool_call_groups_last_expanded,
     };
 }
 
-fn toolCallGroupKey(message_index: usize) u64 {
-    var hasher = std.hash.Wyhash.init(0x7001CA117001CA11);
-    hasher.update(std.mem.asBytes(&message_index));
-    hasher.update("tool_call_group");
-    return hasher.final();
+fn toolCallDefaultExpanded(state: *const app_state.AppState, failed: bool) bool {
+    return failed and state.app_config.tool_call_group_preference != .collapsed;
 }
 
-fn toolOutputKey(message_index: usize) u64 {
-    var hasher = std.hash.Wyhash.init(0x0A77F00D0A77F00D);
-    hasher.update(std.mem.asBytes(&message_index));
-    hasher.update("tool_output");
-    return hasher.final();
+fn toolCallGroupKey(state: *const app_state.AppState, message_index: usize) u64 {
+    return state.toolCardKey("tool_call_group", message_index);
+}
+
+/// The key holding this group's open state: whichever member the user toggled
+/// it under, else its first call. Older history can extend a group upwards, so
+/// its first call is not a lasting identity.
+fn toolCallGroupStateKey(state: *app_state.AppState, start: usize, end: usize) u64 {
+    if (state.expanded_cards.count() > 0) {
+        for (start..end) |index| {
+            const key = toolCallGroupKey(state, index);
+            if (state.expanded_cards.contains(key)) return key;
+        }
+    }
+    return toolCallGroupKey(state, start);
+}
+
+fn toolOutputKey(state: *const app_state.AppState, message_index: usize) u64 {
+    return state.toolCardKey("tool_output", message_index);
 }
 
 fn toolCopyIdentity(message_index: usize, body: []const u8) u64 {
@@ -8176,7 +8188,7 @@ fn transcriptCommandEventHeight(
         const app = state orelse break :blk false;
         const idx = message_index orelse break :blk false;
         const failed = commandEventFailed(author) or (tool_call_status orelse .unknown) == .failed;
-        break :blk app.isCardExpandedDefault(commandCardKey(idx), failed);
+        break :blk app.isCardExpandedDefault(commandCardKey(app, idx), toolCallDefaultExpanded(app, failed));
     };
     if (!expanded) return header_h;
 
@@ -8187,7 +8199,7 @@ fn transcriptCommandEventHeight(
     const show_all = blk: {
         const app = state orelse break :blk false;
         const idx = message_index orelse break :blk false;
-        break :blk app.isCardExpanded(toolOutputKey(idx));
+        break :blk app.isCardExpanded(toolOutputKey(app, idx));
     };
     const visible_lines = if (show_all) line_count else @min(line_count, TOOL_OUTPUT_COLLAPSED_LINES);
     const show_more_h: f32 = if (!show_all and line_count > visible_lines) theme.scaledUi(28.0) else 0.0;
@@ -8491,22 +8503,17 @@ const CHILD_PREVIEW_MAX_BYTES: usize = 320;
 /// Bold "Label:" prefixes longer than this are prose, not a label.
 const CHILD_PREVIEW_MAX_LABEL_BYTES: usize = 40;
 
-fn childNotificationKey(message_index: usize) u64 {
-    var hasher = std.hash.Wyhash.init(0xC41D0C41D0C41D0);
-    hasher.update(std.mem.asBytes(&message_index));
-    hasher.update("child_notification");
-    return hasher.final();
+fn childNotificationKey(state: *const app_state.AppState, message_index: usize) u64 {
+    return state.transcriptRowKey("child_notification", message_index);
 }
 
 /// Each row of a batched notification keeps its own expansion state; the
 /// first row shares the single-notification key so unbatched rows are
 /// unchanged.
-fn childNotificationSubKey(message_index: usize, sub_index: usize) u64 {
-    if (sub_index == 0) return childNotificationKey(message_index);
-    var hasher = std.hash.Wyhash.init(0xC41D0C41D0C41D0);
-    hasher.update(std.mem.asBytes(&message_index));
+fn childNotificationSubKey(state: *const app_state.AppState, message_index: usize, sub_index: usize) u64 {
+    if (sub_index == 0) return childNotificationKey(state, message_index);
+    var hasher = std.hash.Wyhash.init(state.transcriptRowKey("child_notification_batch", message_index));
     hasher.update(std.mem.asBytes(&sub_index));
-    hasher.update("child_notification_batch");
     return hasher.final();
 }
 
@@ -8676,7 +8683,7 @@ fn childNotificationCardHeight(
     column_width: f32,
     streaming: bool,
 ) f32 {
-    const key: ?u64 = if (message_index) |index| childNotificationSubKey(index, sub_index) else null;
+    const key: ?u64 = if (state) |app| (if (message_index) |index| childNotificationSubKey(app, index, sub_index) else null) else null;
     const view = childNotificationView(state, key, notification);
     if (view.expanded) {
         const cache_index = if (sub_index == 0) message_index else null;
@@ -11359,9 +11366,8 @@ fn parseDiffSummaryV2(allocator: std.mem.Allocator, body: []const u8) ?[]DiffFil
     return files.toOwnedSlice(allocator) catch null;
 }
 
-fn diffFileCardKey(message_index: usize, file_path: []const u8) u64 {
-    var hasher = std.hash.Wyhash.init(0xD1FFD1FFD1FFD1FF);
-    hasher.update(std.mem.asBytes(&message_index));
+fn diffFileCardKey(state: *const app_state.AppState, message_index: usize, file_path: []const u8) u64 {
+    var hasher = std.hash.Wyhash.init(state.transcriptRowKey("diff_file", message_index));
     hasher.update(file_path);
     return hasher.final();
 }
@@ -11398,7 +11404,7 @@ fn diffSummaryHeightForFiles(state: ?*app_state.AppState, message_index: ?usize,
         const expanded = blk: {
             const app = state orelse break :blk false;
             const mi = message_index orelse break :blk false;
-            break :blk app.isCardExpanded(diffFileCardKey(mi, file.path));
+            break :blk app.isCardExpanded(diffFileCardKey(app, mi, file.path));
         };
         if (expanded) {
             const line_count = diffPatchDisplayLineCountForLayout(state, file.patch, layout);
@@ -11534,7 +11540,7 @@ fn renderDiffSummaryCard(
     }
 
     for (files) |file| {
-        const key = diffFileCardKey(message_index, file.path);
+        const key = diffFileCardKey(state, message_index, file.path);
         const expanded = state.isCardExpanded(key);
 
         const row_rect = palette.Rect{ .x = bubble.x, .y = row_y, .w = bubble.w, .h = row_h };
@@ -11718,9 +11724,9 @@ fn renderDiffPatch(
     });
 }
 
-/// Stable key for the command-row expand/collapse state per message index.
-fn commandCardKey(message_index: usize) u64 {
-    return app_state.AppState.commandCardKey(message_index);
+/// Stable key for the command-row expand/collapse state in the selected chat.
+fn commandCardKey(state: *const app_state.AppState, message_index: usize) u64 {
+    return state.commandCardKey(message_index);
 }
 
 fn toolCallGroupHeight(
@@ -11735,7 +11741,7 @@ fn toolCallGroupHeight(
     const failed_count = toolCallGroupFailureCount(entries, start, end);
     const failed = failed_count > 0;
     const default_expanded = toolCallGroupDefaultExpanded(state, failed);
-    if (!state.isCardExpandedDefault(toolCallGroupKey(base_message_index + start), default_expanded)) return header_h;
+    if (!state.isCardExpandedDefault(toolCallGroupStateKey(state, base_message_index + start, base_message_index + end), default_expanded)) return header_h;
 
     const inset = theme.scaledUi(8.0);
     const child_width = @max(column_width - inset * 2.0, theme.scaledUi(80.0));
@@ -11772,7 +11778,7 @@ fn renderToolCallGroup(
     const count = end - start;
     const completed_count = count -| failed_count -| running_count;
     const default_expanded = toolCallGroupDefaultExpanded(state, failed);
-    const key = toolCallGroupKey(base_message_index + start);
+    const key = toolCallGroupStateKey(state, base_message_index + start, base_message_index + end);
     const expanded = state.isCardExpandedDefault(key, default_expanded);
     const bubble = palette.Rect{ .x = column.x, .y = y, .w = column.w, .h = height };
     const group_hovered = rectContains(bubble, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
@@ -11934,8 +11940,8 @@ fn renderCommandEventRow(
     const failed = commandEventFailed(original_author) or (tool_call_status orelse .unknown) == .failed;
     const stopped = std.mem.eql(u8, original_author, "Background task stopped") or (tool_call_status orelse .unknown) == .cancelled;
     const subagent_row = chat_types.looksLikeSubagentCard(original_author, tool_call_kind, body_raw);
-    const key = commandCardKey(message_index);
-    const default_expanded = failed;
+    const key = commandCardKey(state, message_index);
+    const default_expanded = toolCallDefaultExpanded(state, failed);
     const expanded = state.isCardExpandedDefault(key, default_expanded);
     const row_hovered = rectContains(bubble, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
     const fill_color = if (subagent_row)
@@ -12241,7 +12247,7 @@ fn renderCommandEventRow(
         };
         const chars_per_line = @max(@as(usize, @intFromFloat(inner.w / (font_size * FIXED_TEXT_CELL_EM))), 1);
         const line_count = wrappedLineCount(body, chars_per_line);
-        const output_key = toolOutputKey(message_index);
+        const output_key = toolOutputKey(state, message_index);
         const show_all = state.isCardExpanded(output_key);
         const visible_lines = if (show_all) line_count else @min(line_count, TOOL_OUTPUT_COLLAPSED_LINES);
         const body_h = @as(f32, @floatFromInt(visible_lines)) * line_h;
@@ -12417,7 +12423,7 @@ fn renderChildNotificationCard(
 ) void {
     // Region: identity opens the child; the chevron and preview expand its reply.
     const identity = childNotificationIdentity(state, notification);
-    const key = childNotificationSubKey(message_index, sub_index);
+    const key = childNotificationSubKey(state, message_index, sub_index);
     const view = childNotificationView(state, key, notification);
     const pad = theme.scaledUi(14.0);
     const row_clip = intersectRect(.{ .x = column.x, .y = y, .w = column.w, .h = height }, clip);
@@ -15293,11 +15299,6 @@ test "batched child notifications split into per-child cards" {
     try std.testing.expect(childNotification(.user, malformed) == null);
     const bad_status = first ++ "\n\n" ++ CHILD_NOTIFICATION_PREFIX ++ "child-2\nTurn: t\nStatus: nope\nreply" ++ CHILD_NOTIFICATION_FOOTER;
     try std.testing.expect(childNotificationBatch(.user, bad_status) == null);
-
-    // Sub-card collapse keys are distinct; the first matches the single key.
-    try std.testing.expectEqual(childNotificationKey(4), childNotificationSubKey(4, 0));
-    try std.testing.expect(childNotificationSubKey(4, 1) != childNotificationSubKey(4, 2));
-    try std.testing.expect(childNotificationSubKey(4, 1) != childNotificationSubKey(5, 1));
 }
 
 test "remote child updates parse as crew cards for both steered and idle deliveries" {
@@ -16423,7 +16424,7 @@ test "skill chips show under a folded tool group, live and saved, and keep the l
     try std.testing.expectApproxEqAbs(items[0].top - theme.scaledUi(12.0), items[1].top + items[1].height, 0.01);
 
     // Unfolding the group patches one height; the result equals a rebuild.
-    state.setCardExpanded(toolCallGroupKey(0), true);
+    state.setCardExpanded(toolCallGroupKey(state, 0), true);
     T.frame(state, rect);
     const patched = thread.transcript_layout_committed_height;
     try std.testing.expect(T.textY(state, "Using skill: deploy") != null);
@@ -16442,6 +16443,180 @@ test "skill chips show under a folded tool group, live and saved, and keep the l
     try std.testing.expect(T.textY(state, "cannot-possibly-fit-in-here") == null);
     try std.testing.expect(T.textY(state, "Using skill: a-very") != null);
     for (companion_chat_bits.chipHits()) |hit| try std.testing.expect(hit.rect.x >= 0.0 and hit.rect.x + hit.rect.w <= 320.0);
+}
+
+/// Two chats of tool calls for the card open/closed tests.
+const ToolCardTest = struct {
+    const rect: palette.Rect = .{ .x = 0.0, .y = 0.0, .w = 900.0, .h = 900.0 };
+
+    fn addTool(allocator: std.mem.Allocator, thread: *app_state.ChatThread, body: []const u8, call_id: []const u8, failed: bool) !void {
+        try SkillChipTest.addRow(allocator, thread, if (failed) "Command failed" else "Ran command", body, call_id, &.{});
+        const message = &thread.messages.items[thread.messages.items.len - 1];
+        message.tool_call_kind = .execute;
+        if (failed) message.tool_call_status = .failed;
+    }
+
+    /// Group [ok, failed], reply, lone failed call, reply. Both chats reuse the
+    /// same call ids at the same positions, as providers do.
+    fn fill(allocator: std.mem.Allocator, thread: *app_state.ChatThread) !void {
+        try addTool(allocator, thread, "first\ngroup-output", "c1", false);
+        try addTool(allocator, thread, "second\nerror", "c2", true);
+        try SkillChipTest.addRow(allocator, thread, "Claude", "Middle.", null, &.{});
+        try addTool(allocator, thread, "third\nerror", "c3", true);
+        try SkillChipTest.addRow(allocator, thread, "Claude", "Done.", null, &.{});
+        thread.send_state.status = .idle;
+    }
+
+    fn addChat(allocator: std.mem.Allocator, state: *app_state.AppState, title: []const u8) !void {
+        var thread = try app_state.ChatThread.init(allocator, title);
+        errdefer thread.deinit(allocator);
+        try fill(allocator, &thread);
+        try state.currentProjectMutable().threads.append(allocator, thread);
+    }
+
+    fn show(state: *app_state.AppState, thread_index: usize) void {
+        state.currentProjectMutable().selected_thread_index = thread_index;
+        state.card_toggle_hits.clearRetainingCapacity();
+        SkillChipTest.frame(state, rect);
+    }
+
+    fn header(state: *app_state.AppState, kind: app_state.CardToggleKind, message_index: usize) !app_state.CardToggleHit {
+        for (state.card_toggle_hits.items) |hit| {
+            if (hit.kind == kind and hit.message_index == message_index) return hit;
+        }
+        return error.TestExpectedHeader;
+    }
+
+    fn click(state: *app_state.AppState, kind: app_state.CardToggleKind, message_index: usize) !void {
+        const hit = try header(state, kind, message_index);
+        try std.testing.expect(state.consumeCardToggleClick(hit.rect.x + 2.0, hit.rect.y + 2.0));
+    }
+
+    fn isOpen(state: *app_state.AppState, kind: app_state.CardToggleKind, message_index: usize) !bool {
+        const hit = try header(state, kind, message_index);
+        return state.isCardExpandedDefault(hit.key, hit.default_expanded);
+    }
+
+    /// Whether everything starts closed: no group shows its children.
+    fn expectAllCollapsed(state: *app_state.AppState) !void {
+        for (state.card_toggle_hits.items) |hit| {
+            try std.testing.expect(!state.isCardExpandedDefault(hit.key, hit.default_expanded));
+        }
+        try std.testing.expectError(error.TestExpectedHeader, header(state, .command_card, 0));
+        try std.testing.expectError(error.TestExpectedHeader, header(state, .command_card, 1));
+    }
+};
+
+test "Collapse opens every chat with its tool cards closed, failures too, and an opened card stays that chat's own" {
+    const allocator = std.testing.allocator;
+    const T = ToolCardTest;
+    var fixture = try CursorBenchFixture.init(allocator, 0, 0);
+    defer fixture.deinit(allocator);
+    const state = fixture.state;
+    try T.fill(allocator, state.currentThreadMutable());
+    try T.addChat(allocator, state, "Second");
+    try std.testing.expect(state.app_config.tool_call_group_preference == .collapsed);
+
+    T.show(state, 0);
+    try T.expectAllCollapsed(state);
+    const closed_height = state.currentThread().transcript_layout_committed_height;
+
+    // Open the first chat's group; its failed child stays closed.
+    try T.click(state, .tool_call_group, 0);
+    T.show(state, 0);
+    try std.testing.expect(try T.isOpen(state, .tool_call_group, 0));
+    try std.testing.expect(!try T.isOpen(state, .command_card, 1));
+    try std.testing.expect(!try T.isOpen(state, .command_card, 3));
+
+    // The other chat's identical rows are untouched.
+    T.show(state, 1);
+    try T.expectAllCollapsed(state);
+
+    // Coming back finds that one card open; closing it sticks as well.
+    T.show(state, 0);
+    try std.testing.expect(try T.isOpen(state, .tool_call_group, 0));
+    try std.testing.expect(!try T.isOpen(state, .command_card, 3));
+    try T.click(state, .tool_call_group, 0);
+    T.show(state, 1);
+    T.show(state, 0);
+    try T.expectAllCollapsed(state);
+    try std.testing.expectApproxEqAbs(closed_height, state.currentThread().transcript_layout_committed_height, 0.01);
+}
+
+test "an opened tool card survives older history loading and the turn being saved" {
+    const allocator = std.testing.allocator;
+    const T = ToolCardTest;
+    var fixture = try CursorBenchFixture.init(allocator, 0, 0);
+    defer fixture.deinit(allocator);
+    const state = fixture.state;
+    const thread = state.currentThreadMutable();
+
+    // Live: open the second call of a running group.
+    try SkillChipTest.addLive(thread, "one", "c1", &.{});
+    try SkillChipTest.addLive(thread, "two", "c2", &.{});
+    const live_group = toolCallGroupStateKey(state, 0, 2);
+    state.setCardExpanded(live_group, true);
+    state.setCardExpanded(commandCardKey(state, 1), true);
+    for (thread.send_state.pending_events.items) |*event| event.deinit(std.heap.page_allocator);
+    thread.send_state.pending_events.clearRetainingCapacity();
+    thread.send_state.status = .idle;
+    try T.addTool(allocator, thread, "one", "c1", false);
+    try T.addTool(allocator, thread, "two", "c2", false);
+    T.show(state, 0);
+    try std.testing.expect(try T.isOpen(state, .tool_call_group, 0));
+    try std.testing.expect(!try T.isOpen(state, .command_card, 0));
+    try std.testing.expect(try T.isOpen(state, .command_card, 1));
+
+    // A row that moved (its neighbour takes the place) closes; it never opens the neighbour.
+    const call = &thread.messages.items[1];
+    allocator.free(call.tool_call_id.?);
+    call.tool_call_id = try allocator.dupe(u8, "other");
+    try std.testing.expect(!state.isCardExpanded(commandCardKey(state, 1)));
+
+    // Older pages extend the group upwards: same card, still open.
+    const other = state.currentProjectMutable();
+    try T.addChat(allocator, state, "Paged");
+    const paged = &other.threads.items[1];
+    paged.persisted_message_offset = 1;
+    T.show(state, 1);
+    try T.click(state, .tool_call_group, 0);
+    try T.addTool(allocator, paged, "older", "c0", false);
+    const older = paged.messages.pop().?;
+    try paged.messages.insert(allocator, 0, older);
+    paged.persisted_message_offset = 0;
+    paged.transcript_layout_valid = false;
+    paged.transcript_layout_width = 0.0;
+    T.show(state, 1);
+    try std.testing.expect(try T.isOpen(state, .tool_call_group, 0));
+    try std.testing.expect(!try T.isOpen(state, .command_card, 4));
+}
+
+test "Expand and Remember keep their meaning, and a preference that arrives late applies to the open chat" {
+    const allocator = std.testing.allocator;
+    const T = ToolCardTest;
+    var fixture = try CursorBenchFixture.init(allocator, 0, 0);
+    defer fixture.deinit(allocator);
+    const state = fixture.state;
+    try T.fill(allocator, state.currentThreadMutable());
+
+    state.app_config.tool_call_group_preference = .expanded;
+    T.show(state, 0);
+    try std.testing.expect(try T.isOpen(state, .tool_call_group, 0));
+    try std.testing.expect(!try T.isOpen(state, .command_card, 0));
+    try std.testing.expect(try T.isOpen(state, .command_card, 1));
+    try std.testing.expect(try T.isOpen(state, .command_card, 3));
+
+    // Collapse lands after the first draw: nothing the user did not open stays open.
+    state.app_config.tool_call_group_preference = .collapsed;
+    T.show(state, 0);
+    try T.expectAllCollapsed(state);
+
+    state.app_config.tool_call_group_preference = .remember_last;
+    T.show(state, 0);
+    try std.testing.expect(try T.isOpen(state, .tool_call_group, 0));
+    try std.testing.expect(!toolCallGroupDefaultExpanded(state, false));
+    state.app_config.tool_call_groups_last_expanded = true;
+    try std.testing.expect(toolCallGroupDefaultExpanded(state, false));
 }
 
 test "a companion's folded live tools still show skill chips, reached and opened from the keyboard" {
