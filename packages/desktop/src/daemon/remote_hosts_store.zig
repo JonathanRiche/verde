@@ -377,6 +377,29 @@ pub fn findRemoteTask(conn: zqlite.Conn, arena: std.mem.Allocator, turn_id: []co
     return try readTaskRow(arena, row);
 }
 
+/// The turn id sent to the other machine for a send that names its own id.
+///
+/// Turn ids on that machine are not secrets, and naming one there that already
+/// exists answers as if this companion had started it. So the id a companion
+/// picks never leaves as it is: this one depends on who sent it, stays the
+/// same for a retry, and cannot name a turn anyone else started.
+pub fn derivedTurnId(arena: std.mem.Allocator, companion_id: []const u8, supplied: []const u8) error{OutOfMemory}![]const u8 {
+    const identity = std.json.Stringify.valueAlloc(arena, .{ companion_id, supplied }, .{}) catch return error.OutOfMemory;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(identity, &digest, .{});
+    return std.fmt.allocPrint(arena, "remote-turn-{s}", .{std.fmt.bytesToHex(digest, .lower)});
+}
+
+/// The companion's own task for an id it supplied, or got back from a send.
+/// Tasks from before ids were derived are stored under the supplied id.
+pub fn findOwnRemoteTask(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []const u8, turn_id: []const u8) !?RemoteTask {
+    for ([_][]const u8{ turn_id, try derivedTurnId(arena, companion_id, turn_id) }) |id| {
+        const task = (try findRemoteTask(conn, arena, id)) orelse continue;
+        if (std.mem.eql(u8, task.companion_id, companion_id)) return task;
+    }
+    return null;
+}
+
 pub fn listActiveRemoteTasks(conn: zqlite.Conn, arena: std.mem.Allocator) ![]RemoteTask {
     var out: std.ArrayList(RemoteTask) = .empty;
     var rows = try conn.rows(
@@ -1118,6 +1141,44 @@ test "remote hosts store: task state machine, delivery deduplication, and termin
     var del_done = (try conn.row("select count(*) from remote_deliveries where task_id='turn-1' and status='completed'", .{})).?;
     try std.testing.expectEqual(@as(i64, 1), del_done.int(0));
     del_done.deinit();
+}
+
+test "remote hosts store: an id a companion picks finds only its own tasks" {
+    var conn = try zqlite.open(":memory:", zqlite.OpenFlags.Create | zqlite.OpenFlags.EXResCode);
+    defer conn.close();
+    try initialize(conn);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const derived = try derivedTurnId(arena, "cmp_1", "fix-ci");
+    try std.testing.expectEqualStrings(derived, try derivedTurnId(arena, "cmp_1", "fix-ci"));
+    try std.testing.expect(!std.mem.eql(u8, derived, try derivedTurnId(arena, "cmp_2", "fix-ci")));
+    try std.testing.expect(!std.mem.eql(u8, derived, try derivedTurnId(arena, "cmp_1", derived)));
+    // The two parts cannot be shifted into each other.
+    try std.testing.expect(!std.mem.eql(u8, try derivedTurnId(arena, "cmp_1", "2-x"), try derivedTurnId(arena, "cmp_12", "-x")));
+
+    // One sent now, one from before ids were derived, both of the same companion.
+    for ([_][]const u8{ derived, "old-turn" }) |id| try std.testing.expect(try insertSendingTask(conn, .{
+        .turn_id = id,
+        .runtime_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        .instance_id = "",
+        .profile_id = "prof-1",
+        .host_label = "lightning",
+        .workspace_id = "ws-remote",
+        .local_thread_id = "rt-1",
+        .title = "Fix CI",
+        .parent_workspace_id = "verde-companions",
+        .parent_thread_id = "cmp-thread-1",
+        .companion_id = "cmp_1",
+        .prompt_json = "{}",
+        .now_ms = 1000,
+    }));
+    try std.testing.expectEqualStrings(derived, (try findOwnRemoteTask(conn, arena, "cmp_1", "fix-ci")).?.turn_id);
+    try std.testing.expectEqualStrings(derived, (try findOwnRemoteTask(conn, arena, "cmp_1", derived)).?.turn_id);
+    try std.testing.expectEqualStrings("old-turn", (try findOwnRemoteTask(conn, arena, "cmp_1", "old-turn")).?.turn_id);
+    for ([_][]const u8{ "fix-ci", derived, "old-turn" }) |id|
+        try std.testing.expect(try findOwnRemoteTask(conn, arena, "cmp_2", id) == null);
 }
 
 test "remote hosts store: send retry bounds and status mapping" {

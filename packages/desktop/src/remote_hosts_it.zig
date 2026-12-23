@@ -692,6 +692,29 @@ fn callMcpTool(
     return .{ .is_error = is_err, .payload = payload, .raw_text = text };
 }
 
+/// The JSON-RPC reply to a `tasks/cancel`, which is not a tool call.
+fn callTaskCancel(arena: std.mem.Allocator, io: std.Io, task_id: []const u8, caller_tok: ?[]const u8) !std.json.Value {
+    const body = try std.json.Stringify.valueAlloc(arena, .{
+        .jsonrpc = "2.0",
+        .id = 1,
+        .method = "tasks/cancel",
+        .params = .{
+            .taskId = task_id,
+            ._meta = .{
+                .@"io.modelcontextprotocol/protocolVersion" = mcp_http.MODERN_PROTOCOL_VERSION,
+                .@"io.modelcontextprotocol/clientCapabilities" = .{ .extensions = .{ .@"io.modelcontextprotocol/tasks" = .{} } },
+            },
+        },
+    }, .{});
+    const reply = (try cli_main.handleMcpHttpRequest(arena, io, body, .{
+        .protocol_version = mcp_http.MODERN_PROTOCOL_VERSION,
+        .client_name = "remote-hosts-it",
+        .owner = "remote-hosts-it",
+        .caller_token = caller_tok,
+    })) orelse return error.McpNoReply;
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, reply, .{});
+}
+
 fn errorCodeOf(res: McpCallResult) ?[]const u8 {
     if (jsonStr(jsonObjField(res.payload, "code"))) |c| return c;
     if (jsonObjField(res.payload, "error")) |e| {
@@ -1116,14 +1139,15 @@ pub fn run(
         }, cmp_token);
         if (!bad_path.is_error) return error.T3ProjectPathNotRejected;
     }
-    const turn_t3 = "remote-it-t3-turn";
+    const turn_t3_sent = "remote-it-t3-turn";
+    const turn_t3 = try remote_hosts_store.derivedTurnId(arena, cmp_id, turn_t3_sent);
     {
         const sent = try callMcpTool(arena, io, "send_chat_message", .{
             .host = "lightning",
             .workspace_id = "ws-b",
             .local_thread_id = remote_thread_t3,
             .parent_thread_id = cmp_thread,
-            .turn_id = turn_t3,
+            .turn_id = turn_t3_sent,
             .title = "Fix flaky test",
             .prompt = "hello remote delegation",
         }, cmp_token);
@@ -1131,6 +1155,8 @@ pub fn run(
             std.debug.print("remote_hosts_it: T3SendFailed payload={s}\n", .{sent.raw_text});
             return error.T3SendFailed;
         }
+        // The reply names the id B knows the turn by, never the one she picked.
+        if (!std.mem.eql(u8, jsonStr(jsonObjField(sent.payload, "turn_id")) orelse "", turn_t3)) return error.T3TurnIdNotDerived;
         try waitTurnTerminalOnClient(io, &client_b, turn_t3);
         try waitRemoteTaskState(io, runner_a.daemon(), conn_a, turn_t3, "completed");
         try waitDeliveryCount(io, conn_a, turn_t3, "completed", 1);
@@ -1231,13 +1257,14 @@ pub fn run(
     // =========================================================================
     {
         // 4a: Approve via MCP `approve_chat_turn` (by turn_id alone!)
-        const t4a = "remote-it-t4a";
+        const t4a_sent = "remote-it-t4a";
+        const t4a = try remote_hosts_store.derivedTurnId(arena, cmp_id, t4a_sent);
         const s4a = try callMcpTool(arena, io, "send_chat_message", .{
             .host = "lightning",
             .workspace_id = "ws-b",
             .local_thread_id = remote_thread_t3,
             .parent_thread_id = cmp_thread,
-            .turn_id = t4a,
+            .turn_id = t4a_sent,
             .prompt = "orchestration approval",
         }, cmp_token);
         if (s4a.is_error) return error.T4aSendFailed;
@@ -1262,8 +1289,9 @@ pub fn run(
             if (!untracked.is_error or !std.mem.eql(u8, errorCodeOf(untracked) orelse "", "access_denied")) return error.T4aUntrackedTurnNotRefused;
             if (bridge.approvals_to_b_count.load(.acquire) != approvals_before) return error.T4aRefusedApprovalReachedB;
         }
+        // She may use the id she picked as well as the one she got back.
         const appr_mcp = try callMcpTool(arena, io, "approve_chat_turn", .{
-            .turn_id = t4a,
+            .turn_id = t4a_sent,
             .call_id = "orch-approval",
             .decision = "approve",
         }, cmp_token);
@@ -1274,13 +1302,14 @@ pub fn run(
         try waitDeliveryCount(io, conn_a, t4a, "completed", 1);
 
         // 4b: Approve via direct daemon RPC `chat.turn.approve` (non-MCP user answering needs-you card!)
-        const t4b = "remote-it-t4b";
+        const t4b_sent = "remote-it-t4b";
+        const t4b = try remote_hosts_store.derivedTurnId(arena, cmp_id, t4b_sent);
         const s4b = try callMcpTool(arena, io, "send_chat_message", .{
             .host = "lightning",
             .workspace_id = "ws-b",
             .local_thread_id = remote_thread_t3,
             .parent_thread_id = cmp_thread,
-            .turn_id = t4b,
+            .turn_id = t4b_sent,
             .prompt = "orchestration approval",
         }, cmp_token);
         if (s4b.is_error) return error.T4bSendFailed;
@@ -1292,13 +1321,14 @@ pub fn run(
         try waitDeliveryCount(io, conn_a, t4b, "completed", 1);
 
         // 4c: Deny works too
-        const t4c = "remote-it-t4c";
+        const t4c_sent = "remote-it-t4c";
+        const t4c = try remote_hosts_store.derivedTurnId(arena, cmp_id, t4c_sent);
         const s4c = try callMcpTool(arena, io, "send_chat_message", .{
             .host = "lightning",
             .workspace_id = "ws-b",
             .local_thread_id = remote_thread_t3,
             .parent_thread_id = cmp_thread,
-            .turn_id = t4c,
+            .turn_id = t4c_sent,
             .prompt = "orchestration approval",
         }, cmp_token);
         if (s4c.is_error) return error.T4cSendFailed;
@@ -1319,16 +1349,89 @@ pub fn run(
     }
 
     // =========================================================================
+    // T4d: `tasks/cancel` is an agent's call: without her token it stops nothing on B
+    // =========================================================================
+    {
+        const t4d_sent = "remote-it-t4d-cancel";
+        const t4d = try remote_hosts_store.derivedTurnId(arena, cmp_id, t4d_sent);
+        const sent = try callMcpTool(arena, io, "send_chat_message", .{
+            .host = "lightning",
+            .workspace_id = "ws-b",
+            .local_thread_id = remote_thread_t3,
+            .parent_thread_id = cmp_thread,
+            .turn_id = t4d_sent,
+            .prompt = "orchestration approval",
+        }, cmp_token);
+        if (sent.is_error) return error.T4dSendFailed;
+        try waitRemoteTaskState(io, runner_a.daemon(), conn_a, t4d, "waiting_approval");
+        for ([_]?[]const u8{ null, plain_token }) |token| {
+            const stop = try callMcpTool(arena, io, "stop_chat_turn", .{ .turn_id = t4d }, token);
+            if (!stop.is_error) return error.T4dStopNotRefused;
+            const canceled = try callTaskCancel(arena, io, t4d, token);
+            if (jsonObjField(canceled, "error") == null) return error.T4dTaskCancelNotRefused;
+        }
+        const paused = try client_b.call("chat.turn.tail", .{ .turn_id = t4d });
+        if (!std.mem.eql(u8, jsonStr(jsonObjField(paused.response.result, "status")) orelse "", "waiting_approval")) return error.T4dTurnOnBWasStopped;
+
+        // The companion that sent it may still cancel it.
+        const own = try callTaskCancel(arena, io, t4d, cmp_token);
+        if (jsonObjField(own, "error") != null) return error.T4dOwnTaskCancelRefused;
+        try waitTurnTerminalOnClient(io, &client_b, t4d);
+        try waitRemoteTaskState(io, runner_a.daemon(), conn_a, t4d, "canceled");
+        std.debug.print("remote_hosts_it: PASS T4d (tasks/cancel needs the companion)\n", .{});
+    }
+
+    // =========================================================================
+    // T4e: Naming a person's turn on B in a send does not make it the companion's
+    // =========================================================================
+    {
+        const person_turn = "persons-own-turn-on-b";
+        const person_chat = "persons-chat";
+        var started = try client_b.call("chat.turn.start", .{ .turn_id = person_turn, .workspace_id = "ws-b", .repository_id = "primary", .local_thread_id = person_chat, .prompt = "orchestration approval", .thread_title = "Person's chat", .provider = "codex", .harness = "local_cli" });
+        if (!started.response.isOk()) return error.T4ePersonTurnNotStarted;
+        const deadline = platform_runtime.unixTimestampMs() + 10_000;
+        while (true) {
+            var tail = try client_b.call("chat.turn.tail", .{ .turn_id = person_turn });
+            if (tail.response.isOk()) if (std.mem.eql(u8, jsonStr(jsonObjField(tail.response.result, "status")) orelse "", "waiting_approval")) break;
+            if (platform_runtime.unixTimestampMs() >= deadline) return error.T4ePersonTurnNotPaused;
+            try io.sleep(.fromMilliseconds(15), .awake);
+        }
+
+        // Into the person's own chat and into one of hers, twice each: a retry claims nothing either.
+        for ([_][]const u8{ person_chat, remote_thread_t3 }) |thread| for (0..2) |_| {
+            const claim = try callMcpTool(arena, io, "send_chat_message", .{ .host = "lightning", .workspace_id = "ws-b", .local_thread_id = thread, .parent_thread_id = cmp_thread, .turn_id = person_turn, .prompt = "hi" }, cmp_token);
+            if (!claim.is_error and std.mem.eql(u8, jsonStr(jsonObjField(claim.payload, "turn_id")) orelse "", person_turn)) return error.T4eClaimedPersonsTurn;
+            const by_host = try callMcpTool(arena, io, "approve_chat_turn", .{ .host = "lightning", .turn_id = person_turn, .call_id = "orch-approval", .decision = "approve" }, cmp_token);
+            const by_turn = try callMcpTool(arena, io, "approve_chat_turn", .{ .turn_id = person_turn, .call_id = "orch-approval", .decision = "approve" }, cmp_token);
+            if (!by_host.is_error or !by_turn.is_error) return error.T4eApprovedPersonsTurn;
+        };
+        var claimed = (try conn_a.row("select count(*) from remote_tasks where turn_id=?", .{person_turn})).?;
+        defer claimed.deinit();
+        if (claimed.int(0) != 0) return error.T4ePersonsTurnTracked;
+        // Nothing she sent answered B's request: it still waits for the person.
+        const still = try client_b.call("chat.turn.tail", .{ .turn_id = person_turn });
+        if (!std.mem.eql(u8, jsonStr(jsonObjField(still.response.result, "status")) orelse "", "waiting_approval")) return error.T4ePersonTurnAnswered;
+        const own_turn = try remote_hosts_store.derivedTurnId(arena, cmp_id, person_turn);
+        _ = try client_b.call("chat.turn.cancel", .{ .turn_id = person_turn });
+        try waitTurnTerminalOnClient(io, &client_b, person_turn);
+        waitTurnTerminalOnClient(io, &client_b, own_turn) catch {
+            _ = try client_b.call("chat.turn.cancel", .{ .turn_id = own_turn });
+        };
+        std.debug.print("remote_hosts_it: PASS T4e (a person's turn on B cannot be claimed)\n", .{});
+    }
+
+    // =========================================================================
     // T5: Blocked + follow-up resume
     // =========================================================================
     {
-        const t5 = "remote-it-t5-blocked";
+        const t5_sent = "remote-it-t5-blocked";
+        const t5 = try remote_hosts_store.derivedTurnId(arena, cmp_id, t5_sent);
         const s5 = try callMcpTool(arena, io, "send_chat_message", .{
             .host = "lightning",
             .workspace_id = "ws-b",
             .local_thread_id = remote_thread_t3,
             .parent_thread_id = cmp_thread,
-            .turn_id = t5,
+            .turn_id = t5_sent,
             .prompt = "slow steer target",
         }, cmp_token);
         if (s5.is_error) return error.T5SendFailed;
@@ -1339,13 +1442,14 @@ pub fn run(
         try waitTurnTerminalOnClient(io, &client_b, t5);
 
         // Follow-up send resumes the remote thread and completes.
-        const t5_resume = "remote-it-t5-resume";
+        const t5_resume_sent = "remote-it-t5-resume";
+        const t5_resume = try remote_hosts_store.derivedTurnId(arena, cmp_id, t5_resume_sent);
         const s5r = try callMcpTool(arena, io, "send_chat_message", .{
             .host = "lightning",
             .workspace_id = "ws-b",
             .local_thread_id = remote_thread_t3,
             .parent_thread_id = cmp_thread,
-            .turn_id = t5_resume,
+            .turn_id = t5_resume_sent,
             .prompt = "proceed with option A",
         }, cmp_token);
         if (s5r.is_error) return error.T5ResumeFailed;
@@ -1358,14 +1462,15 @@ pub fn run(
     // T9: Idempotent retry when `chat.turn.start` response drops once
     // =========================================================================
     {
-        const t9 = "remote-it-t9-idem";
+        const t9_sent = "remote-it-t9-idem";
+        const t9 = try remote_hosts_store.derivedTurnId(arena, cmp_id, t9_sent);
         bridge.drop_next_turn_start_response.store(true, .release);
         const first_try = try callMcpTool(arena, io, "send_chat_message", .{
             .host = "lightning",
             .workspace_id = "ws-b",
             .local_thread_id = remote_thread_t3,
             .parent_thread_id = cmp_thread,
-            .turn_id = t9,
+            .turn_id = t9_sent,
             .prompt = "idempotent payload t9",
         }, cmp_token);
         if (!first_try.is_error or !std.mem.eql(u8, errorCodeOf(first_try) orelse "", "host_offline")) return error.T9DropDidNotSurfaceOffline;
@@ -1379,7 +1484,7 @@ pub fn run(
             .workspace_id = "ws-b",
             .local_thread_id = remote_thread_t3,
             .parent_thread_id = cmp_thread,
-            .turn_id = t9,
+            .turn_id = t9_sent,
             .prompt = "idempotent payload t9",
         }, cmp_token);
         if (retry.is_error) return error.T9RetryFailed;
@@ -1403,13 +1508,14 @@ pub fn run(
     // T8: Offline mid-task -> unreachable after 60s (injectable clock) -> reconnect single delivery + fast-fail send
     // =========================================================================
     {
-        const t8 = "remote-it-t8-offline";
+        const t8_sent = "remote-it-t8-offline";
+        const t8 = try remote_hosts_store.derivedTurnId(arena, cmp_id, t8_sent);
         const s8 = try callMcpTool(arena, io, "send_chat_message", .{
             .host = "lightning",
             .workspace_id = "ws-b",
             .local_thread_id = remote_thread_t3,
             .parent_thread_id = cmp_thread,
-            .turn_id = t8,
+            .turn_id = t8_sent,
             .prompt = "slow remote task",
         }, cmp_token);
         if (s8.is_error) return error.T8SendFailed;
@@ -1439,13 +1545,14 @@ pub fn run(
         }
 
         // Send while offline fails fast with `host_offline` and leaves NO row in remote_tasks!
-        const t8_fastfail = "remote-it-t8-fastfail";
+        const t8_fastfail_sent = "remote-it-t8-fastfail";
+        const t8_fastfail = try remote_hosts_store.derivedTurnId(arena, cmp_id, t8_fastfail_sent);
         const ff = try callMcpTool(arena, io, "send_chat_message", .{
             .host = "lightning",
             .workspace_id = "ws-b",
             .local_thread_id = remote_thread_t3,
             .parent_thread_id = cmp_thread,
-            .turn_id = t8_fastfail,
+            .turn_id = t8_fastfail_sent,
             .prompt = "offline send",
         }, cmp_token);
         if (!ff.is_error or !std.mem.eql(u8, errorCodeOf(ff) orelse "", "host_offline")) return error.T8SendDidNotFastFail;
@@ -1468,13 +1575,14 @@ pub fn run(
     // T10: Daemon A restart mid-task -> watcher resumes and delivers once
     // =========================================================================
     {
-        const t10 = "remote-it-t10-restart";
+        const t10_sent = "remote-it-t10-restart";
+        const t10 = try remote_hosts_store.derivedTurnId(arena, cmp_id, t10_sent);
         const s10 = try callMcpTool(arena, io, "send_chat_message", .{
             .host = "lightning",
             .workspace_id = "ws-b",
             .local_thread_id = remote_thread_t3,
             .parent_thread_id = cmp_thread,
-            .turn_id = t10,
+            .turn_id = t10_sent,
             .prompt = "orchestration approval",
         }, cmp_token);
         if (s10.is_error) return error.T10SendFailed;
@@ -1507,14 +1615,15 @@ pub fn run(
         const ws_old = try callMcpTool(arena, io, "list_workspaces", .{ .host = "lightning" }, cmp_token);
         if (ws_old.is_error) return error.T13bReadFailed;
 
-        const t13b = "remote-it-t13b-oldb";
+        const t13b_sent = "remote-it-t13b-oldb";
+        const t13b = try remote_hosts_store.derivedTurnId(arena, cmp_id, t13b_sent);
         bridge.last_turn_start_had_on_behalf_of.store(true, .release);
         const s13b = try callMcpTool(arena, io, "send_chat_message", .{
             .host = "lightning",
             .workspace_id = "ws-b",
             .local_thread_id = remote_thread_t3,
             .parent_thread_id = cmp_thread,
-            .turn_id = t13b,
+            .turn_id = t13b_sent,
             .prompt = "older B delegation",
         }, cmp_token);
         if (s13b.is_error) return error.T13bSendFailed;
@@ -1707,13 +1816,14 @@ pub fn run(
         try runner_a.daemon().remote_hosts.reloadProfiles(.foreground);
         try runner_a.daemon().remote_hosts.reloadProfiles(.background);
 
-        const t6_chat = "remote-it-t6-chat";
+        const t6_chat_sent = "remote-it-t6-chat";
+        const t6_chat = try remote_hosts_store.derivedTurnId(arena, cmp_id, t6_chat_sent);
         const chat_send = try callMcpTool(arena, io, "send_chat_message", .{
             .host = "lightning",
             .workspace_id = "ws-b",
             .local_thread_id = remote_thread_t3,
             .parent_thread_id = cmp_thread,
-            .turn_id = t6_chat,
+            .turn_id = t6_chat_sent,
             .prompt = "chat preset send",
         }, cmp_token);
         if (chat_send.is_error) return error.T6ChatPresetSendFailed;
@@ -1736,13 +1846,14 @@ pub fn run(
         try runner_a.daemon().remote_hosts.reloadProfiles(.foreground);
         try runner_a.daemon().remote_hosts.reloadProfiles(.background);
 
-        const t7 = "remote-it-t7-revoke";
+        const t7_sent = "remote-it-t7-revoke";
+        const t7 = try remote_hosts_store.derivedTurnId(arena, cmp_id, t7_sent);
         const s7 = try callMcpTool(arena, io, "send_chat_message", .{
             .host = "lightning",
             .workspace_id = "ws-b",
             .local_thread_id = remote_thread_t3,
             .parent_thread_id = cmp_thread,
-            .turn_id = t7,
+            .turn_id = t7_sent,
             .prompt = "orchestration approval",
         }, cmp_token);
         if (s7.is_error) return error.T7SendFailed;
@@ -1800,13 +1911,14 @@ pub fn run(
         try runner_a.daemon().remote_hosts.reloadProfiles(.foreground);
         try runner_a.daemon().remote_hosts.reloadProfiles(.background);
 
-        const t11 = "remote-it-t11-lost";
+        const t11_sent = "remote-it-t11-lost";
+        const t11 = try remote_hosts_store.derivedTurnId(arena, cmp_id, t11_sent);
         const s11 = try callMcpTool(arena, io, "send_chat_message", .{
             .host = "lightning",
             .workspace_id = "ws-b",
             .local_thread_id = remote_thread_t3,
             .parent_thread_id = cmp_thread,
-            .turn_id = t11,
+            .turn_id = t11_sent,
             .prompt = "orchestration approval",
         }, cmp_token);
         if (s11.is_error) return error.T11SendFailed;
@@ -2054,13 +2166,14 @@ pub fn run(
                 }
                 clock.advance(16_000);
                 bridge.evict_bearer_rpc_remaining.store(1, .release);
-                const p6_turn_1 = "remote-it-p6-send-1";
+                const p6_turn_1_sent = "remote-it-p6-send-1";
+                const p6_turn_1 = try remote_hosts_store.derivedTurnId(arena, cmp_id, p6_turn_1_sent);
                 const p6_send_1 = try callMcpTool(arena, io, "send_chat_message", .{
                     .host = "richetech",
                     .workspace_id = "ws-b",
                     .local_thread_id = p6_thread_id,
                     .parent_thread_id = cmp_thread,
-                    .turn_id = p6_turn_1,
+                    .turn_id = p6_turn_1_sent,
                     .prompt = "p6 post-open send across heartbeat eviction",
                 }, cmp_token);
                 if (p6_send_1.is_error) {
@@ -2155,13 +2268,14 @@ pub fn run(
                     });
                     return error.P6ListThreadsAfterWedgeFailed;
                 }
-                const p6_turn_2 = "remote-it-p6-send-2";
+                const p6_turn_2_sent = "remote-it-p6-send-2";
+                const p6_turn_2 = try remote_hosts_store.derivedTurnId(arena, cmp_id, p6_turn_2_sent);
                 const p6_send_2 = try callMcpTool(arena, io, "send_chat_message", .{
                     .host = "richetech",
                     .workspace_id = "ws-b",
                     .local_thread_id = p6_thread_id,
                     .parent_thread_id = cmp_thread,
-                    .turn_id = p6_turn_2,
+                    .turn_id = p6_turn_2_sent,
                     .prompt = "p6 follow-up send after wedge recovery",
                 }, cmp_token);
                 if (p6_send_2.is_error) {

@@ -10070,7 +10070,7 @@ pub const Daemon = struct {
             const read_store = read_guard.store();
             const record = loadTurnRecord(self.allocator, read_store, .{ .turn_id = turn_id }) catch |err| {
                 if (err == error.ResourceNotFound) {
-                    const remote_task = remote_hosts_store.findRemoteTask(read_store.conn, remote_arena.allocator(), turn_id) catch null;
+                    const remote_task = findRemoteTaskForCall(read_store.conn, remote_arena.allocator(), params.object, turn_id) catch null;
                     break :blk .{ .remote_task = remote_task };
                 }
                 return err;
@@ -10130,7 +10130,7 @@ pub const Daemon = struct {
         const remote_task = blk: {
             lockStoreService(svc);
             defer svc.mutex.unlock();
-            break :blk remote_hosts_store.findRemoteTask(svc.store.conn, remote_arena.allocator(), turn_id) catch null;
+            break :blk findRemoteTaskForCall(svc.store.conn, remote_arena.allocator(), params.object, turn_id) catch null;
         };
         if (remote_task) |task| {
             return try forwardRemoteTurnRpc(self, svc, id_value, task, "chat.turn.approve", params);
@@ -10684,7 +10684,7 @@ pub const Daemon = struct {
                 const remote_task = blk: {
                     lockStoreService(svc);
                     defer svc.mutex.unlock();
-                    break :blk remote_hosts_store.findRemoteTask(svc.store.conn, remote_arena.allocator(), requested_id) catch null;
+                    break :blk findRemoteTaskForCall(svc.store.conn, remote_arena.allocator(), params.object, requested_id) catch null;
                 };
                 if (remote_task) |task| {
                     return try forwardRemoteTurnRpc(self, svc, id_value, task, "chat.turn.cancel", params);
@@ -19907,7 +19907,7 @@ fn remoteHostsCallResponse(daemon: *Daemon, id_value: std.json.Value, params: st
         const rule_hit: ?companion_rules.Hit = blk: {
             lockStoreService(svc);
             defer svc.mutex.unlock();
-            const task = try remote_hosts_store.findRemoteTask(svc.store.conn, arena, turn_id);
+            const task = try findRemoteTaskFor(svc.store.conn, arena, companion.id, turn_id);
             const ws = if (task) |t| t.workspace_id else (req_workspace_id orelse "");
             const tid = if (task) |t| t.local_thread_id else req_thread_id;
             break :blk try companion_rules.checkRemote(svc.store.conn, arena, companion.id, host_runtime_id, ws, tid, .watch);
@@ -20394,22 +20394,24 @@ fn remoteSendChatMessageResponse(
     const explicit_link = jsonBool(args_obj.get("link") orelse .null);
     const title_arg = jsonString(args_obj.get("title") orelse .null);
 
-    // Mint or accept caller-supplied turn_id for idempotent retry.
-    const turn_id: []const u8 = if (jsonString(args_obj.get("turn_id") orelse .null)) |tid| blk: {
-        if (tid.len == 0) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "turn_id cannot be empty");
-        break :blk tid;
-    } else blk: {
+    // A supplied turn_id makes retries idempotent, but never reaches the other
+    // machine as it is (`remote_hosts_store.derivedTurnId`).
+    const supplied_turn_id = jsonString(args_obj.get("turn_id") orelse .null);
+    if (supplied_turn_id) |tid| if (tid.len == 0) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "turn_id cannot be empty");
+    // If A already recorded a non-sending remote task for this turn_id, return idempotently.
+    const existing_task: ?remote_hosts_store.RemoteTask = if (supplied_turn_id) |tid| blk: {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        break :blk try remote_hosts_store.findOwnRemoteTask(svc.store.conn, arena, companion.id, tid);
+    } else null;
+    const turn_id: []const u8 = if (existing_task) |task| task.turn_id else if (supplied_turn_id) |tid|
+        try remote_hosts_store.derivedTurnId(arena, companion.id, tid)
+    else blk: {
         var rand_bytes: [8]u8 = undefined;
         std.Io.Threaded.global_single_threaded.io().random(&rand_bytes);
         break :blk try std.fmt.allocPrint(arena, "remote-turn-{d}-{s}", .{ nowMs(), std.fmt.bytesToHex(rand_bytes, .lower) });
     };
 
-    // If A already recorded a non-sending remote task for this turn_id, return idempotently.
-    const existing_task = blk: {
-        lockStoreService(svc);
-        defer svc.mutex.unlock();
-        break :blk try remote_hosts_store.findRemoteTask(svc.store.conn, arena, turn_id);
-    };
     if (existing_task) |task| {
         if (!std.mem.eql(u8, task.state, "sending")) {
             return try okValueResponseOmitNull(allocator, id_value, .{
@@ -20671,6 +20673,19 @@ fn remoteSendChatMessageResponse(
     return try okValueResponse(allocator, id_value, final_result);
 }
 
+/// The task a turn id means to this companion: one of its own under either
+/// name (`remote_hosts_store.findOwnRemoteTask`), else whoever's has that id.
+fn findRemoteTaskFor(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: ?[]const u8, turn_id: []const u8) !?remote_hosts_store.RemoteTask {
+    if (companion_id) |id| if (try remote_hosts_store.findOwnRemoteTask(conn, arena, id, turn_id)) |task| return task;
+    return remote_hosts_store.findRemoteTask(conn, arena, turn_id);
+}
+
+/// The same for a call that may carry a companion's caller token.
+fn findRemoteTaskForCall(conn: zqlite.Conn, arena: std.mem.Allocator, params: std.json.ObjectMap, turn_id: []const u8) !?remote_hosts_store.RemoteTask {
+    const sender = try companion_ops.senderForCallerToken(conn, arena, jsonString(params.get("caller_token") orelse .null));
+    return findRemoteTaskFor(conn, arena, if (sender) |companion| companion.companion_id else null, turn_id);
+}
+
 fn remoteTurnControlResponse(
     daemon: *Daemon,
     svc: *StoreService,
@@ -20685,15 +20700,16 @@ fn remoteTurnControlResponse(
     proven: bool,
 ) ![]u8 {
     const allocator = daemon.allocator;
-    const turn_id = jsonString(args_obj.get("turn_id") orelse .null) orelse
+    const requested_turn_id = jsonString(args_obj.get("turn_id") orelse .null) orelse
         return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "missing turn_id");
 
     // Verify ownership if this turn is tracked in remote_tasks.
     const maybe_task = blk: {
         lockStoreService(svc);
         defer svc.mutex.unlock();
-        break :blk try remote_hosts_store.findRemoteTask(svc.store.conn, arena, turn_id);
+        break :blk try findRemoteTaskFor(svc.store.conn, arena, companion.id, requested_turn_id);
     };
+    const turn_id = if (maybe_task) |task| task.turn_id else requested_turn_id;
     // Without a task of its own the companion has no proof it sent this turn.
     if (std.mem.eql(u8, tool_name, "approve_chat_turn")) {
         const own = if (maybe_task) |task| std.mem.eql(u8, task.companion_id, companion.id) and std.mem.eql(u8, task.runtime_id, host_runtime_id) else false;
@@ -21741,7 +21757,8 @@ fn decideAgentApproval(daemon: *Daemon, arena: std.mem.Allocator, caller: approv
         };
         return approval_policy.decide(known, .{ .local = .{ .chat = value, .starter = starter } });
     }
-    const task = (remote_hosts_store.findRemoteTask(conn, arena, turn_id) catch null) orelse return approval_policy.decide(known, .unknown);
+    const companion_id: ?[]const u8 = if (known == .chat) known.chat.companion_id else null;
+    const task = (findRemoteTaskFor(conn, arena, companion_id, turn_id) catch null) orelse return approval_policy.decide(known, .unknown);
     return approval_policy.decide(known, .{ .remote = .{ .companion_id = task.companion_id } });
 }
 
