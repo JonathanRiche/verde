@@ -541,6 +541,91 @@ final class NavScreenshotTests: XCTestCase {
         FocusClaim.owner = nil
     }
 
+    /// The fixture host's chats with the orchestrating mark, all pinned so they're listed: "Rework the
+    /// onboarding…" (a long title) and "Release prep" carry the core's label, "Web chat" none.
+    /// Writes the chat list in light and dark.
+    func testCaptureOrchestratingRows() async throws {
+        guard let dir = ProcessInfo.processInfo.environment["VERDE_NAV_SHOTS"], !dir.isEmpty else {
+            throw XCTSkip("Set TEST_RUNNER_VERDE_NAV_SHOTS to a folder to capture the orchestrating rows.")
+        }
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
+            throw XCTSkip("No window scene in the test host.")
+        }
+        let screen = scene.coordinateSpace.bounds.size
+        let device = UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
+        let schemes: [(String, AppearanceMode, UIUserInterfaceStyle)] = [("light", .light, .light), ("dark", .dark, .dark)]
+        let appearance = AppearanceSettings.shared
+        let savedMode = appearance.mode
+        defer {
+            CompanionModel.makeRPC = CompanionModel.liveRPC
+            appearance.mode = savedMode
+        }
+        CompanionModel.makeRPC = { _, _ in OneCompanionRPC(name: "Juniper", threadID: "juniper-thread") }
+        let storage = MemoryStorage()
+        storage.set(HostsModel.catalogKey, try encoded(HostCatalog(hosts: [SavedHost(id: "alpha", label: "Lightning")], active: "alpha")))
+        let hosts = HostsModel(storage: storage, cache: nil, deviceLabel: "Test phone") { saved, store in
+            CoreHost(core: OrchestratingCore(ChatCore(saved)), store: store, transport: NullTransport(),
+                     storage: HostScopedStorage(base: storage, hostID: saved.id))
+        }
+        let browse = BrowseModel(hosts: hosts)
+        hosts.foreground(true)
+        hosts.network(NetworkState(available: true, id: "net-1"))
+        hosts.begin()
+        try await waitUntil("device ready", timeout: 10) { hosts.rows.first?.view?.phase == "ready" }
+        let push = PushRegistry(config: PushConfig(relayURL: nil, environment: "sandbox"), storage: MemoryStorage(), system: QuietPush())
+        for (scheme, mode, style) in schemes {
+            appearance.mode = mode
+            let companion = CompanionModel(browse: browse)
+            let voice = CompanionVoice()
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(origin: .zero, size: screen)
+            window.windowLevel = .alert + 1
+            window.overrideUserInterfaceStyle = style
+            window.rootViewController = UIHostingController(rootView: RootView(
+                hosts: hosts, browse: browse, push: push, companion: companion, companionVoice: voice,
+                live: LiveVoice(companion: companion, speech: voice)))
+            window.makeKeyAndVisible()
+            try await Task.sleep(for: .seconds(4))
+            try snap(window, URL(fileURLWithPath: dir).appendingPathComponent("\(device)-\(scheme)-orchestrating-list.png"))
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        await hosts.close()
+        FocusClaim.owner = nil
+    }
+
+    /// `ChatCore` with the K-09 workspace's chats retitled and two of them orchestrating.
+    private final class OrchestratingCore: HostCore {
+        let base: ChatCore
+        init(_ base: ChatCore) { self.base = base }
+        func handle(_ event: Data) throws -> Data { try base.handle(event) }
+        func close() { base.close() }
+        func query(_ selector: String) throws -> Data {
+            guard selector == "workspaces" else { return try base.query(selector) }
+            var live = K09.workspacesLive
+            guard var view = live.data, var workspace = view.items.first,
+                  let index = workspace.threads.firstIndex(where: { $0.thread_id == "layout-thread" }) else { return try encoded(live) }
+            var long = workspace.threads[index]
+            long.title = "Rework the onboarding flow so new people land in their first workspace with a sample chat open"
+            long.orchestrating_label = "Orchestrating: 2 chats working"
+            workspace.threads[index] = long
+            var short = long
+            short.thread_id = "release-thread"
+            short.title = "Release prep"
+            short.orchestrating_label = "Orchestrating: 1 chat working"
+            workspace.threads.append(short)
+            // The fixture's chats are idle with no recent activity, so only pinned ones are listed.
+            for (order, id) in ["release-thread", "layout-thread", "web-thread-fixture"].enumerated() {
+                guard let at = workspace.threads.firstIndex(where: { $0.thread_id == id }) else { continue }
+                workspace.threads[at].pinned = true
+                workspace.threads[at].pinned_at_ms = Int64(order + 1)
+            }
+            view.items[0] = workspace
+            live.data = view
+            return try encoded(live)
+        }
+    }
+
     /// The first accessibility element under `root` that `match` accepts.
     private func element(in root: NSObject, _ match: (NSObject) -> Bool) -> NSObject? {
         var stack: [NSObject] = [root]
