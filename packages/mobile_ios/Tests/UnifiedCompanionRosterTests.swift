@@ -506,4 +506,53 @@ final class UnifiedCompanionRosterTests: XCTestCase {
         XCTAssertEqual(items.map(\.isCurrent), [false, true])
         XCTAssertEqual(items.map(\.subtitle), ["Lightning", "SLS"])
     }
+
+    /// Approve on a needs-you card for a crew chat on another machine goes to that machine, not
+    /// the companion's host (which doesn't have the chat). An unpaired machine says why instead.
+    func testAnApprovalCardIsDecidedOnTheMachineItsChatRunsOn() async throws {
+        final class Decisions: @unchecked Sendable {
+            private let lock = NSLock()
+            private var hosts: [String] = []
+            func add(_ host: String) { lock.lock(); hosts.append(host); lock.unlock() }
+            var all: [String] { lock.lock(); defer { lock.unlock() }; return hosts }
+        }
+        let decided = Decisions()
+        let storage = MemoryStorage()
+        storage.set(HostsModel.catalogKey, try encoded(HostCatalog(
+            hosts: [SavedHost(id: "home", label: "Home"), SavedHost(id: "studio", label: "Studio")], active: "home")))
+        let hosts = HostsModel(storage: storage, cache: nil, deviceLabel: "Test phone") { saved, store in
+            let core = ChatCore(saved)
+            core.runtimeID = "rt-" + saved.id
+            core.onDecide = { core, intent in
+                decided.add(saved.id)
+                core.setOperation(intent, "succeeded")
+            }
+            return CoreHost(core: core, store: store, transport: NullTransport(), storage: HostScopedStorage(base: storage, hostID: saved.id))
+        }
+        let rpc = FakeCompanionRPC()
+        rpc.replies[.needsYouRefresh] = [.ok("{}"), .ok("{}")]
+        CompanionModel.makeRPC = { _, _ in rpc }
+        defer { CompanionModel.makeRPC = CompanionModel.liveRPC }
+        let browse = BrowseModel(hosts: hosts)
+        hosts.foreground(true)
+        hosts.network(NetworkState(available: true, id: "net-1"))
+        hosts.begin()
+        try await waitUntil("both hosts ready", timeout: 10) { hosts.rows.allSatisfy { $0.view?.phase == "ready" && $0.view?.runtime_id != nil } }
+        let model = CompanionModel(browse: browse)
+        func card(_ host: CompanionLinkHost?) -> CompanionNeedsYouCard {
+            CompanionNeedsYouCard(kind: "approval", companion_id: "cmp_j", workspace_id: "w", thread_id: "t", turn_id: "u", call_id: "c", host: host)
+        }
+
+        let remote = await model.decide(card(CompanionLinkHost(runtime_id: "rt-studio", label: "Studio Mac")), .approve)
+        XCTAssertNil(remote)
+        XCTAssertEqual(decided.all, ["studio"], "decided on the machine the chat runs on")
+        let local = await model.decide(card(nil), .deny)
+        XCTAssertNil(local)
+        XCTAssertEqual(decided.all, ["studio", "home"], "a chat on the companion's own host is decided there")
+        let unpaired = await model.decide(card(CompanionLinkHost(runtime_id: "rt-far", label: "Far Mac")), .approve)
+        XCTAssertEqual(unpaired, "It runs on Far Mac, which isn't paired with this phone.")
+        XCTAssertEqual(decided.all, ["studio", "home"], "nothing is sent for a machine this phone can't reach")
+        await hosts.close()
+        FocusClaim.owner = nil
+    }
 }

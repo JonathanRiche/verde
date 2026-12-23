@@ -668,9 +668,16 @@ final class CompanionModel {
         return await perform(.decisionUpdate, params)
     }
 
-    /// Approve / Deny on an approval card (`chat.turn.approve` with the card's turn and call).
+    /// Approve / Deny on an approval card (`chat.turn.approve` with the card's turn and call), sent to
+    /// the machine the chat runs on: the companion's host, or the paired host a crew chat elsewhere names.
     func decide(_ card: CompanionNeedsYouCard, _ decision: ApprovalDecision) async -> String? {
-        guard let hostID = browse.hostID, let session = browse.hosts.session(hostID) else { return companionErrorText("offline") }
+        guard let companionHost = browse.hostID else { return companionErrorText("offline") }
+        let hostID: String
+        switch resolveLinkedChat(host: card.host, currentHostID: companionHost, hosts: companionHostInputs(browse)) {
+        case .open(let target): hostID = target
+        case .unavailable(let reason): return reason
+        }
+        guard let session = browse.hosts.session(hostID) else { return companionErrorText("offline") }
         await session.start()
         guard let host = await session.host else { return companionErrorText("offline") }
         let target = ApprovalTarget(workspaceID: card.workspace_id, threadID: card.thread_id, turnID: card.turn_id, callID: card.call_id)

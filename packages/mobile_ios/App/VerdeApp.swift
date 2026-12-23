@@ -303,24 +303,7 @@ struct RootView: View {
     }
 
     /// Per-host inputs for unified companion roster and sidebar retention.
-    private var unifiedHostInputs: [UnifiedCompanionHostInput] {
-        hosts.rows.map { row in
-            let pinned = browse.pinned(row.saved.id)
-            let session = hosts.session(row.saved.id)
-            let compView = decodeCompanionView(session?.store.snapshots["companion"])
-            return UnifiedCompanionHostInput(
-                hostID: row.saved.id,
-                label: row.saved.label,
-                host: row.view,
-                fatal: row.fatal,
-                networkAvailable: pinned.state.networkAvailable,
-                view: compView,
-                workspaces: pinned.state.workspaces?.items ?? [],
-                status: deviceStatus(pinned.state),
-                humanNeeds: session?.companionHumanNeeds
-            )
-        }
-    }
+    private var unifiedHostInputs: [UnifiedCompanionHostInput] { companionHostInputs(browse) }
 
     /// Unified live companion roster across all authorized connected Verde daemons.
     private var unifiedRoster: UnifiedCompanionRoster {

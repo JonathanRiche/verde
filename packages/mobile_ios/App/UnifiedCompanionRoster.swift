@@ -67,6 +67,28 @@ struct UnifiedCompanionHostInput {
     var humanNeeds: [String: Int]? = nil
 }
 
+/// Every paired host's inputs for the unified roster and for finding the machine a linked chat runs on.
+@MainActor
+func companionHostInputs(_ browse: BrowseModel) -> [UnifiedCompanionHostInput] {
+    let hosts = browse.hosts
+    return hosts.rows.map { row in
+        let pinned = browse.pinned(row.saved.id)
+        let session = hosts.session(row.saved.id)
+        let compView = decodeCompanionView(session?.store.snapshots["companion"])
+        return UnifiedCompanionHostInput(
+            hostID: row.saved.id,
+            label: row.saved.label,
+            host: row.view,
+            fatal: row.fatal,
+            networkAvailable: pinned.state.networkAvailable,
+            view: compView,
+            workspaces: pinned.state.workspaces?.items ?? [],
+            status: deviceStatus(pinned.state),
+            humanNeeds: session?.companionHumanNeeds
+        )
+    }
+}
+
 struct OfflineCompanionHost: Identifiable, Equatable {
     let hostID: String
     let label: String
