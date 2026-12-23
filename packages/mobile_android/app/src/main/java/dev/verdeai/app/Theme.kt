@@ -294,29 +294,51 @@ internal fun Modifier.ownsFocusRing(): Modifier {
 
 internal val LocalWorkspaceMenu = staticCompositionLocalOf<(() -> Unit)?> { null }
 
-/** Insets are owned by the app shell (or the containing dialog). */
+/**
+ * The header of a chat and of the companion's own chat. Their leading controls (sidebar toggle, Back,
+ * the companion) are 48dp wide with no gaps and centred in this height from the top, whatever the
+ * title beside them needs, so the companion's icon sits in the same place in both.
+ */
+internal val CHAT_HEADER_HEIGHT = 52.dp
+
+/**
+ * Insets are owned by the app shell (or the containing dialog). [chat]: a chat's header, with the
+ * companion after Back instead of among the actions.
+ */
 @Composable
 internal fun VerdeTopBar(title: @Composable () -> Unit, navigationIcon: @Composable () -> Unit = {},
-    showWorkspaceMenu: Boolean = true, companion: Boolean = true, actions: @Composable RowScope.() -> Unit = {}) {
+    showWorkspaceMenu: Boolean = true, companion: Boolean = true, chat: Boolean = false, actions: @Composable RowScope.() -> Unit = {}) {
+    val header = LocalCompanionHeader.current.takeIf { companion }
+    val cluster = if (chat) Modifier.heightIn(min = CHAT_HEADER_HEIGHT) else Modifier
     // Above the content below it, so a transcript row scrolled under the bar never takes the bar's
     // touch or accessibility area (its 48dp buttons were reported 25dp tall).
     Column(Modifier.zIndex(1f).background(VerdeColors.Panel)) {
-        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().heightIn(min = if (chat) CHAT_HEADER_HEIGHT else 48.dp).padding(end = 8.dp),
+            verticalAlignment = if (chat) Alignment.Top else Alignment.CenterVertically) {
+          Row(cluster, verticalAlignment = Alignment.CenterVertically) {
             // Beside the chat list, the first detail has no ‹ (the list is the way back); a dialog keeps its own.
             // On docked windows, the split-panel sidebar toggle sits at upper left, distinct from Back.
             val inDialog = androidx.compose.ui.platform.LocalView.current.parent is androidx.compose.ui.window.DialogWindowProvider
-            if (!inDialog) LocalSidebarToggle.current?.let { SidebarToggleButton(it) }
+            val toggle = LocalSidebarToggle.current.takeIf { !inDialog }
+            toggle?.let { SidebarToggleButton(it) }
             if (LocalBackVisible.current != false || inDialog) navigationIcon()
+            // The companion opens over this chat with a Back; its slot is kept so the icon doesn't jump there.
+            else if (chat && header != null && toggle != null) Spacer(Modifier.width(48.dp))
             // The drawer button always sits next to Back on the leading side (iOS and the chat header).
             if (showWorkspaceMenu) LocalWorkspaceMenu.current?.let { open ->
                 IconButton(onClick = open, modifier = Modifier.named("Open workspace drawer")) { Icon(Icons.Filled.Menu, contentDescription = null) }
             }
-            Box(Modifier.weight(1f).padding(horizontal = 8.dp, vertical = 6.dp)) {
+            if (chat) header?.let { CompanionHeaderButton(it) }
+          }
+            Box(Modifier.weight(1f).align(Alignment.CenterVertically)
+                .padding(start = if (chat && header != null) 4.dp else 8.dp, end = 8.dp, top = 6.dp, bottom = 6.dp)) {
                 ProvideTextStyle(MaterialTheme.typography.titleMedium) { title() }
             }
-            // S1: on content screens the companion sits here, trailing, before the screen's own actions and ⋯ menu.
-            if (companion) LocalCompanionHeader.current?.let { CompanionHeaderButton(it) }
+          Row(cluster, verticalAlignment = Alignment.CenterVertically) {
+            // S1: on content screens other than a chat the companion sits here, before the screen's own actions and ⋯ menu.
+            if (!chat) header?.let { CompanionHeaderButton(it) }
             actions()
+          }
         }
         HorizontalDivider(color = VerdeColors.Border)
     }

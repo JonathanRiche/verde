@@ -1,6 +1,14 @@
 package dev.verdeai.app
 
 import android.net.Uri
+import androidx.compose.animation.AnimatedContentTransitionScope
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.navigation.NamedNavArgument
+import androidx.navigation.NavBackStackEntry
+import androidx.navigation.NavGraphBuilder
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.background
 import androidx.compose.material3.*
@@ -1119,6 +1127,39 @@ private fun DevicePickerDialog(title: String, devices: DevicesState, onPick: (St
         confirmButton = {}, dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } })
 }
 
+private val CHAT_ROUTES = setOf(Routes.THREAD, Routes.COMPANION, Routes.COMPANION_ON_HOST)
+
+private fun AnimatedContentTransitionScope<NavBackStackEntry>.betweenChats() =
+    initialState.destination.route in CHAT_ROUTES && targetState.destination.route in CHAT_ROUTES
+
+/**
+ * A chat's or companion's destination. Opening one from the other, the new screen fades in over the old
+ * one; going back, the leaving screen fades out over it. The screen underneath doesn't fade (a plain
+ * crossfade shows both half-transparent). Null: the default everywhere else.
+ */
+private fun NavGraphBuilder.chatComposable(route: String, arguments: List<NamedNavArgument> = emptyList(),
+    content: @Composable (NavBackStackEntry) -> Unit) = composable(route, arguments,
+    // Not None: an exit with nothing to animate would drop the old screen before the new one covers it.
+    exitTransition = { if (betweenChats()) fadeOut(tween(CHAT_FADE_MS), targetAlpha = .99f) else null },
+    enterTransition = { if (betweenChats()) fadeIn(tween(CHAT_FADE_MS)) else null },
+    popEnterTransition = { if (betweenChats()) EnterTransition.None else null },
+    popExitTransition = { if (betweenChats()) fadeOut(tween(CHAT_FADE_MS)) else null }) { content(it) }
+
+private const val CHAT_FADE_MS = 300
+
+/**
+ * The shell's header state follows the screen on top. The one leaving keeps what it showed ([live]
+ * false), or its companion and Back would vanish the moment the other opens, mid-fade.
+ */
+@Composable
+internal fun HeldChatHeader(live: Boolean, content: @Composable () -> Unit) {
+    val companion = LocalCompanionHeader.current
+    val backVisible = LocalBackVisible.current
+    val held = remember { arrayOf<Any?>(companion, backVisible) }
+    if (live) { held[0] = companion; held[1] = backVisible }
+    CompositionLocalProvider(LocalCompanionHeader provides held[0] as CompanionDockState?, LocalBackVisible provides held[1] as Boolean?, content = content)
+}
+
 @Composable
 private fun Graph(nav: NavHostController, hosts: HostsModel, browse: BrowseModel, manage: ManageModel,
     devices: List<DeviceProjection>,
@@ -1144,6 +1185,13 @@ private fun Graph(nav: NavHostController, hosts: HostsModel, browse: BrowseModel
         showHosts()
     }
     val back: () -> Unit = { nav.popBackStack() }
+    // Between a chat and a companion the screen on top fades over the other, which stays as it was:
+    // the companion's icon, in the same place in both, then never dims or blinks. System animations
+    // off (animator scale 0) makes this instant, like every other screen change.
+    val onTop by nav.currentBackStackEntryAsState()
+    val chatScreen: @Composable (NavBackStackEntry, @Composable () -> Unit) -> Unit = { entry, screen ->
+        HeldChatHeader(live = onTop?.id == entry.id) { Box(Modifier.fillMaxSize().background(VerdeColors.Background)) { screen() } }
+    }
     NavHost(nav, startDestination = Routes.HOME) {
         composable(Routes.HOME) { home() }
         // Older saved stacks may still name these; they open the same list's pieces.
@@ -1154,9 +1202,9 @@ private fun Graph(nav: NavHostController, hosts: HostsModel, browse: BrowseModel
             }
         }
         composable(Routes.COMPANIONS) { companionsTab() }
-        composable(Routes.COMPANION) { entry -> companionScreen(null, entry.arguments?.getString("id").orEmpty()) }
-        composable(Routes.COMPANION_ON_HOST) { entry ->
-            companionScreen(entry.arguments?.getString("host"), entry.arguments?.getString("id").orEmpty())
+        chatComposable(Routes.COMPANION) { entry -> chatScreen(entry) { companionScreen(null, entry.arguments?.getString("id").orEmpty()) } }
+        chatComposable(Routes.COMPANION_ON_HOST) { entry ->
+            chatScreen(entry) { companionScreen(entry.arguments?.getString("host"), entry.arguments?.getString("id").orEmpty()) }
         }
         composable(Routes.HOSTS) {
             val security = LocalAppLockControls.current?.let { { nav.navigate(Routes.SECURITY) { launchSingleTop = true } } }
@@ -1178,7 +1226,7 @@ private fun Graph(nav: NavHostController, hosts: HostsModel, browse: BrowseModel
                 }) { nav.popBackStack() }
         }
         manageRoutes(nav, browse, manage, openThread, openWorkspace)
-        composable(Routes.THREAD, arguments = listOf(navArgument("host") { defaultValue = "" })) { entry ->
+        chatComposable(Routes.THREAD, arguments = listOf(navArgument("host") { defaultValue = "" })) { entry -> chatScreen(entry) {
             val args = entry.arguments
             val ws = args?.getString("ws").orEmpty()
             val threadId = args?.getString("thread").orEmpty()
@@ -1189,7 +1237,7 @@ private fun Graph(nav: NavHostController, hosts: HostsModel, browse: BrowseModel
                 onOpenSubagent = { ref -> nav.navigate(Routes.subagent(ws, threadId, listOf(ref), expectedHost)) },
                 onMention = { openMention(it, expectedHost.takeIf { h -> h.isNotEmpty() }) },
                 hostId = expectedHost.takeIf { it.isNotEmpty() }) { nav.popBackStack() }
-        }
+        } }
         composable(Routes.SUBAGENT, arguments = listOf(navArgument("host") { defaultValue = "" })) { entry ->
             val args = entry.arguments
             val ws = args?.getString("ws").orEmpty()

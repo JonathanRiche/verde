@@ -428,6 +428,81 @@ final class CompanionNavigationTests: XCTestCase {
         }
     }
 
+    // MARK: The companion in a chat's bar and in its own
+
+    /// The element's frame, looked up with the accessibility tree on only for that.
+    private func frame(_ shell: Shell, _ message: String, _ match: @escaping (NSObject) -> Bool) async throws -> CGRect {
+        setAccessibilityAutomation(true)
+        defer { setAccessibilityAutomation(false) }
+        var found: NSObject?
+        try await waitUntil(message, timeout: 20) {
+            found = self.element(in: shell.window, match)
+            return found != nil
+        }
+        return try XCTUnwrap(found, message).accessibilityFrame
+    }
+
+    private func identified(_ id: String) -> (NSObject) -> Bool {
+        { ($0 as? UIAccessibilityIdentification)?.accessibilityIdentifier == id }
+    }
+
+    /// Tapping the companion in a chat's bar opens its chat with the icon in the same place and size.
+    private func checkCompanionKeepsItsPlace(width: CGFloat, under: [HostRoute] = []) async throws {
+        // The chat is an ordinary chat here: Juniper's own is another one.
+        let shell = try await launch(width: width, rpc: OneCompanionRPC(threadID: "juniper-thread"))
+        try await settleSteadily(shell)
+        shell.navigation.path = under + [chat]
+        try await settleSteadily(shell)
+        let inChat = try await frame(shell, "companion in the chat's bar at \(width)", identified("companion-header"))
+        let agents = try await frame(shell, "Agents at \(width)") { $0.accessibilityLabel == "Show linked agents" }
+        XCTAssertEqual(inChat.width, CompanionBarFace.slot, accuracy: 1)
+        XCTAssertEqual(inChat.height, CompanionBarFace.slot, accuracy: 1)
+        XCTAssertLessThan(inChat.midX, shell.window.frame.minX + width / 2, "leading, after Back")
+        XCTAssertGreaterThan(agents.minX, inChat.maxX, "Agents stays on the right")
+
+        setAccessibilityAutomation(true)
+        let button = element(in: shell.window, identified("companion-header"))
+        XCTAssertEqual(button?.accessibilityActivate(), true)
+        setAccessibilityAutomation(false)
+        try await waitUntil("the companion opens at \(width)", timeout: 20) {
+            isCompanionRoute(shell.navigation.path.last?.route) && self.stackSettled(shell)
+        }
+        try await settleSteadily(shell)
+        // The face is the leading 44-point slot of the avatar + name button.
+        let own = try await frame(shell, "companion in its own bar at \(width)", identified("companion-switcher-trigger"))
+        XCTAssertEqual(own.minX, inChat.minX, accuracy: 1, "same x at \(width)")
+        XCTAssertEqual(own.midY, inChat.midY, accuracy: 1, "same y at \(width)")
+        XCTAssertEqual(own.height, inChat.height, accuracy: 1, "same height at \(width)")
+    }
+
+    func testCompanionKeepsItsPlaceFromChatToItsOwnChatOnPhone() async throws {
+        executionTimeAllowance = 120
+        try await checkCompanionKeepsItsPlace(width: 390)
+    }
+
+    func testCompanionKeepsItsPlaceWithTheSidebarHiddenOnIPad() async throws {
+        executionTimeAllowance = 120
+        UserDefaults.standard.set(true, forKey: "layout.sidebar.collapsed")
+        defer { UserDefaults.standard.set(false, forKey: "layout.sidebar.collapsed") }
+        // Opened over another screen, so the chat has Back as the companion will.
+        try await checkCompanionKeepsItsPlace(width: 1024, under: [HostRoute(host: "alpha", route: .workspace(chatWS))])
+    }
+
+    /// Nothing to show means no item in the bar, not an empty slot.
+    func testChatBarLeavesTheCompanionOutWhenThereIsNone() async throws {
+        let button = CompanionHeaderButton(workspace: chatWS, thread: chatThread)
+        XCTAssertFalse(button.isShown(nil, adaptive: AdaptiveContext()))
+        let shell = try await launch(width: 390, rpc: OneCompanionRPC(threadID: "juniper-thread"))
+        let live = LiveVoice(companion: shell.companion, speech: CompanionVoice())
+        let entry = CompanionHeaderEntry(model: shell.companion, voice: CompanionVoice(), live: live, open: {}, settings: {})
+        XCTAssertTrue(button.isShown(entry, adaptive: AdaptiveContext()))
+        // The list column beside the chat already shows it.
+        XCTAssertFalse(button.isShown(entry, adaptive: AdaptiveContext(tier: .split, slotVisible: true)))
+        // Its own chat never shows it a second time.
+        let own = CompanionHeaderButton(workspace: chatWS, thread: "juniper-thread")
+        XCTAssertFalse(own.isShown(entry, adaptive: AdaptiveContext()))
+    }
+
     /// The first accessibility element under `root` that `match` accepts.
     private func element(in root: NSObject, _ match: (NSObject) -> Bool) -> NSObject? {
         var stack: [NSObject] = [root]

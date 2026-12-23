@@ -329,6 +329,7 @@ internal fun TranscriptScreen(
                 TranscriptTitle(state.thread?.thread?.title ?: title ?: "Chat", state.thread?.thread?.provider, LocalChatContext.current(model.workspaceId))
             },
             showWorkspaceMenu = false,
+            chat = true,
             navigationIcon = {
                 // Beside a permanent sidebar neither has a job: chats are switched from the list.
                 if (LocalBackVisible.current ?: !tier.docked) Row {
@@ -340,7 +341,7 @@ internal fun TranscriptScreen(
             },
             actions = {
                 TextButton(onClick = { agentsOpen = !agentsOpen }, modifier = Modifier.heightIn(min = 48.dp).named("Show linked agents")) { Text("Agents") }
-                // Git actions never sit between the companion and ⋯: they get the row under the header.
+                // Git actions never sit before ⋯: they get the row under the header.
                 val onNewChat = LocalNewChat.current
                 if (onThreadAction != null || onNewChat != null) Box(Modifier.focusRequester(headerFocus)) {
                     val thread = state.thread?.thread

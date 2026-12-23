@@ -54,6 +54,7 @@ class CompanionDockNavigationTest {
     private val core get() = cores.single()
     private lateinit var hosts: HostsModel
     private lateinit var back: OnBackPressedDispatcher
+    private lateinit var shellView: android.view.View
     private val signals = FakeSignals()
     private val links = kotlinx.coroutines.flow.MutableStateFlow<ThreadLink?>(null)
     /** The app's width, changed to fold and unfold it (the window itself stays as configured). */
@@ -133,6 +134,7 @@ class CompanionDockNavigationTest {
         }
         val app: @androidx.compose.runtime.Composable () -> Unit = {
             back = LocalOnBackPressedDispatcherOwner.current!!.onBackPressedDispatcher
+            shellView = androidx.compose.ui.platform.LocalView.current
             androidx.compose.foundation.layout.Box(width?.let { Modifier.requiredWidth(it) } ?: Modifier) {
                 VerdeApp(hosts, browse, UiClock(now = { NOW }, ticking = false), push = push)
             }
@@ -917,6 +919,133 @@ class CompanionDockNavigationTest {
         compose.onNodeWithTag(SHELL_RAIL).assertDoesNotExist()
         compose.onNodeWithContentDescription("Back").performClick()
         await { !exists(COMPANION_SCREEN) && exists(COMPOSER_FIELD) }
+    }
+
+    // ---- The companion's icon in a chat's header and in its own chat's header ----
+
+    private val headerDir = java.io.File("build/reports/companion-icon-left")
+
+    /** The whole window as drawn now, kept in the build tree for a reviewer. */
+    private fun shot(name: String): android.graphics.Bitmap {
+        val view = shellView.rootView
+        val bitmap = android.graphics.Bitmap.createBitmap(view.width, view.height, android.graphics.Bitmap.Config.ARGB_8888)
+        compose.runOnUiThread { view.draw(android.graphics.Canvas(bitmap)) }
+        headerDir.apply { mkdirs() }.resolve("$name.png").outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+        return bitmap
+    }
+
+    private fun openChatForHeader(hideSidebar: Boolean) {
+        launch(savedHosts = listOf(SavedHost("lightning", "Lightning")), activeHost = "lightning", activeCompanionId = JUNIPER)
+        await { compose.onAllNodes(hasTestTagPrefix("list-row-")).fetchSemanticsNodes().isNotEmpty() }
+        compose.onAllNodes(hasTestTagPrefix("list-row-")).onFirst().performClick()
+        await { exists(COMPOSER_FIELD) && compose.onAllNodesWithText(TRANSCRIPT_TEXT, substring = true).fetchSemanticsNodes().isNotEmpty() }
+        if (hideSidebar) { compose.onNodeWithTag(SIDEBAR_TOGGLE).performClick(); compose.waitForIdle() }
+        await { exists(COMPANION_HEADER) }
+    }
+
+    /** Still avatars and rings, so two shots of the icon can be compared pixel by pixel. */
+    private fun stillAvatars() = android.provider.Settings.Global.putFloat(
+        androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>().contentResolver,
+        android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 0f)
+
+    /** Out of 255: only the antialiased seam between the ring and the disc, where the bar's own colour shows. */
+    private val SAME_ICON = 12
+
+    /** The largest difference of any colour channel between [a] and [b] inside the round icon filling [area]. */
+    private fun difference(a: android.graphics.Bitmap, b: android.graphics.Bitmap, area: androidx.compose.ui.geometry.Rect): Int {
+        var most = 0
+        for (y in area.top.toInt() until area.bottom.toInt()) for (x in area.left.toInt() until area.right.toInt()) {
+            // The bars behind the icon may differ, so its antialiased edge is left out.
+            if ((androidx.compose.ui.geometry.Offset(x + .5f, y + .5f) - area.center).getDistance() > area.width / 2 - 2) continue
+            val p = a.getPixel(x, y); val q = b.getPixel(x, y)
+            for (shift in listOf(0, 8, 16)) most = maxOf(most, kotlin.math.abs((p shr shift and 255) - (q shr shift and 255)))
+        }
+        return most
+    }
+
+    /**
+     * Taps the companion in a chat's header and comes back, looking at the icon all the way: it has the
+     * same place, size and look in both headers and in every frame of the change between them.
+     */
+    private fun iconStaysPut(name: String, hideSidebar: Boolean) {
+        stillAvatars()
+        openChatForHeader(hideSidebar)
+        val chat = shot("$name-chat")
+        val button = compose.onNodeWithTag(COMPANION_HEADER).fetchSemanticsNode().boundsInRoot
+        val inset = (button.width - 40 * compose.density.density) / 2
+        val icon = button.deflate(inset)
+        val title = compose.onNodeWithText("Agents").fetchSemanticsNode().boundsInRoot
+        assertTrue("Agents stays on the right", title.left > button.right)
+
+        fun frames(prefix: String, change: () -> Unit, there: () -> Boolean) {
+            compose.mainClock.autoAdvance = false
+            change()
+            var frame = 0
+            var arrived = false
+            var middle = false
+            repeat(60) {
+                shadowOf(Looper.getMainLooper()).idle()
+                compose.mainClock.advanceTimeByFrame()
+                arrived = arrived || there()
+                // Until both are drawn there is nothing to compare.
+                if (arrived) {
+                    val both = exists(COMPANION_HEADER) && exists(COMPANION_SCREEN)
+                    middle = middle || both
+                    val now = shot(if (both && frame++ == 8) "$name-$prefix-midway" else "$name-frame")
+                    val moved = difference(chat, now, icon)
+                    assertTrue("$name $prefix frame $it: the icon changed by $moved", moved <= SAME_ICON)
+                }
+            }
+            assertTrue("$name $prefix: caught mid-change", middle)
+            compose.mainClock.autoAdvance = true
+            compose.waitForIdle()
+        }
+        frames("open", { compose.onNodeWithTag(COMPANION_HEADER).performSemanticsAction(SemanticsActions.OnClick) { it() } }) { exists(COMPANION_SCREEN) }
+        assertFullSizeCompanion("Juniper")
+        val own = shot("$name-companion")
+        val face = compose.onNodeWithTag(COMPANION_HEADER_FACE, useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        assertEquals(icon.left, face.left, .5f)
+        assertEquals(icon.top, face.top, .5f)
+        assertEquals(icon.width, face.width, .5f)
+        assertEquals(icon.height, face.height, .5f)
+        assertTrue("$name: the same icon", difference(chat, own, icon) <= SAME_ICON)
+        frames("back", { compose.runOnUiThread { back.onBackPressed() } }) { exists(COMPANION_HEADER) }
+        await { !exists(COMPANION_SCREEN) && exists(COMPANION_HEADER) }
+        assertEquals(button, compose.onNodeWithTag(COMPANION_HEADER).fetchSemanticsNode().boundsInRoot)
+        headerDir.resolve("$name-frame.png").delete()
+    }
+
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Test @Config(qualifiers = "w360dp-h780dp-night-xhdpi")
+    fun theIconStaysPutOnAPhone() = iconStaysPut("phone-360", false)
+
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Test @Config(qualifiers = "w720dp-h800dp-night-xhdpi")
+    fun theIconStaysPutOnAnUnfoldedFold() = iconStaysPut("fold-720", true)
+
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Test @Config(qualifiers = "w1280dp-h800dp-night-xhdpi")
+    fun theIconStaysPutOnATablet() = iconStaysPut("tablet-1280", true)
+
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Test @Config(qualifiers = "w360dp-h780dp-night-xhdpi")
+    fun theIconStaysPutAtTheLargestText() {
+        org.robolectric.RuntimeEnvironment.setFontScale(2f)
+        iconStaysPut("phone-360-largest-text", false)
+    }
+
+    /** With the list open beside the chat its avatar is the companion's one entry; the chat's header has none, and no gap. */
+    @Test fun besideTheListAChatsHeaderHasNoCompanionAndNoGap() {
+        launch(savedHosts = listOf(SavedHost("lightning", "Lightning")), activeHost = "lightning", activeCompanionId = JUNIPER)
+        await { compose.onAllNodes(hasTestTagPrefix("list-row-")).fetchSemanticsNodes().isNotEmpty() }
+        compose.onAllNodes(hasTestTagPrefix("list-row-")).onFirst().performClick()
+        val chatTitle = hasText("Chat fixture") and !hasAnyAncestor(hasTestTag(CHAT_LIST))
+        await { exists(COMPOSER_FIELD) && compose.onAllNodes(chatTitle).fetchSemanticsNodes().isNotEmpty() }
+        compose.onAllNodesWithTag(COMPANION_HEADER).assertCountEquals(1)
+        compose.onNode(avatar).assertExists()
+        val toggle = compose.onNodeWithTag(SIDEBAR_TOGGLE).fetchSemanticsNode().boundsInRoot
+        val title = compose.onNode(chatTitle).fetchSemanticsNode().boundsInRoot
+        assertEquals(toggle.right + 8 * compose.density.density, title.left, 1f)
     }
 
     // ---- Unified multi-daemon companion roster (0 / 1 / 2+, duplicate names, send/reply & draft isolation) ----

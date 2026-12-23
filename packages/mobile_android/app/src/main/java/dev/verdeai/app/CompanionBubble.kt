@@ -79,6 +79,7 @@ import kotlin.math.roundToInt
 
 internal const val COMPANION_BUBBLE = "companion-bubble"
 internal const val COMPANION_BUBBLE_POPUP = "companion-bubble-popup"
+internal const val COMPANION_HEADER_FACE = "companion-header-avatar"
 internal const val COMPANION_HEADER_RING_WORKING = "companion-header-avatar-ring-working"
 internal const val COMPANION_HEADER_RING_NEEDS_YOU = "companion-header-avatar-ring-needs-you"
 internal const val COMPANION_SIDEBAR_RING_WORKING = "companion-sidebar-avatar-ring-working"
@@ -501,6 +502,22 @@ internal val LocalBubbleReserve = compositionLocalOf { 0.dp }
 internal val LocalCompanionHeader = compositionLocalOf<CompanionDockState?> { null }
 
 /**
+ * The companion's face in a header: a 36dp disc with its avatar inside a 40dp ring. A chat's header
+ * and the companion's own both draw this one, so it doesn't change when a tap goes from one to the other.
+ */
+@Composable
+internal fun CompanionHeaderFace(avatar: AvatarSpec, pose: CompanionState, border: androidx.compose.ui.graphics.Color, modifier: Modifier = Modifier,
+    fill: androidx.compose.ui.graphics.Color = VerdeColors.Panel, description: String? = null, badges: Boolean = false,
+    ring: @Composable BoxScope.() -> Unit) {
+    Box(modifier.size(40.dp), contentAlignment = Alignment.Center) {
+        ring()
+        Box(Modifier.size(36.dp).background(fill, CircleShape).border(1.dp, border, CircleShape), contentAlignment = Alignment.Center) {
+            CompanionAvatar(avatar, pose, size = 30.dp, description = description, badges = badges)
+        }
+    }
+}
+
+/**
  * A 40dp avatar button (48dp target) with the needs-you badge; tap opens (or ends Live), double-tap
  * starts Live, press and hold talks: the floating bubble's gestures without the drag. Pop-ups show beneath it.
  */
@@ -583,18 +600,15 @@ internal fun CompanionHeaderButton(state: CompanionDockState) {
                 state.live?.let { live -> add(CustomAccessibilityAction(if (live.active) "End live voice" else "Start live voice") { live.toggle(); true }) }
             }
         }, contentAlignment = Alignment.Center) {
-        Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
+        CompanionHeaderFace(state.character, if (talking) CompanionState.Working else state.pose,
+            border = if (talking) VerdeColors.Accent else needsRing(state.pose, state.count, state.failed),
+            fill = if (talking) VerdeColors.AccentWash else VerdeColors.Panel) {
             when {
                 state.live?.active == true -> LiveRing(state.live.level())
                 talking -> RunningRing(reduced)
                 state.avatarRing == CompanionAvatarRing.`needs_you` -> NeedsYouRing(Modifier.testTag(COMPANION_SIDEBAR_RING_NEEDS_YOU))
                 state.avatarRing == CompanionAvatarRing.`working` -> RunningRing(reduced, Modifier.testTag(COMPANION_SIDEBAR_RING_WORKING))
                 state.running -> RunningRing(reduced)
-            }
-            Box(Modifier.size(36.dp).background(if (talking) VerdeColors.AccentWash else VerdeColors.Panel, CircleShape)
-                .border(1.dp, if (talking) VerdeColors.Accent else needsRing(state.pose, state.count, state.failed), CircleShape),
-                contentAlignment = Alignment.Center) {
-                CompanionAvatar(state.character, if (talking) CompanionState.Working else state.pose, size = 30.dp, badges = false)
             }
         }
         if (state.favoriteHost != null) FavoriteStar(Modifier.align(Alignment.BottomEnd))

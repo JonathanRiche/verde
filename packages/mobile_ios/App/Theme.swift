@@ -206,12 +206,29 @@ struct ToolbarChrome: ViewModifier {
         }
     }
 }
+/// The leading items of a chat's bar and of the companion's own: Back (the system's), the sidebar
+/// toggle on docked windows, then the companion. One list for both, so they line up. No face, no item.
+struct ChatLeadingToolbar<Face: View>: ToolbarContent {
+    let toggle: SidebarToggle?
+    let face: Face?
+
+    var body: some ToolbarContent {
+        if let toggle {
+            ToolbarItem(placement: .topBarLeading) { SidebarToggleButton(state: toggle) }
+        }
+        if let face {
+            ToolbarItem(placement: .topBarLeading) { face }
+        }
+    }
+}
 struct VerdeNavigation: ViewModifier {
+    /// False for screens whose own `ChatLeadingToolbar` holds the toggle.
+    var placesToggle = true
     @Environment(\.adaptive) private var adaptive
     @Environment(\.sidebarToggle) private var sidebarToggle
     func body(content: Content) -> some View {
         content.toolbar {
-            if adaptive.tier.docked, let sidebarToggle {
+            if placesToggle, adaptive.tier.docked, let sidebarToggle {
                 ToolbarItem(placement: .topBarLeading) { SidebarToggleButton(state: sidebarToggle) }
             }
         }

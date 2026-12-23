@@ -610,6 +610,14 @@ private func isThreadRoute(_ route: BrowseRoute) -> Bool {
     }
 }
 
+/// Chats and the companion's own screen put the sidebar toggle and the companion in one leading group.
+private func placesOwnLeadingBar(_ route: BrowseRoute) -> Bool {
+    switch route {
+    case .thread, .companion, .companionTarget: return true
+    default: return false
+    }
+}
+
 private struct OptionalCompanionToolbar: ViewModifier {
     let enabled: Bool
     func body(content: Content) -> some View {
@@ -678,7 +686,7 @@ struct ContentStack<Root: View>: View {
         .modifier(OptionalCompanionToolbar(enabled: !isThreadRoute(route)))
         // The list replaces the route in place; a different route is a different screen.
         .id(item)
-        .modifier(VerdeNavigation())
+        .modifier(VerdeNavigation(placesToggle: !placesOwnLeadingBar(route)))
         .toolbarRole(.editor)
         .minimalBackTitle()
         .navigationBarBackButtonHidden(firstBesideList)

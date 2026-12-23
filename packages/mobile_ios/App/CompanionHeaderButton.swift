@@ -100,6 +100,34 @@ struct CompanionAvatarRingOverlay: View {
     }
 }
 
+/// The companion's face in a top bar. A chat's bar and the companion's own bar both draw this one, in
+/// the same 44-point slot after Back, so it stays put when a tap goes from one to the other.
+struct CompanionBarFace: View {
+    static let diameter: CGFloat = 40
+    static let slot: CGFloat = 44
+
+    let entry: CompanionRow
+    var state: CompanionAvatarState = .idle
+    var ring: CompanionAvatarRing = .none
+    /// Talking, or a Live call: replaces the crew ring.
+    var overrideRing: Color? = nil
+
+    var body: some View {
+        ZStack {
+            Circle().fill(VerdeTheme.panel)
+            if let overrideRing {
+                Circle().strokeBorder(overrideRing, lineWidth: 2)
+            } else if ring != .none {
+                CompanionAvatarRingOverlay(ring: ring, lineWidth: 2)
+            } else {
+                Circle().strokeBorder(VerdeTheme.border, lineWidth: 1)
+            }
+            CompanionAvatar(entry: entry, state: state, width: Self.diameter * 0.62, badges: false, decorative: true)
+        }
+        .frame(width: Self.diameter, height: Self.diameter)
+    }
+}
+
 /// Companion avatar wrapped with an optional crew-activity ring. Keeps the exact unringed layout
 /// when `ring == .none`.
 struct CompanionRingedAvatar: View {
@@ -146,7 +174,7 @@ struct CompanionHeaderButton: View {
                             CompanionHeaderFace(entry: entry, active: favorite.row, hostID: favorite.hostID,
                                                 available: favorite.available, favorite: favorite)
                         } else {
-                            CompanionShortcutButton(entry: entry, target: favorite)
+                            CompanionShortcutButton(entry: entry, target: favorite, inBar: !inList)
                         }
                         if inList {
                             SidebarCompanionChevron(entry: entry, currentHostID: favorite.hostID, currentRow: favorite.row,
@@ -178,6 +206,13 @@ struct CompanionHeaderButton: View {
                 if inList { await entry.model.loadCrewIndex() }
             }
         }
+    }
+
+    /// Whether `body` shows anything, so a bar can leave the item out instead of keeping an empty slot.
+    func isShown(_ entry: CompanionHeaderEntry?, adaptive: AdaptiveContext) -> Bool {
+        guard let entry, inList || !adaptive.slotVisible else { return false }
+        if entry.shortcuts.favorite != nil && !entry.live.active { return true }
+        return displayFace(entry) != nil && !ownChat(entry.model)
     }
 
     private func displayFace(_ entry: CompanionHeaderEntry) -> CompanionRow? {
@@ -216,8 +251,6 @@ private struct CompanionHeaderFace: View {
     @State private var tapTask: Task<Void, Never>?
     @State private var cancelArmed = false
 
-    private static let diameter: CGFloat = 40
-
     var body: some View {
         let badge = favorite?.needsYou ?? (entry.roster.totalCount > 0 ? max(entry.roster.totalNeedsYou, entry.model.badgeCount) : entry.model.badgeCount)
         let failed = entry.model.failedCount
@@ -232,7 +265,7 @@ private struct CompanionHeaderFace: View {
                 }
             }
             .overlay(alignment: .topTrailing) { badgeView(badge, failed: failed) }
-            .frame(width: 44, height: 44)
+            .frame(width: CompanionBarFace.slot, height: CompanionBarFace.slot)
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { value in changed(value) }
@@ -266,24 +299,10 @@ private struct CompanionHeaderFace: View {
     }
 
     private var face: some View {
-        let presence = entry.model.presence
-        let d = Self.diameter
         let overrideRing: Color? = press == .talk
             ? (cancelArmed ? VerdeTheme.danger : VerdeTheme.accent)
             : (entry.live.active ? VerdeTheme.accent : nil)
-        let activeCrewRing: CompanionAvatarRing = overrideRing == nil ? crewRing : .none
-        return ZStack {
-            Circle().fill(VerdeTheme.panel)
-            if let overrideRing {
-                Circle().strokeBorder(overrideRing, lineWidth: 2)
-            } else if activeCrewRing != .none {
-                CompanionAvatarRingOverlay(ring: activeCrewRing, lineWidth: 2)
-            } else {
-                Circle().strokeBorder(VerdeTheme.border, lineWidth: 1)
-            }
-            CompanionAvatar(entry: active, state: presence.state, width: d * 0.62, badges: false, decorative: true)
-        }
-        .frame(width: d, height: d)
+        return CompanionBarFace(entry: active, state: entry.model.presence.state, ring: crewRing, overrideRing: overrideRing)
     }
 
     @ViewBuilder private func badgeView(_ badge: Int, failed: Int) -> some View {

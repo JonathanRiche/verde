@@ -467,25 +467,28 @@ internal fun CompanionHeaderSwitcher(
     Box(modifier) {
         Row(
             Modifier
-                .heightIn(min = 48.dp)
+                .heightIn(min = CHAT_HEADER_HEIGHT)
                 .clip(RoundedCornerShape(10.dp))
                 .clickable(role = Role.Button, onClickLabel = "Switch companion") { switcherOpen = true }
                 .pointerHoverIcon(PointerIcon.Hand)
                 .testTag("companion-switcher-trigger")
                 .named(switcherLabel)
-                .padding(horizontal = 4.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(end = 4.dp),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Box(Modifier.size(38.dp), contentAlignment = Alignment.Center) {
-                when (avatarRing) {
-                    CompanionAvatarRing.`needs_you` -> NeedsYouRing(Modifier.testTag(COMPANION_HEADER_RING_NEEDS_YOU))
-                    CompanionAvatarRing.`working` -> RunningRing(reduced, Modifier.testTag(COMPANION_HEADER_RING_WORKING))
-                    CompanionAvatarRing.`none` -> Unit
+            // The same slot and face as the companion's button in a chat's header.
+            Box(Modifier.width(48.dp).height(CHAT_HEADER_HEIGHT), contentAlignment = Alignment.Center) {
+                CompanionHeaderFace(entry.avatar, pose, border = VerdeColors.Border, Modifier.testTag(COMPANION_HEADER_FACE),
+                    description = companionAvatarLabel(entry.displayName, entry.avatarLook, pose), badges = true) {
+                    when {
+                        avatarRing == CompanionAvatarRing.`needs_you` -> NeedsYouRing(Modifier.testTag(COMPANION_HEADER_RING_NEEDS_YOU))
+                        avatarRing == CompanionAvatarRing.`working` -> RunningRing(reduced, Modifier.testTag(COMPANION_HEADER_RING_WORKING))
+                        pose == CompanionState.Working -> RunningRing(reduced)
+                    }
                 }
-                CompanionAvatar(entry.avatar, pose, size = 30.dp, description = companionAvatarLabel(entry.displayName, entry.avatarLook, pose))
             }
-            Column(Modifier.weight(1f, fill = false)) {
+            Column(Modifier.weight(1f, fill = false).align(Alignment.CenterVertically).padding(vertical = 4.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
                         entry.displayName + if (entry.lead) " \u2605" else "",
@@ -744,14 +747,14 @@ internal fun CompanionScreen(
     fun label(ws: String) = workspaces.find { it.workspace_id == ws }?.label
         ?: crew.firstOrNull { it.host != null && it.workspaceId == ws }?.let { linkHostLabel(it.host) } ?: "Workspace"
     Column(Modifier.fillMaxSize().testTag(COMPANION_SCREEN)) {
-        Row(Modifier.fillMaxWidth().statusBarsPadding().heightIn(min = 52.dp).padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            val sidebarToggle = LocalSidebarToggle.current
-            sidebarToggle?.let { SidebarToggleButton(it) }
+        Row(Modifier.fillMaxWidth().statusBarsPadding().heightIn(min = CHAT_HEADER_HEIGHT).padding(end = 4.dp), verticalAlignment = Alignment.Top) {
+          Row(Modifier.heightIn(min = CHAT_HEADER_HEIGHT), verticalAlignment = Alignment.CenterVertically) {
+            LocalSidebarToggle.current?.let { SidebarToggleButton(it) }
             // Beside the list on a fold the list is the way back from a first screen, as for any chat.
             if (LocalBackVisible.current != false) IconButton(onClick = onBack, modifier = Modifier.named("Back")) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = VerdeColors.Accent)
-            } else if (sidebarToggle == null) Spacer(Modifier.width(4.dp))
+            }
+          }
             CompanionHeaderSwitcher(
                 entry = entry,
                 pose = pose,
@@ -772,6 +775,8 @@ internal fun CompanionScreen(
                 modifier = Modifier.weight(1f),
                 avatarRing = headerAvatarRing,
             )
+          Row(Modifier.heightIn(min = CHAT_HEADER_HEIGHT).padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             LocalCompanionHeader.current?.takeIf { it.favoriteHost != null }?.let { CompanionHeaderButton(it) }
             if (live != null) {
                 val liveState = companionLiveButtonState(liveUi, liveStarting && isActive, liveSupported, online, isActive)
@@ -799,6 +804,7 @@ internal fun CompanionScreen(
                         onClick = { menu = false; confirmDelete = true })
                 }
             }
+          }
         }
         if (companionArtPrefs().headerScope) Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp)) {

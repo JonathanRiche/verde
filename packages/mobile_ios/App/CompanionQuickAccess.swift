@@ -105,6 +105,8 @@ struct CompanionShortcutButton: View {
     let entry: CompanionHeaderEntry
     let target: UnifiedCompanionEntry
     var caption = false
+    /// In a chat's top bar, where it is drawn like the companion's own bar.
+    var inBar = false
 
     var body: some View {
         let favorite = target.identity == entry.shortcuts.favorite
@@ -115,14 +117,18 @@ struct CompanionShortcutButton: View {
         Button { entry.openShortcut(target.identity) } label: {
             VStack(spacing: 2) {
                 ZStack {
-                    if crewRing != .none {
-                        Circle().fill(VerdeTheme.panel)
-                        CompanionAvatarRingOverlay(ring: crewRing, lineWidth: 2)
+                    if inBar {
+                        CompanionBarFace(entry: target.row, state: target.available ? .idle : .blocked, ring: crewRing)
+                    } else {
+                        if crewRing != .none {
+                            Circle().fill(VerdeTheme.panel)
+                            CompanionAvatarRingOverlay(ring: crewRing, lineWidth: 2)
+                        }
+                        CompanionAvatar(entry: target.row, state: target.available ? .idle : .blocked,
+                                        width: crewRing != .none ? 26 : 32, badges: false, decorative: true)
                     }
-                    CompanionAvatar(entry: target.row, state: target.available ? .idle : .blocked,
-                                    width: crewRing != .none ? 26 : 32, badges: false, decorative: true)
                 }
-                .frame(width: 38, height: 38)
+                .frame(width: inBar ? CompanionBarFace.diameter : 38, height: inBar ? CompanionBarFace.diameter : 38)
                     .overlay(alignment: .bottomTrailing) {
                         if favorite {
                             Image(systemName: "star.fill").font(.system(size: 11)).foregroundStyle(VerdeTheme.accent)

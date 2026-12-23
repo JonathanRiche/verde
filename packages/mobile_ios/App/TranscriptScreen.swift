@@ -27,6 +27,14 @@ struct TranscriptScreen: View {
     @State private var git: GitChangesModel?
     @Environment(\.adaptive) private var adaptive
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.companionEntry) private var companionEntry
+    @Environment(\.sidebarToggle) private var sidebarToggle
+
+    /// The companion after Back; nil when there is none to show, so the title takes its place.
+    private var companionButton: CompanionHeaderButton? {
+        let button = CompanionHeaderButton(workspace: workspaceID, thread: threadID)
+        return button.isShown(companionEntry, adaptive: adaptive) ? button : nil
+    }
 
     /// "workspace · Device": the device that owns this chat (the route's host).
     private var chatPlace: String? {
@@ -72,16 +80,16 @@ struct TranscriptScreen: View {
         .navigationTitle(model?.thread?.thread.title ?? fallbackTitle ?? "Chat")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            ChatLeadingToolbar(toggle: adaptive.tier.docked ? sidebarToggle : nil, face: companionButton)
             ToolbarItem(placement: .topBarTrailing) {
                 Button("Agents", systemImage: "person.2") { agentsOpen.toggle() }
                     .frame(minWidth: 44, minHeight: 44).accessibilityLabel("Show linked agents")
             }
-            // S10: [back] [drawer] title … [companion] [⋯]. Only wide windows add the Commit button;
+            // S10: [back] [sidebar] [companion] title … [Agents] [⋯]. Only wide windows add the Commit button;
             // phones reach Git through ⋯ and keep its sheets mounted in the background.
             if adaptive.inlineGit {
                 ToolbarItem(placement: .topBarTrailing) { GitChatControls(browse: browse, workspace: workspaceID, thread: threadID, model: git) }
             }
-            ToolbarItem(placement: .topBarTrailing) { CompanionHeaderButton(workspace: workspaceID, thread: threadID) }
             ToolbarItem(placement: .topBarTrailing) {
                 ManageContainer(browse: browse) { manage in ThreadActions(workspace: workspaceID, thread: threadID, title: model?.thread?.thread.title ?? fallbackTitle ?? "Chat", manage: manage, git: git) }
             }
@@ -92,9 +100,11 @@ struct TranscriptScreen: View {
                     // S43: at larger text the title gets the bar's two lines (the provider line steps
                     // aside) and only truncates when even that can't fit.
                     let roomy = dynamicTypeSize <= .large
-                    VStack(alignment: .center, spacing: 0) {
+                    // Beside the companion the title starts next to it, as the companion's name does.
+                    let beside = companionButton != nil
+                    VStack(alignment: beside ? .leading : .center, spacing: 0) {
                         Text(summary.title.isEmpty ? "Chat" : summary.title).font(VerdeTheme.ui(15, bold: true))
-                            .lineLimit(roomy ? 1 : 2).minimumScaleFactor(0.8).multilineTextAlignment(.center)
+                            .lineLimit(roomy ? 1 : 2).minimumScaleFactor(0.8).multilineTextAlignment(beside ? .leading : .center)
                         if roomy {
                             HStack(spacing: 4) {
                                 ProviderGlyph(provider: summary.provider, size: 12)
@@ -104,17 +114,18 @@ struct TranscriptScreen: View {
                             }
                         }
                     }
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, alignment: beside ? .leading : .center)
                     .accessibilityElement(children: .combine)
                 }
             } else if let place = chatPlace, dynamicTypeSize <= .large {
                 // Still loading, or its device is offline with nothing cached: the place shows anyway.
                 ToolbarItem(placement: .principal) {
-                    VStack(alignment: .center, spacing: 0) {
+                    let beside = companionButton != nil
+                    VStack(alignment: beside ? .leading : .center, spacing: 0) {
                         Text(fallbackTitle ?? "Chat").font(VerdeTheme.ui(15, bold: true)).lineLimit(1).minimumScaleFactor(0.8)
                         Text(place).font(VerdeTheme.ui(12)).foregroundStyle(.secondary).lineLimit(1)
                     }
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, alignment: beside ? .leading : .center)
                     .accessibilityElement(children: .combine)
                 }
             }

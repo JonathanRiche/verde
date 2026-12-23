@@ -50,6 +50,37 @@ class CompanionHeaderTest {
         compose.onNodeWithTag(COMPANION_HEADER).assertDoesNotExist()
     }
 
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Test fun aChatsBarPutsTheCompanionBetweenBackAndTheTitleAndLeavesNoGapWithoutOne() {
+        val title = "Investigate transcript memory growth across every paired machine"
+        var header by mutableStateOf<CompanionDockState?>(state(0) {})
+        compose.setContent {
+            VerdeTheme {
+                CompositionLocalProvider(LocalCompanionHeader provides header) {
+                    androidx.compose.foundation.layout.Box(Modifier.requiredWidth(320.dp)) {
+                        VerdeTopBar(title = { Text(title, Modifier.testTag("title"), maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) },
+                            showWorkspaceMenu = false, chat = true,
+                            navigationIcon = { androidx.compose.material3.IconButton({}, Modifier.testTag("back")) {} },
+                            actions = { androidx.compose.material3.TextButton({}, Modifier.testTag("agents")) { Text("Agents") } })
+                    }
+                }
+            }
+        }
+        fun bounds(tag: String) = compose.onNodeWithTag(tag).getUnclippedBoundsInRoot()
+        val icon = bounds(COMPANION_HEADER)
+        assertEquals("right after Back's 48dp", 48f, icon.left.value, .5f)
+        assertEquals(48f, icon.right.value - icon.left.value, .5f)
+        assertEquals(CHAT_HEADER_HEIGHT.value / 2, (icon.top.value + icon.bottom.value) / 2, .5f)
+        assertEquals(icon.right.value + 4, bounds("title").left.value, .5f)
+        org.junit.Assert.assertTrue(bounds("agents").left >= bounds("title").right)
+        org.junit.Assert.assertTrue("the title keeps a readable width", bounds("title").right - bounds("title").left >= 100.dp)
+
+        header = null
+        compose.waitForIdle()
+        compose.onNodeWithTag(COMPANION_HEADER).assertDoesNotExist()
+        assertEquals("only the title's own padding", 48f + 8, bounds("title").left.value, .5f)
+    }
+
     @Test fun accessibleValueChangesWithTheCompanionsActualState() {
         var shown by mutableStateOf(state(0) {})
         compose.setContent { VerdeTheme { CompanionHeaderButton(shown) } }

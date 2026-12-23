@@ -148,6 +148,7 @@ struct CompanionSheet: View {
     @State private var afterCompanions: CompanionsFollowUp?
     @Environment(\.sidebarToggle) private var sidebarToggle
     @Environment(\.companionNavBarHidden) private var navBarHidden
+    @Environment(\.adaptive) private var adaptive
 
     private var effectiveHostID: String? { targetHostID ?? browse.hostID }
     private var effectiveCompanionID: String? {
@@ -181,6 +182,12 @@ struct CompanionSheet: View {
 
     var body: some View {
         mainBody
+            .toolbar {
+                if !navBarHidden {
+                    ChatLeadingToolbar(toggle: adaptive.tier.docked ? sidebarToggle : nil,
+                                       face: resolvedEntry.map { identityButton($0, maxWidth: barIdentityWidth) })
+                }
+            }
             .task(id: "\(targetHostID ?? "")/\(effectiveCompanionID ?? "")/\(browse.hostID ?? "")/\(model.active?.id ?? "")") {
                 guard !targetHostRevoked, !targetHostMissing else { return }
                 if let targetHostID, browse.hostID != targetHostID {
@@ -349,37 +356,52 @@ struct CompanionSheet: View {
         }
     }
 
+    private func startCreating() {
+        if targetCompanionID == nil { surface.selectedTarget = nil }
+        creating = true
+    }
+
+    private func selectCompanion(_ otherID: String) {
+        surface.flushActiveDraft()
+        if let hostID = effectiveHostID {
+            surface.selectedTarget = CompanionIdentity(hostID: hostID, companionID: otherID)
+        }
+        Task { await model.select(otherID) }
+    }
+
+    private func switchCompanion(_ nextHostID: String, _ nextCompanionID: String) {
+        if let onSwitchCompanion {
+            onSwitchCompanion(nextHostID, nextCompanionID)
+            return
+        }
+        surface.flushActiveDraft()
+        if !nextHostID.isEmpty, browse.hostID != nextHostID {
+            _ = browse.hosts.select(nextHostID)
+        }
+        surface.selectedTarget = CompanionIdentity(hostID: nextHostID.isEmpty ? effectiveHostID ?? "" : nextHostID, companionID: nextCompanionID)
+        Task { await model.select(nextCompanionID) }
+    }
+
+    /// The avatar and name, in the navigation bar after Back or, with that bar hidden, in the header row.
+    private func identityButton(_ active: CompanionRow, maxWidth: CGFloat? = nil) -> CompanionIdentityButton {
+        CompanionIdentityButton(model: model, browse: browse, entry: active,
+                                homeHostLabel: browse.hosts.rows.count > 1 ? targetHostRow?.saved.label : nil,
+                                currentHostID: effectiveHostID ?? "", currentHostLabel: targetHostRow?.saved.label ?? browse.hostLabel,
+                                roster: roster, canAddCompanion: canAddCompanion, maxWidth: maxWidth,
+                                newCompanion: startCreating, selectCompanion: selectCompanion, switchCompanion: switchCompanion)
+    }
+
+    /// What the bar has left after Back, the sidebar toggle and its margins.
+    private var barIdentityWidth: CGFloat? {
+        adaptive.contentWidth > 0 ? max(120, adaptive.contentWidth - (adaptive.tier.docked ? 150 : 100)) : nil
+    }
+
     private func content(_ active: CompanionRow) -> some View {
         VStack(spacing: 0) {
-            let homeLabel: String? = browse.hosts.rows.count > 1 ? targetHostRow?.saved.label : nil
-            let currentHostLabel = targetHostRow?.saved.label ?? browse.hostLabel
-            let currentHostID = effectiveHostID ?? ""
-            CompanionHeader(model: model, browse: browse, live: live, entry: active, homeHostLabel: homeLabel,
-                            currentHostID: currentHostID, currentHostLabel: currentHostLabel, roster: roster,
-                            canAddCompanion: canAddCompanion, panel: $surface.panel, showHome: showHome,
-                            newCompanion: {
-                                if targetCompanionID == nil { surface.selectedTarget = nil }
-                                creating = true
-                            },
-                            selectCompanion: { otherID in
-                                surface.flushActiveDraft()
-                                if let hostID = effectiveHostID {
-                                    surface.selectedTarget = CompanionIdentity(hostID: hostID, companionID: otherID)
-                                }
-                                Task { await model.select(otherID) }
-                            },
-                            switchCompanion: { nextHostID, nextCompanionID in
-                                if let onSwitchCompanion {
-                                    onSwitchCompanion(nextHostID, nextCompanionID)
-                                } else {
-                                    surface.flushActiveDraft()
-                                    if !nextHostID.isEmpty, browse.hostID != nextHostID {
-                                        _ = browse.hosts.select(nextHostID)
-                                    }
-                                    surface.selectedTarget = CompanionIdentity(hostID: nextHostID.isEmpty ? currentHostID : nextHostID, companionID: nextCompanionID)
-                                    Task { await model.select(nextCompanionID) }
-                                }
-                            },
+            CompanionHeader(model: model, browse: browse, live: live, entry: active,
+                            identity: navBarHidden ? identityButton(active) : nil,
+                            panel: $surface.panel, showHome: showHome,
+                            newCompanion: startCreating, selectCompanion: selectCompanion,
                             showScheduled: { scheduled = true }, allCompanions: openUnifiedCompanions ?? { surface.companionsOpen = true }) {
                 settingsBrain = false; settingsLive = false; settings = true
             }
@@ -594,26 +616,117 @@ struct CompanionSwitcherPopover: View {
     }
 }
 
-/// One ~44pt row: optional docked sidebar toggle, avatar + name switcher dropdown, status suffix, Live pill, and a menu.
-private struct CompanionHeader: View {
+/// The status in the companion's header row, also read out with its name.
+@MainActor private func companionHeaderSuffix(_ model: CompanionModel) -> (text: String, tone: SummaryTone) {
+    let presence = model.presence
+    let running = model.runningCount
+    let working = (presence.state == .working || presence.state == .thinking) && running == 0
+    return companionStatusSuffix(needsYou: model.badgeCount, crewRunning: running, working: working,
+                                 failed: presence.failure, connected: presence.connected, failedChats: model.failedCount)
+}
+
+/// The companion's avatar and name, opening the switcher. It sits in the navigation bar right after
+/// Back, its face where a chat's bar has the companion, or in the header row when that bar is hidden.
+struct CompanionIdentityButton: View {
     let model: CompanionModel
     let browse: BrowseModel
-    let live: LiveVoice
     let entry: CompanionRow
     var homeHostLabel: String? = nil
     var currentHostID: String = ""
     var currentHostLabel: String? = nil
     var roster: UnifiedCompanionRoster? = nil
     var canAddCompanion: Bool = true
+    /// Keeps a long name inside the bar; nil lets the row around it decide.
+    var maxWidth: CGFloat? = nil
+    let newCompanion: () -> Void
+    let selectCompanion: (String) -> Void
+    var switchCompanion: ((_ hostID: String, _ companionID: String) -> Void)? = nil
+    @State private var switcherOpen = false
+
+    var body: some View {
+        let presence = model.presence
+        let online = browse.state.host?.phase == "ready" && browse.state.networkAvailable
+        let status = companionHeaderSuffix(model).text
+        let crewRing: CompanionAvatarRing = online
+            ? model.crewSummary(for: entry.id, hostID: currentHostID.isEmpty ? nil : currentHostID).avatar_ring
+            : .none
+        Button {
+            switcherOpen = true
+        } label: {
+            HStack(spacing: 4) {
+                CompanionBarFace(entry: entry, state: presence.state, ring: crewRing)
+                    .frame(width: CompanionBarFace.slot, height: CompanionBarFace.slot)
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 4) {
+                        Text(entry.name + (entry.lead ? " ★" : "")).font(VerdeTheme.ui(16, bold: true))
+                            .foregroundStyle(VerdeTheme.text)
+                            .lineLimit(1).minimumScaleFactor(0.7).layoutPriority(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(VerdeTheme.muted)
+                            .accessibilityHidden(true)
+                    }
+                    if let homeHostLabel, !homeHostLabel.isEmpty {
+                        Text(homeHostLabel).font(VerdeTheme.ui(11)).foregroundStyle(VerdeTheme.muted).lineLimit(1)
+                            .accessibilityIdentifier("companion-home-host")
+                    }
+                }
+            }
+            .frame(maxWidth: maxWidth, alignment: .leading)
+            .frame(minHeight: CompanionBarFace.slot)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(homeHostLabel.map { "\(entry.name), \($0), \(status)" } ?? "\(entry.name), \(status)")
+        .accessibilityHint("Switch companion or add a new one.")
+        .accessibilityAddTraits(.isHeader)
+        .accessibilityIdentifier("companion-switcher-trigger")
+        .popover(isPresented: $switcherOpen, attachmentAnchor: .rect(.bounds), arrowEdge: .top) {
+            CompanionSwitcherPopover(
+                items: buildCompanionSwitcherItems(
+                    roster: roster,
+                    currentHostID: currentHostID,
+                    currentEntry: entry,
+                    currentHostLabel: currentHostLabel ?? homeHostLabel,
+                    fallbackCompanions: model.companions,
+                    currentAvailable: online
+                ),
+                canAdd: canAddCompanion,
+                onSelect: { item in
+                    switcherOpen = false
+                    guard !item.isCurrent else { return }
+                    if let switchCompanion {
+                        switchCompanion(item.hostID, item.companionID)
+                    } else {
+                        selectCompanion(item.companionID)
+                    }
+                },
+                onAddNew: {
+                    switcherOpen = false
+                    newCompanion()
+                }
+            )
+            .presentationCompactAdaptation(.popover)
+        }
+    }
+}
+
+/// The header row: status suffix, scheduled tasks, Live pill and a menu; with the navigation bar hidden
+/// also the sidebar toggle and the avatar + name.
+private struct CompanionHeader: View {
+    let model: CompanionModel
+    let browse: BrowseModel
+    let live: LiveVoice
+    let entry: CompanionRow
+    /// The avatar and name; nil while the navigation bar above holds them, right after Back.
+    var identity: CompanionIdentityButton? = nil
     @Binding var panel: CompanionPanel?
     let showHome: () -> Void
     let newCompanion: () -> Void
     var selectCompanion: ((String) -> Void)? = nil
-    var switchCompanion: ((_ hostID: String, _ companionID: String) -> Void)? = nil
     let showScheduled: () -> Void
     var allCompanions: (() -> Void)? = nil
     let openSettings: () -> Void
-    @State private var switcherOpen = false
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.sidebarToggle) private var sidebarToggle
     @Environment(\.companionNavBarHidden) private var navBarHidden
@@ -636,84 +749,23 @@ private struct CompanionHeader: View {
         let connected = presence.connected
         let online = browse.state.host?.phase == "ready" && browse.state.networkAvailable
         let liveState = companionLiveButtonState(phase: live.phase, liveSupported: live.supported, online: online, isActive: model.active?.id == entry.id)
-        let suffix = companionStatusSuffix(needsYou: needs, crewRunning: running, working: working,
-                                           failed: presence.failure, connected: connected, failedChats: model.failedCount)
+        let suffix = companionHeaderSuffix(model)
         let target = companionHeaderPanel(needsYou: needs, running: running, working: working,
                                           failed: presence.failure, connected: connected, failedChats: model.failedCount)
         let companions = model.companions
-        let switcherItems = buildCompanionSwitcherItems(
-            roster: roster,
-            currentHostID: currentHostID,
-            currentEntry: entry,
-            currentHostLabel: currentHostLabel ?? homeHostLabel,
-            fallbackCompanions: companions,
-            currentAvailable: online
-        )
+        let separator = identity == nil || dynamicTypeSize.isAccessibilitySize ? "" : " · "
         let showHeaderToggle = navBarHidden && sidebarToggle != nil
         HStack(spacing: 8) {
             if showHeaderToggle, let sidebarToggle { SidebarToggleButton(state: sidebarToggle) }
             nameLayout {
-                Button {
-                    switcherOpen = true
-                } label: {
-                    HStack(spacing: 8) {
-                        let crewRing: CompanionAvatarRing = online
-                            ? model.crewSummary(for: entry.id, hostID: currentHostID.isEmpty ? nil : currentHostID).avatar_ring
-                            : .none
-                        CompanionRingedAvatar(entry: entry, state: presence.state, size: 28, ring: crewRing, badges: false, decorative: true)
-                        VStack(alignment: .leading, spacing: 1) {
-                            HStack(spacing: 4) {
-                                Text(entry.name + (entry.lead ? " ★" : "")).font(VerdeTheme.ui(16, bold: true))
-                                    .foregroundStyle(VerdeTheme.text)
-                                    .lineLimit(1).minimumScaleFactor(0.7).layoutPriority(1)
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(VerdeTheme.muted)
-                                    .accessibilityHidden(true)
-                            }
-                            if let homeHostLabel, !homeHostLabel.isEmpty {
-                                Text(homeHostLabel).font(VerdeTheme.ui(11)).foregroundStyle(VerdeTheme.muted).lineLimit(1)
-                                    .accessibilityIdentifier("companion-home-host")
-                            }
-                        }
-                    }
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(homeHostLabel.map { "\(entry.name), \($0), \(suffix.text)" } ?? "\(entry.name), \(suffix.text)")
-                .accessibilityHint("Switch companion or add a new one.")
-                .accessibilityAddTraits(.isHeader)
-                .accessibilityIdentifier("companion-switcher-trigger")
-                .popover(isPresented: $switcherOpen, attachmentAnchor: .rect(.bounds), arrowEdge: .top) {
-                    CompanionSwitcherPopover(
-                        items: switcherItems,
-                        canAdd: canAddCompanion,
-                        onSelect: { item in
-                            switcherOpen = false
-                            guard !item.isCurrent else { return }
-                            if let switchCompanion {
-                                switchCompanion(item.hostID, item.companionID)
-                            } else if let selectCompanion {
-                                selectCompanion(item.companionID)
-                            } else {
-                                Task { await model.select(item.companionID) }
-                            }
-                        },
-                        onAddNew: {
-                            switcherOpen = false
-                            newCompanion()
-                        }
-                    )
-                    .presentationCompactAdaptation(.popover)
-                }
+                if let identity { identity }
                 if let target {
                     let isOpen = panel == target
                     Button {
                         withAnimation(AppearanceSettings.shared.reducedMotion ? nil : .easeOut(duration: 0.15)) { panel = isOpen ? nil : target }
                     } label: {
                         HStack(spacing: 3) {
-                            Text((dynamicTypeSize.isAccessibilitySize ? "" : " · ") + suffix.text)
+                            Text(separator + suffix.text)
                                 .font(VerdeTheme.ui(12)).foregroundStyle(summaryColor(suffix.tone))
                                 .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
                                 .minimumScaleFactor(dynamicTypeSize.isAccessibilitySize ? 1 : 0.6)
@@ -730,7 +782,7 @@ private struct CompanionHeader: View {
                     .accessibilityValue(isOpen ? "Expanded" : "Collapsed")
                     .accessibilityIdentifier("companion-header-status")
                 } else {
-                    Text((dynamicTypeSize.isAccessibilitySize ? "" : " · ") + suffix.text)
+                    Text(separator + suffix.text)
                         .font(VerdeTheme.ui(12)).foregroundStyle(summaryColor(suffix.tone))
                         .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
                         .minimumScaleFactor(dynamicTypeSize.isAccessibilitySize ? 1 : 0.6)
@@ -792,7 +844,7 @@ private struct CompanionHeader: View {
             .accessibilityLabel("Companion options")
             .accessibilityIdentifier("companion-settings")
         }
-        .padding(.leading, showHeaderToggle ? 4 : 14).padding(.trailing, 4).padding(.top, 10)
+        .padding(.leading, showHeaderToggle ? 4 : 14).padding(.trailing, 4).padding(.top, identity == nil ? 0 : 10)
         .frame(minHeight: 44)
     }
 }
