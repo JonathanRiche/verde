@@ -2,8 +2,11 @@
 //! died or exited without stopping them. An orphaned server keeps the Codex
 //! thread-writer lock of every thread it had loaded, so the next daemon's
 //! `thread/resume` fails with "thread-store conflict: ... already has an
-//! active writer". Its private loopback port is never reused, so nothing can
-//! ever reconnect to it: an orphan is pure garbage that blocks recovery.
+//! active writer". Its private loopback port is never reused and its socket
+//! password died with its owner, so nothing can ever reconnect to it: an
+//! orphan is pure garbage that blocks recovery. Everything here therefore goes
+//! by /proc and signals, never by the socket, and works the same for servers
+//! from before the password existed.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -354,6 +357,14 @@ test "orphaned app-servers are reaped only when their Verde owner is gone" {
     // Pre-marker server in our own session: keep.
     try std.testing.expectEqual(Verdict.keep, classify(.{ .args = &verde_args, .owner = null, .session_id = 100 }, me, 100, testAlwaysAlive, testLeaderDead));
 
+    // A password on the socket changes none of this, and is no reason to
+    // take an unmarked server for Verde's.
+    const locked = [_][]const u8{ "app-server", "--listen", "ws://127.0.0.1:47403", "--ws-auth", "capability-token", "--ws-token-sha256", "6162" };
+    try std.testing.expectEqual(Verdict.keep, classify(.{ .args = &locked, .owner = me, .session_id = 100 }, me, 100, testNeverAlive, testLeaderDead));
+    try std.testing.expectEqual(Verdict.keep, classify(.{ .args = &locked, .owner = .{ .pid = 7, .start_time = 1 }, .session_id = 7 }, me, 100, testAlwaysAlive, testLeaderDead));
+    try std.testing.expectEqual(Verdict.reap, classify(.{ .args = &locked, .owner = .{ .pid = 7, .start_time = 1 }, .session_id = 7 }, me, 100, testNeverAlive, testLeaderAlive));
+    try std.testing.expectEqual(Verdict.keep, classify(.{ .args = &locked, .owner = null, .session_id = 9 }, me, 100, testNeverAlive, testLeaderDead));
+
     // Never touch the user's own Codex servers.
     const managed = [_][]const u8{ "app-server", "--listen", "unix://", "--managed-daemon" };
     try std.testing.expectEqual(Verdict.keep, classify(.{ .args = &managed, .owner = null, .session_id = 9 }, me, 100, testNeverAlive, testLeaderDead));
@@ -394,6 +405,11 @@ test "proc bytes parse into an app-server candidate with its owner marker" {
     try std.testing.expectEqual(@as(?Identity, .{ .pid = 6, .start_time = 71191760 }), marked.owner);
     const unmarked = parseCandidate(cmdline, "PATH=/usr/bin\x00", 6, &storage).?;
     try std.testing.expect(unmarked.owner == null);
+    // The whole command line of a server with a socket password still fits.
+    const locked = "/usr/bin/codex\x00app-server\x00--listen\x00ws://127.0.0.1:47403\x00--ws-auth\x00capability-token\x00--ws-token-sha256\x006162\x00";
+    const locked_candidate = parseCandidate(locked, environ, 6, &storage).?;
+    try std.testing.expectEqual(@as(usize, 7), locked_candidate.args.len);
+    try std.testing.expectEqual(@as(?Identity, .{ .pid = 6, .start_time = 71191760 }), locked_candidate.owner);
     try std.testing.expect(parseCandidate("/usr/bin/codex\x00resume\x00", "", 6, &storage) == null);
     try std.testing.expect(parseCandidate("", "", 6, &storage) == null);
 }

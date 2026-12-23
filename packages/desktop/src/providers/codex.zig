@@ -18,6 +18,13 @@ const OVERLOAD_ERROR_CODE = -32001;
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 /// Room for `ws://127.0.0.1:<port>` of the owned app-server.
 const OWNED_URL_CAPACITY = 64;
+/// Hex of the 256-bit password of the owned app-server's socket.
+const SOCKET_TOKEN_LEN = 64;
+/// Codex 0.121.0 and newer take the password's hash, so the password itself
+/// never reaches the command line or a file.
+const SOCKET_TOKEN_HASH_FLAG = "--ws-token-sha256";
+/// As patient as the wait for a new app-server to answer.
+const SOCKET_TOKEN_PROBE_TIMEOUT_MS = 10_000;
 // Codex can return saved thread history in one frame; match its own app-server client limit.
 const MAX_WS_MESSAGE_BYTES = 128 * 1024 * 1024;
 const MAX_HTTP_LINE_BYTES = 16 * 1024;
@@ -170,6 +177,11 @@ const SharedServerState = struct {
     /// Loopback URL the owned child listens on; empty without one.
     url_bytes: [OWNED_URL_CAPACITY]u8 = undefined,
     url_len: usize = 0,
+    /// Password of the owned child's socket, fresh for every child. Lives only
+    /// here: a copy in a log, file or environment would let any local process
+    /// act as Verde. Meaningful only while `socket_locked`.
+    socket_token: [SOCKET_TOKEN_LEN]u8 = @splat(0),
+    socket_locked: bool = false,
     /// Canonical executable path resolved when the owned child was spawned, so
     /// upgrades or relocations of `codex` recycle an idle server automatically.
     executable_bytes: [std.Io.Dir.max_path_bytes]u8 = undefined,
@@ -265,6 +277,8 @@ pub const Client = struct {
     config: Config,
     stream: ?std.Io.net.Stream = null,
     owned_server_generation: ?u64 = null,
+    /// See `socketIsLocked`.
+    socket_locked: bool = false,
     initialized: bool = false,
     next_request_id: u64 = 1,
     loaded_threads: std.StringHashMap(void),
@@ -291,6 +305,13 @@ pub const Client = struct {
         };
         runtime_log.trace("codex.Client.init connected initialized={}", .{client.initialized});
         return client;
+    }
+
+    /// Whether the connected app-server refuses every other local process.
+    /// False for an older Codex, for a configured URL, and while disconnected;
+    /// nothing that identifies one chat may be handed to such a server.
+    pub fn socketIsLocked(self: *const Client) bool {
+        return self.stream != null and self.socket_locked;
     }
 
     pub fn deinit(self: *Client) void {
@@ -914,6 +935,7 @@ pub const Client = struct {
             self.owned_server_generation = null;
         }
 
+        self.socket_locked = false;
         self.initialized = false;
     }
 
@@ -938,7 +960,7 @@ pub const Client = struct {
 
         const port = uri.port orelse 80;
         runtime_log.trace("codex.connectWebSocket target host_len={d} port={d}", .{ host.len, port });
-        if (try self.tryConnectWebSocket(uri, host, port)) |stream| {
+        if (try self.tryConnectWebSocket(uri, host, port, null)) |stream| {
             runtime_log.trace("codex.connectWebSocket connected existing server", .{});
             self.stream = stream;
             return;
@@ -955,25 +977,25 @@ pub const Client = struct {
             shared_server_state.child != null,
         });
 
-        if (try self.tryConnectWebSocket(uri, host, port)) |stream| {
+        if (try self.tryConnectWebSocket(uri, host, port, null)) |stream| {
             runtime_log.trace("codex.connectWebSocket connected after lock", .{});
             self.stream = stream;
             return;
         }
 
         if (shared_server_state.owns_child) {
-            if (try self.waitForWebSocket(uri, host, port, MAX_CONNECT_WAIT_ATTEMPTS)) |stream| {
+            if (try self.waitForWebSocket(uri, host, port, null, MAX_CONNECT_WAIT_ATTEMPTS)) |stream| {
                 self.stream = stream;
                 return;
             }
             stopOwnedServerLocked();
-            if (try self.tryConnectWebSocket(uri, host, port)) |stream| {
+            if (try self.tryConnectWebSocket(uri, host, port, null)) |stream| {
                 self.stream = stream;
                 return;
             }
         }
 
-        self.spawnWebSocketServer(raw_url) catch |err| {
+        self.spawnWebSocketServer(raw_url, .configured_url) catch |err| {
             runtime_log.diagnostic("codex.connectWebSocket spawnWebSocketServer failed: {s}", .{@errorName(err)});
             return err;
         };
@@ -981,14 +1003,14 @@ pub const Client = struct {
         // Brief pause so the child can bind and accept before we hammer the port.
         sleepMs(80);
 
-        if (try self.waitForWebSocket(uri, host, port, MAX_CONNECT_WAIT_ATTEMPTS)) |stream| {
+        if (try self.waitForWebSocket(uri, host, port, null, MAX_CONNECT_WAIT_ATTEMPTS)) |stream| {
             runtime_log.trace("codex.connectWebSocket connected after spawn", .{});
             self.stream = stream;
             return;
         }
 
         stopOwnedServerLocked();
-        if (try self.tryConnectWebSocket(uri, host, port)) |stream| {
+        if (try self.tryConnectWebSocket(uri, host, port, null)) |stream| {
             self.stream = stream;
             return;
         }
@@ -1017,6 +1039,7 @@ pub const Client = struct {
             if (try self.connectOwnedUrl(url, 1, false)) |connected| {
                 self.stream = connected.stream;
                 self.owned_server_generation = connected.generation;
+                self.socket_locked = connected.socket_locked;
                 return;
             }
         }
@@ -1031,6 +1054,7 @@ pub const Client = struct {
             if (try self.connectOwnedUrl(url, MAX_CONNECT_WAIT_ATTEMPTS, true)) |connected| {
                 self.stream = connected.stream;
                 self.owned_server_generation = connected.generation;
+                self.socket_locked = connected.socket_locked;
                 return;
             }
             stopOwnedServerLocked();
@@ -1041,7 +1065,7 @@ pub const Client = struct {
         const reserved = try reserveLoopbackWebSocketUrl(&url_buffer);
         @memcpy(shared_server_state.url_bytes[0..reserved.len], reserved);
         shared_server_state.url_len = reserved.len;
-        self.spawnWebSocketServer(reserved) catch |err| {
+        self.spawnWebSocketServer(reserved, .private) catch |err| {
             shared_server_state.url_len = 0;
             runtime_log.diagnostic("codex.connectOwnedWebSocket spawnWebSocketServer failed: {s}", .{@errorName(err)});
             return err;
@@ -1051,6 +1075,7 @@ pub const Client = struct {
             runtime_log.trace("codex.connectOwnedWebSocket connected after spawn", .{});
             self.stream = connected.stream;
             self.owned_server_generation = connected.generation;
+            self.socket_locked = connected.socket_locked;
             return;
         }
         stopOwnedServerLocked();
@@ -1060,30 +1085,40 @@ pub const Client = struct {
     const ConnectedOwnedStream = struct {
         stream: std.Io.net.Stream,
         generation: u64,
+        socket_locked: bool,
     };
 
     /// The reserved port can be taken before codex binds it; codex then
     /// exits. Keep a connection only while the spawned child still runs and
     /// still owns `url`.
     fn connectOwnedUrl(self: *Client, url: []const u8, attempts: usize, comptime caller_holds_lock: bool) !?ConnectedOwnedStream {
-        if (!ownedChildRunning(url, caller_holds_lock)) return null;
+        var token_buffer: [SOCKET_TOKEN_LEN]u8 = undefined;
+        defer std.crypto.secureZero(u8, &token_buffer);
+        const access = ownedServerAccess(url, &token_buffer, caller_holds_lock) orelse return null;
         const uri = try std.Uri.parse(url);
         var host_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
         const host = try rawUriHost(uri, &host_buffer);
         const port = uri.port orelse return error.MissingWebSocketPort;
         const stream = (if (attempts <= 1)
-            try self.tryConnectWebSocket(uri, host, port)
+            try self.tryConnectWebSocket(uri, host, port, access.token)
         else
-            try self.waitForWebSocket(uri, host, port, attempts)) orelse return null;
+            try self.waitForWebSocket(uri, host, port, access.token, attempts)) orelse return null;
         if (acquireOwnedClientRef(url, caller_holds_lock)) |generation| {
-            return .{ .stream = stream, .generation = generation };
+            return .{ .stream = stream, .generation = generation, .socket_locked = access.token != null };
         }
         var threaded = std.Io.Threaded.init_single_threaded;
         stream.close(threaded.io());
         return null;
     }
 
-    fn spawnWebSocketServer(self: *Client, url: []const u8) !void {
+    const ServerPurpose = enum {
+        /// Only this process connects, so the socket gets a password.
+        private,
+        /// Others may be told this URL, and cannot learn a password.
+        configured_url,
+    };
+
+    fn spawnWebSocketServer(self: *Client, url: []const u8, purpose: ServerPurpose) !void {
         if (shared_server_state.child != null) return;
 
         runtime_log.trace("codex.spawnWebSocketServer begin url_len={d}", .{url.len});
@@ -1115,17 +1150,29 @@ pub const Client = struct {
             };
         }
 
-        var argv = [_][]const u8{
+        const lock_socket = purpose == .private and codexTakesSocketToken(self.allocator, executable, &env_map);
+        if (purpose == .private and !lock_socket) warnSocketNotLockedOnce();
+        var token: [SOCKET_TOKEN_LEN]u8 = @splat(0);
+        defer std.crypto.secureZero(u8, &token);
+        if (lock_socket) token = try newSocketToken();
+        const token_hash = socketTokenHash(&token);
+
+        // Only the hash is an argument: other processes can read those.
+        const argv = [_][]const u8{
             executable,
             "app-server",
             "--listen",
             url,
+            "--ws-auth",
+            "capability-token",
+            SOCKET_TOKEN_HASH_FLAG,
+            &token_hash,
         };
 
         var threaded_spawn = std.Io.Threaded.init(std.heap.page_allocator, .{});
         defer threaded_spawn.deinit();
         const child = platform_process.spawn(self.allocator, threaded_spawn.io(), .{
-            .argv = argv[0..],
+            .argv = if (lock_socket) &argv else argv[0..4],
             .stdin = .ignore,
             // codex prints a startup banner. A detached daemon may have dead
             // inherited pipes, so route app-server stdio to the null device.
@@ -1145,6 +1192,8 @@ pub const Client = struct {
         lifecycle_log.info("owned app-server started pid={d}", .{child.processId() orelse 0});
         shared_server_state.child = child;
         shared_server_state.owns_child = true;
+        shared_server_state.socket_token = token;
+        shared_server_state.socket_locked = lock_socket;
         shared_server_state.generation +%= 1;
         shared_server_state.active_clients = 0;
         if (canonical_executable.len <= shared_server_state.executable_bytes.len) {
@@ -1160,6 +1209,7 @@ pub const Client = struct {
         uri: std.Uri,
         host: []const u8,
         port: u16,
+        token: ?[]const u8,
     ) !?std.Io.net.Stream {
         var threaded = std.Io.Threaded.init_single_threaded;
         const address = std.Io.net.IpAddress.parse(host, port) catch
@@ -1167,7 +1217,7 @@ pub const Client = struct {
         const stream = address.connect(threaded.io(), .{ .mode = .stream }) catch return null;
         errdefer stream.close(threaded.io());
 
-        self.performWebSocketHandshake(stream, uri, host, port) catch |err| {
+        self.performWebSocketHandshake(stream, uri, host, port, token) catch |err| {
             runtime_log.trace("codex.tryConnectWebSocket handshake not ready: {s}", .{@errorName(err)});
             stream.close(threaded.io());
             return null;
@@ -1180,11 +1230,12 @@ pub const Client = struct {
         uri: std.Uri,
         host: []const u8,
         port: u16,
+        token: ?[]const u8,
         attempts: usize,
     ) !?std.Io.net.Stream {
         var attempt: usize = 0;
         while (attempt < attempts) : (attempt += 1) {
-            if (try self.tryConnectWebSocket(uri, host, port)) |stream| {
+            if (try self.tryConnectWebSocket(uri, host, port, token)) |stream| {
                 return stream;
             }
             sleepMs(100);
@@ -1198,6 +1249,7 @@ pub const Client = struct {
         uri: std.Uri,
         host: []const u8,
         port: u16,
+        token: ?[]const u8,
     ) !void {
         var nonce: [16]u8 = undefined;
         var threaded = std.Io.Threaded.init_single_threaded;
@@ -1220,10 +1272,20 @@ pub const Client = struct {
 
         const request = try std.fmt.allocPrint(
             self.allocator,
-            "GET {s} HTTP/1.1\r\nHost: {s}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {s}\r\nSec-WebSocket-Version: 13\r\n\r\n",
-            .{ request_target, host_header, key },
+            "GET {s} HTTP/1.1\r\nHost: {s}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {s}\r\nSec-WebSocket-Version: 13\r\n{s}{s}{s}\r\n",
+            .{
+                request_target,
+                host_header,
+                key,
+                if (token != null) "Authorization: Bearer " else "",
+                token orelse "",
+                if (token != null) "\r\n" else "",
+            },
         );
-        defer self.allocator.free(request);
+        defer {
+            if (token != null) std.crypto.secureZero(u8, request);
+            self.allocator.free(request);
+        }
 
         try streamWriteAll(stream, request);
 
@@ -2446,10 +2508,80 @@ fn ownedServerUrl(buffer: *[OWNED_URL_CAPACITY]u8) ?[]const u8 {
     return url;
 }
 
-fn ownedChildRunning(url: []const u8, comptime caller_holds_lock: bool) bool {
+const OwnedServerAccess = struct {
+    /// Null when the owned app-server is too old to take a password.
+    token: ?[]const u8,
+};
+
+/// How to connect to the owned child at `url`, or null when it is gone. The
+/// password is only given out while that child runs, so whatever takes over
+/// its port later never sees a password that still works.
+fn ownedServerAccess(
+    url: []const u8,
+    token_buffer: *[SOCKET_TOKEN_LEN]u8,
+    comptime caller_holds_lock: bool,
+) ?OwnedServerAccess {
     if (!caller_holds_lock) shared_server_state.mutex.lock();
     defer if (!caller_holds_lock) shared_server_state.mutex.unlock();
-    return ownedChildRunningLocked(url);
+    if (!ownedChildRunningLocked(url)) return null;
+    if (!shared_server_state.socket_locked) return .{ .token = null };
+    token_buffer.* = shared_server_state.socket_token;
+    return .{ .token = token_buffer };
+}
+
+fn forgetSocketTokenLocked() void {
+    std.crypto.secureZero(u8, &shared_server_state.socket_token);
+    shared_server_state.socket_locked = false;
+}
+
+fn newSocketToken() ![SOCKET_TOKEN_LEN]u8 {
+    var secret: [SOCKET_TOKEN_LEN / 2]u8 = undefined;
+    defer std.crypto.secureZero(u8, &secret);
+    var threaded = std.Io.Threaded.init_single_threaded;
+    try std.Io.randomSecure(threaded.io(), &secret);
+    return std.fmt.bytesToHex(secret, .lower);
+}
+
+fn socketTokenHash(token: *const [SOCKET_TOKEN_LEN]u8) [2 * std.crypto.hash.sha2.Sha256.digest_length]u8 {
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(token, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+/// Asks this Codex whether it can lock its socket. Its own help is the
+/// reliable answer: version numbers say nothing about forks and local builds.
+/// Runs once per launch, and an upgraded Codex is launched anew.
+fn codexTakesSocketToken(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    env_map: *const std.process.Environ.Map,
+) bool {
+    var threaded: std.Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    const result = std.process.run(allocator, threaded.io(), .{
+        .argv = &.{ executable, "app-server", "--help" },
+        .environ_map = env_map,
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+        .timeout = .{ .duration = .{
+            .raw = .fromMilliseconds(SOCKET_TOKEN_PROBE_TIMEOUT_MS),
+            .clock = .awake,
+        } },
+    }) catch return false;
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    switch (result.term) {
+        .exited => |code| if (code != 0) return false,
+        else => return false,
+    }
+    return std.mem.indexOf(u8, result.stdout, SOCKET_TOKEN_HASH_FLAG) != null;
+}
+
+var socket_not_locked_warned = std.atomic.Value(bool).init(false);
+
+fn warnSocketNotLockedOnce() void {
+    if (socket_not_locked_warned.swap(true, .acq_rel)) return;
+    lifecycle_log.warn("codex app-server socket is not locked: this Codex is too old or could not be checked", .{});
 }
 
 /// Reaps an owned child that exited (e.g. it lost the port race) so a later
@@ -2464,6 +2596,7 @@ fn ownedChildRunningLocked(url: []const u8) bool {
     runtime_log.diagnostic("codex owned app-server exited before serving", .{});
     shared_server_state.child = null;
     shared_server_state.owns_child = false;
+    forgetSocketTokenLocked();
     shared_server_state.url_len = 0;
     shared_server_state.executable_len = 0;
     shared_server_state.active_clients = 0;
@@ -2605,6 +2738,7 @@ fn reserveLoopbackWebSocketUrl(buffer: *[OWNED_URL_CAPACITY]u8) ![]const u8 {
 }
 
 fn stopOwnedServerLocked() void {
+    forgetSocketTokenLocked();
     shared_server_state.url_len = 0;
     shared_server_state.executable_len = 0;
     shared_server_state.active_clients = 0;
@@ -6572,4 +6706,392 @@ test "codex parseModelListPageAlloc filters hidden models, parses efforts, and p
 fn rawUriHost(uri: std.Uri, buffer: *[std.Io.net.HostName.max_len]u8) error{ UriMissingHost, NameTooLong }![]const u8 {
     const component = uri.host orelse return error.UriMissingHost;
     return component.toRaw(buffer) catch error.NameTooLong;
+}
+
+/// Loopback stand-in for `codex app-server`. Checks each connection's password
+/// as Codex does, answers `initialize`, and fails every other request.
+const FakeAppServer = struct {
+    threaded: std.Io.Threaded,
+    listener: std.Io.net.Server = undefined,
+    url_buffer: [OWNED_URL_CAPACITY]u8 = undefined,
+    url: []const u8 = "",
+    /// Null accepts connections without a password, and only those.
+    token: ?[]const u8,
+    accept_thread: ?std.Thread = null,
+    connection_threads: std.ArrayList(std.Thread) = .empty,
+    stopping: std.atomic.Value(bool) = .init(false),
+    accepted: std.atomic.Value(usize) = .init(0),
+    refused: std.atomic.Value(usize) = .init(0),
+
+    const allocator = std.testing.allocator;
+
+    fn start(self: *FakeAppServer) !void {
+        const io = self.threaded.io();
+        const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        self.listener = try address.listen(io, .{});
+        errdefer self.listener.deinit(io);
+        self.url = try std.fmt.bufPrint(&self.url_buffer, "ws://127.0.0.1:{d}", .{self.listener.socket.address.getPort()});
+        self.accept_thread = try std.Thread.spawn(.{}, acceptLoop, .{self});
+    }
+
+    /// Call after closing every client.
+    fn stop(self: *FakeAppServer) void {
+        const io = self.threaded.io();
+        self.stopping.store(true, .release);
+        const address = self.listener.socket.address;
+        if (address.connect(io, .{ .mode = .stream })) |stream| stream.close(io) else |_| {}
+        self.accept_thread.?.join();
+        for (self.connection_threads.items) |thread| thread.join();
+        self.connection_threads.deinit(allocator);
+        self.listener.deinit(io);
+        self.threaded.deinit();
+    }
+
+    fn acceptLoop(self: *FakeAppServer) void {
+        const io = self.threaded.io();
+        while (true) {
+            const stream = self.listener.accept(io) catch return;
+            if (self.stopping.load(.acquire)) return stream.close(io);
+            const thread = std.Thread.spawn(.{}, serveConnection, .{ self, stream }) catch return stream.close(io);
+            self.connection_threads.append(allocator, thread) catch {
+                thread.join();
+                return;
+            };
+        }
+    }
+
+    fn serveConnection(self: *FakeAppServer, stream: std.Io.net.Stream) void {
+        defer stream.close(self.threaded.io());
+        self.serve(stream) catch {};
+    }
+
+    fn serve(self: *FakeAppServer, stream: std.Io.net.Stream) !void {
+        var arena_state: std.heap.ArenaAllocator = .init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const bearer = "Authorization: Bearer ";
+        const key_header = "Sec-WebSocket-Key: ";
+        var presented: ?[]const u8 = null;
+        var key: []const u8 = "";
+        while (true) {
+            const line = try readHttpLineAlloc(arena, stream);
+            if (line.len == 0) break;
+            if (std.mem.startsWith(u8, line, bearer)) presented = line[bearer.len..];
+            if (std.mem.startsWith(u8, line, key_header)) key = line[key_header.len..];
+        }
+        const welcome = if (self.token) |token|
+            presented != null and std.mem.eql(u8, presented.?, token)
+        else
+            presented == null;
+        if (!welcome) {
+            _ = self.refused.fetchAdd(1, .acq_rel);
+            return streamWriteAll(stream, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+        }
+        _ = self.accepted.fetchAdd(1, .acq_rel);
+        try streamWriteAll(stream, try arena.print(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\n",
+            .{try computeAcceptKeyAlloc(arena, key)},
+        ));
+
+        while (true) {
+            var header: [2]u8 = undefined;
+            try readExact(stream, &header);
+            var len: usize = header[1] & 0x7f;
+            if (len == 126) {
+                var extended: [2]u8 = undefined;
+                try readExact(stream, &extended);
+                len = std.mem.readInt(u16, &extended, .big);
+            }
+            var mask: [4]u8 = undefined;
+            try readExact(stream, &mask);
+            const payload = try arena.alloc(u8, len);
+            try readExact(stream, payload);
+            for (payload, 0..) |*byte, index| byte.* ^= mask[index % 4];
+            if (header[0] & 0x0f != @backingInt(FrameOpcode.text)) return;
+
+            const message = try std.json.parseFromSliceLeaky(std.json.Value, arena, payload, .{});
+            const id = message.object.get("id") orelse continue;
+            const reply = if (std.mem.eql(u8, message.object.get("method").?.string, "initialize"))
+                try arena.print("{{\"id\":{d},\"result\":{{}}}}", .{id.integer})
+            else
+                try arena.print("{{\"id\":{d},\"error\":{{\"code\":-32600,\"message\":\"no\"}}}}", .{id.integer});
+            try streamWriteAll(stream, &.{ 0x81, @intCast(reply.len) });
+            try streamWriteAll(stream, reply);
+        }
+    }
+};
+
+/// Makes `url` the owned app-server of this process, with a harmless child.
+fn adoptOwnedServerForTest(url: []const u8, token: ?[]const u8) !void {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const child = try platform_process.spawn(std.testing.allocator, threaded.io(), .{
+        .argv = &.{ "sleep", "60" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    shared_server_state.mutex.lock();
+    defer shared_server_state.mutex.unlock();
+    stopOwnedServerLocked();
+    shared_server_state.child = child;
+    shared_server_state.owns_child = true;
+    @memcpy(shared_server_state.url_bytes[0..url.len], url);
+    shared_server_state.url_len = url.len;
+    if (token) |value| shared_server_state.socket_token = value[0..SOCKET_TOKEN_LEN].*;
+    shared_server_state.socket_locked = token != null;
+}
+
+const OwnedServerUses = struct {
+    const thread: []const u8 = "thread-1";
+
+    fn authState(client: *Client) !void {
+        _ = try client.authState();
+    }
+    fn listThreads(client: *Client) !void {
+        _ = try client.listThreads(std.testing.allocator);
+    }
+    fn listModels(client: *Client) !void {
+        _ = try client.listModels(std.testing.allocator);
+    }
+    fn sendPrompt(client: *Client) !void {
+        _ = try client.sendPrompt(std.testing.allocator, .{ .prompt = "hi", .thread_id = thread });
+    }
+    fn startThread(client: *Client) !void {
+        _ = try client.sendPrompt(std.testing.allocator, .{ .prompt = "hi" });
+    }
+    fn sideReply(client: *Client) !void {
+        _ = try client.sendPrompt(std.testing.allocator, .{ .prompt = "hi", .mid_task_reply = true });
+    }
+    fn usage(client: *Client) !void {
+        _ = try client.runSlashCommand(std.testing.allocator, .{ .command = .usage, .thread_id = null, .raw_text = "/usage", .args = "" });
+    }
+    fn planUsage(client: *Client) !void {
+        _ = try client.readUsagePayloadsAlloc(std.testing.allocator);
+    }
+    fn goal(client: *Client) !void {
+        _ = try client.runSlashCommand(std.testing.allocator, .{ .command = .goal, .thread_id = thread, .raw_text = "/goal", .args = "" });
+    }
+    fn compact(client: *Client) !void {
+        _ = try client.runSlashCommand(std.testing.allocator, .{ .command = .compact, .thread_id = thread, .raw_text = "/compact", .args = "" });
+    }
+    fn review(client: *Client) !void {
+        _ = try client.runSlashCommand(std.testing.allocator, .{ .command = .review, .thread_id = thread, .raw_text = "/review", .args = "" });
+    }
+    fn stop(client: *Client) !void {
+        try client.interruptThread(.{ .thread_id = thread, .turn_id = "turn-1" });
+    }
+    fn steer(client: *Client) !void {
+        try client.steerThread(.{ .thread_id = thread, .turn_id = "turn-1", .prompt = "hi" });
+    }
+    fn endBackgroundCommand(client: *Client) !void {
+        try client.terminateBackgroundTerminal(thread, "1");
+    }
+    fn pollBackgroundCommand(client: *Client) !void {
+        _ = try client.backgroundTerminalIsRunning(thread, "1");
+    }
+    fn afterStop(client: *Client) !void {
+        try client.ensureConnected();
+        var second = try client.connectAfterStop();
+        second.deinit();
+    }
+};
+
+test "every use of the owned Codex app-server presents its socket password" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    defer shutdownOwnedServer();
+    const token = try newSocketToken();
+    var server: FakeAppServer = .{ .threaded = .init(std.testing.allocator, .{}), .token = &token };
+    try server.start();
+    defer server.stop();
+    try adoptOwnedServerForTest(server.url, &token);
+
+    var expected: usize = 0;
+    inline for (@typeInfo(OwnedServerUses).@"struct".decl_names) |name| {
+        if (comptime std.mem.eql(u8, name, "thread")) continue;
+        var client = try Client.init(std.testing.allocator, .{});
+        defer client.deinit();
+        try std.testing.expect(client.socketIsLocked());
+        // The use itself has to connect again.
+        client.closeStream();
+        try std.testing.expect(!client.socketIsLocked());
+        if (@field(OwnedServerUses, name)(&client)) |_| {} else |err| {
+            errdefer std.debug.print("{s} failed with {s}\n", .{ name, @errorName(err) });
+            try std.testing.expect(err != error.NotConnected);
+        }
+        expected += if (comptime std.mem.eql(u8, name, "afterStop")) 3 else 2;
+        errdefer std.debug.print("after {s}\n", .{name});
+        try std.testing.expectEqual(expected, server.accepted.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 0), server.refused.load(.acquire));
+    }
+}
+
+test "a Codex app-server that wants another password or none is not used as the owned one" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    defer shutdownOwnedServer();
+    const token = try newSocketToken();
+    var server: FakeAppServer = .{ .threaded = .init(std.testing.allocator, .{}), .token = &token };
+    try server.start();
+    defer server.stop();
+
+    const other = try newSocketToken();
+    try adoptOwnedServerForTest(server.url, &other);
+    try std.testing.expectError(error.NotConnected, Client.init(std.testing.allocator, .{ .launch_on_connect = false }));
+    try adoptOwnedServerForTest(server.url, null);
+    try std.testing.expectError(error.NotConnected, Client.init(std.testing.allocator, .{ .launch_on_connect = false }));
+    try std.testing.expectEqual(@as(usize, 2), server.refused.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), server.accepted.load(.acquire));
+}
+
+test "Codex servers without a password still work, and say that they are not locked" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    defer shutdownOwnedServer();
+    // Refuses a connection that does present one.
+    var server: FakeAppServer = .{ .threaded = .init(std.testing.allocator, .{}), .token = null };
+    try server.start();
+    defer server.stop();
+
+    // An older Codex that this process owns.
+    try adoptOwnedServerForTest(server.url, null);
+    {
+        var client = try Client.init(std.testing.allocator, .{});
+        defer client.deinit();
+        try std.testing.expect(client.owned_server_generation != null);
+        try std.testing.expect(!client.socketIsLocked());
+    }
+
+    // A configured URL, even while this process owns a locked server.
+    const token = try newSocketToken();
+    try adoptOwnedServerForTest("ws://127.0.0.1:1", &token);
+    var client = try Client.init(std.testing.allocator, .{ .websocket_url = server.url });
+    defer client.deinit();
+    try std.testing.expect(client.owned_server_generation == null);
+    try std.testing.expect(!client.socketIsLocked());
+    try std.testing.expectEqual(@as(usize, 2), server.accepted.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), server.refused.load(.acquire));
+}
+
+/// A `codex` that notes how it was launched, then idles like a server.
+const FakeCodexCli = struct {
+    tmp: std.testing.TmpDir,
+    directory: []u8,
+    executable: []u8,
+
+    const allocator = std.testing.allocator;
+
+    fn init(help: []const u8) !FakeCodexCli {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const directory = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+        defer allocator.free(directory);
+        const owned_directory = try allocator.dupe(u8, directory);
+        errdefer allocator.free(owned_directory);
+        const script = try allocator.print(
+            \\#!/bin/sh
+            \\cd '{s}' || exit 1
+            \\if [ "$2" = --help ]; then echo probed >> probes; echo '{s}'; exit 0; fi
+            \\env > env
+            \\printf '%s\n' "$@" > args.tmp
+            \\mv args.tmp args
+            \\exec sleep 60
+            \\
+        , .{ directory, help });
+        defer allocator.free(script);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "codex", .data = script, .flags = .{ .permissions = .fromMode(0o755) } });
+        return .{ .tmp = tmp, .directory = owned_directory, .executable = try std.fs.path.join(allocator, &.{ owned_directory, "codex" }) };
+    }
+
+    fn deinit(self: *FakeCodexCli) void {
+        allocator.free(self.executable);
+        allocator.free(self.directory);
+        self.tmp.cleanup();
+    }
+
+    fn read(self: *FakeCodexCli, name: []const u8) ![]u8 {
+        return self.tmp.dir.readFileAlloc(std.testing.io, name, allocator, .limited(64 * 1024));
+    }
+
+    /// Launches it as the owned server and returns its arguments, one a line.
+    fn launch(self: *FakeCodexCli, purpose: Client.ServerPurpose) ![]u8 {
+        // The sweep looks at every process on this machine, real ones included.
+        orphan_reap_once.store(true, .release);
+        shutdownOwnedServer();
+        self.tmp.dir.deleteFile(std.testing.io, "args") catch {};
+        var client: Client = .{
+            .allocator = allocator,
+            .config = .{ .executable = self.executable },
+            .loaded_threads = .init(allocator),
+        };
+        defer client.deinit();
+        {
+            shared_server_state.mutex.lock();
+            defer shared_server_state.mutex.unlock();
+            try client.spawnWebSocketServer("ws://127.0.0.1:1", purpose);
+        }
+        var waited: usize = 0;
+        while (waited < 10_000) : (waited += 20) {
+            return self.read("args") catch {
+                sleepMs(20);
+                continue;
+            };
+        }
+        return error.FakeCodexDidNotStart;
+    }
+};
+
+test "a private Codex app-server gets a fresh password of which only the hash is passed on" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    defer shutdownOwnedServer();
+    var codex = try FakeCodexCli.init("      --ws-token-sha256 <HEX>");
+    defer codex.deinit();
+
+    var previous: [SOCKET_TOKEN_LEN]u8 = @splat(0);
+    for (0..2) |_| {
+        const args = try codex.launch(.private);
+        defer std.testing.allocator.free(args);
+        try std.testing.expect(shared_server_state.socket_locked);
+        const token = shared_server_state.socket_token;
+        try std.testing.expect(!std.mem.eql(u8, &previous, &token));
+        previous = token;
+
+        const expected = try std.testing.allocator.print(
+            "app-server\n--listen\nws://127.0.0.1:1\n--ws-auth\ncapability-token\n--ws-token-sha256\n{s}\n",
+            .{&socketTokenHash(&token)},
+        );
+        defer std.testing.allocator.free(expected);
+        try std.testing.expectEqualStrings(expected, args);
+        const environment = try codex.read("env");
+        defer std.testing.allocator.free(environment);
+        try std.testing.expect(std.mem.indexOf(u8, environment, &token) == null);
+    }
+
+    shutdownOwnedServer();
+    try std.testing.expect(!shared_server_state.socket_locked);
+    try std.testing.expect(std.mem.allEqual(u8, &shared_server_state.socket_token, 0));
+}
+
+test "a Codex app-server that is too old or has a configured URL starts as before" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    defer shutdownOwnedServer();
+    const plain = "app-server\n--listen\nws://127.0.0.1:1\n";
+    {
+        // What 0.120.0 offers: a password, but only through a file.
+        var old = try FakeCodexCli.init("--ws-auth <MODE> --ws-token-file <PATH>");
+        defer old.deinit();
+        const args = try old.launch(.private);
+        defer std.testing.allocator.free(args);
+        try std.testing.expectEqualStrings(plain, args);
+        try std.testing.expect(!shared_server_state.socket_locked);
+        // Launched without it, not launched again after a failure.
+        const probes = try old.read("probes");
+        defer std.testing.allocator.free(probes);
+        try std.testing.expectEqualStrings("probed\n", probes);
+    }
+    var current = try FakeCodexCli.init("--ws-token-sha256 <HEX>");
+    defer current.deinit();
+    const args = try current.launch(.configured_url);
+    defer std.testing.allocator.free(args);
+    try std.testing.expectEqualStrings(plain, args);
+    try std.testing.expect(!shared_server_state.socket_locked);
 }
