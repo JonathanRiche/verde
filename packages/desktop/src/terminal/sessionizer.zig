@@ -57,6 +57,7 @@ const companion_memory = @import("../daemon/companion_memory.zig");
 const message_senders = @import("../daemon/message_senders.zig");
 const caller_token = @import("../daemon/caller_token.zig");
 const chat_starters = @import("../daemon/chat_starters.zig");
+const chat_keys = @import("../daemon/chat_keys.zig");
 const approval_policy = @import("../daemon/approval_policy.zig");
 const mid_task = @import("../daemon/mid_task.zig");
 const agent_prompt_queue = @import("../daemon/agent_prompt_queue.zig");
@@ -2906,6 +2907,8 @@ pub const Daemon = struct {
     /// GitHub issue results in memory only, and the cap on concurrent `gh`
     /// processes for issues (daemon/issues.zig).
     issue_cache: issues.Cache,
+    /// Proof of which chat a running turn's agent speaks for. In memory only.
+    chat_keys: chat_keys.Registry = .{},
     /// Serializes workspace close with chat-turn admission. Taken before
     /// lockDaemon/store locks, never while holding them.
     workspace_lifecycle_mutex: ParkingMutex = .{},
@@ -3076,6 +3079,7 @@ pub const Daemon = struct {
         for (self.rewind_locks.items) |key| self.allocator.free(key);
         self.rewind_locks.deinit(self.allocator);
         self.issue_cache.deinit();
+        self.chat_keys.deinit(self.allocator);
         if (self.pref_path.len != 0) self.allocator.free(self.pref_path);
         self.allocator.free(self.runtime_id);
         self.allocator.free(self.instance_id);
@@ -5495,6 +5499,7 @@ pub const Daemon = struct {
         var decode_failed = false;
         var decoded_mutation: ?daemon_store.Mutation = null;
         var thread_upsert_caller_token: ?[]const u8 = null;
+        var thread_upsert_caller: ?chat_starters.Chat = null;
         var thread_upsert_parent_thread_id: ?[]const u8 = null;
         var decoded_workspace_list: ?store_protocol.WorkspaceListRequest = null;
         var decoded_repository_manifest: ?store_protocol.WorkspaceRepositoryManifestRequest = null;
@@ -5797,6 +5802,7 @@ pub const Daemon = struct {
                     decode_failed = true;
                     break :blk null;
                 };
+                thread_upsert_caller = try provenCaller(self, arena, params.object);
             }
             if (req) |value| decoded_mutation = .{ .thread_upsert = value };
         } else if (std.mem.eql(u8, method, store_protocol.METHOD_CHAT_THREAD_ARCHIVE_SET)) {
@@ -6354,7 +6360,7 @@ pub const Daemon = struct {
 
         // `open_chat` creates its chat here, whether or not the desktop runs.
         const starter: ?ProvenStart = switch (mutation) {
-            .thread_upsert => |req| try provenStart(service.store.conn, arena, thread_upsert_caller_token, .{
+            .thread_upsert => |req| try provenStart(service.store.conn, arena, thread_upsert_caller, .{
                 .workspace_id = req.workspace_id,
                 .thread_id = req.thread.local_thread_id,
             }),
@@ -9234,6 +9240,7 @@ pub const Daemon = struct {
         self.mutex.unlock();
         const svc = service orelse return try storeErrorResponse(self.allocator, id_value, error.StoreUnavailable);
         defer _ = svc.in_flight.fetchSub(1, .monotonic);
+        const proven_caller = try provenCaller(self, arena, object);
 
         var created = false;
         var workspace_path: []const u8 = undefined;
@@ -9268,7 +9275,10 @@ pub const Daemon = struct {
                 else => return try storeErrorResponse(self.allocator, id_value, error.StoreUnavailable),
             };
             if (blocked) |b| {
-                const params_json = try std.json.Stringify.valueAlloc(arena, params, .{});
+                // Kept until the user decides, so without the turn's key.
+                var kept = try object.clone(arena);
+                _ = kept.swapRemove(chat_keys.FIELD);
+                const params_json = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = kept }, .{});
                 const reason = title_param orelse if (prompt) |text| text[0..@min(text.len, 200)] else "";
                 const request_id = companion_ops.requestAccess(conn, arena, std.Io.Threaded.global_single_threaded.io(), b.companion_id, workspace_id, reason, params_json, nowMs()) catch
                     return try storeErrorResponse(self.allocator, id_value, error.StoreUnavailable);
@@ -9288,7 +9298,7 @@ pub const Daemon = struct {
                 store_revision = svc.store.storeRevision() catch |err| return try storeErrorResponse(self.allocator, id_value, err);
             } else {
                 const request_key = try std.fmt.allocPrint(arena, "daemon:chat.subagent.open:{s}", .{child_id});
-                const starter = try provenStart(conn, arena, subagent_caller_token, .{ .workspace_id = workspace_id, .thread_id = child_id });
+                const starter = try provenStart(conn, arena, proven_caller, .{ .workspace_id = workspace_id, .thread_id = child_id });
                 const write = svc.store.upsertThread(.{
                     .mutation = .{ .request_key = request_key, .client_id = "daemon" },
                     .workspace_id = workspace_id,
@@ -10092,7 +10102,7 @@ pub const Daemon = struct {
         const decision: ApprovalDecision = if (std.mem.eql(u8, decision_text, "approve")) .approve else .deny;
         var policy_arena = std.heap.ArenaAllocator.init(self.allocator);
         defer policy_arena.deinit();
-        const caller = try approval_policy.Caller.fromParams(policy_arena.allocator(), params.object);
+        const caller = try approvalCaller(self, policy_arena.allocator(), params.object);
         if (caller != .person) {
             if (try decideAgentApproval(self, policy_arena.allocator(), caller, turn_id) == .refused) {
                 log.warn("refused an agent's answer to a tool request turn_id={s} caller={s}", .{ turn_id, @tagName(caller) });
@@ -12348,6 +12358,23 @@ pub const Daemon = struct {
 
     fn findChatTurn(self: *Daemon, turn_id: []const u8) ?*ChatTurn {
         for (self.chat_turns.items) |turn| if (std.mem.eql(u8, turn.turn_id, turn_id)) return turn;
+        return null;
+    }
+
+    /// `chat_keys.Registry.resolve`'s view of this daemon: a turn counts from
+    /// acceptance until it is done, failed, stopped, handed over or put aside
+    /// for a restart, also while it waits for an approval or an answer.
+    fn liveChatTurn(self: *Daemon, arena: std.mem.Allocator, chat: chat_keys.Chat, turn_id: ?[]const u8) error{OutOfMemory}!?[]const u8 {
+        lockDaemon(self);
+        defer self.mutex.unlock();
+        for (self.chat_turns.items) |turn| {
+            if (!chat.eql(.{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id })) continue;
+            if (turn_id) |id| if (!std.mem.eql(u8, id, turn.turn_id)) continue;
+            lockTurn(turn);
+            const live = (turn.status == .running or turn.status == .waiting_approval) and !turn.cancel_requested and !turn.suspend_requested;
+            turn.mutex.unlock();
+            if (live) return try arena.dupe(u8, turn.turn_id);
+        }
         return null;
     }
 
@@ -19989,7 +20016,11 @@ fn remoteHostsCallResponse(daemon: *Daemon, id_value: std.json.Value, params: st
         return try remoteSendChatMessageResponse(daemon, svc, arena, id_value, companion, local_runtime_id, resolved, host_runtime_id, args_obj, link_rule_applied);
     }
     if (std.mem.eql(u8, tool_name, "tail_chat_turn") or std.mem.eql(u8, tool_name, "approve_chat_turn") or std.mem.eql(u8, tool_name, "stop_chat_turn")) {
-        return try remoteTurnControlResponse(daemon, svc, arena, id_value, companion, resolved, host_runtime_id, tool_name, args_obj);
+        const proven = if (try provenCaller(daemon, arena, params.object)) |chat|
+            chat.eql(.{ .workspace_id = companion.workspace_id, .thread_id = companion.thread_id })
+        else
+            false;
+        return try remoteTurnControlResponse(daemon, svc, arena, id_value, companion, resolved, host_runtime_id, tool_name, args_obj, proven);
     }
 
     // Read tools: map to B RPC method + params.
@@ -20650,6 +20681,8 @@ fn remoteTurnControlResponse(
     host_runtime_id: []const u8,
     tool_name: []const u8,
     args_obj: std.json.ObjectMap,
+    /// Whether everything the call carries names this companion's chat.
+    proven: bool,
 ) ![]u8 {
     const allocator = daemon.allocator;
     const turn_id = jsonString(args_obj.get("turn_id") orelse .null) orelse
@@ -20664,7 +20697,7 @@ fn remoteTurnControlResponse(
     // Without a task of its own the companion has no proof it sent this turn.
     if (std.mem.eql(u8, tool_name, "approve_chat_turn")) {
         const own = if (maybe_task) |task| std.mem.eql(u8, task.companion_id, companion.id) and std.mem.eql(u8, task.runtime_id, host_runtime_id) else false;
-        if (!own) {
+        if (!own or !proven) {
             auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, null, null, "companion_restricted", "task_owner");
             return try errorResponseAlloc(allocator, id_value, approval_policy.REFUSAL_CODE, approval_policy.REFUSAL);
         }
@@ -20786,7 +20819,7 @@ fn forwardRemoteTurnRpc(
     const via_mcp = if (params != .object)
         false
     else if (std.mem.eql(u8, rpc_method, "chat.turn.approve"))
-        try approval_policy.Caller.fromParams(arena, params.object) != .person
+        approval_policy.fromAgent(params.object)
     else
         jsonBool(params.object.get("via_mcp") orelse .null) orelse false;
     const tool_name: []const u8 = if (std.mem.eql(u8, rpc_method, "chat.turn.approve"))
@@ -21637,12 +21670,35 @@ const ProvenStart = struct {
     }
 };
 
-/// Null unless `token` verifies and `chat` does not exist yet. A named parent
-/// is never enough. Ask before creating the chat, under the store mutex.
-fn provenStart(conn: zqlite.Conn, arena: std.mem.Allocator, token: ?[]const u8, chat: chat_starters.Chat) error{OutOfMemory}!?ProvenStart {
-    const raw = token orelse return null;
+/// The one chat an agent's call provably comes from: the chat its turn's key
+/// names (chat_keys.zig), or the one its caller token names. Null without
+/// proof, when the two name different chats, and for a key that is not good
+/// (any more), whatever the token says: the turn it came from is over.
+///
+/// Opt in: only answering tool requests and starting chats read the key.
+/// Take no lock before calling. Strings live in `arena`.
+fn provenCaller(daemon: *Daemon, arena: std.mem.Allocator, params: std.json.ObjectMap) error{OutOfMemory}!?chat_starters.Chat {
+    const token = params.get("caller_token") orelse .null;
+    const by_token = if (token == .string) caller_token.verifyAlloc(arena, token.string) catch return error.OutOfMemory else null;
+    const key = params.get(chat_keys.FIELD) orelse .null;
+    if (key == .null) return by_token;
+    if (key != .string) return null;
+    const live = (try daemon.chat_keys.resolve(arena, key.string, daemon, Daemon.liveChatTurn)) orelse return null;
+    if (by_token) |named| if (!named.eql(live.chat)) return null;
+    return live.chat;
+}
+
+/// Who `approval_policy` has to judge. The companion is left to fill in.
+fn approvalCaller(daemon: *Daemon, arena: std.mem.Allocator, params: std.json.ObjectMap) error{OutOfMemory}!approval_policy.Caller {
+    if (!approval_policy.fromAgent(params)) return .person;
+    return .{ .chat = .{ .chat = (try provenCaller(daemon, arena, params)) orelse return .unproven_agent } };
+}
+
+/// Null unless `starter` is proven and `chat` does not exist yet. A named
+/// parent is never enough. Ask before creating the chat, under the store mutex.
+fn provenStart(conn: zqlite.Conn, arena: std.mem.Allocator, starter: ?chat_starters.Chat, chat: chat_starters.Chat) error{OutOfMemory}!?ProvenStart {
+    const caller = starter orelse return null;
     if (chat.thread_id.len == 0) return null;
-    const caller = (caller_token.verifyAlloc(arena, raw) catch return error.OutOfMemory) orelse return null;
     const is_new = chat_starters.isNew(conn, chat) catch |err| {
         log.warn("chat starter not checked thread={s}: {s}", .{ chat.thread_id, @errorName(err) });
         return null;
@@ -31154,6 +31210,24 @@ test "a daemon that is told to stop is noticed after its agent is gone" {
     try std.testing.expect(terminationSignalArrives());
 }
 
+/// Gives the agent this worker is about to run its proof of which chat it is.
+/// Best effort: without a key the turn runs and proves nothing.
+fn beginTurnChatKey(daemon: *Daemon, turn: *ChatTurn) void {
+    var key = daemon.chat_keys.issueForTurn(daemon.allocator, .{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id }, turn.turn_id) catch |err| {
+        log.warn("chat key not issued turn_id={s}: {s}", .{ turn.turn_id, @errorName(err) });
+        return;
+    };
+    defer std.crypto.secureZero(u8, &key);
+    provider_mcp.setTurnChatKey(&key);
+}
+
+/// The key stopped working when the turn ended (`Daemon.liveChatTurn`); this
+/// forgets it.
+fn endTurnChatKey(daemon: *Daemon, turn: *ChatTurn) void {
+    provider_mcp.setTurnChatKey(null);
+    daemon.chat_keys.endTurn(daemon.allocator, .{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id }, turn.turn_id);
+}
+
 fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
     defer markChatTurnWorkerExited(turn);
     const allocator = daemon.allocator;
@@ -31221,6 +31295,7 @@ fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
         var provider_request = turn.request;
         if (contextual_prompt) |text| provider_request.prompt = text;
         provider_request.user_message_uuid = turn.provider_turn_ref;
+        beginTurnChatKey(daemon, turn);
         const result = send_runner.run(allocator, provider_request, .{
             .context = turn,
             .on_thread_id = chatSinkThreadId,
@@ -31235,6 +31310,7 @@ fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
             .on_user_stop = chatSinkUserStop,
             .on_approval_request = chatSinkApproval,
         });
+        endTurnChatKey(daemon, turn);
         const stopped_together = if (result) |_| false else |_| terminationSignalArrives();
         lockTurn(turn);
         // The daemon and its agents were told to stop at the same time, and the
@@ -33482,6 +33558,8 @@ fn chatSinkAnswerReady(context: ?*anyopaque, reply_text: []const u8) void {
         logChatTurnPhase(turn, "answer_ready");
     }
     if (turn.daemon) |daemon| {
+        // The title's own session is not this chat's agent.
+        provider_mcp.setTurnChatKey(null);
         maybeGenerateAutomaticChatTurnTitle(daemon, turn);
         publishChatTurnDurable(daemon, turn, false);
     }
@@ -33742,6 +33820,8 @@ fn chatSinkFailure(context: ?*anyopaque, message: []const u8) void {
     if (turn.committed_store_revision != null) return;
     if (turn.error_message) |old| allocator.free(old);
     turn.error_message = allocator.dupe(u8, message) catch null;
+    // An agent that quotes its own configuration must not publish its key.
+    if (turn.error_message) |text| chat_keys.redact(text);
 }
 
 fn chatSinkShouldStop(context: ?*anyopaque) bool {
@@ -43370,6 +43450,266 @@ test "platform_ipc.secureZeroBytes erases all alignment offsets and lengths" {
     }
 }
 
+/// Shared by the tests of who may answer a chat's tool request.
+const ApprovalTest = struct {
+    /// A turn in `ws`/`thread` paused on the request "call".
+    fn paused(d: *Daemon, turn_id: []const u8, workspace_id: []const u8, thread_id: []const u8) !*ChatTurn {
+        const a = d.allocator;
+        const turn = try appendTestChatTurn(d, a, turn_id, workspace_id, "/tmp", "Chat", "work", .waiting_approval, 1);
+        a.free(turn.local_thread_id);
+        turn.local_thread_id = "";
+        turn.local_thread_id = try a.dupe(u8, thread_id);
+        const call_id = try a.dupe(u8, "call");
+        const title = try a.dupe(u8, "Run a command");
+        turn.pending_approval = .{ .call_id = call_id, .title = title, .body = try a.dupe(u8, "rm -rf secret") };
+        return turn;
+    }
+    /// Null when the answer went through.
+    fn answer(d: *Daemon, a: std.mem.Allocator, turn_id: []const u8, decision: []const u8, marks: anytype) !?std.json.Value {
+        const raw = try std.json.Stringify.valueAlloc(a, marks, .{});
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+        var params: std.json.ObjectMap = if (parsed == .object) parsed.object else .empty;
+        try params.put(a, "turn_id", .{ .string = turn_id });
+        try params.put(a, "call_id", .{ .string = "call" });
+        try params.put(a, "decision", .{ .string = decision });
+        const reply = try testPrRpc(d, a, "chat.turn.approve", std.json.Value{ .object = params });
+        return reply.object.get("error");
+    }
+    /// Every refusal reads the same and leaves the request waiting.
+    fn refused(d: *Daemon, a: std.mem.Allocator, turn_id: []const u8, marks: anytype) !void {
+        for ([_][]const u8{ "approve", "deny" }) |decision| {
+            const err = (try answer(d, a, turn_id, decision, marks)) orelse return error.TestExpectedRefusal;
+            try std.testing.expectEqualStrings(approval_policy.REFUSAL_CODE, err.object.get("code").?.string);
+            try std.testing.expectEqualStrings(approval_policy.REFUSAL, err.object.get("message").?.string);
+            if (d.findChatTurn(turn_id)) |turn| try std.testing.expect(turn.approval_decision == null and turn.pending_approval != null);
+        }
+    }
+    fn accepted(d: *Daemon, a: std.mem.Allocator, turn_id: []const u8, marks: anytype) !void {
+        for ([_][]const u8{ "approve", "deny" }, [_]ApprovalDecision{ .approve, .deny }) |decision, expected| {
+            try std.testing.expect(try answer(d, a, turn_id, decision, marks) == null);
+            const turn = d.findChatTurn(turn_id).?;
+            try std.testing.expectEqual(expected, turn.approval_decision.?);
+            turn.approval_decision = null;
+        }
+    }
+    fn open(d: *Daemon, a: std.mem.Allocator, client_id: []const u8, thread_id: []const u8, token: ?[]const u8, parent: ?[]const u8) !void {
+        const reply = try testPrRpc(d, a, store_protocol.METHOD_CHAT_THREAD_UPSERT, .{
+            .mutation = .{ .request_key = try std.fmt.allocPrint(a, "open:{s}:{s}", .{ thread_id, token orelse "" }), .client_id = client_id },
+            .workspace_id = "ws",
+            .thread = .{ .local_thread_id = thread_id, .title = "New Chat", .provider = "codex", .harness = "local_cli" },
+            .caller_token = token,
+            .parent_thread_id = parent,
+        });
+        try std.testing.expectEqualStrings("", testPrErrorCode(reply));
+    }
+    fn starter(d: *Daemon, a: std.mem.Allocator, thread_id: []const u8) !?chat_starters.Chat {
+        const svc = d.store_service.?;
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        const start = (try chat_starters.starterOf(svc.store.conn, a, .{ .workspace_id = "ws", .thread_id = thread_id })) orelse return null;
+        return start.starter;
+    }
+};
+
+test "a turn's key proves which chat an agent speaks for, only while the turn runs" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+
+    const H = ApprovalTest;
+    const nobody: []const u8 = chat_keys.PREFIX ++ comptime @as([64]u8, @splat('0'));
+    const K = struct {
+        const Keyed = struct { turn: *ChatTurn, key: []const u8 };
+        /// A chat with a turn in progress whose agent holds a key.
+        fn running(d: *Daemon, a: std.mem.Allocator, workspace_id: []const u8, thread_id: []const u8, turn_id: []const u8) !Keyed {
+            const turn = try H.paused(d, turn_id, workspace_id, thread_id);
+            turn.status = .running;
+            return .{ .turn = turn, .key = try issue(d, a, turn) };
+        }
+        /// What the turn's worker does, and what the provider reads there.
+        fn issue(d: *Daemon, a: std.mem.Allocator, turn: *ChatTurn) ![]const u8 {
+            beginTurnChatKey(d, turn);
+            defer provider_mcp.setTurnChatKey(null);
+            return try a.dupe(u8, provider_mcp.turnChatKey().?);
+        }
+        fn open(d: *Daemon, a: std.mem.Allocator, client_id: []const u8, thread_id: []const u8, proof: anytype) !void {
+            const raw = try std.json.Stringify.valueAlloc(a, .{
+                .mutation = .{ .request_key = try std.fmt.allocPrint(a, "open:{s}", .{thread_id}), .client_id = client_id },
+                .workspace_id = "ws",
+                .thread = .{ .local_thread_id = thread_id, .title = "New Chat", .provider = "codex", .harness = "local_cli" },
+            }, .{ .emit_null_optional_fields = false });
+            var params = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+            inline for (@typeInfo(@TypeOf(proof)).@"struct".field_names) |name|
+                try params.object.put(a, name, .{ .string = @field(proof, name) });
+            const reply = try testPrRpc(d, a, store_protocol.METHOD_CHAT_THREAD_UPSERT, params);
+            try std.testing.expectEqualStrings("", testPrErrorCode(reply));
+        }
+    };
+
+    const registered = try testPrRpc(&daemon, arena, headless.registry.METHOD_DAEMON_CLIENT_REGISTER, .{ .persistent = false });
+    const client_id = registered.object.get("result").?.object.get("client_id").?.string;
+    const juniper = blk: {
+        const service = daemon.store_service.?;
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        _ = try service.store.upsertWorkspace(.{
+            .mutation = .{ .request_key = "ws", .client_id = client_id },
+            .workspace = .{ .workspace_id = "ws", .label = "Project", .path = root },
+        });
+        break :blk (try companions.create(&service.store, std.testing.io, arena, root, .{ .name = "Juniper", .provider = "codex", .model = "gpt-5" }, 1)).companion;
+    };
+    const juniper_token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, juniper.thread_id);
+
+    // Two ordinary chats and a companion at work at once, each with its key.
+    try K.open(&daemon, arena, client_id, "boss", .{});
+    try K.open(&daemon, arena, client_id, "peer", .{});
+    const boss = try K.running(&daemon, arena, "ws", "boss", "boss-1");
+    const peer = try K.running(&daemon, arena, "ws", "peer", "peer-1");
+    const helper = try K.running(&daemon, arena, companions.HOME_WORKSPACE_ID, juniper.thread_id, "juniper-1");
+    try std.testing.expect(!std.mem.eql(u8, boss.key, peer.key));
+
+    // Each opens a chat; each answers for its own and for nobody else's.
+    try K.open(&daemon, arena, client_id, "boss-child", .{ .chat_key = boss.key });
+    try K.open(&daemon, arena, client_id, "peer-child", .{ .chat_key = peer.key });
+    try K.open(&daemon, arena, client_id, "crew", .{ .chat_key = helper.key, .caller_token = juniper_token });
+    // One named by both kinds of proof, one by a key nobody has, belongs to none.
+    try K.open(&daemon, arena, client_id, "mixed", .{ .chat_key = boss.key, .caller_token = juniper_token });
+    try K.open(&daemon, arena, client_id, "guessed", .{ .chat_key = nobody });
+    for ([_][]const u8{ "mixed", "guessed" }) |thread| try std.testing.expect(try H.starter(&daemon, arena, thread) == null);
+    for ([_][]const u8{ "boss-child", "peer-child", "crew", "mixed", "peer" }) |thread|
+        _ = try H.paused(&daemon, try std.fmt.allocPrint(arena, "turn-{s}", .{thread}), "ws", thread);
+
+    try H.accepted(&daemon, arena, "turn-boss-child", .{ .via_mcp = true, .chat_key = boss.key });
+    try H.accepted(&daemon, arena, "turn-peer-child", .{ .via_mcp = true, .chat_key = peer.key });
+    try H.refused(&daemon, arena, "turn-boss-child", .{ .via_mcp = true, .chat_key = peer.key });
+    try H.refused(&daemon, arena, "turn-peer-child", .{ .via_mcp = true, .chat_key = boss.key });
+    // A made-up token names no chat, so it takes nothing away from the key.
+    try H.accepted(&daemon, arena, "turn-boss-child", .{ .via_mcp = true, .chat_key = boss.key, .caller_token = "vct1.nope" });
+    // The key alone marks an agent; a bad one never becomes a person.
+    try H.accepted(&daemon, arena, "turn-boss-child", .{ .chat_key = boss.key });
+    for ([_][]const u8{ "", "vck1_nope", nobody }) |key| {
+        try H.refused(&daemon, arena, "turn-boss-child", .{ .chat_key = key });
+        try H.refused(&daemon, arena, "turn-crew", .{ .via_mcp = true, .chat_key = key, .caller_token = juniper_token });
+    }
+    // Its own request, a chat it did not start, and one it only linked.
+    _ = try H.paused(&daemon, "turn-boss", "ws", "boss");
+    {
+        const service = daemon.store_service.?;
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        try chat_links.linkAcross(service.store.conn, allocator, "ws", "boss", "ws", "peer");
+    }
+    for ([_][]const u8{ "turn-boss", "turn-mixed", "turn-peer", "no-such-turn" }) |turn|
+        try H.refused(&daemon, arena, turn, .{ .via_mcp = true, .chat_key = boss.key });
+
+    // A companion answers with its token, its key or both, but never with
+    // proof of two chats.
+    try H.accepted(&daemon, arena, "turn-crew", .{ .via_mcp = true, .caller_token = juniper_token });
+    try H.accepted(&daemon, arena, "turn-crew", .{ .via_mcp = true, .chat_key = helper.key });
+    try H.accepted(&daemon, arena, "turn-crew", .{ .via_mcp = true, .chat_key = helper.key, .caller_token = juniper_token });
+    for ([_][]const u8{ "turn-crew", "turn-boss-child" }) |turn|
+        try H.refused(&daemon, arena, turn, .{ .via_mcp = true, .chat_key = boss.key, .caller_token = juniper_token });
+
+    // chat.subagent.open proves its caller the same way.
+    const sub = try testPrRpc(&daemon, arena, "chat.subagent.open", .{ .workspace_id = "ws", .parent_thread_id = "peer", .provider = "codex", .local_thread_id = "sub", .chat_key = boss.key });
+    try std.testing.expectEqualStrings("", testPrErrorCode(sub));
+    try std.testing.expectEqualStrings("boss", (try H.starter(&daemon, arena, "sub")).?.thread_id);
+
+    // Waiting for an answer, the turn still runs.
+    boss.turn.status = .waiting_approval;
+    try H.accepted(&daemon, arena, "turn-boss-child", .{ .via_mcp = true, .chat_key = boss.key });
+    // The person's side never needed proof.
+    try H.accepted(&daemon, arena, "turn-boss-child", .{});
+
+    // However the turn ends, the key ends with it, and only that one.
+    const End = enum { completed, failed, aborted, stopping, put_aside };
+    for (std.enums.values(End)) |end| {
+        boss.turn.status = .running;
+        try H.accepted(&daemon, arena, "turn-boss-child", .{ .via_mcp = true, .chat_key = boss.key });
+        switch (end) {
+            .completed => boss.turn.status = .completed,
+            .failed => boss.turn.status = .failed,
+            .aborted => boss.turn.status = .aborted,
+            .stopping => boss.turn.cancel_requested = true,
+            .put_aside => boss.turn.suspend_requested = true,
+        }
+        try H.refused(&daemon, arena, "turn-boss-child", .{ .via_mcp = true, .chat_key = boss.key });
+        const late = try std.fmt.allocPrint(arena, "late-{s}", .{@tagName(end)});
+        // Opening a chat still works; it just proves nothing.
+        try K.open(&daemon, arena, client_id, late, .{ .chat_key = boss.key });
+        try std.testing.expect(try H.starter(&daemon, arena, late) == null);
+        try H.accepted(&daemon, arena, "turn-peer-child", .{ .via_mcp = true, .chat_key = peer.key });
+        boss.turn.cancel_requested = false;
+        boss.turn.suspend_requested = false;
+    }
+
+    // The chat goes on: a new turn, a new key, the same chat. The old key
+    // stays dead beside it.
+    boss.turn.status = .completed;
+    endTurnChatKey(&daemon, boss.turn);
+    const again = try K.running(&daemon, arena, "ws", "boss", "boss-2");
+    try std.testing.expect(!std.mem.eql(u8, boss.key, again.key));
+    try H.accepted(&daemon, arena, "turn-boss-child", .{ .via_mcp = true, .chat_key = again.key });
+    try H.refused(&daemon, arena, "turn-boss-child", .{ .via_mcp = true, .chat_key = boss.key });
+
+    // A stable key for an agent whose connection outlives its turns: good in
+    // whichever turn runs, dead in between.
+    const stable = try daemon.chat_keys.issueForChat(allocator, .{ .workspace_id = "ws", .thread_id = "boss" });
+    try H.accepted(&daemon, arena, "turn-boss-child", .{ .via_mcp = true, .chat_key = @as([]const u8, &stable) });
+    again.turn.status = .completed;
+    _ = daemon.chat_turns.swapRemove(for (daemon.chat_turns.items, 0..) |turn, index| {
+        if (std.mem.eql(u8, turn.turn_id, "turn-boss")) {
+            turn.deinit(allocator);
+            break index;
+        }
+    } else unreachable);
+    try H.refused(&daemon, arena, "turn-boss-child", .{ .via_mcp = true, .chat_key = @as([]const u8, &stable) });
+    _ = try K.running(&daemon, arena, "ws", "boss", "boss-3");
+    try H.accepted(&daemon, arena, "turn-boss-child", .{ .via_mcp = true, .chat_key = @as([]const u8, &stable) });
+
+    // A companion kept out of a workspace asks for it; the kept request has
+    // no key in it.
+    {
+        const service = daemon.store_service.?;
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        try service.store.conn.exec("update companions set scope='selected' where id=?", .{juniper.id});
+    }
+    const blocked = try testPrRpc(&daemon, arena, "chat.subagent.open", .{ .workspace_id = "ws", .parent_thread_id = juniper.thread_id, .provider = "codex", .local_thread_id = "asked", .caller_token = juniper_token, .chat_key = helper.key });
+    try std.testing.expectEqualStrings("workspace_access_required", testPrErrorCode(blocked));
+
+    // An agent's own error text is the one thing it can make Verde keep.
+    chatSinkFailure(peer.turn, try std.fmt.allocPrint(arena, "bad config: X-Verde-Chat-Key={s}", .{peer.key}));
+    try std.testing.expect(std.mem.startsWith(u8, peer.turn.error_message.?, "bad config: X-Verde-Chat-Key=vck1_***"));
+
+    // No key is anywhere in what the daemon wrote.
+    detachTestStoreService(&daemon);
+    var searched: usize = 0;
+    var walker = try tmp.dir.walk(allocator);
+    defer walker.deinit();
+    while (try walker.next(std.testing.io)) |entry| {
+        if (entry.kind != .file) continue;
+        const bytes = try entry.dir.readFileAlloc(std.testing.io, entry.basename, allocator, .limited(64 * 1024 * 1024));
+        defer allocator.free(bytes);
+        searched += bytes.len;
+        for ([_][]const u8{ boss.key, peer.key, helper.key, again.key, &stable }) |key|
+            try std.testing.expect(std.mem.indexOf(u8, bytes, key[chat_keys.PREFIX.len..]) == null);
+    }
+    try std.testing.expect(searched > 0);
+    try attachTestRuntimeStoreService(&daemon, db_path);
+}
+
 test "an agent answers a tool request only for a chat it is proven to have started" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -43386,65 +43726,7 @@ test "an agent answers a tool request only for a chat it is proven to have start
     try attachTestRuntimeStoreService(&daemon, db_path);
     defer detachTestStoreService(&daemon);
 
-    const H = struct {
-        /// A turn in `ws`/`thread` paused on the request "call".
-        fn paused(d: *Daemon, turn_id: []const u8, workspace_id: []const u8, thread_id: []const u8) !*ChatTurn {
-            const a = d.allocator;
-            const turn = try appendTestChatTurn(d, a, turn_id, workspace_id, "/tmp", "Chat", "work", .waiting_approval, 1);
-            a.free(turn.local_thread_id);
-            turn.local_thread_id = "";
-            turn.local_thread_id = try a.dupe(u8, thread_id);
-            const call_id = try a.dupe(u8, "call");
-            const title = try a.dupe(u8, "Run a command");
-            turn.pending_approval = .{ .call_id = call_id, .title = title, .body = try a.dupe(u8, "rm -rf secret") };
-            return turn;
-        }
-        /// Null when the answer went through.
-        fn answer(d: *Daemon, a: std.mem.Allocator, turn_id: []const u8, decision: []const u8, marks: anytype) !?std.json.Value {
-            const raw = try std.json.Stringify.valueAlloc(a, marks, .{});
-            const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
-            var params: std.json.ObjectMap = if (parsed == .object) parsed.object else .empty;
-            try params.put(a, "turn_id", .{ .string = turn_id });
-            try params.put(a, "call_id", .{ .string = "call" });
-            try params.put(a, "decision", .{ .string = decision });
-            const reply = try testPrRpc(d, a, "chat.turn.approve", std.json.Value{ .object = params });
-            return reply.object.get("error");
-        }
-        /// Every refusal reads the same and leaves the request waiting.
-        fn refused(d: *Daemon, a: std.mem.Allocator, turn_id: []const u8, marks: anytype) !void {
-            for ([_][]const u8{ "approve", "deny" }) |decision| {
-                const err = (try answer(d, a, turn_id, decision, marks)) orelse return error.TestExpectedRefusal;
-                try std.testing.expectEqualStrings(approval_policy.REFUSAL_CODE, err.object.get("code").?.string);
-                try std.testing.expectEqualStrings(approval_policy.REFUSAL, err.object.get("message").?.string);
-                if (d.findChatTurn(turn_id)) |turn| try std.testing.expect(turn.approval_decision == null and turn.pending_approval != null);
-            }
-        }
-        fn accepted(d: *Daemon, a: std.mem.Allocator, turn_id: []const u8, marks: anytype) !void {
-            for ([_][]const u8{ "approve", "deny" }, [_]ApprovalDecision{ .approve, .deny }) |decision, expected| {
-                try std.testing.expect(try answer(d, a, turn_id, decision, marks) == null);
-                const turn = d.findChatTurn(turn_id).?;
-                try std.testing.expectEqual(expected, turn.approval_decision.?);
-                turn.approval_decision = null;
-            }
-        }
-        fn open(d: *Daemon, a: std.mem.Allocator, client_id: []const u8, thread_id: []const u8, token: ?[]const u8, parent: ?[]const u8) !void {
-            const reply = try testPrRpc(d, a, store_protocol.METHOD_CHAT_THREAD_UPSERT, .{
-                .mutation = .{ .request_key = try std.fmt.allocPrint(a, "open:{s}:{s}", .{ thread_id, token orelse "" }), .client_id = client_id },
-                .workspace_id = "ws",
-                .thread = .{ .local_thread_id = thread_id, .title = "New Chat", .provider = "codex", .harness = "local_cli" },
-                .caller_token = token,
-                .parent_thread_id = parent,
-            });
-            try std.testing.expectEqualStrings("", testPrErrorCode(reply));
-        }
-        fn starter(d: *Daemon, a: std.mem.Allocator, thread_id: []const u8) !?chat_starters.Chat {
-            const svc = d.store_service.?;
-            lockStoreService(svc);
-            defer svc.mutex.unlock();
-            const start = (try chat_starters.starterOf(svc.store.conn, a, .{ .workspace_id = "ws", .thread_id = thread_id })) orelse return null;
-            return start.starter;
-        }
-    };
+    const H = ApprovalTest;
 
     const registered = try testPrRpc(&daemon, arena, headless.registry.METHOD_DAEMON_CLIENT_REGISTER, .{ .persistent = false });
     const client_id = registered.object.get("result").?.object.get("client_id").?.string;

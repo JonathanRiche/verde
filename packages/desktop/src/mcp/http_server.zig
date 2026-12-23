@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const endpoint_mod = @import("endpoint.zig");
 const telemetry = @import("telemetry.zig");
+const chat_keys = @import("../daemon/chat_keys.zig");
 
 const log = std.log.scoped(.mcp_http);
 
@@ -26,6 +27,9 @@ pub const RequestContext = struct {
     /// `X-Verde-Caller` (contract R6): the calling turn's caller token, which
     /// the daemon verifies. Unverified until then.
     caller_token: ?[]const u8 = null,
+    /// `X-Verde-Chat-Key` (daemon/chat_keys.zig): the calling turn's key,
+    /// which the daemon looks up. Unverified until then.
+    chat_key: ?[]const u8 = null,
 };
 
 /// A null response means the JSON-RPC message was a notification.
@@ -276,6 +280,8 @@ const RequestHeaders = struct {
     client_len: usize = 0,
     caller: [512]u8 = undefined,
     caller_len: usize = 0,
+    chat_key: [chat_keys.KEY_LEN]u8 = undefined,
+    chat_key_state: enum { absent, usable, malformed } = .absent,
 
     fn authorizationValue(self: *const RequestHeaders) []const u8 {
         return self.authorization[0..self.authorization_len];
@@ -295,6 +301,16 @@ const RequestHeaders = struct {
 
     fn nameValue(self: *const RequestHeaders) ?[]const u8 {
         return if (self.name_len == 0) null else self.name[0..self.name_len];
+    }
+
+    /// A header that is no key still says that a key was meant, so it is
+    /// passed on as one that proves nothing.
+    fn chatKeyValue(self: *const RequestHeaders) ?[]const u8 {
+        return switch (self.chat_key_state) {
+            .absent => null,
+            .usable => &self.chat_key,
+            .malformed => "",
+        };
     }
 
     fn clientValue(self: *const RequestHeaders) []const u8 {
@@ -389,6 +405,7 @@ fn handleRequest(state: *State, io: std.Io, request: *std.http.Server.Request) !
         .client_name = client_name,
         .owner = owner,
         .caller_token = if (headers.caller_len == 0) null else headers.caller[0..headers.caller_len],
+        .chat_key = headers.chatKeyValue(),
     }) catch |err| {
         recordHttpFailure(state, io, &headers, method, tool_name, -32603, @errorName(err), started_ns);
         return respondJsonRpcError(request, .internal_server_error, id_value, -32603, @errorName(err));
@@ -553,6 +570,12 @@ fn collectHeaders(request: *const std.http.Server.Request, out: *RequestHeaders)
         } else if (std.ascii.eqlIgnoreCase(header.name, "x-verde-caller")) {
             // Longer values are not tokens this daemon minted; drop them.
             out.caller_len = if (header.value.len <= out.caller.len) copyHeader(&out.caller, header.value) else 0;
+        } else if (std.ascii.eqlIgnoreCase(header.name, chat_keys.HEADER)) {
+            // Two of them cannot both be the chat's.
+            if (out.chat_key_state == .absent and chat_keys.isKey(header.value)) {
+                @memcpy(&out.chat_key, header.value);
+                out.chat_key_state = .usable;
+            } else out.chat_key_state = .malformed;
         }
     }
 }
@@ -769,4 +792,36 @@ test "origin policy accepts only the bound loopback origin" {
     try std.testing.expect(originAllowed("http://127.0.0.1:47371", 47_371));
     try std.testing.expect(originAllowed("http://localhost:47371", 47_371));
     try std.testing.expect(!originAllowed("https://attacker.invalid", 47_371));
+}
+
+test "the chat key header is passed on whole, once, or as a key that proves nothing" {
+    const key = chat_keys.PREFIX ++ comptime @as([64]u8, @splat('a'));
+    const header = "x-verde-chat-key: ";
+    const cases = [_]struct { head: []const u8, expected: ?[]const u8 }{
+        .{ .head = "", .expected = null },
+        .{ .head = header ++ key ++ "\r\n", .expected = key },
+        .{ .head = "X-Verde-Chat-Key: " ++ key ++ "\r\nX-Verde-Caller: vct1.a.b.c\r\n", .expected = key },
+        .{ .head = header ++ "\r\n", .expected = "" },
+        .{ .head = header ++ key ++ "a\r\n", .expected = "" },
+        .{ .head = header ++ key[0 .. key.len - 1] ++ "\r\n", .expected = "" },
+        .{ .head = header ++ "vct1.a.b.c\r\n", .expected = "" },
+        .{ .head = header ++ key ++ "\r\n" ++ header ++ key ++ "\r\n", .expected = "" },
+        // The two proofs never stand in for each other.
+        .{ .head = "X-Verde-Caller: " ++ key ++ "\r\n", .expected = null },
+    };
+    for (cases) |case| {
+        const raw = try std.mem.concat(std.testing.allocator, u8, &.{ "POST /mcp HTTP/1.1\r\nHost: x\r\n", case.head, "\r\n" });
+        defer std.testing.allocator.free(raw);
+        var reader: std.Io.Reader = .fixed(raw);
+        var buffer: [64]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        var server: std.http.Server = .init(&reader, &writer);
+        const request = try server.receiveHead();
+        var headers: RequestHeaders = .{};
+        collectHeaders(&request, &headers);
+        if (case.expected) |expected|
+            try std.testing.expectEqualStrings(expected, headers.chatKeyValue().?)
+        else
+            try std.testing.expect(headers.chatKeyValue() == null);
+    }
 }

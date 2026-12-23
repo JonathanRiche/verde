@@ -315,7 +315,7 @@ fn isTokenByte(byte: u8) bool {
 }
 
 fn looksSecret(token: []const u8) bool {
-    const prefixes = [_][]const u8{ "sk-", "sk_", "ghp_", "gho_", "ghs_", "github_pat_", "xox", "AKIA", "AIza", "glpat-", "eyJ", "vct1." };
+    const prefixes = [_][]const u8{ "sk-", "sk_", "ghp_", "gho_", "ghs_", "github_pat_", "xox", "AKIA", "AIza", "glpat-", "eyJ", "vct1.", "vck1_" };
     for (prefixes) |prefix| {
         if (token.len >= prefix.len + 12 and std.mem.startsWith(u8, token, prefix)) return true;
     }

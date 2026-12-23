@@ -3,11 +3,12 @@
 //!
 //! - A person may answer anything. The daemon cannot see who is on the other
 //!   end of its socket, so a call that is not marked as an agent's (`via_mcp`,
-//!   `via_agent`) and carries no `caller_token` counts as a person. The
-//!   desktop, web and phone apps, including old ones, and paired machines
-//!   passing on their person's answer send exactly that.
-//! - An agent must prove which chat it is with a caller token this daemon
-//!   minted, and may answer only for a chat it is proven to have started
+//!   `via_agent`) and carries neither a `caller_token` nor a `chat_key` counts
+//!   as a person. The desktop, web and phone apps, including old ones, and
+//!   paired machines passing on their person's answer send exactly that.
+//! - An agent must prove which chat it is, with the key its running turn got
+//!   (chat_keys.zig) or a companion's caller token (caller_token.zig), and may
+//!   answer only for a chat it is proven to have started
 //!   (chat_starters.zig), or for a turn on a paired machine that
 //!   `remote_tasks` holds for its companion. It may never answer for its own
 //!   chat. Links and task origins prove nothing: any agent can write them.
@@ -25,13 +26,13 @@
 //! or not, so it learns nothing about other chats.
 
 const std = @import("std");
-const caller_token = @import("caller_token.zig");
-const Chat = caller_token.Caller;
+const Chat = @import("caller_token.zig").Caller;
+const CHAT_KEY_FIELD = @import("chat_keys.zig").FIELD;
 
 pub const REFUSAL_CODE = "access_denied";
 pub const REFUSAL =
     "You can't answer this tool request, so nothing changed. Only the person, or the chat that started the chat asking, can answer it, " ++
-    "and an agent has to prove which chat it is with its caller token. If the request is still open, it is waiting for them.";
+    "and Verde can't tell that you are that chat. If the request is still open, it is waiting for them.";
 
 /// A chat, and the companion it is the current conversation of.
 pub const Party = struct {
@@ -49,28 +50,24 @@ pub const Party = struct {
 
 pub const Caller = union(enum) {
     person,
-    /// Marked as an agent without a token this daemon minted.
+    /// Marked as an agent, without proof of which one.
     unproven_agent,
     chat: Party,
-
-    /// Strings live in `arena`. The companion is the caller's to fill in.
-    pub fn fromParams(arena: std.mem.Allocator, params: std.json.ObjectMap) !Caller {
-        const token = params.get("caller_token") orelse .null;
-        if (token == .null and !marked(params, "via_mcp") and !marked(params, "via_agent")) return .person;
-        if (token != .string) return .unproven_agent;
-        return .{ .chat = .{ .chat = (try caller_token.verifyAlloc(arena, token.string)) orelse return .unproven_agent } };
-    }
-
-    /// Anything but absent, null or false marks an agent: a garbled mark must
-    /// not turn an agent into a person.
-    fn marked(params: std.json.ObjectMap, name: []const u8) bool {
-        return switch (params.get(name) orelse .null) {
-            .null => false,
-            .bool => |value| value,
-            else => true,
-        };
-    }
 };
+
+/// Whether the call is an agent's. Anything but absent, null or false is a
+/// mark: a garbled one must not turn an agent into a person, and nor may a
+/// token or key that proves nothing.
+pub fn fromAgent(params: std.json.ObjectMap) bool {
+    for ([_][]const u8{ "via_mcp", "via_agent", "caller_token", CHAT_KEY_FIELD }) |name| {
+        switch (params.get(name) orelse .null) {
+            .null => {},
+            .bool => |value| if (value) return true,
+            else => return true,
+        }
+    }
+    return false;
+}
 
 /// What the daemon knows about the turn asked about.
 pub const Target = union(enum) {
@@ -145,30 +142,25 @@ test "a companion answers for what its earlier conversations started" {
     try std.testing.expectEqual(Decision.refused, decide(.{ .chat = .{ .chat = earlier } }, remote));
 }
 
-test "a call is a person's only without a token and without an agent mark" {
+test "a call is a person's only without any mark of an agent" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const parse = struct {
-        fn call(a: std.mem.Allocator, raw: []const u8) !Caller {
-            return Caller.fromParams(a, (try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{})).object);
+        fn call(a: std.mem.Allocator, raw: []const u8) !bool {
+            return fromAgent((try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{})).object);
         }
     }.call;
-    for ([_][]const u8{ "{}", "{\"via_mcp\":false,\"caller_token\":null}", "{\"_gateway_actor\":{\"device_id\":\"d\"}}" }) |raw|
-        try std.testing.expect(try parse(arena, raw) == .person);
+    for ([_][]const u8{ "{}", "{\"via_mcp\":false,\"caller_token\":null,\"chat_key\":null}", "{\"_gateway_actor\":{\"device_id\":\"d\"}}" }) |raw|
+        try std.testing.expect(!try parse(arena, raw));
     for ([_][]const u8{
         "{\"via_mcp\":true}",
         "{\"via_agent\":true}",
         "{\"via_mcp\":\"yes\"}",
         "{\"caller_token\":\"\"}",
         "{\"caller_token\":7}",
-        "{\"via_mcp\":true,\"caller_token\":\"vct1.Zm9v.YmFy.00000000000000000000000000000000\"}",
-    }) |raw| try std.testing.expect(try parse(arena, raw) == .unproven_agent);
-
-    const token = try caller_token.mintAlloc(arena, "ws", "chat");
-    const chat = try parse(arena, try std.fmt.allocPrint(arena, "{{\"caller_token\":\"{s}\"}}", .{token}));
-    try std.testing.expect(chat.chat.chat.eql(.{ .workspace_id = "ws", .thread_id = "chat" }));
-    // Another daemon process, so another key.
-    const earlier = try caller_token.mintWithKeyForTest(arena, &@splat(9), "ws", "chat");
-    try std.testing.expect(try parse(arena, try std.fmt.allocPrint(arena, "{{\"caller_token\":\"{s}\"}}", .{earlier})) == .unproven_agent);
+        "{\"chat_key\":\"\"}",
+        "{\"chat_key\":\"vck1_dead\"}",
+        "{\"via_mcp\":false,\"chat_key\":[]}",
+    }) |raw| try std.testing.expect(try parse(arena, raw));
 }

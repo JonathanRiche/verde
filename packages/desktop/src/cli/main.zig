@@ -5372,6 +5372,12 @@ pub fn handleMcp(allocator: std.mem.Allocator, out: output.Output, io: std.Io) !
 /// The daemon verifies it; an explicit `caller_token` argument wins.
 threadlocal var mcp_transport_caller_token: ?[]const u8 = null;
 
+/// The transport's chat key for the tool call being handled: the
+/// `X-Verde-Chat-Key` header on HTTP, never anything on stdio. It is the
+/// proof of which chat calls, so it never comes from tool arguments and goes
+/// only to the daemon requests that act on it (daemon/chat_keys.zig).
+threadlocal var mcp_transport_chat_key: ?[]const u8 = null;
+
 fn mcpCallerToken(arguments: std.json.Value) ?[]const u8 {
     return mcpArgString(arguments, "caller_token") orelse mcp_transport_caller_token;
 }
@@ -5392,6 +5398,8 @@ pub fn handleMcpHttpRequest(
 ) !?[]u8 {
     mcp_transport_caller_token = context.caller_token;
     defer mcp_transport_caller_token = null;
+    mcp_transport_chat_key = context.chat_key;
+    defer mcp_transport_chat_key = null;
     if (context.internal_task_watch) {
         var parsed = try std.json.parseFromSlice(std.json.Value, allocator, request, .{});
         defer parsed.deinit();
@@ -5568,6 +5576,7 @@ fn mcpTaskUpdate(allocator: std.mem.Allocator, out: output.Output, io: std.Io, i
         .call_id = entry.key_ptr.*,
         .decision = if (std.mem.eql(u8, action, "accept")) "approve" else "deny",
         .caller_token = mcpAuthoritativeCallerToken(params),
+        .chat_key = mcp_transport_chat_key,
         .via_mcp = true,
     });
     defer allocator.free(response);
@@ -6006,7 +6015,7 @@ fn mcpToolsList(allocator: std.mem.Allocator, out: output.Output, id_value: std.
     try writeMcpTypedTool(&s, "send_chat_message", "Send a prompt on an existing chat thread daemon-direct (no GUI required) and return the accepted turn_id. The thread and its workspace row must already exist in the daemon store (open_chat creates the thread, the desktop dual-write creates the workspace). Task-capable clients receive an asynchronous task handle; subscribe through subscriptions/listen for completion and input-needed notifications. Set parent_thread_id for automatic Verde parent delivery. Legacy clients can read tail_chat_turn. When the thread already has a running turn, the prompt is queued (status \"queued\") and starts as the next turn, with the returned turn_id, once that turn ends. Pass reasoning_effort to change the effort of a chat you run, starting with this turn.", &CHAT_SEND_MCP_INPUTS);
     try writeMcpTypedTool(&s, "queue_chat_followup", "Steer a running chat pane daemon-direct. Reuse steer_id after an ambiguous response; idle or unsupported panes return invalid_state. A running turn keeps its effort; to change it from the next turn, use send_chat_message with reasoning_effort.", &CHAT_FOLLOWUP_MCP_INPUTS);
     try writeMcpTypedTool(&s, "tail_chat_turn", "Read streamed events and status. Accepted steering is kind=steer with steer_id, message_id, title, body, and images; terminal status follows durable commit.", &CHAT_TAIL_MCP_INPUTS);
-    try writeMcpTypedTool(&s, "approve_chat_turn", "Approve or deny the pending tool approval of a chat you started. Verde must be able to prove it: that you opened the chat with open_chat and who you are (your caller token), so any other call is refused and the request waits for the user; tell the user instead of retrying. You can never answer for your own chat, and being linked to a chat is not enough. For a chat you may answer for, returns not_found both for an unknown turn and for a turn with no pending approval matching call_id; re-check tail_chat_turn before retrying.", &CHAT_APPROVE_MCP_INPUTS);
+    try writeMcpTypedTool(&s, "approve_chat_turn", "Approve or deny the pending tool approval of a chat you started. Verde must be able to prove it: that you opened the chat with open_chat, and that the call comes from your chat's own running turn (Verde checks this by itself; companions also pass their caller token). Any other call is refused and the request waits for the user; tell the user instead of retrying. You can never answer for your own chat, and being linked to a chat is not enough. For a chat you may answer for, returns not_found both for an unknown turn and for a turn with no pending approval matching call_id; re-check tail_chat_turn before retrying.", &CHAT_APPROVE_MCP_INPUTS);
     try writeMcpTypedTool(&s, "stop_chat_turn", "Stop a running chat turn daemon-direct. The interruption still commits durably. Stopping an already-terminal turn is an accepted no-op, not an error.", &CHAT_STOP_MCP_INPUTS);
     try writeMcpTypedTool(&s, "read_chat_thread", "Read a chat thread's durable transcript daemon-direct from the session daemon store. Supports last_n, include_tools=false, and max_body_bytes for large threads; automatically falls back to a bounded recent slice if the full transcript exceeds the transport limit.", &CHAT_READ_MCP_INPUTS);
     try writeMcpTypedTool(&s, "list_issues", "List GitHub issues of a workspace's own repository through the GitHub CLI on the Verde host (read-only, cached for 60 s). Each issue lists the chats already linked to it, so open that chat instead of starting a second one. To start work: open_chat, then send_chat_message with issue set.", &ISSUE_LIST_MCP_INPUTS);
@@ -6411,7 +6420,7 @@ const CHAT_TAIL_MCP_INPUTS = [_]McpToolInput{
 
 const CHAT_APPROVE_MCP_INPUTS = [_]McpToolInput{
     HOST_MCP_INPUT,
-    .{ .name = "caller_token", .type_name = "string", .description = "Your caller token from your instructions. Without one the call is refused." },
+    .{ .name = "caller_token", .type_name = "string", .description = "Companions: your caller token from your instructions. Others omit it." },
     .{ .name = "turn_id", .type_name = "string", .description = "Turn id with the pending approval.", .required = true },
     .{ .name = "call_id", .type_name = "string", .description = "Pending approval call id from the turn's tail events.", .required = true },
     .{ .name = "decision", .type_name = "string", .description = "approve or deny; defaults to approve.", .enum_values = &.{ "approve", "deny" } },
@@ -7492,6 +7501,7 @@ fn mcpToolsCall(
             .call_id = call_id,
             .decision = mcpArgString(arguments, "decision") orelse "approve",
             .caller_token = mcpAuthoritativeCallerToken(arguments),
+            .chat_key = mcp_transport_chat_key,
             .via_mcp = true,
         }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
         defer allocator.free(response);
@@ -7707,6 +7717,7 @@ fn mcpToolsCall(
                         // without a Fast tier reject.
                         .fast_mode = if (creation_settings.fast_mode != null) validated.fast_mode else null,
                         .caller_token = open_caller_token,
+                        .chat_key = mcp_transport_chat_key,
                         .parent_thread_id = open_parent_thread_id,
                     }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
                     defer allocator.free(daemon_response);
@@ -7756,6 +7767,7 @@ fn mcpToolsCall(
                 .reasoning_variant = creation_settings.reasoning_variant,
                 .fast_mode = creation_settings.fast_mode,
                 .caller_token = open_caller_token,
+                .chat_key = mcp_transport_chat_key,
                 .parent_thread_id = open_parent_thread_id,
             }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
             defer allocator.free(daemon_response);
@@ -8898,6 +8910,7 @@ const ChatDaemonOpenArgs = struct {
     reasoning_variant: ?[]const u8 = null,
     fast_mode: ?bool = null,
     caller_token: ?[]const u8 = null,
+    chat_key: ?[]const u8 = null,
     parent_thread_id: ?[]const u8 = null,
 };
 
@@ -8952,6 +8965,7 @@ fn chatDaemonOpenThreadEnvelopeAlloc(allocator: std.mem.Allocator, io: std.Io, o
             .last_activity_at = @divTrunc(unixTimestampMs(), std.time.ms_per_s),
         },
         .caller_token = open.caller_token,
+        .chat_key = open.chat_key,
         .parent_thread_id = open.parent_thread_id,
     };
     var parsed = try client.call(headless.store.METHOD_CHAT_THREAD_UPSERT, request);
@@ -10518,6 +10532,7 @@ fn mcpRemoteHostCall(
         .host = remote_host,
         .tool = tool_name,
         .caller_token = mcpCallerToken(arguments),
+        .chat_key = if (std.mem.eql(u8, tool_name, "approve_chat_turn")) mcp_transport_chat_key else null,
         .arguments = arguments,
     }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
     defer allocator.free(response);

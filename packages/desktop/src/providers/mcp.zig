@@ -7,6 +7,7 @@ const mcp_endpoint = @import("../mcp/endpoint.zig");
 const process_env = @import("../platform/env.zig");
 const provider_cli_version = @import("cli_version.zig");
 const providers_protocol = @import("headless").providers_protocol;
+const chat_keys = @import("../daemon/chat_keys.zig");
 
 const log = std.log.scoped(.provider_mcp);
 
@@ -80,6 +81,42 @@ test "turn caller token is per thread and cleared on null" {
     try std.testing.expect(!seen);
     setTurnCallerToken(null);
     try std.testing.expect(turnCallerToken() == null);
+}
+
+/// The key of the turn whose agent this thread is about to run
+/// (daemon/chat_keys.zig). Only the daemon's turn worker sets it, for as long
+/// as the provider runs, so a title, side reply or any other session never
+/// sees one. A provider may put it only in the `CHAT_KEY_HEADER` of the
+/// chat's own `verde` MCP server.
+threadlocal var turn_chat_key: ?chat_keys.Key = null;
+
+pub const CHAT_KEY_HEADER = chat_keys.HEADER;
+
+pub fn setTurnChatKey(key: ?*const chat_keys.Key) void {
+    if (turn_chat_key) |*old| std.crypto.secureZero(u8, old);
+    turn_chat_key = if (key) |value| value.* else null;
+}
+
+pub fn turnChatKey() ?[]const u8 {
+    return if (turn_chat_key) |*key| key else null;
+}
+
+test "turn chat key is per thread and cleared on null" {
+    try std.testing.expect(turnChatKey() == null);
+    const key: chat_keys.Key = @splat('k');
+    setTurnChatKey(&key);
+    try std.testing.expectEqualStrings(&key, turnChatKey().?);
+    const Other = struct {
+        fn run(seen: *bool) void {
+            seen.* = turnChatKey() != null;
+        }
+    };
+    var seen = true;
+    const thread = try std.Thread.spawn(.{}, Other.run, .{&seen});
+    thread.join();
+    try std.testing.expect(!seen);
+    setTurnChatKey(null);
+    try std.testing.expect(turnChatKey() == null);
 }
 
 /// Loads the daemon's authenticated loopback endpoint for provider-specific

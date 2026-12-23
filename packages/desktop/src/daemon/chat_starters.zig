@@ -2,8 +2,9 @@
 //!
 //! `chat_links` and `chat_task_origins` say who a chat reports to, and any
 //! agent can write those by naming a parent. This ledger holds only what the
-//! daemon proved: a row is written when a call carrying a caller token this
-//! daemon verified (caller_token.zig) created the chat. The first row stands,
+//! daemon proved: a row is written when a call that proved its chat, by its
+//! running turn's key (chat_keys.zig) or a caller token (caller_token.zig),
+//! created the chat. The first row stands,
 //! so nobody can take a chat over later, and a chat that already existed (or
 //! that nobody proved starting) never gets one.
 //!
@@ -54,7 +55,7 @@ pub fn isNew(conn: zqlite.Conn, chat: Chat) !bool {
     return row.int(0) == 0;
 }
 
-/// Records that `start.starter`, proven by its caller token, created `chat`.
+/// Records that `start.starter`, proven to be the caller, created `chat`.
 /// Call only right after creating a chat that `isNew` reported. Write once.
 pub fn record(conn: zqlite.Conn, chat: Chat, start: Start) !void {
     const starter = start.starter;
