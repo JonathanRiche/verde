@@ -93,6 +93,25 @@ pub fn move(conn: zqlite.Conn, from: Chat, to_workspace_id: []const u8) !void {
     );
 }
 
+/// Drops every row that names a deleted chat, as the one started or as the
+/// starter: a chat created later under the same id must not inherit it.
+pub fn forget(conn: zqlite.Conn, chat: Chat) !void {
+    try conn.exec(
+        "delete from chat_starters where (workspace_id=?1 and local_thread_id=?2) or (starter_workspace_id=?1 and starter_thread_id=?2)",
+        .{ chat.workspace_id, chat.thread_id },
+    );
+}
+
+/// `forget` for chats deleted in bulk: every one that `isNew` would report.
+pub fn forgetDeleted(conn: zqlite.Conn) !void {
+    const gone =
+        \\not exists(select 1 from threads t join workspaces w on w.id=t.workspace_id where w.workspace_id=chat_starters.{0s}workspace_id and t.local_thread_id=chat_starters.{1s})
+        \\ and not exists(select 1 from chat_turns k where k.workspace_id=chat_starters.{0s}workspace_id and k.local_thread_id=chat_starters.{1s})
+    ;
+    try conn.execNoArgs(std.fmt.comptimePrint("delete from chat_starters where (" ++ gone ++ ") or (", .{ "", "local_thread_id" }) ++
+        std.fmt.comptimePrint(gone ++ ")", .{ "starter_", "starter_thread_id" }));
+}
+
 test "the first proven starter stands and moves with its chat" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -133,4 +152,43 @@ test "the first proven starter stands and moves with its chat" {
     try std.testing.expect(try starterOf(conn, arena, child) == null);
     const moved = (try starterOf(conn, arena, .{ .workspace_id = "ws2", .thread_id = "child" })).?;
     try std.testing.expect(moved.starter.eql(.{ .workspace_id = "home2", .thread_id = "parent" }));
+}
+
+test "a deleted chat leaves no starter row behind, on either side" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const conn = try zqlite.open(":memory:", zqlite.OpenFlags.Create | zqlite.OpenFlags.EXResCode);
+    defer conn.close();
+    try conn.execNoArgs(
+        \\create table workspaces(id integer primary key,workspace_id text);
+        \\create table threads(workspace_id integer,local_thread_id text);
+        \\create table chat_turns(workspace_id text,local_thread_id text);
+        \\insert into workspaces values(1,'ws');
+        \\insert into threads values(1,'boss'),(1,'a'),(1,'b'),(1,'c');
+        \\insert into chat_turns values('ws','unsaved');
+    );
+    try initialize(conn);
+    const chat = struct {
+        fn at(id: []const u8) Chat {
+            return .{ .workspace_id = "ws", .thread_id = id };
+        }
+    }.at;
+    try record(conn, chat("a"), .{ .starter = chat("boss"), .started_at_ms = 1 });
+    try record(conn, chat("b"), .{ .starter = chat("a"), .started_at_ms = 1 });
+    // A chat may run its first turn before its thread row is saved.
+    try record(conn, chat("c"), .{ .starter = chat("unsaved"), .started_at_ms = 1 });
+    try forgetDeleted(conn);
+    for ([_][]const u8{ "a", "b", "c" }) |id| try std.testing.expect(try starterOf(conn, arena, chat(id)) != null);
+
+    // "a" was started and is a starter; both rows go, whichever way it goes.
+    try forget(conn, chat("a"));
+    try std.testing.expect(try starterOf(conn, arena, chat("a")) == null);
+    try std.testing.expect(try starterOf(conn, arena, chat("b")) == null);
+    try conn.execNoArgs("delete from threads where local_thread_id='c'; delete from chat_turns");
+    try record(conn, chat("a"), .{ .starter = chat("boss"), .started_at_ms = 2 });
+    try record(conn, chat("b"), .{ .starter = chat("gone"), .started_at_ms = 2 });
+    try forgetDeleted(conn);
+    try std.testing.expect(try starterOf(conn, arena, chat("a")) != null);
+    for ([_][]const u8{ "b", "c" }) |id| try std.testing.expect(try starterOf(conn, arena, chat(id)) == null);
 }

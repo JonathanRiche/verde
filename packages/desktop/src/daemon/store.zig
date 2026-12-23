@@ -868,6 +868,8 @@ pub const Store = struct {
             .chat_completion_upsert => |request| self.applyChatCompletionUpsert(request.completion) catch |err| return mapStoreError(err),
             .chat_completion_clear => |request| applied = self.applyChatCompletionClear(request) catch |err| return mapStoreError(err),
         }
+        // The only mutation that deletes chats.
+        if (mutation == .snapshot_replace) chat_starters.forgetDeleted(self.conn) catch |err| return mapStoreError(err);
 
         self.conn.exec(
             "update store_state set store_revision = ?1 where id = 1",
@@ -9833,6 +9835,13 @@ test "snapshot preserves daemon-created thread rows and still drops abandoned dr
     gui_workspace.threads = &.{draft_thread};
     const first_workspaces = [_]store_protocol.Workspace{gui_workspace};
     _ = try store.applyMutation(.{ .snapshot_replace = testSnapshotRequest("mcp-flush-1", 2, false, testSnapshot(&first_workspaces)) });
+    // Each is recorded as the starter of the other, to see which rows stay.
+    const mcp_chat: chat_starters.Chat = .{ .workspace_id = workspace.workspace_id, .thread_id = "thread-mcp" };
+    const draft_chat: chat_starters.Chat = .{ .workspace_id = workspace.workspace_id, .thread_id = "draft-1" };
+    try chat_starters.record(store.conn, mcp_chat, .{ .starter = .{ .workspace_id = workspace.workspace_id, .thread_id = "other" }, .started_at_ms = 1 });
+    try chat_starters.record(store.conn, draft_chat, .{ .starter = mcp_chat, .started_at_ms = 1 });
+    try chat_starters.record(store.conn, .{ .workspace_id = workspace.workspace_id, .thread_id = "other" }, .{ .starter = mcp_chat, .started_at_ms = 1 });
+    try store.conn.exec("insert into threads (workspace_id, sort_index, title, committed, local_thread_id, provider, harness, draft) select workspace_id, 90, 'Other', 1, 'other', provider, harness, '' from threads where local_thread_id = 'thread-mcp'", .{});
 
     var after_first = (try store.conn.row(
         "select count(*) from threads where local_thread_id = 'thread-mcp'",
@@ -9860,6 +9869,11 @@ test "snapshot preserves daemon-created thread rows and still drops abandoned dr
     )).?;
     defer dropped.deinit();
     try std.testing.expectEqual(@as(i64, 0), dropped.int(0));
+    // So does the record of who started it: the id may be used again.
+    var starters = (try store.conn.row("select count(*), coalesce(sum(local_thread_id = 'draft-1'), 0) from chat_starters", .{})).?;
+    defer starters.deinit();
+    try std.testing.expectEqual(@as(i64, 2), starters.int(0));
+    try std.testing.expectEqual(@as(i64, 0), starters.int(1));
 }
 
 test "granular mutations are durable, idempotent, and revision guarded" {
