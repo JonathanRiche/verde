@@ -24,8 +24,12 @@ const LABEL: []const u8 = "Verde connected accounts key";
 
 pub const Outcome = enum {
     ok,
-    /// The store answered: it holds nothing under that name.
+    /// The store is open and holds nothing under that name. It may still be
+    /// another store than the one the key went into.
     missing,
+    /// Nothing under that name shows, but whether the store is locked could not
+    /// be found out.
+    not_visible,
     /// Locked, or out of reach from this login session.
     locked,
     /// The item is there and the store is open, but it belongs to another
@@ -33,8 +37,11 @@ pub const Outcome = enum {
     other_build,
     /// macOS refused in a way that fits either of the two above.
     locked_or_other_build,
-    /// This computer has no secure store.
+    /// No secure store answers: this computer has none, or this process can't
+    /// reach the desktop session it belongs to.
     no_store,
+    /// Linux without the program that talks to the store.
+    no_tool,
     /// Anything else, including a value that isn't a key.
     failed,
 };
@@ -70,11 +77,13 @@ pub const SystemStore = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     service: []const u8 = SERVICE,
-    /// Linux only. Tests point this at a stand-in.
+    /// Linux only. Tests point these at stand-ins.
     secret_tool: []const u8 = SECRET_TOOL,
+    busctl: []const u8 = BUSCTL,
     timeout_ms: i64 = 10_000,
 
     const SECRET_TOOL = "secret-tool";
+    const BUSCTL = "busctl";
 
     pub fn keyStore(self: *SystemStore) KeyStore {
         return .{ .context = self, .vtable = &.{ .load = loadKey, .save = saveKey, .erase = eraseKey } };
@@ -305,14 +314,15 @@ const macos = struct {
         };
     }
 
-    /// While the keychain is locked, "not found" isn't reported as a lost key.
+    /// "Not found" is believed only from an open keychain and a session with a
+    /// screen, as in `refused`.
     fn afterNotFound() Outcome {
         var keychain: ?Ref = null;
         const status = SecKeychainCopyDefault(&keychain);
         if (status != errSecSuccess) return other("open", status);
         const default = keychain orelse return .failed;
         defer CFRelease(default);
-        return if (lockState(default) == .locked) .locked else .missing;
+        return if (lockState(default) == .unlocked and hasScreen()) .missing else .locked;
     }
 
     fn lockState(keychain: Ref) enum { locked, unlocked, unknown } {
@@ -459,7 +469,11 @@ const secret_service = struct {
         if (run.exit_code != 0) return classifyError(run.stderr);
         if (std.mem.trim(u8, run.stdout, &std.ascii.whitespace).len == 0) {
             // Some keyrings hide the items of a locked collection.
-            return if (collectionLocked(self)) .locked else .missing;
+            return switch (collectionLock(self)) {
+                .locked => .locked,
+                .unlocked => .missing,
+                .unknown => .not_visible,
+            };
         }
         var lines = std.mem.splitScalar(u8, run.stdout, '\n');
         while (lines.next()) |line| {
@@ -496,14 +510,15 @@ const secret_service = struct {
         return if (found == .ok) .failed else found;
     }
 
-    /// Only ever turns "missing" into the safer "locked"; without `busctl`
-    /// the first answer stands.
-    fn collectionLocked(self: *SystemStore) bool {
-        if (builtin.is_test) return false;
+    fn collectionLock(self: *SystemStore) enum { locked, unlocked, unknown } {
+        if (builtin.is_test and std.mem.eql(u8, self.busctl, SystemStore.BUSCTL)) return .unknown;
         var out: [64]u8 = undefined;
         var err: [512]u8 = undefined;
-        const run = runTool(self, &.{ "busctl", "--user", "get-property", "org.freedesktop.secrets", "/org/freedesktop/secrets/aliases/default", "org.freedesktop.Secret.Collection", "Locked" }, null, &out, &err);
-        return run.outcome == .ok and run.exit_code == 0 and std.mem.startsWith(u8, run.stdout, "b true");
+        const run = runTool(self, &.{ self.busctl, "--user", "get-property", "org.freedesktop.secrets", "/org/freedesktop/secrets/aliases/default", "org.freedesktop.Secret.Collection", "Locked" }, null, &out, &err);
+        if (run.outcome != .ok or run.exit_code != 0) return .unknown;
+        const answer = std.mem.trim(u8, run.stdout, &std.ascii.whitespace);
+        if (std.mem.eql(u8, answer, "b true")) return .locked;
+        return if (std.mem.eql(u8, answer, "b false")) .unlocked else .unknown;
     }
 
     /// `secret-tool` has one exit code for everything; the text comes from
@@ -543,7 +558,7 @@ const secret_service = struct {
             .stdin = if (input == null) .ignore else .pipe,
             .stdout = .pipe,
             .stderr = .pipe,
-        }) catch |err| return .{ .outcome = if (err == error.FileNotFound) .no_store else .failed };
+        }) catch |err| return .{ .outcome = if (err == error.FileNotFound) .no_tool else .failed };
         defer if (child.child.id != null) child.kill(io);
         const deadline = nowMs(io) + self.timeout_ms;
 
@@ -648,7 +663,8 @@ const FakeTool = struct {
     }
 
     fn store(self: *FakeTool) SystemStore {
-        return .{ .allocator = testing.allocator, .io = testing.io, .secret_tool = self.path, .timeout_ms = 5_000 };
+        // One stand-in for both: only `busctl` is asked with `--user` first.
+        return .{ .allocator = testing.allocator, .io = testing.io, .secret_tool = self.path, .busctl = self.path, .timeout_ms = 5_000 };
     }
 
     fn load(body: []const u8, key: *Key) !Outcome {
@@ -683,7 +699,6 @@ test "Secret Service answers map to distinct outcomes" {
         &key,
     ));
     try testing.expectEqual(@as(Key, @splat(0)), key);
-    try testing.expectEqual(Outcome.missing, try FakeTool.load("exit 0", &key));
     try testing.expectEqual(Outcome.no_store, try FakeTool.load(
         "echo 'secret-tool: The name org.freedesktop.secrets was not provided by any .service files' >&2; exit 1",
         &key,
@@ -697,12 +712,41 @@ test "Secret Service answers map to distinct outcomes" {
     try testing.expectEqual(Outcome.failed, try FakeTool.load("head -c 5000 /dev/zero", &key));
 
     var absent: SystemStore = .{ .allocator = testing.allocator, .io = testing.io, .secret_tool = "/nonexistent/secret-tool" };
-    try testing.expectEqual(Outcome.no_store, absent.keyStore().load("key-1", &key));
+    try testing.expectEqual(Outcome.no_tool, absent.keyStore().load("key-1", &key));
+}
+
+test "an empty answer means a missing key only when the keyring says it is open" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var key: Key = @splat(0);
+    for ([_]struct { lock: []const u8, outcome: Outcome }{
+        .{ .lock = "echo 'b false'", .outcome = .missing },
+        .{ .lock = "echo 'b true'", .outcome = .locked },
+        // busctl fails, says something else, or the keyring has no default.
+        .{ .lock = "exit 1", .outcome = .not_visible },
+        .{ .lock = "echo 'b false'; exit 1", .outcome = .not_visible },
+        .{ .lock = "echo 's \"b false\"'", .outcome = .not_visible },
+        .{ .lock = "echo 'Unknown object' >&2; exit 1", .outcome = .not_visible },
+        .{ .lock = "", .outcome = .not_visible },
+    }) |case| {
+        const body = try std.fmt.allocPrint(testing.allocator, "if [ \"$1\" = --user ]; then {s}; fi", .{if (case.lock.len == 0) ":" else case.lock});
+        defer testing.allocator.free(body);
+        try testing.expectEqual(case.outcome, try FakeTool.load(body, &key));
+    }
+
+    var tool: FakeTool = undefined;
+    try tool.init("[ \"$1\" = --user ] && sleep 30; exit 0");
+    defer tool.deinit();
+    var system = tool.store();
+    system.timeout_ms = 200;
+    try testing.expectEqual(Outcome.not_visible, system.keyStore().load("key-1", &key));
+    // Not installed, as on systems without systemd.
+    system.busctl = "/nonexistent/busctl";
+    try testing.expectEqual(Outcome.not_visible, system.keyStore().load("key-1", &key));
 }
 
 test "a locked key is not reported as deleted or gone" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
-    const search = "if [ $1 = clear ]; then exit 1; fi; ";
+    const search = "if [ $1 = clear ]; then exit 1; fi; if [ \"$1\" = --user ]; then echo 'b false'; exit; fi; ";
     for ([_]struct { body: []const u8, outcome: Outcome }{
         .{ .body = search ++ "echo '[/1]'; echo 'secret-tool: Cannot get secret of a locked object' >&2", .outcome = .locked },
         .{ .body = search, .outcome = .missing },

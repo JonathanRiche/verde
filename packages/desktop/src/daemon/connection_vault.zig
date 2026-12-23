@@ -3,8 +3,9 @@
 //!
 //! Every reason a sign-in can't be read or saved is a named `State`. Nothing is
 //! ever written unencrypted, kept only in memory without the caller asking for
-//! that, or replaced because its key can't be read. `startFresh` is the only
-//! way past an unreadable file, and it sets that file aside.
+//! that, or replaced because its key can't be read. `startFresh` and `restore`
+//! are the only ways past an unreadable file, and both set that file aside.
+//! `restore` puts a set-aside file back once its key can be read again.
 //!
 //! `connections.vault`, integers little endian:
 //!
@@ -43,6 +44,8 @@ pub const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
 /// A writer may be waiting on the secure store, which has its own time limit.
 const LOCK_WAIT_MS: i64 = 45_000;
 const LOCK_POLL_MS: i64 = 10;
+/// Each may cost a question to the secure store, so only the newest count.
+const MAX_SET_ASIDE_LOOKED_AT: usize = 8;
 
 const MAGIC = "VERDECNX";
 const KEY_ID_BYTES: usize = 16;
@@ -77,15 +80,24 @@ pub const Storage = enum {
 /// Whether sign-ins can be read and saved right now, and if not, why.
 pub const State = enum {
     ready,
+    /// Like `ready`, but nothing is saved now and `restore` could bring back
+    /// sign-ins that were set aside.
+    ready_earlier_found,
     memory_only,
     store_locked,
     key_from_other_build,
     store_locked_or_key_from_other_build,
     key_missing,
+    store_locked_or_key_missing,
+    /// The current file can't be opened here, but `restore` could bring back
+    /// sign-ins that were set aside.
+    earlier_found,
     file_damaged,
     file_from_newer_version,
     file_unreadable,
+    /// Only while nothing is saved; with a saved file it is `store_locked`.
     no_secure_store,
+    secret_tool_missing,
     store_failed,
 
     /// A sentence for the person using Verde.
@@ -96,34 +108,44 @@ pub const State = enum {
     fn messageFor(self: State, os: std.Target.Os.Tag) []const u8 {
         return switch (self) {
             .ready => "Your sign-ins are kept encrypted on this computer.",
+            .ready_earlier_found => "No accounts are connected, but Verde can open saved sign-ins it set aside earlier. Put them back, or connect your accounts again.",
             .memory_only => "Your sign-ins are kept only until Verde's background service restarts.",
             .store_locked => switch (os) {
                 .macos => "This Mac's keychain is locked for Verde's background service. Open Verde on the Mac itself while signed in, then try again.",
                 .windows => "Verde's background service can't reach Windows' saved passwords from here. Open Verde on the PC itself while signed in, then try again.",
-                else => "This computer's keyring is locked. Unlock it, then try again.",
+                else => "This computer's keyring is locked, or Verde can't reach it. Unlock it, or open Verde from your desktop session, then try again.",
             },
             .key_from_other_build => "This build of Verde can't open the key saved by another build. Use that build, or start fresh and connect your accounts again.",
             .store_locked_or_key_from_other_build => "This Mac's keychain won't give Verde its key. It may be locked for Verde's background service: open Verde on the Mac itself while signed in, then try again. If that doesn't help, another build of Verde saved the key: use that build, or start fresh and connect your accounts again.",
-            .key_missing => "The key for your saved sign-ins is gone. Connect your accounts again.",
+            .key_missing => switch (os) {
+                .macos, .windows => "Verde can't find the key for your saved sign-ins. Start fresh and connect your accounts again. Verde keeps the old file, in case the key comes back.",
+                else => "Verde can't find the key for your saved sign-ins. If you use another desktop or keyring, open that one and try again. Or start fresh and connect your accounts again.",
+            },
+            .store_locked_or_key_missing => "Verde can't find the key for your saved sign-ins, and can't tell whether your keyring is locked. Unlock it, or open the desktop or keyring you used before, then try again. Or start fresh and connect your accounts again.",
+            .earlier_found => "Verde can't open your latest saved sign-ins here, but it can open earlier ones it set aside. Put those back, or start fresh and connect your accounts again. Either way, Verde keeps the file it can't open.",
             .file_damaged => "The file with your saved sign-ins is damaged. Verde left it as it is. Start fresh to set it aside and connect your accounts again.",
             .file_from_newer_version => "Your sign-ins were saved by a newer version of Verde. Update Verde to use them.",
             .file_unreadable => "Verde can't read the file with your saved sign-ins. Check that you have access to it, then try again.",
             .no_secure_store => "This computer has no secure place to keep sign-ins. Verde can keep them until its background service restarts, if you choose that.",
+            .secret_tool_missing => "Verde needs the program secret-tool to reach this computer's keyring, and it isn't installed. Install it (the package is usually called libsecret or libsecret-tools), then try again.",
             .store_failed => "This computer's secure store didn't work as expected. Try again.",
         };
     }
 };
 
-/// One error per blocking `State`; `stateOf` maps back.
+/// One error per blocking `State`; `stateOf` maps back. `earlier_found` has
+/// none: only `state` looks for set-aside files.
 pub const BlockedError = error{
     StoreLocked,
     KeyFromOtherBuild,
     StoreLockedOrKeyFromOtherBuild,
     KeyMissing,
+    StoreLockedOrKeyMissing,
     FileDamaged,
     FileFromNewerVersion,
     FileUnreadable,
     NoSecureStore,
+    SecretToolMissing,
     StoreFailed,
 };
 
@@ -138,6 +160,10 @@ pub const Error = BlockedError || error{
     WriteFailed,
     /// Saved sign-ins are fine, or there are none, so nothing was set aside.
     StartFreshNotNeeded,
+    /// No set-aside file has that name.
+    NotSetAside,
+    /// The current file opens and has sign-ins in it, so nothing was put back.
+    NewerSignInsExist,
     OutOfMemory,
 } || (if (builtin.is_test) error{SimulatedCrash} else error{});
 
@@ -149,14 +175,34 @@ pub fn stateOf(err: Error) ?State {
         error.KeyFromOtherBuild => .key_from_other_build,
         error.StoreLockedOrKeyFromOtherBuild => .store_locked_or_key_from_other_build,
         error.KeyMissing => .key_missing,
+        error.StoreLockedOrKeyMissing => .store_locked_or_key_missing,
         error.FileDamaged => .file_damaged,
         error.FileFromNewerVersion => .file_from_newer_version,
         error.FileUnreadable => .file_unreadable,
         error.NoSecureStore => .no_secure_store,
+        error.SecretToolMissing => .secret_tool_missing,
         error.StoreFailed => .store_failed,
         else => null,
     };
 }
+
+/// How a sign-in was saved. Anything but `saved` is worth telling the person.
+pub const Saved = enum {
+    saved,
+    /// The key was gone from the open secure store, so Verde put it back.
+    key_put_back,
+    /// Encrypted with the key in memory, but the store did not confirm that it
+    /// still has it: locked, out of reach, or not taking it back.
+    key_not_confirmed,
+
+    pub fn message(self: Saved) []const u8 {
+        return switch (self) {
+            .saved => "Saved.",
+            .key_put_back => "Saved. The key for your saved sign-ins was missing from this computer's secure store, so Verde put it back. If you use more than one keyring, it is now in the one that is open.",
+            .key_not_confirmed => "Saved, but Verde couldn't check that this computer's secure store still has the key. If it doesn't, you will have to connect your accounts again after Verde's background service restarts.",
+        };
+    }
+};
 
 /// A decrypted value. `deinit` wipes it.
 pub const Secret = struct {
@@ -174,6 +220,21 @@ pub const Listed = struct { id: []u8, kind: Kind };
 
 pub fn freeList(allocator: std.mem.Allocator, items: []Listed) void {
     for (items) |item| allocator.free(item.id);
+    allocator.free(items);
+}
+
+/// A file `startFresh` or `restore` moved out of the way.
+pub const SetAside = struct {
+    /// In the data folder; ends in the UTC time and a random part.
+    name: []u8,
+    /// `ready` when `restore` can use it now, otherwise why not.
+    state: State,
+    /// Unverified unless `ready`.
+    connections: u32,
+};
+
+pub fn freeSetAside(allocator: std.mem.Allocator, items: []SetAside) void {
+    for (items) |item| allocator.free(item.name);
     allocator.free(items);
 }
 
@@ -226,21 +287,28 @@ pub const Vault = struct {
         if (self.storage == .memory_only) return .memory_only;
         self.mutex.lock();
         defer self.mutex.unlock();
-        self.checkLocked() catch |err| {
+        const empty = self.checkLocked() catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (canSetAside(err) and try self.findEarlier()) return .earlier_found;
             return stateOf(err) orelse .store_failed;
         };
-        return .ready;
+        return if (empty and try self.findEarlier()) .ready_earlier_found else .ready;
     }
 
     /// Saves `secret` for a connection, replacing what it had. The caller
     /// still owns `secret` and should wipe it.
-    pub fn put(self: *Vault, id: []const u8, kind: Kind, secret: []const u8) Error!void {
+    ///
+    /// Goes on with the key in memory if the store has locked itself since:
+    /// refusing would lose a renewed sign-in for certain. The result says so.
+    pub fn put(self: *Vault, id: []const u8, kind: Kind, secret: []const u8) Error!Saved {
         try validateId(id);
         if (secret.len > MAX_SECRET_BYTES) return error.SecretTooLarge;
         self.mutex.lock();
         defer self.mutex.unlock();
-        if (self.storage == .memory_only) return self.putInMemory(id, kind, secret);
+        if (self.storage == .memory_only) {
+            try self.putInMemory(id, kind, secret);
+            return .saved;
+        }
 
         var guard = try self.lockFile();
         defer guard.release(self.io);
@@ -248,9 +316,12 @@ pub const Vault = struct {
         defer if (bytes) |existing| self.allocator.free(existing);
         if (bytes) |existing| {
             const body = try parse(existing);
+            const from_memory = self.holdsKey(body.key_id);
             const key = try self.keyFor(body.key_id);
             try verifySeal(existing, key);
-            return self.rewrite(guard.dir, body, key, .{ .put = .{ .id = id, .kind = kind, .secret = secret } });
+            const saved: Saved = if (from_memory) self.confirmKey(body.key_id, key) else .saved;
+            try self.rewrite(guard.dir, body, key, .{ .put = .{ .id = id, .kind = kind, .secret = secret } });
+            return saved;
         }
         const key_id = try self.createKey();
         // Nothing refers to the new key until the file is in place.
@@ -258,6 +329,7 @@ pub const Vault = struct {
         try self.reach(.key_saved);
         const empty: Body = .{ .key_id = key_id, .count = 0, .entries = &.{} };
         try self.rewrite(guard.dir, empty, &self.cached.?.key, .{ .put = .{ .id = id, .kind = kind, .secret = secret } });
+        return .saved;
     }
 
     /// Null when nothing is saved for the connection. The caller wipes the
@@ -343,15 +415,7 @@ pub const Vault = struct {
         defer self.allocator.free(bytes);
         if (self.checkBytes(bytes)) |_| {
             return error.StartFreshNotNeeded;
-        } else |err| switch (err) {
-            error.KeyFromOtherBuild,
-            error.StoreLockedOrKeyFromOtherBuild,
-            error.KeyMissing,
-            error.FileDamaged,
-            error.FileFromNewerVersion,
-            => {},
-            else => return err,
-        }
+        } else |err| if (!canSetAside(err)) return err;
 
         const aside = try self.setAsideName(allocator);
         errdefer allocator.free(aside);
@@ -372,6 +436,144 @@ pub const Vault = struct {
         return aside;
     }
 
+    /// The files set aside in this home, newest first, and whether each could be
+    /// put back. The caller releases them with `freeSetAside`.
+    pub fn listSetAside(self: *Vault, allocator: std.mem.Allocator) Error![]SetAside {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var items: std.ArrayList(SetAside) = .empty;
+        errdefer {
+            for (items.items) |item| allocator.free(item.name);
+            items.deinit(allocator);
+        }
+        if (self.storage == .memory_only) return items.toOwnedSlice(allocator);
+        var dir = self.openDir() catch |err| return if (err == error.FileNotFound) items.toOwnedSlice(allocator) else error.FileUnreadable;
+        defer dir.close(self.io);
+        const names = try self.setAsideNames(dir);
+        defer names.deinit(self.allocator);
+        for (names.slice()) |*name| {
+            const looked = try self.lookAtSetAside(dir, name);
+            const owned = try allocator.dupe(u8, name);
+            errdefer allocator.free(owned);
+            try items.append(allocator, .{ .name = owned, .state = looked.state, .connections = looked.connections });
+        }
+        return items.toOwnedSlice(allocator);
+    }
+
+    /// Puts a set-aside file back, once its key can be read again. A current
+    /// file that opens and has sign-ins in it is never replaced or merged:
+    /// `NewerSignInsExist`. One that can't be opened here is set aside in turn
+    /// and can come back the same way; the result is its new name, which the
+    /// caller owns, or null when there was nothing to keep.
+    pub fn restore(self: *Vault, allocator: std.mem.Allocator, name: []const u8) Error!?[]u8 {
+        if (self.storage == .memory_only or !isSetAsideName(name)) return error.NotSetAside;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var guard = try self.lockFile();
+        defer guard.release(self.io);
+        {
+            const earlier = try self.readNamed(guard.dir, name) orelse return error.NotSetAside;
+            defer self.allocator.free(earlier);
+            _ = try self.checkApart(earlier);
+        }
+
+        var aside: ?[]u8 = null;
+        errdefer if (aside) |owned| allocator.free(owned);
+        if (try self.readFile(guard.dir)) |bytes| {
+            defer self.allocator.free(bytes);
+            if (self.checkBytes(bytes)) |count| {
+                if (count > 0) return error.NewerSignInsExist;
+                // Nothing in it, so it may go: the rename below replaces it.
+            } else |err| {
+                if (!canSetAside(err)) return err;
+                aside = try self.setAsideName(allocator);
+            }
+        }
+        if (aside) |new_name| {
+            guard.dir.renamePreserve(FILE_NAME, guard.dir, new_name, self.io) catch return error.WriteFailed;
+        }
+        errdefer if (aside) |new_name| {
+            if (!self.crashed()) guard.dir.renamePreserve(new_name, guard.dir, FILE_NAME, self.io) catch
+                note(.err, "could not put the connections file back after a failed restore", .{});
+        };
+        try self.reach(.set_aside);
+        guard.dir.rename(name, guard.dir, FILE_NAME, self.io) catch return error.WriteFailed;
+        self.syncDir(guard.dir);
+        note(.info, "set-aside connections file put back", .{});
+        return aside;
+    }
+
+    const Looked = struct { state: State, connections: u32 };
+
+    fn lookAtSetAside(self: *Vault, dir: std.Io.Dir, name: []const u8) error{OutOfMemory}!Looked {
+        var looked: Looked = .{ .state = .ready, .connections = 0 };
+        self.lookInto(dir, name, &looked) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            looked.state = stateOf(err) orelse .store_failed;
+        };
+        return looked;
+    }
+
+    fn lookInto(self: *Vault, dir: std.Io.Dir, name: []const u8, looked: *Looked) Error!void {
+        const bytes = try self.readNamed(dir, name) orelse return error.FileUnreadable;
+        defer self.allocator.free(bytes);
+        looked.connections = (try parse(bytes)).count;
+        looked.connections = try self.checkApart(bytes);
+    }
+
+    /// Whether a set-aside file has sign-ins that could be put back now.
+    fn findEarlier(self: *Vault) error{OutOfMemory}!bool {
+        var dir = self.openDir() catch return false;
+        defer dir.close(self.io);
+        const names = self.setAsideNames(dir) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+        defer names.deinit(self.allocator);
+        for (names.slice()) |*name| {
+            const looked = try self.lookAtSetAside(dir, name);
+            if (looked.state == .ready and looked.connections > 0) return true;
+        }
+        return false;
+    }
+
+    /// Checks a file's key and seal without touching the key in memory, which
+    /// belongs to the current file. Returns how many sign-ins it has.
+    fn checkApart(self: *Vault, bytes: []const u8) BlockedError!u32 {
+        const body = try parse(bytes);
+        var key: Key = undefined;
+        defer std.crypto.secureZero(u8, &key);
+        try self.loadFileKey(body.key_id, &key);
+        try verifySeal(bytes, &key);
+        return body.count;
+    }
+
+    const SetAsideNames = struct {
+        items: std.ArrayList(SetAsideName),
+
+        fn deinit(self: SetAsideNames, allocator: std.mem.Allocator) void {
+            var items = self.items;
+            items.deinit(allocator);
+        }
+
+        fn slice(self: SetAsideNames) []const SetAsideName {
+            return self.items.items[0..@min(self.items.items.len, MAX_SET_ASIDE_LOOKED_AT)];
+        }
+
+        /// The names sort by time.
+        fn newer(_: void, a: SetAsideName, b: SetAsideName) bool {
+            return std.mem.order(u8, &a, &b) == .gt;
+        }
+    };
+
+    fn setAsideNames(self: *Vault, dir: std.Io.Dir) error{ OutOfMemory, FileUnreadable }!SetAsideNames {
+        var names: SetAsideNames = .{ .items = .empty };
+        errdefer names.deinit(self.allocator);
+        var entries = dir.iterate();
+        while (entries.next(self.io) catch return error.FileUnreadable) |entry| {
+            if (isSetAsideName(entry.name)) try names.items.append(self.allocator, entry.name[0..SET_ASIDE_NAME_BYTES].*);
+        }
+        std.mem.sort(SetAsideName, names.items.items, {}, SetAsideNames.newer);
+        return names;
+    }
+
     fn putInMemory(self: *Vault, id: []const u8, kind: Kind, secret: []const u8) Error!void {
         if (!self.memory.contains(id) and self.memory.count() >= MAX_CONNECTIONS) return error.TooManyConnections;
         const bytes = try self.allocator.dupe(u8, secret);
@@ -387,10 +589,11 @@ pub const Vault = struct {
         try self.memory.put(self.allocator, owned_id, held);
     }
 
-    fn checkLocked(self: *Vault) Error!void {
+    /// Whether nothing is saved.
+    fn checkLocked(self: *Vault) Error!bool {
         if (try self.readFileUnlocked()) |bytes| {
             defer self.allocator.free(bytes);
-            return self.checkBytes(bytes);
+            return try self.checkBytes(bytes) == 0;
         }
         // Nothing saved yet. Looking for a key that can't exist shows whether
         // the store answers.
@@ -398,23 +601,63 @@ pub const Vault = struct {
         defer std.crypto.secureZero(u8, &probe);
         var id: KeyId = undefined;
         self.io.randomSecure(&id) catch return error.StoreFailed;
-        loadKey(self.keys, id, &probe) catch |err| if (err != error.KeyMissing) return err;
+        loadKey(self.keys, id, &probe) catch |err| switch (err) {
+            error.KeyMissing, error.StoreLockedOrKeyMissing => {},
+            else => return err,
+        };
+        return true;
     }
 
-    fn checkBytes(self: *Vault, bytes: []const u8) Error!void {
+    /// Returns how many sign-ins the file has.
+    fn checkBytes(self: *Vault, bytes: []const u8) Error!u32 {
         const body = try parse(bytes);
         try verifySeal(bytes, try self.keyFor(body.key_id));
+        return body.count;
+    }
+
+    fn holdsKey(self: *const Vault, id: KeyId) bool {
+        const cached = self.cached orelse return false;
+        return std.mem.eql(u8, &cached.id, &id);
     }
 
     fn keyFor(self: *Vault, id: KeyId) BlockedError!*const Key {
-        if (self.cached) |*cached| if (std.mem.eql(u8, &cached.id, &id)) return &cached.key;
+        if (self.holdsKey(id)) return &self.cached.?.key;
         var key: Key = undefined;
         defer std.crypto.secureZero(u8, &key);
-        loadKey(self.keys, id, &key) catch |err| {
+        self.loadFileKey(id, &key) catch |err| {
             note(.warn, "connections key is not available: {s}", .{@errorName(err)});
             return err;
         };
         return self.remember(id, &key);
+    }
+
+    /// The key of a file that exists. A store that held its key exists too, so
+    /// "none here" means out of reach, not that memory is the only choice.
+    fn loadFileKey(self: *Vault, id: KeyId, key: *Key) BlockedError!void {
+        loadKey(self.keys, id, key) catch |err| return if (err == error.NoSecureStore) error.StoreLocked else err;
+    }
+
+    /// Looks whether the store still has the key in memory, and puts it back if
+    /// it is gone. Only for a key the current file was just checked with. A
+    /// store that is locked, or may be, is never written to.
+    fn confirmKey(self: *Vault, id: KeyId, key: *const Key) Saved {
+        var found: Key = undefined;
+        defer std.crypto.secureZero(u8, &found);
+        var buffer: NameBuffer = undefined;
+        const name = keyName(&buffer, id);
+        var outcome = self.keys.load(name, &found);
+        const gone = outcome == .missing;
+        if (gone) {
+            outcome = self.keys.save(name, key);
+            if (outcome == .ok) outcome = self.keys.load(name, &found);
+        }
+        if (outcome != .ok or !std.crypto.timing_safe.eql(Key, key.*, found)) {
+            note(.warn, "the secure store did not confirm the connections key: {s}", .{@tagName(outcome)});
+            return .key_not_confirmed;
+        }
+        if (!gone) return .saved;
+        note(.warn, "the connections key was gone from the secure store and was put back", .{});
+        return .key_put_back;
     }
 
     fn remember(self: *Vault, id: KeyId, key: *const Key) *const Key {
@@ -445,7 +688,10 @@ pub const Vault = struct {
         if (outcome != .ok or !std.crypto.timing_safe.eql(Key, key, back)) {
             _ = self.keys.erase(name);
             note(.warn, "a new connections key could not be read back: {s}", .{@tagName(outcome)});
-            blockedBy(outcome) catch |err| if (err != error.KeyMissing) return err;
+            blockedBy(outcome) catch |err| switch (err) {
+                error.KeyMissing, error.StoreLockedOrKeyMissing => {},
+                else => return err,
+            };
             return error.StoreFailed;
         }
         _ = self.remember(id, &key);
@@ -597,7 +843,7 @@ pub const Vault = struct {
     }
 
     fn openDir(self: *Vault) !std.Io.Dir {
-        return std.Io.Dir.cwd().openDir(self.io, self.data_dir, .{ .iterate = builtin.os.tag != .windows });
+        return std.Io.Dir.cwd().openDir(self.io, self.data_dir, .{ .iterate = true });
     }
 
     /// Replacement is atomic, so readers need no lock.
@@ -608,8 +854,12 @@ pub const Vault = struct {
     }
 
     fn readFile(self: *Vault, dir: std.Io.Dir) Error!?[]u8 {
+        return self.readNamed(dir, FILE_NAME);
+    }
+
+    fn readNamed(self: *Vault, dir: std.Io.Dir, name: []const u8) Error!?[]u8 {
         const io = self.io;
-        var file = dir.openFile(io, FILE_NAME, .{ .follow_symlinks = false }) catch |err|
+        var file = openForReading(io, dir, name) catch |err|
             return if (err == error.FileNotFound) null else error.FileUnreadable;
         defer file.close(io);
         const stat = file.stat(io) catch return error.FileUnreadable;
@@ -656,6 +906,53 @@ pub const Vault = struct {
         return fault.crash and fault.reached;
     }
 };
+
+/// Opens without following a link, and without waiting for a writer when the
+/// name turns out to be a pipe: the caller refuses that by its type.
+fn openForReading(io: std.Io, dir: std.Io.Dir, name: []const u8) !std.Io.File {
+    if (builtin.os.tag == .windows) return dir.openFile(io, name, .{ .follow_symlinks = false });
+    const fd = try std.posix.openat(dir.handle, name, .{
+        .ACCMODE = .RDONLY,
+        .NOFOLLOW = true,
+        .NONBLOCK = true,
+        .NOCTTY = true,
+        .CLOEXEC = true,
+    }, 0);
+    return .{ .handle = fd, .flags = .{ .nonblocking = true } };
+}
+
+/// Trouble with the current file that moving it out of the way gets past.
+/// While the store is locked or failing, waiting may fix it instead.
+fn canSetAside(err: Error) bool {
+    return switch (err) {
+        error.KeyFromOtherBuild,
+        error.StoreLockedOrKeyFromOtherBuild,
+        error.KeyMissing,
+        error.StoreLockedOrKeyMissing,
+        error.FileDamaged,
+        error.FileFromNewerVersion,
+        => true,
+        else => false,
+    };
+}
+
+const SET_ASIDE_PATTERN = SET_ASIDE_PREFIX ++ "dddddddd-dddddd-xxxxxxxx";
+const SET_ASIDE_NAME_BYTES = SET_ASIDE_PATTERN.len;
+const SetAsideName = [SET_ASIDE_NAME_BYTES]u8;
+
+/// Exactly what `setAsideName` makes, so a name can't lead to another file.
+fn isSetAsideName(name: []const u8) bool {
+    if (name.len != SET_ASIDE_NAME_BYTES or !std.mem.startsWith(u8, name, SET_ASIDE_PREFIX)) return false;
+    for (name[SET_ASIDE_PREFIX.len..], SET_ASIDE_PATTERN[SET_ASIDE_PREFIX.len..]) |byte, wanted| {
+        const fits = switch (wanted) {
+            'd' => std.ascii.isDigit(byte),
+            'x' => std.ascii.isDigit(byte) or (byte >= 'a' and byte <= 'f'),
+            else => byte == wanted,
+        };
+        if (!fits) return false;
+    }
+    return true;
+}
 
 /// Points where tests stop a save, as a failure that is cleaned up after or as
 /// a crash that isn't.
@@ -799,10 +1096,12 @@ fn blockedBy(outcome: key_store.Outcome) BlockedError!void {
     return switch (outcome) {
         .ok => {},
         .missing => error.KeyMissing,
+        .not_visible => error.StoreLockedOrKeyMissing,
         .locked => error.StoreLocked,
         .other_build => error.KeyFromOtherBuild,
         .locked_or_other_build => error.StoreLockedOrKeyFromOtherBuild,
         .no_store => error.NoSecureStore,
+        .no_tool => error.SecretToolMissing,
         .failed => error.StoreFailed,
     };
 }
@@ -989,9 +1288,9 @@ test "sign-ins survive a restart and can be replaced, listed and removed" {
         try testing.expectEqual(State.ready, try vault.state());
         try testing.expectEqual(0, try home.names(FILE_NAME));
 
-        try vault.put("linear", .oauth, "first");
-        try vault.put("notion", .api_key, "");
-        try vault.put("linear", .oauth, "second");
+        _ = try vault.put("linear", .oauth, "first");
+        _ = try vault.put("notion", .api_key, "");
+        _ = try vault.put("linear", .oauth, "second");
     }
     var vault = try home.open();
     defer vault.close();
@@ -1022,7 +1321,7 @@ test "each key store answer is its own state and leaves the file alone" {
     {
         var vault = try home.open();
         defer vault.close();
-        try vault.put("linear", .oauth, "kept");
+        _ = try vault.put("linear", .oauth, "kept");
     }
     const original = try home.read();
     defer testing.allocator.free(original);
@@ -1033,7 +1332,10 @@ test "each key store answer is its own state and leaves the file alone" {
         .{ .answer = .other_build, .state = .key_from_other_build, .err = error.KeyFromOtherBuild },
         .{ .answer = .locked_or_other_build, .state = .store_locked_or_key_from_other_build, .err = error.StoreLockedOrKeyFromOtherBuild },
         .{ .answer = .missing, .state = .key_missing, .err = error.KeyMissing },
-        .{ .answer = .no_store, .state = .no_secure_store, .err = error.NoSecureStore },
+        .{ .answer = .not_visible, .state = .store_locked_or_key_missing, .err = error.StoreLockedOrKeyMissing },
+        // The store that held the key exists, so it is out of reach.
+        .{ .answer = .no_store, .state = .store_locked, .err = error.StoreLocked },
+        .{ .answer = .no_tool, .state = .secret_tool_missing, .err = error.SecretToolMissing },
         .{ .answer = .failed, .state = .store_failed, .err = error.StoreFailed },
     }) |case| {
         var vault = try home.open();
@@ -1072,6 +1374,13 @@ test "every blocking state has its own message on every system" {
     }
 }
 
+test "each way of saving has its own message" {
+    const results = std.enums.values(Saved);
+    for (results, 0..) |result, index| {
+        for (results[index + 1 ..]) |other| try testing.expect(!std.mem.eql(u8, result.message(), other.message()));
+    }
+}
+
 test "a first save that the store refuses writes no file" {
     var home: Home = undefined;
     try home.init();
@@ -1089,7 +1398,7 @@ test "a first save that the store refuses writes no file" {
     home.store.garbles = false;
     try testing.expectEqual(0, try home.names(FILE_NAME));
     try testing.expectEqual(0, home.store.items.count());
-    try vault.put("linear", .oauth, "secret");
+    _ = try vault.put("linear", .oauth, "secret");
     try expectSecret(&vault, "linear", "secret");
 }
 
@@ -1112,9 +1421,9 @@ test "memory only is a separate choice and touches neither store nor disk" {
     defer vault.close();
     vault.storage = .memory_only;
     try testing.expectEqual(State.memory_only, try vault.state());
-    try vault.put("linear", .oauth, "one");
-    try vault.put("linear", .api_key, "two");
-    try vault.put("notion", .oauth, "three");
+    _ = try vault.put("linear", .oauth, "one");
+    _ = try vault.put("linear", .api_key, "two");
+    _ = try vault.put("notion", .oauth, "three");
     try expectSecret(&vault, "linear", "two");
     try expectIds(&vault, &.{ "linear", "notion" });
     try testing.expect(try vault.remove("notion"));
@@ -1131,8 +1440,8 @@ test "a changed or shortened file is reported and never overwritten" {
     {
         var vault = try home.open();
         defer vault.close();
-        try vault.put("linear", .oauth, "alpha");
-        try vault.put("notion", .oauth, "bravo");
+        _ = try vault.put("linear", .oauth, "alpha");
+        _ = try vault.put("notion", .oauth, "bravo");
     }
     const original = try home.read();
     defer testing.allocator.free(original);
@@ -1176,8 +1485,8 @@ test "an entry opens only for its own connection, kind and home" {
     defer home.deinit();
     var vault = try home.open();
     defer vault.close();
-    try vault.put("aaaa", .oauth, "alpha");
-    try vault.put("bbbb", .oauth, "bravo");
+    _ = try vault.put("aaaa", .oauth, "alpha");
+    _ = try vault.put("bbbb", .oauth, "bravo");
     const bytes = try home.read();
     defer testing.allocator.free(bytes);
     const key = &vault.cached.?.key;
@@ -1210,7 +1519,7 @@ test "an entry opens only for its own connection, kind and home" {
     defer other.deinit();
     var other_vault = try other.open();
     defer other_vault.close();
-    try other_vault.put("bbbb", .oauth, "other");
+    _ = try other_vault.put("bbbb", .oauth, "other");
     const foreign = try other.read();
     defer testing.allocator.free(foreign);
     @memcpy(second, foreign[HEADER_BYTES..][0..entry_len]);
@@ -1241,7 +1550,7 @@ test "every save uses a new nonce" {
     defer vault.close();
     var seen: [2][]u8 = undefined;
     for (&seen) |*bytes| {
-        try vault.put("linear", .oauth, "same");
+        _ = try vault.put("linear", .oauth, "same");
         bytes.* = try home.read();
     }
     defer for (seen) |bytes| testing.allocator.free(bytes);
@@ -1292,6 +1601,38 @@ test "a file that can't be read is not mistaken for an empty home" {
     try testing.expectError(error.FileUnreadable, vault.startFresh(testing.allocator));
 }
 
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+fn makePipe(home: *Home, name: []const u8) !void {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buffer, "{s}/{s}", .{ home.path_buffer[0..home.path_len], name }, 0);
+    try testing.expectEqual(0, mkfifo(path, 0o600));
+}
+
+test "a named pipe or folder in place of a file is refused at once" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var home: Home = undefined;
+    try home.init();
+    defer home.deinit();
+    try makePipe(&home, FILE_NAME);
+    const aside = SET_ASIDE_PREFIX ++ "20260102-030405-0123abcd";
+    try makePipe(&home, aside);
+    // Opening a pipe the ordinary way would wait here for a writer.
+    var vault = try home.open();
+    defer vault.close();
+    try testing.expectEqual(State.file_unreadable, try vault.state());
+    try testing.expectError(error.FileUnreadable, vault.put("linear", .oauth, "x"));
+    try testing.expectError(error.FileUnreadable, vault.get(testing.allocator, "linear"));
+    try testing.expectError(error.FileUnreadable, vault.startFresh(testing.allocator));
+    try testing.expectError(error.FileUnreadable, vault.restore(testing.allocator, aside));
+    const items = try vault.listSetAside(testing.allocator);
+    defer freeSetAside(testing.allocator, items);
+    try testing.expectEqual(State.file_unreadable, items[0].state);
+    try home.tmp.dir.deleteFile(testing.io, FILE_NAME);
+    try home.tmp.dir.createDir(testing.io, FILE_NAME, .default_dir);
+    try testing.expectEqual(State.file_unreadable, try vault.state());
+}
+
 test "a save that fails or crashes at any step keeps the previous value" {
     for ([_]Step{ .temp_created, .temp_half_written, .temp_synced }) |step| {
         for ([_]bool{ false, true }) |crash| {
@@ -1301,7 +1642,7 @@ test "a save that fails or crashes at any step keeps the previous value" {
             {
                 var vault = try home.open();
                 defer vault.close();
-                try vault.put("linear", .oauth, "before");
+                _ = try vault.put("linear", .oauth, "before");
                 vault.fault = .{ .at = step, .crash = crash };
                 const expected: Error = if (crash) error.SimulatedCrash else error.WriteFailed;
                 try testing.expectError(expected, vault.put("linear", .oauth, "after"));
@@ -1313,7 +1654,7 @@ test "a save that fails or crashes at any step keeps the previous value" {
             try testing.expectEqual(State.ready, try vault.state());
             try expectSecret(&vault, "linear", "before");
             // A leftover doesn't get in the way of the next save.
-            try vault.put("linear", .oauth, "after");
+            _ = try vault.put("linear", .oauth, "after");
             try expectSecret(&vault, "linear", "after");
             try testing.expectEqual(0, try home.names(TEMP_NAME));
         }
@@ -1338,7 +1679,7 @@ test "a first save that crashes leaves a home that can still be set up" {
             defer vault.close();
             try testing.expectEqual(State.ready, try vault.state());
             try expectIds(&vault, &.{});
-            try vault.put("linear", .oauth, "y");
+            _ = try vault.put("linear", .oauth, "y");
             try expectSecret(&vault, "linear", "y");
         }
     }
@@ -1352,14 +1693,14 @@ test "starting fresh sets the old file aside under a new key" {
         var vault = try home.open();
         defer vault.close();
         try testing.expectError(error.StartFreshNotNeeded, vault.startFresh(testing.allocator));
-        try vault.put("linear", .oauth, "old");
+        _ = try vault.put("linear", .oauth, "old");
         try testing.expectError(error.StartFreshNotNeeded, vault.startFresh(testing.allocator));
     }
     const original = try home.read();
     defer testing.allocator.free(original);
 
     // Waiting can fix these, so they don't cost anyone their sign-ins.
-    for ([_]key_store.Outcome{ .locked, .no_store, .failed }) |answer| {
+    for ([_]key_store.Outcome{ .locked, .no_store, .no_tool, .failed }) |answer| {
         var vault = try home.open();
         defer vault.close();
         home.store.loading = answer;
@@ -1396,7 +1737,7 @@ test "starting fresh sets the old file aside under a new key" {
     try testing.expectEqualSlices(u8, original, kept);
     try testing.expectEqual(State.ready, try vault.state());
     try expectIds(&vault, &.{});
-    try vault.put("linear", .oauth, "new");
+    _ = try vault.put("linear", .oauth, "new");
     try expectSecret(&vault, "linear", "new");
     // A second press finds nothing wrong.
     try testing.expectError(error.StartFreshNotNeeded, vault.startFresh(testing.allocator));
@@ -1408,6 +1749,254 @@ test "starting fresh sets the old file aside under a new key" {
     var old_build = try home.open();
     defer old_build.close();
     try expectSecret(&old_build, "linear", "old");
+}
+
+/// A home whose sign-ins are under a key in `first`, opened while another
+/// keyring answers, and started fresh there.
+const TwoKeyrings = struct {
+    home: Home,
+    second: FakeStore = .{},
+    aside: []u8 = &.{},
+
+    fn init(self: *TwoKeyrings, answer: key_store.Outcome) !void {
+        self.* = .{ .home = undefined };
+        try self.home.init();
+        errdefer self.home.deinit();
+        {
+            var vault = try self.home.open();
+            defer vault.close();
+            _ = try vault.put("linear", .oauth, "old");
+        }
+        self.swap();
+        var vault = try self.home.open();
+        defer vault.close();
+        self.home.store.loading = answer;
+        const state = try vault.state();
+        try testing.expectEqual(@as(State, if (answer == .ok) .key_missing else .store_locked_or_key_missing), state);
+        self.home.store.loading = .ok;
+        self.aside = try vault.startFresh(testing.allocator);
+    }
+
+    /// The other keyring answers from now on.
+    fn swap(self: *TwoKeyrings) void {
+        std.mem.swap(FakeStore, &self.home.store, &self.second);
+    }
+
+    fn deinit(self: *TwoKeyrings) void {
+        testing.allocator.free(self.aside);
+        self.second.deinit();
+        self.home.deinit();
+    }
+
+    fn files(self: *TwoKeyrings) !usize {
+        return self.home.names(FILE_NAME);
+    }
+};
+
+test "a set-aside file comes back when its keyring does" {
+    for ([_]bool{ false, true }) |newer_sign_ins| {
+        var both: TwoKeyrings = undefined;
+        try both.init(if (newer_sign_ins) .not_visible else .ok);
+        defer both.deinit();
+        const home = &both.home;
+        var vault = try home.open();
+        defer vault.close();
+        // Here the old key can't be read, so there is nothing to offer.
+        try testing.expectEqual(State.ready, try vault.state());
+        try testing.expectError(error.KeyMissing, vault.restore(testing.allocator, both.aside));
+        if (newer_sign_ins) _ = try vault.put("notion", .oauth, "new");
+
+        both.swap();
+        var back = try home.open();
+        defer back.close();
+        try testing.expectError(error.KeyMissing, back.get(testing.allocator, "notion"));
+        try testing.expectEqual(State.earlier_found, try back.state());
+        {
+            const items = try back.listSetAside(testing.allocator);
+            defer freeSetAside(testing.allocator, items);
+            try testing.expectEqual(1, items.len);
+            try testing.expectEqualStrings(both.aside, items[0].name);
+            try testing.expectEqual(State.ready, items[0].state);
+            try testing.expectEqual(1, items[0].connections);
+        }
+        const newer = (try back.restore(testing.allocator, both.aside)).?;
+        defer testing.allocator.free(newer);
+        try testing.expectEqual(State.ready, try back.state());
+        try expectSecret(&back, "linear", "old");
+        try testing.expectEqual(2, try both.files());
+
+        // The newer file was kept too, and comes back the same way.
+        both.swap();
+        var again = try home.open();
+        defer again.close();
+        try testing.expectEqual(@as(State, if (newer_sign_ins) .earlier_found else .key_missing), try again.state());
+        const older = (try again.restore(testing.allocator, newer)).?;
+        defer testing.allocator.free(older);
+        if (newer_sign_ins) try expectSecret(&again, "notion", "new") else try expectIds(&again, &.{});
+        try testing.expectEqual(2, try both.files());
+    }
+}
+
+test "a set-aside file never replaces newer sign-ins" {
+    var both: TwoKeyrings = undefined;
+    try both.init(.ok);
+    defer both.deinit();
+    const home = &both.home;
+    // Both keys can be read, as when a key was only gone for a while.
+    try home.store.items.put(testing.allocator, try testing.allocator.dupe(u8, both.second.items.keys()[0]), both.second.items.values()[0]);
+    var vault = try home.open();
+    defer vault.close();
+    try testing.expectEqual(State.ready_earlier_found, try vault.state());
+    _ = try vault.put("notion", .oauth, "new");
+    try testing.expectEqual(State.ready, try vault.state());
+    const before = try home.read();
+    defer testing.allocator.free(before);
+    try testing.expectError(error.NewerSignInsExist, vault.restore(testing.allocator, both.aside));
+    {
+        const after = try home.read();
+        defer testing.allocator.free(after);
+        try testing.expectEqualSlices(u8, before, after);
+    }
+    // While the store can't answer for the current file, it isn't moved either.
+    vault.forgetKey();
+    home.store.loading = .locked;
+    try testing.expectError(error.StoreLocked, vault.restore(testing.allocator, both.aside));
+    home.store.loading = .ok;
+    try testing.expectEqual(2, try both.files());
+
+    // Nothing connected any more: the empty file gives way.
+    try testing.expect(try vault.remove("notion"));
+    try testing.expectEqual(State.ready_earlier_found, try vault.state());
+    try testing.expectEqual(null, try vault.restore(testing.allocator, both.aside));
+    try expectSecret(&vault, "linear", "old");
+    try testing.expectEqual(1, try both.files());
+    try testing.expectError(error.NotSetAside, vault.restore(testing.allocator, both.aside));
+}
+
+test "restoring checks the name and the file, and undoes a failure" {
+    var both: TwoKeyrings = undefined;
+    try both.init(.ok);
+    defer both.deinit();
+    const home = &both.home;
+    both.swap();
+    var vault = try home.open();
+    defer vault.close();
+    for ([_][]const u8{
+        "",
+        FILE_NAME,
+        LOCK_NAME,
+        SET_ASIDE_PREFIX ++ "../../../etc/passwd...x",
+        SET_ASIDE_PREFIX ++ "20260102-030405-0123ABCD",
+        SET_ASIDE_PREFIX ++ "20260102-030405-0123abcd",
+        SET_ASIDE_PREFIX ++ "20260102-030405-0123abcd0",
+    }) |name| try testing.expectError(error.NotSetAside, vault.restore(testing.allocator, name));
+
+    const newer = try home.read();
+    defer testing.allocator.free(newer);
+    const kept = try home.tmp.dir.readFileAlloc(testing.io, both.aside, testing.allocator, .limited(MAX_FILE_BYTES));
+    defer testing.allocator.free(kept);
+    kept[kept.len - 1] ^= 1;
+    try home.tmp.dir.writeFile(testing.io, .{ .sub_path = both.aside, .data = kept });
+    try testing.expectError(error.FileDamaged, vault.restore(testing.allocator, both.aside));
+    try testing.expectEqual(State.key_missing, try vault.state());
+    kept[kept.len - 1] ^= 1;
+    try home.tmp.dir.writeFile(testing.io, .{ .sub_path = both.aside, .data = kept });
+
+    vault.fault = .{ .at = .set_aside, .crash = false };
+    try testing.expectError(error.WriteFailed, vault.restore(testing.allocator, both.aside));
+    {
+        const now = try home.read();
+        defer testing.allocator.free(now);
+        try testing.expectEqualSlices(u8, newer, now);
+    }
+    try testing.expectEqual(2, try both.files());
+    // Killed between the two renames: both files are still there to choose.
+    vault.fault = .{ .at = .set_aside, .crash = true };
+    try testing.expectError(error.SimulatedCrash, vault.restore(testing.allocator, both.aside));
+    try testing.expectEqual(2, try home.names(SET_ASIDE_PREFIX));
+    var after = try home.open();
+    defer after.close();
+    try testing.expectEqual(State.ready_earlier_found, try after.state());
+    try testing.expectEqual(null, try after.restore(testing.allocator, both.aside));
+    try expectSecret(&after, "linear", "old");
+}
+
+test "an opened home looks at the newest set-aside files only" {
+    var home: Home = undefined;
+    try home.init();
+    defer home.deinit();
+    for (0..MAX_SET_ASIDE_LOOKED_AT + 3) |index| {
+        var buffer: [SET_ASIDE_NAME_BYTES]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buffer, SET_ASIDE_PREFIX ++ "202601{d:0>2}-000000-00000000", .{index + 1});
+        try home.tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = "not a vault" });
+    }
+    try home.tmp.dir.writeFile(testing.io, .{ .sub_path = SET_ASIDE_PREFIX ++ "copy", .data = "" });
+    var vault = try home.open();
+    defer vault.close();
+    try testing.expectEqual(State.ready, try vault.state());
+    const items = try vault.listSetAside(testing.allocator);
+    defer freeSetAside(testing.allocator, items);
+    try testing.expectEqual(MAX_SET_ASIDE_LOOKED_AT, items.len);
+    try testing.expectEqualStrings(SET_ASIDE_PREFIX ++ "20260111-000000-00000000", items[0].name);
+    for (items) |item| try testing.expectEqual(State.file_damaged, item.state);
+}
+
+test "a key deleted while Verde runs is put back by the next save" {
+    var home: Home = undefined;
+    try home.init();
+    defer home.deinit();
+    var vault = try home.open();
+    defer vault.close();
+    try testing.expectEqual(Saved.saved, try vault.put("linear", .oauth, "one"));
+    try testing.expectEqual(Saved.saved, try vault.put("linear", .oauth, "two"));
+    const key = home.store.items.values()[0];
+    var name_buffer: NameBuffer = undefined;
+    const name = keyName(&name_buffer, vault.cached.?.id);
+    try testing.expectEqual(key_store.Outcome.ok, home.store.keyStore().erase(name));
+    try testing.expectEqual(Saved.key_put_back, try vault.put("linear", .oauth, "three"));
+    try testing.expectEqual(key, home.store.items.get(name).?);
+    try testing.expectEqual(Saved.saved, try vault.put("linear", .oauth, "four"));
+    var restarted = try home.open();
+    defer restarted.close();
+    try expectSecret(&restarted, "linear", "four");
+}
+
+test "a key is never written into a store that is locked or may be" {
+    var home: Home = undefined;
+    try home.init();
+    defer home.deinit();
+    var vault = try home.open();
+    defer vault.close();
+    _ = try vault.put("linear", .oauth, "one");
+    var name_buffer: NameBuffer = undefined;
+    const name = keyName(&name_buffer, vault.cached.?.id);
+    _ = home.store.keyStore().erase(name);
+    for ([_]key_store.Outcome{ .locked, .not_visible, .no_store, .no_tool, .other_build, .locked_or_other_build, .failed }) |answer| {
+        home.store.loading = answer;
+        // The renewed sign-in is saved all the same, and the result says so.
+        try testing.expectEqual(Saved.key_not_confirmed, try vault.put("linear", .oauth, @tagName(answer)));
+        try expectSecret(&vault, "linear", @tagName(answer));
+        try testing.expectEqual(0, home.store.items.count());
+    }
+    home.store.loading = .ok;
+    home.store.saving = .locked;
+    try testing.expectEqual(Saved.key_not_confirmed, try vault.put("linear", .oauth, "refused"));
+    home.store.saving = .ok;
+
+    // Another key under that name is not replaced.
+    const other: Key = @splat(9);
+    _ = home.store.keyStore().save(name, &other);
+    try testing.expectEqual(Saved.key_not_confirmed, try vault.put("linear", .oauth, "other key"));
+    try testing.expectEqual(other, home.store.items.get(name).?);
+    _ = home.store.keyStore().erase(name);
+
+    // Nor does a key go back for a file it doesn't open.
+    const bytes = try home.read();
+    defer testing.allocator.free(bytes);
+    bytes[bytes.len - 1] ^= 1;
+    try home.write(bytes);
+    try testing.expectError(error.FileDamaged, vault.put("linear", .oauth, "damaged"));
+    try testing.expectEqual(0, home.store.items.count());
 }
 
 test "starting fresh interrupted between its two renames loses no file" {
@@ -1425,7 +2014,7 @@ test "starting fresh interrupted between its two renames loses no file" {
     var vault = try home.open();
     defer vault.close();
     try testing.expectEqual(State.ready, try vault.state());
-    try vault.put("linear", .oauth, "x");
+    _ = try vault.put("linear", .oauth, "x");
     try expectSecret(&vault, "linear", "x");
 }
 
@@ -1450,7 +2039,7 @@ test "sizes are bounded and a refused save changes nothing" {
     var buffer: [16]u8 = undefined;
     var saved: usize = 0;
     while (true) : (saved += 1) {
-        vault.put(try std.fmt.bufPrint(&buffer, "c{d}", .{saved}), .oauth, largest) catch |err| {
+        _ = vault.put(try std.fmt.bufPrint(&buffer, "c{d}", .{saved}), .oauth, largest) catch |err| {
             try testing.expectEqual(error.FileTooLarge, err);
             break;
         };
@@ -1469,9 +2058,9 @@ test "the number of connections is bounded" {
     var vault = try home.open();
     defer vault.close();
     var buffer: [16]u8 = undefined;
-    for (0..MAX_CONNECTIONS) |index| try vault.put(try std.fmt.bufPrint(&buffer, "c{d}", .{index}), .oauth, "x");
+    for (0..MAX_CONNECTIONS) |index| _ = try vault.put(try std.fmt.bufPrint(&buffer, "c{d}", .{index}), .oauth, "x");
     try testing.expectError(error.TooManyConnections, vault.put("one-more", .oauth, "x"));
-    try vault.put("c0", .oauth, "replaced");
+    _ = try vault.put("c0", .oauth, "replaced");
     try expectSecret(&vault, "c0", "replaced");
 }
 
@@ -1488,7 +2077,7 @@ test "writers don't lose each other's sign-ins" {
             var buffer: [32]u8 = undefined;
             for (0..12) |round| {
                 const id = try std.fmt.bufPrint(&buffer, "w{d}-{d}", .{ index, round });
-                try vault.put(id, .oauth, id);
+                _ = try vault.put(id, .oauth, id);
                 try expectSecret(vault, id, id);
                 if (round % 3 == 0) try testing.expect(try vault.remove(id));
             }
@@ -1529,7 +2118,7 @@ test "neither secrets nor the key reach any file or log line" {
     test_log.len = 0;
     var vault = try home.open();
     defer vault.close();
-    try vault.put("linear", .oauth, planted);
+    _ = try vault.put("linear", .oauth, planted);
     for ([_]Step{ .temp_created, .temp_half_written, .temp_synced }) |step| {
         vault.fault = .{ .at = step, .crash = true };
         try testing.expectError(error.SimulatedCrash, vault.put("linear", .oauth, planted));
@@ -1541,7 +2130,7 @@ test "neither secrets nor the key reach any file or log line" {
     try expectAbsent(&home, &std.fmt.bytesToHex(key, .lower));
 
     vault.forgetKey();
-    for ([_]key_store.Outcome{ .locked, .other_build, .failed, .missing }) |answer| {
+    for ([_]key_store.Outcome{ .locked, .other_build, .failed, .missing, .not_visible }) |answer| {
         home.store.loading = answer;
         try testing.expect(std.meta.isError(vault.put("linear", .oauth, planted)));
     }
@@ -1549,7 +2138,7 @@ test "neither secrets nor the key reach any file or log line" {
     home.store.items.values()[0][0] ^= 1;
     const aside = try vault.startFresh(testing.allocator);
     defer testing.allocator.free(aside);
-    try vault.put("linear", .oauth, planted);
+    _ = try vault.put("linear", .oauth, planted);
     try expectAbsent(&home, planted);
     try expectAbsent(&home, &vault.cached.?.key);
 
