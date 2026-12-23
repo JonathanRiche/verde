@@ -5,11 +5,17 @@
 //! `X-Verde-Caller` header, `VERDE_CALLER_TOKEN` for stdio, or a
 //! `caller_token` argument) and the daemon verifies it. A bare
 //! `parent_thread_id` is never proof.
+//!
+//! The token is in the companion's prompt, so it says who a call is meant to
+//! be from, not who sent it. What must not be done in her name also needs her
+//! running turn's key (chat_keys.zig), where her agent can carry one. Verde
+//! keeps tokens out of the text it stores and shows (secret_text.zig).
 
 const std = @import("std");
+const Mutex = @import("../platform/fair_mutex.zig").Mutex;
 
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
-const PREFIX = "vct1.";
+pub const PREFIX = "vct1.";
 const MAC_HEX_LEN = 32;
 pub const MAX_TOKEN_BYTES: usize = 1024;
 
@@ -42,7 +48,71 @@ pub const Caller = struct {
 /// `vct1.<b64url workspace>.<b64url thread>.<mac hex>`.
 pub fn mintAlloc(allocator: std.mem.Allocator, workspace_id: []const u8, thread_id: []const u8) ![]u8 {
     secret_once.call();
+    minted.remember(mac(&secret, workspace_id, thread_id));
     return mintWithSecret(allocator, &secret, workspace_id, thread_id);
+}
+
+/// The secret parts of the latest tokens, to find what is left of one whose
+/// beginning was cut off (`hideMinted`). Only companions get tokens, so there
+/// are far fewer than fit.
+const Minted = struct {
+    /// Leaf lock: nothing else is taken while it is held.
+    mutex: Mutex = .{},
+    tags: [256][MAC_HEX_LEN]u8 = undefined,
+    len: usize = 0,
+    next: usize = 0,
+
+    fn remember(self: *Minted, tag: [MAC_HEX_LEN]u8) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.tags[0..self.len]) |known| if (std.mem.eql(u8, &known, &tag)) return;
+        self.tags[self.next] = tag;
+        self.next = (self.next + 1) % self.tags.len;
+        self.len = @min(self.len + 1, self.tags.len);
+    }
+
+    /// Whether `run` holds a tag or a long piece of one.
+    fn partIn(self: *Minted, run: []const u8) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.tags[0..self.len]) |*tag| {
+            // Every piece of MIN_PIECE holds one of these three.
+            for ([_]usize{ 0, PROBE_LEN - 2, 2 * (PROBE_LEN - 2) }) |at|
+                if (std.mem.indexOf(u8, run, tag[at..][0..PROBE_LEN]) != null) return true;
+        }
+        return false;
+    }
+};
+var minted: Minted = .{};
+const PROBE_LEN = 12;
+/// What a shorter piece leaves unknown is still too much to guess.
+const MIN_PIECE = 2 * PROBE_LEN - 3;
+
+/// Turns what is left in `text` of the secret part of tokens this process
+/// minted into asterisks.
+pub fn hideMinted(text: []u8) void {
+    var at: usize = 0;
+    while (at < text.len) {
+        // Looking at every MIN_PIECE-th byte finds every long enough run.
+        if (at + MIN_PIECE > text.len) return;
+        var end = at + MIN_PIECE;
+        while (end > at and isTagByte(text[end - 1])) end -= 1;
+        if (end > at) {
+            at = end;
+            continue;
+        }
+        end = at + MIN_PIECE;
+        while (end < text.len and isTagByte(text[end])) end += 1;
+        if (minted.partIn(text[at..end])) @memset(text[at..end], '*');
+        at = end;
+    }
+}
+
+fn isTagByte(byte: u8) bool {
+    return switch (byte) {
+        '0'...'9', 'a'...'f' => true,
+        else => false,
+    };
 }
 
 /// The calling thread, or null for a token this process did not mint.
@@ -118,6 +188,28 @@ fn decode(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
     errdefer allocator.free(out);
     try decoder.decode(out, text);
     return out;
+}
+
+test "what is left of a minted token is hidden, other hex is not" {
+    const a = std.testing.allocator;
+    const token = try mintAlloc(a, "verde-companions", "companion-thread-hidden");
+    defer a.free(token);
+    const tag = token[token.len - MAC_HEX_LEN ..];
+    for (0..MAC_HEX_LEN) |start| for (start + 1..MAC_HEX_LEN + 1) |end| {
+        const piece = tag[start..end];
+        for ([_][2][]const u8{ .{ "", "" }, .{ "head ", "\" tail" }, .{ "xyz", "g 0123456789" } }) |around| {
+            const text = try std.fmt.allocPrint(a, "{s}{s}{s}", .{ around[0], piece, around[1] });
+            defer a.free(text);
+            hideMinted(text);
+            const kept = std.mem.indexOf(u8, text, piece) != null;
+            try std.testing.expectEqual(piece.len < MIN_PIECE, kept);
+            try std.testing.expect(std.mem.startsWith(u8, text, around[0]) and std.mem.endsWith(u8, text, around[1]));
+        }
+    };
+    var plain = "commit 89abcdef0123456789abcdef0123456789abcdef and 00000000-0000-4000-8000-000000000000".*;
+    const before = plain;
+    hideMinted(&plain);
+    try std.testing.expectEqualStrings(&before, &plain);
 }
 
 test "caller tokens round-trip and reject forgeries" {

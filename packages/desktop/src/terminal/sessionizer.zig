@@ -58,6 +58,7 @@ const message_senders = @import("../daemon/message_senders.zig");
 const caller_token = @import("../daemon/caller_token.zig");
 const chat_starters = @import("../daemon/chat_starters.zig");
 const chat_keys = @import("../daemon/chat_keys.zig");
+const secret_text = @import("../daemon/secret_text.zig");
 const approval_policy = @import("../daemon/approval_policy.zig");
 const mid_task = @import("../daemon/mid_task.zig");
 const agent_prompt_queue = @import("../daemon/agent_prompt_queue.zig");
@@ -1993,6 +1994,7 @@ fn sideAnswer(daemon: *Daemon, turn: *ChatTurn, arena: std.mem.Allocator, reques
     }, .{ .context = &guard, .on_should_stop = SideGuard.shouldStop, .on_approval_request = ProviderTriageGuard.denyApproval });
     defer daemon.allocator.free(result.provider_thread_id);
     defer daemon.allocator.free(result.reply_text);
+    secret_text.hide(@constCast(result.reply_text));
     return mid_task.parse(arena, result.reply_text);
 }
 
@@ -2234,6 +2236,10 @@ const ChatTurn = struct {
     pending_approval: ?PendingApproval = null,
     approval_call_id: ?[]u8 = null,
     approval_decision: ?ApprovalDecision = null,
+    /// Keep tokens and keys out of text that streams in, the answer's and each
+    /// tool call's own transcript's (by owned call id).
+    answer_stream: secret_text.Stream = .{},
+    transcript_streams: std.StringHashMapUnmanaged(secret_text.Stream) = .empty,
     /// Working-tree state when the provider started; worker thread only.
     git_start_snapshot: ?git_changes.TurnSnapshot = null,
     /// Turn checkpoint waiting to be written after the turn commits; worker
@@ -2284,6 +2290,9 @@ const ChatTurn = struct {
         if (self.owned_images.len > 0) allocator.free(self.owned_images);
         for (self.events.items) |*event| event.deinit(allocator);
         self.events.deinit(allocator);
+        var transcripts = self.transcript_streams.keyIterator();
+        while (transcripts.next()) |call_id| allocator.free(call_id.*);
+        self.transcript_streams.deinit(allocator);
         for (self.opened_skills.items) |item| skill_uses.freeRecorded(allocator, item);
         self.opened_skills.deinit(allocator);
         for (self.steers.items) |*steer| steer.deinit(allocator);
@@ -2306,11 +2315,18 @@ const ChatTurn = struct {
         allocator.destroy(self);
     }
 
+    /// Every event a turn keeps and shows passes here, whatever the provider.
     fn appendEventFallible(self: *ChatTurn, allocator: std.mem.Allocator, kind: []const u8, payload_json: []const u8) !u64 {
+        if (!std.mem.eql(u8, kind, "assistant_delta")) {
+            const held = self.answer_stream.flush();
+            if (held.len != 0) self.appendStringEvent(allocator, "assistant_delta", "text", held);
+        }
         const owned_kind = try allocator.dupe(u8, kind);
         errdefer allocator.free(owned_kind);
         const owned_payload = try allocator.dupe(u8, payload_json);
         errdefer allocator.free(owned_payload);
+        // Neither kind of secret has a character that JSON escapes.
+        secret_text.hide(owned_payload);
         var event: ChatEvent = .{
             .seq = self.next_seq,
             .kind = owned_kind,
@@ -2338,6 +2354,36 @@ const ChatTurn = struct {
 
     fn appendEvent(self: *ChatTurn, allocator: std.mem.Allocator, kind: []const u8, payload_json: []const u8) void {
         _ = self.appendEventFallible(allocator, kind, payload_json) catch return;
+    }
+
+    /// A piece of the answer's text. An ending that could begin a token waits
+    /// for the next piece or event.
+    fn appendAnswerDelta(self: *ChatTurn, allocator: std.mem.Allocator, piece: []const u8) void {
+        const shown = self.answer_stream.push(allocator, piece) catch return;
+        defer allocator.free(shown);
+        if (shown.len != 0) self.appendStringEvent(allocator, "assistant_delta", "text", shown);
+    }
+
+    /// The same for a piece of a tool call's own transcript, which ends with
+    /// the call. Owned by the caller.
+    fn transcriptDeltaAlloc(self: *ChatTurn, allocator: std.mem.Allocator, tool_call: harness.ToolCallUpdate) !?[]u8 {
+        const piece = tool_call.transcript_delta orelse "";
+        const ended = if (tool_call.status) |status| status == .completed or status == .failed or status == .cancelled else false;
+        const known = self.transcript_streams.getPtr(tool_call.call_id);
+        if (piece.len == 0 and (known == null or !ended)) return null;
+        const stream = known orelse blk: {
+            const call_id = try allocator.dupe(u8, tool_call.call_id);
+            errdefer allocator.free(call_id);
+            try self.transcript_streams.put(allocator, call_id, .{});
+            break :blk self.transcript_streams.getPtr(call_id).?;
+        };
+        const shown = try stream.push(allocator, piece);
+        if (!ended) return shown;
+        defer allocator.free(shown);
+        const held = stream.flush();
+        // The whole transcript, when the call ends with it, needs no rest.
+        if (tool_call.transcript != null) return null;
+        return try std.mem.concat(allocator, u8, &.{ shown, held });
     }
 
     fn appendStringEvent(self: *ChatTurn, allocator: std.mem.Allocator, kind: []const u8, field: []const u8, value: []const u8) void {
@@ -3564,6 +3610,7 @@ pub const Daemon = struct {
             return response;
         }
         try self.resolveWorkspaceAliasParam(parsed.arena.allocator(), method, params);
+        try hideAgentPromptSecrets(parsed.arena.allocator(), method, params);
 
         // Remote transports require a target. Only untargeted local socket
         // creates can opt in. Config I/O precedes the normal mutation lock.
@@ -3581,7 +3628,26 @@ pub const Daemon = struct {
             self.allocator.free(response);
             return try errorResponseAlloc(self.allocator, id_value, "response_too_large", "response exceeds transport limit");
         }
+        // Rows from before tokens were hidden on their way in, and whatever
+        // else quotes one.
+        if (!returnsForeignText(method)) secret_text.hideWhole(response);
         return response;
+    }
+
+    /// Files, diffs, terminals, web pages and settings are shown as they are:
+    /// they are not Verde's text, and some of them are saved back.
+    fn returnsForeignText(method: []const u8) bool {
+        for ([_][]const u8{ "workspace.files.", "git.", "session.", "terminal.", "browser.", "config." }) |family|
+            if (std.mem.startsWith(u8, method, family)) return true;
+        return false;
+    }
+
+    /// A message an agent sends is somebody else's to read. A person's stays
+    /// as typed.
+    fn hideAgentPromptSecrets(arena: std.mem.Allocator, method: []const u8, params: std.json.Value) !void {
+        if (params != .object or !std.mem.startsWith(u8, method, "chat.") or !approval_policy.fromAgent(params.object)) return;
+        const prompt = params.object.getPtr("prompt") orelse return;
+        if (prompt.* == .string) prompt.* = .{ .string = try secret_text.hiddenAlloc(arena, prompt.string) };
     }
 
     /// Rewrite `params.workspace_id` from a `workspace.attach` alias to its
@@ -10798,6 +10864,7 @@ pub const Daemon = struct {
         }) catch return;
         defer freeThreadGetResult(self.allocator, current);
         if (!std.mem.eql(u8, current.thread.provider_thread_id orelse "", provider_thread_id)) return;
+        hideImportedSecrets(imported.messages);
         const merged = providerSyncMessagesAlloc(self.allocator, current.thread.messages, imported.messages) catch return;
         defer self.allocator.free(merged);
         if (merged.len <= current.thread.messages.len) return;
@@ -11694,6 +11761,7 @@ pub const Daemon = struct {
         defer imported.deinit(self.allocator);
         if (!std.mem.eql(u8, imported.thread_id, request.provider_thread_id) or imported.messages.len == 0)
             return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "provider returned empty or mismatched history; saved thread unchanged");
+        hideImportedSecrets(imported.messages);
         const messages = providerSyncMessagesAlloc(self.allocator, before.thread.messages, imported.messages) catch |err|
             return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, @errorName(err));
         defer self.allocator.free(messages);
@@ -12154,6 +12222,7 @@ pub const Daemon = struct {
         defer self.allocator.free(send_result.provider_thread_id);
         defer self.allocator.free(send_result.reply_text);
 
+        secret_text.hide(@constCast(send_result.reply_text));
         const title = chat_threads.makeGeneratedThreadTitle(self.allocator, send_result.reply_text) catch |err|
             return try providerTitleFailureResponse(self.allocator, id_value, @errorName(err));
         const generated_title = title orelse return try providerTitleFailureResponse(
@@ -14940,6 +15009,12 @@ fn stripVerdeOrchestrationSuffix(body: []const u8) []const u8 {
     return body;
 }
 
+/// A provider's history repeats its tool calls and messages as they were.
+fn hideImportedSecrets(messages: []const harness.ChatMessage) void {
+    // The import owns its bodies and frees them by length, which stays.
+    for (messages) |message| secret_text.hide(@constCast(message.body));
+}
+
 // Provider-native history currently carries text only. Retain attachment and
 // tool metadata on matching rows (plus saved system/tool rows between matched
 // turns when the provider replay only contains user/assistant messages);
@@ -14974,11 +15049,12 @@ fn providerSyncMessagesAlloc(
         for (saved, 0..) |old, index| {
             if (matched[index] or !std.mem.eql(u8, old.role, message.role)) continue;
             const old_clean = if (source.role == .user) stripVerdeOrchestrationSuffix(old.body) else old.body;
-            if (!std.mem.eql(u8, old_clean, clean_body)) continue;
+            // The saved row may be from before secrets were hidden.
+            if (!secret_text.sameText(old_clean, clean_body)) continue;
             matched[index] = true;
             saved_idx.* = index;
             message.* = old;
-            message.body = old_clean;
+            message.body = clean_body;
             message.author = source.author;
             break;
         }
@@ -20411,8 +20487,8 @@ fn remoteSendChatMessageResponse(
     if (args_obj.get("project_path")) |pp| {
         if (pp != .null) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "remote send_chat_message resolves the working directory on the destination host; omit project_path");
     }
-    const prompt = jsonString(args_obj.get("prompt") orelse .null) orelse
-        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "send_chat_message requires prompt");
+    const prompt = try secret_text.hiddenAlloc(arena, jsonString(args_obj.get("prompt") orelse .null) orelse
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "send_chat_message requires prompt"));
     const explicit_link = jsonBool(args_obj.get("link") orelse .null);
     const title_arg = jsonString(args_obj.get("title") orelse .null);
 
@@ -30969,6 +31045,7 @@ fn generateAutomaticChatTurnTitle(
     defer allocator.free(result.provider_thread_id);
     defer allocator.free(result.reply_text);
 
+    secret_text.hide(@constCast(result.reply_text));
     const generated_title = chat_threads.makeGeneratedThreadTitle(allocator, result.reply_text) catch |err| {
         log.warn("automatic chat title normalization failed err={s}", .{@errorName(err)});
         return null;
@@ -31379,6 +31456,7 @@ fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
                 turn.provider_thread_id = allocator.dupe(u8, value.provider_thread_id) catch null;
                 if (turn.result_reply_text) |old| allocator.free(old);
                 turn.result_reply_text = allocator.dupe(u8, value.reply_text) catch null;
+                if (turn.result_reply_text) |text| secret_text.hide(text);
                 if (!already_published) turn.appendEvent(allocator, "completed", "{}");
                 allocator.free(value.provider_thread_id);
                 allocator.free(value.reply_text);
@@ -31390,6 +31468,7 @@ fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
                 if (turn.error_message == null) {
                     const message = if (reason) |typed| providerFailureMessage(typed) else providerErrorText(err);
                     turn.error_message = allocator.dupe(u8, message) catch null;
+                    if (turn.error_message) |text| secret_text.hide(text);
                 }
                 const message = turn.error_message orelse @errorName(err);
                 turn.appendStringEvent(allocator, if (turn.status == .aborted) "aborted" else "failed", "message", message);
@@ -33317,7 +33396,7 @@ fn runStubChatTurn(allocator: std.mem.Allocator, turn: *ChatTurn) void {
     if (turn.provider_thread_id) |old| allocator.free(old);
     turn.provider_thread_id = allocator.dupe(u8, "stub-provider-thread") catch null;
     turn.result_reply_text = allocator.dupe(u8, stub_reply) catch null;
-    turn.appendStringEvent(allocator, "assistant_delta", "text", stub_reply);
+    turn.appendAnswerDelta(allocator, stub_reply);
     if (std.mem.indexOf(u8, prompt, "codex snapshot") != null) {
         // Codex ends each turn with a background-task snapshot marker, and the
         // commit prunes the previous one: the durable sort-index gaps a long
@@ -33391,6 +33470,7 @@ fn chatSinkThreadTitle(context: ?*anyopaque, raw_title: []const u8) void {
     const turn = chatTurnFromContext(context) orelse return;
     const allocator = turn.allocator;
     const title = (chat_threads.makeGeneratedThreadTitle(allocator, raw_title) catch return) orelse return;
+    secret_text.hide(@constCast(title));
     var owned_title: ?[:0]const u8 = title;
     defer if (owned_title) |value| allocator.free(value);
 
@@ -33472,7 +33552,7 @@ fn chatSinkDelta(context: ?*anyopaque, delta: []const u8) void {
             .{ turn.turn_id, turn.first_delta_at_ms - turn.started_at_ms },
         );
     }
-    turn.appendStringEvent(allocator, "assistant_delta", "text", delta);
+    turn.appendAnswerDelta(allocator, delta);
 }
 
 /// Muse (and similar hosts) may finish the visible answer before the provider
@@ -33595,6 +33675,7 @@ fn chatSinkAnswerReady(context: ?*anyopaque, reply_text: []const u8) void {
         if (turn.suspend_requested or turn.cancel_requested or turn.status == .aborted or turn.status == .failed) return;
         if (turn.status == .completed) return;
         const answer = allocator.dupe(u8, reply_text) catch return;
+        secret_text.hide(answer);
         turn.status = .completed;
         if (turn.result_reply_text) |old| allocator.free(old);
         turn.result_reply_text = answer;
@@ -33785,7 +33866,18 @@ fn chatSinkEvent(context: ?*anyopaque, event: harness.StreamEvent) void {
     // Attribution hints outlive the visible answer: providers may keep
     // editing while they drain after an early commit.
     if (turn.daemon) |daemon| gitChangesRecordEventHints(daemon, turn, event);
-    const tool_payload: []const u8 = if (event == .tool_call) (toolCallPayloadAlloc(allocator, event.tool_call) catch return) else "";
+    var transcript_delta: ?[]u8 = null;
+    defer if (transcript_delta) |text| allocator.free(text);
+    const tool_payload: []const u8 = if (event == .tool_call) blk: {
+        var tool_call = event.tool_call;
+        {
+            lockTurn(turn);
+            defer turn.mutex.unlock();
+            transcript_delta = turn.transcriptDeltaAlloc(allocator, tool_call) catch return;
+        }
+        tool_call.transcript_delta = transcript_delta;
+        break :blk toolCallPayloadAlloc(allocator, tool_call) catch return;
+    } else "";
     defer allocator.free(tool_payload);
     var skills_arena = std.heap.ArenaAllocator.init(allocator);
     defer skills_arena.deinit();
@@ -33864,8 +33956,8 @@ fn chatSinkFailure(context: ?*anyopaque, message: []const u8) void {
     if (turn.committed_store_revision != null) return;
     if (turn.error_message) |old| allocator.free(old);
     turn.error_message = allocator.dupe(u8, message) catch null;
-    // An agent that quotes its own configuration must not publish its key.
-    if (turn.error_message) |text| chat_keys.redact(text);
+    // An agent may quote its own configuration here.
+    if (turn.error_message) |text| secret_text.hide(text);
 }
 
 fn chatSinkShouldStop(context: ?*anyopaque) bool {
@@ -33909,6 +34001,9 @@ fn chatSinkApproval(context: ?*anyopaque, request: harness.ApprovalRequest) harn
         turn.mutex.unlock();
         return .deny;
     };
+    // Shown on the card, to the chat that started this one and on phones.
+    secret_text.hide(title);
+    secret_text.hide(body);
     turn.pending_approval = .{ .call_id = call_id, .title = title, .body = body };
     turn.status = .waiting_approval;
     turn.approval_decision = null;
@@ -43741,9 +43836,10 @@ test "a turn's key proves which chat an agent speaks for, only while the turn ru
     const blocked = try testPrRpc(&daemon, arena, "chat.subagent.open", .{ .workspace_id = "ws", .parent_thread_id = juniper.thread_id, .provider = "codex", .local_thread_id = "asked", .caller_token = juniper_token, .chat_key = helper.key });
     try std.testing.expectEqualStrings("workspace_access_required", testPrErrorCode(blocked));
 
-    // An agent's own error text is the one thing it can make Verde keep.
+    // An agent may quote its key in an error.
     chatSinkFailure(peer.turn, try std.fmt.allocPrint(arena, "bad config: X-Verde-Chat-Key={s}", .{peer.key}));
     try std.testing.expect(std.mem.startsWith(u8, peer.turn.error_message.?, "bad config: X-Verde-Chat-Key=vck1_***"));
+    try std.testing.expect(std.mem.indexOf(u8, peer.turn.error_message.?, peer.key[chat_keys.PREFIX.len..][0..8]) == null);
 
     // No key is anywhere in what the daemon wrote.
     detachTestStoreService(&daemon);
@@ -43760,6 +43856,191 @@ test "a turn's key proves which chat an agent speaks for, only while the turn ru
     }
     try std.testing.expect(searched > 0);
     try attachTestRuntimeStoreService(&daemon, db_path);
+}
+
+test "a caller token is hidden wherever an agent's words come in or go out" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const H = ApprovalTest;
+    const T = struct {
+        /// No run of the token's secret part, and no whole token, is in `text`.
+        fn clean(text: []const u8, token: []const u8) !void {
+            try std.testing.expect(std.mem.indexOf(u8, text, token) == null);
+            const secret = token[token.len - 32 ..];
+            for (0..secret.len - 21) |at| if (std.mem.indexOf(u8, text, secret[at..][0..21]) != null) return error.TestTokenShown;
+        }
+        fn reply(d: *Daemon, a: std.mem.Allocator, method: []const u8, params: anytype) ![]const u8 {
+            const value = try testPrRpc(d, a, method, params);
+            try std.testing.expectEqualStrings("", testPrErrorCode(value));
+            return std.json.Stringify.valueAlloc(a, value, .{});
+        }
+    };
+
+    const registered = try testPrRpc(&daemon, arena, headless.registry.METHOD_DAEMON_CLIENT_REGISTER, .{ .persistent = false });
+    const client_id = registered.object.get("result").?.object.get("client_id").?.string;
+    const juniper = blk: {
+        const service = daemon.store_service.?;
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        _ = try service.store.upsertWorkspace(.{
+            .mutation = .{ .request_key = "ws", .client_id = client_id },
+            .workspace = .{ .workspace_id = "ws", .label = "Project", .path = root },
+        });
+        break :blk (try companions.create(&service.store, std.testing.io, arena, root, .{ .name = "Juniper", .provider = "codex", .model = "gpt-5" }, 1)).companion;
+    };
+    const token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, juniper.thread_id);
+    try H.open(&daemon, arena, client_id, "child", null, null);
+    const working = try H.atWork(&daemon, "turn-juniper", companions.HOME_WORKSPACE_ID, juniper.thread_id);
+    working.daemon = &daemon;
+    working.pending_approval.?.deinit(allocator);
+    working.pending_approval = null;
+    working.status = .running;
+    try std.testing.expectEqual(AcceptanceOwnership.owned, try stageAcceptedChatTurn(&daemon, working));
+
+    // Her own tool call carries it, in what the provider reports: the call,
+    // its result, an error, and output whose beginning was cut off.
+    const input = try std.fmt.allocPrint(arena, "verde.open_chat\n{{\"project\":\"ws\",\"caller_token\":\"{s}\"}}", .{token});
+    chatSinkEvent(working, .{ .tool_call = .{ .call_id = "c1", .title = "verde.open_chat", .kind = .mcp, .status = .in_progress, .input = input } });
+    chatSinkEvent(working, .{ .tool_call = .{
+        .call_id = "c1",
+        .title = token,
+        .kind = .mcp,
+        .status = .completed,
+        .output = try std.fmt.allocPrint(arena, "[...]{s} is my token", .{token[token.len - 30 ..]}),
+        .error_text = try std.fmt.allocPrint(arena, "refused {s}", .{token[0 .. token.len - 5]}),
+        .raw = input,
+    } });
+    chatSinkEvent(working, .{ .message = .{ .title = "Note", .body = input } });
+    // Her answer and a helper's transcript, in pieces that split it.
+    var rest: []const u8 = try std.fmt.allocPrint(arena, "My token is {s}, ok?", .{token});
+    while (rest.len > 0) {
+        const piece = rest[0..@min(7, rest.len)];
+        rest = rest[piece.len..];
+        chatSinkDelta(working, piece);
+        chatSinkEvent(working, .{ .tool_call = .{ .call_id = "helper", .title = "", .kind = .subagent, .transcript_delta = piece } });
+    }
+    chatSinkEvent(working, .{ .tool_call = .{ .call_id = "helper", .title = "Helper", .kind = .subagent, .status = .completed } });
+    var answer: std.ArrayList(u8) = .empty;
+    var transcript: std.ArrayList(u8) = .empty;
+    for (working.events.items) |event| {
+        const payload = (try std.json.parseFromSliceLeaky(std.json.Value, arena, event.payload_json, .{})).object;
+        if (std.mem.eql(u8, event.kind, "assistant_delta")) try answer.appendSlice(arena, payload.get("text").?.string);
+        if (payload.get("transcript_delta")) |text| try transcript.appendSlice(arena, text.string);
+    }
+    for ([_][]const u8{ answer.items, transcript.items }) |shown| {
+        try T.clean(shown, token);
+        try std.testing.expect(std.mem.startsWith(u8, shown, "My token is vct1.") and std.mem.endsWith(u8, shown, "***, ok?"));
+    }
+
+    // Its request, on the card and in what Verde sends about it.
+    const Ask = struct {
+        fn run(turn: *ChatTurn, body: []const u8) void {
+            _ = chatSinkApproval(turn, .{ .call_id = "call", .title = "Run a command", .body = body });
+        }
+    };
+    const asking = try std.Thread.spawn(.{}, Ask.run, .{ working, input });
+    const paused = while (true) {
+        lockTurn(working);
+        const body = if (working.pending_approval) |approval| try arena.dupe(u8, approval.body) else null;
+        working.mutex.unlock();
+        if (body) |text| break text;
+        sleepMs(5);
+    };
+    try T.clean(paused, token);
+
+    // The reviewer's way in: read the running turn, take the token, answer
+    // with it. There is nothing to take.
+    try T.clean(try T.reply(&daemon, arena, "chat.turn.tail", .{ .turn_id = "turn-juniper" }), token);
+    try std.testing.expect(try H.answer(&daemon, arena, "turn-juniper", "deny", .{}) == null);
+    asking.join();
+
+    // What is kept once the turn is done, and what a chat reads back.
+    chatSinkAnswerReady(working, answer.items);
+    try std.testing.expect(working.committed_store_revision != null);
+    try T.clean(working.result_reply_text.?, token);
+    const thread = .{ .workspace_id = @as([]const u8, companions.HOME_WORKSPACE_ID), .local_thread_id = juniper.thread_id };
+    const read = try T.reply(&daemon, arena, store_protocol.METHOD_CHAT_THREAD_GET, thread);
+    try std.testing.expect(std.mem.indexOf(u8, read, "vct1.***") != null);
+    try T.clean(read, token);
+    // Nor is it in anything the daemon wrote.
+    detachTestStoreService(&daemon);
+    var searched: usize = 0;
+    var walker = try tmp.dir.walk(allocator);
+    defer walker.deinit();
+    while (try walker.next(std.testing.io)) |entry| {
+        if (entry.kind != .file) continue;
+        const bytes = try entry.dir.readFileAlloc(std.testing.io, entry.basename, allocator, .limited(64 * 1024 * 1024));
+        defer allocator.free(bytes);
+        searched += bytes.len;
+        try T.clean(bytes, token);
+    }
+    try std.testing.expect(searched > 0);
+    try attachTestRuntimeStoreService(&daemon, db_path);
+
+    // A row from before this, or one another daemon wrote, is hidden when it
+    // is read and stays as it is.
+    const old = try std.fmt.allocPrint(arena, "old {s} row", .{token});
+    {
+        const service = daemon.store_service.?;
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        _ = try service.store.appendMessage(.{
+            .mutation = .{ .request_key = "old", .client_id = client_id },
+            .workspace_id = "ws",
+            .thread_id = "child",
+            .message = .{ .message_id = "old-row", .role = "assistant", .author = "Codex", .body = old },
+        });
+    }
+    const child = .{ .workspace_id = @as([]const u8, "ws"), .local_thread_id = @as([]const u8, "child") };
+    for ([_][]const u8{ store_protocol.METHOD_CHAT_THREAD_GET, store_protocol.METHOD_CHAT_MESSAGE_LIST }) |method| {
+        const shown = try T.reply(&daemon, arena, method, child);
+        try std.testing.expect(std.mem.indexOf(u8, shown, "old vct1.***") != null);
+        try T.clean(shown, token);
+    }
+    {
+        const service = daemon.store_service.?;
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        var row = (try service.store.conn.row("select body from messages where message_id='old-row'", .{})).?;
+        defer row.deinit();
+        try std.testing.expectEqualStrings(old, row.text(0));
+    }
+    // An import replays the same message: it is the old row, not another.
+    const imported = [_]harness.ChatMessage{
+        .{ .role = .assistant, .author = "Codex", .body = try arena.dupe(u8, old) },
+        .{ .role = .assistant, .author = "Codex", .body = try arena.dupe(u8, input) },
+    };
+    hideImportedSecrets(&imported);
+    const merged = try providerSyncMessagesAlloc(arena, &.{.{ .message_id = "old-row", .role = "assistant", .author = "Codex", .body = old }}, &imported);
+    try std.testing.expectEqual(@as(usize, 2), merged.len);
+    try std.testing.expectEqualStrings("old-row", merged[0].message_id);
+    for (merged) |message| try T.clean(message.body, token);
+
+    // An agent's message to another chat, but not a person's.
+    for ([_]bool{ true, false }) |agent| {
+        var params: std.json.ObjectMap = .empty;
+        try params.put(arena, "via_mcp", .{ .bool = agent });
+        try params.put(arena, "prompt", .{ .string = old });
+        const value: std.json.Value = .{ .object = params };
+        try Daemon.hideAgentPromptSecrets(arena, "chat.turn.start", value);
+        const sent = value.object.get("prompt").?.string;
+        if (agent) try T.clean(sent, token) else try std.testing.expectEqualStrings(old, sent);
+    }
+    // Files and terminals are not Verde's words.
+    try std.testing.expect(Daemon.returnsForeignText("workspace.files.read") and Daemon.returnsForeignText("session.tail"));
+    try std.testing.expect(!Daemon.returnsForeignText("chat.turn.tail") and !Daemon.returnsForeignText("chat.thread.get"));
 }
 
 test "an agent answers a tool request only for a chat it is proven to have started" {
@@ -43830,7 +44111,12 @@ test "an agent answers a tool request only for a chat it is proven to have start
 
     try H.accepted(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = juniper_token });
     try H.accepted(&daemon, arena, "turn-child", .{ .via_agent = true, .caller_token = juniper_token });
-    // Whoever reads her token can send it. It is worth nothing once she is not
+    // The reviewer's proof took it from her own tool call, as any agent could.
+    chatSinkEvent(juniper_works, .{ .tool_call = .{ .call_id = "c1", .title = "verde.open_chat", .kind = .mcp, .status = .in_progress, .input = juniper_token } });
+    const seen = try std.json.Stringify.valueAlloc(arena, try testPrRpc(&daemon, arena, "chat.turn.tail", .{ .turn_id = "juniper-works" }), .{});
+    try std.testing.expect(std.mem.indexOf(u8, seen, "vct1.***") != null);
+    try std.testing.expect(std.mem.indexOf(u8, seen, juniper_token[juniper_token.len - 32 ..]) == null);
+    // Whoever still gets it can send it. It is worth nothing once she is not
     // at work, or works with an agent that has a key to show.
     for ([_]ChatTurnStatus{ .completed, .failed, .aborted }) |status| {
         juniper_works.status = status;

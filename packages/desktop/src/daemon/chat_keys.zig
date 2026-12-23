@@ -15,8 +15,8 @@
 //!
 //! Only SHA-256 hashes are kept, in memory, so a restarted daemon knows none.
 //! The plain key is returned once. Never put it in a prompt, a command line,
-//! an environment, a log, the store or a reply; `redact` is the safety net
-//! for text an agent wrote.
+//! an environment, a log, the store or a reply; `secret_text.zig` is the
+//! safety net for text an agent wrote.
 
 const std = @import("std");
 const Mutex = @import("../platform/fair_mutex.zig").Mutex;
@@ -177,16 +177,6 @@ pub fn isKey(text: []const u8) bool {
     return true;
 }
 
-/// Blanks every key in `text`, whole or cut short, in place. For text that an
-/// agent process wrote and Verde is about to keep or show.
-pub fn redact(text: []u8) void {
-    var from: usize = 0;
-    while (std.mem.indexOfPos(u8, text, from, PREFIX)) |start| {
-        from = start + PREFIX.len;
-        while (from < text.len and std.ascii.isHex(text[from])) : (from += 1) text[from] = '*';
-    }
-}
-
 // ---- tests ------------------------------------------------------------------
 
 const testing = std.testing;
@@ -305,16 +295,4 @@ test "nothing but an issued key resolves and the registry holds no plain key" {
         try testing.expect(std.mem.indexOf(u8, entry.key_ptr, key[PREFIX.len..][0..32]) == null);
         try testing.expect(std.mem.indexOf(u8, entry.value_ptr.turn_id.?, PREFIX) == null);
     }
-}
-
-test "redact blanks whole and cut keys and nothing else" {
-    var registry: Registry = .{};
-    defer registry.deinit(testing.allocator);
-    const key = try registry.issueForChat(testing.allocator, alpha);
-    const text = try std.fmt.allocPrint(testing.allocator, "header {s}, again {s} done abc123", .{ &key, key[0 .. PREFIX.len + 9] });
-    defer testing.allocator.free(text);
-    redact(text);
-    try testing.expect(std.mem.indexOf(u8, text, key[PREFIX.len..][0..4]) == null);
-    try testing.expect(std.mem.startsWith(u8, text, "header " ++ PREFIX ++ "****"));
-    try testing.expect(std.mem.endsWith(u8, text, PREFIX ++ "********* done abc123"));
 }

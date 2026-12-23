@@ -17,6 +17,7 @@ const connection = @import("../runtime/connection.zig");
 const manager_mod = @import("../runtime/manager.zig");
 const pair_client = @import("../runtime/pair_client.zig");
 const credential_store = @import("../runtime/credential_store.zig");
+const secret_text = @import("secret_text.zig");
 
 const access_protocol = headless.access_protocol;
 const log = std.log.scoped(.remote_hosts);
@@ -1682,6 +1683,9 @@ pub const Router = struct {
             }
         }
 
+        // An older machine shows its transcripts as they are.
+        secret_text.hide(duped);
+        if (err_msg) |text| secret_text.hide(text);
         return .{
             .json = duped,
             .rpc_error_code = err_code,
