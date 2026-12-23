@@ -134,17 +134,21 @@ final class NavScreenshotTests: XCTestCase {
         FocusClaim.owner = nil
     }
 
-    /// A daemon that always lists one companion ("Juniper") on the chat fixture's thread.
+    /// A daemon that always lists one companion ("Juniper"), on the chat fixture's thread unless told otherwise.
     private final class OneCompanionRPC: CompanionRPC {
         private let name: String
-        init(name: String = "Juniper") { self.name = name }
+        private let threadID: String
+        init(name: String = "Juniper", threadID: String = chatThread) {
+            self.name = name
+            self.threadID = threadID
+        }
 
         func call(_ method: CompanionMethod, params: Data) async throws -> Data {
             switch method {
             case .list:
                 return Data("""
                 {"revision":3,"active_id":"juniper","companions":[{"id":"juniper","name":"\(name)","look":"moss",
-                 "workspace_id":"\(chatWS)","thread_id":"\(chatThread)","sort_index":1}]}
+                 "workspace_id":"\(chatWS)","thread_id":"\(threadID)","sort_index":1}]}
                 """.utf8)
             case .linksList: return Data(#"{"links":[]}"#.utf8)
             case .skillsRefresh, .skillOpen: return Data("{}".utf8)
@@ -362,6 +366,197 @@ final class NavScreenshotTests: XCTestCase {
         }
         await hosts.close()
         FocusClaim.owner = nil
+    }
+
+    /// "Using skill" chips with fake data, in light and dark: the chips under a chat's collapsed tool
+    /// group (the companion's own skill, a skill from a folder, and another companion's private skill
+    /// that is only a label), the read-only skill sheet as Markdown and as Source, the sheet when the
+    /// skill couldn't be read, and the companion's Skills tab a chip opened. Files are
+    /// `<size>-<scheme>-skill-chips-<state>.png`.
+    func testCaptureSkillChipScreens() async throws {
+        guard let dir = ProcessInfo.processInfo.environment["VERDE_NAV_SHOTS"], !dir.isEmpty else {
+            throw XCTSkip("Set TEST_RUNNER_VERDE_NAV_SHOTS to a folder to capture the skill chip screens.")
+        }
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
+            throw XCTSkip("No window scene in the test host.")
+        }
+        let screen = scene.coordinateSpace.bounds.size
+        let sizes: [(String, CGSize)] = UIDevice.current.userInterfaceIdiom == .pad
+            ? [("ipad", screen), ("ipad-split-narrow", CGSize(width: 680, height: screen.height))]
+            : [("iphone", screen)]
+        // The recorded chat is an ordinary chat here: Juniper's own is another one.
+        CompanionModel.makeRPC = { _, _ in OneCompanionRPC(threadID: "juniper-thread") }
+        // The test finds and taps the chip as VoiceOver would.
+        setAccessibilityAutomation(true)
+        defer { setAccessibilityAutomation(false) }
+        let appearance = AppearanceSettings.shared
+        let savedMode = appearance.mode
+        defer {
+            CompanionModel.makeRPC = CompanionModel.liveRPC
+            appearance.mode = savedMode
+        }
+        let pdfSkill = """
+        # PDF tools
+
+        Use these steps for any PDF the user hands you:
+
+        1. Check the file opens and count its pages before changing anything.
+        2. For forms, list the field names first, then fill them in one pass.
+        3. Merge or split with `qpdf`; never re-render pages as images.
+
+        See [the field reference](reference/fields.md) for checkbox and date formats.
+        """
+        // How the host's Markdown renderer reads `pdfSkill` (the fake core otherwise answers one plain paragraph).
+        func node(_ kind: String, text: String? = nil, level: UInt8? = nil, ordered: Bool? = nil, url: String? = nil,
+                  _ children: [MarkdownNode] = []) -> MarkdownNode {
+            MarkdownNode(kind: kind, start: 0, end: 0, text: text, level: level, ordered: ordered, url: url, children: children)
+        }
+        func para(_ children: MarkdownNode...) -> MarkdownNode { node("paragraph", children) }
+        func text(_ value: String) -> MarkdownNode { node("text", text: value) }
+        let pdfNodes = [node("document", [
+            node("heading", level: 1, [text("PDF tools")]),
+            para(text("Use these steps for any PDF the user hands you:")),
+            node("list", ordered: true, [
+                node("item", [para(text("Check the file opens and count its pages before changing anything."))]),
+                node("item", [para(text("For forms, list the field names first, then fill them in one pass."))]),
+                node("item", [para(text("Merge or split with "), node("code", text: "qpdf"), text("; never re-render pages as images."))]),
+            ]),
+            para(text("See "), node("link", url: "reference/fields.md", [text("the field reference")]), text(" for checkbox and date formats.")),
+        ])]
+        let triage = """
+        # Triage
+
+        Sort each new report by area and severity, then draft the first reply.
+        """
+        func toolRow(_ id: String, _ title: String, _ use: ChatSkillUse) -> ChatRow {
+            ChatRow(id: id, role: "system", kind: "tool", body: "",
+                    tool: ChatTool(id: "call-" + id, kind: "read", status: "completed", title: title), skill_uses: [use])
+        }
+        let rows = [
+            ChatRow(id: "skill-ask", role: "user", body: "Fill in the vendor form and sort this morning's bug reports."),
+            toolRow("skill-1", "Read ~/.verde/companions/juniper/skills/triage/SKILL.md",
+                    ChatSkillUse(name: "triage", path: "/home/me/.verde/companions/juniper/skills/triage/SKILL.md",
+                                 companion_id: "juniper", open: "companion")),
+            toolRow("skill-2", "Read ~/.claude/skills/pdf-tools/SKILL.md",
+                    ChatSkillUse(name: "pdf-tools", path: "/home/me/.claude/skills/pdf-tools/SKILL.md", open: "file")),
+            toolRow("skill-3", "Read ~/.verde/companions/fern/skills/private-notes/SKILL.md",
+                    ChatSkillUse(name: "private-notes", open: "none")),
+            ChatRow(id: "skill-done", role: "assistant", author: "Claude",
+                    body: "The vendor form is filled in and saved next to the original. Three reports sorted: one S2 for iOS, two S3."),
+        ]
+        let full = CompanionSkillsView(companion_id: "juniper", loaded: true, supported: true,
+                                       skills: [CompanionSkill(name: "triage", description: "Sorts new bug reports by area and severity.",
+                                                               path: "skills/triage", fingerprint: "fp-triage")],
+                                       total: 1, opened: CompanionOpenedSkill(name: "triage", path: "skills/triage", content: triage,
+                                                                              fingerprint: "fp-triage"))
+        let storage = MemoryStorage()
+        storage.set(HostsModel.catalogKey, try encoded(HostCatalog(hosts: [SavedHost(id: "alpha", label: "Lightning")], active: "alpha")))
+        var core: ChatCore?
+        let hosts = HostsModel(storage: storage, cache: nil, deviceLabel: "Test phone") { saved, store in
+            let made = ChatCore(saved)
+            made.extraRows = rows
+            made.skillText = pdfSkill
+            made.markdownNodes = [pdfSkill: pdfNodes]
+            made.companionSkills = full
+            core = made
+            return CoreHost(core: made, store: store, transport: NullTransport(), storage: HostScopedStorage(base: storage, hostID: saved.id))
+        }
+        let browse = BrowseModel(hosts: hosts)
+        hosts.foreground(true)
+        hosts.network(NetworkState(available: true, id: "net-1"))
+        hosts.begin()
+        try await waitUntil("device ready", timeout: 60) { hosts.rows.first?.view?.phase == "ready" }
+        let store = try XCTUnwrap(hosts.session("alpha")?.store)
+        let fake = try XCTUnwrap(core)
+        store.apply(["companion": Data(#"{"api_version":1,"revision":"1","data":{"supported":true,"can_edit":true}}"#.utf8),
+                     "companion_skills": try encoded(CompanionSkillsQuery(api_version: 1, revision: "1", data: full, error: nil))],
+                    notifications: [])
+        let push = PushRegistry(config: PushConfig(relayURL: nil, environment: "sandbox"), storage: MemoryStorage(), system: QuietPush())
+        let chat = HostRoute(host: "alpha", route: .thread(workspace: chatWS, thread: chatThread))
+        let schemes: [(String, AppearanceMode, UIUserInterfaceStyle)] = [("light", .light, .light), ("dark", .dark, .dark)]
+        for (size, frame) in sizes {
+            for (scheme, mode, style) in schemes {
+                appearance.mode = mode
+                fake.skillCode = nil
+                let companion = CompanionModel(browse: browse)
+                let voice = CompanionVoice()
+                let navigation = AppNavigation()
+                let window = UIWindow(windowScene: scene)
+                window.frame = CGRect(origin: .zero, size: frame)
+                window.windowLevel = .alert + 1
+                window.overrideUserInterfaceStyle = style
+                window.rootViewController = UIHostingController(rootView: RootView(
+                    hosts: hosts, browse: browse, push: push, companion: companion, companionVoice: voice,
+                    live: LiveVoice(companion: companion, speech: voice), navigation: navigation))
+                window.makeKeyAndVisible()
+                try await waitUntil("companion roster", timeout: 60) { companion.active != nil }
+                try await Task.sleep(for: .seconds(1))
+                navigation.path = [chat]
+                let prefix = "\(size)-\(scheme)-skill-chips-"
+                func capture(_ name: String) async throws {
+                    try await Task.sleep(for: .seconds(1.5))
+                    try snap(window, URL(fileURLWithPath: dir).appendingPathComponent(prefix + name + ".png"))
+                }
+                func tap(_ label: String) async throws {
+                    var found: NSObject?
+                    try await waitUntil(label, timeout: 60) {
+                        found = element(in: window) { $0.accessibilityLabel == label }
+                        return found != nil
+                    }
+                    XCTAssertTrue(try XCTUnwrap(found, label).accessibilityActivate(), label)
+                }
+                try await waitUntil("chips shown", timeout: 60) {
+                    element(in: window) { $0.accessibilityLabel == "Using skill: private-notes" } != nil
+                }
+                try await capture("chat")
+
+                try await tap("Open skill pdf-tools")
+                try await waitUntil("skill sheet", timeout: 60) { sheets(window) == 1 }
+                try await waitUntil("skill text", timeout: 60) { element(in: window) { $0.accessibilityLabel == "Show source" } != nil }
+                try await capture("viewer")
+                try await tap("Show source")
+                try await capture("viewer-source")
+                try await tap("Done")
+                try await waitUntil("skill sheet closed", timeout: 60) { sheets(window) == 0 }
+
+                fake.skillCode = "timeout"
+                try await tap("Open skill pdf-tools")
+                try await waitUntil("retry offered", timeout: 60) { element(in: window) { $0.accessibilityLabel == "Retry" } != nil }
+                try await capture("viewer-error")
+                try await tap("Done")
+                try await waitUntil("error sheet closed", timeout: 60) { sheets(window) == 0 }
+                fake.skillCode = nil
+
+                try await tap("Open skill triage")
+                try await waitUntil("companion's Skills tab", timeout: 60) {
+                    sheets(window) == 1 && companion.skillsStates["alpha\njuniper"]?.selected == "triage"
+                }
+                try await capture("companion")
+
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+        }
+        await hosts.close()
+        FocusClaim.owner = nil
+    }
+
+    /// The first accessibility element under `root` that `match` accepts.
+    private func element(in root: NSObject, _ match: (NSObject) -> Bool) -> NSObject? {
+        var stack: [NSObject] = [root]
+        var seen = Set<ObjectIdentifier>()
+        while let next = stack.popLast() {
+            guard seen.insert(ObjectIdentifier(next)).inserted else { continue }
+            if next.isAccessibilityElement, match(next) { return next }
+            if let view = next as? UIView, view.isHidden { continue }
+            if let children = next.accessibilityElements as? [NSObject] { stack.append(contentsOf: children) }
+            let count = next.accessibilityElementCount()
+            if count != NSNotFound, count > 0 {
+                stack.append(contentsOf: (0..<count).compactMap { next.accessibilityElement(at: $0) as? NSObject })
+            }
+            if let view = next as? UIView { stack.append(contentsOf: view.subviews) }
+        }
+        return nil
     }
 
     /// A companion name at the 32-byte limit in the companion screen's header and in the Companions

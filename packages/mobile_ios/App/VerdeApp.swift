@@ -481,7 +481,23 @@ struct RootView: View {
         if companionOnTop && companionSurface.companionsOpen && hosts.active == request.hostID { return }
         companionSurface.panel = nil
         openCompanionDirect(hostID: request.hostID, companionID: request.companionID, fromList: true)
-        companionSurface.companionsOpen = true
+        // The sheet is presented by the companion's screen that was just pushed. Presented in the
+        // same update as that push, it leaves the stacks stuck mid-slide and the Skills tab never
+        // opens, so it waits for the push to land. Gone back by then, it doesn't open.
+        presentWhenPushLands(Date().addingTimeInterval(2))
+    }
+
+    /// Opens the Companions sheet once the stack shows every screen on the path and nothing slides;
+    /// the push may only start a turn or two later. Past `deadline` it opens anyway.
+    private func presentWhenPushLands(_ deadline: Date) {
+        whenStackIsFree {
+            guard companionOnTop else { return }
+            if NavigationSlide.shows(screens: path.count) || Date() >= deadline {
+                companionSurface.companionsOpen = true
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { presentWhenPushLands(deadline) }
+            }
+        }
     }
 
     /// Switches to another companion in place from the companion chat header dropdown.
@@ -814,16 +830,24 @@ struct RootView: View {
     /// for the next main-queue turn and, while a push or pop is sliding, for that slide to end. With
     /// `handoff`, a chat already on top takes the approval or reply instead of being pushed again.
     private func openWhenStackIsFree(_ target: [HostRoute], handoff: Bool = false) {
-        DispatchQueue.main.async {
-            if let slide = NavigationSlide.running(),
-               slide.animate(alongsideTransition: nil, completion: { _ in MainActor.assumeIsolated { openWhenStackIsFree(target, handoff: handoff) } }) {
-                return
-            }
+        whenStackIsFree {
             if handoff, let route = target.last, navigation.path.last == route {
                 NotificationCenter.default.post(name: .verdeChatHandoff, object: nil)
             } else if navigation.path != target {
                 navigation.path = target
             }
+        }
+    }
+
+    /// Runs `action` on the next main-queue turn and, while a push or pop is sliding, once that
+    /// slide ends: SwiftUI drops (or wedges) a path change or presentation made mid-slide.
+    private func whenStackIsFree(_ action: @escaping @MainActor () -> Void) {
+        DispatchQueue.main.async {
+            if let slide = NavigationSlide.running(),
+               slide.animate(alongsideTransition: nil, completion: { _ in MainActor.assumeIsolated { whenStackIsFree(action) } }) {
+                return
+            }
+            action()
         }
     }
 
@@ -1044,6 +1068,21 @@ final class GraceBackgroundTask {
     static func presenting() -> Bool {
         UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
             .contains { !$0.isHidden && $0.rootViewController?.presentedViewController != nil }
+    }
+
+    /// The deepest navigation stack holds `screens` pushed screens over its root.
+    static func shows(screens: Int) -> Bool {
+        var deepest = 0
+        func visit(_ controller: UIViewController?) {
+            guard let controller else { return }
+            if let stack = controller as? UINavigationController { deepest = max(deepest, stack.viewControllers.count) }
+            controller.children.forEach(visit)
+            visit(controller.presentedViewController)
+        }
+        for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
+            for window in scene.windows where !window.isHidden { visit(window.rootViewController) }
+        }
+        return deepest == screens + 1
     }
 
     private static func running(in controller: UIViewController?) -> UIViewControllerTransitionCoordinator? {

@@ -92,3 +92,11 @@ final class NullTransport: CoreTransport {
 }
 
 func encoded<T: Encodable>(_ value: T) throws -> Data { try JSONEncoder().encode(value) }
+
+/// SwiftUI builds its accessibility tree only for assistive clients. Turns automation on (or off)
+/// like UI-test tools do, so a test can find SwiftUI controls and press them (simulator test host only).
+func setAccessibilityAutomation(_ enabled: Bool) {
+    guard let lib = dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW),
+          let symbol = dlsym(lib, "_AXSSetAutomationEnabled") else { return }
+    unsafeBitCast(symbol, to: (@convention(c) (Int32) -> Void).self)(enabled ? 1 : 0)
+}

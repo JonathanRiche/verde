@@ -12,10 +12,13 @@ final class CompanionNavigationTests: XCTestCase {
     private final class OneCompanionRPC: CompanionRPC {
         private var revision: Int64 = 3
         private var activeID = "juniper"
-        private var companions: [[String: Any]] = [
-            ["id": "juniper", "name": "Juniper", "look": "moss", "workspace_id": chatWS, "thread_id": chatThread, "sort_index": 1],
-        ]
+        private var companions: [[String: Any]]
         var createdNames: [String] = []
+
+        /// `threadID` is Juniper's own chat; another one leaves the recorded chat an ordinary chat.
+        init(threadID: String = chatThread) {
+            companions = [["id": "juniper", "name": "Juniper", "look": "moss", "workspace_id": chatWS, "thread_id": threadID, "sort_index": 1]]
+        }
 
         func call(_ method: CompanionMethod, params: Data) async throws -> Data {
             switch method {
@@ -124,14 +127,15 @@ final class CompanionNavigationTests: XCTestCase {
         let window: UIWindow
     }
 
-    private func launch(width: CGFloat, rpc: OneCompanionRPC = OneCompanionRPC()) async throws -> Shell {
+    private func launch(width: CGFloat, rpc: OneCompanionRPC = OneCompanionRPC(),
+                        setup: @escaping (ChatCore) -> Void = { _ in }) async throws -> Shell {
         guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
             throw XCTSkip("No window scene in the test host.")
         }
         CompanionModel.makeRPC = { _, _ in rpc }
         let harness = ChatHarness()
         self.harness = harness
-        try await harness.launch()
+        try await harness.launch(setup: setup)
         let companion = CompanionModel(browse: harness.browse)
         let voice = CompanionVoice()
         let live = LiveVoice(companion: companion, speech: voice)
@@ -348,6 +352,98 @@ final class CompanionNavigationTests: XCTestCase {
     /// A push or pop is running in one of the window's navigation stacks.
     private func sliding(_ shell: Shell) -> Bool {
         navigationControllers(in: shell.window.rootViewController).contains { $0.transitionCoordinator != nil }
+    }
+
+    /// A chip for a companion's own skill, tapped in an ordinary chat, pushes that companion and
+    /// presents its Companions sheet on the Skills tab in the same moment. SwiftUI can drop a sheet
+    /// asked for while its screen is still sliding in, so every tap must end with the sheet up.
+    func testSkillChipOpensTheCompanionsSkillsTabOnPhone() async throws {
+        try await checkSkillChipOpensTheCompanionsSkillsTab(width: 390)
+    }
+
+    func testSkillChipOpensTheCompanionsSkillsTabBesideTheList() async throws {
+        try await checkSkillChipOpensTheCompanionsSkillsTab(width: 1024)
+    }
+
+    private func checkSkillChipOpensTheCompanionsSkillsTab(width: CGFloat) async throws {
+        executionTimeAllowance = 400
+        defer { setAccessibilityAutomation(false) }
+        let skillRow = ChatRow(id: "skill-row", role: "system", kind: "tool", body: "",
+                               tool: ChatTool(id: "call-skill", kind: "read", status: "completed", title: "Read SKILL.md"),
+                               skill_uses: [ChatSkillUse(name: "triage", path: "/home/me/.verde/companions/juniper/skills/triage/SKILL.md",
+                                                         companion_id: "juniper", open: "companion")])
+        let skills = CompanionSkillsView(companion_id: "juniper", loaded: true, supported: true,
+                                         skills: [CompanionSkill(name: "triage", path: "skills/triage", fingerprint: "fp")], total: 1,
+                                         opened: CompanionOpenedSkill(name: "triage", path: "skills/triage", content: "# Triage", fingerprint: "fp"))
+        // The recorded chat is an ordinary chat here: Juniper's own is another one.
+        let shell = try await launch(width: width, rpc: OneCompanionRPC(threadID: "juniper-thread")) { core in
+            core.extraRows = [skillRow]
+            core.companionSkills = skills
+        }
+        let chat = HostRoute(host: "alpha", route: .thread(workspace: chatWS, thread: chatThread))
+        let target = HostRoute(host: "alpha", route: .companionTarget("juniper"))
+        func presented() -> UIViewController? { shell.window.rootViewController?.presentedViewController }
+        for attempt in 1...3 {
+            try await settleSteadily(shell)
+            shell.navigation.path = [chat]
+            try await settleSteadily(shell)
+            // The test finds and taps the chip as VoiceOver would, with the accessibility tree on
+            // only for that: kept on, building it slows the main thread enough to stall slides.
+            setAccessibilityAutomation(true)
+            var chip: NSObject?
+            try await waitUntil("chip shown (\(attempt) at \(width))", timeout: 20) {
+                chip = self.element(in: shell.window) { $0.accessibilityLabel == "Open skill triage" }
+                return chip != nil
+            }
+            guard let chip else { return }
+            XCTAssertNil(presented(), "nothing is presented over the chat")
+            XCTAssertTrue(chip.accessibilityActivate(), "the chip takes the tap")
+            setAccessibilityAutomation(false)
+            let tapped = Date()
+            // When each part first held, in seconds after the tap. A busy simulator host can take
+            // half a minute for the first push and sheet, so this waits long enough not to flake.
+            var marks: [String: Double] = [:]
+            let opened = await poll(seconds: 60) {
+                let t = Date().timeIntervalSince(tapped)
+                let c = ["path": shell.navigation.path == [chat, target], "settled": self.stackSettled(shell), "sheet": presented() != nil,
+                         "open": shell.navigation.companionSurface.companionsOpen,
+                         "state": shell.companion.skillsStates["alpha\njuniper"] != nil,
+                         "selected": shell.companion.skillsStates["alpha\njuniper"]?.selected == "triage"]
+                for (k, v) in c where v && marks[k] == nil { marks[k] = t }
+                return c["path"]! && c["settled"]! && c["sheet"]! && c["selected"]!
+            }
+            XCTAssertTrue(opened, "companion pushed with its Skills tab presented (\(attempt) at \(width)): "
+                + "path \(shell.navigation.path == [chat, target]), settled \(stackSettled(shell)), sheet \(presented() != nil), "
+                + "companionsOpen \(shell.navigation.companionSurface.companionsOpen), "
+                + "selected \(shell.companion.skillsStates["alpha\njuniper"]?.selected ?? "nil"), marks \(marks); \(diagnosis(shell))")
+            // Still up a moment later: not a presentation that was dropped after it began.
+            try await Task.sleep(for: .milliseconds(500))
+            XCTAssertNotNil(presented(), "the Companions sheet stays up; \(diagnosis(shell))")
+            XCTAssertEqual(shell.navigation.companionSurface.browserPath, ["juniper"])
+            XCTAssertEqual(shell.navigation.companionSurface.tabs["juniper"], .skills)
+            XCTAssertNil(shell.navigation.companionSurface.skillRequest, "the Skills tab took the request")
+            shell.navigation.companionSurface.companionsOpen = false
+            try await waitUntil("sheet closed (\(attempt) at \(width))", timeout: 10) { presented() == nil }
+            shell.companion.skillsStates["alpha\njuniper"]?.close()
+        }
+    }
+
+    /// The first accessibility element under `root` that `match` accepts.
+    private func element(in root: NSObject, _ match: (NSObject) -> Bool) -> NSObject? {
+        var stack: [NSObject] = [root]
+        var seen = Set<ObjectIdentifier>()
+        while let next = stack.popLast() {
+            guard seen.insert(ObjectIdentifier(next)).inserted else { continue }
+            if next.isAccessibilityElement, match(next) { return next }
+            if let view = next as? UIView, view.isHidden { continue }
+            if let children = next.accessibilityElements as? [NSObject] { stack.append(contentsOf: children) }
+            let count = next.accessibilityElementCount()
+            if count != NSNotFound, count > 0 {
+                stack.append(contentsOf: (0..<count).compactMap { next.accessibilityElement(at: $0) as? NSObject })
+            }
+            if let view = next as? UIView { stack.append(contentsOf: view.subviews) }
+        }
+        return nil
     }
 
     func testDraftTranscriptAndTabsSurviveSizeClassChanges() async throws {

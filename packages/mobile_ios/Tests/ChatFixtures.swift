@@ -74,6 +74,15 @@ final class ChatCore: HostCore {
     /// The `companion_skills` view this core answers; nil answers not found.
     var companionSkills: CompanionSkillsView? { get { locked { _companionSkills } } set { locked { _companionSkills = newValue } } }
     private var _companionSkills: CompanionSkillsView?
+    /// `skill_open` (a chat's "Using skill" chip): the recorded skill's text, or the code it fails with.
+    var skillText: String? { get { locked { _skillText } } set { locked { _skillText = newValue } } }
+    var skillCode: String? { get { locked { _skillCode } } set { locked { _skillCode = newValue } } }
+    private var _skillText: String? = "# Skill"
+    /// `markdown` utility replies for exact texts (`nodes`), over the one-paragraph stand-in.
+    var markdownNodes: [String: [MarkdownNode]] { get { locked { _markdownNodes } } set { locked { _markdownNodes = newValue } } }
+    private var _markdownNodes: [String: [MarkdownNode]] = [:]
+    private var _skillCode: String?
+    private var openedSkill: OpenedSkill?
     private var heldSelection: EventComposerSelect?
     private var _afterFocus: String?
     private var _missing = false
@@ -206,6 +215,16 @@ final class ChatCore: HostCore {
                 draftView?.send_operation = CoreOperation(intent_id: e.intent_id, state: "pending", error: nil)
                 setOperation(e.intent_id, "pending")
             } else { setOperation(e.intent_id, "failed", LocalError(code: "draft_unavailable", message: "Stale draft.")) }
+        case .skill_open(let e):
+            if let code = _skillCode {
+                openedSkill = nil
+                setOperation(e.intent_id, "failed", LocalError(code: code, message: ""))
+            } else {
+                openedSkill = OpenedSkill(workspace_id: e.workspace_id, thread_id: e.thread_id, tool_call_id: e.tool_call_id,
+                                          name: e.name, status: "ready", content: _skillText)
+                setOperation(e.intent_id, "succeeded")
+            }
+        case .skill_close: openedSkill = nil
         case .approval_decide(let e):
             if let onDecide = _onDecide { onDecide(self, e.intent_id) }
             else { _thread = "approval-pending"; setOperation(e.intent_id, "pending") }
@@ -234,6 +253,8 @@ final class ChatCore: HostCore {
         case "manage": return try encoded(ManageQuery(api_version: 1, revision: String(sequence), data: manageView, error: nil))
         case "home": return try encoded(K09.homeLive)
         case "workspaces": return try encoded(K09.workspacesLive)
+        case "opened_skill":
+            return try encoded(OpenedSkillQuery(api_version: 1, revision: String(sequence), data: OpenedSkillView(skill: openedSkill), error: nil))
         case "companion_skills":
             guard let view = _companionSkills else { return Self.notFound }
             return try encoded(CompanionSkillsQuery(api_version: 1, revision: String(sequence), data: view, error: nil))
@@ -266,6 +287,10 @@ final class ChatCore: HostCore {
         let query = (try? JSONSerialization.jsonObject(with: Data(selector.utf8))) as? [String: Any] ?? [:]
         let kind = query["utility"] as? String ?? "", text = query["text"] as? String ?? ""
         if directory == "d06", let recorded = RecordedRenders.result(kind, text, language: query["language"] as? String) { return recorded }
+        if kind == "markdown", let nodes = _markdownNodes[text],
+           let data = try? JSONEncoder().encode(MarkdownQuery(api_version: 1, revision: "1", data: MarkdownView(nodes: nodes))) {
+            return data
+        }
         _fallbackRenders += 1
         let bytes = text.utf8.count
         let data: Any
