@@ -5553,11 +5553,46 @@ fn mcpTaskMethod(allocator: std.mem.Allocator, out: output.Output, io: std.Io, i
     defer known_parsed.deinit();
     if (!known_parsed.value.object.contains("result")) return mcpError(allocator, out, id, -32602, "unknown task");
     if (std.mem.eql(u8, method, "tasks/cancel")) {
-        const response = try chatDaemonCallEnvelopeAlloc(allocator, io, "chat.turn.cancel", .{ .turn_id = task });
+        // Marked as `stop_chat_turn` marks it: a turn on a paired machine is
+        // stopped only for the companion that sent it.
+        const response = try chatDaemonCallEnvelopeAlloc(allocator, io, "chat.turn.cancel", .{
+            .turn_id = task,
+            .caller_token = mcpAuthoritativeCallerToken(params),
+            .via_mcp = true,
+        });
         defer allocator.free(response);
+        if (try mcpCancelRefusalAlloc(allocator, response)) |refusal| {
+            defer allocator.free(refusal);
+            return mcpError(allocator, out, id, -32000, refusal);
+        }
         return mcpTaskAck(allocator, out, id);
     }
     return mcpError(allocator, out, id, -32601, "unknown task method");
+}
+
+/// The daemon's words when the caller may not stop the turn. Any other
+/// failure is acknowledged, as a cancel that came too late is.
+fn mcpCancelRefusalAlloc(allocator: std.mem.Allocator, response: []const u8) !?[]u8 {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, response, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const failure = parsed.value.object.get("error") orelse return null;
+    if (failure != .object) return null;
+    const code = jsonString(failure.object.get("code") orelse .null) orelse return null;
+    for ([_][]const u8{ "companion_caller_required", "companion_restricted" }) |refused| {
+        if (!std.mem.eql(u8, code, refused)) continue;
+        return try allocator.dupe(u8, jsonString(failure.object.get("message") orelse .null) orelse code);
+    }
+    return null;
+}
+
+test "a refused tasks/cancel is not acknowledged, a late one is" {
+    const a = std.testing.allocator;
+    const refusal = (try mcpCancelRefusalAlloc(a, "{\"error\":{\"code\":\"companion_restricted\",\"message\":\"not yours\"}}")).?;
+    defer a.free(refusal);
+    try std.testing.expectEqualStrings("not yours", refusal);
+    for ([_][]const u8{ "{\"ok\":true,\"result\":{}}", "{\"error\":{\"code\":\"not_found\",\"message\":\"turn not found\"}}", "{\"error\":null}", "7" }) |raw|
+        try std.testing.expect(try mcpCancelRefusalAlloc(a, raw) == null);
 }
 
 /// `tasks/update` answers a task's paused tool request, by the same rule as
