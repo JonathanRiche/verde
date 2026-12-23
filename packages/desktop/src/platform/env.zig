@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const agent_origin = @import("agent_origin.zig");
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 
 const PATH_SEPARATOR: u8 = if (builtin.os.tag == .windows) ';' else ':';
@@ -30,9 +31,11 @@ const HOME_PATH_SUFFIXES = [_][]const u8{
 };
 
 /// Builds an environment map with a PATH that works for packaged GUI launches.
+/// An agent may have started this Verde; what it starts is not the agent's.
 pub fn buildAugmentedEnvMap(allocator: std.mem.Allocator) !std.process.Environ.Map {
     var env_map = try std.process.Environ.createMap(currentEnviron(), allocator);
     errdefer env_map.deinit();
+    _ = env_map.swapRemove(agent_origin.ENV_NAME);
 
     const current_path = env_map.get("PATH") orelse "";
     var path_builder: std.ArrayList(u8) = .empty;

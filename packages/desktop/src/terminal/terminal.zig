@@ -4851,6 +4851,7 @@ const UnixSession = struct {
         _ = setenv("CLICOLOR_FORCE", "1", 0);
         _ = setenv("FORCE_COLOR", "3", 0);
         _ = unsetenv("NO_COLOR");
+        _ = unsetenv(@import("../platform/agent_origin.zig").ENV_NAME);
         _ = setenv("VERDE", "1", 1);
         if (identity.session_id) |value| _ = setenv("VERDE_SESSION_ID", value.ptr, 1);
         _ = setenv("VERDE_WORKSPACE_ID", identity.project_id.ptr, 1);

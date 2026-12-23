@@ -18,10 +18,12 @@ const live_endpoint = @import("../platform/live_endpoint.zig");
 const platform_paths = @import("platform_paths");
 const platform_runtime = @import("platform_runtime");
 const own_scope = @import("../platform/own_scope.zig");
+const agent_origin = @import("../platform/agent_origin.zig");
 const process_env = @import("../platform/env.zig");
 const provider_hooks = @import("../providers/hooks.zig");
 const spec = @import("spec.zig");
 const schedules = @import("../daemon/schedules.zig");
+const approval_policy = @import("../daemon/approval_policy.zig");
 const db_client = @import("../db/client.zig");
 const db_types = @import("../db/types.zig");
 const daemon_client = @import("../daemon/client.zig");
@@ -329,6 +331,11 @@ fn printHelp(out: output.Output) !void {
         \\  terminal write|key|submit|tail|screen --pane <id> ...
         \\  process list|inspect|start|stop|restart|logs ...
         \\  stack status|start|stop|restart ...
+        \\
+        \\Chat approvals:
+        \\  chat approve --pane <id>|--focused|--turn <id> --call <id> [--decision approve|deny]
+        \\  Run by an agent, it answers only for a chat that agent is proven to have started
+        \\  (VERDE_CALLER_TOKEN); every other request waits for you.
         \\
         \\Terminal input:
         \\  terminal write --workspace <id> --pane <id> --text <text>     Existing raw write; restarts stopped sessions
@@ -3738,13 +3745,26 @@ fn handleLiveChat(allocator: std.mem.Allocator, out: output.Output, io: std.Io, 
                 try out.stderr("verde live chat approve --turn requires --call\n", .{});
                 std.process.exit(2);
             };
+            const caller = cliApprovalCaller(io);
             const response = chatDaemonCallEnvelopeAlloc(allocator, io, "chat.turn.approve", .{
                 .turn_id = turn_id,
                 .call_id = call_id,
                 .decision = args.optionValue(argv, "--decision") orelse "approve",
+                .via_agent = caller.via_agent,
+                .caller_token = caller.token,
             }) catch |err| return chatDaemonCliFailure(out, err);
             defer allocator.free(response);
             try out.stdout("{s}\n", .{response});
+            exitIfResponseFailed(response);
+            return;
+        }
+        // The desktop answers as the person using it, so an agent's answer
+        // never goes through it: the daemon has to see who is asking.
+        const caller = cliApprovalCaller(io);
+        if (caller.via_agent) {
+            const response = try agentPaneApprovalAlloc(allocator, out, io, argv, caller, json);
+            defer allocator.free(response);
+            if (json) try out.stdout("{s}\n", .{response}) else try printLiveResponse(out, response);
             exitIfResponseFailed(response);
             return;
         }
@@ -3847,6 +3867,79 @@ fn handleLiveChat(allocator: std.mem.Allocator, out: output.Output, io: std.Io, 
     const method = try std.fmt.allocPrint(allocator, "chat.{s}", .{subcommand});
     defer allocator.free(method);
     try sendLiveRequest(allocator, out, io, method, commonPaneParams(argv), json);
+}
+
+const CliApprovalCaller = struct { via_agent: bool, token: ?[]const u8 };
+
+/// Whether `verde live chat approve` runs for an agent, which must then prove
+/// its chat like an MCP call does. A person at a prompt, in a script or over
+/// SSH notices nothing. platform/agent_origin.zig lists what this misses.
+fn cliApprovalCaller(io: std.Io) CliApprovalCaller {
+    const token = getenvSlice("VERDE_CALLER_TOKEN") orelse "";
+    if (token.len > 0) return .{ .via_agent = true, .token = token };
+    const marked = getenvSlice(agent_origin.ENV_NAME) != null;
+    const at_prompt = std.Io.File.stdin().isTty(io) catch false;
+    return .{ .via_agent = agent_origin.startedByAgent(marked, at_prompt), .token = null };
+}
+
+/// Answers the request paused in a chat pane as an agent: finds the pane's
+/// turn, then asks the daemon like `--turn` does. When there is none the
+/// daemon still gives the answer, so a refused agent hears the same either way.
+fn agentPaneApprovalAlloc(allocator: std.mem.Allocator, out: output.Output, io: std.Io, argv: []const []const u8, caller: CliApprovalCaller, json: bool) ![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const status = sendLiveRequestAlloc(arena, io, "chat.status", .{
+        .workspace = workspaceOption(argv),
+        .pane = try paneOption(out, argv),
+        .focused = args.hasFlag(argv, "--focused"),
+    }, 1) catch |err| liveUnavailable(out, err, json);
+    if (!envelopeOk(arena, status)) return allocator.dupe(u8, status);
+    const turns = chatDaemonCallEnvelopeAlloc(arena, io, "chat.turn.list", .{}) catch |err| {
+        try chatDaemonCliFailure(out, err);
+        unreachable;
+    };
+    const pending = pendingTurnForPane(
+        try std.json.parseFromSliceLeaky(std.json.Value, arena, status, .{}),
+        try std.json.parseFromSliceLeaky(std.json.Value, arena, turns, .{}),
+    ) orelse PendingTurn{ .turn_id = "none", .call_id = "none" };
+    return chatDaemonCallEnvelopeAlloc(allocator, io, "chat.turn.approve", .{
+        .turn_id = pending.turn_id,
+        .call_id = args.optionValue(argv, "--call") orelse pending.call_id,
+        .decision = args.optionValue(argv, "--decision") orelse "approve",
+        .via_agent = true,
+        .caller_token = caller.token,
+    }) catch |err| {
+        try chatDaemonCliFailure(out, err);
+        unreachable;
+    };
+}
+
+const PendingTurn = struct { turn_id: []const u8, call_id: []const u8 };
+
+/// The turn waiting for an approval in the chat a `chat.status` response
+/// shows. An older desktop does not name the workspace; two chats that share
+/// an id across workspaces are then never guessed between.
+fn pendingTurnForPane(status: std.json.Value, turns: std.json.Value) ?PendingTurn {
+    const field = struct {
+        fn get(value: std.json.Value, name: []const u8) std.json.Value {
+            return if (value == .object) value.object.get(name) orelse .null else .null;
+        }
+    }.get;
+    const pane = field(status, "result");
+    const thread_id = jsonString(field(field(pane, "thread"), "local_thread_id")) orelse return null;
+    const workspace_id = jsonString(field(pane, "workspace_id"));
+    const listed = field(field(turns, "result"), "turns");
+    if (listed != .array) return null;
+    var found: ?PendingTurn = null;
+    for (listed.array.items) |turn| {
+        if (!std.mem.eql(u8, jsonString(field(turn, "local_thread_id")) orelse continue, thread_id)) continue;
+        if (workspace_id) |wanted| if (!std.mem.eql(u8, jsonString(field(turn, "workspace_id")) orelse continue, wanted)) continue;
+        const call_id = jsonString(field(field(turn, "pending_approval"), "call_id")) orelse continue;
+        if (found != null) return null;
+        found = .{ .turn_id = jsonString(field(turn, "turn_id")) orelse continue, .call_id = call_id };
+    }
+    return found;
 }
 
 /// M4-P5: report a failed daemon-direct chat call. Deliberately terminal —
@@ -5444,6 +5537,8 @@ fn mcpTaskMethod(allocator: std.mem.Allocator, out: output.Output, io: std.Io, i
     if (!mcpTasksSupported(params)) return mcpTaskCapabilityError(allocator, out, id);
     const task = jsonString(params.object.get("taskId") orelse .null) orelse return mcpError(allocator, out, id, -32602, "missing taskId");
     if (std.mem.eql(u8, method, "tasks/get")) return mcpTaskGet(allocator, out, io, id, task, false);
+    // Before the lookup below: a refusal must not say whether the task exists.
+    if (std.mem.eql(u8, method, "tasks/update")) return mcpTaskUpdate(allocator, out, io, id, task, params);
     const known = try chatDaemonCallEnvelopeAlloc(allocator, io, "chat.tasks.get", .{ .task_id = task });
     defer allocator.free(known);
     var known_parsed = try std.json.parseFromSlice(std.json.Value, allocator, known, .{});
@@ -5454,20 +5549,30 @@ fn mcpTaskMethod(allocator: std.mem.Allocator, out: output.Output, io: std.Io, i
         defer allocator.free(response);
         return mcpTaskAck(allocator, out, id);
     }
-    if (std.mem.eql(u8, method, "tasks/update")) {
-        const responses = params.object.get("inputResponses") orelse return mcpError(allocator, out, id, -32602, "missing inputResponses");
-        if (responses != .object or responses.object.count() != 1) return mcpError(allocator, out, id, -32602, "one approval response required");
-        var it = responses.object.iterator();
-        const entry = it.next().?;
-        const value = entry.value_ptr.*;
-        const result = if (value == .object) value.object.get("result") orelse value else value;
-        const action = if (result == .object) jsonString(result.object.get("action") orelse .null) orelse "decline" else "decline";
-        if (!std.mem.eql(u8, action, "accept") and !std.mem.eql(u8, action, "decline") and !std.mem.eql(u8, action, "cancel")) return mcpError(allocator, out, id, -32602, "invalid elicitation action");
-        const response = try chatDaemonCallEnvelopeAlloc(allocator, io, "chat.turn.approve", .{ .turn_id = task, .call_id = entry.key_ptr.*, .decision = if (std.mem.eql(u8, action, "accept")) "approve" else "deny" });
-        defer allocator.free(response);
-        return mcpTaskAck(allocator, out, id);
-    }
     return mcpError(allocator, out, id, -32601, "unknown task method");
+}
+
+/// `tasks/update` answers a task's paused tool request, by the same rule as
+/// `approve_chat_turn`. An answer that comes too late is still acknowledged.
+fn mcpTaskUpdate(allocator: std.mem.Allocator, out: output.Output, io: std.Io, id: std.json.Value, task: []const u8, params: std.json.Value) !void {
+    const responses = params.object.get("inputResponses") orelse return mcpError(allocator, out, id, -32602, "missing inputResponses");
+    if (responses != .object or responses.object.count() != 1) return mcpError(allocator, out, id, -32602, "one approval response required");
+    var it = responses.object.iterator();
+    const entry = it.next().?;
+    const value = entry.value_ptr.*;
+    const result = if (value == .object) value.object.get("result") orelse value else value;
+    const action = if (result == .object) jsonString(result.object.get("action") orelse .null) orelse "decline" else "decline";
+    if (!std.mem.eql(u8, action, "accept") and !std.mem.eql(u8, action, "decline") and !std.mem.eql(u8, action, "cancel")) return mcpError(allocator, out, id, -32602, "invalid elicitation action");
+    const response = try chatDaemonCallEnvelopeAlloc(allocator, io, "chat.turn.approve", .{
+        .turn_id = task,
+        .call_id = entry.key_ptr.*,
+        .decision = if (std.mem.eql(u8, action, "accept")) "approve" else "deny",
+        .caller_token = mcpAuthoritativeCallerToken(params),
+        .via_mcp = true,
+    });
+    defer allocator.free(response);
+    if (liveResponseErrorCodeEquals(allocator, response, approval_policy.REFUSAL_CODE)) return mcpError(allocator, out, id, -32000, approval_policy.REFUSAL);
+    return mcpTaskAck(allocator, out, id);
 }
 
 /// Links an opened chat under `parent`. Returns the owned `rule_applied`
@@ -5901,7 +6006,7 @@ fn mcpToolsList(allocator: std.mem.Allocator, out: output.Output, id_value: std.
     try writeMcpTypedTool(&s, "send_chat_message", "Send a prompt on an existing chat thread daemon-direct (no GUI required) and return the accepted turn_id. The thread and its workspace row must already exist in the daemon store (open_chat creates the thread, the desktop dual-write creates the workspace). Task-capable clients receive an asynchronous task handle; subscribe through subscriptions/listen for completion and input-needed notifications. Set parent_thread_id for automatic Verde parent delivery. Legacy clients can read tail_chat_turn. When the thread already has a running turn, the prompt is queued (status \"queued\") and starts as the next turn, with the returned turn_id, once that turn ends. Pass reasoning_effort to change the effort of a chat you run, starting with this turn.", &CHAT_SEND_MCP_INPUTS);
     try writeMcpTypedTool(&s, "queue_chat_followup", "Steer a running chat pane daemon-direct. Reuse steer_id after an ambiguous response; idle or unsupported panes return invalid_state. A running turn keeps its effort; to change it from the next turn, use send_chat_message with reasoning_effort.", &CHAT_FOLLOWUP_MCP_INPUTS);
     try writeMcpTypedTool(&s, "tail_chat_turn", "Read streamed events and status. Accepted steering is kind=steer with steer_id, message_id, title, body, and images; terminal status follows durable commit.", &CHAT_TAIL_MCP_INPUTS);
-    try writeMcpTypedTool(&s, "approve_chat_turn", "Approve or deny a chat turn's pending tool approval daemon-direct. Returns not_found both for an unknown turn and for a turn with no pending approval matching call_id; re-check tail_chat_turn before retrying.", &CHAT_APPROVE_MCP_INPUTS);
+    try writeMcpTypedTool(&s, "approve_chat_turn", "Approve or deny the pending tool approval of a chat you started. Verde must be able to prove it: that you opened the chat with open_chat and who you are (your caller token), so any other call is refused and the request waits for the user; tell the user instead of retrying. You can never answer for your own chat, and being linked to a chat is not enough. For a chat you may answer for, returns not_found both for an unknown turn and for a turn with no pending approval matching call_id; re-check tail_chat_turn before retrying.", &CHAT_APPROVE_MCP_INPUTS);
     try writeMcpTypedTool(&s, "stop_chat_turn", "Stop a running chat turn daemon-direct. The interruption still commits durably. Stopping an already-terminal turn is an accepted no-op, not an error.", &CHAT_STOP_MCP_INPUTS);
     try writeMcpTypedTool(&s, "read_chat_thread", "Read a chat thread's durable transcript daemon-direct from the session daemon store. Supports last_n, include_tools=false, and max_body_bytes for large threads; automatically falls back to a bounded recent slice if the full transcript exceeds the transport limit.", &CHAT_READ_MCP_INPUTS);
     try writeMcpTypedTool(&s, "list_issues", "List GitHub issues of a workspace's own repository through the GitHub CLI on the Verde host (read-only, cached for 60 s). Each issue lists the chats already linked to it, so open that chat instead of starting a second one. To start work: open_chat, then send_chat_message with issue set.", &ISSUE_LIST_MCP_INPUTS);
@@ -6306,7 +6411,7 @@ const CHAT_TAIL_MCP_INPUTS = [_]McpToolInput{
 
 const CHAT_APPROVE_MCP_INPUTS = [_]McpToolInput{
     HOST_MCP_INPUT,
-    OPTIONAL_CALLER_TOKEN_MCP_INPUT,
+    .{ .name = "caller_token", .type_name = "string", .description = "Your caller token from your instructions. Without one the call is refused." },
     .{ .name = "turn_id", .type_name = "string", .description = "Turn id with the pending approval.", .required = true },
     .{ .name = "call_id", .type_name = "string", .description = "Pending approval call id from the turn's tail events.", .required = true },
     .{ .name = "decision", .type_name = "string", .description = "approve or deny; defaults to approve.", .enum_values = &.{ "approve", "deny" } },
@@ -7386,7 +7491,7 @@ fn mcpToolsCall(
             .turn_id = turn_id,
             .call_id = call_id,
             .decision = mcpArgString(arguments, "decision") orelse "approve",
-            .caller_token = mcpCallerToken(arguments),
+            .caller_token = mcpAuthoritativeCallerToken(arguments),
             .via_mcp = true,
         }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
         defer allocator.free(response);
@@ -12083,6 +12188,36 @@ test "MCP exposes durable chat search and explicitly addressed pane closure" {
         }
     }
     try std.testing.expect(search and close);
+}
+
+test "an agent's pane approval finds only the turn waiting in that chat" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parse = struct {
+        fn json(a: std.mem.Allocator, raw: []const u8) !std.json.Value {
+            return std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+        }
+    }.json;
+    const turns = try parse(arena,
+        \\{"ok":true,"result":{"turns":[
+        \\ {"turn_id":"idle","workspace_id":"ws","local_thread_id":"chat","pending_approval":null},
+        \\ {"turn_id":"here","workspace_id":"ws","local_thread_id":"chat","pending_approval":{"call_id":"c1"}},
+        \\ {"turn_id":"there","workspace_id":"other","local_thread_id":"chat","pending_approval":{"call_id":"c2"}},
+        \\ {"turn_id":"solo","workspace_id":"other","local_thread_id":"alone","pending_approval":{"call_id":"c3"}}]}}
+    );
+    for ([_]struct { status: []const u8, turn: ?[]const u8 }{
+        .{ .status = "{\"result\":{\"workspace_id\":\"ws\",\"thread\":{\"local_thread_id\":\"chat\"}}}", .turn = "here" },
+        .{ .status = "{\"result\":{\"workspace_id\":\"other\",\"thread\":{\"local_thread_id\":\"chat\"}}}", .turn = "there" },
+        // A desktop that does not name the workspace: only an unambiguous chat.
+        .{ .status = "{\"result\":{\"thread\":{\"local_thread_id\":\"alone\"}}}", .turn = "solo" },
+        .{ .status = "{\"result\":{\"thread\":{\"local_thread_id\":\"chat\"}}}", .turn = null },
+        .{ .status = "{\"result\":{\"workspace_id\":\"ws\",\"thread\":{\"local_thread_id\":\"alone\"}}}", .turn = null },
+        .{ .status = "{\"result\":{\"workspace_id\":\"ws\",\"thread\":null}}", .turn = null },
+    }) |case| {
+        const found = pendingTurnForPane(try parse(arena, case.status), turns);
+        if (case.turn) |turn| try std.testing.expectEqualStrings(turn, found.?.turn_id) else try std.testing.expect(found == null);
+    }
 }
 
 test "issue intake CLI and MCP arguments" {

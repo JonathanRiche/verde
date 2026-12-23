@@ -203,6 +203,9 @@ Codex MCP yes/no confirmations use this same approval surface. Structured MCP
 forms are not supported yet; Verde marks the input request unsupported and
 declines it rather than guessing an answer.
 
+Agents can't approve their own requests or those of chats they didn't start.
+A companion can answer for the chats it opened itself.
+
 **Full access** reduces command approvals, so use it only for workspaces and
 instructions you trust.
 

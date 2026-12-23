@@ -29,9 +29,14 @@ const secret_once = struct {
     }
 };
 
+/// One chat. Thread ids alone repeat across workspaces.
 pub const Caller = struct {
     workspace_id: []const u8,
     thread_id: []const u8,
+
+    pub fn eql(self: Caller, other: Caller) bool {
+        return std.mem.eql(u8, self.workspace_id, other.workspace_id) and std.mem.eql(u8, self.thread_id, other.thread_id);
+    }
 };
 
 /// `vct1.<b64url workspace>.<b64url thread>.<mac hex>`.
@@ -44,6 +49,21 @@ pub fn mintAlloc(allocator: std.mem.Allocator, workspace_id: []const u8, thread_
 pub fn verifyAlloc(allocator: std.mem.Allocator, token: []const u8) !?Caller {
     secret_once.call();
     return verifyWithSecret(allocator, &secret, token);
+}
+
+/// Tests only: a token from a daemon with another key, such as an earlier process.
+pub fn mintWithKeyForTest(allocator: std.mem.Allocator, key: *const [32]u8, workspace_id: []const u8, thread_id: []const u8) ![]u8 {
+    comptime std.debug.assert(@import("builtin").is_test);
+    return mintWithSecret(allocator, key, workspace_id, thread_id);
+}
+
+/// Integration tests only: a test process and the daemon it spawned agree on
+/// a key, so the test can mint tokens that daemon accepts. Only an executable
+/// whose root declares itself an integration test can compile a call to this.
+pub fn useIntegrationTestKey(key: [32]u8) void {
+    comptime std.debug.assert(@hasDecl(@import("root"), "VERDE_INTEGRATION_TEST"));
+    secret = key;
+    secret_state.store(2, .release);
 }
 
 fn mac(key: *const [32]u8, workspace_id: []const u8, thread_id: []const u8) [MAC_HEX_LEN]u8 {

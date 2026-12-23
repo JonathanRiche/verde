@@ -1,0 +1,123 @@
+//! Which chat really started which chat.
+//!
+//! `chat_links` and `chat_task_origins` say who a chat reports to, and any
+//! agent can write those by naming a parent. This ledger holds only what the
+//! daemon proved: a row is written when a call carrying a caller token this
+//! daemon verified (caller_token.zig) created the chat. The first row stands,
+//! so nobody can take a chat over later, and a chat that already existed (or
+//! that nobody proved starting) never gets one.
+//!
+//! A side ledger like `chat_task_origins`: created at store open, no schema
+//! version bump, ignored by older daemons. It is keyed by text ids, not the
+//! `threads` row, because snapshot writes delete and reinsert those rows.
+
+const std = @import("std");
+const zqlite = @import("zqlite");
+
+pub const SQL: [:0]const u8 =
+    \\create table if not exists chat_starters (
+    \\ workspace_id text not null,
+    \\ local_thread_id text not null,
+    \\ starter_workspace_id text not null,
+    \\ starter_thread_id text not null,
+    \\ started_at_ms integer not null,
+    \\ primary key(workspace_id, local_thread_id)
+    \\);
+;
+
+pub const Chat = @import("caller_token.zig").Caller;
+
+pub const Start = struct { starter: Chat, started_at_ms: i64 };
+
+pub fn initialize(conn: zqlite.Conn) !void {
+    try conn.execNoArgs(SQL);
+}
+
+/// Whether the daemon knows nothing of `chat` yet, so a create call really
+/// creates it. Ask before writing the thread, under the same store lock. A
+/// turn counts: the desktop may run one before its thread row is saved.
+pub fn isNew(conn: zqlite.Conn, chat: Chat) !bool {
+    var row = (try conn.row(
+        \\select exists(select 1 from threads t join workspaces w on w.id=t.workspace_id where w.workspace_id=?1 and t.local_thread_id=?2)
+        \\ or exists(select 1 from chat_turns where workspace_id=?1 and local_thread_id=?2)
+    , .{ chat.workspace_id, chat.thread_id })) orelse return error.Unexpected;
+    defer row.deinit();
+    return row.int(0) == 0;
+}
+
+/// Records that `starter`, proven by its caller token, created `chat`. Call
+/// only right after creating a chat that `isNew` reported. Write once.
+pub fn record(conn: zqlite.Conn, chat: Chat, starter: Chat, now_ms: i64) !void {
+    if (chat.workspace_id.len == 0 or chat.thread_id.len == 0 or starter.workspace_id.len == 0 or starter.thread_id.len == 0 or chat.eql(starter)) return error.InvalidParams;
+    try conn.exec(
+        "insert or ignore into chat_starters(workspace_id,local_thread_id,starter_workspace_id,starter_thread_id,started_at_ms) values(?,?,?,?,?)",
+        .{ chat.workspace_id, chat.thread_id, starter.workspace_id, starter.thread_id, now_ms },
+    );
+}
+
+/// The proven starter of `chat`, or null. Strings live in `arena`.
+pub fn starterOf(conn: zqlite.Conn, arena: std.mem.Allocator, chat: Chat) !?Start {
+    var row = (try conn.row(
+        "select starter_workspace_id,starter_thread_id,started_at_ms from chat_starters where workspace_id=? and local_thread_id=?",
+        .{ chat.workspace_id, chat.thread_id },
+    )) orelse return null;
+    defer row.deinit();
+    return .{
+        .starter = .{ .workspace_id = try arena.dupe(u8, row.text(0)), .thread_id = try arena.dupe(u8, row.text(1)) },
+        .started_at_ms = row.int(2),
+    };
+}
+
+/// A chat moved to another workspace keeps its proof, on both sides. A row
+/// left at the destination key belongs to a chat that is gone.
+pub fn move(conn: zqlite.Conn, from: Chat, to_workspace_id: []const u8) !void {
+    try conn.exec(
+        "update or replace chat_starters set workspace_id=? where workspace_id=? and local_thread_id=?",
+        .{ to_workspace_id, from.workspace_id, from.thread_id },
+    );
+    try conn.exec(
+        "update chat_starters set starter_workspace_id=? where starter_workspace_id=? and starter_thread_id=?",
+        .{ to_workspace_id, from.workspace_id, from.thread_id },
+    );
+}
+
+test "the first proven starter stands and moves with its chat" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const conn = try zqlite.open(":memory:", zqlite.OpenFlags.Create | zqlite.OpenFlags.EXResCode);
+    defer conn.close();
+    try conn.execNoArgs(
+        \\create table workspaces(id integer primary key,workspace_id text);
+        \\create table threads(workspace_id integer,local_thread_id text);
+        \\create table chat_turns(workspace_id text,local_thread_id text);
+        \\insert into workspaces values(1,'ws');
+        \\insert into threads values(1,'old');
+        \\insert into chat_turns values('ws','unsaved');
+    );
+    try initialize(conn);
+    try initialize(conn);
+
+    const child: Chat = .{ .workspace_id = "ws", .thread_id = "child" };
+    const parent: Chat = .{ .workspace_id = "home", .thread_id = "parent" };
+    // An existing chat, or one that already ran, is not new.
+    try std.testing.expect(!try isNew(conn, .{ .workspace_id = "ws", .thread_id = "old" }));
+    try std.testing.expect(!try isNew(conn, .{ .workspace_id = "ws", .thread_id = "unsaved" }));
+    try std.testing.expect(try isNew(conn, .{ .workspace_id = "other", .thread_id = "old" }));
+    try std.testing.expect(try isNew(conn, child));
+
+    try std.testing.expect(try starterOf(conn, arena, child) == null);
+    try record(conn, child, parent, 7);
+    try record(conn, child, .{ .workspace_id = "home", .thread_id = "thief" }, 8);
+    const start = (try starterOf(conn, arena, child)).?;
+    try std.testing.expect(start.starter.eql(parent));
+    try std.testing.expectEqual(@as(i64, 7), start.started_at_ms);
+    try std.testing.expect(try starterOf(conn, arena, .{ .workspace_id = "other", .thread_id = "child" }) == null);
+    try std.testing.expectError(error.InvalidParams, record(conn, child, child, 9));
+
+    try move(conn, child, "ws2");
+    try move(conn, parent, "home2");
+    try std.testing.expect(try starterOf(conn, arena, child) == null);
+    const moved = (try starterOf(conn, arena, .{ .workspace_id = "ws2", .thread_id = "child" })).?;
+    try std.testing.expect(moved.starter.eql(.{ .workspace_id = "home2", .thread_id = "parent" }));
+}

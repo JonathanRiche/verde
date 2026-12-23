@@ -56,6 +56,8 @@ const companion_ops = @import("../daemon/companion_ops.zig");
 const companion_memory = @import("../daemon/companion_memory.zig");
 const message_senders = @import("../daemon/message_senders.zig");
 const caller_token = @import("../daemon/caller_token.zig");
+const chat_starters = @import("../daemon/chat_starters.zig");
+const approval_policy = @import("../daemon/approval_policy.zig");
 const mid_task = @import("../daemon/mid_task.zig");
 const agent_prompt_queue = @import("../daemon/agent_prompt_queue.zig");
 const message_reactions = @import("../daemon/message_reactions.zig");
@@ -1374,6 +1376,7 @@ const PosixPtyBackend = if (builtin.os.tag == .windows) struct {} else struct {
 
     fn childExec(cwd: [:0]const u8, command: []const [:0]u8, identity: ChildIdentity) noreturn {
         if (unsetenv("OSC7577_TOKEN") != 0) std.c._exit(127);
+        _ = unsetenv(@import("../platform/agent_origin.zig").ENV_NAME);
         if (identity.resume_token) |token| {
             if (setenv("OSC7577_TOKEN", token.ptr, 1) != 0) std.c._exit(127);
         }
@@ -6349,9 +6352,19 @@ pub const Daemon = struct {
             else => {},
         }
 
+        // `open_chat` creates its chat here, whether or not the desktop runs.
+        const starter: ?ProvenStart = switch (mutation) {
+            .thread_upsert => |req| try provenStart(service.store.conn, arena, thread_upsert_caller_token, .{
+                .workspace_id = req.workspace_id,
+                .thread_id = req.thread.local_thread_id,
+            }),
+            else => null,
+        };
+
         const write_result = service.store.applyMutation(mutation) catch |err| {
             return try storeErrorResponse(self.allocator, id_value, err);
         };
+        if (starter) |start| if (write_result.applied and !write_result.duplicate) start.record(service.store.conn);
         // Hook CLIs persist first and normally follow with a Live request. A
         // focused pane can acknowledge the projected completion in between,
         // consuming the notification edge. Deliver CLI surface commits while
@@ -9275,6 +9288,7 @@ pub const Daemon = struct {
                 store_revision = svc.store.storeRevision() catch |err| return try storeErrorResponse(self.allocator, id_value, err);
             } else {
                 const request_key = try std.fmt.allocPrint(arena, "daemon:chat.subagent.open:{s}", .{child_id});
+                const starter = try provenStart(conn, arena, subagent_caller_token, .{ .workspace_id = workspace_id, .thread_id = child_id });
                 const write = svc.store.upsertThread(.{
                     .mutation = .{ .request_key = request_key, .client_id = "daemon" },
                     .workspace_id = workspace_id,
@@ -9292,6 +9306,7 @@ pub const Daemon = struct {
                 }) catch |err| return try storeErrorResponse(self.allocator, id_value, err);
                 store_revision = write.store_revision;
                 created = true;
+                if (starter) |start| start.record(conn);
             }
             rule_applied = companion_rules.linkBlock(conn, arena, optionalObjectString(object, "caller_token") catch null, parent_workspace_id, parent_thread_id, workspace_id, child_id) catch null;
             if (rule_applied == null) {
@@ -10075,6 +10090,16 @@ pub const Daemon = struct {
         const call_id = jsonString(params.object.get("call_id") orelse .null) orelse return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "missing call_id");
         const decision_text = jsonString(params.object.get("decision") orelse .null) orelse return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "missing decision");
         const decision: ApprovalDecision = if (std.mem.eql(u8, decision_text, "approve")) .approve else .deny;
+        var policy_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer policy_arena.deinit();
+        const caller = try approval_policy.Caller.fromParams(policy_arena.allocator(), params.object);
+        if (caller != .person) {
+            const target = try approvalTarget(self, policy_arena.allocator(), turn_id);
+            if (approval_policy.decide(caller, target) == .refused) {
+                log.warn("refused an agent's answer to a tool request turn_id={s} caller={s}", .{ turn_id, @tagName(caller) });
+                return try errorResponseAlloc(self.allocator, id_value, approval_policy.REFUSAL_CODE, approval_policy.REFUSAL);
+            }
+        }
         lockDaemon(self);
         if (self.findChatTurn(turn_id)) |turn| {
             lockTurn(turn);
@@ -20637,6 +20662,14 @@ fn remoteTurnControlResponse(
         defer svc.mutex.unlock();
         break :blk try remote_hosts_store.findRemoteTask(svc.store.conn, arena, turn_id);
     };
+    // Without a task of its own the companion has no proof it sent this turn.
+    if (std.mem.eql(u8, tool_name, "approve_chat_turn")) {
+        const own = if (maybe_task) |task| std.mem.eql(u8, task.companion_id, companion.id) and std.mem.eql(u8, task.runtime_id, host_runtime_id) else false;
+        if (!own) {
+            auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, null, null, "companion_restricted", "task_owner");
+            return try errorResponseAlloc(allocator, id_value, approval_policy.REFUSAL_CODE, approval_policy.REFUSAL);
+        }
+    }
     if (maybe_task) |task| {
         if (!std.mem.eql(u8, task.companion_id, companion.id) and !std.mem.eql(u8, task.parent_thread_id, companion.thread_id)) {
             const err_info = try remote_hosts.companionRestrictedError(arena, "Only the companion that owns this remote task may inspect or control it.");
@@ -20750,7 +20783,13 @@ fn forwardRemoteTurnRpc(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const via_mcp = if (params == .object) (jsonBool(params.object.get("via_mcp") orelse .null) orelse false) else false;
+    // An approval is an agent's by the same marks `approval_policy` reads.
+    const via_mcp = if (params != .object)
+        false
+    else if (std.mem.eql(u8, rpc_method, "chat.turn.approve"))
+        try approval_policy.Caller.fromParams(arena, params.object) != .person
+    else
+        jsonBool(params.object.get("via_mcp") orelse .null) orelse false;
     const tool_name: []const u8 = if (std.mem.eql(u8, rpc_method, "chat.turn.approve"))
         "approve_chat_turn"
     else if (std.mem.eql(u8, rpc_method, "chat.turn.cancel"))
@@ -21585,6 +21624,59 @@ const ResolvedCaller = struct {
     thread_id: ?[]const u8 = null,
     sender: ?message_senders.Sender = null,
 };
+
+/// A chat about to be created by a chat that proved which one it is.
+const ProvenStart = struct {
+    chat: chat_starters.Chat,
+    starter: chat_starters.Chat,
+
+    /// Best effort: without the row the chat works, but nobody is proven to
+    /// have started it. Caller holds the store mutex.
+    fn record(self: ProvenStart, conn: zqlite.Conn) void {
+        chat_starters.record(conn, self.chat, self.starter, nowMs()) catch |err|
+            log.warn("chat starter not recorded thread={s}: {s}", .{ self.chat.thread_id, @errorName(err) });
+    }
+};
+
+/// Null unless `token` verifies and `chat` does not exist yet. A named parent
+/// is never enough. Ask before creating the chat, under the store mutex.
+fn provenStart(conn: zqlite.Conn, arena: std.mem.Allocator, token: ?[]const u8, chat: chat_starters.Chat) error{OutOfMemory}!?ProvenStart {
+    const raw = token orelse return null;
+    if (chat.thread_id.len == 0) return null;
+    const caller = (caller_token.verifyAlloc(arena, raw) catch return error.OutOfMemory) orelse return null;
+    const is_new = chat_starters.isNew(conn, chat) catch |err| {
+        log.warn("chat starter not checked thread={s}: {s}", .{ chat.thread_id, @errorName(err) });
+        return null;
+    };
+    if (!is_new) return null;
+    return .{ .chat = chat, .starter = caller };
+}
+
+/// The facts `approval_policy.decide` needs about `turn_id`. Strings live in
+/// `arena`. A failed read leaves the caller unproven.
+fn approvalTarget(daemon: *Daemon, arena: std.mem.Allocator, turn_id: []const u8) !approval_policy.Target {
+    lockDaemon(daemon);
+    const chat: ?chat_starters.Chat = blk: {
+        errdefer daemon.mutex.unlock();
+        const turn = daemon.findChatTurn(turn_id) orelse break :blk null;
+        break :blk .{ .workspace_id = try arena.dupe(u8, turn.workspace_id), .thread_id = try arena.dupe(u8, turn.local_thread_id) };
+    };
+    const service = daemon.store_service;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    daemon.mutex.unlock();
+    const svc = service orelse return if (chat) |value| .{ .local = .{ .chat = value, .starter = null } } else .unknown;
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    const conn = svc.store.conn;
+    if (chat) |value| {
+        const start = chat_starters.starterOf(conn, arena, value) catch null;
+        return .{ .local = .{ .chat = value, .starter = if (start) |found| found.starter else null } };
+    }
+    const task = (remote_hosts_store.findRemoteTask(conn, arena, turn_id) catch null) orelse return .unknown;
+    const companion = companions.find(conn, arena, task.companion_id) catch null;
+    return .{ .remote = .{ .sender = if (companion) |found| .{ .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = found.thread_id } else null } };
+}
 
 /// Verifies `params.caller_token`. Strings live in `arena`.
 fn resolveCaller(daemon: *Daemon, arena: std.mem.Allocator, params: std.json.Value) !ResolvedCaller {
@@ -43265,6 +43357,196 @@ test "platform_ipc.secureZeroBytes erases all alignment offsets and lengths" {
             for (raw[offset + len ..]) |b| try std.testing.expectEqual(@as(u8, 0xA5), b);
         }
     }
+}
+
+test "an agent answers a tool request only for a chat it is proven to have started" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+
+    const H = struct {
+        /// A turn in `ws`/`thread` paused on the request "call".
+        fn paused(d: *Daemon, turn_id: []const u8, workspace_id: []const u8, thread_id: []const u8) !*ChatTurn {
+            const a = d.allocator;
+            const turn = try appendTestChatTurn(d, a, turn_id, workspace_id, "/tmp", "Chat", "work", .waiting_approval, 1);
+            a.free(turn.local_thread_id);
+            turn.local_thread_id = "";
+            turn.local_thread_id = try a.dupe(u8, thread_id);
+            const call_id = try a.dupe(u8, "call");
+            const title = try a.dupe(u8, "Run a command");
+            turn.pending_approval = .{ .call_id = call_id, .title = title, .body = try a.dupe(u8, "rm -rf secret") };
+            return turn;
+        }
+        /// Null when the answer went through.
+        fn answer(d: *Daemon, a: std.mem.Allocator, turn_id: []const u8, decision: []const u8, marks: anytype) !?std.json.Value {
+            const raw = try std.json.Stringify.valueAlloc(a, marks, .{});
+            const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+            var params: std.json.ObjectMap = if (parsed == .object) parsed.object else .empty;
+            try params.put(a, "turn_id", .{ .string = turn_id });
+            try params.put(a, "call_id", .{ .string = "call" });
+            try params.put(a, "decision", .{ .string = decision });
+            const reply = try testPrRpc(d, a, "chat.turn.approve", std.json.Value{ .object = params });
+            return reply.object.get("error");
+        }
+        /// Every refusal reads the same and leaves the request waiting.
+        fn refused(d: *Daemon, a: std.mem.Allocator, turn_id: []const u8, marks: anytype) !void {
+            for ([_][]const u8{ "approve", "deny" }) |decision| {
+                const err = (try answer(d, a, turn_id, decision, marks)) orelse return error.TestExpectedRefusal;
+                try std.testing.expectEqualStrings(approval_policy.REFUSAL_CODE, err.object.get("code").?.string);
+                try std.testing.expectEqualStrings(approval_policy.REFUSAL, err.object.get("message").?.string);
+                if (d.findChatTurn(turn_id)) |turn| try std.testing.expect(turn.approval_decision == null and turn.pending_approval != null);
+            }
+        }
+        fn accepted(d: *Daemon, a: std.mem.Allocator, turn_id: []const u8, marks: anytype) !void {
+            for ([_][]const u8{ "approve", "deny" }, [_]ApprovalDecision{ .approve, .deny }) |decision, expected| {
+                try std.testing.expect(try answer(d, a, turn_id, decision, marks) == null);
+                const turn = d.findChatTurn(turn_id).?;
+                try std.testing.expectEqual(expected, turn.approval_decision.?);
+                turn.approval_decision = null;
+            }
+        }
+        fn open(d: *Daemon, a: std.mem.Allocator, client_id: []const u8, thread_id: []const u8, token: ?[]const u8, parent: ?[]const u8) !void {
+            const reply = try testPrRpc(d, a, store_protocol.METHOD_CHAT_THREAD_UPSERT, .{
+                .mutation = .{ .request_key = try std.fmt.allocPrint(a, "open:{s}:{s}", .{ thread_id, token orelse "" }), .client_id = client_id },
+                .workspace_id = "ws",
+                .thread = .{ .local_thread_id = thread_id, .title = "New Chat", .provider = "codex", .harness = "local_cli" },
+                .caller_token = token,
+                .parent_thread_id = parent,
+            });
+            try std.testing.expectEqualStrings("", testPrErrorCode(reply));
+        }
+        fn starter(d: *Daemon, a: std.mem.Allocator, thread_id: []const u8) !?chat_starters.Chat {
+            const svc = d.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            const start = (try chat_starters.starterOf(svc.store.conn, a, .{ .workspace_id = "ws", .thread_id = thread_id })) orelse return null;
+            return start.starter;
+        }
+    };
+
+    const registered = try testPrRpc(&daemon, arena, headless.registry.METHOD_DAEMON_CLIENT_REGISTER, .{ .persistent = false });
+    const client_id = registered.object.get("result").?.object.get("client_id").?.string;
+    const juniper, const otto = blk: {
+        const service = daemon.store_service.?;
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        _ = try service.store.upsertWorkspace(.{
+            .mutation = .{ .request_key = "ws", .client_id = client_id },
+            .workspace = .{ .workspace_id = "ws", .label = "Project", .path = root },
+        });
+        const first = try companions.create(&service.store, std.testing.io, arena, root, .{ .name = "Juniper", .provider = "codex", .model = "gpt-5" }, 1);
+        const second = try companions.create(&service.store, std.testing.io, arena, root, .{ .name = "Otto", .provider = "codex", .model = "gpt-5" }, 2);
+        break :blk .{ first.companion, second.companion };
+    };
+    const juniper_token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, juniper.thread_id);
+    const otto_token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, otto.thread_id);
+
+    // Juniper opens a chat. Writing it again with another token changes nothing.
+    try H.open(&daemon, arena, client_id, "child", juniper_token, juniper.thread_id);
+    try H.open(&daemon, arena, client_id, "child", otto_token, otto.thread_id);
+    try std.testing.expectEqualStrings(juniper.thread_id, (try H.starter(&daemon, arena, "child")).?.thread_id);
+    // The person's chat existed before Juniper wrote to it with a token.
+    try H.open(&daemon, arena, client_id, "mine", null, null);
+    try H.open(&daemon, arena, client_id, "mine", juniper_token, juniper.thread_id);
+    try std.testing.expect(try H.starter(&daemon, arena, "mine") == null);
+    // Anybody can name Juniper as the parent of a new chat, or pass a bad token.
+    try H.open(&daemon, arena, client_id, "forged", null, juniper.thread_id);
+    try H.open(&daemon, arena, client_id, "garbled", "vct1.nope", null);
+    try std.testing.expect(try H.starter(&daemon, arena, "forged") == null);
+    try std.testing.expect(try H.starter(&daemon, arena, "garbled") == null);
+    {
+        const service = daemon.store_service.?;
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        const conn = service.store.conn;
+        for ([_][2][]const u8{ .{ "mine", "turn-mine" }, .{ "forged", "turn-forged" } }) |row| {
+            try chat_links.linkAcross(conn, allocator, companions.HOME_WORKSPACE_ID, juniper.thread_id, "ws", row[0]);
+            try conn.exec("insert into chat_tasks(task_id,workspace_id,local_thread_id,owner,created_at_ms,updated_at_ms) values(?,'ws',?,'verde',1,1)", .{ row[1], row[0] });
+            try conn.exec("insert into chat_task_origins(task_id,parent_thread_id) values(?,?)", .{ row[1], juniper.thread_id });
+        }
+    }
+
+    const child_token = try caller_token.mintAlloc(arena, "ws", "child");
+    for ([_][]const u8{ "child", "mine", "forged" }) |thread|
+        _ = try H.paused(&daemon, try std.fmt.allocPrint(arena, "turn-{s}", .{thread}), "ws", thread);
+
+    try H.accepted(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = juniper_token });
+    try H.accepted(&daemon, arena, "turn-child", .{ .via_agent = true, .caller_token = juniper_token });
+    try H.refused(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = child_token });
+    try H.refused(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = otto_token });
+    try H.refused(&daemon, arena, "turn-child", .{ .via_mcp = true });
+    try H.refused(&daemon, arena, "turn-child", .{ .via_agent = true });
+    try H.refused(&daemon, arena, "turn-child", .{ .caller_token = "vct1.nope" });
+    try H.refused(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = try caller_token.mintAlloc(arena, "ws", juniper.thread_id) });
+    try H.refused(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = try caller_token.mintWithKeyForTest(arena, &@splat(3), companions.HOME_WORKSPACE_ID, juniper.thread_id) });
+    // Linked, adopted, named as parent, or absent: Juniper cannot tell which.
+    for ([_][]const u8{ "turn-mine", "turn-forged", "no-such-turn" }) |turn|
+        try H.refused(&daemon, arena, turn, .{ .via_mcp = true, .caller_token = juniper_token });
+
+    // The apps, a person's shell and paired machines answer as before.
+    for ([_][]const u8{ "turn-child", "turn-mine", "turn-forged" }) |turn| {
+        try H.accepted(&daemon, arena, turn, .{});
+        try H.accepted(&daemon, arena, turn, .{ .via_mcp = false });
+    }
+    try std.testing.expectEqualStrings("not_found", (try H.answer(&daemon, arena, "no-such-turn", "approve", .{})).?.object.get("code").?.string);
+
+    // chat.subagent.open proves its caller too, whoever is named as parent.
+    const mine_token = try caller_token.mintAlloc(arena, "ws", "mine");
+    for ([_][]const u8{ mine_token, otto_token }) |token| {
+        const opened = try testPrRpc(&daemon, arena, "chat.subagent.open", .{ .workspace_id = "ws", .parent_thread_id = "mine", .provider = "codex", .local_thread_id = "sub", .caller_token = token });
+        try std.testing.expectEqualStrings("", testPrErrorCode(opened));
+    }
+    const sub_starter = (try H.starter(&daemon, arena, "sub")).?;
+    try std.testing.expect(sub_starter.eql(.{ .workspace_id = "ws", .thread_id = "mine" }));
+    _ = try H.paused(&daemon, "turn-sub", "ws", "sub");
+    try H.accepted(&daemon, arena, "turn-sub", .{ .via_mcp = true, .caller_token = mine_token });
+    try H.refused(&daemon, arena, "turn-sub", .{ .via_mcp = true, .caller_token = otto_token });
+    // The chat that started the chat that started it is not its starter.
+    try H.refused(&daemon, arena, "turn-sub", .{ .via_mcp = true, .caller_token = juniper_token });
+
+    // A turn Juniper sent to a paired machine, filed under Otto's chat.
+    {
+        const service = daemon.store_service.?;
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        try std.testing.expect(try remote_hosts_store.insertSendingTask(service.store.conn, .{
+            .turn_id = "turn-remote",
+            .runtime_id = "runtime-b",
+            .instance_id = "instance-b",
+            .profile_id = "profile-b",
+            .host_label = "Office",
+            .workspace_id = "remote-ws",
+            .local_thread_id = "remote-chat",
+            .title = "Remote",
+            .parent_workspace_id = companions.HOME_WORKSPACE_ID,
+            .parent_thread_id = otto.thread_id,
+            .companion_id = juniper.id,
+            .now_ms = 1,
+        }));
+    }
+    try H.refused(&daemon, arena, "turn-remote", .{ .via_mcp = true, .caller_token = otto_token });
+    try H.refused(&daemon, arena, "turn-remote", .{ .via_mcp = true });
+    // Allowed here, so they fail only on reaching the machine.
+    for ([_]?std.json.Value{
+        try H.answer(&daemon, arena, "turn-remote", "approve", .{ .via_mcp = true, .caller_token = juniper_token }),
+        try H.answer(&daemon, arena, "turn-remote", "approve", .{}),
+    }) |failed| try std.testing.expect(!std.mem.eql(u8, approval_policy.REFUSAL_CODE, failed.?.object.get("code").?.string));
+
+    // The proof outlives the daemon process, unlike the token.
+    detachTestStoreService(&daemon);
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    try H.accepted(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = juniper_token });
 }
 
 test "daemon-direct chat.thread.upsert enforces companion workspace scope before mutation" {

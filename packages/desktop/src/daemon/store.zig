@@ -13,6 +13,7 @@ const chat_threads = @import("../chat/threads.zig");
 const db_types = @import("../db/types.zig");
 const schema = @import("../db/schema.zig");
 const access_store = @import("access_store.zig");
+const chat_starters = @import("chat_starters.zig");
 const connect_store = @import("connect_store.zig");
 const skill_uses = @import("skill_uses.zig");
 const transcript_apply = @import("../chat/transcript_apply.zig");
@@ -508,6 +509,7 @@ pub const Store = struct {
         @import("push.zig").initialize(conn) catch |err| return mapOpenError(err);
         @import("device_client_info.zig").initialize(conn) catch |err| return mapOpenError(err);
         @import("chat_links.zig").initialize(conn) catch |err| return mapOpenError(err);
+        chat_starters.initialize(conn) catch |err| return mapOpenError(err);
         const companions_v2_reset = @import("companions.zig").initialize(conn) catch |err| return mapOpenError(err);
         @import("remote_hosts_store.zig").initialize(conn) catch |err| return mapOpenError(err);
         @import("peer_intro_store.zig").initialize(conn) catch |err| return mapOpenError(err);
@@ -4246,6 +4248,7 @@ pub const Store = struct {
             "delete from chat_links where (workspace_id = ?1 and local_thread_id = ?2) or (coalesce(parent_workspace_id, workspace_id) = ?1 and parent_thread_id = ?2)",
             .{ request.workspace_id, request.local_thread_id },
         );
+        try chat_starters.move(self.conn, .{ .workspace_id = request.workspace_id, .thread_id = request.local_thread_id }, request.target_workspace_id);
         try self.dropClosedThreadPanes(source_row_id, request.local_thread_id, before.items);
     }
 

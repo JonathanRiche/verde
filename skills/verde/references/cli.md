@@ -57,6 +57,9 @@ verde live chat followup --workspace <id> --pane <pane-id> --prompt "..." --json
 verde live chat status --workspace <id> --pane <pane-id> --json
 ```
 
+Run by an agent, `chat approve` answers only for a chat that agent opened with
+its caller token (`VERDE_CALLER_TOKEN`); otherwise `access_denied`.
+
 `chat open` runs the new chat in the background: it is listed in the desktop
 sidebar while it works, with no pane or tabspace and no focus change. Pass
 `--present` (or `--pane <id>`) only when the user asks to see it; that opens it

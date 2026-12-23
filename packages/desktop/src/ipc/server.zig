@@ -4472,6 +4472,8 @@ fn chatStatusResponse(allocator: std.mem.Allocator, id_value: std.json.Value, st
     try beginOk(&s, id_value);
     try s.objectField("result");
     try s.beginObject();
+    try s.objectField("workspace_id");
+    try s.write(project.id);
     try s.objectField("workspace_index");
     try s.write(project_index);
     try s.objectField("pane_id");

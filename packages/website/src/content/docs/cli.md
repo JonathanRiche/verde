@@ -264,6 +264,9 @@ verde live chat approve --pane <pane-id> --decision approve|deny [--call <id>] [
   other provider harnesses return a structured unsupported error.
 - `stop` aborts the current send for that chat thread.
 - `approve` resolves the current pending approval. `--decision` accepts `approve` or `deny`.
+  When an agent runs it, it only works for a chat that agent is proven to have
+  started (its caller token is in `VERDE_CALLER_TOKEN`). Any other request
+  returns `access_denied` and waits for you.
 
 Chat turns run in the session daemon, so an accepted turn keeps running and
 lands durably even if the desktop window is closed or restarted mid-turn.
@@ -509,6 +512,10 @@ discovery.
   semantics as `verde live chat followup` — structured
   `steered` / `invalid_state` / `not_found` results, no focus or composer
   changes, and no silent draft staging when the turn is idle.
+- `approve_chat_turn` answers only for chats the calling agent is proven to
+  have started. For any other chat, and always for the agent's own, it returns
+  `access_denied` and the request waits for you. Only companions can prove that
+  today.
 - Capabilities are granular: a tool that cannot run in the current
   configuration returns `capability_unavailable` instead of failing
   ambiguously. Discover the active surface with `verde capabilities --json`.

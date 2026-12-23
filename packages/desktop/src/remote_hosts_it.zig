@@ -176,6 +176,8 @@ const GatewayBridge = struct {
 
     // Observability counters
     rpc_to_b_count: std.atomic.Value(u64) = .init(0),
+    /// The approvals among them. A watched task polls B all the time.
+    approvals_to_b_count: std.atomic.Value(u64) = .init(0),
     last_turn_start_access_mode: [64]u8 = @splat(0),
     last_turn_start_access_mode_len: usize = 0,
     last_turn_start_had_on_behalf_of: std.atomic.Value(bool) = .init(false),
@@ -592,6 +594,7 @@ const GatewayBridge = struct {
 
         // Count every RPC that reached B past authorization.
         _ = self.rpc_to_b_count.fetchAdd(1, .acq_rel);
+        if (std.mem.eql(u8, method, "chat.turn.approve")) _ = self.approvals_to_b_count.fetchAdd(1, .acq_rel);
 
         // 5. Route through the REAL production `paired_clients.Manager.forward`!
         var adapter: DaemonBAdapter = .{ .bridge = self, .allocator = allocator };
@@ -1243,11 +1246,28 @@ pub fn run(
         const cards_4a_json = try std.json.Stringify.valueAlloc(arena, cards_4a.response.result.?, .{});
         if (std.mem.indexOf(u8, cards_4a_json, "lightning") == null or std.mem.indexOf(u8, cards_4a_json, "orch-approval") == null) return error.T4aNeedsYouMissing;
 
+        // Only the companion that sent the turn may answer it: not a chat with
+        // no token, a plain chat, or another companion, by turn id or by host.
+        // None of them reach B, and neither does a turn Verde has no task for.
+        {
+            const approvals_before = bridge.approvals_to_b_count.load(.acquire);
+            const other_token = try caller_token.mintAlloc(arena, "verde-companions", "companion-thread-not-this-one");
+            for ([_]?[]const u8{ null, plain_token, other_token }) |token| {
+                const refused = try callMcpTool(arena, io, "approve_chat_turn", .{ .turn_id = t4a, .call_id = "orch-approval", .decision = "approve" }, token);
+                if (!refused.is_error or !std.mem.eql(u8, errorCodeOf(refused) orelse "", "access_denied")) return error.T4aWrongCallerNotRefused;
+                const by_host = try callMcpTool(arena, io, "approve_chat_turn", .{ .host = "lightning", .turn_id = t4a, .call_id = "orch-approval", .decision = "approve" }, token);
+                if (!by_host.is_error) return error.T4aWrongCallerByHostNotRefused;
+            }
+            const untracked = try callMcpTool(arena, io, "approve_chat_turn", .{ .host = "lightning", .turn_id = "turn-of-a-person-on-b", .call_id = "c1", .decision = "approve" }, cmp_token);
+            if (!untracked.is_error or !std.mem.eql(u8, errorCodeOf(untracked) orelse "", "access_denied")) return error.T4aUntrackedTurnNotRefused;
+            if (bridge.approvals_to_b_count.load(.acquire) != approvals_before) return error.T4aRefusedApprovalReachedB;
+        }
         const appr_mcp = try callMcpTool(arena, io, "approve_chat_turn", .{
             .turn_id = t4a,
             .call_id = "orch-approval",
             .decision = "approve",
         }, cmp_token);
+        if (bridge.approvals_to_b_count.load(.acquire) == 0) return error.T4aApprovalCounterBroken;
         if (appr_mcp.is_error) return error.T4aApproveMcpFailed;
         try waitTurnTerminalOnClient(io, &client_b, t4a);
         try waitRemoteTaskState(io, runner_a.daemon(), conn_a, t4a, "completed");

@@ -109,6 +109,17 @@ comptime {
     }
 }
 
+/// Lets this executable call `caller_token.useIntegrationTestKey`.
+pub const VERDE_INTEGRATION_TEST = true;
+
+/// The key a spawned IT daemon signs caller tokens with, so a scenario can
+/// mint the token that daemon would have handed a chat. One per daemon.
+fn itCallerKey(pref_path: []const u8) [32]u8 {
+    var key: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(pref_path, &key, .{});
+    return key;
+}
+
 // This hook exists only in this hermetic IT executable; installed runtime roots
 // cannot select an alternate trust store.
 var connect_test_ca_file: ?[]const u8 = null;
@@ -179,6 +190,7 @@ pub fn main(init: std.process.Init) !void {
                     }
                 }
             }
+            caller_token.useIntegrationTestKey(itCallerKey(pref_path));
             try sessionizer.runDaemon(allocator, pref_path);
             return;
         }
@@ -9729,10 +9741,18 @@ fn runChatMcpToolLayerScenario(allocator: std.mem.Allocator, io: std.Io) !void {
         // contract (MAJOR-1): local_thread_id AND thread_id present + equal.
         var local_thread_id: ?[]u8 = null;
         defer if (local_thread_id) |value| allocator.free(value);
+        // The chat behind this MCP client proves itself when it opens the
+        // chat, which is what later lets it answer that chat's approvals.
+        caller_token.useIntegrationTestKey(itCallerKey(pref_path));
+        const starter_token = try caller_token.mintAlloc(allocator, "ws-mcp", "mcp-starter");
+        defer allocator.free(starter_token);
+        const other_token = try caller_token.mintAlloc(allocator, "ws-mcp", "mcp-other");
+        defer allocator.free(other_token);
         {
             const request = try mcpToolCallRequestAlloc(allocator, next_id, "open_chat", .{
                 .workspace_id = "ws-mcp",
                 .provider = "claude",
+                .caller_token = starter_token,
             });
             defer allocator.free(request);
             next_id += 1;
@@ -9961,12 +9981,19 @@ fn runChatMcpToolLayerScenario(allocator: std.mem.Allocator, io: std.Io) !void {
         // with a committed revision.
         try mcpTailTurnToTerminal(allocator, io, &mcp, &reader, &next_id, turn_id.?, "completed", true);
 
-        // approve_chat_turn → the not_found contract (stub exposes no pause).
-        {
-            const request = try mcpToolCallRequestAlloc(allocator, next_id, "approve_chat_turn", .{
-                .turn_id = turn_id.?,
-                .call_id = "missing-call",
-            });
+        // approve_chat_turn: the chat that opened it gets the not_found
+        // contract (stub exposes no pause); no token and another chat's token
+        // are refused, and hear the same for a turn that does not exist.
+        for ([_]struct { turn: []const u8, token: ?[]const u8, code: []const u8 }{
+            .{ .turn = turn_id.?, .token = starter_token, .code = "not_found" },
+            .{ .turn = turn_id.?, .token = null, .code = "access_denied" },
+            .{ .turn = turn_id.?, .token = other_token, .code = "access_denied" },
+            .{ .turn = "no-such-turn", .token = starter_token, .code = "access_denied" },
+        }) |case| {
+            const request = if (case.token) |token|
+                try mcpToolCallRequestAlloc(allocator, next_id, "approve_chat_turn", .{ .turn_id = case.turn, .call_id = "missing-call", .caller_token = token })
+            else
+                try mcpToolCallRequestAlloc(allocator, next_id, "approve_chat_turn", .{ .turn_id = case.turn, .call_id = "missing-call" });
             defer allocator.free(request);
             next_id += 1;
             var response = try mcpChildCallParsed(allocator, io, &mcp, &reader, request, MCP_CHILD_READ_TIMEOUT_MS);
@@ -9979,7 +10006,10 @@ fn runChatMcpToolLayerScenario(allocator: std.mem.Allocator, io: std.Io) !void {
             if (ok != .bool or ok.bool) return error.McpApproveShouldReject;
             const err_value = jsonObjectField(envelope.value, "error") orelse return error.McpApproveShape;
             const code = jsonObjectField(err_value, "code") orelse return error.McpApproveShape;
-            if (code != .string or !std.mem.eql(u8, code.string, "not_found")) return error.McpApproveWrongCode;
+            if (code != .string or !std.mem.eql(u8, code.string, case.code)) {
+                std.debug.print("headless-daemon-it: approve_chat_turn turn={s} expected {s}: {s}\n", .{ case.turn, case.code, tool_text.text });
+                return error.McpApproveWrongCode;
+            }
         }
 
         // stop_chat_turn on a second (slow-stub) turn: aborted + accepted
@@ -12141,11 +12171,16 @@ fn runChatOrchestrationScenario(allocator: std.mem.Allocator, io: std.Io) !void 
         .workspace = .{ .workspace_id = "orch", .label = "Orchestration", .path = pref },
     });
     if (!workspace.response.isOk()) return error.OrchestrationWorkspace;
+    // "parent" proves itself when it opens "approval-child". Every other chat
+    // is only linked, so "parent" may not answer for it.
+    caller_token.useIntegrationTestKey(itCallerKey(pref));
+    const parent_token = try caller_token.mintAlloc(arena, "orch", "parent");
     for ([_][]const u8{ "parent", "child", "blocked-child", "approval-child", "cancel-child", "live-child", "restart-child", "busy-parent", "busy-child", "image-child", "other-parent", "queued-parent" }) |id| {
-        var thread = try client.call(headless.store.METHOD_CHAT_THREAD_UPSERT, headless.store.ThreadUpsertRequest{
+        var thread = try client.call(headless.store.METHOD_CHAT_THREAD_UPSERT, .{
             .mutation = .{ .request_key = id, .client_id = client_id },
             .workspace_id = "orch",
             .thread = .{ .local_thread_id = id, .title = id, .provider = "codex", .harness = "local_cli" },
+            .caller_token = if (std.mem.eql(u8, id, "approval-child")) parent_token else null,
         });
         if (!thread.response.isOk()) return error.OrchestrationThread;
     }
@@ -12389,7 +12424,20 @@ fn runChatOrchestrationScenario(allocator: std.mem.Allocator, io: std.Io) !void 
                 try io.sleep(.fromMilliseconds(10), .awake);
             }
             const update = try std.json.Stringify.valueAlloc(arena, .{ .jsonrpc = "2.0", .id = 2, .method = "tasks/update", .params = .{ ._meta = meta, .taskId = id, .inputResponses = .{ .@"orch-approval" = .{ .result = .{ .action = "accept", .content = .{} } } } } }, .{});
-            const reply = (try cli_main.handleMcpHttpRequest(arena, io, update, context)).?;
+            // Without a token, with the paused chat's own and with another
+            // chat's, the answer is refused and the request keeps waiting.
+            for ([_]?[]const u8{ null, try caller_token.mintAlloc(arena, "orch", id), try caller_token.mintAlloc(arena, "orch", "other-parent") }) |token| {
+                var refused_context = context;
+                refused_context.caller_token = token;
+                const refused = (try cli_main.handleMcpHttpRequest(arena, io, update, refused_context)).?;
+                const refusal = jsonObjectField((try std.json.parseFromSlice(std.json.Value, arena, refused, .{})).value, "error") orelse return error.OrchestrationApprovalNotRefused;
+                if (std.mem.indexOf(u8, jsonObjectField(refusal, "message").?.string, "can't answer this tool request") == null) return error.OrchestrationApprovalRefusalText;
+                const still = try client.call("chat.tasks.get", .{ .task_id = id });
+                if (!std.mem.eql(u8, jsonObjectField(still.response.result.?, "status").?.string, "input_required")) return error.OrchestrationRefusedApprovalAnswered;
+            }
+            var starter_context = context;
+            starter_context.caller_token = parent_token;
+            const reply = (try cli_main.handleMcpHttpRequest(arena, io, update, starter_context)).?;
             const ack = try std.json.parseFromSlice(std.json.Value, arena, reply, .{});
             if (jsonObjectField(ack.value, "result") == null) return error.OrchestrationApprovalAck;
             try waitChatTurnTerminal(io, &client, id, true);

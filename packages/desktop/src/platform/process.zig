@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const process_env = @import("../platform/env.zig");
 const own_scope = @import("own_scope.zig");
+const agent_origin = @import("agent_origin.zig");
 
 const windows = std.os.windows;
 
@@ -22,6 +23,9 @@ pub const SpawnOptions = struct {
     /// running out of memory ends it alone. For agents and what they run; a
     /// short query is not worth the extra start.
     scope: ?own_scope.Kind = null,
+    /// A command a person typed that only shares the agents' scope. Everything
+    /// else with `scope = .agent` is marked as an agent (agent_origin.zig).
+    typed_by_person: bool = false,
 };
 
 /// A spawned child plus the platform resource that owns its descendants.
@@ -295,7 +299,14 @@ pub fn spawn(
     else
         null;
     defer if (fallback_env) |*env_map| env_map.deinit();
-    const env_map = options.environ_map orelse &fallback_env.?;
+    const base_env = options.environ_map orelse &fallback_env.?;
+    var agent_env: ?std.process.Environ.Map = if (options.scope == .agent and !options.typed_by_person)
+        try base_env.clone(allocator)
+    else
+        null;
+    defer if (agent_env) |*env_map| env_map.deinit();
+    if (agent_env) |*env_map| try env_map.put(agent_origin.ENV_NAME, "1");
+    const env_map = if (agent_env) |*marked| marked else base_env;
 
     const executable = try process_env.resolveExecutableInEnvMapAlloc(allocator, env_map, options.argv[0]);
     defer allocator.free(executable);

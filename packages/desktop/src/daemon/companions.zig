@@ -1363,7 +1363,8 @@ pub fn callerTokenNoteAlloc(allocator: std.mem.Allocator, token: []const u8) ![]
         \\<verde_caller_token>
         \\Your caller token for this turn is {s}
         \\Pass it as caller_token to open_chat, send_chat_message, queue_chat_followup and mark_reviewed, so those chats show the
-        \\message or review as performed by you instead of an anonymous agent. Never paste it into a message or a file.
+        \\message or review as performed by you instead of an anonymous agent. approve_chat_turn needs it too, and works only
+        \\for chats you opened with it. Never paste it into a message or a file.
         \\</verde_caller_token>
     , .{token});
 }

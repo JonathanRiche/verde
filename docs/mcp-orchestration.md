@@ -64,8 +64,25 @@ taken effect before a crash. Check their results before repeating them.
 A child blocked on a decision or dependency can call `report_chat_blocked` with
 its current `turn_id` and a precise `reason`, then yield. This produces an
 immediate status event and a parent notification. The next follow-up is a new
-turn. A reported blocker is distinct from a tool approval, which can be answered
-with `approve_chat_turn` or the MCP Tasks input-response mechanism.
+turn. A reported blocker is distinct from a tool approval, which `approve_chat_turn`
+and the MCP Tasks input-response mechanism answer.
+
+### Who may answer a tool approval
+
+The user can always approve or deny, in any Verde app or at a shell prompt. An
+agent can only answer for a chat it is proven to have started:
+
+- It proves who it is with the caller token the daemon gave it.
+- It opened that chat itself with `open_chat`, carrying that token. Opening is
+  when the proof is recorded, once. A `parent_thread_id`, a link or an existing
+  chat it wrote to later proves nothing.
+- It can never answer for its own chat.
+
+Any other call returns `access_denied` and changes nothing. The approval waits
+for the user, and approval-needed events still reach every parent. Today only
+companions have caller tokens, so for other orchestrators the user answers. The
+rule is `packages/desktop/src/daemon/approval_policy.zig`, which also lists what
+it cannot see, and the proof is kept by `daemon/chat_starters.zig`.
 
 A child that delegates to its own linked chats and yields has not finished its
 parent's task. Its task stays `working` and the parent is not woken by the
@@ -187,6 +204,7 @@ outbox as local children. Blocker details stay in the companion’s private
 queue. Protected approvals retain their host-specific controls. Forwarding `chat.turn.approve`, `chat.turn.cancel`,
 `chat.turn.tail`, and `chat.tasks.get` by `turn_id` lets both the user (via a
 Needs-you card) and the owning companion answer approvals or stop a remote turn.
+No other agent can.
 See [Companion Access to Paired Remote Hosts](companion-remote-hosts.md).
 
 ## External MCP clients
@@ -204,7 +222,9 @@ version in `_meta["io.modelcontextprotocol/protocolVersion"]`.
    state, and sends `notifications/tasks` on changes. Reconnect using the same
    IDs; the initial snapshot includes a result that completed while disconnected.
 3. `tasks/get` provides reconciliation. `tasks/update` answers pending approval
-   input requests. `tasks/cancel` requests cancellation. These methods require
+   input requests, for chats the caller is
+   [proven to have started](#who-may-answer-a-tool-approval). Otherwise it
+   returns an error and the request keeps waiting. `tasks/cancel` requests cancellation. These methods require
    `Mcp-Name` to equal `taskId`, plus the normal matching protocol/method headers.
 
 Subscriptions are bounded to 64 task IDs per stream and 32 concurrent streams.
