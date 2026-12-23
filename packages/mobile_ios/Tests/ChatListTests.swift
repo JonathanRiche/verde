@@ -295,6 +295,26 @@ final class ChatListTests: XCTestCase {
         XCTAssertEqual(adaptivePath([a], opening: b, docked: false), [a, b])
     }
 
+    /// The orchestrating icon follows the core's label alone: an idle parent keeps it while a child works.
+    func testOrchestratingLabelReachesTheRowBesideItsOtherMarks() {
+        var parent = thread("lw", "p", "Parent", at: 900, state: "idle", pinned: true, pinnedAt: 1)
+        parent.orchestrating_label = "Orchestrating: 2 chats working"
+        let quiet = thread("lw", "q", "Quiet", at: 800, state: "idle")
+        let slice = device("lightning", "Lightning", index: 0, workspaces: [workspace("lw", "verde", path: "/srv/verde", threads: [parent, quiet])],
+                           attention: attention(recent: [("lw", "q")]))
+        let merged = mergeChatList([slice], filter: ChatListFilter(), recentLimit: 10)
+        XCTAssertEqual(merged.pinned.first?.thread.orchestrating_label, "Orchestrating: 2 chats working")
+        XCTAssertEqual(merged.pinned.first.map { chatRowAccessibilityValue($0.thread) }, "Pinned, Orchestrating: 2 chats working")
+        XCTAssertEqual(merged.recent.first.map { chatRowAccessibilityValue($0.thread) }, "")
+    }
+
+    func testOrchestratingGlyphStaysInsideItsBox() {
+        let box = CGRect(x: 10, y: 20, width: 13, height: 13)
+        let loose = box.insetBy(dx: -0.01, dy: -0.01)
+        XCTAssertTrue(loose.contains(OrchestratingNodes().path(in: box).boundingRect))
+        XCTAssertTrue(loose.contains(OrchestratingLines().path(in: box).boundingRect))
+    }
+
     func testPinnedChatsAppearInPinnedSectionInPinOrderAndHideWhenEmpty() {
         let unpinned = mergeChatList(twoDevices, filter: ChatListFilter(), recentLimit: 10)
         XCTAssertTrue(unpinned.pinned.isEmpty, "Pinned section hides when nothing is pinned")

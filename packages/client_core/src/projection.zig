@@ -28,6 +28,8 @@ pub const Pane = struct {
     /// Agent provider of a TUI running in a terminal pane (desktop `agent_provider`).
     provider: ?[]const u8 = null,
     orchestration_subtitle: []const u8 = "",
+    /// See `ThreadSummary.orchestrating_label`.
+    orchestrating_label: []const u8 = "",
 };
 pub const ThreadSummary = struct {
     workspace_id: []const u8,
@@ -51,6 +53,9 @@ pub const ThreadSummary = struct {
     pinned_at_ms: ?i64 = null,
     reviewed_at_ms: ?i64 = null,
     reviewed_by: ?[]const u8 = null,
+    /// "Orchestrating: 2 chats working" while linked chats work for this one, else "". Rows show
+    /// the orchestrating icon exactly when this is non-empty, with it as the accessibility label.
+    orchestrating_label: []const u8 = "",
 };
 pub const Workspace = struct {
     workspace_id: []const u8,

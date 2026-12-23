@@ -3007,6 +3007,8 @@ pub const Daemon = struct {
     /// Shared futex wake word for idle background threads (`drainSessionsThread`,
     /// `pushSenderThread`, `remoteWatcherThread`, `schedulerThread`).
     bg_wake_signal: std.atomic.Value(u32) = .init(0),
+    /// Hash of the last published orchestrating chats (`publishOrchestratingChange`).
+    orchestrating_fingerprint: std.atomic.Value(u64) = .init(0),
 
     fn signalBackgroundThreads(self: *Daemon) void {
         _ = self.bg_wake_signal.fetchAdd(1, .release);
@@ -6638,9 +6640,14 @@ pub const Daemon = struct {
         // (3) Durable half in ONE read transaction on a WAL read connection: the
         // snapshot contents and its store_revision are the same committed state.
         var loaded: LoadedStoreSnapshot = undefined;
+        var orchestrating: ?[]const store_protocol.OrchestratingChat = null;
         {
             var read_guard = service.acquireReadView();
             defer read_guard.deinit();
+            if (composite) orchestrating = chat_links.orchestratingChats(read_guard.store().conn, arena, request.workspace_id) catch |err| blk: {
+                log.warn("orchestrating chats unavailable: {s}", .{@errorName(err)});
+                break :blk null;
+            };
             loaded = loadStoreSnapshotTxn(
                 arena,
                 read_guard.store(),
@@ -6680,6 +6687,10 @@ pub const Daemon = struct {
             if (include_config) {
                 try s.objectField("config");
                 try writeConfigSnapshot(&s, self);
+            }
+            if (orchestrating) |chats| {
+                try s.objectField("orchestrating_chats");
+                try s.write(chats);
             }
             try s.objectField("incomplete_scopes");
             try s.beginArray();
@@ -9028,6 +9039,7 @@ pub const Daemon = struct {
                     try s.endObject();
                 } else return error.InvalidParams;
             }
+            if (std.mem.eql(u8, method, "chat.links.create") or std.mem.eql(u8, method, "chat.links.clear")) publishOrchestratingChange(self);
             try s.endObject();
             if (changed or wait_ms == 0 or nowMs() >= deadline) return writer.toOwnedSlice();
             switch (self.parkForTurnEvents(observed, deadline)) {
@@ -10591,6 +10603,9 @@ pub const Daemon = struct {
             queued.mutex.unlock();
             self.delivery_requested.store(true, .release);
             self.signalTurnEventWaiters();
+            // No turn commit follows; the scheduler thread publishes the
+            // parent's orchestrating state.
+            self.signalBackgroundThreads();
             return try okValueResponse(self.allocator, id_value, .{ .accepted = true });
         }
         const turn = self.findChatTurn(requested_id) orelse {
@@ -13358,6 +13373,7 @@ fn sessionizerServerReady(raw_context: *anyopaque) !void {
         try startRecoveredTurns(context.daemon, svc);
     }
     dispatchParentDeliveries(context.daemon);
+    _ = orchestratingChanged(context.daemon);
     context.push_thread = try std.Thread.spawn(.{}, pushSenderThread, .{context});
     context.schedule_thread = try std.Thread.spawn(.{}, schedulerThread, .{context});
     if (context.daemon.store_service) |svc| {
@@ -21928,6 +21944,43 @@ fn publishCrewChange(daemon: *Daemon, svc: *StoreService, workspace_id: []const 
     publishCompanionsChange(daemon, svc, parent.id);
 }
 
+/// True when the set of orchestrating chats differs from the last check.
+/// Takes the store mutex.
+fn orchestratingChanged(daemon: *Daemon) bool {
+    lockDaemon(daemon);
+    const service = daemon.store_service;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    daemon.mutex.unlock();
+    const svc = service orelse return false;
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+    var arena_state = std.heap.ArenaAllocator.init(daemon.allocator);
+    defer arena_state.deinit();
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    const chats = chat_links.orchestratingChats(svc.store.conn, arena_state.allocator(), null) catch return false;
+    var hasher = std.hash.Wyhash.init(0);
+    for (chats) |chat| {
+        hasher.update(chat.workspace_id);
+        hasher.update("\x00");
+        hasher.update(chat.local_thread_id);
+        hasher.update("\x00");
+        hasher.update(std.mem.asBytes(&chat.working_children));
+    }
+    const fingerprint = hasher.final();
+    return daemon.orchestrating_fingerprint.swap(fingerprint, .acq_rel) != fingerprint;
+}
+
+/// Tells `core.changes` clients to re-read their snapshot when a chat starts
+/// or stops orchestrating. A child's own turn already journals, but clearing
+/// links, stopping a queued prompt, and children on other machines do not.
+/// Takes the store then the daemon mutex, never together: call with neither.
+fn publishOrchestratingChange(daemon: *Daemon) void {
+    if (!orchestratingChanged(daemon)) return;
+    lockDaemon(daemon);
+    defer daemon.mutex.unlock();
+    daemon.bumpRegistryRevision(.{ .topic = .chat_turn, .resource_id = "*" });
+}
+
 /// Publishes a companions change (revision watermark only).
 fn publishCompanionsChange(daemon: *Daemon, svc: *StoreService, resource_id: []const u8) void {
     daemon.appendJournalEntry(.companions, resource_id, null, .{ .store = svc.store.storeRevision() catch 0 });
@@ -23482,6 +23535,7 @@ fn schedulerThread(context: *SessionizerServerContext) void {
         }
         // Queued agent prompts or resolved-decision continuations due now: newly queued or backing off.
         if (queuedAgentPromptsDue(daemon) or decisionContinuationsDue(daemon)) dispatchParentDeliveries(daemon);
+        publishOrchestratingChange(daemon);
         const now = nowMs();
         var wait_ms = @max(@min(next_tick_ms - now, schedules.TICK_MS), 50);
         if (nextQueuedAgentPromptDelayMs(daemon, now)) |retry_wait_ms| {
@@ -31225,7 +31279,8 @@ fn dispatchParentDeliveries(daemon: *Daemon) void {
         dispatchParentDeliveriesOnce(daemon) catch |err| log.warn("parent delivery deferred: {s}", .{@errorName(err)});
     }
     daemon.delivering.store(false, .release);
-    if (daemon.delivery_requested.load(.acquire)) dispatchParentDeliveries(daemon);
+    if (daemon.delivery_requested.load(.acquire)) return dispatchParentDeliveries(daemon);
+    publishOrchestratingChange(daemon);
 }
 
 fn dispatchParentDeliveriesOnce(daemon: *Daemon) !void {
@@ -44559,6 +44614,97 @@ test "companion crew link create, clear, and task blocked emit companions change
     });
     try std.testing.expect(cleared.object.get("result").?.object.get("cleared").?.bool);
     try std.testing.expect(try Changes.hasCompanionTopic(&daemon, arena, &cursor, companion.id));
+}
+
+test "core.snapshot marks orchestrating chats and core.changes announces them" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const service = daemon.store_service.?;
+    // Installed by the server entry points, not by `Daemon.init`.
+    daemon.registry.revision_hook = .{ .context = &daemon, .notify = registryRevisionHookNotify };
+    const ws = "ws-orch";
+    _ = try service.store.upsertWorkspace(.{
+        .mutation = .{ .request_key = "ws-orch", .client_id = "orch-test" },
+        .workspace = .{ .workspace_id = ws, .label = "Orch", .path = root },
+    });
+    for ([_][]const u8{ "orchestrator", "worker" }) |tid| {
+        _ = try service.store.upsertThread(.{
+            .mutation = .{ .request_key = tid, .client_id = "orch-test" },
+            .workspace_id = ws,
+            .thread = .{ .local_thread_id = tid, .title = tid, .committed = true, .provider = "codex", .harness = "local_cli" },
+        });
+    }
+    const H = struct {
+        daemon: *Daemon,
+        arena: std.mem.Allocator,
+        cursor: i64 = 0,
+        /// A fresh snapshot, as a client reads after connecting or a change.
+        fn working(self: *@This()) !i64 {
+            const result = try testIssueResult(try testPrRpc(self.daemon, self.arena, "core.snapshot", .{ .scopes = .{ "workspaces", "turns" } }));
+            self.cursor = result.get("change_cursor").?.integer;
+            const chats = result.get("orchestrating_chats").?.array.items;
+            if (chats.len == 0) return 0;
+            try std.testing.expectEqual(@as(usize, 1), chats.len);
+            try std.testing.expectEqualStrings("ws-orch", chats[0].object.get("workspace_id").?.string);
+            try std.testing.expectEqualStrings("orchestrator", chats[0].object.get("local_thread_id").?.string);
+            return chats[0].object.get("working_children").?.integer;
+        }
+        fn announced(self: *@This()) !bool {
+            const result = try testIssueResult(try testPrRpc(self.daemon, self.arena, "core.changes", .{ .cursor = self.cursor, .wait_ms = 0 }));
+            for (result.get("entries").?.array.items) |entry| {
+                if (std.mem.eql(u8, entry.object.get("topic").?.string, "chat.turn")) return true;
+            }
+            return false;
+        }
+        fn task(self: *@This(), id: []const u8, status: ?[]const u8) !void {
+            const svc = self.daemon.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            if (status) |value| {
+                try chat_links.updateTask(svc.store.conn, id, value, "", null, "{}", nowMs());
+            } else try chat_links.createTask(svc.store.conn, id, "ws-orch", "worker", "mcp", nowMs());
+        }
+    };
+    var h: H = .{ .daemon = &daemon, .arena = arena };
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.links.create", .{ .workspace_id = ws, .parent_thread_id = "orchestrator", .local_thread_id = "worker" }));
+    try std.testing.expectEqual(@as(i64, 0), try h.working());
+
+    // The parent has no turn of its own from here on.
+    try h.task("one", null);
+    publishOrchestratingChange(&daemon);
+    try std.testing.expect(try h.announced());
+    try std.testing.expectEqual(@as(i64, 1), try h.working());
+    // Nothing changed: no further refresh is asked for.
+    publishOrchestratingChange(&daemon);
+    try std.testing.expect(!try h.announced());
+    // The plain store reply keeps its shape.
+    const plain = try testIssueResult(try testPrRpc(&daemon, arena, "core.snapshot", .{ .workspace_id = ws }));
+    try std.testing.expect(plain.get("orchestrating_chats") == null);
+
+    try h.task("one", "failed");
+    publishOrchestratingChange(&daemon);
+    try std.testing.expect(try h.announced());
+    try std.testing.expectEqual(@as(i64, 0), try h.working());
+
+    // Clearing the link while the child still works announces it too.
+    try h.task("two", null);
+    publishOrchestratingChange(&daemon);
+    try std.testing.expectEqual(@as(i64, 1), try h.working());
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.links.clear", .{ .workspace_id = ws, .parent_thread_id = "orchestrator", .completed_only = false }));
+    try std.testing.expect(try h.announced());
+    try std.testing.expectEqual(@as(i64, 0), try h.working());
 }
 
 test "a completed parent turn marks the agent-started children it consumed reviewed" {

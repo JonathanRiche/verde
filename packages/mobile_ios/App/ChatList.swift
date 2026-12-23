@@ -1337,6 +1337,13 @@ struct DeviceMark: View {
     }
 }
 
+/// What VoiceOver adds after a chat row's text: the marks that are drawn, not written.
+func chatRowAccessibilityValue(_ thread: ThreadSummary) -> String {
+    let parts: [String?] = [thread.pinned ? "Pinned" : nil, coreChatState(thread.state) == .unread ? "Unread" : nil,
+                            thread.orchestrating_label.isEmpty ? nil : thread.orchestrating_label]
+    return parts.compactMap { $0 }.joined(separator: ", ")
+}
+
 /// One chat: title, then "workspace · device · state or time" with the device's colour mark.
 private struct ChatListRow: View {
     let entry: ChatListEntry
@@ -1371,6 +1378,7 @@ private struct ChatListRow: View {
                     }
                 }
                 Spacer(minLength: 4)
+                OrchestratingMark(label: entry.thread.orchestrating_label)
                 if entry.thread.pinned {
                     Image(systemName: "pin.fill")
                         .font(.system(size: 11, weight: .semibold))
@@ -1411,7 +1419,7 @@ private struct ChatListRow: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
-        .accessibilityValue([entry.thread.pinned ? "Pinned" : nil, core == .unread ? "Unread" : nil].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityValue(chatRowAccessibilityValue(entry.thread))
         .accessibilityIdentifier("chat-row")
     }
 

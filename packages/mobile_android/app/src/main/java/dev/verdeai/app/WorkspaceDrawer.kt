@@ -380,6 +380,7 @@ internal fun DrawerChat(thread: ThreadSummary, active: Boolean, canEdit: Boolean
         } },
         trailingContent = { Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             GitChangesDot(GitChat(thread.workspace_id, thread.thread_id))
+            OrchestratingMark(thread.orchestrating_label)
             // A8-5: one dot rule in every scope (Home's): amber when it needs you, pulsing green while
             // running, red when failed; done and idle chats carry none.
             // C11: the core's state, the same mark as Home.
@@ -400,7 +401,7 @@ internal fun DrawerChat(thread: ThreadSummary, active: Boolean, canEdit: Boolean
             }
             .combinedClickable(onClick = onClick, onLongClickLabel = "Chat actions", onLongClick = { menu = true })
             .nameOnly(listOfNotNull(chip?.label, thread.title, chatState(thread.state ?: pane?.state).let { st ->
-                chatStateLabel(st, thread.status) ?: "Unread".takeIf { st == ChatState.Unread } }).joinToString(", "), selected = active))
+                chatStateLabel(st, thread.status) ?: "Unread".takeIf { st == ChatState.Unread } }, thread.orchestrating_label.ifBlank { null }).joinToString(", "), selected = active))
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
             LiveOverMenu()
             DropdownMenuItem(text = { Text("Open chat") }, onClick = { menu = false; onClick() })

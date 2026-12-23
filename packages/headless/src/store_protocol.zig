@@ -899,6 +899,27 @@ pub const ConfigReducedMotionPartsPatch = struct {
     chrome: ?bool = null,
 };
 
+/// A chat with linked child chats working right now (`chat.links.list`),
+/// children on other machines included. Companions are never listed.
+pub const OrchestratingChat = struct {
+    workspace_id: []const u8,
+    local_thread_id: []const u8,
+    working_children: u32,
+
+    /// Tooltip and accessibility label of the icon; "" when nothing works.
+    pub fn label(buf: []u8, count: u64) []const u8 {
+        if (count == 0) return "";
+        return std.fmt.bufPrint(buf, "Orchestrating: {d} chat{s} working", .{ count, if (count == 1) "" else "s" }) catch "Orchestrating";
+    }
+};
+
+test "orchestrating label counts chats and is empty at zero" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("", OrchestratingChat.label(&buf, 0));
+    try std.testing.expectEqualStrings("Orchestrating: 1 chat working", OrchestratingChat.label(&buf, 1));
+    try std.testing.expectEqualStrings("Orchestrating: 2 chats working", OrchestratingChat.label(&buf, 2));
+}
+
 pub const CoreSnapshotResult = struct {
     snapshot: Snapshot,
     store_revision: u64,
@@ -915,6 +936,9 @@ pub const CoreSnapshotResult = struct {
     /// Present when the `config` scope was requested. Null keeps older
     /// composite replies decode-compatible.
     config: ?ConfigSnapshot = null,
+    /// Every chat whose linked children are working, in any composite reply;
+    /// drives the orchestrating icon on chat rows. Null from older daemons.
+    orchestrating_chats: ?[]const OrchestratingChat = null,
     /// Scopes the daemon could not fully serve yet (e.g. chat before the
     /// M4-P4 authority flip).  Honest partial snapshots instead of blocking.
     incomplete_scopes: []const []const u8 = &.{},

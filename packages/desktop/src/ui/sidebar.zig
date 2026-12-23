@@ -9,6 +9,8 @@ const context_menu = @import("context_menu.zig");
 const tooltip = @import("tooltip.zig");
 const workspace_strip = @import("workspace_strip.zig");
 const globe_icon = @import("globe_icon.zig");
+const headless = @import("headless");
+const orchestrating_icon = @import("orchestrating_icon.zig");
 const runtime = @import("runtime.zig");
 const workspace_identity = @import("workspace_identity.zig");
 const text_measure = @import("text_measure.zig");
@@ -3041,6 +3043,7 @@ fn renderActivityRow(
     var agent_activity: chat_panel.AgentActivity = .{};
     var has_unsent_draft = false;
     var reviewed_by: ?[]const u8 = null;
+    var working_children: u32 = 0;
 
     switch (row.target) {
         .thread => |ti| {
@@ -3050,6 +3053,7 @@ fn renderActivityRow(
                 title = chatDisplayTitle(thread.title);
                 has_unsent_draft = !focused and threadHasUnsentDraft(thread);
                 agent_activity = chatAgentActivity(state, project, thread);
+                working_children = state.orchestrating_chats.workingChildren(project.id, thread.local_thread_id);
                 if (thread.reviewed_at_ms != null) {
                     if (thread.reviewed_by) |rb| if (rb.len > 0) {
                         reviewed_by = rb;
@@ -3094,9 +3098,17 @@ fn renderActivityRow(
     else
         false;
     const show_action = is_review or row.pinned or hovered or keyboard_row;
+    // On a very narrow rail the orchestrating icon would leave no title, so it
+    // sits in the action slot while that is free. Pinning stays on the row's
+    // menu and on its Tab stop.
+    const icon_in_slot = working_children > 0 and !(is_review or row.pinned or keyboard_row) and
+        rect.x + rect.w - title_x < theme.scaledUi(ORCHESTRATING_SLOT_ROW_CSS);
     if (row.target == .thread) {
         // Reserve a Tab stop even while the pointer affordance is hidden.
-        if (show_action) {
+        if (icon_in_slot) {
+            addFocusStop(action_rect, clip, action_kind, row.project_index, hit_id);
+            _ = queueOrchestratingIcon(state, working_children, action_rect.x + (action_rect.w + theme.scaledUi(orchestrating_icon.SIZE_CSS)) * 0.5, action_rect.x, rect, focused, clip);
+        } else if (show_action) {
             const hot = if (hovered_action_key) |key| key.eql(action_key) else false;
             if (hot or is_review) {
                 queuePaletteRoundedRectClipped(state, action_rect, paletteColor(if (hot) theme.ui.surfaceControlHover() else selectedRowFill()), theme.scaledUi(5.0), clip);
@@ -3182,7 +3194,10 @@ fn renderActivityRow(
     else
         0;
     const reserve = @max(0.0, timer_space - (rect.x + rect.w - content_right));
-    const compact = content_right - reserve - title_x < base_w + theme.scaledUi(60.0);
+    // The orchestrating icon never eats into the title's minimum: the status
+    // words fold into their mark first.
+    const icon_space = if (working_children > 0 and !icon_in_slot) theme.scaledUi(orchestrating_icon.SIZE_CSS + orchestrating_icon.GAP_CSS) else 0.0;
+    const compact = content_right - reserve - title_x < base_w + icon_space + theme.scaledUi(60.0);
     const status_label = if (compact) "" else if (timer_space > 0 and !show_action) full_label else base_label;
     const trailing = rowTrailingLayout(.{
         .row_right = content_right - reserve,
@@ -3191,8 +3206,11 @@ fn renderActivityRow(
         .label_w = if (compact) 0 else base_w,
         .scale = theme.scaledUi(1.0),
     });
+    const title_right = if (icon_in_slot) trailing.title_right else queueOrchestratingIcon(state, working_children, trailing.title_right, title_x, rect, focused, clip);
     if (compact and full_label.len > 0) {
-        offerTooltip(state, .{ .x = rect.x, .y = rect.y, .w = content_right - rect.x, .h = rect.h }, full_label);
+        // Ends before the icon: overlapping tooltip targets would fight.
+        const tip_right = if (title_right < trailing.title_right) title_right else content_right;
+        offerTooltip(state, .{ .x = rect.x, .y = rect.y, .w = tip_right - rect.x, .h = rect.h }, full_label);
     }
 
     const title_font = theme.scaledUi(13.5);
@@ -3202,14 +3220,14 @@ fn renderActivityRow(
     else
         title;
     var title_buf: [192]u8 = undefined;
-    const shown = workspace_strip.ellipsize(&title_buf, display_title, @max(trailing.title_right - title_x, 0.0), title_font, SIDEBAR_ROW_TITLE_ROLE);
+    const shown = workspace_strip.ellipsize(&title_buf, display_title, @max(title_right - title_x, 0.0), title_font, SIDEBAR_ROW_TITLE_ROLE);
     const emphasis = focused or hovered or row.running or (is_review and row.status == .done);
     const title_color = if (emphasis) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED;
     const title_line = title_font * 1.30;
     queuePaletteText(state, .{
         .x = title_x,
         .y = @round(rect.y + (rect.h - title_line) * 0.5),
-        .w = @max(trailing.title_right - title_x, 0.0),
+        .w = @max(title_right - title_x, 0.0),
         .h = title_line,
     }, shown, paletteColor(title_color), title_font, clip);
 
@@ -3676,6 +3694,70 @@ test "list bodies keep natural heights that fit and share the rest evenly" {
     try std.testing.expectEqual([3]f32{ 100, 100, 100 }, fitListBodies(300, .{ 500, 500, 500 }, 40));
     // Never below one row while a list has rows, even with no room.
     try std.testing.expectEqual([3]f32{ 40, 40, 0 }, fitListBodies(-20, .{ 400, 400, 0 }, 40));
+}
+
+test "chat rows draw the orchestrating icon only while linked chats work" {
+    const storage_mod = @import("../state/storage.zig");
+    const app_config = @import("../app/config.zig");
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, app_config.AppConfig{}, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        setDoneSectionExpanded(false);
+        list_scroll_y = @splat(0.0);
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    for (state.project_controller.projects.items) |*project| project.deinit(allocator);
+    state.project_controller.projects.clearRetainingCapacity();
+    try state.project_controller.projects.append(allocator, try native_state.Project.init(allocator, "ws_orch", "Orch", "/tmp/ws-orch", 0));
+    state.project_controller.selected_index = 0;
+    const project = &state.project_controller.projects.items[0];
+    for (0..2) |n| {
+        const index = try project.addThread(allocator);
+        const thread = &project.threads.items[index];
+        thread.committed = true;
+        thread.last_activity_at = @intCast(100 + n);
+        // Settled parents: neither has a turn of its own.
+        state.setSidebarThreadPinned(project.id, thread.local_thread_id, true);
+    }
+    const parent = project.threads.items[project.threads.items.len - 1].local_thread_id;
+    const Frame = struct {
+        fn commands(s: *runtime.AppState, width: f32) usize {
+            s.palette_overlay_batch.commands.clearRetainingCapacity();
+            renderPalette(s, .{ .x = 0, .y = 0, .w = width, .h = 600 });
+            return s.palette_overlay_batch.commands.items.len;
+        }
+    };
+    // One icon is three nodes and four lines.
+    // Unpinned rows on the narrow rail carry it in the action slot.
+    setDoneSectionExpanded(true);
+    for ([_]f32{ 180, 260 }) |width| for ([_]bool{ true, false }) |pinned| {
+        state.setSidebarThreadPinned("ws_orch", parent, pinned);
+        state.orchestrating_chats.adopt(allocator, null);
+        const plain = Frame.commands(&state, width);
+        state.orchestrating_chats.adopt(allocator, &.{.{ .workspace_id = "ws_orch", .local_thread_id = parent, .working_children = 2 }});
+        try std.testing.expectEqual(plain + 7, Frame.commands(&state, width));
+        state.orchestrating_chats.adopt(allocator, &.{});
+        try std.testing.expectEqual(plain, Frame.commands(&state, width));
+    };
+
+    // The icon costs the title one icon and a gap, and says what it means.
+    const row: palette.Rect = .{ .x = 0, .y = 0, .w = 200, .h = 30 };
+    tooltip_offer_count = 0;
+    defer tooltip_offer_count = 0;
+    try std.testing.expectEqual(@as(f32, 150), queueOrchestratingIcon(&state, 0, 150, 30, row, false, row));
+    try std.testing.expectEqual(@as(usize, 0), tooltip_offer_count);
+    const title_right = queueOrchestratingIcon(&state, 2, 150, 30, row, false, row);
+    try std.testing.expectApproxEqAbs(150 - theme.scaledUi(orchestrating_icon.SIZE_CSS + orchestrating_icon.GAP_CSS), title_right, 0.01);
+    try std.testing.expectEqual(@as(usize, 1), tooltip_offer_count);
+    try std.testing.expectEqualStrings("Orchestrating: 2 chats working", tooltip_offers[0].label);
+    try std.testing.expect(tooltip_offers[0].target.x >= title_right);
 }
 
 test "Pinned, Active and Done scroll independently; collapsed Done takes no height or wheel" {
@@ -4476,6 +4558,8 @@ fn renderOpenPaneRow(
     var agent_activity: chat_panel.AgentActivity = .{};
     // A `verde lease run` command of this chat waiting for or holding a lease.
     var lease_status: ?lease_run_status.Status = null;
+    // Linked chats working for this one: draws the orchestrating icon.
+    var working_children: u32 = 0;
     // Uncommitted files this chat owns, shown as "±N" in the status column.
     var changes_badge: ?GitChangesBadge = null;
     switch (pane.ref) {
@@ -4491,6 +4575,7 @@ fn renderOpenPaneRow(
                 running = activity == .working;
                 has_unsent_draft = !focused and threadHasUnsentDraft(thread);
                 agent_activity = chatAgentActivity(state, project, thread);
+                working_children = state.orchestrating_chats.workingChildren(project.id, thread.local_thread_id);
                 if (running) {
                     status_started_at_ms = thread.sendStartedAtMsForUi();
                     lease_status = lease_run_status.forThread(state.storage.pref_path, thread.local_thread_id);
@@ -4651,6 +4736,7 @@ fn renderOpenPaneRow(
         .scale = theme.scaledUi(1.0),
     });
 
+    const title_right = queueOrchestratingIcon(state, working_children, trailing.title_right, rect.x + title_left, rect, focused, clip);
     const title_font = theme.scaledUi(13.5);
     // Measured, codepoint-safe ellipsis in the title's own face (rows draw
     // with the batch default role), never a per-character width guess.
@@ -4660,7 +4746,7 @@ fn renderOpenPaneRow(
     else
         title;
     var title_buf: [192]u8 = undefined;
-    const shown = workspace_strip.ellipsize(&title_buf, display_title, @max(trailing.title_right - (rect.x + title_left), 0.0), title_font, SIDEBAR_ROW_TITLE_ROLE);
+    const shown = workspace_strip.ellipsize(&title_buf, display_title, @max(title_right - (rect.x + title_left), 0.0), title_font, SIDEBAR_ROW_TITLE_ROLE);
 
     // Accent stays on the indicators (bar, status pip); running and selected
     // titles use the primary text colour so they read on the accent tint.
@@ -4671,7 +4757,7 @@ fn renderOpenPaneRow(
     queuePaletteText(state, .{
         .x = rect.x + title_left,
         .y = @round(rect.y + (rect.h - title_line) * 0.5),
-        .w = @max(trailing.title_right - (rect.x + title_left), 0.0),
+        .w = @max(title_right - (rect.x + title_left), 0.0),
         .h = title_line,
     }, shown, paletteColor(title_color), title_font, clip);
 
@@ -4709,6 +4795,28 @@ fn renderOpenPaneRow(
     } else if (changes_badge) |badge| {
         queueGitChangesBadge(state, badge, trailing.badge_right, cy, badge_font, rowBacking(focused, hovered), rect, clip);
     }
+}
+
+/// Rows with less room than this from their title to their end move the
+/// orchestrating icon into the action slot.
+const ORCHESTRATING_SLOT_ROW_CSS: f32 = 130.0;
+
+/// Draws the orchestrating icon at the end of a chat row's title space while
+/// linked chats work for it, and returns where the title must now stop. It
+/// takes one icon's width from the title and nothing from the status column.
+fn queueOrchestratingIcon(state: *runtime.AppState, working_children: u32, title_right: f32, title_x: f32, row: palette.Rect, focused: bool, clip: palette.Rect) f32 {
+    if (working_children == 0) return title_right;
+    const size = theme.scaledUi(orchestrating_icon.SIZE_CSS);
+    const icon_x = @max(title_right - size, title_x);
+    const cy = row.y + row.h * 0.5;
+    // On the selected row's accent tint an accent glyph would read poorly.
+    orchestrating_icon.queue(state, icon_x + size * 0.5, cy, paletteColor(if (focused) theme.COLOR_WHITE else theme.accent()), clip);
+    var label_buf: [64]u8 = undefined;
+    const pad = theme.scaledUi(3.0);
+    if (intersectRects(.{ .x = icon_x - pad, .y = row.y, .w = size + pad * 2.0, .h = row.h }, clip)) |target| {
+        offerTooltip(state, target, headless.store.OrchestratingChat.label(&label_buf, working_children));
+    }
+    return icon_x - theme.scaledUi(orchestrating_icon.GAP_CSS);
 }
 
 /// Inputs to `rowTrailingLayout`, in device pixels (`scale` = one UI px).

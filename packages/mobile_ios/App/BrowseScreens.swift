@@ -328,6 +328,8 @@ private struct RowContent: View {
     var state: RowState? = nil
     var stateText: String? = nil
     var unread = false
+    /// The core's "Orchestrating: 2 chats working"; empty shows no mark.
+    var orchestrating = ""
     /// Pass 16: the row's icon grows with its title at large text.
     @ScaledMetric(relativeTo: .body) private var glyphSize: CGFloat = 20
     var body: some View {
@@ -338,12 +340,13 @@ private struct RowContent: View {
                 if let detail { subtitle(detail) }
             }
             Spacer(minLength: 4)
+            OrchestratingMark(label: orchestrating)
             // A running row says "Working" (in the accent) in its subtitle; no extra trailing mark.
             if state == .working && stateText == nil { ProgressView().controlSize(.mini).accessibilityHidden(true) }
             if let badge { AttentionBadge(text: badge) }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityValue(unread ? "Unread" : "")
+        .accessibilityValue([unread ? "Unread" : nil, orchestrating.isEmpty ? nil : orchestrating].compactMap { $0 }.joined(separator: ", "))
     }
 
     private func subtitle(_ detail: String) -> some View {
@@ -394,7 +397,8 @@ private struct PaneItem: View {
         MenuRow(content: RowContent(title: pane.title, detail: detail,
                                     dot: Dot(color: rowState?.color ?? VerdeTheme.subtle, label: rowState == nil ? "Idle" : label),
                                     provider: pane.kind == "terminal" ? pane.provider : nil,
-                                    state: rowState, stateText: label, unread: chat && state == .unread),
+                                    state: rowState, stateText: label, unread: chat && state == .unread,
+                                    orchestrating: pane.orchestrating_label),
                 destination: route(pane), copies: [("Copy title", pane.title)])
             .overlay(alignment: .topTrailing) { if let thread = pane.thread_id { GitThreadDot(browse: browse, workspace: pane.workspace_id, thread: thread).padding(8) } }
     }
@@ -420,7 +424,8 @@ private struct ThreadItem: View {
         let detail = rowSubtitle([workspaceLabel, stateText, elapsed ?? age])
         MenuRow(content: RowContent(title: thread.title, detail: detail,
                                     dot: Dot(color: state?.color ?? VerdeTheme.subtle, label: stateText ?? "Idle"), provider: thread.provider,
-                                    state: state, stateText: stateText, unread: unread || core == .unread),
+                                    state: state, stateText: stateText, unread: unread || core == .unread,
+                                    orchestrating: thread.orchestrating_label),
                 destination: .thread(workspace: thread.workspace_id, thread: thread.thread_id),
                 copies: [("Copy title", thread.title)])
             .overlay(alignment: .topTrailing) { GitThreadDot(browse: browse, workspace: thread.workspace_id, thread: thread.thread_id).padding(8) }

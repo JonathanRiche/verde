@@ -760,6 +760,10 @@ activity then link ID. While foreground and connected, open chats refresh throug
 at desktop's cadence (2.5 seconds active, 6 seconds settled, 20 seconds empty), with at most four
 reads in flight. Home and workspace thread/pane rows expose `orchestration_subtitle`; a linked
 child awaiting provider approval makes its parent `needs_you` in the C11 classifier.
+The same rows carry `orchestrating_label` ("Orchestrating: 2 chats working", else empty) from the
+host's `core.snapshot` `orchestrating_chats` list: every chat with working linked children, without
+a read per row. Native lists show the orchestrating icon exactly when it is non-empty. Companions
+are never listed, and hosts that predate the list show no icon.
 Private child blockers appear as ongoing work with no summary. Only explicit human questions
 appear in `question_list`. Older activity logs can contain private text. The core replaces
 blocked and failed crew results with a generic update and keeps the timestamp for pagination.

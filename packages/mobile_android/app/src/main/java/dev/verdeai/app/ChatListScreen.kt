@@ -620,7 +620,7 @@ private fun CompactQuestionRow(
 /** Title, then "workspace · device · state · time" (each dropped when the filter already says it). */
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
-private fun ListChatRow(row: ListRow, now: Long, showWorkspace: Boolean, showDevice: Boolean, mark: Int, selected: Boolean,
+internal fun ListChatRow(row: ListRow, now: Long, showWorkspace: Boolean, showDevice: Boolean, mark: Int, selected: Boolean,
     review: Boolean = false, onPin: ((Boolean) -> Unit)? = null, onOpen: () -> Unit) {
     @Suppress("DEPRECATION") val clipboard = LocalClipboardManager.current
     var menu by remember(row.key) { mutableStateOf(false) }
@@ -637,7 +637,7 @@ private fun ListChatRow(row: ListRow, now: Long, showWorkspace: Boolean, showDev
                 .background(if (selected || review) VerdeColors.AccentWash else VerdeColors.Panel)
                 .combinedClickable(onClick = onOpen, onLongClickLabel = "Chat actions", onLongClick = { menu = true })
                 .pointerHoverIcon(PointerIcon.Hand).testTag(listRowTag(row))
-                .nameOnly(listOfNotNull(row.title, "pinned".takeIf { row.pinned }, *parts.filterNotNull().toTypedArray()).joinToString(", "), selected = selected)
+                .nameOnly(listOfNotNull(row.title, "pinned".takeIf { row.pinned }, row.orchestrating.ifBlank { null }, *parts.filterNotNull().toTypedArray()).joinToString(", "), selected = selected)
                 .alpha(if (row.stale) .55f else 1f)
                 .heightIn(min = 56.dp).padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -651,6 +651,7 @@ private fun ListChatRow(row: ListRow, now: Long, showWorkspace: Boolean, showDev
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
+                OrchestratingMark(row.orchestrating)
                 if (row.pinned) {
                     Icon(painterResource(R.drawable.ic_pin), null, Modifier.size(13.dp).testTag("pin-indicator-${row.key}"), tint = VerdeColors.Muted)
                 }

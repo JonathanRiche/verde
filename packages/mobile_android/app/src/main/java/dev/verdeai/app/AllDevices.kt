@@ -366,6 +366,8 @@ internal data class ListRow(
     val reviewedAtMs: Long? = null,
     val reviewedBy: String? = null,
     val canReview: Boolean = false,
+    /** The core's "Orchestrating: 2 chats working" while a linked chat works; empty shows no icon. */
+    val orchestrating: String = "",
 ) {
     val key get() = "$hostId/$workspaceId/$threadId"
 }
@@ -406,7 +408,8 @@ internal fun deviceSections(device: DeviceProjection, wsId: String?, hidden: Set
             status.ifEmpty { known?.status.orEmpty() }, state, at ?: known?.last_activity_at_ms,
             labels[ws] ?: items.find { it.workspace_id == ws }?.label ?: ws, known?.orchestration_subtitle.orEmpty(), stale,
             pinned = known?.pinned == true, pinnedAtMs = known?.pinned_at_ms, canPin = canPin,
-            reviewedAtMs = known?.reviewed_at_ms, reviewedBy = known?.reviewed_by, canReview = canReview)
+            reviewedAtMs = known?.reviewed_at_ms, reviewedBy = known?.reviewed_by, canReview = canReview,
+            orchestrating = known?.orchestrating_label.orEmpty())
     }
     fun inScope(ws: String, thread: String) = (wsId == null || ws == wsId) && ws != COMPANIONS_WORKSPACE_ID && thread !in deviceHidden
     val seen = HashSet<Pair<String, String>>()

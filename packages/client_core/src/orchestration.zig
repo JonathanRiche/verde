@@ -5,6 +5,7 @@ const p = @import("projection.zig");
 const rpc = @import("rpc.zig");
 const m = @import("chat_models.zig");
 const add = @import("chat_catalogs.zig").append;
+const OrchestratingChat = @import("headless").store_protocol.OrchestratingChat;
 const eq = h.eq;
 pub const Parent = struct {
     workspace_id: []const u8,
@@ -17,6 +18,19 @@ pub const Parent = struct {
 pub fn view(state: *const h.State, ws: []const u8, id: []const u8) m.Orchestration {
     for (state.chat.orchestration) |parent| if (eq(parent.workspace_id, ws) and eq(parent.thread_id, id)) return parent.view;
     return .{};
+}
+
+/// Accessible label of the "orchestrating" icon on a chat's row, or "" when none of its linked
+/// chats is working. The host's snapshot names every such chat (companions excluded, children on
+/// other machines included), so no row asks for itself; older hosts send no list.
+pub fn rowLabel(a: std.mem.Allocator, state: *const h.State, ws: []const u8, id: []const u8) h.ApiError![]const u8 {
+    if (id.len == 0) return "";
+    for (p.rows(p.get(state.sync.snapshot, "orchestrating_chats"))) |row| {
+        if (!eq(p.s(row, "workspace_id"), ws) or !eq(p.s(row, "local_thread_id"), id)) continue;
+        var buf: [64]u8 = undefined;
+        return a.dupe(u8, OrchestratingChat.label(&buf, p.uint(p.get(row, "working_children")) orelse 0));
+    }
+    return "";
 }
 
 /// Only view changes invalidate native projections; request bookkeeping stays private.

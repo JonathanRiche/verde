@@ -69,6 +69,7 @@ const remote_companion_sync_mod = @import("state/remote_companion_sync.zig");
 const schedules_sync_mod = @import("state/schedules_sync.zig");
 const live_voice_controller_mod = @import("state/live_voice_controller.zig");
 const linked_chats_controller = @import("state/linked_chats_controller.zig");
+const orchestrating_chats_mod = @import("state/orchestrating_chats.zig");
 pub const resource_waiters_controller = @import("state/resource_waiters.zig");
 const browser_controller = @import("state/browser_controller.zig");
 const side_panel_controller = @import("state/side_panel_controller.zig");
@@ -5310,6 +5311,8 @@ pub const AppState = struct {
     companion_restore_chat_focus: bool = false,
     /// Daemon-linked child chats shown in the parent pane drawer.
     linked_chats: linked_chats_controller = .{},
+    /// Chats with working children, from the latest daemon snapshot.
+    orchestrating_chats: orchestrating_chats_mod = .{},
     /// Last `companion_sync.changeGeneration()` observed by `pollLinkedChats`
     /// so `.companions` journal entries immediately refetch the active
     /// companion's linked crew without waiting on poll timers.
@@ -19228,6 +19231,7 @@ pub const AppState = struct {
         startShutdownWatchdog();
         // Join linked-chat fetch workers before any owner they read from goes away.
         self.linked_chats.deinit(self.allocator);
+        self.orchestrating_chats.deinit(self.allocator);
         self.companion_sync.deinit();
         self.companion_controller.memory_docs.deinit(self.allocator);
         self.remote_companion_sync.deinit(self.allocator);
@@ -19621,6 +19625,7 @@ pub const AppState = struct {
                 log.warn("failed to apply daemon projection refresh: {s}", .{@errorName(err)});
                 return false;
             };
+            self.orchestrating_chats.adopt(self.allocator, refresh.result.orchestrating_chats);
             // Issue links ride on durable snapshots only (thread rows); the
             // persisted thread model does not carry them, so adopt here.
             if (refresh.durable != null) issue_controller.adoptIssueLinksFromSnapshot(self, refresh.result.snapshot);

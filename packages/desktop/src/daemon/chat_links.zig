@@ -1,6 +1,8 @@
 //! Durable orchestration links, task state, and parent notification outbox.
 const std = @import("std");
 const zqlite = @import("zqlite");
+const store_protocol = @import("headless").store_protocol;
+const companions = @import("companions.zig");
 const remote_hosts_store = @import("remote_hosts_store.zig");
 
 fn hasRemoteLinksTable(conn: zqlite.Conn) bool {
@@ -278,16 +280,57 @@ pub fn updateTask(conn: zqlite.Conn, task: []const u8, status: []const u8, summa
     try conn.execNoArgs("release chat_task_update");
 }
 
+/// SQL joining a link (`l`) to its child's latest task (`k`), and the test that
+/// the task is still working: running, awaiting approval, or blocked mid-turn.
+/// A child whose turn ended blocked has a result, so it no longer counts.
+const LATEST_TASK_JOIN_SQL =
+    "join chat_tasks k on k.task_id=(select task_id from chat_tasks where workspace_id=l.workspace_id and local_thread_id=l.local_thread_id order by created_at_ms desc,rowid desc limit 1)";
+const TASK_WORKING_SQL = "(k.status in ('running','waiting_approval') or (k.status='blocked' and k.result_json is null))";
+
+/// Every chat with linked children working right now, on this machine or
+/// another, for the "orchestrating" icon on chat rows. One read covers all
+/// listed chats, so no client asks per row. Companions are left out: they
+/// have their own crew display. `workspace` limits it to that workspace's
+/// chats. Results belong to `arena`, ordered by workspace then thread.
+pub fn orchestratingChats(conn: zqlite.Conn, arena: std.mem.Allocator, workspace: ?[]const u8) ![]store_protocol.OrchestratingChat {
+    const local_sql = "select " ++ PARENT_WORKSPACE_SQL ++ " ws,l.parent_thread_id parent from chat_links l " ++
+        LATEST_TASK_JOIN_SQL ++ " where l.hidden=0 and " ++ TASK_WORKING_SQL;
+    const head = "select ws,parent,count(*) from (";
+    const tail = ") where (?1 is null or ws=?1)";
+    const not_companion = " and not (ws='" ++ companions.HOME_WORKSPACE_ID ++ "' and parent in (select thread_id from companions))";
+    const group = " group by ws,parent order by ws,parent";
+    const remote_sql = " union all " ++ remote_hosts_store.WORKING_REMOTE_PARENTS_SQL;
+    const has_remote = hasRemoteLinksTable(conn);
+    const has_companions = hasTable(conn, "companions");
+    var rows = try if (has_remote)
+        (if (has_companions)
+            conn.rows(head ++ local_sql ++ remote_sql ++ tail ++ not_companion ++ group, .{workspace})
+        else
+            conn.rows(head ++ local_sql ++ remote_sql ++ tail ++ group, .{workspace}))
+    else if (has_companions)
+        conn.rows(head ++ local_sql ++ tail ++ not_companion ++ group, .{workspace})
+    else
+        conn.rows(head ++ local_sql ++ tail ++ group, .{workspace});
+    defer rows.deinit();
+    var out: std.ArrayList(store_protocol.OrchestratingChat) = .empty;
+    while (rows.next()) |row| try out.append(arena, .{
+        .workspace_id = try arena.dupe(u8, row.text(0)),
+        .local_thread_id = try arena.dupe(u8, row.text(1)),
+        .working_children = @intCast(@max(0, row.int(2))),
+    });
+    if (rows.err) |err| return err;
+    return out.items;
+}
+
 /// Linked children of `parent` whose latest task is still working (the
 /// writeTask notion: running, awaiting approval, or blocked mid-turn), plus
 /// child results not yet delivered. Zero means the orchestration run settled.
 /// `batch_turn` excludes the deliveries being handed over in that turn.
 pub fn activeChildCount(conn: zqlite.Conn, workspace: []const u8, parent: []const u8, batch_turn: ?[]const u8) !usize {
-    var row = (try conn.row(
-        \\select (select count(*) from chat_links l
-        \\ join chat_tasks k on k.task_id=(select task_id from chat_tasks where workspace_id=l.workspace_id and local_thread_id=l.local_thread_id order by created_at_ms desc,rowid desc limit 1)
-        \\ where coalesce(l.parent_workspace_id,l.workspace_id)=?1 and l.parent_thread_id=?2 and l.hidden=0 and l.delivery_enabled=1
-        \\ and (k.status in ('running','waiting_approval') or (k.status='blocked' and k.result_json is null)))
+    var row = (try conn.row("select (select count(*) from chat_links l " ++ LATEST_TASK_JOIN_SQL ++
+        \\ where coalesce(l.parent_workspace_id,l.workspace_id)=?1 and l.parent_thread_id=?2 and l.hidden=0 and l.delivery_enabled=1 and
+    ++ " " ++ TASK_WORKING_SQL ++
+        \\)
         \\+ (select count(*) from chat_deliveries d join chat_links l on l.link_id=d.link_id
         \\ where coalesce(l.parent_workspace_id,l.workspace_id)=?1 and l.parent_thread_id=?2 and l.delivery_enabled=1 and d.delivered=0
         \\ and (?3 is null or d.parent_turn_id is null or d.parent_turn_id<>?3))
@@ -857,6 +900,83 @@ test "writeLinks includes started_at_ms from the latest task row" {
     try std.testing.expectEqual(@as(i64, 3000), links[0].object.get("updated_at_ms").?.integer);
     try std.testing.expectEqualStrings("child-b", links[1].object.get("local_thread_id").?.string);
     try std.testing.expectEqual(@as(i64, 0), links[1].object.get("started_at_ms").?.integer);
+}
+
+test "orchestratingChats lists normal chats while any linked child is working" {
+    const allocator = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var conn = try zqlite.open(":memory:", zqlite.OpenFlags.Create | zqlite.OpenFlags.EXResCode);
+    defer conn.close();
+    try conn.execNoArgs(@import("../db/chat_links_schema.zig").SCHEMA_SQL);
+    try initialize(conn);
+    try conn.execNoArgs(
+        \\create table companions(thread_id text);
+        \\insert into companions values('buddy');
+        \\insert into chat_links(link_id,workspace_id,parent_thread_id,local_thread_id,parent_workspace_id) values
+        \\('l-a','w','orch','a',null),('l-b','w','orch','b',null),
+        \\('l-crew','w','buddy','crew','verde-companions'),('l-deep','w2','crew','deep','w');
+    );
+    const H = struct {
+        conn: zqlite.Conn,
+        arena: std.mem.Allocator,
+        fn count(self: @This(), workspace: []const u8, thread: []const u8) !u32 {
+            for (try orchestratingChats(self.conn, self.arena, null)) |chat| {
+                if (std.mem.eql(u8, chat.workspace_id, workspace) and std.mem.eql(u8, chat.local_thread_id, thread)) return chat.working_children;
+            }
+            return 0;
+        }
+    };
+    const h: H = .{ .conn = conn, .arena = arena };
+    // Linked but idle children never show the icon.
+    try std.testing.expectEqual(@as(usize, 0), (try orchestratingChats(conn, arena, null)).len);
+
+    // Nothing here says the parent has a turn: it is idle throughout.
+    try createTask(conn, "a1", "w", "a", "mcp", 1);
+    try createTask(conn, "b1", "w", "b", "mcp", 1);
+    try std.testing.expectEqual(@as(u32, 2), try h.count("w", "orch"));
+    try updateTask(conn, "a1", "waiting_approval", "", "{}", null, 2);
+    try updateTask(conn, "b1", "blocked", "needs a login", null, null, 2);
+    try std.testing.expectEqual(@as(u32, 2), try h.count("w", "orch"));
+    // A turn that ended blocked is not working any more.
+    try updateTask(conn, "b1", "blocked", "needs a login", null, "{}", 3);
+    try std.testing.expectEqual(@as(u32, 1), try h.count("w", "orch"));
+    // The last child finishing, failing or being stopped clears it; the next
+    // task brings it back.
+    for ([_][]const u8{ "completed", "failed", "aborted", "interrupted" }, 0..) |status, index| {
+        const task = try std.fmt.allocPrint(arena, "a-{s}", .{status});
+        try createTask(conn, task, "w", "a", "mcp", 10 + @as(i64, @intCast(index)));
+        try std.testing.expectEqual(@as(u32, 1), try h.count("w", "orch"));
+        try updateTask(conn, task, status, "", null, "{}", 20);
+        try std.testing.expectEqual(@as(u32, 0), try h.count("w", "orch"));
+    }
+
+    // A companion is never listed. The crew chat it started is, for its own
+    // child, even though that child lives in another workspace.
+    try createTask(conn, "crew-task", "w", "crew", "mcp", 30);
+    try std.testing.expectEqual(@as(usize, 0), (try orchestratingChats(conn, arena, null)).len);
+    try createTask(conn, "deep-task", "w2", "deep", "mcp", 31);
+    try std.testing.expectEqual(@as(u32, 1), try h.count("w", "crew"));
+    try std.testing.expectEqual(@as(usize, 1), (try orchestratingChats(conn, arena, "w")).len);
+    try std.testing.expectEqual(@as(usize, 0), (try orchestratingChats(conn, arena, "w2")).len);
+
+    // Children on another machine add to the same count.
+    try conn.execNoArgs(remote_hosts_store.SCHEMA_SQL);
+    try conn.execNoArgs(
+        \\insert into remote_links(link_id,parent_workspace_id,parent_thread_id,companion_id,runtime_id,host_label,workspace_id,local_thread_id,created_at_ms,updated_at_ms)
+        \\values('r1','w','crew','','rt','Laptop','rw','far',1,1),('r2','verde-companions','buddy','c','rt','Laptop','rw','far2',1,1);
+        \\insert into remote_tasks(turn_id,runtime_id,profile_id,host_label,workspace_id,local_thread_id,parent_workspace_id,parent_thread_id,companion_id,state,created_at_ms,updated_at_ms)
+        \\values('rt1','rt','p','Laptop','rw','far','w','crew','','unreachable',1,1),('rt2','rt','p','Laptop','rw','far2','verde-companions','buddy','c','running',1,1);
+    );
+    try std.testing.expectEqual(@as(u32, 2), try h.count("w", "crew"));
+    try std.testing.expectEqual(@as(usize, 1), (try orchestratingChats(conn, arena, null)).len);
+    try conn.execNoArgs("update remote_tasks set state='completed'");
+    try std.testing.expectEqual(@as(u32, 1), try h.count("w", "crew"));
+
+    // Unlinking a child that still works stops counting it.
+    try clear(conn, "w", "crew", null, false);
+    try std.testing.expectEqual(@as(usize, 0), (try orchestratingChats(conn, arena, null)).len);
 }
 
 test "autoReviewCandidates selects only agent-started children whose asked-for result the parent consumed" {

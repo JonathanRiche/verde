@@ -598,6 +598,7 @@ fn relive(a: A, state: *const h.State, thread: *V) E!void {
     const id = p.s(thread.*, "thread_id");
     if (liveStatus(state, ws, id)) |status| try thread.object.put(a, "status", .{ .string = status });
     try thread.object.put(a, "orchestration_subtitle", .{ .string = @import("orchestration.zig").view(state, ws, id).title });
+    try thread.object.put(a, "orchestrating_label", .{ .string = try @import("orchestration.zig").rowLabel(a, state, ws, id) });
     try thread.object.put(a, "state", .{ .string = @tagName(classify(state, ws, id).state) });
 }
 /// Applies the live turn and the attention entry; true when the pane has an attention kind.
@@ -615,6 +616,7 @@ fn mark(a: A, state: *const h.State, pane: *V) E!bool {
         try pane.object.put(a, "attention", .{ .bool = eq(status, "waiting_approval") });
     }
     try pane.object.put(a, "orchestration_subtitle", .{ .string = @import("orchestration.zig").view(state, p.s(pane.*, "workspace_id"), p.s(pane.*, "thread_id")).title });
+    try pane.object.put(a, "orchestrating_label", .{ .string = try @import("orchestration.zig").rowLabel(a, state, p.s(pane.*, "workspace_id"), p.s(pane.*, "thread_id")) });
     const c = classify(state, p.s(pane.*, "workspace_id"), p.s(pane.*, "thread_id"));
     try pane.object.put(a, "needs_you", .{ .bool = c.state == .needs_you });
     try pane.object.put(a, "state", .{ .string = @tagName(c.state) });

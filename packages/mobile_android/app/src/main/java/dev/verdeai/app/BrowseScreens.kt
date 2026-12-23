@@ -275,6 +275,7 @@ private fun MenuRow(
     styledSupporting: AnnotatedString? = null,
     /** C11: the row's state mark, drawn trailing (instead of a badge). */
     mark: ChatState? = null,
+    orchestrating: String = "",
 ) {
     var expanded by remember { mutableStateOf(false) }
     Box {
@@ -284,8 +285,11 @@ private fun MenuRow(
                 fontWeight = if (mark == ChatState.Unread || badge == UNREAD) FontWeight.SemiBold else FontWeight.Normal) },
             supportingContent = (styledSupporting ?: supporting?.let(::AnnotatedString))?.let { { Text(it, maxLines = 2, overflow = TextOverflow.Ellipsis, style = ROW_SUBTITLE) } },
             leadingContent = leading,
-            trailingContent = mark?.takeIf { it in setOf(ChatState.NeedsYou, ChatState.Running, ChatState.Failed) }?.let { { StateMark(it) } }
-                ?: badge?.takeUnless { it == UNREAD }?.let { { AttentionBadge(it) } },
+            trailingContent = {
+                OrchestratingMark(orchestrating)
+                val state = mark?.takeIf { it in setOf(ChatState.NeedsYou, ChatState.Running, ChatState.Failed) }
+                if (state != null) StateMark(state) else badge?.takeUnless { it == UNREAD }?.let { AttentionBadge(it) }
+            },
             // S4: one TalkBack stop that reads "title, subtitle".
             modifier = Modifier.fillMaxWidth().combinedClickable(
                 enabled = enabled || menu.isNotEmpty(),
@@ -295,7 +299,7 @@ private fun MenuRow(
                 // V: the badge isn't repeated when the subtitle already says it ("Failed").
                 .nameOnly(listOfNotNull(headline, (styledSupporting?.text ?: supporting)?.replace('\n', ' '),
                     badge?.takeIf { b -> (styledSupporting?.text ?: supporting)?.contains(b, ignoreCase = true) != true },
-                    UNREAD.takeIf { mark == ChatState.Unread }).joinToString(", ")),
+                    UNREAD.takeIf { mark == ChatState.Unread }, orchestrating.ifBlank { null }).joinToString(", ")),
         )
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             LiveOverMenu()
@@ -370,6 +374,16 @@ internal fun StateMark(state: ChatState) {
     }
 }
 
+internal const val ORCHESTRATING_MARK = "orchestrating-mark"
+
+/** One node branching to two while this chat's linked chats work; [label] is the core's words, empty draws nothing. */
+@Composable
+internal fun OrchestratingMark(label: String) {
+    if (label.isBlank()) return
+    Icon(painterResource(R.drawable.ic_orchestrating), contentDescription = label, tint = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.size(13.dp).testTag(ORCHESTRATING_MARK))
+}
+
 /** S7 state colour: working = accent, needs you / waiting = amber, failed = error; done and idle say nothing. */
 internal enum class RowState { Working, NeedsYou, Failed, Quiet }
 
@@ -417,7 +431,7 @@ private fun PaneItem(pane: Pane, now: Long, onOpen: (Pane) -> Unit, provider: St
             if (pane.kind == "chat") ProviderGlyph(provider, glyph) else if (pane.provider != null) ProviderGlyph(pane.provider, glyph)
             else Spacer(glyph)
         } },
-        badge = attentionLabel(pane.attention_kind).takeIf { chat == null })
+        badge = attentionLabel(pane.attention_kind).takeIf { chat == null }, orchestrating = pane.orchestrating_label)
 }
 
 @Composable
@@ -436,7 +450,7 @@ private fun ThreadItem(thread: ThreadSummary, now: Long, workspaceLabel: String?
         leading = { Row(Modifier.widthIn(min = HOME_LEADING_WIDTH), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             ProviderGlyph(thread.provider, Modifier.size(20.dp))
             GitChangesDot(GitChat(thread.workspace_id, thread.thread_id))
-        } })
+        } }, orchestrating = thread.orchestrating_label)
 }
 
 private fun LazyListScope.header(text: String) {

@@ -149,6 +149,21 @@ export function Icon(props: { name: string; class?: string }) {
   )
 }
 
+/// One chat driving others: a node branching to two. The label is its
+/// tooltip and its part of the row's accessible name.
+export function OrchestratingGlyph(props: { label: string; class?: string }) {
+  return (
+    <span role="img" aria-label={props.label} title={props.label} class={`grid shrink-0 place-items-center ${props.class ?? ''}`}>
+      <svg class="h-[15px] w-[15px] lg:h-[13px] lg:w-[13px]" viewBox="0 0 13 13" aria-hidden="true" fill="currentColor">
+        <circle cx="2" cy="6.5" r="2" />
+        <circle cx="11" cy="2" r="2" />
+        <circle cx="11" cy="11" r="2" />
+        <path d="M3.5 6.5H6.5M9.5 2H6.5V11H9.5" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round" />
+      </svg>
+    </span>
+  )
+}
+
 /// Workspace identity chip: the workspace's icon drawn in its theme-derived
 /// slot color on a square tinted with that color. User-chosen slots on the
 /// row override the hash-derived ones.

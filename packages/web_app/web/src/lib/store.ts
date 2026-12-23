@@ -21,6 +21,7 @@ import { sidePanel } from './side_panel'
 import { createApprovalTracker } from './approvals'
 import { createFollowupApi, followupKind, followupRpcError, FollowupRejectedError } from './followups'
 import { watchNotifications } from './notify'
+import { orchestratingKey, workingChildrenByChat } from './orchestrating'
 import { createChatCwdApi, chatCwdLocked, chatCwdTurnParams } from './chat_cwd'
 import { createProviderReadinessApi, runtimeBlocker } from './provider_readiness'
 import { latestPaneUsage } from './usage'
@@ -95,6 +96,7 @@ import {
   type LayoutNode,
   type LivePane,
   type Message,
+  type OrchestratingChat,
   type RpcEnvelope,
   type Source,
   type Thread,
@@ -155,6 +157,7 @@ interface SnapshotPayload {
   selected_workspace_index?: number
   sessions?: SnapshotSession[]
   turns?: SnapshotTurn[]
+  orchestrating_chats?: OrchestratingChat[]
   config?: unknown
 }
 
@@ -1939,6 +1942,9 @@ export function createAppStore() {
       const next_commit = applyCommitConfigPatch(parseCommitConfig(root.config), pendingCommitConfigPatch ?? {})
       setCommitConfig((prev) => (sameJson(prev, next_commit) ? prev : next_commit))
     }
+    // Every snapshot carries the full list, so a missing one is an older host.
+    const orchestrating = workingChildrenByChat(root.orchestrating_chats)
+    setWorkingChildren((prev) => (sameJson(prev, orchestrating) ? prev : orchestrating))
     const stored = snapshot.workspaces ?? root.workspaces ?? []
     if (Array.isArray(snapshot.workspaces ?? root.workspaces)) {
       const closed = closedWorkspacesFrom(stored)
@@ -2001,6 +2007,12 @@ export function createAppStore() {
 
   /// Bumped per workspace on every chat.turn journal entry; views that read
   /// the working tree (Changes) refetch once it settles.
+  const [workingChildrenMap, setWorkingChildren] = createSignal<Record<string, number>>({})
+  /// Linked chats working for this chat pane; 0 for anything else.
+  const workingChildren = (pane: LivePane): number =>
+    pane.kind === 'chat' && pane.thread_id
+      ? workingChildrenMap()[orchestratingKey(owningWorkspaceId(pane, threadsByWorkspace()), pane.thread_id)] ?? 0
+      : 0
   const [turnActivity, setTurnActivity] = createSignal<Record<string, number>>({})
 
   const applyChanges = (params: unknown) => {
@@ -5718,6 +5730,7 @@ export function createAppStore() {
     beginDiffLinesComment,
     sendPromptTo,
     turnActivity,
+    workingChildren,
     /// Local daemon RPC for workspace-scoped views (Changes, Files).
     workspaceCall: interactiveCall,
     chatTitle,

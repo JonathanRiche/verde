@@ -4,7 +4,7 @@ import { Portal } from 'solid-js/web'
 import { store, type SidebarContextAction } from '../lib/store'
 import { paneIsActive, type LivePane, type Workspace } from '../lib/types'
 import { sidebarSections, switcherItems, type SidebarScope, type SwitcherItem as SwitcherItemOf } from '../lib/workspace_switcher'
-import { Icon, ProviderGlyph, StatusPip, VerdeLogo, WorkspaceGlyph } from './Icons'
+import { Icon, OrchestratingGlyph, ProviderGlyph, StatusPip, VerdeLogo, WorkspaceGlyph } from './Icons'
 import { ChatRouting } from './ChatRouting'
 import { GitChangesDot } from './GitChanges'
 import { openDesktopViewer } from './DesktopViewer'
@@ -13,6 +13,7 @@ import { CompanionDock, CompanionTag, CompanionsSidebarSection } from './Compani
 import { withoutCompanionsWorkspace } from '../lib/companion'
 import { companionPrefs } from '../lib/companion_prefs'
 import { sidebarMenuAvailability } from '../lib/commands'
+import { orchestratingLabel } from '../lib/orchestrating'
 import { themeTone } from '../lib/theme'
 import { WORKSPACE_COLOR_SLOTS, WORKSPACE_ICONS, workspaceIdentity, workspaceSlotColor } from '../lib/workspace_identity'
 
@@ -645,6 +646,7 @@ function PaneRow(props: {
 }) {
   const focused = () => store.focusedPaneId() === props.pane.pane_id && store.workspaceId() === props.pane.workspace_id
   const working = () => paneIsActive(props.pane)
+  const orchestrating = () => orchestratingLabel(store.workingChildren(props.pane))
   const context = createContextTrigger((x, y) => props.onOpenContext?.(x, y))
   return (
     <button
@@ -679,6 +681,9 @@ function PaneRow(props: {
         <ProviderGlyph provider={props.pane.provider} />
       </Show>
       <span class="min-w-0 flex-1 truncate text-[15px] text-[var(--text-muted)] lg:text-[13px]">{store.paneTitle(props.pane)}</span>
+      <Show when={orchestrating()}>
+        {(label) => <OrchestratingGlyph label={label()} class={focused() ? 'text-[var(--text)]' : 'text-[var(--accent)]'} />}
+      </Show>
       <Show when={props.pane.kind === 'chat'}><CompanionTag pane={props.pane} /></Show>
       <GitChangesDot pane={props.pane} />
       <Show when={working()}>

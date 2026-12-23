@@ -406,12 +406,20 @@ export interface Snapshot {
   surface_states?: Array<{ session_id: string; title?: string; status?: string }>
 }
 
+export interface OrchestratingChat {
+  workspace_id: string
+  local_thread_id: string
+  working_children: number
+}
+
 export interface SnapshotResult {
   snapshot: Snapshot
   store_revision?: number
   change_cursor?: number | null
   sessions?: SessionSummary[]
   turns?: TurnRecord[]
+  /// Chats whose linked children are working; absent from older hosts.
+  orchestrating_chats?: OrchestratingChat[]
   config?: {
     ui?: {
       workspace_pane_gap?: number

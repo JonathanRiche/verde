@@ -2783,6 +2783,7 @@ data class Pane(
     val `state`: String? = null,
     val `provider`: String? = null,
     val `orchestration_subtitle`: String = "",
+    val `orchestrating_label`: String = "",
 )
 
 @Serializable
@@ -2805,6 +2806,7 @@ data class ThreadSummary(
     val `pinned_at_ms`: Long? = null,
     val `reviewed_at_ms`: Long? = null,
     val `reviewed_by`: String? = null,
+    val `orchestrating_label`: String = "",
 )
 
 @Serializable

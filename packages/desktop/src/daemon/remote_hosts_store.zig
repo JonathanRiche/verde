@@ -402,12 +402,19 @@ pub fn countActiveRemoteTasks(conn: zqlite.Conn) !usize {
     return @intCast(@max(0, row.int(0)));
 }
 
+/// Task states of a remote child that is still working.
+const TASK_WORKING_SQL = "k.state in ('sending','running','waiting_approval','blocked','unreachable')";
+const LATEST_TASK_JOIN_SQL =
+    "join remote_tasks k on k.turn_id=(select turn_id from remote_tasks where runtime_id=l.runtime_id and workspace_id=l.workspace_id and local_thread_id=l.local_thread_id and parent_thread_id=l.parent_thread_id order by created_at_ms desc, rowid desc limit 1)";
+/// One (workspace, parent) row per working remote child, for
+/// `chat_links.orchestratingChats`.
+pub const WORKING_REMOTE_PARENTS_SQL = "select l.parent_workspace_id ws,l.parent_thread_id parent from remote_links l " ++
+    LATEST_TASK_JOIN_SQL ++ " where l.hidden=0 and " ++ TASK_WORKING_SQL;
+
 pub fn activeRemoteChildCount(conn: zqlite.Conn, parent_workspace_id: []const u8, parent_thread_id: []const u8, batch_turn: ?[]const u8) !usize {
-    var row = (try conn.row(
-        \\select (select count(*) from remote_links l
-        \\ join remote_tasks k on k.turn_id=(select turn_id from remote_tasks where runtime_id=l.runtime_id and workspace_id=l.workspace_id and local_thread_id=l.local_thread_id and parent_thread_id=l.parent_thread_id order by created_at_ms desc, rowid desc limit 1)
-        \\ where l.parent_workspace_id=?1 and l.parent_thread_id=?2 and l.hidden=0 and l.delivery_enabled=1
-        \\ and k.state in ('sending','running','waiting_approval','blocked','unreachable'))
+    var row = (try conn.row("select (select count(*) from remote_links l " ++ LATEST_TASK_JOIN_SQL ++
+        " where l.parent_workspace_id=?1 and l.parent_thread_id=?2 and l.hidden=0 and l.delivery_enabled=1 and " ++ TASK_WORKING_SQL ++
+        \\)
         \\+ (select count(*) from remote_deliveries d join remote_links l on l.link_id=d.link_id
         \\ where l.parent_workspace_id=?1 and l.parent_thread_id=?2 and l.delivery_enabled=1 and d.delivered=0
         \\ and (?3 is null or d.parent_turn_id is null or d.parent_turn_id<>?3))

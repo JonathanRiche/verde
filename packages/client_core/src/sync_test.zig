@@ -356,6 +356,51 @@ test "delta reconnect resumes at the incorporated cursor without a snapshot" {
     try expect(std.mem.indexOf(u8, (try projections(&tx))[1], "Offline edit") != null);
 }
 
+/// The orchestrating label the Workspaces list shows on the delta fixture's chat.
+fn orchestratingLabel(tx: *host.Transaction) ![]const u8 {
+    const a = tx.allocator();
+    var view = try sync.query(a, &tx.state, "workspaces");
+    try @import("attention.zig").annotate(a, &tx.state, "workspaces", &view);
+    return p.s(p.rows(p.get(p.rows(p.get(view, "items"))[0], "threads"))[0], "orchestrating_label");
+}
+/// Announces a `chat.turn` change and answers the scoped read it causes.
+fn orchestratingChange(tx: *host.Transaction, socket: []const u8, seq: u64, chats: []const u8) !void {
+    const entry = try std.fmt.allocPrint(tx.allocator(), "[{{\"change_seq\":{d},\"topic\":\"chat.turn\",\"resource_id\":\"*\",\"registry_revision\":{d}}}]", .{ seq, seq });
+    try wsMessage(tx, socket, try frame(tx, entry, seq, ""));
+    try expectScopes(tx, &.{ "turns", "config" });
+    try respond(tx, try std.fmt.allocPrint(tx.allocator(), "{{\"snapshot\":{{\"store_revision\":1}},\"store_revision\":1,\"change_cursor\":{d},\"envelope\":{{\"instance_nonce\":\"{s}\",\"registry_revision\":{d}}}{s}}}", .{ seq, tx.state.sync.nonce, seq, chats }));
+}
+
+test "orchestrating label follows the host's working children across a reconnect" {
+    var h = try init();
+    defer h.deinit();
+    var tx = try host.Transaction.init(&h);
+    defer tx.deinit();
+    const socket = try deltaSeeded(&tx);
+    // The fixture host predates the list: no icon.
+    try eql("", try orchestratingLabel(&tx));
+    // The chat has no turn of its own; only its children work.
+    try orchestratingChange(&tx, socket, 8, ",\"orchestrating_chats\":[{\"workspace_id\":\"delta-ws\",\"local_thread_id\":\"delta-thread\",\"working_children\":2},{\"workspace_id\":\"other\",\"local_thread_id\":\"delta-thread\",\"working_children\":9}]");
+    try eql("Orchestrating: 2 chats working", try orchestratingLabel(&tx));
+    try orchestratingChange(&tx, socket, 9, ",\"orchestrating_chats\":[{\"workspace_id\":\"delta-ws\",\"local_thread_id\":\"delta-thread\",\"working_children\":1}]");
+    try eql("Orchestrating: 1 chat working", try orchestratingLabel(&tx));
+
+    // Offline keeps the last known state; the change replayed after the
+    // reconnect clears it.
+    try tx.invalidateTransport();
+    try sync.pump(&tx);
+    try eql("Orchestrating: 1 chat working", try orchestratingLabel(&tx));
+    tx.state.rpc.phase = .ready;
+    tx.state.rpc.full_resync = true;
+    try sync.pump(&tx);
+    const again = try openSocket(&tx);
+    try wsMessage(&tx, again, d_hello);
+    try wsMessage(&tx, again, d_bootstrap);
+    try ackWith(&tx, again, "{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"mode\":\"delta\",\"cursor\":9}}");
+    try orchestratingChange(&tx, again, 10, ",\"orchestrating_chats\":[]");
+    try eql("", try orchestratingLabel(&tx));
+}
+
 test "delta expired, foreign nonce, regressed and malformed notices fall back then re-opt-in" {
     var h = try init();
     defer h.deinit();

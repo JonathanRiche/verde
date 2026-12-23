@@ -89,6 +89,8 @@ test {
     _ = @import("ui/companion_art.zig");
     _ = @import("state/companion_controller.zig");
     _ = @import("state/linked_chats_controller.zig");
+    _ = @import("state/orchestrating_chats.zig");
+    _ = @import("ui/orchestrating_icon.zig");
     _ = @import("state/companion_roster.zig");
     _ = @import("state/companion_sync.zig");
     _ = @import("state/companion_memory.zig");
