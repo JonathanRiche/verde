@@ -72,17 +72,35 @@ and the MCP Tasks input-response mechanism answer.
 The user can always approve or deny, in any Verde app or at a shell prompt. An
 agent can only answer for a chat it is proven to have started:
 
-- It proves who it is with the caller token the daemon gave it.
-- It opened that chat itself with `open_chat`, carrying that token. Opening is
-  when the proof is recorded, once. A `parent_thread_id`, a link or an existing
-  chat it wrote to later proves nothing.
+- Verde can tell which chat it is. The daemon gives the agent of each turn a
+  random key on that chat's own `verde` MCP connection (`X-Verde-Chat-Key`), so
+  there is nothing to pass or to see. Companions can also use their caller
+  token. A call whose key and token name different chats proves nothing.
+- It opened that chat itself with `open_chat`, with that proof. Opening is when
+  it is recorded, once. A `parent_thread_id`, a link or an existing chat it
+  wrote to later proves nothing.
 - It can never answer for its own chat.
+- A companion's new conversation can still answer for what an earlier one of
+  the same companion opened.
 
 Any other call returns `access_denied` and changes nothing. The approval waits
-for the user, and approval-needed events still reach every parent. Today only
-companions have caller tokens, so for other orchestrators the user answers. The
-rule is `packages/desktop/src/daemon/approval_policy.zig`, which also lists what
-it cannot see, and the proof is kept by `daemon/chat_starters.zig`.
+for the user, and approval-needed events still reach every parent. The rule is
+`packages/desktop/src/daemon/approval_policy.zig`, which also lists what it
+cannot see, and the proof is kept by `daemon/chat_starters.zig`.
+
+A key works only while its turn runs, waiting for an answer included. It ends
+when the turn is done, fails, is stopped, or the daemon stops, so a subagent
+that outlives its turn can no longer prove its chat: it cannot answer a tool
+approval, and a chat it opens then belongs to no agent. Every other tool works
+as before. The next turn gets a new key and can answer for everything the chat
+opened with one. Keys are kept as hashes in memory (`daemon/chat_keys.zig`).
+
+Claude, Grok, Cursor, Antigravity, fx and Muse chats get a key when Verde's MCP
+integration is on for that agent. Claude needs Claude Code 2.1.326 or newer and
+Verde's own user-level `verde` entry: where a project or a policy replaces,
+restricts or turns off that server, the chat keeps exactly that and gets no
+key. For Codex, OpenCode, Pi, Amp, custom agents, terminal agents and Claude
+slash commands the user answers, unless a companion passes its caller token.
 
 A child that delegates to its own linked chats and yields has not finished its
 parent's task. Its task stays `working` and the parent is not woken by the

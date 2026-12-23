@@ -49,7 +49,7 @@ The following tools require the destination's desktop UI or have no paired RPC a
 
 - **Non-MCP daemon clients** (e.g. a user answering a Needs-you approval card on desktop/web/mobile) can forward `chat.turn.approve`, `chat.turn.cancel`, `chat.turn.tail`, and `chat.tasks.get` only for turns already recorded in `remote_tasks`.
 - **MCP callers** reaching a remote turn must still present a verified companion caller token matching the companion that owns the `remote_tasks` row.
-- **Approvals** follow the same rule for every agent call, including MCP `tasks/update` and the CLI run by an agent. Any other agent gets `access_denied`, as does `approve_chat_turn` with `host` for a turn that has no `remote_tasks` row on A: B would take it for the user's own answer.
+- **Approvals** follow the same rule for every agent call, including MCP `tasks/update` and the CLI run by an agent. Any other agent gets `access_denied`, as does a companion token together with the key of another chat (`X-Verde-Chat-Key`), and `approve_chat_turn` with `host` for a turn that has no `remote_tasks` row on A: B would take it for the user's own answer.
 
 ## Authorization order
 

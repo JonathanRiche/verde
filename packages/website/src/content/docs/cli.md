@@ -514,8 +514,9 @@ discovery.
   changes, and no silent draft staging when the turn is idle.
 - `approve_chat_turn` answers only for chats the calling agent is proven to
   have started. For any other chat, and always for the agent's own, it returns
-  `access_denied` and the request waits for you. Only companions can prove that
-  today.
+  `access_denied` and the request waits for you. Companions can prove that, and
+  so can chats running on Claude (2.1.326 or newer), Grok, Cursor, Antigravity,
+  fx or Muse with Verde's MCP integration on.
 - Capabilities are granular: a tool that cannot run in the current
   configuration returns `capability_unavailable` instead of failing
   ambiguously. Discover the active surface with `verde capabilities --json`.
