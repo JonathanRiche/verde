@@ -697,6 +697,7 @@ pub const Client = struct {
             .url = connection.url,
             .authorization = connection.authorization,
             .client_name = "antigravity",
+            .chat_key = provider_mcp.turnChatKey(),
         } else null;
 
         // Full Access runs agy's own auto-approve mode so concurrent tool

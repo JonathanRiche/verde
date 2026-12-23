@@ -334,6 +334,7 @@ pub const Client = struct {
             .url = connection.url,
             .authorization = connection.authorization,
             .client_name = "cursor",
+            .chat_key = provider_mcp.turnChatKey(),
         } else null;
 
         var state: acp.SendPromptState = .{};

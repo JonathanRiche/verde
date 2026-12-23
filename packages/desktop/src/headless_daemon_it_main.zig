@@ -264,6 +264,7 @@ pub fn main(init: std.process.Init) !void {
         try runCrewEventsScenario(allocator, io);
         return;
     };
+    if (scenario) |value| if (std.mem.eql(u8, value, "chat_keys")) return runChatKeyScenario(allocator, io);
     if (scenario) |value| if (std.mem.eql(u8, value, "remote_hosts")) {
         try runRemoteHostsScenario(allocator, io);
         return;
@@ -336,6 +337,7 @@ pub fn main(init: std.process.Init) !void {
     try runChatMcpToolLayerScenario(allocator, io);
     try runQuestionScenario(allocator, io);
     try runChatOrchestrationScenario(allocator, io);
+    try runChatKeyScenario(allocator, io);
     try runCrewEventsScenario(allocator, io);
     try runChatSubagentOpenScenario(allocator, io); // A-18
     // A rewind by one client survives another client's stale state save.
@@ -553,6 +555,11 @@ const IsolatedDaemonOptions = struct {
     /// `<protocol>:<release>` reported by the daemon (an "old" daemon for
     /// upgrade scenarios); maps to VERDE_SESSION_DAEMON_TEST_IDENTITY.
     test_identity: ?[]const u8 = null,
+    /// Home of a daemon that runs real provider turns: nothing of the
+    /// developer's environment, and only the fake agents in its `bin`.
+    agent_home: ?[]const u8 = null,
+    /// Keep the daemon's log in this file.
+    stderr_path: ?[]const u8 = null,
     /// Show the daemon's stderr in the IT output (startup failures).
     inherit_stderr: bool = false,
 };
@@ -633,6 +640,18 @@ fn spawnIsolatedDaemonWithOptions(
         try env_map.put("NO_PROXY", "localhost,127.0.0.1");
     }
 
+    if (options.agent_home) |home| {
+        env_map.clearRetainingCapacity();
+        const bin = try std.fmt.allocPrint(allocator, "{s}/bin:/usr/bin:/bin", .{home});
+        defer allocator.free(bin);
+        try env_map.put("HOME", home);
+        try env_map.put("PATH", bin);
+        try env_map.put("LANG", "C.UTF-8");
+        try env_map.put("XDG_RUNTIME_DIR", pref_path);
+    }
+    const log_file: ?std.Io.File = if (options.stderr_path) |path| try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false }) else null;
+    defer if (log_file) |file| file.close(io);
+
     // Always set a safety-net idle so a crashed IT cannot leak a permanent daemon.
     // Per-test tighter overrides still win when provided.
     try env_map.put("VERDE_SESSION_DAEMON_IDLE_EXIT_MS", options.idle_exit_ms orelse IT_SAFETY_IDLE_EXIT_MS);
@@ -690,7 +709,7 @@ fn spawnIsolatedDaemonWithOptions(
             &.{ self_exe, "--daemon", pref_path, "--parent-pid", parent_pid_arg },
         .stdin = .ignore,
         .stdout = .ignore,
-        .stderr = if (options.inherit_stderr) .inherit else .ignore,
+        .stderr = if (log_file) |file| .{ .file = file } else if (options.inherit_stderr) .inherit else .ignore,
         .environ_map = &env_map,
     });
     errdefer child.kill(io);
@@ -12548,6 +12567,421 @@ const OrchestrationSseCheck = struct {
         return error.OrchestrationSseClosed;
     }
 };
+
+/// An ACP agent under the name `grok`. It writes down what it was given and
+/// ends its turn when the test says so, or asks before a tool call.
+const FAKE_GROK =
+    \\#!/bin/sh
+    \\dir="$HOME/agent"; me=$$
+    \\printf '%s\n' "$*" > "$dir/argv-$me"
+    \\env > "$dir/env-$me"
+    \\say() { printf '%s\n' "$1"; }
+    \\while IFS= read -r line; do
+    \\  id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\).*/\1/p')
+    \\  case "$line" in
+    \\    *'"method":"initialize"'*)
+    \\      say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"mcpCapabilities\":{\"http\":true},\"sessionCapabilities\":{\"resume\":{}}},\"authMethods\":[{\"id\":\"cached_token\"}]}}" ;;
+    \\    *'"method":"session/new"'*|*'"method":"session/resume"'*|*'"method":"session/load"'*)
+    \\      printf '%s' "$line" > "$dir/setup-$me"
+    \\      session=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+    \\      session="${session:-session-$me}"
+    \\      say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"$session\"}}" ;;
+    \\    *'"method":"session/prompt"'*)
+    \\      printf '%s' "$line" > "$dir/writing-$me"
+    \\      mv "$dir/writing-$me" "$dir/prompt-$me"
+    \\      case "$line" in
+    \\        *'Summarize this chat'*) ;;
+    \\        *IT-HOLD*)
+    \\          while [ ! -e "$dir/end-$me" ]; do
+    \\            kill -0 "$PPID" 2>/dev/null || exit 0
+    \\            sleep 0.02
+    \\          done
+    \\          read -r how < "$dir/end-$me"
+    \\          if [ "$how" = fail ]; then
+    \\            key=$(sed -n 's/.*"X-Verde-Chat-Key","value":"\([^"]*\)".*/\1/p' "$dir/setup-$me")
+    \\            say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32000,\"message\":\"IT-BROKEN X-Verde-Chat-Key: $key\"}}"
+    \\            exit 1
+    \\          fi ;;
+    \\        *IT-ASK*)
+    \\          say "{\"jsonrpc\":\"2.0\",\"id\":900,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"$session\",\"toolCall\":{\"toolCallId\":\"it-call\",\"title\":\"Run make\"},\"options\":[{\"optionId\":\"allow\",\"name\":\"Allow\",\"kind\":\"allow_once\"},{\"optionId\":\"reject\",\"name\":\"Reject\",\"kind\":\"reject_once\"}]}}"
+    \\          IFS= read -r answer
+    \\          printf '%s' "$answer" > "$dir/answer-$me" ;;
+    \\      esac
+    \\      say "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"$session\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"it-done\"}}}}"
+    \\      say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
+    \\    *) [ -n "$id" ] && say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+    \\  esac
+    \\done
+    \\
+;
+
+/// Drives chats whose agents call Verde with exactly what the daemon gave them.
+const ChatKeyIt = struct {
+    arena: std.mem.Allocator,
+    io: std.Io,
+    client: *headless.Client,
+    /// The project folder of every chat.
+    project: []const u8,
+    /// Where the fake agents write.
+    agent_dir: []const u8,
+    /// Everything an agent or the test was answered.
+    replies: std.ArrayList(u8) = .empty,
+    keys: std.ArrayList([]const u8) = .empty,
+
+    const Agent = struct {
+        pid: []const u8,
+        turn_id: []const u8,
+        session_id: ?[]const u8,
+        url: []const u8,
+        headers: []const std.http.Header,
+
+        fn key(self: Agent) ?[]const u8 {
+            for (self.headers) |header| if (std.ascii.eqlIgnoreCase(header.name, "x-verde-chat-key")) return header.value;
+            return null;
+        }
+    };
+
+    fn read(self: *ChatKeyIt, name: []const u8) ?[]const u8 {
+        const path = std.fs.path.join(self.arena, &.{ self.agent_dir, name }) catch return null;
+        return std.Io.Dir.cwd().readFileAlloc(self.io, path, self.arena, .limited(4 * 1024 * 1024)) catch null;
+    }
+
+    /// Starts a turn and returns its agent once it has its prompt.
+    fn start(self: *ChatKeyIt, thread: []const u8, turn_id: []const u8, what: []const u8, session: ?[]const u8) !Agent {
+        const mark = try std.fmt.allocPrint(self.arena, "{s} {s}.", .{ what, turn_id });
+        var started = try self.client.call("chat.turn.start", .{
+            .turn_id = turn_id,
+            .workspace_id = "ws-keys",
+            .local_thread_id = thread,
+            .project_path = self.project,
+            .thread_title = thread,
+            .provider = "grok",
+            .harness = "local_cli",
+            .access_mode = "supervised",
+            .provider_thread_id = session,
+            .prompt = mark,
+        });
+        if (!started.response.isOk()) {
+            std.debug.print("headless-daemon-it: chat key turn refused: {any}\n", .{started.response.err});
+            return error.ChatKeyTurnStart;
+        }
+        var attempts: usize = 0;
+        while (attempts < 500) : (attempts += 1) {
+            if (try self.agentOf(mark, turn_id)) |agent| return agent;
+            std.Io.sleep(self.io, .fromMilliseconds(20), .awake) catch {};
+        }
+        return error.ChatKeyAgentNotStarted;
+    }
+
+    fn agentOf(self: *ChatKeyIt, mark: []const u8, turn_id: []const u8) !?Agent {
+        var dir = try std.Io.Dir.cwd().openDir(self.io, self.agent_dir, .{ .iterate = true });
+        defer dir.close(self.io);
+        var entries = dir.iterate();
+        while (try entries.next(self.io)) |entry| {
+            if (!std.mem.startsWith(u8, entry.name, "prompt-")) continue;
+            const pid = try self.arena.dupe(u8, entry.name["prompt-".len..]);
+            const prompt = self.read(try std.fmt.allocPrint(self.arena, "prompt-{s}", .{pid})) orelse continue;
+            // A title's session quotes the prompt but is not the chat's turn.
+            if (std.mem.indexOf(u8, prompt, mark) == null or std.mem.indexOf(u8, prompt, "verde_orchestration") == null) continue;
+            const setup = self.read(try std.fmt.allocPrint(self.arena, "setup-{s}", .{pid})) orelse continue;
+            const parsed = try std.json.parseFromSliceLeaky(std.json.Value, self.arena, setup, .{});
+            const params = parsed.object.get("params").?.object;
+            const servers = params.get("mcpServers").?.array.items;
+            if (servers.len != 1) return error.ChatKeyServerCount;
+            const server = servers[0].object;
+            if (!std.mem.eql(u8, server.get("name").?.string, "verde")) return error.ChatKeyServerName;
+            var headers: std.ArrayList(std.http.Header) = .empty;
+            for (server.get("headers").?.array.items) |header|
+                try headers.append(self.arena, .{ .name = header.object.get("name").?.string, .value = header.object.get("value").?.string });
+            const agent: Agent = .{
+                .pid = pid,
+                .turn_id = turn_id,
+                .session_id = if (params.get("sessionId")) |id| id.string else null,
+                .url = server.get("url").?.string,
+                .headers = headers.items,
+            };
+            try self.keys.append(self.arena, agent.key() orelse return error.ChatKeyMissing);
+            return agent;
+        }
+        return null;
+    }
+
+    fn end(self: *ChatKeyIt, agent: Agent, how: []const u8) !void {
+        const path = try std.fmt.allocPrint(self.arena, "{s}/end-{s}", .{ self.agent_dir, agent.pid });
+        const draft = try std.fmt.allocPrint(self.arena, "{s}/ending-{s}", .{ self.agent_dir, agent.pid });
+        try std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = draft, .data = try std.fmt.allocPrint(self.arena, "{s}\n", .{how}) });
+        try std.Io.Dir.rename(.cwd(), draft, .cwd(), path, self.io);
+        try waitChatTurnTerminal(self.io, self.client, agent.turn_id, false);
+    }
+
+    /// One MCP request as `agent`'s own client would send it; `task` is the
+    /// one a `tasks/` method names.
+    fn post(self: *ChatKeyIt, agent: Agent, method: []const u8, task: ?[]const u8, payload: []u8) !std.json.Value {
+        var headers: std.ArrayList(std.http.Header) = .empty;
+        try headers.appendSlice(self.arena, &.{
+            .{ .name = "content-type", .value = "application/json" },
+            .{ .name = "accept", .value = "application/json, text/event-stream" },
+        });
+        if (task != null) try headers.appendSlice(self.arena, &.{
+            .{ .name = "mcp-protocol-version", .value = mcp_http.MODERN_PROTOCOL_VERSION },
+            .{ .name = "mcp-method", .value = method },
+            .{ .name = "mcp-name", .value = task.? },
+        });
+        try headers.appendSlice(self.arena, agent.headers);
+        var http: std.http.Client = .{ .allocator = self.arena, .io = self.io };
+        defer http.deinit();
+        var request = try http.request(.POST, try std.Uri.parse(agent.url), .{ .keep_alive = false, .extra_headers = headers.items });
+        defer request.deinit();
+        try request.sendBodyComplete(payload);
+        var response = try request.receiveHead(&.{});
+        var buffer: [8192]u8 = undefined;
+        const body = try response.reader(&buffer).allocRemaining(self.arena, .limited(4 * 1024 * 1024));
+        try self.replies.appendSlice(self.arena, body);
+        return try std.json.parseFromSliceLeaky(std.json.Value, self.arena, body, .{});
+    }
+
+    /// The daemon's envelope behind a tool result.
+    fn tool(self: *ChatKeyIt, agent: Agent, name: []const u8, arguments: anytype) !std.json.Value {
+        const reply = try self.post(agent, "tools/call", null, try mcpToolCallRequestAlloc(self.arena, 7, name, arguments));
+        const text = try mcpToolTextFromResponseAlloc(self.arena, reply);
+        return std.json.parseFromSliceLeaky(std.json.Value, self.arena, text.text, .{}) catch {
+            std.debug.print("headless-daemon-it: {s} answered {s}\n", .{ name, text.text });
+            return error.ChatKeyToolReply;
+        };
+    }
+
+    fn open(self: *ChatKeyIt, agent: Agent) ![]const u8 {
+        const opened = try self.tool(agent, "open_chat", .{ .workspace_id = "ws-keys", .provider = "grok" });
+        const result = jsonObjectField(opened, "result") orelse {
+            std.debug.print("headless-daemon-it: open_chat answered {f}\n", .{std.json.fmt(opened, .{})});
+            return error.ChatKeyOpen;
+        };
+        return jsonObjectField(result, "local_thread_id").?.string;
+    }
+
+    /// Starts a turn of `thread` and waits until it asks before a tool call.
+    fn ask(self: *ChatKeyIt, thread: []const u8, turn_id: []const u8) !struct { agent: Agent, call_id: []const u8 } {
+        const agent = try self.start(thread, turn_id, "IT-ASK", null);
+        var attempts: usize = 0;
+        while (attempts < 500) : (attempts += 1) {
+            const tail = try self.client.call("chat.turn.tail", .{ .turn_id = turn_id, .after_seq = 0 });
+            const events = jsonObjectField(tail.response.result orelse return error.ChatKeyTail, "events") orelse return error.ChatKeyTail;
+            for (events.array.items) |event| {
+                const text = try std.json.Stringify.valueAlloc(self.arena, event, .{});
+                if (std.mem.indexOf(u8, text, "approval_requested") == null) continue;
+                const at = std.mem.indexOf(u8, text, "it-call") orelse continue;
+                // The daemon may add to the agent's own id; take it whole.
+                var from = at;
+                while (from > 0 and text[from - 1] != '"') from -= 1;
+                var to = at;
+                while (text[to] != '"' and text[to] != '\\') to += 1;
+                return .{ .agent = agent, .call_id = text[from..to] };
+            }
+            std.Io.sleep(self.io, .fromMilliseconds(20), .awake) catch {};
+        }
+        return error.ChatKeyNotAsked;
+    }
+
+    fn expectRefused(self: *ChatKeyIt, agent: Agent, turn_id: []const u8, call_id: []const u8, extra: anytype) !void {
+        var arguments = try std.json.parseFromSliceLeaky(std.json.Value, self.arena, try std.json.Stringify.valueAlloc(self.arena, extra, .{}), .{});
+        if (arguments != .object) arguments = .{ .object = .empty };
+        try arguments.object.put(self.arena, "turn_id", .{ .string = turn_id });
+        try arguments.object.put(self.arena, "call_id", .{ .string = call_id });
+        const reply = try self.tool(agent, "approve_chat_turn", arguments);
+        const err = jsonObjectField(reply, "error") orelse {
+            std.debug.print("headless-daemon-it: {s} was let answer {s}\n", .{ agent.turn_id, turn_id });
+            return error.ChatKeyAccepted;
+        };
+        if (!std.mem.eql(u8, jsonObjectField(err, "code").?.string, "access_denied")) return error.ChatKeyRefusalCode;
+        const waiting = try self.client.call("chat.turn.tail", .{ .turn_id = turn_id, .after_seq = 0 });
+        if (!std.mem.eql(u8, jsonObjectField(waiting.response.result.?, "status").?.string, "waiting_approval")) return error.ChatKeyRefusalTouchedTurn;
+    }
+
+    fn approve(self: *ChatKeyIt, agent: Agent, turn_id: []const u8, call_id: []const u8) !void {
+        const reply = try self.tool(agent, "approve_chat_turn", .{ .turn_id = turn_id, .call_id = call_id });
+        const ok = jsonObjectField(reply, "ok") orelse return error.ChatKeyNotAccepted;
+        if (ok != .bool or !ok.bool) {
+            std.debug.print("headless-daemon-it: {s} could not answer {s}: {f}\n", .{ agent.turn_id, turn_id, std.json.fmt(reply, .{}) });
+            return error.ChatKeyNotAccepted;
+        }
+        try waitChatTurnTerminal(self.io, self.client, turn_id, false);
+    }
+};
+
+/// Two ordinary chats at once, each answering only for the chats it started,
+/// through the connection its own agent was given; and nothing of a key after
+/// its turn or anywhere outside that connection.
+fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
+    // The agent is a shell script and its settings folders are Linux's.
+    if (builtin.os.tag != .linux) return;
+    const pref = try makePrefPath(allocator, "chat-keys");
+    defer allocator.free(pref);
+    defer std.Io.Dir.cwd().deleteTree(io, pref) catch {};
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const home = try std.fs.path.join(arena, &.{ pref, "home" });
+    const agent_dir = try std.fs.path.join(arena, &.{ home, "agent" });
+    // Where a daemon with this home, and so its turns, look for the endpoint.
+    const native = try std.fs.path.join(arena, &.{ home, ".local/share/verde/Native" });
+    const project = try std.fs.path.join(arena, &.{ pref, "project" });
+    const log_path = try std.fs.path.join(arena, &.{ pref, "daemon.log" });
+    for ([_][]const u8{ agent_dir, native, project, try std.fs.path.join(arena, &.{ home, "bin" }), try std.fs.path.join(arena, &.{ home, ".grok" }) }) |dir|
+        try std.Io.Dir.cwd().createDirPath(io, dir);
+    const grok = try arena.dupeSentinel(u8, try std.fs.path.join(arena, &.{ home, "bin/grok" }), 0);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = grok, .data = FAKE_GROK });
+    if (std.c.chmod(grok, 0o755) != 0) return error.ChatKeyAgentMode;
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ home, ".grok/config.toml" }),
+        .data = "# >>> verde managed mcp >>>\n[mcp_servers.verde]\n# <<< verde managed mcp <<<\n",
+    });
+
+    var isolation = try EndpointIsolation.install(allocator, pref);
+    defer isolation.deinit(allocator);
+    const exe = try std.process.executablePathAlloc(io, allocator);
+    defer allocator.free(exe);
+    var server = try mcp_http.start(allocator, native, cli_main.handleMcpHttpRequest);
+    defer server.deinit();
+    const options: IsolatedDaemonOptions = .{ .store_dir = pref, .auto_resume = false, .agent_home = home, .stderr_path = log_path };
+    var daemon = try spawnIsolatedDaemonWithEnv(allocator, io, exe, pref, options);
+    defer daemon.kill(io);
+
+    var transport: sessionizer.HeadlessTransport = .{ .allocator = arena, .pref_path = pref };
+    var client = sessionizer.headlessClient(arena, &transport);
+    var registered = try client.call(headless.registry.METHOD_DAEMON_CLIENT_REGISTER, .{ .persistent = false });
+    const client_id = (try client.decodeClientRegister(&registered)).client_id;
+    var workspace = try client.call(headless.store.METHOD_WORKSPACE_UPSERT, headless.store.WorkspaceUpsertRequest{
+        .mutation = .{ .request_key = "keys-ws", .client_id = client_id },
+        .workspace = .{ .workspace_id = "ws-keys", .label = "Keys", .path = project },
+    });
+    if (!workspace.response.isOk()) return error.ChatKeyWorkspace;
+    for ([_][]const u8{ "boss", "peer" }) |id| {
+        var thread = try client.call(headless.store.METHOD_CHAT_THREAD_UPSERT, .{
+            .mutation = .{ .request_key = id, .client_id = client_id },
+            .workspace_id = "ws-keys",
+            .thread = .{ .local_thread_id = id, .title = id, .provider = "grok", .harness = "local_cli" },
+        });
+        if (!thread.response.isOk()) return error.ChatKeyThread;
+    }
+
+    var it: ChatKeyIt = .{ .arena = arena, .io = io, .client = &client, .project = project, .agent_dir = agent_dir };
+    const boss = try it.start("boss", "boss-1", "IT-HOLD", null);
+    const peer = try it.start("peer", "peer-1", "IT-HOLD", null);
+    if (std.mem.eql(u8, boss.key().?, peer.key().?)) return error.ChatKeyShared;
+    if (boss.headers.len != 4 or boss.session_id != null) return error.ChatKeyConnectionShape;
+
+    // Each opens a chat of its own; "boss" also adopts the other's.
+    const boss_child = try it.open(boss);
+    const peer_child = try it.open(peer);
+    var linked = try client.call("chat.links.create", .{ .workspace_id = "ws-keys", .parent_thread_id = "boss", .local_thread_id = peer_child });
+    if (!linked.response.isOk()) return error.ChatKeyLink;
+
+    const asked = try it.ask(boss_child, "boss-child-1");
+    const other = try it.ask(peer_child, "peer-child-1");
+    // The wrong chat, the asking chat itself, and a chat that only linked it.
+    try it.expectRefused(peer, "boss-child-1", asked.call_id, .{});
+    try it.expectRefused(asked.agent, "boss-child-1", asked.call_id, .{});
+    try it.expectRefused(boss, "peer-child-1", other.call_id, .{});
+    // A key passed as an argument is not a key, with or without a header.
+    try it.expectRefused(peer, "boss-child-1", asked.call_id, .{ .chat_key = boss.key().?, .caller_token = boss.key().? });
+    var bare = boss;
+    bare.headers = boss.headers[0 .. boss.headers.len - 1];
+    if (bare.key() != null) return error.ChatKeyNotLast;
+    // An agent set up by a Verde without keys proves nothing, as before.
+    try it.expectRefused(bare, "boss-child-1", asked.call_id, .{ .chat_key = boss.key().? });
+    // Its connection says which chat it is, so it can answer for its own.
+    try it.approve(boss, "boss-child-1", asked.call_id);
+    if (std.mem.indexOf(u8, it.read(try std.fmt.allocPrint(arena, "answer-{s}", .{asked.agent.pid})).?, "\"allow\"") == null) return error.ChatKeyWrongAnswer;
+
+    // `tasks/update` follows the same rule.
+    const by_task = try it.ask(boss_child, "boss-child-2");
+    for ([_]ChatKeyIt.Agent{ peer, boss }, [_]bool{ false, true }) |agent, allowed| {
+        const payload = try std.json.Stringify.valueAlloc(arena, .{ .jsonrpc = "2.0", .id = 8, .method = "tasks/update", .params = .{
+            .taskId = "boss-child-2",
+            .inputResponses = try std.json.parseFromSliceLeaky(std.json.Value, arena, try std.fmt.allocPrint(arena, "{{\"{s}\":{{\"action\":\"accept\"}}}}", .{by_task.call_id}), .{}),
+            ._meta = .{ .@"io.modelcontextprotocol/protocolVersion" = mcp_http.MODERN_PROTOCOL_VERSION, .@"io.modelcontextprotocol/clientCapabilities" = .{ .extensions = .{ .@"io.modelcontextprotocol/tasks" = std.json.Value{ .object = .empty } } } },
+        } }, .{});
+        const reply = try it.post(agent, "tasks/update", "boss-child-2", payload);
+        const err = jsonObjectField(reply, "error");
+        const refused = if (err) |value| std.mem.indexOf(u8, jsonObjectField(value, "message").?.string, "answer") != null else false;
+        if ((err == null) != allowed or refused == allowed) {
+            std.debug.print("headless-daemon-it: tasks/update by {s}: {f}\n", .{ agent.turn_id, std.json.fmt(reply, .{}) });
+            return error.ChatKeyTaskUpdate;
+        }
+    }
+    try waitChatTurnTerminal(io, &client, "boss-child-2", false);
+
+    // The turn is done and so is its key. What is left of the agent still
+    // opens chats, which then belong to nobody.
+    try it.end(boss, "ok");
+    const waiting = try it.ask(boss_child, "boss-child-3");
+    try it.expectRefused(boss, "boss-child-3", waiting.call_id, .{});
+    const orphan = try it.open(boss);
+    const orphan_ask = try it.ask(orphan, "orphan-1");
+
+    // The chat's next turn resumes the session with a new key.
+    const again = try it.start("boss", "boss-2", "IT-HOLD", try std.fmt.allocPrint(arena, "session-{s}", .{boss.pid}));
+    if (again.session_id == null or std.mem.eql(u8, again.key().?, boss.key().?)) return error.ChatKeyResume;
+    try it.expectRefused(boss, "boss-child-3", waiting.call_id, .{});
+    try it.expectRefused(again, "orphan-1", orphan_ask.call_id, .{});
+    // Stopped, the key ends at once, before the agent has gone.
+    var stopped = try client.call("chat.turn.cancel", .{ .turn_id = "boss-2", .followup_pending = false });
+    if (!stopped.response.isOk()) return error.ChatKeyStop;
+    try it.expectRefused(again, "boss-child-3", waiting.call_id, .{});
+    try it.end(again, "ok");
+
+    // Failed, with an agent that quotes its own settings.
+    const failing = try it.start("boss", "boss-3", "IT-HOLD", null);
+    try it.end(failing, "fail");
+    try it.expectRefused(failing, "boss-child-3", waiting.call_id, .{});
+    const failure = try client.call("chat.turn.tail", .{ .turn_id = "boss-3", .after_seq = 0 });
+    const failure_text = try std.json.Stringify.valueAlloc(arena, failure.response.result.?, .{});
+    try it.replies.appendSlice(arena, failure_text);
+    if (std.mem.indexOf(u8, failure_text, "IT-BROKEN") == null) return error.ChatKeyFailureText;
+
+    const last = try it.start("boss", "boss-4", "IT-HOLD", null);
+    try it.approve(last, "boss-child-3", waiting.call_id);
+    // A person never needed one.
+    var person = try client.call("chat.turn.approve", .{ .turn_id = "orphan-1", .call_id = orphan_ask.call_id, .decision = "deny" });
+    if (!person.response.isOk()) return error.ChatKeyPerson;
+    var answered = try client.call("chat.turn.approve", .{ .turn_id = "peer-child-1", .call_id = other.call_id, .decision = "deny" });
+    if (!answered.response.isOk()) return error.ChatKeyPerson;
+
+    // Another daemon process knows nothing of the keys before it.
+    daemon.kill(io);
+    daemon = try spawnIsolatedDaemonWithEnv(allocator, io, exe, pref, options);
+    const after = try it.ask(boss_child, "boss-child-4");
+    for ([_]ChatKeyIt.Agent{ last, peer }) |agent| try it.expectRefused(agent, "boss-child-4", after.call_id, .{});
+    daemon.kill(io);
+
+    // The agents' own connection settings are the only place a key ever was.
+    if (it.keys.items.len != 11) return error.ChatKeyCount; // one per turn
+    for (it.keys.items) |key| if (std.mem.indexOf(u8, it.replies.items, key["vck1_".len..]) != null) return error.ChatKeyInReply;
+    var root = try std.Io.Dir.cwd().openDir(io, pref, .{ .iterate = true });
+    defer root.close(io);
+    var walker = try root.walk(allocator);
+    defer walker.deinit();
+    var files: usize = 0;
+    var given: usize = 0;
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        const bytes = entry.dir.readFileAlloc(io, entry.basename, allocator, .limited(64 * 1024 * 1024)) catch continue;
+        defer allocator.free(bytes);
+        files += 1;
+        const settings = std.mem.startsWith(u8, entry.basename, "setup-");
+        for (it.keys.items) |key| {
+            if (std.mem.indexOf(u8, bytes, key["vck1_".len..]) == null) continue;
+            if (!settings) {
+                std.debug.print("headless-daemon-it: a chat key is in {s}\n", .{entry.path});
+                return error.ChatKeyLeaked;
+            }
+            given += 1;
+        }
+    }
+    if (given != it.keys.items.len or files < 20) return error.ChatKeySearch;
+    std.debug.print("headless-daemon-it: chat keys passed ({d} keys, {d} files searched)\n", .{ it.keys.items.len, files });
+}
 
 /// Synthetic linked-state regression, separate from real enrollment acceptance.
 /// The actual daemon sends DELETE over verified native TLS and commits cleanup.

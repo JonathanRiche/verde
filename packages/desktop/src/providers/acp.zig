@@ -732,6 +732,9 @@ pub const McpHttpServer = struct {
     url: []const u8,
     authorization: []const u8,
     client_name: []const u8,
+    /// The running turn's proof of which chat calls (daemon/chat_keys.zig).
+    /// Set it only when the session is about to run that turn.
+    chat_key: ?[]const u8 = null,
 };
 
 const McpServer = union(enum) {
@@ -2529,6 +2532,7 @@ fn makeSessionSetupRequestAlloc(
                 try writeAcpNameValue(&stringify, "X-Verde-MCP-Client", http.client_name);
                 try writeAcpNameValue(&stringify, "X-Verde-MCP-Managed", "1");
                 if (@import("mcp.zig").turnCallerToken()) |token| try writeAcpNameValue(&stringify, @import("mcp.zig").CALLER_HEADER, token);
+                if (http.chat_key) |key| try writeAcpNameValue(&stringify, @import("mcp.zig").CHAT_KEY_HEADER, key);
                 try stringify.endArray();
             },
         }
@@ -3549,5 +3553,36 @@ pub fn expectAgentExitFailsTurn(comptime Send: type) !void {
         } else {
             try std.testing.expectError(error.AcpAgentExited, result);
         }
+    }
+}
+
+test "the running turn's key is one more header, only where the provider set it" {
+    const allocator = std.testing.allocator;
+    const provider_mcp = @import("mcp.zig");
+    const key: @import("../daemon/chat_keys.zig").Key = @splat('k');
+    const server: McpHttpServer = .{ .url = "http://127.0.0.1:1/mcp", .authorization = "Bearer x", .client_name = "grok" };
+    var keyed = server;
+    keyed.chat_key = &key;
+    // Set for the turn, yet a session the provider opens for anything else
+    // must not carry it.
+    provider_mcp.setTurnChatKey(&key);
+    defer provider_mcp.setTurnChatKey(null);
+    const with = ",{\"name\":\"X-Verde-Chat-Key\",\"value\":\"" ++ comptime @as([key.len]u8, @splat('k')) ++ "\"}";
+    const plain = [_][]u8{
+        try makeSessionNewRequestWithHttpMcpAlloc(allocator, 1, "/tmp", server),
+        try makeSessionLoadRequestWithHttpMcpAlloc(allocator, 1, "s", "/tmp", server),
+    };
+    defer for (plain) |raw| allocator.free(raw);
+    const proven = [_][]u8{
+        try makeSessionNewRequestWithHttpMcpAlloc(allocator, 1, "/tmp", keyed),
+        try makeSessionLoadRequestWithHttpMcpAlloc(allocator, 1, "s", "/tmp", keyed),
+    };
+    defer for (proven) |raw| allocator.free(raw);
+    for (plain, proven) |before, after| {
+        try std.testing.expect(std.mem.indexOf(u8, before, "Chat-Key") == null);
+        const at = std.mem.indexOf(u8, after, with) orelse return error.TestExpectedKey;
+        const without = try std.mem.concat(allocator, u8, &.{ after[0..at], after[at + with.len ..] });
+        defer allocator.free(without);
+        try std.testing.expectEqualStrings(before, without);
     }
 }

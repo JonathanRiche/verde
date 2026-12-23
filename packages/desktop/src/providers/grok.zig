@@ -639,6 +639,7 @@ pub const Client = struct {
             .url = connection.url,
             .authorization = connection.authorization,
             .client_name = "grok",
+            .chat_key = provider_mcp.turnChatKey(),
         } else null;
 
         // `grok agent -m <id> --reasoning-effort <e> stdio` only shapes new

@@ -1656,22 +1656,39 @@ fn makeSessionReadRequestAlloc(allocator: std.mem.Allocator, id: i64, session_id
 fn writeMcpConfig(json: *std.json.Stringify, connection: ?mcp.HttpConnection) !void {
     const endpoint = connection orelse return;
     try json.objectField("config");
+    try json.beginObject();
+    try json.objectField("mcpServers");
+    try json.beginObject();
+    try json.objectField("verde");
+    try json.beginObject();
+    try json.objectField("transport");
+    try json.write("streamableHttp");
+    try json.objectField("url");
+    try json.write(endpoint.url);
+    try json.objectField("headers");
+    try json.beginObject();
+    try json.objectField("Authorization");
+    try json.write(endpoint.authorization);
+    try json.objectField("X-Verde-MCP-Client");
+    try json.write("muse");
+    try json.objectField("X-Verde-MCP-Managed");
+    try json.write("1");
+    // A companion turn proves who calls the Verde tools (contract R6).
     if (mcp.turnCallerToken()) |token| {
-        // A companion turn proves who calls the Verde tools (contract R6).
-        try json.write(.{ .mcpServers = .{ .verde = .{
-            .transport = "streamableHttp",
-            .url = endpoint.url,
-            .headers = .{ .Authorization = endpoint.authorization, .@"X-Verde-MCP-Client" = "muse", .@"X-Verde-MCP-Managed" = "1", .@"X-Verde-Caller" = token },
-            .mode = "required",
-        } } });
-        return;
+        try json.objectField(mcp.CALLER_HEADER);
+        try json.write(token);
     }
-    try json.write(.{ .mcpServers = .{ .verde = .{
-        .transport = "streamableHttp",
-        .url = endpoint.url,
-        .headers = .{ .Authorization = endpoint.authorization, .@"X-Verde-MCP-Client" = "muse", .@"X-Verde-MCP-Managed" = "1" },
-        .mode = "required",
-    } } });
+    // Every turn proves which chat calls (daemon/chat_keys.zig).
+    if (mcp.turnChatKey()) |key| {
+        try json.objectField(mcp.CHAT_KEY_HEADER);
+        try json.write(key);
+    }
+    try json.endObject();
+    try json.objectField("mode");
+    try json.write("required");
+    try json.endObject();
+    try json.endObject();
+    try json.endObject();
 }
 
 fn makeSessionStartRequestAlloc(
@@ -2228,6 +2245,22 @@ test "Muse session start and resume carry enabled Verde MCP configuration" {
         try std.testing.expectEqualStrings(endpoint.url, server.get("url").?.string);
         try std.testing.expectEqualStrings(endpoint.authorization, server.get("headers").?.object.get("Authorization").?.string);
         try std.testing.expectEqualStrings("required", server.get("mode").?.string);
+        try std.testing.expectEqual(@as(usize, 3), server.get("headers").?.object.count());
+    }
+    // The running turn's key is one more header on the same server.
+    const key: @import("../daemon/chat_keys.zig").Key = @splat('k');
+    mcp.setTurnChatKey(&key);
+    defer mcp.setTurnChatKey(null);
+    const keyed_start = try makeSessionStartRequestAlloc(a, 1, "cmd", "/tmp/fixture", null, null, endpoint);
+    defer a.free(keyed_start);
+    const keyed_resume = try makeSessionResumeRequestAlloc(a, 2, "cmd", "session", endpoint);
+    defer a.free(keyed_resume);
+    for ([_][]const u8{ keyed_start, keyed_resume }, [_][]const u8{ start, resumed }) |raw, plain| {
+        const with = ",\"X-Verde-Chat-Key\":\"" ++ comptime @as([key.len]u8, @splat('k')) ++ "\"";
+        const at = std.mem.indexOf(u8, raw, with) orelse return error.TestExpectedKey;
+        const without = try std.mem.concat(a, u8, &.{ raw[0..at], raw[at + with.len ..] });
+        defer a.free(without);
+        try std.testing.expectEqualStrings(plain, without);
     }
     const disabled = try makeSessionResumeRequestAlloc(a, 3, "cmd", "session", null);
     defer a.free(disabled);
