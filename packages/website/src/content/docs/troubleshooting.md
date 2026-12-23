@@ -220,6 +220,11 @@ that outlives the desktop window. Useful properties when debugging:
   within seconds. With the app closed, it starts the next time something needs
   it. On Linux with systemd it runs in its own scope, so it does not stop just
   because the program that started it did.
+- On Linux with systemd, each agent process and each terminal also runs in its own
+  scope, so one that runs out of memory does not take the others or Verde down
+  with it. All Codex chats share one Codex process, and all OpenCode chats one
+  OpenCode service. `systemctl --user list-units 'verde-*'` lists them. Where there is no
+  systemd user session, such as in most containers, they run without scopes.
 - When a newer Verde starts against an older daemon, it asks the old daemon
   to finish and hand over. An idle daemon (no running terminal sessions, chat
   turns or managed processes) is replaced right away. A busy one keeps

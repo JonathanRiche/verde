@@ -15,7 +15,7 @@ import { SITE_ORIGIN } from '../lib/seo'
 
 export const COMPARE_LAST_CHECKED = 'December 22, 2026'
 /** Verde release the Verde column and Verde-side text describe. */
-export const COMPARE_VERDE_VERSION = 'v0.1.135'
+export const COMPARE_VERDE_VERSION = 'v0.1.136'
 export const COMPARE_ISSUES_URL = 'https://github.com/JonathanRiche/verde/issues/new'
 export const COMPARE_TITLE = 'Verde compared with other agent workspaces'
 export const COMPARE_DESCRIPTION =

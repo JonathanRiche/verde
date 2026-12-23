@@ -126,7 +126,8 @@ non-destructive — every pane keeps its content and provider.
 The left rail shows a pinned **ACTIVE** cluster of live, waiting, and recently
 finished work across workspaces, then the project tree beneath it. Each pane
 row carries its provider glyph and a live title, so you always know what is
-working without switching to it. ACTIVE stays put while you scroll the
+working without switching to it. A small branching icon marks a chat while other
+chats it started are working; hover it for how many. ACTIVE stays put while you scroll the
 workspace list; if more than about ten rows need attention, that cluster
 scrolls on its own instead of burying the tree.
 
@@ -235,7 +236,9 @@ workspace: your companion orchestrates all of Verde from any workspace.
 - **The panel.** Click the dock to open a side panel with a **Needs you**
   inbox (every chat on the machine waiting on an approval), the companion's
   **Crew** (chats it delegated to, with live status), and the conversation.
-  Click any inbox or crew row to jump to that chat. The panel slides in and
+  Click any inbox or crew row to jump to that chat. For a crew chat on another
+  paired machine, the desktop opens a read-only copy of its transcript, and the
+  web client tells you which machine to open. The panel slides in and
   out; turn on **Companion** under Settings → Reduce motion to make it snap.
 - **Characters and names.** Click the companion's name to rename it, switch
   between Sprout, Moss, and Vireo, add more companions, or remove one.

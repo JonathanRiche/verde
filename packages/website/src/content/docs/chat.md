@@ -82,8 +82,11 @@ connected host. Turn it off with **Settings → Chat → Allow mid-task replies*
 
 ### Stop, drafts, and restarts
 
-**Stop** aborts the active run. Verde keeps the draft with its thread, so
-changing panes does not discard unfinished text. Drafts — including staged
+**Stop** aborts the active run. In Claude Code and Codex chats it also ends the
+command the agent was waiting for, such as a build. A server or other command
+the agent left running in the background keeps running, except on Windows, where
+Claude Code's background commands end too. Verde keeps the draft with its thread,
+so changing panes does not discard unfinished text. Drafts — including staged
 image attachments — persist with the thread across pane switches and app
 restarts.
 
@@ -92,7 +95,8 @@ is accepted, the turn keeps running and its transcript lands durably even if
 the desktop app is closed or restarted mid-turn. If the daemon itself stops,
 for example after a crash or a reboot, interrupted turns continue when it starts
 again, up to two tries each. Turn that off with **Settings → Chat → Auto-resume
-interrupted chats**.
+interrupted chats**. If only the agent stops, for example because it crashed or
+ran out of memory, the turn shows as failed and you can send again.
 
 The same paths are scriptable with `verde live chat send`, `followup`, `stop`,
 and `draft`, and are exposed to agents over MCP (including daemon-direct
@@ -217,6 +221,17 @@ Choose the default under **Settings → Transcript → Tool call groups**:
 
 The same preference is available as `transcript.tool_call_groups` in
 [`verde.json`](/docs/config#verdejson).
+
+## Skills an agent used
+
+When an agent opens a skill (a `SKILL.md` file), the transcript shows a **Using
+skill** chip with the skill's name, once per turn. It stays visible while the
+tool calls are closed. Click it to read the skill, or, for one of the companion's
+own skills, to open it in the companion's **Skills** tab. A skill that belongs to
+another companion shows its name only.
+
+Chips appear for turns run by Verde v0.1.136 or later on the computer the chat
+lives on.
 
 ## Design feedback from the browser
 
