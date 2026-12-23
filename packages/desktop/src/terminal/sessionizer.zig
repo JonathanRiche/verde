@@ -10094,8 +10094,7 @@ pub const Daemon = struct {
         defer policy_arena.deinit();
         const caller = try approval_policy.Caller.fromParams(policy_arena.allocator(), params.object);
         if (caller != .person) {
-            const target = try approvalTarget(self, policy_arena.allocator(), turn_id);
-            if (approval_policy.decide(caller, target) == .refused) {
+            if (try decideAgentApproval(self, policy_arena.allocator(), caller, turn_id) == .refused) {
                 log.warn("refused an agent's answer to a tool request turn_id={s} caller={s}", .{ turn_id, @tagName(caller) });
                 return try errorResponseAlloc(self.allocator, id_value, approval_policy.REFUSAL_CODE, approval_policy.REFUSAL);
             }
@@ -21628,12 +21627,12 @@ const ResolvedCaller = struct {
 /// A chat about to be created by a chat that proved which one it is.
 const ProvenStart = struct {
     chat: chat_starters.Chat,
-    starter: chat_starters.Chat,
+    start: chat_starters.Start,
 
     /// Best effort: without the row the chat works, but nobody is proven to
     /// have started it. Caller holds the store mutex.
     fn record(self: ProvenStart, conn: zqlite.Conn) void {
-        chat_starters.record(conn, self.chat, self.starter, nowMs()) catch |err|
+        chat_starters.record(conn, self.chat, self.start) catch |err|
             log.warn("chat starter not recorded thread={s}: {s}", .{ self.chat.thread_id, @errorName(err) });
     }
 };
@@ -21649,12 +21648,16 @@ fn provenStart(conn: zqlite.Conn, arena: std.mem.Allocator, token: ?[]const u8, 
         return null;
     };
     if (!is_new) return null;
-    return .{ .chat = chat, .starter = caller };
+    return .{ .chat = chat, .start = .{
+        .starter = caller,
+        .companion_id = companions.idForThread(conn, arena, caller.workspace_id, caller.thread_id) catch null,
+        .started_at_ms = nowMs(),
+    } };
 }
 
-/// The facts `approval_policy.decide` needs about `turn_id`. Strings live in
-/// `arena`. A failed read leaves the caller unproven.
-fn approvalTarget(daemon: *Daemon, arena: std.mem.Allocator, turn_id: []const u8) !approval_policy.Target {
+/// Gathers what `approval_policy.decide` needs to know about an agent and the
+/// turn it wants to answer. Strings live in `arena`. A failed read refuses.
+fn decideAgentApproval(daemon: *Daemon, arena: std.mem.Allocator, caller: approval_policy.Caller, turn_id: []const u8) !approval_policy.Decision {
     lockDaemon(daemon);
     const chat: ?chat_starters.Chat = blk: {
         errdefer daemon.mutex.unlock();
@@ -21664,18 +21667,26 @@ fn approvalTarget(daemon: *Daemon, arena: std.mem.Allocator, turn_id: []const u8
     const service = daemon.store_service;
     if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
     daemon.mutex.unlock();
-    const svc = service orelse return if (chat) |value| .{ .local = .{ .chat = value, .starter = null } } else .unknown;
+    const svc = service orelse return approval_policy.decide(caller, .unknown);
     defer _ = svc.in_flight.fetchSub(1, .monotonic);
     lockStoreService(svc);
     defer svc.mutex.unlock();
     const conn = svc.store.conn;
-    if (chat) |value| {
-        const start = chat_starters.starterOf(conn, arena, value) catch null;
-        return .{ .local = .{ .chat = value, .starter = if (start) |found| found.starter else null } };
+    var known = caller;
+    if (known == .chat) {
+        const own = known.chat.chat;
+        known.chat.companion_id = companions.idForThread(conn, arena, own.workspace_id, own.thread_id) catch return .refused;
     }
-    const task = (remote_hosts_store.findRemoteTask(conn, arena, turn_id) catch null) orelse return .unknown;
-    const companion = companions.find(conn, arena, task.companion_id) catch null;
-    return .{ .remote = .{ .sender = if (companion) |found| .{ .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = found.thread_id } else null } };
+    if (chat) |value| {
+        const starter: ?approval_policy.Party = blk: {
+            const start = (chat_starters.starterOf(conn, arena, value) catch null) orelse break :blk null;
+            if (start.companion_id) |id| if ((companions.find(conn, arena, id) catch null) == null) break :blk null;
+            break :blk .{ .chat = start.starter, .companion_id = start.companion_id };
+        };
+        return approval_policy.decide(known, .{ .local = .{ .chat = value, .starter = starter } });
+    }
+    const task = (remote_hosts_store.findRemoteTask(conn, arena, turn_id) catch null) orelse return approval_policy.decide(known, .unknown);
+    return approval_policy.decide(known, .{ .remote = .{ .companion_id = task.companion_id } });
 }
 
 /// Verifies `params.caller_token`. Strings live in `arena`.
@@ -43547,6 +43558,44 @@ test "an agent answers a tool request only for a chat it is proven to have start
     detachTestStoreService(&daemon);
     try attachTestRuntimeStoreService(&daemon, db_path);
     try H.accepted(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = juniper_token });
+
+    // A new conversation is still Juniper, so it answers for the old one's
+    // chat; the old one may still be ending. An ordinary chat gets no such heir.
+    const Conn = struct {
+        fn exec(d: *Daemon, sql: []const u8, args: anytype) !void {
+            const svc = d.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            try svc.store.conn.exec(sql, args);
+        }
+    };
+    const fresh = blk: {
+        const service = daemon.store_service.?;
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        break :blk (try companions.newConversation(&service.store, std.testing.io, arena, root, juniper.id, 3)).companion;
+    };
+    const fresh_token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, fresh.thread_id);
+    try H.accepted(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = fresh_token });
+    try H.accepted(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = juniper_token });
+    for ([_][]const u8{ "turn-mine", "turn-forged", "turn-sub" }) |turn|
+        try H.refused(&daemon, arena, turn, .{ .via_mcp = true, .caller_token = fresh_token });
+    try H.refused(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = otto_token });
+    // Juniper's old thread, now Otto's: it speaks for Otto.
+    try Conn.exec(&daemon, "update companions set thread_id=? where id=?", .{ juniper.thread_id, otto.id });
+    try H.refused(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = juniper_token });
+    try H.accepted(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = fresh_token });
+    try Conn.exec(&daemon, "update companions set thread_id=? where id=?", .{ otto.thread_id, otto.id });
+    // Deleted, Juniper answers for nothing, whichever conversation asks.
+    {
+        const service = daemon.store_service.?;
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        _ = try companions.delete(&service.store, std.testing.io, arena, root, juniper.id);
+    }
+    try H.refused(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = juniper_token });
+    try H.refused(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = fresh_token });
+    try H.accepted(&daemon, arena, "turn-child", .{});
 }
 
 test "daemon-direct chat.thread.upsert enforces companion workspace scope before mutation" {

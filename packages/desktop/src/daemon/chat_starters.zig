@@ -7,6 +7,9 @@
 //! so nobody can take a chat over later, and a chat that already existed (or
 //! that nobody proved starting) never gets one.
 //!
+//! A companion keeps its identity across conversations, and each conversation
+//! is a new chat, so a row also names the companion that was talking.
+//!
 //! A side ledger like `chat_task_origins`: created at store open, no schema
 //! version bump, ignored by older daemons. It is keyed by text ids, not the
 //! `threads` row, because snapshot writes delete and reinsert those rows.
@@ -21,13 +24,19 @@ pub const SQL: [:0]const u8 =
     \\ starter_workspace_id text not null,
     \\ starter_thread_id text not null,
     \\ started_at_ms integer not null,
+    \\ starter_companion_id text,
     \\ primary key(workspace_id, local_thread_id)
     \\);
 ;
 
 pub const Chat = @import("caller_token.zig").Caller;
 
-pub const Start = struct { starter: Chat, started_at_ms: i64 };
+pub const Start = struct {
+    starter: Chat,
+    /// The companion whose current conversation `starter` was.
+    companion_id: ?[]const u8 = null,
+    started_at_ms: i64,
+};
 
 pub fn initialize(conn: zqlite.Conn) !void {
     try conn.execNoArgs(SQL);
@@ -45,26 +54,28 @@ pub fn isNew(conn: zqlite.Conn, chat: Chat) !bool {
     return row.int(0) == 0;
 }
 
-/// Records that `starter`, proven by its caller token, created `chat`. Call
-/// only right after creating a chat that `isNew` reported. Write once.
-pub fn record(conn: zqlite.Conn, chat: Chat, starter: Chat, now_ms: i64) !void {
+/// Records that `start.starter`, proven by its caller token, created `chat`.
+/// Call only right after creating a chat that `isNew` reported. Write once.
+pub fn record(conn: zqlite.Conn, chat: Chat, start: Start) !void {
+    const starter = start.starter;
     if (chat.workspace_id.len == 0 or chat.thread_id.len == 0 or starter.workspace_id.len == 0 or starter.thread_id.len == 0 or chat.eql(starter)) return error.InvalidParams;
     try conn.exec(
-        "insert or ignore into chat_starters(workspace_id,local_thread_id,starter_workspace_id,starter_thread_id,started_at_ms) values(?,?,?,?,?)",
-        .{ chat.workspace_id, chat.thread_id, starter.workspace_id, starter.thread_id, now_ms },
+        "insert or ignore into chat_starters(workspace_id,local_thread_id,starter_workspace_id,starter_thread_id,started_at_ms,starter_companion_id) values(?,?,?,?,?,?)",
+        .{ chat.workspace_id, chat.thread_id, starter.workspace_id, starter.thread_id, start.started_at_ms, start.companion_id },
     );
 }
 
 /// The proven starter of `chat`, or null. Strings live in `arena`.
 pub fn starterOf(conn: zqlite.Conn, arena: std.mem.Allocator, chat: Chat) !?Start {
     var row = (try conn.row(
-        "select starter_workspace_id,starter_thread_id,started_at_ms from chat_starters where workspace_id=? and local_thread_id=?",
+        "select starter_workspace_id,starter_thread_id,started_at_ms,starter_companion_id from chat_starters where workspace_id=? and local_thread_id=?",
         .{ chat.workspace_id, chat.thread_id },
     )) orelse return null;
     defer row.deinit();
     return .{
         .starter = .{ .workspace_id = try arena.dupe(u8, row.text(0)), .thread_id = try arena.dupe(u8, row.text(1)) },
         .started_at_ms = row.int(2),
+        .companion_id = if (row.nullableText(3)) |id| try arena.dupe(u8, id) else null,
     };
 }
 
@@ -107,13 +118,14 @@ test "the first proven starter stands and moves with its chat" {
     try std.testing.expect(try isNew(conn, child));
 
     try std.testing.expect(try starterOf(conn, arena, child) == null);
-    try record(conn, child, parent, 7);
-    try record(conn, child, .{ .workspace_id = "home", .thread_id = "thief" }, 8);
+    try record(conn, child, .{ .starter = parent, .companion_id = "cmp", .started_at_ms = 7 });
+    try record(conn, child, .{ .starter = .{ .workspace_id = "home", .thread_id = "thief" }, .started_at_ms = 8 });
     const start = (try starterOf(conn, arena, child)).?;
     try std.testing.expect(start.starter.eql(parent));
     try std.testing.expectEqual(@as(i64, 7), start.started_at_ms);
+    try std.testing.expectEqualStrings("cmp", start.companion_id.?);
     try std.testing.expect(try starterOf(conn, arena, .{ .workspace_id = "other", .thread_id = "child" }) == null);
-    try std.testing.expectError(error.InvalidParams, record(conn, child, child, 9));
+    try std.testing.expectError(error.InvalidParams, record(conn, child, .{ .starter = child, .started_at_ms = 9 }));
 
     try move(conn, child, "ws2");
     try move(conn, parent, "home2");
