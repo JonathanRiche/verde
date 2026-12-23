@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { posix } from 'node:path';
 import vm from 'node:vm';
 import test from 'node:test';
 
@@ -957,4 +958,133 @@ test('a shell command naming a SKILL.md reports its outcome; others stay as they
     ['b2', 'execute', 'failed', null, 'Exit code 1\ncat: no such file'],
   ]);
   assert.deepEqual(events.filter(e => e.type === 'stream_event').map(e => [e.title, e.body.split('\n')[0]]), [['Ran command', 'ls'], ['Command failed', 'ls'], ['Ran command', 'tail -f /s/tiny/SKILL.md']]);
+});
+
+// ---- The chat key on the chat's own `verde` server ----
+
+const CHAT_KEY = `vck1_${'5a'.repeat(32)}`;
+const VERDE_URL = 'http://127.0.0.1:47371/mcp';
+const verdeServer = { type: 'http', url: VERDE_URL, headers: { Authorization: 'Bearer endpoint', 'X-Verde-MCP-Client': 'claude', 'X-Verde-MCP-Managed': '1' }, timeout: 9000 };
+const userConfig = (extra = {}) => ({ mcpServers: { verde: verdeServer, other: { command: 'x' } }, ...extra });
+
+// Runs one prompt with an in-memory home and returns what the SDK was given.
+async function claudeOptionsWith({ files = { '/home/u/.claude.json': userConfig() }, env = {}, version = '2.1.354 (Claude Code)', platform = 'linux', request = {}, sdk } = {}) {
+  const { context, events } = bridge();
+  const text = path => {
+    if (!(path in files)) throw new Error('ENOENT');
+    return typeof files[path] === 'string' ? files[path] : JSON.stringify(files[path]);
+  };
+  const probes = [];
+  Object.assign(context, {
+    readFileSync: text,
+    existsSync: path => path in files,
+    readdirSync: folder => {
+      const names = Object.keys(files).filter(path => path.startsWith(`${folder}/`)).map(path => path.slice(folder.length + 1));
+      if (names.length === 0) throw new Error('ENOENT');
+      return names;
+    },
+    realpathSync: path => path,
+    homedir: () => '/home/u',
+    dirname: posix.dirname, join: posix.join, resolvePath: posix.resolve,
+    execFile: (file, args, options, done) => {
+      probes.push({ file, args, cwd: options.cwd });
+      if (version instanceof Error) done(version, ''); else done(null, version);
+    },
+  });
+  Object.assign(context.process, { platform, cwd: () => '/work', env: { ...env } });
+  let options;
+  await context.handleClaudeSendPrompt(sdk ?? { async *query(args) { options = args.options; yield turn; } },
+    { prompt: 'test', cwd: '/work/repo', verde_mcp: { url: VERDE_URL, chat_key: CHAT_KEY }, ...request });
+  return { options, events, probes };
+}
+
+test('the chat key rides on a copy of the user\'s own verde server', { timeout: 2000 }, async () => {
+  for (const request of [{}, { thread_id: 'resumed' }]) {
+    const { options, events, probes } = await claudeOptionsWith({ request });
+    assert.deepEqual(plain(options.mcpServers), { verde: { ...verdeServer, headers: { ...verdeServer.headers, 'X-Verde-Chat-Key': CHAT_KEY } } });
+    assert.equal(options.strictMcpConfig, undefined);
+    assert.equal(options.mcpServersDelivery, undefined);
+    // Nowhere but in that header.
+    assert.ok(!JSON.stringify({ ...options, mcpServers: null }).includes(CHAT_KEY));
+    assert.ok(!JSON.stringify([events, probes]).includes(CHAT_KEY));
+    assert.deepEqual(plain(probes), [{ file: 'claude', args: ['--version'], cwd: '/work/repo' }]);
+  }
+});
+
+test('Claude Code gets the key only from the version that takes it over stdin', { timeout: 2000 }, async () => {
+  for (const version of ['2.1.326 (Claude Code)', '2.2.0', '3.0.0 (Claude Code)'])
+    assert.ok((await claudeOptionsWith({ version })).options.mcpServers, version);
+  for (const version of ['2.1.325 (Claude Code)', '2.0.999', '1.9.400', '', 'Claude Code', new Error('timeout')])
+    assert.equal((await claudeOptionsWith({ version })).options.mcpServers, undefined, String(version));
+});
+
+test('no session server where the user\'s own would not load as it is', { timeout: 2000 }, async () => {
+  const home = '/home/u/.claude.json';
+  const changed = patch => ({ [home]: { mcpServers: { verde: { ...verdeServer, ...patch } } } });
+  const cases = {
+    'no config': {},
+    'not installed': { [home]: { mcpServers: {} } },
+    'broken config': { [home]: '{' },
+    'the user\'s own server of that name': changed({ headers: { Authorization: 'x' } }),
+    'another daemon': changed({ url: 'http://127.0.0.1:47372/mcp' }),
+    'an old stdio entry': { [home]: { mcpServers: { verde: { command: 'verde', args: ['mcp'], env: { VERDE_MCP_MANAGED: '1' } } } } },
+    'variables': changed({ headers: { ...verdeServer.headers, Extra: '${TOKEN}' } }),
+    'turned off for the project': { [home]: userConfig({ projects: { '/work/repo': { disabledMcpServers: ['verde'] } } }) },
+    'turned off for a parent': { [home]: userConfig({ projects: { '/work': { disabledMcpServers: ['verde'] } } }) },
+    'turned off for the main checkout of a worktree': { '/work/repo/.git': 'gitdir: /main/app/.git/worktrees/w\n', [home]: userConfig({ projects: { '/main/app': { disabledMcpServers: ['verde'] } } }) },
+    'replaced for the project': { [home]: userConfig({ projects: { '/work/repo': { mcpServers: { verde: { command: 'y' } } } } }) },
+    'replaced by .mcp.json': { [home]: userConfig(), '/work/.mcp.json': { mcpServers: { verde: { command: 'y' } } } },
+    'managed servers': { [home]: userConfig(), '/etc/claude-code/managed-mcp.json': {} },
+    'managed policy': { [home]: userConfig(), '/etc/claude-code/managed-settings.json': { deniedMcpServers: [{ serverName: 'verde' }] } },
+    'managed policy part': { [home]: userConfig(), '/etc/claude-code/managed-settings.d/10.json': { allowManagedMcpServersOnly: true } },
+    'user policy': { [home]: userConfig(), '/home/u/.claude/settings.json': { allowedMcpServers: [] } },
+    'project policy': { [home]: userConfig(), '/work/repo/.claude/settings.local.json': { deniedMcpServers: [] } },
+    'older config place': { [home]: userConfig(), '/home/u/.claude/.config.json': {} },
+  };
+  for (const [name, files] of Object.entries(cases)) {
+    const { options } = await claudeOptionsWith({ files });
+    assert.ok(options, name);
+    assert.equal(options.mcpServers, undefined, name);
+  }
+  // Settings about other servers and other folders change nothing.
+  const other = { [home]: userConfig({ projects: { '/elsewhere': { disabledMcpServers: ['verde'] }, '/work/repo': { disabledMcpServers: ['other'], mcpServers: {} } } }), '/work/repo/.mcp.json': { mcpServers: { db: {} } }, '/home/u/.claude/settings.json': { model: 'opus' } };
+  assert.ok((await claudeOptionsWith({ files: other })).options.mcpServers);
+  // CLAUDE_CONFIG_DIR moves the config that counts.
+  const env = { CLAUDE_CONFIG_DIR: '/cfg' };
+  assert.equal((await claudeOptionsWith({ env })).options.mcpServers, undefined);
+  assert.ok((await claudeOptionsWith({ env, files: { '/cfg/.claude.json': userConfig() } })).options.mcpServers);
+});
+
+test('only a turn gets a key', { timeout: 2000 }, async () => {
+  // An older daemon sends none; a turn without one starts as before.
+  const old = await claudeOptionsWith({ request: { verde_mcp: undefined } });
+  assert.equal(old.options.mcpServers, undefined);
+  assert.equal(old.probes.length, 0);
+  assert.equal((await claudeOptionsWith({ request: { verde_mcp: null } })).probes.length, 0);
+  const side = await claudeOptionsWith({ request: { mid_task_reply: true } });
+  assert.deepEqual(plain(side.options.mcpServers), {});
+  assert.equal(side.options.strictMcpConfig, true);
+});
+
+test('a steer sent while Claude Code is starting is kept', { timeout: 2000 }, async () => {
+  const { context, events } = bridge();
+  let answer;
+  Object.assign(context, { claudeUserVerdeServer: () => verdeServer, execFile: (_file, _args, _options, done) => { answer = done; } });
+  const seen = [];
+  const run = context.handleClaudeSendPrompt({ async *query({ prompt }) {
+    const input = prompt[Symbol.asyncIterator]();
+    seen.push((await input.next()).value, (await input.next()).value);
+    yield turn;
+  } }, { prompt: 'first', verde_mcp: { url: VERDE_URL, chat_key: CHAT_KEY } });
+  context.handleInputLine(JSON.stringify({ type: 'steer_prompt', request_id: 1, prompt: 'second' }));
+  assert.equal(events.find(e => e.type === 'steer_response').accepted, true);
+  answer(null, '2.1.354');
+  await run;
+  assert.equal(seen.length, 2);
+});
+
+test('a failure never quotes the chat key', () => {
+  const { context, events } = bridge();
+  vm.runInContext('fail', context)(`bad header X-Verde-Chat-Key: ${CHAT_KEY}, cut ${CHAT_KEY.slice(0, 20)}`);
+  assert.equal(events[0].message, 'bad header X-Verde-Chat-Key: vck1_***, cut vck1_***');
 });

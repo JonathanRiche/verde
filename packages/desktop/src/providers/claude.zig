@@ -6,6 +6,7 @@ const provider_diagnostics = @import("diagnostics.zig");
 const platform_process = @import("../platform/process.zig");
 const platform_runtime = @import("platform_runtime");
 const process_env = @import("../platform/env.zig");
+const provider_mcp = @import("mcp.zig");
 const provider_types = @import("types.zig");
 const runtime_log = @import("../runtime/log.zig");
 
@@ -462,6 +463,12 @@ pub const Client = struct {
         const image_attachments = try collectImageAttachments(allocator, request);
         defer allocator.free(image_attachments);
 
+        var mcp_connection = if (provider_mcp.turnChatKey() != null and !request.mid_task_reply)
+            provider_mcp.loadHttpConnection(allocator) catch null
+        else
+            null;
+        defer if (mcp_connection) |*connection| connection.deinit(allocator);
+
         const bridge_request = BridgeSendPromptRequest{
             .provider = "claude",
             .command = "send_prompt",
@@ -477,6 +484,7 @@ pub const Client = struct {
             .approval_policy = if (request.approval_policy) |policy| @tagName(policy) else null,
             .sandbox_mode = if (request.sandbox_mode) |mode| @tagName(mode) else null,
             .claude_executable = self.config.claude_executable,
+            .verde_mcp = if (mcp_connection) |connection| .{ .url = connection.url, .chat_key = provider_mcp.turnChatKey().? } else null,
         };
         var response = try self.runBridge(bridge_request, request);
         defer response.deinit(self.allocator);
@@ -952,6 +960,9 @@ const BridgeSendPromptRequest = struct {
     approval_policy: ?[]const u8 = null,
     sandbox_mode: ?[]const u8 = null,
     claude_executable: []const u8,
+    /// Private: goes to the bridge over stdin and no further than the
+    /// headers of the chat's own `verde` server.
+    verde_mcp: ?struct { url: []const u8, chat_key: []const u8 } = null,
 };
 
 fn collectImageAttachments(

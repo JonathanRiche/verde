@@ -3,9 +3,9 @@
 import readline from "node:readline";
 import { Buffer } from "node:buffer";
 import { execFile } from "node:child_process";
-import { closeSync, openSync, readSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { extname, join } from "node:path";
+import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, realpathSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, extname, join, resolve as resolvePath } from "node:path";
 import * as claudeSdkStatic from "@anthropic-ai/claude-agent-sdk";
 
 const write = (message) => {
@@ -13,7 +13,8 @@ const write = (message) => {
 };
 
 const fail = (message) => {
-  write({ type: "error", message });
+  // Claude Code's own output can quote its settings; the chat key stays here.
+  write({ type: "error", message: String(message).replace(/vck1_[0-9a-f]*/gi, "vck1_***") });
   process.exitCode = 1;
 };
 
@@ -1188,6 +1189,112 @@ function buildClaudeOptions(request) {
   return Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined));
 }
 
+// Per-session MCP servers travel to Claude Code over stdin from this version
+// on. The SDK ends a session with an older one instead of leaving them out.
+const CLAUDE_MIN_SESSION_MCP = [2, 1, 326];
+const CLAUDE_VERSION_TIMEOUT_MS = 800;
+
+function claudeTakesSessionMcp(request) {
+  return new Promise((resolve) => {
+    // The folder matters: version managers pick a version by it.
+    const options = { cwd: request.cwd ?? undefined, timeout: CLAUDE_VERSION_TIMEOUT_MS, windowsHide: true };
+    execFile(pathToClaudeCodeExecutable(request), ["--version"], options, (err, stdout) => {
+      const found = err ? null : /^\s*(\d+)\.(\d+)\.(\d+)\b/.exec(String(stdout));
+      if (!found) return resolve(false);
+      const version = found.slice(1).map(Number);
+      const differs = version.findIndex((part, index) => part !== CLAUDE_MIN_SESSION_MCP[index]);
+      resolve(differs < 0 || version[differs] > CLAUDE_MIN_SESSION_MCP[differs]);
+    });
+  });
+}
+
+function readJsonFile(path) {
+  try {
+    return JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+// The folders whose Claude settings can apply to a chat in `cwd`: it and its
+// parents, and for a linked worktree also those of the main checkout.
+function claudeSettingsFolders(cwd) {
+  const folders = new Set();
+  const addWithParents = (start) => {
+    for (let folder = resolvePath(start); ; folder = dirname(folder)) {
+      folders.add(folder);
+      if (dirname(folder) === folder) return;
+    }
+  };
+  addWithParents(cwd);
+  try { addWithParents(realpathSync(cwd)); } catch { /* The plain path is all there is. */ }
+  for (const folder of [...folders]) {
+    let main = null;
+    try { main = /^gitdir: (.+)[\\/]\.git[\\/]worktrees[\\/]/.exec(readFileSync(join(folder, ".git"), "utf8")); } catch { /* No worktree. */ }
+    if (main) addWithParents(main[1]);
+  }
+  return [...folders];
+}
+
+function claudeManagedFolder() {
+  if (process.platform === "darwin") return "/Library/Application Support/ClaudeCode";
+  if (process.platform === "win32") return "C:\\Program Files\\ClaudeCode";
+  return "/etc/claude-code";
+}
+
+// The user's own `verde` server when it is the one this chat loads and it is
+// the server at `url`; otherwise null. Any setting that could turn it off,
+// replace it or restrict it means null: a per-session server would go ahead of
+// that setting.
+function claudeUserVerdeServer(url, cwd) {
+  const claudeFolder = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+  // Older installs keep their config here instead.
+  if (existsSync(join(claudeFolder, ".config.json"))) return null;
+  const config = readJsonFile(join(process.env.CLAUDE_CONFIG_DIR || homedir(), ".claude.json"));
+  const server = config?.mcpServers?.verde;
+  if (server?.type !== "http" || server.url !== url || server.headers?.["X-Verde-MCP-Managed"] !== "1") return null;
+  // Claude Code fills in variables; whether it would here too is not known.
+  if (JSON.stringify(server).includes("${")) return null;
+
+  const folders = claudeSettingsFolders(cwd ?? process.cwd());
+  const slashes = (path) => path.replaceAll("\\", "/");
+  const wanted = new Set(folders.map(slashes));
+  for (const [folder, project] of Object.entries(config.projects ?? {})) {
+    if (!wanted.has(slashes(folder))) continue;
+    if (project?.mcpServers?.verde || project?.disabledMcpServers?.includes?.("verde")) return null;
+  }
+  if (folders.some((folder) => readJsonFile(join(folder, ".mcp.json"))?.mcpServers?.verde)) return null;
+
+  const managed = claudeManagedFolder();
+  if (existsSync(join(managed, "managed-mcp.json"))) return null;
+  let managedParts = [];
+  try { managedParts = readdirSync(join(managed, "managed-settings.d")).map((name) => join(managed, "managed-settings.d", name)); } catch { /* None. */ }
+  const settingsFiles = [
+    join(managed, "managed-settings.json"),
+    ...managedParts,
+    join(claudeFolder, "remote-settings.json"),
+    join(claudeFolder, "settings.json"),
+    ...folders.flatMap((folder) => [join(folder, ".claude", "settings.json"), join(folder, ".claude", "settings.local.json")]),
+  ];
+  for (const path of settingsFiles) {
+    const settings = readJsonFile(path);
+    if (settings?.allowedMcpServers || settings?.deniedMcpServers || settings?.allowManagedMcpServersOnly) return null;
+    if (settings?.disabledMcpServers?.includes?.("verde")) return null;
+  }
+  return server;
+}
+
+// The chat's `verde` server again, with this turn's proof of which chat calls
+// (daemon/chat_keys.zig). The name wins over the user's entry, so Claude sees
+// the same tools once. Undefined leaves the chat exactly as it was.
+async function claudeChatMcpServers(request) {
+  const { url, chat_key: key } = request.verde_mcp ?? {};
+  if (!url || !key || request.mid_task_reply) return undefined;
+  const server = claudeUserVerdeServer(url, request.cwd);
+  if (!server || !await claudeTakesSessionMcp(request)) return undefined;
+  return { verde: { ...server, headers: { ...server.headers, "X-Verde-Chat-Key": key } } };
+}
+
 function claudeModelDisplayName(model) {
   const fallback = model.displayName ?? model.name ?? model.value ?? model.id ?? String(model);
   const description = typeof model.description === "string" ? model.description : "";
@@ -1926,6 +2033,11 @@ async function handleClaudeSendPrompt(sdk, request) {
   const promptChannel = createClaudePromptChannel(buildClaudePrompt(request), request.user_message_uuid);
   activeClaudePromptChannel = promptChannel;
   const finishInput = () => promptChannel.close();
+  if (request.verde_mcp) {
+    // A problem here must never cost the user the turn.
+    const mcpServers = await claudeChatMcpServers(request).catch(() => undefined);
+    if (mcpServers) options.mcpServers = mcpServers;
+  }
   const query = sdk.query({
     // A string prompt makes the SDK close stdin after Claude's first result,
     // which stops any background tasks before their completion notification.
