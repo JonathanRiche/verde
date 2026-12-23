@@ -91,6 +91,23 @@ final class CompanionNavigationTests: XCTestCase {
         XCTAssertEqual(navigation.path, [chat], "Back restores the previous route")
     }
 
+    func testRemoteCrewChatReturnsToTheCompanionOnItsOriginalHost() {
+        let far = HostRoute(host: "studio", route: .thread(workspace: "w", thread: "crew-1"))
+        let target = HostRoute(host: "alpha", route: .companionTarget("juniper"))
+        let navigation = AppNavigation()
+        // Opened from either companion screen: back to that very screen, never a second copy.
+        for screen in [companionRoute, target] {
+            navigation.path = [chat, screen, far]
+            navigation.returnToCompanion(host: "alpha", companionID: "juniper")
+            XCTAssertEqual(navigation.path, [chat, screen])
+        }
+        // Opened from the list: the companion opens on its own host, over the chat.
+        navigation.path = [far]
+        navigation.returnToCompanion(host: "alpha", companionID: "juniper")
+        XCTAssertEqual(navigation.path, [far, companionRoute])
+        XCTAssertEqual(navigation.companionSurface.selectedTarget, CompanionIdentity(hostID: "alpha", companionID: "juniper"))
+    }
+
     func testDevicesMenuLabel() {
         XCTAssertEqual(deviceMenuTitle(nil), "All devices")
         XCTAssertEqual(deviceMenuAccessibility(nil), "Devices: All devices")

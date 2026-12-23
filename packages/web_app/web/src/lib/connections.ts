@@ -21,6 +21,38 @@ export function effectiveConnection(thread: Pick<Thread, 'profile_id' | 'committ
   return catalog.defaults.find((row) => row.workspace_id === workspace)?.profile_id ?? 'local'
 }
 
+/// The machine a crew or linked chat lives on when it is not this host. The
+/// daemon sends it only on remote rows, so `null` means the chat is local.
+export interface ChatHost {
+  runtime_id: string
+  /// Empty when the daemon only knows the machine's id.
+  label: string
+}
+
+/// Reads `host: { runtime_id, label }` (`chat.links.list`) or `runtime_id` +
+/// `host_label` (`companion.crew.list`, needs-you cards, activity).
+export function parseChatHost(row: Record<string, unknown>): ChatHost | null {
+  const nested = row.host && typeof row.host === 'object' ? row.host as Record<string, unknown> : null
+  const runtime_id = nested ? nested.runtime_id : row.runtime_id
+  const raw = nested ? nested.label : row.host_label
+  const id = typeof runtime_id === 'string' ? runtime_id : ''
+  const label = typeof raw === 'string' && raw !== id ? raw : ''
+  return id || label ? { runtime_id: id, label } : null
+}
+
+/// The machine's name (the daemon's label, else the saved connection's), or
+/// null when the chat is on this host.
+export function remoteHostName(host: ChatHost | null | undefined, localRuntimeId: string | null, connections: readonly ChatConnection[] = []): string | null {
+  if (!host || (host.runtime_id && host.runtime_id === localRuntimeId)) return null
+  return host.label || connections.find((row) => host.runtime_id && row.runtime_id === host.runtime_id)?.label || 'another machine'
+}
+
+/// Why another machine's chat can't open here. This client only shows its own
+/// host's chats, so paired, offline and unpaired machines read the same.
+export function remoteChatNotice(name: string): string {
+  return `This chat is on ${name}. Open Verde on ${name === 'another machine' ? 'that machine' : name} to see it.`
+}
+
 export async function fetchConnections(): Promise<ConnectionCatalog> {
   const response = await fetch('/api/chat-connections', { credentials: 'same-origin', cache: 'no-store' })
   // Paired sessions intentionally cannot inspect the owner's saved connections.

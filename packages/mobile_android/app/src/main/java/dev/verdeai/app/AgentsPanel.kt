@@ -262,6 +262,7 @@ internal fun companionCrewFor(
                         needs_you = it.needs_you || it.attention == "needs_you",
                         started_at_ms = it.started_at_ms,
                         updated_at_ms = it.updated_at_ms,
+                        host = it.host,
                     )
                 },
                 summary = summary ?: CompanionCrewSummary(),
@@ -350,9 +351,11 @@ internal fun CompanionCrewStrip(
                         val title = childTitle(link.local_thread_id, link.title)
                         val statusLabel = crewLinkStatusLabel(link)
                         val timeLabel = crewLinkTimeLabel(link, now)
-                        val workspace = workspaceLabels[link.workspace_id]?.takeIf { it.isNotBlank() }
+                        // A chat on another machine shows that machine here.
+                        val workspace = linkHostLabel(link.host) ?: workspaceLabels[link.workspace_id]?.takeIf { it.isNotBlank() }
                         val rowDescription = listOfNotNull(
                             title,
+                            linkHostLabel(link.host),
                             statusLabel,
                             link.provider.takeIf { it.isNotBlank() },
                             timeLabel,
@@ -503,7 +506,7 @@ internal fun AgentsPanel(agents: ChatOrchestration?, close: () -> Unit, open: (C
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
                         }
                         Text(listOf(agent.provider, agent.model).filter { it.isNotBlank() }.joinToString(" · "), style = MaterialTheme.typography.bodySmall)
-                        Text(workspaceLabels[agent.workspace_id] ?: agent.workspace_id, style = MaterialTheme.typography.bodySmall)
+                        Text(linkHostLabel(agent.host) ?: workspaceLabels[agent.workspace_id] ?: agent.workspace_id, style = MaterialTheme.typography.bodySmall)
                         if (agent.updated_at_ms > 0) Text(agoLabel(agent.updated_at_ms, System.currentTimeMillis()), style = MaterialTheme.typography.bodySmall)
                     }
                 }

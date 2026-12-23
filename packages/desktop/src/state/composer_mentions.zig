@@ -550,6 +550,9 @@ pub const CrewEntry = struct {
     companion_id: companion_roster.Text(64) = .{},
     workspace_id: companion_roster.Ref = .{},
     thread_id: companion_roster.Ref = .{},
+    /// Machine the chat lives on; both empty when it is this one.
+    host_runtime_id: companion_roster.Text(64) = .{},
+    host_label: companion_roster.Text(companion_roster.NAME_CAPACITY) = .{},
     title: companion_roster.Text(160) = .{},
     attention: companion_controller.Attention = .idle,
     created_at_ms: i64 = 0,
@@ -639,13 +642,10 @@ pub fn applyCrewJson(allocator: std.mem.Allocator, json: []const u8) void {
         const object = item.object;
         var entry: CrewEntry = .{};
         inline for (.{ "companion_id", "workspace_id", "thread_id", "title" }) |field| @field(entry, field).set(jsonString(object, field));
-        const host_label = jsonString(object, "host_label");
-        if (host_label.len > 0) {
-            var title_buf: [160]u8 = undefined;
-            const base_title = if (entry.title.len > 0) entry.title.slice() else "Remote chat";
-            const labeled = std.fmt.bufPrint(&title_buf, "{s} · {s}", .{ base_title, host_label }) catch base_title;
-            entry.title.set(labeled);
-        }
+        // The card's chip names the machine, so the title stays plain.
+        entry.host_runtime_id.set(jsonString(object, "runtime_id"));
+        entry.host_label.set(jsonString(object, "host_label"));
+        if (!entry.host_label.isEmpty() and entry.title.isEmpty()) entry.title.set("Remote chat");
         entry.attention = std.meta.stringToEnum(companion_controller.Attention, jsonString(object, "attention")) orelse .idle;
         entry.created_at_ms = jsonI64(object, "created_at_ms");
         entry.updated_at_ms = jsonI64(object, "updated_at_ms");
@@ -709,7 +709,8 @@ fn openedHash(count: usize) u64 {
 fn crewEqual(a: *const CrewEntry, b: *const CrewEntry) bool {
     return a.attention == b.attention and a.created_at_ms == b.created_at_ms and a.updated_at_ms == b.updated_at_ms and
         a.companion_id.eql(b.companion_id.slice()) and a.workspace_id.eql(b.workspace_id.slice()) and
-        a.thread_id.eql(b.thread_id.slice()) and a.title.eql(b.title.slice());
+        a.thread_id.eql(b.thread_id.slice()) and a.title.eql(b.title.slice()) and
+        a.host_runtime_id.eql(b.host_runtime_id.slice()) and a.host_label.eql(b.host_label.slice());
 }
 
 fn jsonI64(object: std.json.ObjectMap, key: []const u8) i64 {

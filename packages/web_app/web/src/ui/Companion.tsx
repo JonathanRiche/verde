@@ -10,6 +10,7 @@ import {
 } from '../lib/companion'
 import { registerCompanionOpener } from '../lib/companion_nav'
 import { call, companion } from '../lib/companion_state'
+import type { ChatHost } from '../lib/connections'
 import { questions } from '../lib/question_state'
 import { companionPrefs } from '../lib/companion_prefs'
 import {
@@ -339,8 +340,8 @@ function CompanionPanel() {
   const needs = createMemo(() => store.needsYou().filter((row) => !ownThread(row.workspace_id, row.local_thread_id)))
   const full = () => companions().length >= MAX_COMPANIONS
 
-  const openChat = async (workspace_id: string, thread_id: string) => {
-    const opened = await store.openChat(workspace_id, thread_id)
+  const openChat = async (workspace_id: string, thread_id: string, host?: ChatHost | null) => {
+    const opened = await store.openChat(workspace_id, thread_id, host)
     if (opened && store.compact()) companion.close()
   }
   const back = () => {
@@ -503,12 +504,12 @@ function CompanionPanel() {
                           type="button"
                           class="flex w-full min-w-0 items-center gap-2 rounded-[7px] px-2 py-1.5 text-left hover:bg-[var(--accent-hover)]"
                           title={link.summary || link.title}
-                          onClick={() => void openChat(link.workspace_id, link.local_thread_id)}
+                          onClick={() => void openChat(link.workspace_id, link.local_thread_id, link.host)}
                         >
                           <span class="min-w-0 flex-1">
                             <span class="block truncate text-[13px]">{link.title}</span>
                             <span class="block truncate text-[11.5px] text-[var(--text-subtle)]">
-                              {workspaceLabel(link.workspace_id) ?? link.workspace_id}
+                              {store.remoteHostName(link.host) ?? workspaceLabel(link.workspace_id) ?? link.workspace_id}
                               {link.provider ? ` · ${providerLabel(link.provider)}` : ''}
                               {link.summary ? ` · ${link.summary}` : ''}
                             </span>

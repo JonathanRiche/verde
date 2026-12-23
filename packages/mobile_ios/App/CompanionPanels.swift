@@ -50,7 +50,9 @@ struct CompanionNeedsYouCardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(companionCardTitle(card, name: name)).font(VerdeTheme.ui(14, bold: true)).textSelection(.enabled)
+            let place: String = card.host.map { "On " + $0.placeLabel } ?? ""
             let detail = [
+                place,
                 card.summary,
                 card.reason,
                 card.reason.isEmpty && !card.waiting_on.isEmpty ? "Waiting: " + card.waiting_on : "",

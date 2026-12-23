@@ -554,6 +554,19 @@ func resolveMentionCompanionID(
     return nil
 }
 
+/// The other machine a mention points to, or nil for the current host: its explicit host (paired or
+/// not), else the one a companion's crew list names for that chat.
+@MainActor
+private func mentionLinkHost(_ ref: MentionRef, targetHost: String?, currentHost: String, browse: BrowseModel) -> CompanionLinkHost? {
+    let known = ref.kind == .chat
+        ? linkedChats(browse, hostID: currentHost).host(workspace: ref.workspace_id, thread: ref.thread_id) : nil
+    let explicit = ref.host?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if explicit.isEmpty { return known }
+    if targetHost == currentHost { return nil }
+    let paired = targetHost.map { canonicalHostID(browse, $0) }
+    return CompanionLinkHost(runtime_id: paired ?? explicit, label: known?.label ?? "")
+}
+
 /// Routes a tapped `verde-mention:` target across all paired hosts (companion or agent chat).
 @MainActor
 func openMentionNavigation(
@@ -563,9 +576,19 @@ func openMentionNavigation(
     roster: UnifiedCompanionRoster?,
     openCompanionDirect: ((_ hostID: String, _ companionID: String) -> Void)?,
     openHostRoute: ((HostRoute) -> Void)?,
+    openLinkedChat: OpenLinkedChat? = nil,
     openRoute: (BrowseRoute) -> Void
 ) {
-    guard let targetHost = resolveMentionTargetHost(ref, browse: browse, routeHost: routeHost) else { return }
+    let resolvedHost = resolveMentionTargetHost(ref, browse: browse, routeHost: routeHost)
+    // A chat on another machine, and any mention of a host that isn't paired, opens (or says why not)
+    // like a crew chat does.
+    if ref.kind == .chat || resolvedHost == nil, let openLinkedChat, let currentHost = routeHost ?? browse.hostID,
+       let link = mentionLinkHost(ref, targetHost: resolvedHost, currentHost: currentHost, browse: browse) {
+        guard ref.kind != .chat || (!ref.workspace_id.isEmpty && !ref.thread_id.isEmpty) else { return }
+        openLinkedChat(link, currentHost, .thread(workspace: ref.workspace_id, thread: ref.thread_id))
+        return
+    }
+    guard let targetHost = resolvedHost else { return }
     func openChat(workspaceID: String, threadID: String) {
         let route = HostRoute(host: targetHost, route: .thread(workspace: workspaceID, thread: threadID))
         if let openHostRoute {

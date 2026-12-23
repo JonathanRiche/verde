@@ -1110,7 +1110,7 @@ test "orchestration projects hidden cross-workspace agents and stable activity o
         .{ .link_id = "a", .local_thread_id = "working", .status = "running", .updated_at_ms = 10 },
         .{ .link_id = "b", .workspace_id = "elsewhere", .local_thread_id = "approval", .status = "waiting_approval", .updated_at_ms = 20 },
         .{ .link_id = "c", .local_thread_id = "input", .status = "blocked", .summary = "private reason", .updated_at_ms = 20 },
-        .{ .link_id = "d", .local_thread_id = "done", .status = "completed", .updated_at_ms = 5 },
+        .{ .link_id = "d", .local_thread_id = "done", .status = "completed", .updated_at_ms = 5, .host = .{ .runtime_id = "rt", .label = "Richetech" } },
         .{ .link_id = "hidden", .local_thread_id = "hidden", .status = "running", .hidden = true },
     } });
     const v = try agents.project(f.a(), result, ws, &.{});
@@ -1123,6 +1123,8 @@ test "orchestration projects hidden cross-workspace agents and stable activity o
     try eql("elsewhere", v.links[0].workspace_id);
     try eql(ws, v.links[1].workspace_id);
     try eql("Untitled chat", v.links[0].title);
+    try expect(v.links[0].host == null);
+    try eql("rt", v.links[3].host.?.runtime_id);
     const empty = try agents.project(f.a(), try f.value(.{ .links = .{} }), ws, &.{});
     try expect(empty.loaded and empty.waiting_count == 0 and empty.title.len == 0);
 }

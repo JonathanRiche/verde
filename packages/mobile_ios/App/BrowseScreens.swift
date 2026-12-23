@@ -67,6 +67,14 @@ func companionTargetPath(_ path: [HostRoute], host: String, companionID: String)
     return path + [target]
 }
 
+/// Back to the companion that started a chat: its own screen when it is lower in the stack (the
+/// previous one after opening the chat from it), else the usual way to open it.
+func companionReturnPath(_ path: [HostRoute], host: String, companionID: String) -> [HostRoute] {
+    path.contains(HostRoute(host: host, route: .companionTarget(companionID)))
+        ? companionTargetPath(path, host: host, companionID: companionID)
+        : companionPath(path, host: host)
+}
+
 /// Replaces the top companion route in place when switching from the companion header dropdown,
 /// so Back still returns to the previous non-companion screen.
 func switchCompanionPath(_ path: [HostRoute], host: String, companionID: String) -> [HostRoute] {
@@ -98,6 +106,12 @@ final class AppNavigation {
             companionSurface.selectedTarget = CompanionIdentity(hostID: host, companionID: companionID)
         }
         let next = companionPath(path, host: host)
+        if next != path { path = next }
+    }
+
+    func returnToCompanion(host: String, companionID: String) {
+        companionSurface.selectedTarget = CompanionIdentity(hostID: host, companionID: companionID)
+        let next = companionReturnPath(path, host: host, companionID: companionID)
         if next != path { path = next }
     }
 
@@ -148,6 +162,15 @@ private struct OpenHostRouteKey: EnvironmentKey {
 private struct OpenCompanionDirectKey: EnvironmentKey {
     static let defaultValue: ((_ hostID: String, _ companionID: String) -> Void)? = nil
 }
+private struct ReturnToCompanionKey: EnvironmentKey {
+    static let defaultValue: ((_ hostID: String, _ companionID: String) -> Void)? = nil
+}
+/// Opens a chat a companion or parent chat links to: `route` on the link's machine, or on `hostID`
+/// (the screen's host) without one. Explains why when that machine can't be reached.
+typealias OpenLinkedChat = (_ link: CompanionLinkHost?, _ hostID: String, _ route: BrowseRoute) -> Void
+private struct OpenLinkedChatKey: EnvironmentKey {
+    static let defaultValue: OpenLinkedChat? = nil
+}
 private struct RouteHostKey: EnvironmentKey {
     static let defaultValue: String? = nil
 }
@@ -170,6 +193,15 @@ extension EnvironmentValues {
     var openCompanionDirect: ((_ hostID: String, _ companionID: String) -> Void)? {
         get { self[OpenCompanionDirectKey.self] }
         set { self[OpenCompanionDirectKey.self] = newValue }
+    }
+    /// Back from a chat to the companion on another host that started it.
+    var returnToCompanion: ((_ hostID: String, _ companionID: String) -> Void)? {
+        get { self[ReturnToCompanionKey.self] }
+        set { self[ReturnToCompanionKey.self] = newValue }
+    }
+    var openLinkedChat: OpenLinkedChat? {
+        get { self[OpenLinkedChatKey.self] }
+        set { self[OpenLinkedChatKey.self] = newValue }
     }
     /// Replaces the current screen in the browse stack (an ended terminal's Relaunch, I14-3), so
     /// Back skips the screen it replaced.

@@ -2,6 +2,7 @@ import { For, Show, createMemo } from 'solid-js'
 
 import { parseLook, parseShape, type CompanionLook, type CubbyShape } from '../lib/companionLooks'
 import { companion } from '../lib/companion_state'
+import { remoteChatNotice } from '../lib/connections'
 import {
   mentionFragmentHref, mentionTooltip, parseMentionFragmentHref, splitMentionSegments,
   type DraftChip, type MentionKind, type MentionRef,
@@ -167,7 +168,10 @@ function remoteHostLabel(host: string): string {
   const match = store.connections()?.connections.find(
     (row) => row.runtime_id === host || row.profile_id === host || row.label === host,
   )
-  return match?.label || host
+  if (match?.label) return match.label
+  // An unpaired host's token is a bare runtime id: use the crew's name for it.
+  const crew = companion.crewIndex().find((row) => row.host?.runtime_id === host)
+  return crew?.host?.label || (/^[0-9a-f]{32}$/.test(host) ? 'another machine' : host)
 }
 
 /// Navigates to a companion or agent chat referenced by a mention token.
@@ -209,7 +213,7 @@ export async function navigateToMention(ref: MentionRef): Promise<void> {
     store.threadsByWorkspace()[ref.workspace_id]?.some((row) => row.local_thread_id === ref.thread_id),
   )
   if (isRemoteHost(ref.host) && !hasLocally) {
-    store.setNotice(`Chat "${ref.title}" is on ${remoteHostLabel(ref.host!)} and is not mounted locally.`)
+    store.setNotice(remoteChatNotice(remoteHostLabel(ref.host!)))
     return
   }
   const opened = await store.openChat(ref.workspace_id, ref.thread_id)

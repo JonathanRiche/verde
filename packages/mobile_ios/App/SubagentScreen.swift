@@ -21,6 +21,7 @@ struct SubagentScreen: View {
     @Environment(\.openRoute) private var openRoute
     @Environment(\.routeHost) private var routeHost
     @Environment(\.openHostRoute) private var openHostRoute
+    @Environment(\.openLinkedChat) private var openLinkedChat
     @Environment(\.openCompanionDirect) private var openCompanionDirect
     @Environment(\.openCompanionSkill) private var openCompanionSkill
     @Environment(\.companionEntry) private var companionEntry
@@ -175,6 +176,7 @@ struct SubagentScreen: View {
                                     roster: companionEntry?.roster,
                                     openCompanionDirect: openCompanionDirect,
                                     openHostRoute: openHostRoute,
+                                    openLinkedChat: openLinkedChat,
                                     openRoute: openRoute
                                 )
                             }

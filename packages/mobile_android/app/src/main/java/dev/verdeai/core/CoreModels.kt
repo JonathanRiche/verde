@@ -329,6 +329,7 @@ data class ChatLinkedAgent(
     val `updated_at_ms`: Long = 0,
     val `hidden`: Boolean = false,
     val `needs_you`: Boolean = false,
+    val `host`: CompanionLinkHost? = null,
 )
 
 @Serializable
@@ -3999,6 +4000,7 @@ data class CompanionNeedsYouCard(
     val `decision_id`: String = "",
     val `waiting_on`: String = "",
     val `relevance`: String = "",
+    val `host`: CompanionLinkHost? = null,
     val `created_at_ms`: Long = 0,
     val `detail_json`: String = "{}",
 )
@@ -4033,6 +4035,7 @@ data class CompanionCrewEntry(
     val `needs_you`: Boolean = false,
     val `started_at_ms`: Long = 0,
     val `updated_at_ms`: Long = 0,
+    val `host`: CompanionLinkHost? = null,
 )
 
 @Serializable

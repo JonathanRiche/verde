@@ -39,9 +39,12 @@ import androidx.navigation.navArgument
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import dev.verdeai.core.ChatLinkedAgent
 import dev.verdeai.core.CompanionAvatarRing
+import dev.verdeai.core.CompanionLinkHost
 import dev.verdeai.core.FileCitation
 import dev.verdeai.core.MentionRef
+import dev.verdeai.core.MentionRefKind
 import dev.verdeai.core.Pane
 import dev.verdeai.core.ThreadSummary
 
@@ -181,6 +184,14 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     fun openOn(host: String, route: String) {
         val now = hosts.state.value
         if (now.active == host && now.pairing == null) open(route, host) else hosts.select(host) { open(route, host) }
+    }
+    var linkedChatNotice by rememberSaveable { mutableStateOf<String?>(null) }
+    /** Opens a crew or linked chat over the current screen, on the machine it runs on; Back returns here. */
+    fun openLinkedChat(host: CompanionLinkHost?, ws: String, thread: String, currentHost: String) {
+        when (val target = resolveLinkedChat(host, currentHost, devices)) {
+            is LinkedChatTarget.Open -> nav.navigate(Routes.thread(ws, thread, target.hostId))
+            is LinkedChatTarget.Unavailable -> linkedChatNotice = target.message
+        }
     }
     fun pairDevice() {
         val unpaired = hostsState.rows.firstOrNull { it.view?.auth_state == "unpaired" }
@@ -528,12 +539,23 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     val originIndex by companion.crewIndex.collectAsState()
     // One read once the list loads (not at startup); the core keeps it live on `companions` changes.
     LaunchedEffect(companionState.available, browseState.hostId) { if (companionState.available) companion.refreshCrewIndex() }
+    // Named by host, so Back from a chat on another machine finds it again.
+    fun openCompanionHere(id: String) { browseState.hostId?.let { nav.openCompanion(it, id) } ?: nav.openCompanion(id) }
     val companionOrigin: (String, String) -> CompanionOrigin? = { ws, thread ->
         // The crew index knows every companion's chats; older hosts only the active one's crew.
         val starter = companionStartedChat(originIndex, ws, thread)?.let { id -> companionState.companions?.firstOrNull { it.id == id } }
             ?: companionActive?.takeIf { it.thread_id != thread && startedByCompanion(originCrew, ws, thread) }
         // Single top: going back and forth between a crew chat and its companion never stacks copies.
-        starter?.let { a -> CompanionOrigin(a.displayName, a.avatar) { nav.openCompanion(a.id) } }
+        starter?.let { a -> CompanionOrigin(a.displayName, a.avatar) { openCompanionHere(a.id) } }
+            // A crew chat of a companion on another machine: only that machine knows it started this one.
+            ?: visibleThreadHost?.let { remoteCrewStarter(devices.devices, it, ws, thread) }?.let { (home, a) ->
+                CompanionOrigin(a.displayName, a.avatar) {
+                    val from = nav.previousBackStackEntry
+                    if (from?.destination?.route == Routes.COMPANION_ON_HOST && from.arguments?.getString("host") == home &&
+                        from.arguments?.getString("id") == a.id) nav.popBackStack()
+                    else openCompanionTarget(home, a.id)
+                }
+            }
     }
     val companionDirectory = remember(companionState.companions) {
         val list = companionState.companions.orEmpty()
@@ -542,7 +564,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     val askedMap by companion.asked.collectAsState()
     val companionAskedChips: (String, String) -> List<CompanionOrigin> = { ws, thread ->
         askedFrom(askedMap, originIndex?.last_asked, ws, thread).mapNotNull { id -> companionState.companions?.firstOrNull { it.id == id } }
-            .map { c -> CompanionOrigin(c.displayName, c.avatar) { nav.openCompanion(c.id) } }
+            .map { c -> CompanionOrigin(c.displayName, c.avatar) { openCompanionHere(c.id) } }
     }
     // Sheets the companion screen opens over the shell.
     var companionEditing by rememberSaveable { mutableStateOf(false) }
@@ -584,18 +606,38 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     val mentionCatalog = remember(devices, hostsState.active, companionState) {
         buildMentionCatalog(devices, hostsState.active, companionState)
     }
-    val openMentionTarget: (MentionRef, String?) -> Unit = { mention, originHost ->
+    /** The other machine a chat named on [hostId]'s screens runs on, if a companion there started it. */
+    fun crewHostOf(hostId: String, ws: String, thread: String): CompanionLinkHost? {
+        val device = devices.devices.find { it.hostId == hostId }
+        val live = companionState.takeIf { it.hostId == hostId }
+        return crewChatHost(ws, thread, (live?.view ?: device?.companions)?.crew?.links.orEmpty(),
+            originIndex.takeIf { live != null } ?: device?.crewIndex, needsCards.takeIf { live != null })
+    }
+    val openMentionTarget: (MentionRef, String?) -> Unit = open@{ mention, originHost ->
+        val here = originHost?.takeIf { it.isNotEmpty() } ?: browseState.hostId ?: hostsState.active
+        // A mention that names no machine can still be a crew chat on another one.
+        if (mention.kind == MentionRefKind.chat && mention.host.isNullOrBlank() && here != null) {
+            crewHostOf(here, mention.workspace_id, mention.thread_id)?.let { host ->
+                openLinkedChat(host, mention.workspace_id, mention.thread_id, here)
+                return@open
+            }
+        }
         val resolved = resolveMentionTarget(
             mention = mention,
-            originHostId = originHost?.takeIf { it.isNotEmpty() } ?: browseState.hostId ?: hostsState.active,
+            originHostId = here,
             hosts = hosts.state.value.rows,
             devices = devicesModel.state.value.devices,
             roster = unifiedRoster,
         )
         when (resolved) {
             is MentionTarget.Companion -> openCompanionTarget(resolved.hostId, resolved.companionId)
-            is MentionTarget.Chat -> openOn(resolved.hostId, Routes.thread(resolved.workspaceId, resolved.threadId, resolved.hostId))
-            null -> Unit
+            is MentionTarget.Chat -> {
+                val device = devices.devices.find { it.hostId == resolved.hostId }?.takeIf { resolved.hostId != here }
+                val blocked = device?.let { resolveLinkedChat(CompanionLinkHost(canonicalHostIdOf(it), it.label), resolved.hostId, devices) }
+                if (blocked is LinkedChatTarget.Unavailable) linkedChatNotice = blocked.message
+                else openOn(resolved.hostId, Routes.thread(resolved.workspaceId, resolved.threadId, resolved.hostId))
+            }
+            null -> if (!mention.host.isNullOrBlank()) linkedChatNotice = "It runs on another machine, which isn't paired with this phone."
         }
     }
     var ambiguousFile by remember { mutableStateOf<FileCitationResolution.Ambiguous?>(null) }
@@ -652,7 +694,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
                     nav.popBackStack()
                 }
             },
-            onOpenChat = { ws, chat -> nav.navigate(Routes.thread(ws, chat, targetHost)) },
+            onOpenChat = { ws, chat -> openLinkedChat(crewHostOf(targetHost, ws, chat), ws, chat, targetHost) },
             onCitation = { ws, citation -> openCitation(targetHost, ws, citation) },
             onMention = { mention -> openMentionTarget(mention, targetHost) },
             onEdit = { companionEditing = true },
@@ -977,6 +1019,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
                     Graph(nav, hosts, browse, manage, devices.devices, companionsTab, companionScreen,
                         openCitation = openCitation,
                         openMention = openMentionTarget,
+                        openAgent = { agent, host -> openLinkedChat(agent.host, agent.workspace_id, agent.local_thread_id, host) },
                         // The list is the root on one-pane windows; beside it, the empty detail.
                         home = { if (docked) DetailPlaceholder() else chatList(Modifier, null) },
                         onUse = { nav.popBackStack(Routes.HOME, inclusive = false) }) { thread, action -> setThreadAction(thread to action) }
@@ -1007,10 +1050,11 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             }
         }) { companionEditing = false; companionCreating = false; companionCreateInitialHost = null }
     if (companionRoutines) companionNow.active?.let { a ->
-        ScheduledSheet(companion, manage, browseState, a, onOpenChat = { ws, chat -> companionRoutines = false; open(Routes.thread(ws, chat)) },
+        ScheduledSheet(companion, manage, browseState, a, onOpenChat = { ws, chat -> companionRoutines = false; open(Routes.thread(ws, chat, hostsState.active)) },
             onDismiss = { companionRoutines = false })
     }
     devicePick?.let { (title, action) -> DevicePickerDialog(title, devices, onPick = { devicePick = null; action(it) }) { devicePick = null } }
+    linkedChatNotice?.let { message -> LinkedChatUnavailableDialog(message) { linkedChatNotice = null } }
     ambiguousFile?.let { choice ->
         AmbiguousFileHostDialog(
             citation = choice.citation,
@@ -1081,19 +1125,20 @@ private fun Graph(nav: NavHostController, hosts: HostsModel, browse: BrowseModel
     companionsTab: @Composable () -> Unit, companionScreen: @Composable (String?, String) -> Unit,
     openCitation: (String?, String, FileCitation) -> Unit,
     openMention: (MentionRef, String?) -> Unit,
+    openAgent: (agent: ChatLinkedAgent, currentHost: String) -> Unit,
     home: @Composable () -> Unit, onUse: () -> Unit,
     onThreadAction: (ThreadSummary, String) -> Unit) {
     val openPane: (Pane) -> Unit = { pane ->
         val thread = pane.thread_id
         val terminal = pane.terminal_id
-        if (pane.kind == "chat" && thread != null) nav.navigate(Routes.thread(pane.workspace_id, thread))
+        if (pane.kind == "chat" && thread != null) nav.navigate(Routes.thread(pane.workspace_id, thread, browse.state.value.hostId))
         else if (pane.kind == "terminal" && terminal != null) nav.navigate(Routes.terminal(pane.workspace_id, terminal))
     }
-    val openThread: (ThreadSummary) -> Unit = { nav.navigate(Routes.thread(it.workspace_id, it.thread_id)) }
+    val openThread: (ThreadSummary) -> Unit = { nav.navigate(Routes.thread(it.workspace_id, it.thread_id, browse.state.value.hostId)) }
     val openWorkspace: (String) -> Unit = { nav.navigate(Routes.workspace(it)) }
     val showHosts: () -> Unit = { nav.navigate(Routes.HOSTS) { launchSingleTop = true } }
     val openFile: (String, FileCitation) -> Unit = { ws, citation -> openCitation(null, ws, citation) }
-    val openAsked: (String, String) -> Unit = { ws, thread -> nav.navigate(Routes.thread(ws, thread)) }
+    val openAsked: (String, String) -> Unit = { ws, thread -> nav.navigate(Routes.thread(ws, thread, browse.state.value.hostId)) }
     val pair: () -> Unit = {
         browse.state.value.hostId?.let { id -> if (browse.state.value.row?.view?.auth_state != "signing_out") hosts.showPairing(id) }
         showHosts()
@@ -1140,7 +1185,7 @@ private fun Graph(nav: NavHostController, hosts: HostsModel, browse: BrowseModel
             val expectedHost = args?.getString("host").orEmpty()
             ThreadRoute(hosts, browse, manage, ws, threadId, showHosts,
                 onCitation = { openCitation(expectedHost.takeIf { h -> h.isNotEmpty() }, ws, it) }, onThreadAction = onThreadAction,
-                onOpenThread = { nav.navigate(Routes.thread(ws, it, expectedHost)) }, onOpenAgent = { childWs, child -> nav.navigate(Routes.thread(childWs, child, expectedHost)) },
+                onOpenThread = { nav.navigate(Routes.thread(ws, it, expectedHost)) }, onOpenAgent = { openAgent(it, expectedHost.ifEmpty { browse.state.value.hostId.orEmpty() }) },
                 onOpenSubagent = { ref -> nav.navigate(Routes.subagent(ws, threadId, listOf(ref), expectedHost)) },
                 onMention = { openMention(it, expectedHost.takeIf { h -> h.isNotEmpty() }) },
                 hostId = expectedHost.takeIf { it.isNotEmpty() }) { nav.popBackStack() }
@@ -1221,7 +1266,7 @@ private fun androidx.navigation.NavGraphBuilder.manageRoutes(nav: NavHostControl
     openThread: (ThreadSummary) -> Unit, openWorkspace: (String) -> Unit) {
     composable(ManageRoutes.HISTORY) { HistoryScreen(browse, manage, openThread) { nav.popBackStack() } }
     val created: (String, String) -> Unit = { ws, thread ->
-        nav.navigate(Routes.thread(ws, thread)) { popUpTo(nav.currentBackStackEntry?.destination?.id ?: 0) { inclusive = true } }
+        nav.navigate(Routes.thread(ws, thread, browse.state.value.hostId)) { popUpTo(nav.currentBackStackEntry?.destination?.id ?: 0) { inclusive = true } }
     }
     val addWorkspace = { nav.navigate(ManageRoutes.ADD_WORKSPACE) }
     composable(ManageRoutes.NEW_CHAT) { NewChatScreen(browse, manage, null, created, addWorkspace) { nav.popBackStack() } }

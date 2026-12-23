@@ -45,7 +45,7 @@ internal fun notificationRouteOnHost(
 ): String {
     val companionId = resolveNotificationCompanionId(link, roster, activeHostCompanions)
     return if (companionId != null) Routes.companion(link.hostId, companionId)
-    else Routes.thread(link.workspaceId, link.threadId)
+    else Routes.thread(link.workspaceId, link.threadId, link.hostId)
 }
 
 /**

@@ -564,6 +564,27 @@ test "ask validates, sends the chat context and records the chip" {
     try expect(p.get(try f.params("companion.ask"), "context") == .null);
 }
 
+test "crew rows and cards on another machine keep that machine; local ones have none" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loadedR2(&f);
+    _ = try f.intent("companion_crew_index_refresh", .{});
+    _ = try f.reply("companion.crew.list",
+        \\{"crew":[{"companion_id":"cmp_a","workspace_id":"ws","thread_id":"local","status":"running"},{"companion_id":"cmp_a","workspace_id":"ws2","thread_id":"remote","status":"running","runtime_id":"rt-richetech","host_label":"Richetech"}]}
+    );
+    const crew = p.rows(p.get(try f.panel("companion_crew_index"), "crew"));
+    try expect(p.get(crew[0], "host") == .null);
+    try eql("rt-richetech", p.s(p.get(crew[1], "host"), "runtime_id"));
+    try eql("Richetech", p.s(p.get(crew[1], "host"), "label"));
+    _ = try f.intent("companion_needs_you_refresh", .{});
+    _ = try f.reply("companion.needs_you.list",
+        \\{"cards":[{"kind":"approval","id":"a1","workspace_id":"ws","thread_id":"local"},{"kind":"approval","id":"a2","workspace_id":"ws2","thread_id":"remote","runtime_id":"rt-richetech","host_label":"Richetech"}]}
+    );
+    const cards = p.rows(p.get(try f.panel("companion_needs_you"), "cards"));
+    try expect(p.get(cards[0], "host") == .null);
+    try eql("rt-richetech", p.s(p.get(cards[1], "host"), "runtime_id"));
+}
+
 test "a companions change re-reads every loaded panel and the crew" {
     var f = try Fixture.init(all_scopes);
     defer f.deinit();

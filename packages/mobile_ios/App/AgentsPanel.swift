@@ -186,7 +186,8 @@ struct AgentsPanel: View {
                                     .padding(.horizontal, 8).padding(.vertical, 4)
                                     .background(VerdeTheme.alternate, in: Capsule())
                                 Text([agent.provider, agent.model].filter { !$0.isEmpty }.joined(separator: " · "))
-                                Text(workspaces.first { $0.workspace_id == agent.workspace_id }?.label ?? agent.workspace_id)
+                                let workspace = workspaces.first { $0.workspace_id == agent.workspace_id }?.label
+                                Text(agent.host?.placeLabel ?? workspace ?? agent.workspace_id)
                                 if agent.updated_at_ms > 0 {
                                     Text(agoLabel(agent.updated_at_ms, Int64(Date().timeIntervalSince1970 * 1000)))
                                 }
@@ -464,7 +465,7 @@ struct CompanionCrewBar: View {
         let statusColor = crewStatusColor(status: link.status, needsYou: link.needs_you)
         let timeText = crewTimeText(active: link.isActive, startedAtMs: link.started_at_ms, updatedAtMs: link.updated_at_ms, nowMs: nowMs)
         let providerName = link.provider.isEmpty ? nil : providerDisplayName(link.provider)
-        let spoken = [link.displayTitle, statusLabel, providerName, timeText].compactMap { $0 }.joined(separator: ", ")
+        let spoken = [link.displayTitle, link.host?.placeLabel, statusLabel, providerName, timeText].compactMap { $0 }.joined(separator: ", ")
         return Button {
             collapse()
             open(link)
@@ -476,6 +477,12 @@ struct CompanionCrewBar: View {
                     .foregroundStyle(VerdeTheme.text)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                if let host = link.host {
+                    Text(host.placeLabel)
+                        .font(VerdeTheme.ui(12))
+                        .foregroundStyle(VerdeTheme.muted)
+                        .lineLimit(1)
+                }
                 Spacer(minLength: 6)
                 Text(statusLabel)
                     .font(VerdeTheme.ui(12))

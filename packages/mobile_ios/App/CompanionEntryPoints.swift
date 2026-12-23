@@ -181,47 +181,62 @@ func companionAskedText(name: String, status: String) -> String {
 struct CompanionStartedByBar: View {
     let workspaceID: String
     let threadID: String
+    let browse: BrowseModel
     @Environment(\.companionLauncher) private var launcher
+    @Environment(\.returnToCompanion) private var returnToCompanion
+
+    /// The other hosts that can say whether one of their companions started this chat.
+    private var readyHosts: String {
+        browse.hosts.rows.filter { $0.view?.phase == "ready" }.map(\.saved.id).joined(separator: ",")
+    }
 
     var body: some View {
-        if let launcher {
-            let model = launcher.model
-            VStack(spacing: 0) {
-                if let row = model.startedBy(workspace: workspaceID, thread: threadID) {
-                    HStack(spacing: 8) {
-                        HStack(spacing: 6) {
-                            CompanionAvatar(entry: row, width: 18, badges: false, decorative: true).frame(width: 22, height: 22)
-                            Text("started by \(row.name)").font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted).lineLimit(1)
-                        }
-                        .accessibilityElement(children: .combine)
-                        Spacer(minLength: 4)
-                        back(row, launcher: launcher, label: "↩ Back to \(row.name)")
-                    }
-                    .accessibilityIdentifier("chat-started-by")
-                }
-                if let asked = model.lastAsked(workspace: workspaceID, thread: threadID) {
-                    HStack(spacing: 6) {
-                        CompanionAvatar(entry: asked.row, width: 18, badges: false, decorative: true).frame(width: 22, height: 22)
-                        Text(companionAskedText(name: asked.row.name, status: asked.status)).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted)
-                        Spacer(minLength: 4)
-                        back(asked.row, launcher: launcher, label: "Open \(asked.row.name)")
-                    }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityIdentifier("chat-asked-companion")
-                }
+        VStack(spacing: 0) {
+            if let launcher, let row = launcher.model.startedBy(workspace: workspaceID, thread: threadID) {
+                startedBy(row) { open(row, launcher: launcher) }
+            } else if let returnToCompanion, let owner = remoteCrewChatOwner(browse, workspace: workspaceID, thread: threadID) {
+                startedBy(owner.row) { returnToCompanion(owner.hostID, owner.row.id) }
             }
-            .padding(.horizontal, 12)
-            .task { await model.loadCrewIndex() }
+            if let launcher, let asked = launcher.model.lastAsked(workspace: workspaceID, thread: threadID) {
+                HStack(spacing: 6) {
+                    CompanionAvatar(entry: asked.row, width: 18, badges: false, decorative: true).frame(width: 22, height: 22)
+                    Text(companionAskedText(name: asked.row.name, status: asked.status)).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted)
+                    Spacer(minLength: 4)
+                    back(asked.row, label: "Open \(asked.row.name)") { open(asked.row, launcher: launcher) }
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("chat-asked-companion")
+            }
+        }
+        .padding(.horizontal, 12)
+        .task(id: readyHosts) {
+            if let launcher { await launcher.model.loadCrewIndex() }
+            CompanionModel.loadOtherCrewIndexes(browse)
         }
     }
 
-    private func back(_ row: CompanionRow, launcher: CompanionLauncher, label: String) -> some View {
-        Button {
-            Task {
-                await launcher.model.select(row.id)
-                launcher.open()
+    private func startedBy(_ row: CompanionRow, back action: @escaping () -> Void) -> some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                CompanionAvatar(entry: row, width: 18, badges: false, decorative: true).frame(width: 22, height: 22)
+                Text("started by \(row.name)").font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted).lineLimit(1)
             }
-        } label: {
+            .accessibilityElement(children: .combine)
+            Spacer(minLength: 4)
+            back(row, label: "↩ Back to \(row.name)", action: action)
+        }
+        .accessibilityIdentifier("chat-started-by")
+    }
+
+    private func open(_ row: CompanionRow, launcher: CompanionLauncher) {
+        Task {
+            await launcher.model.select(row.id)
+            launcher.open()
+        }
+    }
+
+    private func back(_ row: CompanionRow, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
             Text(label).font(VerdeTheme.ui(12, bold: true)).lineLimit(1)
                 .padding(.horizontal, 10).padding(.vertical, 5)
                 .background(VerdeTheme.accent.opacity(0.14), in: Capsule())

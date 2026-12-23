@@ -54,6 +54,16 @@ struct VerdeApp: App {
 
 private struct PairingSheet: Identifiable { let id: String }
 
+/// Says why a chat on another machine can't open here.
+private struct LinkedChatAlert: ViewModifier {
+    @Binding var message: String?
+    func body(content: Content) -> some View {
+        content.alert("Can't open this chat", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } }), presenting: message) { _ in
+            Button("OK", role: .cancel) {}
+        } message: { text in Text(text) }
+    }
+}
+
 /// Owns app-wide signals: scene phase → foreground/background, NWPathMonitor →
 /// network_changed, and pairing links. HostsModel fans each out to every host core.
 ///
@@ -118,6 +128,8 @@ struct RootView: View {
     @State private var companionSettingsLive = false
     /// The Live call bar's captions and full view, shared with the companion sheet.
     @State private var livePill = LivePillState()
+    /// Why a chat on another machine can't open.
+    @State private var linkedChatNotice: String?
 
     @MainActor
     init(hosts: HostsModel, browse: BrowseModel, push: PushRegistry, companion: CompanionModel, companionVoice: CompanionVoice,
@@ -197,6 +209,8 @@ struct RootView: View {
                 openCompanionDirect(hostID: hostID, companionID: companionID, fromList: true)
             })
             .environment(\.openCompanionSkill, openCompanionSkill)
+            .environment(\.openLinkedChat, openLinkedChat)
+            .environment(\.returnToCompanion, returnToCompanion)
             .environment(\.companionLauncher, companionLauncher)
             .environment(\.companionEntry, companionEntry)
             .environment(\.companionDestination, { hostID, companionID in AnyView(companionScreen(hostID: hostID, companionID: companionID)) })
@@ -541,7 +555,7 @@ struct RootView: View {
     /// the selected companion's home host; the needs list's rows on the device that owns them).
     private func companionScreen(hostID: String, companionID: String?) -> some View {
         CompanionSheet(model: companion, browse: browse, voice: companionVoice, live: live, pill: livePill, open: { route in
-            path.append(HostRoute(host: hostID, route: route))
+            openFromCompanion(route, hostID: hostID)
         }, showHome: {
             path = []
         }, onHosts: {
@@ -557,6 +571,44 @@ struct RootView: View {
                 openCompanionDirect(hostID: createdHostID, companionID: createdID)
             }
         })
+    }
+
+    /// A chat a companion's screen opens runs on the companion's host unless its crew names another machine.
+    private func openFromCompanion(_ route: BrowseRoute, hostID: String) {
+        var link: CompanionLinkHost?
+        if case .thread(let workspace, let thread) = route {
+            link = linkedChats(browse, hostID: hostID).host(workspace: workspace, thread: thread)
+        }
+        openLinkedChat(link, hostID, route)
+    }
+
+    /// Pushed over what is open, so Back returns to the companion or parent chat on its own host.
+    private func openLinkedChat(_ link: CompanionLinkHost?, _ hostID: String, _ route: BrowseRoute) {
+        if companionSurface.companionsOpen { companionSurface.companionsOpen = false }
+        guard let link else {
+            path.append(HostRoute(host: hostID, route: route))
+            return
+        }
+        switch resolveLinkedChat(host: link, currentHostID: hostID, hosts: unifiedHostInputs) {
+        case .open(let target):
+            path.append(HostRoute(host: target, route: route))
+        case .unavailable(let message):
+            Task { @MainActor in
+                // The sheet the chat was tapped in may still be closing, and SwiftUI drops an alert shown over that.
+                for _ in 0..<40 where NavigationSlide.presenting() { try? await Task.sleep(for: .milliseconds(50)) }
+                linkedChatNotice = message
+            }
+        }
+    }
+
+    /// From a chat on another machine back to the companion that started it, on the companion's own host.
+    private func returnToCompanion(hostID: String, companionID: String) {
+        companionSurface.flushActiveDraft()
+        if let found = unifiedRoster.find(hostID: hostID, companionID: companionID) {
+            companionSurface.retainedSidebarCompanion = RetainedSidebarCompanion(hostID: found.hostID, companionID: found.row.id, entry: found)
+        }
+        if hosts.active != hostID { _ = hosts.select(hostID) }
+        navigation.returnToCompanion(host: hostID, companionID: companionID)
     }
 
     /// Replaces the content beside the list column without a push animation; pushes otherwise.
@@ -602,6 +654,7 @@ struct RootView: View {
             ).preferredColorScheme(appearance.resolvedScheme)
         }
         .modifier(AddHostAlert(model: hosts, isPresented: $addingDevice))
+        .modifier(LinkedChatAlert(message: $linkedChatNotice))
     }
 
     private var themeRefreshKey: String {
@@ -985,6 +1038,12 @@ final class GraceBackgroundTask {
             }
         }
         return nil
+    }
+
+    /// A sheet or another modal is over the app, or still closing.
+    static func presenting() -> Bool {
+        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
+            .contains { !$0.isHidden && $0.rootViewController?.presentedViewController != nil }
     }
 
     private static func running(in controller: UIViewController?) -> UIViewControllerTransitionCoordinator? {

@@ -89,6 +89,8 @@ class CompanionDockNavigationTest {
         question: ChatQuestionCard? = null,
         history: List<ChatQuestionCard> = emptyList(),
         toolRows: List<ChatRow> = emptyList(),
+        crewByHost: Map<String, CompanionLink> = emptyMap(),
+        offlineHosts: Set<String> = emptySet(),
     ) {
         val store = Store()
         store.values[HostsModel.CATALOG_KEY] = CoreJson.encodeToString(HostCatalog(savedHosts, activeHost))
@@ -114,6 +116,9 @@ class CompanionDockNavigationTest {
                             defaultProvider = cat?.first ?: "codex",
                             defaultModel = cat?.second ?: "gpt-5",
                             defaultModelLabel = cat?.third ?: "GPT-5",
+                            crewLink = crewByHost[saved.id],
+                            runtimeId = if (saved.id == "richetech") RICHETECH_RUNTIME else null,
+                            offline = saved.id in offlineHosts,
                         ).also(cores::add)
                         CoreHost.create(Config(1, saved.id, saved.label, null, null, 1, "", 0uL), EffectExecutor(store, saved.id), fake)
                     }
@@ -1083,6 +1088,109 @@ class CompanionDockNavigationTest {
         compose.onNode(hasContentDescription("Juniper", substring = true) and avatar).assertExists()
     }
 
+    // ---- Crew chats on another machine ----
+
+    /** Juniper on Lightning with one crew chat; Richetech is saved under an id that isn't its runtime id. */
+    private fun launchWithCrew(host: CompanionLinkHost?, richetechPaired: Boolean = true, richetechOffline: Boolean = false): Pair<FakeCore, FakeCore?> {
+        launch(
+            savedHosts = listOfNotNull(SavedHost("lightning", "Lightning"), SavedHost("richetech", "Richetech").takeIf { richetechPaired }),
+            activeHost = "lightning", activeCompanionId = JUNIPER,
+            companionsByHost = mapOf("lightning" to listOf(CompanionEntry(JUNIPER, "Juniper", thread_id = JUNIPER_THREAD, workspace_id = COMPANIONS_WS)),
+                "richetech" to emptyList()),
+            crewByHost = mapOf("lightning" to CompanionLink(host = host, link_id = "l1", workspace_id = CREW_WS, local_thread_id = CREW_THREAD,
+                title = "Build iPhone app", provider = "codex", status = "running", status_label = "Working")),
+            offlineHosts = if (richetechOffline) setOf("richetech") else emptySet(),
+        )
+        await { compose.onAllNodes(hasContentDescription("Juniper", substring = true) and avatar).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNode(avatar).performClick()
+        assertFullSizeCompanion("Juniper")
+        await { exists(CREW_STRIP_BAR) }
+        return cores.first { it.saved.id == "lightning" } to cores.firstOrNull { it.saved.id == "richetech" }
+    }
+
+    private fun tapCrewStripRow() {
+        compose.onNodeWithTag(CREW_STRIP_BAR).performClick()
+        await { exists("crew-strip-row-l1") }
+        compose.onNodeWithTag("crew-strip-row-l1").performClick()
+    }
+
+    private fun focusedCrew(core: FakeCore?) = core!!.events.any { it is EventFocus && it.thread_id == CREW_THREAD }
+
+    @Test fun aCrewChatOnAPairedMachineOpensThereAndBothWaysBackReturnToTheCompanion() {
+        val (lightning, richetech) = launchWithCrew(CompanionLinkHost(RICHETECH_RUNTIME, "Richetech"))
+        compose.onNodeWithTag(CREW_STRIP_BAR).performClick()
+        await { exists("crew-strip-row-l1") }
+        // The machine stands where a local row has its workspace.
+        compose.onNodeWithTag("crew-strip-row-l1").assert(hasContentDescription("Richetech", substring = true))
+        compose.onNode(hasText("Richetech") and hasAnyAncestor(hasTestTag("crew-strip-row-l1")), useUnmergedTree = true).assertExists()
+        compose.onNodeWithTag("crew-strip-row-l1").performClick()
+        await { hosts.state.value.active == "richetech" && !exists(COMPANION_SCREEN) && focusedCrew(richetech) }
+        assertFalse(focusedCrew(lightning))
+        compose.onNodeWithText("This chat is no longer on the host.").assertDoesNotExist()
+        await { compose.onAllNodesWithText("Richetech", substring = true).fetchSemanticsNodes().isNotEmpty() }
+
+        // "Back to Juniper" returns to Juniper on Lightning, though Richetech doesn't know Juniper.
+        await { exists("companion-back-to") }
+        compose.onNodeWithTag("companion-back-to").performClick()
+        assertFullSizeCompanion("Juniper")
+        await { hosts.state.value.active == "lightning" }
+        compose.onNodeWithTag("companion-home-host").assertTextEquals("Lightning")
+
+        // And so does system Back.
+        await { exists(CREW_STRIP_BAR) }
+        tapCrewStripRow()
+        await { hosts.state.value.active == "richetech" && !exists(COMPANION_SCREEN) }
+        backPress()
+        assertFullSizeCompanion("Juniper")
+        await { hosts.state.value.active == "lightning" }
+        // Nothing stacked: one more Back leaves the companion.
+        backPress()
+        await { !exists(COMPANION_SCREEN) }
+    }
+
+    @Test fun theCrewListUnderMoreOpensTheChatOnItsMachine() {
+        val (_, richetech) = launchWithCrew(CompanionLinkHost(RICHETECH_RUNTIME, "Richetech"))
+        compose.onNodeWithTag("companion-tab-More").performClick()
+        compose.onNodeWithTag("companion-tab-Crew").performClick()
+        await { exists("companion-crew") }
+        compose.onNode(hasText("Richetech") and hasAnyAncestor(hasTestTag("companion-crew"))).assertExists()
+        compose.onNode(hasContentDescription("Build iPhone app", substring = true) and hasAnyAncestor(hasTestTag("companion-crew"))).performClick()
+        await { hosts.state.value.active == "richetech" && focusedCrew(richetech) }
+    }
+
+    private fun assertStaysWithNotice(message: String) {
+        await { exists(LINKED_CHAT_UNAVAILABLE) }
+        compose.onNodeWithText(message).assertExists()
+        assertEquals("lightning", hosts.state.value.active)
+        assertNull(hosts.state.value.pairing)
+        assertTrue(cores.none(::focusedCrew))
+        compose.onNodeWithText("OK").performClick()
+        await { !exists(LINKED_CHAT_UNAVAILABLE) }
+        assertFullSizeCompanion("Juniper")
+    }
+
+    @Test fun aCrewChatOnAnUnpairedMachineSaysSoAndStaysPut() {
+        launchWithCrew(CompanionLinkHost(RICHETECH_RUNTIME, "Richetech"), richetechPaired = false)
+        tapCrewStripRow()
+        assertStaysWithNotice("It runs on Richetech, which isn't paired with this phone.")
+    }
+
+    @Test fun aCrewChatOnAnOfflineMachineSaysSoAndStaysPut() {
+        launchWithCrew(CompanionLinkHost(RICHETECH_RUNTIME, "Richetech"), richetechOffline = true)
+        tapCrewStripRow()
+        assertStaysWithNotice("It runs on Richetech, which is offline right now.")
+    }
+
+    @Test fun aLocalCrewChatStillOpensOnTheCompanionsMachine() {
+        val (lightning, richetech) = launchWithCrew(null)
+        tapCrewStripRow()
+        await { !exists(COMPANION_SCREEN) && focusedCrew(lightning) }
+        assertEquals("lightning", hosts.state.value.active)
+        assertFalse(focusedCrew(richetech))
+        backPress()
+        assertFullSizeCompanion("Juniper")
+    }
+
     @Test fun newCompanionHomeMachineSelectsRichetechBindsModelsCreatesAndOpensOnRichetech() {
         launch(
             savedHosts = listOf(SavedHost("lightning", "Lightning"), SavedHost("richetech", "Richetech")),
@@ -1204,10 +1312,12 @@ class CompanionDockNavigationTest {
         private val defaultProvider: String = "codex",
         private val defaultModel: String = "gpt-5",
         private val defaultModelLabel: String = "GPT-5",
+        private val crewLink: CompanionLink? = null,
+        runtimeId: String? = null,
+        @Volatile var offline: Boolean = false,
     ) : CoreBridge {
         val events = CopyOnWriteArrayList<Event>()
         @Volatile var freed = false
-        @Volatile var offline = false
         @Volatile var voiceSupported = true
         @Volatile private var activeId = activeCompanionId
         @Volatile private var lastCreated: CompanionCreated? = null
@@ -1223,7 +1333,7 @@ class CompanionDockNavigationTest {
             openedSkill = openedSkill?.copy(status = "ready", content = SKILL_TEXT)
             skillIntent?.let { operations[it] = Operation(it, "succeeded", null) }
         }
-        @Volatile private var row = HostView(saved.id, saved.label, null, null, null, "idle", Lifecycle.background, "paired", "empty",
+        @Volatile private var row = HostView(saved.id, saved.label, null, runtimeId, null, "idle", Lifecycle.background, "paired", "empty",
             if (question != null || history.isNotEmpty()) listOf("chat.questions.v1") else emptyList(),
             if (question != null || history.isNotEmpty()) listOf("chat:read", "chat:write") else emptyList(), null, null, false, null)
         private val replies = mutableMapOf<String, String>()
@@ -1264,7 +1374,8 @@ class CompanionDockNavigationTest {
                     if (!offline) { synced = true; row = row.copy(phase = "ready", sync_state = "ready", connection = "ready", connection_notice = false) }
                     operations[decoded.intent_id] = Operation(decoded.intent_id, "succeeded", null)
                 }
-                is EventTimerFired -> if (decoded.timer_id == "sync") { synced = true; row = row.copy(phase = "ready", sync_state = "ready", connection = "ready", connection_notice = false) }
+                is EventTimerFired -> if (offline) row = row.copy(phase = "failed", connection = "reconnecting", connection_notice = true)
+                    else if (decoded.timer_id == "sync") { synced = true; row = row.copy(phase = "ready", sync_state = "ready", connection = "ready", connection_notice = false) }
                 is EventFocus -> {
                     if (decoded.thread_id != null) {
                         focusedThread = decoded.thread_id
@@ -1357,7 +1468,8 @@ class CompanionDockNavigationTest {
                 can_edit = !offline,
                 last_created = lastCreated,
                 companions = if (synced) companions.toList() else emptyList(),
-                crew = CompanionCrew()), null))
+                crew = crewLink?.takeIf { synced }?.let { CompanionCrew(workspace_id = COMPANIONS_WS, thread_id = JUNIPER_THREAD, links = listOf(it),
+                    summary = CompanionCrewSummary(working_count = 1, active_count = 1, label = "1 crew working"), loaded = true) } ?: CompanionCrew()), null))
             else -> CoreJson.encodeToString(HostsQuery(1, "1", HostsView(listOf(row), emptyList()), null))
         }
 
@@ -1400,6 +1512,9 @@ class CompanionDockNavigationTest {
         const val COMPANIONS_WS = "verde-companions"
         const val JUNIPER_THREAD = "th_juniper"
         const val ASTRA_THREAD = "th_astra"
+        const val CREW_WS = "ws-remote"
+        const val CREW_THREAD = "th_crew"
+        const val RICHETECH_RUNTIME = "9f8e7d6c5b4a39281706f5e4d3c2b1a0"
         /** A bottom-visible message of the companion's conversation (from d06 thread-rich). */
         const val TRANSCRIPT_TEXT = "Provider restarted after an update."
         private fun read(name: String) = CompanionDockNavigationTest::class.java.getResource("/fixtures/k09/$name")!!.readText()

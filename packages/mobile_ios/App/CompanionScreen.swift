@@ -863,7 +863,7 @@ private struct CompanionSummary: View {
                                                 uniquingKeysWith: { a, _ in a })
                         list(activity.map { item in
                             SummaryRow(id: item.id, color: crewColor(item.attention), title: item.title,
-                                       detail: labels[item.workspaceID] ?? item.attention.label, label: item.attention.label,
+                                       detail: item.host?.placeLabel ?? labels[item.workspaceID] ?? item.attention.label, label: item.attention.label,
                                        route: .thread(workspace: item.workspaceID, thread: item.threadID))
                         })
                     }

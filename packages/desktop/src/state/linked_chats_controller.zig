@@ -100,8 +100,13 @@ pub const Entry = struct {
     /// Workspace of the linked chat; empty when it shares the parent's
     /// workspace (older daemons). Machine Companions link across workspaces.
     workspace_id: []u8 = &.{},
+    /// Machine the chat lives on; both empty when it is this one.
+    host_runtime_id: []u8 = &.{},
+    host_label: []u8 = &.{},
 
     fn deinit(self: Entry, allocator: std.mem.Allocator) void {
+        if (self.host_runtime_id.len > 0) allocator.free(self.host_runtime_id);
+        if (self.host_label.len > 0) allocator.free(self.host_label);
         if (self.workspace_id.len > 0) allocator.free(self.workspace_id);
         allocator.free(self.link_id);
         allocator.free(self.local_thread_id);
@@ -268,6 +273,15 @@ pub fn find(self: *Self, workspace_id: []const u8, parent_thread_id: []const u8)
     for (self.parents.items) |*parent| {
         if (std.mem.eql(u8, parent.workspace_id, workspace_id) and
             std.mem.eql(u8, parent.parent_thread_id, parent_thread_id)) return parent;
+    }
+    return null;
+}
+
+/// The listed chat behind a clicked row, whichever parent it is under.
+pub fn entryByLinkId(self: *const Self, link_id: []const u8) ?*const Entry {
+    if (link_id.len == 0) return null;
+    for (self.parents.items) |*parent| {
+        for (parent.entries.items) |*entry| if (std.mem.eql(u8, entry.link_id, link_id)) return entry;
     }
     return null;
 }
@@ -478,8 +492,15 @@ fn dupeEntry(allocator: std.mem.Allocator, link: WireLink) !Entry {
     const summary = try allocator.dupe(u8, firstLine(link.summary));
     errdefer allocator.free(summary);
     const workspace_id: []u8 = if (link.workspace_id.len > 0) try allocator.dupe(u8, link.workspace_id) else &.{};
+    errdefer if (workspace_id.len > 0) allocator.free(workspace_id);
+    const host: WireLinkHost = link.host orelse .{};
+    const host_runtime_id: []u8 = if (host.runtime_id.len > 0) try allocator.dupe(u8, host.runtime_id) else &.{};
+    errdefer if (host_runtime_id.len > 0) allocator.free(host_runtime_id);
+    const host_label: []u8 = if (host.label.len > 0) try allocator.dupe(u8, host.label) else &.{};
     return .{
         .workspace_id = workspace_id,
+        .host_runtime_id = host_runtime_id,
+        .host_label = host_label,
         .link_id = link_id,
         .local_thread_id = local_thread_id,
         .title = title,
@@ -513,6 +534,8 @@ fn entriesEqual(left: []const Entry, right: []const Entry) bool {
         if (a.is_parent != b.is_parent or a.status != b.status or a.started_at_ms != b.started_at_ms or a.updated_at_ms != b.updated_at_ms) return false;
         if (!std.mem.eql(u8, a.link_id, b.link_id)) return false;
         if (!std.mem.eql(u8, a.workspace_id, b.workspace_id)) return false;
+        if (!std.mem.eql(u8, a.host_runtime_id, b.host_runtime_id)) return false;
+        if (!std.mem.eql(u8, a.host_label, b.host_label)) return false;
         if (!std.mem.eql(u8, a.local_thread_id, b.local_thread_id)) return false;
         if (!std.mem.eql(u8, a.title, b.title)) return false;
         if (!std.mem.eql(u8, a.provider, b.provider)) return false;
@@ -615,6 +638,26 @@ fn jobWorkerMain(job: *Job) void {
         job.failed = true;
         return;
     };
+}
+
+test "a linked chat keeps the machine it lives on" {
+    const allocator = std.testing.allocator;
+    var controller = init();
+    defer controller.deinit(allocator);
+    const parent = controller.markWanted(allocator, "ws", "chat-parent", 100).?;
+    try std.testing.expect(applyListResult(allocator, parent,
+        \\{"links":[
+        \\ {"link_id":"r","workspace_id":"ws","local_thread_id":"t-r","title":"Fix CI","updated_at_ms":2,"host":{"runtime_id":"rt-rich","label":"Richetech"}},
+        \\ {"link_id":"l","workspace_id":"ws","local_thread_id":"t-l","title":"Docs","updated_at_ms":1}
+        \\]}
+    ));
+    const remote = controller.entryByLinkId("r").?;
+    try std.testing.expectEqualStrings("rt-rich", remote.host_runtime_id);
+    try std.testing.expectEqualStrings("Richetech", remote.host_label);
+    try std.testing.expectEqualStrings("Fix CI · Richetech", remote.title);
+    const local = controller.entryByLinkId("l").?;
+    try std.testing.expectEqual(@as(usize, 0), local.host_runtime_id.len + local.host_label.len);
+    try std.testing.expect(controller.entryByLinkId("") == null);
 }
 
 test "linked chat list results decode, filter hidden rows, and sort by recent activity" {

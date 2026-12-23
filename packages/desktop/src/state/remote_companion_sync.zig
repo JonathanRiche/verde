@@ -336,6 +336,24 @@ pub fn findHostForMention(self: *const Self, host: []const u8) ?HostMatch {
     return null;
 }
 
+/// The saved remote host whose canonical `runtime_id` is exactly this one,
+/// preferring a connected route when several profiles reach the same machine.
+pub fn findHostByRuntimeId(self: *const Self, runtime_id: []const u8) ?HostMatch {
+    if (runtime_id.len == 0) return null;
+    var found: ?HostMatch = null;
+    for (self.trackers[0..self.tracker_count]) |*t| {
+        if (!t.runtime_id.eql(runtime_id)) continue;
+        if (found == null or t.was_ready) found = .{
+            .profile_id = t.profile_id.slice(),
+            .runtime_id = t.runtime_id.slice(),
+            .label = if (!t.label.isEmpty()) t.label.slice() else t.profile_id.slice(),
+            .online = t.was_ready,
+        };
+        if (t.was_ready) break;
+    }
+    return found;
+}
+
 /// Starts reading a remote agent chat's transcript (`chat.message.list`) for preview.
 pub fn beginRemoteChatPreview(
     self: *Self,
@@ -527,7 +545,8 @@ pub fn poll(
         const tracker = self.ensureTracker(snap.profile_id) orelse continue;
         tracker.seen_this_tick = true;
         tracker.label.set(if (snap.label.len > 0) snap.label else snap.profile_id);
-        const rt_id = if (snap.runtime) |rt| rt.runtime_id else "";
+        // An offline machine has no live handshake: its pinned id still names it.
+        const rt_id = if (snap.runtime) |rt| rt.runtime_id else service.runtime_manager.expectedRuntimeId(snap.profile_id) orelse "";
         const inst_id = if (snap.runtime) |rt| rt.instance_id else "";
         const instance_changed = inst_id.len > 0 and !tracker.instance_id.isEmpty() and !tracker.instance_id.eql(inst_id);
         if (rt_id.len > 0) tracker.runtime_id.set(rt_id);
@@ -1217,6 +1236,11 @@ fn pollRemoteChatPreview(self: *Self, allocator: std.mem.Allocator, service: *ru
                 return true;
             };
             defer parsed.deinit();
+            // A refusal (chat deleted, no access) is not an empty chat.
+            if (parsed.value != .object or parsed.value.object.get("result") == null) {
+                self.remote_chat_preview.error_message.set("Could not load transcript from remote host.");
+                return true;
+            }
             var buf: std.ArrayList(u8) = .empty;
             defer buf.deinit(allocator);
             const title = if (!self.remote_chat_preview.title.isEmpty()) self.remote_chat_preview.title.slice() else self.remote_chat_preview.thread_id.slice();
@@ -1330,6 +1354,28 @@ test "isolated draft store separates identically named companions across hosts a
     store.purgeHost("prof-sls");
     try std.testing.expectEqualStrings("", store.load("prof-sls", "cmp_j"));
     try std.testing.expectEqualStrings("Draft for local Juniper", store.load("local", "cmp_j"));
+}
+
+test "a chat's machine matches by canonical runtime id only, connected route first" {
+    var sync: Self = .{};
+    const rows = [_]struct { id: []const u8, runtime: []const u8, label: []const u8, ready: bool }{
+        .{ .id = "prof-old", .runtime = "rt-rich", .label = "Richetech", .ready = false },
+        .{ .id = "prof-new", .runtime = "rt-rich", .label = "Richetech LAN", .ready = true },
+        .{ .id = "prof-mac", .runtime = "rt-mac", .label = "rt-zod", .ready = false },
+        .{ .id = "prof-unpinned", .runtime = "", .label = "New", .ready = false },
+    };
+    for (rows) |row| {
+        const tracker = sync.ensureTracker(row.id).?;
+        tracker.runtime_id.set(row.runtime);
+        tracker.label.set(row.label);
+        tracker.was_ready = row.ready;
+    }
+    try std.testing.expectEqualStrings("prof-new", sync.findHostByRuntimeId("rt-rich").?.profile_id);
+    try std.testing.expect(!sync.findHostByRuntimeId("rt-mac").?.online);
+    // Neither a label nor a profile id stands in for the runtime id.
+    try std.testing.expect(sync.findHostByRuntimeId("rt-zod") == null);
+    try std.testing.expect(sync.findHostByRuntimeId("prof-mac") == null);
+    try std.testing.expect(sync.findHostByRuntimeId("") == null);
 }
 
 test "remote workspace and thread list caching filters companions/subagents/archived and purges on host removal" {

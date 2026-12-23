@@ -7669,6 +7669,58 @@ pub const AppState = struct {
         self.openStoredThread(workspace_id, local_thread_id);
     }
 
+    /// Opens a crew or linked chat that lives on another machine, matched to a
+    /// saved connection by its canonical runtime id. False when the ids name no
+    /// other machine, so the caller opens the chat here.
+    pub fn openRemoteChat(self: *AppState, runtime_id: []const u8, host_label: []const u8, workspace_id: []const u8, thread_id: []const u8, title: []const u8) bool {
+        if (runtime_id.len == 0 and host_label.len == 0) return false;
+        if (runtime_id.len > 0 and self.companion_roster.local_runtime_id.eql(runtime_id)) return false;
+        const label = if (host_label.len > 0) host_label else "That machine";
+        self.openChatOnHost(self.remote_companion_sync.findHostByRuntimeId(runtime_id), label, workspace_id, thread_id, title);
+        return true;
+    }
+
+    /// Reads a remote chat from its machine, or says plainly why it cannot.
+    /// `label` names the machine when no saved connection matches it.
+    fn openChatOnHost(self: *AppState, match: ?remote_companion_sync_mod.HostMatch, label: []const u8, workspace_id: []const u8, thread_id: []const u8, title: []const u8) void {
+        var buf: [160]u8 = undefined;
+        const machine = match orelse
+            return self.setSidebarNotice(std.fmt.bufPrint(&buf, "{s} isn't paired with this device.", .{label}) catch "That machine isn't paired with this device.");
+        if (!machine.online)
+            return self.setSidebarNotice(std.fmt.bufPrint(&buf, "{s} is offline.", .{machine.label}) catch "That machine is offline.");
+        // Linked-chat titles end in " · <machine>", which the preview adds itself.
+        var name = title;
+        if (std.mem.endsWith(u8, name, label)) {
+            const base = name[0 .. name.len - label.len];
+            if (std.mem.endsWith(u8, base, " · ")) name = base[0 .. base.len - " · ".len];
+        }
+        for (self.remote_companion_sync.remoteChats()) |*rc| {
+            if (rc.host_id.eql(machine.profile_id) and rc.workspace_id.eql(workspace_id) and rc.thread_id.eql(thread_id)) {
+                if (!rc.title.isEmpty()) name = rc.title.slice();
+                break;
+            }
+        }
+        const loading = if (self.runtime_service) |service|
+            self.remote_companion_sync.beginRemoteChatPreview(self.allocator, service, machine.profile_id, machine.label, workspace_id, thread_id, name)
+        else
+            false;
+        self.setSidebarNotice(if (loading)
+            std.fmt.bufPrint(&buf, "Loading remote chat from {s}\u{2026}", .{machine.label}) catch "Loading remote chat\u{2026}"
+        else
+            std.fmt.bufPrint(&buf, "Could not reach {s} to open that chat.", .{machine.label}) catch "Could not reach that machine to open that chat.");
+    }
+
+    /// Name for a mention's unmatched host token: a bare runtime id reads as
+    /// the crew's label for that machine, never as raw hex.
+    fn mentionHostLabel(token: []const u8) []const u8 {
+        for (composer_mentions.crewEntries()) |*entry| {
+            if (entry.host_runtime_id.eql(token) and !entry.host_label.isEmpty()) return entry.host_label.slice();
+        }
+        if (token.len != 32) return token;
+        for (token) |byte| if (!std.ascii.isHex(byte)) return token;
+        return "That machine";
+    }
+
     /// Navigates to a clicked `@[Title](companion:...)` or `@[Title](chat:...)` transcript mention.
     pub fn openMentionLink(self: *AppState, href: []const u8) bool {
         const ref = (mentions.parseHrefAlloc(self.allocator, href, "") catch return false) orelse return false;
@@ -7705,34 +7757,7 @@ pub const AppState = struct {
 
                 if (is_remote_host) {
                     const target_host = ref.host.?;
-                    if (self.remote_companion_sync.findHostForMention(target_host)) |match| {
-                        if (!match.online) {
-                            var buf: [160]u8 = undefined;
-                            const msg = std.fmt.bufPrint(&buf, "That chat lives on {s}, which is offline.", .{match.label}) catch "That chat's remote host is offline.";
-                            self.setSidebarNotice(msg);
-                            return true;
-                        }
-                        if (self.runtime_service) |service| {
-                            var title: []const u8 = ref.thread_id;
-                            for (self.remote_companion_sync.remoteChats()) |*rc| {
-                                if (rc.host_id.eql(match.profile_id) and rc.workspace_id.eql(ref.workspace_id) and rc.thread_id.eql(ref.thread_id)) {
-                                    if (!rc.title.isEmpty()) title = rc.title.slice();
-                                    break;
-                                }
-                            }
-                            if (self.remote_companion_sync.beginRemoteChatPreview(self.allocator, service, match.profile_id, match.label, ref.workspace_id, ref.thread_id, title)) {
-                                var buf: [160]u8 = undefined;
-                                const msg = std.fmt.bufPrint(&buf, "Loading remote chat from {s}\u{2026}", .{match.label}) catch "Loading remote chat\u{2026}";
-                                self.setSidebarNotice(msg);
-                            } else {
-                                self.setSidebarNotice("Could not reach remote host to open that chat.");
-                            }
-                            return true;
-                        }
-                    }
-                    var buf: [160]u8 = undefined;
-                    const msg = std.fmt.bufPrint(&buf, "Remote host {s} is not connected.", .{target_host}) catch "That chat's remote host is not connected.";
-                    self.setSidebarNotice(msg);
+                    self.openChatOnHost(self.remote_companion_sync.findHostForMention(target_host), mentionHostLabel(target_host), ref.workspace_id, ref.thread_id, ref.thread_id);
                     return true;
                 }
 
@@ -15402,6 +15427,8 @@ pub const AppState = struct {
                     const child_workspace = if (entry.workspace_id.len > 0) entry.workspace_id else project.id;
                     if (!row.workspace_id.set(child_workspace) or !row.thread_id.set(entry.local_thread_id)) continue;
                     row.title.set(if (entry.title.len > 0) entry.title else "Untitled chat");
+                    row.host_runtime_id.set(entry.host_runtime_id);
+                    row.host_label.set(entry.host_label);
                     row.provider.set(entry.provider);
                     if (row.attention != .blocked) row.detail.set(firstLine(entry.summary));
                     // Links have no finished-at time; the last update stands in.
@@ -16448,6 +16475,7 @@ pub const AppState = struct {
             self.companion_controller.crew[0..self.companion_controller.crew_count];
         if (index >= rows.len) return;
         const row = rows[index];
+        if (self.openRemoteChat(row.host_runtime_id.slice(), row.host_label.slice(), row.workspace_id.slice(), row.thread_id.slice(), row.title.slice())) return;
         const resolved = self.projectThreadIndexByLocalId(row.workspace_id.slice(), row.thread_id.slice()) orelse {
             self.companion_controller.ui_error = "That chat is no longer available.";
             return;

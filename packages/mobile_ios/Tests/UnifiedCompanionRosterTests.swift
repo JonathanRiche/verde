@@ -101,6 +101,70 @@ final class UnifiedCompanionRosterTests: XCTestCase {
         XCTAssertEqual(removed.pins, [second])
     }
 
+    // MARK: Chats on another machine
+
+    private let studio = CompanionLinkHost(runtime_id: "rt-studio", label: "Studio Mac")
+
+    private func resolve(_ host: CompanionLinkHost?, _ others: UnifiedCompanionHostInput...) -> LinkedChatTarget {
+        resolveLinkedChat(host: host, currentHostID: "home", hosts: [hostInput(id: "home", label: "Home")] + others)
+    }
+
+    func testLinkedChatOpensOnThePairedHostWithItsRuntimeID() {
+        XCTAssertEqual(resolve(nil, hostInput(id: "studio", label: "Studio")), .open("home"), "a local link is unchanged")
+        XCTAssertEqual(resolve(studio, hostInput(id: "studio", label: "Studio")), .open("studio"))
+        XCTAssertEqual(resolve(studio, hostInput(id: "saved-7", label: "Studio", runtimeID: "rt-studio")), .open("saved-7"),
+                       "the saved id can differ from the runtime id")
+        XCTAssertEqual(resolve(CompanionLinkHost(runtime_id: "rt-home", label: "Home")), .open("home"))
+        let down = hostInput(id: "old", label: "Studio", runtimeID: "rt-studio", phase: "failed", status: .offline)
+        let connecting = hostInput(id: "slow", label: "Studio", runtimeID: "rt-studio", phase: "connecting", status: .loading)
+        let online = hostInput(id: "new", label: "Studio", runtimeID: "rt-studio")
+        XCTAssertEqual(resolve(studio, down, connecting, online), .open("new"), "an online route wins")
+        XCTAssertEqual(resolve(studio, down, connecting), .open("slow"), "a connecting host opens normally")
+    }
+
+    func testLinkedChatThatCannotOpenSaysWhy() {
+        XCTAssertEqual(resolve(studio), .unavailable("It runs on Studio Mac, which isn't paired with this phone."))
+        XCTAssertEqual(resolve(CompanionLinkHost(runtime_id: "rt-x", label: "")),
+                       .unavailable("It runs on another machine, which isn't paired with this phone."))
+        XCTAssertEqual(resolve(studio, hostInput(id: "studio", label: "Studio", authState: "repair_required")),
+                       .unavailable("It runs on Studio Mac, which this phone no longer has access to."))
+        XCTAssertEqual(resolve(CompanionLinkHost(runtime_id: "rt-studio", label: ""),
+                               hostInput(id: "studio", label: "Studio", phase: "failed", status: .offline)),
+                       .unavailable("It runs on Studio, which is offline right now."), "the saved label stands in")
+    }
+
+    func testLinkedChatsNameTheMachineOfARemoteThread() {
+        let remote = CompanionCrewEntry(companion_id: "cmp_j", workspace_id: "w", thread_id: "far", host: studio)
+        let near = CompanionCrewEntry(companion_id: "cmp_j", workspace_id: "w", thread_id: "near")
+        let card = CompanionNeedsYouCard(kind: "approval", workspace_id: "w", thread_id: "card", host: studio)
+        let chats = LinkedChats(links: [CrewLink(entry: remote)], crew: [remote, near], cards: [card])
+        XCTAssertEqual(CrewLink(entry: remote).host, studio)
+        XCTAssertEqual(chats.host(workspace: "w", thread: "far"), studio)
+        XCTAssertEqual(chats.host(workspace: "w", thread: "card"), studio)
+        XCTAssertNil(chats.host(workspace: "w", thread: "near"))
+        XCTAssertNil(chats.host(workspace: "other", thread: "far"))
+        XCTAssertNil(chats.host(workspace: "w", thread: "unknown"))
+    }
+
+    func testRemoteChatLeadsBackToTheCompanionOnItsOwnHost() {
+        let juniper = companionRow(id: "cmp_j", name: "Juniper")
+        func source(_ host: String, crew: [CompanionCrewEntry] = [], links: [CrewLink] = []) -> CrewChatSource {
+            CrewChatSource(hostID: host, view: CompanionViewState(
+                loaded: true, list: CompanionList(revision: 1, active_id: "cmp_j", companions: [juniper]),
+                crew: CompanionViewState.Crew(workspace_id: "verde-companions", thread_id: juniper.thread_id, links: links, loaded: true)
+            ), crew: crew)
+        }
+        let remote = CompanionCrewEntry(companion_id: "cmp_j", workspace_id: "w", thread_id: "far", host: studio)
+        let local = CompanionCrewEntry(companion_id: "cmp_j", workspace_id: "w", thread_id: "far")
+        func owner(_ sources: CrewChatSource...) -> CrewChatOwner? {
+            crewChatOwner(workspace: "w", thread: "far", runtimeID: "rt-studio", sources: sources)
+        }
+        XCTAssertEqual(owner(source("other"), source("home", crew: [remote])), CrewChatOwner(hostID: "home", row: juniper))
+        XCTAssertEqual(owner(source("home", links: [CrewLink(entry: remote)]))?.hostID, "home", "the live links name it too")
+        XCTAssertNil(owner(source("home", crew: [local], links: [CrewLink(entry: local)])), "a chat on the companion's own machine")
+        XCTAssertNil(crewChatOwner(workspace: "w", thread: "far", runtimeID: "rt-else", sources: [source("home", crew: [remote])]))
+    }
+
     func testZeroCompanionsAcrossConnectedHostsUsesEmptyCreateFlow() {
         let roster = buildUnifiedCompanionRoster(hosts: [
             hostInput(id: "h1", label: "Lightning", companions: []),

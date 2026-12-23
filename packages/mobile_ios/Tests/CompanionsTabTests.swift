@@ -78,6 +78,18 @@ final class CompanionsTabTests: XCTestCase {
         XCTAssertEqual(groups[1].entries.map(\.thread_id), ["c", "a"])
     }
 
+    func testRemoteCrewShowsItsMachineInsteadOfAWorkspace() {
+        var remote = crew("w1", "far", status: "running", at: 9)
+        remote.host = CompanionLinkHost(runtime_id: "rt", label: "Studio Mac")
+        let local = crew("w1", "near", status: "running", at: 1)
+        XCTAssertEqual(companionCrewByWorkspace([remote, local], labels: labels).map(\.label), ["Studio Mac", "verde"])
+        XCTAssertEqual(companionCardInfo(row: row(), crew: [remote, local], ownStatus: nil, needs: [], connected: true, labels: labels).status,
+                       "Working in Studio Mac, verde")
+        let items = activityItems(crew: [CrewLink(entry: remote), CrewLink(entry: local)], home: nil, workspaces: nil, companion: nil)
+        XCTAssertEqual(items.map { $0.host?.placeLabel }, ["Studio Mac", nil])
+        XCTAssertEqual(CompanionLinkHost(runtime_id: "rt", label: "rt").placeLabel, "another machine", "never a bare id")
+    }
+
     func testMentions() {
         let juniper = row("a", name: "Juniper"), otto = row("b", name: "Otto")
         XCTAssertEqual(companionsMentioned(in: "@juniper can you check CI?", companions: [juniper, otto]).map(\.id), ["a"])

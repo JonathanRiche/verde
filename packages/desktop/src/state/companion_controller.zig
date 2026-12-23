@@ -1049,6 +1049,9 @@ pub const Attention = enum {
 pub const ChatRow = struct {
     workspace_id: ExactText = .{},
     thread_id: ExactText = .{},
+    /// Machine the chat lives on; both empty when it is this one.
+    host_runtime_id: ShortText = .{},
+    host_label: ShortText = .{},
     title: ShortText = .{},
     detail: ShortText = .{},
     provider: ShortText = .{},

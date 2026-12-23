@@ -157,23 +157,28 @@ internal fun crewEntryStatus(entry: CompanionCrewEntry): ChildStatus =
 
 /** The companion that started a chat, from the crew index (any companion, not only the active one). */
 internal fun companionStartedChat(index: CompanionCrewIndexView?, workspaceId: String, threadId: String): String? =
-    index?.crew.orEmpty().firstOrNull { it.thread_id == threadId && it.workspace_id == workspaceId }?.companion_id
+    index?.crew.orEmpty().firstOrNull { it.host == null && it.thread_id == threadId && it.workspace_id == workspaceId }?.companion_id
 
 /** The tabs of the companion screen, in the mockup's order; Memory, Skills and Crew may scroll into view. */
 internal enum class CompanionTab(val label: String) { Chat("Chat"), Needs("Needs you"), Activity("Activity"), Routines("Routines"), Memory("Memory"), Skills("Skills"), Rules("Rules"), Crew("Crew") }
 
-/** Crew rows grouped by workspace label, in first-seen order ("Crew by workspace"). */
+/** Crew rows grouped by workspace label (or the other machine they run on), in first-seen order ("Crew by workspace"). */
 internal fun crewByWorkspace(crew: List<CrewRow>, label: (String) -> String): List<Pair<String, List<CrewRow>>> =
-    crew.groupBy { label(it.workspaceId) }.toList()
+    crew.groupBy { it.where(label) }.toList()
 
 /** One crew row, from the crew index or (older hosts) the active companion's links. */
-internal data class CrewRow(val key: String, val workspaceId: String, val threadId: String, val title: String, val status: ChildStatus, val atMs: Long = 0)
+internal data class CrewRow(val key: String, val workspaceId: String, val threadId: String, val title: String, val status: ChildStatus, val atMs: Long = 0,
+    /** The other machine the chat runs on; null for the companion's own. */
+    val host: CompanionLinkHost? = null) {
+    /** Its workspace, or the machine for a chat that runs elsewhere. */
+    fun where(label: (String) -> String): String = linkHostLabel(host) ?: label(workspaceId)
+}
 
 internal fun crewRows(index: CompanionCrewIndexView?, companionId: String, links: List<CompanionLink>?): List<CrewRow> {
     val fromIndex = crewOf(index, companionId)
     if (index?.loaded == true || fromIndex.isNotEmpty())
-        return fromIndex.map { CrewRow("i:${it.workspace_id}:${it.thread_id}", it.workspace_id, it.thread_id, childTitle(it.thread_id, it.title), crewEntryStatus(it), it.updated_at_ms) }
-    return links.orEmpty().map { CrewRow("l:" + it.link_id, it.workspace_id, it.local_thread_id, childTitle(it.local_thread_id, it.title), crewStatus(it), it.updated_at_ms) }
+        return fromIndex.map { CrewRow("i:${it.workspace_id}:${it.thread_id}", it.workspace_id, it.thread_id, childTitle(it.thread_id, it.title), crewEntryStatus(it), it.updated_at_ms, it.host) }
+    return links.orEmpty().map { CrewRow("l:" + it.link_id, it.workspace_id, it.local_thread_id, childTitle(it.local_thread_id, it.title), crewStatus(it), it.updated_at_ms, it.host) }
 }
 
 // ---- Bottom bar (phone) ----
@@ -295,7 +300,7 @@ internal fun companionCards(state: CompanionUiState, snapshot: CompanionSnapshot
         val needsTitle = myCards.firstOrNull()?.let { it.title.ifBlank { it.summary } }?.ifBlank { null }
             ?: crew.firstOrNull { it.status == ChildStatus.WaitingApproval }?.title
             ?: if (isActive && snapshot.asking) snapshot.needs.firstOrNull()?.title?.ifBlank { null } else null
-        val working = crew.filter { it.status.running }.map { label(it.workspaceId) }
+        val working = crew.filter { it.status.running }.map { it.where(label) }
         val done = crew.firstOrNull()?.takeIf { it.status == ChildStatus.Completed }?.title
         val avatarState = when {
             !online -> CompanionState.Blocked
@@ -735,7 +740,9 @@ internal fun CompanionScreen(
         )
     }
     val addEnabled = onNewCompanion != null && (canAddCompanion ?: (state.canEdit && (state.companions?.size ?: 0) < MAX_COMPANIONS))
-    fun label(ws: String) = workspaces.find { it.workspace_id == ws }?.label ?: "Workspace"
+    // Activity rows carry no machine: a workspace only a remote crew chat has reads as that machine.
+    fun label(ws: String) = workspaces.find { it.workspace_id == ws }?.label
+        ?: crew.firstOrNull { it.host != null && it.workspaceId == ws }?.let { linkHostLabel(it.host) } ?: "Workspace"
     Column(Modifier.fillMaxSize().testTag(COMPANION_SCREEN)) {
         Row(Modifier.fillMaxWidth().statusBarsPadding().heightIn(min = 52.dp).padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -911,9 +918,9 @@ internal fun CrewPills(crew: List<CrewRow>, label: (String) -> String, onOpen: (
         crew.forEach { row ->
             Row(Modifier.fillMaxWidth().heightIn(min = 40.dp).clip(RoundedCornerShape(10.dp)).background(VerdeColors.PanelAlt)
                 .clickable(role = Role.Button, onClickLabel = "Open chat") { onOpen(row) }
-                .nameOnly("${label(row.workspaceId)}, ${row.title}, ${row.status.label}").padding(horizontal = 10.dp),
+                .nameOnly("${row.where(label)}, ${row.title}, ${row.status.label}").padding(horizontal = 10.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(label(row.workspaceId), Modifier.background(VerdeColors.PanelMuted, RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 1.dp),
+                Text(row.where(label), Modifier.background(VerdeColors.PanelMuted, RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 1.dp),
                     style = MaterialTheme.typography.labelSmall, maxLines = 1)
                 Text(row.title, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 StatusPip(statusColor(row.status), null, active = row.status.running, size = 8.dp)
@@ -957,7 +964,7 @@ private fun NeedsTab(companion: CompanionModel, entry: CompanionEntry, cards: Li
                 LinkRow(pane.title.ifBlank { "Chat" }, label(pane.workspace_id), VerdeColors.Warning, false) { pane.thread_id?.let { onOpenChat(pane.workspace_id, it) } }
             }
             items(crew, key = { "l:" + it.link_id }) { link ->
-                LinkRow(childTitle(link.local_thread_id, link.title), label(link.workspace_id), statusColor(crewStatus(link)), false) {
+                LinkRow(childTitle(link.local_thread_id, link.title), linkHostLabel(link.host) ?: label(link.workspace_id), statusColor(crewStatus(link)), false) {
                     onOpenChat(link.workspace_id, link.local_thread_id)
                 }
             }
@@ -993,7 +1000,7 @@ internal fun NeedsCard(card: CompanionNeedsYouCard, entry: CompanionEntry, label
     onOpenChat: (String, String) -> Unit, onRoutine: (Boolean) -> Unit, onAccess: (String) -> Unit, onSelfChange: (Boolean) -> Unit = {},
     onDecision: (String, Long?) -> Unit = { _, _ -> }) {
     val name = entry.displayName
-    val ws = card.workspace_id.takeIf { it.isNotEmpty() }?.let(label) ?: ""
+    val ws = linkHostLabel(card.host.takeIf { card.thread_id.isNotEmpty() }) ?: card.workspace_id.takeIf { it.isNotEmpty() }?.let(label) ?: ""
     Column(Modifier.testTag("needs-card-${card.kind}").fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(VerdeColors.PanelAlt)
         .border(1.dp, VerdeColors.Warning.copy(alpha = .5f), RoundedCornerShape(12.dp)).padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         SelectionContainer {
@@ -1314,7 +1321,7 @@ internal val LocalCompanionOrigin = compositionLocalOf<(String, String) -> Compa
 
 /** Did the companion with this crew start the chat? */
 internal fun startedByCompanion(crew: List<CompanionLink>, workspaceId: String, threadId: String): Boolean =
-    crew.any { it.local_thread_id == threadId && (it.workspace_id.isEmpty() || it.workspace_id == workspaceId) }
+    crew.any { it.host == null && it.local_thread_id == threadId && (it.workspace_id.isEmpty() || it.workspace_id == workspaceId) }
 
 @Composable
 internal fun CompanionOriginStrip(origin: CompanionOrigin) {

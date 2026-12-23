@@ -1334,7 +1334,12 @@ fn runLinkedChatHit(state: *app_state.AppState, hit: *const LinkedChatHit) void 
                 state.setSidebarNotice("Could not open that subagent.");
             };
         },
-        .open => state.openLinkedChat(hit.workspace_id.slice(), hit.local_thread_id.slice()),
+        .open => {
+            if (state.linked_chats.entryByLinkId(hit.link_id.slice())) |entry| {
+                if (state.openRemoteChat(entry.host_runtime_id, entry.host_label, hit.workspace_id.slice(), hit.local_thread_id.slice(), entry.title)) return;
+            }
+            state.openLinkedChat(hit.workspace_id.slice(), hit.local_thread_id.slice());
+        },
         .hide => state.clearLinkedChats(hit.workspace_id.slice(), hit.parent_id.slice(), hit.link_id.slice()),
         .clear_done => state.clearLinkedChats(hit.workspace_id.slice(), hit.parent_id.slice(), null),
         .agents_view => {
@@ -15739,6 +15744,36 @@ test "agents capsule centres a compact pill and its popover lists every agent" {
     // A click outside closes it without being consumed.
     try std.testing.expect(!handleLinkedChatsMouseButton(state, strip.x + 2.0, strip.y - 300.0, true));
     try std.testing.expect(agents_popover.thread_key == 0);
+}
+
+test "a linked chat row on another machine names it instead of opening here" {
+    const allocator = std.testing.allocator;
+    var fixture = try CursorBenchFixture.init(allocator, 0, 0);
+    defer fixture.deinit(allocator);
+    const state = fixture.state;
+    const parent = state.linked_chats.markWanted(state.allocator, "ws", "parent", 1).?;
+    for ([_][3][]const u8{ .{ "r", "rt-zod", "Zod" }, .{ "l", "", "" } }) |row| try parent.entries.append(state.allocator, .{
+        .link_id = try state.allocator.dupe(u8, row[0]),
+        .local_thread_id = try state.allocator.dupe(u8, "t1"),
+        .title = try state.allocator.dupe(u8, "Fix CI"),
+        .provider = try state.allocator.dupe(u8, "codex"),
+        .status = .running,
+        .status_raw = try state.allocator.dupe(u8, "running"),
+        .summary = try state.allocator.dupe(u8, ""),
+        .updated_at_ms = 1,
+        .host_runtime_id = if (row[1].len > 0) try state.allocator.dupe(u8, row[1]) else &.{},
+        .host_label = if (row[2].len > 0) try state.allocator.dupe(u8, row[2]) else &.{},
+    });
+    var hit: LinkedChatHit = .{ .pane_id = null, .rect = .{}, .kind = .open };
+    _ = hit.workspace_id.set("ws-gone");
+    _ = hit.local_thread_id.set("t1");
+    _ = hit.link_id.set("r");
+    runLinkedChatHit(state, &hit);
+    try std.testing.expectEqualStrings("Zod isn't paired with this device.", state.sidebarNotice());
+    // A local row still goes through this machine's own open path.
+    _ = hit.link_id.set("l");
+    runLinkedChatHit(state, &hit);
+    try std.testing.expectEqualStrings("Reopen that chat's workspace first.", state.sidebarNotice());
 }
 
 test "companion main view crew strip formats labels without em-dashes and shows elapsed time and Crew panel link" {

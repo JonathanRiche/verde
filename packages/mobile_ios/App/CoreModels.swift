@@ -1374,6 +1374,7 @@ struct ChatLinkedAgent: Codable {
     var `updated_at_ms`: Int64 = 0
     var `hidden`: Bool = false
     var `needs_you`: Bool = false
+    var `host`: CompanionLinkHost? = nil
 }
 
 extension ChatLinkedAgent {
@@ -1390,6 +1391,7 @@ extension ChatLinkedAgent {
         case `updated_at_ms`
         case `hidden`
         case `needs_you`
+        case `host`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1429,6 +1431,9 @@ extension ChatLinkedAgent {
         if !c.contains(.`needs_you`) { self.`needs_you` = false } else {
         self.`needs_you` = try c.decode(Bool.self, forKey: .`needs_you`)
         }
+        if !c.contains(.`host`) { self.`host` = nil } else {
+        self.`host` = try c.decodeIfPresent(CompanionLinkHost.self, forKey: .`host`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -1444,6 +1449,7 @@ extension ChatLinkedAgent {
         try c.encode(self.`updated_at_ms`, forKey: .`updated_at_ms`)
         try c.encode(self.`hidden`, forKey: .`hidden`)
         try c.encode(self.`needs_you`, forKey: .`needs_you`)
+        try c.encode(self.`host`, forKey: .`host`)
     }
 }
 
@@ -16511,6 +16517,7 @@ struct CompanionNeedsYouCard: Codable {
     var `decision_id`: String = ""
     var `waiting_on`: String = ""
     var `relevance`: String = ""
+    var `host`: CompanionLinkHost? = nil
     var `created_at_ms`: Int64 = 0
     var `detail_json`: String = "{}"
 }
@@ -16536,6 +16543,7 @@ extension CompanionNeedsYouCard {
         case `decision_id`
         case `waiting_on`
         case `relevance`
+        case `host`
         case `created_at_ms`
         case `detail_json`
     }
@@ -16596,6 +16604,9 @@ extension CompanionNeedsYouCard {
         if !c.contains(.`relevance`) { self.`relevance` = "" } else {
         self.`relevance` = try c.decode(String.self, forKey: .`relevance`)
         }
+        if !c.contains(.`host`) { self.`host` = nil } else {
+        self.`host` = try c.decodeIfPresent(CompanionLinkHost.self, forKey: .`host`)
+        }
         if !c.contains(.`created_at_ms`) { self.`created_at_ms` = 0 } else {
         self.`created_at_ms` = try c.decode(Int64.self, forKey: .`created_at_ms`)
         }
@@ -16624,6 +16635,7 @@ extension CompanionNeedsYouCard {
         try c.encode(self.`decision_id`, forKey: .`decision_id`)
         try c.encode(self.`waiting_on`, forKey: .`waiting_on`)
         try c.encode(self.`relevance`, forKey: .`relevance`)
+        try c.encode(self.`host`, forKey: .`host`)
         try c.encode(self.`created_at_ms`, forKey: .`created_at_ms`)
         try c.encode(self.`detail_json`, forKey: .`detail_json`)
     }
@@ -16715,6 +16727,7 @@ struct CompanionCrewEntry: Codable {
     var `needs_you`: Bool = false
     var `started_at_ms`: Int64 = 0
     var `updated_at_ms`: Int64 = 0
+    var `host`: CompanionLinkHost? = nil
 }
 
 extension CompanionCrewEntry {
@@ -16730,6 +16743,7 @@ extension CompanionCrewEntry {
         case `needs_you`
         case `started_at_ms`
         case `updated_at_ms`
+        case `host`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -16760,6 +16774,9 @@ extension CompanionCrewEntry {
         if !c.contains(.`updated_at_ms`) { self.`updated_at_ms` = 0 } else {
         self.`updated_at_ms` = try c.decode(Int64.self, forKey: .`updated_at_ms`)
         }
+        if !c.contains(.`host`) { self.`host` = nil } else {
+        self.`host` = try c.decodeIfPresent(CompanionLinkHost.self, forKey: .`host`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -16774,6 +16791,7 @@ extension CompanionCrewEntry {
         try c.encode(self.`needs_you`, forKey: .`needs_you`)
         try c.encode(self.`started_at_ms`, forKey: .`started_at_ms`)
         try c.encode(self.`updated_at_ms`, forKey: .`updated_at_ms`)
+        try c.encode(self.`host`, forKey: .`host`)
     }
 }
 

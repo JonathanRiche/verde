@@ -60,7 +60,7 @@ import {
   uploadChatImage,
   type EventHandler,
 } from './live'
-import { connectionRpc, effectiveConnection, fetchConnections, type ConnectionCatalog } from './connections'
+import { connectionRpc, effectiveConnection, fetchConnections, remoteChatNotice, remoteHostName as chatHostName, type ChatHost, type ConnectionCatalog } from './connections'
 import {
   owningWorkspaceId,
   reconcileViewSelection,
@@ -5006,9 +5006,16 @@ export function createAppStore() {
   const runningChatCount = createMemo(() => latestTurnPerChat().filter((turn) =>
     turnIsActive(turn.status) && turn.status !== 'waiting_approval' && !approvalFromTurn(turn)).length)
 
+  /// The other machine a crew or linked chat lives on; null for this host's.
+  const remoteHostName = (host: ChatHost | null | undefined) =>
+    chatHostName(host, readiness.providerRuntimeId(), connections()?.connections)
+
   /// Focus any chat on the machine in the canvas, projecting it first when
-  /// it is not open in the web layout yet.
-  const openChat = async (workspace_id: string, thread_id: string): Promise<boolean> => {
+  /// it is not open in the web layout yet. A chat on another machine (`host`)
+  /// only gets a notice: its ids mean nothing on this host.
+  const openChat = async (workspace_id: string, thread_id: string, host?: ChatHost | null): Promise<boolean> => {
+    const machine = remoteHostName(host)
+    if (machine) { setNotice(remoteChatNotice(machine)); return false }
     const find = () => (panesByWorkspace()[workspace_id] ?? []).find((pane) => pane.kind === 'chat' && pane.thread_id === thread_id)
     let pane = find()
     const added = !localThreadIds.has(thread_id)
@@ -5759,7 +5766,7 @@ export function createAppStore() {
     setCompanionThreads,
     needsYou,
     runningChatCount,
-    openChat,
+    openChat, remoteHostName,
     issues: issuesApi,
   }
 }

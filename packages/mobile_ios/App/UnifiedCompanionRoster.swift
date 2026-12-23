@@ -132,6 +132,136 @@ func canonicalHostIDOf(_ input: UnifiedCompanionHostInput) -> String {
     return input.hostID
 }
 
+// MARK: - Chats on another machine
+
+/// A companion host's crew and cards, which name the machine of each chat that runs elsewhere.
+struct LinkedChats {
+    var links: [CrewLink] = []
+    var crew: [CompanionCrewEntry] = []
+    var cards: [CompanionNeedsYouCard] = []
+    /// This host's own workspaces: a chat listed here is local whatever the rows say.
+    var workspaces: [Workspace] = []
+
+    /// The other machine (`workspace`, `thread`) runs on; nil when it is this host's chat or unknown.
+    func host(workspace: String, thread: String) -> CompanionLinkHost? {
+        guard !thread.isEmpty else { return nil }
+        func matches(_ rowWorkspace: String, _ rowThread: String) -> Bool {
+            rowThread == thread && (rowWorkspace.isEmpty || rowWorkspace == workspace)
+        }
+        // A row without a machine is no proof the chat is local: older daemons only name it on links.
+        let link = links.first(where: { $0.host != nil && matches($0.workspace_id, $0.local_thread_id) })?.host
+        let entry = crew.first(where: { $0.host != nil && matches($0.workspace_id, $0.thread_id) })?.host
+        let card = cards.first(where: { $0.host != nil && matches($0.workspace_id, $0.thread_id) })?.host
+        guard let found = link ?? entry ?? card else { return nil }
+        let local = workspaces.contains { item in item.threads.contains { $0.thread_id == thread } }
+        return local ? nil : found
+    }
+}
+
+@MainActor
+func decodeCompanionPanel<T: Decodable>(_ session: PairingModel?, _ selector: String, _ type: T.Type) -> T? {
+    guard let data = session?.store.snapshots[selector] else { return nil }
+    return (try? JSONDecoder().decode(CompanionPanelQuery<T>.self, from: data))?.data
+}
+
+/// `canonicalHostIDOf` for a saved host.
+@MainActor
+func canonicalHostID(_ browse: BrowseModel, _ hostID: String) -> String {
+    browse.hosts.row(hostID)?.view?.runtime_id?.nonEmpty ?? hostID
+}
+
+/// `LinkedChats` as `hostID`'s core has them now.
+@MainActor
+func linkedChats(_ browse: BrowseModel, hostID: String?) -> LinkedChats {
+    guard let session = browse.hosts.session(hostID) else { return LinkedChats() }
+    return LinkedChats(
+        links: decodeCompanionView(session.store.snapshots["companion"])?.crew.links ?? [],
+        crew: decodeCompanionPanel(session, "companion_crew_index", CompanionCrewIndexView.self)?.crew ?? [],
+        cards: decodeCompanionPanel(session, "companion_needs_you", CompanionNeedsYouView.self)?.cards ?? [],
+        workspaces: session.store.workspaces?.data?.items ?? []
+    )
+}
+
+enum LinkedChatTarget: Equatable {
+    /// The saved host to open the chat on.
+    case open(String)
+    case unavailable(String)
+}
+
+/// Where a linked chat opens: `currentHostID` for a local one, else the paired host with the link's
+/// `runtime_id` (a saved host's id can differ), preferring an online route. A host that is still
+/// connecting opens normally; otherwise the message says why it can't.
+func resolveLinkedChat(host: CompanionLinkHost?, currentHostID: String, hosts: [UnifiedCompanionHostInput]) -> LinkedChatTarget {
+    guard let host, !host.runtime_id.isEmpty else { return .open(currentHostID) }
+    let matches = hosts.filter { canonicalHostIDOf($0) == host.runtime_id }
+    if matches.contains(where: { $0.hostID == currentHostID }) { return .open(currentHostID) }
+    let saved = matches.map(\.label).first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    let label = host.machine ?? saved ?? host.placeLabel
+    if matches.isEmpty { return .unavailable("It runs on \(label), which isn't paired with this phone.") }
+    let allowed = matches.filter { !isCompanionHostRevoked($0.host) }
+    if allowed.isEmpty { return .unavailable("It runs on \(label), which this phone no longer has access to.") }
+    let reachable = allowed.filter { $0.status != .offline }
+    guard let target = reachable.first(where: isHostOnlineForCompanions) ?? reachable.first else {
+        return .unavailable("It runs on \(label), which is offline right now.")
+    }
+    return .open(target.hostID)
+}
+
+/// What one paired host knows of the chats its companions started.
+struct CrewChatSource {
+    let hostID: String
+    let view: CompanionViewState?
+    let crew: [CompanionCrewEntry]
+}
+
+struct CrewChatOwner: Equatable {
+    let hostID: String
+    let row: CompanionRow
+}
+
+/// The companion on another host that started this chat on the machine `runtimeID`; the first source wins.
+func crewChatOwner(workspace: String, thread: String, runtimeID: String, sources: [CrewChatSource]) -> CrewChatOwner? {
+    func matches(_ host: CompanionLinkHost?, _ rowWorkspace: String, _ rowThread: String) -> Bool {
+        host?.runtime_id == runtimeID && rowThread == thread && (rowWorkspace.isEmpty || rowWorkspace == workspace)
+    }
+    for source in sources {
+        guard let view = source.view else { continue }
+        let companions = view.list.companions
+        if let entry = source.crew.first(where: { matches($0.host, $0.workspace_id, $0.thread_id) }),
+           let row = companions.first(where: { $0.id == entry.companion_id }) {
+            return CrewChatOwner(hostID: source.hostID, row: row)
+        }
+        if view.crew.links.contains(where: { matches($0.host, $0.workspace_id, $0.local_thread_id) }),
+           let row = companions.first(where: { $0.thread_id == view.crew.thread_id }) {
+            return CrewChatOwner(hostID: source.hostID, row: row)
+        }
+    }
+    return nil
+}
+
+/// `crewChatOwner` over every paired host but the open chat's own, the main one first.
+@MainActor
+func remoteCrewChatOwner(_ browse: BrowseModel, workspace: String, thread: String) -> CrewChatOwner? {
+    guard let here = browse.hostID else { return nil }
+    let runtimeID = canonicalHostID(browse, here)
+    let others = browse.hosts.rows.filter { $0.saved.id != here && !isCompanionHostRevoked($0.view) }
+    let main = browse.hosts.active
+    let ordered = others.filter { $0.saved.id == main } + others.filter { $0.saved.id != main }
+    let machine = Data(runtimeID.utf8)
+    let sources = ordered.compactMap { row -> CrewChatSource? in
+        let session = browse.hosts.session(row.saved.id)
+        let snapshots = session?.store.snapshots ?? [:]
+        // Most hosts started nothing here; don't decode their views on every render.
+        guard ["companion", "companion_crew_index"].contains(where: { snapshots[$0]?.range(of: machine) != nil }) else { return nil }
+        return CrewChatSource(
+            hostID: row.saved.id,
+            view: decodeCompanionView(snapshots["companion"]),
+            crew: decodeCompanionPanel(session, "companion_crew_index", CompanionCrewIndexView.self)?.crew ?? []
+        )
+    }
+    return crewChatOwner(workspace: workspace, thread: thread, runtimeID: runtimeID, sources: sources)
+}
+
 func isHostOnlineForCompanions(_ input: UnifiedCompanionHostInput) -> Bool {
     guard let host = input.host, input.networkAvailable, !input.fatal else { return false }
     if isCompanionHostRevoked(host) { return false }

@@ -518,6 +518,21 @@ final class CompanionModel {
         }
     }
 
+    /// Reads the crew index on every other connected host that hasn't yet, so a chat a companion
+    /// started from there can name it. The cores keep it live afterwards.
+    static func loadOtherCrewIndexes(_ browse: BrowseModel) {
+        for row in browse.hosts.rows where row.saved.id != browse.hostID && row.view?.phase == "ready" && !isCompanionHostRevoked(row.view) {
+            guard let session = browse.hosts.session(row.saved.id), let host = session.host,
+                  decodeCompanionView(session.store.snapshots["companion"])?.supported == true else { continue }
+            let index = decodeCompanionPanel(session, "companion_crew_index", CompanionCrewIndexView.self)
+            guard index?.loaded != true, index?.loading != true else { continue }
+            let intentID = UUID().uuidString
+            Task {
+                try? await host.send(.companion_crew_index_refresh(EventCompanionCrewIndexRefresh(now_ms: 0, wall_time_ms: 0, intent_id: intentID)))
+            }
+        }
+    }
+
     /// The active companion's chat. The daemon creates it with the companion; this only waits for
     /// the workspace list to show where it lives.
     func ensureConversation() async -> (workspace: String, thread: String)? {
@@ -683,7 +698,7 @@ final class CompanionModel {
             CompanionCrewEntry(companion_id: row.id, workspace_id: link.workspace_id, thread_id: link.local_thread_id,
                                title: link.displayTitle, provider: link.provider, status: link.status,
                                status_label: link.status_label, needs_you: link.needs_you,
-                               started_at_ms: link.started_at_ms, updated_at_ms: link.updated_at_ms)
+                               started_at_ms: link.started_at_ms, updated_at_ms: link.updated_at_ms, host: link.host)
         }
     }
 
@@ -720,12 +735,12 @@ final class CompanionModel {
                           connected: browse.state.networkAvailable && browse.state.host?.phase == "ready", labels: workspaceLabels)
     }
 
-    /// The companion that started `thread` (its crew), if any, from the crew index.
+    /// The companion that started this host's `thread` (its crew), if any, from the crew index.
     func startedBy(workspace: String, thread: String) -> CompanionRow? {
-        if let entry = crewIndex.first(where: { $0.thread_id == thread && ($0.workspace_id.isEmpty || $0.workspace_id == workspace) }) {
+        if let entry = crewIndex.first(where: { $0.host == nil && $0.thread_id == thread && ($0.workspace_id.isEmpty || $0.workspace_id == workspace) }) {
             return companions.first { $0.id == entry.companion_id }
         }
-        guard let active, crew.contains(where: { $0.local_thread_id == thread }) else { return nil }
+        guard let active, crew.contains(where: { $0.host == nil && $0.local_thread_id == thread }) else { return nil }
         return active
     }
 

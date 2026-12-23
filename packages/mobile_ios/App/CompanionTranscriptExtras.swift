@@ -281,7 +281,7 @@ struct RememberedChip: View {
 func companionTranscriptExtrasKey(row: CompanionRow, crew: [CompanionCrewEntry], opened: [String: Int64], cards: [String],
                                   memoryLink: Bool, rulesLink: Bool = false, skillsLink: Bool = false) -> String {
     var parts = [row.id, row.name, row.thread_id, memoryLink ? "m" : "", rulesLink ? "r" : "", skillsLink ? "s" : ""]
-    parts += crew.map { "\($0.id):\($0.title):\($0.status):\($0.attention):\($0.updated_at_ms)" }
+    parts += crew.map { "\($0.id):\($0.title):\($0.status):\($0.attention):\($0.updated_at_ms):\($0.host?.placeLabel ?? "")" }
     parts += opened.sorted { $0.key < $1.key }.map { "\($0.key)@\($0.value)" }
     parts += cards
     return parts.joined(separator: "\u{1f}")
@@ -334,7 +334,7 @@ func companionTranscriptExtras(model: CompanionModel, row: CompanionRow, open: @
                 RememberedChip(entry: entry, change: changeContext) { await model.undoMemory(companionID, memoryID: entry.memoryID) }
             }
             ForEach(started) { entry in
-                CrewPill(entry: entry, workspace: labels[entry.workspace_id]) {
+                CrewPill(entry: entry, workspace: entry.host?.placeLabel ?? labels[entry.workspace_id]) {
                     open(.thread(workspace: entry.workspace_id, thread: entry.thread_id))
                 }
                 ForEach(approvals.filter { $0.thread_id == entry.thread_id }, id: \.cardKey) { card in

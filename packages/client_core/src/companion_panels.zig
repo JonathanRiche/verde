@@ -140,6 +140,8 @@ pub const NeedsYouCard = struct {
     decision_id: []const u8 = "",
     waiting_on: []const u8 = "",
     relevance: []const u8 = "",
+    /// The machine `thread_id` lives on; null when it is this host.
+    host: ?c.LinkHost = null,
     created_at_ms: i64 = 0,
     detail_json: []const u8 = "{}",
 };
@@ -168,6 +170,8 @@ pub const CrewEntry = struct {
     needs_you: bool = false,
     started_at_ms: i64 = 0,
     updated_at_ms: i64 = 0,
+    /// The machine the chat runs on; null when it is this host.
+    host: ?c.LinkHost = null,
 };
 /// Per-companion crew summary for sidebar/header avatar rings and labels.
 pub const CompanionCrewSummary = struct {
@@ -741,6 +745,7 @@ fn needsRead(tx: *h.Transaction, r: rpc.Result) E!void {
             .decision_id = decision,
             .waiting_on = p.s(row, "waiting_on"),
             .relevance = p.s(row, "relevance"),
+            .host = linkHost(row),
             .created_at_ms = p.num(p.get(row, "created_at_ms")) orelse 0,
             .detail_json = try h.encode(a, row),
         });
@@ -748,6 +753,13 @@ fn needsRead(tx: *h.Transaction, r: rpc.Result) E!void {
     ps.needs_you.cards = cards;
     ps.needs_you.loaded = true;
     c.receipt(tx, id, "succeeded", null);
+}
+
+/// `runtime_id` and `host_label` are sent only for a chat on another machine.
+fn linkHost(row: std.json.Value) ?c.LinkHost {
+    const runtime_id = p.s(row, "runtime_id");
+    if (runtime_id.len == 0) return null;
+    return .{ .runtime_id = runtime_id, .label = p.s(row, "host_label") };
 }
 
 fn crewRead(tx: *h.Transaction, r: rpc.Result) E!void {
@@ -789,6 +801,7 @@ fn crewRead(tx: *h.Transaction, r: rpc.Result) E!void {
             .needs_you = needs_you,
             .started_at_ms = started_at_ms,
             .updated_at_ms = p.num(p.get(row, "updated_at_ms")) orelse 0,
+            .host = linkHost(row),
         });
     }
     ps.crew_index.crew = crew;

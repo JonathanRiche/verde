@@ -13,6 +13,7 @@ import {
   type CompanionLook, type CompanionState, type CubbyShape,
 } from './companionLooks'
 import { COMPANIONS_WORKSPACE_ID } from './companion_ids'
+import { parseChatHost, type ChatHost } from './connections'
 import { unwrapResult } from './live'
 import { effortLabel, effortOptionsIn, modelOptionsFor, modelSupportsFast, type ModelOption } from './models'
 import type { RpcEnvelope } from './types'
@@ -475,6 +476,8 @@ export interface CrewLink {
   summary: string
   updated_at_ms: number
   created_at_ms: number
+  /// Set only when the chat lives on another machine.
+  host?: ChatHost | null
 }
 
 export type PillTone = 'accent' | 'warning' | 'danger' | 'muted' | 'done'
@@ -528,6 +531,7 @@ export function parseCrewLinks(response: RpcEnvelope): CrewLink[] {
       summary: text(row.summary),
       updated_at_ms: typeof row.updated_at_ms === 'number' ? row.updated_at_ms : 0,
       created_at_ms: typeof row.created_at_ms === 'number' ? row.created_at_ms : 0,
+      host: parseChatHost(row),
     })
   }
   return links.sort((left, right) =>

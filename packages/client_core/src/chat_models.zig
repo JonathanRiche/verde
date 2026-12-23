@@ -66,7 +66,8 @@ pub const UsageStat = struct { label: []const u8, value: []const u8 };
 pub const Usage = struct { provider: []const u8, limits: []const UsageLimit = &.{}, stats: []const UsageStat = &.{}, recent: []const UsageStat = &.{} };
 pub const Page = struct { has_older: bool, cursor: ?[]const u8, loading: bool };
 /// `background_tasks`: the thread's running background tasks, oldest first, for the bar above the composer.
-pub const LinkedAgent = struct { link_id: []const u8 = "", workspace_id: []const u8 = "", local_thread_id: []const u8 = "", title: []const u8 = "", provider: []const u8 = "", model: []const u8 = "", status: []const u8 = "idle", status_label: []const u8 = "Idle", summary: []const u8 = "", updated_at_ms: i64 = 0, hidden: bool = false, needs_you: bool = false };
+/// `host`: the machine the child runs on; null when it is this host.
+pub const LinkedAgent = struct { link_id: []const u8 = "", workspace_id: []const u8 = "", local_thread_id: []const u8 = "", title: []const u8 = "", provider: []const u8 = "", model: []const u8 = "", status: []const u8 = "idle", status_label: []const u8 = "Idle", summary: []const u8 = "", updated_at_ms: i64 = 0, hidden: bool = false, needs_you: bool = false, host: ?@import("companion.zig").LinkHost = null };
 /// A provider subagent (e.g. a child of Claude's Agent tool) in the thread's transcript, as desktop's
 /// Agents panel lists them. `row_id`: its transcript row. `tool_call_id`: null for older saved rows
 /// stored without one. `status`: running, completed, failed, aborted or unknown. `updated_at_ms`:

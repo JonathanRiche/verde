@@ -23,6 +23,7 @@ struct TranscriptScreen: View {
     @Environment(\.agentsPanelVisibility) private var setAgentsPanelVisible
     @Environment(\.agentsPanelCloseToken) private var agentsPanelCloseToken
     @Environment(\.openRoute) private var openRoute
+    @Environment(\.openLinkedChat) private var openLinkedChat
     @State private var git: GitChangesModel?
     @Environment(\.adaptive) private var adaptive
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -40,7 +41,7 @@ struct TranscriptScreen: View {
     var body: some View {
         VStack(spacing: 0) {
             // R2.3: a chat a companion started names it and leads back to it.
-            CompanionStartedByBar(workspaceID: workspaceID, threadID: threadID)
+            CompanionStartedByBar(workspaceID: workspaceID, threadID: threadID, browse: browse)
             if let model {
                 HStack(spacing: 0) {
                     TranscriptBody(model: model, browse: browse, onHosts: onHosts, onAgents: { agentsOpen = true })
@@ -143,7 +144,8 @@ extension TranscriptScreen {
     private var agentsPanel: some View {
         AgentsPanel(agents: model?.thread?.orchestration, close: { agentsOpen = false }, open: { agent in
             agentsOpen = false
-            openRoute(.thread(workspace: agent.workspace_id, thread: agent.local_thread_id))
+            let route = BrowseRoute.thread(workspace: agent.workspace_id, thread: agent.local_thread_id)
+            if let host = agent.host, let openLinkedChat, let hostID = browse.hostID { openLinkedChat(host, hostID, route) } else { openRoute(route) }
         }, workspaces: browse.state.workspaces?.items ?? [], provider: model?.thread?.thread.provider, openSubagent: { agent in
             agentsOpen = false
             openRoute(.subagent(workspace: workspaceID, thread: threadID, refs: [subagentRef(agent)]))
@@ -205,6 +207,7 @@ struct TranscriptBody: View {
     @Environment(\.routeHost) private var routeHost
     @Environment(\.openRoute) private var openRoute
     @Environment(\.openHostRoute) private var openHostRoute
+    @Environment(\.openLinkedChat) private var openLinkedChat
     @Environment(\.openCompanionDirect) private var openCompanionDirect
     @Environment(\.openCompanionSkill) private var openCompanionSkill
     @Environment(\.companionEntry) private var companionEntry
@@ -273,6 +276,7 @@ struct TranscriptBody: View {
                         roster: companionEntry?.roster,
                         openCompanionDirect: openCompanionDirect,
                         openHostRoute: openHostRoute,
+                        openLinkedChat: openLinkedChat,
                         openRoute: openRoute
                     )
                 }

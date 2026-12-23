@@ -5554,16 +5554,16 @@ fn fullTabLayout(state: *runtime.AppState, geometry: Geometry) FullTabLayout {
             }
         },
         .crew => {
-            // CREW BY WORKSPACE: rows grouped under their workspace.
+            // CREW BY WORKSPACE: rows grouped under their workspace, or under
+            // their machine when that is another one.
             if (companion.crew_count > 0) y += 24.0 * s;
             var placed = @as([controller.MAX_CREW]bool, @splat(false));
             for (0..companion.crew_count) |first| {
                 if (placed[first]) continue;
-                const workspace = companion.crew[first].workspace_id.slice();
                 var caption: ?palette.Rect = .{ .x = body.x, .y = y, .w = body.w, .h = 20.0 * s };
                 y += 22.0 * s;
                 for (first..companion.crew_count) |index| {
-                    if (placed[index] or !std.mem.eql(u8, companion.crew[index].workspace_id.slice(), workspace)) continue;
+                    if (placed[index] or !samePlace(&companion.crew[index], &companion.crew[first])) continue;
                     placed[index] = true;
                     const rect: palette.Rect = .{ .x = body.x, .y = y, .w = body.w, .h = CREW_LINE_HEIGHT * s };
                     if (rect.y + rect.h > bottom or layout.row_count == layout.rows.len) return layout;
@@ -5598,6 +5598,17 @@ fn fullTabLayout(state: *runtime.AppState, geometry: Geometry) FullTabLayout {
         }
     };
     return layout;
+}
+
+/// Crew rows that share a group: one machine, or one local workspace.
+fn samePlace(a: *const controller.ChatRow, b: *const controller.ChatRow) bool {
+    if (!std.mem.eql(u8, a.host_runtime_id.slice(), b.host_runtime_id.slice()) or !std.mem.eql(u8, a.host_label.slice(), b.host_label.slice())) return false;
+    return a.host_label.slice().len > 0 or std.mem.eql(u8, a.workspace_id.slice(), b.workspace_id.slice());
+}
+
+fn crewPlaceLabel(state: *runtime.AppState, row: *const controller.ChatRow) []const u8 {
+    const host = row.host_label.slice();
+    return if (host.len > 0) host else workspaceLabel(state, row.workspace_id.slice());
 }
 
 /// Workspace label for a crew group caption.
@@ -5751,7 +5762,7 @@ fn renderRightPanel(state: *runtime.AppState, geometry: Geometry) void {
         .crew => {
             for (layout.rows[0..layout.row_count], layout.row_ref[0..layout.row_count], layout.caption_before[0..layout.row_count]) |rect, ref, caption| {
                 if (caption) |label_rect| {
-                    const label = framePrint(state, "{s}", .{workspaceLabel(state, companion.crew[ref].workspace_id.slice())});
+                    const label = framePrint(state, "{s}", .{crewPlaceLabel(state, &companion.crew[ref])});
                     queueBoldText(state, label_rect, truncatedText(state, .ui_bold, 10.5 * s, label_rect.w, label), color(chrome.text_subtle), 10.5 * s, body);
                 }
                 renderCrewRow(state, rect, &companion.crew[ref]);
@@ -9433,6 +9444,86 @@ fn openTestPanel(state: *runtime.AppState, width: f32, height: f32) void {
     state.companion_controller.settleTransition();
     state.companion_controller.frame_width = width;
     state.companion_controller.frame_height = height;
+}
+
+test "a crew chat on another machine opens there or says why it cannot; local rows are unchanged" {
+    const crew_store = @import("../state/composer_mentions.zig");
+    const transcript = @import("companion_transcript.zig");
+    const RuntimeService = @import("../runtime/service.zig");
+    const allocator = std.testing.allocator;
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+    state.sidebar_notice_storage = std.mem.zeroes([256:0]u8);
+    defer state.linked_chats.deinit(allocator);
+    crew_store.reset();
+    defer crew_store.reset();
+    state.companion_roster.local_runtime_id.set("rt-local");
+    const sync = &state.remote_companion_sync;
+    const runtimes = [_][]const u8{ "rt-rich", "rt-mac" };
+    for (runtimes, [_][]const u8{ "prof-rich", "prof-mac" }, [_][]const u8{ "Richetech", "Mac" }, 0..) |runtime_id, profile_id, label, index| {
+        sync.trackers[index].runtime_id.set(runtime_id);
+        sync.trackers[index].profile_id.set(profile_id);
+        sync.trackers[index].label.set(label);
+        sync.trackers[index].was_ready = index == 0;
+    }
+    sync.tracker_count = runtimes.len;
+
+    // Same workspace id on every machine: ids alone would find the local chat.
+    const thread_id = state.project_controller.projects.items[0].threads.items[0].local_thread_id;
+    const hosts = [_][2][]const u8{ .{ "", "" }, .{ "rt-rich", "Richetech" }, .{ "rt-mac", "Mac" }, .{ "rt-zod", "Zod" } };
+    var rows: [hosts.len]controller.ChatRow = undefined;
+    for (&rows, hosts) |*row, host| {
+        row.* = .{ .attention = .running };
+        _ = row.workspace_id.set("companion-ui");
+        _ = row.thread_id.set(thread_id);
+        row.title.set("Fix CI");
+        row.host_runtime_id.set(host[0]);
+        row.host_label.set(host[1]);
+        // The Crew tab captions a remote group with its machine.
+        try std.testing.expectEqualStrings(if (host[1].len > 0) host[1] else "Companion UI", crewPlaceLabel(&state, row));
+        try std.testing.expect(samePlace(row, row) and (row == &rows[0] or !samePlace(row, &rows[0])));
+    }
+    state.companion_controller.setCrew(&rows);
+
+    state.openCompanionChatRow(false, 3);
+    try std.testing.expectEqualStrings("Zod isn't paired with this device.", state.sidebarNotice());
+    state.openCompanionChatRow(false, 2);
+    try std.testing.expectEqualStrings("Mac is offline.", state.sidebarNotice());
+
+    // Paired and online: the read goes to that machine's saved profile.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const profiles = try std.fs.path.join(allocator, &.{ path_buf[0..path_len], "profiles.json" });
+    defer allocator.free(profiles);
+    var service = try RuntimeService.init(allocator, std.testing.io, profiles, .{ .durable_credentials = false });
+    defer service.deinit();
+    state.runtime_service = &service;
+    defer state.runtime_service = null;
+    state.openCompanionChatRow(false, 1);
+    const preview = &sync.remote_chat_preview;
+    try std.testing.expectEqualStrings("prof-rich", preview.host_id.slice());
+    try std.testing.expectEqualStrings("companion-ui", preview.workspace_id.slice());
+    try std.testing.expectEqualStrings(thread_id, preview.thread_id.slice());
+    // This fixture has no live connection behind the profile.
+    try std.testing.expectEqualStrings("Could not reach Richetech to open that chat.", state.sidebarNotice());
+
+    // Transcript crew cards and mention links take the same path.
+    crew_store.applyCrewJson(allocator,
+        \\{"crew":[{"companion_id":"cmp_j","workspace_id":"companion-ui","thread_id":"t1","title":"Fix CI","runtime_id":"rt-mac","host_label":"Mac"},
+        \\{"companion_id":"cmp_j","workspace_id":"companion-ui","thread_id":"t2","title":"Docs","runtime_id":"91b7b4b9cce1f8487cb771563096f9fb","host_label":"Zod"}]}
+    );
+    try std.testing.expectEqualStrings("Fix CI", crew_store.crewEntries()[0].title.slice());
+    transcript.activate(&state, .crew, 0);
+    try std.testing.expectEqualStrings("Mac is offline.", state.sidebarNotice());
+    try std.testing.expect(state.openMentionLink("chat:companion-ui/t2?host=91b7b4b9cce1f8487cb771563096f9fb"));
+    try std.testing.expectEqualStrings("Zod isn't paired with this device.", state.sidebarNotice());
+
+    // A row naming this machine, or none, is local.
+    try std.testing.expect(!state.openRemoteChat("rt-local", "Here", "companion-ui", thread_id, "Fix CI"));
+    try std.testing.expect(!state.openRemoteChat("", "", "companion-ui", thread_id, "Fix CI"));
 }
 
 test "crew collapses to a one-line summary and auto-opens on a new need" {

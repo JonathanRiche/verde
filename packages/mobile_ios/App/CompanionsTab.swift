@@ -30,7 +30,7 @@ func companionCardInfo(row: CompanionRow, crew: [CompanionCrewEntry], ownStatus:
     var seen = Set<String>()
     var names: [String] = []
     for entry in running {
-        let label = labels[entry.workspace_id] ?? entry.workspace_id
+        let label = entry.host?.placeLabel ?? labels[entry.workspace_id] ?? entry.workspace_id
         if !label.isEmpty, seen.insert(label).inserted { names.append(label) }
     }
     let ownRunning = ownStatus.map(activeTurn) ?? false
@@ -87,11 +87,12 @@ struct CompanionCrewGroup: Identifiable, Equatable {
 }
 
 /// Crew grouped by workspace label ("Crew by workspace"), newest first inside each group.
+/// Chats on another machine group under that machine.
 func companionCrewByWorkspace(_ crew: [CompanionCrewEntry], labels: [String: String]) -> [CompanionCrewGroup] {
     var order: [String] = []
     var groups: [String: [CompanionCrewEntry]] = [:]
     for entry in crew.sorted(by: { $0.updated_at_ms > $1.updated_at_ms }) {
-        let label = labels[entry.workspace_id] ?? (entry.workspace_id.isEmpty ? "Workspace" : entry.workspace_id)
+        let label = entry.host?.placeLabel ?? labels[entry.workspace_id] ?? (entry.workspace_id.isEmpty ? "Workspace" : entry.workspace_id)
         if groups[label] == nil { order.append(label) }
         groups[label, default: []].append(entry)
     }
@@ -795,12 +796,15 @@ struct CompanionMainScreen: View {
     private func activity(_ row: CompanionRow) -> some View {
         let view = model.activityView?.companion_id == row.id ? model.activityView : nil
         let events = view?.events ?? []
+        let labels = model.workspaceLabels
+        let linked = linkedChats(browse, hostID: browse.hostID)
         return List {
             if events.isEmpty {
                 Text(view?.loading == true || view == nil ? "Loading…" : "No activity yet.").foregroundStyle(VerdeTheme.muted)
             }
             ForEach(Array(events.enumerated()), id: \.offset) { _, event in
-                CompanionActivityRow(event: event, workspace: model.workspaceLabels[event.workspace_id]) {
+                let place = linked.host(workspace: event.workspace_id, thread: event.thread_id)?.placeLabel ?? labels[event.workspace_id]
+                CompanionActivityRow(event: event, workspace: place) {
                     open(.thread(workspace: event.workspace_id, thread: event.thread_id))
                 }
             }

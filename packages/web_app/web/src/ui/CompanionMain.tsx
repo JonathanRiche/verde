@@ -10,6 +10,7 @@ import {
   isMemoryConflict, writeMemory, type ActivityEvent, type CrewEntry, type MemoryFile, type NeedsCard, type R2Read, type Routine,
 } from '../lib/companion_r2'
 import { call, companion } from '../lib/companion_state'
+import type { ChatHost } from '../lib/connections'
 import { questions } from '../lib/question_state'
 import { companionQuestions, type QuestionCard } from '../lib/questions'
 import { store } from '../lib/store'
@@ -33,6 +34,8 @@ import { QuestionCardView, questionSource } from './QuestionCard'
 /// Needs-you list opened from the sidebar.
 
 const workspaceLabel = (id: string) => store.workspaces().find((row) => row.workspace_id === id)?.label ?? id
+/// Where a chat lives: its machine when that is another one, else its workspace.
+const placeLabel = (row: { workspace_id: string; host?: ChatHost | null }) => store.remoteHostName(row.host) ?? workspaceLabel(row.workspace_id)
 const errorText = (error: unknown, fallback: string) => (error instanceof Error ? error.message : fallback)
 const reachableWorkspaces = () =>
   store.workspaces().filter((row) => !row.archived && row.workspace_id !== COMPANIONS_WORKSPACE_ID)
@@ -616,10 +619,10 @@ function CrewCard(props: { entry: CrewEntry; owner: Companion }) {
       type="button"
       class="companion-ui flex w-full min-w-0 max-w-[640px] items-center gap-2 rounded-[10px] border border-[var(--border-muted)] bg-[var(--panel)] px-2.5 py-1.5 text-left text-[12.5px] hover:bg-[var(--accent-hover)]"
       title={`Open ${props.entry.title}`}
-      onClick={() => void store.openChat(props.entry.workspace_id, props.entry.thread_id).then((ok) => { if (ok) companion.closeMain() })}
+      onClick={() => void store.openChat(props.entry.workspace_id, props.entry.thread_id, props.entry.host).then((ok) => { if (ok) companion.closeMain() })}
     >
       <CompanionAvatar look={props.owner.look} shape={props.owner.shape} color={props.owner.color} state={state()} class="h-5 w-5" decorations={false} />
-      <span class="shrink-0 rounded-[5px] bg-[var(--panel-alt)] px-1.5 py-px text-[11px] text-[var(--text-muted)]">▤ {workspaceLabel(props.entry.workspace_id)}</span>
+      <span class="shrink-0 rounded-[5px] bg-[var(--panel-alt)] px-1.5 py-px text-[11px] text-[var(--text-muted)]">▤ {placeLabel(props.entry)}</span>
       <b class="min-w-0 flex-1 truncate font-medium">{props.entry.title}</b>
       <span class="h-2 w-2 shrink-0 rounded-full" style={{ background: ATTENTION_DOT[props.entry.attention] }} aria-hidden="true" />
       <span class="shrink-0 text-[11.5px] text-[var(--text-subtle)]">{ATTENTION_LABEL[props.entry.attention]}</span>
@@ -788,7 +791,7 @@ function NeedsCardView(props: { card: NeedsCard; onChanged: () => void; showOwne
   const pane = (): LivePane | undefined =>
     [...store.activePanes(), ...store.openPanes()].find((row) => row.kind === 'chat' && row.workspace_id === props.card.workspace_id && row.thread_id === props.card.thread_id)
   const done = (ok: boolean) => { if (ok) props.onChanged() }
-  const openChat = () => void store.openChat(props.card.workspace_id, props.card.thread_id).then((ok) => { if (ok) companion.closeMain() })
+  const openChat = () => void store.openChat(props.card.workspace_id, props.card.thread_id, props.card.host).then((ok) => { if (ok) companion.closeMain() })
   const canAnswer = () => Boolean(pane() || (props.card.turn_id && props.card.call_id))
   const approve = (decision: 'approve' | 'deny') => {
     const live = pane()
@@ -813,7 +816,7 @@ function NeedsCardView(props: { card: NeedsCard; onChanged: () => void; showOwne
         <Switch>
           <Match when={props.card.kind === 'approval'}>
             <span>Approval</span>
-            <Show when={props.card.workspace_id}><span class="rounded-[5px] bg-[var(--panel-alt)] px-1.5 text-[11px] text-[var(--text-muted)]">▤ {workspaceLabel(props.card.workspace_id)}</span></Show>
+            <Show when={props.card.workspace_id}><span class="rounded-[5px] bg-[var(--panel-alt)] px-1.5 text-[11px] text-[var(--text-muted)]">▤ {placeLabel(props.card)}</span></Show>
             <span class="min-w-0 truncate">{props.card.title}</span>
           </Match>
           <Match when={props.card.kind === 'workspace_request'}><span>{name()} wants a new workspace</span></Match>
@@ -821,7 +824,7 @@ function NeedsCardView(props: { card: NeedsCard; onChanged: () => void; showOwne
           <Match when={props.card.kind === 'self_change'}><span>{name()} wants to change its settings</span></Match>
           <Match when={props.card.kind === 'decision'}>
             <span>Decision</span>
-            <Show when={props.card.workspace_id}><span class="rounded-[5px] bg-[var(--panel-alt)] px-1.5 text-[11px] text-[var(--text-muted)]">▤ {workspaceLabel(props.card.workspace_id)}</span></Show>
+            <Show when={props.card.workspace_id}><span class="rounded-[5px] bg-[var(--panel-alt)] px-1.5 text-[11px] text-[var(--text-muted)]">▤ {placeLabel(props.card)}</span></Show>
             <span class="min-w-0 truncate">{props.card.title}</span>
           </Match>
         </Switch>
@@ -913,9 +916,9 @@ function CrewByWorkspace(props: { crew: CrewEntry[] }) {
                 <button
                   type="button"
                   class="flex w-full min-w-0 items-center gap-2 rounded-[7px] px-1 py-1 text-left text-[12.5px] hover:bg-[var(--accent-hover)]"
-                  onClick={() => void store.openChat(row.workspace_id, row.thread_id).then(() => companion.closeMain())}
+                  onClick={() => void store.openChat(row.workspace_id, row.thread_id, row.host).then((ok) => { if (ok || !row.host) companion.closeMain() })}
                 >
-                  <span class="shrink-0 rounded-[5px] bg-[var(--panel-alt)] px-1.5 py-px text-[11px] text-[var(--text-muted)]">{workspaceLabel(group.workspace_id)}</span>
+                  <span class="shrink-0 rounded-[5px] bg-[var(--panel-alt)] px-1.5 py-px text-[11px] text-[var(--text-muted)]">{placeLabel(group)}</span>
                   <span class="min-w-0 flex-1 truncate">{row.title}</span>
                   <span class="h-2 w-2 shrink-0 rounded-full" style={{ background: ATTENTION_DOT[row.attention] }} title={ATTENTION_LABEL[row.attention]} />
                 </button>
@@ -979,8 +982,8 @@ function ActivityTab(props: { companion: Companion }) {
                 </div>
                 <p class="select-text">{event.summary}</p>
                 <Show when={event.workspace_id && event.thread_id}>
-                  <button type="button" class="text-[11.5px] text-[var(--accent)] hover:underline" onClick={() => void store.openChat(event.workspace_id, event.thread_id).then(() => companion.closeMain())}>
-                    Open in {workspaceLabel(event.workspace_id)}
+                  <button type="button" class="text-[11.5px] text-[var(--accent)] hover:underline" onClick={() => void store.openChat(event.workspace_id, event.thread_id, event.host).then((ok) => { if (ok || !event.host) companion.closeMain() })}>
+                    Open in {placeLabel(event)}
                   </button>
                 </Show>
               </li>

@@ -238,6 +238,31 @@ final class MentionTests: XCTestCase {
     }
 
     @MainActor
+    func testChatMentionOfAnUnpairedHostExplainsInsteadOfDoingNothing() async throws {
+        let harness = ChatHarness()
+        try await harness.launch()
+        var links: [CompanionLinkHost?] = []
+        var opened: [HostRoute] = []
+        func tap(_ host: String?) {
+            let ref = MentionRef(kind: .chat, title: "Fix pins", workspace_id: "ws_2", thread_id: "th_2", host: host)
+            openMentionNavigation(ref, browse: harness.browse, routeHost: "alpha", roster: nil, openCompanionDirect: nil,
+                                  openHostRoute: { opened.append($0) }, openLinkedChat: { link, _, _ in links.append(link) },
+                                  openRoute: { _ in })
+        }
+        tap("rt_unpaired")
+        XCTAssertEqual(links, [CompanionLinkHost(runtime_id: "rt_unpaired", label: "")])
+        XCTAssertTrue(opened.isEmpty)
+        XCTAssertEqual(resolveLinkedChat(host: links.first ?? nil, currentHostID: "alpha", hosts: []),
+                       .unavailable("It runs on another machine, which isn't paired with this phone."))
+        // This host's own chats open as before.
+        tap(nil)
+        tap("alpha")
+        XCTAssertEqual(links.count, 1)
+        XCTAssertEqual(opened, Array(repeating: HostRoute(host: "alpha", route: .thread(workspace: "ws_2", thread: "th_2")), count: 2))
+        await harness.close()
+    }
+
+    @MainActor
     func testComposerModelAcceptsMentionsAndExpandsOnSend() async throws {
         let harness = ChatHarness()
         try await harness.launch()

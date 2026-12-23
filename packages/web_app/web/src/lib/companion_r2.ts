@@ -10,6 +10,7 @@
 
 import { crewStatusPill, type Companion, type CrewLink } from './companion'
 import { toolRefused } from './companion_change'
+import { parseChatHost, type ChatHost } from './connections'
 import { unwrapResult } from './live'
 import type { RpcEnvelope } from './types'
 
@@ -75,6 +76,8 @@ export interface CrewEntry {
   updated_at_ms: number
   /// When the link was made, if the daemon reports it (0 otherwise).
   created_at_ms: number
+  /// Set only when the chat lives on another machine.
+  host?: ChatHost | null
 }
 
 const ATTENTIONS: readonly CrewAttention[] = ['needs_you', 'working', 'done', 'failed', 'idle']
@@ -129,6 +132,7 @@ export function parseCrewEntries(result: unknown): CrewEntry[] {
     out.push({
       companion_id, workspace_id, thread_id, title: text(row.title) || 'Chat', status, attention,
       updated_at_ms: num(row.updated_at_ms), created_at_ms: num(row.created_at_ms),
+      host: parseChatHost(row),
     })
   }
   return out
@@ -145,6 +149,7 @@ export function crewFromLinks(companion_id: string, links: readonly CrewLink[]):
     attention: attentionOf(link.status),
     updated_at_ms: link.updated_at_ms,
     created_at_ms: link.created_at_ms,
+    host: link.host,
   }))
 }
 
@@ -158,16 +163,19 @@ export function workspacesWorkingIn(crew: readonly CrewEntry[], companion_id: st
 }
 
 /// "CREW BY WORKSPACE": one group per workspace, most urgent first inside.
-export function crewByWorkspace(crew: readonly CrewEntry[]): Array<{ workspace_id: string; rows: CrewEntry[] }> {
+/// Chats on another machine group under that machine.
+export function crewByWorkspace(crew: readonly CrewEntry[]): Array<{ workspace_id: string; host?: ChatHost | null; rows: CrewEntry[] }> {
   const groups = new Map<string, CrewEntry[]>()
   for (const row of crew) {
-    const list = groups.get(row.workspace_id) ?? []
+    const key = row.host ? `host:${row.host.runtime_id || row.host.label}` : row.workspace_id
+    const list = groups.get(key) ?? []
     list.push(row)
-    groups.set(row.workspace_id, list)
+    groups.set(key, list)
   }
   const rank = (row: CrewEntry) => ATTENTIONS.indexOf(row.attention)
-  return [...groups.entries()].map(([workspace_id, rows]) => ({
-    workspace_id,
+  return [...groups.values()].map((rows) => ({
+    workspace_id: rows[0]!.workspace_id,
+    host: rows[0]!.host,
     rows: rows.sort((a, b) => rank(a) - rank(b) || b.updated_at_ms - a.updated_at_ms),
   }))
 }
@@ -190,7 +198,7 @@ export function companionsHere(companions: readonly Companion[], crew: readonly 
   const here: Array<{ companion: Companion; chats: number; live: boolean }> = []
   const limited: Array<{ companion: Companion; workspace_ids: string[] }> = []
   for (const companion of companions) {
-    const rows = crew.filter((row) => row.companion_id === companion.id && row.workspace_id === workspace_id)
+    const rows = crew.filter((row) => row.companion_id === companion.id && row.workspace_id === workspace_id && !row.host)
     if (rows.length > 0) here.push({ companion, chats: rows.length, live: rows.some((row) => isLive(row.attention)) })
     else if (!inScope(companion, workspace_id)) limited.push({ companion, workspace_ids: companion.scope_workspace_ids })
   }
@@ -294,6 +302,8 @@ export interface NeedsCard {
   /// `approval` cards resolve with `chat.turn.approve { turn_id, call_id }`.
   turn_id: string
   call_id: string
+  /// Set only when the card's chat lives on another machine.
+  host?: ChatHost | null
 }
 
 const NEEDS_KINDS: readonly NeedsKind[] = ['approval', 'routine_proposal', 'workspace_request', 'self_change', 'decision']
@@ -329,6 +339,7 @@ export function parseNeedsCards(result: unknown): NeedsCard[] {
       relevance,
       turn_id: text(row.turn_id),
       call_id: text(row.call_id),
+      host: parseChatHost(row),
     })
   }
   return out
@@ -365,6 +376,7 @@ export interface ActivityEvent {
   thread_id: string
   workspace_id: string
   outcome: string
+  host?: ChatHost | null
 }
 
 export function parseActivity(result: unknown): ActivityEvent[] {
@@ -378,6 +390,7 @@ export function parseActivity(result: unknown): ActivityEvent[] {
       thread_id: text(row.thread_id),
       workspace_id: text(row.workspace_id),
       outcome: text(row.outcome),
+      host: parseChatHost(row),
     }
   }).filter((row) => row.summary || row.kind).sort((a, b) => b.ts_ms - a.ts_ms)
 }

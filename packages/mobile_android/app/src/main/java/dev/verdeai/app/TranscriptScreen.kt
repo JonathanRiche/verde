@@ -174,7 +174,7 @@ internal fun transcriptPlaceholder(state: TranscriptState): TranscriptPlaceholde
 @Composable
 internal fun ThreadRoute(hosts: HostsModel, browse: BrowseModel, manage: ManageModel, workspaceId: String, threadId: String, onHosts: () -> Unit,
                          onCitation: (FileCitation) -> Unit = {}, onThreadAction: (ThreadSummary, String) -> Unit,
-                         onOpenThread: ((String) -> Unit)? = null, onOpenAgent: ((String, String) -> Unit)? = null,
+                         onOpenThread: ((String) -> Unit)? = null, onOpenAgent: ((ChatLinkedAgent) -> Unit)? = null,
                          onOpenSubagent: ((String) -> Unit)? = null,
                          onMention: (MentionRef) -> Unit = {},
                          hostId: String? = null, onBack: () -> Unit) {
@@ -250,7 +250,7 @@ internal fun TranscriptScreen(
     onThreadAction: ((ThreadSummary, String) -> Unit)? = null,
     threads: List<ThreadSummary> = emptyList(),
     onOpenThread: ((String) -> Unit)? = null,
-    onOpenAgent: ((String, String) -> Unit)? = null,
+    onOpenAgent: ((ChatLinkedAgent) -> Unit)? = null,
     onOpenSubagent: ((String) -> Unit)? = null,
     gitChanges: GitChangesModel? = null,
     /** D-08 swaps in the composer; the default is the stop bar. */
@@ -454,7 +454,7 @@ internal fun TranscriptScreen(
         val workspaceLabels = state.browse.workspaces?.items.orEmpty().associate { it.workspace_id to it.label }
         val openAgent: (ChatLinkedAgent) -> Unit = { agent ->
             agentsOpen = false
-            if (onOpenAgent != null) onOpenAgent(agent.workspace_id, agent.local_thread_id) else onOpenThread?.invoke(agent.local_thread_id)
+            if (onOpenAgent != null) onOpenAgent(agent) else onOpenThread?.invoke(agent.local_thread_id)
         }
         // A provider subagent opens its own read-only transcript view (falling back to scroll if unavailable).
         val showSubagent: (ChatSubagent) -> Unit = { agent ->

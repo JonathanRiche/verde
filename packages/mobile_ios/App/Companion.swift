@@ -202,7 +202,7 @@ extension CompanionCrewEntry: Identifiable, Equatable {
         a.companion_id == b.companion_id && a.workspace_id == b.workspace_id && a.thread_id == b.thread_id && a.title == b.title &&
             a.provider == b.provider && a.status == b.status && a.status_label == b.status_label &&
             a.attention == b.attention && a.needs_you == b.needs_you &&
-            a.started_at_ms == b.started_at_ms && a.updated_at_ms == b.updated_at_ms
+            a.started_at_ms == b.started_at_ms && a.updated_at_ms == b.updated_at_ms && a.host == b.host
     }
     /// The daemon's `attention` (approval, blocked, failed, running, done, idle), else from `status`.
     var crewAttention: CrewAttention {
@@ -234,6 +234,13 @@ extension CompanionLinkHost: Equatable {
     static func == (lhs: CompanionLinkHost, rhs: CompanionLinkHost) -> Bool {
         lhs.runtime_id == rhs.runtime_id && lhs.label == rhs.label
     }
+    /// The machine's name, when the daemon knows more than its id.
+    var machine: String? {
+        let name = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty || name == runtime_id ? nil : name
+    }
+    /// Stands where a local chat's row shows its workspace.
+    var placeLabel: String { machine ?? "another machine" }
 }
 
 extension CompanionLink: Identifiable, Equatable {
@@ -529,13 +536,9 @@ enum CrewAttention: Equatable {
 }
 
 /// One chat the companion delegated to (`chat.links.list` row).
-struct CrewLinkHost: Codable, Equatable {
-    var runtime_id: String
-    var label: String
-}
-
 struct CrewLink: Decodable, Equatable, Identifiable {
-    var host: CrewLinkHost? = nil
+    /// The machine the chat runs on; nil when it is the companion's own.
+    var host: CompanionLinkHost? = nil
     var turn_id: String? = nil
     var link_id: String
     /// The child's workspace; may differ from the companion's home.
@@ -598,6 +601,7 @@ struct CrewLink: Decodable, Equatable, Identifiable {
             updated_at_ms: entry.updated_at_ms,
             hidden: false
         )
+        self.host = entry.host
     }
 
     init(link: CompanionLink) {
@@ -616,7 +620,7 @@ struct CrewLink: Decodable, Equatable, Identifiable {
             updated_at_ms: link.updated_at_ms,
             hidden: link.hidden
         )
-        self.host = link.host.map { CrewLinkHost(runtime_id: $0.runtime_id, label: $0.label) }
+        self.host = link.host
         self.turn_id = link.turn_id
     }
 
@@ -625,7 +629,7 @@ struct CrewLink: Decodable, Equatable, Identifiable {
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
-        host = try c.decodeIfPresent(CrewLinkHost.self, forKey: .host)
+        host = try c.decodeIfPresent(CompanionLinkHost.self, forKey: .host)
         turn_id = try c.decodeIfPresent(String.self, forKey: .turn_id)
         link_id = try c.decodeIfPresent(String.self, forKey: .link_id) ?? ""
         workspace_id = try c.decodeIfPresent(String.self, forKey: .workspace_id) ?? ""
@@ -715,6 +719,8 @@ struct ActivityItem: Equatable, Identifiable {
     var attention: CrewAttention
     /// Linked to the companion's chat (`chat.links.list`), not just running elsewhere.
     var crew: Bool
+    /// The machine a crew chat runs on when it is another one.
+    var host: CompanionLinkHost? = nil
     var id: String { workspaceID + "/" + threadID }
 }
 
@@ -727,14 +733,14 @@ func activityItems(crew: [CrewLink], home: HomeView?, workspaces: WorkspacesView
                    companion: (workspace: String, thread: String)?, hidden: Set<String> = []) -> [ActivityItem] {
     var seen = Set<String>()
     var items: [ActivityItem] = []
-    func add(_ workspace: String, _ thread: String, _ title: String, _ attention: CrewAttention, crew: Bool) {
+    func add(_ workspace: String, _ thread: String, _ title: String, _ attention: CrewAttention, crew: Bool, host: CompanionLinkHost? = nil) {
         if let companion, companion.workspace == workspace, companion.thread == thread { return }
         guard !thread.isEmpty, !hidden.contains(thread), seen.insert(workspace + "/" + thread).inserted else { return }
         let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
         items.append(ActivityItem(workspaceID: workspace, threadID: thread, title: clean.isEmpty ? "Untitled chat" : clean,
-                                  attention: attention, crew: crew))
+                                  attention: attention, crew: crew, host: host))
     }
-    for link in crew { add(link.workspace_id, link.local_thread_id, link.displayTitle, link.attention, crew: true) }
+    for link in crew { add(link.workspace_id, link.local_thread_id, link.displayTitle, link.attention, crew: true, host: link.host) }
     // S39: running chats are the core's (C11), the same set Home lists under Running.
     for workspace in workspaces?.items ?? [] {
         for thread in workspace.threads where coreChatState(thread.state) == .running && !thread.archived && !isSubagent(thread) {

@@ -633,7 +633,7 @@ fn renderCrew(state: *runtime.AppState, extra: Extra, rect: palette.Rect, clip: 
     companion_ui.drawChipAvatar(state, state.companion_roster.entries[companionIndex(state)].appearance(), .{ .x = rect.x + theme.scaledUi(9.0), .y = rect.y + (rect.h - avatar) * 0.5, .w = avatar, .h = avatar }, clip);
     var x = rect.x + theme.scaledUi(9.0) + avatar + theme.scaledUi(8.0);
     const chip_font = theme.scaledUi(11.5);
-    const chip_label = std.fmt.allocPrint(state.palette_frame_text_arena.allocator(), "▤ {s}", .{workspaceLabel(state, entry.workspace_id.slice())}) catch "";
+    const chip_label = std.fmt.allocPrint(state.palette_frame_text_arena.allocator(), "▤ {s}", .{if (!entry.host_label.isEmpty()) entry.host_label.slice() else workspaceLabel(state, entry.workspace_id.slice())}) catch "";
     const chip_w = textWidth(chip_font, chip_label) + theme.scaledUi(14.0);
     const chip_h = theme.scaledUi(20.0);
     const chip_rect = snap(.{ .x = x, .y = rect.y + (rect.h - chip_h) * 0.5, .w = chip_w, .h = chip_h });
@@ -763,6 +763,8 @@ pub fn activate(state: *runtime.AppState, kind: companion_chat_bits.HitKind, ind
         .crew => {
             const crew = composer_mentions.crewEntries();
             if (index >= crew.len) return;
+            const entry = &crew[index];
+            if (state.openRemoteChat(entry.host_runtime_id.slice(), entry.host_label.slice(), entry.workspace_id.slice(), entry.thread_id.slice(), entry.title.slice())) return;
             const resolved = state.projectThreadIndexByLocalId(crew[index].workspace_id.slice(), crew[index].thread_id.slice()) orelse {
                 state.setSidebarNotice("That chat is no longer available.");
                 return;
