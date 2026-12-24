@@ -13,13 +13,14 @@
 //!   connection outlives them (`issueForChat`, `forgetChat`). It names
 //!   whichever turn of the chat is running when it is used.
 //!
-//! Only SHA-256 hashes are kept, in memory, so a restarted daemon knows none.
+//! Only hashes are kept, in memory, so a restarted daemon knows none.
 //! The plain key is returned once. Never put it in a prompt, a command line,
 //! an environment, a log, the store or a reply; `secret_text.zig` is the
 //! safety net for text an agent wrote.
 
 const std = @import("std");
 const Mutex = @import("../platform/fair_mutex.zig").Mutex;
+const secret_pieces = @import("secret_pieces.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Hash = [Sha256.digest_length]u8;
@@ -41,6 +42,8 @@ const Owner = struct {
     chat: Chat,
     /// Null for a chat key.
     turn_id: ?[]const u8,
+    /// Finds the key in text where its beginning was cut off.
+    probes: secret_pieces.Probes(SECRET_BYTES * 2) = @splat(0),
 
     fn deinit(self: Owner, allocator: std.mem.Allocator) void {
         allocator.free(self.chat.workspace_id);
@@ -61,13 +64,16 @@ const Owner = struct {
 };
 
 pub const Registry = struct {
-    /// Leaf lock: nothing else is taken while it is held.
+    /// Only the lock of `secret_pieces` is taken while it is held.
     mutex: Mutex = .{},
     owners: std.AutoHashMapUnmanaged(Hash, Owner) = .empty,
 
     pub fn deinit(self: *Registry, allocator: std.mem.Allocator) void {
         var owners = self.owners.valueIterator();
-        while (owners.next()) |owner| owner.deinit(allocator);
+        while (owners.next()) |owner| {
+            secret_pieces.forget(&owner.probes);
+            owner.deinit(allocator);
+        }
         self.owners.deinit(allocator);
         self.* = undefined;
     }
@@ -138,12 +144,13 @@ pub const Registry = struct {
         defer std.crypto.secureZero(u8, &secret);
         try std.Io.Threaded.global_single_threaded.io().randomSecure(&secret);
         const key: Key = (PREFIX ++ std.fmt.bytesToHex(secret, .lower)).*;
-        const kept = try owner.dupe(allocator);
+        var kept = try owner.dupe(allocator);
         errdefer kept.deinit(allocator);
         self.mutex.lock();
         defer self.mutex.unlock();
         try self.owners.ensureUnusedCapacity(allocator, 1);
         self.removeLocked(allocator, owner);
+        kept.probes = secret_pieces.remember(SECRET_BYTES * 2, key[PREFIX.len..]);
         self.owners.putAssumeCapacityNoClobber(hashOf(&key), kept);
         return key;
     }
@@ -156,6 +163,7 @@ pub const Registry = struct {
             const same_turn = if (kept.turn_id) |a| if (owner.turn_id) |b| std.mem.eql(u8, a, b) else false else owner.turn_id == null;
             if (!same_turn) continue;
             const hash = entry.key_ptr.*;
+            secret_pieces.forget(&kept.probes);
             kept.deinit(allocator);
             _ = self.owners.remove(hash);
             // At most one key per owner.

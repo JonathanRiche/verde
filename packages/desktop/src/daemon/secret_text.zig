@@ -9,14 +9,16 @@
 //! The secret part becomes asterisks, one for one, so text changes in place
 //! and offsets into it stay right. Hiding twice changes nothing.
 //!
-//! `hide` is for text on its way in: it also finds a token whose beginning was
-//! cut off, if this daemon minted it. `hideWhole` is for replies: faster, and
-//! enough there. What neither can see is a token written down differently
-//! (encoded, spelled out) and the end of a cut token from another daemon.
+//! `hide` is for text on its way in: it also finds one whose beginning was cut
+//! off, if this daemon gave it out and it still counts (secret_pieces.zig).
+//! `hideWhole` is for replies: faster, and enough there. What neither can see
+//! is a secret written down differently (encoded, spelled out), the end of a
+//! cut one from another daemon, and such an end that arrives in short pieces.
 
 const std = @import("std");
 const caller_token = @import("caller_token.zig");
 const chat_keys = @import("chat_keys.zig");
+const secret_pieces = @import("secret_pieces.zig");
 
 const Kind = enum {
     token,
@@ -47,7 +49,7 @@ const LONGEST_PREFIX: usize = @max(caller_token.PREFIX.len, chat_keys.PREFIX.len
 /// Hides whole and cut secrets in text Verde takes in.
 pub fn hide(text: []u8) void {
     hideWhole(text);
-    caller_token.hideMinted(text);
+    secret_pieces.hide(text);
 }
 
 /// Hides every secret that starts in `text`, cut short or not.
@@ -134,7 +136,7 @@ pub const Stream = struct {
         self.held_shown = @intCast(shown -| decided);
         @memcpy(self.held[0..rest.len], rest);
         self.inside = inside;
-        caller_token.hideMinted(out);
+        secret_pieces.hide(out);
         return out;
     }
 
@@ -197,12 +199,24 @@ test "secrets are hidden whole and cut, and nothing else changes" {
     try testing.expectEqualStrings(text, again);
 
     // A tail whose beginning was cut off, in several lengths.
-    for ([_]usize{ 0, 1, 11 }) |cut| {
-        const tail = try std.fmt.allocPrint(arena, "...{s}\" done", .{mac[cut..]});
+    var keys: chat_keys.Registry = .{};
+    defer keys.deinit(testing.allocator);
+    const chat: chat_keys.Chat = .{ .workspace_id = "ws", .thread_id = "chat" };
+    const given = try keys.issueForTurn(testing.allocator, chat, "turn");
+    for ([_][]const u8{ mac, given[chat_keys.PREFIX.len..] }) |secret| for ([_]usize{ 0, 1, 11 }) |cut| {
+        const tail = try std.fmt.allocPrint(arena, "...{s}\" done", .{secret[cut..]});
         hide(tail);
-        try testing.expect(std.mem.indexOf(u8, tail, mac[cut..]) == null);
+        try testing.expect(std.mem.indexOf(u8, tail, secret[cut..]) == null);
         try testing.expect(std.mem.endsWith(u8, tail, "***\" done"));
-    }
+        var stream: Stream = .{};
+        const piece = try stream.push(arena, try std.fmt.allocPrint(arena, "{s} ", .{secret[cut..]}));
+        try testing.expect(std.mem.allEqual(u8, piece[0 .. piece.len - 1], '*'));
+    };
+    // The turn is over: what is left of its key is a number like any other.
+    keys.endTurn(testing.allocator, chat, "turn");
+    const late = try arena.dupe(u8, given[chat_keys.PREFIX.len + 1 ..]);
+    hide(late);
+    try testing.expectEqualStrings(given[chat_keys.PREFIX.len + 1 ..], late);
 
     for ([_][]const u8{
         "",

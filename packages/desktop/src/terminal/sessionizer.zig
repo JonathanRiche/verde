@@ -31481,6 +31481,8 @@ fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
             .on_user_stop = chatSinkUserStop,
             .on_approval_request = chatSinkApproval,
         });
+        // While what is left of the key can still be told from other numbers.
+        if (result) |value| secret_text.hide(@constCast(value.reply_text)) else |_| {}
         endTurnChatKey(daemon, turn);
         const stopped_together = if (result) |_| false else |_| terminationSignalArrives();
         lockTurn(turn);
@@ -31506,7 +31508,6 @@ fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
                 turn.provider_thread_id = allocator.dupe(u8, value.provider_thread_id) catch null;
                 if (turn.result_reply_text) |old| allocator.free(old);
                 turn.result_reply_text = allocator.dupe(u8, value.reply_text) catch null;
-                if (turn.result_reply_text) |text| secret_text.hide(text);
                 if (!already_published) turn.appendEvent(allocator, "completed", "{}");
                 allocator.free(value.provider_thread_id);
                 allocator.free(value.reply_text);
@@ -43908,7 +43909,7 @@ test "a turn's key proves which chat an agent speaks for, only while the turn ru
     try attachTestRuntimeStoreService(&daemon, db_path);
 }
 
-test "a caller token is hidden wherever an agent's words come in or go out" {
+test "a caller token and a chat key are hidden wherever an agent's words come in or go out" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -43925,11 +43926,13 @@ test "a caller token is hidden wherever an agent's words come in or go out" {
     defer detachTestStoreService(&daemon);
     const H = ApprovalTest;
     const T = struct {
-        /// No run of the token's secret part, and no whole token, is in `text`.
-        fn clean(text: []const u8, token: []const u8) !void {
-            try std.testing.expect(std.mem.indexOf(u8, text, token) == null);
-            const secret = token[token.len - 32 ..];
-            for (0..secret.len - 21) |at| if (std.mem.indexOf(u8, text, secret[at..][0..21]) != null) return error.TestTokenShown;
+        /// No run of a secret part, and nothing whole, is in `text`.
+        fn clean(text: []const u8, secrets: []const []const u8) !void {
+            for (secrets) |whole| {
+                try std.testing.expect(std.mem.indexOf(u8, text, whole) == null);
+                const secret = whole[whole.len - 32 ..];
+                for (0..secret.len - 21) |at| if (std.mem.indexOf(u8, text, secret[at..][0..21]) != null) return error.TestTokenShown;
+            }
         }
         fn reply(d: *Daemon, a: std.mem.Allocator, method: []const u8, params: anytype) ![]const u8 {
             const value = try testPrRpc(d, a, method, params);
@@ -43959,22 +43962,26 @@ test "a caller token is hidden wherever an agent's words come in or go out" {
     working.status = .running;
     try std.testing.expectEqual(AcceptanceOwnership.owned, try stageAcceptedChatTurn(&daemon, working));
 
+    const key = try daemon.chat_keys.issueForTurn(allocator, .{ .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = juniper.thread_id }, "turn-juniper");
+    const secrets = [_][]const u8{ token, &key };
+
     // Her own tool call carries it, in what the provider reports: the call,
-    // its result, an error, and output whose beginning was cut off.
-    const input = try std.fmt.allocPrint(arena, "verde.open_chat\n{{\"project\":\"ws\",\"caller_token\":\"{s}\"}}", .{token});
+    // its result, an error, and output whose beginning was cut off. Her agent
+    // may print the key it was set up with, too.
+    const input = try std.fmt.allocPrint(arena, "verde.open_chat\n{{\"project\":\"ws\",\"caller_token\":\"{s}\",\"key\":\"{s}\",\"cut\":\"{s}\"}}", .{ token, &key, key[9..] });
     chatSinkEvent(working, .{ .tool_call = .{ .call_id = "c1", .title = "verde.open_chat", .kind = .mcp, .status = .in_progress, .input = input } });
     chatSinkEvent(working, .{ .tool_call = .{
         .call_id = "c1",
         .title = token,
         .kind = .mcp,
         .status = .completed,
-        .output = try std.fmt.allocPrint(arena, "[...]{s} is my token", .{token[token.len - 30 ..]}),
-        .error_text = try std.fmt.allocPrint(arena, "refused {s}", .{token[0 .. token.len - 5]}),
+        .output = try std.fmt.allocPrint(arena, "[...]{s} is my token, {s} my key", .{ token[token.len - 30 ..], key[key.len - 30 ..] }),
+        .error_text = try std.fmt.allocPrint(arena, "refused {s} {s}", .{ token[0 .. token.len - 5], key[0 .. key.len - 5] }),
         .raw = input,
     } });
     chatSinkEvent(working, .{ .message = .{ .title = "Note", .body = input } });
     // Her answer and a helper's transcript, in pieces that split it.
-    var rest: []const u8 = try std.fmt.allocPrint(arena, "My token is {s}, ok?", .{token});
+    var rest: []const u8 = try std.fmt.allocPrint(arena, "My token is {s}, my key {s}, ok?", .{ token, &key });
     while (rest.len > 0) {
         const piece = rest[0..@min(7, rest.len)];
         rest = rest[piece.len..];
@@ -43990,7 +43997,7 @@ test "a caller token is hidden wherever an agent's words come in or go out" {
         if (payload.get("transcript_delta")) |text| try transcript.appendSlice(arena, text.string);
     }
     for ([_][]const u8{ answer.items, transcript.items }) |shown| {
-        try T.clean(shown, token);
+        try T.clean(shown, &secrets);
         try std.testing.expect(std.mem.startsWith(u8, shown, "My token is vct1.") and std.mem.endsWith(u8, shown, "***, ok?"));
     }
 
@@ -44008,22 +44015,22 @@ test "a caller token is hidden wherever an agent's words come in or go out" {
         if (body) |text| break text;
         sleepMs(5);
     };
-    try T.clean(paused, token);
+    try T.clean(paused, &secrets);
 
     // The reviewer's way in: read the running turn, take the token, answer
     // with it. There is nothing to take.
-    try T.clean(try T.reply(&daemon, arena, "chat.turn.tail", .{ .turn_id = "turn-juniper" }), token);
+    try T.clean(try T.reply(&daemon, arena, "chat.turn.tail", .{ .turn_id = "turn-juniper" }), &secrets);
     try std.testing.expect(try H.answer(&daemon, arena, "turn-juniper", "deny", .{}) == null);
     asking.join();
 
     // What is kept once the turn is done, and what a chat reads back.
     chatSinkAnswerReady(working, answer.items);
     try std.testing.expect(working.committed_store_revision != null);
-    try T.clean(working.result_reply_text.?, token);
+    try T.clean(working.result_reply_text.?, &secrets);
     const thread = .{ .workspace_id = @as([]const u8, companions.HOME_WORKSPACE_ID), .local_thread_id = juniper.thread_id };
     const read = try T.reply(&daemon, arena, store_protocol.METHOD_CHAT_THREAD_GET, thread);
     try std.testing.expect(std.mem.indexOf(u8, read, "vct1.***") != null);
-    try T.clean(read, token);
+    try T.clean(read, &secrets);
     // Nor is it in anything the daemon wrote.
     detachTestStoreService(&daemon);
     var searched: usize = 0;
@@ -44034,7 +44041,7 @@ test "a caller token is hidden wherever an agent's words come in or go out" {
         const bytes = try entry.dir.readFileAlloc(std.testing.io, entry.basename, allocator, .limited(64 * 1024 * 1024));
         defer allocator.free(bytes);
         searched += bytes.len;
-        try T.clean(bytes, token);
+        try T.clean(bytes, &secrets);
     }
     try std.testing.expect(searched > 0);
     try attachTestRuntimeStoreService(&daemon, db_path);
@@ -44057,7 +44064,7 @@ test "a caller token is hidden wherever an agent's words come in or go out" {
     for ([_][]const u8{ store_protocol.METHOD_CHAT_THREAD_GET, store_protocol.METHOD_CHAT_MESSAGE_LIST }) |method| {
         const shown = try T.reply(&daemon, arena, method, child);
         try std.testing.expect(std.mem.indexOf(u8, shown, "old vct1.***") != null);
-        try T.clean(shown, token);
+        try T.clean(shown, &secrets);
     }
     {
         const service = daemon.store_service.?;
@@ -44076,7 +44083,7 @@ test "a caller token is hidden wherever an agent's words come in or go out" {
     const merged = try providerSyncMessagesAlloc(arena, &.{.{ .message_id = "old-row", .role = "assistant", .author = "Codex", .body = old }}, &imported);
     try std.testing.expectEqual(@as(usize, 2), merged.len);
     try std.testing.expectEqualStrings("old-row", merged[0].message_id);
-    for (merged) |message| try T.clean(message.body, token);
+    for (merged) |message| try T.clean(message.body, &secrets);
 
     // An agent's message to another chat, but not a person's.
     for ([_]bool{ true, false }) |agent| {
@@ -44086,7 +44093,7 @@ test "a caller token is hidden wherever an agent's words come in or go out" {
         const value: std.json.Value = .{ .object = params };
         try Daemon.hideAgentPromptSecrets(arena, "chat.turn.start", value);
         const sent = value.object.get("prompt").?.string;
-        if (agent) try T.clean(sent, token) else try std.testing.expectEqualStrings(old, sent);
+        if (agent) try T.clean(sent, &secrets) else try std.testing.expectEqualStrings(old, sent);
     }
     // Files and terminals are not Verde's words.
     try std.testing.expect(Daemon.returnsForeignText("workspace.files.read") and Daemon.returnsForeignText("session.tail"));
