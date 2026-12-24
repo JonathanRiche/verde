@@ -37,6 +37,8 @@ A Verde companion running on machine **A** (the origin daemon) can discover mach
 | `list_issues`, `read_issue` | `issue.list`, `issue.view` | `repository:read` |
 | `list_schedules` | `schedule.list` | `chat:read` |
 
+`open_chat` on B follows the same access rule as on A (see [Access](mcp-orchestration.md#access)): A decides the level from the companion's running turn and sends it along when it is supervised. B must advertise `chat.opener_access.v1`, because an older one would let that chat open others with full access; without it the call fails with `not_supported_on_host` and "Update Verde on ...". Companions with full access open chats on older hosts as before. B still holds every turn from A to this device's own limit there, and `access_mode` in the result shows the lower of the two.
+
 Remote `send_chat_message` resolves the working directory on B from B's workspace/repository binding and rejects A-local `project_path` values.
 
 ### Tools NOT host-qualified

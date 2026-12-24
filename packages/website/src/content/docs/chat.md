@@ -59,6 +59,12 @@ For Claude, **Default** is always the current Opus (Opus 5.6 with Claude Code
 `~/.claude/settings.json`; pick Sonnet or a pinned version such as Opus 5.5
 yourself if you want one.
 
+OpenCode, Pi and custom agents don't ask, even when set to **Supervised**.
+
+A chat that an agent opens gets at most the access of the chat that opened it, so
+a supervised chat can only open supervised ones, and none with OpenCode, Pi or a
+custom agent. This also holds for the chats of schedules an agent creates.
+
 Access is saved per thread. A change made while a turn is running, on any
 device, is kept when the turn ends. Reasoning and speed options can change when you
 switch models because not every provider exposes equivalent controls.

@@ -225,7 +225,7 @@ Chat commands resolve the target workspace pane to a chat thread and drive it
 through the same composer / send path as the UI.
 
 ```bash
-verde live chat open --workspace <id> --provider codex [--model <id>] [--reasoning low|medium|high|xhigh] [--fast|--no-fast] [--parent-thread-id <id>] [--json]
+verde live chat open --workspace <id> --provider codex [--model <id>] [--reasoning low|medium|high|xhigh] [--fast|--no-fast] [--access supervised|full_access] [--parent-thread-id <id>] [--json]
 verde live chat present --workspace <id> --thread <thread-id> [--pane <pane-id>] [--axis horizontal|vertical] [--json]
 verde live chat status --pane <pane-id> [--json]
 verde live chat transcript --pane <pane-id> [--json]
@@ -243,6 +243,10 @@ verde live chat approve --pane <pane-id> --decision approve|deny [--call <id>] [
 - `open --parent-thread-id <id>` links the new chat to an existing chat (for
   example a Companion delegating work), so it shows in that chat's crew and
   reports back to it, the same as MCP `open_chat` with `parent_thread_id`.
+- `open --access supervised` makes the new chat ask before it acts; chats you
+  open have full access otherwise. When an agent runs the command, the chat is
+  supervised while any supervised chat is running, and `--access full_access` is
+  then refused.
 - An agent can change the effort of a chat it started or orchestrates:
   `verde live chat send --thread <id> --reasoning <effort> --parent-thread-id <own-thread-id>`.
   It applies from that turn on. An effort the model does not support is refused
@@ -452,7 +456,8 @@ verde schedule list [--workspace <id>] [--json]
 verde schedule add --prompt <text> [--name <name>] --workspace <id> \
   (--thread <thread-id> | --provider <provider> [--model <model>]) \
   (--at "YYYY-MM-DD HH:MM" | --in 30m | --every 2h | --daily HH:MM [--weekdays mon-fri]) \
-  [--parent-thread-id <thread-id> [--parent-workspace <id>]] [--disabled] [--json]
+  [--parent-thread-id <thread-id> [--parent-workspace <id>]] \
+  [--access supervised|full_access] [--disabled] [--json]
 verde schedule enable|disable|remove|run <schedule-id> [--json]
 ```
 
@@ -466,6 +471,9 @@ verde schedule enable|disable|remove|run <schedule-id> [--json]
 - **Reporting back.** With `--parent-thread-id`, new chats a run opens are linked
   to that chat and report their results to it, the same way `open_chat` links a
   child.
+- **Access.** New chats a run opens have full access unless `--access supervised`
+  is given. For a task an agent creates, they get at most the access that agent
+  has.
 - `run` fires a task now without moving its next run; a one-time task is used
   up. `--disabled` creates a task paused; `enable` and `disable` toggle it.
 - `--name` defaults to the first line of the prompt.

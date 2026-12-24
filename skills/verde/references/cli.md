@@ -46,7 +46,7 @@ exits with the command's status (`124` if `--wait-timeout` expires). Read the
 ```bash
 verde live chat open --workspace <id> --provider <claude|codex|opencode|cursor|...> \
   [--model <id>] [--reasoning low|medium|high|xhigh] [--fast|--no-fast] \
-  [--parent-thread-id <your-thread-id>] [--present [--pane <id>] [--no-focus]] --json
+  [--access supervised|full_access] [--parent-thread-id <your-thread-id>] [--present [--pane <id>] [--no-focus]] --json
 verde live chat send --workspace <id> --thread <thread-id> --prompt "..." [--turn <id>] [--path <dir>] --json
 verde live chat tail --turn <turn-id> [--after <seq>] --json
 verde live chat read --workspace <id> --thread <thread-id> --json
@@ -61,6 +61,10 @@ Run by an agent, `chat approve` usually returns `access_denied`: a shell can't
 prove which chat it belongs to. So does `chat stop` for a chat that is waiting
 for a tool approval. Use the `approve_chat_turn` and `stop_chat_turn` tools
 instead.
+
+Run by an agent, `chat open` can't tell which chat it is for, so while any
+supervised chat runs the new one is supervised too. Prefer the `open_chat` tool,
+which gives it your own access level.
 
 `chat open` runs the new chat in the background: it is listed in the desktop
 sidebar while it works, with no pane or tabspace and no focus change. Pass
@@ -122,7 +126,8 @@ verde schedule list [--workspace <id>] --json
 verde schedule add --prompt "Check CI and summarize failures" --workspace <id> \
   (--thread <thread-id> | --provider <provider> [--model <model>]) \
   (--at "YYYY-MM-DD HH:MM" | --in 30m | --every 2h | --daily 09:00 [--weekdays mon-fri]) \
-  [--parent-thread-id <your-thread-id>] [--disabled] --json
+  [--parent-thread-id <your-thread-id>] [--access supervised|full_access] \
+  [--disabled] --json
 verde schedule enable|disable|remove|run <schedule-id> --json
 ```
 

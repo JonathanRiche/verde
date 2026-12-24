@@ -41,6 +41,38 @@ refused change sends nothing. The CLI equivalents are
 
 On a paired host, the values are checked against that host's model list.
 
+### Access
+
+A chat an agent opens never gets more access than the chat that opens it. From
+a chat with full access it has full access; from a supervised chat it is
+supervised, and so are the chats it opens itself. What counts is the level of
+the opener's running turn. The result's `access_mode` says what the chat got,
+and `access_note` why.
+
+- `open_chat` takes `access_mode: "supervised"` to ask for less. Asking for more
+  than you have is refused with `access_denied`, and no chat is created.
+- Verde can't make OpenCode, Pi and custom agents ask before they act. Where a
+  chat would have to be supervised, these are refused rather than opened as
+  supervised in name only.
+- An agent whose chat Verde can't tell gets the lowest level of the running
+  chats it could be. Over MCP these are the chats whose agent has no key (see
+  below). For the `verde` command, which never carries one, it is every running
+  chat, so prefer the tools. If none of them is supervised, the new chat has
+  full access. A key of a turn that is over gives supervised.
+- The new chats of a schedule or routine keep the level its maker had. When a
+  supervised agent changes the schedule, they become supervised for good; when
+  it runs one by hand, that run's chat is supervised. Pausing changes nothing.
+- An agent never raises the level of a chat that exists, and can't move a
+  supervised chat to an agent that doesn't ask.
+- An open that waits for the user to allow the workspace keeps the level its
+  opener had when it asked.
+
+Nothing changes for chats the user opens in an app or at a shell prompt. The
+rule is `packages/desktop/src/daemon/access_level.zig`. It covers opening chats,
+not sending work to a chat that already has full access, and it can't see an
+agent that poses as the user (`daemon/approval_policy.zig`) or one started in a
+terminal.
+
 Completion, failure, cancellation, and approval-needed events enter a durable
 outbox. A running parent receives a steering message when its provider supports
 steering. Otherwise delivery stays queued until that turn finishes. An idle
