@@ -213,9 +213,10 @@ declines it rather than guessing an answer.
 
 Agents can't approve their own requests or those of chats they didn't start.
 A companion, or a chat running on Claude, Grok, Cursor, Antigravity, fx or
-Muse, can answer for the chats it opened itself while it is working. Stopping a
-chat that waits for an approval ends its request, so the same applies: only you,
-or the chat that started it, can stop it then.
+Muse, can answer for the chats it opened itself while it is working, and for the
+chats opened by a schedule or routine it made. Stopping a chat that waits for an
+approval ends its request, so the same applies: only you, or the chat that
+started it, can stop it then.
 
 **Full access** reduces command approvals, so use it only for workspaces and
 instructions you trust.

@@ -14,6 +14,7 @@ const db_types = @import("../db/types.zig");
 const schema = @import("../db/schema.zig");
 const access_store = @import("access_store.zig");
 const chat_starters = @import("chat_starters.zig");
+const schedules = @import("schedules.zig");
 const connect_store = @import("connect_store.zig");
 const skill_uses = @import("skill_uses.zig");
 const transcript_apply = @import("../chat/transcript_apply.zig");
@@ -514,7 +515,7 @@ pub const Store = struct {
         @import("remote_hosts_store.zig").initialize(conn) catch |err| return mapOpenError(err);
         @import("peer_intro_store.zig").initialize(conn) catch |err| return mapOpenError(err);
         @import("agent_prompt_queue.zig").initialize(conn) catch |err| return mapOpenError(err);
-        @import("schedules.zig").initialize(conn) catch |err| return mapOpenError(err);
+        schedules.initialize(conn) catch |err| return mapOpenError(err);
         @import("connection_approvals.zig").initialize(conn) catch |err| return mapOpenError(err);
         if (runtime_identity) |identity| {
             connect_store.initialize(conn, identity.runtime_id, identity.instance_id) catch |err|
@@ -869,7 +870,10 @@ pub const Store = struct {
             .chat_completion_clear => |request| applied = self.applyChatCompletionClear(request) catch |err| return mapStoreError(err),
         }
         // The only mutation that deletes chats.
-        if (mutation == .snapshot_replace) chat_starters.forgetDeleted(self.conn) catch |err| return mapStoreError(err);
+        if (mutation == .snapshot_replace) {
+            chat_starters.forgetDeleted(self.conn) catch |err| return mapStoreError(err);
+            schedules.forgetDeletedMakers(self.conn) catch |err| return mapStoreError(err);
+        }
 
         self.conn.exec(
             "update store_state set store_revision = ?1 where id = 1",
@@ -4256,7 +4260,9 @@ pub const Store = struct {
             "delete from chat_links where (workspace_id = ?1 and local_thread_id = ?2) or (coalesce(parent_workspace_id, workspace_id) = ?1 and parent_thread_id = ?2)",
             .{ request.workspace_id, request.local_thread_id },
         );
-        try chat_starters.move(self.conn, .{ .workspace_id = request.workspace_id, .thread_id = request.local_thread_id }, request.target_workspace_id);
+        const moved: chat_starters.Chat = .{ .workspace_id = request.workspace_id, .thread_id = request.local_thread_id };
+        try chat_starters.move(self.conn, moved, request.target_workspace_id);
+        try schedules.moveMaker(self.conn, moved, request.target_workspace_id);
         try self.dropClosedThreadPanes(source_row_id, request.local_thread_id, before.items);
     }
 
@@ -7370,6 +7376,7 @@ test "thread move reassigns the row, rekeys turn records, and detaches links" {
         \\values ('t1', 'src', 'b', 'completed', 1, 'claude');
         \\insert into chat_links(link_id, workspace_id, parent_thread_id, local_thread_id) values ('l1', 'src', 'a', 'b');
     );
+    try store.conn.exec(TEST_MADE_SCHEDULE, .{ "s", "src", "src", "b" });
 
     try std.testing.expectError(error.InvalidParams, store.moveThread(.{
         .mutation = testHeader("same", bootstrap.store_revision),
@@ -7399,6 +7406,10 @@ test "thread move reassigns the row, rekeys turn records, and detaches links" {
     defer turn.deinit();
     try std.testing.expectEqualStrings("dst", turn.text(0));
     try std.testing.expect((try store.conn.row("select 1 from chat_links where link_id = 'l1'", .{})) == null);
+    var made = (try store.conn.row("select workspace_id, maker_workspace_id from schedules", .{})).?;
+    defer made.deinit();
+    try std.testing.expectEqualStrings("src", made.text(0));
+    try std.testing.expectEqualStrings("dst", made.text(1));
 
     // Moving it back while a turn is live is refused.
     try store.conn.execNoArgs("update chat_turns set status = 'running' where turn_id = 't1'");
@@ -9920,6 +9931,8 @@ test "snapshot preserves daemon-created thread rows and still drops abandoned dr
     try chat_starters.record(store.conn, mcp_chat, .{ .starter = .{ .workspace_id = workspace.workspace_id, .thread_id = "other" }, .started_at_ms = 1 });
     try chat_starters.record(store.conn, draft_chat, .{ .starter = mcp_chat, .started_at_ms = 1 });
     try chat_starters.record(store.conn, .{ .workspace_id = workspace.workspace_id, .thread_id = "other" }, .{ .starter = mcp_chat, .started_at_ms = 1 });
+    // And as the makers of a schedule each.
+    for ([_][]const u8{ "thread-mcp", "draft-1" }) |maker| try store.conn.exec(TEST_MADE_SCHEDULE, .{ maker, workspace.workspace_id, workspace.workspace_id, maker });
     try store.conn.exec("insert into threads (workspace_id, sort_index, title, committed, local_thread_id, provider, harness, draft) select workspace_id, 90, 'Other', 1, 'other', provider, harness, '' from threads where local_thread_id = 'thread-mcp'", .{});
 
     var after_first = (try store.conn.row(
@@ -9953,7 +9966,13 @@ test "snapshot preserves daemon-created thread rows and still drops abandoned dr
     defer starters.deinit();
     try std.testing.expectEqual(@as(i64, 2), starters.int(0));
     try std.testing.expectEqual(@as(i64, 0), starters.int(1));
+    var made = (try store.conn.row("select group_concat(maker_thread_id) from schedules", .{})).?;
+    defer made.deinit();
+    try std.testing.expectEqualStrings("thread-mcp", made.text(0));
 }
+
+/// A schedule that a chat is the maker of: id, workspace, the maker's.
+const TEST_MADE_SCHEDULE = "insert into schedules(id,name,prompt,workspace_id,target_json,repeat_json,created_at_ms,updated_at_ms,maker_workspace_id,maker_thread_id,maker_work) values(?,'n','p',?,'{}','{}',0,0,?,?,'w')";
 
 test "granular mutations are durable, idempotent, and revision guarded" {
     var tmp = std.testing.tmpDir(.{});

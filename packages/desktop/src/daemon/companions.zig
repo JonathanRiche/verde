@@ -1139,6 +1139,7 @@ pub fn delete(store: *Store, io: std.Io, arena: std.mem.Allocator, pref_path: []
     if (try tableExists(conn, "remote_tasks")) {
         try remote_hosts_store.purgeCompanion(conn, id);
     }
+    try schedules.forgetCompanion(conn, id);
     // Proposed routines never ran; they go with the companion.
     try conn.exec("delete from schedules where id in (select schedule_id from companion_routine_proposals where companion_id=?)", .{id});
     for ([_][]const u8{ "companion_routine_proposals", "companion_access_requests", "companion_self_changes" }) |table| {
@@ -1699,8 +1700,16 @@ test "companion delete removes the row, scope, handoff, thread, links and folder
     for ([_][2][]const u8{ .{ "of-a", a.thread_id }, .{ "of-b", b.thread_id } }) |pair|
         try chat_starters.record(conn, .{ .workspace_id = "ws", .thread_id = pair[0] }, .{ .starter = .{ .workspace_id = HOME_WORKSPACE_ID, .thread_id = pair[1] }, .started_at_ms = 1 });
 
+    // Each made a routine that opens chats.
+    for ([_]Companion{ a, b }) |maker| {
+        try insertTestSchedule(conn, maker.name, "ws", null, null);
+        try conn.exec("update schedules set maker_workspace_id=?,maker_thread_id=?,maker_companion_id=?,maker_work='w' where id=?", .{ HOME_WORKSPACE_ID, maker.thread_id, maker.id, maker.name });
+    }
+
     const deleted = try delete(&env.store, std.testing.io, env.arena(), env.pref, a.id);
     try std.testing.expect(deleted.store_revision != null);
+    try std.testing.expectEqual(@as(i64, 1), try countRows(conn, "select count(*) from schedules where id='Juniper' and maker_thread_id is null and maker_companion_id is null", .{}));
+    try std.testing.expectEqual(@as(i64, 1), try countRows(conn, "select count(*) from schedules where id='Otto' and maker_companion_id=?", .{b.id}));
     try std.testing.expectEqual(@as(i64, 0), try countRows(conn, "select count(*) from chat_starters where local_thread_id='of-a'", .{}));
     try std.testing.expectEqual(@as(i64, 1), try countRows(conn, "select count(*) from chat_starters where local_thread_id='of-b'", .{}));
     // Routines aimed at the deleted conversation go; ones reporting to it

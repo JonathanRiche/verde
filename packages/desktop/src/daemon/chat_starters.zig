@@ -3,7 +3,8 @@
 //! `chat_links` and `chat_task_origins` say who a chat reports to, and any
 //! agent can write those by naming a parent. This ledger holds only what the
 //! daemon proved: a row is written when a call that proved its chat (see
-//! approval_policy.zig) created the chat. The first row stands, so nobody can
+//! approval_policy.zig) created the chat, or made the schedule that opened it
+//! (`schedules.Maker`). The first row stands, so nobody can
 //! take a chat over later, and a chat that already existed (or that nobody
 //! proved starting) never gets one.
 //!

@@ -529,10 +529,11 @@ discovery.
   `steered` / `invalid_state` / `not_found` results, no focus or composer
   changes, and no silent draft staging when the turn is idle.
 - `approve_chat_turn` answers only for chats the calling agent is proven to
-  have started. For any other chat, and always for the agent's own, it returns
-  `access_denied` and the request waits for you. Chats running on Claude
-  (2.1.326 or newer), Grok, Cursor, Antigravity, fx or Muse can prove that with
-  Verde's MCP integration on, and so can companions on Codex, OpenCode and Pi.
+  have started, itself or through a schedule it made. For any other chat, and
+  always for the agent's own, it returns `access_denied` and the request waits
+  for you. Chats running on Claude (2.1.326 or newer), Grok, Cursor, Antigravity,
+  fx or Muse can prove that with Verde's MCP integration on, and so can
+  companions on Codex, OpenCode and Pi.
 - Capabilities are granular: a tool that cannot run in the current
   configuration returns `capability_unavailable` instead of failing
   ambiguously. Discover the active surface with `verde capabilities --json`.

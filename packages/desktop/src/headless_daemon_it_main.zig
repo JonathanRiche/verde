@@ -12699,6 +12699,11 @@ const ChatKeyIt = struct {
             std.debug.print("headless-daemon-it: chat key turn refused: {any}\n", .{started.response.err});
             return error.ChatKeyTurnStart;
         }
+        return self.agentWith(mark, turn_id);
+    }
+
+    /// The agent of a turn whose prompt has `mark`, once it has that prompt.
+    fn agentWith(self: *ChatKeyIt, mark: []const u8, turn_id: []const u8) !Agent {
         var attempts: usize = 0;
         while (attempts < 500) : (attempts += 1) {
             if (try self.agentOf(mark, turn_id)) |agent| return agent;
@@ -12800,8 +12805,13 @@ const ChatKeyIt = struct {
     }
 
     /// Starts a turn of `thread` and waits until it asks before a tool call.
-    fn ask(self: *ChatKeyIt, thread: []const u8, turn_id: []const u8) !struct { agent: Agent, call_id: []const u8 } {
-        const agent = try self.start(thread, turn_id, "IT-ASK", null);
+    fn ask(self: *ChatKeyIt, thread: []const u8, turn_id: []const u8) !Asked {
+        return self.waits(try self.start(thread, turn_id, "IT-ASK", null), turn_id);
+    }
+
+    const Asked = struct { agent: Agent, call_id: []const u8 };
+
+    fn waits(self: *ChatKeyIt, agent: Agent, turn_id: []const u8) !Asked {
         var attempts: usize = 0;
         while (attempts < 500) : (attempts += 1) {
             const tail = try self.client.call("chat.turn.tail", .{ .turn_id = turn_id, .after_seq = 0 });
@@ -13061,6 +13071,22 @@ fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     var answered = try client.call("chat.turn.approve", .{ .turn_id = "peer-child-1", .call_id = other.call_id, .decision = "deny" });
     if (!answered.response.isOk()) return error.ChatKeyPerson;
 
+    // The chat a schedule opens is its maker's, whoever runs the schedule.
+    const scheduled = try it.tool(last, "create_schedule", .{
+        .prompt = "IT-ASK on schedule.",
+        .target = .{ .kind = "new_chat", .workspace_id = "ws-keys", .provider = "grok" },
+        .repeat = .{ .kind = "interval", .every_minutes = 60 },
+    });
+    const schedule = jsonObjectField(jsonObjectField(scheduled, "result") orelse return error.ChatKeySchedule, "schedule").?;
+    const ran = try it.tool(peer, "run_schedule", .{ .id = jsonObjectField(schedule, "id").?.string });
+    const run_turn = jsonObjectField(jsonObjectField(ran, "result") orelse {
+        std.debug.print("headless-daemon-it: run_schedule answered {f}\n", .{std.json.fmt(ran, .{})});
+        return error.ChatKeyScheduleRun;
+    }, "turn_id").?.string;
+    const from_schedule = try it.waits(try it.agentWith("IT-ASK on schedule.", run_turn), run_turn);
+    for ([_]ChatKeyIt.Agent{ peer, from_schedule.agent }) |agent| try it.expectRefused(agent, run_turn, from_schedule.call_id, .{});
+    try it.approve(last, run_turn, from_schedule.call_id);
+
     // While a chat waits, stopping it takes the same proof: the wrong chat and
     // the asking chat itself are refused, whichever way they try; the
     // orchestrator that opened it stops it, either way.
@@ -13106,7 +13132,7 @@ fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     daemon.kill(io);
 
     // The agents' own connection settings are the only place a key ever was.
-    if (it.keys.items.len != 15) return error.ChatKeyCount; // one per turn
+    if (it.keys.items.len != 16) return error.ChatKeyCount; // one per turn
     for (it.keys.items) |key| if (std.mem.indexOf(u8, it.replies.items, key["vck1_".len..]) != null) return error.ChatKeyInReply;
     var root = try std.Io.Dir.cwd().openDir(io, pref, .{ .iterate = true });
     defer root.close(io);

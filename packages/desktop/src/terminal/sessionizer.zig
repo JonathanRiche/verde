@@ -22283,6 +22283,28 @@ fn provenStart(conn: zqlite.Conn, arena: std.mem.Allocator, starter: ?chat_start
     } };
 }
 
+/// Who makes a schedule: the chat a call proves (`provenCaller`), and whose
+/// conversation it is. Store mutex held.
+fn scheduleMaker(conn: zqlite.Conn, arena: std.mem.Allocator, proven: ?chat_starters.Chat) ?schedules.Maker {
+    const chat = proven orelse return null;
+    return .{ .chat = chat, .companion_id = companions.idForThread(conn, arena, chat.workspace_id, chat.thread_id) catch return null };
+}
+
+/// `provenStart` for the chat a schedule opens: its maker starts it, whoever
+/// runs it. A companion does so with its current conversation. Null once the
+/// companion or the chat is deleted, also by an older Verde.
+fn scheduleStart(conn: zqlite.Conn, arena: std.mem.Allocator, schedule: schedules.Schedule, chat: chat_starters.Chat) error{OutOfMemory}!?ProvenStart {
+    const maker = schedule.maker orelse return null;
+    var starter = maker.chat;
+    if (maker.companion_id) |id| {
+        const companion = (companions.find(conn, arena, id) catch null) orelse return null;
+        if (companion.thread_id.len > 0) starter = .{ .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = companion.thread_id };
+    } else if (chat_starters.isNew(conn, starter) catch true) return null;
+    var start = (try provenStart(conn, arena, starter, chat)) orelse return null;
+    start.start.companion_id = maker.companion_id;
+    return start;
+}
+
 /// Gathers what `approval_policy.decide` needs to know about an agent and the
 /// turn it wants to answer. Strings live in `arena`. A failed read refuses.
 fn decideAgentApproval(daemon: *Daemon, arena: std.mem.Allocator, caller: approval_policy.Caller, turn_id: []const u8) !approval_policy.Decision {
@@ -22855,7 +22877,9 @@ fn companionOpsResponse(daemon: *Daemon, id_value: std.json.Value, method: []con
         const thread_id = str(object, "thread_id") orelse return try fail(allocator, id_value, "thread_id is required: pass your own Verde thread id");
         // R10: the live tool call behind this request (before the store lock).
         const change_origin = liveCompanionToolOrigin(daemon, arena, thread_id, companionToolName(method));
-        const access_limit = if (std.mem.eql(u8, method, companion_ops.METHOD_ROUTINE_PROPOSE)) try openerLimit(daemon, arena, object) else null;
+        const proposes = std.mem.eql(u8, method, companion_ops.METHOD_ROUTINE_PROPOSE);
+        const access_limit = if (proposes) try openerLimit(daemon, arena, object) else null;
+        const proven = if (proposes) try provenCaller(daemon, arena, object) else null;
         lockStoreService(svc);
         defer svc.mutex.unlock();
         const companion = companion_ops.requireCompanionThread(conn, arena, thread_id) catch |err| return try companionErrorResponse(allocator, id_value, err);
@@ -22913,6 +22937,11 @@ fn companionOpsResponse(daemon: *Daemon, id_value: std.json.Value, method: []con
                     access_note = grant.note;
                 },
                 .refused => |message| return try errorResponseAlloc(allocator, id_value, access_level.REFUSAL_CODE, message),
+            };
+            // `thread_id` only names her. It is her routine if the call proves
+            // that it comes from her.
+            if (scheduleMaker(conn, arena, proven)) |maker| if (maker.companion_id) |id| {
+                if (std.mem.eql(u8, id, companion.id)) proposal.maker = maker;
             };
             // R9.1: `manual_only` rules forbid routines on their scope.
             if (companion_rules.check(conn, arena, companion.id, proposal.workspace_id orelse companions.HOME_WORKSPACE_ID, if (proposal.workspace_id == null) companion.thread_id else null, .schedule) catch null) |hit| {
@@ -24241,7 +24270,9 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
     switch (kind) {
         .list => unreachable,
         .create, .update => {
-            const limit = try openerLimit(daemon, arena, if (params == .object) params.object else .empty);
+            const caller: std.json.ObjectMap = if (params == .object) params.object else .empty;
+            const limit = try openerLimit(daemon, arena, caller);
+            const proven = try provenCaller(daemon, arena, caller);
             var access_note: ?[]const u8 = null;
             const schedule = blk: {
                 if (kind == .create) {
@@ -24268,6 +24299,7 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
                     } else if (asked != null) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "access_mode is for schedules that open new chats; this one writes to a chat that exists, which has its own access");
                     lockStoreService(svc);
                     defer svc.mutex.unlock();
+                    input.maker = scheduleMaker(svc.store.conn, arena, proven);
                     break :blk schedules.create(svc.store.conn, arena, .local, input, now, &diag) catch |err| return try scheduleErrorResponse(allocator, id_value, err, &diag);
                 }
                 const id = schedules.parseId(params, &diag) catch |err| return try scheduleErrorResponse(allocator, id_value, err, &diag);
@@ -24276,6 +24308,7 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
                 if (patch.target) |target| if (!scheduleProviderKnown(target)) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "target.provider is not a known provider");
                 lockStoreService(svc);
                 defer svc.mutex.unlock();
+                patch.maker = scheduleMaker(svc.store.conn, arena, proven);
                 const before = schedules.get(svc.store.conn, arena, id) catch null;
                 const after = schedules.update(svc.store.conn, arena, .local, id, patch, now, &diag) catch |err| return try scheduleErrorResponse(allocator, id_value, err, &diag);
                 if (limit) |most| if (after.target.newChatProvider() != null) {
@@ -24625,6 +24658,7 @@ fn openScheduleChat(
         if (workspace_row.int(0) != 0) return "target workspace is archived";
     }
     const request_key = try std.fmt.allocPrint(arena, "daemon:schedule:{s}", .{run_id});
+    const starter = try scheduleStart(conn, arena, schedule, .{ .workspace_id = workspace_id, .thread_id = thread_id });
     _ = svc.store.upsertThread(.{
         .mutation = .{ .request_key = request_key, .client_id = "daemon" },
         .workspace_id = workspace_id,
@@ -24641,6 +24675,7 @@ fn openScheduleChat(
         log.warn("scheduled task chat creation failed id={s}: {s}", .{ schedule.id, @errorName(err) });
         return "could not create the new chat";
     };
+    if (starter) |start| start.record(conn);
     try schedules.setPendingThread(conn, schedule.id, run_id, thread_id);
     if (schedule.parent_thread_id) |parent| {
         const parent_workspace = schedule.parent_workspace_id orelse
@@ -45128,6 +45163,178 @@ test "an agent that could be a supervised chat changes, uses up and hides nothin
     phone.worker_done = true;
     phone.status = .completed;
     try P.told(try P.update(&daemon, arena, plain, .{ .prompt = "Do more" }, guesses[0]), "full_access", "keep full access");
+}
+
+test "the chats of a schedule belong to whoever is proven to decide what it does" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const HOME = companions.HOME_WORKSPACE_ID;
+    var t: KeptOpenTest = undefined;
+    try t.start(arena, root, db_path, null);
+    defer t.stop();
+    const juniper = try t.create();
+    const Marks = struct { via_mcp: bool = true, chat_key: ?[]const u8 = null, caller_token: ?[]const u8 = null };
+    const S = struct {
+        const H = ApprovalTest;
+        const Asked = struct { thread_id: []const u8, turn_id: []const u8 };
+        t: *KeptOpenTest,
+        asks: usize = 0,
+
+        fn call(self: *@This(), method: []const u8, what: anytype, marks: ?Marks) !std.json.ObjectMap {
+            const a = self.t.arena;
+            const options: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
+            var params = try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, what, options), .{});
+            if (marks) |given| {
+                const extra = try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, given, options), .{});
+                for (extra.object.keys(), extra.object.values()) |name, value| try params.object.put(a, name, value);
+            }
+            return testIssueResult(try testPrRpc(&self.t.daemon, a, method, params));
+        }
+        fn create(self: *@This(), marks: ?Marks) ![]const u8 {
+            const made = try self.call(schedules.METHOD_CREATE, .{
+                .prompt = "Check CI",
+                .target = .{ .kind = "new_chat", .workspace_id = "ws", .provider = "claude" },
+                .repeat = .{ .kind = "interval", .every_minutes = 60 },
+            }, marks);
+            return made.get("schedule").?.object.get("id").?.string;
+        }
+        fn update(self: *@This(), what: anytype, marks: ?Marks) !void {
+            _ = try self.call(schedules.METHOD_UPDATE, what, marks);
+        }
+        /// Runs it by hand as `marks`; the chat it opens then asks something.
+        fn run(self: *@This(), id: []const u8, marks: ?Marks) !Asked {
+            const ran = try self.call(schedules.METHOD_RUN, .{ .id = id }, marks);
+            self.t.settle();
+            return self.asked(ran.get("thread_id").?.string);
+        }
+        fn asked(self: *@This(), thread_id: []const u8) !Asked {
+            self.asks += 1;
+            const turn_id = try std.fmt.allocPrint(self.t.arena, "asks-{d}", .{self.asks});
+            _ = try H.paused(&self.t.daemon, turn_id, "ws", thread_id);
+            return .{ .thread_id = thread_id, .turn_id = turn_id };
+        }
+        /// Who is recorded as the starter; "nobody" without one.
+        fn starter(self: *@This(), thread_id: []const u8) ![]const u8 {
+            const found = (try chat_starters.starterOf(self.t.conn(), self.t.arena, .{ .workspace_id = "ws", .thread_id = thread_id })) orelse return "nobody";
+            return found.companion_id orelse found.starter.thread_id;
+        }
+    };
+    var s: S = .{ .t = &t };
+    const H = ApprovalTest;
+    const A = AccessTest;
+
+    // A chat proves itself only if it exists; the turns are made up.
+    for ([_][]const u8{ "boss", "peer", "target" }) |id| _ = try t.daemon.store_service.?.store.upsertThread(.{
+        .mutation = .{ .request_key = id, .client_id = "test" },
+        .workspace_id = "ws",
+        .thread = .{ .local_thread_id = id, .title = id, .provider = "claude", .harness = "local_cli" },
+    });
+    const boss: Marks = .{ .chat_key = try A.key(&t.daemon, arena, try A.running(&t.daemon, "ws", "boss", .claude, .full_access)) };
+    const peer: Marks = .{ .chat_key = try A.key(&t.daemon, arena, try A.running(&t.daemon, "ws", "peer", .claude, .full_access)) };
+
+    // Whoever runs it, its chats belong to its maker.
+    const by_boss = try s.create(boss);
+    for ([_]?Marks{ boss, peer, null }) |runner| {
+        const chat = try s.run(by_boss, runner);
+        try std.testing.expectEqualStrings("boss", try s.starter(chat.thread_id));
+        try H.refused(&t.daemon, arena, chat.turn_id, peer);
+        try H.accepted(&t.daemon, arena, chat.turn_id, boss);
+    }
+    // The same when its time comes.
+    {
+        try t.conn().exec("update schedules set next_run_ms=1 where id=?", .{by_boss});
+        try std.testing.expect(try runScheduleTick(&t.daemon, false));
+        t.settle();
+        const kept = (try schedules.get(t.conn(), arena, by_boss)).?;
+        try std.testing.expectEqual(4, kept.run_count);
+        try std.testing.expectEqualStrings("boss", try s.starter(kept.last_thread_id.?));
+    }
+    // Without proof it is nobody's, also when the maker of another runs it.
+    for ([_]?Marks{ .{}, null }) |marks| {
+        const chat = try s.run(try s.create(marks), boss);
+        try std.testing.expectEqualStrings("nobody", try s.starter(chat.thread_id));
+        try H.refused(&t.daemon, arena, chat.turn_id, boss);
+        try H.accepted(&t.daemon, arena, chat.turn_id, .{});
+    }
+
+    // Its name, its time and whether it is on change nothing.
+    try s.update(.{ .id = by_boss, .name = "CI" }, peer);
+    try s.update(.{ .id = by_boss, .enabled = false }, .{});
+    try s.update(.{ .id = by_boss, .enabled = true, .repeat = .{ .kind = "interval", .every_minutes = 90 } }, peer);
+    try std.testing.expectEqualStrings("boss", try s.starter((try s.run(by_boss, null)).thread_id));
+    // Nor does anything the user changes.
+    try s.update(.{ .id = by_boss, .prompt = "Check it", .target = .{ .kind = "new_chat", .workspace_id = "ws", .provider = "codex" } }, null);
+    try std.testing.expectEqualStrings("boss", try s.starter((try s.run(by_boss, null)).thread_id));
+    // Another agent that changes what it does answers for it from then on.
+    try s.update(.{ .id = by_boss, .prompt = "Do more" }, peer);
+    const taken = try s.run(by_boss, boss);
+    try std.testing.expectEqualStrings("peer", try s.starter(taken.thread_id));
+    try H.refused(&t.daemon, arena, taken.turn_id, boss);
+    // One that proves nothing leaves it to nobody.
+    try s.update(.{ .id = by_boss, .target = .{ .kind = "new_chat", .workspace_id = "ws", .provider = "codex", .model = "gpt-5" } }, .{});
+    try std.testing.expectEqualStrings("nobody", try s.starter((try s.run(by_boss, peer)).thread_id));
+
+    // Writing to a chat that exists makes nobody its starter.
+    const into = (try s.call(schedules.METHOD_CREATE, .{
+        .prompt = "ping",
+        .target = .{ .kind = "thread", .workspace_id = "ws", .thread_id = "target" },
+        .repeat = .{ .kind = "interval", .every_minutes = 60 },
+    }, boss)).get("schedule").?.object.get("id").?.string;
+    _ = try s.call(schedules.METHOD_RUN, .{ .id = into }, boss);
+    t.settle();
+    try std.testing.expectEqualStrings("nobody", try s.starter("target"));
+
+    // A companion's schedule, and the routine she proposes and the user
+    // accepts, are hers. Only naming her, or her token alone, proves nothing.
+    _ = try companions.update(t.conn(), arena, .{ .id = juniper.id, .scope = "all" }, 3);
+    const token = try caller_token.mintAlloc(arena, HOME, juniper.thread_id);
+    const hers: Marks = .{ .chat_key = try t.atWork(juniper.thread_id, "work-1"), .caller_token = token };
+    var routines: [3][]const u8 = undefined;
+    for ([_]Marks{ hers, .{ .caller_token = token }, boss }, &routines) |marks, *routine| {
+        const proposed = try s.call(companion_ops.METHOD_ROUTINE_PROPOSE, .{
+            .thread_id = juniper.thread_id,
+            .title = "Check CI",
+            .schedule = "0 9 * * *",
+            .prompt = "check CI",
+            .workspace_id = "ws",
+        }, marks);
+        try std.testing.expectEqualStrings("proposed", proposed.get("state").?.string);
+        routine.* = proposed.get("schedule_id").?.string;
+        _ = try s.call(companion_ops.METHOD_ROUTINE_RESOLVE, .{ .id = juniper.id, .schedule_id = routine.*, .approve = true }, null);
+    }
+    const own = try s.create(hers);
+    const earlier = try s.run(routines[0], null);
+    try std.testing.expectEqualStrings(juniper.id, try s.starter(earlier.thread_id));
+    try H.accepted(&t.daemon, arena, earlier.turn_id, hers);
+    for (routines[1..]) |routine| try std.testing.expectEqualStrings("nobody", try s.starter((try s.run(routine, null)).thread_id));
+
+    // They stay hers in a new conversation, which answers for them.
+    t.daemon.findChatTurn("work-1").?.status = .completed;
+    const fresh = (try companions.newConversation(&t.daemon.store_service.?.store, std.testing.io, arena, root, juniper.id, 5_000)).companion;
+    const now_hers: Marks = .{ .chat_key = try t.atWork(fresh.thread_id, "work-2"), .caller_token = try caller_token.mintAlloc(arena, HOME, fresh.thread_id) };
+    for ([_][]const u8{ routines[0], own }) |id| {
+        const chat = try s.run(id, peer);
+        try std.testing.expectEqualStrings(juniper.id, try s.starter(chat.thread_id));
+        try std.testing.expectEqualStrings(fresh.thread_id, (try H.starter(&t.daemon, arena, chat.thread_id)).?.thread_id);
+        try H.accepted(&t.daemon, arena, chat.turn_id, now_hers);
+        try H.refused(&t.daemon, arena, chat.turn_id, hers);
+        try H.refused(&t.daemon, arena, chat.turn_id, peer);
+    }
+    // Deleted, also by an older Verde that leaves her on the schedule.
+    try t.conn().exec("delete from companions where id=?", .{juniper.id});
+    try std.testing.expectEqualStrings("nobody", try s.starter((try s.run(own, null)).thread_id));
+    // The same goes for a chat.
+    const last = try s.create(boss);
+    try t.conn().execNoArgs("delete from threads where local_thread_id='boss'; delete from chat_turns where local_thread_id='boss'");
+    try std.testing.expectEqualStrings("nobody", try s.starter((try s.run(last, null)).thread_id));
 }
 
 test "a supervised turn counts until its agent has ended, also after Stop" {

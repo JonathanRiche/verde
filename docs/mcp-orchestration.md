@@ -135,6 +135,13 @@ waits, if it is proven to have started it:
   A companion that first needs the user's permission for a workspace proves it
   when she asks; the chat is hers once the user allows it, also after a restart
   or in a new conversation (`daemon/kept_open.zig`).
+- A chat that a schedule or routine opens belongs to whoever is proven to have
+  made the schedule, whoever runs it. If another agent changes what it does (its
+  prompt, workspace, provider or model), it belongs to that agent, or to nobody
+  if that agent proves nothing. The user's edits leave it as it is. Schedules the
+  user makes, and those from before this version, belong to nobody: the user
+  answers. So does the user for a chat a schedule only writes to, and once the
+  maker is deleted. A companion keeps hers in a new conversation.
 - It can never answer for its own chat.
 - A companion's new conversation can still answer for what an earlier one of
   the same companion opened.

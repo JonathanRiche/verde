@@ -12,6 +12,7 @@ const builtin = @import("builtin");
 const zqlite = @import("zqlite");
 const chat_links = @import("chat_links.zig");
 const access_level = @import("access_level.zig");
+const chat_starters = @import("chat_starters.zig");
 
 pub const METHOD_LIST = "schedule.list";
 pub const METHOD_CREATE = "schedule.create";
@@ -57,14 +58,39 @@ pub const SCHEMA_SQL: [:0]const u8 =
     \\ pending_run_id text,
     \\ pending_late integer not null default 0,
     \\ pending_thread_id text,
-    \\ access_mode text
+    \\ access_mode text,
+    \\ maker_workspace_id text,
+    \\ maker_thread_id text,
+    \\ maker_companion_id text,
+    \\ maker_work text
     \\);
 ;
 
 pub fn initialize(conn: zqlite.Conn) !void {
     try conn.execNoArgs(SCHEMA_SQL);
-    var row = try conn.row("select 1 from pragma_table_info('schedules') where name='access_mode'", .{});
-    if (row) |*found| found.deinit() else try conn.execNoArgs("alter table schedules add column access_mode text");
+    inline for (.{ "access_mode", "maker_workspace_id", "maker_thread_id", "maker_companion_id", "maker_work" }) |column| {
+        var row = try conn.row("select 1 from pragma_table_info('schedules') where name='" ++ column ++ "'", .{});
+        if (row) |*found| found.deinit() else try conn.execNoArgs("alter table schedules add column " ++ column ++ " text");
+    }
+}
+
+/// The agent proven to have decided what a schedule does. It counts as the
+/// starter of the chats the runs open (chat_starters.zig), whoever runs it.
+pub const Maker = struct {
+    chat: chat_starters.Chat,
+    /// The companion `chat` was the current conversation of. The schedule is
+    /// then the companion's, whatever becomes of that conversation.
+    companion_id: ?[]const u8 = null,
+};
+
+/// Names the prompt and target a maker stands for. An older Verde doesn't know
+/// the maker and leaves it when it changes them, and then it counts no more.
+fn workFingerprint(prompt: []const u8, target_json: []const u8) [64]u8 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update(prompt);
+    hash.update("\x00");
+    hash.update(target_json);
+    return std.fmt.bytesToHex(hash.finalResult(), .lower);
 }
 
 pub const Target = union(enum) {
@@ -133,6 +159,14 @@ pub const Schedule = struct {
     /// supervised one changed what it does, or by the user. Null as for any
     /// chat without one: full access.
     access_mode: ?access_level.Level,
+    /// Null without proof, as for a schedule the user makes: then only the
+    /// user answers for its chats.
+    maker: ?Maker,
+
+    /// Whether an edit changes what a run does.
+    fn changedBy(self: Schedule, prompt: []const u8, target: Target) bool {
+        return !target.eql(self.target) or !std.mem.eql(u8, prompt, self.prompt);
+    }
 
     /// Why no run can open its chat, for whoever reads it: the schedule is
     /// supervised, and its agent never asks. Only an older Verde, which doesn't
@@ -179,8 +213,9 @@ pub const CreateInput = struct {
     parent_workspace_id: ?[]const u8 = null,
     parent_thread_id: ?[]const u8 = null,
     created_by: ?[]const u8 = null,
-    /// Never read from the request; the daemon decides it.
+    /// Never read from the request; the daemon decides them.
     access_mode: ?access_level.Level = null,
+    maker: ?Maker = null,
 };
 
 pub const Patch = struct {
@@ -194,6 +229,8 @@ pub const Patch = struct {
     /// What the agent that edits it may do; null for the user. Never read
     /// from the request.
     access_limit: ?access_level.Limit = null,
+    /// That agent, if it is proven. Never read from the request either.
+    maker: ?Maker = null,
 };
 
 // ---- JSON params ------------------------------------------------------------
@@ -767,7 +804,7 @@ pub fn describeRepeat(writer: *std.Io.Writer, zone: Zone, repeat: Repeat) !void 
 
 const COLUMNS = "id,name,prompt,target_json,repeat_json,enabled,parent_workspace_id,parent_thread_id,created_by," ++
     "next_run_ms,last_run_ms,last_status,last_error,last_thread_id,run_count,created_at_ms,updated_at_ms," ++
-    "pending_run_id,pending_late,pending_thread_id,access_mode";
+    "pending_run_id,pending_late,pending_thread_id,access_mode,maker_workspace_id,maker_thread_id,maker_companion_id,maker_work";
 
 fn dupeOptional(allocator: std.mem.Allocator, value: ?[]const u8) !?[]const u8 {
     return if (value) |text| try allocator.dupe(u8, text) else null;
@@ -799,7 +836,27 @@ fn fromRow(arena: std.mem.Allocator, row: zqlite.Row) !Schedule {
         .pending_late = row.int(18) != 0,
         .pending_thread_id = try dupeOptional(arena, row.nullableText(19)),
         .access_mode = access_level.parse(row.nullableText(20)) catch return error.StoreCorrupt,
+        .maker = try makerFromRow(arena, row),
     };
+}
+
+fn makerFromRow(arena: std.mem.Allocator, row: zqlite.Row) !?Maker {
+    const workspace_id = row.nullableText(21) orelse return null;
+    const thread_id = row.nullableText(22) orelse return null;
+    if (!std.mem.eql(u8, row.nullableText(24) orelse "", &workFingerprint(row.text(2), row.text(3)))) return null;
+    return .{
+        .chat = .{ .workspace_id = try arena.dupe(u8, workspace_id), .thread_id = try arena.dupe(u8, thread_id) },
+        .companion_id = try dupeOptional(arena, row.nullableText(23)),
+    };
+}
+
+fn storeMaker(conn: zqlite.Conn, id: []const u8, maker: ?Maker, prompt: []const u8, target_json: []const u8) !void {
+    const made = maker orelse
+        return conn.exec("update schedules set maker_workspace_id=null,maker_thread_id=null,maker_companion_id=null,maker_work=null where id=? and maker_work is not null", .{id});
+    try conn.exec(
+        "update schedules set maker_workspace_id=?,maker_thread_id=?,maker_companion_id=?,maker_work=? where id=?",
+        .{ made.chat.workspace_id, made.chat.thread_id, made.companion_id, &workFingerprint(prompt, target_json), id },
+    );
 }
 
 pub fn get(conn: zqlite.Conn, arena: std.mem.Allocator, id: []const u8) !?Schedule {
@@ -896,6 +953,7 @@ pub fn create(conn: zqlite.Conn, arena: std.mem.Allocator, zone: Zone, input: Cr
         "insert into schedules(id,name,prompt,workspace_id,target_json,repeat_json,enabled,parent_workspace_id,parent_thread_id,created_by,next_run_ms,created_at_ms,updated_at_ms,access_mode) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         .{ id, name, input.prompt, input.target.workspaceId(), target_json, repeat_json, @as(i64, @intFromBool(input.enabled)), parent_workspace_id, input.parent_thread_id, input.created_by, next_run_ms, now_ms, now_ms, if (input.access_mode) |level| @tagName(level) else null },
     );
+    try storeMaker(conn, id, input.maker, input.prompt, target_json);
     return (try get(conn, arena, id)).?;
 }
 
@@ -918,8 +976,8 @@ fn updatedAccess(arena: std.mem.Allocator, current: Schedule, patch: Patch, prom
         ));
         return level;
     }
+    if (!current.changedBy(prompt, target)) return current.access_mode;
     const retargeted = !target.eql(current.target);
-    if (!retargeted and std.mem.eql(u8, prompt, current.prompt)) return current.access_mode;
     const limit = patch.access_limit orelse
         // The user may pick any agent, and one that never asks has full access.
         return if (retargeted and neverAsks(target, current.access_mode)) null else current.access_mode;
@@ -964,18 +1022,23 @@ pub fn update(conn: zqlite.Conn, arena: std.mem.Allocator, zone: Zone, id: []con
     const next_run_ms: ?i64 = if (!enabled) null else if (reschedule) nextRunMs(zone, repeat, now_ms) else current.next_run_ms;
     const drop_pending = !enabled or patch.target != null;
     const access_mode = try updatedAccess(arena, current, patch, prompt, target, diag);
+    // An agent that changes what a run does answers for it from then on, if it
+    // is proven, and nobody does otherwise. The user's edits leave the maker.
+    const maker = if (patch.access_limit != null and current.changedBy(prompt, target)) patch.maker else current.maker;
+    const target_json = try encodeAlloc(arena, target, writeTarget);
     try conn.exec(
         "update schedules set name=?,prompt=?,workspace_id=?,target_json=?,repeat_json=?,enabled=?,next_run_ms=?,updated_at_ms=?,access_mode=?," ++
             "pending_run_id=case when ? then null else pending_run_id end,pending_thread_id=case when ? then null else pending_thread_id end where id=?",
         .{
             name,                                               prompt,
-            target.workspaceId(),                               try encodeAlloc(arena, target, writeTarget),
+            target.workspaceId(),                               target_json,
             try encodeAlloc(arena, repeat, writeRepeat),        @as(i64, @intFromBool(enabled)),
             next_run_ms,                                        now_ms,
             if (access_mode) |level| @tagName(level) else null, @as(i64, @intFromBool(drop_pending)),
             @as(i64, @intFromBool(drop_pending)),               id,
         },
     );
+    try storeMaker(conn, id, maker, prompt, target_json);
     return (try get(conn, arena, id)).?;
 }
 
@@ -986,15 +1049,39 @@ pub fn delete(conn: zqlite.Conn, id: []const u8) !bool {
 
 /// Schedules aimed at a thread that is being deleted (a companion's
 /// conversation): those targeting it are removed, and those reporting to it
-/// keep running without a parent. Returns how many were removed.
+/// keep running without a parent. One the thread made has no maker any more,
+/// unless it is a companion's. Returns how many were removed.
 pub fn forgetThread(conn: zqlite.Conn, arena: std.mem.Allocator, workspace_id: []const u8, thread_id: []const u8) !usize {
-    const ids = try idsTargetingThread(conn, arena, workspace_id, thread_id);
-    for (ids) |id| try conn.exec("delete from schedules where id=?", .{id});
+    const aimed = try targetingThread(conn, arena, workspace_id, thread_id);
+    for (aimed) |schedule| try conn.exec("delete from schedules where id=?", .{schedule.id});
+    try conn.exec(FORGET_MAKER ++ "maker_workspace_id=? and maker_thread_id=? and maker_companion_id is null", .{ workspace_id, thread_id });
     try conn.exec(
         "update schedules set parent_workspace_id=null,parent_thread_id=null where coalesce(parent_workspace_id,workspace_id)=? and parent_thread_id=?",
         .{ workspace_id, thread_id },
     );
-    return ids.len;
+    return aimed.len;
+}
+
+const FORGET_MAKER = "update schedules set maker_workspace_id=null,maker_thread_id=null,maker_companion_id=null,maker_work=null where ";
+
+/// A deleted companion made nothing any more.
+pub fn forgetCompanion(conn: zqlite.Conn, companion_id: []const u8) !void {
+    try conn.exec(FORGET_MAKER ++ "maker_companion_id=?", .{companion_id});
+}
+
+/// `forgetThread`'s part about makers for chats deleted in bulk, the ones
+/// `chat_starters.isNew` would report.
+pub fn forgetDeletedMakers(conn: zqlite.Conn) !void {
+    try conn.execNoArgs(FORGET_MAKER ++
+        \\maker_thread_id is not null and maker_companion_id is null
+        \\ and not exists(select 1 from threads t join workspaces w on w.id=t.workspace_id where w.workspace_id=maker_workspace_id and t.local_thread_id=maker_thread_id)
+        \\ and not exists(select 1 from chat_turns k where k.workspace_id=maker_workspace_id and k.local_thread_id=maker_thread_id)
+    );
+}
+
+/// A chat moved to another workspace is still the maker of its schedules.
+pub fn moveMaker(conn: zqlite.Conn, from: chat_starters.Chat, to_workspace_id: []const u8) !void {
+    try conn.exec("update schedules set maker_workspace_id=? where maker_workspace_id=? and maker_thread_id=?", .{ to_workspace_id, from.workspace_id, from.thread_id });
 }
 
 /// Moves schedules from one thread to its successor in the same workspace (a
@@ -1002,29 +1089,32 @@ pub fn forgetThread(conn: zqlite.Conn, arena: std.mem.Allocator, workspace_id: [
 /// A run already waiting keeps its identity and delivers to the new thread.
 /// Returns how many targets moved.
 pub fn repointThread(conn: zqlite.Conn, arena: std.mem.Allocator, workspace_id: []const u8, old_thread_id: []const u8, new_thread_id: []const u8, now_ms: i64) !usize {
-    const ids = try idsTargetingThread(conn, arena, workspace_id, old_thread_id);
+    const aimed = try targetingThread(conn, arena, workspace_id, old_thread_id);
     const target_json = try encodeAlloc(arena, Target{ .thread = .{ .workspace_id = workspace_id, .thread_id = new_thread_id } }, writeTarget);
-    for (ids) |id| try conn.exec("update schedules set target_json=?,updated_at_ms=? where id=?", .{ target_json, now_ms, id });
+    for (aimed) |schedule| {
+        try conn.exec("update schedules set target_json=?,updated_at_ms=? where id=?", .{ target_json, now_ms, schedule.id });
+        try storeMaker(conn, schedule.id, schedule.maker, schedule.prompt, target_json);
+    }
     try conn.exec(
         "update schedules set parent_thread_id=?,updated_at_ms=? where coalesce(parent_workspace_id,workspace_id)=? and parent_thread_id=?",
         .{ new_thread_id, now_ms, workspace_id, old_thread_id },
     );
-    return ids.len;
+    return aimed.len;
 }
 
-fn idsTargetingThread(conn: zqlite.Conn, arena: std.mem.Allocator, workspace_id: []const u8, thread_id: []const u8) ![]const []const u8 {
-    var ids: std.ArrayList([]const u8) = .empty;
+fn targetingThread(conn: zqlite.Conn, arena: std.mem.Allocator, workspace_id: []const u8, thread_id: []const u8) ![]const Schedule {
+    var aimed: std.ArrayList(Schedule) = .empty;
     var rows = try conn.rows("select " ++ COLUMNS ++ " from schedules where workspace_id=?", .{workspace_id});
     defer rows.deinit();
     while (rows.next()) |row| {
         const schedule = fromRow(arena, row) catch continue;
         switch (schedule.target) {
-            .thread => |target| if (std.mem.eql(u8, target.thread_id, thread_id)) try ids.append(arena, schedule.id),
+            .thread => |target| if (std.mem.eql(u8, target.thread_id, thread_id)) try aimed.append(arena, schedule),
             .new_chat => {},
         }
     }
     if (rows.err) |err| return err;
-    return ids.items;
+    return aimed.items;
 }
 
 /// Claims every enabled schedule that is due: records a pending run keyed by
@@ -1436,4 +1526,118 @@ test "a one-time schedule that can't open its chat waits for its user instead of
     _ = try update(conn, arena, zone, once.id, .{ .access_mode = .full_access }, later, &diag);
     try testing.expectEqual(@as(usize, 1), try claimDue(conn, arena, zone, later, false));
     try testing.expect((try get(conn, arena, once.id)).?.pending_run_id != null);
+}
+
+test "a schedule keeps its maker until another agent changes what it does or the maker is deleted" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var conn = try testConn();
+    defer conn.close();
+    try conn.execNoArgs("create table chat_turns(workspace_id text,local_thread_id text); insert into threads(workspace_id,local_thread_id) values(1,'boss'),(1,'fresh')");
+    const zone: Zone = .{ .fixed = 0 };
+    const now = utcMs(2026, 10, 19, 8, 0);
+    const H = struct {
+        c: zqlite.Conn,
+        a: std.mem.Allocator,
+
+        fn make(self: @This(), target: Target, by: ?Maker) ![]const u8 {
+            var diag: Diagnostic = .{};
+            return (try create(self.c, self.a, .{ .fixed = 0 }, .{ .prompt = "Check CI", .target = target, .repeat = .{ .interval = .{ .every_minutes = 60 } }, .maker = by }, 0, &diag)).id;
+        }
+        /// The maker's chat and companion, or "nobody".
+        fn maker(self: @This(), id: []const u8) ![]const u8 {
+            const made = (try get(self.c, self.a, id)).?.maker orelse return "nobody";
+            return std.fmt.allocPrint(self.a, "{s}/{s}/{s}", .{ made.chat.workspace_id, made.chat.thread_id, made.companion_id orelse "" });
+        }
+    };
+    const h: H = .{ .c = conn, .a = arena };
+    const codex: Target = .{ .new_chat = .{ .workspace_id = "ws", .provider = "codex" } };
+    const own_chat: Target = .{ .thread = .{ .workspace_id = "ws", .thread_id = "companion" } };
+    const boss: Maker = .{ .chat = .{ .workspace_id = "ws", .thread_id = "boss" } };
+    const juniper: Maker = .{ .chat = .{ .workspace_id = "ws", .thread_id = "companion" }, .companion_id = "juniper" };
+    const agent: access_level.Limit = .{ .level = .full_access, .reason = .opener };
+    var diag: Diagnostic = .{};
+
+    // A table and rows from before there were makers.
+    for ([_][:0]const u8{ "maker_workspace_id", "maker_thread_id", "maker_companion_id", "maker_work" }) |column|
+        try conn.execNoArgs(try std.fmt.allocPrintSentinel(arena, "alter table schedules drop column {s}", .{column}, 0));
+    // What the last release writes and reads.
+    const old_insert = "insert into schedules(id,name,prompt,workspace_id,target_json,repeat_json,enabled,parent_workspace_id,parent_thread_id,created_by,next_run_ms,created_at_ms,updated_at_ms) values(?,?,?,?,?,?,?,?,?,?,?,?,?)";
+    const old_row = .{ "old", "CI", "Check CI", "ws", try encodeAlloc(arena, codex, writeTarget), "{\"kind\":\"interval\",\"every_minutes\":60}", 1, null, null, "mcp", 1, 0, 0 };
+    try conn.exec(old_insert, old_row);
+    try initialize(conn);
+    try initialize(conn);
+    try testing.expectEqualStrings("nobody", try h.maker("old"));
+    _ = try update(conn, arena, zone, "old", .{ .prompt = "Check it" }, now, &diag);
+    try testing.expectEqualStrings("nobody", try h.maker("old"));
+    _ = try update(conn, arena, zone, "old", .{ .prompt = "Check that", .access_limit = agent, .maker = boss }, now, &diag);
+    try testing.expectEqualStrings("ws/boss/", try h.maker("old"));
+
+    // The user's edits leave it, and so does an agent's that changes nothing
+    // it does. Repeating the prompt and target, as the apps do, is no change.
+    const id = try h.make(codex, boss);
+    for ([_]Patch{
+        .{ .prompt = "Check it", .target = own_chat },
+        .{ .target = codex },
+        .{ .name = "CI", .enabled = false, .access_limit = agent },
+        .{ .prompt = "Check it", .target = codex, .enabled = true, .access_limit = agent, .maker = juniper },
+    }) |patch| {
+        _ = try update(conn, arena, zone, id, patch, now, &diag);
+        try testing.expectEqualStrings("ws/boss/", try h.maker(id));
+    }
+    for ([_]Target{
+        .{ .new_chat = .{ .workspace_id = "ws", .provider = "claude" } },
+        .{ .new_chat = .{ .workspace_id = "ws", .provider = "claude", .model = "opus" } },
+        own_chat,
+    }) |target| {
+        _ = try update(conn, arena, zone, id, .{ .target = target, .access_limit = agent, .maker = juniper }, now, &diag);
+        try testing.expectEqualStrings("ws/companion/juniper", try h.maker(id));
+        _ = try update(conn, arena, zone, id, .{ .prompt = target.workspaceId(), .access_limit = agent }, now, &diag);
+        try testing.expectEqualStrings("nobody", try h.maker(id));
+        _ = try update(conn, arena, zone, id, .{ .prompt = "again" }, now, &diag);
+        try testing.expectEqualStrings("nobody", try h.maker(id));
+    }
+
+    // An older Verde edits it without knowing its maker. A new name or time
+    // costs nothing, a new prompt or target does.
+    const old_update = "update schedules set name=?,prompt=?,workspace_id=?,target_json=?,repeat_json=?,enabled=?,next_run_ms=?,updated_at_ms=? where id=?";
+    const Old = struct { prompt: []const u8, target: Target, keeps: bool };
+    for ([_]Old{
+        .{ .prompt = "Check CI", .target = codex, .keeps = true },
+        .{ .prompt = "Do more", .target = codex, .keeps = false },
+        .{ .prompt = "Check CI", .target = own_chat, .keeps = false },
+    }) |old| {
+        const edited = try h.make(codex, boss);
+        try conn.exec(old_update, .{ "Renamed", old.prompt, "ws", try encodeAlloc(arena, old.target, writeTarget), "{\"kind\":\"interval\",\"every_minutes\":90}", 1, 2, 3, edited });
+        try testing.expectEqualStrings(if (old.keeps) "ws/boss/" else "nobody", try h.maker(edited));
+        // The user's next edit here doesn't bring it back.
+        _ = try update(conn, arena, zone, edited, .{ .name = "Mine" }, now, &diag);
+        try testing.expectEqualStrings(if (old.keeps) "ws/boss/" else "nobody", try h.maker(edited));
+    }
+
+    // A companion's check-in follows it to its new conversation and stays its
+    // own. Its old conversation may go; the companion itself takes it along.
+    const check_in = try h.make(own_chat, juniper);
+    const crew = try h.make(codex, juniper);
+    _ = try repointThread(conn, arena, "ws", "companion", "fresh", now);
+    _ = try forgetThread(conn, arena, "ws", "companion");
+    try conn.execNoArgs("delete from threads where local_thread_id='companion'");
+    try forgetDeletedMakers(conn);
+    for ([_][]const u8{ check_in, crew }) |its| try testing.expectEqualStrings("ws/companion/juniper", try h.maker(its));
+    try forgetCompanion(conn, "juniper");
+    for ([_][]const u8{ check_in, crew }) |its| try testing.expectEqualStrings("nobody", try h.maker(its));
+
+    // A chat is still the maker in another workspace, and not once deleted.
+    const moves = try h.make(codex, boss);
+    try forgetDeletedMakers(conn);
+    try moveMaker(conn, boss.chat, "ws2");
+    try testing.expectEqualStrings("ws2/boss/", try h.maker(moves));
+    try testing.expectEqual(0, try forgetThread(conn, arena, "ws", "boss"));
+    try testing.expectEqualStrings("ws2/boss/", try h.maker(moves));
+    try testing.expectEqual(0, try forgetThread(conn, arena, "ws2", "boss"));
+    try testing.expectEqualStrings("nobody", try h.maker(moves));
+    const bulk = try h.make(codex, .{ .chat = .{ .workspace_id = "ws", .thread_id = "gone" } });
+    try forgetDeletedMakers(conn);
+    try testing.expectEqualStrings("nobody", try h.maker(bulk));
 }

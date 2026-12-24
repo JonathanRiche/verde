@@ -608,6 +608,8 @@ pub const ProposeParams = struct {
     precheck: ?[]const u8 = null,
     /// The level of the companion's running turn, for the routine's chats.
     access_mode: ?access_level.Level = null,
+    /// Set when the companion is proven to propose it herself.
+    maker: ?schedules.Maker = null,
 };
 
 pub const Proposed = struct {
@@ -635,6 +637,7 @@ pub fn proposeRoutine(conn: zqlite.Conn, arena: std.mem.Allocator, zone: schedul
         .parent_thread_id = if (params.workspace_id != null) companion.thread_id else null,
         .created_by = "companion",
         .access_mode = params.access_mode,
+        .maker = params.maker,
     }, now_ms, diag);
     if (!active) {
         try conn.exec(
