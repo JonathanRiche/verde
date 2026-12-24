@@ -2116,6 +2116,8 @@ const ChatTurn = struct {
     daemon: ?*Daemon = null,
     turn_id: []u8,
     task_owner: ?[]u8 = null,
+    /// Set while it waits: it runs at the level its chat has by then.
+    follows_chat_access: bool = false,
     blocked_reason: ?[]u8 = null,
     parent_thread_id: ?[]u8 = null,
     /// Provider-only guidance appended to the prompt (never stored), e.g.
@@ -9956,7 +9958,7 @@ pub const Daemon = struct {
         // Every check an idle start makes has passed; the turn is valid.
         const queued_delivery = jsonBool(params.object.get("queued_delivery") orelse .null) orelse false;
         var accepted_queued = false;
-        if (try self.queueAgentTurnIfThreadBusy(id_value, turn, queued_delivery, params, claimed_ptr, &accepted_queued)) |response| {
+        if (try self.queueAgentTurnIfThreadBusy(id_value, turn, queued_delivery, turn_access != null or turn.agent_sent, params, claimed_ptr, &accepted_queued)) |response| {
             // Accepted queue entries own their uploads; refusals still roll back.
             turn_launched = accepted_queued;
             return response;
@@ -10045,7 +10047,7 @@ pub const Daemon = struct {
     /// otherwise the response, having taken ownership of `turn`.
     /// Caller holds workspace_lifecycle_mutex, so this never dispatches; the
     /// scheduler thread picks up the due entry.
-    fn queueAgentTurnIfThreadBusy(self: *Daemon, id_value: std.json.Value, turn: *ChatTurn, queued_delivery: bool, params: std.json.Value, claim: ?*const ClaimedAttachments, accepted: *bool) !?[]u8 {
+    fn queueAgentTurnIfThreadBusy(self: *Daemon, id_value: std.json.Value, turn: *ChatTurn, queued_delivery: bool, by_agent: bool, params: std.json.Value, claim: ?*const ClaimedAttachments, accepted: *bool) !?[]u8 {
         // Queue dispatch now transfers the accepted object internally. A wire
         // flag cannot authorize reconstructing or bypassing a queued identity.
         if (queued_delivery) {
@@ -10057,9 +10059,16 @@ pub const Daemon = struct {
         if (std.mem.startsWith(u8, turn.turn_id, "child-event:") or
             std.mem.startsWith(u8, turn.turn_id, "remote-child-event:")) return null;
         var duplicate = false;
+        var access_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer access_arena.deinit();
+        var running_turns: std.ArrayList([]const u8) = .empty;
         const service = blk: {
             lockDaemon(self);
             defer self.mutex.unlock();
+            for (self.chat_turns.items) |other| {
+                if (!std.mem.eql(u8, other.workspace_id, turn.workspace_id) or !std.mem.eql(u8, other.local_thread_id, turn.local_thread_id)) continue;
+                if (other.agentMayRun()) try running_turns.append(access_arena.allocator(), try access_arena.allocator().dupe(u8, other.turn_id));
+            }
             if (!threadTurnBusyLocked(self, turn.workspace_id, turn.local_thread_id) and
                 !queuedAgentPromptForThreadLocked(self, turn.workspace_id, turn.local_thread_id)) return null;
             duplicate = queuedAgentPromptIndexLocked(self, turn.turn_id) != null;
@@ -10078,7 +10087,7 @@ pub const Daemon = struct {
             return response;
         }
         const Refusal = struct { code: []const u8, message: []const u8 };
-        var reasoning_revision: ?u64 = null;
+        var settings_revision: ?u64 = null;
         const refusal: ?Refusal = blk: {
             lockStoreService(service);
             defer service.mutex.unlock();
@@ -10107,7 +10116,7 @@ pub const Daemon = struct {
             // An idle start stores its settings when it is accepted. Store a
             // queued change now too, so a later send does not read the old one.
             if (jsonBool(params.object.get("reasoning_changed") orelse .null) orelse false) {
-                reasoning_revision = service.store.setThreadReasoning(
+                settings_revision = service.store.setThreadReasoning(
                     turn.workspace_id,
                     turn.local_thread_id,
                     if (turn.request.reasoning_effort) |effort| @tagName(effort) else null,
@@ -10117,6 +10126,10 @@ pub const Daemon = struct {
                     break :failed null;
                 };
             }
+            // On failure it runs at the lower of its own level and the chat's.
+            if (keepQueuedAccess(service, access_arena.allocator(), turn, params, by_agent, running_turns.items)) |revision| {
+                if (revision != null) settings_revision = revision;
+            } else |err| log.warn("queued access level not settled turn_id={s}: {s}", .{ turn.turn_id, @errorName(err) });
             break :blk null;
         };
         if (refusal) |refused| {
@@ -10124,7 +10137,7 @@ pub const Daemon = struct {
             turn.deinit(self.allocator);
             return response;
         }
-        if (reasoning_revision) |revision| self.appendJournalEntry(.chat_thread, turn.local_thread_id, turn.workspace_id, .{ .store = revision });
+        if (settings_revision) |revision| self.appendJournalEntry(.chat_thread, turn.local_thread_id, turn.workspace_id, .{ .store = revision });
         const response = try okValueResponse(self.allocator, id_value, .{ .turn_id = turn.turn_id, .created = false, .queued = true });
         errdefer self.allocator.free(response);
         try prepareQueuedChatTurn(self, turn, params, claim);
@@ -33239,6 +33252,38 @@ fn freezeTurnAttachments(daemon: *Daemon, turn: *ChatTurn, claim: ?*const Claime
     owns_paths = false;
 }
 
+/// Settles the level a waiting message will run with: the one its chat has by
+/// then. A level the user picked with it becomes the chat's at once, as when it
+/// starts right away, so what the user does last counts, whether that is this
+/// message or lowering the chat after it. An agent that asked for less than the
+/// chat has keeps that. Returns the store's new revision if the chat changed.
+/// Store mutex held.
+fn keepQueuedAccess(svc: *StoreService, arena: std.mem.Allocator, turn: *ChatTurn, params: std.json.Value, by_agent: bool, running_turns: []const []const u8) !?u64 {
+    const chat = (try savedAccess(svc.store.conn, arena, turn.workspace_id, turn.local_thread_id)) orelse return null;
+    const own = chat.level orelse .full_access;
+    var revision: ?u64 = null;
+    if (by_agent) {
+        turn.follows_chat_access = turn.request.access_mode == own;
+    } else {
+        const named = (access_level.parse(jsonString(params.object.get(access_level.FIELD) orelse .null)) catch null) != null;
+        if (named and turn.request.access_mode != own)
+            revision = try svc.store.setThreadAccess(turn.workspace_id, turn.local_thread_id, @tagName(turn.request.access_mode));
+        turn.follows_chat_access = true;
+    }
+    // A device may be limited to supervised, so what it sends stays that.
+    if (turn.request.access_mode == .supervised and (params.object.get("_gateway_actor") orelse .null) != .null) turn.follows_chat_access = false;
+    // A turn that is only starting still writes its own level to the chat.
+    // Until then the lower of the two counts.
+    for (running_turns) |turn_id| {
+        const row = (try svc.store.conn.row("select 1 from chat_turns where turn_id=?", .{turn_id})) orelse {
+            turn.follows_chat_access = false;
+            break;
+        };
+        row.deinit();
+    }
+    return revision;
+}
+
 /// Freeze the complete accepted request and attachment bytes before queue acceptance.
 fn prepareQueuedChatTurn(daemon: *Daemon, turn: *ChatTurn, params: std.json.Value, claim: ?*const ClaimedAttachments) !void {
     const allocator = daemon.allocator;
@@ -33272,6 +33317,7 @@ fn prepareQueuedChatTurn(daemon: *Daemon, turn: *ChatTurn, params: std.json.Valu
     try putQueuedParam(arena, &saved, "reasoning_effort", if (turn.request.reasoning_effort) |effort| @as(?[]const u8, @tagName(effort)) else null);
     try putQueuedParam(arena, &saved, "fast_mode", turn.request.fast_mode == .on);
     try putQueuedParam(arena, &saved, "access_mode", @tagName(turn.request.access_mode));
+    try putQueuedParam(arena, &saved, "_queued_follows_chat_access", turn.follows_chat_access);
     try putQueuedParam(arena, &saved, "_queued_started_at_ms", turn.started_at_ms);
     try putQueuedParam(arena, &saved, "cwd", turn.request.cwd);
     try putQueuedParam(arena, &saved, "task_owner", turn.task_owner);
@@ -33327,11 +33373,10 @@ fn launchQueuedChatTurn(daemon: *Daemon, arena: std.mem.Allocator, svc: *StoreSe
         // admission; keep chat_turns.started_at_ms and message timestamps ordered.
         turn.started_at_ms = @max(previous_started_at_ms, nowMs());
         turn.durability_pending = true;
-        // An agent's message waited with the level the chat had when it was
-        // sent. The user may have lowered that since.
-        if (turn.task_owner != null) if (access_level.parse(settings.thread.access_mode) catch null) |level| {
-            turn.request.access_mode = access_level.lower(turn.request.access_mode, level);
-        };
+        // The user may have changed the chat's level since the message was
+        // sent, and that counts (`keepQueuedAccess`).
+        const chat_access = (access_level.parse(settings.thread.access_mode) catch null) orelse .full_access;
+        turn.request.access_mode = if (turn.follows_chat_access) chat_access else access_level.lower(turn.request.access_mode, chat_access);
         if (turn.request.provider_thread_id) |id| daemon.allocator.free(id);
         turn.request.provider_thread_id = session;
         session_transferred = true;
@@ -33372,6 +33417,8 @@ fn restoreQueuedChatTurn(daemon: *Daemon, params: std.json.Value) !void {
     if (params.object.get("_queued_started_at_ms")) |started| if (started == .integer) {
         turn.started_at_ms = started.integer;
     };
+    // A row from an older Verde has none and gets the lower of the two levels.
+    turn.follows_chat_access = jsonBool(params.object.get("_queued_follows_chat_access") orelse .null) orelse false;
     var reply_arena = std.heap.ArenaAllocator.init(daemon.allocator);
     defer reply_arena.deinit();
     if (try message_replies.parseParam(reply_arena.allocator(), params.object.get("reply_to"), daemon.runtime_id)) |reply|
@@ -45111,6 +45158,107 @@ test "a supervised turn counts until its agent has ended, also after Stop" {
     try A.gets(&daemon, arena, "late-6", try A.open(&daemon, arena, "late-6", "codex", null, .{ .via_mcp = true, .chat_key = key }), .supervised);
     careful.worker_done = true;
     try A.gets(&daemon, arena, "late-7", try A.open(&daemon, arena, "late-7", "codex", null, .{ .via_agent = true }), .full_access);
+}
+
+test "a message that waits runs at the level its chat has by then" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    daemon.test_force_chat_stub = true;
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const A = AccessTest;
+    try A.addWorkspace(&daemon, root);
+    const boss_key = try A.key(&daemon, arena, try A.running(&daemon, "ws", "boss", .claude, .full_access));
+
+    const Sender = enum { person, phone, agent };
+    const Case = struct {
+        chat: []const u8,
+        from: Sender,
+        named: ?[]const u8,
+        /// The chat right after the message was sent.
+        then: []const u8,
+        /// What the person sets while it waits.
+        set: ?[]const u8 = null,
+        runs: access_level.Level,
+        /// The turn it waits for is not saved yet, so it still writes its own
+        /// level to the chat.
+        starting: bool = false,
+        restart: bool = false,
+    };
+    for ([_]Case{
+        // Lowered while it waits, whoever sent it.
+        .{ .chat = "full_access", .from = .person, .named = "full_access", .then = "full_access", .set = "supervised", .runs = .supervised },
+        .{ .chat = "full_access", .from = .agent, .named = "full_access", .then = "full_access", .set = "supervised", .runs = .supervised },
+        .{ .chat = "full_access", .from = .person, .named = null, .then = "full_access", .set = "supervised", .runs = .supervised },
+        .{ .chat = "full_access", .from = .person, .named = "full_access", .then = "full_access", .set = "supervised", .runs = .supervised, .restart = true },
+        // Picked with the message: the chat has it at once, and what the
+        // person does after that counts.
+        .{ .chat = "supervised", .from = .person, .named = "full_access", .then = "full_access", .runs = .full_access },
+        .{ .chat = "supervised", .from = .person, .named = "full_access", .then = "full_access", .runs = .full_access, .restart = true },
+        .{ .chat = "supervised", .from = .person, .named = "full_access", .then = "full_access", .set = "supervised", .runs = .supervised },
+        .{ .chat = "full_access", .from = .person, .named = "supervised", .then = "supervised", .runs = .supervised },
+        // Raised while it waits, and the raise stays.
+        .{ .chat = "supervised", .from = .agent, .named = "supervised", .then = "supervised", .set = "full_access", .runs = .full_access },
+        .{ .chat = "supervised", .from = .person, .named = "supervised", .then = "supervised", .set = "full_access", .runs = .full_access },
+        // An agent never raises it, and one that asked for less keeps less.
+        .{ .chat = "supervised", .from = .agent, .named = "full_access", .then = "supervised", .runs = .supervised },
+        .{ .chat = "full_access", .from = .agent, .named = "supervised", .then = "full_access", .runs = .supervised },
+        // A phone may be limited to supervised, and stays that.
+        .{ .chat = "supervised", .from = .phone, .named = "supervised", .then = "supervised", .set = "full_access", .runs = .supervised },
+        .{ .chat = "full_access", .from = .phone, .named = "full_access", .then = "full_access", .set = "supervised", .runs = .supervised },
+        .{ .chat = "full_access", .from = .person, .named = "supervised", .then = "supervised", .set = "full_access", .runs = .supervised, .starting = true },
+    }, 0..) |case, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        const chat = try std.fmt.allocPrint(arena, "chat-{d}", .{index});
+        const waits = try std.fmt.allocPrint(arena, "waits-{d}", .{index});
+        const busy = try A.running(&daemon, "ws", chat, .codex, .full_access);
+        if (!case.starting) try std.testing.expectEqual(AcceptanceOwnership.owned, try stageAcceptedChatTurn(&daemon, busy));
+        _ = try testIssueResult(try A.open(&daemon, arena, chat, "codex", case.chat, .{}));
+        const raw = try std.json.Stringify.valueAlloc(arena, .{
+            .turn_id = waits,
+            .workspace_id = "ws",
+            .local_thread_id = chat,
+            .project_path = "/tmp",
+            .prompt = "work",
+            .thread_title = "Work",
+            .provider = "codex",
+            .harness = "local_cli",
+            .access_mode = case.named,
+            .task_owner = if (case.from == .agent) @as(?[]const u8, "mcp:stdio") else null,
+            .chat_key = if (case.from == .agent) @as(?[]const u8, boss_key) else null,
+            ._gateway_actor = if (case.from == .phone) @as(?struct { device_id: []const u8 }, .{ .device_id = "phone" }) else null,
+        }, .{ .emit_null_optional_fields = false });
+        const sent = try testIssueResult(try testPrRpc(&daemon, arena, "chat.turn.start", try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{})));
+        try std.testing.expect(sent.get("queued").?.bool);
+        try std.testing.expectEqualStrings(case.then, try A.saved(&daemon, arena, chat));
+        if (case.set) |level| _ = try testIssueResult(try A.open(&daemon, arena, chat, "codex", level, .{}));
+        if (case.restart) {
+            // As the next start of Verde reads it.
+            const at = queuedAgentPromptIndexLocked(&daemon, waits).?;
+            const saved = try arena.dupe(u8, daemon.queued_agent_prompts.items[at].turn.queued_start_params_json.?);
+            daemon.queued_agent_prompts.orderedRemove(at).turn.deinit(allocator);
+            try restoreQueuedChatTurn(&daemon, try std.json.parseFromSliceLeaky(std.json.Value, arena, saved, .{}));
+            daemon.queued_agent_prompts.items[queuedAgentPromptIndexLocked(&daemon, waits).?].turn.use_stub = true;
+        }
+        lockTurn(busy);
+        busy.status = .completed;
+        busy.durability_pending = false;
+        busy.worker_done = true;
+        busy.mutex.unlock();
+        try dispatchParentDeliveriesOnce(&daemon);
+        try std.testing.expectEqual(case.runs, (try A.settled(&daemon, waits)).request.access_mode);
+        try std.testing.expectEqualStrings(@tagName(case.runs), try A.saved(&daemon, arena, chat));
+    }
 }
 
 test "a caller token and a chat key are hidden wherever an agent's words come in or go out" {

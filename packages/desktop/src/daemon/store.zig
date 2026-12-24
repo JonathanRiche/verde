@@ -1823,7 +1823,13 @@ pub const Store = struct {
             inserted.thread = self.insertChatTurnThreadIfMissing(request.workspace_id, thread) catch |err| return mapStoreError(err);
             const keep_settings = !inserted.thread and
                 (self.turnAcceptedForProvider(request.turn_id, request.workspace_id, thread) catch |err| return mapStoreError(err));
-            if (!keep_settings) self.updateTurnExecutionSettings(request.workspace_id, thread) catch |err| return mapStoreError(err);
+            if (!keep_settings) {
+                var settings = thread;
+                // Not the access, if the user lowered it meanwhile.
+                if (!inserted.thread and (self.threadIsSupervised(request.workspace_id, thread.local_thread_id) catch |err| return mapStoreError(err)))
+                    settings.access_mode = "supervised";
+                self.updateTurnExecutionSettings(request.workspace_id, settings) catch |err| return mapStoreError(err);
+            }
             self.updateTurnPresentationMetadata(request.workspace_id, thread) catch |err| return mapStoreError(err);
         }
         if (request.generated_title) |generated_title| {
@@ -4736,6 +4742,15 @@ pub const Store = struct {
         return row.int(0) == try providerCode(thread.provider);
     }
 
+    fn threadIsSupervised(self: *Self, workspace_id: []const u8, local_thread_id: ?[]const u8) !bool {
+        const row = (try self.conn.row(
+            "select t.access_mode from threads t join workspaces w on w.id = t.workspace_id where w.workspace_id = ?1 and t.local_thread_id = ?2",
+            .{ workspace_id, local_thread_id },
+        )) orelse return false;
+        defer row.deinit();
+        return row.nullableInt(0) == try accessModeCode("supervised");
+    }
+
     fn updateTurnExecutionSettings(
         self: *Self,
         workspace_id: []const u8,
@@ -5017,6 +5032,28 @@ pub const Store = struct {
             "update threads set reasoning_effort = ?1, reasoning_variant = ?2 where workspace_id = (select id from workspaces where workspace_id = ?3) and local_thread_id = ?4 " ++
                 "and (reasoning_effort is not ?1 or reasoning_variant is not ?2)",
             .{ effort_code, reasoning_variant, workspace_id, local_thread_id },
+        ) catch |err| return mapStoreError(err);
+        if (self.conn.changes() == 0) return null;
+        const revision = self.readStoreRevision() catch |err| return mapStoreError(err);
+        const next_revision = std.math.add(u64, revision, 1) catch return error.StoreUnavailable;
+        const next_revision_sql: i64 = std.math.cast(i64, next_revision) orelse return error.StoreUnavailable;
+        self.conn.exec("update store_state set store_revision = ?1 where id = 1", .{next_revision_sql}) catch |err| return mapStoreError(err);
+        self.conn.commit() catch |err| return mapStoreError(err);
+        transaction_open = false;
+        return next_revision;
+    }
+
+    /// Stores the access level the user picked with a message that has to wait.
+    /// Null when the chat had it already.
+    pub fn setThreadAccess(self: *Self, workspace_id: []const u8, local_thread_id: []const u8, access_mode: []const u8) StoreError!?u64 {
+        const code = accessModeCode(access_mode) catch return error.InvalidParams;
+        self.conn.execNoArgs("begin immediate") catch |err| return mapStoreError(err);
+        var transaction_open = true;
+        defer if (transaction_open) self.conn.rollback();
+        self.conn.exec(
+            "update threads set access_mode = ?1 where workspace_id = (select id from workspaces where workspace_id = ?2) and local_thread_id = ?3 " ++
+                "and access_mode is not ?1",
+            .{ code, workspace_id, local_thread_id },
         ) catch |err| return mapStoreError(err);
         if (self.conn.changes() == 0) return null;
         const revision = self.readStoreRevision() catch |err| return mapStoreError(err);
@@ -8554,6 +8591,48 @@ test "a turn's commit keeps settings changed while it ran or was stopping" {
     try std.testing.expectEqual(try reasoningEffortCode("medium"), kept.int(1));
     try std.testing.expectEqual(try fastModeCode("on"), kept.int(2));
     try std.testing.expectEqual(try accessModeCode("supervised"), kept.int(3));
+}
+
+test "a turn's commit that takes back a new provider doesn't raise a lowered access" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testDbPath(&tmp);
+    defer std.testing.allocator.free(db_path);
+    var store = try Store.init(std.testing.allocator, db_path);
+    defer store.deinit();
+    const workspace = testWorkspace("ws", "Lowered");
+    for ([_][3][]const u8{ .{ "full_access", "supervised", "lower" }, .{ "supervised", "full_access", "raise" } }) |levels| {
+        const started: store_protocol.Thread = .{ .local_thread_id = levels[0], .title = "Chat", .provider = "claude", .access_mode = levels[0] };
+        _ = try store.acceptTurn(.{
+            .mutation = testHeader(levels[0], null),
+            .turn_id = levels[0],
+            .workspace = workspace,
+            .thread = started,
+            .started_at_ms = 10,
+            .provider = "claude",
+            .harness = "local_cli",
+            .user_message = .{ .message_id = levels[0], .role = "user", .author = "You", .body = "go" },
+        });
+        var changed = started;
+        changed.provider = "codex";
+        changed.access_mode = levels[1];
+        _ = try store.upsertThread(.{ .mutation = testHeader(levels[2], null), .workspace_id = "ws", .thread = changed });
+        _ = try store.commitTurn(.{
+            .turn_id = levels[0],
+            .workspace_id = "ws",
+            .local_thread_id = levels[0],
+            .status = .completed,
+            .started_at_ms = 10,
+            .finished_at_ms = 20,
+            .provider = "claude",
+            .workspace = workspace,
+            .thread = started,
+        });
+        const kept = (try store.conn.row("select provider, access_mode from threads where local_thread_id = ?1", .{levels[0]})).?;
+        defer kept.deinit();
+        try std.testing.expectEqual(try providerCode("claude"), kept.int(0));
+        try std.testing.expectEqual(try accessModeCode("supervised"), kept.int(1));
+    }
 }
 
 test "turn acceptance failure rolls back missing owners receipt ledger and revision" {
