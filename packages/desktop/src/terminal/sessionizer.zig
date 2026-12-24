@@ -1378,7 +1378,7 @@ const PosixPtyBackend = if (builtin.os.tag == .windows) struct {} else struct {
 
     fn childExec(cwd: [:0]const u8, command: []const [:0]u8, identity: ChildIdentity) noreturn {
         if (unsetenv("OSC7577_TOKEN") != 0) std.c._exit(127);
-        _ = unsetenv(@import("../platform/agent_origin.zig").ENV_NAME);
+        for (@import("../platform/agent_origin.zig").AGENT_ENV) |name| _ = unsetenv(name);
         if (identity.resume_token) |token| {
             if (setenv("OSC7577_TOKEN", token.ptr, 1) != 0) std.c._exit(127);
         }

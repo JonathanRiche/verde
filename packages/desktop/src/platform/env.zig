@@ -35,7 +35,7 @@ const HOME_PATH_SUFFIXES = [_][]const u8{
 pub fn buildAugmentedEnvMap(allocator: std.mem.Allocator) !std.process.Environ.Map {
     var env_map = try std.process.Environ.createMap(currentEnviron(), allocator);
     errdefer env_map.deinit();
-    _ = env_map.swapRemove(agent_origin.ENV_NAME);
+    for (agent_origin.AGENT_ENV) |name| _ = env_map.swapRemove(name);
 
     const current_path = env_map.get("PATH") orelse "";
     var path_builder: std.ArrayList(u8) = .empty;

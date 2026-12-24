@@ -27,6 +27,10 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 pub const ENV_NAME = "VERDE_AGENT_PROCESS";
+/// What an agent's process carries and nothing else Verde starts may inherit,
+/// even when an agent's process started Verde: the mark, and the caller token
+/// its MCP bridge was given (providers/mcp.zig `CALLER_ENV`).
+pub const AGENT_ENV = [_][:0]const u8{ ENV_NAME, "VERDE_CALLER_TOKEN" };
 
 /// Executable names of agent CLIs. Not `cursor`: that is the editor, whose
 /// terminal belongs to a person.
@@ -362,9 +366,21 @@ test "only the agents Verde starts carry the mark" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const process = @import("process.zig");
     const allocator = std.testing.allocator;
-    var env = try @import("env.zig").buildAugmentedEnvMap(allocator);
+    const c = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    // As in a Verde that an agent's process started.
+    try std.testing.expectEqualStrings(@import("../providers/mcp.zig").CALLER_ENV, AGENT_ENV[1]);
+    var env = env: {
+        for (AGENT_ENV) |name| _ = c.setenv(name, "x", 1);
+        defer for (AGENT_ENV) |name| {
+            _ = c.unsetenv(name);
+        };
+        break :env try @import("env.zig").buildAugmentedEnvMap(allocator);
+    };
     defer env.deinit();
-    try std.testing.expect(env.get(ENV_NAME) == null);
+    for (AGENT_ENV) |name| try std.testing.expect(env.get(name) == null);
     for ([_]struct { typed_by_person: bool, scope: ?@import("own_scope.zig").Kind, marked: bool }{
         .{ .typed_by_person = false, .scope = .agent, .marked = true },
         .{ .typed_by_person = true, .scope = .agent, .marked = false },
