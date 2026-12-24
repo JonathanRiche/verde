@@ -359,7 +359,8 @@ const GatewayBridge = struct {
                                         var filtered: std.json.Array = .init(arena);
                                         for (rc.array.items) |item| {
                                             if (item == .string and (std.mem.eql(u8, item.string, headless.protocol.COMPANION_REMOTE_HOSTS_CAPABILITY) or
-                                                std.mem.eql(u8, item.string, headless.protocol.ACCESS_ACTOR_CAPABILITY)))
+                                                std.mem.eql(u8, item.string, headless.protocol.ACCESS_ACTOR_CAPABILITY) or
+                                                std.mem.eql(u8, item.string, headless.protocol.CHAT_OPENER_ACCESS_CAPABILITY)))
                                             {
                                                 continue;
                                             }
@@ -695,7 +696,11 @@ fn callMcpTool(
 /// A turn of the companion's own on A, open until `releaseCompanion`.
 /// Its agent carries no key, so her caller token counts while it runs.
 fn holdCompanionAtWork(io: std.Io, client: *headless.Client, thread_id: []const u8, turn_id: []const u8) !void {
-    var started = try client.call("chat.turn.start", .{ .turn_id = turn_id, .workspace_id = "verde-companions", .local_thread_id = thread_id, .project_path = "/tmp", .thread_title = "Juniper", .provider = "opencode", .harness = "local_cli", .prompt = "orchestration approval" });
+    return holdCompanionAtWorkWith(io, client, thread_id, turn_id, "full_access");
+}
+
+fn holdCompanionAtWorkWith(io: std.Io, client: *headless.Client, thread_id: []const u8, turn_id: []const u8, access_mode: []const u8) !void {
+    var started = try client.call("chat.turn.start", .{ .turn_id = turn_id, .workspace_id = "verde-companions", .local_thread_id = thread_id, .project_path = "/tmp", .thread_title = "Juniper", .provider = "opencode", .harness = "local_cli", .prompt = "orchestration approval", .access_mode = access_mode });
     if (!started.response.isOk()) return error.CompanionTurnNotStarted;
     const deadline = platform_runtime.unixTimestampMs() + 10_000;
     while (true) {
@@ -733,6 +738,20 @@ fn callTaskCancel(arena: std.mem.Allocator, io: std.Io, task_id: []const u8, cal
         .caller_token = caller_tok,
     })) orelse return error.McpNoReply;
     return std.json.parseFromSliceLeaky(std.json.Value, arena, reply, .{});
+}
+
+/// The level B saved with a chat; null when it has none, which is full access.
+fn savedAccessOnB(conn_b: zqlite.Conn, opened: McpCallResult) !?i64 {
+    const id = jsonStr(jsonObjField(opened.payload, "local_thread_id")) orelse return error.NoThreadId;
+    var row = (try conn_b.row("select access_mode from threads where local_thread_id=?", .{id})) orelse return error.NoThreadOnB;
+    defer row.deinit();
+    return row.nullableInt(0);
+}
+
+fn chatCountOnB(conn_b: zqlite.Conn) !i64 {
+    var row = (try conn_b.row("select count(*) from threads", .{})) orelse return error.NoCount;
+    defer row.deinit();
+    return row.int(0);
 }
 
 fn errorCodeOf(res: McpCallResult) ?[]const u8 {
@@ -1753,6 +1772,59 @@ pub fn run(
         bridge.strip_new_capabilities.store(false, .release);
         runner_a.daemon().remote_hosts.invalidateHostCache(profile_id, false);
         std.debug.print("remote_hosts_it: PASS T13b (older B compatibility)\n", .{});
+    }
+
+    // =========================================================================
+    // T13c: A chat she opens on B gets the level of her running turn, never more
+    // =========================================================================
+    {
+        const OpenArgs = struct { host: []const u8 = "lightning", workspace_id: []const u8 = "ws-b", provider: []const u8 = "codex", access_mode: ?[]const u8 = null };
+        const old_host = "is too old to keep it that way. Update Verde on lightning.";
+
+        try holdCompanionAtWorkWith(io, &client_a, cmp_thread, "juniper-works-supervised", "supervised");
+        // B is too old to hold the chat's own chats to it: nothing is opened.
+        bridge.strip_new_capabilities.store(true, .release);
+        runner_a.daemon().remote_hosts.invalidateHostCache(profile_id, false);
+        const before = try chatCountOnB(conn_b);
+        const refused = try callMcpTool(arena, io, "open_chat", OpenArgs{}, cmp_token);
+        if (!refused.is_error or !std.mem.eql(u8, errorCodeOf(refused) orelse "", "not_supported_on_host") or std.mem.indexOf(u8, refused.raw_text, old_host) == null) {
+            std.debug.print("T13c old host: {s}\n", .{refused.raw_text});
+            return error.T13cOldHostNotRefused;
+        }
+        // Updated since: A asks B again, and need not be told.
+        bridge.strip_new_capabilities.store(false, .release);
+        for ([_]OpenArgs{ .{ .access_mode = "full_access" }, .{ .provider = "opencode" } }) |args| {
+            const more = try callMcpTool(arena, io, "open_chat", args, cmp_token);
+            if (!more.is_error or !std.mem.eql(u8, errorCodeOf(more) orelse "", "access_denied")) return error.T13cMoreNotRefused;
+        }
+        if (try chatCountOnB(conn_b) != before) return error.T13cRefusalLeftAChat;
+        const supervised = try callMcpTool(arena, io, "open_chat", OpenArgs{}, cmp_token);
+        if (supervised.is_error or !std.mem.eql(u8, jsonStr(jsonObjField(supervised.payload, "access_mode")) orelse "", "supervised") or jsonObjField(supervised.payload, "access_note") == null) {
+            std.debug.print("T13c supervised: {s}\n", .{supervised.raw_text});
+            return error.T13cNotSupervised;
+        }
+        if (try savedAccessOnB(conn_b, supervised) != 1) return error.T13cNotSupervisedOnB;
+        try releaseCompanion(io, &client_a, "juniper-works-supervised");
+
+        // With full access nothing changes, on an older B either. The request
+        // is also the one an older A sends, which B takes as before.
+        try holdCompanionAtWork(io, &client_a, cmp_thread, "juniper-works-full");
+        for ([_]bool{ false, true }) |old| {
+            bridge.strip_new_capabilities.store(old, .release);
+            runner_a.daemon().remote_hosts.invalidateHostCache(profile_id, false);
+            const full = try callMcpTool(arena, io, "open_chat", OpenArgs{}, cmp_token);
+            if (full.is_error or !std.mem.eql(u8, jsonStr(jsonObjField(full.payload, "access_mode")) orelse "", "full_access")) {
+                std.debug.print("T13c full: {s}\n", .{full.raw_text});
+                return error.T13cNotFull;
+            }
+            if (try savedAccessOnB(conn_b, full) != null) return error.T13cLevelWritten;
+        }
+        bridge.strip_new_capabilities.store(false, .release);
+        runner_a.daemon().remote_hosts.invalidateHostCache(profile_id, false);
+        const less = try callMcpTool(arena, io, "open_chat", OpenArgs{ .access_mode = "supervised" }, cmp_token);
+        if (less.is_error or try savedAccessOnB(conn_b, less) != 1) return error.T13cAskedForLess;
+        try releaseCompanion(io, &client_a, "juniper-works-full");
+        std.debug.print("remote_hosts_it: PASS T13c (a chat opened on B gets its opener's access)\n", .{});
     }
 
     // =========================================================================

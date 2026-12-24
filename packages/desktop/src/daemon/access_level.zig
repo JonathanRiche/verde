@@ -26,8 +26,6 @@ pub const Level = @import("../chat/send_runner.zig").AccessMode;
 pub const FIELD = "access_mode";
 /// The result field saying why, for the agent to pass on.
 pub const NOTE_FIELD = "access_note";
-/// Kept with an open that waits for the user's yes. Never read from a caller.
-pub const LIMIT_FIELD = "opener_access";
 
 pub const REFUSAL_CODE = "access_denied";
 pub const INVALID = "access_mode must be supervised or full_access";
@@ -81,32 +79,12 @@ pub const Reason = enum {
     }
 };
 
-/// The most a new chat may get, and why.
+/// The most a new chat may get, and why. Kept with a call that waits for the
+/// user (kept_open.zig).
 pub const Limit = struct {
     level: Level,
     reason: Reason,
-
-    /// Null for anything but what `store` wrote.
-    pub fn load(value: std.json.Value) ?Limit {
-        if (value != .object) return null;
-        return .{
-            .level = enumField(Level, value.object, "level") orelse return null,
-            .reason = enumField(Reason, value.object, "reason") orelse return null,
-        };
-    }
-
-    pub fn store(self: Limit, arena: std.mem.Allocator) !std.json.Value {
-        var object: std.json.ObjectMap = .empty;
-        try object.put(arena, "level", .{ .string = @tagName(self.level) });
-        try object.put(arena, "reason", .{ .string = @tagName(self.reason) });
-        return .{ .object = object };
-    }
 };
-
-fn enumField(comptime T: type, object: std.json.ObjectMap, name: []const u8) ?T {
-    const value = object.get(name) orelse return null;
-    return if (value == .string) std.meta.stringToEnum(T, value.string) else null;
-}
 
 pub const Grant = struct {
     level: Level,
@@ -202,14 +180,7 @@ test "a supervised chat is not opened with an agent that doesn't ask" {
     try testing.expect(!asksFirstNamed("something_new"));
 }
 
-test "a kept limit reads back, and nothing else reads as one" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const limit: Limit = .{ .level = .supervised, .reason = .unknown_key };
-    try testing.expectEqual(limit, Limit.load(try limit.store(arena)).?);
-    try testing.expect(Limit.load(.null) == null and Limit.load(.{ .string = "full_access" }) == null);
-    try testing.expect(Limit.load(.{ .object = .empty }) == null);
+test "only the two levels are read" {
     try testing.expectError(error.InvalidParams, parse("autonomous"));
-    try testing.expect(try parse(null) == null);
+    try testing.expect(try parse(null) == null and try parse("supervised") == .supervised);
 }

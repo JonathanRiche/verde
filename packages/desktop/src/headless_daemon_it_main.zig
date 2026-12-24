@@ -12655,6 +12655,8 @@ const ChatKeyIt = struct {
     agent_dir: []const u8,
     /// Set, turns are also tasks an MCP client can cancel.
     task_owner: ?[]const u8 = null,
+    /// The access level of the turns `start` starts.
+    access: []const u8 = "supervised",
     /// Everything an agent or the test was answered.
     replies: std.ArrayList(u8) = .empty,
     keys: std.ArrayList([]const u8) = .empty,
@@ -12688,7 +12690,7 @@ const ChatKeyIt = struct {
             .thread_title = thread,
             .provider = "grok",
             .harness = "local_cli",
-            .access_mode = "supervised",
+            .access_mode = self.access,
             .provider_thread_id = session,
             .task_owner = self.task_owner,
             .prompt = mark,
@@ -12782,12 +12784,18 @@ const ChatKeyIt = struct {
         };
     }
 
+    /// The new chat gets the level of the turn that opens it.
     fn open(self: *ChatKeyIt, agent: Agent) ![]const u8 {
         const opened = try self.tool(agent, "open_chat", .{ .workspace_id = "ws-keys", .provider = "grok" });
         const result = jsonObjectField(opened, "result") orelse {
             std.debug.print("headless-daemon-it: open_chat answered {f}\n", .{std.json.fmt(opened, .{})});
             return error.ChatKeyOpen;
         };
+        const level = jsonObjectField(result, "access_mode") orelse return error.ChatKeyNoAccess;
+        if (level != .string or !std.mem.eql(u8, level.string, self.access) or jsonObjectField(result, "access_note") == null) {
+            std.debug.print("headless-daemon-it: open_chat answered {f}\n", .{std.json.fmt(opened, .{})});
+            return error.ChatKeyAccess;
+        }
         return jsonObjectField(result, "local_thread_id").?.string;
     }
 
@@ -12866,15 +12874,21 @@ const ChatKeyIt = struct {
     }
 };
 
-/// What `verde live chat stop --turn` answers when an agent runs it. Only with
-/// `VERDE_IT_CLI_PATH`, a CLI built from this source; null without one.
+/// What `verde live chat stop --turn` answers when an agent runs it.
 fn stopFromShellAlloc(arena: std.mem.Allocator, io: std.Io, endpoint: []const u8, turn_id: []const u8, token: []const u8) !?[]const u8 {
+    return fromShellAlloc(arena, io, endpoint, token, &.{ "live", "chat", "stop", "--turn", turn_id, "--json" });
+}
+
+/// What a `verde` command that only needs the daemon answers when an agent
+/// runs it. Only with `VERDE_IT_CLI_PATH`, a CLI built from this source; null
+/// without one.
+fn fromShellAlloc(arena: std.mem.Allocator, io: std.Io, endpoint: []const u8, token: []const u8, command: []const []const u8) !?[]const u8 {
     const cli = (try itGetEnvAlloc(arena, "VERDE_IT_CLI_PATH")) orelse return null;
     if (cli.len == 0) return null;
     var env_map = try std.process.Environ.createMap(currentEnviron(), arena);
     try env_map.put(sessionizer.SESSIONIZER_SOCKET_ENV_NAME, endpoint);
     try env_map.put("VERDE_CALLER_TOKEN", token);
-    const result = try std.process.run(arena, io, .{ .argv = &.{ cli, "live", "chat", "stop", "--turn", turn_id, "--json" }, .environ_map = &env_map });
+    const result = try std.process.run(arena, io, .{ .argv = try std.mem.concat(arena, []const u8, &.{ &.{cli}, command }), .environ_map = &env_map });
     return result.stdout;
 }
 
@@ -12949,7 +12963,7 @@ fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
         .workspace = .{ .workspace_id = "ws-keys", .label = "Keys", .path = project },
     });
     if (!workspace.response.isOk()) return error.ChatKeyWorkspace;
-    for ([_][]const u8{ "boss", "peer" }) |id| {
+    for ([_][]const u8{ "boss", "peer", "chief" }) |id| {
         var thread = try client.call(headless.store.METHOD_CHAT_THREAD_UPSERT, .{
             .mutation = .{ .request_key = id, .client_id = client_id },
             .workspace_id = "ws-keys",
@@ -12967,6 +12981,12 @@ fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     // Each opens a chat of its own; "boss" also adopts the other's.
     const boss_child = try it.open(boss);
     const peer_child = try it.open(peer);
+    // An orchestrator with full access opens chats that have it too.
+    it.access = "full_access";
+    const chief = try it.start("chief", "chief-1", "IT-HOLD", null);
+    _ = try it.open(chief);
+    try it.end(chief, "ok");
+    it.access = "supervised";
     var linked = try client.call("chat.links.create", .{ .workspace_id = "ws-keys", .parent_thread_id = "boss", .local_thread_id = peer_child });
     if (!linked.response.isOk()) return error.ChatKeyLink;
 
@@ -13053,6 +13073,14 @@ fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
             try it.expectWaiting(turn_id);
             std.debug.print("headless-daemon-it: a stop from an agent's shell is refused\n", .{});
         }
+        // Every chat at work here is supervised, whichever this one is.
+        if (try fromShellAlloc(arena, io, isolation.endpoint, "vct1.nope", &.{ "schedule", "add", "--workspace", "ws-keys", "--provider", "codex", "--every", "2h", "--prompt", "later", "--json" })) |answer| {
+            if (std.mem.indexOf(u8, answer, "\"access_mode\":\"supervised\"") == null) {
+                std.debug.print("headless-daemon-it: schedule add answered {s}\n", .{answer});
+                return error.ChatKeyShellSchedule;
+            }
+            std.debug.print("headless-daemon-it: a schedule from an agent's shell opens supervised chats\n", .{});
+        }
         if (through_task) {
             if (try it.cancelTask(last, turn_id) != null) return error.ChatKeyTaskCancelRefused;
         } else {
@@ -13075,7 +13103,7 @@ fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     daemon.kill(io);
 
     // The agents' own connection settings are the only place a key ever was.
-    if (it.keys.items.len != 14) return error.ChatKeyCount; // one per turn
+    if (it.keys.items.len != 15) return error.ChatKeyCount; // one per turn
     for (it.keys.items) |key| if (std.mem.indexOf(u8, it.replies.items, key["vck1_".len..]) != null) return error.ChatKeyInReply;
     var root = try std.Io.Dir.cwd().openDir(io, pref, .{ .iterate = true });
     defer root.close(io);

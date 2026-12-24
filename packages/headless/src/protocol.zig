@@ -422,6 +422,7 @@ pub const RUNTIME_CAPABILITY_NAMES = RUNTIME_CAPABILITY_NAMES_BASE ++
         CHAT_PIN_CAPABILITY,
         CHAT_REVIEW_CAPABILITY,
         CHAT_SKILL_USES_CAPABILITY,
+        CHAT_OPENER_ACCESS_CAPABILITY,
     };
 
 // Mobile capability names. Advertising a name promises the feature works;
@@ -465,6 +466,10 @@ pub const CHAT_REPLY_TO_CAPABILITY: []const u8 = "chat.reply_to.v1";
 /// `skill_uses` on tool rows and live `tool_call` events, and `chat.skill.read`
 /// (store_protocol.MessageSkillUse); store-backed.
 pub const CHAT_SKILL_USES_CAPABILITY: []const u8 = "chat.skill_uses.v1";
+/// A chat an agent opens never gets more access than the chat that opens it
+/// (desktop daemon/access_level.zig), so a supervised chat opened here from a
+/// paired machine stays supervised, and so do the chats it opens.
+pub const CHAT_OPENER_ACCESS_CAPABILITY: []const u8 = "chat.opener_access.v1";
 /// `device.client_info.report`: a paired phone reports its app version, build
 /// and allowlisted troubleshooting settings (gateway-bound to the device);
 /// store-backed. Clients report only when the host advertises this.

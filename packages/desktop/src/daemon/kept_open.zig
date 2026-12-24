@@ -4,7 +4,8 @@
 //! It is kept without the caller token and the chat key, which are worth
 //! something to whoever reads the database. Beside the call stands what they
 //! proved when it was made: which chat called (chat_starters.zig), and which
-//! companion the opening message is from. Running it later proves nothing new.
+//! companion the opening message is from, and the most access the chat may get
+//! (access_level.zig). Running it later proves nothing new.
 //!
 //! Both stand in the same JSON as the call. An older Verde that keeps a newer
 //! call in the row replaces them with it, and one that runs the call ignores
@@ -13,6 +14,7 @@
 const std = @import("std");
 const Chat = @import("caller_token.zig").Caller;
 const CHAT_KEY_FIELD = @import("chat_keys.zig").FIELD;
+const access_level = @import("access_level.zig");
 
 const FIELD = "_kept_caller";
 
@@ -29,6 +31,8 @@ pub const Caller = struct {
     } = null,
     /// The companion whose good token came with the call.
     sender_companion_id: ?[]const u8 = null,
+    /// The level the caller had when it asked.
+    access: ?access_level.Limit = null,
 };
 
 pub const Open = struct {
@@ -68,12 +72,14 @@ test "a kept call holds who made it and none of the proof" {
     const raw = try packAlloc(arena, call, .{
         .proven = .{ .workspace_id = "home", .thread_id = "t", .companion_id = "cmp" },
         .sender_companion_id = "cmp",
+        .access = .{ .level = .supervised, .reason = .opener },
     });
     for ([_][]const u8{ "vct1.", "vck1_", "forged" }) |gone| try testing.expect(std.mem.indexOf(u8, raw, gone) == null);
     const open = (try unpack(arena, raw)).?;
     try testing.expect(open.caller.proven.?.chat().eql(.{ .workspace_id = "home", .thread_id = "t" }));
     try testing.expectEqualStrings("cmp", open.caller.proven.?.companion_id.?);
     try testing.expectEqualStrings("cmp", open.caller.sender_companion_id.?);
+    try testing.expectEqual(access_level.Limit{ .level = .supervised, .reason = .opener }, open.caller.access.?);
     try testing.expectEqual(2, open.params.object.count());
     try testing.expectEqualStrings("go", open.params.object.get("prompt").?.string);
     // The call that was packed is left as it was.
