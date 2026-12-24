@@ -645,7 +645,8 @@ const RemoteTailDispatch = struct {
 };
 
 const RemoteControlAction = union(enum) {
-    cancel,
+    /// `via_agent`: asked for by an agent, which the other machine then judges.
+    cancel: struct { via_agent: bool = false },
     approve: struct {
         call_id: []u8,
         decision: provider_types.ApprovalDecision,
@@ -892,6 +893,7 @@ test "real addressed control seams roll back missing daemon prerequisites" {
         reject_approval: bool = false,
         replace_cancel_turn: bool = false,
         claim_cancel: bool = false,
+        cancelled_via_agent: ?bool = null,
         allow_execution_target: bool = false,
         reject_interrupt: bool = false,
         replace_interrupt_turn: bool = false,
@@ -899,7 +901,8 @@ test "real addressed control seams roll back missing daemon prerequisites" {
         approval_mutation: ApprovalMutation = .none,
         thread: ?*ChatThread = null,
 
-        pub fn cancelDaemonChatTurn(self: *@This(), _: []const u8) !void {
+        pub fn cancelDaemonChatTurn(self: *@This(), _: []const u8, via_agent: bool) !void {
+            self.cancelled_via_agent = via_agent;
             if (self.replace_cancel_turn) {
                 const send_state = self.thread.?.send_state;
                 send_state.mutex.lock();
@@ -1052,6 +1055,17 @@ test "real addressed control seams roll back missing daemon prerequisites" {
     fake.replace_cancel_turn = false;
     fake.reject_cancel = false;
 
+    // An agent's stop is passed on as one, until the person wants it too.
+    thread.send_state.stop_requested = false;
+    thread.send_state.stop_signal_sent = false;
+    try std.testing.expect(abortThreadSend(&fake, &thread, true));
+    issuePendingThreadStop(&fake, null, "/tmp", &thread);
+    try std.testing.expectEqual(@as(?bool, true), fake.cancelled_via_agent);
+    thread.send_state.stop_signal_sent = false;
+    try std.testing.expect(abortThreadSend(&fake, &thread, false));
+    issuePendingThreadStop(&fake, null, "/tmp", &thread);
+    try std.testing.expectEqual(@as(?bool, false), fake.cancelled_via_agent);
+
     thread.send_state.stop_requested = false;
     thread.send_state.stop_signal_sent = false;
     thread.send_state.pending_approval = .{
@@ -1059,6 +1073,9 @@ test "real addressed control seams roll back missing daemon prerequisites" {
         .title = try std.heap.page_allocator.dupe(u8, "Approve"),
         .body = try std.heap.page_allocator.dupe(u8, "Proceed?"),
     };
+    // While the chat waits an agent stops nothing, and the request stays.
+    try std.testing.expect(!abortThreadSend(&fake, &thread, true));
+    try std.testing.expect(!thread.send_state.stop_requested and thread.send_state.approval_decision == null);
     fake.reject_approval = true;
     try std.testing.expect(!resolveThreadPendingApproval(&fake, &thread, .approve));
     try std.testing.expect(thread.send_state.pending_approval != null);
@@ -2265,38 +2282,49 @@ pub fn sendThreadDraftWithUiPolicy(self: anytype, project_index: usize, thread_i
 
 pub fn abortCurrentThreadSend(self: anytype) void {
     if (self.project_controller.projects.items.len == 0) return;
-    abortThreadSend(self, self.currentThreadMutable());
+    _ = abortThreadSend(self, self.currentThreadMutable(), false);
 }
 
 pub fn abortThreadByLocalId(self: anytype, workspace_id: []const u8, local_thread_id: []const u8) bool {
     const thread = self.threadByLocalId(workspace_id, local_thread_id) orelse return false;
-    abortThreadSend(self, thread);
-    return true;
+    return abortThreadSend(self, thread, false);
 }
 
-fn abortThreadSend(self: anytype, thread: *ChatThread) void {
+/// The same for an agent. False, with nothing changed, while the chat waits
+/// for an approval: nothing here can tell which agent is asking.
+pub fn abortThreadByLocalIdForAgent(self: anytype, workspace_id: []const u8, local_thread_id: []const u8) bool {
+    const thread = self.threadByLocalId(workspace_id, local_thread_id) orelse return false;
+    return abortThreadSend(self, thread, true);
+}
+
+fn abortThreadSend(self: anytype, thread: *ChatThread, via_agent: bool) bool {
     const send_state = thread.send_state;
     send_state.mutex.lock();
     defer send_state.mutex.unlock();
 
     if (send_state.status != .pending) {
         self.setSidebarNotice("This chat is not running.");
-        return;
+        return true;
     }
+    if (via_agent and send_state.pending_approval != null) return false;
 
     var notice_buf: [96]u8 = undefined;
     if (send_state.stop_requested) {
+        // The person now wants it too.
+        if (!via_agent) send_state.stop_via_agent = false;
         self.setSidebarNotice(providerNoticeFmt(&notice_buf, thread.provider, "Stopping {s} reply...", "Stopping provider reply..."));
-        return;
+        return true;
     }
 
     send_state.stop_requested = true;
+    send_state.stop_via_agent = via_agent;
     if (send_state.active_local_child) |child| child.terminateTree();
     if (send_state.pending_approval != null) {
         send_state.approval_decision = .deny;
         send_state.condition.broadcast();
     }
     self.setSidebarNotice(if (send_state.local_command) "Stopping command..." else providerNoticeFmt(&notice_buf, thread.provider, "Stopping {s} reply...", "Stopping provider reply..."));
+    return true;
 }
 
 /// Providers whose local harness supports mid-turn steering (`chat.turn.steer`).
@@ -4221,8 +4249,8 @@ fn daemonReasoningVariant(provider: Provider, variant: ?[:0]const u8) ?[:0]const
     };
 }
 
-pub fn cancelDaemonChatTurn(self: anytype, turn_id: []const u8) !void {
-    const response = try daemon_client.requestAlloc(self.allocator, self.storage.pref_path, "chat.turn.cancel", .{ .turn_id = turn_id }, 3);
+pub fn cancelDaemonChatTurn(self: anytype, turn_id: []const u8, via_agent: bool) !void {
+    const response = try daemon_client.requestAlloc(self.allocator, self.storage.pref_path, "chat.turn.cancel", .{ .turn_id = turn_id, .via_agent = via_agent }, 3);
     defer self.allocator.free(response);
     try ensureJsonRpcOk(self.allocator, response);
 }
@@ -8993,6 +9021,7 @@ fn enqueueRemoteCancel(
     thread: *ChatThread,
     turn_id: []const u8,
     started_at_ms: i64,
+    via_agent: bool,
 ) !void {
     if (self.chat_controller.remote_control_dispatches.items.len >= MAX_REMOTE_CONTROL_DISPATCHES) {
         return error.TooManyRemoteControls;
@@ -9010,7 +9039,7 @@ fn enqueueRemoteCancel(
     errdefer target.deinit(self.allocator);
     try self.chat_controller.remote_control_dispatches.append(self.allocator, .{
         .target = target,
-        .action = .cancel,
+        .action = .{ .cancel = .{ .via_agent = via_agent } },
     });
 }
 
@@ -9020,12 +9049,13 @@ fn enqueueRemoteCancelForState(
     thread: *ChatThread,
     turn_id: []const u8,
     started_at_ms: i64,
+    via_agent: bool,
 ) !void {
     if (comptime @hasField(std.meta.Child(@TypeOf(self)), "runtime_service") and
         @hasField(std.meta.Child(@TypeOf(self)), "chat_controller") and
         @hasField(std.meta.Child(@TypeOf(self)), "project_controller"))
     {
-        return enqueueRemoteCancel(self, project_index, thread, turn_id, started_at_ms);
+        return enqueueRemoteCancel(self, project_index, thread, turn_id, started_at_ms, via_agent);
     } else {
         return error.RemoteRuntimeControlsUnavailable;
     }
@@ -9176,8 +9206,9 @@ fn serviceRemoteControls(self: anytype) bool {
         }
 
         const ticket = switch (dispatch.action) {
-            .cancel => service.beginRpc(dispatch.target.profile_id, "chat.turn.cancel", .{
+            .cancel => |cancel| service.beginRpc(dispatch.target.profile_id, "chat.turn.cancel", .{
                 .turn_id = dispatch.target.turn_id,
+                .via_agent = cancel.via_agent,
             }),
             .approve => |approval| service.beginRpc(dispatch.target.profile_id, "chat.turn.approve", .{
                 .turn_id = dispatch.target.turn_id,
@@ -9217,6 +9248,7 @@ pub fn issuePendingThreadStop(self: anytype, project_index: ?usize, project_path
         addressed_started_at_ms = send_state.started_at_ms;
         const remote_runtime = threadUsesRemoteRuntime(thread);
         const daemon_turn_id = if (send_state.daemon_turn_id) |id| self.allocator.dupe(u8, id) catch null else null;
+        const via_agent = send_state.stop_via_agent;
         send_state.mutex.unlock();
         const owned_daemon_turn_id = daemon_turn_id orelse {
             send_state.mutex.lock();
@@ -9238,6 +9270,7 @@ pub fn issuePendingThreadStop(self: anytype, project_index: ?usize, project_path
                 thread,
                 owned_daemon_turn_id,
                 addressed_started_at_ms,
+                via_agent,
             ) catch |err| {
                 log.warn("failed to queue remote chat cancellation: {s}", .{@errorName(err)});
                 send_state.mutex.lock();
@@ -9248,7 +9281,7 @@ pub fn issuePendingThreadStop(self: anytype, project_index: ?usize, project_path
             };
             return;
         }
-        self.cancelDaemonChatTurn(owned_daemon_turn_id) catch |err| {
+        self.cancelDaemonChatTurn(owned_daemon_turn_id, via_agent) catch |err| {
             log.warn("failed to cancel daemon chat turn: {s}", .{@errorName(err)});
             send_state.mutex.lock();
             if (daemonStopIdentityMatches(send_state, addressed_started_at_ms, owned_daemon_turn_id)) {

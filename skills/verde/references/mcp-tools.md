@@ -22,7 +22,7 @@ index, path, or `current`. Prefer stable ids.
 | `queue_chat_followup` | **`workspace_id`**, **`pane_id`**, **`prompt`**, `image_paths`, `steer_id`, `parent_thread_id` | Steers a running turn (local only); `invalid_state` when idle or unsupported. Reuse `steer_id` on retry. |
 | `tail_chat_turn` (RO) | **`turn_id`**, `after_seq`, `host`, `caller_token` | Streamed events and status; resolves remote turns by `turn_id` for the owning companion. |
 | `approve_chat_turn` | **`turn_id`**, **`call_id`**, `decision` (`approve`/`deny`), `host`, `caller_token` | Answers a pending tool approval (local or remote delegated turn) of a chat you opened with `open_chat`; companions also pass `caller_token`. Any other returns `access_denied` and waits for the user. |
-| `stop_chat_turn` (destructive) | **`turn_id`**, `followup_pending`, `host`, `caller_token` | Stopping a finished turn is a no-op. |
+| `stop_chat_turn` (destructive) | **`turn_id`**, `followup_pending`, `host`, `caller_token` | Stopping a finished turn is a no-op. While the chat waits for a tool approval, only for one you opened with `open_chat`, like `approve_chat_turn`; any other returns `access_denied` and keeps waiting. |
 | `get_chat_draft` (RO) / `set_chat_draft` | `pane_id` or `local_thread_id` (+ `workspace_id`), `text`, `append` | Reads or stages composer text without sending (local only). |
 | `list_linked_chats` (RO) | **`workspace_id`**, **`parent_thread_id`**, `host`, `caller_token` | Your delegated children (including remote children) and their status. |
 | `clear_linked_chats` | **`workspace_id`**, **`parent_thread_id`**, `link_id`, `host`, `caller_token` | Unlinks one child, or all finished ones. Does not cancel. |

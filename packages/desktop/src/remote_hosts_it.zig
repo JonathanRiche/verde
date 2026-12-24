@@ -1410,11 +1410,37 @@ pub fn run(
         const paused = try client_b.call("chat.turn.tail", .{ .turn_id = t4d });
         if (!std.mem.eql(u8, jsonStr(jsonObjField(paused.response.result, "status")) orelse "", "waiting_approval")) return error.T4dTurnOnBWasStopped;
 
-        // The companion that sent it may still cancel it.
+        // The companion that sent it needs the proof an answer takes: without
+        // a turn of her own her token is not enough, whichever way she asks.
+        const by_turn = try callMcpTool(arena, io, "stop_chat_turn", .{ .turn_id = t4d }, cmp_token);
+        const by_host = try callMcpTool(arena, io, "stop_chat_turn", .{ .host = "lightning", .turn_id = t4d }, cmp_token);
+        for ([_]McpCallResult{ by_turn, by_host }) |stop|
+            if (!stop.is_error or !std.mem.eql(u8, errorCodeOf(stop) orelse "", "access_denied")) return error.T4dUnprovenStopNotRefused;
+        if (jsonObjField(try callTaskCancel(arena, io, t4d, cmp_token), "error") == null) return error.T4dUnprovenTaskCancelNotRefused;
+        // B judges a stop marked as an agent's itself, should A's news be old.
+        const marked = try client_b.call("chat.turn.cancel", .{ .turn_id = t4d, .via_agent = true });
+        if (marked.response.isOk()) return error.T4dMarkedStopNotRefusedOnB;
+        const waiting = try client_b.call("chat.turn.tail", .{ .turn_id = t4d });
+        if (!std.mem.eql(u8, jsonStr(jsonObjField(waiting.response.result, "status")) orelse "", "waiting_approval")) return error.T4dTurnOnBWasStopped;
+
+        try holdCompanionAtWork(io, &client_a, cmp_thread, "juniper-works-stop");
         const own = try callTaskCancel(arena, io, t4d, cmp_token);
         if (jsonObjField(own, "error") != null) return error.T4dOwnTaskCancelRefused;
         try waitTurnTerminalOnClient(io, &client_b, t4d);
         try waitRemoteTaskState(io, runner_a.daemon(), conn_a, t4d, "canceled");
+
+        // The same by `host`; and while it only runs her token does, as ever.
+        for ([_][]const u8{ "orchestration approval", "slow steer target" }, [_][]const u8{ "waiting_approval", "running" }, [_][]const u8{ "remote-it-t4d-host", "remote-it-t4d-running" }) |prompt, state, id| {
+            const next = try callMcpTool(arena, io, "send_chat_message", .{ .host = "lightning", .workspace_id = "ws-b", .local_thread_id = remote_thread_t3, .parent_thread_id = cmp_thread, .turn_id = id, .prompt = prompt }, cmp_token);
+            if (next.is_error) return error.T4dSendFailed;
+            const turn_id = jsonStr(jsonObjField(next.payload, "turn_id")) orelse return error.T4dSendFailed;
+            try waitRemoteTaskState(io, runner_a.daemon(), conn_a, turn_id, state);
+            if (std.mem.eql(u8, state, "running")) try releaseCompanion(io, &client_a, "juniper-works-stop");
+            const stop = try callMcpTool(arena, io, "stop_chat_turn", .{ .host = "lightning", .turn_id = turn_id }, cmp_token);
+            if (stop.is_error) return error.T4dHostStopRefused;
+            try waitTurnTerminalOnClient(io, &client_b, turn_id);
+            try waitRemoteTaskState(io, runner_a.daemon(), conn_a, turn_id, "canceled");
+        }
         std.debug.print("remote_hosts_it: PASS T4d (tasks/cancel needs the companion)\n", .{});
     }
 
@@ -1436,6 +1462,10 @@ pub fn run(
 
         // She is at work, so nothing but the turn itself stands in the way.
         try holdCompanionAtWork(io, &client_a, cmp_thread, "juniper-works-3");
+        // A has no record of it, so it cannot tell that B waits. (Once she has
+        // sent something under this id, the id means her own turn to her.)
+        const stop = try callMcpTool(arena, io, "stop_chat_turn", .{ .host = "lightning", .turn_id = person_turn }, cmp_token);
+        if (!stop.is_error or !std.mem.eql(u8, errorCodeOf(stop) orelse "", "access_denied")) return error.T4eStoppedPersonsTurn;
         // Into the person's own chat and into one of hers, twice each: a retry claims nothing either.
         for ([_][]const u8{ person_chat, remote_thread_t3 }) |thread| for (0..2) |_| {
             const claim = try callMcpTool(arena, io, "send_chat_message", .{ .host = "lightning", .workspace_id = "ws-b", .local_thread_id = thread, .parent_thread_id = cmp_thread, .turn_id = person_turn, .prompt = "hi" }, cmp_token);

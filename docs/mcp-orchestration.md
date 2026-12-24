@@ -67,10 +67,12 @@ immediate status event and a parent notification. The next follow-up is a new
 turn. A reported blocker is distinct from a tool approval, which `approve_chat_turn`
 and the MCP Tasks input-response mechanism answer.
 
-### Who may answer a tool approval
+### Who may answer a tool approval, or stop the chat that asks
 
-The user can always approve or deny, in any Verde app or at a shell prompt. An
-agent can only answer for a chat it is proven to have started:
+The user can always approve, deny or stop, in any Verde app or at a shell
+prompt. Stopping a turn that waits for an approval ends its request, so it
+follows the same rule. An agent can only answer for a chat, or stop it while it
+waits, if it is proven to have started it:
 
 - Verde can tell which chat it is. The daemon gives the agent of each turn a
   random key on that chat's own `verde` MCP connection (`X-Verde-Chat-Key`), so
@@ -90,10 +92,14 @@ for the user, and approval-needed events still reach every parent. The rule is
 `packages/desktop/src/daemon/approval_policy.zig`, which also lists what it
 cannot see, and the proof is kept by `daemon/chat_starters.zig`.
 
-Stopping a waiting turn ends its request. `stop_chat_turn`, MCP `tasks/cancel`
-and `verde live chat stop` are not covered by this rule: an agent that may not
-deny a request on this machine can still stop the turn that asks, and the
-request is gone with it.
+A turn that is not waiting for an approval can be stopped by every agent, as
+before; one waiting for an answer to a question card is not waiting for an
+approval. The daemon looks at the turn in the same step that stops it, and a
+refused stop changes nothing. The rule covers `stop_chat_turn`, MCP
+`tasks/cancel`, `verde live chat stop` by turn or pane, and
+`verde daemon restart --force` run by an agent, which ends nothing if a waiting
+chat is not the agent's to stop. Some agents ask their own questions, or pass on
+those of an MCP server, as an approval; those count as approvals.
 
 A key works only while its turn runs, waiting for an answer included. It ends
 when the turn is done, fails, is stopped, or the daemon stops, so a subagent
@@ -237,7 +243,8 @@ deliver into the companion's parent thread through the same `deliverThreadPrompt
 outbox as local children. Blocker details stay in the companion’s private
 queue. Protected approvals retain their host-specific controls. Forwarding `chat.turn.approve`, `chat.turn.cancel`,
 `chat.turn.tail`, and `chat.tasks.get` by `turn_id` lets both the user (via a
-Needs-you card) and the owning companion answer approvals or stop a remote turn.
+Needs-you card) and the owning companion answer approvals or stop a remote turn,
+the companion with the proof an approval takes if the turn waits for one.
 No other agent can.
 See [Companion Access to Paired Remote Hosts](companion-remote-hosts.md).
 
@@ -257,8 +264,9 @@ version in `_meta["io.modelcontextprotocol/protocolVersion"]`.
    IDs; the initial snapshot includes a result that completed while disconnected.
 3. `tasks/get` provides reconciliation. `tasks/update` answers pending approval
    input requests, for chats the caller is
-   [proven to have started](#who-may-answer-a-tool-approval). Otherwise it
-   returns an error and the request keeps waiting. `tasks/cancel` requests cancellation. These methods require
+   [proven to have started](#who-may-answer-a-tool-approval-or-stop-the-chat-that-asks). Otherwise it
+   returns an error and the request keeps waiting. `tasks/cancel` requests cancellation; while the task waits for an
+   approval the same rule applies, and a refusal is an error, not an acknowledgement. These methods require
    `Mcp-Name` to equal `taskId`, plus the normal matching protocol/method headers.
 
 Subscriptions are bounded to 64 task IDs per stream and 32 concurrent streams.

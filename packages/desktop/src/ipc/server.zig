@@ -22,6 +22,7 @@ const platform_runtime = @import("platform_runtime");
 const provider_models = @import("../state/provider_models.zig");
 const provider_types = @import("../providers/types.zig");
 const terminal = @import("../terminal/terminal.zig");
+const approval_policy = @import("../daemon/approval_policy.zig");
 const daemon_client = @import("../daemon/client.zig");
 
 const log = std.log.scoped(.live_ipc);
@@ -1209,7 +1210,9 @@ fn chatCommandResponse(allocator: std.mem.Allocator, id_value: std.json.Value, s
         const prompt = stringParam(params, "prompt") orelse return try errorResponseAlloc(allocator, id_value, "invalid_request", "chat.followup requires prompt");
         accepted = try state.followupWorkspaceChatPanePromptForProject(target.project_index, target.pane_id, prompt);
     } else if (std.mem.eql(u8, command, "stop")) {
-        accepted = state.stopWorkspaceChatPaneForProject(target.project_index, target.pane_id);
+        const via_agent = params == .object and approval_policy.fromAgent(params.object);
+        accepted = state.stopWorkspaceChatPaneForProject(target.project_index, target.pane_id, via_agent);
+        if (!accepted and via_agent) return try errorResponseAlloc(allocator, id_value, approval_policy.REFUSAL_CODE, approval_policy.REFUSAL);
     } else if (std.mem.eql(u8, command, "approve")) {
         const decision = parseApprovalDecision(stringParam(params, "decision") orelse return try errorResponseAlloc(allocator, id_value, "invalid_request", "chat.approve requires decision")) orelse
             return try errorResponseAlloc(allocator, id_value, "invalid_request", "invalid approval decision");

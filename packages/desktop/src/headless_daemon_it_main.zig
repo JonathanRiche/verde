@@ -12634,6 +12634,8 @@ const ChatKeyIt = struct {
     project: []const u8,
     /// Where the fake agents write.
     agent_dir: []const u8,
+    /// Set, turns are also tasks an MCP client can cancel.
+    task_owner: ?[]const u8 = null,
     /// Everything an agent or the test was answered.
     replies: std.ArrayList(u8) = .empty,
     keys: std.ArrayList([]const u8) = .empty,
@@ -12669,6 +12671,7 @@ const ChatKeyIt = struct {
             .harness = "local_cli",
             .access_mode = "supervised",
             .provider_thread_id = session,
+            .task_owner = self.task_owner,
             .prompt = mark,
         });
         if (!started.response.isOk()) {
@@ -12816,7 +12819,45 @@ const ChatKeyIt = struct {
         }
         try waitChatTurnTerminal(self.io, self.client, turn_id, false);
     }
+
+    /// The message of a refused `tasks/cancel`; null when it went through.
+    fn cancelTask(self: *ChatKeyIt, agent: Agent, turn_id: []const u8) !?[]const u8 {
+        const payload = try std.json.Stringify.valueAlloc(self.arena, .{ .jsonrpc = "2.0", .id = 9, .method = "tasks/cancel", .params = .{
+            .taskId = turn_id,
+            ._meta = .{ .@"io.modelcontextprotocol/protocolVersion" = mcp_http.MODERN_PROTOCOL_VERSION, .@"io.modelcontextprotocol/clientCapabilities" = .{ .extensions = .{ .@"io.modelcontextprotocol/tasks" = std.json.Value{ .object = .empty } } } },
+        } }, .{});
+        const err = jsonObjectField(try self.post(agent, "tasks/cancel", turn_id, payload), "error") orelse return null;
+        return jsonObjectField(err, "message").?.string;
+    }
+
+    /// Neither way of stopping it works for `agent` while it waits.
+    fn expectStopRefused(self: *ChatKeyIt, agent: Agent, turn_id: []const u8) !void {
+        const reply = try self.tool(agent, "stop_chat_turn", .{ .turn_id = turn_id, .followup_pending = true });
+        const err = jsonObjectField(reply, "error") orelse return error.ChatKeyStopAccepted;
+        if (!std.mem.eql(u8, jsonObjectField(err, "code").?.string, "access_denied")) return error.ChatKeyStopRefusalCode;
+        if (std.mem.indexOf(u8, jsonObjectField(err, "message").?.string, "waiting for an approval") == null) return error.ChatKeyStopRefusalText;
+        const message = (try self.cancelTask(agent, turn_id)) orelse return error.ChatKeyTaskCancelAcknowledged;
+        if (std.mem.indexOf(u8, message, "waiting for an approval") == null) return error.ChatKeyTaskCancelText;
+        try self.expectWaiting(turn_id);
+    }
+
+    fn expectWaiting(self: *ChatKeyIt, turn_id: []const u8) !void {
+        const tail = try self.client.call("chat.turn.tail", .{ .turn_id = turn_id, .after_seq = 0 });
+        if (!std.mem.eql(u8, jsonObjectField(tail.response.result.?, "status").?.string, "waiting_approval")) return error.ChatKeyStopTouchedTurn;
+    }
 };
+
+/// What `verde live chat stop --turn` answers when an agent runs it. Only with
+/// `VERDE_IT_CLI_PATH`, a CLI built from this source; null without one.
+fn stopFromShellAlloc(arena: std.mem.Allocator, io: std.Io, endpoint: []const u8, turn_id: []const u8, token: []const u8) !?[]const u8 {
+    const cli = (try itGetEnvAlloc(arena, "VERDE_IT_CLI_PATH")) orelse return null;
+    if (cli.len == 0) return null;
+    var env_map = try std.process.Environ.createMap(currentEnviron(), arena);
+    try env_map.put(sessionizer.SESSIONIZER_SOCKET_ENV_NAME, endpoint);
+    try env_map.put("VERDE_CALLER_TOKEN", token);
+    const result = try std.process.run(arena, io, .{ .argv = &.{ cli, "live", "chat", "stop", "--turn", turn_id, "--json" }, .environ_map = &env_map });
+    return result.stdout;
+}
 
 /// Two ordinary chats at once, each answering only for the chats it started,
 /// through the connection its own agent was given; and nothing of a key after
@@ -12981,6 +13022,32 @@ fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     var answered = try client.call("chat.turn.approve", .{ .turn_id = "peer-child-1", .call_id = other.call_id, .decision = "deny" });
     if (!answered.response.isOk()) return error.ChatKeyPerson;
 
+    // While a chat waits, stopping it takes the same proof: the wrong chat and
+    // the asking chat itself are refused, whichever way they try; the
+    // orchestrator that opened it stops it, either way.
+    it.task_owner = "chat-keys-it";
+    for ([_][]const u8{ "boss-child-5", "boss-child-6" }, [_]bool{ false, true }) |turn_id, through_task| {
+        const held = try it.ask(boss_child, turn_id);
+        for ([_]ChatKeyIt.Agent{ peer, held.agent, boss }) |agent| try it.expectStopRefused(agent, turn_id);
+        if (try stopFromShellAlloc(arena, io, isolation.endpoint, turn_id, "vct1.nope")) |answer| {
+            if (std.mem.indexOf(u8, answer, "access_denied") == null) return error.ChatKeyShellStop;
+            try it.expectWaiting(turn_id);
+            std.debug.print("headless-daemon-it: a stop from an agent's shell is refused\n", .{});
+        }
+        if (through_task) {
+            if (try it.cancelTask(last, turn_id) != null) return error.ChatKeyTaskCancelRefused;
+        } else {
+            const reply = try it.tool(last, "stop_chat_turn", .{ .turn_id = turn_id });
+            if (jsonObjectField(reply, "error") != null) return error.ChatKeyStopRefused;
+        }
+        try waitChatTurnTerminal(io, &client, turn_id, false);
+    }
+    // Not waiting: anybody, as ever.
+    _ = try it.start(boss_child, "boss-child-7", "IT-HOLD", null);
+    const free = try it.tool(peer, "stop_chat_turn", .{ .turn_id = "boss-child-7" });
+    if (jsonObjectField(free, "error") != null) return error.ChatKeyRunningStopRefused;
+    try waitChatTurnTerminal(io, &client, "boss-child-7", false);
+
     // Another daemon process knows nothing of the keys before it.
     daemon.kill(io);
     daemon = try spawnIsolatedDaemonWithEnv(allocator, io, exe, pref, options);
@@ -12989,7 +13056,7 @@ fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     daemon.kill(io);
 
     // The agents' own connection settings are the only place a key ever was.
-    if (it.keys.items.len != 11) return error.ChatKeyCount; // one per turn
+    if (it.keys.items.len != 14) return error.ChatKeyCount; // one per turn
     for (it.keys.items) |key| if (std.mem.indexOf(u8, it.replies.items, key["vck1_".len..]) != null) return error.ChatKeyInReply;
     var root = try std.Io.Dir.cwd().openDir(io, pref, .{ .iterate = true });
     defer root.close(io);

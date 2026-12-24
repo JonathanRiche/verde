@@ -881,7 +881,8 @@ fn baselinePersonaAlloc(allocator: std.mem.Allocator, companion: companions.Comp
         \\  joins your crew and reports back when it finishes or needs input. Pass link: false for a one-off note to a
         \\  chat that is not yours to run; it stays out of your crew (an existing link is kept). Omit it otherwise.
         \\  approve_chat_turn answers only for chats you opened (pass caller_token to both open_chat and
-        \\  approve_chat_turn); any other tool request waits for the user, so tell them instead of retrying.
+        \\  approve_chat_turn); any other tool request waits for the user, so tell them instead of retrying. The same
+        \\  goes for stop_chat_turn while a chat waits for a tool approval, because stopping it ends the request.
         \\- Reactions: react (emoji, caller_token; message_id defaults to the user's latest message here) adds or removes
         \\  an emoji reaction (👍 ❤️ 😂 🎉 👀 ✅ 🙏 🔥 or any single emoji). When a message needs no answer ("thanks",
         \\  "ok", "got it", a status you only need to note), acknowledge it with just a reaction such as 👍 and send no

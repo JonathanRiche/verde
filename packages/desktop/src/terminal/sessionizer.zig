@@ -10155,7 +10155,7 @@ pub const Daemon = struct {
         };
         if (durable_lookup.record == null) {
             if (durable_lookup.remote_task) |task| {
-                return try forwardRemoteTurnRpc(self, svc, id_value, task, "chat.turn.tail", params);
+                return try forwardRemoteTurnRpc(self, svc, id_value, task, "chat.turn.tail", params, true);
             }
             return try errorResponseAlloc(self.allocator, id_value, "not_found", "turn not found");
         }
@@ -10207,7 +10207,7 @@ pub const Daemon = struct {
             break :blk findRemoteTaskForCall(svc.store.conn, remote_arena.allocator(), params.object, turn_id) catch null;
         };
         if (remote_task) |task| {
-            return try forwardRemoteTurnRpc(self, svc, id_value, task, "chat.turn.approve", params);
+            return try forwardRemoteTurnRpc(self, svc, id_value, task, "chat.turn.approve", params, true);
         }
         return try errorResponseAlloc(self.allocator, id_value, "not_found", "turn not found");
     }
@@ -10693,6 +10693,14 @@ pub const Daemon = struct {
     fn chatTurnCancelResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
         if (params != .object) return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "params must be an object");
         const requested_id = jsonString(params.object.get("turn_id") orelse .null) orelse return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "missing turn_id");
+        // Stopping a turn that waits for an approval ends the request, so that
+        // takes the right to answer it. Only who asks is settled here; whether
+        // the turn waits is read below, under the lock that stops it.
+        var policy_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer policy_arena.deinit();
+        const caller = try approvalCaller(self, policy_arena.allocator(), params.object);
+        const may_end_request = caller == .person or
+            (decideAgentApproval(self, policy_arena.allocator(), caller, requested_id) catch .refused) == .allowed;
         self.workspace_lifecycle_mutex.lock();
         var lifecycle_locked = true;
         defer if (lifecycle_locked) self.workspace_lifecycle_mutex.unlock();
@@ -10761,13 +10769,20 @@ pub const Daemon = struct {
                     break :blk findRemoteTaskForCall(svc.store.conn, remote_arena.allocator(), params.object, requested_id) catch null;
                 };
                 if (remote_task) |task| {
-                    return try forwardRemoteTurnRpc(self, svc, id_value, task, "chat.turn.cancel", params);
+                    return try forwardRemoteTurnRpc(self, svc, id_value, task, "chat.turn.cancel", params, may_end_request);
                 }
             }
             return try errorResponseAlloc(self.allocator, id_value, "not_found", "turn not found");
         };
         const followup_pending = jsonBool(params.object.get("followup_pending") orelse .null) orelse false;
         lockTurn(turn);
+        if (turn.status == .waiting_approval and !may_end_request) {
+            turn.mutex.unlock();
+            self.mutex.unlock();
+            log.warn("refused an agent's stop of a turn waiting for an approval turn_id={s} caller={s}", .{ requested_id, @tagName(caller) });
+            const hidden = turnWatchRule(self, policy_arena.allocator(), params) != null;
+            return try errorResponseAlloc(self.allocator, id_value, approval_policy.REFUSAL_CODE, if (hidden) approval_policy.REFUSAL else approval_policy.WAITING_REFUSAL);
+        }
         turn.cancel_requested = true;
         turn.followup_pending = followup_pending;
         if (turn.status == .running or turn.status == .waiting_approval) {
@@ -20784,6 +20799,22 @@ fn findRemoteTaskForCall(conn: zqlite.Conn, arena: std.mem.Allocator, params: st
     return findRemoteTaskFor(conn, arena, if (sender) |companion| companion.companion_id else null, turn_id);
 }
 
+/// Why an agent without the right to answer for this remote turn may not stop
+/// it; null when it may, because the turn is not waiting as far as A knows. The
+/// stop is then marked as an agent's (`via_agent`), so that a B that knows this
+/// rule still refuses if the turn began to wait since. An older B stops it.
+/// `sender`: whether the caller is the companion that sent the turn.
+fn remoteStopRefusal(svc: *StoreService, arena: std.mem.Allocator, task: remote_hosts_store.RemoteTask, sender: bool) ?[]const u8 {
+    const state = remote_hosts_store.TaskState.parse(task.state) orelse return approval_policy.REFUSAL;
+    if (!state.mayBeWaiting()) return null;
+    if (!sender or state != .waiting_approval) return approval_policy.REFUSAL;
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    // On an error too: it may not be allowed to watch.
+    const hidden = companion_rules.checkRemote(svc.store.conn, arena, task.companion_id, task.runtime_id, task.workspace_id, task.local_thread_id, .watch) catch return approval_policy.REFUSAL;
+    return if (hidden == null) approval_policy.WAITING_REFUSAL else approval_policy.REFUSAL;
+}
+
 fn remoteTurnControlResponse(
     daemon: *Daemon,
     svc: *StoreService,
@@ -20808,9 +20839,12 @@ fn remoteTurnControlResponse(
         break :blk try findRemoteTaskFor(svc.store.conn, arena, companion.id, requested_turn_id);
     };
     const turn_id = if (maybe_task) |task| task.turn_id else requested_turn_id;
-    // Without a task of its own the companion has no proof it sent this turn.
-    if (std.mem.eql(u8, tool_name, "approve_chat_turn")) {
-        const own = if (maybe_task) |task| std.mem.eql(u8, task.companion_id, companion.id) and std.mem.eql(u8, task.runtime_id, host_runtime_id) else false;
+    // Without a task of its own the companion has no proof it sent this turn,
+    // nor can this machine tell whether the turn waits for an approval.
+    const here = if (maybe_task) |task| std.mem.eql(u8, task.runtime_id, host_runtime_id) else false;
+    const own = here and std.mem.eql(u8, maybe_task.?.companion_id, companion.id);
+    const stopping = std.mem.eql(u8, tool_name, "stop_chat_turn");
+    if (std.mem.eql(u8, tool_name, "approve_chat_turn") or (stopping and !here)) {
         if (!own or !proven) {
             auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, null, null, "companion_restricted", "task_owner");
             return try errorResponseAlloc(allocator, id_value, approval_policy.REFUSAL_CODE, approval_policy.REFUSAL);
@@ -20822,6 +20856,10 @@ fn remoteTurnControlResponse(
             auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, task.workspace_id, task.local_thread_id, "companion_restricted", "task_owner");
             return try remoteHostErrorResponse(allocator, id_value, err_info);
         }
+        if (stopping and !(own and proven)) if (remoteStopRefusal(svc, arena, task, own)) |refusal| {
+            auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, task.workspace_id, task.local_thread_id, approval_policy.REFUSAL_CODE, "waiting_approval");
+            return try errorResponseAlloc(allocator, id_value, approval_policy.REFUSAL_CODE, refusal);
+        };
     }
 
     const rpc_method: []const u8 = if (std.mem.eql(u8, tool_name, "tail_chat_turn"))
@@ -20844,6 +20882,7 @@ fn remoteTurnControlResponse(
         try rpc_params.put(arena, "decision", .{ .string = jsonString(args_obj.get("decision") orelse .null) orelse "approve" });
     } else {
         try rpc_params.put(arena, "followup_pending", .{ .bool = jsonBool(args_obj.get("followup_pending") orelse .null) orelse false });
+        if (!(own and proven)) try rpc_params.put(arena, "via_agent", .{ .bool = true });
     }
 
     const req_scope = remote_hosts.toolRequiredScope(tool_name);
@@ -20916,6 +20955,8 @@ fn remoteTurnControlResponse(
 ///   `companion_caller_required` / `companion_restricted` with zero network calls.
 /// - When `params.via_mcp != true`: direct daemon client forwarding (e.g. the user
 ///   answering a needs-you approval card or reading status of a delegated remote turn).
+/// - An agent's stop also needs `may_end_request` (`approval_policy`) while the
+///   turn waits for an approval, or may be waiting for all A knows.
 fn forwardRemoteTurnRpc(
     daemon: *Daemon,
     svc: *StoreService,
@@ -20923,6 +20964,7 @@ fn forwardRemoteTurnRpc(
     task: remote_hosts_store.RemoteTask,
     rpc_method: []const u8,
     params: std.json.Value,
+    may_end_request: bool,
 ) ![]u8 {
     const allocator = daemon.allocator;
     var arena_state = std.heap.ArenaAllocator.init(allocator);
@@ -20969,12 +21011,20 @@ fn forwardRemoteTurnRpc(
         }
     }
 
+    const unproven_stop = !may_end_request and std.mem.eql(u8, rpc_method, "chat.turn.cancel");
+    // Through MCP only the companion that sent the turn gets this far.
+    if (unproven_stop) if (remoteStopRefusal(svc, arena, task, via_mcp)) |refusal| {
+        auditRemoteCall(daemon, task.companion_id, task.runtime_id, task.host_label, tool_name, task.workspace_id, task.local_thread_id, approval_policy.REFUSAL_CODE, "waiting_approval");
+        return try errorResponseAlloc(allocator, id_value, approval_policy.REFUSAL_CODE, refusal);
+    };
+
     if (!daemon.remote_hosts.isEnabled()) {
         return try remoteHostErrorResponse(allocator, id_value, remote_hosts.remoteHostsDisabledError());
     }
 
     var forward_params: std.json.ObjectMap = .empty;
     try forward_params.put(arena, "turn_id", .{ .string = task.turn_id });
+    if (unproven_stop) try forward_params.put(arena, "via_agent", .{ .bool = true });
     if (params == .object) {
         if (std.mem.eql(u8, rpc_method, "chat.turn.tail")) {
             if (params.object.get("after_seq")) |v| try forward_params.put(arena, "after_seq", v);
@@ -44246,6 +44296,318 @@ test "an agent answers a tool request only for a chat it is proven to have start
     try H.refused(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = juniper_token });
     try H.refused(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = fresh_token });
     try H.accepted(&daemon, arena, "turn-child", .{});
+}
+
+test "an agent stops a turn waiting for an approval only where it could answer it" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+
+    const H = ApprovalTest;
+    const S = struct {
+        /// Null when the stop went through.
+        fn stop(d: *Daemon, a: std.mem.Allocator, turn_id: []const u8, marks: anytype) !?std.json.ObjectMap {
+            const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, marks, .{}), .{});
+            var params: std.json.ObjectMap = if (parsed == .object) parsed.object else .empty;
+            try params.put(a, "turn_id", .{ .string = turn_id });
+            const failure = (try testPrRpc(d, a, "chat.turn.cancel", std.json.Value{ .object = params })).object.get("error") orelse return null;
+            return failure.object;
+        }
+        fn failed(d: *Daemon, a: std.mem.Allocator, turn_id: []const u8, marks: anytype) ![]const u8 {
+            return ((try stop(d, a, turn_id, marks)) orelse return error.TestExpectedRefusal).get("code").?.string;
+        }
+        /// The refusal, after which everything about the turn is as it was.
+        fn refused(d: *Daemon, a: std.mem.Allocator, turn: *ChatTurn, marks: anytype, message: []const u8) !void {
+            const followup = turn.followup_pending;
+            const events = turn.events.items.len;
+            const err = (try stop(d, a, turn.turn_id, marks)) orelse return error.TestExpectedRefusal;
+            try std.testing.expectEqualStrings(approval_policy.REFUSAL_CODE, err.get("code").?.string);
+            try std.testing.expectEqualStrings(message, err.get("message").?.string);
+            try std.testing.expect(turn.status == .waiting_approval and turn.pending_approval != null and turn.approval_decision == null);
+            try std.testing.expect(!turn.cancel_requested and turn.followup_pending == followup and turn.events.items.len == events);
+        }
+        fn again(turn: *ChatTurn, status: ChatTurnStatus) void {
+            turn.status = status;
+            turn.cancel_requested = false;
+            turn.followup_pending = false;
+        }
+        fn stopped(d: *Daemon, a: std.mem.Allocator, turn: *ChatTurn, status: ChatTurnStatus, marks: anytype) !void {
+            again(turn, status);
+            try std.testing.expect(try stop(d, a, turn.turn_id, marks) == null);
+            try std.testing.expect(turn.status == .aborted and turn.cancel_requested);
+        }
+        fn running(d: *Daemon, turn_id: []const u8, workspace_id: []const u8, thread_id: []const u8) !*ChatTurn {
+            const turn = try H.atWork(d, turn_id, workspace_id, thread_id);
+            turn.status = .running;
+            return turn;
+        }
+        fn key(d: *Daemon, a: std.mem.Allocator, turn: *ChatTurn) ![]const u8 {
+            turn.request.provider = .claude;
+            beginTurnChatKey(d, turn);
+            defer provider_mcp.setTurnChatKey(null);
+            return try a.dupe(u8, provider_mcp.turnChatKey().?);
+        }
+        fn state(d: *Daemon, value: []const u8) !void {
+            const svc = d.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            try svc.store.conn.exec("update remote_tasks set state=? where turn_id='turn-remote'", .{value});
+        }
+    };
+    const waiting = approval_policy.WAITING_REFUSAL;
+
+    const registered = try testPrRpc(&daemon, arena, headless.registry.METHOD_DAEMON_CLIENT_REGISTER, .{ .persistent = false });
+    const client_id = registered.object.get("result").?.object.get("client_id").?.string;
+    const juniper, const otto = blk: {
+        const service = daemon.store_service.?;
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        _ = try service.store.upsertWorkspace(.{
+            .mutation = .{ .request_key = "ws", .client_id = client_id },
+            .workspace = .{ .workspace_id = "ws", .label = "Project", .path = root },
+        });
+        const first = try companions.create(&service.store, std.testing.io, arena, root, .{ .name = "Juniper", .provider = "codex", .model = "gpt-5" }, 1);
+        const second = try companions.create(&service.store, std.testing.io, arena, root, .{ .name = "Otto", .provider = "codex", .model = "gpt-5" }, 2);
+        break :blk .{ first.companion, second.companion };
+    };
+    const juniper_token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, juniper.thread_id);
+    const otto_token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, otto.thread_id);
+    const her_turn = try S.running(&daemon, "juniper-works", companions.HOME_WORKSPACE_ID, juniper.thread_id);
+    _ = try S.running(&daemon, "otto-works", companions.HOME_WORKSPACE_ID, otto.thread_id);
+
+    // An ordinary orchestrator with a key, and an unrelated chat with one.
+    try H.open(&daemon, arena, client_id, "boss", null, null);
+    try H.open(&daemon, arena, client_id, "peer", null, null);
+    const boss_turn = try S.running(&daemon, "boss-1", "ws", "boss");
+    const peer_turn = try S.running(&daemon, "peer-1", "ws", "peer");
+    const boss_key = try S.key(&daemon, arena, boss_turn);
+    const peer_key = try S.key(&daemon, arena, peer_turn);
+    const opened = try testPrRpc(&daemon, arena, "chat.subagent.open", .{ .workspace_id = "ws", .parent_thread_id = "boss", .provider = "codex", .local_thread_id = "crew", .chat_key = boss_key });
+    try std.testing.expectEqualStrings("", testPrErrorCode(opened));
+    try H.open(&daemon, arena, client_id, "child", juniper_token, juniper.thread_id);
+    const crew = try H.paused(&daemon, "turn-crew", "ws", "crew");
+    const child = try H.paused(&daemon, "turn-child", "ws", "child");
+
+    // Waiting: only its starter, with the proof an answer takes.
+    const own_key = try S.key(&daemon, arena, crew);
+    try S.refused(&daemon, arena, crew, .{ .via_mcp = true, .chat_key = peer_key }, waiting);
+    try S.refused(&daemon, arena, crew, .{ .via_mcp = true, .chat_key = own_key }, waiting);
+    try S.refused(&daemon, arena, crew, .{ .via_mcp = true, .chat_key = "vck1_nope", .followup_pending = true }, waiting);
+    try S.refused(&daemon, arena, crew, .{ .via_mcp = true, .caller_token = juniper_token }, waiting);
+    for ([_]*ChatTurn{ crew, child }) |turn| {
+        try S.refused(&daemon, arena, turn, .{ .via_mcp = true }, waiting);
+        try S.refused(&daemon, arena, turn, .{ .via_agent = true, .followup_pending = true }, waiting);
+        try S.refused(&daemon, arena, turn, .{ .caller_token = "vct1.nope" }, waiting);
+        try S.refused(&daemon, arena, turn, .{ .via_mcp = true, .caller_token = otto_token }, waiting);
+    }
+    try S.stopped(&daemon, arena, crew, .waiting_approval, .{ .via_mcp = true, .chat_key = boss_key });
+    try S.stopped(&daemon, arena, child, .waiting_approval, .{ .via_mcp = true, .caller_token = juniper_token });
+    // On an agent with a key her token alone is not enough, as for an answer.
+    S.again(child, .waiting_approval);
+    her_turn.request.provider = .claude;
+    try S.refused(&daemon, arena, child, .{ .via_mcp = true, .caller_token = juniper_token }, waiting);
+    her_turn.request.provider = .codex;
+    // Somebody answered and the turn is about to go on: still the same rule,
+    // because a stop now would undo that answer.
+    child.approval_decision = .approve;
+    try std.testing.expectEqualStrings(approval_policy.REFUSAL_CODE, try S.failed(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = otto_token }));
+    try std.testing.expect(child.approval_decision == .approve and !child.cancel_requested);
+    child.approval_decision = null;
+    // Her new conversation stops what the old one started.
+    const fresh = blk: {
+        const service = daemon.store_service.?;
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        break :blk (try companions.newConversation(&service.store, std.testing.io, arena, root, juniper.id, 3)).companion;
+    };
+    const fresh_token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, fresh.thread_id);
+    _ = try S.running(&daemon, "fresh-works", companions.HOME_WORKSPACE_ID, fresh.thread_id);
+    try S.stopped(&daemon, arena, child, .waiting_approval, .{ .via_mcp = true, .caller_token = fresh_token });
+    // A person, an app or a paired machine stops it whatever it does.
+    try S.stopped(&daemon, arena, child, .waiting_approval, .{});
+    try S.stopped(&daemon, arena, child, .waiting_approval, .{ .via_mcp = false, .followup_pending = true });
+    try std.testing.expect(child.followup_pending);
+
+    // Not waiting: everybody, as ever, the chat itself included, and also
+    // while it waits for an answer to a question card, which is a tool call
+    // of a running turn.
+    for ([_]ChatTurnStatus{ .running, .completed }) |status| {
+        for ([_][]const u8{ peer_key, own_key, boss_key, "vck1_nope" }) |key| {
+            S.again(crew, status);
+            try std.testing.expect(try S.stop(&daemon, arena, "turn-crew", .{ .via_mcp = true, .chat_key = key }) == null);
+            try std.testing.expect(crew.cancel_requested);
+        }
+        S.again(child, status);
+        try std.testing.expect(try S.stop(&daemon, arena, "turn-child", .{ .via_agent = true }) == null);
+    }
+    try std.testing.expectEqualStrings("not_found", try S.failed(&daemon, arena, "no-such-turn", .{ .via_mcp = true, .chat_key = peer_key }));
+
+    // One who may not watch the chat is not told what it is doing.
+    S.again(child, .waiting_approval);
+    const rule = try testPrRpc(&daemon, arena, companion_rules.METHOD_RULE_UPSERT, .{ .companion_id = otto.id, .scope = "workspace", .workspace_id = "ws", .text = "Leave it alone", .no_watch = true });
+    try std.testing.expectEqualStrings("", testPrErrorCode(rule));
+    try S.refused(&daemon, arena, child, .{ .via_mcp = true, .caller_token = otto_token }, approval_policy.REFUSAL);
+
+    // Nor does anything else an agent can send end the wait.
+    for ([_]std.json.Value{
+        try testPrRpc(&daemon, arena, "workspace.close", .{ .workspace_id = "ws" }),
+        try testPrRpc(&daemon, arena, "chat.turn.steer", .{ .turn_id = "turn-child", .steer_id = "s1", .prompt = "drop that", .caller_token = otto_token }),
+        try testPrRpc(&daemon, arena, "chat.followup", .{ .workspace_id = "ws", .local_thread_id = "child", .steer_id = "s2", .prompt = "drop that", .caller_token = otto_token }),
+    }) |reply| try std.testing.expect(testPrErrorCode(reply).len > 0);
+    _ = try testPrRpc(&daemon, arena, store_protocol.METHOD_CHAT_THREAD_ARCHIVE_SET, .{ .mutation = .{ .request_key = "archive", .client_id = client_id }, .workspace_id = "ws", .local_thread_id = "child", .archived = true });
+    _ = try testPrRpc(&daemon, arena, store_protocol.METHOD_CHAT_THREAD_CLOSE, .{ .mutation = .{ .request_key = "close", .client_id = client_id }, .workspace_id = "ws", .local_thread_id = "child" });
+    try std.testing.expect(child.status == .waiting_approval and child.pending_approval != null and !child.cancel_requested);
+
+    // A turn she sent to a paired machine: what this one last heard decides.
+    {
+        const service = daemon.store_service.?;
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        try std.testing.expect(try remote_hosts_store.insertSendingTask(service.store.conn, .{
+            .turn_id = "turn-remote",
+            .runtime_id = "runtime-b",
+            .instance_id = "instance-b",
+            .profile_id = "profile-b",
+            .host_label = "Office",
+            .workspace_id = "remote-ws",
+            .local_thread_id = "remote-chat",
+            .title = "Remote",
+            .parent_workspace_id = companions.HOME_WORKSPACE_ID,
+            .parent_thread_id = fresh.thread_id,
+            .companion_id = juniper.id,
+            .now_ms = 1,
+        }));
+    }
+    const R = struct {
+        fn refusedWith(d: *Daemon, a: std.mem.Allocator, marks: anytype, message: []const u8) !void {
+            const err = (try S.stop(d, a, "turn-remote", marks)) orelse return error.TestExpectedRefusal;
+            try std.testing.expectEqualStrings(approval_policy.REFUSAL_CODE, err.get("code").?.string);
+            try std.testing.expectEqualStrings(message, err.get("message").?.string);
+        }
+        /// Allowed here, so it fails only on reaching the machine.
+        fn forwarded(d: *Daemon, a: std.mem.Allocator, marks: anytype) !void {
+            const code = try S.failed(d, a, "turn-remote", marks);
+            for ([_][]const u8{ approval_policy.REFUSAL_CODE, "companion_caller_required", "companion_restricted" }) |refusal|
+                try std.testing.expect(!std.mem.eql(u8, code, refusal));
+        }
+    };
+    const hers = .{ .via_mcp = true, .caller_token = fresh_token };
+    // Hers, but without proof: a key that is not hers beside her token.
+    const unproven = .{ .via_mcp = true, .caller_token = fresh_token, .chat_key = peer_key };
+    for ([_][]const u8{ "waiting_approval", "unreachable", "lost", "running" }, 0..) |value, index| {
+        try S.state(&daemon, value);
+        try R.forwarded(&daemon, arena, hers);
+        try R.forwarded(&daemon, arena, .{});
+        switch (index) {
+            0 => {
+                try R.refusedWith(&daemon, arena, unproven, waiting);
+                try R.refusedWith(&daemon, arena, .{ .via_agent = true }, approval_policy.REFUSAL);
+            },
+            // Out of contact nobody here knows whether it waits.
+            1, 2 => {
+                try R.refusedWith(&daemon, arena, unproven, approval_policy.REFUSAL);
+                try R.refusedWith(&daemon, arena, .{ .via_agent = true }, approval_policy.REFUSAL);
+            },
+            else => {
+                try R.forwarded(&daemon, arena, unproven);
+                try R.forwarded(&daemon, arena, .{ .via_agent = true });
+            },
+        }
+        // Another companion hears the same whatever the turn does.
+        try std.testing.expectEqualStrings("companion_restricted", try S.failed(&daemon, arena, "turn-remote", .{ .via_mcp = true, .caller_token = otto_token }));
+        try std.testing.expectEqualStrings("companion_caller_required", try S.failed(&daemon, arena, "turn-remote", .{ .via_mcp = true }));
+    }
+}
+
+test "a turn that starts to wait just as an agent stops it follows the rule" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+
+    const Ask = struct {
+        go: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This(), turn: *ChatTurn) void {
+            while (!self.go.load(.acquire)) std.atomic.spinLoopHint();
+            _ = chatSinkApproval(turn, .{ .call_id = "call", .title = "Run a command", .body = "ls" });
+        }
+    };
+    const turn = try appendTestChatTurn(&daemon, allocator, "racing", "ws", "/tmp", "Chat", "work", .running, 1);
+
+    // The stop has decided who asks and is held just before it looks at the
+    // turn; the turn begins to wait; then the stop goes on.
+    lockTurn(turn);
+    var params: std.json.ObjectMap = .empty;
+    try params.put(arena, "turn_id", .{ .string = "racing" });
+    try params.put(arena, "via_mcp", .{ .bool = true });
+    const Held = struct {
+        fn run(d: *Daemon, value: std.json.Value, reply: *?[]u8) void {
+            reply.* = d.chatTurnCancelResponse(.{ .integer = 1 }, value) catch null;
+        }
+    };
+    var reply: ?[]u8 = null;
+    const stopping = try std.Thread.spawn(.{}, Held.run, .{ &daemon, std.json.Value{ .object = params }, &reply });
+    // Enrolled for the turn's lock, which nothing before that step takes.
+    const enrolled = turn.mutex.serving.load(.seq_cst) +% 2;
+    while (turn.mutex.next_ticket.load(.seq_cst) != enrolled) sleepMs(1);
+    turn.pending_approval = .{ .call_id = try allocator.dupe(u8, "call"), .title = try allocator.dupe(u8, "Run a command"), .body = try allocator.dupe(u8, "ls") };
+    turn.status = .waiting_approval;
+    turn.mutex.unlock();
+    stopping.join();
+    defer allocator.free(reply.?);
+    try std.testing.expect(std.mem.indexOf(u8, reply.?, approval_policy.WAITING_REFUSAL) != null);
+    try std.testing.expect(turn.status == .waiting_approval and !turn.cancel_requested);
+
+    // Both at once, many times: the turn either was stopped, or waits and
+    // still has its request.
+    turn.pending_approval.?.deinit(allocator);
+    turn.pending_approval = null;
+    for (0..50) |_| {
+        lockTurn(turn);
+        turn.status = .running;
+        turn.cancel_requested = false;
+        turn.approval_decision = null;
+        turn.mutex.unlock();
+        var ask: Ask = .{};
+        const asking = try std.Thread.spawn(.{}, Ask.run, .{ &ask, turn });
+        ask.go.store(true, .release);
+        const answer = try daemon.chatTurnCancelResponse(.{ .integer = 1 }, .{ .object = params });
+        defer allocator.free(answer);
+        const refused = std.mem.indexOf(u8, answer, approval_policy.REFUSAL_CODE) != null;
+        lockTurn(turn);
+        const intact = turn.status == .waiting_approval and turn.pending_approval != null and !turn.cancel_requested;
+        const ended = turn.cancel_requested;
+        // Let the request go, as its answer or the shutdown would.
+        turn.approval_decision = .deny;
+        turn.mutex.unlock();
+        if (refused) try std.testing.expect(intact) else try std.testing.expect(ended);
+        asking.join();
+        lockTurn(turn);
+        if (turn.pending_approval) |*approval| approval.deinit(allocator);
+        turn.pending_approval = null;
+        turn.mutex.unlock();
+    }
 }
 
 test "daemon-direct chat.thread.upsert enforces companion workspace scope before mutation" {

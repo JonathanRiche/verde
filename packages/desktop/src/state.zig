@@ -9188,6 +9188,7 @@ pub const AppState = struct {
     pub const sendThreadDraftWithUiPolicy = chat_controller.sendThreadDraftWithUiPolicy;
     pub const abortCurrentThreadSend = chat_controller.abortCurrentThreadSend;
     pub const abortThreadByLocalId = chat_controller.abortThreadByLocalId;
+    pub const abortThreadByLocalIdForAgent = chat_controller.abortThreadByLocalIdForAgent;
     pub const queueOrSteerDraftDuringSend = chat_controller.queueOrSteerDraftDuringSend;
     pub const storeThreadFollowupPrompt = chat_controller.storeThreadFollowupPrompt;
     pub const queueDraftDuringSend = chat_controller.queueDraftDuringSend;

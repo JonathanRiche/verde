@@ -7,6 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const headless = @import("headless");
+const approval_policy = @import("approval_policy.zig");
 const mcp_endpoint = @import("../mcp/endpoint.zig");
 const platform_ipc = @import("../platform/ipc.zig");
 const own_scope = @import("../platform/own_scope.zig");
@@ -936,6 +937,10 @@ fn waitForDaemonGone(allocator: std.mem.Allocator, pref_path: []const u8, io: st
 pub const RestartOptions = struct {
     /// End running terminal sessions, chat turns and managed processes first.
     force: bool = false,
+    /// Set when an agent asks: it ends a turn that waits for an approval only
+    /// if it could answer the request. Else `error.TurnStopRefused`, before
+    /// anything that still ran is ended.
+    agent: ?struct { caller_token: ?[]const u8 = null } = null,
     timeout_ms: i64 = RESTART_DEFAULT_TIMEOUT_MS,
     ensure: EnsureOptions = .{},
 };
@@ -1019,7 +1024,7 @@ pub fn restartDaemon(
         }
         report.blocking = prepared.blocking;
         if (options.force) {
-            endDaemonWork(allocator, pref_path, prepared.blocking, &report);
+            try endDaemonWork(allocator, pref_path, prepared.blocking, options, &report);
         } else if (prepared.blocking.isDurable()) {
             return report;
         }
@@ -1035,10 +1040,15 @@ pub fn restartDaemon(
     return report;
 }
 
-/// One forced-restart round: ends what the last refusal reported.
-fn endDaemonWork(allocator: std.mem.Allocator, pref_path: []const u8, blocking: BlockingWork, report: *RestartReport) void {
+/// One forced-restart round: ends what the last refusal reported. Turns come
+/// first, and those that wait for an approval before the others, because only
+/// they can be refused.
+fn endDaemonWork(allocator: std.mem.Allocator, pref_path: []const u8, blocking: BlockingWork, options: RestartOptions, report: *RestartReport) error{TurnStopRefused}!void {
+    if (blocking.keep_alive_turns != 0) {
+        for ([_][]const u8{ "waiting_approval", "running" }) |status|
+            report.cancelled_turns += try cancelTurns(allocator, pref_path, status, options);
+    }
     if (blocking.running_sessions != 0) report.ended_sessions += killRunningSessions(allocator, pref_path);
-    if (blocking.keep_alive_turns != 0) report.cancelled_turns += cancelRunningTurns(allocator, pref_path);
     if (blocking.managed_processes != 0 and stopManagedProcesses(allocator, pref_path)) report.stopped_processes = true;
 }
 
@@ -1062,7 +1072,7 @@ fn killRunningSessions(allocator: std.mem.Allocator, pref_path: []const u8) usiz
     return ended;
 }
 
-fn cancelRunningTurns(allocator: std.mem.Allocator, pref_path: []const u8) usize {
+fn cancelTurns(allocator: std.mem.Allocator, pref_path: []const u8, wanted: []const u8, options: RestartOptions) error{TurnStopRefused}!usize {
     const response = requestAlloc(allocator, pref_path, "chat.turn.list", .{}, 0) catch return 0;
     defer allocator.free(response);
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{}) catch return 0;
@@ -1072,11 +1082,15 @@ fn cancelRunningTurns(allocator: std.mem.Allocator, pref_path: []const u8) usize
     for (turns) |turn| {
         if (turn != .object) continue;
         const status = jsonString(turn.object.get("status") orelse .null) orelse continue;
-        if (!std.mem.eql(u8, status, "running") and !std.mem.eql(u8, status, "waiting_approval")) continue;
+        if (!std.mem.eql(u8, status, wanted)) continue;
         const turn_id = jsonString(turn.object.get("turn_id") orelse .null) orelse continue;
-        const cancel = requestAlloc(allocator, pref_path, "chat.turn.cancel", .{ .turn_id = turn_id }, 0) catch continue;
+        const cancel = requestAlloc(allocator, pref_path, "chat.turn.cancel", .{
+            .turn_id = turn_id,
+            .via_agent = options.agent != null,
+            .caller_token = if (options.agent) |agent| agent.caller_token else null,
+        }, 0) catch continue;
         defer allocator.free(cancel);
-        if (responseIsOk(allocator, cancel)) cancelled += 1;
+        if (responseIsOk(allocator, cancel)) cancelled += 1 else if (responseHasError(allocator, cancel, approval_policy.REFUSAL_CODE)) return error.TurnStopRefused;
     }
     return cancelled;
 }
@@ -1111,6 +1125,15 @@ fn responseIsOk(allocator: std.mem.Allocator, response: []const u8) bool {
     defer parsed.deinit();
     if (parsed.value != .object) return false;
     return parsed.value.object.get("result") != null and parsed.value.object.get("error") == null;
+}
+
+fn responseHasError(allocator: std.mem.Allocator, response: []const u8, code: []const u8) bool {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const failure = parsed.value.object.get("error") orelse return false;
+    if (failure != .object) return false;
+    return std.mem.eql(u8, jsonString(failure.object.get("code") orelse .null) orelse return false, code);
 }
 
 fn daemonProcessIdForReplacement(reported_process_id: ?usize, authenticated_server_process_id: ?u32) ?usize {
@@ -1621,6 +1644,8 @@ const FakeDaemon = struct {
     prepare_calls: std.atomic.Value(u32) = .init(0),
     kill_calls: std.atomic.Value(u32) = .init(0),
     cancel_calls: std.atomic.Value(u32) = .init(0),
+    /// The running turn waits for an approval no agent here may answer.
+    turn_waits: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
 
     const UNSIGNALLABLE_PID_BASE: usize = 2_000_000_000;
@@ -1716,9 +1741,12 @@ const FakeDaemon = struct {
         }
         if (std.mem.eql(u8, method, "chat.turn.list")) return std.fmt.allocPrint(self.allocator,
             \\{{"jsonrpc":"2.0","id":{d},"result":{{"turns":[{{"turn_id":"turn-1","status":"{s}"}}]}}}}
-        , .{ id_number, if (turns != 0) "running" else "completed" });
+        , .{ id_number, if (turns == 0) "completed" else if (self.turn_waits.load(.acquire)) "waiting_approval" else "running" });
         if (std.mem.eql(u8, method, "chat.turn.cancel")) {
             _ = self.cancel_calls.fetchAdd(1, .acq_rel);
+            if (self.turn_waits.load(.acquire) and approval_policy.fromAgent(params.object)) return std.fmt.allocPrint(self.allocator,
+                \\{{"jsonrpc":"2.0","id":{d},"error":{{"code":"{s}","message":"no"}}}}
+            , .{ id_number, approval_policy.REFUSAL_CODE });
             self.running_turns.store(0, .release);
             return std.fmt.allocPrint(self.allocator,
                 \\{{"jsonrpc":"2.0","id":{d},"result":{{"accepted":true}}}}
@@ -1926,6 +1954,32 @@ test "restart reports blocking work without force and ends it with force" {
     try std.testing.expectEqual(@as(u32, 28), forced.previous_protocol.?);
     try std.testing.expectEqual(@as(u32, 1), fake_spawn_count.load(.acquire));
     try std.testing.expect(pendingUpgrade(fixture.pref_path) == null);
+}
+
+test "a forced restart by an agent leaves a chat that waits for an approval alone" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var fixture = try UpgradeFixture.init(allocator);
+    defer fixture.deinit(allocator);
+    var old = try FakeDaemon.init(allocator, fixture.pref_path, 28, "", 1);
+    defer old.deinit();
+    var new = try FakeDaemon.init(allocator, fixture.pref_path, 29, "0.1.131", 2);
+    defer new.deinit();
+    old.running_sessions.store(1, .release);
+    old.running_turns.store(1, .release);
+    old.turn_waits.store(true, .release);
+    try old.start();
+    fake_spawn_target = &new;
+
+    try std.testing.expectError(error.TurnStopRefused, restartDaemon(allocator, fixture.pref_path, "/nonexistent/verde", .{ .force = true, .agent = .{}, .ensure = test_client, .timeout_ms = 5_000 }));
+    // Nothing else was ended for a restart that does not happen.
+    try std.testing.expectEqual(@as(u32, 0), old.kill_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), old.running_turns.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), fake_spawn_count.load(.acquire));
+
+    // The person's restart ends it, as before.
+    const forced = try restartDaemon(allocator, fixture.pref_path, "/nonexistent/verde", .{ .force = true, .ensure = test_client, .timeout_ms = 5_000 });
+    try std.testing.expect(forced.restarted and forced.cancelled_turns == 1 and forced.ended_sessions == 1);
 }
 
 test "the background upgrade check never starts a daemon, and upgrades an idle old one" {

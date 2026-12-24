@@ -58,7 +58,9 @@ verde live chat status --workspace <id> --pane <pane-id> --json
 ```
 
 Run by an agent, `chat approve` usually returns `access_denied`: a shell can't
-prove which chat it belongs to. Use the `approve_chat_turn` tool instead.
+prove which chat it belongs to. So does `chat stop` for a chat that is waiting
+for a tool approval. Use the `approve_chat_turn` and `stop_chat_turn` tools
+instead.
 
 `chat open` runs the new chat in the background: it is listed in the desktop
 sidebar while it works, with no pane or tabspace and no focus change. Pass

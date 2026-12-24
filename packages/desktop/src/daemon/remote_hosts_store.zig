@@ -179,6 +179,16 @@ pub const TaskState = enum {
         };
     }
 
+    /// Whether the turn may be waiting for an approval as far as this machine
+    /// can tell. Out of contact it cannot, so the answer is yes. `sending` and
+    /// `running` are what it last heard, a few seconds old at most.
+    pub fn mayBeWaiting(self: TaskState) bool {
+        return switch (self) {
+            .waiting_approval, .unreachable_state, .access_revoked, .lost => true,
+            .sending, .running, .blocked, .completed, .failed, .canceled => false,
+        };
+    }
+
     pub fn shouldDeliver(self: TaskState) bool {
         return switch (self) {
             .waiting_approval, .blocked, .completed, .failed, .canceled, .access_revoked, .lost => true,

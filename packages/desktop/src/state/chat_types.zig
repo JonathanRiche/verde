@@ -1055,6 +1055,8 @@ pub const SendState = struct {
     pending_followup_signal_sent: bool = false,
     approval_decision: ?provider_types.ApprovalDecision = null,
     stop_requested: bool = false,
+    /// The stop came from an agent, so the daemon must judge it as one's.
+    stop_via_agent: bool = false,
     stop_signal_sent: bool = false,
     worker: ?std.Thread = null,
     /// Published only after the worker has finished all deferred cleanup.

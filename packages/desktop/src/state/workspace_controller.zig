@@ -615,7 +615,7 @@ pub fn followupWorkspaceChatPanePrompt(self: anytype, pane_id: WorkspacePaneId, 
     return self.followupWorkspaceChatPanePromptForProject(self.project_controller.selected_index, pane_id, prompt);
 }
 
-pub fn stopWorkspaceChatPaneForProject(self: anytype, project_index: usize, pane_id: WorkspacePaneId) bool {
+pub fn stopWorkspaceChatPaneForProject(self: anytype, project_index: usize, pane_id: WorkspacePaneId, via_agent: bool) bool {
     if (project_index >= self.project_controller.projects.items.len) return false;
     const project = &self.project_controller.projects.items[project_index];
     const pane = project.workspace_layout.paneById(pane_id) orelse return false;
@@ -624,12 +624,13 @@ pub fn stopWorkspaceChatPaneForProject(self: anytype, project_index: usize, pane
         else => return false,
     };
     if (thread_index >= project.threads.items.len) return false;
-    return self.abortThreadByLocalId(project.id, project.threads.items[thread_index].local_thread_id);
+    const local_thread_id = project.threads.items[thread_index].local_thread_id;
+    return if (via_agent) self.abortThreadByLocalIdForAgent(project.id, local_thread_id) else self.abortThreadByLocalId(project.id, local_thread_id);
 }
 
 pub fn stopWorkspaceChatPane(self: anytype, pane_id: WorkspacePaneId) bool {
     if (self.project_controller.projects.items.len == 0) return false;
-    return self.stopWorkspaceChatPaneForProject(self.project_controller.selected_index, pane_id);
+    return self.stopWorkspaceChatPaneForProject(self.project_controller.selected_index, pane_id, false);
 }
 
 pub fn approveWorkspaceChatPaneForProject(self: anytype, project_index: usize, pane_id: WorkspacePaneId, decision: provider_types.ApprovalDecision) bool {

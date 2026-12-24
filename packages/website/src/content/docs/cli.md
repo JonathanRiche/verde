@@ -247,6 +247,9 @@ verde live chat approve --pane <pane-id> --decision approve|deny [--call <id>] [
   `verde live chat send --thread <id> --reasoning <effort> --parent-thread-id <own-thread-id>`.
   It applies from that turn on. An effort the model does not support is refused
   with the list of valid ones.
+- `approve`, and `stop` for a chat that waits for a tool approval, are yours to
+  run. Run by an agent they are usually refused and the request keeps waiting;
+  agents use the MCP tools for the chats they started.
 - `present` shows an existing saved chat by its thread id, the same as MCP
   `present_chat`. A chat that was closed or archived is reopened first with
   its id, transcript, and settings intact. The result then has

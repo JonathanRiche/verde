@@ -1,5 +1,7 @@
-//! Who may answer a chat's paused tool request (`chat.turn.approve`). Approve
-//! and deny follow the same rule.
+//! Who may answer a chat's paused tool request (`chat.turn.approve`), and who
+//! may stop a turn while it waits for that answer (`chat.turn.cancel`), which
+//! ends the request too. Approve, deny and stop follow the same rule. A turn
+//! that is not waiting anybody may stop.
 //!
 //! - A person may answer anything. The daemon cannot see who is on the other
 //!   end of its socket, so a call that is not marked as an agent's (`via_mcp`,
@@ -24,10 +26,9 @@
 //! socket without the marks pass as a person's, and so does whatever gets
 //! past `platform/agent_origin.zig`.
 //!
-//! Stopping the turn that asks ends its request, and is not covered here.
-//!
 //! `REFUSAL` is the only answer a refused agent gets, whether the turn exists
-//! or not, so it learns nothing about other chats.
+//! or not, so it learns nothing about other chats. `WAITING_REFUSAL` says why a
+//! stop was refused, to a caller that may watch the chat anyway.
 
 const std = @import("std");
 const Chat = @import("caller_token.zig").Caller;
@@ -35,8 +36,11 @@ const CHAT_KEY_FIELD = @import("chat_keys.zig").FIELD;
 
 pub const REFUSAL_CODE = "access_denied";
 pub const REFUSAL =
-    "You can't answer this tool request, so nothing changed. Only the person, or the chat that started the chat asking, can answer it, " ++
+    "You can't answer this tool request or stop the chat that is asking, so nothing changed. Only the person, or the chat that started it, can do that, " ++
     "and Verde can't tell that you are that chat. If the request is still open, it is waiting for them.";
+pub const WAITING_REFUSAL =
+    "This chat is waiting for an approval, so it was not stopped. Only the person, or the chat that started it, can stop it now, " ++
+    "and Verde can't tell that you are that chat.";
 
 /// A chat, and the companion it is the current conversation of.
 pub const Party = struct {
