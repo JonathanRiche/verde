@@ -10,7 +10,8 @@
 //! commands that Codex runs for a chat are its descendants, and a program can
 //! join a group of its session. At launch there are no such commands yet.
 //!
-//! Anything the system does not say clearly counts as "not Codex".
+//! When the system does not say it clearly the answer is "unknown". Then nothing
+//! counts as locked, but chats still get their Codex (codex.zig).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -43,6 +44,8 @@ pub const Process = struct {
 
 /// Tests listen in their own process, which no child of theirs could be.
 pub var test_listener_pid: ?u32 = null;
+/// What a test wants the system to say about every connection.
+pub var test_holder: ?Holder = null;
 
 /// The process that alone listens on 127.0.0.1:`port`, if that is `child` or
 /// was started by it, through any number of launchers.
@@ -69,13 +72,21 @@ pub const Holder = enum { server, other, unknown };
 pub fn connectionHolder(server: Process, local_port: u16, port: u16, deadline: Deadline) Holder {
     if (!supported) return .unknown;
     while (true) {
-        const holder = system.connectionHolder(server.pid, local_port, port);
+        const holder = (if (builtin.is_test) test_holder else null) orelse
+            system.connectionHolder(server.pid, local_port, port);
         // Asked after the connection, so the pid was still its own then.
         if (!server.isRunning()) return .other;
         if (holder != .unknown) return holder;
         if (deadline.passed()) return .unknown;
         platform_runtime.sleepMillis(POLL_MS);
     }
+}
+
+/// Whether another process certainly has the port that was the server's. False
+/// also when the system does not say.
+pub fn portIsTaken(server: Process, port: u16) bool {
+    if (!supported) return false;
+    return !server.isRunning() or system.portIsTaken(server.pid, port);
 }
 
 const system = switch (builtin.os.tag) {
@@ -97,6 +108,7 @@ const linux = struct {
     const Row = struct {
         local_address: u32,
         local_port: u16,
+        remote_address: u32,
         remote_port: u16,
         state: u8,
         /// Zero until the connection is accepted.
@@ -153,19 +165,25 @@ const linux = struct {
             var rows = Rows.open() orelse return .unknown;
             defer rows.close();
             while (rows.next()) |row| {
-                if (row.local_port == port and row.remote_port == local_port and
-                    row.local_address == LOOPBACK and row.state == TCP_ESTABLISHED) break :blk row.inode;
+                if (row.state != TCP_ESTABLISHED or row.local_port != port or row.remote_port != local_port) continue;
+                // Another program can use the same port at 127.0.0.2.
+                if (row.local_address == LOOPBACK and row.remote_address == LOOPBACK) break :blk row.inode;
             }
             return .unknown;
         };
         if (inode == 0) return .unknown;
         // The kernel names a new connection a moment before the process that
         // accepted it can be seen to hold it.
-        for (0..50) |_| {
+        for (0..200) |_| {
             if (holds(pid, inode) catch return .unknown) return .server;
             platform_runtime.sleepMillis(5);
         }
         return .other;
+    }
+
+    fn portIsTaken(pid: u32, port: u16) bool {
+        const inode = listener(port) orelse return false;
+        return !(holds(pid, inode) catch return false);
     }
 
     fn descendsFrom(pid: u32, root: u32) bool {
@@ -241,7 +259,7 @@ const linux = struct {
         const state = std.fmt.parseInt(u8, fields.next() orelse return null, 16) catch return null;
         for (0..5) |_| _ = fields.next() orelse return null;
         const inode = std.fmt.parseInt(u64, fields.next() orelse return null, 10) catch return null;
-        return .{ .local_address = local[0], .local_port = @intCast(local[1]), .remote_port = @intCast(remote[1]), .state = state, .inode = inode };
+        return .{ .local_address = local[0], .local_port = @intCast(local[1]), .remote_address = remote[0], .remote_port = @intCast(remote[1]), .state = state, .inode = inode };
     }
 
     fn parseAddress(text: []const u8) ?[2]u32 {
@@ -262,7 +280,9 @@ const macos = struct {
     const PROX_FDTYPE_SOCKET = 2;
     const SOCKINFO_TCP = 2;
     const TSI_S_LISTEN = 1;
+    const INI_IPV4 = 1;
     const SZOMB = 5;
+    const LOOPBACK: i32 = @bitCast([4]u8{ 127, 0, 0, 1 });
 
     const FdInfo = extern struct { fd: i32, kind: u32 };
     const BsdInfo = extern struct {
@@ -288,6 +308,9 @@ const macos = struct {
         const KIND = 256;
         const REMOTE_PORT = 264;
         const LOCAL_PORT = 268;
+        const IP_VERSION = 288;
+        const REMOTE_ADDRESS = 308;
+        const LOCAL_ADDRESS = 324;
         const STATE = 344;
     };
 
@@ -323,7 +346,12 @@ const macos = struct {
         return if (hasSocket(pid, port, local_port) orelse false) .server else .unknown;
     }
 
-    /// A listener for null, else the connection from `remote_port`.
+    fn portIsTaken(pid: u32, port: u16) bool {
+        return !(hasSocket(pid, port, null) orelse return false);
+    }
+
+    /// On 127.0.0.1: a listener for null, else the connection from
+    /// `remote_port` there. Null when the system does not say.
     fn hasSocket(pid: u32, port: u16, remote_port: ?u16) ?bool {
         const allocator = std.heap.page_allocator;
         const needed = proc_pidinfo(@intCast(pid), PROC_PIDLISTFDS, 0, null, 0);
@@ -333,16 +361,22 @@ const macos = struct {
         defer allocator.free(fds);
         const filled = proc_pidinfo(@intCast(pid), PROC_PIDLISTFDS, 0, fds.ptr, @intCast(fds.len * @sizeOf(FdInfo)));
         if (filled <= 0) return null;
+        var unread = false;
         for (fds[0..@min(fds.len, @as(usize, @intCast(filled)) / @sizeOf(FdInfo))]) |entry| {
             if (entry.kind != PROX_FDTYPE_SOCKET) continue;
             var info: SocketInfo = undefined;
-            if (proc_pidfdinfo(@intCast(pid), entry.fd, PROC_PIDFDSOCKETINFO, &info, @sizeOf(SocketInfo)) != @sizeOf(SocketInfo)) continue;
+            if (proc_pidfdinfo(@intCast(pid), entry.fd, PROC_PIDFDSOCKETINFO, &info, @sizeOf(SocketInfo)) != @sizeOf(SocketInfo)) {
+                unread = true;
+                continue;
+            }
             if (info.int(SocketInfo.KIND) != SOCKINFO_TCP or info.port(SocketInfo.LOCAL_PORT) != port) continue;
+            if (info.bytes[SocketInfo.IP_VERSION] & INI_IPV4 == 0 or info.int(SocketInfo.LOCAL_ADDRESS) != LOOPBACK) continue;
             if (remote_port) |remote| {
-                if (info.port(SocketInfo.REMOTE_PORT) == remote) return true;
+                // Another program can use the same port at another address.
+                if (info.port(SocketInfo.REMOTE_PORT) == remote and info.int(SocketInfo.REMOTE_ADDRESS) == LOOPBACK) return true;
             } else if (info.int(SocketInfo.STATE) == TSI_S_LISTEN) return true;
         }
-        return false;
+        return if (unread) null else false;
     }
 };
 
@@ -356,7 +390,8 @@ const windows = struct {
     const STATE_ESTABLISHED = 5;
     const STATE_TIME_WAIT = 11;
     const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
-    const STILL_ACTIVE = 259;
+    const SYNCHRONIZE = 0x00100000;
+    const WAIT_TIMEOUT = 258;
 
     /// MIB_TCPROW_OWNER_PID. Addresses and ports are in network byte order.
     const Row = extern struct {
@@ -378,15 +413,15 @@ const windows = struct {
 
     extern "iphlpapi" fn GetExtendedTcpTable(table: ?*anyopaque, size: *u32, order: BOOL, family: u32, class: c_int, reserved: u32) callconv(.winapi) u32;
     extern "kernel32" fn OpenProcess(access: u32, inherit: BOOL, pid: u32) callconv(.winapi) ?HANDLE;
-    extern "kernel32" fn GetExitCodeProcess(process: HANDLE, code: *u32) callconv(.winapi) BOOL;
+    extern "kernel32" fn WaitForSingleObject(process: HANDLE, ms: u32) callconv(.winapi) u32;
     extern "kernel32" fn GetProcessTimes(process: HANDLE, creation: *u64, exit: *u64, kernel: *u64, user: *u64) callconv(.winapi) BOOL;
     extern "kernel32" fn IsProcessInJob(process: HANDLE, job: ?HANDLE, result: *BOOL) callconv(.winapi) BOOL;
 
     fn startTime(pid: u32) ?u64 {
-        const process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, .FALSE, pid) orelse return null;
+        const process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, .FALSE, pid) orelse return null;
         defer std.os.windows.CloseHandle(process);
-        var code: u32 = 0;
-        if (GetExitCodeProcess(process, &code) == .FALSE or code != STILL_ACTIVE) return null;
+        // Its exit code could be the very number that means "still running".
+        if (WaitForSingleObject(process, 0) != WAIT_TIMEOUT) return null;
         var times: [4]u64 align(8) = @splat(0);
         if (GetProcessTimes(process, &times[0], &times[1], &times[2], &times[3]) == .FALSE) return null;
         return times[0];
@@ -418,11 +453,16 @@ const windows = struct {
         defer std.heap.page_allocator.free(rows);
         var connected = false;
         for (rows) |row| {
-            if (!row.isOn(port) or row.state == STATE_TIME_WAIT) continue;
+            // No process has a closed connection any more.
+            if (!row.isOn(port) or row.state == STATE_TIME_WAIT or row.pid == 0) continue;
             if (row.pid != pid) return .other;
-            if (row.state == STATE_ESTABLISHED) connected = true;
+            if (row.state == STATE_ESTABLISHED and row.remote_address == Row.LOOPBACK) connected = true;
         }
         return if (connected) .server else .unknown;
+    }
+
+    fn portIsTaken(pid: u32, port: u16) bool {
+        return windows.connectionHolder(pid, 0, port) == .other;
     }
 
     fn tableAlloc() ?[]Row {
@@ -452,7 +492,9 @@ const testing = std.testing;
 test "the connection table is read as the kernel writes it" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const listening = linux.parseRow("   0: 0100007F:B927 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 71191760 1 0000000000000000 100 0 0 10 0").?;
-    try testing.expectEqual(linux.Row{ .local_address = 0x0100007F, .local_port = 0xB927, .remote_port = 0, .state = 0x0A, .inode = 71191760 }, listening);
+    try testing.expectEqual(linux.Row{ .local_address = 0x0100007F, .local_port = 0xB927, .remote_address = 0, .remote_port = 0, .state = 0x0A, .inode = 71191760 }, listening);
+    const connected = linux.parseRow("  12: 0100007F:B927 0200007F:D431 01 00000000:00000000 00:00000000 00000000  1000        0 71191761 1 0000000000000000 20 4 30 10 -1").?;
+    try testing.expectEqual(linux.Row{ .local_address = 0x0100007F, .local_port = 0xB927, .remote_address = 0x0200007F, .remote_port = 0xD431, .state = 0x01, .inode = 71191761 }, connected);
     try testing.expect(linux.parseRow("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode") == null);
     try testing.expect(linux.parseRow("   0: 0100007F:B927 00000000:0000 0A") == null);
     try testing.expect(linux.parseRow("") == null);
@@ -518,6 +560,11 @@ test "the listener is found in the child or behind its launchers, and nowhere el
     };
     try testing.expect(behind.isRunning());
     launcher.kill(testing.io);
+    // It is told to end too, but nobody waits for it.
+    for (0..500) |_| {
+        if (!behind.isRunning()) break;
+        platform_runtime.sleepMillis(10);
+    }
     try testing.expect(!behind.isRunning());
     try testing.expect(!(Process{ .pid = direct.processId().?, .started = 1 }).isRunning());
 }
@@ -543,6 +590,44 @@ test "only the process that accepted a connection is its holder" {
     try testing.expectEqual(Holder.server, connectionHolder(own, local_port, listener.port(), .after(5_000)));
     try testing.expectEqual(Holder.other, connectionHolder(other, local_port, listener.port(), .after(5_000)));
     try testing.expectEqual(Holder.unknown, connectionHolder(own, 1, listener.port(), .after(30)));
+    try testing.expect(!portIsTaken(own, listener.port()));
+    try testing.expect(portIsTaken(other, listener.port()));
     // The same number, but not the same process.
     try testing.expectEqual(Holder.other, connectionHolder(.{ .pid = own.pid, .started = own.started + 1 }, local_port, listener.port(), .after(5_000)));
+}
+
+test "a connection from the same port at another address is not taken for ours" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var listener = try TestListener.init(false);
+    defer listener.server.deinit(testing.io);
+    const own = identify(@intCast(std.c.getpid())).?;
+
+    // Someone else's connection, accepted and held by the server.
+    const elsewhere = try std.Io.net.IpAddress.parse("127.0.0.2", 0);
+    const theirs = try connectFrom(elsewhere, listener.port());
+    defer theirs.close(testing.io);
+    const theirs_accepted = try listener.server.accept(testing.io);
+    defer theirs_accepted.close(testing.io);
+    const local_port = theirs_accepted.socket.address.getPort();
+    try testing.expectEqual(Holder.unknown, connectionHolder(own, local_port, listener.port(), .after(30)));
+
+    // Ours from the same port, which nobody has accepted yet.
+    const ours = try connectFrom(try std.Io.net.IpAddress.parse("127.0.0.1", local_port), listener.port());
+    defer ours.close(testing.io);
+    try testing.expectEqual(Holder.unknown, connectionHolder(own, local_port, listener.port(), .after(30)));
+    const ours_accepted = try listener.server.accept(testing.io);
+    defer ours_accepted.close(testing.io);
+    try testing.expectEqual(Holder.server, connectionHolder(own, local_port, listener.port(), .after(5_000)));
+}
+
+/// Connects to 127.0.0.1:`port` from the given address.
+fn connectFrom(from: std.Io.net.IpAddress, port: u16) !std.Io.net.Stream {
+    const fd = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC, 0);
+    if (fd < 0) return error.Unexpected;
+    errdefer _ = std.c.close(fd);
+    const local: std.posix.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, from.getPort()), .addr = @bitCast(from.ip4.bytes) };
+    const remote: std.posix.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = linux.LOOPBACK };
+    if (std.c.bind(fd, @ptrCast(&local), @sizeOf(@TypeOf(local))) != 0) return error.Unexpected;
+    if (std.c.connect(fd, @ptrCast(&remote), @sizeOf(@TypeOf(remote))) != 0) return error.Unexpected;
+    return .{ .socket = .{ .handle = fd, .address = from } };
 }

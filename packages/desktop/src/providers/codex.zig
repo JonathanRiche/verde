@@ -34,6 +34,13 @@ const RUNNING_SERVER_TIMEOUT_MS = if (builtin.is_test) 3_000 else 12_000;
 const STOPPING_CONNECT_MS = 1_000;
 /// How often an app-server without a lock is asked whether it may be replaced.
 const IDLE_QUESTION_MS = 60_000;
+/// How long a new app-server has to be recognised at the other end of a
+/// connection, or it is started again without a password.
+const RECOGNISE_TIMEOUT_MS = if (builtin.is_test) 500 else 3_000;
+/// How long a chat waits for a running one to be recognised. Shorter than
+/// `STOPPING_CONNECT_MS`, and shorter still once it was not.
+const HOLDER_WAIT_MS = 500;
+const HOLDER_RECHECK_MS = 100;
 // Codex can return saved thread history in one frame; match its own app-server client limit.
 const MAX_WS_MESSAGE_BYTES = 128 * 1024 * 1024;
 const MAX_HTTP_LINE_BYTES = 16 * 1024;
@@ -193,6 +200,8 @@ const SharedServerState = struct {
     /// or the real Codex behind a launcher. Only it is ever told the password.
     /// Set while `socket_locked`.
     server_process: ?codex_peer.Process = null,
+    /// The system no longer says who holds a connection to `server_process`.
+    holder_unknown: std.atomic.Value(bool) = .init(false),
     /// Stays when the owned child ends.
     lock_retry: codex_launch.LockRetry = .{},
     /// When the owned child was last asked whether it has any threads.
@@ -327,8 +336,9 @@ pub const Client = struct {
     }
 
     /// Whether the connected app-server refuses every other local process.
-    /// False for an older Codex, for a configured URL, and while disconnected;
-    /// nothing that identifies one chat may be handed to such a server.
+    /// False for an older Codex, for a configured URL, while disconnected, and
+    /// when the system does not say who is at the other end; nothing that
+    /// identifies one chat may be handed to such a server.
     pub fn socketIsLocked(self: *const Client) bool {
         return self.stream != null and self.socket_locked;
     }
@@ -979,9 +989,9 @@ pub const Client = struct {
 
         const port = uri.port orelse 80;
         runtime_log.trace("codex.connectWebSocket target host_len={d} port={d}", .{ host.len, port });
-        if (try self.tryConnectWebSocket(uri, host, port, null, runningServerDeadline())) |stream| {
+        if (try self.tryConnectWebSocket(uri, host, port, null, runningServerDeadline())) |reached| {
             runtime_log.trace("codex.connectWebSocket connected existing server", .{});
-            self.stream = stream;
+            self.stream = reached.stream;
             return;
         }
 
@@ -997,9 +1007,9 @@ pub const Client = struct {
         });
 
         const deadline: codex_launch.Deadline = .after(START_TIMEOUT_MS);
-        if (try self.tryConnectWebSocket(uri, host, port, null, deadline.leaving(UNLOCKED_START_MS))) |stream| {
+        if (try self.tryConnectWebSocket(uri, host, port, null, deadline.leaving(UNLOCKED_START_MS))) |reached| {
             runtime_log.trace("codex.connectWebSocket connected after lock", .{});
-            self.stream = stream;
+            self.stream = reached.stream;
             return;
         }
 
@@ -1009,8 +1019,8 @@ pub const Client = struct {
                 return;
             }
             stopOwnedServerLocked();
-            if (try self.tryConnectWebSocket(uri, host, port, null, deadline)) |stream| {
-                self.stream = stream;
+            if (try self.tryConnectWebSocket(uri, host, port, null, deadline)) |reached| {
+                self.stream = reached.stream;
                 return;
             }
         }
@@ -1030,8 +1040,8 @@ pub const Client = struct {
         }
 
         stopOwnedServerLocked();
-        if (try self.tryConnectWebSocket(uri, host, port, null, deadline.within(1_000))) |stream| {
-            self.stream = stream;
+        if (try self.tryConnectWebSocket(uri, host, port, null, deadline.within(1_000))) |reached| {
+            self.stream = reached.stream;
             return;
         }
 
@@ -1078,20 +1088,28 @@ pub const Client = struct {
         // Also one launched for an explicit URL, which is not on a private port.
         if (shared_server_state.child != null) stopOwnedServerLocked();
 
-        self.spawnWebSocketServer(.private, deadline) catch |err| {
-            runtime_log.diagnostic("codex.connectOwnedWebSocket spawnWebSocketServer failed: {s}", .{@errorName(err)});
-            return err;
-        };
-        // Without the lock it has yet to bind its port.
-        if (!shared_server_state.socket_locked) sleepMs(80);
-        const url = url_buffer[0..shared_server_state.url_len];
-        @memcpy(url, shared_server_state.url_bytes[0..url.len]);
-        if (try self.connectOwnedUrl(url, deadline, .until_deadline, true)) |connected| {
-            runtime_log.trace("codex.connectOwnedWebSocket connected after spawn", .{});
-            return self.useOwned(connected);
+        while (true) {
+            self.spawnWebSocketServer(.private, deadline) catch |err| {
+                runtime_log.diagnostic("codex.connectOwnedWebSocket spawnWebSocketServer failed: {s}", .{@errorName(err)});
+                return err;
+            };
+            const locked = shared_server_state.socket_locked;
+            // Without the lock it has yet to bind its port.
+            if (!locked) sleepMs(80);
+            const url = url_buffer[0..shared_server_state.url_len];
+            @memcpy(url, shared_server_state.url_bytes[0..url.len]);
+            const until = if (locked) deadline.leaving(UNLOCKED_START_MS) else deadline;
+            if (try self.connectOwnedUrl(url, until, .until_deadline, true)) |connected| {
+                runtime_log.trace("codex.connectOwnedWebSocket connected after spawn", .{});
+                return self.useOwned(connected);
+            }
+            const file = codex_launch.FileIdentity.of(shared_server_state.executable_bytes[0..shared_server_state.executable_len]);
+            stopOwnedServerLocked();
+            if (!locked or codex_launch.stopping()) return error.NotConnected;
+            // The lock came about and still kept the chat out, so once more
+            // without it.
+            shared_server_state.lock_retry.failed(file);
         }
-        stopOwnedServerLocked();
-        return error.NotConnected;
     }
 
     const ConnectedOwnedStream = struct {
@@ -1131,11 +1149,11 @@ pub const Client = struct {
             const connected = self.tryConnectWebSocket(uri, host, port, access, deadline) catch |err| switch (err) {
                 error.NotOurCodex => return null,
             };
-            if (connected) |stream| {
+            if (connected) |reached| {
                 if (acquireOwnedClientRef(url, caller_holds_lock)) |generation| {
-                    return .{ .stream = stream, .generation = generation, .socket_locked = access != null };
+                    return .{ .stream = reached.stream, .generation = generation, .socket_locked = reached.recognised };
                 }
-                stream.close(threaded.io());
+                reached.stream.close(threaded.io());
                 return null;
             }
             if (attempts == .one or deadline.passed()) return null;
@@ -1225,7 +1243,8 @@ pub const Client = struct {
     /// Lets Codex pick its own port. A port chosen here could be taken by
     /// another program before Codex binds it, and that program would then be
     /// told the password. False, with no child left, when Codex does not say
-    /// which port it got, or something else has that port.
+    /// which port it got, or it cannot be shown to hold that port and a
+    /// connection to it: every later chat depends on that.
     fn launchLockedServer(
         self: *Client,
         executable: []const u8,
@@ -1262,10 +1281,16 @@ pub const Client = struct {
             shared_server_state.output_watch = watch;
             if (watch.wait(deadline)) |port| listening: {
                 // Now, while no chat has run a command in it.
-                shared_server_state.server_process = codex_peer.findListener(child, @intCast(port)) orelse {
+                const server = codex_peer.findListener(child, @intCast(port)) orelse {
                     runtime_log.diagnostic("codex.launchLockedServer the named port is not Codex's", .{});
                     break :listening;
                 };
+                if (!isRecognised(server, @intCast(port), deadline.within(RECOGNISE_TIMEOUT_MS))) {
+                    runtime_log.diagnostic("codex.launchLockedServer the system does not show Codex's connections", .{});
+                    break :listening;
+                }
+                shared_server_state.server_process = server;
+                shared_server_state.holder_unknown.store(false, .release);
                 const url = try std.fmt.bufPrint(&shared_server_state.url_bytes, "ws://127.0.0.1:{d}", .{port});
                 shared_server_state.url_len = url.len;
                 shared_server_state.socket_token = token;
@@ -1277,6 +1302,15 @@ pub const Client = struct {
         }
         stopOwnedServerLocked();
         return false;
+    }
+
+    /// Whether the system shows `server` at the other end of a connection.
+    fn isRecognised(server: codex_peer.Process, port: u16, deadline: codex_launch.Deadline) bool {
+        var threaded = std.Io.Threaded.init_single_threaded;
+        const address = std.Io.net.IpAddress.parse("127.0.0.1", port) catch return false;
+        const stream = address.connect(threaded.io(), .{ .mode = .stream }) catch return false;
+        defer stream.close(threaded.io());
+        return codex_peer.connectionHolder(server, stream.socket.address.getPort(), port, deadline) == .server;
     }
 
     /// `listen` is the URL to listen on and any options after it.
@@ -1319,6 +1353,17 @@ pub const Client = struct {
         shared_server_state.active_clients = 0;
     }
 
+    const Reached = struct {
+        stream: std.Io.net.Stream,
+        /// Whether the system showed our own locked Codex at the other end.
+        recognised: bool = false,
+    };
+
+    /// A Codex that runs with a password goes on asking for it, also when the
+    /// system stops saying who holds a connection. The chat then still connects,
+    /// without counting as locked, because a new app-server would end what other
+    /// chats run in this one. Should another program have the port after all,
+    /// Codex no longer listens there and the password opens nothing.
     fn tryConnectWebSocket(
         self: *Client,
         uri: std.Uri,
@@ -1326,7 +1371,7 @@ pub const Client = struct {
         port: u16,
         access: ?OwnedServerAccess,
         deadline: codex_launch.Deadline,
-    ) !?std.Io.net.Stream {
+    ) !?Reached {
         var threaded = std.Io.Threaded.init_single_threaded;
         const address = std.Io.net.IpAddress.parse(host, port) catch
             std.Io.net.IpAddress.resolve(threaded.io(), host, port) catch return null;
@@ -1334,26 +1379,34 @@ pub const Client = struct {
         errdefer stream.close(threaded.io());
 
         const answer_deadline = deadline.within(HANDSHAKE_IDLE_TIMEOUT_MS);
+        const holder_unknown = &shared_server_state.holder_unknown;
+        var recognised = false;
         if (access) |owned| {
-            // Whatever has the port now could be another program.
-            switch (codex_peer.connectionHolder(owned.process, stream.socket.address.getPort(), port, answer_deadline)) {
-                .server => {},
-                .other => {
-                    runtime_log.diagnostic("codex.tryConnectWebSocket the port is no longer Codex's", .{});
-                    return error.NotOurCodex;
-                },
-                .unknown => {
-                    stream.close(threaded.io());
-                    return null;
-                },
-            }
+            const wait_ms: i64 = if (holder_unknown.load(.acquire)) HOLDER_RECHECK_MS else HOLDER_WAIT_MS;
+            recognised = try holdsConnection(owned.process, stream, port, answer_deadline.within(wait_ms));
         }
         self.performWebSocketHandshake(stream, uri, host, port, if (access) |owned| owned.token else null, answer_deadline) catch |err| {
             runtime_log.trace("codex.tryConnectWebSocket handshake not ready: {s}", .{@errorName(err)});
             stream.close(threaded.io());
             return null;
         };
-        return stream;
+        if (access) |owned| {
+            // A busy Codex may have accepted it only now.
+            if (!recognised) recognised = try holdsConnection(owned.process, stream, port, answer_deadline.within(HOLDER_RECHECK_MS));
+            if (holder_unknown.swap(!recognised, .acq_rel) == recognised) {
+                lifecycle_log.warn("codex app-server {s}", .{if (recognised) "is recognised again" else "cannot be recognised on its port; its chats go on without counting as locked"});
+            }
+        }
+        return .{ .stream = stream, .recognised = recognised };
+    }
+
+    /// False when the system does not say. An error when it is someone else.
+    fn holdsConnection(server: codex_peer.Process, stream: std.Io.net.Stream, port: u16, deadline: codex_launch.Deadline) error{NotOurCodex}!bool {
+        const holder = codex_peer.connectionHolder(server, stream.socket.address.getPort(), port, deadline);
+        if (holder == .server) return true;
+        if (holder == .unknown and !codex_peer.portIsTaken(server, port)) return false;
+        runtime_log.diagnostic("codex.tryConnectWebSocket the port is no longer Codex's", .{});
+        return error.NotOurCodex;
     }
 
     fn waitForWebSocket(
@@ -1364,7 +1417,7 @@ pub const Client = struct {
         deadline: codex_launch.Deadline,
     ) !?std.Io.net.Stream {
         while (true) {
-            if (try self.tryConnectWebSocket(uri, host, port, null, deadline)) |stream| return stream;
+            if (try self.tryConnectWebSocket(uri, host, port, null, deadline)) |reached| return reached.stream;
             if (deadline.passed()) return null;
             sleepMs(100);
         }
@@ -7043,6 +7096,7 @@ fn adoptOwnedServerForTest(url: []const u8, token: ?[]const u8) !void {
     if (token) |value| shared_server_state.socket_token = value[0..SOCKET_TOKEN_LEN].*;
     shared_server_state.socket_locked = token != null;
     if (token != null) shared_server_state.server_process = ownProcessForTest();
+    shared_server_state.holder_unknown.store(false, .release);
 }
 
 const OwnedServerUses = struct {
@@ -7231,7 +7285,14 @@ const FakeCodexCli = struct {
 
     /// Where it was told to listen, one a line for every launch.
     fn expectLaunches(self: *FakeCodexCli, count: usize) ![]u8 {
-        const launches = try self.read("launches");
+        // The last one may only just have started.
+        var waited: usize = 0;
+        const launches = while (true) : (waited += 10) {
+            const launches = try self.read("launches");
+            if (std.mem.count(u8, launches, "\n") >= count or waited >= 5_000) break launches;
+            allocator.free(launches);
+            sleepMs(10);
+        };
         errdefer allocator.free(launches);
         try std.testing.expectEqual(count, std.mem.count(u8, launches, "\n"));
         return launches;
@@ -7271,7 +7332,10 @@ test "a private Codex app-server gets a fresh password of which only the hash is
     defer shutdownOwnedServer();
     var codex = try FakeCodexCli.init("      --ws-token-sha256 <HEX>");
     defer codex.deinit();
-    try codex.tellPort(4321);
+    var server: FakeAppServer = .{ .threaded = .init(std.testing.allocator, .{}), .token = null };
+    try server.start();
+    defer server.stop();
+    try codex.tellPort(server.listener.socket.address.getPort());
 
     var previous: [SOCKET_TOKEN_LEN]u8 = @splat(0);
     for (0..2) |_| {
@@ -7280,7 +7344,7 @@ test "a private Codex app-server gets a fresh password of which only the hash is
         try std.testing.expect(shared_server_state.socket_locked);
         try std.testing.expectEqual(codex_launch.LockRetry{}, shared_server_state.lock_retry);
         var url_buffer: [OWNED_URL_CAPACITY]u8 = undefined;
-        try std.testing.expectEqualStrings("ws://127.0.0.1:4321", ownedServerUrl(&url_buffer).?.url);
+        try std.testing.expectEqualStrings(server.url, ownedServerUrl(&url_buffer).?.url);
         const token = shared_server_state.socket_token;
         try std.testing.expect(!std.mem.eql(u8, &previous, &token));
         previous = token;
@@ -7453,6 +7517,172 @@ test "a program that has the port instead of Codex is never told the password" {
     try std.testing.expect(std.mem.allEqual(u8, &shared_server_state.socket_token, 0));
     try std.testing.expectEqual(@as(u32, 1), shared_server_state.lock_retry.failures);
     try std.testing.expectEqual(@as(usize, 0), impostor.accepted.load(.acquire) + impostor.refused.load(.acquire));
+}
+
+test "a new Codex that the system does not show on its port is started without a password" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    defer shutdownOwnedServer();
+    defer codex_peer.test_holder = null;
+    for ([_]codex_peer.Holder{ .unknown, .other }) |answer| {
+        var codex = try FakeCodexCli.init("--ws-token-sha256 <HEX>");
+        defer codex.deinit();
+        var server: FakeAppServer = .{ .threaded = .init(std.testing.allocator, .{}), .token = &shared_server_state.socket_token };
+        try server.start();
+        defer server.stop();
+        try codex.tellPort(server.listener.socket.address.getPort());
+
+        codex_peer.test_holder = answer;
+        const began = codex_launch.nowMs();
+        std.testing.allocator.free(try codex.launch(.private));
+        const took = codex_launch.nowMs() - began;
+        try std.testing.expect(took < RECOGNISE_TIMEOUT_MS + 2_000);
+        try std.testing.expect(!shared_server_state.socket_locked);
+        try std.testing.expect(shared_server_state.child != null);
+        try std.testing.expect(std.mem.allEqual(u8, &shared_server_state.socket_token, 0));
+        try std.testing.expectEqual(@as(usize, 0), server.accepted.load(.acquire) + server.refused.load(.acquire));
+        // Waits before the next try, as for a Codex that names no port.
+        try std.testing.expectEqual(@as(u32, 1), shared_server_state.lock_retry.failures);
+        const wait = shared_server_state.lock_retry.not_before_ms.? - codex_launch.nowMs();
+        try std.testing.expect(wait > 9 * 60_000 and wait <= 10 * 60_000);
+        const launches = try codex.expectLaunches(2);
+        defer std.testing.allocator.free(launches);
+        try std.testing.expect(std.mem.startsWith(u8, launches, "ws://127.0.0.1:0\n"));
+
+        // The next start does not try it again before that.
+        std.testing.allocator.free(try codex.launch(.private));
+        std.testing.allocator.free(try codex.expectLaunches(3));
+        try std.testing.expectEqual(@as(u32, 1), shared_server_state.lock_retry.failures);
+
+        // It does afterwards, and locks once the system says it again.
+        codex_peer.test_holder = null;
+        shared_server_state.lock_retry.not_before_ms = codex_launch.nowMs();
+        std.testing.allocator.free(try codex.launch(.private));
+        try std.testing.expect(shared_server_state.socket_locked);
+        try std.testing.expectEqual(codex_launch.LockRetry{}, shared_server_state.lock_retry);
+    }
+}
+
+test "a running Codex keeps its chats when the system stops showing its connections" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    defer shutdownOwnedServer();
+    defer codex_peer.test_holder = null;
+    const token = try newSocketToken();
+    var server: FakeAppServer = .{ .threaded = .init(std.testing.allocator, .{}), .token = &token };
+    try server.start();
+    defer server.stop();
+    try adoptOwnedServerForTest(server.url, &token);
+    const pid = shared_server_state.child.?.processId();
+    const generation = shared_server_state.generation;
+    var busy = try Client.init(std.testing.allocator, .{});
+    defer busy.deinit();
+    try std.testing.expect(busy.socketIsLocked());
+
+    codex_peer.test_holder = .unknown;
+    for ([_]i64{ HOLDER_WAIT_MS + HOLDER_RECHECK_MS, 2 * HOLDER_RECHECK_MS }) |expected| {
+        const began = codex_launch.nowMs();
+        var client = try Client.init(std.testing.allocator, .{});
+        defer client.deinit();
+        const took = codex_launch.nowMs() - began;
+        try std.testing.expect(took >= expected and took < expected + 1_500);
+        // It works, but nothing of one chat may be handed to it.
+        try std.testing.expect(client.owned_server_generation != null);
+        try std.testing.expect(!client.socketIsLocked());
+    }
+    codex_peer.test_holder = null;
+    var client = try Client.init(std.testing.allocator, .{});
+    defer client.deinit();
+    try std.testing.expect(client.socketIsLocked());
+
+    // The same server all along, with the first chat still connected to it.
+    try std.testing.expectEqual(pid, shared_server_state.child.?.processId());
+    try std.testing.expectEqual(generation, shared_server_state.generation);
+    try std.testing.expect(busy.socketIsLocked());
+    try std.testing.expectEqual(@as(usize, 4), server.accepted.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), server.refused.load(.acquire));
+
+    // Not when another process certainly has the port.
+    var real = try platform_process.spawn(std.testing.allocator, std.testing.io, .{ .argv = &.{ "sleep", "60" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer real.kill(std.testing.io);
+    shared_server_state.server_process = codex_peer.identify(real.processId().?).?;
+    codex_peer.test_holder = .unknown;
+    try std.testing.expectError(error.NotConnected, Client.init(std.testing.allocator, .{ .launch_on_connect = false }));
+    try std.testing.expectEqual(@as(usize, 4), server.accepted.load(.acquire));
+}
+
+/// A Codex on whatever port the start without a password chooses.
+const UnlockedStart = struct {
+    codex: *FakeCodexCli,
+    server: FakeAppServer,
+    listening: bool = false,
+
+    fn run(self: *@This()) void {
+        for (0..1_000) |_| {
+            sleepMs(10);
+            const launches = self.codex.read("launches") catch continue;
+            defer std.testing.allocator.free(launches);
+            const url = std.mem.trimEnd(u8, launches, "\n");
+            const colon = std.mem.lastIndexOfScalar(u8, url, ':') orelse continue;
+            const port = std.fmt.parseInt(u16, url[colon + 1 ..], 10) catch continue;
+            if (port == 0) continue;
+            self.server.startOn(port) catch return;
+            self.listening = true;
+            return;
+        }
+    }
+};
+
+test "a chat gets a new Codex when the running one no longer has its port" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    defer shutdownOwnedServer();
+    defer codex_peer.test_holder = null;
+    var codex = try FakeCodexCli.init("--ws-token-sha256 <HEX>");
+    defer codex.deinit();
+    var locked: FakeAppServer = .{ .threaded = .init(std.testing.allocator, .{}), .token = null };
+    try locked.start();
+    defer locked.stop();
+    const token = try newSocketToken();
+    try adoptOwnedServerForTest(locked.url, &token);
+    try codex.tellPort(locked.listener.socket.address.getPort());
+
+    var unlocked: UnlockedStart = .{ .codex = &codex, .server = .{ .threaded = .init(std.testing.allocator, .{}), .token = null } };
+    defer if (unlocked.listening) unlocked.server.stop() else unlocked.server.threaded.deinit();
+    codex_peer.test_holder = .other;
+    codex_peer.test_listener_pid = ownProcessForTest().pid;
+    defer codex_peer.test_listener_pid = null;
+    const thread = try std.Thread.spawn(.{}, UnlockedStart.run, .{&unlocked});
+    defer thread.join();
+    var client = try Client.init(std.testing.allocator, .{ .executable = codex.executable });
+    defer client.deinit();
+    try std.testing.expect(!client.socketIsLocked());
+    try std.testing.expectEqual(@as(u32, 1), shared_server_state.lock_retry.failures);
+    try std.testing.expectEqual(@as(usize, 1), unlocked.server.accepted.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), locked.accepted.load(.acquire) + locked.refused.load(.acquire));
+}
+
+test "a chat gets a Codex without a password when a new one locks but lets nobody in" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    defer shutdownOwnedServer();
+    var codex = try FakeCodexCli.init("--ws-token-sha256 <HEX>");
+    defer codex.deinit();
+    const another = try newSocketToken();
+    var locked: FakeAppServer = .{ .threaded = .init(std.testing.allocator, .{}), .token = &another };
+    try locked.start();
+    defer locked.stop();
+    try codex.tellPort(locked.listener.socket.address.getPort());
+
+    var unlocked: UnlockedStart = .{ .codex = &codex, .server = .{ .threaded = .init(std.testing.allocator, .{}), .token = null } };
+    defer if (unlocked.listening) unlocked.server.stop() else unlocked.server.threaded.deinit();
+    codex_peer.test_listener_pid = ownProcessForTest().pid;
+    defer codex_peer.test_listener_pid = null;
+    const thread = try std.Thread.spawn(.{}, UnlockedStart.run, .{&unlocked});
+    defer thread.join();
+    var client = try Client.init(std.testing.allocator, .{ .executable = codex.executable });
+    defer client.deinit();
+    try std.testing.expect(!client.socketIsLocked());
+    try std.testing.expect(locked.refused.load(.acquire) > 0);
+    try std.testing.expectEqual(@as(usize, 1), unlocked.server.accepted.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), shared_server_state.lock_retry.failures);
+    std.testing.allocator.free(try codex.expectLaunches(2));
 }
 
 test "starting Codex is given up at once when Verde stops it" {
