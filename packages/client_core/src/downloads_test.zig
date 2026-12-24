@@ -363,7 +363,8 @@ test "dropped connections re-check the host once and wait for it" {
     try expectEqual(.host, waiting.waiting_for.?);
     fetch = try only(try f.connect("token-2"), "download_fetch");
     try expectEqual(5 * MB, int(fetch, "offset"));
-    for (0..downloads.MAX_RETRIES) |_| {
+    // A host that answers but never sends the file gets the rest of the budget, not a new one.
+    for (3..downloads.MAX_RETRIES) |_| {
         _ = try f.done(fetch, 5 * MB, "network");
         fetch = try only(try f.fire(), "download_fetch");
     }

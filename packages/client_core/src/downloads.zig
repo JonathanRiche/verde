@@ -590,7 +590,6 @@ fn retry(tx: *h.Transaction, e: *Entry, err: h.LocalError, unreachable_host: boo
     e.retries += 1;
     // The host's connection looks fine but new ones fail: probe it, and wait for the answer.
     if (unreachable_host and !e.rechecked and e.retries >= RECHECK_AFTER and e.transport == .app) {
-        clearBudget(e);
         e.rechecked = true;
         auth.suspendSession(tx);
         try tx.invalidateTransport();

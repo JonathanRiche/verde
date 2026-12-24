@@ -842,7 +842,7 @@ What happens when something goes wrong:
 - A dropped or stalled attempt, 408/425/429 and 5xx back off and retry, five times in
   a row; an attempt that adds 64 KiB resets the count. Waiting for the network or
   host costs nothing. After three failed connections in a row the core re-checks
-  the host connection once.
+  the host connection once, without a new count.
 - 409 and 412 mean another version and start from zero. 401 gets one fresh token (or pass). 403, 404/410, a TLS identity failure and
   full storage are not retried automatically.
 - A file edited while it is being sent: before the last bytes the gateway checks the
