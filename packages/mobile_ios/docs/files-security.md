@@ -27,27 +27,40 @@ The core decides what to request, resume and retry (`core-api.md` §13);
 download. `DownloadCenter` hands saved downloads to a host's core once it is
 paired, and `DownloadBanner` shows them on the file's own screen.
 
-- `app` transfers use verde's own pinned connection and pause when verde leaves
-  the foreground. `system` transfers use a background `URLSession` and go on
-  without verde.
+- `app` transfers are one stream over verde's own pinned connection; they pause
+  when verde leaves the foreground. `system` transfers are slices of 8 MiB or
+  more, one background `URLSession` task each, and go on without verde. Slices
+  arrive in any order; each is written at its own place, flushed, and only then
+  recorded as saved.
 - Background sessions ask the app's delegate about every new TLS connection; iOS
   wakes verde for that. Host, origin and pin are therefore saved per session,
   readable while the phone is locked. Without a saved pin, or with a wrong one,
   the challenge is refused. A file counts only if the session's pin was really
-  checked and the response came from the pinned origin (background sessions
-  follow redirects without asking).
-- iOS's downloader gets a pass for one file in a header, never the access token.
-  Passes, URLs and headers sent are never saved or logged. The record holds the
-  file's path, size, validator and iOS's task numbers.
-- iOS may continue a broken transfer by itself. The file is accepted only if its
-  length and version match the response the core judged; otherwise it is deleted.
+  checked and the response came from the pinned origin.
+- Background sessions follow redirects without asking. Another TLS server fails
+  the pin check. A redirect to plain HTTP is stopped only by App Transport
+  Security, which may allow `.local` and unqualified names; the pass would then
+  leave unencrypted, while the bytes that come back are thrown away. Only the
+  pinned host itself could send such a redirect, and the gateway sends none.
+- iOS's downloader gets a pass for one version of one file, valid for one hour, in a
+  header. A request holding the access token is refused before a task exists.
+  verde never saves or logs a pass, but iOS itself probably keeps a waiting task's
+  request, headers included, in its own storage until the task ends.
+- verde's record holds the file's path, size and version, the saved slices, iOS's
+  task numbers and, of a finished slice, only the response headers the core judges.
+- iOS repeats a broken transfer by itself. A slice is saved only if its length is
+  exact and the response is still the one the core accepted.
+- iOS may relaunch verde in the background just to report slices. Hosts load only
+  with verde's window, so until then `DownloadExecutor` saves a slice without the
+  core, and only if place, size and version are exactly those recorded. When that
+  completes the file, the user is told. Failures wait until verde is opened.
 - Partial files are in Application Support, outside backups, protected with
   `completeUntilFirstUserAuthentication`: verde is woken while the phone is locked
   and must then open and extend existing files, which `complete` forbids and
   `completeUnlessOpen` allows only for files already open.
 - A finished file stays private until it is shared or saved, deleted by the user,
-  or seven days old. If its screen is closed, a notification leads back to it
-  (only if notifications are already allowed; no file name while app lock is on).
+  or seven days old. If nobody is looking at its screen, a notification leads back
+  to it (only if notifications are already allowed; no file name while app lock is on).
 - Signing out, removing a host, a revoked pairing or a changed identity deletes
   its downloads and ends its transfers.
 

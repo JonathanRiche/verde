@@ -1,8 +1,8 @@
 import Foundation
 
-/// One transfer handed to iOS's background downloader. `offset` is the file position of its first byte.
+/// One slice handed to iOS's background downloader: bytes `offset..<end` of the host's file.
 struct SystemTask: Codable {
-    /// How a transfer ended while no core was there to hear about it. Never holds the pass or a URL.
+    /// How a transfer ended before a core heard about it. Never holds the pass or a URL.
     struct Result: Codable {
         var status: UInt16?
         var headers: [Header] = []
@@ -10,27 +10,59 @@ struct SystemTask: Codable {
     }
     var id: SystemTaskID
     var offset: Int64
-    /// Last byte asked for (inclusive), or nil for the rest of the file.
-    var end: Int64?
+    var end: Int64
     var result: Result?
+
+    var span: DownloadSpan { DownloadSpan(start: offset, end: end) }
 }
 
 /// What verde needs to continue one download after its process ended (core-api.md §13).
 struct DownloadRecord: Codable {
     var id: String
     var path: String
+    /// `app` once the core fell back to verde's own connection.
     var transport: DownloadTransport
     var created: Date
-    /// From the last `download_write`: which version of the host's file the saved bytes belong to.
+    /// Which version of the host's file the saved bytes belong to.
     var total: Int64?
     var validator: String?
-    /// Transfers iOS still runs, or finished and nobody joined yet.
+    /// Slices that are in the partial file, in the order they arrived.
+    var saved: [DownloadSpan] = []
+    /// Slices iOS still fetches, or has finished and nobody joined yet.
     var tasks: [SystemTask] = []
+
+    enum CodingKeys: String, CodingKey { case id, path, transport, created, total, validator, saved, tasks }
+
+    /// Every byte is in the partial file.
+    var isWhole: Bool {
+        guard let total, !saved.isEmpty else { return false }
+        var at: Int64 = 0
+        for span in saved.sorted(by: { $0.start < $1.start }) {
+            guard span.start == at else { return false }
+            at = span.end
+        }
+        return at == total
+    }
+}
+
+extension DownloadRecord {
+    /// Fields added later are optional here: an older record must stay readable.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        path = try c.decode(String.self, forKey: .path)
+        transport = try c.decode(DownloadTransport.self, forKey: .transport)
+        created = try c.decode(Date.self, forKey: .created)
+        total = try c.decodeIfPresent(Int64.self, forKey: .total)
+        validator = try c.decodeIfPresent(String.self, forKey: .validator)
+        saved = try c.decodeIfPresent([DownloadSpan].self, forKey: .saved) ?? []
+        tasks = try c.decodeIfPresent([SystemTask].self, forKey: .tasks) ?? []
+    }
 }
 
 /// Private partial files and their records, in one folder per host:
-/// `<id>.json` (record), `<id>.part` (the file so far) and `<id>.<offset>.body` (bytes iOS handed
-/// over that the core hasn't accepted yet).
+/// `<id>.json` (record), `<id>.part` (the file so far) and `<id>.<offset>.body` (a slice iOS handed
+/// over that isn't in the file yet).
 ///
 /// Protection is `completeUntilFirstUserAuthentication`: iOS wakes verde for a finished transfer
 /// while the phone is locked, and it must then read a record and open, cut and extend an existing
@@ -116,13 +148,23 @@ final class DownloadFiles: @unchecked Sendable {
         }
     }
 
-    /// A host's records, oldest first. Files that belong to none of them are deleted.
-    func records(_ host: String) -> [DownloadRecord] {
+    /// A host's readable records, oldest first. Files without a record are deleted. A record that can't
+    /// be read keeps its files, until it is older than any download verde keeps.
+    func records(_ host: String, now: Date = Date()) -> [DownloadRecord] {
         locked {
             guard let folder = folder(host),
                   let names = try? manager.contentsOfDirectory(atPath: folder.path) else { return [] }
-            let records = names.filter { $0.hasSuffix(".json") }.compactMap { record(host, String($0.dropLast(5))) }
-            let known = Set(records.map(\.id))
+            var records: [DownloadRecord] = []
+            var known: Set<String> = []
+            for name in names where name.hasSuffix(".json") {
+                let id = String(name.dropLast(5))
+                if let record = record(host, id) { records.append(record) }
+                else {
+                    let written = try? manager.attributesOfItem(atPath: folder.appendingPathComponent(name).path)[.modificationDate] as? Date
+                    if let written, now.timeIntervalSince(written) > Self.keep { continue }
+                }
+                known.insert(id)
+            }
             for name in names where !known.contains(String(name.prefix(while: { $0 != "." }))) {
                 try? manager.removeItem(at: folder.appendingPathComponent(name))
             }
@@ -137,7 +179,7 @@ final class DownloadFiles: @unchecked Sendable {
         return size.int64Value
     }
 
-    /// Opens the partial file for one attempt, following `download_write`. The file is cut before the
+    /// Opens the partial file for an `app` attempt, following `download_write`. The file is cut before the
     /// new version is named: a crash in between leaves too few bytes, never bytes of two versions.
     func open(_ host: String, _ write: EffectDownloadWrite) throws -> FileHandle {
         try locked {
@@ -175,26 +217,42 @@ final class DownloadFiles: @unchecked Sendable {
         if let url = body(host, id, offset) { try? manager.removeItem(at: url) }
     }
 
-    /// Copies an adopted body into the partial file at its own offset.
-    func join(_ host: String, _ write: EffectDownloadWrite, bodyAt offset: Int64) throws {
-        guard let url = body(host, write.download_id, offset) else { throw CocoaError(.fileNoSuchFile) }
+    /// Copies an adopted slice into the partial file at its own place. Slices arrive in any order, so
+    /// the file may have holes and is never cut. The bytes are on disk when this returns.
+    func join(_ host: String, _ id: String, _ task: SystemTask) throws {
+        guard let url = body(host, id, task.offset), let part = part(host, id), record(host, id) != nil,
+              bodyLength(host, id, offset: task.offset) == task.end - task.offset else { throw CocoaError(.fileNoSuchFile) }
+        if !manager.fileExists(atPath: part.path) {
+            guard manager.createFile(atPath: part.path, contents: nil, attributes: [.protectionKey: Self.protection]) else { throw CocoaError(.fileWriteUnknown) }
+        }
         let source = try FileHandle(forReadingFrom: url)
         defer { try? source.close() }
-        let target = try open(host, write)
+        let target = try FileHandle(forWritingTo: part)
         defer { try? target.close() }
+        try target.seek(toOffset: UInt64(task.offset))
         while let chunk = try autoreleasepool(invoking: { try source.read(upToCount: 1024 * 1024) }), !chunk.isEmpty {
             try target.write(contentsOf: chunk)
         }
-        // The record is about to say these bytes are saved.
         try target.synchronize()
     }
 
     // MARK: Removal
 
-    func delete(_ host: String, _ id: String) {
+    func delete(_ host: String, _ id: String) { remove(host, id) { _ in true } }
+
+    /// Deletes a download's bytes and forgets which it had; the download itself goes on.
+    func reset(_ host: String, _ id: String) {
+        locked {
+            // First the record: it must never name a slice that is gone.
+            _ = try? update(host, id) { $0.total = nil; $0.validator = nil; $0.saved = []; $0.tasks = [] }
+            remove(host, id) { $0 != id + ".json" }
+        }
+    }
+
+    private func remove(_ host: String, _ id: String, _ matching: (String) -> Bool) {
         locked {
             guard HostsModel.validID(id), let folder = folder(host) else { return }
-            for name in (try? manager.contentsOfDirectory(atPath: folder.path)) ?? [] where name.hasPrefix(id + ".") {
+            for name in (try? manager.contentsOfDirectory(atPath: folder.path)) ?? [] where name.hasPrefix(id + ".") && matching(name) {
                 try? manager.removeItem(at: folder.appendingPathComponent(name))
             }
         }

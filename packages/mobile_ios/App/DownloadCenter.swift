@@ -10,8 +10,12 @@ import UserNotifications
 @MainActor
 final class DownloadCenter {
     private let downloads: Downloads?
+    /// Weak, because a later core may reuse the address of one that is gone.
+    private struct Core { weak var host: CoreHost? }
     /// The core each host's saved downloads were handed to.
-    private var restored: [String: ObjectIdentifier] = [:]
+    private var restored: [String: Core] = [:]
+    /// The core each download of this launch was started in: `restore` must not hand it over again.
+    private var started: [String: Core] = [:]
     private var states: [String: DownloadState] = [:]
     private var watching: [String: Int] = [:]
     private let notify: (DownloadNotice) -> Void
@@ -34,11 +38,13 @@ final class DownloadCenter {
         guard let downloads else { return FileProblem.unavailable.detail }
         let id = UUID().uuidString.lowercased()
         let record = DownloadRecord(id: id, path: path, transport: .system, created: Date())
+        started[id] = Core(host: host)
         do { try downloads.files.create(hostID, record) }
         catch { return FileProblem.of("storage_unavailable", limit: 0).detail }
         let refused = await perform(host) { intent in
             .download_start(EventDownloadStart(now_ms: 0, wall_time_ms: 0, intent_id: intent, download_id: id, path: path, transport: .system))
         }
+        // The ID is new and only this call uses it, so a refusal, `busy` included, means it never began.
         if refused != nil { downloads.files.delete(hostID, id) }
         return refused
     }
@@ -88,15 +94,16 @@ final class DownloadCenter {
         guard let downloads, let auth else { return }
         if HostsModel.wiped.contains(auth) || auth == "repair_required" {
             if restored.removeValue(forKey: hostID) != nil || downloads.files.hosts().contains(hostID) { downloads.executor(hostID).forget() }
-        } else if auth == "paired", let host, restored[hostID] != ObjectIdentifier(host) {
-            restored[hostID] = ObjectIdentifier(host)
+        } else if auth == "paired", let host, restored[hostID]?.host !== host {
+            restored[hostID] = Core(host: host)
             Task { await restore(hostID, host, downloads) }
         }
     }
 
     private func restore(_ hostID: String, _ host: CoreHost, _ downloads: Downloads) async {
         for (record, resume) in await downloads.executor(hostID).restore() {
-            guard restored[hostID] == ObjectIdentifier(host) else { return }
+            guard restored[hostID]?.host === host else { return }
+            if started[record.id]?.host === host { continue }
             let intent = UUID().uuidString
             let refused = try? await host.perform(.download_start(EventDownloadStart(now_ms: 0, wall_time_ms: 0, intent_id: intent,
                 download_id: record.id, path: record.path, transport: record.transport, resume: resume)), intent: intent)
@@ -118,7 +125,7 @@ final class DownloadCenter {
 
     // MARK: Results nobody is looking at
 
-    /// An open file screen shows the result itself.
+    /// A file screen the user is looking at shows the result itself.
     func watch(_ hostID: String, _ path: String) { watching[hostID + "\n" + path, default: 0] += 1 }
     func unwatch(_ hostID: String, _ path: String) { watching[hostID + "\n" + path, default: 1] -= 1 }
 
@@ -134,8 +141,10 @@ final class DownloadCenter {
         }
     }
 
-    /// Where a tapped notice leads.
-    func path(_ target: DownloadTarget) -> String? { downloads?.files.record(target.hostID, target.downloadID)?.path }
+    /// Where a tapped notice leads. A download that can't be retried has no record any more, only its row.
+    func path(_ target: DownloadTarget, view: DownloadsView?) -> String? {
+        downloads?.files.record(target.hostID, target.downloadID)?.path ?? view?.items.first { $0.download_id == target.downloadID }?.path
+    }
 }
 
 /// The download a tapped notice is about. IDs only; the path stays in verde's own files.

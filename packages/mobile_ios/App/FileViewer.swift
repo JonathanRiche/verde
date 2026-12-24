@@ -607,14 +607,17 @@ struct FileViewer: View {
         }
         .onChange(of: browse.hostID) { dismiss(); model.clear(); host = nil }
         .onChange(of: browse.state.host?.auth_state) { _, state in if state != "paired" { dismiss(); model.clear(); host = nil } }
-        .onAppear { watch(true) }
+        .onAppear { watch(scenePhase == .active) }
+        .onChange(of: scenePhase) { _, phase in watch(phase == .active) }
         // A download goes on without its screen (`DownloadCenter`).
         .onDisappear { model.clear(); host = nil; share?.remove(); watch(false) }
         .onChange(of: transfer?.state) { before, state in
             // Finished while the user was looking: straight on to sharing or saving it.
-            if state == .finished, let before, before != .finished, scenePhase == .active { shareDownload() }
+            // Not over an edit, another file or a message; the strip's Share button stays.
+            if state == .finished, let before, before != .finished, scenePhase == .active,
+               !editing, linkedFile == nil, ambiguousLink == nil, downloadProblem == nil { shareDownload() }
         }
-        .onChange(of: path) { watch(false); watch(true) }
+        .onChange(of: path) { watch(false); watch(scenePhase == .active) }
         .accessibleSheet(item: $share, onDismiss: { SharedFile.cleanup(); sharing = nil }) { [sharing = sharing] file in
             ShareFile(url: file.url) { if let sharing { removeDownload(sharing) } }
         }

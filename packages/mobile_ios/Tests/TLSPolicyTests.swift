@@ -68,6 +68,30 @@ final class TLSPolicyTests: XCTestCase {
         }
     }
 
+    func testBackgroundSessionAnswersOnlyWithItsSavedPin() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("verde-pin-tests-" + UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let transfers = BackgroundTransfers(root: root, queue: DispatchQueue(label: "pin.fixture"), configuration: { _ in .ephemeral })
+        let good = BackgroundTransfers.Policy(host: "host", origin: "https://bridge.invalid", pin: pin)
+        var wrong = good
+        wrong.pin = String(repeating: "0", count: 64)
+        // The certificate is valid each time: only the saved pin decides, and without one nothing does.
+        for (policy, allowed) in [(nil, false), (wrong, false), (good, true)] as [(BackgroundTransfers.Policy?, Bool)] {
+            let session = PinnedBackgroundSession("fixture", policy: policy, owner: transfers, configuration: .ephemeral)
+            defer { session.session.invalidateAndCancel() }
+            let challenge = URLAuthenticationChallenge(protectionSpace: TrustSpace(try trust(anchored: true)),
+                proposedCredential: nil, previousFailureCount: 0, failureResponse: nil, error: nil, sender: ChallengeSender())
+            var completed = false
+            session.urlSession(session.session, didReceive: challenge) { disposition, credential in
+                completed = true
+                XCTAssertEqual(disposition, allowed ? .useCredential : .cancelAuthenticationChallenge)
+                XCTAssertEqual(credential != nil, allowed)
+            }
+            XCTAssertTrue(completed)
+            XCTAssertEqual(session.policy?.checked ?? false, allowed)
+        }
+    }
+
     func testProbeCancelsBeforeHTTPAndReturnsPeer() async throws {
         let session = URLSession(configuration: .ephemeral)
         defer { session.invalidateAndCancel() }

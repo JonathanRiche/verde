@@ -112,7 +112,7 @@ final class HostsModel {
         }
     }
 
-    static func validID(_ id: String) -> Bool {
+    nonisolated static func validID(_ id: String) -> Bool {
         (1...128).contains(id.utf8.count) && id.utf8.allSatisfy {
             ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x41 && $0 <= 0x5a) || ($0 >= 0x61 && $0 <= 0x7a) || $0 == 0x2d || $0 == 0x5f
         }

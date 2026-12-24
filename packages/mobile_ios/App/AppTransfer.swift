@@ -150,20 +150,31 @@ final class AppTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     }
 }
 
+/// The headers the core judges a response by (core-api.md §13); no other is passed on or saved.
 func downloadHeaders(_ response: HTTPURLResponse) -> [Header] {
-    response.allHeaderFields.map { Header(name: String(describing: $0.key), value: String(describing: $0.value)) }
+    ["Content-Length", "Content-Range", "Content-Encoding", "ETag", "Last-Modified", "X-Verde-Slice", "X-Verde-File-ETag"]
+        .compactMap { name in response.value(forHTTPHeaderField: name).map { Header(name: name, value: $0) } }
 }
 
 /// Like other requests, except where a download must not be given up for good: a handshake cut off by a
 /// bad link is a lost connection (a refused certificate or pin is reported by the challenge itself),
 /// and failed writes mean the phone's storage.
 func downloadFailure(_ error: Error) -> TransportFailure {
-    let code = (error as NSError).code
-    switch code {
+    if isStorageError(error as NSError) { return TransportFailure(kind: .resource, code: .unavailable) }
+    switch (error as NSError).code {
     case NSURLErrorSecureConnectionFailed: return TransportFailure(kind: .network, code: .reset)
     case NSURLErrorCannotCreateFile, NSURLErrorCannotOpenFile, NSURLErrorCannotCloseFile, NSURLErrorCannotWriteToFile,
          NSURLErrorCannotRemoveFile, NSURLErrorCannotMoveFile:
         return TransportFailure(kind: .resource, code: .unavailable)
     default: return SessionOperation.map(error)
+    }
+}
+
+/// The phone's storage is full or refuses writes; URLSession may wrap that in an error of its own.
+private func isStorageError(_ error: NSError) -> Bool {
+    switch error.domain {
+    case NSPOSIXErrorDomain where [ENOSPC, EDQUOT, EROFS].contains(Int32(truncatingIfNeeded: error.code)): return true
+    case NSCocoaErrorDomain where [NSFileWriteOutOfSpaceError, NSFileWriteVolumeReadOnlyError, NSFileWriteNoPermissionError].contains(error.code): return true
+    default: return (error.userInfo[NSUnderlyingErrorKey] as? NSError).map(isStorageError) ?? false
     }
 }

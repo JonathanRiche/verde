@@ -120,6 +120,8 @@ struct RootView: View {
     @State private var pendingShare: SharedShareBatch?
     /// The file a tapped download notice is about.
     @State private var downloadedFile: ViewerRequest?
+    /// The same, until nothing else covers the app.
+    @State private var waitingFile: ViewerRequest?
     @State private var lastActiveChat: LastActiveChatRecord? = LastActiveChatPrefs.load()
     private var companionSurface: CompanionSurfaceState { navigation.companionSurface }
     @State private var companionSettings = false
@@ -814,11 +816,24 @@ struct RootView: View {
     /// Opens the file's own screen, where a finished download is shared or saved and a stopped one goes on.
     private func openDownload() {
         guard !hosts.loading, inbox.download != nil, let target = inbox.takeDownload(), hosts.row(target.hostID) != nil,
-              let file = hosts.downloads.path(target) else { return }
+              let file = hosts.downloads.path(target, view: hosts.session(target.hostID)?.store.downloads) else { return }
         settings = false
         devicesSheet = false
         companionSettings = false
-        whenStackIsFree { downloadedFile = ViewerRequest(citation: FileCitation(path: file), hostID: target.hostID) }
+        companionCreating = false
+        hosts.showPairing(nil)
+        waitingFile = ViewerRequest(citation: FileCitation(path: file), hostID: target.hostID)
+    }
+
+    /// SwiftUI drops a sheet shown while another one is up or closing. The app's own sheets were just
+    /// closed; one inside a chat may hold unsaved work, so the file opens once the user has closed it.
+    private func showWaitingFile() async {
+        guard let request = waitingFile else { return }
+        while NavigationSlide.presenting() || NavigationSlide.running() != nil {
+            do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+        }
+        downloadedFile = request
+        waitingFile = nil
     }
 
     /// Shows a notification's route. SwiftUI drops a path change made in the same frame as another
@@ -942,6 +957,7 @@ struct RootView: View {
                 PairingView(model: session) { hosts.showPairing(nil) }
             }
         }
+        .task(id: waitingFile?.id) { await showWaitingFile() }
         .accessibleSheet(item: $downloadedFile) { request in
             FileViewer(browse: request.hostID.map { browse.pinned($0) } ?? browse, workspaceID: "", citation: request.citation)
                 .preferredColorScheme(appearance.resolvedScheme)

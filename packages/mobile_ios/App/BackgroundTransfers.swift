@@ -7,6 +7,14 @@ struct SystemTaskID: Codable, Hashable {
     var task: Int
 }
 
+/// Why no transfer was created; another attempt may do better.
+enum SystemTransferRefusal: Error {
+    /// The host's previous session is still closing.
+    case closing
+    /// The request holds the access token, which iOS would keep for as long as the transfer waits.
+    case accessToken
+}
+
 /// iOS's background downloader, as the executor uses it. Tests replace it.
 protocol SystemTransfers: AnyObject {
     var observer: SystemTransferObserver? { get set }
@@ -41,8 +49,9 @@ protocol SystemTransferObserver: AnyObject {
 /// A connection that iOS reuses brings no new challenge, so bytes count only once this session's pin
 /// was really checked (`checked`); otherwise the file is thrown away as a TLS failure.
 ///
-/// Background sessions always follow redirects and never ask. The delegate refuses any other server,
-/// and a response from another origin is thrown away too.
+/// Background sessions always follow redirects and never ask. The delegate refuses any other TLS server,
+/// and a response from another origin is thrown away. It can't stop a redirect to plain HTTP that App
+/// Transport Security allows; see docs/files-security.md.
 final class BackgroundTransfers: SystemTransfers, @unchecked Sendable {
     struct Policy: Codable, Equatable {
         var host: String
@@ -52,21 +61,28 @@ final class BackgroundTransfers: SystemTransfers, @unchecked Sendable {
         var checked = false
     }
 
-    /// One transfer at a time per host. On a slow link several would share the same bandwidth, so each
-    /// takes longer and an interruption loses more unfinished pieces at once. One connection also
-    /// means one trust question per reconnect, and iOS rations how often it wakes an app for those.
+    /// Over HTTP/1.1 this means one slice at a time. It is no promise: over HTTP/2, which Tailscale's HTTPS
+    /// addresses offer, iOS may run any number of slices through its one connection, in any order. That is safe,
+    /// since each slice has its own place in the file. But they then share a slow link, each takes
+    /// longer, and a drop loses the unfinished part of every one of them.
     static let connections = 1
 
     let queue: DispatchQueue
     weak var observer: SystemTransferObserver?
     private let folder: URL
     private var sessions: [String: PinnedBackgroundSession] = [:]
+    /// Forgotten sessions until iOS has let go of them: two of one identifier must never exist.
+    private var closing: [String: PinnedBackgroundSession] = [:]
     /// iOS's "you may suspend me again" callbacks, by session.
     private var wakeups: [String: () -> Void] = [:]
+    private let configuration: (String) -> URLSessionConfiguration
+    private let settling: TimeInterval
 
-    init(root: URL, queue: DispatchQueue) {
+    /// `settling`: how long a live core gets after iOS's last report to accept bytes and ask for more.
+    init(root: URL, queue: DispatchQueue, settling: TimeInterval = 2,
+         configuration: @escaping (String) -> URLSessionConfiguration = { BackgroundTransfers.configuration($0) }) {
         folder = root.appendingPathComponent(".sessions", isDirectory: true)
-        self.queue = queue
+        self.queue = queue; self.settling = settling; self.configuration = configuration
     }
 
     static func identifier(host: String, tls: Tls) -> String {
@@ -117,15 +133,21 @@ final class BackgroundTransfers: SystemTransfers, @unchecked Sendable {
         queue.async {
             self.release(identifier)
             self.wakeups[identifier] = completion
-            _ = self.session(identifier)
+            // A session of a host that was just removed has nothing to say.
+            guard self.session(identifier) != nil else { return self.release(identifier) }
             // Never hold the app awake if iOS has nothing to report after all.
             self.queue.asyncAfter(deadline: .now() + 20) { self.release(identifier) }
         }
     }
 
-    /// Every event was delivered. A live core gets a moment to accept the bytes and ask for the next ones.
+    /// Every event was delivered.
     fileprivate func drained(_ identifier: String) {
-        queue.asyncAfter(deadline: .now() + 2) { self.release(identifier) }
+        queue.asyncAfter(deadline: .now() + settling) { self.release(identifier) }
+    }
+
+    fileprivate func closed(_ session: PinnedBackgroundSession) {
+        if closing[session.identifier] === session { closing[session.identifier] = nil }
+        if sessions[session.identifier] === session { sessions[session.identifier] = nil }
     }
 
     private func release(_ identifier: String) {
@@ -133,9 +155,11 @@ final class BackgroundTransfers: SystemTransfers, @unchecked Sendable {
         DispatchQueue.main.async(execute: completion)
     }
 
-    private func session(_ identifier: String) -> PinnedBackgroundSession {
+    /// The live session, or nil while an earlier one of this name still closes. Used on `queue`.
+    func session(_ identifier: String) -> PinnedBackgroundSession? {
         if let existing = sessions[identifier] { return existing }
-        let session = PinnedBackgroundSession(identifier, policy: saved(identifier), owner: self)
+        guard closing[identifier] == nil else { return nil }
+        let session = PinnedBackgroundSession(identifier, policy: saved(identifier), owner: self, configuration: configuration(identifier))
         sessions[identifier] = session
         return session
     }
@@ -143,15 +167,17 @@ final class BackgroundTransfers: SystemTransfers, @unchecked Sendable {
     // MARK: SystemTransfers
 
     func create(_ request: URLRequest, host: String, tls: Tls) throws -> SystemTaskID {
+        guard request.value(forHTTPHeaderField: "Authorization") == nil else { throw SystemTransferRefusal.accessToken }
         let identifier = Self.identifier(host: host, tls: tls)
-        if sessions[identifier]?.policy == nil {
+        guard let session = session(identifier) else { throw SystemTransferRefusal.closing }
+        if session.policy == nil {
             // Saved before the first byte can move: a relaunch must be able to check the same pin.
             let policy = saved(identifier) ?? Policy(host: host, origin: tls.origin, pin: tls.spki_sha256)
             try save(policy, identifier)
-            session(identifier).policy = policy
+            session.policy = policy
         }
-        let task = session(identifier).session.downloadTask(with: request)
-        session(identifier).tasks[task.taskIdentifier] = task
+        let task = session.session.downloadTask(with: request)
+        session.tasks[task.taskIdentifier] = task
         return SystemTaskID(session: identifier, task: task.taskIdentifier)
     }
 
@@ -191,9 +217,12 @@ final class BackgroundTransfers: SystemTransfers, @unchecked Sendable {
 
     func forget(host: String) {
         for (identifier, session) in sessions where session.policy?.host == host {
-            session.session.invalidateAndCancel()
-            sessions[identifier] = nil
+            // From here on it trusts nobody and its reports count for nothing.
+            session.policy = nil
             try? FileManager.default.removeItem(at: file(identifier))
+            sessions[identifier] = nil
+            closing[identifier] = session
+            session.session.invalidateAndCancel()
             release(identifier)
         }
     }
@@ -210,14 +239,13 @@ final class PinnedBackgroundSession: NSObject, URLSessionDownloadDelegate, @unch
     private var rejection: TransportFailure?
     private var refused: [Int: TransportFailure] = [:]
 
-    init(_ identifier: String, policy: BackgroundTransfers.Policy?, owner: BackgroundTransfers,
-         configuration: URLSessionConfiguration? = nil) {
+    init(_ identifier: String, policy: BackgroundTransfers.Policy?, owner: BackgroundTransfers, configuration: URLSessionConfiguration) {
         self.identifier = identifier; self.policy = policy; self.owner = owner
         super.init()
         let delegates = OperationQueue()
         delegates.maxConcurrentOperationCount = 1
         delegates.underlyingQueue = owner.queue
-        session = URLSession(configuration: configuration ?? BackgroundTransfers.configuration(identifier), delegate: self, delegateQueue: delegates)
+        session = URLSession(configuration: configuration, delegate: self, delegateQueue: delegates)
     }
 
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
@@ -278,6 +306,8 @@ final class PinnedBackgroundSession: NSObject, URLSessionDownloadDelegate, @unch
     }
 
     func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) { owner?.drained(identifier) }
+
+    func urlSession(_ session: URLSession, didBecomeInvalidWithError error: Error?) { owner?.closed(self) }
 
     private func id(_ task: URLSessionTask) -> SystemTaskID { SystemTaskID(session: identifier, task: task.taskIdentifier) }
 }
