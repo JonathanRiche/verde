@@ -1727,7 +1727,10 @@ pub const Client = struct {
         request: ?provider_types.SendPromptRequest,
         plan: *ThreadResume,
     ) !void {
-        const server = try self.chatKeyServer();
+        const server = self.chatKeyServer() catch |err| {
+            if (err == error.SocketNotLocked) self.planWithHeldKey(thread_id, turn, request, plan);
+            return err;
+        };
         var held = try codex_chat_keys.held(self.allocator, turn, server, thread_id);
         defer if (held) |*value| value.deinit(self.allocator);
         // Any key the chat still has is another conversation's.
@@ -1764,6 +1767,18 @@ pub const Client = struct {
         plan.must_reload = loaded;
         plan.key = if (!kept or (tier != null and held.?.reloading_tier == tier)) .now else .if_dropped;
         if (turn == null) plan.held_key = held.?.key;
+    }
+
+    /// The system no longer shows who is at the other end of this connection,
+    /// so no key is sent on it, but Codex may hold one from before. What runs
+    /// is left alone as ever. Where loading the thread drops the key, the chat
+    /// forgets it, and gets one again as soon as the connection is recognised.
+    fn planWithHeldKey(self: *Client, thread_id: []const u8, turn: ?codex_chat_keys.Turn, request: ?provider_types.SendPromptRequest, plan: *ThreadResume) void {
+        if (!codex_chat_keys.isChat(self.owned_server_generation orelse return, thread_id)) return;
+        const loaded = self.threadIsLoaded(thread_id, request) catch true;
+        if (loaded and (turn == null or !(self.reloadEndsNothing(thread_id, request) catch false))) {
+            plan.service_tier = null;
+        } else codex_chat_keys.forgetConversation(thread_id);
     }
 
     /// Loads a thread as planned. The key never decides whether that works.
@@ -7904,6 +7919,39 @@ test "a lost Codex key comes back only when nothing runs that it would end" {
     try std.testing.expectEqual(.given, try t.turn("boss", "c-0", null));
     try std.testing.expectEqual(.given, try t.turn("third", "c-0", null));
     try t.expectHolder("third", 0);
+}
+
+test "a Codex chat keeps what it has while the system does not show its connection" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    defer codex_peer.test_holder = null;
+    for ([_]enum { busy, idle, unloaded }{ .busy, .idle, .unloaded }) |state| {
+        errdefer std.debug.print("{t}\n", .{state});
+        codex_peer.test_holder = null;
+        var t: ChatKeyTest = .{};
+        try t.start(true);
+        defer t.stop();
+        try std.testing.expectEqual(.given, try t.turn("boss", null, .standard));
+        const key = t.codex.chats[0].key.?;
+        t.codex.chats[0].background = state == .busy;
+        t.codex.chats[0].loaded = state != .unloaded;
+        t.codex.clearLog();
+
+        codex_peer.test_holder = .unknown;
+        try std.testing.expectEqual(.withheld, try t.turn("boss", "c-0", .fast));
+        try std.testing.expectEqual(.withheld, try t.turn("peer", null, null));
+        try std.testing.expectEqual(@as(usize, 0), t.codex.asked("X-Verde-Chat-Key"));
+        try std.testing.expect(!t.codex.chats[0].killed);
+        // What Codex still holds stays good, what it dropped is over.
+        try t.expectHolder(if (state == .busy) "boss" else null, 0);
+        try std.testing.expectEqual(state == .busy, codex_chat_keys.isChat(shared_server_state.generation, "c-0"));
+
+        codex_peer.test_holder = null;
+        try std.testing.expectEqual(.given, try t.turn("boss", "c-0", .fast));
+        try t.expectHolder("boss", 0);
+        try std.testing.expectEqual(state == .busy, std.mem.eql(u8, &key, &t.codex.chats[0].key.?));
+        try std.testing.expect(!t.codex.chats[0].killed);
+        try std.testing.expectEqual(.given, try t.turn("peer", "c-1", null));
+    }
 }
 
 test "a Codex chat whose key ended gets a new one that reaches Codex" {
