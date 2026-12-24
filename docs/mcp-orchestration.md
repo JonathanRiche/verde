@@ -69,7 +69,9 @@ and `access_note` why.
 - A schedule never keeps a level that is only a guess. If Verde can't tell which
   chat asks and a supervised one it could be is running, creating a schedule or
   changing what one does is refused, and nothing changes. Try again when that
-  chat has ended, or create it with `access_mode: "supervised"`.
+  chat has ended, or create it with `access_mode: "supervised"`. A companion
+  passes her `caller_token` to the schedule tools and `propose_routine`, which
+  tells Verde who asks also when her agent sends no key.
 - The user can always change a schedule, and set its level with
   `verde schedule access <id> supervised|full_access`. A schedule the user moves
   to an agent that never asks has full access.
@@ -80,9 +82,17 @@ and `access_note` why.
 - A message that waits behind a running turn runs at the level its chat has by
   then. A level the user picks with a message is set on the chat when it is
   sent, so whatever the user does last counts. An agent that asked for less than
-  the chat has keeps that.
+  the chat has keeps that. A supervised message from a phone stays supervised,
+  as the phone may be limited to that, and leaves the chat's own level alone.
+- If the user lowers a chat just as an agent's or a waiting message starts, the
+  message is supervised too.
 - An older Verde ignores the level stored with a schedule and gives its chats
-  full access. The level is still there after updating again.
+  full access. The level is still there after updating again. A one-time task
+  that is supervised with an agent that never asks, which only an older Verde
+  leaves behind, doesn't run: at its time it is switched off and says that it
+  needs a new time.
+- Agents you connected to `verde mcp` yourself, outside Verde's chats, follow
+  this rule once they have been restarted.
 
 Nothing changes for chats the user opens in an app or at a shell prompt. The
 rule is `packages/desktop/src/daemon/access_level.zig`. It covers opening chats,

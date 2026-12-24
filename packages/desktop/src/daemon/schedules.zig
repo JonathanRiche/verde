@@ -1120,7 +1120,8 @@ fn targetingThread(conn: zqlite.Conn, arena: std.mem.Allocator, workspace_id: []
 /// Claims every enabled schedule that is due: records a pending run keyed by
 /// its due time (a stable turn identity across retries and restarts) and
 /// moves `next_run_ms` on from now. A `once` is disabled once claimed. One that
-/// can't open its chat is left due and says why, so it runs once that is fixed.
+/// can't open its chat is switched off unused and says why: whoever fixes it
+/// days later must not set it off by that.
 /// `late` marks runs found due on the daemon's startup catch-up.
 pub fn claimDue(conn: zqlite.Conn, arena: std.mem.Allocator, zone: Zone, now_ms: i64, late: bool) !usize {
     var due: std.ArrayList(Schedule) = .empty;
@@ -1135,7 +1136,8 @@ pub fn claimDue(conn: zqlite.Conn, arena: std.mem.Allocator, zone: Zone, now_ms:
         const run_id = try std.fmt.allocPrint(arena, "schedule:{s}:{d}", .{ schedule.id, schedule.next_run_ms.? });
         const is_once = schedule.repeat == .once;
         if (is_once) if (try schedule.stuck(arena)) |reason| {
-            try conn.exec("update schedules set last_status='failed',last_error=?1 where id=?2 and last_error is not ?1", .{ reason, schedule.id });
+            const message = try std.fmt.allocPrint(arena, "{s} Its time has passed without a run, so it is switched off and needs a new time as well.", .{reason});
+            try conn.exec("update schedules set enabled=0,next_run_ms=null,updated_at_ms=?,last_status='failed',last_error=? where id=? and pending_run_id is null", .{ now_ms, message, schedule.id });
             continue;
         };
         const next: ?i64 = if (is_once) null else nextRunMs(zone, schedule.repeat, now_ms);
@@ -1496,7 +1498,7 @@ test "a schedule's level changes only by its user, or when a proven supervised a
     try t.refused(.{ .access_mode = .supervised }, error.InvalidParams, "can't make pi ask");
 }
 
-test "a one-time schedule that can't open its chat waits for its user instead of being used up" {
+test "a one-time schedule that can't open its chat is switched off and never runs late" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1518,13 +1520,27 @@ test "a one-time schedule that can't open its chat waits for its user instead of
     _ = try create(conn, arena, zone, input, now, &diag);
     // The other one is claimed and fails, and comes again.
     try testing.expectEqual(@as(usize, 1), try claimDue(conn, arena, zone, later, false));
-    const waiting = (try get(conn, arena, once.id)).?;
-    try testing.expect(waiting.enabled and waiting.pending_run_id == null and waiting.next_run_ms.? == once.next_run_ms.?);
-    try testing.expectEqualStrings("failed", waiting.last_status.?);
-    try testing.expect(std.mem.indexOf(u8, waiting.last_error.?, "verde schedule access") != null);
+    const off = (try get(conn, arena, once.id)).?;
+    try testing.expect(!off.enabled and off.pending_run_id == null and off.next_run_ms == null);
+    try testing.expectEqual(@as(@TypeOf(off.run_count), 0), off.run_count);
+    try testing.expectEqualStrings("failed", off.last_status.?);
+    for ([_][]const u8{ "verde schedule access", "needs a new time" }) |part|
+        try testing.expect(std.mem.indexOf(u8, off.last_error.?, part) != null);
 
-    _ = try update(conn, arena, zone, once.id, .{ .access_mode = .full_access }, later, &diag);
-    try testing.expectEqual(@as(usize, 1), try claimDue(conn, arena, zone, later, false));
+    // Days later its user gives it full access, which doesn't set it off, and
+    // it can't be switched on for a time that is over.
+    const thursday = now + 3 * MS_PER_DAY;
+    _ = try update(conn, arena, zone, once.id, .{ .access_mode = .full_access }, thursday, &diag);
+    _ = try claimDue(conn, arena, zone, thursday, false);
+    try testing.expect((try get(conn, arena, once.id)).?.pending_run_id == null);
+    try testing.expectError(error.InvalidParams, update(conn, arena, zone, once.id, .{ .enabled = true }, thursday, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message, "future time") != null);
+    // With a new time it runs then.
+    const friday = thursday + MS_PER_DAY;
+    _ = try update(conn, arena, zone, once.id, .{ .enabled = true, .repeat = .{ .once = .{ .at_ms = friday } } }, thursday, &diag);
+    _ = try claimDue(conn, arena, zone, friday - 1, false);
+    try testing.expect((try get(conn, arena, once.id)).?.pending_run_id == null);
+    _ = try claimDue(conn, arena, zone, friday, false);
     try testing.expect((try get(conn, arena, once.id)).?.pending_run_id != null);
 }
 
