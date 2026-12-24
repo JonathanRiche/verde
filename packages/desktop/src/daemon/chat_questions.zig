@@ -3,6 +3,7 @@
 const std = @import("std");
 const zqlite = @import("zqlite");
 const decisions = @import("companion_decisions.zig");
+const chat_private = @import("chat_private.zig");
 const companions = @import("companions.zig");
 const form = @import("question_form.zig");
 const Value = std.json.Value;
@@ -265,9 +266,15 @@ pub fn create(conn: zqlite.Conn, arena: Allocator, params: Value, now: i64) !Cre
         defer row.deinit();
         return .{ .entry = (try read(conn, arena, row)) orelse return error.ResourceNotFound, .inserted = false };
     }
-    const owner = try resolveOwner(conn, arena, workspace, thread);
+    const linked = try resolveOwner(conn, arena, workspace, thread);
+    // A link is not ownership: a private chat asks the person instead.
+    const shut_out = if (linked) |parent|
+        !try chat_private.mayRead(conn, arena, .{ .chat = .{ .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = parent.thread_id } }, .{ .workspace_id = workspace, .thread_id = thread })
+    else
+        false;
+    const owner = if (shut_out) null else linked;
     const direct = try companions.idForThread(conn, arena, workspace, thread);
-    if (owner == null and direct == null and try hasLink(conn, workspace, thread)) {
+    if (owner == null and direct == null and !shut_out and try hasLink(conn, workspace, thread)) {
         // A detached delegated task cannot implicitly become a human request.
         // A distinct error lets the caller tell the agent to report upward.
         if (try conn.row("select 1 from chat_tasks where task_id=?", .{turn})) |row| {

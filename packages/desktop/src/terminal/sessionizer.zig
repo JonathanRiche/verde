@@ -57,6 +57,7 @@ const companion_memory = @import("../daemon/companion_memory.zig");
 const message_senders = @import("../daemon/message_senders.zig");
 const caller_token = @import("../daemon/caller_token.zig");
 const chat_origins = @import("../daemon/chat_origins.zig");
+const chat_private = @import("../daemon/chat_private.zig");
 const chat_starters = @import("../daemon/chat_starters.zig");
 const kept_open = @import("../daemon/kept_open.zig");
 const request_caller = @import("../daemon/request_caller.zig");
@@ -3630,7 +3631,14 @@ pub const Daemon = struct {
         return try okValueResponse(self.allocator, envelope.id, write_result);
     }
 
+    /// Take no lock before calling.
     pub fn handleRequest(self: *Daemon, request_json: []const u8) ![]u8 {
+        return self.handleRequestWith(request_json, false);
+    }
+
+    /// `under_lock` runs the method itself, and nothing around it, under
+    /// lockDaemon: the checks on an agent take that lock themselves.
+    fn handleRequestWith(self: *Daemon, request_json: []const u8, under_lock: bool) ![]u8 {
         var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, request_json, .{}) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             // Duplicate fields are ambiguous before typed params decoding and
@@ -3647,7 +3655,7 @@ pub const Daemon = struct {
         const id_value = parsed.value.object.get("id") orelse .null;
         const method = jsonString(parsed.value.object.get("method") orelse .null) orelse
             return try errorResponseAlloc(self.allocator, id_value, "invalid_request", "missing method");
-        const params = parsed.value.object.get("params") orelse .null;
+        var params = parsed.value.object.get("params") orelse .null;
         defer eraseAccessSecretParams(method, params);
         defer eraseConnectSecretParams(method, params);
         // Before target handling: naming a target is already a reason to refuse.
@@ -3657,24 +3665,38 @@ pub const Daemon = struct {
         }
         try self.resolveWorkspaceAliasParam(parsed.arena.allocator(), method, params);
         try hideAgentPromptSecrets(parsed.arena.allocator(), method, params);
+        const agent = request_caller.marks(parsed.value);
+        if (std.mem.eql(u8, method, request_caller.METHOD_FILTER)) return try privateFilterResponse(self, parsed.arena.allocator(), id_value, agent, params);
+        const guarded: ?request_caller.Marks = if (request_caller.answersNoChat(method)) null else agent;
+        if (guarded) |marks| if (try privateChatRefusal(self, parsed.arena.allocator(), id_value, marks, method, &params)) |refusal| return refusal;
 
         // Remote transports require a target. Only untargeted local socket
         // creates can opt in. Config I/O precedes the normal mutation lock.
         const creating = std.mem.eql(u8, method, "session.create");
         const can_resume = creating and resume_session.supported and !parsed.value.object.contains("target") and
             params == .object and !params.object.contains("client_id") and !params.object.contains("_gateway_actor") and self.resumeEnabled();
-        if (creating) lockDaemon(self);
-        defer if (creating) self.mutex.unlock();
-        const response = self.handleMethodRequest(id_value, method, params, can_resume) catch |err| switch (err) {
-            error.SessionNotFound => try errorResponseAlloc(self.allocator, id_value, "resource_not_found", "session not found"),
-            error.ResponseTooLarge => try errorResponseAlloc(self.allocator, id_value, "response_too_large", "response exceeds transport limit"),
-            else => return err,
+        const locks = creating or under_lock;
+        var response = blk: {
+            if (locks) lockDaemon(self);
+            defer if (locks) self.mutex.unlock();
+            break :blk self.handleMethodRequest(id_value, method, params, can_resume) catch |err| switch (err) {
+                error.SessionNotFound => try errorResponseAlloc(self.allocator, id_value, "resource_not_found", "session not found"),
+                error.ResponseTooLarge => try errorResponseAlloc(self.allocator, id_value, "response_too_large", "response exceeds transport limit"),
+                else => return err,
+            };
         };
         if (response.len > MAX_RESPONSE_BYTES) {
             self.allocator.free(response);
             return try errorResponseAlloc(self.allocator, id_value, "response_too_large", "response exceeds transport limit");
         }
-        if (request_caller.marks(parsed.value)) |marks| recordProvenLink(self, parsed.arena.allocator(), marks, method, params, response);
+        if (guarded) |marks| {
+            errdefer self.allocator.free(response);
+            recordProvenLink(self, parsed.arena.allocator(), marks, method, params, response);
+            if (try privateChatsHidden(self, parsed.arena.allocator(), id_value, marks, method, params, response)) |hidden| {
+                self.allocator.free(response);
+                response = hidden;
+            }
+        }
         // Rows from before tokens were hidden on their way in, and whatever
         // else quotes one.
         if (!returnsForeignText(method)) secret_text.hideWhole(response);
@@ -6296,7 +6318,8 @@ pub const Daemon = struct {
                 defer read_guard.deinit();
                 read_guard.beginSnapshot() catch |err| return try storeErrorResponse(self.allocator, id_value, err);
                 defer read_guard.endSnapshot();
-                break :blk loadThreadListResult(arena, read_guard.store(), req) catch |err| {
+                const skip = if (params == .object) jsonString(params.object.get(chat_private.SKIP_FIELD) orelse .null) else null;
+                break :blk loadThreadListResult(arena, read_guard.store(), req, skip) catch |err| {
                     return try storeErrorResponse(self.allocator, id_value, err);
                 };
             };
@@ -15951,6 +15974,8 @@ fn loadThreadListResult(
     allocator: std.mem.Allocator,
     store: *daemon_store.Store,
     request: store_protocol.ThreadListRequest,
+    /// See `chat_private.SKIP_FIELD`.
+    skip_chats_json: ?[]const u8,
 ) daemon_store.StoreError!store_protocol.ThreadListResult {
     if (request.query.len > MAX_THREAD_LIST_QUERY_BYTES) return error.InvalidParams;
     const limit = try boundedPageLimit(request.limit);
@@ -15994,6 +16019,7 @@ fn loadThreadListResult(
         \\       or exists (select 1 from thread_issue_links l
         \\                  where l.workspace_id = w.workspace_id and l.local_thread_id = t.local_thread_id
         \\                    and ('#' || l.key = trim(?5) or instr(lower(l.title), lower(?5)) > 0)))
+        \\  and (?7 is null or w.workspace_id || ' ' || t.local_thread_id not in (select value from json_each(?7)))
         \\order by
         \\  case when ?6 = 1 then -(case when t.last_activity_at >= 1000000000000
         \\    then t.last_activity_at / 1000 else coalesce(t.last_activity_at, 0) end)
@@ -16001,7 +16027,7 @@ fn loadThreadListResult(
         \\  t.sort_index asc, t.local_thread_id asc
         \\limit ?2 offset ?3
     ,
-        .{ request.workspace_id, fetch_limit, offset_i64, open_filter, request.query, @as(i64, @intFromBool(request.recent_first)) },
+        .{ request.workspace_id, fetch_limit, offset_i64, open_filter, request.query, @as(i64, @intFromBool(request.recent_first)), skip_chats_json },
     ) catch return error.StoreUnavailable;
     defer rows.deinit();
     while (rows.next()) |row| {
@@ -17949,7 +17975,7 @@ fn handleSessionizerRequestBytes(daemon: *Daemon, request: []u8) anyerror![]u8 {
         return errorResponseAlloc(daemon.allocator, .null, "invalid_request", "malformed request");
     };
     switch (class) {
-        .slow_registry => return daemon.handleSlowRegistryRequest(daemon.allocator, request) catch |err|
+        .slow_registry => return slowRegistryResponse(daemon, request) catch |err|
             errorResponseAlloc(daemon.allocator, .null, "internal_error", @errorName(err)),
         .store_snapshot_replace => return daemon.handleSnapshotReplaceRequest(trimmed) catch |err|
             errorResponseAlloc(daemon.allocator, .null, "internal_error", @errorName(err)),
@@ -17958,15 +17984,8 @@ fn handleSessionizerRequestBytes(daemon: *Daemon, request: []u8) anyerror![]u8 {
         // chat.turn.start: handler owns short lockDaemon sections + store seam.
         .unlocked_method => return daemon.handleRequest(trimmed) catch |err|
             errorResponseAlloc(daemon.allocator, .null, "internal_error", @errorName(err)),
-        .normal => {
-            lockDaemon(daemon);
-            const response = daemon.handleRequest(trimmed) catch |err| {
-                daemon.mutex.unlock();
-                return errorResponseAlloc(daemon.allocator, .null, "internal_error", @errorName(err));
-            };
-            daemon.mutex.unlock();
-            return response;
-        },
+        .normal => return daemon.handleRequestWith(trimmed, true) catch |err|
+            errorResponseAlloc(daemon.allocator, .null, "internal_error", @errorName(err)),
     }
 }
 
@@ -20404,6 +20423,8 @@ fn remoteHostsCallResponse(daemon: *Daemon, id_value: std.json.Value, params: st
         if (req_workspace_id) |ws| try rpc_params.put(arena, "workspace_id", .{ .string = ws });
     }
 
+    // That machine cannot see that an agent asks, and keeps its own private chats.
+    try rpc_params.put(arena, "via_agent", .{ .bool = true });
     var outcome = daemon.remote_hosts.call(.foreground, resolved.profile_id, host_runtime_id, null, rpc_method, .{ .object = rpc_params }) catch |err| {
         if (err == error.HostAccessRevoked) {
             lockStoreService(svc);
@@ -20432,6 +20453,7 @@ fn remoteHostsCallResponse(daemon: *Daemon, id_value: std.json.Value, params: st
         try compact_params.put(arena, "last_n", .{ .integer = 40 });
         try compact_params.put(arena, "include_tools", .{ .bool = false });
         try compact_params.put(arena, "max_body_bytes", .{ .integer = 4096 });
+        try compact_params.put(arena, "via_agent", .{ .bool = true });
         if (daemon.remote_hosts.call(.foreground, resolved.profile_id, host_runtime_id, null, rpc_method, .{ .object = compact_params })) |compact_outcome| {
             outcome.deinit(allocator);
             outcome = compact_outcome;
@@ -21219,6 +21241,7 @@ fn remoteTurnControlResponse(
         try rpc_params.put(arena, "after_seq", .{ .integer = jsonI64(args_obj.get("after_seq") orelse .null) orelse 0 });
         const requested_max = jsonI64(args_obj.get("max_bytes") orelse .null) orelse REMOTE_CHAT_TAIL_MAX_BYTES;
         try rpc_params.put(arena, "max_bytes", .{ .integer = @min(@max(requested_max, 1), REMOTE_CHAT_TAIL_MAX_BYTES) });
+        try rpc_params.put(arena, "via_agent", .{ .bool = true });
     } else if (std.mem.eql(u8, tool_name, "approve_chat_turn")) {
         const call_id = jsonString(args_obj.get("call_id") orelse .null) orelse
             return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "approve_chat_turn requires call_id");
@@ -21383,6 +21406,7 @@ fn forwardRemoteTurnRpc(
         if (std.mem.eql(u8, rpc_method, "chat.turn.tail")) {
             if (params.object.get("after_seq")) |v| try forward_params.put(arena, "after_seq", v);
             if (params.object.get("wait_ms")) |v| try forward_params.put(arena, "wait_ms", v);
+            if (approval_policy.fromAgent(params.object)) try forward_params.put(arena, "via_agent", .{ .bool = true });
             const requested_max = jsonI64(params.object.get("max_bytes") orelse .null) orelse REMOTE_CHAT_TAIL_MAX_BYTES;
             try forward_params.put(arena, "max_bytes", .{ .integer = @min(@max(requested_max, 1), REMOTE_CHAT_TAIL_MAX_BYTES) });
         } else if (std.mem.eql(u8, rpc_method, "chat.turn.approve")) {
@@ -22288,7 +22312,7 @@ fn agentTurnAccess(daemon: *Daemon, arena: std.mem.Allocator, params: std.json.O
     return try agentThreadAccess(svc.store.conn, arena, limit, workspace_id, thread_id, provider, counts);
 }
 
-// ---- proven links (chat_origins.zig) ----
+// ---- private chats and proven links (chat_private.zig, chat_origins.zig) ----
 
 /// The chat behind an agent's marks, or null when it proves none.
 fn provenAgent(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks) error{OutOfMemory}!?chat_starters.Chat {
@@ -22296,6 +22320,92 @@ fn provenAgent(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.
     // A key that is not good (any more) settles it, whatever else is there.
     if ((marks.first.get(chat_keys.FIELD) orelse .null) != .null) return null;
     return if (marks.second) |second| try provenCaller(daemon, arena, second) else null;
+}
+
+/// What this agent may not read, or null for nothing. Take no lock before
+/// calling. Without a mark on any chat this is one look at an empty table.
+fn hiddenChats(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks) !?chat_private.Hidden {
+    lockDaemon(daemon);
+    const service = daemon.store_service;
+    if (service) |svc| _ = svc.lifetime_pins.fetchAdd(1, .monotonic);
+    daemon.mutex.unlock();
+    const svc = service orelse return null;
+    defer _ = svc.lifetime_pins.fetchSub(1, .monotonic);
+    {
+        var read_guard = svc.acquireReadView();
+        defer read_guard.deinit();
+        if (!try chat_private.any(read_guard.store().conn)) return null;
+    }
+    const reader: chat_private.Reader = if (try provenAgent(daemon, arena, marks)) |chat| .{ .chat = chat } else .unproven_agent;
+    var hidden = blk: {
+        var read_guard = svc.acquireReadView();
+        defer read_guard.deinit();
+        break :blk (try chat_private.Hidden.load(read_guard.store().conn, arena, reader)) orelse return null;
+    };
+    // Turns that have no stored row yet.
+    lockDaemon(daemon);
+    defer daemon.mutex.unlock();
+    for (daemon.chat_turns.items) |turn| try addHiddenTurn(&hidden, arena, turn);
+    for (daemon.queued_agent_prompts.items) |queued| try addHiddenTurn(&hidden, arena, queued.turn);
+    return hidden;
+}
+
+fn addHiddenTurn(hidden: *chat_private.Hidden, arena: std.mem.Allocator, turn: *const ChatTurn) !void {
+    if (hidden.contains(.{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id })) try hidden.add(arena, try arena.dupe(u8, turn.turn_id));
+}
+
+/// The refusal for an agent that asks for a private chat of somebody else's.
+/// Also makes a search leave out what it may not find.
+fn privateChatRefusal(daemon: *Daemon, arena: std.mem.Allocator, id_value: std.json.Value, marks: request_caller.Marks, method: []const u8, params: *std.json.Value) !?[]u8 {
+    const hidden = (hiddenChats(daemon, arena, marks) catch |err| return try privateCheckFailed(daemon, id_value, err)) orelse return null;
+    if (hidden.refuses(method, params.*)) return try errorResponseAlloc(daemon.allocator, id_value, chat_private.REFUSAL_CODE, chat_private.REFUSAL);
+    if (std.mem.eql(u8, method, store_protocol.METHOD_CHAT_THREAD_LIST) and params.* == .object) {
+        const query = jsonString(params.object.get("query") orelse .null) orelse "";
+        if (query.len > 0) try params.object.put(arena, chat_private.SKIP_FIELD, .{ .string = try hidden.searchSkipAlloc(arena) });
+    }
+    return null;
+}
+
+/// What an agent gets instead of `response`, or null to leave it. Looks again:
+/// a chat may have become private while the call waited.
+fn privateChatsHidden(daemon: *Daemon, arena: std.mem.Allocator, id_value: std.json.Value, marks: request_caller.Marks, method: []const u8, params: std.json.Value, response: []const u8) !?[]u8 {
+    const hidden = (hiddenChats(daemon, arena, marks) catch |err| return try privateCheckFailed(daemon, id_value, err)) orelse return null;
+    if (hidden.refuses(method, params)) return try errorResponseAlloc(daemon.allocator, id_value, chat_private.REFUSAL_CODE, chat_private.REFUSAL);
+    return hidden.blankAlloc(daemon.allocator, arena, response) catch |err| try privateCheckFailed(daemon, id_value, err);
+}
+
+/// Starting and stopping processes does not go through `handleRequest`.
+fn slowRegistryResponse(daemon: *Daemon, request: []const u8) ![]u8 {
+    const response = try daemon.handleSlowRegistryRequest(daemon.allocator, request);
+    errdefer daemon.allocator.free(response);
+    var parsed = try std.json.parseFromSlice(std.json.Value, daemon.allocator, request, .{});
+    defer parsed.deinit();
+    const marks = request_caller.marks(parsed.value) orelse return response;
+    const method = jsonString(parsed.value.object.get("method") orelse .null) orelse "";
+    const params = parsed.value.object.get("params") orelse .null;
+    const hidden = (try privateChatsHidden(daemon, parsed.arena.allocator(), parsed.value.object.get("id") orelse .null, marks, method, params, response)) orelse return response;
+    daemon.allocator.free(response);
+    return hidden;
+}
+
+fn privateCheckFailed(daemon: *Daemon, id_value: std.json.Value, err: anyerror) ![]u8 {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    log.warn("private chats not checked: {s}", .{@errorName(err)});
+    return storeErrorResponse(daemon.allocator, id_value, error.StoreUnavailable);
+}
+
+/// `request_caller.METHOD_FILTER`.
+fn privateFilterResponse(daemon: *Daemon, arena: std.mem.Allocator, id_value: std.json.Value, agent: ?request_caller.Marks, params: std.json.Value) ![]u8 {
+    const hidden = if (agent) |marks| hiddenChats(daemon, arena, marks) catch |err| return try privateCheckFailed(daemon, id_value, err) else null;
+    const answer = if (params == .object) jsonString(params.object.get("response") orelse .null) else null;
+    const blanked: ?[]const u8 = if (hidden) |value| if (answer) |text|
+        value.blankAlloc(arena, arena, text) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return try errorResponseAlloc(daemon.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "response is not JSON"),
+        }
+    else
+        null else answer;
+    return try okValueResponse(daemon.allocator, id_value, .{ .active = hidden != null, .response = blanked });
 }
 
 /// Best effort, after an agent's call linked a chat: the link stands either
@@ -32437,6 +32547,10 @@ fn dispatchParentDeliveriesOnce(daemon: *Daemon) !void {
         defer rows.deinit();
         while (rows.next()) |row| try pending.append(arena, .{ .task = try arena.dupe(u8, row.text(0)), .link = try arena.dupe(u8, row.text(1)), .revision = row.int(2), .workspace = try arena.dupe(u8, row.text(3)), .parent = try arena.dupe(u8, row.text(4)), .child = try arena.dupe(u8, row.text(5)), .status = try arena.dupe(u8, row.text(6)), .summary = try dupeHidden(arena, row.text(7)), .child_workspace = try arena.dupe(u8, row.text(8)) });
         if (rows.err) |err| return err;
+        for (pending.items) |*delivery| {
+            const parent: chat_private.Reader = .{ .chat = .{ .workspace_id = delivery.workspace, .thread_id = delivery.parent } };
+            if (!try chat_private.mayRead(svc.store.conn, arena, parent, .{ .workspace_id = delivery.child_workspace, .thread_id = delivery.child })) delivery.summary = chat_private.REPORT;
+        }
     }
     // One turn per parent per dispatch: a backlog of child results (parent
     // busy, unsteerable, or many children finishing together) arrives as one
@@ -45810,7 +45924,7 @@ test "a chat lowered just as a message starts stays lowered, unless it is the us
     try std.testing.expect((try A.settled(&daemon, "by-verde")).capped_by_chat);
 }
 
-/// For the tests of proven links: chats at work whose
+/// Shared by the tests of proven links and private chats: chats at work whose
 /// agents hold a key.
 const ChatsTest = struct {
     daemon: *Daemon,
@@ -45884,6 +45998,13 @@ const ChatsTest = struct {
     fn key(self: ChatsTest, of: chat_starters.Chat) ![]const u8 {
         const issued = try self.daemon.chat_keys.issueForChat(self.daemon.allocator, .{ .workspace_id = of.workspace_id, .thread_id = of.thread_id });
         return self.arena.dupe(u8, &issued);
+    }
+
+    fn mark(self: ChatsTest, id: []const u8, on: bool) !void {
+        const svc = self.daemon.store_service.?;
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        if (on) try chat_private.set(svc.store.conn, chat(id), 5) else try chat_private.clear(svc.store.conn, chat(id));
     }
 
     /// The raw answer. `caller` is the JSON of `request_caller.FIELD`, "" for
@@ -45972,6 +46093,287 @@ test "the daemon records a link only for the chat that proved it made it" {
     try std.testing.expectEqualStrings("", testPrErrorCode(sub));
     try std.testing.expectEqual(@as(usize, 0), (try t.provenLinks("own")).len);
     try std.testing.expectEqualStrings("boss", (try H.starter(&daemon, arena, "own")).?.thread_id);
+}
+
+test "no chat is private until marked, and a marked one shows other agents nothing" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    const root = std.fs.path.dirname(db_path).?;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const T = ChatsTest;
+    const t = try T.init(&daemon, arena, root);
+
+    const Read = struct { method: []const u8, params: []const u8 };
+    // What asks for the one chat, and what lists chats and names it.
+    const direct = [_]Read{
+        .{ .method = "chat.thread.get", .params = "{\"workspace_id\":\"ws\",\"local_thread_id\":\"secret\"}" },
+        .{ .method = "chat.message.list", .params = "{\"workspace_id\":\"ws\",\"local_thread_id\":\"secret\"}" },
+        .{ .method = "chat.turn.record", .params = "{\"turn_id\":\"secret-old\"}" },
+        .{ .method = "chat.turn.tail", .params = "{\"turn_id\":\"secret-1\"}" },
+        .{ .method = "chat.tasks.get", .params = "{\"task_id\":\"secret-task\"}" },
+        .{ .method = "chat.tasks.watch", .params = "{\"task_ids\":[\"secret-task\"]}" },
+        .{ .method = "chat.links.list", .params = "{\"workspace_id\":\"ws\",\"parent_thread_id\":\"secret\"}" },
+        .{ .method = "chat.question.list", .params = "{\"thread_id\":\"secret\"}" },
+    };
+    const lists = [_]Read{
+        .{ .method = "chat.thread.list", .params = "{\"workspace_id\":\"ws\"}" },
+        .{ .method = "chat.links.list", .params = "{\"workspace_id\":\"ws\",\"parent_thread_id\":\"boss\"}" },
+        .{ .method = "chat.turn.list", .params = "{}" },
+        .{ .method = "core.snapshot", .params = "{}" },
+        .{ .method = "companion.crew.list", .params = "{}" },
+        .{ .method = "companion.needs_you.list", .params = "{}" },
+        .{ .method = "chat.question.list", .params = "{}" },
+        .{ .method = "process.list", .params = "{\"workspace\":{\"workspace_id\":\"ws\"},\"include_outcomes\":true}" },
+        .{ .method = "workspace.list", .params = "{}" },
+        .{ .method = "core.changes", .params = "{}" },
+        .{ .method = "lease.check", .params = "{\"workspace\":{\"workspace_id\":\"ws\"},\"owner\":\"x\",\"command\":\"make\"}" },
+        .{ .method = "companion.list", .params = "{}" },
+    };
+    const search = "{\"workspace_id\":\"ws\",\"query\":\"tulip\"}";
+    const token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, t.wren.thread_id);
+    const strangers = [_][]const u8{
+        "{\"via_agent\":true}",
+        "true",
+        try t.withKey("vck1_nope"),
+        try t.withKey(t.peer),
+        // It linked the chat, which makes it no owner.
+        try t.withKey(t.boss),
+        // One of the two proofs is somebody else's.
+        try std.fmt.allocPrint(arena, "{{\"via_agent\":true,\"chat_key\":\"{s}\",\"caller_token\":\"{s}\"}}", .{ t.peer, token }),
+    };
+    const owners = [_][]const u8{ try t.withKey(t.secret), try t.withKey(t.her) };
+
+    // Off: every agent reads every chat, to the byte what a person reads.
+    var before: [direct.len + lists.len + 1][]const u8 = undefined;
+    for (direct ++ lists ++ [_]Read{.{ .method = "chat.thread.list", .params = search }}, &before) |read, *answer| {
+        errdefer std.debug.print("{s}\n", .{read.method});
+        answer.* = try t.ask(read.method, read.params, "");
+        errdefer std.debug.print("{s} {s}\n", .{ read.method, answer.* });
+        try std.testing.expect(!T.has(answer.*, "\"error\":{"));
+        for (strangers ++ owners) |caller| try std.testing.expectEqualStrings(answer.*, try t.ask(read.method, read.params, caller));
+    }
+    for (before[0..2]) |answer| try std.testing.expect(T.has(answer, "tulip"));
+
+    try t.mark("secret", true);
+    // The person, the chat itself and its companion notice nothing.
+    for (direct ++ lists ++ [_]Read{.{ .method = "chat.thread.list", .params = search }}, before) |read, answer| {
+        errdefer std.debug.print("{s}\n", .{read.method});
+        for ([_][]const u8{""} ++ owners) |caller| try std.testing.expectEqualStrings(answer, try t.ask(read.method, read.params, caller));
+    }
+    for (strangers) |caller| {
+        for (direct) |read| {
+            const answer = try t.ask(read.method, read.params, caller);
+            errdefer std.debug.print("{s} {s}\n", .{ read.method, answer });
+            try std.testing.expect(T.has(answer, "\"code\":\"" ++ chat_private.REFUSAL_CODE ++ "\"") and T.has(answer, chat_private.REFUSAL));
+            try std.testing.expect(!T.has(answer, "tulip") and !T.has(answer, "secret"));
+        }
+        for (lists) |read| {
+            const answer = try t.ask(read.method, read.params, caller);
+            errdefer std.debug.print("{s} {s}\n", .{ read.method, answer });
+            _ = try std.json.parseFromSliceLeaky(std.json.Value, arena, answer, .{});
+            try std.testing.expect(!T.has(answer, "\"error\":{"));
+            try std.testing.expect(!T.has(answer, "tulip") or !T.has(answer, "secret"));
+            try std.testing.expect(!T.has(answer, "tulip plans") and !T.has(answer, "tulip d") and !T.has(answer, "session-secret"));
+        }
+        // It is listed as private, and a search does not find it.
+        const listed = try t.ask("chat.thread.list", "{\"workspace_id\":\"ws\"}", caller);
+        try std.testing.expect(T.has(listed, "\"title\":\"" ++ chat_private.TITLE ++ "\""));
+        const found = try std.json.parseFromSliceLeaky(std.json.Value, arena, try t.ask("chat.thread.list", search, caller), .{});
+        try std.testing.expect(!T.has(try std.json.Stringify.valueAlloc(arena, found, .{}), "secret"));
+        // The other chats are as readable as ever.
+        const peer = "{\"workspace_id\":\"ws\",\"local_thread_id\":\"peer\"}";
+        try std.testing.expect(T.has(try t.ask("chat.thread.get", peer, caller), "a daisy and a tulip"));
+    }
+    // The marks other calls carry in their params count too.
+    for ([_][]const u8{ "\"via_mcp\":true", "\"via_agent\":true", "\"caller_token\":\"x\"" }) |field| {
+        const params = try std.fmt.allocPrint(arena, "{{\"workspace_id\":\"ws\",\"local_thread_id\":\"secret\",{s}}}", .{field});
+        try std.testing.expect(T.has(try t.ask("chat.thread.get", params, ""), chat_private.REFUSAL_CODE));
+    }
+
+    // The desktop app answers as the person; the bridge has the daemon blank it.
+    const from_app = "{\\\"result\\\":{\\\"threads\\\":[{\\\"local_thread_id\\\":\\\"secret\\\",\\\"title\\\":\\\"Tulip plans\\\"}]}}";
+    for (strangers) |caller| {
+        try std.testing.expect(T.has(try t.ask(request_caller.METHOD_FILTER, "{}", caller), "\"active\":true"));
+        const answer = try t.ask(request_caller.METHOD_FILTER, "{\"response\":\"" ++ from_app ++ "\"}", caller);
+        try std.testing.expect(T.has(answer, "secret") and T.has(answer, chat_private.TITLE) and !T.has(answer, "tulip"));
+    }
+    for ([_][]const u8{""} ++ owners) |caller|
+        try std.testing.expect(T.has(try t.ask(request_caller.METHOD_FILTER, "{}", caller), "\"active\":false"));
+
+    // No method, and no field of one, sets or takes away the mark.
+    for ([_][]const u8{ "chat.private.set", "chat.private.clear", "chat.thread.private" }) |method|
+        try std.testing.expect(T.has(try t.ask(method, "{\"workspace_id\":\"ws\",\"local_thread_id\":\"peer\",\"private\":true}", ""), "\"error\":{"));
+    for ([_][2][]const u8{ .{ "secret", "false" }, .{ "peer", "true" } }) |pair| {
+        const save = try std.fmt.allocPrint(arena, "{{\"mutation\":{{\"request_key\":\"save-{s}\",\"client_id\":\"c\"}},\"workspace_id\":\"ws\",\"private\":{s},\"thread\":{{\"local_thread_id\":\"{s}\",\"title\":\"Tulip plans\",\"private\":{s}}}}}", .{ pair[0], pair[1], pair[0], pair[1] });
+        _ = try t.ask("chat.thread.upsert", save, "");
+    }
+    {
+        const svc = daemon.store_service.?;
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        try std.testing.expect(try chat_private.isPrivate(svc.store.conn, T.chat("secret")));
+        try std.testing.expect(!try chat_private.isPrivate(svc.store.conn, T.chat("peer")));
+    }
+
+    // Off again, everybody reads it again.
+    try t.mark("secret", false);
+    try std.testing.expect(T.has(try t.ask(direct[0].method, direct[0].params, strangers[0]), "buy tulip bulbs"));
+}
+
+test "a chat that turns private while an agent waits for its next words says none" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    const root = std.fs.path.dirname(db_path).?;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const t = try ChatsTest.init(&daemon, arena, root);
+
+    const Waiting = struct {
+        daemon: *Daemon,
+        response: ?[]u8 = null,
+        fn run(self: *@This()) void {
+            var request = "{\"id\":1,\"method\":\"chat.turn.tail\",\"params\":{\"turn_id\":\"secret-1\",\"wait_ms\":600,\"after_seq\":9999},\"caller\":{\"via_agent\":true}}".*;
+            self.response = handleSessionizerRequestBytes(self.daemon, &request) catch null;
+        }
+    };
+    var waiting: Waiting = .{ .daemon = &daemon };
+    const thread = try std.Thread.spawn(.{}, Waiting.run, .{&waiting});
+    sleepMs(150);
+    try t.mark("secret", true);
+    thread.join();
+    const response = waiting.response orelse return error.TestUnexpectedResult;
+    defer allocator.free(response);
+    try std.testing.expect(std.mem.indexOf(u8, response, chat_private.REFUSAL_CODE) != null);
+}
+
+test "what a private chat tells its parent, its companion's prompt and a question stays private" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    const root = std.fs.path.dirname(db_path).?;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const T = ChatsTest;
+    const t = try T.init(&daemon, arena, root);
+    const conn = daemon.store_service.?.store.conn;
+
+    // "third" is linked by Wren, not started by her.
+    try chat_links.linkAcross(conn, arena, companions.HOME_WORKSPACE_ID, t.wren.thread_id, "ws", "third");
+    try conn.execNoArgs("update threads set title='Rose garden' where local_thread_id='third'");
+    for ([_][]const u8{ "third", "secret" }) |id| try chat_links.createTask(conn, try std.fmt.allocPrint(arena, "{s}-now", .{id}), "ws", id, "mcp", 20);
+    const digest = struct {
+        fn of(c: zqlite.Conn, a: std.mem.Allocator, id: []const u8) ![]const u8 {
+            return @import("../daemon/companion_prompt.zig").buildCrewDigestAlloc(c, a, id);
+        }
+    }.of;
+    const open = try digest(conn, arena, t.wren.id);
+    try std.testing.expect(T.has(open, "Rose garden") and T.has(open, "Tulip plans"));
+    const question = struct {
+        fn owner(c: zqlite.Conn, a: std.mem.Allocator, turn: []const u8, thread: []const u8) !?[]const u8 {
+            try c.exec("insert into chat_turns(turn_id,workspace_id,local_thread_id,status,started_at_ms,provider) values(?,'ws',?,'running',3,'codex')", .{ turn, thread });
+            const raw = try std.json.Stringify.valueAlloc(a, .{ .thread_id = thread, .turn_id = turn, .title = "Bulbs", .questions = .{.{ .id = "q", .kind = "yes_no", .question = "Buy tulips?" }} }, .{});
+            return (try chat_questions.create(c, a, try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}), 20)).companion_thread;
+        }
+    }.owner;
+    try std.testing.expectEqualStrings(t.wren.thread_id, (try question(conn, arena, "third-q1", "third")).?);
+
+    try t.mark("third", true);
+    try t.mark("secret", true);
+    const shut = try digest(conn, arena, t.wren.id);
+    // Her own private crew stays hers; the other one has no title.
+    try std.testing.expect(!T.has(shut, "Rose garden") and T.has(shut, chat_private.TITLE) and T.has(shut, "Tulip plans"));
+    // It asks the person instead, and the companion that owns one as before.
+    try std.testing.expect(try question(conn, arena, "third-q2", "third") == null);
+    try std.testing.expectEqualStrings(t.wren.thread_id, (try question(conn, arena, "secret-q1", "secret")).?);
+}
+
+test "a private chat reports to a parent that it is done, not what it said" {
+    const allocator = std.testing.allocator;
+    const c_env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    if (c_env.setenv(SESSION_DAEMON_CHAT_STUB_ENV_NAME, "1", 1) != 0) return error.SetEnvFailed;
+    defer _ = c_env.unsetenv(SESSION_DAEMON_CHAT_STUB_ENV_NAME);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    const root = std.fs.path.dirname(db_path).?;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    daemon.delivering.store(true, .release);
+    defer for (daemon.chat_turns.items) |turn| if (turn.worker_thread) |thread| {
+        thread.join();
+        turn.worker_thread = null;
+    };
+    const store = &daemon.store_service.?.store;
+    _ = try store.upsertWorkspace(.{
+        .mutation = .{ .request_key = "ws", .client_id = "test" },
+        .workspace = .{ .workspace_id = "ws", .label = "Project", .path = root },
+    });
+    for ([_][]const u8{ "parent", "crew" }) |id| _ = try store.upsertThread(.{
+        .mutation = .{ .request_key = id, .client_id = "test" },
+        .workspace_id = "ws",
+        .thread = .{ .local_thread_id = id, .title = "Garden", .provider = "opencode", .harness = "local_cli", .model_ref = "opencode:test-model" },
+    });
+    try chat_links.link(store.conn, allocator, "ws", "parent", "crew");
+    // A milestone, a blocker and a result, first as ever, then in private.
+    for ([_]bool{ false, true }) |private| {
+        if (private) try chat_private.set(store.conn, .{ .workspace_id = "ws", .thread_id = "crew" }, 5);
+        for ([_][]const u8{ "milestone", "blocked", "completed" }) |kind| {
+            const task = try std.fmt.allocPrint(arena, "crew-{s}-{}", .{ kind, private });
+            try chat_links.createTask(store.conn, task, "ws", "crew", "mcp", nowMs());
+            // The same words twice in one run are told once.
+            const words = if (private) "bought tulips today" else "bought tulips";
+            if (std.mem.eql(u8, kind, "milestone"))
+                try std.testing.expect(try chat_links.postMilestone(store.conn, task, words, nowMs()))
+            else
+                try chat_links.updateTask(store.conn, task, kind, words, null, null, nowMs());
+            const before = daemon.chat_turns.items.len;
+            try dispatchParentDeliveriesOnce(&daemon);
+            try std.testing.expectEqual(before + 1, daemon.chat_turns.items.len);
+            const turn = daemon.chat_turns.items[before];
+            if (turn.worker_thread) |thread| {
+                thread.join();
+                turn.worker_thread = null;
+            }
+            const told = try std.mem.concat(arena, u8, &.{ turn.request.prompt, turn.orchestration_note orelse "" });
+            errdefer std.debug.print("{s}: {s}\n", .{ task, told });
+            try std.testing.expect(std.mem.indexOf(u8, told, task) != null);
+            try std.testing.expectEqual(!private, std.mem.indexOf(u8, told, "bought tulips") != null);
+            try std.testing.expectEqual(private, std.mem.indexOf(u8, told, chat_private.REPORT) != null);
+        }
+    }
 }
 
 test "a caller token and a chat key are hidden wherever an agent's words come in or go out" {

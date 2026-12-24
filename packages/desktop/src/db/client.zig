@@ -6,6 +6,7 @@ const zqlite = @import("zqlite");
 
 const schema = @import("schema.zig");
 const db_types = @import("types.zig");
+const PRIVATE_TITLE = @import("../daemon/request_caller.zig").PRIVATE_TITLE;
 const migration_fixture = @import("migration_fixture.zig");
 const provider_types = @import("../providers/types.zig");
 
@@ -104,6 +105,32 @@ pub const Client = struct {
     /// Load projection metadata without materializing transcript bodies.
     pub fn loadBounded(self: *const Self, backing_allocator: std.mem.Allocator) !?LoadedState {
         return self.loadSnapshot(backing_allocator, NoopLoadHook{}, false);
+    }
+
+    /// Blanks every private chat (daemon/chat_private.zig) in `loaded`, for a
+    /// reader that cannot prove one of them is its own.
+    pub fn hidePrivateChats(self: *const Self, loaded: *LoadedState) !void {
+        // A store no daemon has opened since the table exists has none.
+        const table = (try self.conn.row("select 1 from sqlite_master where type='table' and name='chat_private'", .{})) orelse return;
+        table.deinit();
+        const allocator = loaded.arena.allocator();
+        const projects = try allocator.dupe(db_types.PersistedProject, loaded.value.projects);
+        for (projects) |*project| {
+            const threads = try allocator.dupe(db_types.PersistedThread, project.threads orelse continue);
+            for (threads) |*thread| {
+                const row = (try self.conn.row("select 1 from chat_private where workspace_id=?1 and local_thread_id=?2", .{ project.id orelse project.path, thread.local_thread_id orelse continue })) orelse continue;
+                row.deinit();
+                thread.* = .{
+                    .title = PRIVATE_TITLE,
+                    .local_thread_id = thread.local_thread_id,
+                    .archived = thread.archived,
+                    .last_activity_at = thread.last_activity_at,
+                    .provider = thread.provider,
+                };
+            }
+            project.threads = threads;
+        }
+        loaded.value.projects = projects;
     }
 
     /// Load the page of at most `limit` rows immediately preceding
@@ -1080,6 +1107,36 @@ fn testExpectLegacyFixtureState(state: PersistedState, expected_reasoning_varian
     try testing.expectEqualStrings("workspace-archive", state.chat_completions[1].workspace_id);
     try testing.expectEqualStrings("thread-workspace-archive", state.chat_completions[1].local_thread_id);
     try testing.expectEqual(@as(i64, 1700000007000), state.chat_completions[1].completed_at_ms);
+}
+
+test "private chats are blanked for a reader that cannot prove itself" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pref_path = try testDirPathAlloc(tmp.dir, testing.allocator);
+    defer testing.allocator.free(pref_path);
+    {
+        var writer = try testInitMigrated(testing.allocator, pref_path);
+        defer writer.deinit();
+        try testSeedThread(writer.conn, "ws", "Garden", "/tmp/garden", "secret", "Tulips");
+        try testSeedMessage(writer.conn, "secret", 0, 0, "You", "buy tulips");
+    }
+    for ([_]enum { no_table, unmarked, marked }{ .no_table, .unmarked, .marked }) |state| {
+        if (state != .no_table) {
+            const conn = try testOpenDatabase(testing.allocator, pref_path);
+            defer conn.close();
+            try @import("../daemon/chat_private.zig").initialize(conn);
+            if (state == .marked) try @import("../daemon/chat_private.zig").set(conn, .{ .workspace_id = "ws", .thread_id = "secret" }, 1);
+        }
+        var reader = try Client.initReadOnly(testing.allocator, pref_path);
+        defer reader.deinit();
+        var loaded = (try reader.load(testing.allocator)).?;
+        defer loaded.deinit();
+        try reader.hidePrivateChats(&loaded);
+        const thread = loaded.value.projects[0].threads.?[0];
+        try testing.expectEqualStrings("secret", thread.local_thread_id.?);
+        try testing.expectEqualStrings(if (state == .marked) PRIVATE_TITLE else "Tulips", thread.title);
+        try testing.expectEqual(@as(usize, if (state == .marked) 0 else 1), thread.messages.len);
+    }
 }
 
 test "read-only open cannot migrate a legacy database" {

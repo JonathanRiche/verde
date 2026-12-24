@@ -12928,6 +12928,45 @@ fn releaseChat(io: std.Io, client: *headless.Client, turn_id: []const u8) !void 
     try waitChatTurnTerminal(io, client, turn_id, true);
 }
 
+/// A chat marked private, read the real way: from each agent's MCP client and
+/// from a shell to the daemon. `own` is the agent at work in it.
+fn expectPrivateChat(it: *ChatKeyIt, endpoint: []const u8, pref: []const u8, thread: []const u8, turn_id: []const u8, own: ChatKeyIt.Agent, others: []const ChatKeyIt.Agent) !void {
+    const chat_private = @import("daemon/chat_private.zig");
+    const title = "Tulip plans";
+    const conn = try zqlite.open(try it.arena.dupeSentinel(u8, try std.fs.path.join(it.arena, &.{ pref, "state.sqlite" }), 0), zqlite.OpenFlags.EXResCode);
+    defer conn.close();
+    try conn.busyTimeout(5_000);
+    try conn.exec("update threads set title=? where local_thread_id=?", .{ title, thread });
+
+    for ([_]bool{ false, true }) |private| {
+        if (private) try chat_private.set(conn, .{ .workspace_id = "ws-keys", .thread_id = thread }, 1);
+        for (0..others.len + 1) |index| {
+            const agent = if (index < others.len) others[index] else own;
+            const readable = !private or index == others.len;
+            const answers = [_]std.json.Value{
+                try it.tool(agent, "read_chat_thread", .{ .workspace_id = "ws-keys", .local_thread_id = thread }),
+                try it.tool(agent, "tail_chat_turn", .{ .turn_id = turn_id, .after_seq = 0 }),
+                try it.tool(agent, "list_chat_threads", .{ .workspace_id = "ws-keys" }),
+            };
+            for (answers, [_]bool{ true, false, true }, [_][]const u8{ chat_private.REFUSAL_CODE, chat_private.REFUSAL_CODE, chat_private.TITLE }) |answer, titled, sign| {
+                const text = try std.json.Stringify.valueAlloc(it.arena, answer, .{});
+                const shown = std.mem.indexOf(u8, text, title) != null;
+                if (shown != (readable and titled) or (std.mem.indexOf(u8, text, sign) != null) == readable) {
+                    std.debug.print("headless-daemon-it: private={} read by {s}: {s}\n", .{ private, agent.turn_id, text });
+                    return error.PrivateChatRead;
+                }
+            }
+        }
+        if (try fromShellAlloc(it.arena, it.io, endpoint, "vct1.nope", &.{ "core", "snapshot", "--json" })) |answer| {
+            if ((std.mem.indexOf(u8, answer, title) != null) == private) return error.PrivateChatInShell;
+            std.debug.print("headless-daemon-it: an agent's shell sees the chat: {}\n", .{!private});
+        }
+        const person = try it.client.call("chat.thread.get", .{ .workspace_id = "ws-keys", .local_thread_id = thread });
+        if (std.mem.indexOf(u8, try std.json.Stringify.valueAlloc(it.arena, person.response.result orelse return error.PrivateChatPerson, .{}), title) == null) return error.PrivateChatPerson;
+    }
+    try chat_private.clear(conn, .{ .workspace_id = "ws-keys", .thread_id = thread });
+}
+
 fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     // The agent is a shell script and its settings folders are Linux's.
     if (builtin.os.tag != .linux) return;
@@ -13019,6 +13058,7 @@ fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
 
     // `tasks/update` follows the same rule.
     const by_task = try it.ask(boss_child, "boss-child-2");
+    try expectPrivateChat(&it, isolation.endpoint, pref, boss_child, "boss-child-2", by_task.agent, &.{ peer, boss, bare });
     for ([_]ChatKeyIt.Agent{ peer, boss }, [_]bool{ false, true }) |agent, allowed| {
         const payload = try std.json.Stringify.valueAlloc(arena, .{ .jsonrpc = "2.0", .id = 8, .method = "tasks/update", .params = .{
             .taskId = "boss-child-2",

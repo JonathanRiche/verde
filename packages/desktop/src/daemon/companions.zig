@@ -23,6 +23,7 @@ const companion_rules = @import("companion_rules.zig");
 const companion_decisions = @import("companion_decisions.zig");
 const companion_changes = @import("companion_changes.zig");
 const companion_prompt = @import("companion_prompt.zig");
+const chat_private = @import("chat_private.zig");
 const chat_starters = @import("chat_starters.zig");
 const remote_hosts_store = @import("remote_hosts_store.zig");
 
@@ -329,6 +330,9 @@ fn purgeThread(conn: zqlite.Conn, workspace_id: []const u8, thread_id: []const u
     }
     if (try tableExists(conn, "chat_starters")) {
         try chat_starters.forget(conn, .{ .workspace_id = workspace_id, .thread_id = thread_id });
+    }
+    if (try tableExists(conn, "chat_private")) {
+        try chat_private.clear(conn, .{ .workspace_id = workspace_id, .thread_id = thread_id });
     }
 }
 

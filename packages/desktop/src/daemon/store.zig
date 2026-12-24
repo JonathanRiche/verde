@@ -13,6 +13,7 @@ const chat_threads = @import("../chat/threads.zig");
 const db_types = @import("../db/types.zig");
 const schema = @import("../db/schema.zig");
 const access_store = @import("access_store.zig");
+const chat_private = @import("chat_private.zig");
 const chat_starters = @import("chat_starters.zig");
 const schedules = @import("schedules.zig");
 const connect_store = @import("connect_store.zig");
@@ -513,6 +514,7 @@ pub const Store = struct {
         chat_starters.initialize(conn) catch |err| return mapOpenError(err);
         const companions_v2_reset = @import("companions.zig").initialize(conn) catch |err| return mapOpenError(err);
         @import("chat_origins.zig").initialize(conn) catch |err| return mapOpenError(err);
+        chat_private.initialize(conn) catch |err| return mapOpenError(err);
         @import("remote_hosts_store.zig").initialize(conn) catch |err| return mapOpenError(err);
         @import("peer_intro_store.zig").initialize(conn) catch |err| return mapOpenError(err);
         @import("agent_prompt_queue.zig").initialize(conn) catch |err| return mapOpenError(err);
@@ -874,6 +876,7 @@ pub const Store = struct {
         if (mutation == .snapshot_replace) {
             chat_starters.forgetDeleted(self.conn) catch |err| return mapStoreError(err);
             schedules.forgetDeletedMakers(self.conn) catch |err| return mapStoreError(err);
+            chat_private.reconcile(self.conn) catch |err| return mapStoreError(err);
         }
 
         self.conn.exec(
@@ -4264,6 +4267,7 @@ pub const Store = struct {
         const moved: chat_starters.Chat = .{ .workspace_id = request.workspace_id, .thread_id = request.local_thread_id };
         try chat_starters.move(self.conn, moved, request.target_workspace_id);
         try schedules.moveMaker(self.conn, moved, request.target_workspace_id);
+        try chat_private.move(self.conn, moved, request.target_workspace_id);
         try self.dropClosedThreadPanes(source_row_id, request.local_thread_id, before.items);
     }
 

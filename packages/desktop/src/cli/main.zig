@@ -105,8 +105,8 @@ fn dispatchArgs(allocator: std.mem.Allocator, io: std.Io, argv: []const []const 
         try printCapabilities(allocator, out, parsed.json);
         return .handled;
     }
-    for ([_][]const u8{ "core", "live" }) |links_chats|
-        if (std.mem.eql(u8, parsed.command, links_chats)) markAgentRequests(io);
+    for ([_][]const u8{ "core", "state", "schedule", "live" }) |reads_chats|
+        if (std.mem.eql(u8, parsed.command, reads_chats)) markAgentRequests(io);
     if (std.mem.eql(u8, parsed.command, "core")) {
         try handleCore(allocator, out, io, argv[0], parsed.rest);
         return .handled;
@@ -1420,6 +1420,9 @@ fn handleState(allocator: std.mem.Allocator, out: output.Output, argv: []const [
         return;
     };
     defer loaded.deinit();
+    // The file is read without the daemon, so nothing proves which chat an
+    // agent is: every private chat is somebody else's.
+    if (request_caller.current != null) try client.hidePrivateChats(&loaded);
 
     if (std.mem.eql(u8, command, "workspaces") or std.mem.eql(u8, command, "projects")) {
         try writeStateProjects(allocator, out, loaded.value, json);
@@ -4016,7 +4019,7 @@ fn handleLiveChat(allocator: std.mem.Allocator, out: output.Output, io: std.Io, 
     try sendLiveRequest(allocator, out, io, method, commonPaneParams(argv), json);
 }
 
-/// Tells the daemon when an agent runs this command.
+/// Tells the daemon when an agent runs this command: some chats are private.
 fn markAgentRequests(io: std.Io) void {
     const caller = cliApprovalCaller(io);
     if (caller.via_agent) request_caller.current = .{ .caller_token = caller.token };
@@ -4678,9 +4681,36 @@ fn sendLiveRequestAllocWithTimeout(allocator: std.mem.Allocator, method: []const
     try s.endObject();
     const request_json = try request_writer.toOwnedSlice();
     defer allocator.free(request_json);
-    return try platform_ipc.requestAlloc(allocator, endpoint, request_json, .{
+    const response = try platform_ipc.requestAlloc(allocator, endpoint, request_json, .{
         .timeout_ms = timeout_ms,
     });
+    errdefer allocator.free(response);
+    if (request_caller.current == null or request_caller.answersNoChat(method)) return response;
+    const blanked = (try withoutPrivateChatsAlloc(allocator, pref_path, response)) orelse return response;
+    allocator.free(response);
+    return blanked;
+}
+
+/// What the desktop app answered an agent, with private chats blanked by the
+/// daemon, or null when it hides nothing from this agent. A daemon that is not
+/// there, or too old to know private chats, hides nothing either.
+fn withoutPrivateChatsAlloc(allocator: std.mem.Allocator, pref_path: []const u8, response: []const u8) !?[]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const asked = daemon_client.requestAlloc(arena, pref_path, request_caller.METHOD_FILTER, .{}, 1) catch return null;
+    if (!privateChatsHidden(arena, asked)) return null;
+    const answer = try daemon_client.requestAlloc(arena, pref_path, request_caller.METHOD_FILTER, .{ .response = response }, 2);
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, answer, .{});
+    const result = (if (root == .object) root.object.get("result") else null) orelse return error.PrivateChatsNotChecked;
+    if (result != .object) return error.PrivateChatsNotChecked;
+    return try allocator.dupe(u8, jsonString(result.object.get("response") orelse .null) orelse return error.PrivateChatsNotChecked);
+}
+
+fn privateChatsHidden(arena: std.mem.Allocator, answer: []const u8) bool {
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, answer, .{}) catch return false;
+    const result = (if (root == .object) root.object.get("result") else null) orelse return false;
+    return result == .object and (jsonBool(result.object.get("active") orelse .null) orelse false);
 }
 
 fn sendSessionRequestAlloc(allocator: std.mem.Allocator, _: std.Io, method: []const u8, params: anytype, request_id: u64) ![]u8 {

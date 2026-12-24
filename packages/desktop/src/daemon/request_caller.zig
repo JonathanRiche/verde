@@ -1,15 +1,29 @@
 //! Says on a request that an agent makes it, next to `params`.
 //!
 //! The marks in `params` (approval_policy.zig) each change what a method does,
-//! so most calls never carried them. This one is only read by the check on who
-//! proved a link (chat_origins.zig). Older daemons ignore it, and it is never
-//! stored: it can hold the turn's chat key.
+//! so most reads never carried them. This one is only read by the checks on who
+//! may read a private chat (chat_private.zig) and who proved a link
+//! (chat_origins.zig). Older daemons ignore it, and it is never stored: it can
+//! hold the turn's chat key.
 
 const std = @import("std");
 const approval_policy = @import("approval_policy.zig");
 const chat_keys = @import("chat_keys.zig");
 
 pub const FIELD = "caller";
+
+/// Asks the daemon to hide private chats in what the desktop app answered: to
+/// the daemon the app is the person, so the app itself hides nothing.
+/// `{response}` in, `{active, response}` out; without `response` only `active`.
+pub const METHOD_FILTER = "chat.private.filter";
+pub const PRIVATE_TITLE = "Private chat";
+
+/// Answers of these methods are not about chats.
+pub fn answersNoChat(method: []const u8) bool {
+    for ([_][]const u8{ "session.", "browser.", "workspace.files.", "workspace.directory.", "config." }) |family|
+        if (std.mem.startsWith(u8, method, family)) return true;
+    return false;
+}
 
 pub const Agent = struct {
     caller_token: ?[]const u8 = null,

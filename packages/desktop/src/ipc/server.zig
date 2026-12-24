@@ -4588,6 +4588,8 @@ fn chatTranscriptResponse(allocator: std.mem.Allocator, id_value: std.json.Value
     try s.write(project_index);
     try s.objectField("pane_id");
     try s.write(pane_id);
+    try s.objectField("local_thread_id");
+    try s.write(thread.local_thread_id);
     try s.objectField("thread_index");
     try s.write(ref.thread_index);
     try s.objectField("streaming");
