@@ -46035,7 +46035,7 @@ const ChatsTest = struct {
         const response = try handleSessionizerRequestBytes(self.daemon, request);
         defer self.daemon.allocator.free(response);
         // The time it was asked is no part of the answer.
-        for ([_][]const u8{"\"polled_at_ms\":"}) |asked| if (std.mem.indexOf(u8, response, asked)) |at| {
+        for ([_][]const u8{ "\"polled_at_ms\":", "\"now_ms\":" }) |asked| if (std.mem.indexOf(u8, response, asked)) |at| {
             var digit = at + asked.len;
             while (std.ascii.isDigit(response[digit])) : (digit += 1) response[digit] = '1';
         };
@@ -46389,6 +46389,52 @@ test "a private chat stays private when the store can't say so, and what is done
         try std.testing.expect(T.has(crew, chat_private.TITLE) and !T.has(crew, "tulip"));
     }
     try std.testing.expect(!T.has(try t.ask("chat.turn.tail", tail, try t.withKey(t.secret)), "\"error\":{"));
+}
+
+test "a schedule that a private chat made does not show its prompt" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    const root = std.fs.path.dirname(db_path).?;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const T = ChatsTest;
+    const t = try T.init(&daemon, arena, root);
+    // By its key, by naming it as the one to report to, and somebody else's.
+    const Made = struct { prompt: []const u8, key: ?[]const u8 = null, parent: ?[]const u8 = null };
+    for ([_]Made{
+        .{ .prompt = "tulip routine", .key = t.secret },
+        .{ .prompt = "tulip report", .parent = "secret" },
+        .{ .prompt = "daisy routine", .key = t.boss, .parent = "secret" },
+        .{ .prompt = "rose routine" },
+    }) |made| {
+        const answer = try testPrRpc(&daemon, arena, schedules.METHOD_CREATE, .{
+            .prompt = made.prompt,
+            .target = .{ .kind = "new_chat", .workspace_id = "ws", .provider = "claude" },
+            .repeat = .{ .kind = "interval", .every_minutes = 60 },
+            .parent_thread_id = made.parent,
+            .via_mcp = if (made.key != null) true else null,
+            .chat_key = made.key,
+        });
+        try std.testing.expectEqualStrings("", testPrErrorCode(answer));
+    }
+    const open = try t.ask(schedules.METHOD_LIST, "{}", "");
+    try std.testing.expect(T.has(open, "tulip routine") and T.has(open, "tulip report"));
+    const by_boss = try t.withKey(t.boss);
+    try std.testing.expectEqualStrings(open, try t.ask(schedules.METHOD_LIST, "{}", by_boss));
+    try t.mark("secret", true);
+    for ([_][]const u8{ "", try t.withKey(t.secret), try t.withKey(t.her) }) |caller|
+        try std.testing.expectEqualStrings(open, try t.ask(schedules.METHOD_LIST, "{}", caller));
+    const shut = try t.ask(schedules.METHOD_LIST, "{}", by_boss);
+    try std.testing.expect(!T.has(shut, "tulip") and T.has(shut, "daisy routine") and T.has(shut, "rose routine"));
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, shut, "\"every_minutes\":60"));
 }
 
 test "what a private chat tells its parent, its companion's prompt and a question stays private" {

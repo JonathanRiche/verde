@@ -211,6 +211,10 @@ pub const Hidden = struct {
                 \\union select turn_id from chat_turns where workspace_id=?1 and local_thread_id=?2
                 \\union select task_id from chat_tasks where workspace_id=?1 and local_thread_id=?2
                 \\union select id from companion_decisions where workspace_id=?1 and thread_id=?2
+                // A schedule that opens a new chat names its maker nowhere else.
+                // Its parent says who made one that has no proven maker.
+                \\union select id from schedules where (maker_workspace_id=?1 and maker_thread_id=?2)
+                \\ or (maker_thread_id is null and coalesce(parent_workspace_id,workspace_id)=?1 and parent_thread_id=?2)
             , .{ chat.workspace_id, chat.thread_id });
             defer rows.deinit();
             while (rows.next()) |row| if (row.nullableText(0)) |id| try self.add(arena, try arena.dupe(u8, id));
