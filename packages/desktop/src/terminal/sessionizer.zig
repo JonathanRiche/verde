@@ -57,6 +57,7 @@ const companion_memory = @import("../daemon/companion_memory.zig");
 const message_senders = @import("../daemon/message_senders.zig");
 const caller_token = @import("../daemon/caller_token.zig");
 const chat_starters = @import("../daemon/chat_starters.zig");
+const kept_open = @import("../daemon/kept_open.zig");
 const chat_keys = @import("../daemon/chat_keys.zig");
 const secret_text = @import("../daemon/secret_text.zig");
 const approval_policy = @import("../daemon/approval_policy.zig");
@@ -9258,6 +9259,29 @@ pub const Daemon = struct {
     /// A retry naming an existing child only re-links it; its turn starts
     /// again only when the caller supplies a turn_id (deduped as usual).
     fn chatSubagentOpenResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+        return self.openSubagentChat(id_value, params, null);
+    }
+
+    /// Runs an open that waited for the user to allow its workspace.
+    fn openKeptSubagentChat(self: *Daemon, svc: *StoreService, arena: std.mem.Allocator, id_value: std.json.Value, kept: kept_open.Open) ![]u8 {
+        var params = kept.params;
+        // Her good token came with the call, so it goes on as hers, in the
+        // conversation she has by now. A new token because none was kept.
+        if (kept.caller.sender_companion_id) |id| {
+            const companion = blk: {
+                lockStoreService(svc);
+                defer svc.mutex.unlock();
+                break :blk companions.find(svc.store.conn, arena, id) catch null;
+            };
+            if (companion) |found| if (found.thread_id.len > 0)
+                try params.object.put(arena, "caller_token", .{ .string = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, found.thread_id) });
+        }
+        return self.openSubagentChat(id_value, params, kept.caller);
+    }
+
+    /// `kept`: who made the call when it is only run now. What that says was
+    /// proven then holds, and nothing in `params` proves anything.
+    fn openSubagentChat(self: *Daemon, id_value: std.json.Value, params: std.json.Value, kept: ?kept_open.Caller) ![]u8 {
         lockDaemon(self);
         if (!self.accepting_mutations) {
             self.mutex.unlock();
@@ -9314,7 +9338,10 @@ pub const Daemon = struct {
         self.mutex.unlock();
         const svc = service orelse return try storeErrorResponse(self.allocator, id_value, error.StoreUnavailable);
         defer _ = svc.in_flight.fetchSub(1, .monotonic);
-        const proven_caller = try provenCaller(self, arena, object);
+        const proven_caller: ?chat_starters.Chat = if (kept) |caller|
+            (if (caller.proven) |proven| proven.chat() else null)
+        else
+            try provenCaller(self, arena, object);
 
         var created = false;
         var workspace_path: []const u8 = undefined;
@@ -9349,10 +9376,15 @@ pub const Daemon = struct {
                 else => return try storeErrorResponse(self.allocator, id_value, error.StoreUnavailable),
             };
             if (blocked) |b| {
-                // Kept until the user decides, so without the turn's key.
-                var kept = try object.clone(arena);
-                _ = kept.swapRemove(chat_keys.FIELD);
-                const params_json = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = kept }, .{});
+                const sender = companion_ops.senderForCallerToken(conn, arena, subagent_caller_token) catch null;
+                const params_json = try kept_open.packAlloc(arena, object, .{
+                    .proven = if (proven_caller) |proven| .{
+                        .workspace_id = proven.workspace_id,
+                        .thread_id = proven.thread_id,
+                        .companion_id = companions.idForThread(conn, arena, proven.workspace_id, proven.thread_id) catch null,
+                    } else null,
+                    .sender_companion_id = if (sender) |companion| companion.companion_id else null,
+                });
                 const reason = title_param orelse if (prompt) |text| text[0..@min(text.len, 200)] else "";
                 const request_id = companion_ops.requestAccess(conn, arena, std.Io.Threaded.global_single_threaded.io(), b.companion_id, workspace_id, reason, params_json, nowMs()) catch
                     return try storeErrorResponse(self.allocator, id_value, error.StoreUnavailable);
@@ -9372,7 +9404,12 @@ pub const Daemon = struct {
                 store_revision = svc.store.storeRevision() catch |err| return try storeErrorResponse(self.allocator, id_value, err);
             } else {
                 const request_key = try std.fmt.allocPrint(arena, "daemon:chat.subagent.open:{s}", .{child_id});
-                const starter = try provenStart(conn, arena, proven_caller, .{ .workspace_id = workspace_id, .thread_id = child_id });
+                var starter = try provenStart(conn, arena, proven_caller, .{ .workspace_id = workspace_id, .thread_id = child_id });
+                // The companion it was then: that chat may be an earlier
+                // conversation of hers by now.
+                if (kept) |caller| if (starter) |*start| {
+                    start.start.companion_id = caller.proven.?.companion_id;
+                };
                 const write = svc.store.upsertThread(.{
                     .mutation = .{ .request_key = request_key, .client_id = "daemon" },
                     .workspace_id = workspace_id,
@@ -22720,8 +22757,8 @@ fn companionOpsResponse(daemon: *Daemon, id_value: std.json.Value, method: []con
         var open_error: ?std.json.Value = null;
         if (resolution.runtime_id == null) {
             if (resolution.open_params_json) |raw| run: {
-                const open_params = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch break :run;
-                const response = try daemon.chatSubagentOpenResponse(.{ .integer = 0 }, open_params);
+                const kept = (try kept_open.unpack(arena, raw)) orelse break :run;
+                const response = try daemon.openKeptSubagentChat(svc, arena, .{ .integer = 0 }, kept);
                 defer allocator.free(response);
                 const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{ .allocate = .alloc_always }) catch break :run;
                 if (parsed != .object) break :run;
@@ -44303,6 +44340,212 @@ test "an agent answers a tool request only for a chat it is proven to have start
     try H.refused(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = juniper_token });
     try H.refused(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = fresh_token });
     try H.accepted(&daemon, arena, "turn-child", .{});
+}
+
+/// A daemon on a database in `root`, with a companion limited to "ws-other".
+/// Turns run offline.
+const KeptOpenTest = struct {
+    const H = ApprovalTest;
+    const HOME = companions.HOME_WORKSPACE_ID;
+    daemon: Daemon,
+    arena: std.mem.Allocator,
+    root: []const u8,
+
+    fn start(self: *KeptOpenTest, arena: std.mem.Allocator, root: []const u8, db_path: []const u8, same_as: ?[2][]const u8) !void {
+        self.* = .{ .daemon = Daemon.initWithPrefPath(std.testing.allocator, root), .arena = arena, .root = root };
+        if (same_as) |ids| {
+            @memcpy(self.daemon.runtime_id, ids[0]);
+            @memcpy(self.daemon.instance_id, ids[1]);
+        }
+        self.daemon.test_force_chat_stub = true;
+        try attachTestRuntimeStoreService(&self.daemon, db_path);
+    }
+    fn stop(self: *KeptOpenTest) void {
+        self.settle();
+        detachTestStoreService(&self.daemon);
+        self.daemon.deinit();
+    }
+    /// Lets the turns that really run end; the ones a test made up never do.
+    /// After it the store is nobody else's.
+    fn settle(self: *KeptOpenTest) void {
+        while (true) {
+            const worker = blk: {
+                lockDaemon(&self.daemon);
+                defer self.daemon.mutex.unlock();
+                for (self.daemon.chat_turns.items) |turn| if (turn.worker_thread) |thread| {
+                    turn.worker_thread = null;
+                    break :blk thread;
+                };
+                return;
+            };
+            worker.join();
+        }
+    }
+    /// Nowhere in the database, nor in what waits to be written to it.
+    fn expectNotOnDisk(self: *KeptOpenTest, db_path: []const u8, secrets: []const []const u8) !void {
+        for ([_][]const u8{ "", "-wal" }) |suffix| {
+            const path = try std.fmt.allocPrint(self.arena, "{s}{s}", .{ db_path, suffix });
+            const bytes = std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, self.arena, .limited(64 << 20)) catch |err| if (err == error.FileNotFound and suffix.len > 0) continue else return err;
+            for (secrets) |secret| try std.testing.expect(std.mem.indexOf(u8, bytes, secret) == null);
+        }
+    }
+    fn conn(self: *KeptOpenTest) zqlite.Conn {
+        return self.daemon.store_service.?.store.conn;
+    }
+    fn create(self: *KeptOpenTest) !companions.Companion {
+        const store = &self.daemon.store_service.?.store;
+        for ([_][]const u8{ "ws", "ws-other" }) |ws| _ = try store.upsertWorkspace(.{
+            .mutation = .{ .request_key = ws, .client_id = "test" },
+            .workspace = .{ .workspace_id = ws, .label = ws, .path = self.root },
+        });
+        // What the chats report back is not the point here.
+        try self.conn().execNoArgs("create trigger quiet after insert on chat_links begin update chat_links set delivery_enabled=0 where link_id=new.link_id; end");
+        const made = (try companions.create(store, std.testing.io, self.arena, self.root, .{ .name = "Juniper", .provider = "claude", .model = "opus" }, 1)).companion;
+        _ = try companions.update(self.conn(), self.arena, .{ .id = made.id, .scope = "selected", .scope_workspace_ids = &.{"ws-other"} }, 2);
+        return made;
+    }
+    /// Puts her to work; what her agent then holds.
+    fn atWork(self: *KeptOpenTest, thread_id: []const u8, turn_id: []const u8) ![]const u8 {
+        const turn = try H.paused(&self.daemon, turn_id, HOME, thread_id);
+        turn.request.provider = .claude;
+        turn.status = .running;
+        beginTurnChatKey(&self.daemon, turn);
+        defer provider_mcp.setTurnChatKey(null);
+        return self.arena.dupe(u8, provider_mcp.turnChatKey().?);
+    }
+    /// The request Verde made of her blocked open.
+    fn ask(self: *KeptOpenTest, thread_id: []const u8, parent: []const u8, token: ?[]const u8, key: ?[]const u8) ![]const u8 {
+        const raw = try std.json.Stringify.valueAlloc(self.arena, .{
+            .workspace_id = "ws",
+            .parent_thread_id = parent,
+            .provider = "codex",
+            .local_thread_id = thread_id,
+            .prompt = "look around",
+            .task_owner = "mcp:stdio",
+            .turn_id = thread_id,
+            .caller_token = token,
+            .chat_key = key,
+        }, .{ .emit_null_optional_fields = false });
+        const reply = try testPrRpc(&self.daemon, self.arena, "chat.subagent.open", try std.json.parseFromSliceLeaky(std.json.Value, self.arena, raw, .{}));
+        try std.testing.expectEqualStrings("workspace_access_required", testPrErrorCode(reply));
+        const id = reply.object.get("error").?.object.get("data").?.object.get("request_id").?.string;
+        var row = (try self.conn().row("select open_params_json from companion_access_requests where id=?", .{id})).?;
+        defer row.deinit();
+        for ([_]?[]const u8{ token, key, "caller_token", "chat_key" }) |gone|
+            if (gone) |text| try std.testing.expect(std.mem.indexOf(u8, row.text(0), text) == null);
+        return id;
+    }
+    fn decide(self: *KeptOpenTest, companion_id: []const u8, request_id: []const u8, action: []const u8, opens: bool) !void {
+        const reply = try testPrRpc(&self.daemon, self.arena, companion_ops.METHOD_ACCESS_RESOLVE, .{ .id = companion_id, .request_id = request_id, .action = action });
+        try std.testing.expectEqualStrings("", testPrErrorCode(reply));
+        const result = reply.object.get("result").?.object;
+        try std.testing.expect(result.get("open_error") == null);
+        try std.testing.expectEqual(opens, result.get("opened") != null);
+        self.settle();
+    }
+    /// Who is recorded as the starter, and whom the opening message is from.
+    fn expectOpened(self: *KeptOpenTest, thread_id: []const u8, starter: ?chat_starters.Chat, companion_id: ?[]const u8, author: []const u8) !void {
+        const start_row = try chat_starters.starterOf(self.conn(), self.arena, .{ .workspace_id = "ws", .thread_id = thread_id });
+        try std.testing.expectEqual(starter == null, start_row == null);
+        if (start_row) |found| {
+            try std.testing.expect(found.starter.eql(starter.?));
+            try std.testing.expectEqualStrings(companion_id.?, found.companion_id.?);
+        }
+        var row = (try self.conn().row("select author from messages where message_id=?", .{try std.fmt.allocPrint(self.arena, "turn:{s}:user", .{thread_id})})).?;
+        defer row.deinit();
+        try std.testing.expectEqualStrings(author, row.text(0));
+        // The one-time permission is used up by the open it was given for.
+        var left = (try self.conn().row("select count(*) from companion_access_requests where status='allowed_once' and consumed=0", .{})).?;
+        defer left.deinit();
+        try std.testing.expectEqual(0, left.int(0));
+    }
+};
+
+test "a chat opened once the user allows its workspace belongs to whoever asked for it" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const H = ApprovalTest;
+    const HOME = companions.HOME_WORKSPACE_ID;
+    var t: KeptOpenTest = undefined;
+    try t.start(arena, root, db_path, null);
+    var running = true;
+    defer if (running) t.stop();
+    const juniper = try t.create();
+    const first: chat_starters.Chat = .{ .workspace_id = HOME, .thread_id = juniper.thread_id };
+    const token = try caller_token.mintAlloc(arena, HOME, juniper.thread_id);
+    const key = try t.atWork(juniper.thread_id, "work-1");
+
+    // Allowed while she is still at work: it is hers, and she can answer.
+    try t.decide(juniper.id, try t.ask("allowed", juniper.thread_id, token, key), "allow_once", true);
+    try t.expectOpened("allowed", first, juniper.id, "Juniper");
+    _ = try H.paused(&t.daemon, "allowed-asks", "ws", "allowed");
+    try H.accepted(&t.daemon, arena, "allowed-asks", .{ .via_mcp = true, .caller_token = token, .chat_key = key });
+
+    // Her token alone, which others may have read, proved nothing then, so it
+    // proves nothing now. The message is still shown as hers, as before.
+    try t.decide(juniper.id, try t.ask("token-only", juniper.thread_id, token, null), "allow_once", true);
+    try t.expectOpened("token-only", null, null, "Juniper");
+    _ = try H.paused(&t.daemon, "token-only-asks", "ws", "token-only");
+    try H.refused(&t.daemon, arena, "token-only-asks", .{ .via_mcp = true, .caller_token = token, .chat_key = key });
+    // Nor does naming her as the parent.
+    try t.decide(juniper.id, try t.ask("named", juniper.thread_id, null, null), "allow_once", true);
+    try t.expectOpened("named", null, null, "Agent");
+
+    // Denied: no chat, and what was proven goes with it.
+    try t.decide(juniper.id, try t.ask("denied", juniper.thread_id, token, key), "deny", false);
+    try std.testing.expect(try chat_starters.isNew(t.conn(), .{ .workspace_id = "ws", .thread_id = "denied" }));
+    try std.testing.expect(try H.starter(&t.daemon, arena, "denied") == null);
+    try t.decide(juniper.id, try t.ask("denied", juniper.thread_id, null, null), "allow_once", true);
+    try t.expectOpened("denied", null, null, "Agent");
+    // A second call that waits for the same answer takes the first one's place.
+    const waiting = try t.ask("replaced", juniper.thread_id, token, key);
+    try std.testing.expectEqualStrings(waiting, try t.ask("replaced", juniper.thread_id, null, null));
+    try t.decide(juniper.id, waiting, "allow_once", true);
+    try t.expectOpened("replaced", null, null, "Agent");
+
+    // A restart in between: her key and her token are gone, her claim is not.
+    const over_restart = try t.ask("over-restart", juniper.thread_id, token, key);
+    try t.expectNotOnDisk(db_path, &.{ token, key });
+    const ids = [_][]const u8{ try arena.dupe(u8, t.daemon.runtime_id), try arena.dupe(u8, t.daemon.instance_id) };
+    t.stop();
+    running = false;
+    try t.start(arena, root, db_path, ids);
+    running = true;
+    try t.decide(juniper.id, over_restart, "allow_once", true);
+    try t.expectOpened("over-restart", first, juniper.id, "Juniper");
+
+    // A new conversation in between: it goes with her, not with the old chat.
+    const old_key = try t.atWork(juniper.thread_id, "work-2");
+    const over_change = try t.ask("over-change", juniper.thread_id, token, old_key);
+    endTurnChatKey(&t.daemon, t.daemon.findChatTurn("work-2").?);
+    t.daemon.findChatTurn("work-2").?.status = .completed;
+    const now_at = (try companions.newConversation(&t.daemon.store_service.?.store, std.testing.io, arena, root, juniper.id, 50)).companion;
+    try std.testing.expect(!std.mem.eql(u8, now_at.thread_id, juniper.thread_id));
+    try t.decide(juniper.id, over_change, "allow_once", true);
+    try t.expectOpened("over-change", first, juniper.id, "Juniper");
+    const new_key = try t.atWork(now_at.thread_id, "work-3");
+    _ = try H.paused(&t.daemon, "over-change-asks", "ws", "over-change");
+    try H.accepted(&t.daemon, arena, "over-change-asks", .{ .via_mcp = true, .chat_key = new_key });
+    try H.refused(&t.daemon, arena, "over-change-asks", .{ .via_mcp = true, .chat_key = old_key });
+
+    // A call an older Verde kept: with a token, good for nothing after the
+    // update. It still opens the chat.
+    const from_old = try t.ask("from-old", now_at.thread_id, null, null);
+    const old_token = try caller_token.mintWithKeyForTest(arena, &@as([32]u8, @splat(7)), HOME, now_at.thread_id);
+    try t.conn().exec("update companion_access_requests set open_params_json=? where id=?", .{
+        try std.fmt.allocPrint(arena, "{{\"workspace_id\":\"ws\",\"parent_thread_id\":\"{s}\",\"provider\":\"codex\",\"local_thread_id\":\"from-old\",\"prompt\":\"look\",\"turn_id\":\"from-old\",\"caller_token\":\"{s}\"}}", .{ now_at.thread_id, old_token }),
+        from_old,
+    });
+    try t.decide(juniper.id, from_old, "add", true);
+    try t.expectOpened("from-old", null, null, "Agent");
 }
 
 test "an agent stops a turn waiting for an approval only where it could answer it" {

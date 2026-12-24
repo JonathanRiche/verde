@@ -83,6 +83,9 @@ waits, if it is proven to have started it:
 - It opened that chat itself with `open_chat`, with that proof. Opening is when
   it is recorded, once. A `parent_thread_id`, a link or an existing chat it
   wrote to later proves nothing.
+  A companion that first needs the user's permission for a workspace proves it
+  when she asks; the chat is hers once the user allows it, also after a restart
+  or in a new conversation (`daemon/kept_open.zig`).
 - It can never answer for its own chat.
 - A companion's new conversation can still answer for what an earlier one of
   the same companion opened.
