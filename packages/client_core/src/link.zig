@@ -129,6 +129,7 @@ pub fn foreground(tx: *h.Transaction) E!void {
     }
     if (s.lifecycle != .foreground) {
         s.lifecycle = .foreground;
+        auth.restartWaits(tx);
         // Returning from background after a recoverable failure or backoff starts
         // a clean probe right away instead of remaining stuck until force-close.
         if (auth.canRecoverPaired(s) and (s.auth.blocked or s.auth.retry != null or s.rpc.phase == .failed)) {

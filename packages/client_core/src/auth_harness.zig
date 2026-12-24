@@ -457,21 +457,31 @@ fn rpcResult(f: *Fixture, effect: V, body: anytype) !V {
     return f.response(effect, 200, .{ .jsonrpc = "2.0", .id = get(call, "id").integer, .result = body });
 }
 
-test "handshakes that break for 15 s reconnect on their own, without Retry or a network change" {
+/// What both phones report for a connection that ends inside the TLS handshake; returns the timer
+/// for the next try.
+fn brokenOff(f: *Fixture, probe: V) !V {
+    return named(try peer(f, probe, .{ .kind = "network", .code = "reset" }), "auth_retry");
+}
+
+test "a paired host is connected within 8 s of the network's return, without Retry or a network change" {
+    // The longer outages are the ones the shared delay alone would answer 16 or 30 s late.
+    for ([_]i64{ 15_000, 17_000, 20_000, 40_000, 170_000 }) |outage| try reconnects(outage);
+}
+fn reconnects(outage: i64) !void {
     var f = try Fixture.init();
     defer f.deinit();
     const began = f.now;
     var probe = try relaunched(&f);
     var probes: usize = 0;
-    while (f.now - began < 15_000) : (probes += 1) {
-        // What both phones report for a connection that ends inside the TLS handshake.
-        const batch = try peer(&f, probe, .{ .kind = "network", .code = "reset" });
+    while (f.now - began < outage) : (probes += 1) {
+        const timer = try brokenOff(&f, probe);
         try expect(!f.host.state.auth.blocked and f.host.state.host_error.?.retryable);
-        probe = try find(try f.fire(try named(batch, "auth_retry")), "tls_probe");
+        probe = try find(try f.fire(timer), "tls_probe");
     }
-    try expect(probes >= 4 and probes <= 6);
-    // The probe in flight is the first one after the outage: at most one backoff late.
-    try expect(f.now - began - 15_000 <= 16_500);
+    // The quick first tries stay, and there is no busy loop.
+    if (outage == 15_000) try expect(probes >= 4 and probes <= 6);
+    // The probe in flight is the first one after the outage, and everything after it answers at once.
+    try expect(f.now - began - outage <= auth.QUICK_RETRY_MS);
     const token_request = try find(try f.response(try find(try peer(&f, probe, null), "http_request"), 200, .{ .access_protocol_version = 1, .runtime_id = runtime_id, .instance_id = instance_id, .https_url = "https://host.example", .wss_url = "wss://host.example/ws", .capabilities = .{"access.pair.v1"} }), "http_request");
     const signed_in = try f.token(token_request);
     _ = try find(try f.response(try findUrl(signed_in, "/auth/websocket-ticket"), 200, .{ .access_protocol_version = 1, .ticket = secret, .expires_at_ms = f.now + 30000 }), "ws_open");
@@ -480,6 +490,47 @@ test "handshakes that break for 15 s reconnect on their own, without Retry or a 
     const capabilities = .{ .runtime_id = runtime_id, .instance_id = instance_id, .headless_protocol_version = 1, .min_supported = 1, .max_supported = 1, .capabilities = .{ .chat = true } };
     _ = try rpcResult(&f, try findUrl(try rpcResult(&f, try findUrl(signed_in, "/api/rpc"), status), "/api/rpc"), capabilities);
     try expect(h.link.ready(&f.host.state) and f.host.state.host_error == null);
+}
+
+test "a computer that stays off is tried less often after three minutes, until something changes" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var probe = try relaunched(&f);
+    const began = f.now;
+    // Each wait is the listed one plus at most 500 ms, except that the cap includes its jitter.
+    for ([_]i64{ 500, 1_000, 2_000, 4_000 }) |base| probe = try waits(&f, probe, base, base + 500);
+    while (f.now - began < auth.QUICK_RETRY_FOR_MS) probe = try waits(&f, probe, 7_500, 8_000);
+    for (0..100) |_| probe = try waits(&f, probe, 30_000, 30_000);
+    // Another network, a return to verde and Retry all start again with the quick tries.
+    probe = try find(try f.event("network_changed", .{ .available = true, .network_id = "other" }), "tls_probe");
+    for ([_]i64{ 500, 1_000, 2_000, 4_000 }) |base| probe = try waits(&f, probe, base, base + 500);
+    probe = try waits(&f, probe, 7_500, 8_000);
+    f.now += auth.QUICK_RETRY_FOR_MS;
+    probe = try waits(&f, probe, 16_000, 16_500);
+    _ = try brokenOff(&f, probe);
+    _ = try f.event("background", .{});
+    probe = try waits(&f, try find(try f.event("foreground", .{}), "tls_probe"), 500, 1_000);
+    f.now += auth.QUICK_RETRY_FOR_MS;
+    _ = try brokenOff(&f, probe);
+    probe = try find(try f.event("retry_connection", .{ .intent_id = "again" }), "tls_probe");
+    _ = try waits(&f, probe, 500, 1_000);
+}
+
+test "pairing keeps the shared delay" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.loaded();
+    var probe = try find(try f.pair(), "tls_probe");
+    for ([_]i64{ 500, 1_000, 2_000, 4_000, 8_000, 16_000 }) |base| probe = try waits(&f, probe, base, base + 500);
+    _ = try waits(&f, probe, 30_000, 30_000);
+}
+
+/// Fails this probe and returns the next, which must come after a wait in this range.
+fn waits(f: *Fixture, probe: V, least: i64, most: i64) !V {
+    const timer = try brokenOff(f, probe);
+    const delay = get(timer, "delay_ms").integer;
+    try expect(delay >= least and delay <= most);
+    return find(try f.fire(timer), "tls_probe");
 }
 
 test "a refused certificate stays refused: no retry from the probe or any request" {

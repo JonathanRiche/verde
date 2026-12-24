@@ -447,6 +447,7 @@ pub const Transaction = struct {
             if (s.lifecycle == .created) return error.InvalidLifecycle;
             if (s.network_available != available or !eq(s.network_id, id)) {
                 try downloads.networkChanged(self);
+                auth.restartWaits(self);
                 auth.suspendSession(self);
                 try self.invalidateTransport();
                 s.network_available = available;

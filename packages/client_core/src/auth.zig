@@ -42,6 +42,8 @@ pub const State = struct {
     need_ticket: bool = true,
     retry: ?[]const u8 = null,
     retry_attempt: u8 = 0,
+    /// When the first of these attempts failed.
+    retry_since_ms: i64 = 0,
     retry_at_ms: ?i64 = null,
     trust_intent: ?[]const u8 = null,
     storage_retry: ?h.Pending = null,
@@ -412,6 +414,18 @@ pub fn advance(tx: *h.Transaction) E!void {
         if (s.token != null and !has(tx, "auth_refresh") and s.expires_at_ms -| 120000 > tx.state.wall_time_ms) try tx.setTimer("auth_refresh", @intCast(@min(s.expires_at_ms -| 120000 -| tx.state.wall_time_ms, std.math.maxInt(u32))));
     }
 }
+/// While verde is open, a paired host is tried again at least this often, so it is back within
+/// seconds of its network.
+pub const QUICK_RETRY_MS: i64 = 8_000;
+/// But only this long into an outage. A computer that is switched off gets the shared delay, up to
+/// 30 s: a try every 8 s would keep the phone's radio awake for as long as verde is open.
+pub const QUICK_RETRY_FOR_MS: i64 = 3 * 60_000;
+
+/// On another network, or when verde is opened again, the waits of a paired host begin small again.
+pub fn restartWaits(tx: *h.Transaction) void {
+    if (tx.state.auth.pair == null) tx.state.auth.retry_attempt = 0;
+}
+
 fn retry(tx: *h.Transaction, kind: []const u8) E!void {
     const s = &tx.state.auth;
     if (eq(kind, "auth_exchange") and !s.idempotent) {
@@ -422,11 +436,16 @@ fn retry(tx: *h.Transaction, kind: []const u8) E!void {
     }
     s.retry = kind;
     fail(tx, "network_unavailable", true);
+    const now = tx.state.now_ms.?;
+    if (s.retry_attempt == 0) s.retry_since_ms = now;
     s.retry_attempt +|= 1;
     const jitter: u32 = @intCast((tx.state.config.jitter_seed +% tx.state.next_id) % (remote.connection.RECONNECT_MAX_JITTER_MS + 1));
-    const delay = remote.connection.reconnectDelayMs(s.retry_attempt, jitter) catch return error.InvalidArgument;
+    var delay: i64 = @intCast(remote.connection.reconnectDelayMs(s.retry_attempt, jitter) catch return error.InvalidArgument);
+    if (tx.state.lifecycle == .foreground and canRecoverPaired(&tx.state) and now - s.retry_since_ms < QUICK_RETRY_FOR_MS) {
+        delay = @min(delay, QUICK_RETRY_MS - jitter);
+    }
     try tx.setTimer("auth_retry", @intCast(delay));
-    s.retry_at_ms = tx.state.now_ms.? +| @as(i64, @intCast(delay));
+    s.retry_at_ms = now +| delay;
     s.phase = "reconnecting";
 }
 fn validatePin(pin: Pin) E!void {
