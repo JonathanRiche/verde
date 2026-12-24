@@ -425,3 +425,77 @@ test "paired host recovers from transient tls/cancelled failure on retry, foregr
     _ = try find(proxy_html, "set_timer");
     try expect(!r.host.state.auth.blocked and h.eq(r.host.state.auth.phase, "reconnecting"));
 }
+
+/// A paired phone reading its saved records, as after a cold launch; returns the first probe.
+fn relaunched(f: *Fixture) !V {
+    const a = f.arena.allocator();
+    const records = [_][]const u8{
+        try h.encode(a, .{ .version = 1, .origin = "https://host.example", .wss_url = "wss://host.example/ws", .spki_sha256 = pin, .runtime_id = runtime_id, .instance_id = instance_id }),
+        try h.encode(a, .{ .version = 1, .runtime_id = runtime_id, .device_id = device_id, .device_credential = secret, .scopes = scopes }),
+    };
+    const batch = try f.event("start", .{ .foreground = true, .network_available = true });
+    var last = batch;
+    for (get(batch, "effects").array.items) |effect| {
+        if (!h.eq(get(effect, "type").string, "secure_store_get")) continue;
+        const key = get(effect, "key").string;
+        const value: ?[]const u8 = if (std.mem.endsWith(u8, key, "/profile")) try auth.encode64(a, records[0]) else if (std.mem.endsWith(u8, key, "/credential")) try auth.encode64(a, records[1]) else null;
+        last = try f.event("secure_store_value", .{ .effect_id = get(effect, "effect_id").string, .generation = get(effect, "generation").string, .key = key, .value_base64 = value, .@"error" = @as(?u8, null) });
+    }
+    return find(last, "tls_probe");
+}
+fn peer(f: *Fixture, probe: V, failure: ?struct { kind: []const u8, code: []const u8 }) !V {
+    return f.event("tls_peer", .{ .effect_id = get(probe, "effect_id").string, .generation = get(probe, "generation").string, .origin = "https://host.example", .spki_sha256 = if (failure == null) pin else "", .system_trusted = failure == null, .@"error" = failure });
+}
+fn named(batch: V, purpose: []const u8) !V {
+    for (get(batch, "effects").array.items) |effect| {
+        if (h.eq(get(effect, "type").string, "set_timer") and h.eq(get(effect, "purpose").string, purpose)) return effect;
+    }
+    return error.ExpectedEffectMissing;
+}
+fn rpcResult(f: *Fixture, effect: V, body: anytype) !V {
+    const call = try h.parse(f.arena.allocator(), try auth.decode64(f.arena.allocator(), get(effect, "body_base64").string));
+    return f.response(effect, 200, .{ .jsonrpc = "2.0", .id = get(call, "id").integer, .result = body });
+}
+
+test "handshakes that break for 15 s reconnect on their own, without Retry or a network change" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const began = f.now;
+    var probe = try relaunched(&f);
+    var probes: usize = 0;
+    while (f.now - began < 15_000) : (probes += 1) {
+        // What both phones report for a connection that ends inside the TLS handshake.
+        const batch = try peer(&f, probe, .{ .kind = "network", .code = "reset" });
+        try expect(!f.host.state.auth.blocked and f.host.state.host_error.?.retryable);
+        probe = try find(try f.fire(try named(batch, "auth_retry")), "tls_probe");
+    }
+    try expect(probes >= 4 and probes <= 6);
+    // The probe in flight is the first one after the outage: at most one backoff late.
+    try expect(f.now - began - 15_000 <= 16_500);
+    const token_request = try find(try f.response(try find(try peer(&f, probe, null), "http_request"), 200, .{ .access_protocol_version = 1, .runtime_id = runtime_id, .instance_id = instance_id, .https_url = "https://host.example", .wss_url = "wss://host.example/ws", .capabilities = .{"access.pair.v1"} }), "http_request");
+    const signed_in = try f.token(token_request);
+    _ = try find(try f.response(try findUrl(signed_in, "/auth/websocket-ticket"), 200, .{ .access_protocol_version = 1, .ticket = secret, .expires_at_ms = f.now + 30000 }), "ws_open");
+    // The smallest answers a host may give; the iOS test of a real broken handshake sends the same.
+    const status = .{ .runtime_id = runtime_id, .instance_id = instance_id, .server_version = "1.0", .headless_protocol_version = 1, .min_supported = 1, .max_supported = 1, .protocol_version = 26, .pid = 1, .session_count = 0, .chat_turn_count = 0, .capabilities = .{ .chat = true } };
+    const capabilities = .{ .runtime_id = runtime_id, .instance_id = instance_id, .headless_protocol_version = 1, .min_supported = 1, .max_supported = 1, .capabilities = .{ .chat = true } };
+    _ = try rpcResult(&f, try findUrl(try rpcResult(&f, try findUrl(signed_in, "/api/rpc"), status), "/api/rpc"), capabilities);
+    try expect(h.link.ready(&f.host.state) and f.host.state.host_error == null);
+}
+
+test "a refused certificate stays refused: no retry from the probe or any request" {
+    for ([_][]const u8{ "certificate", "pin_mismatch" }) |code| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        const batch = try peer(&f, try relaunched(&f), .{ .kind = "tls", .code = code });
+        try no(batch, "tls_probe");
+        try expect(if (named(batch, "auth_retry")) |_| false else |_| true);
+        try expect(f.host.state.auth.blocked and !f.host.state.host_error.?.retryable);
+
+        var g = try Fixture.init();
+        defer g.deinit();
+        const discovery = try find(try peer(&g, try relaunched(&g), null), "http_request");
+        const refused = try g.event("http_response", .{ .effect_id = get(discovery, "effect_id").string, .generation = get(discovery, "generation").string, .status = @as(?u8, null), .headers = .{}, .body_base64 = @as(?u8, null), .@"error" = .{ .kind = "tls", .code = code } });
+        try expect(if (named(refused, "auth_retry")) |_| false else |_| true);
+        try expect(g.host.state.auth.blocked and !g.host.state.host_error.?.retryable);
+    }
+}

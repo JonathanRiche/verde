@@ -507,7 +507,7 @@ final class SessionOperation: NSObject, URLSessionDataDelegate, URLSessionWebSoc
                     self.receive()
                 case .success: self.fail(.resource, .resource)
                 case .failure(let error):
-                    let mapped = self.failure ?? Self.map(error)
+                    let mapped = Self.map(error)
                     self.fail(mapped.kind, mapped.code)
                 }
             }
@@ -542,7 +542,9 @@ final class SessionOperation: NSObject, URLSessionDataDelegate, URLSessionWebSoc
     }
     private func fail(_ kind: TransportFailureKind, _ code: TransportFailureCode) {
         guard !finished else { return }
-        failure = TransportFailure(kind: kind, code: code)
+        // The first reason stays: our own refusal of a certificate must not turn into the error iOS,
+        // the deadline or a cancellation reports after it.
+        failure = failure ?? TransportFailure(kind: kind, code: code)
         // Complete locally even if Foundation never delivers another callback.
         if let session, let task { urlSession(session, task: task, didCompleteWithError: nil) }
         else {
@@ -583,9 +585,12 @@ final class SessionOperation: NSObject, URLSessionDataDelegate, URLSessionWebSoc
         case NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost: return TransportFailure(kind: .network, code: .offline)
         case NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed: return TransportFailure(kind: .network, code: .dns)
         case NSURLErrorCannotConnectToHost: return TransportFailure(kind: .network, code: .refused)
+        // iOS also reports this when a connection breaks during the handshake, before any certificate
+        // was seen. A certificate verde refuses never gets here: `failure` already holds that refusal.
+        case NSURLErrorSecureConnectionFailed: return TransportFailure(kind: .network, code: .reset)
+        // `.tls` is final for the core (no retry), so only a certificate iOS judged belongs here.
         case NSURLErrorServerCertificateUntrusted, NSURLErrorServerCertificateHasBadDate,
-             NSURLErrorServerCertificateHasUnknownRoot, NSURLErrorServerCertificateNotYetValid,
-             NSURLErrorSecureConnectionFailed: return TransportFailure(kind: .tls, code: .certificate)
+             NSURLErrorServerCertificateHasUnknownRoot, NSURLErrorServerCertificateNotYetValid: return TransportFailure(kind: .tls, code: .certificate)
         default: return TransportFailure(kind: .network, code: .unknown)
         }
     }

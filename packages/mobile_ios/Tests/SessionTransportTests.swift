@@ -77,7 +77,7 @@ final class SessionTransportTests: XCTestCase {
         let session = URLSession(configuration: .ephemeral)
         defer { session.invalidateAndCancel() }
         let task = session.dataTask(with: URL(string: "https://bridge.invalid")!)
-        for code in [URLError.timedOut, .networkConnectionLost, .serverCertificateUntrusted] {
+        for code in [URLError.timedOut, .networkConnectionLost, .secureConnectionFailed, .serverCertificateUntrusted] {
             var events: [Event] = []
             let effect = Effect.tls_probe(EffectTlsProbe(effect_id: "probe", generation: "1", origin: "https://bridge.invalid"))
             let operation = SessionOperation(effect: effect, queue: DispatchQueue(label: "probe.fixture"), emit: { events.append($0) }, ended: {})
@@ -89,6 +89,15 @@ final class SessionTransportTests: XCTestCase {
             XCTAssertFalse(peer.system_trusted)
             XCTAssertEqual(peer.spki_sha256, "")
         }
+    }
+
+    /// `.tls` blocks the host until the user acts, so only a certificate that iOS judged may map to it.
+    func testOnlyCertificateErrorsAreFinal() {
+        let refused: [URLError.Code] = [.serverCertificateUntrusted, .serverCertificateHasBadDate, .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid]
+        for code in refused { XCTAssertEqual(SessionOperation.map(URLError(code)).kind, .tls, "\(code.rawValue)") }
+        let dropped: [URLError.Code] = [.secureConnectionFailed, .networkConnectionLost, .cannotConnectToHost, .cannotLoadFromNetwork,
+                                        .notConnectedToInternet, .badServerResponse, .unknown]
+        for code in dropped { XCTAssertEqual(SessionOperation.map(URLError(code)).kind, .network, "\(code.rawValue)") }
     }
 
     func testPooledRequestPreservesLongCoreDeadline() throws {

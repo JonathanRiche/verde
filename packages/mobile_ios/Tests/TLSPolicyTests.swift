@@ -68,6 +68,70 @@ final class TLSPolicyTests: XCTestCase {
         }
     }
 
+    /// After verde refuses a certificate, iOS ends the task with an error of its own, and a deadline or
+    /// a cancellation may come first. None of them may turn the refusal into an ordinary drop.
+    func testRefusalSurvivesTheErrorsThatFollowIt() async throws {
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let task = session.dataTask(with: try XCTUnwrap(URL(string: "https://bridge.invalid/api/rpc")))
+        let tls = Tls(origin: "https://bridge.invalid", spki_sha256: String(repeating: "0", count: 64))
+        let request = Effect.http_request(EffectHttpRequest(effect_id: "http", generation: "1", method: "POST",
+            url: "https://bridge.invalid/api/rpc", headers: [], body_base64: nil, timeout_ms: 1000, max_response_bytes: 256, tls: tls))
+        let socket = Effect.ws_open(EffectWsOpen(effect_id: "ws", generation: "1", url: "wss://bridge.invalid/ws",
+            protocols: ["verde.v1"], tls: tls, max_message_bytes: 256))
+        for effect in [request, socket] {
+            for cancelled in [false, true] {
+                var events: [Event] = []
+                let operation = SessionOperation(effect: effect, queue: DispatchQueue(label: "refusal.fixture"), emit: { events.append($0) }, ended: {})
+                operation.urlSession(session, didReceive: try challenge()) { disposition, _ in
+                    XCTAssertEqual(disposition, .cancelAuthenticationChallenge)
+                }
+                if cancelled { operation.cancel() }
+                operation.urlSession(session, task: task, didCompleteWithError: URLError(.secureConnectionFailed))
+                XCTAssertEqual(events.count, 1)
+                XCTAssertEqual(refusal(events.first)?.kind, .tls)
+                XCTAssertEqual(refusal(events.first)?.code, .pin_mismatch)
+            }
+        }
+    }
+
+    func testPooledRefusalSurvivesTheErrorsThatFollowIt() async throws {
+        let queue = DispatchQueue(label: "pooled.refusal.fixture")
+        let refused = try challenge()
+        let tls = Tls(origin: "https://bridge.invalid", spki_sha256: String(repeating: "0", count: 64))
+        let effect = Effect.http_request(EffectHttpRequest(effect_id: "http", generation: "1", method: "POST",
+            url: "https://bridge.invalid/api/rpc", headers: [], body_base64: nil, timeout_ms: 1000, max_response_bytes: 256, tls: tls))
+        try queue.sync {
+            let pool = HTTPConnectionPool(queue: queue)
+            defer { pool.close() }
+            var events: [Event] = []
+            let operation = SessionOperation(effect: effect, queue: queue, pool: pool, emit: { events.append($0) }, ended: {})
+            operation.start(resume: false)
+            let task = try XCTUnwrap(operation.task)
+            let connection = pool.connection(origin: tls.origin, pin: tls.spki_sha256)
+            connection.urlSession(connection.session, didReceive: refused) { disposition, _ in
+                XCTAssertEqual(disposition, .cancelAuthenticationChallenge)
+            }
+            connection.urlSession(connection.session, task: task, didCompleteWithError: URLError(.secureConnectionFailed))
+            XCTAssertEqual(events.count, 1)
+            XCTAssertEqual(refusal(events.first)?.kind, .tls)
+            XCTAssertEqual(refusal(events.first)?.code, .pin_mismatch)
+        }
+    }
+
+    /// A valid certificate, whose key isn't the pinned one in the tests above.
+    private func challenge() throws -> URLAuthenticationChallenge {
+        URLAuthenticationChallenge(protectionSpace: TrustSpace(try trust(anchored: true)), proposedCredential: nil,
+                                   previousFailureCount: 0, failureResponse: nil, error: nil, sender: ChallengeSender())
+    }
+    private func refusal(_ event: Event?) -> TransportFailure? {
+        switch event {
+        case .http_response(let e): return e.error
+        case .ws_closed(let e): return e.error
+        default: return nil
+        }
+    }
+
     func testBackgroundSessionAnswersOnlyWithItsSavedPin() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("verde-pin-tests-" + UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
