@@ -9378,6 +9378,25 @@ pub const Daemon = struct {
         });
     }
 
+    /// Whether `turn`'s chat already ran another turn, whoever sent it. When
+    /// the store cannot say, assume so: a choice missed beats one invented.
+    fn chatHasOtherTurns(self: *Daemon, turn: *const ChatTurn) bool {
+        lockDaemon(self);
+        const service = self.store_service;
+        if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+        self.mutex.unlock();
+        const svc = service orelse return true;
+        defer _ = svc.in_flight.fetchSub(1, .monotonic);
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        const row = svc.store.conn.row(
+            "select 1 from chat_turns where workspace_id=?1 and local_thread_id=?2 and turn_id<>?3 limit 1",
+            .{ turn.workspace_id, turn.local_thread_id, turn.turn_id },
+        ) catch return true;
+        if (row) |found| found.deinit();
+        return row != null;
+    }
+
     /// R9.1: a send a companion's standing rule keeps from linking runs
     /// unlinked and its result carries `rule_applied`.
     fn chatTurnStartResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
@@ -9612,11 +9631,12 @@ pub const Daemon = struct {
         // stored thread (and every client's picker) names the model that runs.
         // Web and mobile show the provider default for an unset model, so
         // theirs runs exactly that. A model they do choose for a new chat is
-        // remembered, as a desktop picker choice is; a companion's own is not.
+        // remembered, as a desktop picker choice is; a companion's own, or that
+        // of a chat someone (an agent, a schedule) already used, is not.
         const model_chosen = turn.request.model_ref != null;
         if (!model_chosen and isRemoteClientTurn(turn.turn_id)) try applyShownProviderDefault(self.allocator, &turn.request);
         const remembers_choice = model_chosen and isRemoteNewChatTurn(turn.turn_id, turn.request) and
-            !std.mem.eql(u8, turn.workspace_id, companions.HOME_WORKSPACE_ID);
+            !std.mem.eql(u8, turn.workspace_id, companions.HOME_WORKSPACE_ID) and !self.chatHasOtherTurns(turn);
         if ((!model_chosen and !isRemoteClientTurn(turn.turn_id)) or remembers_choice) {
             self.config_mutex.lock();
             defer self.config_mutex.unlock();
@@ -30170,19 +30190,23 @@ test "a phone or web chat runs the default it showed, not a remembered model" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const cases = [_]struct { turn_id: []const u8, provider: []const u8, model: ?[]const u8 = null, runs: ?[]const u8 }{
+    const cases = [_]struct { turn_id: []const u8, thread: ?[]const u8 = null, provider: []const u8, model: ?[]const u8 = null, runs: ?[]const u8 }{
         .{ .turn_id = "mobile:default:1", .provider = "claude", .runs = "opus" },
         .{ .turn_id = "web-turn-default", .provider = "claude", .runs = "opus" },
         .{ .turn_id = "mobile:codex:1", .provider = "codex", .runs = null },
         .{ .turn_id = "cli-turn-default", .provider = "claude", .runs = "claude-opus-4-6" },
         // Picking the default is remembered as the alias, which follows new versions.
         .{ .turn_id = "mobile:picked:1", .provider = "claude", .model = "opus", .runs = "opus" },
+        // An agent's chat, then a person's message in it from the phone: neither is a pick.
+        .{ .turn_id = "cli-turn-agent", .thread = "cli-thread-agent", .provider = "claude", .model = "claude-sonnet-5-5", .runs = "claude-sonnet-5-5" },
+        .{ .turn_id = "mobile:agent:2", .thread = "cli-thread-agent", .provider = "claude", .model = "claude-sonnet-5-5", .runs = "claude-sonnet-5-5" },
     };
+    var remembered: []const u8 = "claude-opus-4-6";
     for (cases) |case| {
         const reply = try testPrRpc(&daemon, arena, "chat.turn.start", .{
             .turn_id = case.turn_id,
             .workspace_id = "ws-default",
-            .local_thread_id = case.turn_id,
+            .local_thread_id = case.thread orelse case.turn_id,
             .project_path = root,
             .prompt = "hi",
             .thread_title = "T",
@@ -30190,16 +30214,19 @@ test "a phone or web chat runs the default it showed, not a remembered model" {
             .model_ref = case.model,
         });
         try std.testing.expect(reply.object.get("error") == null);
-        lockDaemon(&daemon);
-        defer daemon.mutex.unlock();
-        const request = daemon.findChatTurn(case.turn_id).?.request;
-        try std.testing.expectEqualStrings(case.runs orelse "", request.model_ref orelse "");
-        if (case.runs == null) try std.testing.expect(request.reasoning_effort == null and request.fast_mode == .off);
+        {
+            lockDaemon(&daemon);
+            defer daemon.mutex.unlock();
+            const request = daemon.findChatTurn(case.turn_id).?.request;
+            try std.testing.expectEqualStrings(case.runs orelse "", request.model_ref orelse "");
+            if (case.runs == null) try std.testing.expect(request.reasoning_effort == null and request.fast_mode == .off);
+        }
+        try waitTestTurnsSettled(&daemon);
         var config = try app_config.loadAppConfig(allocator);
         defer config.deinit(allocator);
-        try std.testing.expectEqualStrings(if (case.model != null) "opus" else "claude-opus-4-6", config.newChatDefault(.claude).model.?);
+        if (std.mem.eql(u8, case.turn_id, "mobile:picked:1")) remembered = "opus";
+        try std.testing.expectEqualStrings(remembered, config.newChatDefault(.claude).model.?);
     }
-    try waitTestTurnsSettled(&daemon);
 }
 
 /// The user's prompt followed by the staged files that are not images, one

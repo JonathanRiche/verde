@@ -529,6 +529,19 @@ pub const AppConfig = struct {
         self.last_chat_provider = provider;
     }
 
+    /// Record an effort or Fast change made in an existing chat. The person did
+    /// not pick that chat's model or provider (it may be old, or an agent's), so
+    /// only the options of the model new chats already start on are updated.
+    /// Returns false when nothing was recorded.
+    pub fn rememberGuiOptionChange(self: *AppConfig, allocator: std.mem.Allocator, provider: ChatProvider, model: []const u8, reasoning: ?[]const u8, fast: bool) !bool {
+        const entry = self.remembered_models[@backingInt(provider)] orelse return false;
+        if (!std.mem.eql(u8, entry.model, model)) return false;
+        const starting_model = try allocator.dupe(u8, model);
+        defer allocator.free(starting_model);
+        try self.rememberModel(allocator, provider, starting_model, reasoning, fast);
+        return true;
+    }
+
     /// Provider a new remote chat starts on: the last explicit choice, else the
     /// configured default (mirrors the desktop's `applyNewChatDefaults`).
     pub fn nextChatProvider(self: AppConfig) ChatProvider {
@@ -2226,6 +2239,25 @@ test "remembered model options ignore malformed entries and unknown providers" {
     try std.testing.expect(config.remembered_models[@backingInt(ChatProvider.claude)] == null);
     try std.testing.expect(config.remembered_models[@backingInt(ChatProvider.cursor)] == null);
     try std.testing.expectEqualStrings("valid", config.remembered_models[@backingInt(ChatProvider.pi)].?.model);
+}
+
+test "an effort change in an existing chat never changes the model new chats start on" {
+    const allocator = std.testing.allocator;
+    var config: AppConfig = .{};
+    defer config.deinit(allocator);
+    // Nothing remembered: an old chat's model does not become the default.
+    try std.testing.expect(!try config.rememberGuiOptionChange(allocator, .claude, "claude-opus-4-6", "high", false));
+    try std.testing.expect(config.newChatDefault(.claude).model == null);
+
+    try config.rememberGuiModelSelection(allocator, .claude, "opus", null, false);
+    try config.rememberGuiModelSelection(allocator, .codex, "gpt-5.5", null, false);
+    try std.testing.expect(!try config.rememberGuiOptionChange(allocator, .claude, "claude-opus-4-6", "high", false));
+    try std.testing.expectEqualStrings("opus", config.newChatDefault(.claude).model.?);
+    try std.testing.expect(config.newChatDefault(.claude).reasoning == null);
+    // The same model takes the new effort; the starting provider stays.
+    try std.testing.expect(try config.rememberGuiOptionChange(allocator, .claude, "opus", "high", false));
+    try std.testing.expectEqualStrings("high", config.newChatDefault(.claude).reasoning.?);
+    try std.testing.expectEqual(ChatProvider.codex, config.nextChatProvider());
 }
 
 test "tests never resolve the user's config file" {

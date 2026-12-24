@@ -3153,7 +3153,7 @@ fn paletteComposerPromptEvent(context: ?*anyopaque, event: palette.ComposerPromp
             const options = composerModelOptions(state, state.currentThread().provider);
             if (index >= options.len) return;
             state.setCurrentThreadModelRef(options[index].value);
-            state.rememberCurrentModelOptions();
+            state.rememberCurrentModelOptions(.model);
         },
         .reasoning_changed => |index| {
             const thread = state.currentThreadMutable();
@@ -3176,7 +3176,7 @@ fn paletteComposerPromptEvent(context: ?*anyopaque, event: palette.ComposerPromp
                     state.allocator.free(old);
                     thread.opencode_reasoning_variant = null;
                 }
-                state.rememberCurrentModelOptions();
+                state.rememberCurrentModelOptions(.option);
                 state.markDirty();
                 return;
             }
@@ -3193,7 +3193,7 @@ fn paletteComposerPromptEvent(context: ?*anyopaque, event: palette.ComposerPromp
             if (matches) return;
             if (thread.opencode_reasoning_variant) |old| state.allocator.free(old);
             thread.opencode_reasoning_variant = if (row.variant) |rv| state.allocator.dupeSentinel(u8, rv, 0) catch null else null;
-            state.rememberCurrentModelOptions();
+            state.rememberCurrentModelOptions(.option);
             state.markDirty();
         },
         .fast_changed => |enabled| {
@@ -3203,7 +3203,7 @@ fn paletteComposerPromptEvent(context: ?*anyopaque, event: palette.ComposerPromp
             const thread = state.currentThreadMutable();
             if (thread.fast_mode == next) return;
             thread.fast_mode = next;
-            state.rememberCurrentModelOptions();
+            state.rememberCurrentModelOptions(.option);
             state.markDirty();
         },
         .access_changed => |enabled| {
@@ -4502,7 +4502,7 @@ fn paletteModelPickerEvent(context: ?*anyopaque, event: palette.RichPickerEvent)
                 if (state.currentThread().provider != entry.provider) return;
             }
             state.setCurrentThreadModelRef(option.value);
-            state.rememberCurrentModelOptions();
+            state.rememberCurrentModelOptions(.model);
             state.syncPaletteComposerControls();
         },
         .action => |index| {
@@ -18814,17 +18814,25 @@ pub const AppState = struct {
         return false;
     }
 
-    fn rememberCurrentModelOptions(self: *AppState) void {
+    fn rememberCurrentModelOptions(self: *AppState, picked: enum { model, option }) void {
         const thread = self.currentThread();
-        // A companion's composer: the choice is the companion's brain (R3).
+        // A companion's composer: the choice is the companion's brain (R3),
+        // not what new chats start on.
         if (self.project_controller.projects.items.len > 0 and isCompanionsWorkspace(self.currentProject())) {
             self.persistCompanionThreadBrain(self.currentProject().id, thread);
+            return;
         }
         const reasoning: ?[]const u8 = if (thread.opencode_reasoning_variant) |value| value else if (thread.reasoning_effort) |value| @tagName(value) else null;
-        self.app_config.rememberGuiModelSelection(self.allocator, configChatProvider(thread.provider), thread.model_ref orelse composerUnsetModelRef(self, thread.provider), reasoning, thread.fast_mode == .on) catch |err| {
+        const provider = configChatProvider(thread.provider);
+        const model = self.shownModelRef(thread);
+        const fast = thread.fast_mode == .on;
+        const recorded = if (picked == .option and !threadAllowsInPlaceProviderChoice(thread))
+            self.app_config.rememberGuiOptionChange(self.allocator, provider, model, reasoning, fast)
+        else if (self.app_config.rememberGuiModelSelection(self.allocator, provider, model, reasoning, fast)) |_| true else |err| err;
+        if (!(recorded catch |err| {
             log.warn("failed to remember model options: {s}", .{@errorName(err)});
             return;
-        };
+        })) return;
         app_config.saveAppConfig(self.allocator, &self.app_config) catch |err| {
             log.warn("failed to persist model options: {s}", .{@errorName(err)});
             self.setSidebarNotice("Model options changed, but Verde settings could not be saved.");
