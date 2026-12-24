@@ -118,11 +118,11 @@ private final class Rig {
     /// One slice of the six-byte file "abcdef"; returns iOS's transfer.
     @discardableResult
     func slice(_ attempt: String, _ start: Int64, _ end: Int64, attach: Bool = false, tag: String = Rig.tag,
-               url: String = Rig.origin + "/api/file?path=x", from core: NSObject? = nil) -> SystemTaskID? {
+               url: String = Rig.origin + "/api/file?path=x", idle: UInt32 = 5000, from core: NSObject? = nil) -> SystemTaskID? {
         let before = system.resumed.count
         send(.download_fetch(EffectDownloadFetch(effect_id: attempt, generation: "1", download_id: "d1", transport: .system, attach: attach,
             url: attach ? "" : url, headers: attach ? [] : [Header(name: "X-Verde-File-Pass", value: "secret-pass")],
-            offset: start, end: end, total: 6, validator: tag, idle_timeout_ms: 5000,
+            offset: start, end: end, total: 6, validator: tag, idle_timeout_ms: idle,
             tls: Tls(origin: Rig.origin, spki_sha256: String(repeating: "a", count: 64)))), from: core)
         return system.resumed.count > before ? system.resumed.last : nil
     }
@@ -306,6 +306,30 @@ final class DownloadTests: XCTestCase {
         XCTAssertEqual(rig.alone, [], "the core says when it is finished")
     }
 
+    func testSliceWaitingForItsTurnIsNeitherStalledNorFailed() async throws {
+        let rig = makeRig()
+        try rig.add()
+        let first = try XCTUnwrap(rig.slice("a", 0, 3, idle: 50)), waiting = try XCTUnwrap(rig.slice("b", 3, 6, idle: 50))
+        rig.progress(first, 1, rig.answer(0, 3))
+        rig.write("a")
+        // Far past the core's limit for a live connection.
+        try await Task.sleep(for: .milliseconds(300))
+        rig.flush()
+        XCTAssertTrue(rig.ends.isEmpty)
+        XCTAssertTrue(rig.system.cancelled.isEmpty)
+        XCTAssertEqual(rig.responses.map(\.effect_id), ["a"])
+        try rig.deliver(first, "abc", rig.answer(0, 3))
+        try rig.deliver(waiting, "def", rig.answer(3, 6))
+        rig.write("b", offset: 3)
+        XCTAssertEqual(rig.saved, Data("abcdef".utf8))
+
+        // iOS's own limit covers the hour a pass is valid; its limit for the whole transfer stays days.
+        XCTAssertGreaterThan(try XCTUnwrap(rig.system.requests[waiting]).timeoutInterval, 60 * 60)
+        let config = BackgroundTransfers.configuration("dev.verdeai.app.tests.never-started")
+        XCTAssertGreaterThan(config.timeoutIntervalForRequest, 60 * 60)
+        XCTAssertGreaterThan(config.timeoutIntervalForResource, 24 * 60 * 60)
+    }
+
     func testOneSliceFailsAlone() throws {
         let rig = makeRig()
         try rig.add()
@@ -370,6 +394,7 @@ final class DownloadTests: XCTestCase {
         XCTAssertEqual(resume.validator, Rig.tag)
         XCTAssertTrue(after.system.cancelled.contains(stranger), "a transfer no download knows is ended")
         XCTAssertFalse(after.system.cancelled.contains(second))
+        XCTAssertEqual(after.system.resumed, [second], "it may never have been started")
 
         XCTAssertNil(after.slice("d", 2, 4, attach: true), "attaching creates no transfer")
         after.progress(second, 1, after.answer(2, 4))

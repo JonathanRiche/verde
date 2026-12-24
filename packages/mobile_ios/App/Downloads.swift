@@ -250,7 +250,12 @@ final class DownloadExecutor: @unchecked Sendable {
             if record.tasks.isEmpty, now.timeIntervalSince(record.created) > DownloadFiles.keep {
                 files.delete(host, record.id); continue
             }
-            for task in record.tasks { remember(task.id, record.id); wanted.insert(task.id) }
+            for task in record.tasks {
+                remember(task.id, record.id)
+                wanted.insert(task.id)
+                // Does nothing, unless verde ended between creating the transfer and starting it.
+                if task.result == nil { system.resume(task.id) }
+            }
             restored.append((record, resume(record)))
         }
         for id in running.subtracting(wanted) { system.cancel(id) }

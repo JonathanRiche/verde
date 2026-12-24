@@ -50,8 +50,9 @@ final class AppTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     static func request(_ effect: EffectDownloadFetch) -> URLRequest? {
         guard !effect.tls.spki_sha256.isEmpty,
               let url = TLSPolicy.endpoint(effect.url, origin: effect.tls.origin, websocket: false) else { return nil }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData,
-                                 timeoutInterval: Double(effect.idle_timeout_ms) / 1000)
+        // A slice may wait its turn far longer than a live connection may be silent.
+        let silence = effect.transport == .system ? BackgroundTransfers.silence : Double(effect.idle_timeout_ms) / 1000
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: silence)
         request.httpShouldHandleCookies = false
         for header in effect.headers { request.addValue(header.value, forHTTPHeaderField: header.name) }
         return request

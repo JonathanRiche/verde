@@ -61,11 +61,17 @@ final class BackgroundTransfers: SystemTransfers, @unchecked Sendable {
         var checked = false
     }
 
-    /// Over HTTP/1.1 this means one slice at a time. It is no promise: over HTTP/2, which Tailscale's HTTPS
-    /// addresses offer, iOS may run any number of slices through its one connection, in any order. That is safe,
-    /// since each slice has its own place in the file. But they then share a slow link, each takes
-    /// longer, and a drop loses the unfinished part of every one of them.
+    /// Over HTTP/1.1 this means one slice at a time. HTTP/2, which Tailscale's HTTPS addresses offer, ignores
+    /// it: iOS may ask for every slice at once, in any order. That is safe, since each has its own place in
+    /// the file. But if the gateway sends them all together, they share a slow link, each takes longer,
+    /// and a drop loses the unfinished part of every one of them.
     static let connections = 1
+
+    /// How long a transfer may receive nothing. A slice may wait for the ones before it, in iOS or at the
+    /// gateway, for as long as its pass is valid (one hour, and a little more so that the gateway's
+    /// answer comes first). iOS then repeats the request by itself, with the same pass, and verde hears
+    /// nothing. The price: a connection that dies without a sign can also stay unnoticed this long.
+    static let silence: TimeInterval = 65 * 60
 
     let queue: DispatchQueue
     weak var observer: SystemTransferObserver?
@@ -96,6 +102,7 @@ final class BackgroundTransfers: SystemTransfers, @unchecked Sendable {
         // The user is waiting for this file; without this iOS may hold it for Wi-Fi and power.
         config.isDiscretionary = false
         config.httpMaximumConnectionsPerHost = connections
+        config.timeoutIntervalForRequest = silence
         config.httpShouldSetCookies = false
         config.httpCookieStorage = nil
         config.urlCache = nil

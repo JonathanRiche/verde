@@ -48,6 +48,9 @@ paired, and `DownloadBanner` shows them on the file's own screen.
   request, headers included, in its own storage until the task ends.
 - verde's record holds the file's path, size and version, the saved slices, iOS's
   task numbers and, of a finished slice, only the response headers the core judges.
+- A slice may wait up to 65 minutes without a byte, because the gateway may send
+  slices one after another; the core's 30-second limit is only for `app`. Then iOS
+  repeats the request by itself.
 - iOS repeats a broken transfer by itself. A slice is saved only if its length is
   exact and the response is still the one the core accepted.
 - iOS may relaunch verde in the background just to report slices. Hosts load only
