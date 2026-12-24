@@ -228,4 +228,8 @@ weekday at 9"), create a schedule instead of waiting:
     `{"kind":"daily","time":"09:00","weekdays":[1,2,3,4,5]}` (0 = Sunday).
 - `list_schedules`, `update_schedule` (`enabled: false` pauses),
   `delete_schedule`, `run_schedule` (fire now). Times are the desktop host's
-  local time. The CLI equivalent is `verde schedule add|list|enable|disable|remove|run`.
+  local time. The CLI equivalent is
+  `verde schedule add|list|show|enable|disable|remove|run`.
+- `access_mode` and `access_note` in a result say which access its new chats get
+  and why. Only the user can change that later, with
+  `verde schedule access <id> supervised|full_access`.

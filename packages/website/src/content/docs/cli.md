@@ -453,12 +453,14 @@ tools, the Companion, and the mobile apps all manage the same list.
 
 ```bash
 verde schedule list [--workspace <id>] [--json]
+verde schedule show <schedule-id> [--json]
 verde schedule add --prompt <text> [--name <name>] --workspace <id> \
   (--thread <thread-id> | --provider <provider> [--model <model>]) \
   (--at "YYYY-MM-DD HH:MM" | --in 30m | --every 2h | --daily HH:MM [--weekdays mon-fri]) \
   [--parent-thread-id <thread-id> [--parent-workspace <id>]] \
   [--access supervised|full_access] [--disabled] [--json]
 verde schedule enable|disable|remove|run <schedule-id> [--json]
+verde schedule access <schedule-id> supervised|full_access [--json]
 ```
 
 - **Target.** `--thread` sends each run into an existing chat. `--provider`
@@ -473,7 +475,10 @@ verde schedule enable|disable|remove|run <schedule-id> [--json]
   child.
 - **Access.** New chats a run opens have full access unless `--access supervised`
   is given. For a task an agent creates, they get at most the access that agent
-  has.
+  has. A task also becomes supervised when a supervised agent changes its prompt,
+  workspace, provider or model. `list` and `show` say when a task is supervised,
+  and `access` sets it to what you want. Only you can use `access`, not an agent.
+  A Verde from before this ignores the setting and runs the task with full access.
 - `run` fires a task now without moving its next run; a one-time task is used
   up. `--disabled` creates a task paused; `enable` and `disable` toggle it.
 - `--name` defaults to the first line of the prompt.

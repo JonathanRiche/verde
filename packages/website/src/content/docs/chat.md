@@ -63,10 +63,12 @@ OpenCode, Pi and custom agents don't ask, even when set to **Supervised**.
 
 A chat that an agent opens gets at most the access of the chat that opened it, so
 a supervised chat can only open supervised ones, and none with OpenCode, Pi or a
-custom agent. This also holds for the chats of schedules an agent creates.
+custom agent. This also holds for the chats of schedules an agent creates. See
+[scheduled tasks](/docs/cli#scheduled-tasks) for how to change the access of one.
 
 Access is saved per thread. A change made while a turn is running, on any
-device, is kept when the turn ends. Reasoning and speed options can change when you
+device, is kept when the turn ends, and messages that are already waiting then
+run with the new access. Reasoning and speed options can change when you
 switch models because not every provider exposes equivalent controls.
 
 ## Send, steer, and stop

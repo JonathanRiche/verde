@@ -57,15 +57,32 @@ and `access_note` why.
 - An agent whose chat Verde can't tell gets the lowest level of the running
   chats it could be. Over MCP these are the chats whose agent has no key (see
   below). For the `verde` command, which never carries one, it is every running
-  chat, so prefer the tools. If none of them is supervised, the new chat has
-  full access. A key of a turn that is over gives supervised.
-- The new chats of a schedule or routine keep the level its maker had. When a
-  supervised agent changes the schedule, they become supervised for good; when
-  it runs one by hand, that run's chat is supervised. Pausing changes nothing.
+  chat on this machine, in any workspace and with any agent, so prefer the
+  tools. A chat counts until its agent has ended, also after Stop. If none of
+  them is supervised, the new chat has full access. A key of a turn that is over
+  gives supervised.
+- The new chats of a schedule or routine keep the level its maker had. They
+  become supervised for good when a supervised agent changes what the schedule
+  does: its prompt, workspace, provider or model. Its name, its time and whether
+  it is on don't matter. When a supervised agent runs it by hand, only that
+  run's chat is supervised.
+- A schedule never keeps a level that is only a guess. If Verde can't tell which
+  chat asks and a supervised one it could be is running, creating a schedule or
+  changing what one does is refused, and nothing changes. Try again when that
+  chat has ended, or create it with `access_mode: "supervised"`.
+- The user can always change a schedule, and set its level with
+  `verde schedule access <id> supervised|full_access`. A schedule the user moves
+  to an agent that never asks has full access.
 - An agent never raises the level of a chat that exists, and can't move a
   supervised chat to an agent that doesn't ask.
 - An open that waits for the user to allow the workspace keeps the level its
   opener had when it asked.
+- A message that waits behind a running turn runs at the level its chat has by
+  then. A level the user picks with a message is set on the chat when it is
+  sent, so whatever the user does last counts. An agent that asked for less than
+  the chat has keeps that.
+- An older Verde ignores the level stored with a schedule and gives its chats
+  full access. The level is still there after updating again.
 
 Nothing changes for chats the user opens in an app or at a shell prompt. The
 rule is `packages/desktop/src/daemon/access_level.zig`. It covers opening chats,

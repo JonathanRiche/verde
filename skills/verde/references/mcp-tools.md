@@ -36,10 +36,10 @@ index, path, or `current`. Prefer stable ids.
 | Tool | Parameters | Notes |
 | --- | --- | --- |
 | `list_schedules` (RO) | `workspace_id`, `host`, `caller_token` | Soonest first, with last-run status. |
-| `create_schedule` | **`prompt`**, **`target`**, **`repeat`**, `name`, `parent_thread_id`, `parent_workspace_id`, `enabled`, `access_mode`, `created_by` | New chats its runs open keep the access level you have now. See target/repeat shapes in SKILL.md. Works without the GUI. |
-| `update_schedule` | **`id`**, `name`, `prompt`, `target`, `repeat`, `enabled` | Only passed fields change. If you are supervised, the chats it opens become supervised too. |
+| `create_schedule` | **`prompt`**, **`target`**, **`repeat`**, `name`, `parent_thread_id`, `parent_workspace_id`, `enabled`, `access_mode`, `created_by` | New chats its runs open keep the access level you have now; `access_note` says which and why. See target/repeat shapes in SKILL.md. Works without the GUI. |
+| `update_schedule` | **`id`**, `name`, `prompt`, `target`, `repeat`, `enabled` | Only passed fields change. If you are supervised and change `prompt` or `target`, the chats it opens become supervised too, and only the user can change that back. |
 | `delete_schedule` (destructive) | **`id`** | Chats from earlier runs are kept. |
-| `run_schedule` | **`id`** | Runs now; a one-time task is used up. |
+| `run_schedule` | **`id`** | Runs now; a one-time task is used up. A refused run uses nothing up. |
 
 `target.provider` for `new_chat` accepts `codex`, `claude`, `opencode`,
 `cursor`, `pi`, or `grok`.

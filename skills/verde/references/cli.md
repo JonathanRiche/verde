@@ -123,6 +123,7 @@ Prefer the MCP browser tools, which address a workspace or your own tab.
 
 ```bash
 verde schedule list [--workspace <id>] --json
+verde schedule show <schedule-id> --json
 verde schedule add --prompt "Check CI and summarize failures" --workspace <id> \
   (--thread <thread-id> | --provider <provider> [--model <model>]) \
   (--at "YYYY-MM-DD HH:MM" | --in 30m | --every 2h | --daily 09:00 [--weekdays mon-fri]) \
@@ -130,6 +131,11 @@ verde schedule add --prompt "Check CI and summarize failures" --workspace <id> \
   [--disabled] --json
 verde schedule enable|disable|remove|run <schedule-id> --json
 ```
+
+`verde schedule access <schedule-id> supervised|full_access` sets the access of
+the chats a schedule opens. It is for the user; run by an agent it is refused.
+While any supervised chat runs, `add` without `--access supervised` is refused
+too: a command can't tell which chat it is for. Use `create_schedule` instead.
 
 ## Bug reports for Verde itself
 
