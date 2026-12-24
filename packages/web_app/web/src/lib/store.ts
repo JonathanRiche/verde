@@ -15,7 +15,7 @@ import { parseSender, tailUserRow } from './message_sender'
 import { parseReactions, type Reaction } from './reactions'
 import { parseSkillUses, updatedSkillUses } from './skill_uses'
 import { COMPANIONS_WORKSPACE_ID, selectableWorkspaceId, userWorkspaces } from './companion_ids'
-import { dynamicModelOptions, type DynamicModelRow, type ModelOption } from './models'
+import { dynamicModelOptions, newChatSettings, type DynamicModelRow, type ModelOption } from './models'
 import { writePane } from './pty'
 import { sidePanel } from './side_panel'
 import { createApprovalTracker } from './approvals'
@@ -1612,6 +1612,7 @@ export function createAppStore() {
   const [prefixHelpVisible, setPrefixHelpVisible] = createSignal(false)
   const [favoriteModels, setFavoriteModels] = createSignal<FavoriteModel[]>([])
   /// verde.json chat.title_provider / title_model as resolved by the daemon.
+  let hostConfig: unknown = null
   let titleConfig: { provider: string; model: string | null } = { provider: 'codex', model: null }
   const [midTaskRepliesEnabled, setMidTaskRepliesEnabled] = createSignal(true)
   /// verde.json chat.commit_* (commit message generation + default action).
@@ -1933,6 +1934,7 @@ export function createAppStore() {
         next_favorites = setFavoriteModelInList(next_favorites, provider, model, favorite)
       }
       setFavoriteModels((prev) => (sameJson(prev, next_favorites) ? prev : next_favorites))
+      hostConfig = root.config
       const chat_config = asRecord(asRecord(root.config)?.chat)
       setMidTaskRepliesEnabled(chat_config?.mid_task_replies !== false)
       titleConfig = {
@@ -4181,6 +4183,7 @@ export function createAppStore() {
     // repository_id, or chat.thread.upsert fails with invalid_params.
     const profile_id = connections()?.defaults.find((row) => row.workspace_id === current.workspace_id)?.profile_id ?? 'local'
     const repository_id = 'primary'
+    const settings = newChatSettings(hostConfig, provider, providerModels(provider))
     const opened = await requestNewThread(interactiveCall, async () => ({
       request_key: `web:chat.open:${local_thread_id}`,
       client_id,
@@ -4191,6 +4194,7 @@ export function createAppStore() {
       profile_id,
       repository_id,
       provider,
+      ...settings,
       harness: 'local_cli',
       // Match the desktop and daemon default (full access) so a new web chat
       // runs with the same access the desktop pane shows for it.
@@ -4209,6 +4213,7 @@ export function createAppStore() {
       profile_id,
       repository_id,
       provider,
+      ...settings,
       access_mode: 'full_access',
       last_activity_at: Date.now(),
     }

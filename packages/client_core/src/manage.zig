@@ -96,8 +96,11 @@ pub const State = struct {
     models: V = .null,
     models_id: ?u64 = null,
     models_error: ?h.LocalError = null,
-    /// The desktop's starting model is not in the catalog yet; retry once the
-    /// provider's live model list arrives.
+    /// The desktop's starting model the sheet was pre-filled with. Until the
+    /// live list confirms it, it is offered even when the built-in list lacks it.
+    seeded: ?[]const u8 = null,
+    /// Nothing was picked since the pre-fill; redo it once the provider's live
+    /// model list arrives.
     seed_pending: bool = false,
 };
 
@@ -482,7 +485,9 @@ fn models(state: *const h.State, provider: []const u8, ws: []const u8) V {
 fn valid(tx: *h.Transaction, ws: []const u8, selection: m.Selection) E!bool {
     const provider = selection.provider orelse return false;
     if (!known(provider)) return false;
-    const catalogs = try c.catalogs(tx.allocator(), selection, models(&tx.state, provider, ws), .null);
+    const s = &tx.state.manage;
+    const seeded = if (eq(s.selection.provider orelse "", provider)) s.seeded else null;
+    const catalogs = try offered(tx.allocator(), selection, models(&tx.state, provider, ws), seeded);
     return catalogs.models.len > 0 and c.contains(catalogs.models, selection.model) and c.contains(catalogs.efforts, selection.effort) and c.contains(catalogs.access, selection.access) and c.contains(catalogs.speeds, selection.speed);
 }
 
@@ -509,18 +514,19 @@ fn select(tx: *h.Transaction, id: []const u8, event: V) E!void {
     // Opening the sheet or switching provider pre-fills the desktop's starting
     // model, effort and speed; an explicit pick (including "Default") is kept.
     const unset = selection.model == null and selection.effort == null and selection.speed == null;
+    var seeded = if (reload) null else s.seeded;
     var seed_pending = false;
     if (unset and (opening or reload)) {
-        const seeded = try seed(tx.allocator(), &tx.state, &selection, dynamic);
-        // Only a reload fetches the live list the pending model may be in.
-        seed_pending = !seeded and reload and c.supportsModelDiscovery(provider);
+        seeded = try seed(tx.allocator(), &tx.state, &selection, dynamic);
+        seed_pending = seeded != null and (reload or s.models_id != null);
     }
-    const catalogs = try c.catalogs(tx.allocator(), selection, dynamic, .null);
+    const catalogs = try offered(tx.allocator(), selection, dynamic, seeded);
     if (!c.contains(catalogs.models, selection.model) or !c.contains(catalogs.efforts, selection.effort) or !c.contains(catalogs.access, selection.access) or !c.contains(catalogs.speeds, selection.speed)) {
         return receipt(tx, id, "failed", failure("invalid_selection", "That model setting is not available."));
     }
     s.chat_workspace = ws_id;
     s.selection = selection;
+    s.seeded = seeded;
     s.seed_pending = seed_pending;
     receipt(tx, id, "succeeded", null);
     if (!reload) return;
@@ -538,29 +544,62 @@ fn chatConfig(state: *const h.State) V {
 }
 
 /// Applies the desktop's starting model, effort and speed for the selected
-/// provider (`config.chat.new_chat_defaults`), keeping only values the catalog
-/// offers. Returns false when the model is not listed yet; the selection is
-/// then left on the provider default.
-fn seed(a: A, state: *const h.State, selection: *m.Selection, dynamic: V) E!bool {
-    const provider = selection.provider orelse return true;
+/// provider (`config.chat.new_chat_defaults`) and returns the model. Without a
+/// live list the model is kept unconfirmed, so the sheet names what will be
+/// sent; a live list without it leaves the selection on the provider default.
+fn seed(a: A, state: *const h.State, selection: *m.Selection, dynamic: V) E!?[]const u8 {
+    const provider = selection.provider orelse return null;
     var row: V = .null;
     for (p.rows(p.get(chatConfig(state), "new_chat_defaults"))) |item| {
         if (eq(p.s(item, "provider"), provider)) row = item;
     }
     const model = p.s(row, "model");
-    if (model.len == 0) return true;
+    if (model.len == 0) return null;
     var next = selection.*;
     next.model = try a.dupe(u8, model);
     const catalogs = try c.catalogs(a, next, dynamic, .null);
     if (!c.contains(catalogs.models, next.model)) {
         next.model = c.canonicalModel(provider, next.model);
-        if (!c.contains(catalogs.models, next.model)) return false;
+        if (!c.contains(catalogs.models, next.model) and live(dynamic)) return null;
     }
     const reasoning = p.s(row, "reasoning");
     if (reasoning.len > 0 and c.contains(catalogs.efforts, reasoning)) next.effort = try a.dupe(u8, reasoning);
     if (p.yes(p.get(row, "fast")) and c.contains(catalogs.speeds, "on")) next.speed = "on";
     selection.* = next;
-    return true;
+    return next.model;
+}
+
+fn live(dynamic: V) bool {
+    return p.rows(p.get(dynamic, "models")).len > 0;
+}
+
+/// The sheet's catalogs, with the pre-filled model listed until a live list decides.
+fn offered(a: A, selection: m.Selection, dynamic: V, seeded: ?[]const u8) E!m.Catalogs {
+    var out = try c.catalogs(a, selection, dynamic, .null);
+    const model = seeded orelse return out;
+    if (!live(dynamic) and !c.contains(out.models, model)) try add(m.Choice, a, &out.models, .{ .id = model, .label = model });
+    return out;
+}
+
+/// The live list arrived: redo an untouched pre-fill, else only drop a
+/// pre-filled model that is no longer offered. Other picks are left alone.
+fn confirmSeed(tx: *h.Transaction) E!void {
+    const s = &tx.state.manage;
+    const seeded = s.seeded orelse return;
+    if (!live(s.models)) return;
+    if (s.seed_pending) {
+        s.selection.model = null;
+        s.selection.effort = null;
+        s.selection.speed = null;
+        s.seeded = try seed(tx.allocator(), &tx.state, &s.selection, s.models);
+        return;
+    }
+    if (!eq(s.selection.model orelse "", seeded)) return;
+    if (c.contains((try c.catalogs(tx.allocator(), s.selection, s.models, .null)).models, seeded)) return;
+    s.selection.model = null;
+    const catalogs = try c.catalogs(tx.allocator(), s.selection, s.models, .null);
+    if (!c.contains(catalogs.efforts, s.selection.effort)) s.selection.effort = null;
+    if (!c.contains(catalogs.speeds, s.selection.speed)) s.selection.speed = null;
 }
 
 fn directory(tx: *h.Transaction, id: []const u8, requested: V) E!void {
@@ -683,7 +722,7 @@ pub fn pump(tx: *h.Transaction) E!void {
         if (s.models_id != null and s.models_id.? == result.id) {
             s.models_id = null;
             if (result.@"error") |e| s.models_error = e else s.models = result.value orelse .null;
-            if (s.seed_pending and s.selection.model == null and s.selection.provider != null) _ = try seed(tx.allocator(), &tx.state, &s.selection, s.models);
+            try confirmSeed(tx);
             s.seed_pending = false;
             continue;
         }
@@ -878,7 +917,7 @@ pub fn query(a: A, state: *const h.State) E!V {
         const usable = ws != .null and !p.yes(p.get(ws, "archived"));
         new_chat.workspace_id = ws_id;
         new_chat.selection = s.selection;
-        new_chat.catalogs = try c.catalogs(a, s.selection, s.models, .null);
+        new_chat.catalogs = try offered(a, s.selection, s.models, s.seeded);
         // "No workspace" may still need creating or reopening, which takes repository:write.
         const ensurable = eq(ws_id, p.NO_WORKSPACE) and scoped(state, "repository:write");
         new_chat.can_create = ready and scoped(state, "chat:write") and (usable or ensurable);

@@ -9608,12 +9608,16 @@ pub const Daemon = struct {
         try applyCallerToTurn(self, turn, params);
         // A routine run the scheduler is delivering carries its provenance.
         try applyRoutineToTurn(self, turn);
-        // Web and mobile clients may omit model_ref for fresh chats. Apply the
-        // desktop's new-chat defaults so the stored thread (and every client's
-        // picker) names the model that actually runs. A model they do choose
-        // for a new chat is remembered, as a desktop picker choice is.
-        const remembers_choice = turn.request.model_ref != null and isRemoteNewChatTurn(turn.turn_id, turn.request);
-        if (turn.request.model_ref == null or remembers_choice) {
+        // Turns without a model take the desktop's new-chat defaults so the
+        // stored thread (and every client's picker) names the model that runs.
+        // Web and mobile show the provider default for an unset model, so
+        // theirs runs exactly that. A model they do choose for a new chat is
+        // remembered, as a desktop picker choice is; a companion's own is not.
+        const model_chosen = turn.request.model_ref != null;
+        if (!model_chosen and isRemoteClientTurn(turn.turn_id)) try applyShownProviderDefault(self.allocator, &turn.request);
+        const remembers_choice = model_chosen and isRemoteNewChatTurn(turn.turn_id, turn.request) and
+            !std.mem.eql(u8, turn.workspace_id, companions.HOME_WORKSPACE_ID);
+        if ((!model_chosen and !isRemoteClientTurn(turn.turn_id)) or remembers_choice) {
             self.config_mutex.lock();
             defer self.config_mutex.unlock();
             if (app_config.loadAppConfig(self.allocator)) |loaded| {
@@ -30055,12 +30059,30 @@ fn applyNewChatDefaults(
     if (defaults.fast and request.provider == .codex) request.fast_mode = .on;
 }
 
+/// True for a turn a person sent from a phone (`mobile:`) or the web.
+fn isRemoteClientTurn(turn_id: []const u8) bool {
+    return std.mem.startsWith(u8, turn_id, "mobile:") or std.mem.startsWith(u8, turn_id, "web-turn-");
+}
+
+/// Names the provider default a phone or the web showed for an unset model.
+/// These refs are aliases, so the chat keeps following the newest model. The
+/// other providers' defaults are versioned: the request stays unset and the
+/// provider decides.
+fn applyShownProviderDefault(allocator: std.mem.Allocator, request: *send_runner.Request) !void {
+    switch (request.provider) {
+        .codex, .opencode, .muse, .custom_acp => return,
+        else => {},
+    }
+    const provider = std.meta.stringToEnum(provider_models.Provider, @tagName(request.provider)) orelse return;
+    request.model_ref = try allocator.dupe(u8, provider_models.defaultModelRef(provider));
+}
+
 /// True for the first turn of a chat a phone (`mobile:`) or the web
 /// (`web-turn-`) started; only those record a remembered choice. The desktop
 /// remembers its own picker choices, and CLI/MCP agents never do.
 fn isRemoteNewChatTurn(turn_id: []const u8, request: send_runner.Request) bool {
     if (request.provider_thread_id != null) return false;
-    return std.mem.startsWith(u8, turn_id, "mobile:") or std.mem.startsWith(u8, turn_id, "web-turn-");
+    return isRemoteClientTurn(turn_id);
 }
 
 fn optionalStrEql(a: ?[]const u8, b: ?[]const u8) bool {
@@ -30088,7 +30110,7 @@ fn rememberRemoteChatChoice(
     try app_config.saveAppConfig(allocator, config);
 }
 
-test "model-less remote turns take the desktop's new-chat defaults" {
+test "model-less turns take the desktop's new-chat defaults" {
     const allocator = std.testing.allocator;
     var config: app_config.AppConfig = .{ .new_chat_provider = .codex };
     defer config.deinit(allocator);
@@ -30118,6 +30140,66 @@ test "model-less remote turns take the desktop's new-chat defaults" {
     try std.testing.expect(!isRemoteNewChatTurn("gui:ws:thread:1", bare));
     bare.provider_thread_id = "existing";
     try std.testing.expect(!isRemoteNewChatTurn("mobile:abc:2", bare));
+}
+
+test "a phone or web chat runs the default it showed, not a remembered model" {
+    const allocator = std.testing.allocator;
+    const config_path = try app_config.resolveConfigPath(allocator);
+    defer allocator.free(config_path);
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, config_path) catch {};
+    {
+        var config: app_config.AppConfig = .{};
+        defer config.deinit(allocator);
+        try config.rememberGuiModelSelection(allocator, .claude, "claude-opus-4-6", "max", false);
+        try config.rememberModel(allocator, .codex, "gpt-5.5", "high", true);
+        try app_config.saveAppConfig(allocator, &config);
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    daemon.test_force_chat_stub = true;
+    defer daemon.deinit();
+    try attachTestStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cases = [_]struct { turn_id: []const u8, provider: []const u8, model: ?[]const u8 = null, runs: ?[]const u8 }{
+        .{ .turn_id = "mobile:default:1", .provider = "claude", .runs = "opus" },
+        .{ .turn_id = "web-turn-default", .provider = "claude", .runs = "opus" },
+        .{ .turn_id = "mobile:codex:1", .provider = "codex", .runs = null },
+        .{ .turn_id = "cli-turn-default", .provider = "claude", .runs = "claude-opus-4-6" },
+        // Picking the default is remembered as the alias, which follows new versions.
+        .{ .turn_id = "mobile:picked:1", .provider = "claude", .model = "opus", .runs = "opus" },
+    };
+    for (cases) |case| {
+        const reply = try testPrRpc(&daemon, arena, "chat.turn.start", .{
+            .turn_id = case.turn_id,
+            .workspace_id = "ws-default",
+            .local_thread_id = case.turn_id,
+            .project_path = root,
+            .prompt = "hi",
+            .thread_title = "T",
+            .provider = case.provider,
+            .model_ref = case.model,
+        });
+        try std.testing.expect(reply.object.get("error") == null);
+        lockDaemon(&daemon);
+        defer daemon.mutex.unlock();
+        const request = daemon.findChatTurn(case.turn_id).?.request;
+        try std.testing.expectEqualStrings(case.runs orelse "", request.model_ref orelse "");
+        if (case.runs == null) try std.testing.expect(request.reasoning_effort == null and request.fast_mode == .off);
+        var config = try app_config.loadAppConfig(allocator);
+        defer config.deinit(allocator);
+        try std.testing.expectEqualStrings(if (case.model != null) "opus" else "claude-opus-4-6", config.newChatDefault(.claude).model.?);
+    }
+    try waitTestTurnsSettled(&daemon);
 }
 
 /// The user's prompt followed by the staged files that are not images, one
@@ -44004,6 +44086,13 @@ test "android companion handoff route-mode turn and upsert succeed without accep
         platform_runtime.sleepMillis(10);
     }
     try std.testing.expect(waited < 300);
+
+    // Talking to a companion is not a choice of model for new chats.
+    {
+        var config = try app_config.loadAppConfig(allocator);
+        defer config.deinit(allocator);
+        try std.testing.expect(config.newChatDefault(.claude).model == null);
+    }
 
     // A follow-up `chat.thread.upsert` with the mobile-adopted local route (e.g., model change)
     // must also succeed without tripping `threads_committed_route_immutable`.

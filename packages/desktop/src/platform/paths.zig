@@ -7,6 +7,12 @@ const windows_known_folders = @import("platform_windows_known_folders");
 pub fn configPath(allocator: std.mem.Allocator) ![]u8 {
     var env_map = try std.process.Environ.createMap(currentEnviron(), allocator);
     defer env_map.deinit();
+    // Tests start daemons that save settings. Unless a run names a config file,
+    // keep them off the real one: a fixture's model once became the user's.
+    if (builtin.is_test and envValue(&env_map, "VERDE_CONFIG") == null) {
+        const pid: i64 = if (builtin.os.tag == .windows) std.os.windows.GetCurrentProcessId() else @intCast(std.c.getpid());
+        return allocator.print(".zig-cache/tmp/verde-test-config-{d}/verde.json", .{pid});
+    }
     if (builtin.os.tag == .windows and envValue(&env_map, "VERDE_CONFIG") == null) {
         if (windows_known_folders.pathAlloc(allocator, .roaming_app_data)) |base| {
             defer allocator.free(base);

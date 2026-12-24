@@ -219,11 +219,10 @@ test "new_chat_select pre-fills the desktop's new-chat defaults and keeps explic
     selection = p.get(p.get(try f.view(), "new_chat"), "selection");
     try expect(p.get(selection, "model") == .null);
 
-    // Switching to a provider whose remembered model is only in the live list
-    // applies it once the list arrives.
+    // A remembered model that only the live list has is named from the start.
     _ = try f.intent("new_chat_select", .{ .workspace_id = "ws-1", .provider = "claude" });
     selection = p.get(p.get(try f.view(), "new_chat"), "selection");
-    try expect(p.get(selection, "model") == .null);
+    try eql("claude-next", p.s(selection, "model"));
     try f.replyJson("provider.models.list", "{\"models\":[{\"model_id\":\"claude-next\",\"model_name\":\"Next\"}]}");
     selection = p.get(p.get(try f.view(), "new_chat"), "selection");
     try eql("claude-next", p.s(selection, "model"));
@@ -244,6 +243,72 @@ test "new_chat_select pre-fills a remembered Claude `default` as the opus row wi
     const selection = p.get(p.get(try f.view(), "new_chat"), "selection");
     try eql("opus", p.s(selection, "model"));
     try eql("medium", p.s(selection, "effort"));
+}
+
+const remembered_opus_4_6 =
+    \\{"store_revision":5,"snapshot":{"workspaces":[
+    \\ {"workspace_id":"ws-1","label":"One","path":"/home/u/src/one","provider":"claude","archived":false,"threads":[]}
+    \\]},"config":{"chat":{"new_chat_provider":"claude","new_chat_defaults":[
+    \\ {"provider":"claude","model":"claude-opus-4-6","reasoning":"max","fast":false}
+    \\]}}}
+;
+const claude_live = "{\"model_id\":\"opus\",\"model_name\":\"Default (Opus 5.6)\",\"claude_effort_values\":[\"low\",\"high\"]}";
+const claude_live_4_6 = "{\"models\":[" ++ claude_live ++ ",{\"model_id\":\"claude-opus-4-6\",\"model_name\":\"Opus 4.6\",\"claude_effort_values\":[\"low\",\"high\",\"max\"]}]}";
+
+test "a remembered model is named and sent while the live list is still loading" {
+    var f = try Fixture.initWith(all_scopes, &.{}, remembered_opus_4_6);
+    defer f.deinit();
+    _ = try f.intent("new_chat_select", .{ .workspace_id = "ws-1" });
+    const early = p.get(try f.view(), "new_chat");
+    const selection = p.get(early, "selection");
+    try eql("claude-opus-4-6", p.s(selection, "model"));
+    try eql("max", p.s(selection, "effort"));
+    var listed = false;
+    for (p.rows(p.get(p.get(early, "catalogs"), "models"))) |row| if (h.eq(p.s(row, "id"), "claude-opus-4-6")) {
+        listed = true;
+    };
+    try expect(listed);
+
+    // Start chat before the list arrives: the created chat holds the named model.
+    _ = try f.intent("thread_create", .{ .workspace_id = "ws-1", .provider = "claude", .model = "claude-opus-4-6", .effort = "max" });
+    try f.reply("daemon.client.register", .{ .client_id = "client-1" });
+    try eql("claude-opus-4-6", p.s(p.get(try f.params("chat.thread.upsert"), "thread"), "model_ref"));
+
+    try f.replyJson("provider.models.list", claude_live_4_6);
+    const after = p.get(p.get(try f.view(), "new_chat"), "selection");
+    try eql("claude-opus-4-6", p.s(after, "model"));
+    try eql("max", p.s(after, "effort"));
+}
+
+test "a late live list never replaces a picked default" {
+    for ([_]?[]const u8{ "opus", null }) |picked| {
+        var f = try Fixture.initWith(all_scopes, &.{}, remembered_opus_4_6);
+        defer f.deinit();
+        _ = try f.intent("new_chat_select", .{ .workspace_id = "ws-1" });
+        _ = try f.intent("new_chat_select", .{ .workspace_id = "ws-1", .provider = "claude", .model = picked });
+        try f.replyJson("provider.models.list", claude_live_4_6);
+        const selection = p.get(p.get(try f.view(), "new_chat"), "selection");
+        try eql(picked orelse "", p.s(selection, "model"));
+        try expect(p.get(selection, "effort") == .null);
+    }
+}
+
+test "a remembered model the live list no longer has falls back to the provider default" {
+    // Untouched, and with only the effort picked while the list was loading.
+    for ([_]?[]const u8{ null, "high" }) |effort| {
+        var f = try Fixture.initWith(all_scopes, &.{}, remembered_opus_4_6);
+        defer f.deinit();
+        _ = try f.intent("new_chat_select", .{ .workspace_id = "ws-1" });
+        if (effort) |value| _ = try f.intent("new_chat_select", .{ .workspace_id = "ws-1", .provider = "claude", .model = "claude-opus-4-6", .effort = value });
+        try eql("claude-opus-4-6", p.s(p.get(p.get(try f.view(), "new_chat"), "selection"), "model"));
+        try f.replyJson("provider.models.list", "{\"models\":[" ++ claude_live ++ "]}");
+        const chat_view = p.get(try f.view(), "new_chat");
+        const selection = p.get(chat_view, "selection");
+        try expect(p.get(selection, "model") == .null);
+        try eql(effort orelse "", p.s(selection, "effort"));
+        try expect(p.rows(p.get(p.get(chat_view, "catalogs"), "models")).len == 1);
+        try f.expectFailed(try f.intent("thread_create", .{ .workspace_id = "ws-1", .provider = "claude", .model = "claude-opus-4-6" }), "invalid_selection");
+    }
 }
 
 test "workspace_create asks the host to resolve the folder and adopts the id it returns" {

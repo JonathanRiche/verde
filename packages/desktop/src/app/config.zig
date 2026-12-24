@@ -2228,6 +2228,12 @@ test "remembered model options ignore malformed entries and unknown providers" {
     try std.testing.expectEqualStrings("valid", config.remembered_models[@backingInt(ChatProvider.pi)].?.model);
 }
 
+test "tests never resolve the user's config file" {
+    const path = try resolveConfigPath(std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    if (std.c.getenv("VERDE_CONFIG") == null) try std.testing.expect(std.mem.startsWith(u8, path, ".zig-cache/tmp/"));
+}
+
 test "new chat defaults follow the configured model until an explicit choice" {
     const allocator = std.testing.allocator;
     var config: AppConfig = .{ .new_chat_provider = .claude, .new_chat_reasoning = .high };

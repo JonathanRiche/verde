@@ -372,6 +372,33 @@ export function modelOptionsFor(provider: string | null | undefined): ModelOptio
   }
 }
 
+/// The row a stored model names. Verde stored Claude's default as `default`
+/// before switching to `opus`; hosts run both the same.
+export function modelRow(options: ModelOption[], provider: string | null | undefined, model: string | null | undefined): ModelOption | undefined {
+  if (!model) return options[0]
+  const ref = provider === 'claude' && model === 'default' ? 'opus' : model
+  return options.find((option) => option.value === ref)
+}
+
+/// Starting settings of a new chat on `provider`, from the host's
+/// `config.chat.new_chat_defaults`. They are stored on the chat, so the
+/// composer names what the first message sends. A model missing from the live
+/// list (null while unloaded) leaves the provider default.
+export function newChatSettings(config: unknown, provider: string, live: ModelOption[] | null) {
+  const rows = (config as { chat?: { new_chat_defaults?: unknown } } | null)?.chat?.new_chat_defaults
+  const row = (Array.isArray(rows) ? rows : []).find((item) => item?.provider === provider)
+  if (typeof row?.model !== 'string' || !row.model) return {}
+  if (live && !modelRow(live, provider, row.model)) return {}
+  const reasoning = typeof row.reasoning === 'string' && row.reasoning ? row.reasoning : null
+  return {
+    model_ref: row.model as string,
+    ...(reasoning && provider === 'opencode' ? { reasoning_variant: reasoning } : {}),
+    // Cursor and fx carry effort in ways the remembered value does not.
+    ...(reasoning && !['opencode', 'cursor', 'fx', 'custom_acp'].includes(provider) ? { reasoning_effort: reasoning } : {}),
+    ...(row.fast === true && provider === 'codex' ? { fast_mode: 'on' } : {}),
+  }
+}
+
 export function modelSupportsFast(provider: string | null | undefined, option: ModelOption | undefined): boolean {
   return provider === 'codex' || ((provider === 'cursor' || provider === 'fx') && option?.fast_supported === true)
 }

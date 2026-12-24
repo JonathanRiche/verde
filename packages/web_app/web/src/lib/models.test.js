@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { dynamicModelOptions, effortLabel, effortOptionsFor, modelOptionsFor } from './models'
+import { dynamicModelOptions, effortLabel, effortOptionsFor, modelOptionsFor, modelRow, newChatSettings } from './models'
 
 test('Muse Ember has exact efforts in static and live catalogs without changing Wonder', () => {
   const expected = [null, 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
@@ -101,4 +101,24 @@ test('Claude defaults to opus (Opus 5.6) and keeps the pinned 5.5 versions selec
   for (const model of ['claude-opus-5-5', 'claude-sonnet-5-5']) {
     expect(effortOptionsFor('claude', model).map(row => row.value)).toEqual([null, 'low', 'medium', 'high', 'xhigh', 'max'])
   }
+})
+
+test('a new chat stores the remembered model it will run, unless the live list dropped it', () => {
+  const config = { chat: { new_chat_defaults: [
+    { provider: 'claude', model: 'claude-opus-4-6', reasoning: 'max', fast: false },
+    { provider: 'codex', model: 'gpt-5.5', reasoning: 'high', fast: true },
+    { provider: 'opencode', model: 'opencode/gpt-5.4', reasoning: 'max', fast: false },
+  ] } }
+  const opus = { label: 'Default (Opus 5.6)', value: 'opus' }
+  const pinned = { label: 'Opus 4.6', value: 'claude-opus-4-6' }
+  // Before the live list loads the model is stored, and never labelled as the default row.
+  expect(newChatSettings(config, 'claude', null)).toEqual({ model_ref: 'claude-opus-4-6', reasoning_effort: 'max' })
+  expect(modelRow(modelOptionsFor('claude'), 'claude', 'claude-opus-4-6')).toBeUndefined()
+  expect(newChatSettings(config, 'claude', [opus, pinned]).model_ref).toBe('claude-opus-4-6')
+  expect(newChatSettings(config, 'claude', [opus])).toEqual({})
+  expect(newChatSettings(config, 'codex', null)).toEqual({ model_ref: 'gpt-5.5', reasoning_effort: 'high', fast_mode: 'on' })
+  expect(newChatSettings(config, 'opencode', null)).toEqual({ model_ref: 'opencode/gpt-5.4', reasoning_variant: 'max' })
+  expect(newChatSettings(null, 'claude', null)).toEqual({})
+  // The default, by any of its names, is the first row.
+  for (const model of [null, 'default', 'opus']) expect(modelRow([opus, pinned], 'claude', model)).toBe(opus)
 })

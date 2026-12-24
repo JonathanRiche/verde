@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from 'solid-js'
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, untrack, type JSX } from 'solid-js'
 
 import { composerAskKeyLabel, composerAskShortcut, composerEnterShouldSubmit } from '../lib/composer_input'
 import { registerChatCommandPickers } from '../lib/commands'
@@ -7,7 +7,7 @@ import { chatImageUrl } from '../lib/live'
 import { renderMarkdown as renderSafeMarkdown } from '../lib/markdown'
 import { clipboardImageFiles, store } from '../lib/store'
 import { type Attachment, type LivePane, type Message, isSubagentThreadId } from '../lib/types'
-import { effortLabel, effortOptionsIn, modelOptionsFor, modelSupportsFast, variantOptionsIn } from '../lib/models'
+import { effortLabel, effortOptionsIn, modelOptionsFor, modelRow, modelSupportsFast, variantOptionsIn } from '../lib/models'
 import type { ModelOption } from '../lib/models'
 import { QuestionDock } from './QuestionCard'
 import { handleFileCitationClick, openFileViewer, openImageViewer } from './FileViewer'
@@ -1921,6 +1921,18 @@ function ComposerPickers(props: { pane: LivePane }) {
     store.messagesFor(props.pane).length === 0 &&
     !props.pane.provider_thread_id &&
     !store.paneWorking(props.pane)
+  // A new chat starts on the remembered model before the live list loads. If
+  // the list no longer has it, show and send the provider default instead.
+  createEffect(() => {
+    const live = store.providerModels(selectedProvider())
+    if (!live || !selectedModel() || props.pane.committed !== false || !allowsProviderChoice()) return
+    if (modelRow(live, selectedProvider(), selectedModel())) return
+    setSelectedModel(null)
+    setSelectedEffort(null)
+    setSelectedVariant(null)
+    setSelectedFast(false)
+    void untrack(() => store.updateThreadSettings(props.pane, { model_ref: null, reasoning_effort: null, reasoning_variant: null, fast_mode: 'off' }))
+  })
   // <For> keys rows by identity. Projection polls replace props.pane, which
   // re-runs this; fresh row objects would recreate every button mid-click
   // (mousedown and mouseup on different nodes → no click). Reuse rows.
@@ -1961,8 +1973,8 @@ function ComposerPickers(props: { pane: LivePane }) {
     return PROVIDER_OPTIONS.find((option) => option.value === provider)?.label ?? provider
   }
   const currentModelLabel = () => {
-    const match = models().find((option) => option.value === selectedModel())
-    return match?.label ?? models()[0]?.label ?? shortModel(selectedModel())
+    // An unlisted model is named as is, never as the first row.
+    return modelRow(models(), selectedProvider(), selectedModel())?.label ?? shortModel(selectedModel())
   }
   // The trigger can sit anywhere in a wrapped composer toolbar. Measure it
   // instead of assuming a left edge, then clamp the fixed popover inside the

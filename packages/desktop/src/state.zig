@@ -18893,6 +18893,11 @@ pub const AppState = struct {
         self.markDirty();
     }
 
+    /// The model the composer names for `thread`, so a send runs that one.
+    pub fn shownModelRef(self: *const AppState, thread: *const ChatThread) []const u8 {
+        return thread.model_ref orelse composerUnsetModelRef(self, thread.provider);
+    }
+
     fn composerModelIndex(self: *const AppState, provider: Provider, model_ref: ?[:0]const u8) ?usize {
         const ref: []const u8 = model_ref orelse composerUnsetModelRef(self, provider);
         const active = if (provider == .claude) provider_models.canonicalClaudeModelRef(ref) else ref;

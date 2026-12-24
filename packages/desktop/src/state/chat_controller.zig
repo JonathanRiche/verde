@@ -3599,7 +3599,7 @@ pub fn dispatchDaemonAcceptance(
 
     const provider_thread_id = if (thread.provider_thread_id) |thread_id| try arena.dupe(u8, thread_id) else null;
     const thread_title = try arena.dupe(u8, thread.title);
-    const model_ref = if (thread.model_ref) |model_ref_value| try arena.dupe(u8, model_ref_value) else null;
+    const model_ref = try arena.dupe(u8, self.shownModelRef(thread));
     const reasoning_effort: ?[]const u8 = if (thread.reasoning_effort) |effort| @tagName(effort) else null;
     const reasoning_variant = if (daemonReasoningVariant(thread.provider, thread.opencode_reasoning_variant)) |variant| try arena.dupe(u8, variant) else null;
     // The daemon appends the machine Companion's persona itself, so every
@@ -4186,7 +4186,7 @@ pub fn startDaemonChatTurn(
         .images = wire_images.items,
         .provider_thread_id = if (thread.provider_thread_id) |thread_id| thread_id else null,
         .thread_title = thread.title,
-        .model_ref = if (thread.model_ref) |model_ref| model_ref else null,
+        .model_ref = self.shownModelRef(thread),
         .reasoning_effort = if (thread.reasoning_effort) |effort| @tagName(effort) else null,
         .opencode_reasoning_variant = daemonReasoningVariant(thread.provider, thread.opencode_reasoning_variant),
         .cursor_model_params_json = cursor_model_params_json,
