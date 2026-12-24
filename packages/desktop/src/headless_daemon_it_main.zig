@@ -12884,7 +12884,7 @@ fn stopFromShellAlloc(arena: std.mem.Allocator, io: std.Io, endpoint: []const u8
 /// A caller token alone proves a chat only while that chat is at work with an
 /// agent that carries no key: gives it such a turn, open until `releaseChat`.
 fn holdChatAtWork(io: std.Io, client: *headless.Client, workspace_id: []const u8, thread_id: []const u8, project_path: []const u8, turn_id: []const u8) !void {
-    var started = try client.call("chat.turn.start", .{ .turn_id = turn_id, .workspace_id = workspace_id, .local_thread_id = thread_id, .project_path = project_path, .thread_title = thread_id, .provider = "codex", .harness = "local_cli", .prompt = "orchestration approval" });
+    var started = try client.call("chat.turn.start", .{ .turn_id = turn_id, .workspace_id = workspace_id, .local_thread_id = thread_id, .project_path = project_path, .thread_title = thread_id, .provider = "opencode", .harness = "local_cli", .prompt = "orchestration approval" });
     defer started.deinit();
     if (!started.response.isOk()) return error.HoldChatStart;
     const deadline = platform_runtime.unixTimestampMs() + 10_000;

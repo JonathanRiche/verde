@@ -693,8 +693,9 @@ fn callMcpTool(
 }
 
 /// A turn of the companion's own on A, open until `releaseCompanion`.
+/// Its agent carries no key, so her caller token counts while it runs.
 fn holdCompanionAtWork(io: std.Io, client: *headless.Client, thread_id: []const u8, turn_id: []const u8) !void {
-    var started = try client.call("chat.turn.start", .{ .turn_id = turn_id, .workspace_id = "verde-companions", .local_thread_id = thread_id, .project_path = "/tmp", .thread_title = "Juniper", .provider = "codex", .harness = "local_cli", .prompt = "orchestration approval" });
+    var started = try client.call("chat.turn.start", .{ .turn_id = turn_id, .workspace_id = "verde-companions", .local_thread_id = thread_id, .project_path = "/tmp", .thread_title = "Juniper", .provider = "opencode", .harness = "local_cli", .prompt = "orchestration approval" });
     if (!started.response.isOk()) return error.CompanionTurnNotStarted;
     const deadline = platform_runtime.unixTimestampMs() + 10_000;
     while (true) {
@@ -1308,7 +1309,7 @@ pub fn run(
         }
         // She may use the id she picked as well as the one she got back.
         // Her token proves nothing while she is not at work: it may be a copy.
-        // It does during a turn of hers, as her agent (Codex) carries no key.
+        // It does during a turn of hers with an agent that carries no key.
         {
             const approvals_before = bridge.approvals_to_b_count.load(.acquire);
             const idle = try callMcpTool(arena, io, "approve_chat_turn", .{ .turn_id = t4a, .call_id = "orch-approval", .decision = "approve" }, cmp_token);
