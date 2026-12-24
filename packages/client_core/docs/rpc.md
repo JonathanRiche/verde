@@ -23,7 +23,9 @@ feature engine must enforce intent deduplication before calling this layer.
 
 K-09/K-10/K-12 drain `takeResult(tx)` inside the completion transaction and
 apply the returned DOM or typed error to their own models before committing.
-The bounded result queue never evicts outcomes. `takeFullResync(tx)` requests
+The bounded result queue never evicts outcomes, so every result needs an owner that
+takes it. `core.status` and `core.capabilities` leave none: the engine applies their
+answers itself and reports their failures in `host_error`. `takeFullResync(tx)` requests
 clearing volatile projections/cursors and fetching a full snapshot after a
 successful handshake. `host.state.stale` remains true until the sync engine
 applies that snapshot. An instance change on the verified runtime cancels old

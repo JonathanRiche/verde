@@ -226,7 +226,9 @@ test "auth RPC 401 refresh retries the same envelope once then stops on another 
     try no(try f.response(retried, 401, .{}), "http_request");
     try expect(h.eq(f.host.state.auth_state, "repair_required"));
     try expect(f.host.state.rpc.bearer == null);
-    try expect(f.host.state.rpc.results.len == 1);
+    // A handshake call leaves no result: nobody would take it.
+    try expect(f.host.state.rpc.results.len == 0);
+    try expect(h.eq(f.host.state.host_error.?.code, "repair_required"));
 }
 
 // Establish auth through real events; handshake/snapshot behavior is covered by
@@ -482,14 +484,45 @@ fn reconnects(outage: i64) !void {
     if (outage == 15_000) try expect(probes >= 4 and probes <= 6);
     // The probe in flight is the first one after the outage, and everything after it answers at once.
     try expect(f.now - began - outage <= auth.QUICK_RETRY_MS);
-    const token_request = try find(try f.response(try find(try peer(&f, probe, null), "http_request"), 200, .{ .access_protocol_version = 1, .runtime_id = runtime_id, .instance_id = instance_id, .https_url = "https://host.example", .wss_url = "wss://host.example/ws", .capabilities = .{"access.pair.v1"} }), "http_request");
-    const signed_in = try f.token(token_request);
+    const signed_in = try signIn(&f, probe);
     _ = try find(try f.response(try findUrl(signed_in, "/auth/websocket-ticket"), 200, .{ .access_protocol_version = 1, .ticket = secret, .expires_at_ms = f.now + 30000 }), "ws_open");
-    // The smallest answers a host may give; the iOS test of a real broken handshake sends the same.
-    const status = .{ .runtime_id = runtime_id, .instance_id = instance_id, .server_version = "1.0", .headless_protocol_version = 1, .min_supported = 1, .max_supported = 1, .protocol_version = 26, .pid = 1, .session_count = 0, .chat_turn_count = 0, .capabilities = .{ .chat = true } };
-    const capabilities = .{ .runtime_id = runtime_id, .instance_id = instance_id, .headless_protocol_version = 1, .min_supported = 1, .max_supported = 1, .capabilities = .{ .chat = true } };
-    _ = try rpcResult(&f, try findUrl(try rpcResult(&f, try findUrl(signed_in, "/api/rpc"), status), "/api/rpc"), capabilities);
+    try shakeHands(&f, signed_in);
+}
+
+/// Answers a probe and everything up to the token. The batch asks for `core.status` and a ticket.
+fn signIn(f: *Fixture, probe: V) !V {
+    const discovery = try find(try peer(f, probe, null), "http_request");
+    return f.token(try find(try f.response(discovery, 200, .{ .access_protocol_version = 1, .runtime_id = runtime_id, .instance_id = instance_id, .https_url = "https://host.example", .wss_url = "wss://host.example/ws", .capabilities = .{"access.pair.v1"} }), "http_request"));
+}
+/// Answers `core.status` with the least a host may say (the iOS test of a real broken handshake
+/// sends the same) and returns the `core.capabilities` request.
+fn statusOk(f: *Fixture, signed_in: V) !V {
+    return findUrl(try rpcResult(f, try findUrl(signed_in, "/api/rpc"), .{ .runtime_id = runtime_id, .instance_id = instance_id, .server_version = "1.0", .headless_protocol_version = 1, .min_supported = 1, .max_supported = 1, .protocol_version = 26, .pid = 1, .session_count = 0, .chat_turn_count = 0, .capabilities = .{ .chat = true } }), "/api/rpc");
+}
+fn shakeHands(f: *Fixture, signed_in: V) !void {
+    _ = try rpcResult(f, try statusOk(f, signed_in), .{ .runtime_id = runtime_id, .instance_id = instance_id, .headless_protocol_version = 1, .min_supported = 1, .max_supported = 1, .capabilities = .{ .chat = true } });
     try expect(h.link.ready(&f.host.state) and f.host.state.host_error == null);
+}
+
+test "any number of failed or interrupted handshakes leaves room for a good one" {
+    for ([_]bool{ true, false }) |interrupted| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        var probe = try relaunched(&f);
+        for (0..300) |round| {
+            const signed_in = try signIn(&f, probe);
+            // By turns in `core.status` and in `core.capabilities`.
+            const open = if (round % 2 == 0) try findUrl(signed_in, "/api/rpc") else try statusOk(&f, signed_in);
+            if (interrupted) {
+                _ = try f.event("background", .{ .grace_ms = 0 });
+                probe = try find(try f.event("foreground", .{}), "tls_probe");
+            } else {
+                probe = try find(try f.fire(try named(try f.response(open, 503, .{}), "auth_retry")), "tls_probe");
+            }
+            try expect(f.host.state.rpc.results.len == 0);
+        }
+        try shakeHands(&f, try signIn(&f, probe));
+    }
 }
 
 test "a computer that stays off is tried less often after three minutes, until something changes" {

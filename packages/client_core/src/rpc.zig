@@ -235,6 +235,7 @@ fn receive(tx: *host.Transaction, call: Call, event: V) host.ApiError!void {
             return;
         }
         try finish(tx, call, null, rpcError(remote));
+        if (handshake(call)) return;
         if (eq(u8, call.method, "links.open") or std.mem.startsWith(u8, call.method, "git.changes.pr_")) @constCast(&tx.state.rpc.results[tx.state.rpc.results.len - 1]).remote_message = try displayMessage(tx.allocator(), remote.message);
         if (eq(u8, remote.code, "workspace_busy")) @constCast(&tx.state.rpc.results[tx.state.rpc.results.len - 1]).busy = busyData(remote.data);
         if (eq(u8, call.method, "chat.turn.steer") and eq(u8, remote.code, "invalid_state")) {
@@ -304,14 +305,21 @@ fn handshakeFailure(tx: *host.Transaction, call: Call, kind: connection.FailureK
     try finish(tx, call, null, tx.state.host_error);
 }
 
+/// The two calls of the handshake. Their answers are applied here and their failures are in
+/// `host_error`, so they leave no result: nobody would take it, and enough of them block `request`.
+fn handshake(call: Call) bool {
+    return eq(u8, call.method, "core.status") or eq(u8, call.method, "core.capabilities");
+}
+
 fn finish(tx: *host.Transaction, call: Call, value: ?V, err: ?host.LocalError) host.ApiError!void {
     var local = err;
     if (local) |*e| {
         e.intent_id = call.intent_id;
         if (e.rpc_code) |code| e.rpc_code = try tx.allocator().dupe(u8, code);
     }
-    try append(Result, tx.allocator(), &tx.state.rpc.results, .{ .id = call.id, .intent_id = call.intent_id, .value = value, .@"error" = local });
-    if (err != null and (eq(u8, call.method, "core.status") or eq(u8, call.method, "core.capabilities"))) {
+    if (!handshake(call)) {
+        try append(Result, tx.allocator(), &tx.state.rpc.results, .{ .id = call.id, .intent_id = call.intent_id, .value = value, .@"error" = local });
+    } else if (err != null) {
         tx.state.host_error = local;
         if (tx.state.rpc.phase == .handshaking) tx.state.rpc.phase = .failed;
     }
