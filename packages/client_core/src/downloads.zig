@@ -45,6 +45,12 @@ pub const IDLE_TIMEOUT_MS: u32 = 30_000;
 pub const PROGRESS_INTERVAL_MS: u32 = 250;
 /// Automatic attempts in a row without real progress before giving up.
 pub const MAX_RETRIES = 5;
+/// A slice that failed while the download went on is asked for again this soon.
+/// The delay never grows: the gateway should always have a next slice to send.
+pub const REASK_MS: i64 = 1_000;
+/// A `system` download ends when verde is open, nothing holds it back, and still
+/// no byte of any slice has arrived for this long.
+pub const QUIET_LIMIT_MS: i64 = 5 * 60_000;
 /// Bytes one attempt must add to count as real progress.
 pub const REAL_PROGRESS: i64 = 64 * 1024;
 /// Dropped connections in a row before the host's own connection is re-checked.
@@ -88,6 +94,8 @@ const Slice = struct {
     arrived: i64 = 0,
     retries: u8 = 0,
     retry_at_ms: i64 = 0,
+    /// `Entry.heard` when the attempt began.
+    heard: u64 = 0,
     /// Which pass the attempt carries.
     pass: u64 = 0,
 };
@@ -108,6 +116,10 @@ const Entry = struct {
     effect_id: []const u8 = "",
     /// `system`: the whole file in order, once its size is known.
     slices: []const Slice = &.{},
+    /// `system`: counts the reports of arriving bytes, of any slice.
+    heard: u64 = 0,
+    /// Since when nothing has arrived although it could; null while verde can't tell.
+    quiet_since_ms: ?i64 = null,
     /// The pass request under way, empty otherwise.
     pass_id: []const u8 = "",
     /// First byte the running attempt asked for.
@@ -252,7 +264,10 @@ pub fn event(tx: *h.Transaction, tag: []const u8, value: V) E!void {
     if (eq(tag, "download_progress")) {
         const item = e orelse return;
         if (slice) |part| {
-            if (part.state != .running or !part.accepted or position <= part.start + part.arrived or position > part.end) return;
+            if (part.state != .running or !part.accepted or position <= part.start or position > part.end) return;
+            // Also when the OS began this slice again: bytes do arrive.
+            hear(item, tx.state.now_ms orelse 0);
+            if (position <= part.start + part.arrived) return;
             part.arrived = position - part.start;
             tally(item);
         } else {
@@ -431,7 +446,7 @@ fn finishAttempt(tx: *h.Transaction, e: *Entry, position: i64, transport: ?h.Tra
             .tls => try fail(tx, e, untrusted()),
             .resource => try fail(tx, e, unsaved()),
             .server_unavailable => try retry(tx, e, failure("server_unavailable", "The host couldn't send this file.", true), false),
-            .timeout => try retry(tx, e, failure("timeout", "The host stopped sending data.", true), !accepted),
+            .timeout => try retry(tx, e, stalled(), !accepted),
             .network, .cancelled => try retry(tx, e, failure("connection_lost", "The connection to the host kept dropping.", true), !accepted and failed.kind == .network),
         }
     }
@@ -450,9 +465,10 @@ fn respondSlice(tx: *h.Transaction, e: *Entry, slice: *Slice, r: Response) E!voi
             const length = if (header(r, "content-length")) |value| size(value) else null;
             if (!plain or tag == null or place == null or !eq(place.?, wanted) or length != slice.end - slice.start) {
                 try stopSlice(tx, slice);
-                return retrySlice(tx, e, slice, unusable());
+                return retrySlice(tx, e, slice, unusable(), .answered);
             }
             slice.accepted = true;
+            hear(e, tx.state.now_ms orelse 0);
             e.started = true;
             e.auth_retried = false;
             _ = try tx.emit("download_write", .{
@@ -478,7 +494,8 @@ fn respondSlice(tx: *h.Transaction, e: *Entry, slice: *Slice, r: Response) E!voi
         409, 412 => try restart(tx, e),
         206, 408, 425, 429, 500...599 => {
             try stopSlice(tx, slice);
-            try retrySlice(tx, e, slice, if (r.status == 206) unusable() else failure("server_unavailable", "The host couldn't send this file.", true));
+            if (r.status == 206) return retrySlice(tx, e, slice, unusable(), .answered);
+            try retrySlice(tx, e, slice, failure("server_unavailable", "The host couldn't send this file.", true), .lost);
         },
         403 => try fail(tx, e, failure("forbidden", "The host refused access to this file.", true)),
         404, 410 => {
@@ -503,24 +520,59 @@ fn finishSlice(tx: *h.Transaction, e: *Entry, slice: *Slice, position: i64, tran
     slice.arrived = 0;
     slice.state = if (whole) .saved else .pending;
     tally(e);
-    if (whole) return clearBudget(e);
+    if (whole) {
+        hear(e, tx.state.now_ms orelse 0);
+        return clearBudget(e);
+    }
     if (stopping or settled(e.*)) return;
     const failed: h.TransportFailure = transport orelse .{ .kind = .network, .code = .reset };
     switch (failed.kind) {
         .tls => try fail(tx, e, untrusted()),
         .resource => try fail(tx, e, unsaved()),
-        .server_unavailable => try retrySlice(tx, e, slice, failure("server_unavailable", "The host couldn't send this file.", true)),
-        .timeout => try retrySlice(tx, e, slice, failure("timeout", "The host stopped sending data.", true)),
-        .network, .cancelled => try retrySlice(tx, e, slice, failure("connection_lost", "The connection to the host kept dropping.", true)),
+        .server_unavailable => try retrySlice(tx, e, slice, failure("server_unavailable", "The host couldn't send this file.", true), .lost),
+        .timeout => try retrySlice(tx, e, slice, stalled(), .silent),
+        .network, .cancelled => try retrySlice(tx, e, slice, failure("connection_lost", "The connection to the host kept dropping.", true), .lost),
     }
 }
 
-/// Like `retry`, for one slice: the others go on. Any saved slice resets every count.
-fn retrySlice(tx: *h.Transaction, e: *Entry, slice: *Slice, err: h.LocalError) E!void {
+/// How an attempt at a slice failed. `silent`: nothing came until the OS gave up. `lost`: the
+/// connection, or something on the way, ended it. `answered`: the host sent something unusable.
+const Loss = enum { silent, lost, answered };
+
+/// Like `retry`, for one slice: the others go on.
+///
+/// Most slices get nothing until it is their turn, and the OS, or a proxy on the way, may end such a
+/// wait after a minute. So an attempt costs nothing if bytes of any slice arrived meanwhile, and a
+/// silent one never does: `quietTooLong` ends a download that gets nothing at all. Any saved slice
+/// resets every count.
+fn retrySlice(tx: *h.Transaction, e: *Entry, slice: *Slice, err: h.LocalError, loss: Loss) E!void {
     if (gate(&tx.state, e.*) != null) return;
-    slice.retries += 1;
-    if (slice.retries > MAX_RETRIES) return fail(tx, e, err);
-    slice.retry_at_ms = if (tx.state.lifecycle == .foreground) (tx.state.now_ms orelse 0) +| try backoff(tx, slice.retries) else 0;
+    var delay = REASK_MS;
+    if (loss == .answered or (loss == .lost and slice.heard == e.heard)) {
+        slice.retries += 1;
+        if (slice.retries > MAX_RETRIES) return fail(tx, e, err);
+        delay = try backoff(tx, slice.retries);
+    }
+    slice.retry_at_ms = if (tx.state.lifecycle == .foreground) (tx.state.now_ms orelse 0) +| delay else 0;
+}
+
+/// Bytes of some slice arrived.
+fn hear(e: *Entry, now: i64) void {
+    e.heard += 1;
+    if (e.quiet_since_ms != null) e.quiet_since_ms = now;
+}
+
+/// Judged only while verde is open and the download could run. A suspended app hears nothing, so
+/// silence says nothing there; the pass, valid for an hour, ends the repeats.
+fn quietTooLong(s: *const h.State, e: *Entry) bool {
+    if (s.lifecycle != .foreground or link.holding(s) or e.slices.len == 0 or gate(s, e.*) != null) {
+        e.quiet_since_ms = null;
+        return false;
+    }
+    const now = s.now_ms orelse 0;
+    const since = e.quiet_since_ms orelse now;
+    e.quiet_since_ms = since;
+    return now - since >= QUIET_LIMIT_MS;
 }
 
 /// Another version of the file: nothing saved so far may stay, whichever tasks still run.
@@ -607,6 +659,7 @@ fn fail(tx: *h.Transaction, e: *Entry, err: h.LocalError) E!void {
     e.phase = .failed;
     e.@"error" = err;
     e.pass_id = "";
+    e.quiet_since_ms = null;
     if (e.slices.len > 0) {
         for (@constCast(e.slices)) |*slice| {
             if (slice.state == .running) try stopSlice(tx, slice);
@@ -686,7 +739,9 @@ pub fn pump(tx: *h.Transaction) E!void {
     const now = s.now_ms orelse 0;
     for (s.downloads.entries) |e| {
         if (e.phase == .backoff) due = @min(due orelse e.retry_at_ms, e.retry_at_ms);
-        if (!settled(e)) for (e.slices) |slice| if (slice.state == .pending and slice.retry_at_ms > now) {
+        if (settled(e)) continue;
+        if (e.quiet_since_ms) |since| due = @min(due orelse since + QUIET_LIMIT_MS, since + QUIET_LIMIT_MS);
+        for (e.slices) |slice| if (slice.state == .pending and slice.retry_at_ms > now) {
             due = @min(due orelse slice.retry_at_ms, slice.retry_at_ms);
         };
     }
@@ -708,9 +763,13 @@ fn pumpSystem(tx: *h.Transaction, e: *Entry, active: *usize) E!void {
         ready = ready or sendable(s, slice.*);
     }
     if (!missing) return complete(tx, e);
+    if (quietTooLong(s, e)) return fail(tx, e, stalled());
     if (!ready or e.phase != .waiting or e.pass_id.len > 0 or gate(s, e.*) != null) return;
     if (!busy(e.*)) {
-        if (active.* >= MAX_SYSTEM_ACTIVE) return;
+        if (active.* >= MAX_SYSTEM_ACTIVE) {
+            e.quiet_since_ms = null;
+            return;
+        }
         active.* += 1;
     }
     if (e.slices.len == 0 or !passReady(s, e.*)) return requestPass(tx, e);
@@ -863,6 +922,7 @@ fn fetchSlice(tx: *h.Transaction, e: *Entry, slice: *Slice) E!void {
         .tls = .{ .origin = origin, .spki_sha256 = pinOf(&tx.state) orelse "" },
     });
     slice.state = .running;
+    slice.heard = e.heard;
     slice.pass = fingerprint(pass);
     slice.retry_at_ms = 0;
     tx.changed = true;
@@ -1088,6 +1148,10 @@ fn untrusted() h.LocalError {
 
 fn unsaved() h.LocalError {
     return failure("storage_unavailable", "The phone couldn't save this file. Free up some space, then try again.", true);
+}
+
+fn stalled() h.LocalError {
+    return failure("timeout", "The host stopped sending data.", true);
 }
 
 fn unusable() h.LocalError {

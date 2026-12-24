@@ -50,7 +50,7 @@ final class AppTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     static func request(_ effect: EffectDownloadFetch) -> URLRequest? {
         guard !effect.tls.spki_sha256.isEmpty,
               let url = TLSPolicy.endpoint(effect.url, origin: effect.tls.origin, websocket: false) else { return nil }
-        // A slice may wait its turn far longer than a live connection may be silent.
+        // A slice waits its turn, so it asks iOS for more patience. iOS may have less.
         let silence = effect.transport == .system ? BackgroundTransfers.silence : Double(effect.idle_timeout_ms) / 1000
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: silence)
         request.httpShouldHandleCookies = false
@@ -157,13 +157,10 @@ func downloadHeaders(_ response: HTTPURLResponse) -> [Header] {
         .compactMap { name in response.value(forHTTPHeaderField: name).map { Header(name: name, value: $0) } }
 }
 
-/// Like other requests, except where a download must not be given up for good: a handshake cut off by a
-/// bad link is a lost connection (a refused certificate or pin is reported by the challenge itself),
-/// and failed writes mean the phone's storage.
+/// Like other requests, except that failed writes mean the phone's storage.
 func downloadFailure(_ error: Error) -> TransportFailure {
     if isStorageError(error as NSError) { return TransportFailure(kind: .resource, code: .unavailable) }
     switch (error as NSError).code {
-    case NSURLErrorSecureConnectionFailed: return TransportFailure(kind: .network, code: .reset)
     case NSURLErrorCannotCreateFile, NSURLErrorCannotOpenFile, NSURLErrorCannotCloseFile, NSURLErrorCannotWriteToFile,
          NSURLErrorCannotRemoveFile, NSURLErrorCannotMoveFile:
         return TransportFailure(kind: .resource, code: .unavailable)

@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import OSLog
 
 /// Names one transfer across launches: iOS numbers tasks per background session.
 struct SystemTaskID: Codable, Hashable {
@@ -40,6 +41,38 @@ protocol SystemTransferObserver: AnyObject {
     func transfer(_ id: SystemTaskID, host: String, ended failure: TransportFailure?, response: HTTPURLResponse?)
 }
 
+/// Which transfer was which, to compare with a gateway's or proxy's log. Numbers and error codes only: never
+/// a URL, file name, host, header or error text.
+///
+///     xcrun simctl spawn booted log stream --style compact \
+///         --predicate 'subsystem == "dev.verdeai.app" AND category == "downloads"'
+enum DownloadLog {
+    private static let logger = Logger(subsystem: "dev.verdeai.app", category: "downloads")
+
+    static func created(_ id: SystemTaskID, start: Int64, end: Int64) {
+        let line = createdLine(id, start: start, end: end)
+        logger.notice("\(line, privacy: .public)")
+    }
+    static func ended(_ id: SystemTaskID, received: Int64, status: Int?, error: Error?) {
+        let line = endedLine(id, received: received, status: status, error: error)
+        logger.notice("\(line, privacy: .public)")
+    }
+
+    static func createdLine(_ id: SystemTaskID, start: Int64, end: Int64) -> String {
+        "slice created \(name(id)) range=\(start)-\(end)"
+    }
+    static func endedLine(_ id: SystemTaskID, received: Int64, status: Int?, error: Error?) -> String {
+        var line = "slice ended \(name(id)) received=\(received) status=\(status ?? 0)"
+        guard let error = error as NSError? else { return line + " error=none" }
+        line += " error=\(error.domain) \(error.code)"
+        // CFNetwork's own code, such as -2104 for a request that waited too long.
+        if let below = error.userInfo["_kCFStreamErrorCodeKey"] as? Int { line += " below=\(below)" }
+        return line
+    }
+    /// A session's name is a digest; its end is enough to tell two apart.
+    private static func name(_ id: SystemTaskID) -> String { "session=\(id.session.suffix(8)) task=\(id.task)" }
+}
+
 /// Background URLSessions, one per host, address and TLS pin.
 ///
 /// The transfer runs in iOS's own process, but each new TLS connection still asks this app's delegate
@@ -61,16 +94,15 @@ final class BackgroundTransfers: SystemTransfers, @unchecked Sendable {
         var checked = false
     }
 
-    /// Over HTTP/1.1 this means one slice at a time. HTTP/2, which Tailscale's HTTPS addresses offer, ignores
-    /// it: iOS may ask for every slice at once, in any order. That is safe, since each has its own place in
-    /// the file. But if the gateway sends them all together, they share a slow link, each takes longer,
-    /// and a drop loses the unfinished part of every one of them.
+    /// A wish, which nothing may rely on. iOS has opened three connections in spite of it, and over
+    /// HTTP/2, which Tailscale's HTTPS addresses offer, it may ask for every slice at once, in any order.
+    /// That is safe: each slice has its own place in the file, and the gateway decides which one it sends.
     static let connections = 1
 
-    /// How long a transfer may receive nothing. A slice may wait for the ones before it, in iOS or at the
-    /// gateway, for as long as its pass is valid (one hour, and a little more so that the gateway's
-    /// answer comes first). iOS then repeats the request by itself, with the same pass, and verde hears
-    /// nothing. The price: a connection that dies without a sign can also stay unnoticed this long.
+    /// How long a transfer may receive nothing: another wish. A slice waits for the ones before it, so more
+    /// is better, up to the hour its pass is valid. But iOS may give a waiting slice up much sooner; the
+    /// simulator does after 65 seconds. It then ends the task with `NSURLErrorTimedOut`, and the core asks
+    /// for the slice again without holding it against the download (core-api.md §13).
     static let silence: TimeInterval = 65 * 60
 
     let queue: DispatchQueue
@@ -298,6 +330,7 @@ final class PinnedBackgroundSession: NSObject, URLSessionDownloadDelegate, @unch
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        DownloadLog.ended(id(task), received: task.countOfBytesReceived, status: (task.response as? HTTPURLResponse)?.statusCode, error: error)
         tasks[task.taskIdentifier] = nil
         let refusal = refused.removeValue(forKey: task.taskIdentifier)
         guard let policy else { return }

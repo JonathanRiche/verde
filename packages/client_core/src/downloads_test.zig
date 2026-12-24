@@ -97,7 +97,7 @@ const Fixture = struct {
     /// Fires the armed retry timer once its delay has passed.
     fn fire(f: *Fixture) !V {
         for (f.host.state.pending) |p| if (p.kind == .timer and h.eq(p.purpose, "download_retry")) {
-            f.now = p.deadline;
+            f.now = @max(f.now, p.deadline);
             return f.event("timer_fired", .{ .timer_id = p.id, .generation = try std.fmt.allocPrint(f.a(), "{d}", .{p.generation}) });
         };
         return error.NoRetryTimer;
@@ -746,8 +746,8 @@ test "a failed slice is retried alone, and one out of retries keeps the others f
         _ = try f.respond(fetch, 503, &.{});
         _ = try f.done(fetch, 5 * SLICE, "cancelled");
     }
-    fetch = (try fetches(&f, try f.fire()))[0];
     try accept(&f, parts[8]);
+    fetch = (try fetches(&f, try f.fire()))[0];
     const gave_up = try f.done(fetch, 5 * SLICE, "network");
     try expectEqual(9, count(gave_up, "download_stop"));
     try expectEqual(0, count(gave_up, "download_delete"));
@@ -763,6 +763,162 @@ test "a failed slice is retried alone, and one out of retries keeps the others f
     const rest = try fetches(&f, try f.act("download_retry", "s1"));
     try expectEqual(9, rest.len);
     for (rest) |part| _ = try save(&f, part);
+    try expectEqual(.finished, (try f.view("s1")).state);
+}
+
+/// What the iOS simulator does to a request that gets no byte.
+const OS_PATIENCE: i64 = 65_000;
+
+fn waited(f: *Fixture, ms: i64) void {
+    f.now += ms;
+}
+
+/// Fires the timer until slices are asked for again.
+fn asked(f: *Fixture) ![]V {
+    for (0..4) |_| {
+        const again = try fetches(f, try f.fire());
+        if (again.len > 0) return again;
+    }
+    return error.NothingAskedFor;
+}
+
+test "slices that only wait their turn cost nothing while another one slowly arrives" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const parts = try slices(&f, "s1");
+    try accept(&f, parts[0]);
+    var waiting: [3]V = parts[1..4].*;
+    var position: i64 = 0;
+    // Far more give-ups in a row than there are retries, for the same slices and all at once.
+    for (0..4 * downloads.MAX_RETRIES) |round| {
+        waited(&f, @divFloor(OS_PATIENCE, 2));
+        // Now and then the only news is that the OS began the slow slice again, below where it was.
+        const at = if (round % 7 == 3) 1000 else position + 300_000;
+        position = @max(position, at);
+        _ = try f.progress(parts[0], at);
+        waited(&f, @divFloor(OS_PATIENCE, 2));
+        const before = f.now;
+        // iOS reports a timeout; a proxy that closes silent connections looks like a lost one, or a 504.
+        for (waiting, 0..) |fetch, i| {
+            if (i == 2) _ = try f.respond(fetch, 504, &.{});
+            try expectEqual(0, count(try f.done(fetch, int(fetch, "offset"), if (i == 0) "timeout" else "network"), "download_fetch"));
+        }
+        const again = try asked(&f);
+        // Asked for again soon, the last time like the first, but not at once.
+        try expect(f.now - before >= 900 and f.now - before <= 1_100);
+        var found: usize = 0;
+        for (again) |fetch| for (&waiting) |*old| if (int(old.*, "offset") == int(fetch, "offset")) {
+            old.* = fetch;
+            found += 1;
+        };
+        // Three failures one after the other may take two timers.
+        while (found < 3) for (try asked(&f)) |fetch| for (&waiting) |*old| if (int(old.*, "offset") == int(fetch, "offset")) {
+            old.* = fetch;
+            found += 1;
+        };
+        const item = try f.view("s1");
+        try expectEqual(.downloading, item.state);
+        try expectEqual(position, item.received);
+    }
+    // Two in flight at once are fine, in any order.
+    try accept(&f, waiting[1]);
+    _ = try f.progress(waiting[1], 2 * SLICE + MB);
+    try expectEqual(position + MB, (try f.view("s1")).received);
+    _ = try f.done(waiting[1], 3 * SLICE, null);
+    _ = try f.done(parts[0], SLICE, null);
+    for ([_]V{ waiting[0], waiting[2] }) |part| _ = try save(&f, part);
+    for (parts[4..]) |part| _ = try save(&f, part);
+    try expectEqual(.finished, (try f.view("s1")).state);
+}
+
+test "timeouts heard after a suspension cost nothing, and the slices are asked for at once" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var parts = try slices(&f, "s1");
+    _ = try f.event("background", .{ .grace_ms = 0 });
+    var saved: usize = 0;
+    // Each time iOS wakes verde, the running slice is whole and every waiting one was given up.
+    for (0..downloads.MAX_RETRIES + 2) |_| {
+        waited(&f, 5 * OS_PATIENCE);
+        var next: std.ArrayList(V) = .empty;
+        for (parts[1..]) |part| {
+            const again = try fetches(&f, try f.done(part, int(part, "offset"), "timeout"));
+            try expectEqual(1, again.len);
+            try next.append(f.a(), again[0]);
+        }
+        _ = try save(&f, parts[0]);
+        saved += 1;
+        parts = next.items;
+    }
+    // The same without a single whole slice: verde can't tell, so it doesn't judge.
+    for (0..downloads.MAX_RETRIES + 2) |_| {
+        waited(&f, OS_PATIENCE);
+        const again = try fetches(&f, try f.done(parts[0], int(parts[0], "offset"), "timeout"));
+        parts[0] = again[0];
+    }
+    _ = try f.event("foreground", .{});
+    const item = try f.view("s1");
+    try expectEqual(.downloading, item.state);
+    try expectEqual(@as(i64, @intCast(saved)) * SLICE, item.received);
+    // The time away doesn't count as silence either.
+    waited(&f, OS_PATIENCE);
+    _ = try f.done(parts[0], int(parts[0], "offset"), "timeout");
+    parts[0] = (try asked(&f))[0];
+    for (parts) |part| _ = try save(&f, part);
+    try expectEqual(.finished, (try f.view("s1")).state);
+}
+
+test "a gateway that sends nothing ends the download after five minutes, and Retry works" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    // With and without the OS's own timeouts: a real phone may keep silent for an hour.
+    for ([_]bool{ true, false }, [_][]const u8{ "s1", "s2" }) |reports, id| {
+        var parts = try slices(&f, id);
+        _ = try save(&f, parts[0]);
+        const since = f.now;
+        parts = parts[1..];
+        while ((try f.view(id)).state != .failed) {
+            try expect(f.now - since < downloads.QUIET_LIMIT_MS + OS_PATIENCE);
+            if (!reports) {
+                _ = try f.fire();
+                continue;
+            }
+            waited(&f, OS_PATIENCE);
+            for (parts) |part| _ = try f.done(part, int(part, "offset"), "timeout");
+            if ((try f.view(id)).state == .failed) break;
+            var next: std.ArrayList(V) = .empty;
+            while (next.items.len < parts.len) try next.appendSlice(f.a(), try asked(&f));
+            parts = next.items;
+        }
+        try expect(f.now - since >= downloads.QUIET_LIMIT_MS);
+        const failed = try f.view(id);
+        try eql("timeout", failed.@"error".?.code);
+        try expect(failed.@"error".?.retryable and failed.can_resume);
+        try expectEqual(SLICE, failed.received);
+        // What was still open is ended and reported before Retry can ask for it again.
+        if (!reports) for (parts) |part| {
+            _ = try f.done(part, int(part, "offset"), "cancelled");
+        };
+        const rest = try fetches(&f, try f.act("download_retry", id));
+        try expectEqual(11, rest.len);
+        for (rest) |part| _ = try save(&f, part);
+        try expectEqual(.finished, (try f.view(id)).state);
+    }
+}
+
+test "silence is not held against a download that can't run" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const parts = try slices(&f, "s1");
+    _ = try f.event("network_changed", .{ .available = false, .network_id = "none" });
+    waited(&f, 2 * downloads.QUIET_LIMIT_MS);
+    _ = try f.event("network_changed", .{ .available = true, .network_id = "wifi" });
+    try expect((try f.view("s1")).state != .failed);
+    _ = try f.event("background", .{ .grace_ms = 0 });
+    waited(&f, 2 * downloads.QUIET_LIMIT_MS);
+    _ = try f.event("foreground", .{});
+    try expect((try f.view("s1")).state != .failed);
+    for (parts) |part| _ = try save(&f, part);
     try expectEqual(.finished, (try f.view("s1")).state);
 }
 

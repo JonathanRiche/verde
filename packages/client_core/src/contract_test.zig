@@ -902,6 +902,10 @@ const Partial = struct {
     drop_after: ?usize = null,
     /// Replace the file on the host before this request.
     change_before: ?usize = null,
+    /// Give up this many requests for later slices unanswered, as a phone's downloader does with
+    /// slices that wait. Meanwhile the first slice arrives slowly; it ends with the last give-up.
+    give_ups: usize = 0,
+    slow: ?struct { effect_id: []const u8, position: usize, end: usize } = null,
     restarts: usize = 0,
 
     fn reset(d: *Partial) void {
@@ -1043,6 +1047,11 @@ const Core = struct {
                 try core.fetchDownload(effect);
             } else if (h.eq(kind, "download_write")) {
                 const position, const lost = try core.download.write(effect);
+                if (core.download.give_ups > 0) {
+                    const attempt = try core.download.find(str(effect, "request_id"));
+                    core.download.slow = .{ .effect_id = attempt.effect_id, .position = 0, .end = position };
+                    continue;
+                }
                 push("download_done", .{ .effect_id = str(effect, "request_id"), .position = position, .@"error" = lost });
             } else if (h.eq(kind, "download_stop")) {
                 const attempt = try core.download.find(str(effect, "request_id"));
@@ -1147,6 +1156,16 @@ const Core = struct {
         try request.print(a, "GET {s} HTTP/1.1\r\nHost: " ++ public_authority ++ "\r\nConnection: close\r\n", .{url[public_origin.len..]});
         for (items(get(effect, "headers"))) |item| try request.print(a, "{s}: {s}\r\n", .{ str(item, "name"), str(item, "value") });
         const slice = h.eq(str(effect, "transport"), "system");
+        const offset = get(effect, "offset").integer;
+        if (slice and offset > 0 and core.download.give_ups > 0) {
+            core.download.give_ups -= 1;
+            if (core.download.slow) |*slow| {
+                slow.position += 1000;
+                push("download_progress", .{ .effect_id = slow.effect_id, .position = slow.position });
+                if (core.download.give_ups == 0) push("download_done", .{ .effect_id = slow.effect_id, .position = slow.end, .@"error" = @as(?Failure, null) });
+            }
+            return push("download_done", .{ .effect_id = str(effect, "effect_id"), .position = offset, .@"error" = @as(?Failure, .{ .kind = "timeout", .code = "timeout" }) });
+        }
         // What Apple's downloader may do by itself: it must not matter.
         if (slice) try request.appendSlice(a, "Range: bytes=100-\r\n");
         try request.appendSlice(a, "\r\n");
@@ -1619,6 +1638,13 @@ test "K-14 contract: real core pairs, syncs, runs an approval turn, and signs ou
         try std.testing.expect(std.mem.indexOf(u8, request, "X-Verde-File-Pass: ") != null);
         try std.testing.expect(std.mem.indexOf(u8, request, "Authorization") == null);
     }
+    // Two slices wait behind a slow one and are given up seven times each: more often than there are
+    // retries. Every byte still arrives.
+    core.download.reset();
+    core.download.give_ups = 14;
+    try core.downloadFile("k14-waiting", "system", sliced_name, sliced_bytes, 0);
+    try std.testing.expectEqual(@as(usize, 0), core.download.give_ups);
+    try std.testing.expectEqual(@as(usize, 3), core.download.requests.items.len);
     // Rewritten in place between two slices: only the new version arrives.
     core.download.reset();
     core.download.change_before = 1;

@@ -323,11 +323,81 @@ final class DownloadTests: XCTestCase {
         rig.write("b", offset: 3)
         XCTAssertEqual(rig.saved, Data("abcdef".utf8))
 
-        // iOS's own limit covers the hour a pass is valid; its limit for the whole transfer stays days.
+        // verde asks iOS to wait as long as a pass is valid, though it may not (see the next tests). The
+        // limit for a whole transfer stays days.
         XCTAssertGreaterThan(try XCTUnwrap(rig.system.requests[waiting]).timeoutInterval, 60 * 60)
         let config = BackgroundTransfers.configuration("dev.verdeai.app.tests.never-started")
         XCTAssertGreaterThan(config.timeoutIntervalForRequest, 60 * 60)
         XCTAssertGreaterThan(config.timeoutIntervalForResource, 24 * 60 * 60)
+    }
+
+    /// The simulator gives a slice that gets nothing up after 65 seconds, far more often than the core
+    /// allows real failures. Which failures count is the core's business (downloads_test.zig); here every
+    /// report must be a timeout that leaves the rest alone, and the file must be whole in the end.
+    func testSlicesGivenUpWhileWaitingAreFetchedAgainNextToASlowOne() throws {
+        let rig = makeRig()
+        try rig.add()
+        let slow = try XCTUnwrap(rig.slice("slow", 0, 2))
+        rig.progress(slow, 1, rig.answer(0, 2))
+        rig.write("slow")
+        for round in 0..<8 {
+            for (name, start) in [("b", Int64(2)), ("c", Int64(4))] {
+                let task = try XCTUnwrap(rig.slice("\(name)\(round)", start, start + 2))
+                rig.fail(task, TransportFailure(kind: .timeout, code: .timeout))
+            }
+            XCTAssertEqual(rig.record?.tasks.map(\.offset), [0], "nothing of a given-up slice stays behind")
+        }
+        XCTAssertEqual(rig.ends.count, 16)
+        XCTAssertTrue(rig.ends.allSatisfy { $0.error?.kind == .timeout && $0.position > 0 })
+        XCTAssertFalse(rig.system.cancelled.contains(slow))
+
+        // Two that arrive at the same time have their own places.
+        let last = try XCTUnwrap(rig.slice("d", 4, 6)), middle = try XCTUnwrap(rig.slice("e", 2, 4))
+        rig.progress(last, 1, rig.answer(4, 6))
+        rig.write("d", offset: 4)
+        try rig.deliver(last, "ef", rig.answer(4, 6))
+        try rig.deliver(slow, "ab", rig.answer(0, 2))
+        rig.progress(middle, 1, rig.answer(2, 4))
+        rig.write("e", offset: 2)
+        try rig.deliver(middle, "cd", rig.answer(2, 4))
+        XCTAssertEqual(rig.saved, Data("abcdef".utf8))
+        XCTAssertEqual(rig.record?.isWhole, true)
+    }
+
+    func testSlicesGivenUpWhileVerdeWasSuspendedOrGoneAreNotLost() async throws {
+        let before = makeRig()
+        try before.add()
+        let first = try XCTUnwrap(before.slice("a", 0, 2)), second = try XCTUnwrap(before.slice("b", 2, 4)), third = try XCTUnwrap(before.slice("c", 4, 6))
+        // Suspended: the core is still there and hears everything when iOS wakes verde.
+        before.fail(second, TransportFailure(kind: .timeout, code: .timeout))
+        XCTAssertEqual(before.ends.map(\.effect_id), ["b"])
+        let again = try XCTUnwrap(before.slice("b2", 2, 4))
+
+        // iOS ended the process and starts it again only to report. Nobody can ask for a slice yet.
+        let woken = makeRig(root: before.root)
+        woken.fail(again, TransportFailure(kind: .timeout, code: .timeout))
+        woken.fail(third, TransportFailure(kind: .timeout, code: .timeout))
+        try woken.deliver(first, "ab", woken.answer(0, 2))
+        XCTAssertEqual(woken.savedSlices, [0])
+        XCTAssertTrue(woken.system.resumed.isEmpty)
+        XCTAssertEqual(woken.alone, [])
+
+        // Opened: the core hears both timeouts and asks again.
+        let opened = makeRig(root: before.root)
+        let restored = await opened.executor.restore(patience: 0)
+        XCTAssertEqual(restored.first?.1?.saved.map(\.start), [0])
+        XCTAssertEqual(restored.first?.1?.attached.map(\.start).sorted(), [2, 4])
+        opened.slice("d", 2, 4, attach: true)
+        opened.slice("e", 4, 6, attach: true)
+        XCTAssertEqual(opened.ends.map { $0.error?.kind }, [.timeout, .timeout])
+        XCTAssertEqual(opened.ends.map(\.position), [2, 4])
+        for (name, start, body) in [("f", Int64(4), "ef"), ("g", Int64(2), "cd")] {
+            let task = try XCTUnwrap(opened.slice(name, start, start + 2))
+            try opened.deliver(task, body, opened.answer(Int(start), Int(start) + 2))
+            opened.write(name, offset: start)
+        }
+        XCTAssertEqual(opened.saved, Data("abcdef".utf8))
+        XCTAssertEqual(opened.record?.isWhole, true)
     }
 
     func testOneSliceFailsAlone() throws {
@@ -694,6 +764,46 @@ final class DownloadTests: XCTestCase {
         XCTAssertThrowsError(try queue.sync { try transfers.create(request, host: "host", tls: tls) }) {
             XCTAssertEqual($0 as? SystemTransferRefusal, .accessToken)
         }
+    }
+
+    /// What a real session tells the core when iOS gives a waiting slice up, or a handshake breaks.
+    func testSessionReportsGiveUpsAndDropsAsRetryable() throws {
+        final class Observer: SystemTransferObserver {
+            var ends: [TransportFailure?] = []
+            func transfer(_ id: SystemTaskID, host: String, received: Int64, response: HTTPURLResponse?) {}
+            func transfer(_ id: SystemTaskID, host: String, finished file: URL, response: HTTPURLResponse?) {}
+            func transfer(_ id: SystemTaskID, host: String, ended failure: TransportFailure?, response: HTTPURLResponse?) { ends.append(failure) }
+        }
+        let queue = DispatchQueue(label: "give-up.fixture")
+        let (transfers, _) = makeTransfers(queue)
+        let observer = Observer()
+        transfers.observer = observer
+        let request = URLRequest(url: try XCTUnwrap(URL(string: Rig.origin)))
+        // In one go on the queue: the tasks never start, so only the test reports.
+        try queue.sync {
+            for code in [URLError.timedOut, .secureConnectionFailed, .networkConnectionLost] {
+                let id = try transfers.create(request, host: "host", tls: tls)
+                let session = try XCTUnwrap(transfers.session(id.session))
+                let task = session.session.downloadTask(with: request)
+                session.urlSession(session.session, task: task, didCompleteWithError: URLError(code))
+            }
+            transfers.forget(host: "host")
+        }
+        XCTAssertEqual(observer.ends.map { $0?.kind }, [.timeout, .network, .network])
+    }
+
+    func testLogNamesATransferButNothingPrivate() throws {
+        let id = SystemTaskID(session: "dev.verdeai.app.downloads.00112233445566778899aabbccddeeff", task: 7)
+        XCTAssertEqual(DownloadLog.createdLine(id, start: 8_388_608, end: 16_777_216),
+                       "slice created session=ccddeeff task=7 range=8388608-16777216")
+        let url = try XCTUnwrap(URL(string: "https://bridge.invalid/api/file?path=/w/secret.pdf"))
+        let error = NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut, userInfo: [
+            NSURLErrorFailingURLErrorKey: url, NSLocalizedDescriptionKey: "bridge.invalid took too long", "_kCFStreamErrorCodeKey": -2104,
+        ])
+        XCTAssertEqual(DownloadLog.endedLine(id, received: 0, status: nil, error: error),
+                       "slice ended session=ccddeeff task=7 received=0 status=0 error=NSURLErrorDomain -1001 below=-2104")
+        XCTAssertEqual(DownloadLog.endedLine(id, received: 8_388_608, status: 200, error: nil),
+                       "slice ended session=ccddeeff task=7 received=8388608 status=200 error=none")
     }
 
     func testForgottenSessionTrustsNobodyAndItsNameIsFreeOnlyOnceClosed() async throws {

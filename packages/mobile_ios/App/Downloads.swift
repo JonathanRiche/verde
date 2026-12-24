@@ -161,6 +161,7 @@ final class DownloadExecutor: @unchecked Sendable {
             remember(id, record.id)
             attempts[effect.effect_id] = Attempt(effect, owner, id, emit)
             system.resume(id)
+            DownloadLog.created(id, start: effect.offset, end: end)
         } catch {
             let transient = error is SystemTransferRefusal
             done(effect, emit, transient ? TransportFailure(kind: .network, code: .unknown) : TransportFailure(kind: .resource, code: .unavailable))
@@ -373,7 +374,7 @@ final class DownloadExecutor: @unchecked Sendable {
         guard let reported = attempt.reported else { return report(attempt, result) }
         // Refused or not judged yet: `download_write` or `download_stop` is on its way.
         guard attempt.permission != nil else { return }
-        // iOS repeats a broken transfer by itself. What it ends with must still be the response the core
+        // iOS may repeat a broken transfer by itself. What it ends with must still be the response the core
         // accepted, and the file exactly as long as the slice; otherwise the bytes are thrown away.
         guard let task = savedTask(of: attempt), result.agrees(with: reported),
               files.bodyLength(host, attempt.effect.download_id, offset: task.offset) == task.end - task.offset else {
