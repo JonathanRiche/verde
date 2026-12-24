@@ -216,7 +216,8 @@ class HostsScreenTest {
                     else wipe(decoded.intent_id)
                 }
                 is EventForgetHost -> { check(decoded.host_id == saved.id); wipe(decoded.intent_id) }
-                is EventRetryConnection -> wipe(decoded.intent_id)
+                // Without a removal to retry this only reconnects; HostsModel sends it to an offline host by itself.
+                is EventRetryConnection -> if (op != null) wipe(decoded.intent_id)
                 is EventSecureStoreDone -> {
                     if(decoded.error != null) op=op!!.copy(state="failed",error=LocalError(domain="storage",code="sign_out_delete_failed",message="",retryable=true))
                     else if(record == "credential") { record="profile"; effects.add(delete()) }
