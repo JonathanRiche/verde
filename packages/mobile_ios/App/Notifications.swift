@@ -115,11 +115,18 @@ final class VisibleThread: @unchecked Sendable {
 final class PushInbox {
     static let shared = PushInbox()
     private(set) var pending: PushTarget?
+    /// A tapped download notice, waiting for the UI.
+    private(set) var download: DownloadTarget?
     /// Forwards a delivered push to its host's core (`push_received`).
     @ObservationIgnored var forward: ((PushTarget) -> Void)?
 
     func received(_ target: PushTarget) { forward?(target) }
     func open(_ target: PushTarget) { pending = target }
+    func open(_ target: DownloadTarget) { download = target }
+    func takeDownload() -> DownloadTarget? {
+        defer { download = nil }
+        return download
+    }
     func take() -> PushTarget? {
         defer { pending = nil }
         return pending
@@ -189,6 +196,10 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
                 PushInbox.shared.open(target)
             }
         }
+        if response.actionIdentifier == UNNotificationDefaultActionIdentifier,
+           let target = DownloadTarget.parse(response.notification.request.content.userInfo) {
+            Task { @MainActor in PushInbox.shared.open(target) }
+        }
         completionHandler()
     }
 }
@@ -203,7 +214,16 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         let center = UNUserNotificationCenter.current()
         center.delegate = NotificationDelegate.shared
         center.setNotificationCategories(PushTarget.categories())
+        // Transfers that iOS ran meanwhile report as soon as their session exists again.
+        Downloads.shared?.system.restore()
         return true
+    }
+
+    /// iOS finished transfers, or must ask whether to trust the server, while verde was away.
+    func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
+                     completionHandler: @escaping () -> Void) {
+        guard let downloads = Downloads.shared else { completionHandler(); return }
+        downloads.system.wake(identifier, completion: completionHandler)
     }
 
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {

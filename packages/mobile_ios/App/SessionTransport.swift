@@ -9,6 +9,10 @@ final class SessionTransport: CoreTransport {
     private lazy var pool = HTTPConnectionPool(queue: queue)
     private var operations: [String: SessionOperation] = [:]
     private let files = FileBuffer()
+    /// Shared by every connection the app opens to this host; nil in tests that download nothing.
+    private let downloads: DownloadExecutor?
+    init(downloads: DownloadExecutor? = nil) { self.downloads = downloads }
+    func willShutdown() { downloads?.release(ObjectIdentifier(self)) }
     func takeFile(_ id: String) -> FileBytes? { files.take(id) }
     func discardFile(_ id: String) {
         files.discard(id)
@@ -16,6 +20,17 @@ final class SessionTransport: CoreTransport {
     }
 
     func execute(_ effect: Effect, emit: @escaping (Event) -> Void) {
+        switch effect {
+        case .download_fetch, .download_write, .download_stop, .download_delete:
+            // Their own queue: writing a file must not hold up chats.
+            if let downloads { downloads.execute(effect, owner: ObjectIdentifier(self), emit: emit) }
+            else if case .download_fetch(let e) = effect {
+                emit(.download_done(EventDownloadDone(now_ms: 0, wall_time_ms: 0, effect_id: e.effect_id, position: 0,
+                                                      error: TransportFailure(kind: .resource, code: .unavailable))))
+            }
+            return
+        default: break
+        }
         queue.async {
             switch effect {
             case .file_fetch(let e): self.start(id: e.effect_id, effect: effect, emit: emit)
@@ -51,6 +66,7 @@ final class SessionTransport: CoreTransport {
         operation.start()
     }
     func stop() {
+        downloads?.release(ObjectIdentifier(self))
         queue.async {
             let active = Array(self.operations.values)
             active.forEach { $0.cancel() }
@@ -151,7 +167,23 @@ final class PinnedHTTPSession: NSObject, URLSessionDataDelegate, @unchecked Send
     }
 }
 
+/// Why a server-trust challenge was refused.
+struct TLSRefusal: Error { let failure: TransportFailure }
+
 enum TLSPolicy {
+    /// The credential that lets request bytes leave: the pinned origin itself, system trust and the pin.
+    /// Anything that can't be checked is refused.
+    static func answer(_ challenge: URLAuthenticationChallenge, origin: String, pin: String) -> Result<URLCredential, TLSRefusal> {
+        let space = challenge.protectionSpace, base = URL(string: origin)
+        guard !pin.isEmpty, space.authenticationMethod == NSURLAuthenticationMethodServerTrust, let trust = space.serverTrust,
+              let host = base?.host, space.host == host, space.port == (base?.port ?? 443) else {
+            return .failure(TLSRefusal(failure: TransportFailure(kind: .tls, code: .certificate)))
+        }
+        let (trusted, observed) = inspect(trust, host: space.host)
+        if let refused = failure(systemTrusted: trusted, observed: observed, expected: pin) { return .failure(TLSRefusal(failure: refused)) }
+        return .success(URLCredential(trust: trust))
+    }
+
     static func failure(systemTrusted: Bool, observed: String?, expected: String?) -> TransportFailure? {
         guard systemTrusted, observed != nil else { return TransportFailure(kind: .tls, code: .certificate) }
         if let expected, observed != expected { return TransportFailure(kind: .tls, code: .pin_mismatch) }
@@ -544,7 +576,7 @@ final class SessionOperation: NSObject, URLSessionDataDelegate, URLSessionWebSoc
         body.removeAll()
         ended()
     }
-    private static func map(_ error: Error) -> TransportFailure {
+    static func map(_ error: Error) -> TransportFailure {
         switch (error as NSError).code {
         case NSURLErrorCancelled: return TransportFailure(kind: .cancelled, code: .cancelled)
         case NSURLErrorTimedOut: return TransportFailure(kind: .timeout, code: .timeout)

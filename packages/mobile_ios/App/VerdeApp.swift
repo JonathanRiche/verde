@@ -118,6 +118,8 @@ struct RootView: View {
     @State private var openLink: PendingVerdeLink?
     @State private var pairAfterLink = false
     @State private var pendingShare: SharedShareBatch?
+    /// The file a tapped download notice is about.
+    @State private var downloadedFile: ViewerRequest?
     @State private var lastActiveChat: LastActiveChatRecord? = LastActiveChatPrefs.load()
     private var companionSurface: CompanionSurfaceState { navigation.companionSurface }
     @State private var companionSettings = false
@@ -696,7 +698,8 @@ struct RootView: View {
             hostsForeground(scenePhase == .active && lock.loaded && !lock.locked, background: scenePhase == .background)
         }
         .onChange(of: inbox.pending, initial: true) { _, _ in openNotification() }
-        .onChange(of: hosts.loading) { _, _ in openNotification() }
+        .onChange(of: hosts.loading) { _, _ in openNotification(); openDownload() }
+        .onChange(of: inbox.download, initial: true) { _, _ in openDownload() }
         .onChange(of: visibleThreads, initial: true) { _, keys in
             VisibleThread.shared.set(keys)
             recordLastActiveFromRoute()
@@ -806,6 +809,16 @@ struct RootView: View {
         }
         let route = HostRoute(host: target.hostID, route: .thread(workspace: workspace, thread: thread))
         openWhenStackIsFree([route], handoff: true)
+    }
+
+    /// Opens the file's own screen, where a finished download is shared or saved and a stopped one goes on.
+    private func openDownload() {
+        guard !hosts.loading, inbox.download != nil, let target = inbox.takeDownload(), hosts.row(target.hostID) != nil,
+              let file = hosts.downloads.path(target) else { return }
+        settings = false
+        devicesSheet = false
+        companionSettings = false
+        whenStackIsFree { downloadedFile = ViewerRequest(citation: FileCitation(path: file), hostID: target.hostID) }
     }
 
     /// Shows a notification's route. SwiftUI drops a path change made in the same frame as another
@@ -928,6 +941,10 @@ struct RootView: View {
             if let session = hosts.session(sheet.id) {
                 PairingView(model: session) { hosts.showPairing(nil) }
             }
+        }
+        .accessibleSheet(item: $downloadedFile) { request in
+            FileViewer(browse: request.hostID.map { browse.pinned($0) } ?? browse, workspaceID: "", citation: request.citation)
+                .preferredColorScheme(appearance.resolvedScheme)
         }
         .accessibleSheet(item: $openLink, onDismiss: {
             if pairAfterLink { pairAfterLink = false; pairDevice() }

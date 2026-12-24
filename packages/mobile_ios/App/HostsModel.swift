@@ -81,17 +81,19 @@ final class HostsModel {
 
     private let storage: SecureStorage
     let cache: ViewCache?
+    let downloads: DownloadCenter
     private let deviceLabel: String
     private let legacyID: () -> String?
     private let makeHost: (SavedHost, CoreViewStore) throws -> CoreHost
 
     init(storage: SecureStorage, cache: ViewCache?, deviceLabel: String,
-         legacyID: @escaping () -> String? = { nil },
+         legacyID: @escaping () -> String? = { nil }, downloads: Downloads? = nil,
          makeHost: @escaping (SavedHost, CoreViewStore) throws -> CoreHost) {
         self.storage = storage
         self.cache = cache
         self.deviceLabel = deviceLabel
         self.legacyID = legacyID
+        self.downloads = DownloadCenter(downloads)
         self.makeHost = makeHost
         let coordinator = PeerIntroCoordinator(
             storage: storage,
@@ -105,8 +107,8 @@ final class HostsModel {
 
     static func live(deviceLabel: String) -> HostsModel {
         HostsModel(storage: KeychainStorage(), cache: ViewCache.live(), deviceLabel: deviceLabel,
-                   legacyID: { UserDefaults.standard.string(forKey: legacyDefaultsKey) }) { saved, store in
-            try CoreHost.live(hostID: saved.id, label: saved.label, httpsURL: nil, wssURL: nil, store: store)
+                   legacyID: { UserDefaults.standard.string(forKey: legacyDefaultsKey) }, downloads: .shared) { saved, store in
+            try CoreHost.live(hostID: saved.id, label: saved.label, httpsURL: nil, wssURL: nil, store: store, downloads: .shared)
         }
     }
 
@@ -166,6 +168,7 @@ final class HostsModel {
             let labelled = HostCatalog(hosts: disambiguateHostLabels(value.hosts), active: value.active)
             if saved == nil || labelled != value { try persist(labelled) } else { setCatalog(value) }
             loading = false
+            downloads.hostsLoaded(labelled.hosts.map(\.id))
             labelled.hosts.forEach { open($0) }
         } catch {
             self.error = "Could not load saved hosts. Unlock your phone and retry."
@@ -327,6 +330,7 @@ final class HostsModel {
         acting.remove(id)
         cleared.remove(id)
         cache?.clear(id)
+        downloads.hostRemoved(id)
         if pairing == id { pairing = nil }
         onPushChange?(id)
     }
@@ -414,6 +418,7 @@ final class HostsModel {
         let makeHost = self.makeHost
         let session = PairingModel(deviceLabel: deviceLabel, store: store) { store in try makeHost(saved, store) }
         store.onApply = { [weak self] in self?.storeChanged(id) }
+        store.onDownloads = { [weak self, weak store] in self?.downloads.changed(id, store?.downloads) }
         sessions[id] = session
         // Queued behind `start`: network first, then the current foreground state.
         if let networkState { session.network(networkState) }
@@ -440,6 +445,7 @@ final class HostsModel {
                 if session.row?.phase == "ready" { schedulePeerReconcile() }
             }
         }
+        downloads.hostChanged(id, auth: session.row?.auth_state, host: session.host)
         if session.awaitingSubmit { Task { await session.submitPending() } }
         onStoreChange?(id)
         onPushChange?(id)

@@ -39,10 +39,6 @@ struct FileProblem: LocalizedError, Equatable {
         default: return failed
         }
     }
-    /// Download failures reuse the viewer wording except where "viewing" would be wrong.
-    static func download(_ code: String?, limit: UInt32) -> FileProblem {
-        code == "too_large" ? FileProblem(title: "Too large to download", detail: "This file is over the \(sizeLabel(limit)) download limit for the phone. Open it on the host.") : of(code, limit: limit)
-    }
     static let hostTooLarge = FileProblem(title: "Too large to open", detail: "This file is too large to open on your phone (over 32 MB). Open it on your computer.")
     var retryable: Bool { retry || ["Can't reach the host", "Connecting to the host", "Host took too long", "Loading interrupted", "Too many files loading", "Host couldn't serve the file", "Couldn't open the file"].contains(title) }
     static let binary = FileProblem(title: "No preview for this file type", detail: "This file isn't text or a supported image or document. Download it to open it in another app.")
@@ -77,8 +73,6 @@ extension CoreHost {
 }
 
 enum ViewerKind { case text, markdown, image, svg, pdf, office, audio, html, video
-    /// Largest original file the Download/Share action fetches.
-    static let downloadLimit: UInt32 = 32 * 1024 * 1024
     var limit: UInt32 {
         switch self { case .text, .markdown, .html: return 2 * 1024 * 1024; case .svg: return 16 * 1024 * 1024; case .image, .pdf, .office, .audio, .video: return 32 * 1024 * 1024 }
     }
@@ -537,6 +531,7 @@ struct FileViewer: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.lineSelection) private var lineSelection
     @Environment(\.adaptive) private var adaptive
+    @Environment(\.scenePhase) private var scenePhase
     @State private var model = FileViewerModel()
     @State private var source = false
     @State private var htmlPreview = false
@@ -545,7 +540,9 @@ struct FileViewer: View {
     @State private var attempt = 0
     @State private var share: SharedFile?
     @State private var host: CoreHost?
-    @State private var download: Task<Void, Never>?
+    /// The finished download the share sheet shows; deleted once the user really sent or saved it.
+    @State private var sharing: Download?
+    @State private var watched: (host: String, path: String)?
     @State private var downloadProblem: FileProblem?
     @State private var editor: FileEditor?
     @State private var activeEditTarget: FileEditTarget?
@@ -608,10 +605,19 @@ struct FileViewer: View {
             }
             await model.load(host: host, path: path ?? citation.path, reader: activeReader)
         }
-        .onChange(of: browse.hostID) { dismiss(); model.clear(); host = nil; download?.cancel() }
-        .onChange(of: browse.state.host?.auth_state) { _, state in if state != "paired" { dismiss(); model.clear(); host = nil; download?.cancel() } }
-        .onDisappear { model.clear(); host = nil; download?.cancel(); share?.remove() }
-        .accessibleSheet(item: $share, onDismiss: { SharedFile.cleanup() }) { file in ShareFile(url: file.url) }
+        .onChange(of: browse.hostID) { dismiss(); model.clear(); host = nil }
+        .onChange(of: browse.state.host?.auth_state) { _, state in if state != "paired" { dismiss(); model.clear(); host = nil } }
+        .onAppear { watch(true) }
+        // A download goes on without its screen (`DownloadCenter`).
+        .onDisappear { model.clear(); host = nil; share?.remove(); watch(false) }
+        .onChange(of: transfer?.state) { before, state in
+            // Finished while the user was looking: straight on to sharing or saving it.
+            if state == .finished, let before, before != .finished, scenePhase == .active { shareDownload() }
+        }
+        .onChange(of: path) { watch(false); watch(true) }
+        .accessibleSheet(item: $share, onDismiss: { SharedFile.cleanup(); sharing = nil }) { [sharing = sharing] file in
+            ShareFile(url: file.url) { if let sharing { removeDownload(sharing) } }
+        }
         .alert(downloadProblem?.title ?? "", isPresented: Binding(get: { downloadProblem != nil }, set: { if !$0 { downloadProblem = nil } }), presenting: downloadProblem) { _ in
             Button("OK", role: .cancel) {}
         } message: { problem in Text(problem.detail) }
@@ -670,9 +676,8 @@ struct FileViewer: View {
                     Text(problem.title).font(VerdeTheme.ui(17, bold: true)).multilineTextAlignment(.center)
                     Text(problem.detail).foregroundStyle(VerdeTheme.muted).multilineTextAlignment(.center)
                     if canDownload {
-                        Button { export() } label: {
-                            if download != nil { ProgressView() } else { Label("Download file", systemImage: "arrow.down.circle") }
-                        }.buttonStyle(PrimaryButtonStyle(fullWidth: false)).disabled(download != nil).padding(.top, 8)
+                        Button { export() } label: { Label("Download file", systemImage: "arrow.down.circle") }
+                            .buttonStyle(PrimaryButtonStyle(fullWidth: false)).padding(.top, 8)
                     }
                     if problem.retryable { Button("Retry") { attempt += 1 }.padding(.top, 4) }
                 }.textSelection(.enabled).padding()
@@ -708,7 +713,14 @@ struct FileViewer: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity).background(VerdeTheme.background)
         .safeAreaInset(edge: .top, spacing: 0) {
             if editing { if let error = editor?.error { saveErrorBanner(error) } }
-            else if let partial = model.partial, !model.loading, model.problem == nil { partialBanner(partial) }
+            else {
+                VStack(spacing: 0) {
+                    if let transfer {
+                        DownloadBanner(item: transfer, retry: { retryDownload(transfer) }, share: { shareDownload() }, remove: { removeDownload(transfer) })
+                    }
+                    if let partial = model.partial, !model.loading, model.problem == nil { partialBanner(partial) }
+                }
+            }
         }
         .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
         // While editing, Cancel replaces back (and swipe-back), so unsaved changes can't be left
@@ -806,8 +818,7 @@ struct FileViewer: View {
                     .accessibilityIdentifier("file-mode-toggle")
             }
             if canDownload {
-                if download != nil { ProgressView() }
-                else { Button { export() } label: { Image(systemName: "square.and.arrow.up").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()) }.accessibilityLabel("Share or open file") }
+                Button { export() } label: { Image(systemName: "square.and.arrow.up").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()) }.accessibilityLabel("Share or open file")
             }
         }
     }
@@ -879,8 +890,7 @@ struct FileViewer: View {
                         .accessibilityIdentifier("file-partial-load-full")
                 }
                 if canDownload {
-                    Button { export() } label: { if download != nil { ProgressView() } else { Text("Download") } }
-                        .font(VerdeTheme.ui(13, bold: true)).disabled(download != nil)
+                    Button("Download") { export() }.font(VerdeTheme.ui(13, bold: true))
                 }
             }
             if let loadError = model.loadFullError {
@@ -898,28 +908,49 @@ struct FileViewer: View {
         let first = Int(line)
         return first...max(first, Int(clamping: citation.end_line ?? line))
     }
-    private var canDownload: Bool { path != nil && host != nil && model.problem != .hostTooLarge }
-    /// Shares the original file (Save to Files included), reusing preview bytes when they are the original.
+    /// This file's download, also one started earlier. Its banner replaces the Download buttons.
+    private var transfer: Download? {
+        guard skill == nil else { return nil }
+        return DownloadCenter.current(browse.session?.store.downloads, path: path)
+    }
+    private var canDownload: Bool { path != nil && host != nil && transfer == nil && model.problem != .hostTooLarge }
+    /// Shares the original file (Save to Files included): the preview's bytes when they are the original,
+    /// else downloads it.
     private func export() {
-        guard download == nil, let path, let host else { return }
-        let name = (path as NSString).lastPathComponent
-        if model.original, let bytes = model.bytes { return write(bytes, name: name) }
-        download = Task {
-            defer { download = nil }
-            do {
-                let file = try await host.fetchFile(path: path, kind: .download, limit: ViewerKind.downloadLimit)
-                try Task.checkCancellation()
-                if let url = file.url { share = try SharedFile(copying: url, name: name) }
-                else { write(file.data, name: name) }
-            } catch is CancellationError {
-            } catch let failure as FileFetchFailure {
-                if !Task.isCancelled {
-                    downloadProblem = .download(failure.code, limit: ViewerKind.downloadLimit)
-                    if failure.code == "host_file_too_large" { model.clear(); model.problem = .hostTooLarge }
-                }
-            } catch {
-                if !Task.isCancelled { downloadProblem = .unavailable }
-            }
+        guard transfer == nil, let path, let host, let hostID = browse.hostID else { return }
+        if model.original, let bytes = model.bytes { return write(bytes, name: (path as NSString).lastPathComponent) }
+        report { await browse.hosts.downloads.start(hostID, host: host, path: path) }
+    }
+    private func retryDownload(_ item: Download) {
+        guard let hostID = browse.hostID, let host = browse.session?.host else { downloadProblem = .unavailable; return }
+        report { await browse.hosts.downloads.retry(hostID, host: host, item) }
+    }
+    private func removeDownload(_ item: Download) {
+        guard let host = browse.session?.host else { return }
+        Task { await browse.hosts.downloads.remove(host, item) }
+    }
+    /// The share sheet gets a copy with the file's own name; the private file stays until it was taken.
+    private func shareDownload() {
+        guard share == nil, let item = transfer, item.state == .finished, let hostID = browse.hostID else { return }
+        do {
+            guard let url = browse.hosts.downloads.file(hostID, item) else { throw CocoaError(.fileNoSuchFile) }
+            let copy = try SharedFile(copying: url, name: (item.path as NSString).lastPathComponent)
+            sharing = item
+            share = copy
+        } catch { downloadProblem = .shareFailed }
+    }
+    private func report(_ action: @escaping () async -> String?) {
+        Task {
+            if let refused = await action() { downloadProblem = FileProblem(title: "Couldn't download the file", detail: refused) }
+        }
+    }
+    private func watch(_ open: Bool) {
+        if open, watched == nil, let hostID = browse.hostID, let path, skill == nil {
+            watched = (hostID, path)
+            browse.hosts.downloads.watch(hostID, path)
+        } else if !open, let old = watched {
+            watched = nil
+            browse.hosts.downloads.unwatch(old.host, old.path)
         }
     }
     private func write(_ data: Data, name: String) {
@@ -1044,6 +1075,8 @@ struct SharedFile: Identifiable {
         var target = folder.appendingPathComponent((name as NSString).lastPathComponent)
         do {
             try FileManager.default.copyItem(at: source, to: target)
+            // A copy keeps its source's class, and a download's is weaker (`DownloadFiles`).
+            try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: target.path)
             var values = URLResourceValues(); values.isExcludedFromBackup = true; try target.setResourceValues(values)
             url = target
         } catch { try? FileManager.default.removeItem(at: folder); throw error }
@@ -1053,7 +1086,15 @@ struct SharedFile: Identifiable {
 }
 private struct ShareFile: UIViewControllerRepresentable {
     let url: URL
-    func makeUIViewController(context: Context) -> UIActivityViewController { UIActivityViewController(activityItems: [url], applicationActivities: nil) }
+    /// The user sent or saved the file, rather than closing the sheet or only printing or copying it.
+    let taken: () -> Void
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let controller = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        controller.completionWithItemsHandler = { activity, completed, _, _ in
+            if completed, let activity, activity != .print, activity != .copyToPasteboard { taken() }
+        }
+        return controller
+    }
     func updateUIViewController(_ view: UIActivityViewController, context: Context) {}
 }
 

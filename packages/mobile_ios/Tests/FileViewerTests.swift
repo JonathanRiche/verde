@@ -29,12 +29,11 @@ final class FileViewerTests: XCTestCase {
         XCTAssertEqual(FileProblem.of("too_large", limit: 2 * 1024 * 1024).detail, "This file is over the 2 MB limit for viewing on the phone. Download it or open it on your computer.")
         XCTAssertEqual(FileProblem.of("unsupported", limit: 1).title, "No preview for this file type")
         XCTAssertEqual(FileProblem.of("timeout", limit: 1).title, "Host took too long")
-        XCTAssertEqual(FileProblem.download("too_large", limit: ViewerKind.downloadLimit).title, "Too large to download")
         XCTAssertEqual(FileProblem.of(nil, limit: 1), .failed)
     }
     func testFileErrorsAndHTMLIsolation() {
         for code in ["connecting", "timeout", "cancelled", "busy", "server_unavailable", "too_large", "host_file_too_large", "unsupported", "forbidden", "identity", "unauthorized"] {
-            XCTAssertNotEqual(FileProblem.of(code, limit: ViewerKind.downloadLimit).title, "Can't reach the host", code)
+            XCTAssertNotEqual(FileProblem.of(code, limit: ViewerKind.image.limit).title, "Can't reach the host", code)
         }
         XCTAssertEqual(FileProblem.of("offline", limit: 1).title, "Can't reach the host")
         XCTAssertFalse(FileProblem.hostTooLarge.retryable)

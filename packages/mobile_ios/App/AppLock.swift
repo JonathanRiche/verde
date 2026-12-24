@@ -45,7 +45,8 @@ final class AppLock {
     private let storage: SecureStorage
     private let auth: DeviceAuthenticating
     private let now: () -> TimeInterval
-    private let key = "ios/1/app-lock"
+    nonisolated static let key = "ios/1/app-lock"
+    private let key = AppLock.key
     var covered: Bool {
         let prompting = SystemPrompts.shared.active > 0 && backgroundAt == nil
         return !loaded || locked || (inactive && settings.privacy && !prompting)

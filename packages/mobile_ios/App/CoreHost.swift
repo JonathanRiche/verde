@@ -82,6 +82,9 @@ final class CoreViewStore {
     private(set) var workspaces: WorkspacesQuery?
     /// The core's one "needs you" set and unread count (C8), announced with Home.
     private(set) var attention: AttentionQuery?
+    /// This host's file downloads. Progress arrives several times a second, so it is published apart
+    /// from everything else (`apply`).
+    private(set) var downloads: DownloadsView?
     // Native envelopes; thread envelopes may contain only live rows. Read threadViews for the
     // complete typed transcript, reconstructed without re-encoding saved rows.
     private(set) var snapshots: [String: Data] = [:]
@@ -93,6 +96,8 @@ final class CoreViewStore {
     private(set) var synced = false
     /// Platform observers (host catalog, warm-start cache) run after each publication.
     @ObservationIgnored var onApply: (() -> Void)?
+    /// Only `downloads` changed.
+    @ObservationIgnored var onDownloads: (() -> Void)?
     @ObservationIgnored private var applySeq: UInt64 = 0
     @ObservationIgnored private var applyWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     var currentApplySeq: UInt64 { applySeq }
@@ -122,7 +127,14 @@ final class CoreViewStore {
         for waiter in waiters { waiter.resume() }
     }
 
-    func apply(_ updates: [String: Data], notifications: [EffectNotify], threads: [String: ThreadSnapshot] = [:]) {
+    func apply(_ published: [String: Data], notifications: [EffectNotify], threads: [String: ThreadSnapshot] = [:]) {
+        var updates = published
+        if let data = updates.removeValue(forKey: "downloads") {
+            if let query = try? JSONDecoder().decode(DownloadsQuery.self, from: data) { downloads = query.data } else { failed = true }
+            onDownloads?()
+            // Never wakes chat lists, caches or push registration for a byte count.
+            if updates.isEmpty && notifications.isEmpty { return }
+        }
         do {
             for (selector, data) in updates {
                 switch selector {
@@ -142,6 +154,7 @@ final class CoreViewStore {
                     home = nil
                     workspaces = nil
                     attention = nil
+                    downloads = nil
                     synced = false
                     threadViews.removeAll()
                     snapshots = snapshots.filter { $0.key == "hosts" || $0.key == "operations" }
@@ -179,8 +192,11 @@ protocol CoreTransport: AnyObject {
     func stop()
     func takeFile(_ id: String) -> FileBytes?
     func discardFile(_ id: String)
+    /// The core is about to shut down: its last effects must not end what iOS transfers by itself.
+    func willShutdown()
 }
 extension CoreTransport {
+    func willShutdown() {}
     func takeFile(_ id: String) -> FileBytes? { nil }
     func discardFile(_ id: String) {}
 }
@@ -231,7 +247,7 @@ actor CoreHost {
     }
 
     static func live(hostID: String, label: String, httpsURL: String?, wssURL: String?,
-                     store: CoreViewStore) throws -> CoreHost {
+                     store: CoreViewStore, downloads: Downloads? = nil) throws -> CoreHost {
         var entropy = [UInt8](repeating: 0, count: 24)
         guard SecRandomCopyBytes(kSecRandomDefault, entropy.count, &entropy) == errSecSuccess else {
             throw CoreBridgeError.invalidOutput
@@ -241,6 +257,7 @@ actor CoreHost {
         let config = Config(api_version: 1, host_id: hostID, label: label, https_url: httpsURL,
                             wss_url: wssURL, client_revision: 1, session_nonce: nonce, jitter_seed: seed)
         return CoreHost(core: try NativeHostCore(config: config), store: store,
+                        transport: SessionTransport(downloads: downloads?.executor(hostID)),
                         storage: HostScopedStorage(base: KeychainStorage(), hostID: hostID))
     }
 
@@ -281,6 +298,7 @@ actor CoreHost {
                 for await event in events { await self?.receive(event) }
             }
         }
+        if shutdown { transport.willShutdown() }
         do {
             var object = try build()
             object["now_ms"] = .integer(monotonicNowMs())
@@ -320,6 +338,8 @@ actor CoreHost {
              .new_chat_select, .thread_create, .thread_rename, .thread_close, .thread_sync,
              .links_open, .workspace_create, .workspace_rename, .workspace_identity, .workspace_archive, .workspace_close,
              .directory_list, .history_search, .history_load_more, .file_open,
+             // Downloads: e.g. an unsafe path or an ID the core no longer has.
+             .download_start, .download_retry, .download_cancel, .download_dismiss,
              // Workspace explorer: e.g. an old host or an invalid path.
              .workspace_files_list, .workspace_file_read, .workspace_preview_close,
              .workspace_changes_open, .workspace_changes_close, .workspace_file_patch,
@@ -346,6 +366,13 @@ actor CoreHost {
     func query(_ selector: String) throws -> Data {
         guard !stopped else { throw CoreBridgeError.closed }
         return try core.query(selector)
+    }
+
+    /// Sends an intent whose receipt is final in the same turn (downloads); returns why it was refused.
+    func perform(_ event: Event, intent: String) throws -> LocalError? {
+        try send(event)
+        let operations = try JSONDecoder().decode(OperationsQuery.self, from: core.query("operations"))
+        return operations.data?.items.first { $0.intent_id == intent && $0.state == "failed" }?.error
     }
 
     func takeFile(_ id: String) -> FileBytes? { transport.takeFile(id) }
