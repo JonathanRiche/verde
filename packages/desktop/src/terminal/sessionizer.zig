@@ -24881,7 +24881,12 @@ fn openScheduleChat(
         log.warn("scheduled task chat creation failed id={s}: {s}", .{ schedule.id, @errorName(err) });
         return "could not create the new chat";
     };
-    if (starter) |start| start.record(conn);
+    if (starter) |start|
+        start.record(conn)
+    else if (schedule.maker != null or schedule.maker_gone)
+        // An agent made the schedule, and nobody can say which any more.
+        chat_origins.recordLostStarter(conn, .{ .workspace_id = workspace_id, .thread_id = thread_id }) catch |err|
+            log.warn("lost chat starter not noted thread={s}: {s}", .{ thread_id, @errorName(err) });
     try schedules.setPendingThread(conn, schedule.id, run_id, thread_id);
     if (schedule.parent_thread_id) |parent| {
         const parent_workspace = schedule.parent_workspace_id orelse
@@ -45718,8 +45723,18 @@ test "the chats of a schedule belong to whoever is proven to decide what it does
     try std.testing.expectEqualStrings("nobody", try s.starter((try s.run(own, null)).thread_id));
     // The same goes for a chat.
     const last = try s.create(boss);
+    const users = try s.create(null);
     try t.conn().execNoArgs("delete from threads where local_thread_id='boss'; delete from chat_turns where local_thread_id='boss'");
-    try std.testing.expectEqualStrings("nobody", try s.starter((try s.run(last, null)).thread_id));
+    // Its chain says that somebody is missing, now and once the row is cleared.
+    for (0..2) |_| {
+        const chat = try s.run(last, null);
+        try std.testing.expectEqualStrings("nobody", try s.starter(chat.thread_id));
+        const chain = try chat_origins.chainOf(t.conn(), arena, .{ .workspace_id = "ws", .thread_id = chat.thread_id });
+        try std.testing.expect(chain.starters.len == 0 and chain.top.unproven == .starter_gone);
+        try schedules.forgetDeletedMakers(t.conn());
+    }
+    const chat = try s.run(users, null);
+    try std.testing.expect((try chat_origins.chainOf(t.conn(), arena, .{ .workspace_id = "ws", .thread_id = chat.thread_id })).top.unproven == .no_record);
 }
 
 test "a supervised turn counts until its agent has ended, also after Stop" {

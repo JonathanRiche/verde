@@ -162,6 +162,10 @@ pub const Schedule = struct {
     /// Null without proof, as for a schedule the user makes: then only the
     /// user answers for its chats.
     maker: ?Maker,
+    /// It had one, who is deleted, was moved by an older Verde, or stands for
+    /// work an older Verde changed. Somebody is behind its chats then, and
+    /// nobody knows who.
+    maker_gone: bool,
 
     /// Whether an edit changes what a run does.
     fn changedBy(self: Schedule, prompt: []const u8, target: Target) bool {
@@ -814,6 +818,7 @@ fn fromRow(arena: std.mem.Allocator, row: zqlite.Row) !Schedule {
     var diag: Diagnostic = .{};
     const target_value = std.json.parseFromSliceLeaky(std.json.Value, arena, row.text(3), .{ .allocate = .alloc_always }) catch return error.StoreCorrupt;
     const repeat_value = std.json.parseFromSliceLeaky(std.json.Value, arena, row.text(4), .{ .allocate = .alloc_always }) catch return error.StoreCorrupt;
+    const maker = try makerFromRow(arena, row);
     return .{
         .id = try arena.dupe(u8, row.text(0)),
         .name = try arena.dupe(u8, row.text(1)),
@@ -836,7 +841,8 @@ fn fromRow(arena: std.mem.Allocator, row: zqlite.Row) !Schedule {
         .pending_late = row.int(18) != 0,
         .pending_thread_id = try dupeOptional(arena, row.nullableText(19)),
         .access_mode = access_level.parse(row.nullableText(20)) catch return error.StoreCorrupt,
-        .maker = try makerFromRow(arena, row),
+        .maker = maker,
+        .maker_gone = maker == null and row.nullableText(24) != null,
     };
 }
 
@@ -850,9 +856,10 @@ fn makerFromRow(arena: std.mem.Allocator, row: zqlite.Row) !?Maker {
     };
 }
 
+/// Without a maker it keeps only that it had one (`Schedule.maker_gone`).
 fn storeMaker(conn: zqlite.Conn, id: []const u8, maker: ?Maker, prompt: []const u8, target_json: []const u8) !void {
     const made = maker orelse
-        return conn.exec("update schedules set maker_workspace_id=null,maker_thread_id=null,maker_companion_id=null,maker_work=null where id=? and maker_work is not null", .{id});
+        return conn.exec(FORGET_MAKER ++ "id=?", .{id});
     try conn.exec(
         "update schedules set maker_workspace_id=?,maker_thread_id=?,maker_companion_id=?,maker_work=? where id=?",
         .{ made.chat.workspace_id, made.chat.thread_id, made.companion_id, &workFingerprint(prompt, target_json), id },
@@ -1062,7 +1069,7 @@ pub fn forgetThread(conn: zqlite.Conn, arena: std.mem.Allocator, workspace_id: [
     return aimed.len;
 }
 
-const FORGET_MAKER = "update schedules set maker_workspace_id=null,maker_thread_id=null,maker_companion_id=null,maker_work=null where ";
+const FORGET_MAKER = "update schedules set maker_workspace_id=null,maker_thread_id=null,maker_companion_id=null,maker_work='gone' where maker_work is not null and ";
 
 /// A deleted companion made nothing any more.
 pub fn forgetCompanion(conn: zqlite.Conn, companion_id: []const u8) !void {
@@ -1656,4 +1663,14 @@ test "a schedule keeps its maker until another agent changes what it does or the
     const bulk = try h.make(codex, .{ .chat = .{ .workspace_id = "ws", .thread_id = "gone" } });
     try forgetDeletedMakers(conn);
     try testing.expectEqualStrings("nobody", try h.maker(bulk));
+
+    // That somebody made it is kept, also when the user edits it since. One
+    // that never had a maker says so, and a new maker counts again.
+    for ([_][]const u8{ bulk, moves, crew }) |its| {
+        try testing.expect((try get(conn, arena, its)).?.maker_gone);
+        try testing.expect((try update(conn, arena, zone, its, .{ .prompt = "Mine now" }, now, &diag)).maker_gone);
+    }
+    try testing.expect(!(try get(conn, arena, try h.make(codex, null))).?.maker_gone);
+    const again = try update(conn, arena, zone, bulk, .{ .prompt = "Do it", .access_limit = agent, .maker = juniper }, now, &diag);
+    try testing.expect(!again.maker_gone and again.maker != null);
 }

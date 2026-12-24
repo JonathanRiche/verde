@@ -9,7 +9,11 @@
 //!
 //! A break in the chain (a starter that was deleted, a loop, too many steps)
 //! makes the top `unproven`. The chain never closes over the gap, so whoever
-//! stands above it is lost rather than replaced by somebody nearer.
+//! stands above it is lost rather than replaced by somebody nearer. That holds for a
+//! chat an older Verde moved too: it leaves the starter behind under the old
+//! workspace, which is how `movedChatsLeaveNote` can tell. What nothing tells
+//! is a chat opened while an older Verde ran: it has no record, like one the
+//! person opened, and ends as `no_record`.
 //!
 //! Proven links are kept apart. They say which chat really linked a chat it did
 //! not start, and end with the link. They never make it a starter, and
@@ -291,8 +295,32 @@ pub fn forget(conn: zqlite.Conn, chat: Chat) !void {
     try forgetLinker(conn, chat);
 }
 
+/// A chat that an older daemon moved left its starter behind under the old
+/// workspace, and that row goes. Where a chat of that id lives now and has no
+/// starter, somebody did start one: note that, so the chain is broken there
+/// instead of ending at the chat. Not the starter itself: the id alone does not
+/// prove that it is the same chat, and its owner may read a private one.
+fn movedChatsLeaveNote(conn: zqlite.Conn) !void {
+    const left = "select distinct s.local_thread_id from ({s}) s where not exists(select 1 from threads t join workspaces w on w.id=t.workspace_id" ++
+        " where w.workspace_id=s.workspace_id and t.local_thread_id=s.local_thread_id)";
+    // `cross join`: next to none are left, so look only for those.
+    try conn.execNoArgs("insert or ignore into chat_lost_starters select w.workspace_id,t.local_thread_id,null from (" ++
+        comptime std.fmt.comptimePrint(left, .{"select workspace_id,local_thread_id from chat_starters union select workspace_id,local_thread_id from chat_lost_starters"}) ++
+            ") s cross join threads t on t.local_thread_id=s.local_thread_id join workspaces w on w.id=t.workspace_id " ++
+            "where not exists(select 1 from chat_starters k where k.workspace_id=w.workspace_id and k.local_thread_id=t.local_thread_id)");
+}
+
+/// For a chat that somebody started who is not known any more.
+pub fn recordLostStarter(conn: zqlite.Conn, chat: Chat) !void {
+    try conn.exec(
+        \\insert or ignore into chat_lost_starters(workspace_id,local_thread_id)
+        \\select ?1,?2 where not exists(select 1 from chat_starters where workspace_id=?1 and local_thread_id=?2)
+    , .{ chat.workspace_id, chat.thread_id });
+}
+
 /// `starterLeaves` for chats deleted in bulk.
 pub fn deletedStartersLeave(conn: zqlite.Conn) !void {
+    try movedChatsLeaveNote(conn);
     try conn.execNoArgs("insert or replace into chat_lost_starters select workspace_id,local_thread_id,starter_companion_id from chat_starters where " ++
         comptime chat_starters.goneSql("chat_starters", "starter_workspace_id", "starter_thread_id"));
 }
@@ -548,4 +576,52 @@ test "a proven link says who linked, ends with the link, and starts nothing" {
     try env.store.conn.execNoArgs("delete from threads where local_thread_id='boss'");
     try chat_starters.forgetDeleted(env.store.conn);
     try std.testing.expectEqual(@as(usize, 0), try count(env.store.conn, arena, "third"));
+}
+
+test "a chat an older Verde moved ends the chain as unproven, not as its top" {
+    var env: companions.TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const arena = env.arena();
+    try env.addWorkspace("ws");
+    try env.addWorkspace("ws2");
+    const wren = (try env.create(.{ .name = "Wren" })).companion;
+    for ([_][]const u8{ "crew", "worker", "plain", "later", "talked", "elder" }) |id| try env.addThread("ws", id);
+    var conn = env.store.conn;
+    try chat_starters.record(conn, testChat("crew"), .{ .starter = testHome(wren.thread_id), .companion_id = wren.id, .started_at_ms = 1 });
+    try chat_starters.record(conn, testChat("worker"), .{ .starter = testChat("crew"), .started_at_ms = 2 });
+    try chat_starters.record(conn, testChat("talked"), .{ .starter = testChat("crew"), .started_at_ms = 2 });
+    try chat_starters.record(conn, testChat("elder"), .{ .starter = testChat("gone"), .started_at_ms = 2 });
+    try chat_starters.forgetDeleted(conn);
+    try expectChain(conn, arena, testChat("elder"), &.{}, "starter_gone");
+    // "talked" has turns that an old release leaves in the old workspace.
+    try conn.execNoArgs("insert into chat_turns(turn_id,workspace_id,local_thread_id,status,started_at_ms,provider) values('t','ws','talked','completed',1,'codex')");
+
+    // It knows the chat and not the ledgers. Then this one starts again, twice.
+    for ([_][]const u8{ "ws2", "ws", "ws2" }) |to| {
+        try conn.exec("update threads set workspace_id=(select id from workspaces where workspace_id=?) where local_thread_id in ('crew','plain','talked','elder')", .{to});
+        for (0..2) |_| {
+            try env.restart();
+            conn = env.store.conn;
+        }
+        const now = struct {
+            fn at(workspace_id: []const u8, id: []const u8) Chat {
+                return .{ .workspace_id = workspace_id, .thread_id = id };
+            }
+        }.at;
+        for ([_][]const u8{ "crew", "talked", "elder" }) |id| if (!(std.mem.eql(u8, to, "ws") and std.mem.eql(u8, id, "talked")))
+            try expectChain(conn, arena, now(to, id), &.{}, "starter_gone");
+        try expectChain(conn, arena, testChat("worker"), &.{}, "starter_gone");
+        // Nobody was known to have started this one before either.
+        try expectChain(conn, arena, now(to, "plain"), &.{}, "no_record");
+    }
+    // What it opens from now on does not end at it.
+    try chat_starters.record(conn, testChat("later"), .{ .starter = .{ .workspace_id = "ws2", .thread_id = "crew" }, .started_at_ms = 3 });
+    try expectChain(conn, arena, testChat("later"), &.{"crew"}, "starter_gone");
+    try std.testing.expect((try chainOf(conn, arena, testChat("later"))).starter() == .unproven);
+    // It stays so in a move by this version, and a chat with a starter of its
+    // own is left alone.
+    try chat_starters.move(conn, .{ .workspace_id = "ws2", .thread_id = "crew" }, "ws");
+    try expectChain(conn, arena, testChat("crew"), &.{}, "starter_gone");
+    try expectChain(conn, arena, testChat("later"), &.{"crew"}, "starter_gone");
 }
