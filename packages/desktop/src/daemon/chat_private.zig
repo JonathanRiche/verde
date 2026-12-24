@@ -1,8 +1,14 @@
 //! Chats that only the person, the chat itself and the companion that owns it
 //! may read through Verde. The mark is off for every chat: nothing sets it yet,
 //! and no tool, command or client can. Until something does, every read answers
-//! as it always did, for the price of one look at an empty table when an agent
-//! asks.
+//! as it always did: whether any chat is private is kept in memory (`inUse`),
+//! and while none is, nobody looks at the table. A store in trouble then costs
+//! an agent nothing for a mark that nobody uses.
+//!
+//! Once a chat is private and the store can't say which one (it is in trouble,
+//! or already closed because the daemon ends), an agent's read is refused. What
+//! an agent did stays done: its answer loses its text and never turns into an
+//! error.
 //!
 //! `mayRead` is the one rule. Requests go through `Hidden`: it holds every id
 //! that names a chat this reader may not read, refuses a read that asks for one
@@ -29,6 +35,7 @@ const headless = @import("headless");
 const chat_origins = @import("chat_origins.zig");
 const chat_starters = @import("chat_starters.zig");
 
+const log = std.log.scoped(.chat_private);
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 pub const Chat = chat_starters.Chat;
@@ -38,6 +45,10 @@ pub const REFUSAL = "This chat is private. Only the person, the chat itself and 
 pub const TITLE = @import("request_caller.zig").PRIVATE_TITLE;
 /// Stands in for what a private chat reports to a chat that may not read it.
 pub const REPORT = "This chat is private, so its text is not shown here. The person can read it in Verde.";
+
+/// Stands next to what is left of an answer that could not be checked.
+pub const UNCHECKED = "Verde can't tell right now which chats are private, so this answer has no text. If it is no error, what you asked for was done.";
+pub const NOTE_FIELD = "private_note";
 
 /// Daemon-made param of `chat.thread.list`: a JSON list of `searchKeyAlloc`.
 /// Whether a search finds a chat already says what is in it, so the search
@@ -53,13 +64,55 @@ const SQL: [:0]const u8 =
     \\);
 ;
 
-pub fn initialize(conn: zqlite.Conn) !void {
+/// What this process knows of its store. The daemon opens one, so one answer is
+/// enough. It outlives the store: a private chat stays private while the daemon
+/// ends. It never goes back from `some`, which only costs a look.
+///
+/// `unknown` is a table that could not be read when the store opened. Nothing
+/// sets a mark yet, so it counts as none. Once something does, it has to count
+/// as `some` until the table can be read.
+const Known = enum(u8) { unknown, none, some };
+var known: std.atomic.Value(Known) = .init(.unknown);
+
+/// Whether to look at the marks at all.
+pub fn inUse() bool {
+    return known.load(.acquire) == .some;
+}
+
+/// Whether this process opened the store and found no mark. Not the opposite of
+/// `inUse`: a process without the store has to ask the daemon.
+pub fn seenNone() bool {
+    return known.load(.acquire) == .none;
+}
+
+/// Tests share one process, and each opens stores of its own.
+pub fn forgetSeenForTest(as: enum { unknown, none }) void {
+    known.store(if (as == .none) .none else .unknown, .release);
+}
+
+/// Once per store, before anybody asks. A mark that can't be read is no reason
+/// not to open the store.
+pub fn initialize(conn: zqlite.Conn) void {
+    const found = prepare(conn) catch |err| {
+        log.warn("private chats not read, so none is hidden: {s}", .{@errorName(err)});
+        if (!inUse()) known.store(.unknown, .release);
+        return;
+    };
+    if (!found and !inUse()) known.store(.none, .release);
+}
+
+fn prepare(conn: zqlite.Conn) !bool {
     try conn.execNoArgs(SQL);
-    try reconcile(conn);
+    if (!try any(conn)) return false;
+    known.store(.some, .release);
+    reconcile(conn) catch |err| log.warn("private chats not followed: {s}", .{@errorName(err)});
+    return true;
 }
 
 pub fn set(conn: zqlite.Conn, chat: Chat, now_ms: i64) !void {
     if (chat.workspace_id.len == 0 or chat.thread_id.len == 0) return error.InvalidParams;
+    // First, so that nobody reads between the two.
+    known.store(.some, .release);
     try conn.exec("insert or ignore into chat_private(workspace_id,local_thread_id,since_ms) values(?,?,?)", .{ chat.workspace_id, chat.thread_id, now_ms });
 }
 
@@ -80,7 +133,9 @@ pub fn any(conn: zqlite.Conn) !bool {
     return true;
 }
 
+/// With a chat's own move. One that is missed is caught up by `reconcile`.
 pub fn move(conn: zqlite.Conn, from: Chat, to_workspace_id: []const u8) !void {
+    if (!inUse()) return;
     try conn.exec("update or replace chat_private set workspace_id=? where workspace_id=? and local_thread_id=?", .{ to_workspace_id, from.workspace_id, from.thread_id });
 }
 
@@ -88,7 +143,7 @@ pub fn move(conn: zqlite.Conn, from: Chat, to_workspace_id: []const u8) !void {
 /// this table. A mark goes with its chat to wherever that lives now, and ends
 /// only when the chat and its turns are gone.
 pub fn reconcile(conn: zqlite.Conn) !void {
-    if (!try any(conn)) return;
+    if (!inUse() or !try any(conn)) return;
     const gone = comptime chat_starters.goneSql("chat_private", "workspace_id", "local_thread_id");
     try conn.execNoArgs("insert or ignore into chat_private select w.workspace_id,t.local_thread_id,chat_private.since_ms " ++
         "from chat_private join threads t on t.local_thread_id=chat_private.local_thread_id join workspaces w on w.id=t.workspace_id where " ++ gone);
@@ -107,7 +162,7 @@ pub const Reader = union(enum) {
 /// Whether `reader` may read `chat` through Verde. Caller holds the store mutex
 /// or a read view.
 pub fn mayRead(conn: zqlite.Conn, arena: Allocator, reader: Reader, chat: Chat) !bool {
-    if (reader == .person or !try isPrivate(conn, chat)) return true;
+    if (reader == .person or !inUse() or !try isPrivate(conn, chat)) return true;
     const own = switch (reader) {
         .person => unreachable,
         .unproven_agent => return false,
@@ -119,6 +174,15 @@ pub fn mayRead(conn: zqlite.Conn, arena: Allocator, reader: Reader, chat: Chat) 
     return std.mem.eql(u8, owner, companion);
 }
 
+/// `mayRead` for text the daemon carries along with something else, which must
+/// not fail with it: false when it can't tell.
+pub fn mayBeTold(conn: zqlite.Conn, arena: Allocator, reader: Reader, chat: Chat) bool {
+    return mayRead(conn, arena, reader, chat) catch |err| {
+        log.warn("private chat not checked: {s}", .{@errorName(err)});
+        return false;
+    };
+}
+
 // ---- requests ---------------------------------------------------------------
 
 /// What a reader may not read, by every id a request or an answer names it with.
@@ -128,7 +192,7 @@ pub const Hidden = struct {
 
     /// Null when nothing is hidden from `reader`.
     pub fn load(conn: zqlite.Conn, arena: Allocator, reader: Reader) !?Hidden {
-        if (reader == .person or !try any(conn)) return null;
+        if (reader == .person or !inUse() or !try any(conn)) return null;
         var marked: std.ArrayList(Chat) = .empty;
         {
             var rows = try conn.rows("select workspace_id,local_thread_id from chat_private", .{});
@@ -179,12 +243,9 @@ pub const Hidden = struct {
         }
     }
 
-    /// Whether to refuse the request: a read that asks for a hidden chat. A
-    /// message to it, or a mark on it, reads nothing and works as before.
+    /// Whether to refuse the request: a read that asks for a hidden chat.
     pub fn refuses(self: Hidden, method: []const u8, params: Value) bool {
-        if (startsWithAny(method, &.{ "lease.", "daemon." })) return false;
-        if (headless.isMutatingMethod(method) and !startsWithAny(method, &.{ "chat.rewind.", "git.changes.", "provider.thread.sync" })) return false;
-        return self.asksFor(params);
+        return isRead(method) and self.asksFor(params);
     }
 
     fn asksFor(self: Hidden, value: Value) bool {
@@ -259,6 +320,47 @@ pub const Hidden = struct {
         return false;
     }
 };
+
+/// Whether a request is for reading. A message to a chat, or a mark on it,
+/// reads nothing and works as before.
+pub fn isRead(method: []const u8) bool {
+    if (startsWithAny(method, &.{ "lease.", "daemon." })) return false;
+    return !headless.isMutatingMethod(method) or startsWithAny(method, &.{ "chat.rewind.", "git.changes.", "provider.thread.sync" });
+}
+
+/// `response` without any text, for what is already done when nobody can say
+/// what in it is private: ids, state, numbers and `note` stay. Allocated with
+/// `allocator`.
+pub fn withoutTextAlloc(allocator: Allocator, arena: Allocator, response: []const u8, note: []const u8) error{OutOfMemory}![]u8 {
+    var value = std.json.parseFromSliceLeaky(Value, arena, response, .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => .null,
+    };
+    if (value != .object) value = .{ .object = .empty };
+    const envelope = &value.object;
+    const nothing: Hidden = .{ .chats = &.{} };
+    for (envelope.keys(), envelope.values()) |key, *item| {
+        if (isOneOf(key, &.{ "id", "jsonrpc", "ok", "error" })) continue;
+        switch (item.*) {
+            .object => try nothing.blank(arena, item, true),
+            .array => item.* = .{ .array = .init(arena) },
+            .string => item.* = .{ .string = "" },
+            else => {},
+        }
+    }
+    const failure = if (envelope.getPtr("error")) |found| (if (found.* == .object) &found.object else null) else null;
+    if (failure) |object| {
+        const code = object.get("code") orelse .null;
+        object.* = .empty;
+        try object.put(arena, "code", code);
+        try object.put(arena, "message", .{ .string = note });
+    } else {
+        const result = try envelope.getOrPut(arena, "result");
+        if (!result.found_existing or result.value_ptr.* != .object) result.value_ptr.* = .{ .object = .empty };
+        try result.value_ptr.object.put(arena, NOTE_FIELD, .{ .string = note });
+    }
+    return std.json.Stringify.valueAlloc(allocator, value, .{});
+}
 
 const MAX_ID_BYTES = 512;
 const ID_BREAKS = ":#";
@@ -460,4 +562,62 @@ test "a hidden chat is refused by any of its ids and blanked wherever it is name
     };
     for (cases) |case| try std.testing.expectEqualStrings(case[1], try blanked(hidden, arena, case[0]));
     try std.testing.expectEqualStrings("[\"ws secret\"]", try hidden.searchSkipAlloc(arena));
+}
+
+test "a table that can't be read hides nothing and does not keep the store shut" {
+    var env: companions.TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const arena = env.arena();
+    try env.addWorkspace("ws");
+    try env.addWorkspace("elsewhere");
+    try env.addThread("ws", "a");
+    for ([_]bool{ false, true }) |from_start| {
+        // A view that can't be answered stands for a broken table.
+        try env.store.conn.execNoArgs(if (from_start) "select 1" else "drop table chat_private; create view chat_private as select * from no_such_table");
+        forgetSeenForTest(if (from_start) .unknown else .none);
+        if (from_start) try env.restart();
+        const conn = env.store.conn;
+        if (any(conn)) |_| return error.TestExpectedError else |_| {}
+        try std.testing.expect(!inUse());
+        try std.testing.expectEqual(!from_start, seenNone());
+        try std.testing.expect(try mayRead(conn, arena, .unproven_agent, testChat("a")));
+        try std.testing.expect(try Hidden.load(conn, arena, .unproven_agent) == null);
+        // Nor does it stop a move or a save of the whole state.
+        _ = try env.store.moveThread(.{
+            .mutation = .{ .request_key = if (from_start) "back" else "move", .client_id = "test" },
+            .workspace_id = if (from_start) "elsewhere" else "ws",
+            .local_thread_id = "a",
+            .target_workspace_id = if (from_start) "ws" else "elsewhere",
+        });
+        const revision = try env.store.storeRevision();
+        _ = try env.store.replaceSnapshot(.{
+            .mutation = .{ .request_key = if (from_start) "save-2" else "save-1", .expected_store_revision = revision, .client_id = "test" },
+            .snapshot = .{ .store_revision = revision, .workspaces = &.{
+                .{ .workspace_id = "ws", .label = "ws", .path = "ws", .threads = if (from_start) &.{.{ .local_thread_id = "a", .title = "A" }} else &.{} },
+                .{ .workspace_id = "elsewhere", .label = "elsewhere", .path = "elsewhere", .threads = if (from_start) &.{} else &.{.{ .local_thread_id = "a", .title = "A" }} },
+            } },
+        });
+    }
+    // Once a chat is private a check that fails says no.
+    known.store(.some, .release);
+    defer forgetSeenForTest(.none);
+    if (mayRead(env.store.conn, arena, .unproven_agent, testChat("a"))) |_| return error.TestExpectedError else |_| {}
+    try std.testing.expect(!mayBeTold(env.store.conn, arena, .unproven_agent, testChat("a")));
+    try std.testing.expect(mayBeTold(env.store.conn, arena, .person, testChat("a")));
+}
+
+test "an answer without text keeps its outcome" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][2][]const u8{
+        .{
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"turn_id\":\"t-1\",\"status\":\"running\",\"prompt\":\"tulip\",\"n\":12345678901234567890,\"rows\":[{\"body\":\"tulip\"}]}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"turn_id\":\"t-1\",\"status\":\"running\",\"prompt\":\"\",\"n\":12345678901234567890,\"rows\":[],\"private_note\":\"why\"}}",
+        },
+        .{ "{\"id\":3,\"error\":{\"code\":\"conflict\",\"message\":\"tulip\",\"data\":{\"title\":\"tulip\"}}}", "{\"id\":3,\"error\":{\"code\":\"conflict\",\"message\":\"why\"}}" },
+        .{ "{\"ok\":true,\"result\":\"tulip\"}", "{\"ok\":true,\"result\":{\"private_note\":\"why\"}}" },
+        .{ "tulip", "{\"result\":{\"private_note\":\"why\"}}" },
+    }) |case| try std.testing.expectEqualStrings(case[1], try withoutTextAlloc(arena, arena, case[0], "why"));
 }

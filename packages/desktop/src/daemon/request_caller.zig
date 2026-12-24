@@ -15,6 +15,7 @@ pub const FIELD = "caller";
 /// Asks the daemon to hide private chats in what the desktop app answered: to
 /// the daemon the app is the person, so the app itself hides nothing.
 /// `{response}` in, `{active, response}` out; without `response` only `active`.
+/// Never an error for what the app has already done.
 pub const METHOD_FILTER = "chat.private.filter";
 pub const PRIVATE_TITLE = "Private chat";
 
@@ -22,6 +23,13 @@ pub const PRIVATE_TITLE = "Private chat";
 pub fn answersNoChat(method: []const u8) bool {
     for ([_][]const u8{ "session.", "browser.", "workspace.files.", "workspace.directory.", "config." }) |family|
         if (std.mem.startsWith(u8, method, family)) return true;
+    return false;
+}
+
+/// The daemon about itself: nothing of a chat, and clients that can't read it
+/// take the daemon for gone.
+pub fn isDaemonStatus(method: []const u8) bool {
+    for ([_][]const u8{ "status", "core.status", "core.capabilities" }) |name| if (std.mem.eql(u8, method, name)) return true;
     return false;
 }
 

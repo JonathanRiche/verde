@@ -113,6 +113,9 @@ pub const Client = struct {
         // A store no daemon has opened since the table exists has none.
         const table = (try self.conn.row("select 1 from sqlite_master where type='table' and name='chat_private'", .{})) orelse return;
         table.deinit();
+        // Can't be read: nothing sets a mark yet, so there is none to miss.
+        const marked = (self.conn.row("select 1 from chat_private limit 1", .{}) catch return) orelse return;
+        marked.deinit();
         const allocator = loaded.arena.allocator();
         const projects = try allocator.dupe(db_types.PersistedProject, loaded.value.projects);
         for (projects) |*project| {
@@ -1124,7 +1127,7 @@ test "private chats are blanked for a reader that cannot prove itself" {
         if (state != .no_table) {
             const conn = try testOpenDatabase(testing.allocator, pref_path);
             defer conn.close();
-            try @import("../daemon/chat_private.zig").initialize(conn);
+            @import("../daemon/chat_private.zig").initialize(conn);
             if (state == .marked) try @import("../daemon/chat_private.zig").set(conn, .{ .workspace_id = "ws", .thread_id = "secret" }, 1);
         }
         var reader = try Client.initReadOnly(testing.allocator, pref_path);

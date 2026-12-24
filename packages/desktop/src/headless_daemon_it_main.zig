@@ -17,6 +17,8 @@ const platform_runtime = @import("platform_runtime");
 const sessionizer = @import("terminal/sessionizer.zig");
 const daemon_client = @import("daemon/client.zig");
 const caller_token = @import("daemon/caller_token.zig");
+const chat_private = @import("daemon/chat_private.zig");
+const request_caller = @import("daemon/request_caller.zig");
 const db_schema = @import("db/schema.zig");
 const mcp_http = @import("mcp/http_server.zig");
 const transcript_apply = @import("chat/transcript_apply.zig");
@@ -12931,7 +12933,6 @@ fn releaseChat(io: std.Io, client: *headless.Client, turn_id: []const u8) !void 
 /// A chat marked private, read the real way: from each agent's MCP client and
 /// from a shell to the daemon. `own` is the agent at work in it.
 fn expectPrivateChat(it: *ChatKeyIt, endpoint: []const u8, pref: []const u8, thread: []const u8, turn_id: []const u8, own: ChatKeyIt.Agent, others: []const ChatKeyIt.Agent) !void {
-    const chat_private = @import("daemon/chat_private.zig");
     const title = "Tulip plans";
     const conn = try zqlite.open(try it.arena.dupeSentinel(u8, try std.fs.path.join(it.arena, &.{ pref, "state.sqlite" }), 0), zqlite.OpenFlags.EXResCode);
     defer conn.close();
@@ -12960,6 +12961,15 @@ fn expectPrivateChat(it: *ChatKeyIt, endpoint: []const u8, pref: []const u8, thr
         if (try fromShellAlloc(it.arena, it.io, endpoint, "vct1.nope", &.{ "core", "snapshot", "--json" })) |answer| {
             if ((std.mem.indexOf(u8, answer, title) != null) == private) return error.PrivateChatInShell;
             std.debug.print("headless-daemon-it: an agent's shell sees the chat: {}\n", .{!private});
+        }
+        // What the desktop app would answer the bridge or the CLI for an agent.
+        const from_app = try std.fmt.allocPrint(it.arena, "{{\"ok\":true,\"result\":{{\"thread\":{{\"local_thread_id\":\"{s}\",\"title\":\"{s}\"}}}}}}", .{ thread, title });
+        for (0..others.len + 1) |index| {
+            request_caller.current = .{ .chat_key = (if (index < others.len) others[index] else own).key() };
+            defer request_caller.current = null;
+            const blanked = try cli_main.withoutPrivateChatsAlloc(it.arena, pref, from_app);
+            if ((blanked != null) != (private and index < others.len)) return error.PrivateChatFromApp;
+            if (blanked) |text| if (std.mem.indexOf(u8, text, title) != null) return error.PrivateChatFromApp;
         }
         const person = try it.client.call("chat.thread.get", .{ .workspace_id = "ws-keys", .local_thread_id = thread });
         if (std.mem.indexOf(u8, try std.json.Stringify.valueAlloc(it.arena, person.response.result orelse return error.PrivateChatPerson, .{}), title) == null) return error.PrivateChatPerson;
@@ -13000,6 +13010,17 @@ fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     var server = try mcp_http.start(allocator, native, cli_main.handleMcpHttpRequest);
     defer server.deinit();
     const options: IsolatedDaemonOptions = .{ .store_dir = pref, .auto_resume = false, .agent_home = home, .stderr_path = log_path };
+    // The daemon looks for private chats only if it has seen one, and
+    // `expectPrivateChat` marks its chat from here. So let it find one, in the
+    // store it made itself: it opens no other.
+    {
+        var first = try spawnIsolatedDaemonWithEnv(allocator, io, exe, pref, options);
+        first.kill(io);
+        const conn = try zqlite.open(try std.fs.path.joinZ(arena, &.{ pref, "state.sqlite" }), zqlite.OpenFlags.EXResCode);
+        defer conn.close();
+        try conn.busyTimeout(5_000);
+        try chat_private.set(conn, .{ .workspace_id = "ws-keys", .thread_id = "no-such-chat" }, 1);
+    }
     var daemon = try spawnIsolatedDaemonWithEnv(allocator, io, exe, pref, options);
     defer daemon.kill(io);
 

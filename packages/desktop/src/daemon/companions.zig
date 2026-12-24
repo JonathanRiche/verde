@@ -331,7 +331,7 @@ fn purgeThread(conn: zqlite.Conn, workspace_id: []const u8, thread_id: []const u
     if (try tableExists(conn, "chat_starters")) {
         try chat_starters.forget(conn, .{ .workspace_id = workspace_id, .thread_id = thread_id });
     }
-    if (try tableExists(conn, "chat_private")) {
+    if (chat_private.inUse() and try tableExists(conn, "chat_private")) {
         try chat_private.clear(conn, .{ .workspace_id = workspace_id, .thread_id = thread_id });
     }
 }

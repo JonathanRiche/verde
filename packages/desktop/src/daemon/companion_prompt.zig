@@ -245,14 +245,14 @@ pub const ContextText = struct {
     tools_note: []const u8 = "",
 };
 
-fn companionReader(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []const u8) !chat_private.Reader {
-    const companion = (try companions.find(conn, arena, companion_id)) orelse return .unproven_agent;
+fn companionReader(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []const u8) chat_private.Reader {
+    const companion = (companions.find(conn, arena, companion_id) catch null) orelse return .unproven_agent;
     return .{ .chat = .{ .workspace_id = companion.workspace_id, .thread_id = companion.thread_id } };
 }
 
 pub fn buildCrewDigestAlloc(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []const u8) ![]const u8 {
     const entries = companion_ops.crewList(conn, arena, &.{}) catch return "";
-    const reader = try companionReader(conn, arena, companion_id);
+    const reader: chat_private.Reader = if (chat_private.inUse()) companionReader(conn, arena, companion_id) else .person;
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
     var written: usize = 0;
@@ -269,7 +269,7 @@ pub fn buildCrewDigestAlloc(conn: zqlite.Conn, arena: std.mem.Allocator, compani
         }
         if (written == 0) try w.writeAll("<crew>\n");
         if (written < MAX_CREW_DIGEST_ROWS) {
-            const readable = entry.host_label != null or try chat_private.mayRead(conn, arena, reader, .{ .workspace_id = entry.workspace_id, .thread_id = entry.thread_id });
+            const readable = entry.host_label != null or chat_private.mayBeTold(conn, arena, reader, .{ .workspace_id = entry.workspace_id, .thread_id = entry.thread_id });
             const title = if (!readable) chat_private.TITLE else if (entry.title.len > 0) clip(entry.title, 64) else entry.thread_id;
             if (entry.host_label) |host| {
                 try w.print("- [{s}] {s} ({s} on {s})\n", .{ entry.attention, title, entry.thread_id, host });

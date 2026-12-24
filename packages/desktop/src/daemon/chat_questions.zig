@@ -269,7 +269,7 @@ pub fn create(conn: zqlite.Conn, arena: Allocator, params: Value, now: i64) !Cre
     const linked = try resolveOwner(conn, arena, workspace, thread);
     // A link is not ownership: a private chat asks the person instead.
     const shut_out = if (linked) |parent|
-        !try chat_private.mayRead(conn, arena, .{ .chat = .{ .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = parent.thread_id } }, .{ .workspace_id = workspace, .thread_id = thread })
+        !chat_private.mayBeTold(conn, arena, .{ .chat = .{ .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = parent.thread_id } }, .{ .workspace_id = workspace, .thread_id = thread })
     else
         false;
     const owner = if (shut_out) null else linked;

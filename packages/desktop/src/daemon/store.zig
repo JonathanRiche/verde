@@ -514,7 +514,7 @@ pub const Store = struct {
         chat_starters.initialize(conn) catch |err| return mapOpenError(err);
         const companions_v2_reset = @import("companions.zig").initialize(conn) catch |err| return mapOpenError(err);
         @import("chat_origins.zig").initialize(conn) catch |err| return mapOpenError(err);
-        chat_private.initialize(conn) catch |err| return mapOpenError(err);
+        chat_private.initialize(conn);
         @import("remote_hosts_store.zig").initialize(conn) catch |err| return mapOpenError(err);
         @import("peer_intro_store.zig").initialize(conn) catch |err| return mapOpenError(err);
         @import("agent_prompt_queue.zig").initialize(conn) catch |err| return mapOpenError(err);

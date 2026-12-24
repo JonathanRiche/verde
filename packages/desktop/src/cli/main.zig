@@ -20,6 +20,7 @@ const platform_runtime = @import("platform_runtime");
 const own_scope = @import("../platform/own_scope.zig");
 const agent_origin = @import("../platform/agent_origin.zig");
 const request_caller = @import("../daemon/request_caller.zig");
+const chat_private = @import("../daemon/chat_private.zig");
 const process_env = @import("../platform/env.zig");
 const provider_hooks = @import("../providers/hooks.zig");
 const codex_chat_keys = @import("../providers/codex_chat_keys.zig");
@@ -4692,24 +4693,28 @@ fn sendLiveRequestAllocWithTimeout(allocator: std.mem.Allocator, method: []const
 
 /// What the desktop app answered an agent, with private chats blanked by the
 /// daemon, or null when it hides nothing from this agent. A daemon that is not
-/// there, or too old to know private chats, hides nothing either.
-fn withoutPrivateChatsAlloc(allocator: std.mem.Allocator, pref_path: []const u8, response: []const u8) !?[]u8 {
+/// there, or too old to know private chats, hides nothing either. What the app
+/// did is done, so once a chat is private an answer that can't be checked loses
+/// its text and is no error.
+pub fn withoutPrivateChatsAlloc(allocator: std.mem.Allocator, pref_path: []const u8, response: []const u8) !?[]u8 {
+    // The bridge inside the daemon knows without asking.
+    if (chat_private.seenNone()) return null;
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const asked = daemon_client.requestAlloc(arena, pref_path, request_caller.METHOD_FILTER, .{}, 1) catch return null;
-    if (!privateChatsHidden(arena, asked)) return null;
-    const answer = try daemon_client.requestAlloc(arena, pref_path, request_caller.METHOD_FILTER, .{ .response = response }, 2);
-    const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, answer, .{});
-    const result = (if (root == .object) root.object.get("result") else null) orelse return error.PrivateChatsNotChecked;
-    if (result != .object) return error.PrivateChatsNotChecked;
-    return try allocator.dupe(u8, jsonString(result.object.get("response") orelse .null) orelse return error.PrivateChatsNotChecked);
+    const asked = privateFilterResult(arena, daemon_client.requestAllocWithTimeout(arena, pref_path, request_caller.METHOD_FILTER, .{}, 1, PRIVATE_FILTER_ASK_MS)) orelse return null;
+    if (jsonBool(asked.get("active") orelse .null) != true) return null;
+    const blanked = privateFilterResult(arena, daemon_client.requestAlloc(arena, pref_path, request_caller.METHOD_FILTER, .{ .response = response }, 2));
+    if (blanked) |result| if (jsonString(result.get("response") orelse .null)) |text| return try allocator.dupe(u8, text);
+    return try chat_private.withoutTextAlloc(allocator, arena, response, chat_private.UNCHECKED);
 }
 
-fn privateChatsHidden(arena: std.mem.Allocator, answer: []const u8) bool {
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, answer, .{}) catch return false;
-    const result = (if (root == .object) root.object.get("result") else null) orelse return false;
-    return result == .object and (jsonBool(result.object.get("active") orelse .null) orelse false);
+/// A daemon that hangs holds an answer of the app up no longer than this.
+const PRIVATE_FILTER_ASK_MS: u32 = 1_000;
+
+fn privateFilterResult(arena: std.mem.Allocator, answer: anyerror![]const u8) ?std.json.ObjectMap {
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, answer catch return null, .{}) catch return null;
+    return jsonObjectField(root, "result");
 }
 
 fn sendSessionRequestAlloc(allocator: std.mem.Allocator, _: std.Io, method: []const u8, params: anytype, request_id: u64) ![]u8 {
@@ -12952,4 +12957,91 @@ test "MCP ask_user exposes typed questions and companion answers" {
         seen += 1;
     }
     try std.testing.expectEqual(@as(usize, 2), seen);
+}
+
+/// Answers as a daemon would, and keeps what it was asked.
+const FakeDaemon = struct {
+    endpoint: []const u8,
+    /// One per request; the last one stands for all that follow.
+    answers: []const []const u8,
+    asked: std.ArrayList([]const u8) = .empty,
+    up: std.atomic.Value(bool) = .init(false),
+    stop: std.atomic.Value(bool) = .init(false),
+    thread: std.Thread = undefined,
+
+    fn start(self: *FakeDaemon) !void {
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+        for (0..500) |_| {
+            if (self.up.load(.acquire)) return;
+            platform_runtime.sleepMillis(10);
+        }
+        self.end();
+        return error.TestServerNotUp;
+    }
+    fn end(self: *FakeDaemon) void {
+        self.stop.store(true, .release);
+        platform_ipc.wake(std.testing.allocator, self.endpoint, .{ .timeout_ms = 250 });
+        self.thread.join();
+        for (self.asked.items) |text| std.testing.allocator.free(text);
+        self.asked.deinit(std.testing.allocator);
+    }
+    fn run(self: *FakeDaemon) void {
+        platform_ipc.serve(std.testing.allocator, self.endpoint, .{ .context = self, .handle_request = handle, .should_stop = shouldStop, .on_ready = ready }, .{ .timeout_ms = 1_000 }) catch {};
+    }
+    fn ready(context: *anyopaque) !void {
+        const self: *FakeDaemon = @ptrCast(@alignCast(context));
+        self.up.store(true, .release);
+    }
+    fn shouldStop(context: *anyopaque) bool {
+        const self: *FakeDaemon = @ptrCast(@alignCast(context));
+        return self.stop.load(.acquire);
+    }
+    fn handle(context: *anyopaque, request: []u8) ![]u8 {
+        const self: *FakeDaemon = @ptrCast(@alignCast(context));
+        defer std.testing.allocator.free(request);
+        try self.asked.append(std.testing.allocator, try std.testing.allocator.dupe(u8, request));
+        return std.testing.allocator.dupe(u8, self.answers[@min(self.asked.items.len, self.answers.len) - 1]);
+    }
+};
+
+test "what the app answers an agent loses its text, never the outcome" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    if (std.c.getenv(daemon_client.SESSIONIZER_SOCKET_ENV_NAME) != null) return error.SkipZigTest;
+    // Short: a socket in the cache folder has too long a path.
+    var random_bytes: [8]u8 = undefined;
+    std.testing.io.random(&random_bytes);
+    const pref_path = try std.fmt.allocPrint(arena, "/tmp/verde-cli-{x}", .{std.mem.readInt(u64, &random_bytes, .little)});
+    try std.Io.Dir.createDirAbsolute(std.testing.io, pref_path, .default_dir);
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, pref_path) catch {};
+    chat_private.forgetSeenForTest(.unknown);
+    request_caller.current = .{ .chat_key = "vck1_other" };
+    defer request_caller.current = null;
+    const from_app = "{\"ok\":true,\"result\":{\"pane_id\":7,\"thread\":{\"local_thread_id\":\"secret\",\"title\":\"Tulip plans\"}}}";
+    const active = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"active\":true}}";
+    const Case = struct { answers: []const []const u8, asks: usize, expected: ?[]const u8 };
+    const unchecked = "{\"ok\":true,\"result\":{\"pane_id\":7,\"thread\":{\"local_thread_id\":\"secret\",\"title\":\"Private chat\"},\"private_note\":\"" ++ chat_private.UNCHECKED ++ "\"}}";
+    for ([_]Case{
+        // No private chat, or a daemon that has not heard of them.
+        .{ .answers = &.{"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"active\":false}}"}, .asks = 1, .expected = null },
+        .{ .answers = &.{"{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":\"method_not_found\",\"message\":\"x\"}}"}, .asks = 1, .expected = null },
+        .{ .answers = &.{ active, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"active\":true,\"response\":\"blanked\"}}" }, .asks = 2, .expected = "blanked" },
+        // It can't be blanked any more, and what was asked for is done.
+        .{ .answers = &.{ active, "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":\"store_unavailable\",\"message\":\"x\"}}" }, .asks = 2, .expected = unchecked },
+        .{ .answers = &.{ active, "nonsense" }, .asks = 2, .expected = unchecked },
+    }) |case| {
+        var daemon: FakeDaemon = .{ .endpoint = try daemon_client.defaultSocketPath(arena, pref_path), .answers = case.answers };
+        try daemon.start();
+        defer daemon.end();
+        const got = try withoutPrivateChatsAlloc(allocator, pref_path, from_app);
+        defer if (got) |text| allocator.free(text);
+        if (case.expected) |expected| try std.testing.expectEqualStrings(expected, got.?) else try std.testing.expect(got == null);
+        try std.testing.expectEqual(case.asks, daemon.asked.items.len);
+        for (daemon.asked.items) |text| try std.testing.expect(std.mem.indexOf(u8, text, "\"caller\":{\"via_agent\":true,\"chat_key\":\"vck1_other\"}") != null);
+    }
+    // No daemon at all, and the bridge in a daemon that found no mark.
+    try std.testing.expect(try withoutPrivateChatsAlloc(allocator, pref_path, from_app) == null);
 }
