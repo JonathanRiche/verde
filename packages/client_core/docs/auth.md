@@ -58,11 +58,12 @@ Token replacement closes the previous socket and requests a fresh ticket.
 No ticket is reused or put in a URL. Authentication stops in `repair_required`
 after one rejected credential/token retry. Ordinary transport failures use the
 shared bounded jittered exponential delay (0.5 s doubling to 30 s) and never imply
-revocation. For a paired host in the foreground that delay is capped at 8 s, jitter
-included, for the first three minutes of failed attempts, so it is back within seconds
-of its network. After that the 30 s apply, because trying a computer that is switched off
-every 8 s would keep the phone's radio awake. A changed network, a return to the
-foreground, `retry_connection` or any valid answer starts the delays over. Pairing always
+revocation. For a paired host in the foreground the next try begins at most 8 s after a
+failed try, jitter included, for the first three minutes of failed attempts. A try that
+hangs instead of failing comes on top of that. After the three minutes the 30 s apply,
+because trying a computer that is switched off every 8 s would keep the phone's radio
+awake. A changed network, a return to the foreground (also within the background hold),
+`retry_connection` or any valid answer starts the delays over. Pairing always
 uses the shared delay. This includes
 TLS probes that fail before validating a peer due to a network error or timeout.
 Adapters report the typed transport error separately from an untrusted peer;

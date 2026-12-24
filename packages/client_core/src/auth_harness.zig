@@ -554,8 +554,44 @@ test "pairing keeps the shared delay" {
     defer f.deinit();
     try f.loaded();
     var probe = try find(try f.pair(), "tls_probe");
-    for ([_]i64{ 500, 1_000, 2_000, 4_000, 8_000, 16_000 }) |base| probe = try waits(&f, probe, base, base + 500);
+    for ([_]i64{ 500, 1_000, 2_000, 4_000 }) |base| probe = try waits(&f, probe, base, base + 500);
+    // Another network means a try at once, but unlike for a paired host no new start of the waits.
+    probe = try find(try f.event("network_changed", .{ .available = true, .network_id = "other" }), "tls_probe");
+    for ([_]i64{ 8_000, 16_000 }) |base| probe = try waits(&f, probe, base, base + 500);
     _ = try waits(&f, probe, 30_000, 30_000);
+}
+
+test "coming back within the hold tries a missing socket at once, with the quick waits" {
+    // The timer for the next try is still armed, or it fired during the hold and did nothing.
+    for ([_]bool{ false, true }) |fired| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        const signed_in = try signIn(&f, try relaunched(&f));
+        try shakeHands(&f, signed_in);
+        // The session works, but no ticket for a socket comes through.
+        var ticket = try findUrl(signed_in, "/auth/websocket-ticket");
+        var timer = try named(try f.lost(ticket), "auth_retry");
+        const began = f.now;
+        while (f.now - began < 4 * 60_000) {
+            ticket = try findUrl(try f.fire(timer), "/auth/websocket-ticket");
+            timer = try named(try f.lost(ticket), "auth_retry");
+        }
+        try expect(get(timer, "delay_ms").integer == 30_000);
+        const generation = f.host.state.generation;
+        if (fired) f.now += 29_000;
+        _ = try f.event("background", .{});
+        if (fired) {
+            f.now += 1_000;
+            try no(try f.event("timer_fired", .{ .timer_id = get(timer, "timer_id").string, .generation = get(timer, "generation").string }), "http_request");
+        }
+        f.now += 2_000;
+        const back = try f.event("foreground", .{});
+        // What still works stays; only the ticket is asked for again.
+        try no(back, "tls_probe");
+        try expect(f.host.state.generation == generation and h.link.ready(&f.host.state));
+        ticket = try findUrl(back, "/auth/websocket-ticket");
+        try expect(get(try named(try f.lost(ticket), "auth_retry"), "delay_ms").integer <= 1_000);
+    }
 }
 
 /// Fails this probe and returns the next, which must come after a wait in this range.

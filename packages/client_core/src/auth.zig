@@ -170,6 +170,13 @@ fn cancelRetry(tx: *h.Transaction) E!void {
     }
 }
 
+/// Tries again without waiting, and with the first waits again. While not ready this tears down any
+/// hung probe, auth request, or stale socket so recovery starts cleanly from `tls_probe`.
+pub fn retryNow(tx: *h.Transaction) E!void {
+    try cancelRetry(tx);
+    if (!h.link.ready(&tx.state) and canRecoverPaired(&tx.state)) try resetForReconnect(tx);
+}
+
 /// Drops any failed/stale session and clears recoverable blocks so the next
 /// `advance` re-probes cleanly from `tls_probe`, equivalent to a cold launch.
 pub fn resetForReconnect(tx: *h.Transaction) E!void {
@@ -260,12 +267,7 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
         } else if (!s.profile_loaded and !s.credential_loaded) {
             return false;
         } else {
-            try cancelRetry(tx);
-            // A manual retry while not ready tears down any hung probe, auth request,
-            // or stale socket so recovery starts cleanly from `tls_probe`.
-            if (!h.link.ready(&tx.state) and canRecoverPaired(&tx.state)) {
-                try resetForReconnect(tx);
-            }
+            try retryNow(tx);
         }
         tx.state.host_error = null;
         operation(tx, id, "succeeded", null);
@@ -414,8 +416,8 @@ pub fn advance(tx: *h.Transaction) E!void {
         if (s.token != null and !has(tx, "auth_refresh") and s.expires_at_ms -| 120000 > tx.state.wall_time_ms) try tx.setTimer("auth_refresh", @intCast(@min(s.expires_at_ms -| 120000 -| tx.state.wall_time_ms, std.math.maxInt(u32))));
     }
 }
-/// While verde is open, a paired host is tried again at least this often, so it is back within
-/// seconds of its network.
+/// While verde is open, a paired host is tried again at most this long after a failed try. A try
+/// that hangs comes on top: only one that fails quickly makes the host return this soon.
 pub const QUICK_RETRY_MS: i64 = 8_000;
 /// But only this long into an outage. A computer that is switched off gets the shared delay, up to
 /// 30 s: a try every 8 s would keep the phone's radio awake for as long as verde is open.

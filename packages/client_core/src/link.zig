@@ -123,6 +123,9 @@ pub fn foreground(tx: *h.Transaction) E!void {
                 l.verify_after_ms = now + LIVENESS_SETTLE_MS;
                 try tx.setTimer(LIVENESS_TIMER, LIVENESS_MS);
             }
+            // The session was held, but its socket may be gone and its ticket requests failing.
+            auth.restartWaits(tx);
+            if (s.auth.retry != null and s.auth.pair == null) try auth.retryNow(tx);
             tx.changed = true;
             return;
         }
