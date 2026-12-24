@@ -12,6 +12,9 @@
 //!     connection-store-check read <folder> [want]   the same, and compare the made-up value
 //!     connection-store-check fresh <folder>         start fresh, setting the file aside
 //!     connection-store-check restore <folder>       put the newest set-aside file back
+//!     connection-store-check swap <folder>          the same, even if the current file has sign-ins
+//!     connection-store-check forget <folder>        remove the made-up value from the set-aside files
+//!     connection-store-check delete <folder>        delete the newest set-aside file and its key
 //!     connection-store-check clean <folder>         remove the folder's key and files
 //!
 //! `want` is a state name such as `ready` or `key_from_other_build`.
@@ -69,7 +72,7 @@ pub fn main(init: std.process.Init) !u8 {
     const saving = std.mem.eql(u8, action, "save");
     switch (try folder(&check)) {
         .ours => {},
-        .absent => if (saving) try mark(&check, true) else for ([_][]const u8{ "fresh", "restore", "clean", "write" }) |needs_folder| {
+        .absent => if (saving) try mark(&check, true) else for ([_][]const u8{ "fresh", "restore", "swap", "forget", "delete", "clean", "write" }) |needs_folder| {
             if (!std.mem.eql(u8, action, needs_folder)) continue;
             std.debug.print("there is no folder {s}\n", .{check.dir});
             return 64;
@@ -87,7 +90,10 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
     if (std.mem.eql(u8, action, "fresh")) return startFresh(&check);
-    if (std.mem.eql(u8, action, "restore")) return restore(&check);
+    if (std.mem.eql(u8, action, "restore")) return restore(&check, false);
+    if (std.mem.eql(u8, action, "swap")) return restore(&check, true);
+    if (std.mem.eql(u8, action, "forget")) return forget(&check);
+    if (std.mem.eql(u8, action, "delete")) return delete(&check);
     if (std.mem.eql(u8, action, "state")) return expectState(&check, want, false);
     if (std.mem.eql(u8, action, "read")) return expectState(&check, want orelse .ready, true);
     if (std.mem.eql(u8, action, "clean")) return clean(&check);
@@ -109,7 +115,7 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 fn usage() u8 {
-    std.debug.print("usage: connection-store-check all|save|state|read|fresh|restore|clean <folder> [state]\n", .{});
+    std.debug.print("usage: connection-store-check all|save|state|read|fresh|restore|swap|forget|delete|clean <folder> [state]\n", .{});
     return 64;
 }
 
@@ -135,10 +141,10 @@ fn mark(check: *Check, parents: bool) !void {
 
 /// Verde leaves the key of an empty file it replaces where it is. Here nothing
 /// would remember it for `clean`, so it goes now.
-fn putBack(check: *Check, vault: *connection_vault.Vault, name: []const u8) (connection_vault.Error || error{KeyNotDeleted})!?[]u8 {
+fn putBack(check: *Check, vault: *connection_vault.Vault, name: []const u8, replacing: ?[]const u8) (connection_vault.Error || error{KeyNotDeleted})!?[]u8 {
     var buffer: connection_vault.NameBuffer = undefined;
     const replaced = currentKeyName(check, &buffer) catch null;
-    const newer = try vault.restore(check.allocator, name);
+    const newer = try vault.restore(check.allocator, name, replacing);
     if (newer == null) if (replaced) |key_name| switch (check.system.keyStore().erase(key_name)) {
         .ok, .missing, .not_visible => {},
         else => return error.KeyNotDeleted,
@@ -155,7 +161,7 @@ fn startFresh(check: *Check) !u8 {
     return 0;
 }
 
-fn restore(check: *Check) !u8 {
+fn restore(check: *Check, swap: bool) !u8 {
     var vault = try check.open();
     defer vault.close();
     const items = try vault.listSetAside(check.allocator);
@@ -164,7 +170,8 @@ fn restore(check: *Check) !u8 {
         std.debug.print("nothing is set aside\n", .{});
         return 1;
     }
-    const newer = putBack(check, &vault, items[0].name) catch |err| switch (err) {
+    const current: ?connection_vault.FileId = if (swap) vault.currentFile() catch |err| return refused("swap", err) else null;
+    const newer = putBack(check, &vault, items[0].name, if (current) |*id| id else null) catch |err| switch (err) {
         error.KeyNotDeleted => return err,
         else => |refusal| return refused("restore", refusal),
     };
@@ -172,6 +179,30 @@ fn restore(check: *Check) !u8 {
         defer check.allocator.free(name);
         std.debug.print("put back; the newer file is set aside as {s}\n", .{name});
     } else std.debug.print("put back\n", .{});
+    return 0;
+}
+
+fn forget(check: *Check) !u8 {
+    var vault = try check.open();
+    defer vault.close();
+    var cleared = vault.removeFromSetAside(check.allocator, CONNECTION) catch |err| return refused("forget", err);
+    defer cleared.deinit(check.allocator);
+    std.debug.print("removed from {d} file(s)\n", .{cleared.files});
+    for (cleared.left) |item| std.debug.print("may still be in {s}: {s}\n", .{ item.name, @tagName(item.state) });
+    return if (cleared.left.len == 0) 0 else 1;
+}
+
+fn delete(check: *Check) !u8 {
+    var vault = try check.open();
+    defer vault.close();
+    const items = try vault.listSetAside(check.allocator);
+    defer connection_vault.freeSetAside(check.allocator, items);
+    if (items.len == 0) {
+        std.debug.print("nothing is set aside\n", .{});
+        return 1;
+    }
+    const deleted = vault.deleteSetAside(items[0].name) catch |err| return refused("delete", err);
+    std.debug.print("{s}: {s}\n", .{ @tagName(deleted), deleted.message() });
     return 0;
 }
 
@@ -262,18 +293,58 @@ fn all(check: *Check, self_path: []const u8) !bool {
 
     // The old key turns up again, as after going back to another keyring.
     if (check.system.keyStore().save(name, &key) != .ok) return error.KeyNotSaved;
-    if (orphaned.restore(check.allocator, aside)) |_| return error.NewerSignInsReplaced else |err| if (err != error.NewerSignInsExist) return err;
+    if (orphaned.restore(check.allocator, aside, null)) |_| return error.NewerSignInsReplaced else |err| if (err != error.NewerSignInsExist) return err;
+    const newer = try swapWith(check, &orphaned, aside);
+    defer check.allocator.free(newer);
+    try expectValue(&orphaned, CONNECTION, VALUE);
+    const older = try swapWith(check, &orphaned, newer);
+    defer check.allocator.free(older);
+    try expectValue(&orphaned, CONNECTION, "newer");
+    step("swap two files with sign-ins, and back");
+
     if (!try orphaned.remove(CONNECTION)) return error.NothingRemoved;
     if (try orphaned.state() != .ready_earlier_found) return error.EarlierFileNotOffered;
-    if (try putBack(check, &orphaned, aside) != null) return error.EmptyFileKept;
+    if (try putBack(check, &orphaned, older, null) != null) return error.EmptyFileKept;
     try expectValue(&orphaned, CONNECTION, VALUE);
     step("put the old file back once its key can be read");
+
+    if (try eraseKeys(check) != 1) return error.UnexpectedKeyCount;
+    var last = try check.open();
+    defer last.close();
+    const lost = try last.startFresh(check.allocator);
+    defer check.allocator.free(lost);
+    try expectForgotten(check, &last, 0, 1);
+    if (check.system.keyStore().save(name, &key) != .ok) return error.KeyNotSaved;
+    if (try last.state() != .ready_earlier_found) return error.EarlierFileNotOffered;
+    try expectForgotten(check, &last, 1, 0);
+    // The other accounts in it stay.
+    const kept = try last.listSetAside(check.allocator);
+    defer connection_vault.freeSetAside(check.allocator, kept);
+    if (kept.len != 1 or kept[0].state != .ready or kept[0].connections != WRITERS * ROUNDS) return error.UnexpectedSetAsideFiles;
+    step("remove an account from a set-aside file");
+    if (try last.deleteSetAside(lost) != .deleted) return error.KeyNotDeleted;
+    var gone: key_store.Key = undefined;
+    defer std.crypto.secureZero(u8, &gone);
+    if (check.system.keyStore().load(name, &gone) == .ok) return error.KeyNotDeleted;
+    if (try last.state() != .ready) return error.CurrentFileHarmed;
+    step("delete a set-aside file and its key");
     return true;
 }
 
 fn put(vault: *connection_vault.Vault, value: []const u8, expected: connection_vault.Saved) !void {
     const saved = try vault.put(CONNECTION, .oauth, value);
     if (saved != expected) return error.UnexpectedSaveResult;
+}
+
+fn swapWith(check: *Check, vault: *connection_vault.Vault, name: []const u8) ![]u8 {
+    const current = try vault.currentFile() orelse return error.NoCurrentFile;
+    return try vault.restore(check.allocator, name, &current) orelse error.CurrentFileNotKept;
+}
+
+fn expectForgotten(check: *Check, vault: *connection_vault.Vault, files: usize, left: usize) !void {
+    var cleared = try vault.removeFromSetAside(check.allocator, CONNECTION);
+    defer cleared.deinit(check.allocator);
+    if (cleared.files != files or cleared.left.len != left) return error.UnexpectedSetAsideFiles;
 }
 
 fn currentKeyName(check: *Check, buffer: *connection_vault.NameBuffer) ![]const u8 {

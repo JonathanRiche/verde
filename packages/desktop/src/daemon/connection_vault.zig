@@ -5,7 +5,8 @@
 //! ever written unencrypted, kept only in memory without the caller asking for
 //! that, or replaced because its key can't be read. `startFresh` and `restore`
 //! are the only ways past an unreadable file, and both set that file aside.
-//! `restore` puts a set-aside file back once its key can be read again.
+//! `restore` puts a set-aside file back once its key can be read again. Only
+//! `deleteSetAside` ever deletes a file with sign-ins in it.
 //!
 //! `connections.vault`, integers little endian:
 //!
@@ -44,8 +45,9 @@ pub const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
 /// A writer may be waiting on the secure store, which has its own time limit.
 const LOCK_WAIT_MS: i64 = 45_000;
 const LOCK_POLL_MS: i64 = 10;
-/// Each may cost a question to the secure store, so only the newest count.
-const MAX_SET_ASIDE_LOOKED_AT: usize = 8;
+/// Each costs a question to the secure store, so only the newest that have
+/// sign-ins in them count.
+const MAX_SET_ASIDE_ASKED_ABOUT: usize = 8;
 
 const MAGIC = "VERDECNX";
 const KEY_ID_BYTES: usize = 16;
@@ -89,8 +91,9 @@ pub const State = enum {
     store_locked_or_key_from_other_build,
     key_missing,
     store_locked_or_key_missing,
-    /// The current file can't be opened here, but `restore` could bring back
-    /// sign-ins that were set aside.
+    /// The current file is damaged or its key is gone, but `restore` could
+    /// bring back sign-ins that were set aside. Any other trouble keeps its own
+    /// state, which has better advice; show `listSetAside` next to it.
     earlier_found,
     file_damaged,
     file_from_newer_version,
@@ -162,7 +165,8 @@ pub const Error = BlockedError || error{
     StartFreshNotNeeded,
     /// No set-aside file has that name.
     NotSetAside,
-    /// The current file opens and has sign-ins in it, so nothing was put back.
+    /// The current file opens and has sign-ins in it, and the caller did not
+    /// name it as it is now, so nothing was put back.
     NewerSignInsExist,
     OutOfMemory,
 } || (if (builtin.is_test) error{SimulatedCrash} else error{});
@@ -204,6 +208,22 @@ pub const Saved = enum {
     }
 };
 
+/// How a set-aside file was deleted. The file is gone either way.
+pub const Deleted = enum {
+    /// With its key, unless another connections file here still needs that key.
+    deleted,
+    /// The store did not confirm that it deleted the key: locked, out of reach,
+    /// or no such key in the keyring that is open.
+    key_not_confirmed,
+
+    pub fn message(self: Deleted) []const u8 {
+        return switch (self) {
+            .deleted => "Deleted.",
+            .key_not_confirmed => "Deleted. Verde couldn't check that its key is gone from this computer's secure store too, but there is nothing left for that key to open.",
+        };
+    }
+};
+
 /// A decrypted value. `deinit` wipes it.
 pub const Secret = struct {
     kind: Kind,
@@ -237,6 +257,23 @@ pub fn freeSetAside(allocator: std.mem.Allocator, items: []SetAside) void {
     for (items) |item| allocator.free(item.name);
     allocator.free(items);
 }
+
+/// What `removeFromSetAside` did.
+pub const Cleared = struct {
+    /// How many files the connection was removed from.
+    files: usize,
+    /// The files that still have it, or may have it because their contents
+    /// can't be told, and why. Newest first.
+    left: []SetAside,
+
+    pub fn deinit(self: *Cleared, allocator: std.mem.Allocator) void {
+        freeSetAside(allocator, self.left);
+        self.* = undefined;
+    }
+};
+
+/// Names one exact version of the current file; every save makes another.
+pub const FileId = [Aead.nonce_length * 2]u8;
 
 pub const Options = struct {
     /// The daemon's data folder, which must exist.
@@ -289,7 +326,8 @@ pub const Vault = struct {
         defer self.mutex.unlock();
         const empty = self.checkLocked() catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            if (canSetAside(err) and try self.findEarlier()) return .earlier_found;
+            const lost = err == error.KeyMissing or err == error.FileDamaged;
+            if (lost and try self.findEarlier()) return .earlier_found;
             return stateOf(err) orelse .store_failed;
         };
         return if (empty and try self.findEarlier()) .ready_earlier_found else .ready;
@@ -300,6 +338,8 @@ pub const Vault = struct {
     ///
     /// Goes on with the key in memory if the store has locked itself since:
     /// refusing would lose a renewed sign-in for certain. The result says so.
+    /// The store is only asked once the sign-in is on disk, because it may take
+    /// long to answer, and without the file lock, so other writers don't wait.
     pub fn put(self: *Vault, id: []const u8, kind: Kind, secret: []const u8) Error!Saved {
         try validateId(id);
         if (secret.len > MAX_SECRET_BYTES) return error.SecretTooLarge;
@@ -310,26 +350,29 @@ pub const Vault = struct {
             return .saved;
         }
 
-        var guard = try self.lockFile();
-        defer guard.release(self.io);
-        const bytes = try self.readFile(guard.dir);
-        defer if (bytes) |existing| self.allocator.free(existing);
-        if (bytes) |existing| {
-            const body = try parse(existing);
+        const new: Change = .{ .put = .{ .id = id, .kind = kind, .secret = secret } };
+        const key_id = existing: {
+            var guard = try self.lockFile();
+            defer guard.release(self.io);
+            const bytes = try self.readFile(guard.dir) orelse {
+                const key_id = try self.createKey();
+                // Nothing refers to the new key until the file is in place.
+                errdefer self.discardKey(key_id);
+                try self.reach(.key_saved);
+                const empty: Body = .{ .key_id = key_id, .count = 0, .entries = &.{} };
+                try self.rewrite(guard.dir, FILE_NAME, empty, &self.cached.?.key, new);
+                return .saved;
+            };
+            defer self.allocator.free(bytes);
+            const body = try parse(bytes);
             const from_memory = self.holdsKey(body.key_id);
             const key = try self.keyFor(body.key_id);
-            try verifySeal(existing, key);
-            const saved: Saved = if (from_memory) self.confirmKey(body.key_id, key) else .saved;
-            try self.rewrite(guard.dir, body, key, .{ .put = .{ .id = id, .kind = kind, .secret = secret } });
-            return saved;
-        }
-        const key_id = try self.createKey();
-        // Nothing refers to the new key until the file is in place.
-        errdefer self.discardKey(key_id);
-        try self.reach(.key_saved);
-        const empty: Body = .{ .key_id = key_id, .count = 0, .entries = &.{} };
-        try self.rewrite(guard.dir, empty, &self.cached.?.key, .{ .put = .{ .id = id, .kind = kind, .secret = secret } });
-        return .saved;
+            try verifySeal(bytes, key);
+            try self.rewrite(guard.dir, FILE_NAME, body, key, new);
+            if (!from_memory) return .saved;
+            break :existing body.key_id;
+        };
+        return self.confirmKey(key_id, &self.cached.?.key);
     }
 
     /// Null when nothing is saved for the connection. The caller wipes the
@@ -373,7 +416,7 @@ pub const Vault = struct {
         const key = try self.keyFor(body.key_id);
         try verifySeal(bytes, key);
         if (!body.has(id)) return false;
-        try self.rewrite(guard.dir, body, key, .{ .remove = id });
+        try self.rewrite(guard.dir, FILE_NAME, body, key, .{ .remove = id });
         return true;
     }
 
@@ -403,8 +446,9 @@ pub const Vault = struct {
     /// the build that made it can still use the set-aside file.
     ///
     /// Refused while the saved sign-ins are fine, so two people pressing the
-    /// button at once can't set aside what the first one just saved, and while
-    /// the secure store is locked or absent, because waiting may fix that.
+    /// button at once can't set aside what the first one just saved; while the
+    /// secure store is locked or absent, because waiting may fix that; and for
+    /// a file from a newer Verde, because updating does.
     pub fn startFresh(self: *Vault, allocator: std.mem.Allocator) Error![]u8 {
         if (self.storage == .memory_only) return error.StartFreshNotNeeded;
         self.mutex.lock();
@@ -437,35 +481,43 @@ pub const Vault = struct {
     }
 
     /// The files set aside in this home, newest first, and whether each could be
-    /// put back. The caller releases them with `freeSetAside`.
+    /// put back. The caller releases them with `freeSetAside`. Files without
+    /// sign-ins are left out, and so is everything older than the newest eight
+    /// that have some.
     pub fn listSetAside(self: *Vault, allocator: std.mem.Allocator) Error![]SetAside {
+        if (self.storage == .memory_only) return &.{};
         self.mutex.lock();
         defer self.mutex.unlock();
-        var items: std.ArrayList(SetAside) = .empty;
-        errdefer {
-            for (items.items) |item| allocator.free(item.name);
-            items.deinit(allocator);
-        }
-        if (self.storage == .memory_only) return items.toOwnedSlice(allocator);
-        var dir = self.openDir() catch |err| return if (err == error.FileNotFound) items.toOwnedSlice(allocator) else error.FileUnreadable;
+        var dir = self.openDir() catch |err| return if (err == error.FileNotFound) &.{} else error.FileUnreadable;
         defer dir.close(self.io);
-        const names = try self.setAsideNames(dir);
-        defer names.deinit(self.allocator);
-        for (names.slice()) |*name| {
-            const looked = try self.lookAtSetAside(dir, name);
-            const owned = try allocator.dupe(u8, name);
-            errdefer allocator.free(owned);
-            try items.append(allocator, .{ .name = owned, .state = looked.state, .connections = looked.connections });
-        }
-        return items.toOwnedSlice(allocator);
+        return self.lookAtSetAside(allocator, dir, .all);
     }
 
-    /// Puts a set-aside file back, once its key can be read again. A current
-    /// file that opens and has sign-ins in it is never replaced or merged:
-    /// `NewerSignInsExist`. One that can't be opened here is set aside in turn
-    /// and can come back the same way; the result is its new name, which the
-    /// caller owns, or null when there was nothing to keep.
-    pub fn restore(self: *Vault, allocator: std.mem.Allocator, name: []const u8) Error!?[]u8 {
+    /// Names the current file as it is now, for `restore`; null when there is
+    /// none. Ask before showing the person what is in it: if that changes in
+    /// between, the name no longer fits.
+    pub fn currentFile(self: *Vault) Error!?FileId {
+        if (self.storage == .memory_only) return null;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const bytes = try self.readFileUnlocked() orelse return null;
+        defer self.allocator.free(bytes);
+        _ = try parse(bytes);
+        return fileId(bytes);
+    }
+
+    /// Puts a set-aside file back, once its key can be read again. The current
+    /// file is never merged into it or deleted:
+    ///
+    /// - It opens and has sign-ins in it: `NewerSignInsExist`, unless
+    ///   `replacing` is what `currentFile` says now. Pass that only after the
+    ///   person chose to swap the two; the current file is then set aside.
+    /// - It is damaged or can't be opened here: it is set aside.
+    /// - It is empty: it is replaced.
+    ///
+    /// A file that was set aside can come back the same way. The result is its
+    /// new name, which the caller owns, or null when there was nothing to keep.
+    pub fn restore(self: *Vault, allocator: std.mem.Allocator, name: []const u8, replacing: ?[]const u8) Error!?[]u8 {
         if (self.storage == .memory_only or !isSetAsideName(name)) return error.NotSetAside;
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -474,20 +526,24 @@ pub const Vault = struct {
         {
             const earlier = try self.readNamed(guard.dir, name) orelse return error.NotSetAside;
             defer self.allocator.free(earlier);
-            _ = try self.checkApart(earlier);
+            var key: Key = undefined;
+            defer std.crypto.secureZero(u8, &key);
+            var refusal: ?BlockedError = null;
+            try self.openApart(earlier, try parse(earlier), &key, &refusal);
         }
 
         var aside: ?[]u8 = null;
         errdefer if (aside) |owned| allocator.free(owned);
         if (try self.readFile(guard.dir)) |bytes| {
             defer self.allocator.free(bytes);
-            if (self.checkBytes(bytes)) |count| {
-                if (count > 0) return error.NewerSignInsExist;
+            const keep = if (self.checkBytes(bytes)) |count| keep: {
                 // Nothing in it, so it may go: the rename below replaces it.
-            } else |err| {
-                if (!canSetAside(err)) return err;
-                aside = try self.setAsideName(allocator);
-            }
+                if (count == 0) break :keep false;
+                const confirmed = replacing orelse return error.NewerSignInsExist;
+                if (!std.mem.eql(u8, confirmed, &fileId(bytes))) return error.NewerSignInsExist;
+                break :keep true;
+            } else |err| if (canSetAside(err)) true else return err;
+            if (keep) aside = try self.setAsideName(allocator);
         }
         if (aside) |new_name| {
             guard.dir.renamePreserve(FILE_NAME, guard.dir, new_name, self.io) catch return error.WriteFailed;
@@ -503,75 +559,166 @@ pub const Vault = struct {
         return aside;
     }
 
-    const Looked = struct { state: State, connections: u32 };
-
-    fn lookAtSetAside(self: *Vault, dir: std.Io.Dir, name: []const u8) error{OutOfMemory}!Looked {
-        var looked: Looked = .{ .state = .ready, .connections = 0 };
-        self.lookInto(dir, name, &looked) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            looked.state = stateOf(err) orelse .store_failed;
-        };
-        return looked;
+    /// Removes a connection from every set-aside file that opens, so `restore`
+    /// can't bring it back, and reports the files it could not look into or
+    /// change. Those stay as they are: only `deleteSetAside` deletes one. Never
+    /// touches the current file, for which there is `remove`, and never deletes
+    /// a file that ends up empty.
+    ///
+    /// After an error some files may be done already; call it again.
+    pub fn removeFromSetAside(self: *Vault, allocator: std.mem.Allocator, id: []const u8) Error!Cleared {
+        try validateId(id);
+        if (self.storage == .memory_only) return .{ .files = 0, .left = &.{} };
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var guard = try self.lockFile();
+        defer guard.release(self.io);
+        var names = try self.setAsideNames(guard.dir);
+        defer names.deinit(self.allocator);
+        var left: std.ArrayList(SetAside) = .empty;
+        errdefer freeSetAsideList(allocator, &left);
+        var files: usize = 0;
+        var refusal: ?BlockedError = null;
+        for (names.items) |*name| {
+            self.removeFrom(guard.dir, name, id, &refusal) catch |err| {
+                const why = switch (err) {
+                    error.NotThere => continue,
+                    else => |other| stateOf(other) orelse return other,
+                };
+                try appendSetAside(allocator, &left, name, why, 0);
+                continue;
+            };
+            files += 1;
+        }
+        return .{ .files = files, .left = try left.toOwnedSlice(allocator) };
     }
 
-    fn lookInto(self: *Vault, dir: std.Io.Dir, name: []const u8, looked: *Looked) Error!void {
-        const bytes = try self.readNamed(dir, name) orelse return error.FileUnreadable;
+    fn removeFrom(self: *Vault, dir: std.Io.Dir, name: []const u8, id: []const u8, refusal: *?BlockedError) (Error || error{NotThere})!void {
+        const bytes = try self.readNamed(dir, name) orelse return error.NotThere;
         defer self.allocator.free(bytes);
-        looked.connections = (try parse(bytes)).count;
-        looked.connections = try self.checkApart(bytes);
+        const body = try parse(bytes);
+        if (!body.has(id)) return error.NotThere;
+        var key: Key = undefined;
+        defer std.crypto.secureZero(u8, &key);
+        try self.openApart(bytes, body, &key, refusal);
+        try self.rewrite(dir, name, body, &key, .{ .remove = id });
+    }
+
+    /// Deletes one set-aside file for good, whether or not it opens, and then
+    /// its key. Only for a person who asked for exactly that. Going without the
+    /// key is no reason to keep the file: often it is there because its key
+    /// can't be reached.
+    pub fn deleteSetAside(self: *Vault, name: []const u8) Error!Deleted {
+        if (self.storage == .memory_only or !isSetAsideName(name)) return error.NotSetAside;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var guard = try self.lockFile();
+        defer guard.release(self.io);
+        const key_id = key: {
+            const bytes = try self.readNamed(guard.dir, name) orelse return error.NotSetAside;
+            defer self.allocator.free(bytes);
+            break :key keyIdOf(bytes);
+        };
+        guard.dir.deleteFile(self.io, name) catch return error.WriteFailed;
+        self.syncDir(guard.dir);
+        note(.info, "set-aside connections file deleted", .{});
+        const id = key_id orelse return .key_not_confirmed;
+        if (self.keyInUse(guard.dir, id) catch return .key_not_confirmed) return .deleted;
+        if (self.holdsKey(id)) self.forgetKey();
+        var buffer: NameBuffer = undefined;
+        const outcome = self.keys.erase(keyName(&buffer, id));
+        if (outcome == .ok) return .deleted;
+        note(.warn, "the key of a deleted connections file is not confirmed gone: {s}", .{@tagName(outcome)});
+        return .key_not_confirmed;
+    }
+
+    /// Whether any other connections file here, a copy made by hand included,
+    /// has this key id in it. Looks at the raw bytes, so a damaged file or one
+    /// from a newer version counts too.
+    fn keyInUse(self: *Vault, dir: std.Io.Dir, id: KeyId) !bool {
+        var entries = dir.iterate();
+        while (try entries.next(self.io)) |entry| {
+            if (!std.mem.startsWith(u8, entry.name, FILE_NAME)) continue;
+            const bytes = try self.readNamed(dir, entry.name) orelse continue;
+            defer self.allocator.free(bytes);
+            if (std.mem.indexOf(u8, bytes, &id) != null) return true;
+        }
+        return false;
     }
 
     /// Whether a set-aside file has sign-ins that could be put back now.
     fn findEarlier(self: *Vault) error{OutOfMemory}!bool {
         var dir = self.openDir() catch return false;
         defer dir.close(self.io);
-        const names = self.setAsideNames(dir) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
-        defer names.deinit(self.allocator);
-        for (names.slice()) |*name| {
-            const looked = try self.lookAtSetAside(dir, name);
-            if (looked.state == .ready and looked.connections > 0) return true;
-        }
-        return false;
+        const items = self.lookAtSetAside(self.allocator, dir, .until_ready) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else false;
+        defer freeSetAside(self.allocator, items);
+        return items.len > 0 and items[items.len - 1].state == .ready;
     }
 
-    /// Checks a file's key and seal without touching the key in memory, which
-    /// belongs to the current file. Returns how many sign-ins it has.
-    fn checkApart(self: *Vault, bytes: []const u8) BlockedError!u32 {
-        const body = try parse(bytes);
+    fn lookAtSetAside(self: *Vault, allocator: std.mem.Allocator, dir: std.Io.Dir, extent: enum { all, until_ready }) error{ OutOfMemory, FileUnreadable }![]SetAside {
+        var names = try self.setAsideNames(dir);
+        defer names.deinit(self.allocator);
+        var items: std.ArrayList(SetAside) = .empty;
+        errdefer freeSetAsideList(allocator, &items);
         var key: Key = undefined;
         defer std.crypto.secureZero(u8, &key);
-        try self.loadFileKey(body.key_id, &key);
-        try verifySeal(bytes, &key);
-        return body.count;
+        var refusal: ?BlockedError = null;
+        var with_sign_ins: usize = 0;
+        for (names.items) |*name| {
+            if (with_sign_ins == MAX_SET_ASIDE_ASKED_ABOUT) break;
+            const found = self.readNamed(dir, name) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                try appendSetAside(allocator, &items, name, .file_unreadable, 0);
+                continue;
+            };
+            // Put back or deleted since the names were read.
+            const bytes = found orelse continue;
+            defer self.allocator.free(bytes);
+            const body = parse(bytes) catch |err| {
+                try appendSetAside(allocator, &items, name, stateOf(err).?, 0);
+                continue;
+            };
+            if (body.count == 0) continue;
+            with_sign_ins += 1;
+            const state_now: State = if (self.openApart(bytes, body, &key, &refusal)) .ready else |err| stateOf(err).?;
+            try appendSetAside(allocator, &items, name, state_now, body.count);
+            if (extent == .until_ready and state_now == .ready) break;
+        }
+        return items.toOwnedSlice(allocator);
     }
 
-    const SetAsideNames = struct {
-        items: std.ArrayList(SetAsideName),
+    /// Checks a file with its own key, leaving alone the key in memory, which
+    /// belongs to the current file. `refusal` is shared by the files of one
+    /// call: a store that is locked, out of reach or failing would only make
+    /// the caller wait again for the same answer.
+    fn openApart(self: *Vault, bytes: []const u8, body: Body, key: *Key, refusal: *?BlockedError) BlockedError!void {
+        if (refusal.*) |err| return err;
+        self.loadFileKey(body.key_id, key) catch |err| {
+            switch (err) {
+                error.StoreLocked, error.SecretToolMissing, error.StoreFailed => refusal.* = err,
+                else => {},
+            }
+            return err;
+        };
+        try verifySeal(bytes, key);
+    }
 
-        fn deinit(self: SetAsideNames, allocator: std.mem.Allocator) void {
-            var items = self.items;
-            items.deinit(allocator);
-        }
-
-        fn slice(self: SetAsideNames) []const SetAsideName {
-            return self.items.items[0..@min(self.items.items.len, MAX_SET_ASIDE_LOOKED_AT)];
-        }
-
-        /// The names sort by time.
-        fn newer(_: void, a: SetAsideName, b: SetAsideName) bool {
-            return std.mem.order(u8, &a, &b) == .gt;
-        }
-    };
-
-    fn setAsideNames(self: *Vault, dir: std.Io.Dir) error{ OutOfMemory, FileUnreadable }!SetAsideNames {
-        var names: SetAsideNames = .{ .items = .empty };
+    /// Newest first.
+    fn setAsideNames(self: *Vault, dir: std.Io.Dir) error{ OutOfMemory, FileUnreadable }!std.ArrayList(SetAsideName) {
+        var names: std.ArrayList(SetAsideName) = .empty;
         errdefer names.deinit(self.allocator);
         var entries = dir.iterate();
         while (entries.next(self.io) catch return error.FileUnreadable) |entry| {
-            if (isSetAsideName(entry.name)) try names.items.append(self.allocator, entry.name[0..SET_ASIDE_NAME_BYTES].*);
+            if (isSetAsideName(entry.name)) try names.append(self.allocator, entry.name[0..SET_ASIDE_NAME_BYTES].*);
         }
-        std.mem.sort(SetAsideName, names.items.items, {}, SetAsideNames.newer);
+        std.mem.sort(SetAsideName, names.items, {}, newerName);
         return names;
+    }
+
+    /// The names sort by time.
+    fn newerName(_: void, a: SetAsideName, b: SetAsideName) bool {
+        return std.mem.order(u8, &a, &b) == .gt;
     }
 
     fn putInMemory(self: *Vault, id: []const u8, kind: Kind, secret: []const u8) Error!void {
@@ -719,11 +866,11 @@ pub const Vault = struct {
         }
     };
 
-    fn rewrite(self: *Vault, dir: std.Io.Dir, body: Body, key: *const Key, change: Change) Error!void {
+    fn rewrite(self: *Vault, dir: std.Io.Dir, name: []const u8, body: Body, key: *const Key, change: Change) Error!void {
         const bytes = try self.encode(body, key, change);
         defer self.allocator.free(bytes);
         try self.writeTemp(dir, bytes);
-        dir.rename(TEMP_NAME, dir, FILE_NAME, self.io) catch {
+        dir.rename(TEMP_NAME, dir, name, self.io) catch {
             dir.deleteFile(self.io, TEMP_NAME) catch {};
             return error.WriteFailed;
         };
@@ -922,7 +1069,8 @@ fn openForReading(io: std.Io, dir: std.Io.Dir, name: []const u8) !std.Io.File {
 }
 
 /// Trouble with the current file that moving it out of the way gets past.
-/// While the store is locked or failing, waiting may fix it instead.
+/// While the store is locked or failing, waiting may fix it instead, and a file
+/// from a newer version is fine: this Verde needs an update.
 fn canSetAside(err: Error) bool {
     return switch (err) {
         error.KeyFromOtherBuild,
@@ -930,7 +1078,6 @@ fn canSetAside(err: Error) bool {
         error.KeyMissing,
         error.StoreLockedOrKeyMissing,
         error.FileDamaged,
-        error.FileFromNewerVersion,
         => true,
         else => false,
     };
@@ -1083,8 +1230,19 @@ fn keyName(buffer: *NameBuffer, id: KeyId) []const u8 {
 /// The key store name behind the start of a connections file, for cleaning up
 /// after a check.
 pub fn keyNameOf(bytes: []const u8, buffer: *NameBuffer) ?[]const u8 {
+    return keyName(buffer, keyIdOf(bytes) orelse return null);
+}
+
+/// Null when the header isn't one this version knows.
+fn keyIdOf(bytes: []const u8) ?KeyId {
     if (bytes.len < HEADER_BYTES or !std.mem.eql(u8, bytes[0..MAGIC.len], MAGIC)) return null;
-    return keyName(buffer, bytes[HEADER_BYTES - KEY_ID_BYTES ..][0..KEY_ID_BYTES].*);
+    if (std.mem.readInt(u16, bytes[MAGIC.len..][0..2], .little) != FORMAT_VERSION) return null;
+    return bytes[HEADER_BYTES - KEY_ID_BYTES ..][0..KEY_ID_BYTES].*;
+}
+
+/// The nonce of the seal: random, new with each save, and covered by the seal.
+fn fileId(bytes: []const u8) FileId {
+    return std.fmt.bytesToHex(bytes[bytes.len - SEAL_BYTES ..][0..Aead.nonce_length].*, .lower);
 }
 
 fn loadKey(keys: key_store.KeyStore, id: KeyId, key: *Key) BlockedError!void {
@@ -1117,6 +1275,17 @@ fn appendListed(allocator: std.mem.Allocator, items: *std.ArrayList(Listed), id:
     const owned = try allocator.dupe(u8, id);
     errdefer allocator.free(owned);
     try items.append(allocator, .{ .id = owned, .kind = kind });
+}
+
+fn appendSetAside(allocator: std.mem.Allocator, items: *std.ArrayList(SetAside), name: []const u8, state: State, connections: u32) error{OutOfMemory}!void {
+    const owned = try allocator.dupe(u8, name);
+    errdefer allocator.free(owned);
+    try items.append(allocator, .{ .name = owned, .state = state, .connections = connections });
+}
+
+fn freeSetAsideList(allocator: std.mem.Allocator, items: *std.ArrayList(SetAside)) void {
+    for (items.items) |item| allocator.free(item.name);
+    items.deinit(allocator);
 }
 
 fn appendInt(allocator: std.mem.Allocator, out: *std.ArrayList(u8), comptime T: type, value: T) error{OutOfMemory}!void {
@@ -1162,6 +1331,7 @@ const FakeStore = struct {
     items: std.StringArrayHashMapUnmanaged(Key) = .empty,
     loading: key_store.Outcome = .ok,
     saving: key_store.Outcome = .ok,
+    erasing: key_store.Outcome = .ok,
     /// Reads answer with a different key than was saved.
     garbles: bool = false,
     calls: usize = 0,
@@ -1205,6 +1375,7 @@ const FakeStore = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         self.calls += 1;
+        if (self.erasing != .ok) return self.erasing;
         const removed = self.items.fetchOrderedRemove(name) orelse return .missing;
         testing.allocator.free(removed.key);
         return .ok;
@@ -1238,6 +1409,17 @@ const Home = struct {
 
     fn read(self: *Home) ![]u8 {
         return self.tmp.dir.readFileAlloc(testing.io, FILE_NAME, testing.allocator, .limited(MAX_FILE_BYTES + 1));
+    }
+
+    fn readNamed(self: *Home, name: []const u8) ![]u8 {
+        return self.tmp.dir.readFileAlloc(testing.io, name, testing.allocator, .limited(MAX_FILE_BYTES + 1));
+    }
+
+    /// Newer than anything set aside for real, in the order of `day`.
+    fn setAside(self: *Home, day: usize, bytes: []const u8) !void {
+        var buffer: [SET_ASIDE_NAME_BYTES]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buffer, SET_ASIDE_PREFIX ++ "209901{d:0>2}-000000-00000000", .{day});
+        try self.tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = bytes });
     }
 
     fn write(self: *Home, bytes: []const u8) !void {
@@ -1374,10 +1556,12 @@ test "every blocking state has its own message on every system" {
     }
 }
 
-test "each way of saving has its own message" {
-    const results = std.enums.values(Saved);
-    for (results, 0..) |result, index| {
-        for (results[index + 1 ..]) |other| try testing.expect(!std.mem.eql(u8, result.message(), other.message()));
+test "each way of saving and deleting has its own message" {
+    inline for (.{ Saved, Deleted }) |Result| {
+        const results = std.enums.values(Result);
+        for (results, 0..) |result, index| {
+            for (results[index + 1 ..]) |other| try testing.expect(!std.mem.eql(u8, result.message(), other.message()));
+        }
     }
 }
 
@@ -1577,6 +1761,9 @@ test "a file from a newer version is refused untouched, whatever it holds" {
         try testing.expectError(error.FileFromNewerVersion, vault.put("linear", .oauth, "x"));
         try testing.expectError(error.FileFromNewerVersion, vault.remove("linear"));
         try testing.expectError(error.FileFromNewerVersion, vault.list(testing.allocator));
+        try testing.expectError(error.FileFromNewerVersion, vault.currentFile());
+        // An update fixes this, so nobody is led away from the file.
+        try testing.expectError(error.FileFromNewerVersion, vault.startFresh(testing.allocator));
         const after = try home.tmp.dir.readFileAlloc(testing.io, FILE_NAME, testing.allocator, .unlimited);
         defer testing.allocator.free(after);
         try testing.expectEqualSlices(u8, bytes, after);
@@ -1624,7 +1811,7 @@ test "a named pipe or folder in place of a file is refused at once" {
     try testing.expectError(error.FileUnreadable, vault.put("linear", .oauth, "x"));
     try testing.expectError(error.FileUnreadable, vault.get(testing.allocator, "linear"));
     try testing.expectError(error.FileUnreadable, vault.startFresh(testing.allocator));
-    try testing.expectError(error.FileUnreadable, vault.restore(testing.allocator, aside));
+    try testing.expectError(error.FileUnreadable, vault.restore(testing.allocator, aside, null));
     const items = try vault.listSetAside(testing.allocator);
     defer freeSetAside(testing.allocator, items);
     try testing.expectEqual(State.file_unreadable, items[0].state);
@@ -1782,6 +1969,13 @@ const TwoKeyrings = struct {
         std.mem.swap(FakeStore, &self.home.store, &self.second);
     }
 
+    /// The keyring that answers now gets the other one's keys too.
+    fn shareKeys(self: *TwoKeyrings) !void {
+        for (self.second.items.keys(), self.second.items.values()) |name, *key| {
+            try testing.expectEqual(key_store.Outcome.ok, self.home.store.keyStore().save(name, key));
+        }
+    }
+
     fn deinit(self: *TwoKeyrings) void {
         testing.allocator.free(self.aside);
         self.second.deinit();
@@ -1803,7 +1997,7 @@ test "a set-aside file comes back when its keyring does" {
         defer vault.close();
         // Here the old key can't be read, so there is nothing to offer.
         try testing.expectEqual(State.ready, try vault.state());
-        try testing.expectError(error.KeyMissing, vault.restore(testing.allocator, both.aside));
+        try testing.expectError(error.KeyMissing, vault.restore(testing.allocator, both.aside, null));
         if (newer_sign_ins) _ = try vault.put("notion", .oauth, "new");
 
         both.swap();
@@ -1819,7 +2013,7 @@ test "a set-aside file comes back when its keyring does" {
             try testing.expectEqual(State.ready, items[0].state);
             try testing.expectEqual(1, items[0].connections);
         }
-        const newer = (try back.restore(testing.allocator, both.aside)).?;
+        const newer = (try back.restore(testing.allocator, both.aside, null)).?;
         defer testing.allocator.free(newer);
         try testing.expectEqual(State.ready, try back.state());
         try expectSecret(&back, "linear", "old");
@@ -1830,7 +2024,7 @@ test "a set-aside file comes back when its keyring does" {
         var again = try home.open();
         defer again.close();
         try testing.expectEqual(@as(State, if (newer_sign_ins) .earlier_found else .key_missing), try again.state());
-        const older = (try again.restore(testing.allocator, newer)).?;
+        const older = (try again.restore(testing.allocator, newer, null)).?;
         defer testing.allocator.free(older);
         if (newer_sign_ins) try expectSecret(&again, "notion", "new") else try expectIds(&again, &.{});
         try testing.expectEqual(2, try both.files());
@@ -1843,7 +2037,7 @@ test "a set-aside file never replaces newer sign-ins" {
     defer both.deinit();
     const home = &both.home;
     // Both keys can be read, as when a key was only gone for a while.
-    try home.store.items.put(testing.allocator, try testing.allocator.dupe(u8, both.second.items.keys()[0]), both.second.items.values()[0]);
+    try both.shareKeys();
     var vault = try home.open();
     defer vault.close();
     try testing.expectEqual(State.ready_earlier_found, try vault.state());
@@ -1851,7 +2045,7 @@ test "a set-aside file never replaces newer sign-ins" {
     try testing.expectEqual(State.ready, try vault.state());
     const before = try home.read();
     defer testing.allocator.free(before);
-    try testing.expectError(error.NewerSignInsExist, vault.restore(testing.allocator, both.aside));
+    try testing.expectError(error.NewerSignInsExist, vault.restore(testing.allocator, both.aside, null));
     {
         const after = try home.read();
         defer testing.allocator.free(after);
@@ -1860,17 +2054,17 @@ test "a set-aside file never replaces newer sign-ins" {
     // While the store can't answer for the current file, it isn't moved either.
     vault.forgetKey();
     home.store.loading = .locked;
-    try testing.expectError(error.StoreLocked, vault.restore(testing.allocator, both.aside));
+    try testing.expectError(error.StoreLocked, vault.restore(testing.allocator, both.aside, null));
     home.store.loading = .ok;
     try testing.expectEqual(2, try both.files());
 
     // Nothing connected any more: the empty file gives way.
     try testing.expect(try vault.remove("notion"));
     try testing.expectEqual(State.ready_earlier_found, try vault.state());
-    try testing.expectEqual(null, try vault.restore(testing.allocator, both.aside));
+    try testing.expectEqual(null, try vault.restore(testing.allocator, both.aside, null));
     try expectSecret(&vault, "linear", "old");
     try testing.expectEqual(1, try both.files());
-    try testing.expectError(error.NotSetAside, vault.restore(testing.allocator, both.aside));
+    try testing.expectError(error.NotSetAside, vault.restore(testing.allocator, both.aside, null));
 }
 
 test "restoring checks the name and the file, and undoes a failure" {
@@ -1889,7 +2083,7 @@ test "restoring checks the name and the file, and undoes a failure" {
         SET_ASIDE_PREFIX ++ "20260102-030405-0123ABCD",
         SET_ASIDE_PREFIX ++ "20260102-030405-0123abcd",
         SET_ASIDE_PREFIX ++ "20260102-030405-0123abcd0",
-    }) |name| try testing.expectError(error.NotSetAside, vault.restore(testing.allocator, name));
+    }) |name| try testing.expectError(error.NotSetAside, vault.restore(testing.allocator, name, null));
 
     const newer = try home.read();
     defer testing.allocator.free(newer);
@@ -1897,13 +2091,13 @@ test "restoring checks the name and the file, and undoes a failure" {
     defer testing.allocator.free(kept);
     kept[kept.len - 1] ^= 1;
     try home.tmp.dir.writeFile(testing.io, .{ .sub_path = both.aside, .data = kept });
-    try testing.expectError(error.FileDamaged, vault.restore(testing.allocator, both.aside));
+    try testing.expectError(error.FileDamaged, vault.restore(testing.allocator, both.aside, null));
     try testing.expectEqual(State.key_missing, try vault.state());
     kept[kept.len - 1] ^= 1;
     try home.tmp.dir.writeFile(testing.io, .{ .sub_path = both.aside, .data = kept });
 
     vault.fault = .{ .at = .set_aside, .crash = false };
-    try testing.expectError(error.WriteFailed, vault.restore(testing.allocator, both.aside));
+    try testing.expectError(error.WriteFailed, vault.restore(testing.allocator, both.aside, null));
     {
         const now = try home.read();
         defer testing.allocator.free(now);
@@ -1912,33 +2106,584 @@ test "restoring checks the name and the file, and undoes a failure" {
     try testing.expectEqual(2, try both.files());
     // Killed between the two renames: both files are still there to choose.
     vault.fault = .{ .at = .set_aside, .crash = true };
-    try testing.expectError(error.SimulatedCrash, vault.restore(testing.allocator, both.aside));
+    try testing.expectError(error.SimulatedCrash, vault.restore(testing.allocator, both.aside, null));
     try testing.expectEqual(2, try home.names(SET_ASIDE_PREFIX));
     var after = try home.open();
     defer after.close();
     try testing.expectEqual(State.ready_earlier_found, try after.state());
-    try testing.expectEqual(null, try after.restore(testing.allocator, both.aside));
+    try testing.expectEqual(null, try after.restore(testing.allocator, both.aside, null));
     try expectSecret(&after, "linear", "old");
 }
 
-test "an opened home looks at the newest set-aside files only" {
+test "the newest eight set-aside files with sign-ins are looked at" {
+    var both: TwoKeyrings = undefined;
+    try both.init(.ok);
+    defer both.deinit();
+    const home = &both.home;
+    both.swap();
+    const empty = try home.read();
+    defer testing.allocator.free(empty);
+    const with_sign_in = try home.readNamed(both.aside);
+    defer testing.allocator.free(with_sign_in);
+    // Files with nothing to put back don't hide an older one that has.
+    for (1..12) |day| try home.setAside(day, empty);
+    try home.setAside(12, "not a vault");
+    try home.tmp.dir.writeFile(testing.io, .{ .sub_path = SET_ASIDE_PREFIX ++ "copy", .data = with_sign_in });
+    var vault = try home.open();
+    defer vault.close();
+    home.store.calls = 0;
+    try testing.expectEqual(State.earlier_found, try vault.state());
+    // The current file's key and the one that opens; not the empty ones.
+    try testing.expectEqual(2, home.store.calls);
+    {
+        const items = try vault.listSetAside(testing.allocator);
+        defer freeSetAside(testing.allocator, items);
+        try testing.expectEqual(2, items.len);
+        try testing.expectEqual(State.file_damaged, items[0].state);
+        try testing.expectEqualStrings(both.aside, items[1].name);
+        try testing.expectEqual(State.ready, items[1].state);
+    }
+
+    for (13..13 + MAX_SET_ASIDE_ASKED_ABOUT) |day| try home.setAside(day, with_sign_in);
+    home.store.calls = 0;
+    const items = try vault.listSetAside(testing.allocator);
+    defer freeSetAside(testing.allocator, items);
+    try testing.expectEqual(MAX_SET_ASIDE_ASKED_ABOUT, items.len);
+    try testing.expectEqual(MAX_SET_ASIDE_ASKED_ABOUT, home.store.calls);
+    try testing.expectEqualStrings(SET_ASIDE_PREFIX ++ "20990120-000000-00000000", items[0].name);
+}
+
+test "one refusal is enough: a store that can't answer isn't asked again" {
+    for ([_]struct { answer: key_store.Outcome, state: State, asks: usize }{
+        .{ .answer = .locked, .state = .store_locked, .asks = 1 },
+        .{ .answer = .no_store, .state = .store_locked, .asks = 1 },
+        .{ .answer = .no_tool, .state = .secret_tool_missing, .asks = 1 },
+        .{ .answer = .failed, .state = .store_failed, .asks = 1 },
+        // These are about one key. Another may still be there.
+        .{ .answer = .missing, .state = .key_missing, .asks = 5 },
+        .{ .answer = .other_build, .state = .key_from_other_build, .asks = 5 },
+        .{ .answer = .not_visible, .state = .store_locked_or_key_missing, .asks = 5 },
+    }) |case| {
+        var home: Home = undefined;
+        try home.init();
+        defer home.deinit();
+        var vault = try home.open();
+        defer vault.close();
+        _ = try vault.put("linear", .oauth, "one");
+        const bytes = try home.read();
+        defer testing.allocator.free(bytes);
+        _ = try vault.remove("linear");
+        for (1..6) |day| try home.setAside(day, bytes);
+
+        home.store.loading = case.answer;
+        home.store.calls = 0;
+        try testing.expectEqual(State.ready, try vault.state());
+        try testing.expectEqual(case.asks, home.store.calls);
+        home.store.calls = 0;
+        const items = try vault.listSetAside(testing.allocator);
+        defer freeSetAside(testing.allocator, items);
+        try testing.expectEqual(5, items.len);
+        for (items) |item| try testing.expectEqual(case.state, item.state);
+        try testing.expectEqual(case.asks, home.store.calls);
+        home.store.calls = 0;
+        var cleared = try vault.removeFromSetAside(testing.allocator, "linear");
+        defer cleared.deinit(testing.allocator);
+        try testing.expectEqual(0, cleared.files);
+        try testing.expectEqual(5, cleared.left.len);
+        for (cleared.left) |item| try testing.expectEqual(case.state, item.state);
+        try testing.expectEqual(case.asks, home.store.calls);
+    }
+}
+
+test "only a lost key or a damaged file points to earlier sign-ins" {
+    var both: TwoKeyrings = undefined;
+    try both.init(.ok);
+    defer both.deinit();
+    const home = &both.home;
+    both.swap();
+    // The old key opens whatever happens to the current one.
+    var picky: PickyStore = .{ .inner = home.store.keyStore(), .open_name = home.store.items.keys()[0] };
+    const original = try home.read();
+    defer testing.allocator.free(original);
+    var vault = try Vault.open(testing.allocator, testing.io, .{ .data_dir = home.path_buffer[0..home.path_len], .keys = picky.keyStore() });
+    defer vault.close();
+    for ([_]struct { answer: key_store.Outcome, state: State }{
+        .{ .answer = .missing, .state = .earlier_found },
+        .{ .answer = .not_visible, .state = .store_locked_or_key_missing },
+        .{ .answer = .other_build, .state = .key_from_other_build },
+        .{ .answer = .locked_or_other_build, .state = .store_locked_or_key_from_other_build },
+        .{ .answer = .locked, .state = .store_locked },
+        .{ .answer = .no_tool, .state = .secret_tool_missing },
+        .{ .answer = .failed, .state = .store_failed },
+    }) |case| {
+        picky.others = case.answer;
+        try testing.expectEqual(case.state, try vault.state());
+        // The caller can still offer it next to that advice.
+        const items = try vault.listSetAside(testing.allocator);
+        defer freeSetAside(testing.allocator, items);
+        try testing.expectEqual(State.ready, items[0].state);
+    }
+    const changed = try testing.allocator.dupe(u8, original);
+    defer testing.allocator.free(changed);
+    changed[0] ^= 1;
+    try home.write(changed);
+    try testing.expectEqual(State.earlier_found, try vault.state());
+    changed[0] ^= 1;
+    std.mem.writeInt(u16, changed[MAGIC.len..][0..2], FORMAT_VERSION + 1, .little);
+    try home.write(changed);
+    try testing.expectEqual(State.file_from_newer_version, try vault.state());
+    // Neither way past it is open, and nothing moved.
+    try testing.expectError(error.FileFromNewerVersion, vault.startFresh(testing.allocator));
+    for ([_]?[]const u8{ null, &fileId(changed) }) |replacing| {
+        try testing.expectError(error.FileFromNewerVersion, vault.restore(testing.allocator, both.aside, replacing));
+    }
+    const after = try home.read();
+    defer testing.allocator.free(after);
+    try testing.expectEqualSlices(u8, changed, after);
+    try testing.expectEqual(2, try both.files());
+}
+
+/// Opens one key and gives the same answer about every other.
+const PickyStore = struct {
+    inner: key_store.KeyStore,
+    open_name: []const u8,
+    others: key_store.Outcome = .ok,
+
+    fn keyStore(self: *PickyStore) key_store.KeyStore {
+        return .{ .context = self, .vtable = &.{ .load = load, .save = save, .erase = erase } };
+    }
+
+    fn load(context: *anyopaque, name: []const u8, key: *Key) key_store.Outcome {
+        const self: *PickyStore = @ptrCast(@alignCast(context));
+        return if (std.mem.eql(u8, name, self.open_name)) self.inner.load(name, key) else self.others;
+    }
+
+    fn save(context: *anyopaque, name: []const u8, key: *const Key) key_store.Outcome {
+        const self: *PickyStore = @ptrCast(@alignCast(context));
+        return self.inner.save(name, key);
+    }
+
+    fn erase(context: *anyopaque, name: []const u8) key_store.Outcome {
+        const self: *PickyStore = @ptrCast(@alignCast(context));
+        return self.inner.erase(name);
+    }
+};
+
+test "two files with sign-ins are swapped only when the caller names the current one" {
+    var both: TwoKeyrings = undefined;
+    try both.init(.ok);
+    defer both.deinit();
+    const home = &both.home;
+    var vault = try home.open();
+    defer vault.close();
+    _ = try vault.put("notion", .oauth, "newest");
+    // Only the old key is readable: the person puts the old file back.
+    both.swap();
+    vault.forgetKey();
+    try testing.expectEqual(State.earlier_found, try vault.state());
+    const newest = (try vault.restore(testing.allocator, both.aside, null)).?;
+    defer testing.allocator.free(newest);
+    // Now the newest file's key is readable too.
+    try both.shareKeys();
+    try testing.expectEqual(State.ready, try vault.state());
+
+    const stale = (try vault.currentFile()).?;
+    _ = try vault.put("linear", .oauth, "renewed");
+    const before = try home.read();
+    defer testing.allocator.free(before);
+    for ([_]?[]const u8{ null, "", FILE_NAME, &stale }) |replacing| {
+        try testing.expectError(error.NewerSignInsExist, vault.restore(testing.allocator, newest, replacing));
+    }
+    const current = (try vault.currentFile()).?;
+    vault.fault = .{ .at = .set_aside, .crash = false };
+    try testing.expectError(error.WriteFailed, vault.restore(testing.allocator, newest, &current));
+    vault.fault = null;
+    {
+        const after = try home.read();
+        defer testing.allocator.free(after);
+        try testing.expectEqualSlices(u8, before, after);
+        try testing.expectEqual(2, try both.files());
+    }
+
+    const older = (try vault.restore(testing.allocator, newest, &current)).?;
+    defer testing.allocator.free(older);
+    try expectSecret(&vault, "notion", "newest");
+    try expectIds(&vault, &.{"notion"});
+    {
+        const items = try vault.listSetAside(testing.allocator);
+        defer freeSetAside(testing.allocator, items);
+        try testing.expectEqual(1, items.len);
+        try testing.expectEqualStrings(older, items[0].name);
+        try testing.expectEqual(State.ready, items[0].state);
+    }
+    // And back again.
+    const again = (try vault.restore(testing.allocator, older, &(try vault.currentFile()).?)).?;
+    defer testing.allocator.free(again);
+    try expectSecret(&vault, "linear", "renewed");
+
+    // Killed between the two renames: neither file is lost.
+    vault.fault = .{ .at = .set_aside, .crash = true };
+    try testing.expectError(error.SimulatedCrash, vault.restore(testing.allocator, again, &(try vault.currentFile()).?));
+    var after = try home.open();
+    defer after.close();
+    try testing.expectEqual(State.ready_earlier_found, try after.state());
+    const items = try after.listSetAside(testing.allocator);
+    defer freeSetAside(testing.allocator, items);
+    try testing.expectEqual(2, items.len);
+    for (items) |item| try testing.expectEqual(State.ready, item.state);
+}
+
+test "odd things in place of a set-aside file are refused and nothing moves" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var both: TwoKeyrings = undefined;
+    try both.init(.ok);
+    defer both.deinit();
+    const home = &both.home;
+    both.swap();
+    try home.tmp.dir.rename(both.aside, home.tmp.dir, "elsewhere", testing.io);
+    const before = try home.read();
+    defer testing.allocator.free(before);
+    var vault = try home.open();
+    defer vault.close();
+    const link = SET_ASIDE_PREFIX ++ "20260101-000000-00000001";
+    const folder = SET_ASIDE_PREFIX ++ "20260101-000000-00000002";
+    const pipe = SET_ASIDE_PREFIX ++ "20260101-000000-00000003";
+    try home.tmp.dir.symLink(testing.io, "elsewhere", link, .{});
+    try home.tmp.dir.createDir(testing.io, folder, .default_dir);
+    try makePipe(home, pipe);
+    for ([_][]const u8{ link, folder, pipe }) |name| {
+        try testing.expectError(error.FileUnreadable, vault.restore(testing.allocator, name, null));
+        try testing.expectError(error.FileUnreadable, vault.deleteSetAside(name));
+        const after = try home.read();
+        defer testing.allocator.free(after);
+        try testing.expectEqualSlices(u8, before, after);
+    }
+    var cleared = try vault.removeFromSetAside(testing.allocator, "linear");
+    defer cleared.deinit(testing.allocator);
+    try testing.expectEqual(0, cleared.files);
+    try testing.expectEqual(3, cleared.left.len);
+    for (cleared.left) |item| try testing.expectEqual(State.file_unreadable, item.state);
+    try testing.expectEqual(4, try both.files());
+    try testing.expectEqual(1, try home.names("elsewhere"));
+    try testing.expectEqual(State.key_missing, try vault.state());
+}
+
+test "a disconnected account leaves the set-aside files that open" {
+    var both: TwoKeyrings = undefined;
+    try both.init(.ok);
+    defer both.deinit();
+    const home = &both.home;
+    try both.shareKeys();
+    var vault = try home.open();
+    defer vault.close();
+    _ = try vault.put("linear", .oauth, "new");
+    _ = try vault.put("notion", .oauth, "kept");
+    {
+        // The set-aside file gets a second account, so something stays in it.
+        const older = (try vault.restore(testing.allocator, both.aside, &(try vault.currentFile()).?)).?;
+        defer testing.allocator.free(older);
+        _ = try vault.put("github", .api_key, "stays");
+        testing.allocator.free(both.aside);
+        both.aside = &.{};
+        both.aside = (try vault.restore(testing.allocator, older, &(try vault.currentFile()).?)).?;
+    }
+    const current = try home.read();
+    defer testing.allocator.free(current);
+    const old = try home.readNamed(both.aside);
+    defer testing.allocator.free(old);
+
+    // A save that fails or crashes leaves the set-aside file as it was.
+    for ([_]bool{ false, true }) |crash| {
+        vault.fault = .{ .at = .temp_synced, .crash = crash };
+        try testing.expectError(if (crash) error.SimulatedCrash else error.WriteFailed, vault.removeFromSetAside(testing.allocator, "linear"));
+        const now = try home.readNamed(both.aside);
+        defer testing.allocator.free(now);
+        try testing.expectEqualSlices(u8, old, now);
+    }
+    vault.fault = null;
+
+    for ([_]usize{ 1, 0 }) |files| {
+        var cleared = try vault.removeFromSetAside(testing.allocator, "linear");
+        defer cleared.deinit(testing.allocator);
+        try testing.expectEqual(files, cleared.files);
+        try testing.expectEqual(0, cleared.left.len);
+    }
+    // The current file is `remove`'s business.
+    {
+        const now = try home.read();
+        defer testing.allocator.free(now);
+        try testing.expectEqualSlices(u8, current, now);
+    }
+    try testing.expect(try vault.remove("linear"));
+    try testing.expect(try vault.remove("notion"));
+    try testing.expectEqual(State.ready_earlier_found, try vault.state());
+    // What remains is still sound, and without the account.
+    try testing.expectEqual(null, try vault.restore(testing.allocator, both.aside, null));
+    try expectIds(&vault, &.{"github"});
+    try expectSecret(&vault, "github", "stays");
+}
+
+test "removing the last account empties a set-aside file but deletes nothing" {
+    var both: TwoKeyrings = undefined;
+    try both.init(.ok);
+    defer both.deinit();
+    const home = &both.home;
+    try both.shareKeys();
+    var vault = try home.open();
+    defer vault.close();
+    _ = try vault.put("linear", .oauth, "new");
+    try testing.expect(try vault.remove("linear"));
+    try testing.expectEqual(State.ready_earlier_found, try vault.state());
+    var cleared = try vault.removeFromSetAside(testing.allocator, "linear");
+    defer cleared.deinit(testing.allocator);
+    // Not offered again, though its file and key are still there.
+    try testing.expectEqual(State.ready, try vault.state());
+    try testing.expectEqual(2, try both.files());
+    try testing.expectEqual(2, home.store.items.count());
+}
+
+test "set-aside files that may still hold an account are reported" {
+    var both: TwoKeyrings = undefined;
+    try both.init(.ok);
+    defer both.deinit();
+    const home = &both.home;
+    // The old key is in the other keyring. More than eight, to see that all count.
+    const old = try home.readNamed(both.aside);
+    defer testing.allocator.free(old);
+    for (1..10) |day| try home.setAside(day, old);
+    try home.setAside(10, "not a vault");
+    const newer = try testing.allocator.dupe(u8, old);
+    defer testing.allocator.free(newer);
+    std.mem.writeInt(u16, newer[MAGIC.len..][0..2], FORMAT_VERSION + 1, .little);
+    try home.setAside(11, newer);
+    var vault = try home.open();
+    defer vault.close();
+    {
+        var cleared = try vault.removeFromSetAside(testing.allocator, "linear");
+        defer cleared.deinit(testing.allocator);
+        try testing.expectEqual(0, cleared.files);
+        try testing.expectEqual(12, cleared.left.len);
+        try testing.expectEqual(State.file_from_newer_version, cleared.left[0].state);
+        try testing.expectEqual(State.file_damaged, cleared.left[1].state);
+        for (cleared.left[2..]) |item| try testing.expectEqual(State.key_missing, item.state);
+        try testing.expectEqualStrings(both.aside, cleared.left[11].name);
+    }
+    {
+        // The others don't name this one, which is readable without a key.
+        var cleared = try vault.removeFromSetAside(testing.allocator, "notion");
+        defer cleared.deinit(testing.allocator);
+        try testing.expectEqual(2, cleared.left.len);
+    }
+    try testing.expectError(error.InvalidConnectionId, vault.removeFromSetAside(testing.allocator, "a b"));
+    try testing.expectEqual(13, try both.files());
+    const now = try home.readNamed(both.aside);
+    defer testing.allocator.free(now);
+    try testing.expectEqualSlices(u8, old, now);
+}
+
+test "deleting a set-aside file takes its key along, and only that" {
+    var both: TwoKeyrings = undefined;
+    try both.init(.ok);
+    defer both.deinit();
+    const home = &both.home;
+    try both.shareKeys();
+    var vault = try home.open();
+    defer vault.close();
+    _ = try vault.put("notion", .oauth, "current");
+    for ([_][]const u8{ "", FILE_NAME, LOCK_NAME, SET_ASIDE_PREFIX ++ "../../../etc/passwd...x", SET_ASIDE_PREFIX ++ "20260102-030405-0123abcd" }) |name| {
+        try testing.expectError(error.NotSetAside, vault.deleteSetAside(name));
+    }
+    const old = try home.readNamed(both.aside);
+    defer testing.allocator.free(old);
+    const current = try home.read();
+    defer testing.allocator.free(current);
+
+    // Copies share a key, which stays until the last one is gone. The current
+    // file's key stays in any case.
+    try home.setAside(1, old);
+    try home.setAside(2, current);
+    try testing.expectEqual(Deleted.deleted, try vault.deleteSetAside(both.aside));
+    try testing.expectEqual(Deleted.deleted, try vault.deleteSetAside(SET_ASIDE_PREFIX ++ "20990102-000000-00000000"));
+    try testing.expectEqual(2, home.store.items.count());
+    try testing.expectEqual(Deleted.deleted, try vault.deleteSetAside(SET_ASIDE_PREFIX ++ "20990101-000000-00000000"));
+    try testing.expectEqual(1, home.store.items.count());
+    try testing.expectError(error.NotSetAside, vault.deleteSetAside(both.aside));
+    try testing.expectEqual(1, try both.files());
+    var restarted = try home.open();
+    defer restarted.close();
+    try expectSecret(&restarted, "notion", "current");
+
+    // The person can be rid of a file whose key can't be reached or known, and
+    // is told that the key may be left.
+    home.store.loading = .locked;
+    home.store.erasing = .locked;
+    const newer = try testing.allocator.dupe(u8, old);
+    defer testing.allocator.free(newer);
+    std.mem.writeInt(u16, newer[MAGIC.len..][0..2], FORMAT_VERSION + 1, .little);
+    for ([_][]const u8{ old, "not a vault", newer }) |bytes| {
+        try home.setAside(3, bytes);
+        try testing.expectEqual(Deleted.key_not_confirmed, try vault.deleteSetAside(SET_ASIDE_PREFIX ++ "20990103-000000-00000000"));
+    }
+    home.store.erasing = .ok;
+    // Its key is not in this keyring; it may be in another.
+    try home.setAside(3, old);
+    try testing.expectEqual(Deleted.key_not_confirmed, try vault.deleteSetAside(SET_ASIDE_PREFIX ++ "20990103-000000-00000000"));
+    try testing.expectEqual(1, try both.files());
+    try testing.expectEqual(1, home.store.items.count());
+}
+
+test "a key is left alone while a file that may need it can't be read" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var both: TwoKeyrings = undefined;
+    try both.init(.ok);
+    defer both.deinit();
+    const home = &both.home;
+    try both.shareKeys();
+    try home.tmp.dir.symLink(testing.io, "elsewhere", SET_ASIDE_PREFIX ++ "20260101-000000-00000001", .{});
+    var vault = try home.open();
+    defer vault.close();
+    try testing.expectEqual(Deleted.key_not_confirmed, try vault.deleteSetAside(both.aside));
+    try testing.expectEqual(2, home.store.items.count());
+}
+
+const Racer = struct {
+    fn go(home: *Home, aside: []const u8, what: usize, saved: *std.atomic.Value(u32)) void {
+        var vault = home.open() catch return;
+        defer vault.close();
+        switch (what) {
+            0 => if (vault.restore(testing.allocator, aside, null) catch null) |name| testing.allocator.free(name),
+            1 => {
+                const current = (vault.currentFile() catch return) orelse return;
+                if (vault.restore(testing.allocator, aside, &current) catch null) |name| testing.allocator.free(name);
+            },
+            2 => if (vault.startFresh(testing.allocator)) |name| testing.allocator.free(name) else |_| {},
+            3 => {
+                var cleared = vault.removeFromSetAside(testing.allocator, "absent") catch return;
+                cleared.deinit(testing.allocator);
+            },
+            else => if (vault.put("notion", .oauth, "new")) |_| {
+                _ = saved.fetchAdd(1, .monotonic);
+            } else |_| {},
+        }
+    }
+};
+
+test "restore, swap, start fresh and save at once lose nothing" {
+    for (0..60) |round| {
+        var both: TwoKeyrings = undefined;
+        try both.init(.ok);
+        defer both.deinit();
+        const home = &both.home;
+        // Half the rounds: the current file can't be opened; else it is open and empty.
+        if (round % 2 == 0) both.swap() else try both.shareKeys();
+        var saved: std.atomic.Value(u32) = .init(0);
+        var threads: [6]std.Thread = undefined;
+        var started: usize = 0;
+        {
+            defer for (threads[0..started]) |thread| thread.join();
+            for (&threads, 0..) |*thread, index| {
+                thread.* = try std.Thread.spawn(.{}, Racer.go, .{ home, both.aside, (index + round) % 5, &saved });
+                started += 1;
+            }
+        }
+        var linear: usize = 0;
+        var notion: usize = 0;
+        var entries = home.tmp.dir.iterate();
+        while (try entries.next(testing.io)) |entry| {
+            if (!std.mem.eql(u8, entry.name, FILE_NAME) and !isSetAsideName(entry.name)) continue;
+            const bytes = try home.readNamed(entry.name);
+            defer testing.allocator.free(bytes);
+            const body = try parse(bytes);
+            if (body.has("linear")) linear += 1;
+            if (body.has("notion")) notion += 1;
+        }
+        try testing.expectEqual(1, linear);
+        // Two saves can land in two files when a swap comes between them.
+        const saves = saved.load(.monotonic);
+        try testing.expect(if (saves == 0) notion == 0 else notion >= 1 and notion <= saves);
+    }
+}
+
+/// Notes, at each question, whether the save under way is on disk already and
+/// whether another writer could take its turn.
+const WatchingStore = struct {
+    home: *Home,
+    before: []const u8 = "",
+    asked: usize = 0,
+    asked_before_write: bool = false,
+    asked_under_lock: bool = false,
+
+    fn keyStore(self: *WatchingStore) key_store.KeyStore {
+        return .{ .context = self, .vtable = &.{ .load = load, .save = save, .erase = erase } };
+    }
+
+    fn look(self: *WatchingStore) void {
+        if (self.before.len == 0) return;
+        self.asked += 1;
+        const now = self.home.read() catch return;
+        defer testing.allocator.free(now);
+        if (std.mem.eql(u8, now, self.before)) self.asked_before_write = true;
+        var file = self.home.tmp.dir.openFile(testing.io, LOCK_NAME, .{ .mode = .read_write }) catch return;
+        defer file.close(testing.io);
+        if (!(file.tryLock(testing.io, .exclusive) catch false)) self.asked_under_lock = true;
+    }
+
+    fn load(context: *anyopaque, name: []const u8, key: *Key) key_store.Outcome {
+        const self: *WatchingStore = @ptrCast(@alignCast(context));
+        self.look();
+        return self.home.store.keyStore().load(name, key);
+    }
+
+    fn save(context: *anyopaque, name: []const u8, key: *const Key) key_store.Outcome {
+        const self: *WatchingStore = @ptrCast(@alignCast(context));
+        self.look();
+        return self.home.store.keyStore().save(name, key);
+    }
+
+    fn erase(context: *anyopaque, name: []const u8) key_store.Outcome {
+        const self: *WatchingStore = @ptrCast(@alignCast(context));
+        return self.home.store.keyStore().erase(name);
+    }
+};
+
+test "a renewed sign-in is on disk before the store is asked" {
     var home: Home = undefined;
     try home.init();
     defer home.deinit();
-    for (0..MAX_SET_ASIDE_LOOKED_AT + 3) |index| {
-        var buffer: [SET_ASIDE_NAME_BYTES]u8 = undefined;
-        const name = try std.fmt.bufPrint(&buffer, SET_ASIDE_PREFIX ++ "202601{d:0>2}-000000-00000000", .{index + 1});
-        try home.tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = "not a vault" });
+    var watching: WatchingStore = .{ .home = &home };
+    var vault = try Vault.open(testing.allocator, testing.io, .{ .data_dir = home.path_buffer[0..home.path_len], .keys = watching.keyStore() });
+    defer vault.close();
+    _ = try vault.put("linear", .oauth, "one");
+    var name_buffer: NameBuffer = undefined;
+    const name = keyName(&name_buffer, vault.cached.?.id);
+    for ([_]Saved{ .saved, .key_put_back }) |expected| {
+        const before = try home.read();
+        defer testing.allocator.free(before);
+        watching.before = before;
+        watching.asked = 0;
+        if (expected == .key_put_back) _ = home.store.keyStore().erase(name);
+        try testing.expectEqual(expected, try vault.put("linear", .oauth, "renewed"));
+        // Once, or: gone, saved, read back.
+        try testing.expectEqual(@as(usize, if (expected == .saved) 1 else 3), watching.asked);
+        try testing.expect(!watching.asked_before_write);
+        try testing.expect(!watching.asked_under_lock);
     }
-    try home.tmp.dir.writeFile(testing.io, .{ .sub_path = SET_ASIDE_PREFIX ++ "copy", .data = "" });
+}
+
+test "a key put back is told even when the save before failed" {
+    var home: Home = undefined;
+    try home.init();
+    defer home.deinit();
     var vault = try home.open();
     defer vault.close();
-    try testing.expectEqual(State.ready, try vault.state());
-    const items = try vault.listSetAside(testing.allocator);
-    defer freeSetAside(testing.allocator, items);
-    try testing.expectEqual(MAX_SET_ASIDE_LOOKED_AT, items.len);
-    try testing.expectEqualStrings(SET_ASIDE_PREFIX ++ "20260111-000000-00000000", items[0].name);
-    for (items) |item| try testing.expectEqual(State.file_damaged, item.state);
+    _ = try vault.put("linear", .oauth, "one");
+    var buffer: NameBuffer = undefined;
+    _ = home.store.keyStore().erase(keyName(&buffer, vault.cached.?.id));
+    vault.fault = .{ .at = .temp_synced, .crash = false };
+    try testing.expectError(error.WriteFailed, vault.put("linear", .oauth, "two"));
+    vault.fault = null;
+    try testing.expectEqual(0, home.store.items.count());
+    try testing.expectEqual(Saved.key_put_back, try vault.put("linear", .oauth, "three"));
 }
 
 test "a key deleted while Verde runs is put back by the next save" {
