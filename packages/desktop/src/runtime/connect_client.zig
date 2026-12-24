@@ -13,6 +13,7 @@ const std = @import("std");
 const control_plane = @import("../daemon/connect_client.zig");
 const connection = @import("connection.zig");
 const gateway_transport = @import("gateway_transport.zig");
+const loopback_listener = @import("../platform/loopback_listener.zig");
 const headless = @import("headless");
 const profile = @import("profile.zig");
 const utils = @import("../utils.zig");
@@ -513,7 +514,7 @@ fn runLogin(shared: *Shared, io: std.Io, transport: control_plane.Transport) voi
     // unowned port.
     const address = std.Io.net.IpAddress.parse("127.0.0.1", redirect.port) catch
         return fail(shared, .redirect_unavailable, .discovered);
-    var listener = address.listen(io, .{ .reuse_address = true }) catch
+    var listener = loopback_listener.listen(io, address, .{}) catch
         return fail(shared, .redirect_unavailable, .discovered);
     defer listener.deinit(io);
 

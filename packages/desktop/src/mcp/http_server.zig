@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const endpoint_mod = @import("endpoint.zig");
 const telemetry = @import("telemetry.zig");
 const chat_keys = @import("../daemon/chat_keys.zig");
+const loopback_listener = @import("../platform/loopback_listener.zig");
 
 const log = std.log.scoped(.mcp_http);
 
@@ -142,23 +143,17 @@ fn tryBind(io: std.Io, port: u16) !?std.Io.net.Server {
     if (comptime builtin.os.tag == .windows) {
         // A refused loopback connect probe surfaces as error.Unexpected after
         // ~2s of SYN retries, so the probe below would mark every port busy and
-        // fail daemon readiness. Zig binds AFD sockets shareable, so a bind
-        // alone does not refuse a live listener either: consult the TCP table.
-        // Windows does not block rebinding over TIME_WAIT connections.
+        // fail daemon readiness: consult the TCP table instead.
         if (windowsLoopbackPortListening(port)) return null;
-        return address.listen(io, .{}) catch |err| switch (err) {
-            error.AddressInUse => null,
-            else => |other| return other,
-        };
+    } else {
+        // Where a program listens on every address, macOS would let this one
+        // have the loopback address of the same port.
+        if (loopbackListenerActive(io, &address)) return null;
     }
-    // `reuse_address` also sets SO_REUSEPORT, which lets a second listener
-    // share a port that another live daemon (or a test) is accepting on and
-    // silently splits its connections. Never bind over an accepting listener.
-    if (loopbackListenerActive(io, &address)) return null;
-    // Provider MCP clients retain this URL across daemon restarts. Reuse the
-    // loopback listener immediately instead of drifting to the next port while
-    // accepted sockets from the previous daemon remain in TIME_WAIT.
-    return address.listen(io, .{ .reuse_address = true }) catch |err| switch (err) {
+    // Nobody may join this port: requests carry the bearer token and chat
+    // keys. Provider MCP clients keep this URL across daemon restarts, so it
+    // is bound again although the previous daemon's connections linger.
+    return loopback_listener.listen(io, address, .{}) catch |err| switch (err) {
         error.AddressInUse => null,
         else => |other| return other,
     };
@@ -823,5 +818,46 @@ test "the chat key header is passed on whole, once, or as a key that proves noth
             try std.testing.expectEqualStrings(expected, headers.chatKeyValue().?)
         else
             try std.testing.expect(headers.chatKeyValue() == null);
+    }
+}
+
+test "nobody shares the MCP port, and a restart gets it back" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+    // A free port of its own: Verde itself may be running here.
+    var probe = try loopback_listener.listen(io, .{ .ip4 = .loopback(0) }, .{});
+    const port = probe.socket.address.getPort();
+    probe.deinit(io);
+    var kept = try endpoint_mod.loadOrCreateForPort(allocator, io, root, port);
+    kept.deinit(allocator);
+
+    const Unused = struct {
+        fn handle(_: std.mem.Allocator, _: std.Io, _: []const u8, _: RequestContext) anyerror!?[]u8 {
+            return error.TestUnexpectedResult;
+        }
+    };
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+    for (0..3) |_| {
+        var server = try start(allocator, root, Unused.handle);
+        defer server.deinit();
+        try std.testing.expectEqual(port, server.endpoint().port);
+        try std.testing.expectError(error.AddressInUse, address.listen(io, .{ .reuse_address = true }));
+        // Answered and closed by the server, which then waits in TIME_WAIT.
+        for (0..4) |_| {
+            const stream = try address.connect(io, .{ .mode = .stream });
+            defer stream.close(io);
+            var write_buffer: [128]u8 = undefined;
+            var writer = stream.writer(io, &write_buffer);
+            try writer.interface.writeAll("POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n");
+            try writer.interface.flush();
+            var read_buffer: [2048]u8 = undefined;
+            var reader = stream.reader(io, &read_buffer);
+            try std.testing.expectEqualStrings("HTTP/1.1 4", try reader.interface.take(10));
+            _ = try reader.interface.discardRemaining();
+        }
     }
 }

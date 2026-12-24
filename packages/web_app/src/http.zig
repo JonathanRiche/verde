@@ -11,6 +11,7 @@ const served_files = @import("served_files.zig");
 const file_response = @import("file_response.zig");
 const theme_mod = @import("theme.zig");
 const desktop_mod = @import("desktop.zig");
+const loopback_listener = @import("web_runtime").loopback_listener;
 
 const log = std.log.scoped(.web_http);
 
@@ -152,7 +153,7 @@ pub fn serve(
     else
         config.host;
     const address = try std.Io.net.IpAddress.parse(bind_host, config.port);
-    var listener = try address.listen(io, .{ .reuse_address = true });
+    var listener = try loopback_listener.listen(io, address, .{});
     defer listener.deinit(io);
 
     std.debug.print("verde-web listening on http://{f}/\n", .{listener.socket.address});

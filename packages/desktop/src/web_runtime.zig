@@ -4,6 +4,7 @@ const std = @import("std");
 const Service = @import("runtime/service.zig");
 const profiles = @import("runtime/profile_store.zig");
 const defaults = @import("runtime/workspace_runtime_defaults.zig");
+pub const loopback_listener = @import("platform/loopback_listener.zig");
 
 pub const Router = struct {
     allocator: std.mem.Allocator,

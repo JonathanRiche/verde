@@ -2249,6 +2249,7 @@ test {
     _ = @import("daemon/client.zig");
     _ = @import("mcp/http_server.zig");
     _ = @import("platform/own_scope.zig");
+    _ = @import("platform/loopback_listener.zig");
     _ = @import("daemon/features.zig");
     _ = @import("daemon/chat_links.zig");
     _ = @import("daemon/companions.zig");

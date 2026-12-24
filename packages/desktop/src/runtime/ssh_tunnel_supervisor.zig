@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const loopback_listener = @import("../platform/loopback_listener.zig");
 const process = @import("../platform/process.zig");
 const gateway_transport = @import("gateway_transport.zig");
 const profile = @import("profile.zig");
@@ -375,9 +376,8 @@ fn runSystem(
     const address = std.Io.net.IpAddress.parse("127.0.0.1", local_port) catch {
         return .{ .failed = .readiness };
     };
-    var listener = address.listen(io, .{
+    var listener = loopback_listener.listen(io, address, .{
         .kernel_backlog = RELAY_KERNEL_BACKLOG,
-        .reuse_address = false,
     }) catch return .{ .failed = .readiness };
     defer listener.deinit(io);
     // This defer runs before listener.deinit (LIFO), preserving continuous
