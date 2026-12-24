@@ -594,6 +594,28 @@ test "coming back within the hold tries a missing socket at once, with the quick
     }
 }
 
+test "a download asks for its pass as soon as the host's ticket comes through again" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const signed_in = try signIn(&f, try relaunched(&f));
+    const opened = try find(try f.response(try findUrl(signed_in, "/auth/websocket-ticket"), 200, .{ .access_protocol_version = 1, .ticket = secret, .expires_at_ms = f.now + 30000 }), "ws_open");
+    try shakeHands(&f, signed_in);
+    var ask = try findUrl(try f.event("download_start", .{ .intent_id = "i1", .download_id = "s1", .path = "/home/u/a.apk", .transport = "system" }), "/api/file/pass");
+    // The link is gone, but the session still counts as connected.
+    const retry = try named(try f.event("ws_closed", .{ .socket_id = get(opened, "effect_id").string, .generation = get(opened, "generation").string, .code = @as(?u16, null), .clean = false, .@"error" = .{ .kind = "network", .code = "reset" } }), "auth_retry");
+    const began = f.now;
+    var timer = try named(try f.lost(ask), "download_retry");
+    while (f.now - began < 60_000) {
+        ask = try findUrl(try f.fire(timer), "/api/file/pass");
+        timer = try named(try f.lost(ask), "download_retry");
+    }
+    const ticket = try findUrl(try f.fire(retry), "/auth/websocket-ticket");
+    try expect(h.link.ready(&f.host.state));
+    const back = try f.response(ticket, 200, .{ .access_protocol_version = 1, .ticket = secret, .expires_at_ms = f.now + 30000 });
+    _ = try find(back, "ws_open");
+    _ = try findUrl(back, "/api/file/pass");
+}
+
 /// Fails this probe and returns the next, which must come after a wait in this range.
 fn waits(f: *Fixture, probe: V, least: i64, most: i64) !V {
     const timer = try brokenOff(f, probe);

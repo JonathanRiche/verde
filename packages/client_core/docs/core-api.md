@@ -846,20 +846,26 @@ What happens when something goes wrong:
 - **A free failure** is repeated after about a second if the slice had waited for at
   least 30 s, as when the OS gives up one whose turn hasn't come. One that is refused
   sooner is repeated after about 1, 2, 4, 8 and 16 s, then every 30 s. A saved slice
-  lets all the others go at once.
+  lets all the others go at once. When the host is connected again after a drop,
+  whatever waits after a free failure goes at once.
+- **A pass request that gets no answer** is free in the same way. An answer is not:
+  408, 425, 429 and 5xx are retried five times in a row, after about 0.5, 1, 2, 4 and
+  8 s.
 - **Nothing arrives at all:** with verde open and nothing else to wait for, the
   download fails with `timeout` once neither an accepted answer nor a byte has arrived
   for five minutes, for any `system` download of this host: they share its turns, so
   one that waits behind another isn't stuck. The core measures this itself and doesn't
   rely on the OS's timeouts. Retry continues.
-- **In the background** slices are asked for again at once, with the same pass while that is
-  valid, because a suspended app may see no timer. One that is refused four times in a
-  row, each time within 30 s, waits for its delay (8, 16, then 30 s) there too, so a
-  dead link causes no busy loop while verde still runs. If verde is suspended
-  meanwhile, that slice is asked for when verde is next woken or opened. Silence isn't
-  judged in the background; the pass ends the repeats after an hour. Slices the OS gave
-  up while verde was suspended are asked for when it next wakes verde, and the OS may
-  delay those.
+- **In the background** slices are asked for again at once, with the same pass while
+  that is valid, because a suspended app may see no timer. One that is refused four
+  times in a row, each time within 30 s, waits for its delay (8, 16, then 30 s) there
+  too, so a dead link causes no busy loop while verde still runs. If verde is
+  suspended meanwhile, that slice is asked for when verde is next woken, at least 30 s
+  after the last try by the phone's wall clock, or opened. The OS wakes verde only for
+  tasks it still has: without any, the slice waits until verde is opened. Silence
+  isn't judged in the background; the pass ends the repeats after an hour. Slices the
+  OS gave up while verde was suspended are asked for when it next wakes verde, and the
+  OS may delay those.
 - **The pass expires** (401): saved slices stay, tasks still waiting at the gateway end one
   by one, the slice being sent goes on, and the download waits (`waiting_for: app`)
   until verde is open to get a new pass. A

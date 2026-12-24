@@ -137,6 +137,8 @@ const Entry = struct {
     /// Bytes have arrived before, so an interruption reads as "reconnecting".
     started: bool = false,
     retries: u8 = 0,
+    /// Pass requests lost in a row. `phase` is `backoff` after each, until `retry_at_ms`.
+    refusals: u8 = 0,
     restarts: u8 = 0,
     rechecked: bool = false,
     /// One fresh token (or pass) was already tried since the last accepted answer.
@@ -156,6 +158,8 @@ pub const State = struct {
     heard_ms: i64 = 0,
     /// verde was not in the foreground when `pump` last ran.
     away: bool = false,
+    /// The host was connected, with a live socket or a ticket for one, when `pump` last ran.
+    connected: bool = false,
 };
 
 const Start = struct { download_id: []const u8, path: []const u8, transport: Transport = .app, @"resume": ?Resume = null };
@@ -568,10 +572,33 @@ fn retrySlice(tx: *h.Transaction, e: *Entry, slice: *Slice, err: h.LocalError, c
     } else {
         const lasted = @max(now -| slice.asked_ms, tx.state.wall_time_ms -| slice.asked_wall_ms);
         if (lasted >= LONG_WAIT_MS) slice.refusals = 0;
-        slice.refusals +|= 1;
-        delay = try backoff(tx, slice.refusals +| 1);
+        delay = try freeDelay(tx, &slice.refusals);
     }
     slice.retry_at_ms = now +| delay;
+}
+
+/// Counts one more free failure in a row: about 1, 2, 4, 8 and 16 s, then 30 s.
+fn freeDelay(tx: *h.Transaction, refusals: *u8) E!i64 {
+    refusals.* +|= 1;
+    return backoff(tx, refusals.* +| 1);
+}
+
+/// A pass request without an answer. Free like a slice's: while the link is down each one is
+/// refused at once, and `quietTooLong` ends the download.
+fn retryPass(tx: *h.Transaction, e: *Entry) E!void {
+    if (gate(&tx.state, e.*) != null) return;
+    e.phase = .backoff;
+    e.retry_at_ms = (tx.state.now_ms orelse 0) +| try freeDelay(tx, &e.refusals);
+}
+
+/// Everything that waits after a free failure may go now. The delays of failures that count stay.
+fn endFreeDelays(e: *Entry) void {
+    if (e.refusals > 0 and e.phase == .backoff) e.phase = .waiting;
+    e.refusals = 0;
+    for (@constCast(e.slices)) |*slice| {
+        if (slice.refusals > 0) slice.retry_at_ms = 0;
+        slice.refusals = 0;
+    }
 }
 
 /// An answer or bytes of some slice arrived.
@@ -582,7 +609,7 @@ fn hear(tx: *h.Transaction) void {
 /// Judged only while verde is open and the download could run. A suspended app hears nothing, so
 /// silence says nothing there; the pass, valid for an hour, ends the repeats.
 fn quietTooLong(s: *const h.State, e: *Entry) bool {
-    if (s.lifecycle != .foreground or link.holding(s) or e.slices.len == 0 or gate(s, e.*) != null) {
+    if (s.lifecycle != .foreground or link.holding(s) or gate(s, e.*) != null) {
         e.quiet_since_ms = null;
         return false;
     }
@@ -661,6 +688,7 @@ fn tally(e: *Entry) void {
 fn retry(tx: *h.Transaction, e: *Entry, err: h.LocalError, unreachable_host: bool) E!void {
     e.phase = .waiting;
     if (gate(&tx.state, e.*) != null) return;
+    e.refusals = 0;
     e.retries += 1;
     // The host's connection looks fine but new ones fail: probe it, and wait for the answer.
     if (unreachable_host and !e.rechecked and e.retries >= RECHECK_AFTER and e.transport == .app) {
@@ -717,13 +745,14 @@ pub fn pump(tx: *h.Transaction) E!void {
     }
     if (eq(s.auth_state, "signing_out") or eq(s.auth_state, "signed_out") or eq(s.auth_state, "unpaired")) return wipe(tx);
     const away = s.lifecycle != .foreground;
-    if (away and !s.downloads.away) {
-        // verde may be suspended soon and see no timer: the OS gets every slice that waits for one.
-        for (s.downloads.entries) |e| for (@constCast(e.slices)) |*slice| {
-            slice.refusals = 0;
-        };
+    const connected = link.ready(s) and !s.auth.need_ticket;
+    // verde may be suspended soon and see no timer: the OS gets every slice that waits for one.
+    // And a host that is back answers now, so nothing sits out a delay from the drop.
+    if ((away and !s.downloads.away) or (connected and !s.downloads.connected)) {
+        for (@constCast(s.downloads.entries)) |*e| endFreeDelays(e);
     }
     s.downloads.away = away;
+    s.downloads.connected = connected;
     const refused = eq(s.auth_state, "repair_required");
     const current = try identity(tx);
     for (@constCast(s.downloads.entries)) |*e| {
@@ -809,9 +838,10 @@ fn pumpSystem(tx: *h.Transaction, e: *Entry, active: *usize) E!void {
 
 /// A suspended app may never see a timer, so in the background nothing waits for its delay, except
 /// a slice that was refused several times in a row: asking at once forever would be a busy loop.
+/// That one goes once `LONG_WAIT_MS` have passed on the clock that also runs while the phone sleeps.
 fn sendable(s: *const h.State, slice: Slice) bool {
     if (slice.state != .pending) return false;
-    return slice.retry_at_ms <= (s.now_ms orelse 0) or (s.lifecycle != .foreground and slice.refusals <= BACKGROUND_REPEATS);
+    return slice.retry_at_ms <= (s.now_ms orelse 0) or (s.lifecycle != .foreground and (slice.refusals <= BACKGROUND_REPEATS or s.wall_time_ms -| slice.asked_wall_ms >= LONG_WAIT_MS));
 }
 
 /// A changed network leaves the platform's connections on a dead route: end
@@ -833,11 +863,18 @@ pub fn timerOrPass(tx: *h.Transaction, p: h.Pending, value: V) E!bool {
     tx.changed = true;
     const err = try h.field(value, "error");
     if (err != .null) {
-        if (eq(try h.string(err, "kind"), "tls")) {
+        const kind = try h.string(err, "kind");
+        if (eq(kind, "tls")) {
             try fail(tx, e, untrusted());
-        } else try retry(tx, e, failure("connection_lost", "The connection to the host kept dropping.", true), true);
+        } else if (eq(kind, "resource")) {
+            // The phone's own trouble, not a lost request.
+            try retry(tx, e, failure("connection_lost", "The connection to the host kept dropping.", true), false);
+        } else try retryPass(tx, e);
         return true;
     }
+    // Any answer ends the silence. The slices get their own five minutes.
+    e.quiet_since_ms = null;
+    e.refusals = 0;
     switch (try h.integer(value, "status")) {
         200 => {
             const issued = readPass(tx, value) catch |failed| {
@@ -1041,13 +1078,13 @@ fn resumable(e: Entry) bool {
 }
 
 fn clearBudget(e: *Entry) void {
+    endFreeDelays(e);
     e.retries = 0;
     e.rechecked = false;
     e.auth_retried = false;
     e.pass_auth_retried = false;
     for (@constCast(e.slices)) |*slice| {
         slice.retries = 0;
-        slice.refusals = 0;
         // The gateway has room for the next one now.
         slice.retry_at_ms = 0;
     }

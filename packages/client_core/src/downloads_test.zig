@@ -38,6 +38,7 @@ const Fixture = struct {
         tx.state.auth.credential = .{ .runtime_id = RUNTIME, .device_id = "fixture", .device_credential = "fixture", .scopes = &.{"repository:read"} };
         try rpc.attachBearer(&tx, "token-1", RUNTIME, "fixture-pin");
         tx.state.rpc.phase = .ready;
+        tx.state.auth.need_ticket = false;
         const output = try tx.commit(&host, std.testing.allocator);
         std.testing.allocator.free(output);
         return .{ .arena = .init(std.testing.allocator), .host = host };
@@ -108,8 +109,18 @@ const Fixture = struct {
         defer tx.deinit();
         try rpc.attachBearer(&tx, token, RUNTIME, "fixture-pin");
         tx.state.rpc.phase = .ready;
+        tx.state.auth.need_ticket = false;
         try downloads.pump(&tx);
         return h.parse(f.a(), try tx.commit(&f.host, f.a()));
+    }
+    /// verde notices a drop: the socket closed, and with `session` the host has to sign in again.
+    fn drop(f: *Fixture, session: bool) !void {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        if (session) h_auth.suspendSession(&tx);
+        tx.state.auth.need_ticket = true;
+        try downloads.pump(&tx);
+        _ = try tx.commit(&f.host, f.a());
     }
     fn view(f: *Fixture, id: []const u8) !downloads.Download {
         const envelope = try h.parse(f.a(), try f.host.query("downloads", f.a()));
@@ -1038,7 +1049,7 @@ test "a host that refuses every connection ends the download after five minutes"
     defer f.deinit();
     const since = f.now;
     const parts = try slices(&f, "s1");
-    const refused = try refuse(&f, "s1", parts, null, std.math.maxInt(i64));
+    const refused = try refuse(&f, "s1", parts, null, since + 2 * downloads.QUIET_LIMIT_MS);
     try expect(f.now - since >= downloads.QUIET_LIMIT_MS and f.now - since < downloads.QUIET_LIMIT_MS + 1_000);
     try expect(refused.made <= 12 * 15);
     const failed = try f.view("s1");
@@ -1046,6 +1057,112 @@ test "a host that refuses every connection ends the download after five minutes"
     try expect(failed.@"error".?.retryable);
     const pass = try only(try f.act("download_retry", "s1"), "http_request");
     try finish(&f, "s1", try fetches(&f, try passReply(&f, pass, 200, PASS_BODY)));
+}
+
+/// Refuses this pass request and every later one at once until `until`. Returns the one open then,
+/// or null when the download failed before.
+fn refusePass(f: *Fixture, id: []const u8, first: V, until: i64) !struct { open: ?V, made: usize } {
+    var ask = first;
+    var made: usize = 0;
+    while (f.now < until) : (made += 1) {
+        // Never at once: that would be a busy loop.
+        try expectEqual(0, count(try losePass(f, ask), "http_request"));
+        ask = while ((try f.view(id)).state != .failed) {
+            const batch = try f.fire();
+            if (count(batch, "http_request") > 0) break try only(batch, "http_request");
+        } else return .{ .open = null, .made = made };
+    }
+    return .{ .open = ask, .made = made };
+}
+
+fn losePass(f: *Fixture, ask: V) !V {
+    return f.event("http_response", .{ .effect_id = str(ask, "effect_id"), .generation = str(ask, "generation"), .status = @as(?u16, null), .headers = &[_]H{}, .body_base64 = @as(?[]const u8, null), .@"error" = .{ .kind = "network", .code = "refused" } });
+}
+
+test "a drop while the pass is asked for never fails the download" {
+    for ([_]i64{ 15_000, 60_000, 240_000 }) |outage| for ([_]bool{ false, true }) |renewal| for ([_]bool{ false, true }) |noticed| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        var ask: V = undefined;
+        if (renewal) {
+            const parts = try slices(&f, "s1");
+            _ = try save(&f, parts[0]);
+            f.wall += 60 * 60 * 1000;
+            for (parts[1..]) |part| _ = try f.done(part, int(part, "offset"), "network");
+            ask = try only(try f.fire(), "http_request");
+        } else ask = try only(try f.startWith("s1", PATH, "system", null), "http_request");
+        if (noticed) try f.drop(false);
+        const back = f.now + outage;
+        const later = try refusePass(&f, "s1", ask, back);
+        // Less and less often: after about 1, 3, 7, 15, 31, 61 seconds and so on.
+        try expect(later.made >= 4 and later.made <= 13);
+        try expect(f.now - back <= 31_000);
+        ask = later.open.?;
+        if (noticed) {
+            // Refused one last time, and then the host is back: no waiting for the rest of a delay.
+            _ = try losePass(&f, ask);
+            ask = try only(try f.connect("token-1"), "http_request");
+        }
+        const rest = try fetches(&f, try passReply(&f, ask, 200, PASS_BODY));
+        try expect(rest.len > 0);
+        // The time without a pass isn't held against the slices, which may have to wait for a turn.
+        waited(&f, OS_PATIENCE);
+        _ = try f.event("foreground", .{});
+        try expect((try f.view("s1")).state != .failed);
+        try finish(&f, "s1", rest);
+    };
+}
+
+test "a host that refuses every pass request ends the download after five minutes" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const since = f.now;
+    const ask = try only(try f.startWith("s1", PATH, "system", null), "http_request");
+    try expect((try refusePass(&f, "s1", ask, since + 2 * downloads.QUIET_LIMIT_MS)).open == null);
+    try expect(f.now - since >= downloads.QUIET_LIMIT_MS and f.now - since < downloads.QUIET_LIMIT_MS + 1_000);
+    const failed = try f.view("s1");
+    try eql("timeout", failed.@"error".?.code);
+    try expect(failed.@"error".?.retryable);
+    const pass = try only(try f.act("download_retry", "s1"), "http_request");
+    try finish(&f, "s1", try fetches(&f, try passReply(&f, pass, 200, PASS_BODY)));
+}
+
+test "an answer other than a pass still ends the download after five retries" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var ask = try only(try f.startWith("s1", PATH, "system", null), "http_request");
+    for (0..downloads.MAX_RETRIES) |_| {
+        _ = try passReply(&f, ask, 503, "{}");
+        // A reconnect frees only what was lost, not what the host refused.
+        try f.drop(false);
+        try expectEqual(0, count(try f.connect("token-1"), "http_request"));
+        ask = try only(try f.fire(), "http_request");
+    }
+    _ = try passReply(&f, ask, 503, "{}");
+    try eql("server_unavailable", (try f.view("s1")).@"error".?.code);
+}
+
+test "refused slices go as soon as the host is connected again, broken ones after their delay" {
+    // Only the socket was lost, or the whole session.
+    for ([_]bool{ false, true }) |session| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        const parts = try slices(&f, "s1");
+        try accept(&f, parts[0]);
+        _ = try f.progress(parts[0], MB);
+        try f.drop(session);
+        const refused = try refuse(&f, "s1", parts[1..], null, f.now + 40_000);
+        for (refused.open) |part| try expectEqual(0, count(try f.done(part, int(part, "offset"), "network"), "download_fetch"));
+        // Accepted before it broke, so it may cost a whole slice of mobile data again.
+        try expectEqual(0, count(try f.done(parts[0], 0, "network"), "download_fetch"));
+        const back = try fetches(&f, try f.connect("token-1"));
+        try expectEqual(11, back.len);
+        for (back) |part| try expect(int(part, "offset") > 0);
+        const broken = try asked(&f);
+        try expectEqual(1, broken.len);
+        try expectEqual(0, int(broken[0], "offset"));
+        try finish(&f, "s1", try std.mem.concat(f.a(), V, &.{ back, broken }));
+    }
 }
 
 test "in the background a refused slice is repeated at once only a few times" {
@@ -1073,6 +1190,13 @@ test "in the background a refused slice is repeated at once only a few times" {
     try expectEqual(0, count(try f.done(fetch, 0, "network"), "download_fetch"));
     fetch = (try asked(&f))[0];
     try expect(f.now - before >= 8_000);
+    // The phone sleeps, and verde's own clock with it. Whatever wakes verde next, this slice goes too.
+    try expectEqual(0, count(try f.done(fetch, 0, "network"), "download_fetch"));
+    f.wall += downloads.LONG_WAIT_MS;
+    const woken = try fetches(&f, try f.done(parts[1], SLICE, "timeout"));
+    try expectEqual(2, woken.len);
+    fetch = woken[0];
+    parts[1] = woken[1];
     // What the OS gave up while the phone slept waited long, though verde's own clock stood still.
     for (0..2 * downloads.MAX_RETRIES) |_| {
         f.wall += OS_PATIENCE;
@@ -1275,6 +1399,9 @@ test "a host too old for passes downloads inside the app and never hands the OS 
         const view = try f.view(id);
         try expectEqual(.app, view.transport);
         try expectEqual(.host_too_old, view.fallback.?);
+        // Its own connection watches for silence: the timer from the wait for a pass is the last one.
+        _ = try f.fire();
+        try std.testing.expectError(error.NoRetryTimer, f.fire());
         _ = try f.act("download_cancel", id);
     }
     const video = try only(try f.startWith("s3", "verde-attachment:ws/chat/" ++ RUNTIME ++ "/trip.mp4", "system", null), "download_fetch");
