@@ -574,51 +574,7 @@ struct FileViewer: View {
         return "\(attempt)|\(t?.workspaceID ?? "")|\(t?.root ?? "")|\(t?.path ?? "")"
     }
     var body: some View {
-        Group {
-            if embedded { page } else { NavigationStack { page } }
-        }
-        .tint(VerdeTheme.accent).foregroundStyle(VerdeTheme.text).font(VerdeTheme.ui())
-        .task(id: loadTaskID) {
-            source = citation.line != nil
-            if !htmlChoiceLoaded { htmlPreview = ViewerPreferences.htmlPreview; htmlChoiceLoaded = true }
-            let reader = suppliedReader
-            guard path != nil || reader != nil, let session = browse.session else { model.problem = .unresolved; return }
-            await session.start()
-            guard let host = session.host else { self.host = nil; model.problem = skill == nil ? FileProblem.unavailable : FileProblem.skill("offline"); return }
-            self.host = host
-            var activeTarget = resolvedEditTarget
-            if activeTarget == nil, reader == nil, let resolvedPath = path {
-                activeTarget = await resolveWorkspaceEditTarget(
-                    host: host,
-                    absPath: resolvedPath,
-                    preferredWorkspaceID: workspaceID,
-                    workspaces: browse.state.workspaces?.items ?? []
-                )
-            }
-            activeEditTarget = activeTarget
-            if let activeTarget, editor?.target != activeTarget, editor?.editing != true {
-                editor = FileEditor(browse: browse, target: activeTarget)
-            }
-            let activeReader: ((CoreHost) async throws -> WorkspaceReadOutcome?)? = reader ?? activeTarget.map { target in
-                { host in
-                    try await host.readWorkspaceFile(workspaceID: target.workspaceID, root: target.root, path: target.path, limit: ViewerKind.of(target.path).limit)
-                }
-            }
-            await model.load(host: host, path: path ?? citation.path, reader: activeReader)
-        }
-        .onChange(of: browse.hostID) { dismiss(); model.clear(); host = nil }
-        .onChange(of: browse.state.host?.auth_state) { _, state in if state != "paired" { dismiss(); model.clear(); host = nil } }
-        .onAppear { track(true) }
-        .onChange(of: scenePhase) { _, phase in watch(phase == .active) }
-        // A download goes on without its screen (`DownloadCenter`).
-        .onDisappear { model.clear(); host = nil; share?.remove(); track(false) }
-        .onChange(of: transfer?.state) { before, state in
-            // Finished while the user was looking: straight on to sharing or saving it.
-            // Not over an edit, another file or a message; the strip's Share button stays.
-            if state == .finished, let before, before != .finished, scenePhase == .active,
-               !editing, linkedFile == nil, ambiguousLink == nil, downloadProblem == nil { shareDownload() }
-        }
-        .onChange(of: path) { track(false); track(true) }
+        loaded
         .accessibleSheet(item: $share, onDismiss: { SharedFile.cleanup(); sharing = nil }) { [sharing = sharing] file in
             ShareFile(url: file.url) { if let sharing { removeDownload(sharing) } }
         }
@@ -664,6 +620,54 @@ struct FileViewer: View {
             let targetBrowse = request.hostID.map { browse.pinned($0) } ?? browse
             FileViewer(browse: targetBrowse, workspaceID: request.workspaceID ?? workspaceID, citation: request.citation, hostLabel: request.hostLabel)
         }
+    }
+    /// Split from `body` so the type checker finishes in time.
+    private var loaded: some View {
+        Group {
+            if embedded { page } else { NavigationStack { page } }
+        }
+        .tint(VerdeTheme.accent).foregroundStyle(VerdeTheme.text).font(VerdeTheme.ui())
+        .task(id: loadTaskID) {
+            source = citation.line != nil
+            if !htmlChoiceLoaded { htmlPreview = ViewerPreferences.htmlPreview; htmlChoiceLoaded = true }
+            let reader = suppliedReader
+            guard path != nil || reader != nil, let session = browse.session else { model.problem = .unresolved; return }
+            await session.start()
+            guard let host = session.host else { self.host = nil; model.problem = skill == nil ? FileProblem.unavailable : FileProblem.skill("offline"); return }
+            self.host = host
+            var activeTarget = resolvedEditTarget
+            if activeTarget == nil, reader == nil, let resolvedPath = path {
+                activeTarget = await resolveWorkspaceEditTarget(
+                    host: host,
+                    absPath: resolvedPath,
+                    preferredWorkspaceID: workspaceID,
+                    workspaces: browse.state.workspaces?.items ?? []
+                )
+            }
+            activeEditTarget = activeTarget
+            if let activeTarget, editor?.target != activeTarget, editor?.editing != true {
+                editor = FileEditor(browse: browse, target: activeTarget)
+            }
+            let activeReader: ((CoreHost) async throws -> WorkspaceReadOutcome?)? = reader ?? activeTarget.map { target in
+                { host in
+                    try await host.readWorkspaceFile(workspaceID: target.workspaceID, root: target.root, path: target.path, limit: ViewerKind.of(target.path).limit)
+                }
+            }
+            await model.load(host: host, path: path ?? citation.path, reader: activeReader)
+        }
+        .onChange(of: browse.hostID) { dismiss(); model.clear(); host = nil }
+        .onChange(of: browse.state.host?.auth_state) { _, state in if state != "paired" { dismiss(); model.clear(); host = nil } }
+        .onAppear { track(true) }
+        .onChange(of: scenePhase) { _, phase in watch(phase == .active) }
+        // A download goes on without its screen (`DownloadCenter`).
+        .onDisappear { model.clear(); host = nil; share?.remove(); track(false) }
+        .onChange(of: transfer?.state) { before, state in
+            // Finished while the user was looking: straight on to sharing or saving it.
+            // Not over an edit, another file or a message; the strip's Share button stays.
+            if state == .finished, let before, before != .finished, scenePhase == .active,
+               !editing, linkedFile == nil, ambiguousLink == nil, downloadProblem == nil { shareDownload() }
+        }
+        .onChange(of: path) { track(false); track(true) }
     }
     private var editing: Bool { editor?.editing == true }
     private var page: some View {
