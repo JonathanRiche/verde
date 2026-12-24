@@ -277,7 +277,7 @@ const GatewayBridge = struct {
                     }
                     if (std.mem.eql(u8, method, "chat.thread.get") and self.bridge.oversize_next_unbounded_thread_get.load(.acquire)) {
                         const has_last_n = if (parsed.value.object.get("params")) |p|
-                            (p == .object and p.object.get("last_n") != null)
+                            (p == .object and (p.object.get("last_n") != null or p.object.get("message_limit") != null))
                         else
                             false;
                         if (!has_last_n and self.bridge.oversize_next_unbounded_thread_get.swap(false, .acq_rel)) {
@@ -1823,7 +1823,34 @@ pub fn run(
         runner_a.daemon().remote_hosts.invalidateHostCache(profile_id, false);
         const less = try callMcpTool(arena, io, "open_chat", OpenArgs{ .access_mode = "supervised" }, cmp_token);
         if (less.is_error or try savedAccessOnB(conn_b, less) != 1) return error.T13cAskedForLess;
-        try releaseCompanion(io, &client_a, "juniper-works-full");
+        // A message keeps that level, also in a chat too long to read at once.
+        // Without knowing it, nothing is sent: B would give the chat full access.
+        {
+            var mode_buf: [64]u8 = undefined;
+            const less_thread = jsonStr(jsonObjField(less.payload, "local_thread_id")).?;
+            const sent_id = "remote-it-t13c-less";
+            bridge.oversize_next_unbounded_thread_get.store(true, .release);
+            const sent = try callMcpTool(arena, io, "send_chat_message", .{ .host = "lightning", .workspace_id = "ws-b", .local_thread_id = less_thread, .parent_thread_id = cmp_thread, .turn_id = sent_id, .prompt = "hello" }, cmp_token);
+            bridge.oversize_next_unbounded_thread_get.store(false, .release);
+            if (sent.is_error or !std.mem.eql(u8, bridge.lastAccessMode(&mode_buf), "supervised")) {
+                std.debug.print("T13c send: {s}\n", .{sent.raw_text});
+                return error.T13cMessageLostItsLevel;
+            }
+            // The reply waits for her to be free.
+            try releaseCompanion(io, &client_a, "juniper-works-full");
+            const sent_turn = try remote_hosts_store.derivedTurnId(arena, cmp_id, sent_id);
+            try waitTurnTerminalOnClient(io, &client_b, sent_turn);
+            try waitRemoteTaskState(io, runner_a.daemon(), conn_a, sent_turn, "completed");
+            try waitDeliveryCount(io, conn_a, sent_turn, "completed", 1);
+            if (try savedAccessOnB(conn_b, less) != 1) return error.T13cMessageRaisedTheChat;
+            const chats = try chatCountOnB(conn_b);
+            const unknown = try callMcpTool(arena, io, "send_chat_message", .{ .host = "lightning", .workspace_id = "ws-b", .local_thread_id = "no-such-chat", .prompt = "hello" }, cmp_token);
+            if (!unknown.is_error or std.mem.indexOf(u8, unknown.raw_text, "Nothing was sent: lightning could not read this chat") == null) {
+                std.debug.print("T13c unknown chat: {s}\n", .{unknown.raw_text});
+                return error.T13cSentWithoutALevel;
+            }
+            if (try chatCountOnB(conn_b) != chats) return error.T13cSentWithoutALevel;
+        }
         std.debug.print("remote_hosts_it: PASS T13c (a chat opened on B gets its opener's access)\n", .{});
     }
 

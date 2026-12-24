@@ -20785,12 +20785,15 @@ fn remoteSendChatMessageResponse(
     var thread_provider: []const u8 = "codex";
     var thread_title: []const u8 = title_arg orelse "Remote Chat";
     var remote_thread: std.json.ObjectMap = .empty;
+    var unreadable: ?[]const u8 = null;
     const reasoning_effort = jsonString(args_obj.get("reasoning_effort") orelse .null);
     const reasoning_variant = jsonString(args_obj.get("reasoning_variant") orelse .null);
     {
         var get_params: std.json.ObjectMap = .empty;
         try get_params.put(arena, "workspace_id", .{ .string = workspace_id });
         try get_params.put(arena, "local_thread_id", .{ .string = local_thread_id });
+        // Its settings only: a long chat's messages don't fit in one answer.
+        try get_params.put(arena, "message_limit", .{ .integer = 0 });
         if (daemon.remote_hosts.call(.foreground, resolved.profile_id, host_runtime_id, null, "chat.thread.get", .{ .object = get_params })) |out_val| {
             var out = out_val;
             defer out.deinit(allocator);
@@ -20801,8 +20804,8 @@ fn remoteSendChatMessageResponse(
                         if (parsed.object.get("result")) |res| {
                             if (res == .object) {
                                 const thr = if (res.object.get("thread")) |t| (if (t == .object) t.object else res.object) else res.object;
-                                remote_thread = thr;
                                 if (jsonString(thr.get("provider") orelse .null)) |p| if (p.len > 0) {
+                                    remote_thread = thr;
                                     thread_provider = p;
                                 };
                                 if (title_arg == null) {
@@ -20814,12 +20817,23 @@ fn remoteSendChatMessageResponse(
                         }
                     }
                 } else |_| {}
-            }
+            } else if (out.rpc_error_message) |message| unreadable = try arena.dupe(u8, message);
         } else |err| {
             const err_info = try mapRemoteCallError(arena, err, resolved.label, .chat_write);
             auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, "send_chat_message", workspace_id, local_thread_id, err_info.code.wireName(), @errorName(err));
             return try remoteHostErrorResponse(allocator, id_value, err_info);
         }
+    }
+
+    // Without its settings the message would go out without an access level,
+    // and the other machine would then give the chat full access.
+    if (remote_thread.count() == 0) {
+        auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, "send_chat_message", workspace_id, local_thread_id, headless.protocol.ERR_INVALID_STATE, "chat_unreadable");
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_STATE, try std.fmt.allocPrint(
+            arena,
+            "Nothing was sent: {s} could not read this chat{s}{s}, so Verde can't tell which access it has. Check local_thread_id with list_chat_threads, or try again.",
+            .{ resolved.label, if (unreadable != null) ": " else "", unreadable orelse "" },
+        ));
     }
 
     if (reasoning_effort != null or reasoning_variant != null) {
@@ -20830,8 +20844,6 @@ fn remoteSendChatMessageResponse(
         };
         const refusal: ?struct { code: []const u8, message: []const u8 } = if (!linked)
             .{ .code = "access_denied", .message = "you can change effort only on a chat you started or orchestrate; send the message without it" }
-        else if (remote_thread.count() == 0)
-            .{ .code = headless.protocol.ERR_INVALID_STATE, .message = "the chat's settings could not be read on that host, so its effort was not changed; nothing was sent" }
         else switch (try remoteReasoningCheck(daemon, arena, resolved, host_runtime_id, thread_provider, jsonString(remote_thread.get("model_ref") orelse .null), reasoning_effort, reasoning_variant)) {
             .ok => null,
             .refused => |message| .{ .code = headless.protocol.ERR_INVALID_PARAMS, .message = message },
@@ -32878,6 +32890,7 @@ fn dispatchRemoteDecisionContinuationLocked(
         var get_params: std.json.ObjectMap = .empty;
         get_params.put(arena, "workspace_id", .{ .string = target_ws }) catch return finish.retry(daemon, arena, svc, decision, "oom", now);
         get_params.put(arena, "local_thread_id", .{ .string = target_thread }) catch return finish.retry(daemon, arena, svc, decision, "oom", now);
+        get_params.put(arena, "message_limit", .{ .integer = 0 }) catch return finish.retry(daemon, arena, svc, decision, "oom", now);
         if (daemon.remote_hosts.call(.foreground, resolved.profile_id, host_runtime_id, resolved.instance_id, "chat.thread.get", .{ .object = get_params })) |out_val| {
             var out = out_val;
             defer out.deinit(allocator);
