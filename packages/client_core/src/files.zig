@@ -123,12 +123,7 @@ fn send(tx: *h.Transaction, f: Fetch) E![]const u8 {
     var url: std.ArrayList(u8) = .empty;
     try url.appendSlice(a, std.mem.trimEnd(u8, origin, "/"));
     if (attachedVideo(f.path)) |video| {
-        try url.appendSlice(a, if (f.kind == .download) "/api/attachment/video?download=1&workspace_id=" else "/api/attachment/video?workspace_id=");
-        try escape(a, &url, video.workspace_id, "");
-        try url.appendSlice(a, "&thread_id=");
-        try escape(a, &url, video.thread_id, "");
-        try url.appendSlice(a, "&id=");
-        try url.appendSlice(a, video.id);
+        try videoUrl(a, &url, video, f.kind == .download);
     } else try url.appendSlice(a, switch (f.kind) {
         .preview => "/api/preview?path=",
         .file => "/api/file?path=",
@@ -154,6 +149,28 @@ fn send(tx: *h.Transaction, f: Fetch) E![]const u8 {
     return id;
 }
 
+/// The original bytes of a workspace file or attached video, as an attachment.
+pub fn downloadUrl(a: A, origin: []const u8, path: []const u8) E![]const u8 {
+    var url: std.ArrayList(u8) = .empty;
+    try url.appendSlice(a, std.mem.trimEnd(u8, origin, "/"));
+    if (attachedVideo(path)) |video| {
+        try videoUrl(a, &url, video, true);
+    } else {
+        try url.appendSlice(a, "/api/file?download=1&path=");
+        try escape(a, &url, path, "/");
+    }
+    return url.items;
+}
+
+fn videoUrl(a: A, url: *std.ArrayList(u8), video: AttachedVideo, download: bool) E!void {
+    try url.appendSlice(a, if (download) "/api/attachment/video?download=1&workspace_id=" else "/api/attachment/video?workspace_id=");
+    try escape(a, url, video.workspace_id, "");
+    try url.appendSlice(a, "&thread_id=");
+    try escape(a, url, video.thread_id, "");
+    try url.appendSlice(a, "&id=");
+    try url.appendSlice(a, video.id);
+}
+
 fn escape(a: A, url: *std.ArrayList(u8), value: []const u8, keep: []const u8) E!void {
     for (value) |c| {
         if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == '~' or std.mem.indexOfScalar(u8, keep, c) != null) {
@@ -167,7 +184,7 @@ const AttachedVideo = struct { workspace_id: []const u8, thread_id: []const u8, 
 
 /// `verde-attachment:<workspace_id>/<thread_id>/<id>/<file name>`: a video a
 /// user attached. The name only tells the platform the file's type and title.
-fn attachedVideo(path: []const u8) ?AttachedVideo {
+pub fn attachedVideo(path: []const u8) ?AttachedVideo {
     if (!std.mem.startsWith(u8, path, ATTACHMENT_PREFIX) or path.len > MAX_PATH_BYTES) return null;
     for (path) |c| if (c < 0x20 or c == 0x7f) return null;
     const rest = path[ATTACHMENT_PREFIX.len..];
@@ -205,7 +222,7 @@ fn add(tx: *h.Transaction, f: Fetch) E!void {
 }
 
 /// Mirrors the gateway's lexical gate: absolute, no NUL/controls, no `..`.
-fn validPath(path: []const u8) bool {
+pub fn validPath(path: []const u8) bool {
     if (path.len < 2 or path.len > MAX_PATH_BYTES or path[0] != '/') return false;
     if (!std.unicode.utf8ValidateSlice(path)) return false;
     for (path) |c| if (c < 0x20 or c == 0x7f) return false;

@@ -3,6 +3,7 @@
 const std = @import("std");
 const host = @import("host.zig");
 const files = @import("files.zig");
+const downloads = @import("downloads.zig");
 const schedules = @import("schedules.zig");
 const peer_intro = @import("peer_intro.zig");
 pub const Config = host.Config;
@@ -110,6 +111,13 @@ pub const Event = union(enum) {
     workspace_file_patch: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, workspace_id: []const u8, root: []const u8, path: []const u8, context_lines: ?u32 = null },
     workspace_file_save: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, workspace_id: []const u8, root: []const u8, path: []const u8, content: []const u8, base_sha256: ?[]const u8 = null, overwrite: bool = false },
     file_open: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, path: []const u8, kind: files.Kind, max_bytes: u32 },
+    download_start: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, download_id: []const u8, path: []const u8, transport: downloads.Transport = .app, @"resume": ?downloads.Resume = null },
+    download_retry: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, download_id: []const u8 },
+    download_cancel: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, download_id: []const u8 },
+    download_dismiss: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, download_id: []const u8 },
+    download_response: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, effect_id: []const u8, status: u16, headers: []const Header },
+    download_progress: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, effect_id: []const u8, position: i64 },
+    download_done: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, effect_id: []const u8, position: i64, @"error": ?TransportFailure },
     companion_refresh: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8 },
     companion_create: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, name: []const u8, look: ?[]const u8 = null, shape: ?[]const u8 = null, color: ?[]const u8 = null, autonomy: ?[]const u8 = null, provider: []const u8, model: []const u8, orders: ?[]const u8 = null, effort: ?[]const u8 = null, speed: ?[]const u8 = null },
     companion_update: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, id: []const u8, revision: ?i64 = null, name: ?[]const u8 = null, look: ?[]const u8 = null, shape: ?[]const u8 = null, color: ?[]const u8 = null, scope: ?[]const u8 = null, scope_workspace_ids: ?[]const []const u8 = null, autonomy: ?[]const u8 = null, provider: ?[]const u8 = null, model: ?[]const u8 = null, orders: ?[]const u8 = null, sort_index: ?i64 = null, lead: ?bool = null, routines_freely: ?bool = null, effort: ?[]const u8 = null, speed: ?[]const u8 = null },
@@ -181,6 +189,14 @@ pub const Effect = union(enum) {
     /// spools max_response_bytes=0 downloads to private disk, and reports
     /// `http_response` with `body_base64: null`; see files.zig.
     file_fetch: struct { effect_id: []const u8, generation: []const u8, intent_id: []const u8, url: []const u8, headers: []const Header, timeout_ms: u32, max_response_bytes: u32, tls: Tls },
+    /// Resumable downloads (docs/core-api.md §13): run one ranged GET, but write nothing until `download_write`.
+    download_fetch: struct { effect_id: []const u8, generation: []const u8, download_id: []const u8, transport: downloads.Transport, attach: bool, url: []const u8, headers: []const Header, offset: i64, end: ?i64, idle_timeout_ms: u32, tls: Tls },
+    /// Accepts the response of attempt `request_id`: write its body at `offset`.
+    download_write: struct { effect_id: []const u8, generation: []const u8, request_id: []const u8, download_id: []const u8, offset: i64, truncate: bool, total: i64, validator: ?[]const u8, progress_interval_ms: u32 },
+    /// End attempt `request_id`, keep its bytes and report `download_done`.
+    download_stop: struct { effect_id: []const u8, generation: []const u8, request_id: []const u8 },
+    /// End any attempt of this download and delete its file; nothing is reported.
+    download_delete: struct { effect_id: []const u8, generation: []const u8, download_id: []const u8 },
 };
 pub const EffectBatch = struct { api_version: u32, revision: []const u8, effects: []const Effect };
 pub const TrustProposal = struct { id: []const u8, origin: []const u8, spki_sha256: []const u8, runtime_id: ?[]const u8 };

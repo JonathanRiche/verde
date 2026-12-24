@@ -1589,6 +1589,81 @@ data class EventFileOpen(
 ) : Event()
 
 @Serializable
+@SerialName("download_start")
+data class EventDownloadStart(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `download_id`: String,
+    val `path`: String,
+    val `transport`: DownloadTransport = DownloadTransport.`app`,
+    val `resume`: DownloadResume? = null,
+) : Event()
+
+@Serializable
+@SerialName("download_retry")
+data class EventDownloadRetry(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `download_id`: String,
+) : Event()
+
+@Serializable
+@SerialName("download_cancel")
+data class EventDownloadCancel(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `download_id`: String,
+) : Event()
+
+@Serializable
+@SerialName("download_dismiss")
+data class EventDownloadDismiss(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `download_id`: String,
+) : Event()
+
+@Serializable
+@SerialName("download_response")
+data class EventDownloadResponse(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `effect_id`: String,
+    val `status`: Int,
+    val `headers`: List<Header>,
+) : Event()
+
+@Serializable
+@SerialName("download_progress")
+data class EventDownloadProgress(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `effect_id`: String,
+    val `position`: Long,
+) : Event()
+
+@Serializable
+@SerialName("download_done")
+data class EventDownloadDone(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `effect_id`: String,
+    val `position`: Long,
+    val `error`: TransportFailure?,
+) : Event()
+
+@Serializable
 @SerialName("companion_refresh")
 data class EventCompanionRefresh(
     val `api_version`: Long = 1,
@@ -2388,6 +2463,52 @@ data class EffectFileFetch(
 ) : Effect()
 
 @Serializable
+@SerialName("download_fetch")
+data class EffectDownloadFetch(
+    val `effect_id`: String,
+    val `generation`: String,
+    val `download_id`: String,
+    val `transport`: DownloadTransport,
+    val `attach`: Boolean,
+    val `url`: String,
+    val `headers`: List<Header>,
+    val `offset`: Long,
+    val `end`: Long?,
+    val `idle_timeout_ms`: Long,
+    val `tls`: Tls,
+) : Effect()
+
+@Serializable
+@SerialName("download_write")
+data class EffectDownloadWrite(
+    val `effect_id`: String,
+    val `generation`: String,
+    val `request_id`: String,
+    val `download_id`: String,
+    val `offset`: Long,
+    val `truncate`: Boolean,
+    val `total`: Long,
+    val `validator`: String?,
+    val `progress_interval_ms`: Long,
+) : Effect()
+
+@Serializable
+@SerialName("download_stop")
+data class EffectDownloadStop(
+    val `effect_id`: String,
+    val `generation`: String,
+    val `request_id`: String,
+) : Effect()
+
+@Serializable
+@SerialName("download_delete")
+data class EffectDownloadDelete(
+    val `effect_id`: String,
+    val `generation`: String,
+    val `download_id`: String,
+) : Effect()
+
+@Serializable
 data class EffectBatch(
     val `api_version`: Long,
     val `revision`: String,
@@ -2924,6 +3045,71 @@ enum class FileKind {
     `audio`,
     `html`,
 }
+
+@Serializable
+enum class DownloadTransport {
+    `app`,
+    `system`,
+}
+
+@Serializable
+enum class DownloadState {
+    `waiting`,
+    `downloading`,
+    `reconnecting`,
+    `finished`,
+    `failed`,
+    `cancelled`,
+}
+
+@Serializable
+enum class DownloadWaiting {
+    `network`,
+    `host`,
+    `app`,
+    `queue`,
+}
+
+@Serializable
+enum class DownloadFallback {
+    `host_too_old`,
+    `not_supported`,
+}
+
+@Serializable
+data class DownloadResume(
+    val `received`: Long,
+    val `total`: Long? = null,
+    val `validator`: String? = null,
+    val `attach`: Boolean = false,
+)
+
+@Serializable
+data class Download(
+    val `download_id`: String,
+    val `path`: String,
+    val `state`: DownloadState,
+    val `received`: Long,
+    val `total`: Long? = null,
+    val `transport`: DownloadTransport,
+    val `fallback`: DownloadFallback? = null,
+    val `waiting_for`: DownloadWaiting? = null,
+    val `can_resume`: Boolean = false,
+    val `error`: LocalError? = null,
+)
+
+@Serializable
+data class DownloadsView(
+    val `items`: List<Download> = emptyList(),
+)
+
+@Serializable
+data class DownloadsQuery(
+    val `api_version`: Long,
+    val `revision`: String,
+    val `data`: DownloadsView?,
+    val `error`: LocalError?,
+)
 
 @Serializable
 enum class AttentionStatus {

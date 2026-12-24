@@ -2270,6 +2270,13 @@ enum Event: Codable {
     case `workspace_file_patch`(EventWorkspaceFilePatch)
     case `workspace_file_save`(EventWorkspaceFileSave)
     case `file_open`(EventFileOpen)
+    case `download_start`(EventDownloadStart)
+    case `download_retry`(EventDownloadRetry)
+    case `download_cancel`(EventDownloadCancel)
+    case `download_dismiss`(EventDownloadDismiss)
+    case `download_response`(EventDownloadResponse)
+    case `download_progress`(EventDownloadProgress)
+    case `download_done`(EventDownloadDone)
     case `companion_refresh`(EventCompanionRefresh)
     case `companion_create`(EventCompanionCreate)
     case `companion_update`(EventCompanionUpdate)
@@ -2413,6 +2420,13 @@ enum Event: Codable {
         case "workspace_file_patch": self = .`workspace_file_patch`(try EventWorkspaceFilePatch(from: decoder))
         case "workspace_file_save": self = .`workspace_file_save`(try EventWorkspaceFileSave(from: decoder))
         case "file_open": self = .`file_open`(try EventFileOpen(from: decoder))
+        case "download_start": self = .`download_start`(try EventDownloadStart(from: decoder))
+        case "download_retry": self = .`download_retry`(try EventDownloadRetry(from: decoder))
+        case "download_cancel": self = .`download_cancel`(try EventDownloadCancel(from: decoder))
+        case "download_dismiss": self = .`download_dismiss`(try EventDownloadDismiss(from: decoder))
+        case "download_response": self = .`download_response`(try EventDownloadResponse(from: decoder))
+        case "download_progress": self = .`download_progress`(try EventDownloadProgress(from: decoder))
+        case "download_done": self = .`download_done`(try EventDownloadDone(from: decoder))
         case "companion_refresh": self = .`companion_refresh`(try EventCompanionRefresh(from: decoder))
         case "companion_create": self = .`companion_create`(try EventCompanionCreate(from: decoder))
         case "companion_update": self = .`companion_update`(try EventCompanionUpdate(from: decoder))
@@ -2557,6 +2571,13 @@ enum Event: Codable {
         case .`workspace_file_patch`(let value): try value.encode(to: encoder)
         case .`workspace_file_save`(let value): try value.encode(to: encoder)
         case .`file_open`(let value): try value.encode(to: encoder)
+        case .`download_start`(let value): try value.encode(to: encoder)
+        case .`download_retry`(let value): try value.encode(to: encoder)
+        case .`download_cancel`(let value): try value.encode(to: encoder)
+        case .`download_dismiss`(let value): try value.encode(to: encoder)
+        case .`download_response`(let value): try value.encode(to: encoder)
+        case .`download_progress`(let value): try value.encode(to: encoder)
+        case .`download_done`(let value): try value.encode(to: encoder)
         case .`companion_refresh`(let value): try value.encode(to: encoder)
         case .`companion_create`(let value): try value.encode(to: encoder)
         case .`companion_update`(let value): try value.encode(to: encoder)
@@ -6673,6 +6694,296 @@ extension EventFileOpen {
     }
 }
 
+struct EventDownloadStart: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `download_id`: String
+    var `path`: String
+    var `transport`: DownloadTransport = .`app`
+    var `resume`: DownloadResume? = nil
+}
+
+extension EventDownloadStart {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `download_id`
+        case `path`
+        case `transport`
+        case `resume`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`download_id` = try c.decode(String.self, forKey: .`download_id`)
+        self.`path` = try c.decode(String.self, forKey: .`path`)
+        if !c.contains(.`transport`) { self.`transport` = .`app` } else {
+        self.`transport` = try c.decode(DownloadTransport.self, forKey: .`transport`)
+        }
+        if !c.contains(.`resume`) { self.`resume` = nil } else {
+        self.`resume` = try c.decodeIfPresent(DownloadResume.self, forKey: .`resume`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`download_id`, forKey: .`download_id`)
+        try c.encode(self.`path`, forKey: .`path`)
+        try c.encode(self.`transport`, forKey: .`transport`)
+        try c.encode(self.`resume`, forKey: .`resume`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("download_start", forKey: .type)
+    }
+}
+
+struct EventDownloadRetry: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `download_id`: String
+}
+
+extension EventDownloadRetry {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `download_id`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`download_id` = try c.decode(String.self, forKey: .`download_id`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`download_id`, forKey: .`download_id`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("download_retry", forKey: .type)
+    }
+}
+
+struct EventDownloadCancel: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `download_id`: String
+}
+
+extension EventDownloadCancel {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `download_id`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`download_id` = try c.decode(String.self, forKey: .`download_id`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`download_id`, forKey: .`download_id`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("download_cancel", forKey: .type)
+    }
+}
+
+struct EventDownloadDismiss: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `download_id`: String
+}
+
+extension EventDownloadDismiss {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `download_id`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`download_id` = try c.decode(String.self, forKey: .`download_id`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`download_id`, forKey: .`download_id`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("download_dismiss", forKey: .type)
+    }
+}
+
+struct EventDownloadResponse: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `effect_id`: String
+    var `status`: UInt16
+    var `headers`: [Header]
+}
+
+extension EventDownloadResponse {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `effect_id`
+        case `status`
+        case `headers`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`effect_id` = try c.decode(String.self, forKey: .`effect_id`)
+        self.`status` = try c.decode(UInt16.self, forKey: .`status`)
+        self.`headers` = try c.decode([Header].self, forKey: .`headers`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`effect_id`, forKey: .`effect_id`)
+        try c.encode(self.`status`, forKey: .`status`)
+        try c.encode(self.`headers`, forKey: .`headers`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("download_response", forKey: .type)
+    }
+}
+
+struct EventDownloadProgress: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `effect_id`: String
+    var `position`: Int64
+}
+
+extension EventDownloadProgress {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `effect_id`
+        case `position`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`effect_id` = try c.decode(String.self, forKey: .`effect_id`)
+        self.`position` = try c.decode(Int64.self, forKey: .`position`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`effect_id`, forKey: .`effect_id`)
+        try c.encode(self.`position`, forKey: .`position`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("download_progress", forKey: .type)
+    }
+}
+
+struct EventDownloadDone: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `effect_id`: String
+    var `position`: Int64
+    var `error`: TransportFailure?
+}
+
+extension EventDownloadDone {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `effect_id`
+        case `position`
+        case `error`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`effect_id` = try c.decode(String.self, forKey: .`effect_id`)
+        self.`position` = try c.decode(Int64.self, forKey: .`position`)
+        self.`error` = try c.decodeIfPresent(TransportFailure.self, forKey: .`error`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`effect_id`, forKey: .`effect_id`)
+        try c.encode(self.`position`, forKey: .`position`)
+        try c.encode(self.`error`, forKey: .`error`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("download_done", forKey: .type)
+    }
+}
+
 struct EventCompanionRefresh: Codable {
     var `api_version`: UInt32 = 1
     var `now_ms`: Int64
@@ -9248,6 +9559,10 @@ enum Effect: Codable {
     case `tls_probe`(EffectTlsProbe)
     case `terminal_output`(EffectTerminalOutput)
     case `file_fetch`(EffectFileFetch)
+    case `download_fetch`(EffectDownloadFetch)
+    case `download_write`(EffectDownloadWrite)
+    case `download_stop`(EffectDownloadStop)
+    case `download_delete`(EffectDownloadDelete)
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: ModelDiscriminator.self)
         let tag = try c.decode(String.self, forKey: .type)
@@ -9268,6 +9583,10 @@ enum Effect: Codable {
         case "tls_probe": self = .`tls_probe`(try EffectTlsProbe(from: decoder))
         case "terminal_output": self = .`terminal_output`(try EffectTerminalOutput(from: decoder))
         case "file_fetch": self = .`file_fetch`(try EffectFileFetch(from: decoder))
+        case "download_fetch": self = .`download_fetch`(try EffectDownloadFetch(from: decoder))
+        case "download_write": self = .`download_write`(try EffectDownloadWrite(from: decoder))
+        case "download_stop": self = .`download_stop`(try EffectDownloadStop(from: decoder))
+        case "download_delete": self = .`download_delete`(try EffectDownloadDelete(from: decoder))
         default: throw DecodingError.dataCorruptedError(forKey: .type, in: c, debugDescription: "Unknown model tag")
         }
     }
@@ -9289,6 +9608,10 @@ enum Effect: Codable {
         case .`tls_probe`(let value): try value.encode(to: encoder)
         case .`terminal_output`(let value): try value.encode(to: encoder)
         case .`file_fetch`(let value): try value.encode(to: encoder)
+        case .`download_fetch`(let value): try value.encode(to: encoder)
+        case .`download_write`(let value): try value.encode(to: encoder)
+        case .`download_stop`(let value): try value.encode(to: encoder)
+        case .`download_delete`(let value): try value.encode(to: encoder)
         }
     }
 }
@@ -9884,6 +10207,174 @@ extension EffectFileFetch {
         try c.encode(self.`tls`, forKey: .`tls`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
         try tag.encode("file_fetch", forKey: .type)
+    }
+}
+
+struct EffectDownloadFetch: Codable {
+    var `effect_id`: String
+    var `generation`: String
+    var `download_id`: String
+    var `transport`: DownloadTransport
+    var `attach`: Bool
+    var `url`: String
+    var `headers`: [Header]
+    var `offset`: Int64
+    var `end`: Int64?
+    var `idle_timeout_ms`: UInt32
+    var `tls`: Tls
+}
+
+extension EffectDownloadFetch {
+    private enum CodingKeys: String, CodingKey {
+        case `effect_id`
+        case `generation`
+        case `download_id`
+        case `transport`
+        case `attach`
+        case `url`
+        case `headers`
+        case `offset`
+        case `end`
+        case `idle_timeout_ms`
+        case `tls`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`effect_id` = try c.decode(String.self, forKey: .`effect_id`)
+        self.`generation` = try c.decode(String.self, forKey: .`generation`)
+        self.`download_id` = try c.decode(String.self, forKey: .`download_id`)
+        self.`transport` = try c.decode(DownloadTransport.self, forKey: .`transport`)
+        self.`attach` = try c.decode(Bool.self, forKey: .`attach`)
+        self.`url` = try c.decode(String.self, forKey: .`url`)
+        self.`headers` = try c.decode([Header].self, forKey: .`headers`)
+        self.`offset` = try c.decode(Int64.self, forKey: .`offset`)
+        self.`end` = try c.decodeIfPresent(Int64.self, forKey: .`end`)
+        self.`idle_timeout_ms` = try c.decode(UInt32.self, forKey: .`idle_timeout_ms`)
+        self.`tls` = try c.decode(Tls.self, forKey: .`tls`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`effect_id`, forKey: .`effect_id`)
+        try c.encode(self.`generation`, forKey: .`generation`)
+        try c.encode(self.`download_id`, forKey: .`download_id`)
+        try c.encode(self.`transport`, forKey: .`transport`)
+        try c.encode(self.`attach`, forKey: .`attach`)
+        try c.encode(self.`url`, forKey: .`url`)
+        try c.encode(self.`headers`, forKey: .`headers`)
+        try c.encode(self.`offset`, forKey: .`offset`)
+        try c.encode(self.`end`, forKey: .`end`)
+        try c.encode(self.`idle_timeout_ms`, forKey: .`idle_timeout_ms`)
+        try c.encode(self.`tls`, forKey: .`tls`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("download_fetch", forKey: .type)
+    }
+}
+
+struct EffectDownloadWrite: Codable {
+    var `effect_id`: String
+    var `generation`: String
+    var `request_id`: String
+    var `download_id`: String
+    var `offset`: Int64
+    var `truncate`: Bool
+    var `total`: Int64
+    var `validator`: String?
+    var `progress_interval_ms`: UInt32
+}
+
+extension EffectDownloadWrite {
+    private enum CodingKeys: String, CodingKey {
+        case `effect_id`
+        case `generation`
+        case `request_id`
+        case `download_id`
+        case `offset`
+        case `truncate`
+        case `total`
+        case `validator`
+        case `progress_interval_ms`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`effect_id` = try c.decode(String.self, forKey: .`effect_id`)
+        self.`generation` = try c.decode(String.self, forKey: .`generation`)
+        self.`request_id` = try c.decode(String.self, forKey: .`request_id`)
+        self.`download_id` = try c.decode(String.self, forKey: .`download_id`)
+        self.`offset` = try c.decode(Int64.self, forKey: .`offset`)
+        self.`truncate` = try c.decode(Bool.self, forKey: .`truncate`)
+        self.`total` = try c.decode(Int64.self, forKey: .`total`)
+        self.`validator` = try c.decodeIfPresent(String.self, forKey: .`validator`)
+        self.`progress_interval_ms` = try c.decode(UInt32.self, forKey: .`progress_interval_ms`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`effect_id`, forKey: .`effect_id`)
+        try c.encode(self.`generation`, forKey: .`generation`)
+        try c.encode(self.`request_id`, forKey: .`request_id`)
+        try c.encode(self.`download_id`, forKey: .`download_id`)
+        try c.encode(self.`offset`, forKey: .`offset`)
+        try c.encode(self.`truncate`, forKey: .`truncate`)
+        try c.encode(self.`total`, forKey: .`total`)
+        try c.encode(self.`validator`, forKey: .`validator`)
+        try c.encode(self.`progress_interval_ms`, forKey: .`progress_interval_ms`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("download_write", forKey: .type)
+    }
+}
+
+struct EffectDownloadStop: Codable {
+    var `effect_id`: String
+    var `generation`: String
+    var `request_id`: String
+}
+
+extension EffectDownloadStop {
+    private enum CodingKeys: String, CodingKey {
+        case `effect_id`
+        case `generation`
+        case `request_id`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`effect_id` = try c.decode(String.self, forKey: .`effect_id`)
+        self.`generation` = try c.decode(String.self, forKey: .`generation`)
+        self.`request_id` = try c.decode(String.self, forKey: .`request_id`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`effect_id`, forKey: .`effect_id`)
+        try c.encode(self.`generation`, forKey: .`generation`)
+        try c.encode(self.`request_id`, forKey: .`request_id`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("download_stop", forKey: .type)
+    }
+}
+
+struct EffectDownloadDelete: Codable {
+    var `effect_id`: String
+    var `generation`: String
+    var `download_id`: String
+}
+
+extension EffectDownloadDelete {
+    private enum CodingKeys: String, CodingKey {
+        case `effect_id`
+        case `generation`
+        case `download_id`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`effect_id` = try c.decode(String.self, forKey: .`effect_id`)
+        self.`generation` = try c.decode(String.self, forKey: .`generation`)
+        self.`download_id` = try c.decode(String.self, forKey: .`download_id`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`effect_id`, forKey: .`effect_id`)
+        try c.encode(self.`generation`, forKey: .`generation`)
+        try c.encode(self.`download_id`, forKey: .`download_id`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("download_delete", forKey: .type)
     }
 }
 
@@ -12032,6 +12523,182 @@ enum FileKind: String, Codable {
     case `download`
     case `audio`
     case `html`
+}
+
+enum DownloadTransport: String, Codable {
+    case `app`
+    case `system`
+}
+
+enum DownloadState: String, Codable {
+    case `waiting`
+    case `downloading`
+    case `reconnecting`
+    case `finished`
+    case `failed`
+    case `cancelled`
+}
+
+enum DownloadWaiting: String, Codable {
+    case `network`
+    case `host`
+    case `app`
+    case `queue`
+}
+
+enum DownloadFallback: String, Codable {
+    case `host_too_old`
+    case `not_supported`
+}
+
+struct DownloadResume: Codable {
+    var `received`: Int64
+    var `total`: Int64? = nil
+    var `validator`: String? = nil
+    var `attach`: Bool = false
+}
+
+extension DownloadResume {
+    private enum CodingKeys: String, CodingKey {
+        case `received`
+        case `total`
+        case `validator`
+        case `attach`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`received` = try c.decode(Int64.self, forKey: .`received`)
+        if !c.contains(.`total`) { self.`total` = nil } else {
+        self.`total` = try c.decodeIfPresent(Int64.self, forKey: .`total`)
+        }
+        if !c.contains(.`validator`) { self.`validator` = nil } else {
+        self.`validator` = try c.decodeIfPresent(String.self, forKey: .`validator`)
+        }
+        if !c.contains(.`attach`) { self.`attach` = false } else {
+        self.`attach` = try c.decode(Bool.self, forKey: .`attach`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`received`, forKey: .`received`)
+        try c.encode(self.`total`, forKey: .`total`)
+        try c.encode(self.`validator`, forKey: .`validator`)
+        try c.encode(self.`attach`, forKey: .`attach`)
+    }
+}
+
+struct Download: Codable {
+    var `download_id`: String
+    var `path`: String
+    var `state`: DownloadState
+    var `received`: Int64
+    var `total`: Int64? = nil
+    var `transport`: DownloadTransport
+    var `fallback`: DownloadFallback? = nil
+    var `waiting_for`: DownloadWaiting? = nil
+    var `can_resume`: Bool = false
+    var `error`: LocalError? = nil
+}
+
+extension Download {
+    private enum CodingKeys: String, CodingKey {
+        case `download_id`
+        case `path`
+        case `state`
+        case `received`
+        case `total`
+        case `transport`
+        case `fallback`
+        case `waiting_for`
+        case `can_resume`
+        case `error`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`download_id` = try c.decode(String.self, forKey: .`download_id`)
+        self.`path` = try c.decode(String.self, forKey: .`path`)
+        self.`state` = try c.decode(DownloadState.self, forKey: .`state`)
+        self.`received` = try c.decode(Int64.self, forKey: .`received`)
+        if !c.contains(.`total`) { self.`total` = nil } else {
+        self.`total` = try c.decodeIfPresent(Int64.self, forKey: .`total`)
+        }
+        self.`transport` = try c.decode(DownloadTransport.self, forKey: .`transport`)
+        if !c.contains(.`fallback`) { self.`fallback` = nil } else {
+        self.`fallback` = try c.decodeIfPresent(DownloadFallback.self, forKey: .`fallback`)
+        }
+        if !c.contains(.`waiting_for`) { self.`waiting_for` = nil } else {
+        self.`waiting_for` = try c.decodeIfPresent(DownloadWaiting.self, forKey: .`waiting_for`)
+        }
+        if !c.contains(.`can_resume`) { self.`can_resume` = false } else {
+        self.`can_resume` = try c.decode(Bool.self, forKey: .`can_resume`)
+        }
+        if !c.contains(.`error`) { self.`error` = nil } else {
+        self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`download_id`, forKey: .`download_id`)
+        try c.encode(self.`path`, forKey: .`path`)
+        try c.encode(self.`state`, forKey: .`state`)
+        try c.encode(self.`received`, forKey: .`received`)
+        try c.encode(self.`total`, forKey: .`total`)
+        try c.encode(self.`transport`, forKey: .`transport`)
+        try c.encode(self.`fallback`, forKey: .`fallback`)
+        try c.encode(self.`waiting_for`, forKey: .`waiting_for`)
+        try c.encode(self.`can_resume`, forKey: .`can_resume`)
+        try c.encode(self.`error`, forKey: .`error`)
+    }
+}
+
+struct DownloadsView: Codable {
+    var `items`: [Download] = []
+}
+
+extension DownloadsView {
+    private enum CodingKeys: String, CodingKey {
+        case `items`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`items`) { self.`items` = [] } else {
+        self.`items` = try c.decode([Download].self, forKey: .`items`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`items`, forKey: .`items`)
+    }
+}
+
+struct DownloadsQuery: Codable {
+    var `api_version`: UInt32
+    var `revision`: String
+    var `data`: DownloadsView?
+    var `error`: LocalError?
+}
+
+extension DownloadsQuery {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `revision`
+        case `data`
+        case `error`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        self.`revision` = try c.decode(String.self, forKey: .`revision`)
+        self.`data` = try c.decodeIfPresent(DownloadsView.self, forKey: .`data`)
+        self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`revision`, forKey: .`revision`)
+        try c.encode(self.`data`, forKey: .`data`)
+        try c.encode(self.`error`, forKey: .`error`)
+    }
 }
 
 enum AttentionStatus: String, Codable {

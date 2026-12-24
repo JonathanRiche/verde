@@ -10,6 +10,7 @@ const attention = @import("attention.zig");
 const manage = @import("manage.zig");
 const git = @import("git_changes.zig");
 const files = @import("files.zig");
+const downloads = @import("downloads.zig");
 const explorer = @import("workspace_explorer.zig");
 const companion = @import("companion.zig");
 const schedules = @import("schedules.zig");
@@ -129,6 +130,14 @@ pub const types = .{
     .{ "PushNotification", push.Notification },
     .{ "AttentionKind", attention.Kind },
     .{ "FileKind", files.Kind },
+    .{ "DownloadTransport", downloads.Transport },
+    .{ "DownloadState", downloads.Status },
+    .{ "DownloadWaiting", downloads.Waiting },
+    .{ "DownloadFallback", downloads.Fallback },
+    .{ "DownloadResume", downloads.Resume },
+    .{ "Download", downloads.Download },
+    .{ "DownloadsView", downloads.View },
+    .{ "DownloadsQuery", wire.Query(downloads.View) },
     .{ "AttentionStatus", attention.Status },
     .{ "AttentionItem", attention.Item },
     .{ "AttentionNeed", attention.Need },

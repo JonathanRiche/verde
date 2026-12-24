@@ -46,6 +46,18 @@ pub fn lastModified(buffer: *[64]u8, timestamp: std.Io.Timestamp) []const u8 {
     }) catch unreachable;
 }
 
+/// Strong: names one state of one file. Whole seconds are too coarse for a file
+/// that is rebuilt in place, and the change time also moves when a copy
+/// restores an older modification time.
+pub fn entityTag(buffer: *[128]u8, stat: std.Io.File.Stat) []const u8 {
+    return std.fmt.bufPrint(buffer, "\"{x}-{x}-{x}-{x}\"", .{
+        stat.size,
+        @as(u96, @bitCast(stat.mtime.nanoseconds)),
+        @as(u96, @bitCast(stat.ctime.nanoseconds)),
+        stat.inode,
+    }) catch unreachable;
+}
+
 /// Send only from the confined file, never reopen a path. Memory is 64 KiB
 /// regardless of file size; a truncated file/failed read aborts the connection.
 pub fn respond(io: std.Io, request: *std.http.Server.Request, file: std.Io.File, stat: std.Io.File.Stat, extra_headers: []const std.http.Header) !void {
@@ -55,6 +67,8 @@ pub fn respond(io: std.Io, request: *std.http.Server.Request, file: std.Io.File,
     var duplicate_if_range = false;
     var date_buffer: [64]u8 = undefined;
     const modified = lastModified(&date_buffer, stat.mtime);
+    var tag_buffer: [128]u8 = undefined;
+    const tag = entityTag(&tag_buffer, stat);
     var headers_it = request.iterateHeaders();
     while (headers_it.next()) |header| {
         if (std.ascii.eqlIgnoreCase(header.name, "if-range")) {
@@ -68,19 +82,21 @@ pub fn respond(io: std.Io, request: *std.http.Server.Request, file: std.Io.File,
     }
     // RFC 9110: Range applies to GET; HEAD describes the complete representation.
     var range: ByteRange = .{ .start = 0, .length = stat.size };
-    const validator_matches = !duplicate_if_range and (if (if_range) |value| std.mem.eql(u8, value, modified) else true);
+    const validator_matches = !duplicate_if_range and (if (if_range) |value| std.mem.eql(u8, value, tag) or std.mem.eql(u8, value, modified) else true);
     const partial = request.head.method == .GET and range_value != null and validator_matches;
     if (partial and !invalid) range = parseRange(range_value.?, stat.size) catch blk: {
         invalid = true;
         break :blk range;
     };
     var headers: [32]std.http.Header = undefined;
-    std.debug.assert(extra_headers.len + 3 <= headers.len);
+    std.debug.assert(extra_headers.len + 4 <= headers.len);
     @memcpy(headers[0..extra_headers.len], extra_headers);
     var count = extra_headers.len;
     headers[count] = .{ .name = "accept-ranges", .value = "bytes" };
     count += 1;
     headers[count] = .{ .name = "last-modified", .value = modified };
+    count += 1;
+    headers[count] = .{ .name = "etag", .value = tag };
     count += 1;
     var range_buffer: [96]u8 = undefined;
     if (partial) {
@@ -190,6 +206,7 @@ test "file HTTP responses preserve small text and implement range and HEAD heade
         try t.expect(std.mem.indexOf(u8, response, case[4]) != null);
         try t.expect(std.mem.indexOf(u8, response, "accept-ranges: bytes\r\n") != null);
         try t.expect(std.mem.indexOf(u8, response, "last-modified: ") != null);
+        try t.expect(std.mem.indexOf(u8, response, "etag: \"") != null);
         try t.expect(std.mem.indexOf(u8, response, "content-disposition: inline\r\n") != null);
         const body_start = (std.mem.indexOf(u8, response, "\r\n\r\n") orelse return error.MissingHeaders) + 4;
         try t.expectEqualStrings(case[3], response[body_start..]);
@@ -202,6 +219,59 @@ test "file HTTP responses preserve small text and implement range and HEAD heade
     defer t.allocator.free(conditional);
     try t.expect(std.mem.indexOf(u8, conditional, "206 Partial Content") != null);
     try t.expect(std.mem.endsWith(u8, conditional, "\r\n\r\n234"));
+}
+
+test "an entity tag resumes the same file and never a changed one" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "app.apk", .data = "0123456789" });
+    var before_buffer: [128]u8 = undefined;
+    var date_buffer: [64]u8 = undefined;
+    const original = try tmp.dir.openFile(io, "app.apk", .{ .mode = .read_write });
+    defer original.close(io);
+    const first = try original.stat(io);
+    const tag = entityTag(&before_buffer, first);
+    const resume_headers = try std.fmt.allocPrint(t.allocator, "Range: bytes=4-\r\nIf-Range: {s}\r\n", .{tag});
+    defer t.allocator.free(resume_headers);
+    const same = try testResponse(original, "GET", resume_headers);
+    defer t.allocator.free(same);
+    try t.expect(std.mem.indexOf(u8, same, "206 Partial Content") != null);
+    try t.expect(std.mem.indexOf(u8, same, tag) != null);
+    try t.expect(std.mem.endsWith(u8, same, "\r\n\r\n456789"));
+    // HEAD names the same version.
+    const head = try testResponse(original, "HEAD", "");
+    defer t.allocator.free(head);
+    try t.expect(std.mem.indexOf(u8, head, tag) != null);
+
+    // Another file of the same size put in its place within the same second.
+    try tmp.dir.writeFile(io, .{ .sub_path = "next.apk", .data = "abcdefghij" });
+    const next = try tmp.dir.openFile(io, "next.apk", .{ .mode = .read_write });
+    defer next.close(io);
+    try next.setTimestamps(io, .{ .modify_timestamp = .{ .new = first.mtime } });
+    var next_date: [64]u8 = undefined;
+    try t.expectEqualStrings(lastModified(&date_buffer, first.mtime), lastModified(&next_date, (try next.stat(io)).mtime));
+    const replaced = try testResponse(next, "GET", resume_headers);
+    defer t.allocator.free(replaced);
+    try t.expect(std.mem.indexOf(u8, replaced, "200 OK") != null);
+    try t.expect(std.mem.endsWith(u8, replaced, "\r\n\r\nabcdefghij"));
+
+    // Rewritten in place: same inode and size, one nanosecond apart.
+    var other: std.Io.File.Stat = first;
+    other.mtime.nanoseconds += 1;
+    var other_buffer: [128]u8 = undefined;
+    try t.expect(!std.mem.eql(u8, tag, entityTag(&other_buffer, other)));
+    // A weak or duplicated validator proves nothing.
+    for ([_][]const u8{ "W/", "" }, [_]bool{ false, true }) |prefix, twice| {
+        const line = try std.fmt.allocPrint(t.allocator, "If-Range: {s}{s}\r\n", .{ prefix, tag });
+        defer t.allocator.free(line);
+        const wire = try std.fmt.allocPrint(t.allocator, "Range: bytes=4-\r\n{s}{s}", .{ line, if (twice) line else "" });
+        defer t.allocator.free(wire);
+        const whole = try testResponse(original, "GET", wire);
+        defer t.allocator.free(whole);
+        try t.expect(std.mem.indexOf(u8, whole, "200 OK") != null);
+    }
 }
 
 test "file HTTP streams a complete file larger than 32 MiB from its held descriptor" {

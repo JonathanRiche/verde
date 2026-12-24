@@ -538,6 +538,17 @@ fn handleRequest(
         return;
     }
 
+    if (std.mem.eql(u8, split.path, "/api/file") and hasHeader(request, FILE_PASS_HEADER)) {
+        if (!requestOriginAllowed(config, request_envelope, request, false)) {
+            eraseHeaderValues(request, FILE_PASS_HEADER);
+            try respondJson(request, .forbidden, "{\"ok\":false,\"error\":\"origin_forbidden\"}");
+            return;
+        }
+        const devices: PairedDevices = .{ .allocator = allocator, .daemon = daemon, .auth = auth };
+        if (!try acceptFilePass(allocator, io, auth, devices, split, request)) return;
+        return serveWorkspaceFile(allocator, io, config, daemon, env_map, split, request);
+    }
+
     if (isApiPath(split.path)) {
         const auth_context = try authenticateApi(auth, io, request) orelse {
             try respondUnauthorized(request);
@@ -1377,6 +1388,11 @@ fn handleApi(
         return;
     }
 
+    if (std.mem.eql(u8, split.path, FILE_PASS_PATH)) {
+        const devices: PairedDevices = .{ .allocator = allocator, .daemon = daemon, .auth = auth };
+        return handleFilePassRequest(allocator, io, auth, devices, auth_context, request);
+    }
+
     if (std.mem.eql(u8, split.path, "/api/desktop")) {
         if (auth_context == .pair) return respondJson(request, .forbidden, "{\"ok\":false,\"error\":\"owner_required\"}");
         if (request.head.method != .GET) return respondMethodNotAllowed(request);
@@ -1602,14 +1618,134 @@ fn handleWorkspaceFile(
     split: SplitTarget,
     request: *std.http.Server.Request,
 ) !void {
-    if (!try authorizeApiContext(
-        allocator,
-        daemon,
-        auth,
-        auth_context,
-        headless.access_protocol.scopeBit(.repository_read),
-        request,
-    )) return;
+    const devices: PairedDevices = .{ .allocator = allocator, .daemon = daemon, .auth = auth };
+    if (!try authorizeFileContext(devices, auth_context, .repository_read, request)) return;
+    try serveWorkspaceFile(allocator, io, config, daemon, env_map, split, request);
+}
+
+const FILE_PASS_PATH = "/api/file/pass";
+const FILE_PASS_HEADER = "X-Verde-File-Pass";
+const MAX_FILE_PASS_BODY_BYTES = 3 * std.fs.max_path_bytes;
+
+/// Re-checks a paired device with the daemon. Injected so tests can refuse one.
+const PairedDevices = struct {
+    allocator: std.mem.Allocator,
+    daemon: *daemon_mod.Daemon,
+    auth: *auth_mod.Service,
+
+    fn check(self: PairedDevices, device_id: *const [32]u8, scope: headless.access_protocol.Scope) DeviceAuthorizationStatus {
+        return checkPairedDevice(self.allocator, self.daemon, self.auth, device_id, headless.access_protocol.scopeBit(scope));
+    }
+};
+
+/// Like `authorizeApiContext`, but an unreachable daemon answers 503: a phone
+/// resumes its download after a restart instead of reading it as a refusal.
+fn authorizeFileContext(devices: anytype, context: AuthContext, scope: headless.access_protocol.Scope, request: *std.http.Server.Request) !bool {
+    const claims = switch (context) {
+        .owner_bearer, .owner_session => return true,
+        .pair => |claims| claims,
+    };
+    if (!headless.access_protocol.scopeMaskContains(claims.scope_mask, headless.access_protocol.scopeBit(scope))) {
+        try respondJson(request, .forbidden, "{\"ok\":false,\"error\":\"insufficient_scope\"}");
+        return false;
+    }
+    return respondDeviceStatus(devices.check(&claims.device_id, scope), request);
+}
+
+fn respondDeviceStatus(status: DeviceAuthorizationStatus, request: *std.http.Server.Request) !bool {
+    switch (status) {
+        .authorized => return true,
+        .rejected => try respondJson(request, .forbidden, "{\"ok\":false,\"error\":\"insufficient_scope\"}"),
+        .unavailable => try respondDaemonUnavailable(request),
+    }
+    return false;
+}
+
+/// `POST /api/file/pass {"path"}`: a paired device trades its bearer for a pass
+/// that reads this one file. The path is only checked for shape here; confinement
+/// happens on every use, so 404 always means a gateway without passes.
+fn handleFilePassRequest(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    auth: *auth_mod.Service,
+    devices: anytype,
+    context: AuthContext,
+    request: *std.http.Server.Request,
+) !void {
+    if (request.head.method != .POST) return respondMethodNotAllowed(request);
+    const claims = switch (context) {
+        .pair => |claims| claims,
+        else => return respondJson(request, .forbidden, "{\"ok\":false,\"error\":\"paired_device_required\"}"),
+    };
+    if (!try authorizeFileContext(devices, context, .repository_read, request)) return;
+    if (!contentTypeIsJson(requestContentType(request)))
+        return respondJson(request, .unsupported_media_type, "{\"ok\":false,\"error\":\"expected_json\"}");
+    const body = readBoundedSecretBody(allocator, request, MAX_FILE_PASS_BODY_BYTES) catch |err| switch (err) {
+        error.AccessBodyTooLarge => {
+            request.head.keep_alive = false;
+            return respondJson(request, .payload_too_large, "{\"ok\":false,\"error\":\"path_too_long\"}");
+        },
+        else => return err,
+    };
+    defer allocator.free(body);
+    var parsed = std.json.parseFromSlice(struct { path: []const u8 }, allocator, body, .{}) catch
+        return respondJson(request, .bad_request, "{\"ok\":false,\"error\":\"invalid_pass_request\"}");
+    defer parsed.deinit();
+    if (!validServedFilePath(parsed.value.path))
+        return respondJson(request, .bad_request, "{\"ok\":false,\"error\":\"invalid_path\"}");
+    var pass = auth.pair_credentials.issueFilePass(io, &claims.device_id, parsed.value.path, auth_mod.nowMillis(io)) catch |err| switch (err) {
+        error.Canceled => return err,
+        else => return respondJson(request, .service_unavailable, "{\"ok\":false,\"error\":\"pass_capacity\"}"),
+    };
+    defer std.crypto.secureZero(u8, &pass);
+    // A duration, not a date: the phone's clock may disagree with this one.
+    var reply_buffer: [160]u8 = undefined;
+    defer std.crypto.secureZero(u8, &reply_buffer);
+    const reply = std.fmt.bufPrint(&reply_buffer, "{{\"pass\":\"{s}\",\"expires_in_ms\":{d}}}", .{ pass, auth_mod.FILE_PASS_TTL_MS }) catch unreachable;
+    try respondJson(request, .ok, reply);
+}
+
+/// A request that presents a pass is judged by the pass alone. Answers it and
+/// returns false unless the pass is live, names exactly this path, and its
+/// device is still paired with `repository:read`.
+fn acceptFilePass(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    auth: *auth_mod.Service,
+    devices: anytype,
+    split: SplitTarget,
+    request: *std.http.Server.Request,
+) !bool {
+    const path = try decodeQueryComponent(allocator, queryValue(split.query, "path") orelse "");
+    defer allocator.free(path);
+    const known = switch (uniqueHeaderValue(request, FILE_PASS_HEADER)) {
+        .value => |pass| try auth.pair_credentials.validateFilePass(io, pass, path, auth_mod.nowMillis(io)),
+        else => null,
+    };
+    // Before any answer: a sent response ends access to the request's headers.
+    eraseHeaderValues(request, FILE_PASS_HEADER);
+    if (request.head.method != .GET and request.head.method != .HEAD) {
+        try respondMethodNotAllowed(request);
+        return false;
+    }
+    const device_id = known orelse {
+        // Unknown, expired and another file's pass look the same.
+        try respondUnauthorized(request);
+        return false;
+    };
+    return respondDeviceStatus(devices.check(&device_id, .repository_read), request);
+}
+
+/// Serves an already authorized request: path confinement, type rules, then bytes.
+fn serveWorkspaceFile(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    config: config_mod,
+    daemon: *daemon_mod.Daemon,
+    env_map: *const std.process.Environ.Map,
+    split: SplitTarget,
+    request: *std.http.Server.Request,
+) !void {
     if (request.head.method != .GET and request.head.method != .HEAD) return respondMethodNotAllowed(request);
 
     const raw_path = queryValue(split.query, "path") orelse {
@@ -1711,7 +1847,8 @@ fn handleAttachedVideo(
     split: SplitTarget,
     request: *std.http.Server.Request,
 ) !void {
-    if (!try authorizeApiContext(allocator, daemon, auth, auth_context, headless.access_protocol.scopeBit(.chat_read), request)) return;
+    const devices: PairedDevices = .{ .allocator = allocator, .daemon = daemon, .auth = auth };
+    if (!try authorizeFileContext(devices, auth_context, .chat_read, request)) return;
     if (request.head.method != .GET and request.head.method != .HEAD) return respondMethodNotAllowed(request);
     const workspace_id = try decodeQueryComponent(allocator, queryValue(split.query, "workspace_id") orelse "");
     defer allocator.free(workspace_id);
@@ -2735,11 +2872,26 @@ fn authorizePairClaimsPolicy(
     required_mask: u16,
 ) ?@import("paired_clients.zig").Manager.VerifiedPolicy {
     if (claims.deadline_ms <= auth_mod.nowMillis(daemon.io)) return null;
-    const scope_names = headless.access_protocol.scopeNamesAlloc(allocator, required_mask) catch return null;
+    return switch (checkPairedDevice(allocator, daemon, auth, &claims.device_id, required_mask)) {
+        .authorized => |max_mode| .{ .max_access_mode = max_mode },
+        .rejected, .unavailable => null,
+    };
+}
+
+/// Ask the daemon whether this device is still paired with these scopes, and
+/// drop everything it holds here when it is not.
+fn checkPairedDevice(
+    allocator: std.mem.Allocator,
+    daemon: *daemon_mod.Daemon,
+    auth: *auth_mod.Service,
+    device_id: *const [32]u8,
+    required_mask: u16,
+) DeviceAuthorizationStatus {
+    const scope_names = headless.access_protocol.scopeNamesAlloc(allocator, required_mask) catch return .unavailable;
     defer allocator.free(scope_names);
     const params: headless.access_protocol.DeviceAuthorizeRequest = .{
         .access_protocol_version = headless.access_protocol.ACCESS_PROTOCOL_VERSION,
-        .device_id = claims.device_id[0..],
+        .device_id = device_id,
         .required_scopes = scope_names,
     };
     const result = callMethodTargetedAfterBootstrap(
@@ -2747,30 +2899,19 @@ fn authorizePairClaimsPolicy(
         daemon,
         headless.access_protocol.METHOD_DAEMON_DEVICE_AUTHORIZE,
         params,
-    ) catch return null;
+    ) catch return .unavailable;
     defer {
         std.crypto.secureZero(u8, result.json);
         allocator.free(result.json);
     }
-    return switch (deviceAuthorizationStatus(
-        allocator,
-        result.json,
-        claims.device_id[0..],
-        required_mask,
-    )) {
-        .authorized => |max_mode| .{ .max_access_mode = max_mode },
-        .rejected => rejected: {
-            auth.pair_credentials.clearDeviceCredentials(
-                daemon.io,
-                claims.device_id[0..],
-            ) catch {};
-            auth.paired_clients.closeDevice(allocator, daemon.io, daemon, &claims.device_id) catch |err| {
-                if (err == error.Canceled) daemon.io.recancel();
-            };
-            break :rejected null;
-        },
-        .unavailable => null,
-    };
+    const status = deviceAuthorizationStatus(allocator, result.json, device_id, required_mask);
+    if (status == .rejected) {
+        auth.pair_credentials.clearDeviceCredentials(daemon.io, device_id) catch {};
+        auth.paired_clients.closeDevice(allocator, daemon.io, daemon, device_id) catch |err| {
+            if (err == error.Canceled) daemon.io.recancel();
+        };
+    }
+    return status;
 }
 
 const DeviceAuthorizationStatus = union(enum) {
@@ -2971,6 +3112,10 @@ fn uniqueHeaderValue(request: *const std.http.Server.Request, name: []const u8) 
         found = header.value;
     }
     return if (found) |value| .{ .value = value } else .none;
+}
+
+fn hasHeader(request: *const std.http.Server.Request, name: []const u8) bool {
+    return uniqueHeaderValue(request, name) != .none;
 }
 
 fn eraseHeaderValues(request: *const std.http.Server.Request, name: []const u8) void {
@@ -4520,6 +4665,129 @@ test "workspace file route integrates confinement errors metadata and streaming"
             }
         }
     }
+}
+
+test "a file pass reads one file for its paired device and nothing else" {
+    const t = std.testing;
+    const io = t.io;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buffer[0..try tmp.dir.realPath(io, &path_buffer)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "my app.apk", .data = "0123456789" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "other.apk", .data = "other" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "token", .data = "test-only-gateway-token-01234567890123456789", .flags = .{ .permissions = .fromMode(0o600) } });
+    var auth = try auth_mod.Service.initFromTokenFile(t.allocator, io, try std.fs.path.join(a, &.{ root, "token" }), .{}, .{});
+    defer auth.deinit();
+    var daemon = daemon_mod.Daemon.init(t.allocator, io, .{});
+    defer daemon.deinit();
+    try daemon.workspace_roots.roots.append(t.allocator, try t.allocator.dupe(u8, root));
+    daemon.workspace_roots.fetched_at_ms = auth_mod.nowMillis(io);
+    daemon.workspace_roots.ttl_ms = std.math.maxInt(i64);
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    const Devices = struct {
+        status: DeviceAuthorizationStatus = .{ .authorized = null },
+        fn check(self: @This(), device_id: *const [32]u8, scope: headless.access_protocol.Scope) DeviceAuthorizationStatus {
+            std.testing.expectEqual(@as([32]u8, @splat('a')), device_id.*) catch return .unavailable;
+            std.testing.expectEqual(headless.access_protocol.Scope.repository_read, scope) catch return .unavailable;
+            return self.status;
+        }
+    };
+    const Call = struct {
+        fn send(arena: std.mem.Allocator, method: []const u8, target: []const u8, extra: []const u8, body: []const u8, ctx: anytype) ![]const u8 {
+            const wire = try std.fmt.allocPrint(arena, "{s} {s} HTTP/1.1\r\nHost: 127.0.0.1:6783\r\n{s}\r\n{s}", .{ method, target, extra, body });
+            var input = std.Io.Reader.fixed(wire);
+            var output: std.Io.Writer.Allocating = .init(arena);
+            var server = std.http.Server.init(&input, &output.writer);
+            var request = try server.receiveHead();
+            try ctx.run(&request);
+            return output.written();
+        }
+    };
+    const Issue = struct {
+        arena: std.mem.Allocator,
+        auth: *auth_mod.Service,
+        devices: Devices = .{},
+        context: AuthContext,
+        fn run(self: @This(), request: *std.http.Server.Request) !void {
+            try handleFilePassRequest(self.arena, std.testing.io, self.auth, self.devices, self.context, request);
+        }
+    };
+    const Use = struct {
+        arena: std.mem.Allocator,
+        auth: *auth_mod.Service,
+        daemon: *daemon_mod.Daemon,
+        env: *std.process.Environ.Map,
+        devices: Devices = .{},
+        fn run(self: @This(), request: *std.http.Server.Request) !void {
+            const split = splitTarget(request.head.target);
+            if (try acceptFilePass(self.arena, std.testing.io, self.auth, self.devices, split, request))
+                try serveWorkspaceFile(self.arena, std.testing.io, .{}, self.daemon, self.env, split, request);
+        }
+    };
+    const pair: AuthContext = .{ .pair = .{ .device_id = @splat('a'), .scope_mask = headless.access_protocol.scopeBit(.repository_read), .deadline_ms = std.math.maxInt(i64) } };
+    const unscoped: AuthContext = .{ .pair = .{ .device_id = @splat('a'), .scope_mask = headless.access_protocol.scopeBit(.chat_read), .deadline_ms = std.math.maxInt(i64) } };
+    const ask = try std.fmt.allocPrint(a, "{{\"path\":\"{s}/my app.apk\"}}", .{root});
+    const json = try std.fmt.allocPrint(a, "Content-Type: application/json\r\nContent-Length: {d}\r\n", .{ask.len});
+    const refused = [_]struct { Issue, []const u8, []const u8, []const u8, []const u8 }{
+        .{ .{ .arena = a, .auth = &auth, .context = .owner_bearer }, "POST", json, ask, "403 Forbidden" },
+        .{ .{ .arena = a, .auth = &auth, .context = unscoped }, "POST", json, ask, "403 Forbidden" },
+        .{ .{ .arena = a, .auth = &auth, .context = pair, .devices = .{ .status = .rejected } }, "POST", json, ask, "403 Forbidden" },
+        .{ .{ .arena = a, .auth = &auth, .context = pair, .devices = .{ .status = .unavailable } }, "POST", json, ask, "503 Service Unavailable" },
+        .{ .{ .arena = a, .auth = &auth, .context = pair }, "GET", "", "", "405 Method Not Allowed" },
+        .{ .{ .arena = a, .auth = &auth, .context = pair }, "POST", "Content-Type: application/json\r\nContent-Length: 18\r\n", "{\"path\":\"/a/../b\"}", "400 Bad Request" },
+        .{ .{ .arena = a, .auth = &auth, .context = pair }, "POST", "Content-Type: application/json\r\nContent-Length: 2\r\n", "{}", "400 Bad Request" },
+    };
+    for (refused) |case| {
+        const response = try Call.send(a, case[1], FILE_PASS_PATH, case[2], case[3], case[0]);
+        try t.expect(std.mem.indexOf(u8, response, case[4]) != null);
+        try t.expect(std.mem.indexOf(u8, response, "\"pass\"") == null);
+    }
+    const issued = try Call.send(a, "POST", FILE_PASS_PATH, json, ask, @as(Issue, .{ .arena = a, .auth = &auth, .context = pair }));
+    try t.expect(std.mem.indexOf(u8, issued, "200 OK") != null);
+    try t.expect(std.mem.indexOf(u8, issued, "cache-control: no-store") != null);
+    const reply = try std.json.parseFromSliceLeaky(struct { pass: []const u8, expires_in_ms: i64 }, a, issued[std.mem.indexOf(u8, issued, "\r\n\r\n").? + 4 ..], .{});
+    try t.expectEqual(auth_mod.FILE_PASS_TTL_MS, reply.expires_in_ms);
+
+    const use: Use = .{ .arena = a, .auth = &auth, .daemon = &daemon, .env = &env };
+    const own = try std.fmt.allocPrint(a, "/api/file?download=1&path={s}/my%20app.apk", .{root});
+    const header = try std.fmt.allocPrint(a, "{s}: {s}\r\n", .{ FILE_PASS_HEADER, reply.pass });
+    const ranged = try std.fmt.allocPrint(a, "{s}Range: bytes=4-\r\n", .{header});
+    const twice = try std.fmt.allocPrint(a, "{s}{s}", .{ header, header });
+    var gone = use;
+    gone.devices.status = .rejected;
+    var restarting = use;
+    restarting.devices.status = .unavailable;
+    const cases = [_]struct { Use, []const u8, []const u8, []const u8, []const u8, []const u8 }{
+        .{ use, "GET", own, header, "200 OK", "0123456789" },
+        .{ use, "GET", own, ranged, "206 Partial Content", "456789" },
+        .{ use, "HEAD", own, header, "200 OK", "" },
+        .{ use, "POST", own, header, "405 Method Not Allowed", "method_not_allowed" },
+        .{ use, "GET", try std.fmt.allocPrint(a, "/api/file?download=1&path={s}/other.apk", .{root}), header, "401 Unauthorized", "unauthorized" },
+        .{ use, "GET", "/api/file?download=1", header, "401 Unauthorized", "unauthorized" },
+        .{ use, "GET", own, twice, "401 Unauthorized", "unauthorized" },
+        .{ use, "GET", own, FILE_PASS_HEADER ++ ": " ++ @as([64]u8, @splat('0')) ++ "\r\n", "401 Unauthorized", "unauthorized" },
+        .{ gone, "GET", own, header, "403 Forbidden", "insufficient_scope" },
+        .{ restarting, "GET", own, header, "503 Service Unavailable", "daemon_unavailable" },
+    };
+    for (cases) |case| {
+        const response = try Call.send(a, case[1], case[2], case[3], "", case[0]);
+        try t.expect(std.mem.indexOf(u8, response, case[4]) != null);
+        const rest = response[std.mem.indexOf(u8, response, "\r\n\r\n").? + 4 ..];
+        if (case[4][0] == '2') try t.expectEqualStrings(case[5], rest) else try t.expect(std.mem.indexOf(u8, rest, case[5]) != null);
+        try t.expect(std.mem.indexOf(u8, response, reply.pass) == null);
+    }
+    // Confinement still decides: a pass for a path outside every workspace opens nothing.
+    const outside = try auth.pair_credentials.issueFilePass(io, &@as([32]u8, @splat('a')), "/etc/hostname", auth_mod.nowMillis(io));
+    const escaped = try Call.send(a, "GET", "/api/file?path=/etc/hostname", try std.fmt.allocPrint(a, "{s}: {s}\r\n", .{ FILE_PASS_HEADER, outside }), "", use);
+    try t.expect(std.mem.indexOf(u8, escaped, "path_outside_workspace") != null);
+    // Unpairing ends the pass.
+    try auth.pair_credentials.clearDeviceCredentials(io, &@as([32]u8, @splat('a')));
+    try t.expect(std.mem.indexOf(u8, try Call.send(a, "GET", own, header, "", use), "401 Unauthorized") != null);
 }
 
 test "attached video route serves only stored video bytes by id" {

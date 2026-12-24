@@ -43,6 +43,8 @@ const clip_base64 = blk: {
 };
 const photo_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 const step_timeout_ms = 30_000;
+const download_name = "my app.apk";
+const download_bytes = 300_000;
 const watchdog_ms = 240_000;
 
 // ---------------------------------------------------------------------------
@@ -727,6 +729,11 @@ const World = struct {
     /// Owner-side seeding (the desktop's role): one workspace whose project
     /// directory lives in the temporary tree.
     fn seedWorkspace(w: *World) !void {
+        var pattern: [download_bytes]u8 = undefined;
+        for (&pattern, 0..) |*byte, i| byte.* = @truncate(i *% 31 +% (i >> 8));
+        const big = try std.Io.Dir.createFileAbsolute(w.io, w.path("{s}/project/" ++ download_name, .{w.root}), .{});
+        defer big.close(w.io);
+        try big.writeStreamingAll(w.io, &pattern);
         var scratch = std.heap.ArenaAllocator.init(gpa);
         defer scratch.deinit();
         const a = scratch.allocator();
@@ -866,6 +873,18 @@ const World = struct {
 
 const Timer = struct { id: []u8, generation: []u8, deadline: i64 };
 
+/// The platform side of one download: a private partial file held in memory.
+const Partial = struct {
+    /// Outlives the core's per-step scratch memory.
+    arena: std.heap.ArenaAllocator = .init(gpa),
+    bytes: std.ArrayList(u8) = .empty,
+    effect_id: []const u8 = "",
+    answer: []const u8 = "",
+    requests: std.ArrayList([]const u8) = .empty,
+    /// End the next attempt with a dropped connection after this many bytes.
+    drop_after: ?usize = null,
+};
+
 const Core = struct {
     world: *World,
     host: h.Host,
@@ -882,6 +901,7 @@ const Core = struct {
     file_status: u16 = 0,
     file_body: [256]u8 = undefined,
     file_len: usize = 0,
+    download: Partial = .{},
 
     fn init(world: *World) !Core {
         const nonce = randomHex(world.io, 16);
@@ -897,6 +917,7 @@ const Core = struct {
         joinAll();
         core.host.deinit();
         core.scratch.deinit();
+        core.download.arena.deinit();
         for (core.timers.items) |t| {
             gpa.free(t.id);
             gpa.free(t.generation);
@@ -971,6 +992,20 @@ const Core = struct {
                 try core.startHttp(effect);
             } else if (h.eq(kind, "file_fetch")) {
                 try core.fetchFile(effect);
+            } else if (h.eq(kind, "download_fetch")) {
+                try core.fetchDownload(effect);
+            } else if (h.eq(kind, "download_write")) {
+                const d = &core.download;
+                if (!h.eq(str(effect, "request_id"), d.effect_id)) return error.UnknownAttempt;
+                d.bytes.shrinkRetainingCapacity(@intCast(get(effect, "offset").integer));
+                const count = @min(d.drop_after orelse d.answer.len, d.answer.len);
+                try d.bytes.appendSlice(d.arena.allocator(), d.answer[0..count]);
+                push("download_done", .{ .effect_id = d.effect_id, .position = d.bytes.items.len, .@"error" = if (d.drop_after == null) null else @as(?Failure, .{ .kind = "network", .code = "reset" }) });
+                d.drop_after = null;
+            } else if (h.eq(kind, "download_stop")) {
+                push("download_done", .{ .effect_id = str(effect, "request_id"), .position = core.download.bytes.items.len, .@"error" = @as(?Failure, .{ .kind = "cancelled", .code = "cancelled" }) });
+            } else if (h.eq(kind, "download_delete")) {
+                core.download.bytes.clearRetainingCapacity();
             } else if (h.eq(kind, "http_cancel")) {
                 const id = str(effect, "request_id");
                 for (core.http_jobs.items) |job| if (h.eq(job.effect_id, id)) job.cancelled.store(true, .release);
@@ -1058,6 +1093,51 @@ const Core = struct {
         core.file_len = @min(answer.body.len, core.file_body.len);
         @memcpy(core.file_body[0..core.file_len], answer.body[0..core.file_len]);
         push("http_response", .{ .effect_id = str(effect, "effect_id"), .generation = str(effect, "generation"), .status = answer.status, .headers = @as([]const V, &.{}), .body_base64 = @as(?[]const u8, null), .@"error" = @as(?Failure, null) });
+    }
+
+    fn fetchDownload(core: *Core, effect: V) !void {
+        const url = str(effect, "url");
+        if (!core.checkTls(effect) or !std.mem.startsWith(u8, url, public_origin ++ "/")) return error.UnpinnedRequest;
+        const a = core.download.arena.allocator();
+        var request: std.ArrayList(u8) = .empty;
+        try request.print(a, "GET {s} HTTP/1.1\r\nHost: " ++ public_authority ++ "\r\nConnection: close\r\n", .{url[public_origin.len..]});
+        for (items(get(effect, "headers"))) |item| try request.print(a, "{s}: {s}\r\n", .{ str(item, "name"), str(item, "value") });
+        try request.appendSlice(a, "\r\n");
+        try core.download.requests.append(a, request.items);
+        const answer = switch (try httpExchange(a, core.world.proxy.?.port, request.items, 10_000, 1024 * 1024, null)) {
+            .response => |response| response,
+            .failure => return error.FileFetchFailed,
+        };
+        core.download.effect_id = try a.dupe(u8, str(effect, "effect_id"));
+        core.download.answer = answer.body;
+        push("download_response", .{ .effect_id = core.download.effect_id, .status = answer.status, .headers = answer.headers });
+    }
+
+    fn downloadState(core: *Core, id: []const u8) ![]const u8 {
+        for (items(get(try core.query("downloads"), "items"))) |item| if (h.eq(str(item, "download_id"), id)) return str(item, "state");
+        return "";
+    }
+
+    /// Downloads the seeded file with one dropped connection and compares every byte.
+    fn downloadFile(core: *Core, id: []const u8, transport: []const u8) !void {
+        core.download.drop_after = 100_000;
+        core.download.bytes.clearRetainingCapacity();
+        core.download.requests.clearRetainingCapacity();
+        const path = try std.fmt.allocPrint(core.download.arena.allocator(), "{s}/project/" ++ download_name, .{core.world.root});
+        try core.intent("download_start", .{ .intent_id = id, .download_id = id, .path = path, .transport = transport });
+        try core.waitFor("download", step_timeout_ms, id, struct {
+            fn pred(k: *Core, key: []const u8) !bool {
+                const state = try k.downloadState(key);
+                if (h.eq(state, "failed")) return error.DownloadFailed;
+                return h.eq(state, "finished");
+            }
+        }.pred);
+        try std.testing.expectEqual(@as(usize, 2), core.download.requests.items.len);
+        const second = core.download.requests.items[1];
+        try std.testing.expect(std.mem.indexOf(u8, second, "Range: bytes=100000-\r\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, second, "If-Range: \"") != null);
+        try std.testing.expectEqual(@as(usize, download_bytes), core.download.bytes.items.len);
+        for (core.download.bytes.items, 0..) |byte, i| if (byte != @as(u8, @truncate(i *% 31 +% (i >> 8)))) return error.WrongDownloadedByte;
     }
 
     /// Opens `path` like the phone's viewer and returns the operation's state.
@@ -1482,6 +1562,13 @@ test "K-14 contract: real core pairs, syncs, runs an approval turn, and signs ou
         try std.testing.expectEqualStrings("failed", try core.openFile("k14-clip-unknown", unknown, "audio"));
         try std.testing.expectEqual(@as(u16, 404), core.file_status);
     }
+    // A dropped download resumes with a Range, by bearer and by file pass.
+    try core.downloadFile("k14-app", "app");
+    try std.testing.expect(std.mem.indexOf(u8, core.download.requests.items[0], "Authorization: Bearer ") != null);
+    try core.downloadFile("k14-system", "system");
+    const pass_request = core.download.requests.items[0];
+    try std.testing.expect(std.mem.indexOf(u8, pass_request, "X-Verde-File-Pass: ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pass_request, "Authorization") == null);
     // Sign-out refuses to race a secure-store write: let the cleared draft's write finish.
     try core.waitFor("draft write settled", step_timeout_ms, {}, struct {
         fn pred(k: *Core, _: void) !bool {
@@ -1506,6 +1593,11 @@ test "K-14 contract: real core pairs, syncs, runs an approval turn, and signs ou
         const devices = items(get(try world.deviceList(core.scratch.allocator()), "devices"));
         // Revoking deletes the device record.
         try std.testing.expectEqual(@as(usize, 0), devices.len);
+    }
+    // The pass this device held no longer opens the file.
+    switch (try httpExchange(core.scratch.allocator(), world.proxy.?.port, pass_request, 10_000, 1024 * 1024, null)) {
+        .response => |response| try std.testing.expect(response.status == 401 or response.status == 403),
+        .failure => return error.FileFetchFailed,
     }
     try std.testing.expectEqual(@as(u32, 0), core.pin_violations);
 

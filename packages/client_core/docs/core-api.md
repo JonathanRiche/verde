@@ -163,6 +163,7 @@ and `sync_state` (`empty`, `loading`, `ready`, `stale`). These are orthogonal.
 | `terminal_applied` | `effect_id,generation,terminal_id,grid_revision,error:PlatformFailure|null`; acknowledgement that a PTY output batch reached its VT handle. |
 | `terminal_reply` | `terminal_id,bytes_base64`; raw VT-generated device reply, as described in §10. |
 | `push_received` | `workspace_id,thread_id,turn_id,kind`; a push the platform opened while this handle is loaded (K-17). Updates attention without another `notify`; see [push.md](push.md). |
+| `download_response`, `download_progress`, `download_done` | One download attempt's answer, bytes and end; see §13. |
 | `shutdown` | Stop all networking/timers, invalidate callbacks and emit needed cancellations; does not revoke or erase pairing. No later event except duplicate shutdown is accepted. |
 
 `TransportFailure` is a new local shape `{kind,code}`: `kind` is `network`,
@@ -194,9 +195,10 @@ state must recover without assuming callbacks were delivered.
 | `notify` | `notification_id,kind,title,body,target:{host_id,workspace_id,thread_id},actions:[string]`; sensitive UI content, not a log. Platform chooses native presentation; focused-pane suppression is owned by the core (K-17). |
 | `log` | `level,code,fields`; fixed event codes and allowlisted counts/statuses only. No bodies, paths, URLs, headers, pair links, tokens, credentials, clipboard or provider error text. |
 | `tls_probe` | `origin`; platform performs system trust validation and obtains SPKI without transmitting pair/device secrets, reports `tls_peer`. |
+| `download_fetch`, `download_write`, `download_stop`, `download_delete` | Resumable downloads into a private file; see §13. |
 | `terminal_output` | `terminal_id,reset:bool,bytes_base64,next_offset`; adapter resets/recreates VT when requested, writes bytes once, then reports `terminal_applied`. |
 
-The last two effects, `http_cancel`, `secure_store_done`, `tls_peer`,
+`tls_probe`, `terminal_output`, `http_cancel`, `secure_store_done`, `tls_peer`,
 `terminal_applied` and `shutdown` are deliberate additions to the plan's sketch:
 they close the TLS, cancellation, persistence and separate-VT ownership loops.
 
@@ -301,6 +303,7 @@ Schedule mutations run concurrently (up to 8, else `busy`); each settles its rec
 | `attachment_release` | `key`; drops that image's bytes and entry (after the app cached it). Only the 4 most recently completed images stay in memory anyway. |
 | `skill_open` | `workspace_id,thread_id,tool_call_id,name`: the chat, the row's `tool.id` and the `name` of one of its `skill_uses` with `open:"file"`. Reads the SKILL.md with `chat.skill.read` (at most 64 KB) into `opened_skill`; the host uses the path it recorded, so no path is sent. Another skill replaces it, and opening the same one again reloads it. Works while the turn is running. Fails `not_found`, `skill_too_large`, `skill_unreadable` or `forbidden` (another companion's private skill). Needs `chat:read`. |
 | `skill_close` | No extra fields; clears `opened_skill`. |
+| `download_start`, `download_retry`, `download_cancel`, `download_dismiss` | Resumable downloads; see §13. |
 
 `AttachmentInput` (new local type) is `{local_id,name,mime,byte_size,
 bytes_base64}`. Platform reads picker data before the event; the core never
@@ -319,7 +322,7 @@ config's `chat.favorite_models` for the selected provider (read-only).
 ## 6. Queries and new local view models
 
 Required UTF-8 selectors: `hosts`, `operations`, `home`, `workspaces`, `thread:<id>`,
-`composer:<thread>`, `terminal:<id>`, plus `attention` and `manage`. Thread suffix is a percent-encoded JSON
+`composer:<thread>`, `terminal:<id>`, plus `attention`, `manage` and `downloads` (§13). Thread suffix is a percent-encoded JSON
 array `[workspace_id,local_thread_id]`, terminal suffix an encoded session ID;
 decode once. This avoids collisions without assuming IDs are globally unique.
 `<id>` is a placeholder, not a literal identifier.
@@ -647,6 +650,150 @@ replay after uncertain delivery. No blocking product decision is required.
 A-05 exchange nonce and A-11 delta protocol remain their owning tasks' wire
 additions, not invented existing RPCs. Future terminal protocols beyond the
 two specified mode flags require an additive extension and matching fixtures.
+
+## 13. Resumable downloads
+
+`file_open` (previews, media, HTML) is a short request that ends with its
+viewer. A **download** is separate: it outlives the viewer, a lost connection
+and a dropped transport, resumes from the last byte on disk, and never joins
+bytes of two versions. The core ([downloads.zig](../src/downloads.zig)) decides
+what to request, whether a response may be joined, when to retry and when to
+give up. The platform moves bytes and reports facts; it makes no such decision.
+
+### Intents
+
+| Intent | Payload |
+| --- | --- |
+| `download_start` | `download_id,path,transport:app\|system,resume?:{received,total?,validator?,attach}`. `download_id` is chosen by the platform (`[A-Za-z0-9_-]{1,64}`), names its private partial file and is never reused. `path` is what `file_open` takes: an absolute host path or a `verde-attachment:` video reference. `resume` continues a file saved by an earlier process. Fails with `invalid_path`, `unavailable` (not paired) or `busy` (same ID, or 16 unfinished downloads). |
+| `download_retry` | `download_id`; a `failed` download continues from its saved bytes with a fresh retry budget. |
+| `download_cancel` | `download_id`; ends it and deletes its bytes. Final, also when it races with the last byte. |
+| `download_dismiss` | `download_id`; removes a finished, failed or cancelled entry **and its private file**. Send it after the finished file has been copied to its destination. |
+
+Their receipts say only that the intent was accepted; the outcome is in the view.
+
+### View: selector `downloads`
+
+`{items:[Download]}`, oldest first. `Download`: `{download_id,path,state,received,
+total?,transport,fallback?,waiting_for?,can_resume,error?}`.
+
+| `state` | Meaning |
+| --- | --- |
+| `waiting` | Not started yet. |
+| `downloading` | Bytes are arriving: `received` of `total`. |
+| `reconnecting` | Was running and will continue by itself from `received`. |
+| `finished` | The private file is complete (`received == total`). |
+| `failed` | `error.message` is the reason in plain words. `error.retryable`: show Retry. `can_resume`: Retry continues from `received`; otherwise it starts over. |
+| `cancelled` | The user ended it; its bytes are gone. |
+
+`waiting_for` explains `waiting`/`reconnecting`: `network`, `host` (not connected),
+`app` (verde must be open), `queue` (two run at a time). `fallback` is set when a
+`system` download continues as `app`: `host_too_old` (the gateway has no file
+passes) or `not_supported` (attached videos have none). `transport` then says
+`app`: tell the user it runs only while verde is open.
+
+Error codes: `forbidden`, `not_found`, `unauthorized`, `identity`,
+`storage_unavailable`, `timeout`, `connection_lost`, `server_unavailable`,
+`file_changed`, `host_file_too_large`, `invalid_response`. Progress announces only
+`downloads`, never chats or workspaces.
+
+### Effects
+
+| Effect | Executor contract |
+| --- | --- |
+| `download_fetch` | `effect_id` names the **attempt**. `download_id,transport,attach,url,headers,offset,end?,idle_timeout_ms,tls`. Send one GET with exactly these headers. `end` (inclusive last byte) is null today; it is reserved for several ranges at once. |
+| `download_write` | `request_id` (the attempt), `download_id,offset,truncate,total,validator?,progress_interval_ms`. Permission to write that attempt's body, its first byte at `offset`. With `truncate`, first cut the file to `offset`. |
+| `download_stop` | `request_id`; end that attempt, **keep** its bytes, then report `download_done`. Unknown or finished attempts are ignored. |
+| `download_delete` | `download_id`; end any attempt and delete the private file. Report nothing. Idempotent. |
+
+### Platform events
+
+| Event | Payload |
+| --- | --- |
+| `download_response` | `effect_id,status,headers:[{name,value}]`, once per attempt, before any byte is written. Include at least Content-Length, Content-Range, Content-Encoding, ETag and Last-Modified, as received. |
+| `download_progress` | `effect_id,position`: absolute file position on disk, at most every `progress_interval_ms`. |
+| `download_done` | `effect_id,position,error:TransportFailure\|null`: exactly once per attempt, also after `download_stop` (kind `cancelled`). `position` is the file's length once this attempt's bytes are written out. |
+
+### What a platform must do
+
+1. Keep one private file per `download_id`, outside backups, shared storage and
+   caches the OS may empty mid-download. Never log its name, path, URL or headers.
+2. On `download_fetch`, enforce the TLS pin as in §4, follow **no** redirects, add no
+   cookies, transparent decompression or automatic retry, and set no total time
+   limit. If nothing arrives for `idle_timeout_ms` (connecting and waiting for
+   the headers included), end the attempt as `timeout`.
+3. Report `download_response` for every status and then **wait**: write nothing
+   before `download_write`. The core answers in the same batch, with
+   `download_write` or `download_stop`.
+4. Write at positions from `offset`, not by blind append. Keep state per attempt
+   (`effect_id`), never one global "current download": two run at once, and a late
+   callback of an old attempt must not touch the new one's bytes.
+5. Report `position` only for bytes already written. Report a failed write (full
+   storage) as `resource/unavailable`, a certificate or pin failure as kind `tls`,
+   a dropped connection as `network`, a stall as `timeout`. A body shorter than
+   Content-Length is an error too; the core compares sizes in any case.
+6. After `download_stop`, let go of the file before `download_done`: the next
+   attempt may arrive in the same batch.
+7. Pass `now_ms`/`wall_time_ms`, `network_changed`, `foreground` and `background`
+   as before. While the core is in the background, `app` downloads pause and
+   keep their bytes. A platform that keeps running with the user's consent
+   (Android's user-initiated job) delays `background` meanwhile, as it does for a call.
+8. When `finished` appears, export the private file, then send `download_dismiss`.
+   If the destination can't be written, keep the file and offer another
+   destination; nothing has to be downloaded again.
+9. `shutdown` only stops attempts. At startup delete every private file that is not
+   passed back through `resume`; the core persists nothing about downloads.
+10. Sign-out, removing the host, a revoked pairing and a changed host identity
+    arrive as `download_delete`.
+
+To continue after process death, persist `download_id`, `path`, `transport` and the last
+`download_write`'s `total` and `validator` with the file, then send
+`download_start` with `resume.received` = the file's length. Without `total` and
+`validator` the core starts over.
+
+### `system`: iOS's background downloader
+
+The access token lives 15 minutes and is replaced on refresh, so the core first
+trades it for a **file pass** (`POST /api/file/pass`, one file, one hour) and puts
+the pass into `headers` in place of `Authorization`. This needs verde open;
+afterwards attempts start in the background too, until the pass expires
+(`waiting_for: app`). The pass is a secret: only in that request, never stored or logged.
+
+- Use one background `URLSession` download task per attempt, with the given
+  headers. Background sessions give no response callback for download tasks:
+  report `download_response` on the first `didWriteData`, or on completion if that
+  comes first. A status other than 200/206 has an error body, never file bytes.
+- The OS writes its own temporary file holding only this response's bytes. Until
+  the task ends, `position` is `offset` + bytes received. On completion move the
+  temporary file somewhere private inside the delegate callback, wait for
+  `download_write`, truncate the partial file to `offset`, append, delete the
+  temporary file, and then report `download_done`. If the OS discarded a failed
+  task's bytes, `position` is the unchanged file length (OS resume data isn't used).
+- After a relaunch, recreate the host, restore the pairing, then send
+  `download_start` with `transport:system` and `resume` **including** `attach:true` for
+  each task the session still has or has just finished; `received` is the
+  `offset` that task began at. The core answers with `download_fetch{attach:true}`
+  and empty `url`/`headers`, at once and without a connection. Bind that `effect_id` to
+  the existing task and report as usual; the pin stays the one the task was
+  created with. If the task is gone, report `download_done` with the file's length
+  and `cancelled`; a normal attempt follows.
+- A gateway without passes answers 404. The core then continues as `app` with
+  `fallback: host_too_old`, with no action needed beyond showing it.
+
+### Core rules (for reference)
+
+- Resume sends `Range: bytes=<received>-` and `If-Range` with the strong ETag, or
+  Last-Modified from gateways without ETags. Weak ETags are ignored.
+- 206 is joined only if start, last byte, total and validator all match. 200, another
+  total or another validator starts from zero. 416 finishes only when every byte
+  of the same version is present. More than five versions in one download fail.
+- A dropped or stalled attempt, 408/425/429 and 5xx back off and retry, five times in
+  a row; an attempt that adds 64 KiB resets the count. Waiting for the network or
+  host costs nothing. After three failed connections in a row the core re-checks
+  the host connection once.
+- 401 gets one fresh token (or pass). 403, 404/410, a TLS identity failure and
+  full storage are not retried automatically.
+- Known limits: with an old gateway a change of equal size within one second can't
+  be seen, and a file edited while one response streams isn't detected at all.
 
 ## Per-chat Git changes (mobile)
 

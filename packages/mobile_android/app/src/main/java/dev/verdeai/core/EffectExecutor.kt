@@ -134,6 +134,8 @@ class EffectExecutor(
             is EffectTerminalOutput -> emit { n, w -> EventTerminalApplied(now_ms=n, wall_time_ms=w,
                 effect_id=effect.effect_id, generation=effect.generation, terminal_id=effect.terminal_id,
                 grid_revision="0", error=PlatformFailure(PlatformFailureCode.unavailable)) }
+            // Only emitted after download_start, which this app does not send yet.
+            is EffectDownloadFetch, is EffectDownloadWrite, is EffectDownloadStop, is EffectDownloadDelete -> Unit
             is EffectStateChanged -> error("state_change_requires_host")
         }
     }

@@ -171,6 +171,7 @@ test {
     _ = @import("attachments_test.zig");
     _ = @import("opened_skill_test.zig");
     _ = @import("files_test.zig");
+    _ = @import("downloads_test.zig");
     _ = @import("model_contract_test.zig");
     _ = @import("auth_harness.zig");
     _ = @import("attention_test.zig");

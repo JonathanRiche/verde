@@ -270,7 +270,8 @@ Files have **no size ceiling**. GET streams the authorized open descriptor in
 64 KiB chunks, with fixed memory independent of file size. It sends `200 OK`,
 `Content-Length`, extension-inferred `Content-Type` (unknown/executable types use
 `application/octet-stream`), `Content-Disposition: inline` or a sanitized
-`attachment; filename=...`, `Last-Modified` (HTTP UTC date), `Accept-Ranges: bytes`,
+`attachment; filename=...`, `Last-Modified` (HTTP UTC date), a strong `ETag` (size,
+nanosecond modification and change times, inode), `Accept-Ranges: bytes`,
 `Cache-Control: no-store`, and the existing security headers including `nosniff`.
 HTML/SVG/JS/WASM still require `download=1`; inline attempts return 415. Audio
 extensions include MP3, M4A, WAV, OGG/Opus and FLAC. HEAD returns the same full-file
@@ -282,14 +283,15 @@ and `Content-Range: bytes start-end/total`. End offsets are inclusive and clampe
 to the file's last byte. Oversized suffixes select the whole file. Malformed,
 duplicate, multipart and unsatisfiable ranges return 416, a short text reason,
 and `Content-Range: bytes */total` (including for empty files).
-`If-Range` accepts an exact matching `Last-Modified` date; a different date, an
-entity tag (ETags are not issued), or duplicate validators returns the full 200
-response so clients can safely replace their partial download.
+`If-Range` accepts the exact `ETag` or `Last-Modified` value; anything else, a weak
+tag, or duplicate validators returns the full 200 response so clients can safely
+replace their partial download. Prefer the `ETag`: the date has whole seconds only.
 
 Missing files return 404; denied permissions or confinement return 403; invalid
 path syntax (including explicit `..`) returns 400; unexpected open/stat failures
 return 500. These errors contain short JSON reasons. Authentication failures
-retain the existing 401/403 behavior. If a read or client connection fails after
+retain the existing 401/403 behavior, except that an unreachable daemon answers a
+paired device with 503, so a client retries instead of reading a refusal. If a read or client connection fails after
 headers are sent, the connection closes with a truncated body rather than falsely
 completing the advertised length. Concurrent file edits are not snapshotted.
 Office conversion at `/api/preview` retains its separate 32 MiB limit (413).
@@ -299,7 +301,25 @@ for binary/external workspace files instead of expecting inline data from
 `workspace.files.read`. Media elements can seek using Range on `/api/file` (MP4/M4V, MOV and WebM have
 video types; the SPA's CSP allows `media-src 'self'`);
 `download=1` is for saving an attachment. Persisted/resumed downloads should
-check `Last-Modified`/size before appending since workspace files can change.
+check `ETag` (or `Last-Modified`) and size before appending since workspace files can change.
+
+### File passes
+
+`POST /api/file/pass` with `{"path":"<absolute host path>"}` lets a paired device with
+`repository:read` trade its Bearer credential for a pass that reads that one file:
+`{"pass":"<64 hex>","expires_in_ms":3600000}`. It exists for a phone's system
+downloader, which outlives the 15-minute access token. Browser sessions and the
+owner token get 403; the path is checked for shape only, so 404 always means
+a gateway without passes.
+
+Send it as `X-Verde-File-Pass` on `GET|HEAD /api/file` with the same `path`; the
+gateway then ignores other credentials. Ranges work as above; every other
+route, method and path refuses it. Each use asks the daemon whether the device is
+still paired with `repository:read` (otherwise 403) and goes through the same
+confinement. A pass survives token refreshes and ends after an hour, when its
+device is unpaired, or when the gateway restarts (401). The gateway keeps only
+hashes, in memory: 8 per device (the oldest goes first), 128 in total (then 503).
+Never put a pass in a URL or a log.
 
 ## Attached video route
 
