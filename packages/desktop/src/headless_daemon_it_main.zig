@@ -2759,9 +2759,7 @@ fn runCliBinaryNotifyWithBinary(
         }
         if (!ready) return false;
 
-        if (sessionizer.requestAlloc(allocator, pref_path, "daemon.prepareShutdown", .{}, 0)) |resp| {
-            allocator.free(resp);
-        } else |_| {}
+        try endAutostartedDaemon(allocator, io, pref_path);
 
         const db_path = try std.fs.path.join(allocator, &.{ pref_path, "state.sqlite" });
         defer allocator.free(db_path);
@@ -2778,6 +2776,27 @@ fn runCliBinaryNotifyWithBinary(
         if (row.int(0) != 3) return false;
     }
     return true;
+}
+
+/// Stops a daemon that is nobody's child here, and waits until its process is
+/// gone. Without its data folder it could no longer be woken to end.
+fn endAutostartedDaemon(allocator: std.mem.Allocator, io: std.Io, pref_path: []const u8) !void {
+    if (comptime !posix_pty_supported) {
+        if (sessionizer.requestAlloc(allocator, pref_path, "daemon.prepareShutdown", .{}, 0)) |reply| allocator.free(reply) else |_| {}
+        return;
+    }
+    const pid_path = try sessionizer.pidFilePath(allocator, pref_path);
+    defer allocator.free(pid_path);
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, pid_path, allocator, .limited(64));
+    defer allocator.free(raw);
+    const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, raw, " \r\n"), 10);
+    allocator.free(try sessionizer.requestAlloc(allocator, pref_path, "daemon.prepareShutdown", .{}, 0));
+    const deadline = sessionizer.nowMs() + 20_000;
+    while (sessionizer.nowMs() < deadline) {
+        std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch |err| if (err == error.ProcessNotFound) return;
+        std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
+    }
+    return error.DaemonDidNotEnd;
 }
 
 /// Protocol-layer stand-in when the CLI binary is not available to the harness.
