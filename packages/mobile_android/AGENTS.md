@@ -45,7 +45,8 @@ and [core rules](../client_core/AGENTS.md) when changing the native bridge.
   on Download or Retry with verde in front (an Android and Play rule); a
   download that goes on by itself runs without one. Before Android 14, and
   whenever the job isn't allowed, a download pauses in the background and
-  continues when verde is opened. No foreground service type and no WorkManager
+  continues when verde is opened. Android 15 itself closes an app's
+  connections about five seconds after it left the screen, unless a job runs. No foreground service type and no WorkManager
   for downloads.
 - Network change: reconnect with the core's jittered backoff (it also ends a
   background hold).

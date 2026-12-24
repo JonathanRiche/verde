@@ -21,10 +21,26 @@ class VerdeApplication : Application() {
     /** Downloads to a picked document; process-wide, so they outlive the file's screen and the activity. */
     internal val downloads: DownloadCenter by lazy {
         val scope = MainScope()
-        DownloadCenter.create(this, scope, tapped = {
+        val center = DownloadCenter.create(this, scope, tapped = {
             // The file picker returns just before verde is in front again.
             scope.launch { withTimeoutOrNull(5_000) { signals.foreground.first { it } }?.let { DownloadJobs.schedule(this@VerdeApplication) } }
-        }) { DownloadNotices.ended(this, it, signals.foreground.value) }
+        }) { download, watched ->
+            // A screen that is open shows the result itself, also when verde comes back to it.
+            if (!signals.foreground.value && DownloadNotices.allowed(this)) DownloadNotices.ended(this, download)
+            else if (!watched) scope.launch { signals.foreground.first { it }; DownloadNotices.toast(this@VerdeApplication, download) }
+        }
+        scope.launch {
+            // Not the value at the start: a push may start verde in the background.
+            signals.foreground.drop(1).collectLatest { front ->
+                if (front) DownloadNotices.clearPaused(this@VerdeApplication)
+                else {
+                    // Without a job Android closes verde's connections about this long after it left the screen.
+                    delay(5_000)
+                    if (center.pausesInBackground && !DownloadJobs.pending(this@VerdeApplication)) DownloadNotices.paused(this@VerdeApplication)
+                }
+            }
+        }
+        center
     }
     /** For host connections: a Live call or a background download keeps them up while verde is in the background. */
     internal val coreSignals: AppSignals by lazy { CallAwareSignals(signals, MainScope(), downloads.background) }

@@ -56,6 +56,7 @@ class DownloadCenterTest {
     private val targets = Targets()
     private val taps = AtomicInteger()
     private val ended = CopyOnWriteArrayList<FileDownload>()
+    private val shown = CopyOnWriteArrayList<Boolean>()
     private val destination = Uri.parse("content://picked/1")
 
     @After fun cleanup() {
@@ -125,7 +126,7 @@ class DownloadCenterTest {
         init {
             secure.values[HostsModel.CATALOG_KEY] = CoreJson.encodeToString(HostCatalog(listOf(SavedHost("alpha", "Studio")), "alpha"))
             compose.runOnUiThread {
-                center = DownloadCenter(DownloadStore(root), targets, scope, userStopped = { stopped }, tapped = { taps.incrementAndGet() }, ended = { ended += it })
+                center = DownloadCenter(DownloadStore(root), targets, scope, userStopped = { stopped }, tapped = { taps.incrementAndGet() }, ended = { download, watched -> ended += download; shown += watched })
                 if (open) open()
             }
         }
@@ -171,17 +172,34 @@ class DownloadCenterTest {
         app.show(download(id, DownloadState.downloading, 40, path = "/w/Guide.docx"))
         await { app.item(id)?.phase == DownloadPhase.Downloading }
         assertEquals(0.4f, app.item(id)!!.fraction!!, 0.001f)
-        assertTrue(app.center.active.value)
+        assertTrue(app.center.active.value && app.center.pausesInBackground)
+        app.center.setBackground(true)
+        assertFalse(app.center.pausesInBackground)
+        app.center.setBackground(false)
         app.partial(id, "original".toByteArray())
         app.show(download(id, DownloadState.finished, 8, 8, path = "/w/Guide.docx"))
         await { targets.written[destination]?.size() == 8 && app.item(id) == null }
         assertEquals("original", targets.written[destination].toString())
         await { app.core.events.any { it is EventDownloadDismiss && it.download_id == id } }
         assertEquals(DownloadPhase.Saved, ended.single().phase)
+        assertEquals(listOf(false), shown)
         await { File(root, "alpha").listFiles().orEmpty().isEmpty() && targets.kept.isEmpty() }
         assertTrue(targets.deleted.isEmpty())
         // Nothing the app does by itself asks for a job.
         assertEquals(1, taps.get())
+    }
+
+    @Test fun anOpenScreenKeepsTheResultUntilItWasShown() {
+        val app = Process()
+        val watch = compose.runOnUiThread<kotlinx.coroutines.Job> { app.scope.launch { app.center.watch("alpha", "/w/app.apk") } }
+        val id = app.start()
+        app.partial(id, "bytes".toByteArray())
+        app.show(download(id, DownloadState.finished, 5, 5))
+        await { app.item(id)?.phase == DownloadPhase.Saved }
+        // Still announced, so a notification can tell when verde itself is in the background.
+        assertEquals(listOf(true), shown)
+        compose.runOnUiThread { app.center.shown(id); watch.cancel() }
+        assertNull(app.item(id))
     }
 
     @Test fun anUnwritablePlaceKeepsTheFileUntilAnotherOneIsChosen() {
@@ -329,13 +347,17 @@ class DownloadCenterTest {
 
     @Test fun theBannerSaysHowFarItIsAndWhyItStopped() {
         var shown by mutableStateOf(FileDownload("d", "alpha", "/w/app.apk", "app.apk", DownloadPhase.Downloading, 12L shl 20, 94L shl 20))
+        var alone by mutableStateOf(false)
         val clicks = CopyOnWriteArrayList<String>()
-        compose.setContent { MaterialTheme { DownloadBanner(shown, { clicks += "retry" }, { clicks += "choose" }, { clicks += "cancel" }) } }
+        compose.setContent { MaterialTheme { DownloadBanner(shown, alone, { clicks += "retry" }, { clicks += "choose" }, { clicks += "cancel" }) } }
         compose.onNodeWithText("12%", substring = true).assertIsDisplayed()
         val bar = compose.onNodeWithTag(FILE_DOWNLOAD_PROGRESS_TAG).fetchSemanticsNode().config
         assertEquals("Download progress", bar[SemanticsProperties.ContentDescription].single())
         assertTrue(bar[SemanticsProperties.StateDescription].contains("12%"))
         assertEquals(12f / 94f, bar[SemanticsProperties.ProgressBarRangeInfo].current, 0.001f)
+        compose.onNodeWithText("Keep verde open", substring = true).assertDoesNotExist()
+        alone = true
+        compose.onNodeWithText("Keep verde open", substring = true).assertIsDisplayed()
         compose.onNodeWithText("Cancel").performClick()
         shown = shown.copy(phase = DownloadPhase.Reconnecting, waitingFor = DownloadWaiting.network)
         compose.onNodeWithText("Waiting for a network connection", substring = true).assertIsDisplayed()

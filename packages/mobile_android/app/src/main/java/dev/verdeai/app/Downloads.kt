@@ -129,8 +129,8 @@ internal class DownloadCenter(
     private val userStopped: () -> Boolean = { false },
     /** The user just tapped Download or Retry: the only moment a background job may be asked for. */
     private val tapped: () -> Unit = {},
-    /** A download ended ([DownloadPhase.Saved], Failed or SaveFailed) and its screen isn't open. */
-    private val ended: (FileDownload) -> Unit = {},
+    /** A download ended ([DownloadPhase.Saved], Failed or SaveFailed); with true its screen is open and shows it. */
+    private val ended: (FileDownload, Boolean) -> Unit = { _, _ -> },
 ) {
     private class Item(val hostId: String, val record: DownloadRecord) { var started = false; var export: Job? = null }
     private val records = LinkedHashMap<String, Item>()
@@ -163,8 +163,14 @@ internal class DownloadCenter(
         }
     }
 
+    /** Returns once the downloads of an earlier process are known. */
+    suspend fun ready() { restored.join() }
+
     /** The private partial files a host's connection writes to. */
     fun files(hostId: String): DownloadFiles = store.files(hostId)
+
+    /** Something is still arriving, and no job lets it go on once verde is left. */
+    val pausesInBackground get() = !background.value && mutableItems.value.values.any { it.phase.running && it.phase != DownloadPhase.Saving }
 
     fun setBackground(running: Boolean) { mutableBackground.value = running }
 
@@ -280,6 +286,8 @@ internal class DownloadCenter(
         try { awaitCancellation() } finally { watching[key] = (watching[key] ?: 1) - 1 }
     }
 
+    private fun watched(hostId: String, path: String) = (watching["$hostId\u0000$path"] ?: 0) > 0
+
     private fun running(id: String) = mutableItems.value[id]?.phase?.running == true
 
     private fun add(hostId: String, record: DownloadRecord): Item {
@@ -294,7 +302,7 @@ internal class DownloadCenter(
         val after = change(before)
         if (after == before) return
         mutableItems.update { it + (id to after) }
-        if (announce && after.phase != before.phase && !after.phase.running && (watching["${after.hostId}\u0000${after.path}"] ?: 0) == 0) ended(after)
+        if (announce && after.phase != before.phase && !after.phase.running) ended(after, watched(after.hostId, after.path))
     }
 
     private fun fail(id: String, message: String) = update(id) { it.copy(phase = DownloadPhase.Failed, message = message, retryable = true, waitingFor = null) }
@@ -411,7 +419,7 @@ internal class DownloadCenter(
             intent(item) { n, w, intent -> EventDownloadDismiss(now_ms = n, wall_time_ms = w, intent_id = intent, download_id = id) }
             update(id) { it.copy(phase = DownloadPhase.Saved) }
             // Its screen shows the result and clears it; nobody else needs it any more.
-            if ((watching["${item.hostId}\u0000${item.record.path}"] ?: 0) == 0) mutableItems.update { it - id }
+            if (!watched(item.hostId, item.record.path)) mutableItems.update { it - id }
         }
     }
 
@@ -447,7 +455,7 @@ internal class DownloadCenter(
     }
 
     companion object {
-        fun create(context: Context, scope: CoroutineScope, tapped: () -> Unit, ended: (FileDownload) -> Unit) = DownloadCenter(
+        fun create(context: Context, scope: CoroutineScope, tapped: () -> Unit, ended: (FileDownload, Boolean) -> Unit) = DownloadCenter(
             DownloadStore(File(context.noBackupFilesDir, "downloads")), AndroidDownloadTargets(context.contentResolver), scope,
             userStopped = { stoppedByUser(context) }, tapped = tapped, ended = ended)
 

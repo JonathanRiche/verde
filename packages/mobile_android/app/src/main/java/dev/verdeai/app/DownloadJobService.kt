@@ -38,12 +38,13 @@ internal object DownloadJobs {
     fun schedule(context: Context) {
         if (!supported) return
         try {
-            val scheduler = context.getSystemService(JobScheduler::class.java) ?: return
             // Scheduling again would restart the running job.
-            if (scheduler.getPendingJob(JOB_ID) != null) return
-            scheduler.schedule(info(context))
+            if (!pending(context)) context.getSystemService(JobScheduler::class.java)?.schedule(info(context))
         } catch (_: Exception) { /* Not allowed right now: the download pauses when verde is left. */ }
     }
+
+    /** The job runs, or the system will run it again once there is a network. */
+    fun pending(context: Context) = supported && context.getSystemService(JobScheduler::class.java)?.getPendingJob(JOB_ID) != null
 
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     internal fun info(context: Context): JobInfo = JobInfo.Builder(JOB_ID, ComponentName(context, DownloadJobService::class.java))
@@ -66,11 +67,12 @@ class DownloadJobService : JobService() {
         val center = app.downloads
         // Also when nothing is left to do: the system expects a notification from every such job.
         show(params, center)
-        // A job the system repeats in a new process has no host connection: verde continues when opened.
-        if (!center.active.value || !center.attached) return false
-        center.setBackground(true)
         scope?.cancel()
-        scope = MainScope().also { it.launch { follow(params, app, center) } }
+        scope = MainScope().also { it.launch {
+            center.ready()
+            if (center.active.value && center.attached) { center.setBackground(true); DownloadNotices.clearPaused(app) }
+            follow(params, app, center)
+        } }
         return true
     }
 
@@ -91,10 +93,14 @@ class DownloadJobService : JobService() {
             delay(UPDATE_MS)
         }
         center.setBackground(false)
-        // Stalled, or verde was swiped away.
-        if (center.active.value) DownloadNotices.paused(this)
+        // Stalled, verde was swiped away, or the system repeated the job in a new process, which has no
+        // host connection until verde is opened.
+        if (center.pausesInBackground) DownloadNotices.paused(this)
         jobFinished(params, false)
     }
+
+    /** The host connection follows the phone's network by itself. */
+    override fun onNetworkChanged(params: JobParameters) = Unit
 
     /**
      * Stopped by the system (network gone, too long). Every byte stays; the download goes on when verde
@@ -184,13 +190,17 @@ internal object DownloadNotices {
         try { NotificationManagerCompat.from(context).notify(RESULT_ID, notification) } catch (_: SecurityException) { }
     }
 
-    /** The file's own screen isn't open: a toast in front, a notification behind. */
-    fun ended(context: Context, download: FileDownload, foreground: Boolean) {
+    fun allowed(context: Context) = NotificationManagerCompat.from(context).areNotificationsEnabled()
+
+    fun toast(context: Context, download: FileDownload) = Toast.makeText(context,
+        if (download.phase == DownloadPhase.Saved) "Saved ${download.name}" else "Couldn't download ${download.name}", Toast.LENGTH_LONG).show()
+
+    /** The download goes on: verde is open again, or the job is. */
+    fun clearPaused(context: Context) = NotificationManagerCompat.from(context).cancel(RESULT_ID)
+
+    /** Verde isn't in front. */
+    fun ended(context: Context, download: FileDownload) {
         val saved = download.phase == DownloadPhase.Saved
-        if (foreground) {
-            Toast.makeText(context, if (saved) "Saved ${download.name}" else "Couldn't download ${download.name}", Toast.LENGTH_LONG).show()
-            return
-        }
         val hidden = (context.applicationContext as? VerdeApplication)?.appLock?.state?.value?.settings?.enabled == true
         val name = if (hidden) "The file" else download.name
         val notification = builder(context).setAutoCancel(true)
@@ -199,7 +209,6 @@ internal object DownloadNotices {
             .setStyle(NotificationCompat.BigTextStyle())
             .setCategory(if (saved) NotificationCompat.CATEGORY_STATUS else NotificationCompat.CATEGORY_ERROR)
             .build()
-        // Without the permission the file is still saved; verde shows the result when it is opened.
         try { NotificationManagerCompat.from(context).notify(download.id, RESULT_ID, notification) } catch (_: SecurityException) { }
     }
 }

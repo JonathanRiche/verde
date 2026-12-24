@@ -8,6 +8,8 @@ import android.webkit.WebViewClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.withResumed
 import kotlinx.coroutines.delay
 import android.webkit.WebView
 import android.widget.Toast
@@ -240,7 +242,10 @@ internal fun FileViewerScreen(
             }
         }
     }) { Column(Modifier.fillMaxSize()) {
-        if (transfer != null && transfer.phase != DownloadPhase.Saved) DownloadBanner(transfer, onRetry = model::retryDownload,
+        // A new job takes a moment to start, so only say so when none came.
+        val background = appDownloads()?.background?.collectAsState()?.value == true
+        val alone by produceState(false, background) { value = false; if (!background) { delay(3_000); value = true } }
+        if (transfer != null && transfer.phase != DownloadPhase.Saved) DownloadBanner(transfer, alone, onRetry = model::retryDownload,
             onChoose = download, onCancel = model::cancelDownload)
         Box(Modifier.weight(1f).fillMaxWidth()) {
         val content = state.content
@@ -344,10 +349,14 @@ private fun TextEditor(model: FileViewerModel, edit: FileEdit) {
 private fun rememberDownload(model: FileViewerModel, name: String): () -> Unit {
     val context = LocalContext.current
     val saved = model.download.collectAsState().value?.takeIf { it.phase == DownloadPhase.Saved }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(saved?.id) {
         if (saved == null) return@LaunchedEffect
-        Toast.makeText(context, "Saved ${saved.name}", Toast.LENGTH_SHORT).show()
-        model.downloadShown()
+        // Android drops a toast from the background when verde's notifications are off.
+        lifecycle.withResumed {
+            Toast.makeText(context, "Saved ${saved.name}", Toast.LENGTH_SHORT).show()
+            model.downloadShown()
+        }
     }
     val mime = remember(model.path) { model.path?.let(::downloadMime) ?: "application/octet-stream" }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(mime)) { uri: Uri? ->
@@ -356,9 +365,12 @@ private fun rememberDownload(model: FileViewerModel, name: String): () -> Unit {
     return remember(picker, name) { { picker.launch(name) } }
 }
 
-/** One strip above the file: how far its download is, with Cancel, or why it stopped, with Retry. */
+/**
+ * One strip above the file: how far its download is, with Cancel, or why it stopped, with Retry.
+ * [alone]: no job runs, so the download pauses when verde is left.
+ */
 @Composable
-internal fun DownloadBanner(download: FileDownload, onRetry: () -> Unit, onChoose: () -> Unit, onCancel: () -> Unit) {
+internal fun DownloadBanner(download: FileDownload, alone: Boolean, onRetry: () -> Unit, onChoose: () -> Unit, onCancel: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val failed = !download.phase.running
     val button = Modifier.heightIn(min = 48.dp).pointerHoverIcon(PointerIcon.Hand)
@@ -372,8 +384,8 @@ internal fun DownloadBanner(download: FileDownload, onRetry: () -> Unit, onChoos
                         modifier = if (failed) Modifier.semantics { liveRegion = LiveRegionMode.Polite } else Modifier)
                     val detail = when {
                         download.phase == DownloadPhase.Failed && download.canResume && download.retryable ->
-                            "${downloadAmount(download.received, download.total)} is saved. Retry continues from there."
-                        !failed && download.phase != DownloadPhase.Saving && !DownloadJobs.supported ->
+                            "${entrySize(download.received)}${download.total?.let { " of ${entrySize(it)}" }.orEmpty()} is saved. Retry continues from there."
+                        !failed && download.phase != DownloadPhase.Saving && alone ->
                             "Keep verde open. If you leave, the download pauses and continues when you return."
                         else -> null
                     }
