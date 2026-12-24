@@ -21,13 +21,19 @@ class VerdeApplication : Application() {
     /** Downloads to a picked document; process-wide, so they outlive the file's screen and the activity. */
     internal val downloads: DownloadCenter by lazy {
         val scope = MainScope()
-        val center = DownloadCenter.create(this, scope, tapped = {
+        lateinit var center: DownloadCenter
+        center = DownloadCenter.create(this, scope, tapped = {
             // The file picker returns just before verde is in front again.
-            scope.launch { withTimeoutOrNull(5_000) { signals.foreground.first { it } }?.let { DownloadJobs.schedule(this@VerdeApplication) } }
-        }) { download, watched ->
-            // A screen that is open shows the result itself, also when verde comes back to it.
-            if (!signals.foreground.value && DownloadNotices.allowed(this)) DownloadNotices.ended(this, download)
-            else if (!watched) scope.launch { signals.foreground.first { it }; DownloadNotices.toast(this@VerdeApplication, download) }
+            scope.launch { withTimeoutOrNull(5_000) { signals.foreground.first { it } }?.let { DownloadJobs.schedule(this@VerdeApplication, following = center.background.value) } }
+        }) { download ->
+            if (!signals.foreground.value && DownloadNotices.ended(this, download)) center.take(download.id)
+            else scope.launch {
+                signals.foreground.first { it }
+                // Its own screen may come back to the front with verde and show it.
+                delay(500)
+                val untold = download.phase == center.items.value[download.id]?.phase && !center.watched(download.hostId, download.path)
+                if (untold && (download.phase != DownloadPhase.Saved || center.take(download.id))) DownloadNotices.toast(this@VerdeApplication, download)
+            }
         }
         scope.launch {
             // Not the value at the start: a push may start verde in the background.
@@ -36,7 +42,7 @@ class VerdeApplication : Application() {
                 else {
                     // Without a job Android closes verde's connections about this long after it left the screen.
                     delay(5_000)
-                    if (center.pausesInBackground && !DownloadJobs.pending(this@VerdeApplication)) DownloadNotices.paused(this@VerdeApplication)
+                    if (center.pausesInBackground && !DownloadJobs.pending(this@VerdeApplication)) DownloadNotices.paused(this@VerdeApplication, center.unfinished())
                 }
             }
         }

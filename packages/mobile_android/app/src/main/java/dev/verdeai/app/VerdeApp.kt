@@ -280,6 +280,25 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         }
         PushOptInPrompt(hostsState)
     }
+    // A download's notification opens its file's screen, where Retry and Choose are. App lock covers it.
+    appDownloads()?.let { downloads ->
+        val requested by downloads.requested.collectAsState()
+        LaunchedEffect(requested) {
+            val id = requested ?: return@LaunchedEffect
+            nav.currentBackStackEntryFlow.first()
+            val target = downloads.target(id)
+            downloads.requestDone(id)
+            val (host, file) = target ?: return@LaunchedEffect
+            val open = nav.currentBackStackEntry
+            val shown = when (open?.destination?.route) {
+                Routes.FILE -> open.arguments?.getString("path")
+                Routes.WORKSPACE_FILE -> open.arguments?.getString("abs")
+                else -> null
+            }
+            if (shown != file.path || (open?.arguments?.getString("host")?.takeIf { it.isNotEmpty() } ?: hosts.state.value.active) != host)
+                nav.navigate(Routes.file(file.workspaceId, FileCitation(file.path), host))
+        }
+    }
     // The companion is one destination: its full-size chat (`companion/{id}`) in the content area at
     // every width: the whole screen on a phone, the detail pane beside the list on a fold or a wide
     // window. Every entry (avatar, bubble, Companions, a notification) opens that route; nothing

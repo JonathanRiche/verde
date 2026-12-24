@@ -49,6 +49,7 @@ class MainActivity : ComponentActivity() {
         })
         hosts = provider[HostsModel::class.java]
         app.downloads.attach(hosts)
+        DownloadNotices.clearPaused(app)
         browse = provider[BrowseModel::class.java]
         val actions = provider[NotificationActionsModel::class.java]
         val push = pushControls(app, actions)
@@ -104,6 +105,7 @@ class MainActivity : ComponentActivity() {
     private fun consumeLinkIntent(incoming: Intent) {
         val share = extractShareIntent(incoming)
         val link = takePairLink(incoming)
+        DownloadNotices.tappedDownload(incoming)?.let((application as VerdeApplication).downloads::request)
         intent = Intent(this, MainActivity::class.java)
         if (share != null) {
             lifecycleScope.launch {

@@ -66,10 +66,7 @@ internal fun SubagentRoute(
         },
     )
     val state by model.state.collectAsState()
-    DisposableEffect(model) {
-        model.setVisible(true)
-        onDispose { model.setVisible(false) }
-    }
+    ChatVisibility(model)
     var view by remember(workspaceId, threadId, refs) { mutableStateOf<ChatSubagentView?>(null) }
     // Re-query `client_core` whenever the parent thread updates (including live tail chunks).
     LaunchedEffect(model, state.thread, state.turn, refs) {

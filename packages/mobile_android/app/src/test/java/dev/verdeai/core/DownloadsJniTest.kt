@@ -85,14 +85,14 @@ class DownloadsJniTest {
 
     private val origin by lazy { server.url("/").toString().removeSuffix("/") }
 
-    private suspend fun host(): CoreHost {
+    private suspend fun host(downloads: DownloadFiles = files): CoreHost {
         val pin = java.security.MessageDigest.getInstance("SHA-256").digest(cert.certificate.publicKey.encoded).joinToString("") { "%02x".format(it) }
         val runtime = "1".repeat(32)
         fun encode(json: String) = Base64.getEncoder().encodeToString(json.toByteArray())
         val store = MemoryStore()
         store.values["vc/1/phone/profile"] = encode("""{"version":1,"origin":"$origin","wss_url":"${origin.replace("https", "wss")}/ws","spki_sha256":"$pin","runtime_id":"$runtime","instance_id":"${"2".repeat(32)}"}""")
         store.values["vc/1/phone/credential"] = encode("""{"version":1,"runtime_id":"$runtime","device_id":"${"3".repeat(32)}","device_credential":"${"4".repeat(64)}","scopes":["repository:read"]}""")
-        val host = CoreHost.create(Config(1, "phone", "Phone", null, null, 1, "", 0uL), EffectExecutor(store, "phone", baseClient = client, downloads = files, clock = { System.nanoTime() / 1_000_000 }))
+        val host = CoreHost.create(Config(1, "phone", "Phone", null, null, 1, "", 0uL), EffectExecutor(store, "phone", baseClient = client, downloads = downloads, clock = { System.nanoTime() / 1_000_000 }))
         hosts += host
         host.send { n, w -> EventStart(now_ms = n, wall_time_ms = w, foreground = true, network_available = true) }
         return host
@@ -102,7 +102,7 @@ class DownloadsJniTest {
     private suspend fun CoreHost.await(id: String, vararg states: DownloadState): Download = withTimeout(30_000) {
         downloads.mapNotNull { view -> view?.items?.firstOrNull { it.download_id == id } }.first { it.state in states }
     }
-    private suspend fun CoreHost.finished(id: String) {
+    private suspend fun CoreHost.finished(id: String, files: DownloadFiles = this@DownloadsJniTest.files) {
         val end = await(id, DownloadState.finished, DownloadState.failed)
         assertEquals(end.error?.message, DownloadState.finished, end.state)
         assertArrayEquals(content, files.file(id).readBytes())
@@ -156,23 +156,32 @@ class DownloadsJniTest {
         assertNotNull(requests[2].getHeader("Range"))
     }
 
-    @Test fun aNewProcessContinuesFromTheFileAloneAndCancelDeletesIt() = runBlocking<Unit> {
+    @Test fun aNewProcessContinuesFromWhatAKilledOneLeft() = runBlocking<Unit> {
         script += { request -> serve(request).throttleBody(300_000, 200, java.util.concurrent.TimeUnit.MILLISECONDS) }
         val first = host()
         first.start("d1")
         withTimeout(20_000) { first.downloads.first { (it?.items?.firstOrNull()?.received ?: 0) > 500_000 } }
-        // Nothing is said to the core: like a killed process, only the disk is left.
-        val copy = files.file("d1").readBytes().size.toLong()
-        first.close(); hosts.clear()
-        val saved = DownloadFiles(dir).resume("d1")!!
-        assertTrue(saved.received >= copy)
-        assertEquals(content.size.toLong(), saved.total)
-        assertEquals(tag, saved.validator)
-        val second = host()
-        second.start("d1", files.resume("d1"))
-        second.finished("d1")
-        assertEquals("bytes=${saved.received}-", requests.last().getHeader("Range"))
+        // What a kill leaves: the disk as it is at some moment while bytes arrive. Nobody closes anything.
+        val left = Files.createTempDirectory("verde-killed").toFile()
+        try {
+            dir.listFiles()!!.forEach { it.copyTo(File(left, it.name)) }
+            assertEquals(DownloadState.downloading, first.downloads.value!!.items.single().state)
+            val killed = DownloadFiles(left)
+            val saved = killed.resume("d1")!!
+            assertTrue(saved.received in 500_001 until content.size)
+            assertEquals(content.size.toLong(), saved.total)
+            assertEquals(tag, saved.validator)
+            first.finished("d1")
+            val second = host(killed)
+            second.start("d1", saved)
+            second.finished("d1", killed)
+            assertEquals("bytes=${saved.received}-", requests.last().getHeader("Range"))
+            assertEquals(2, requests.size)
+        } finally { left.deleteRecursively() }
+    }
 
+    @Test fun cancelDeletesTheBytes() = runBlocking<Unit> {
+        val second = host()
         script += { request -> serve(request).throttleBody(300_000, 200, java.util.concurrent.TimeUnit.MILLISECONDS) }
         second.start("d2")
         second.await("d2", DownloadState.downloading)
@@ -203,7 +212,7 @@ class DownloadsJniTest {
         val origin = server.url("/").toString().removeSuffix("/")
         val pin = java.security.MessageDigest.getInstance("SHA-256").digest(cert.certificate.publicKey.encoded).joinToString("") { "%02x".format(it) }
         fun fetch(id: String) = executor.execute(EffectDownloadFetch(effect_id = id, generation = "1", download_id = id, transport = DownloadTransport.app, attach = false,
-            url = "$origin/api/file?download=1&path=/w/app.apk", headers = emptyList(), offset = 0, end = null, total = null, validator = null, idle_timeout_ms = 600, tls = Tls(origin, pin)))
+            url = "$origin/api/file?download=1&path=/w/app.apk", headers = emptyList(), offset = 0, end = null, total = null, validator = null, idle_timeout_ms = 2_000, tls = Tls(origin, pin)))
         fun done(id: String): EventDownloadDone {
             while (true) when (val event = events.poll(20, java.util.concurrent.TimeUnit.SECONDS) ?: throw AssertionError("no event")) {
                 is EventDownloadResponse -> executor.execute(EffectDownloadWrite(effect_id = "w$id", generation = "1", request_id = id, download_id = id, offset = 0,
@@ -213,20 +222,20 @@ class DownloadsJniTest {
             }
         }
         try {
-            // Slow but steady: far longer than the limit, and complete.
-            script += { request -> serve(request).throttleBody(500_000, 300, java.util.concurrent.TimeUnit.MILLISECONDS) }
+            // Slow but steady: longer than the limit as a whole, every pause far shorter.
+            script += { request -> serve(request).throttleBody(200_000, 200, java.util.concurrent.TimeUnit.MILLISECONDS) }
+            val start = System.nanoTime()
             fetch("slow")
             assertNull(done("slow").error)
+            assertTrue((System.nanoTime() - start) / 1_000_000 > 2_000)
             assertArrayEquals(content, files.file("slow").readBytes())
-            // Half the body, then nothing.
-            script += { request -> serve(request).throttleBody(1_000_000, 3, java.util.concurrent.TimeUnit.SECONDS) }
-            val start = System.nanoTime()
+            // A third of the body, then nothing for twice the limit. If silence didn't end it, the rest would follow and it would finish.
+            script += { request -> serve(request).throttleBody(1_000_000, 4, java.util.concurrent.TimeUnit.SECONDS) }
             fetch("stall")
             val stalled = done("stall")
             assertEquals(TransportFailureKind.timeout, stalled.error?.kind)
             assertEquals(files.file("stall").length(), stalled.position)
-            assertTrue(stalled.position > 0)
-            assertTrue((System.nanoTime() - start) / 1_000_000 < 2_500)
+            assertTrue(stalled.position in 1L until content.size)
         } finally { executor.close() }
     }
 }

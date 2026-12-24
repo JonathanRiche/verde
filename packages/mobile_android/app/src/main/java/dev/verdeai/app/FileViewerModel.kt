@@ -429,6 +429,7 @@ internal class FileViewerModel(
     /** False when [path] is only a name, not a file the host would serve (a skill). */
     downloadable: Boolean = true,
     private val downloads: DownloadCenter? = null,
+    private val workspaceId: String = "",
 ) : ViewModel(), HighlightSource {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mutableState = MutableStateFlow(FileViewState(loading = path != null,
@@ -460,7 +461,6 @@ internal class FileViewerModel(
 
     init {
         if (path != null) scope.launch { observe(hostId) }
-        if (downloads != null) scope.launch { downloads.watch(hostId, path) }
     }
 
     private suspend fun observe(id: String?) = coroutineScope {
@@ -492,12 +492,14 @@ internal class FileViewerModel(
         val center = downloads ?: return
         val running = download.value
         if (running?.phase == DownloadPhase.SaveFailed) center.saveTo(running.id, destination)
-        else if (running?.phase?.running != true) center.start(hostId ?: return, path ?: return, name, destination)
+        else if (running?.phase?.running != true) center.start(hostId ?: return, workspaceId, path ?: return, name, destination)
     }
     fun retryDownload() { download.value?.let { downloads?.retry(it.id) } }
     fun cancelDownload() { download.value?.let { downloads?.cancel(it.id) } }
-    /** Clears a reported result. */
-    fun downloadShown() { download.value?.let { downloads?.shown(it.id) } }
+    /** While its screen is in front: the screen shows how the download ends. */
+    suspend fun watchDownload() { downloads?.watch(hostId, path) }
+    /** True when this screen is the one to say that the file was saved. */
+    fun takeDownload(id: String) = downloads?.take(id) == true
 
     private fun activeReader(): (suspend (CoreHost) -> Any?)? =
         reader ?: resolvedTarget?.let { t -> { host -> readWorkspaceFile(host, t.workspaceId, t.root, t.path) } }

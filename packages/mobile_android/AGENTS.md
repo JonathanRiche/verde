@@ -46,8 +46,19 @@ and [core rules](../client_core/AGENTS.md) when changing the native bridge.
   download that goes on by itself runs without one. Before Android 14, and
   whenever the job isn't allowed, a download pauses in the background and
   continues when verde is opened. Android 15 itself closes an app's
-  connections about five seconds after it left the screen, unless a job runs. No foreground service type and no WorkManager
-  for downloads.
+  connections about five seconds after it left the screen, unless a job runs.
+  No foreground service type and no WorkManager for downloads.
+- The picked document may be a file the user already had (the picker offers to
+  overwrite). Delete it only while its size is known to be 0; after a failed
+  copy, empty it first.
+- Forget a host's downloads only when the host is gone or its pairing is over
+  (`GONE`, `repair_required` included), never because it couldn't be opened.
+- A download's result is shown by its file's screen while that is `RESUMED`,
+  otherwise by a notification, otherwise by a toast at the next return. With
+  app lock on, or not loaded yet, neither notification nor toast names the file.
+- A download's job makes the core count as foreground after verde is left. A
+  screen that marks something as seen must follow its own lifecycle
+  (`ChatVisibility`), not the core's.
 - Network change: reconnect with the core's jittered backoff (it also ends a
   background hold).
 - Connection UI: show nothing until the host's `connection_notice`; then a slim,

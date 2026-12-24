@@ -8,6 +8,10 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.DocumentsContract
+import android.provider.OpenableColumns
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import dev.verdeai.core.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -15,6 +19,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.OutputStream
 import java.util.UUID
@@ -51,7 +56,11 @@ internal interface DownloadTargets {
     /** Keeps access after the activity (which received the grant) is gone. */
     fun keep(uri: Uri)
     fun open(uri: Uri): OutputStream
+    /** Returns once everything written to [output] is stored; throws when it couldn't be. */
+    fun sync(output: OutputStream)
     fun release(uri: Uri)
+    /** How many bytes the document holds; null when its provider doesn't say. */
+    fun size(uri: Uri): Long?
     fun delete(uri: Uri)
 }
 
@@ -59,7 +68,17 @@ internal class AndroidDownloadTargets(private val resolver: ContentResolver) : D
     private val access = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
     override fun keep(uri: Uri) = resolver.takePersistableUriPermission(uri, access)
     override fun open(uri: Uri): OutputStream = resolver.openOutputStream(uri, "wt") ?: throw IOException("unwritable")
+    /** Shared storage and SD cards accept writes they have no room for, and only say so here. */
+    override fun sync(output: OutputStream) {
+        val file = (output as? FileOutputStream) ?: return
+        try { Os.fsync(file.fd) }
+        // A pipe to a provider that stores the file itself, for example in a cloud.
+        catch (e: ErrnoException) { if (e.errno != OsConstants.EINVAL && e.errno != OsConstants.EROFS) throw IOException("sync", e) }
+    }
     override fun release(uri: Uri) = resolver.releasePersistableUriPermission(uri, access)
+    override fun size(uri: Uri): Long? = resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use {
+        if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else null
+    }
     override fun delete(uri: Uri) { DocumentsContract.deleteDocument(resolver, uri) }
 }
 
@@ -67,7 +86,10 @@ internal class AndroidDownloadTargets(private val resolver: ContentResolver) : D
  * What the app remembers of a download, next to its partial file, so it goes on after the process
  * ended. App-private, excluded from backup, never logged, and gone once the file is saved.
  */
-@Serializable internal data class DownloadRecord(val id: String, val path: String, val name: String, val destination: String,
+@Serializable internal data class DownloadRecord(val id: String,
+    /** Only to open the file's screen from a notification. */
+    val workspaceId: String,
+    val path: String, val name: String, val destination: String,
     /** The user stopped verde while this ran: it waits for Retry instead of going on by itself. */
     val stopped: Boolean = false)
 
@@ -129,10 +151,19 @@ internal class DownloadCenter(
     private val userStopped: () -> Boolean = { false },
     /** The user just tapped Download or Retry: the only moment a background job may be asked for. */
     private val tapped: () -> Unit = {},
-    /** A download ended ([DownloadPhase.Saved], Failed or SaveFailed); with true its screen is open and shows it. */
-    private val ended: (FileDownload, Boolean) -> Unit = { _, _ -> },
+    /**
+     * A download ended ([DownloadPhase.Saved], Failed or SaveFailed) and no screen in front shows it.
+     * A saved one stays in [items] until somebody [took][take] it over to tell the user.
+     */
+    private val ended: (FileDownload) -> Unit = {},
 ) {
-    private class Item(val hostId: String, val record: DownloadRecord) { var started = false; var export: Job? = null }
+    private class Item(val hostId: String, val record: DownloadRecord) {
+        /** The record is on disk; nothing starts before. */
+        var written = false
+        /** This connection's core has it. */
+        var started = false
+        var export: Job? = null
+    }
     private val records = LinkedHashMap<String, Item>()
     private val mutableItems = MutableStateFlow<Map<String, FileDownload>>(emptyMap())
     val items: StateFlow<Map<String, FileDownload>> = mutableItems.asStateFlow()
@@ -142,6 +173,10 @@ internal class DownloadCenter(
     private val mutableBackground = MutableStateFlow(false)
     /** The system lets verde continue in the background: hosts stay connected ([CallAwareSignals]). */
     val background: StateFlow<Boolean> = mutableBackground.asStateFlow()
+    private val finished = HashMap<String, Pair<String, DownloadRecord>>()
+    private val mutableRequested = MutableStateFlow<String?>(null)
+    /** The download whose notification was tapped, until its file's screen opens. */
+    val requested: StateFlow<String?> = mutableRequested.asStateFlow()
     private val followed = HashMap<String, Job>()
     private val watching = HashMap<String, Int>()
     private var hosts: HostsModel? = null
@@ -149,12 +184,14 @@ internal class DownloadCenter(
         val saved = try { withContext(io) {
             val stopped = userStopped()
             store.restore(expired = { drop(Uri.parse(it.destination)) }).flatMap { (hostId, list) -> list.map { record ->
-                val now = if (stopped && !record.stopped) record.copy(stopped = true).also { store.put(hostId, it) } else record
+                val now = if (stopped && !record.stopped) record.copy(stopped = true) else record
+                // On a full phone it is still stopped now; only the next start doesn't know.
+                if (now !== record) try { store.put(hostId, now) } catch (_: Exception) { }
                 Triple(hostId, now, store.files(hostId).resume(record.id))
             } }
         } } catch (e: CancellationException) { throw e } catch (_: Exception) { emptyList() }
         saved.forEach { (hostId, record, partial) ->
-            add(hostId, record)
+            add(hostId, record).written = true
             update(record.id, announce = false) {
                 val known = it.copy(received = partial?.received ?: 0, total = partial?.total)
                 if (!record.stopped) known
@@ -170,7 +207,10 @@ internal class DownloadCenter(
     fun files(hostId: String): DownloadFiles = store.files(hostId)
 
     /** Something is still arriving, and no job lets it go on once verde is left. */
-    val pausesInBackground get() = !background.value && mutableItems.value.values.any { it.phase.running && it.phase != DownloadPhase.Saving }
+    val pausesInBackground get() = !background.value && unfinished().isNotEmpty()
+
+    /** Downloads with bytes still to come. */
+    fun unfinished() = mutableItems.value.values.filter { it.phase.running && it.phase != DownloadPhase.Saving }
 
     fun setBackground(running: Boolean) { mutableBackground.value = running }
 
@@ -205,24 +245,14 @@ internal class DownloadCenter(
     fun of(hostId: String?, path: String?): Flow<FileDownload?> =
         items.map { all -> all.values.lastOrNull { it.hostId == hostId && it.path == path } }.distinctUntilChanged()
 
-    fun start(hostId: String, path: String, name: String, destination: Uri) {
+    fun start(hostId: String, workspaceId: String, path: String, name: String, destination: Uri) {
         scope.launch {
             restored.await()
-            val record = DownloadRecord(UUID.randomUUID().toString(), path, name, destination.toString())
+            val record = DownloadRecord(UUID.randomUUID().toString(), workspaceId, path, name, destination.toString())
             val item = add(hostId, record)
             // An earlier attempt at this file that already ended makes room for the new one.
             records.values.filter { it !== item && it.hostId == hostId && it.record.path == path && !running(it.record.id) }.forEach { discard(it) }
-            try {
-                withContext(io) {
-                    try { targets.keep(destination) } catch (_: Exception) { /* Some providers grant access only while verde runs. */ }
-                    store.put(hostId, record)
-                }
-            } catch (e: CancellationException) { throw e }
-            catch (_: Exception) {
-                fail(record.id, "The phone couldn't save this file. Free up some space, then try again.")
-                return@launch
-            }
-            if (records[record.id] !== item) return@launch
+            if (!write(item)) return@launch
             tapped()
             follow(hostId)
         }
@@ -235,19 +265,40 @@ internal class DownloadCenter(
             DownloadPhase.SaveFailed -> export(item)
             DownloadPhase.Failed -> {
                 update(id) { it.copy(phase = if (it.received > 0) DownloadPhase.Reconnecting else DownloadPhase.Waiting, message = null, waitingFor = null) }
-                val known = core(item)?.downloads?.value?.items.orEmpty().any { it.download_id == id }
-                tapped()
-                if (item.started && known) intent(item) { n, w, intent -> EventDownloadRetry(now_ms = n, wall_time_ms = w, intent_id = intent, download_id = id) }
-                else scope.launch {
+                val known = core(item)?.downloads?.value?.items.orEmpty().any { it.download_id == id && it.state == DownloadState.failed }
+                if (known) {
+                    item.started = true
+                    tapped()
+                    intent(item) { n, w, intent -> EventDownloadRetry(now_ms = n, wall_time_ms = w, intent_id = intent, download_id = id) }
+                } else scope.launch {
                     val next = Item(item.hostId, item.record.copy(stopped = false))
                     records[id] = next
-                    if (item.record.stopped) try { withContext(io) { store.put(next.hostId, next.record) } }
-                        catch (e: CancellationException) { throw e } catch (_: Exception) { /* It would only wait for another Retry after a restart. */ }
-                    if (records[id] === next) follow(next.hostId)
+                    // Always: the first attempt may have failed for want of space to write it.
+                    if (!write(next)) return@launch
+                    tapped()
+                    follow(next.hostId)
                 }
             }
             else -> Unit
         }
+    }
+
+    /**
+     * Puts the record on disk before anything else happens; false when that isn't possible or the user
+     * cancelled meanwhile. Cancel deletes what is on disk at that moment, so a record written after it
+     * has to go too, or the download would come back at the next start.
+     */
+    private suspend fun write(item: Item): Boolean {
+        val written = withContext(io) {
+            try { targets.keep(Uri.parse(item.record.destination)) } catch (_: Exception) { /* Some providers grant access only while verde runs. */ }
+            try { store.put(item.hostId, item.record); true } catch (_: Exception) { false }
+        }
+        val now = records[item.record.id]
+        if (now == null) clean(item)
+        if (now !== item) return false
+        item.written = written
+        if (!written) fail(item.record.id, "The phone couldn't save this file. Free up some space, then try again.")
+        return written
     }
 
     /** Ends the download and deletes its bytes and the empty document made for it. */
@@ -259,34 +310,44 @@ internal class DownloadCenter(
         val item = records[id] ?: return
         if (mutableItems.value[id]?.phase != DownloadPhase.SaveFailed) return
         val old = Uri.parse(item.record.destination)
-        val next = Item(item.hostId, item.record.copy(destination = destination.toString())).also { it.started = item.started }
+        val next = Item(item.hostId, item.record.copy(destination = destination.toString())).also { it.started = item.started; it.written = true }
         records[id] = next
         update(id) { it.copy(phase = DownloadPhase.Saving, message = null) }
-        scope.launch(io) {
-            try { targets.keep(destination) } catch (_: Exception) { }
-            try { store.put(next.hostId, next.record) } catch (_: Exception) { }
-            if (old != destination) drop(old)
-            withContext(Dispatchers.Main.immediate) { export(next) }
+        scope.launch {
+            withContext(io) {
+                try { targets.keep(destination) } catch (_: Exception) { }
+                // The copy goes on without it: only another restart would try the old place again.
+                try { store.put(next.hostId, next.record) } catch (_: Exception) { }
+                if (old != destination) drop(old)
+            }
+            if (records[id] === next) export(next) else if (records[id] == null) clean(next)
         }
     }
 
-    /** The screen showed the result. */
-    fun shown(id: String) {
-        when (mutableItems.value[id]?.phase) {
-            DownloadPhase.Saved -> mutableItems.update { it - id }
-            DownloadPhase.Failed, DownloadPhase.SaveFailed -> cancel(id)
-            else -> Unit
-        }
+    /** True for the one caller that tells the user this download was saved; nobody else will. */
+    fun take(id: String): Boolean {
+        if (mutableItems.value[id]?.phase != DownloadPhase.Saved) return false
+        mutableItems.update { it - id }
+        return true
     }
 
-    /** While a file's screen is open it shows the result itself. */
+    fun request(id: String) { mutableRequested.value = id }
+
+    /** The host and file of a tapped notification; null once the download is gone. */
+    suspend fun target(id: String): Pair<String, DownloadRecord>? {
+        ready()
+        return records[id]?.let { it.hostId to it.record } ?: finished[id]
+    }
+    fun requestDone(id: String) { mutableRequested.compareAndSet(id, null) }
+
+    /** While a file's screen is in front it shows the result itself. */
     suspend fun watch(hostId: String?, path: String?): Nothing {
         val key = "$hostId\u0000$path"
         watching[key] = (watching[key] ?: 0) + 1
         try { awaitCancellation() } finally { watching[key] = (watching[key] ?: 1) - 1 }
     }
 
-    private fun watched(hostId: String, path: String) = (watching["$hostId\u0000$path"] ?: 0) > 0
+    fun watched(hostId: String, path: String) = (watching["$hostId\u0000$path"] ?: 0) > 0
 
     private fun running(id: String) = mutableItems.value[id]?.phase?.running == true
 
@@ -302,7 +363,7 @@ internal class DownloadCenter(
         val after = change(before)
         if (after == before) return
         mutableItems.update { it + (id to after) }
-        if (announce && after.phase != before.phase && !after.phase.running) ended(after, watched(after.hostId, after.path))
+        if (announce && after.phase != before.phase && !after.phase.running && !watched(after.hostId, after.path)) ended(after)
     }
 
     private fun fail(id: String, message: String) = update(id) { it.copy(phase = DownloadPhase.Failed, message = message, retryable = true, waitingFor = null) }
@@ -319,16 +380,20 @@ internal class DownloadCenter(
         val model = hosts ?: return
         followed[hostId] = scope.launch {
             model.sessionVersions.map { it[hostId] ?: 0 }.distinctUntilChanged().collectLatest {
-                val core = try { model.core(hostId) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+                // A host that can't be opened now is still paired: its downloads wait for the next try.
+                val core = try { model.core(hostId) } catch (e: CancellationException) { throw e } catch (_: Exception) { return@collectLatest }
                 if (core == null) { ofHost(hostId).forEach(::forget); return@collectLatest }
                 ofHost(hostId).forEach { it.started = false }
                 val auth = core.hosts.map { q -> q?.data?.items?.firstOrNull()?.auth_state }
                     .first { it != null && it != "loading" }
-                if (auth in HostsModel.WIPED) { ofHost(hostId).forEach(::forget); return@collectLatest }
+                if (auth in GONE) { ofHost(hostId).forEach(::forget); return@collectLatest }
                 begin(hostId, core)
-                // Signing out or removing the host already deleted the bytes in the core.
-                launch { core.hosts.first { q -> q?.data?.items?.firstOrNull()?.auth_state in HostsModel.WIPED }; ofHost(hostId).forEach(::forget) }
-                core.downloads.collect { view -> view?.items.orEmpty().forEach { apply(hostId, it) } }
+                // Also finished files that wait for another place.
+                launch { core.hosts.first { q -> q?.data?.items?.firstOrNull()?.auth_state in GONE }; ofHost(hostId).forEach(::forget) }
+                core.downloads.collect { view ->
+                    if (core.hosts.value?.data?.items?.firstOrNull()?.auth_state in GONE) ofHost(hostId).forEach(::forget)
+                    else view?.items.orEmpty().forEach { apply(hostId, it) }
+                }
             }
         }
     }
@@ -339,7 +404,7 @@ internal class DownloadCenter(
     private suspend fun begin(hostId: String, core: CoreHost) {
         for (item in ofHost(hostId)) {
             val id = item.record.id
-            if (item.started || !running(id)) continue
+            if (item.started || !item.written || !running(id)) continue
             item.started = true
             val saved = withContext(io) { store.files(hostId).resume(id) }
             if (records[id] !== item || !item.started) continue
@@ -361,8 +426,22 @@ internal class DownloadCenter(
             core.operations.value?.data?.items?.find { it.intent_id == intent }?.takeIf { it.state == "failed" }?.error?.message ?: return
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { "The host isn't connected. Reconnect, then try again." }
+        // Cancelled or replaced meanwhile.
+        if (records[item.record.id] !== item) return
         item.started = false
         fail(item.record.id, error)
+    }
+
+    /** Tells the core to let go of a download. If it doesn't know it any more, that is as good. */
+    private fun release(item: Item, cancel: Boolean) {
+        val core = core(item) ?: return
+        val id = item.record.id
+        scope.launch {
+            try {
+                if (cancel) core.send { n, w -> EventDownloadCancel(now_ms = n, wall_time_ms = w, intent_id = UUID.randomUUID().toString(), download_id = id) }
+                core.send { n, w -> EventDownloadDismiss(now_ms = n, wall_time_ms = w, intent_id = UUID.randomUUID().toString(), download_id = id) }
+            } catch (e: CancellationException) { throw e } catch (_: Exception) { }
+        }
     }
 
     private fun apply(hostId: String, core: Download) {
@@ -384,52 +463,71 @@ internal class DownloadCenter(
             ) }
         }
         // Final (deleted on the host, another host identity): nothing to continue at the next start.
-        if (core.state == DownloadState.failed && core.error?.retryable != true) scope.launch(io) {
-            store.remove(hostId, core.download_id)
-            drop(Uri.parse(item.record.destination))
-        }
+        if (core.state == DownloadState.failed && core.error?.retryable != true) clean(item)
     }
 
     /** Copies the finished file to the picked document. The private copy goes only after that worked. */
     private fun export(item: Item) {
-        if (item.export?.isActive == true) return
         val id = item.record.id
+        if (item.export?.isActive == true || records[id] !== item) return
         update(id) { it.copy(phase = DownloadPhase.Saving, waitingFor = null, message = null) }
         val destination = Uri.parse(item.record.destination)
         item.export = scope.launch {
-            val saved = withContext(io) {
-                try {
-                    val source = store.files(item.hostId).file(id)
-                    val size = source.length()
-                    val copied = source.inputStream().use { input -> targets.open(destination).use { input.copyTo(it, 256 * 1024) } }
-                    copied == size
-                } catch (e: CancellationException) { throw e } catch (_: Exception) { false }
-            }
+            val source = store.files(item.hostId).file(id)
+            val problem = withContext(io) { copy(source, destination) }
             if (records[id] !== item) return@launch
-            if (!saved) {
+            if (problem != null) {
                 update(id) { it.copy(phase = DownloadPhase.SaveFailed, retryable = true, canResume = true,
-                    message = "The file is downloaded, but it couldn't be saved in the place you chose. Choose another place.") }
+                    message = if (problem.isFull()) "The file is downloaded, but saving it needs another ${entrySize(source.length())} of free space. Free up some space or choose another place."
+                        else "The file is downloaded, but it couldn't be saved in the place you chose. Choose another place.") }
                 return@launch
             }
             records.remove(id)
+            finished[id] = item.hostId to item.record
             withContext(io + NonCancellable) {
                 store.remove(item.hostId, id)
                 try { targets.release(destination) } catch (_: Exception) { }
             }
-            intent(item) { n, w, intent -> EventDownloadDismiss(now_ms = n, wall_time_ms = w, intent_id = intent, download_id = id) }
+            if (item.started) release(item, cancel = false)
             update(id) { it.copy(phase = DownloadPhase.Saved) }
-            // Its screen shows the result and clears it; nobody else needs it any more.
-            if (!watched(item.hostId, item.record.path)) mutableItems.update { it - id }
         }
     }
 
+    /** Returns why it failed, or null. The document never keeps half of the file. */
+    private suspend fun copy(source: File, destination: Uri): Exception? {
+        var opened = false
+        try {
+            targets.open(destination).use { output ->
+                opened = true
+                source.inputStream().use { input ->
+                    val buffer = ByteArray(256 * 1024)
+                    var copied = 0L
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        output.write(buffer, 0, count)
+                        copied += count
+                    }
+                    if (copied != source.length()) throw IOException("short_copy")
+                    output.flush()
+                    targets.sync(output)
+                }
+            }
+            return null
+        } catch (e: Exception) {
+            // Emptying it also lets Cancel delete it. A document that never opened may still hold the user's own content.
+            if (opened) try { targets.open(destination).close() } catch (_: Exception) { }
+            if (e is CancellationException) throw e
+            return e
+        }
+    }
+
+    private fun Throwable.isFull(): Boolean = generateSequence(this) { it.cause }.take(8).any { it is ErrnoException && it.errno == OsConstants.ENOSPC }
+
     /** The user ended it: stop the core's work, then remove every trace. */
     private fun discard(item: Item) {
-        val id = item.record.id
-        if (item.started) {
-            intent(item) { n, w, intent -> EventDownloadCancel(now_ms = n, wall_time_ms = w, intent_id = intent, download_id = id) }
-            intent(item) { n, w, intent -> EventDownloadDismiss(now_ms = n, wall_time_ms = w, intent_id = intent, download_id = id) }
-        }
+        if (item.started) release(item, cancel = true)
         forget(item)
     }
 
@@ -440,33 +538,46 @@ internal class DownloadCenter(
         records.remove(id)
         item.export?.cancel()
         mutableItems.update { it - id }
+        clean(item)
+    }
+
+    /** Deletes what a download left on disk. */
+    private fun clean(item: Item) {
+        val record = item.record
         // The user may have picked the same document again for a newer download.
-        val shared = records.values.any { it.record.destination == item.record.destination }
+        val shared = records.values.any { it.record.id != record.id && it.record.destination == record.destination }
         scope.launch(io) {
             item.export?.join()
-            store.remove(item.hostId, id)
-            if (!shared) drop(Uri.parse(item.record.destination))
+            store.remove(item.hostId, record.id)
+            if (!shared) drop(Uri.parse(record.destination))
         }
     }
 
+    /** Deletes the document only while it is empty: the picker also offers to overwrite a file the user already had. */
     private fun drop(destination: Uri) {
-        try { targets.delete(destination) } catch (_: Exception) { }
+        try { if (targets.size(destination) == 0L) targets.delete(destination) } catch (_: Exception) { }
         try { targets.release(destination) } catch (_: Exception) { }
     }
 
     companion object {
-        fun create(context: Context, scope: CoroutineScope, tapped: () -> Unit, ended: (FileDownload, Boolean) -> Unit) = DownloadCenter(
+        /** The pairing is over, so what came from that host goes. */
+        private val GONE = HostsModel.WIPED + "repair_required"
+
+        fun create(context: Context, scope: CoroutineScope, tapped: () -> Unit, ended: (FileDownload) -> Unit) = DownloadCenter(
             DownloadStore(File(context.noBackupFilesDir, "downloads")), AndroidDownloadTargets(context.contentResolver), scope,
             userStopped = { stoppedByUser(context) }, tapped = tapped, ended = ended)
 
         /**
          * Stop in the system's list of active apps (or Force stop) kills the process without a word to
-         * the job. Swiping verde away has the same reason, but doesn't mean the download is unwanted.
+         * the job. Swiping verde away and apps that clean up the background have the same reason, but
+         * don't mean the download is unwanted.
          */
         private fun stoppedByUser(context: Context): Boolean {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
-            val last = context.getSystemService(ActivityManager::class.java)?.getHistoricalProcessExitReasons(null, 0, 1)?.firstOrNull()
-            return last?.reason == ApplicationExitInfo.REASON_USER_REQUESTED && last.description?.contains("remove task") != true
+            val last = context.getSystemService(ActivityManager::class.java)?.getHistoricalProcessExitReasons(null, 0, 1)?.firstOrNull() ?: return false
+            return stoppedByUser(last.reason, last.description)
         }
+        internal fun stoppedByUser(reason: Int, description: String?) =
+            reason == ApplicationExitInfo.REASON_USER_REQUESTED && listOf("remove task", "kill background").none { description?.contains(it) == true }
     }
 }

@@ -544,6 +544,7 @@ internal fun WorkspaceFileRoute(hosts: HostsModel, browse: BrowseModel, workspac
                 saver = { host, save -> saveWorkspaceFile(host, workspaceId, root, path, save) },
                 fullReader = { host -> readWorkspaceFile(host, workspaceId, root, path, full = true) },
                 downloads = downloads,
+                workspaceId = workspaceId,
             )
         }
     })

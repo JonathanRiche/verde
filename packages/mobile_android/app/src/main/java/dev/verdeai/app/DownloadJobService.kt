@@ -34,17 +34,44 @@ internal object DownloadJobs {
     /**
      * Only after a tap on Download or Retry, with verde in front: neither Android nor Play allows this
      * job for anything else. If the system refuses, the download runs only while verde is open.
+     * A job that is [following] takes the new download along. Asking the system instead would also find
+     * one that is just ending, and leave the new download without any; a second start is harmless.
      */
-    fun schedule(context: Context) {
-        if (!supported) return
+    fun schedule(context: Context, following: Boolean) {
+        if (!supported || following) return
         try {
-            // Scheduling again would restart the running job.
-            if (!pending(context)) context.getSystemService(JobScheduler::class.java)?.schedule(info(context))
+            context.getSystemService(JobScheduler::class.java)?.schedule(info(context))
         } catch (_: Exception) { /* Not allowed right now: the download pauses when verde is left. */ }
     }
 
     /** The job runs, or the system will run it again once there is a network. */
     fun pending(context: Context) = supported && context.getSystemService(JobScheduler::class.java)?.getPendingJob(JOB_ID) != null
+
+    /**
+     * What the job does: keeps verde connected and [update]s until nothing is left to do, verde was
+     * swiped away, or nothing arrived for [STALLED_MINUTES].
+     */
+    internal suspend fun follow(center: DownloadCenter, inFront: () -> Boolean, clock: () -> Long = System::nanoTime, update: (List<FileDownload>) -> Unit) {
+        // A new process: the downloads of the last one are read first.
+        center.ready()
+        var received = -1L
+        var moved = clock()
+        while (center.active.value && center.attached) {
+            center.setBackground(true)
+            val running = center.items.value.values.filter { it.phase.running }
+            val now = running.sumOf { it.received }
+            // Copying a finished file to its place can take long, and nothing arrives meanwhile.
+            if (now != received || inFront() || running.any { it.phase == DownloadPhase.Saving }) { received = now; moved = clock() }
+            // A host that stays away shouldn't hold the phone awake for hours.
+            if (clock() - moved > TimeUnit.MINUTES.toNanos(STALLED_MINUTES)) break
+            update(running)
+            delay(UPDATE_MS)
+        }
+        center.setBackground(false)
+    }
+
+    private const val UPDATE_MS = 1_000L
+    internal const val STALLED_MINUTES = 10L
 
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     internal fun info(context: Context): JobInfo = JobInfo.Builder(JOB_ID, ComponentName(context, DownloadJobService::class.java))
@@ -69,34 +96,20 @@ class DownloadJobService : JobService() {
         show(params, center)
         scope?.cancel()
         scope = MainScope().also { it.launch {
-            center.ready()
-            if (center.active.value && center.attached) { center.setBackground(true); DownloadNotices.clearPaused(app) }
-            follow(params, app, center)
+            DownloadJobs.follow(center, inFront = { app.signals.foreground.value }) { running ->
+                DownloadNotices.clearPaused(app)
+                show(params, center)
+                try {
+                    running.mapNotNull { it.total }.takeIf { it.size == running.size && it.isNotEmpty() }?.let { updateEstimatedNetworkBytes(params, it.sum(), 0) }
+                    updateTransferredNetworkBytes(params, running.sumOf { it.received }, 0)
+                } catch (_: Exception) { }
+            }
+            // Stalled, verde was swiped away, or the system repeated the job in a new process, which has no
+            // host connection until verde is opened.
+            if (center.pausesInBackground) DownloadNotices.paused(app, center.unfinished())
+            jobFinished(params, false)
         } }
         return true
-    }
-
-    private suspend fun follow(params: JobParameters, app: VerdeApplication, center: DownloadCenter) {
-        var received = -1L
-        var moved = System.nanoTime()
-        while (center.active.value && center.attached) {
-            val running = center.items.value.values.filter { it.phase.running }
-            val now = running.sumOf { it.received }
-            if (now != received || app.signals.foreground.value) { received = now; moved = System.nanoTime() }
-            // A host that stays away shouldn't hold the phone awake for hours.
-            if (System.nanoTime() - moved > TimeUnit.MINUTES.toNanos(STALLED_MINUTES)) break
-            show(params, center)
-            try {
-                running.mapNotNull { it.total }.takeIf { it.size == running.size && it.isNotEmpty() }?.let { updateEstimatedNetworkBytes(params, it.sum(), 0) }
-                updateTransferredNetworkBytes(params, now, 0)
-            } catch (_: Exception) { }
-            delay(UPDATE_MS)
-        }
-        center.setBackground(false)
-        // Stalled, verde was swiped away, or the system repeated the job in a new process, which has no
-        // host connection until verde is opened.
-        if (center.pausesInBackground) DownloadNotices.paused(this)
-        jobFinished(params, false)
     }
 
     /** The host connection follows the phone's network by itself. */
@@ -121,14 +134,11 @@ class DownloadJobService : JobService() {
     }
 
     private fun show(params: JobParameters, center: DownloadCenter) {
-        val hidden = (application as? VerdeApplication)?.appLock?.state?.value?.settings?.enabled == true
         setNotification(params, DownloadNotices.PROGRESS_ID,
-            DownloadNotices.progress(this, center.items.value.values.filter { it.phase.running }, hidden), JOB_END_NOTIFICATION_POLICY_REMOVE)
+            DownloadNotices.progress(this, center.items.value.values.filter { it.phase.running }, DownloadNotices.hidden(this)), JOB_END_NOTIFICATION_POLICY_REMOVE)
     }
 
     internal companion object {
-        const val UPDATE_MS = 1_000L
-        const val STALLED_MINUTES = 10L
         /** Never against the user's decision to stop it. */
         fun again(reason: Int, active: Boolean) = active && reason != JobParameters.STOP_REASON_USER && reason != JobParameters.STOP_REASON_CANCELLED_BY_APP
     }
@@ -156,10 +166,23 @@ internal object DownloadNotices {
             })
     }
 
-    private fun builder(context: Context): NotificationCompat.Builder {
+    /** Which download a tapped notification is about. An ID only; the path stays in verde's own files. */
+    private const val EXTRA_DOWNLOAD = "dev.verdeai.app.DOWNLOAD"
+    fun tappedDownload(intent: Intent): String? = intent.getStringExtra(EXTRA_DOWNLOAD)?.takeIf { it.matches(dev.verdeai.core.DownloadFiles.ID) }
+
+    /** With app lock on, or not known yet, nothing outside verde names the file. */
+    fun hidden(context: Context): Boolean {
+        val lock = (context.applicationContext as? VerdeApplication)?.appLock?.state?.value ?: return true
+        return !lock.loaded || lock.settings.enabled
+    }
+
+    /** A tap opens the screen of [download]'s file, or only verde when there isn't one. */
+    private fun builder(context: Context, download: String?): NotificationCompat.Builder {
         channel(context)
-        val open = PendingIntent.getActivity(context, 0,
-            Intent(context, MainActivity::class.java).setFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+        val target = Intent(context, MainActivity::class.java).setFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        // The identifier keeps the intents of two downloads apart.
+        if (download != null) target.setIdentifier("download:$download").putExtra(EXTRA_DOWNLOAD, download)
+        val open = PendingIntent.getActivity(context, 0, target,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         return NotificationCompat.Builder(context, CHANNEL).setSmallIcon(R.drawable.ic_notification)
             .setContentIntent(open).setOnlyAlertOnce(true).setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
@@ -176,7 +199,7 @@ internal object DownloadNotices {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val total = running.mapNotNull { it.total }.takeIf { it.size == running.size }?.sum()?.takeIf { it > 0 }
         val received = running.sumOf { it.received }
-        return builder(context).setContentTitle(title)
+        return builder(context, one?.id).setContentTitle(title)
             .setContentText(one?.let(::downloadStatusText) ?: total?.let { downloadAmount(received, it) })
             .setProgress(1000, if (total == null) 0 else (received * 1000 / total).toInt(), total == null)
             .setCategory(NotificationCompat.CATEGORY_PROGRESS).setOngoing(true).setSilent(true)
@@ -184,32 +207,44 @@ internal object DownloadNotices {
             .build()
     }
 
-    fun paused(context: Context) {
-        val notification = builder(context).setAutoCancel(true).setContentTitle("Download paused")
+    fun paused(context: Context, unfinished: List<FileDownload>) {
+        val notification = builder(context, unfinished.singleOrNull()?.id).setAutoCancel(true).setContentTitle("Download paused")
             .setContentText("Open verde to continue").setCategory(NotificationCompat.CATEGORY_STATUS).build()
         try { NotificationManagerCompat.from(context).notify(RESULT_ID, notification) } catch (_: SecurityException) { }
     }
 
-    fun allowed(context: Context) = NotificationManagerCompat.from(context).areNotificationsEnabled()
+    private fun allowed(context: Context): Boolean {
+        channel(context)
+        val manager = NotificationManagerCompat.from(context)
+        return manager.areNotificationsEnabled() && manager.getNotificationChannel(CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
+    }
 
-    fun toast(context: Context, download: FileDownload) = Toast.makeText(context,
-        if (download.phase == DownloadPhase.Saved) "Saved ${download.name}" else "Couldn't download ${download.name}", Toast.LENGTH_LONG).show()
+    fun toast(context: Context, download: FileDownload) {
+        // Toasts also show above the lock.
+        val covered = (context.applicationContext as? VerdeApplication)?.appLock?.state?.value?.covered == true
+        val name = if (covered) "the file" else download.name
+        Toast.makeText(context, when (download.phase) {
+            DownloadPhase.Saved -> if (covered) "The file is saved" else "Saved $name"
+            DownloadPhase.SaveFailed -> "Couldn't save $name"
+            else -> "Couldn't download $name"
+        }, Toast.LENGTH_LONG).show()
+    }
 
     /** The download goes on: verde is open again, or the job is. */
     fun clearPaused(context: Context) = NotificationManagerCompat.from(context).cancel(RESULT_ID)
 
-    /** Verde isn't in front. */
-    fun ended(context: Context, download: FileDownload) {
+    /** Verde isn't in front. False when the user has turned these notifications off. */
+    fun ended(context: Context, download: FileDownload): Boolean {
+        if (!allowed(context)) return false
         val saved = download.phase == DownloadPhase.Saved
-        val hidden = (context.applicationContext as? VerdeApplication)?.appLock?.state?.value?.settings?.enabled == true
-        val name = if (hidden) "The file" else download.name
-        val notification = builder(context).setAutoCancel(true)
+        val name = if (hidden(context)) "The file" else download.name
+        val notification = builder(context, download.id).setAutoCancel(true)
             .setContentTitle(if (saved) "Download finished" else "Download stopped")
             .setContentText(if (saved) "$name is saved" else "$name: ${download.message ?: "open it in verde to continue"}")
             .setStyle(NotificationCompat.BigTextStyle())
             .setCategory(if (saved) NotificationCompat.CATEGORY_STATUS else NotificationCompat.CATEGORY_ERROR)
             .build()
-        try { NotificationManagerCompat.from(context).notify(download.id, RESULT_ID, notification) } catch (_: SecurityException) { }
+        return try { NotificationManagerCompat.from(context).notify(download.id, RESULT_ID, notification); true } catch (_: SecurityException) { false }
     }
 }
 

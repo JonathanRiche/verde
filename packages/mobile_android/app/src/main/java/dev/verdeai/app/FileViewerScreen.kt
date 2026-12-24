@@ -9,10 +9,11 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.withResumed
 import kotlinx.coroutines.delay
 import android.webkit.WebView
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -145,6 +146,7 @@ internal fun FileRoute(
                         { host -> resolveWorkspaceEditTarget(host, resolved, workspaceId, workspaces?.items.orEmpty(), explorerRoots) }
                     } else null,
                     downloads = downloads,
+                    workspaceId = workspaceId,
                 )
             }
         })
@@ -244,7 +246,7 @@ internal fun FileViewerScreen(
     }) { Column(Modifier.fillMaxSize()) {
         // A new job takes a moment to start, so only say so when none came.
         val background = appDownloads()?.background?.collectAsState()?.value == true
-        val alone by produceState(false, background) { value = false; if (!background) { delay(3_000); value = true } }
+        val alone by produceState(false, background) { value = false; if (!background) { if (DownloadJobs.supported) delay(3_000); value = true } }
         if (transfer != null && transfer.phase != DownloadPhase.Saved) DownloadBanner(transfer, alone, onRetry = model::retryDownload,
             onChoose = download, onCancel = model::cancelDownload)
         Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -353,11 +355,9 @@ private fun rememberDownload(model: FileViewerModel, name: String): () -> Unit {
     LaunchedEffect(saved?.id) {
         if (saved == null) return@LaunchedEffect
         // Android drops a toast from the background when verde's notifications are off.
-        lifecycle.withResumed {
-            Toast.makeText(context, "Saved ${saved.name}", Toast.LENGTH_SHORT).show()
-            model.downloadShown()
-        }
+        lifecycle.withResumed { if (model.takeDownload(saved.id)) DownloadNotices.toast(context, saved) }
     }
+    LaunchedEffect(model, lifecycle) { lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { model.watchDownload() } }
     val mime = remember(model.path) { model.path?.let(::downloadMime) ?: "application/octet-stream" }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(mime)) { uri: Uri? ->
         if (uri != null) model.save(name, uri)

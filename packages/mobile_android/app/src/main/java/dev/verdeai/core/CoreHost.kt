@@ -382,6 +382,7 @@ class CoreHost private constructor(
                 var nextHome = mutableHome.value
                 var nextAttention = mutableAttention.value
                 var nextWorkspaces = mutableWorkspaces.value
+                var nextDownloads = mutableDownloads.value
                 var hostsChanged = false
                 var operationsChanged = false
                 var homeChanged = false
@@ -411,7 +412,7 @@ class CoreHost private constructor(
                             nextHosts = hosts; hostsChanged = true
                         }
                         "operations" -> { nextOperations = CoreJson.decodeFromJsonElement<OperationsQuery>(snapshot); operationsChanged = true }
-                        "downloads" -> mutableDownloads.value = CoreJson.decodeFromJsonElement<DownloadsQuery>(snapshot).data
+                        "downloads" -> nextDownloads = CoreJson.decodeFromJsonElement<DownloadsQuery>(snapshot).data
                         "home" -> if (!wiped) { nextHome = CoreJson.decodeFromJsonElement<HomeQuery>(snapshot); homeChanged = true }
                         "attention" -> if (!wiped) { nextAttention = try { CoreJson.decodeFromJsonElement<AttentionQuery>(snapshot) } catch (_: Exception) { nextAttention }; attentionChanged = true }
                         "workspaces" -> if (!wiped) { nextWorkspaces = CoreJson.decodeFromJsonElement<WorkspacesQuery>(snapshot); workspacesChanged = true }
@@ -422,6 +423,8 @@ class CoreHost private constructor(
                 if (attentionChanged) mutableAttention.value = nextAttention
                 if (workspacesChanged) mutableWorkspaces.value = nextWorkspaces
                 if (hostsChanged) mutableHosts.value = nextHosts
+                // After the hosts: a download that ends with its pairing must be seen as that.
+                mutableDownloads.value = nextDownloads
                 if (hostsChanged || homeChanged || attentionChanged || workspacesChanged) {
                     mutableShared.value = SharedSnapshot(
                         hosts = nextHosts,

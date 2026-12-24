@@ -587,10 +587,7 @@ internal fun CompanionConversation(model: TranscriptModel, active: CompanionEntr
     crew: CompanionCrew? = null,
     onOpenCrewChat: ((workspaceId: String, threadId: String) -> Unit)? = null,
     workspaceLabels: Map<String, String> = emptyMap()) {
-    DisposableEffect(model) {
-        model.setVisible(true)
-        onDispose { model.setVisible(false) }
-    }
+    ChatVisibility(model, throughCalls = true)
     // Collected here, not by the screen around it: each streamed delta recomposes only the conversation.
     val state by model.state.collectAsState()
     val rows = remember(state.thread) {

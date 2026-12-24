@@ -235,6 +235,22 @@ internal fun TranscriptTitle(title: String, provider: String?, context: String? 
     }
 }
 
+/**
+ * Tells [model] whether its chat is on display. Not merely composed: a download's job keeps the core in
+ * the foreground after verde is left, and a reply that comes then is unread. A Live call needs its
+ * companion's chat also then ([throughCalls]).
+ */
+@Composable
+internal fun ChatVisibility(model: TranscriptModel, throughCalls: Boolean = false) {
+    val state by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
+    val call by LiveCalls.active.collectAsState()
+    val shown = state.isAtLeast(Lifecycle.State.STARTED) || (throughCalls && call)
+    DisposableEffect(model, shown) {
+        model.setVisible(shown)
+        onDispose { model.setVisible(false) }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class, androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 internal fun TranscriptScreen(
@@ -257,10 +273,7 @@ internal fun TranscriptScreen(
     bottomBar: @Composable (TranscriptModel, TranscriptState) -> Unit = { m, s -> StopBar(m, s) },
 ) {
     val state by model.state.collectAsState()
-    DisposableEffect(model) {
-        model.setVisible(true)
-        onDispose { model.setVisible(false) }
-    }
+    ChatVisibility(model)
     val items = remember(state.thread, state.removed) {
         val shown = state.thread?.let(::transcriptItems).orEmpty().filterNot { it is TranscriptItem.Message && it.row.id in state.removed }
         withSkillUses(shown, model.mediaOrigin.hostId, model.workspaceId, model.threadId)
