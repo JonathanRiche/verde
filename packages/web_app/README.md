@@ -345,10 +345,12 @@ headers and without using one of the 64 connection slots:
   the next one can start. One that moves again counts again: every slice under way goes
   on, and no new one starts until the count is back below the limits. After 15 minutes
   without progress it is ended.
-- A client that reads slowly isn't stalled. On Linux the gateway also looks at what the
-  client, in practice the proxy, has read of the data already handed over
-  (`/proc/net/tcp`), so 32 KiB a minute are enough. On macOS it only sees when the
-  connection takes more data.
+- On Linux a client that reads slowly isn't stalled: the gateway also looks at what it
+  has read of the data already handed over (`/proc/net/tcp`), so 32 KiB a minute are
+  enough. On macOS it only sees when the connection takes more data. The client is
+  usually a proxy, though. Tailscale Serve reads megabytes at a time, so a phone below
+  about 500 kbit/s can count as stalled while it still receives. Its slices go on; it
+  may just get a few more at once than the limits above.
 - A request for the same pass and `from` replaces the older one, waiting or being sent. A
   replaced request that has no answer yet gets 503 `slice_replaced`.
 - 1024 requests may wait, 256 per device: four downloads of 64 slices, the most the
