@@ -32795,6 +32795,13 @@ fn prepareQueuedChatTurn(daemon: *Daemon, turn: *ChatTurn, params: std.json.Valu
     var saved = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
     _ = saved.object.swapRemove("attachments");
     _ = saved.object.swapRemove("queued_delivery");
+    // Who a token named is settled; the row says so without the token. An
+    // older Verde ignores it and shows "Agent", as it did for every message
+    // that waited over a restart: a token ends with the daemon that made it.
+    for ([_][]const u8{ "caller_token", chat_keys.FIELD }) |name| _ = saved.object.swapRemove(name);
+    // Other senders are worked out again from the rest of the row.
+    const companion = if (turn.user_sender) |sender| (if (std.mem.eql(u8, sender.kind, "companion")) sender else null) else null;
+    try putQueuedParam(arena, &saved, "_queued_sender", companion);
     try putQueuedParam(arena, &saved, "_queued_turn_v1", true);
     try putQueuedParam(arena, &saved, "_queued_repository_id", turn.repository_id);
     try putQueuedParam(arena, &saved, "_queued_repository_cwd", turn.repository_cwd);
@@ -32910,6 +32917,12 @@ fn restoreQueuedChatTurn(daemon: *Daemon, params: std.json.Value) !void {
     if (try message_replies.parseParam(reply_arena.allocator(), params.object.get("reply_to"), daemon.runtime_id)) |reply|
         turn.user_reply_to = try message_replies.dupe(daemon.allocator, reply);
     try applyCallerToTurn(daemon, turn, params);
+    if (turn.user_sender == null) if (params.object.get("_queued_sender")) |sender| if (sender == .object) {
+        turn.user_sender = try dupeSender(daemon.allocator, .{
+            .companion_id = jsonString(sender.object.get("companion_id") orelse .null) orelse "",
+            .name = jsonString(sender.object.get("name") orelse .null) orelse "",
+        });
+    };
     try applyRoutineToTurn(daemon, turn);
     turn.daemon = daemon;
     turn.queued_start_params_json = try std.json.Stringify.valueAlloc(daemon.allocator, params, .{});
@@ -44546,6 +44559,93 @@ test "a chat opened once the user allows its workspace belongs to whoever asked 
     });
     try t.decide(juniper.id, from_old, "add", true);
     try t.expectOpened("from-old", null, null, "Agent");
+}
+
+test "a queued message keeps its sender and no token, also over a restart" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const HOME = companions.HOME_WORKSPACE_ID;
+    var t: KeptOpenTest = undefined;
+    try t.start(arena, root, db_path, null);
+    var running = true;
+    defer if (running) t.stop();
+    const juniper = try t.create();
+    const token = try caller_token.mintAlloc(arena, HOME, juniper.thread_id);
+    _ = try t.daemon.store_service.?.store.upsertThread(.{
+        .mutation = .{ .request_key = "chat", .client_id = "test" },
+        .workspace_id = "ws",
+        .thread = .{ .local_thread_id = "local-thread", .title = "Chat", .provider = "codex", .harness = "local_cli" },
+    });
+    _ = try appendTestChatTurn(&t.daemon, allocator, "busy", "ws", root, "Chat", "working", .running, 10);
+
+    const S = struct {
+        fn send(test_: *KeptOpenTest, turn_id: []const u8, extra: []const u8) !void {
+            const raw = try std.fmt.allocPrint(test_.arena,
+                \\{{"turn_id":"{s}","workspace_id":"ws","local_thread_id":"local-thread","project_path":"{s}","thread_title":"Chat","provider":"codex","model_ref":"codex:gpt-5","prompt":"go on","task_owner":"mcp:stdio","via_mcp":true{s}}}
+            , .{ turn_id, test_.root, extra });
+            const reply = try testPrRpc(&test_.daemon, test_.arena, "chat.turn.start", try std.json.parseFromSliceLeaky(std.json.Value, test_.arena, raw, .{}));
+            try std.testing.expect(reply.object.get("result").?.object.get("queued").?.bool);
+        }
+        fn kept(test_: *KeptOpenTest, turn_id: []const u8) ![]const u8 {
+            var row = (try test_.conn().row("select params_json from agent_prompt_queue where turn_id=?", .{turn_id})).?;
+            defer row.deinit();
+            return test_.arena.dupe(u8, row.text(0));
+        }
+    };
+    const key = try t.atWork(juniper.thread_id, "work");
+    try S.send(&t, "hers", try std.fmt.allocPrint(arena, ",\"link\":true,\"caller_token\":\"{s}\",\"chat_key\":\"{s}\"", .{ token, key }));
+    // Nobody can write the sender themselves.
+    try S.send(&t, "claimed", ",\"_queued_sender\":{\"companion_id\":\"x\",\"name\":\"Juniper\"}");
+    for ([_][]const u8{ "hers", "claimed" }) |id| {
+        const row = try S.kept(&t, id);
+        for ([_][]const u8{ token, key, "caller_token", "chat_key" }) |gone| try std.testing.expect(std.mem.indexOf(u8, row, gone) == null);
+    }
+    try t.expectNotOnDisk(db_path, &.{ token, key });
+    // Rows of an older Verde: with a token, and from before whole turns were kept.
+    const old_token = try caller_token.mintWithKeyForTest(arena, &@as([32]u8, @splat(7)), HOME, juniper.thread_id);
+    {
+        var row = (try std.json.parseFromSliceLeaky(std.json.Value, arena, try S.kept(&t, "hers"), .{})).object;
+        _ = row.swapRemove("_queued_sender");
+        try row.put(arena, "caller_token", .{ .string = old_token });
+        try row.put(arena, "turn_id", .{ .string = "old" });
+        try agent_prompt_queue.remember(t.conn(), "old", try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = row }, .{}), nowMs() + 1);
+        try agent_prompt_queue.remember(t.conn(), "older", try std.fmt.allocPrint(arena,
+            \\{{"turn_id":"older","workspace_id":"ws","local_thread_id":"local-thread","project_path":"{s}","thread_title":"Chat","provider":"codex","prompt":"go on","task_owner":"mcp:stdio","caller_token":"{s}"}}
+        , .{ root, old_token }), nowMs() + 2);
+    }
+
+    const ids = [_][]const u8{ try arena.dupe(u8, t.daemon.runtime_id), try arena.dupe(u8, t.daemon.instance_id) };
+    t.stop();
+    running = false;
+    try t.start(arena, root, db_path, ids);
+    running = true;
+    // Each message runs in turn, after the update as before it.
+    for (0..20) |_| {
+        try dispatchParentDeliveriesOnce(&t.daemon);
+        t.settle();
+        var left = (try t.conn().row("select count(*) from agent_prompt_queue", .{})).?;
+        defer left.deinit();
+        if (left.int(0) == 0) break;
+    }
+    for ([_][]const u8{ "hers", "claimed", "old", "older" }, [_][]const u8{ "Juniper", "Agent", "Agent", "Agent" }) |id, author| {
+        const message_id = try std.fmt.allocPrint(arena, "turn:{s}:user", .{id});
+        var row = (try t.conn().row("select m.author,m.body,coalesce((select s.companion_id from message_senders s where s.message_id=m.message_id),'') from messages m where m.message_id=?", .{message_id})) orelse {
+            std.debug.print("\n{s} did not run\n", .{id});
+            return error.TestMessageLost;
+        };
+        defer row.deinit();
+        try std.testing.expectEqualStrings(author, row.text(0));
+        try std.testing.expectEqualStrings("go on", row.text(1));
+        try std.testing.expectEqualStrings(if (std.mem.eql(u8, author, "Juniper")) juniper.id else "", row.text(2));
+    }
 }
 
 test "an agent stops a turn waiting for an approval only where it could answer it" {
