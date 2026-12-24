@@ -13073,13 +13073,16 @@ fn runChatKeyScenario(allocator: std.mem.Allocator, io: std.Io) !void {
             try it.expectWaiting(turn_id);
             std.debug.print("headless-daemon-it: a stop from an agent's shell is refused\n", .{});
         }
-        // Every chat at work here is supervised, whichever this one is.
-        if (try fromShellAlloc(arena, io, isolation.endpoint, "vct1.nope", &.{ "schedule", "add", "--workspace", "ws-keys", "--provider", "codex", "--every", "2h", "--prompt", "later", "--json" })) |answer| {
-            if (std.mem.indexOf(u8, answer, "\"access_mode\":\"supervised\"") == null) {
-                std.debug.print("headless-daemon-it: schedule add answered {s}\n", .{answer});
+        // Every chat at work here is supervised, whichever this one is, so its
+        // schedule must be too, and that for good: it has to ask for it.
+        const add = [_][]const u8{ "schedule", "add", "--workspace", "ws-keys", "--provider", "codex", "--every", "2h", "--prompt", "later", "--json" };
+        if (try fromShellAlloc(arena, io, isolation.endpoint, "vct1.nope", &add)) |refused| {
+            const careful = (try fromShellAlloc(arena, io, isolation.endpoint, "vct1.nope", &(add ++ [_][]const u8{ "--access", "supervised" }))) orelse return error.ChatKeyShellSchedule;
+            if (std.mem.indexOf(u8, refused, "access_denied") == null or std.mem.indexOf(u8, careful, "\"access_mode\":\"supervised\"") == null) {
+                std.debug.print("headless-daemon-it: schedule add answered {s} {s}\n", .{ refused, careful });
                 return error.ChatKeyShellSchedule;
             }
-            std.debug.print("headless-daemon-it: a schedule from an agent's shell opens supervised chats\n", .{});
+            std.debug.print("headless-daemon-it: a schedule from an agent's shell opens supervised chats, if it asks for that\n", .{});
         }
         if (through_task) {
             if (try it.cancelTask(last, turn_id) != null) return error.ChatKeyTaskCancelRefused;

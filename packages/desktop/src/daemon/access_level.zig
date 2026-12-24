@@ -12,6 +12,9 @@
 //! - An agent may ask for less, never for more.
 //! - Verde can't make every provider's agent ask before it acts. A chat that
 //!   would have to be supervised is not opened with one of the others.
+//! - A schedule keeps its level for good, so only an agent that is proven, or
+//!   that asks for it, makes one supervised (schedules.zig). The user can
+//!   always change that.
 //!
 //! Sending work to a chat that already has full access is not covered, and nor
 //! is an agent posing as a person (approval_policy.zig says how).
@@ -67,13 +70,13 @@ pub const Reason = enum {
     pub fn sentence(self: Reason, level: Level) []const u8 {
         return switch (self) {
             .opener => switch (level) {
-                .full_access => "like the chat that opened it",
-                .supervised => "because the chat that opened it is supervised",
+                .full_access => "like the chat that asked",
+                .supervised => "because the chat that asked is supervised",
             },
-            .unknown_key => "because the turn that opened it is over or unknown",
+            .unknown_key => "because the turn that asked is over or unknown",
             .unproven => switch (level) {
-                .full_access => "because Verde can't tell which chat opened it, and no chat it could be is supervised",
-                .supervised => "because Verde can't tell which chat opened it, and a supervised chat it could be is running",
+                .full_access => "because Verde can't tell which chat asked, and no chat it could be is supervised",
+                .supervised => "because Verde can't tell which chat asked, and a supervised chat it could be is running",
             },
         };
     }
@@ -84,7 +87,14 @@ pub const Reason = enum {
 pub const Limit = struct {
     level: Level,
     reason: Reason,
+
+    /// Begins the way out in a refusal: a level that is only a guess passes.
+    fn retry(self: Limit) []const u8 {
+        return if (self.level == .supervised and self.reason == .unproven) "try again when that chat has ended, " else "";
+    }
 };
+
+pub const ASKING_PROVIDERS = "claude, codex, cursor, grok, antigravity, fx or muse";
 
 pub const Grant = struct {
     level: Level,
@@ -110,15 +120,15 @@ pub fn decide(arena: std.mem.Allocator, limit: Limit, asked: ?Level, provider: [
     const why = limit.reason.sentence(limit.level);
     if (asked == .full_access and limit.level == .supervised) return .{ .refused = try std.fmt.allocPrint(
         arena,
-        "No chat was opened: it can't have full access, {s}. Leave access_mode out for a supervised chat, or ask the user to open this one.",
-        .{why},
+        "No chat was opened: it can't have full access, {s}. Leave access_mode out for a supervised chat, {s}or ask the user to open this one.",
+        .{ why, limit.retry() },
     ) };
     const level = asked orelse limit.level;
     if (level == .supervised and !asksFirstNamed(provider)) return .{ .refused = try std.fmt.allocPrint(
         arena,
         "No chat was opened: it would have to be supervised, {s}, and Verde can't make {s} ask before it acts. " ++
-            "Use claude, codex, cursor, grok, antigravity, fx or muse, or ask the user to open this one.",
-        .{ if (limit.level == .supervised) why else "as you asked", provider },
+            "Use " ++ ASKING_PROVIDERS ++ ", {s}or ask the user to open this one.",
+        .{ if (limit.level == .supervised) why else "as you asked", provider, limit.retry() },
     ) };
     return .{ .granted = .{
         .level = level,
@@ -126,10 +136,60 @@ pub fn decide(arena: std.mem.Allocator, limit: Limit, asked: ?Level, provider: [
             "Supervised, as you asked: it asks before it acts."
         else switch (level) {
             .full_access => try std.fmt.allocPrint(arena, "Full access, {s}.", .{why}),
-            .supervised => try std.fmt.allocPrint(arena, "Supervised, {s}: it asks before it acts.", .{why}),
+            .supervised => try std.fmt.allocPrint(arena, "Supervised, {s}: it asks before it acts.{s}", .{
+                why, if (limit.reason == .unproven) " The user can change this chat's access." else "",
+            }),
         },
         .named = asked != null or level == .supervised,
     } };
+}
+
+/// The level kept with a new schedule, for the chats of `provider` its runs
+/// will open. It is kept for good, so a level that is only a guess is not
+/// taken: the agent has to name it or come back later. `can_ask` is whether the
+/// call has a field for that.
+pub fn decideSchedule(arena: std.mem.Allocator, limit: Limit, asked: ?Level, can_ask: bool, provider: []const u8) error{OutOfMemory}!Decision {
+    const why = limit.reason.sentence(limit.level);
+    if (limit.level == .supervised) {
+        if (asked == .full_access) return .{ .refused = try std.fmt.allocPrint(
+            arena,
+            "Nothing was scheduled: its chats can't have full access, {s}. Ask for supervised, {s}or let the user schedule it.",
+            .{ why, limit.retry() },
+        ) };
+        if (asked == null and limit.reason != .opener) return .{ .refused = try std.fmt.allocPrint(
+            arena,
+            "Nothing was scheduled: its chats would be supervised for good, {s}. {s}{s}let the user schedule it.",
+            .{ why, if (can_ask) "If that is fine, ask for supervised; otherwise " else "You can ", if (limit.retry().len > 0) "try again when that chat has ended, or " else "" },
+        ) };
+    }
+    const level = asked orelse limit.level;
+    if (level == .supervised and !asksFirstNamed(provider)) return .{ .refused = try std.fmt.allocPrint(
+        arena,
+        "Nothing was scheduled: its chats would have to be supervised, {s}, and Verde can't make {s} ask before it acts. " ++
+            "Use " ++ ASKING_PROVIDERS ++ ", {s}or let the user schedule it.",
+        .{ if (limit.level == .supervised) why else "as you asked", provider, limit.retry() },
+    ) };
+    return .{ .granted = .{
+        .level = level,
+        .note = if (level != limit.level)
+            "The chats of this schedule are supervised, as you asked: they ask before they act."
+        else switch (level) {
+            .full_access => try std.fmt.allocPrint(arena, "The chats of this schedule have full access, {s}.", .{why}),
+            .supervised => try std.fmt.allocPrint(arena, "The chats of this schedule are supervised, {s}: they ask before they act.", .{why}),
+        },
+        .named = true,
+    } };
+}
+
+/// Why a supervised agent's run of a schedule is refused before it starts.
+/// Null when it may run.
+pub fn runRefusal(arena: std.mem.Allocator, limit: Limit, provider: []const u8) error{OutOfMemory}!?[]const u8 {
+    if (limit.level != .supervised or asksFirstNamed(provider)) return null;
+    return try std.fmt.allocPrint(
+        arena,
+        "Nothing was run, and the schedule is unchanged: this run's chat would have to be supervised, {s}, and Verde can't make {s} ask before it acts. {s}",
+        .{ limit.reason.sentence(.supervised), provider, if (limit.retry().len > 0) "Try again when that chat has ended, or let the user run it." else "Let the user run it." },
+    );
 }
 
 // ---- tests ------------------------------------------------------------------
@@ -178,6 +238,35 @@ test "a supervised chat is not opened with an agent that doesn't ask" {
         }
     }
     try testing.expect(!asksFirstNamed("something_new"));
+}
+
+test "a schedule keeps a level only when it is no guess" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const H = struct {
+        fn refused(decision: Decision, needle: []const u8) !void {
+            try testing.expect(std.mem.startsWith(u8, decision.refused, "Nothing was scheduled: "));
+            if (std.mem.indexOf(u8, decision.refused, needle) == null) return error.TestUnexpectedText;
+        }
+    };
+    for (std.enums.values(Reason)) |reason| {
+        const full: Limit = .{ .level = .full_access, .reason = reason };
+        try testing.expect((try decideSchedule(arena, full, null, true, "pi")).granted.level == .full_access);
+        try testing.expect((try decideSchedule(arena, full, .supervised, true, "codex")).granted.level == .supervised);
+        try H.refused(try decideSchedule(arena, full, .supervised, true, "pi"), "as you asked");
+        try testing.expect(try runRefusal(arena, full, "pi") == null);
+
+        const supervised: Limit = .{ .level = .supervised, .reason = reason };
+        try testing.expect((try decideSchedule(arena, supervised, .supervised, true, "codex")).granted.level == .supervised);
+        try H.refused(try decideSchedule(arena, supervised, .full_access, true, "codex"), "can't have full access");
+        const plain = try decideSchedule(arena, supervised, null, true, "codex");
+        if (reason == .opener) try testing.expect(plain.granted.level == .supervised) else try H.refused(plain, "for good");
+        // Only a guess about running chats passes.
+        for ([_][]const u8{ (try decideSchedule(arena, supervised, .supervised, true, "pi")).refused, (try decide(arena, supervised, null, "pi")).refused, (try runRefusal(arena, supervised, "pi")).? }) |text|
+            try testing.expectEqual(reason == .unproven, std.mem.indexOf(u8, text, "ry again when that chat has ended") != null);
+        try testing.expect(try runRefusal(arena, supervised, "codex") == null);
+    }
 }
 
 test "only the two levels are read" {

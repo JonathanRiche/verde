@@ -22869,18 +22869,26 @@ fn companionOpsResponse(daemon: *Daemon, id_value: std.json.Value, method: []con
             return try okValueResponseOmitNull(allocator, id_value, .{ .companion_id = companion.id, .date = stamp.day[0..], .change_id = change_id });
         }
         if (std.mem.eql(u8, method, companion_ops.METHOD_ROUTINE_PROPOSE)) {
-            const proposal: companion_ops.ProposeParams = .{
+            var proposal: companion_ops.ProposeParams = .{
                 .title = str(object, "title") orelse return try fail(allocator, id_value, "title is required"),
                 .schedule = str(object, "schedule") orelse return try fail(allocator, id_value, "schedule is required (cron)"),
                 .prompt = str(object, "prompt") orelse return try fail(allocator, id_value, "prompt is required"),
                 .workspace_id = str(object, "workspace_id"),
                 .precheck = str(object, "precheck"),
-                .access_mode = if (access_limit) |limit| limit.level else null,
             };
             if (proposal.workspace_id) |workspace_id| if (!companion_ops.inScope(companion, workspace_id)) {
                 return try errorResponseAlloc(allocator, id_value, "workspace_access_required", "that workspace is outside this companion's scope; call request_workspace first");
             };
             if (parseEnum(harness.Provider, companion.provider) == null) return try fail(allocator, id_value, "the companion's provider is not available");
+            // Without a workspace it runs in her own chat, which has a level.
+            var access_note: ?[]const u8 = null;
+            if (access_limit) |limit| if (proposal.workspace_id != null) switch (try access_level.decideSchedule(arena, limit, null, false, companion.provider)) {
+                .granted => |grant| {
+                    proposal.access_mode = grant.level;
+                    access_note = grant.note;
+                },
+                .refused => |message| return try errorResponseAlloc(allocator, id_value, access_level.REFUSAL_CODE, message),
+            };
             // R9.1: `manual_only` rules forbid routines on their scope.
             if (companion_rules.check(conn, arena, companion.id, proposal.workspace_id orelse companions.HOME_WORKSPACE_ID, if (proposal.workspace_id == null) companion.thread_id else null, .schedule) catch null) |hit| {
                 return try ruleBlockedResponse(allocator, id_value, hit);
@@ -22896,7 +22904,13 @@ fn companionOpsResponse(daemon: *Daemon, id_value: std.json.Value, method: []con
                 daemon.signalBackgroundThreads();
             }
             publishCompanionsChange(daemon, svc, companion.id);
-            return try okValueResponse(allocator, id_value, .{ .companion_id = companion.id, .schedule_id = proposed.schedule_id, .state = proposed.state });
+            return try okValueResponseOmitNull(allocator, id_value, .{
+                .companion_id = companion.id,
+                .schedule_id = proposed.schedule_id,
+                .state = proposed.state,
+                .access_mode = proposal.access_mode,
+                .access_note = access_note,
+            });
         }
         if (std.mem.eql(u8, method, companion_ops.METHOD_SELF_UPDATE_SOUL) or std.mem.eql(u8, method, companion_ops.METHOD_SELF_UPDATE_USER)) {
             const file: []const u8 = if (std.mem.eql(u8, method, companion_ops.METHOD_SELF_UPDATE_SOUL)) "soul" else "user";
@@ -24203,30 +24217,51 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
         .list => unreachable,
         .create, .update => {
             const limit = try openerLimit(daemon, arena, if (params == .object) params.object else .empty);
+            var access_note: ?[]const u8 = null;
             const schedule = blk: {
                 if (kind == .create) {
                     var input = schedules.parseCreate(params, &diag) catch |err| return try scheduleErrorResponse(allocator, id_value, err, &diag);
                     const asked = access_level.parse(optionalObjectString(params.object, access_level.FIELD) catch "") catch
                         return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, access_level.INVALID);
-                    input.access_mode = asked orelse if (limit) |most| most.level else null;
-                    if (limit) |most| if (asked == .full_access and most.level == .supervised) return try errorResponseAlloc(
-                        allocator,
-                        id_value,
-                        access_level.REFUSAL_CODE,
-                        try std.fmt.allocPrint(arena, "Nothing was scheduled: its chats can't have full access, {s}.", .{most.reason.sentence(most.level)}),
-                    );
                     if (!scheduleProviderKnown(input.target)) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "target.provider is not a known provider");
+                    if (input.target.newChatProvider()) |provider| {
+                        if (limit) |most| switch (try access_level.decideSchedule(arena, most, asked, true, provider)) {
+                            .granted => |grant| {
+                                input.access_mode = grant.level;
+                                access_note = grant.note;
+                            },
+                            .refused => |message| return try errorResponseAlloc(allocator, id_value, access_level.REFUSAL_CODE, message),
+                        } else {
+                            input.access_mode = asked;
+                            if (asked == .supervised and !access_level.asksFirstNamed(provider)) return try errorResponseAlloc(
+                                allocator,
+                                id_value,
+                                headless.protocol.ERR_INVALID_PARAMS,
+                                try std.fmt.allocPrint(arena, "Verde can't make {s} ask before it acts, so its chats can't be supervised; use " ++ access_level.ASKING_PROVIDERS ++ ", or leave the access out", .{provider}),
+                            );
+                        }
+                    } else if (asked != null) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "access_mode is for schedules that open new chats; this one writes to a chat that exists, which has its own access");
                     lockStoreService(svc);
                     defer svc.mutex.unlock();
                     break :blk schedules.create(svc.store.conn, arena, .local, input, now, &diag) catch |err| return try scheduleErrorResponse(allocator, id_value, err, &diag);
                 }
                 const id = schedules.parseId(params, &diag) catch |err| return try scheduleErrorResponse(allocator, id_value, err, &diag);
                 var patch = schedules.parsePatch(params, &diag) catch |err| return try scheduleErrorResponse(allocator, id_value, err, &diag);
-                if (limit) |most| patch.access_limit = most.level;
+                patch.access_limit = limit;
                 if (patch.target) |target| if (!scheduleProviderKnown(target)) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "target.provider is not a known provider");
                 lockStoreService(svc);
                 defer svc.mutex.unlock();
-                break :blk schedules.update(svc.store.conn, arena, .local, id, patch, now, &diag) catch |err| return try scheduleErrorResponse(allocator, id_value, err, &diag);
+                const before = schedules.get(svc.store.conn, arena, id) catch null;
+                const after = schedules.update(svc.store.conn, arena, .local, id, patch, now, &diag) catch |err| return try scheduleErrorResponse(allocator, id_value, err, &diag);
+                if (limit) |most| if (after.target.newChatProvider() != null) {
+                    access_note = if (after.access_mode != .supervised)
+                        "The chats of this schedule keep full access."
+                    else if (before != null and before.?.access_mode == .supervised)
+                        try std.fmt.allocPrint(arena, "The chats of this schedule stay supervised. Only the user can change that, with `verde schedule access {s} full_access`.", .{id})
+                    else
+                        try std.fmt.allocPrint(arena, "The chats of this schedule are supervised from now on, {s}: they ask before they act. Only the user can change that, with `verde schedule access {s} full_access`.", .{ most.reason.sentence(.supervised), id });
+                };
+                break :blk after;
             };
             daemon.schedule_wake.store(true, .release);
             daemon.signalBackgroundThreads();
@@ -24235,6 +24270,7 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
             try s.beginObject();
             try s.objectField("schedule");
             try schedules.writeSchedule(&s, schedule);
+            if (access_note) |note| try writeAccessNote(&s, schedule.access_mode orelse .full_access, note);
             try s.endObject();
             try s.endObject();
             return writer.toOwnedSlice();
@@ -24255,8 +24291,16 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
             var begun = blk: {
                 lockStoreService(svc);
                 defer svc.mutex.unlock();
+                // A run that can't open its chat must not use up a one-time
+                // schedule, so refuse before it begins.
+                const found = (schedules.get(svc.store.conn, arena, id) catch |err| return try scheduleErrorResponse(allocator, id_value, err, &diag)) orelse
+                    return try scheduleErrorResponse(allocator, id_value, error.NotFound, &diag);
+                if (try found.stuck(arena)) |message| return try errorResponseAlloc(allocator, id_value, access_level.REFUSAL_CODE, message);
+                if (limit) |most| if (found.target.newChatProvider()) |provider| if (try access_level.runRefusal(arena, most, provider)) |message|
+                    return try errorResponseAlloc(allocator, id_value, access_level.REFUSAL_CODE, message);
                 break :blk schedules.beginManualRun(svc.store.conn, arena, id, now) catch |err| return try scheduleErrorResponse(allocator, id_value, err, &diag);
             };
+            const own_access = begun.access_mode;
             // The chat this run opens is opened by whoever runs it.
             if (limit) |most| if (most.level == .supervised) {
                 begun.access_mode = .supervised;
@@ -24278,6 +24322,15 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
                 try s.objectField("turn_id");
                 try s.write(turn_id);
             }
+            if (limit) |most| if (fired.thread_id != null and begun.target.newChatProvider() != null) {
+                const level = begun.access_mode orelse .full_access;
+                try writeAccessNote(&s, level, if (level == .full_access)
+                    "This run's chat has full access, as the schedule says."
+                else if (own_access == .supervised)
+                    "This run's chat is supervised, like all chats of this schedule: it asks before it acts."
+                else
+                    try std.fmt.allocPrint(arena, "This run's chat is supervised, {s}: it asks before it acts. The schedule itself is unchanged.", .{most.reason.sentence(.supervised)}));
+            };
             try s.endObject();
             try s.endObject();
             return writer.toOwnedSlice();
@@ -24285,9 +24338,18 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
     }
 }
 
+/// Tells an agent which access the chats got and why, like `open_chat` does.
+fn writeAccessNote(s: *std.json.Stringify, level: access_level.Level, note: []const u8) !void {
+    try s.objectField(access_level.FIELD);
+    try s.write(@tagName(level));
+    try s.objectField(access_level.NOTE_FIELD);
+    try s.write(note);
+}
+
 fn scheduleErrorResponse(allocator: std.mem.Allocator, id_value: std.json.Value, err: anyerror, diag: *const schedules.Diagnostic) ![]u8 {
     return switch (err) {
         error.InvalidParams => try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, diag.message),
+        error.AccessDenied => try errorResponseAlloc(allocator, id_value, access_level.REFUSAL_CODE, diag.message),
         error.NotFound => try errorResponseAlloc(allocator, id_value, "not_found", "schedule not found"),
         error.OutOfMemory => error.OutOfMemory,
         else => blk: {
@@ -24524,7 +24586,7 @@ fn openScheduleChat(
     model: ?[]const u8,
     thread_id: []const u8,
 ) !?[]const u8 {
-    if (schedules.Schedule.neverAsks(schedule.target, schedule.access_mode)) return schedules.Schedule.NEVER_ASKS;
+    if (try schedule.stuck(arena)) |reason| return reason;
     const workspace_id = schedule.target.workspaceId();
     // Serializes with workspace.close, like chat.subagent.open.
     daemon.workspace_lifecycle_mutex.lock();
@@ -44725,6 +44787,8 @@ test "a companion's crew gets her level, also when the user is asked about the w
         defer svc.mutex.unlock();
         const kept = (try schedules.get(svc.store.conn, arena, proposed.get("schedule_id").?.string)).?;
         try std.testing.expectEqual(@as(?access_level.Level, level), kept.access_mode);
+        try std.testing.expectEqualStrings(@tagName(level), proposed.get(access_level.FIELD).?.string);
+        try std.testing.expect(proposed.get(access_level.NOTE_FIELD).?.string.len > 0);
     }
 
     // Kept out of the workspace: nobody is asked for what would be refused,
@@ -44802,7 +44866,8 @@ test "the chats of a schedule get the level of the agent that made, changed or r
     try std.testing.expectEqualStrings("supervised", P.level(by_careful));
     try std.testing.expectEqualStrings("supervised", P.level(try P.made(try P.create(&daemon, arena, "codex", "supervised", boss_key))));
     try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(try P.create(&daemon, arena, "codex", "full_access", careful_key)));
-    try std.testing.expectEqualStrings(headless.protocol.ERR_INVALID_PARAMS, testPrErrorCode(try P.create(&daemon, arena, "pi", null, careful_key)));
+    try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(try P.create(&daemon, arena, "pi", null, careful_key)));
+    try std.testing.expectEqualStrings(headless.protocol.ERR_INVALID_PARAMS, testPrErrorCode(try P.create(&daemon, arena, "pi", "supervised", null)));
 
     const hand_id = by_hand.get("id").?.string;
     const boss_id = by_boss.get("id").?.string;
@@ -44826,11 +44891,183 @@ test "the chats of a schedule get the level of the agent that made, changed or r
         }
     };
     try std.testing.expectEqualStrings("full_access", P.level(try P.made(try U.update(&daemon, arena, boss_id, false, null, careful_key))));
-    try std.testing.expectEqualStrings(headless.protocol.ERR_INVALID_PARAMS, testPrErrorCode(try U.update(&daemon, arena, boss_id, true, "Do more", careful_key)));
+    try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(try U.update(&daemon, arena, boss_id, true, "Do more", careful_key)));
     try std.testing.expectEqualStrings("unset", P.level(try P.made(try U.update(&daemon, arena, hand_id, null, "Check it", boss_key))));
     try std.testing.expectEqualStrings("supervised", P.level(try P.made(try U.update(&daemon, arena, hand_id, null, "Do more", careful_key))));
     for ([_]?[]const u8{ boss_key, null }) |key|
         try std.testing.expectEqualStrings("supervised", P.level(try P.made(try U.update(&daemon, arena, hand_id, null, "Again", key))));
+    // Only the user gives it back.
+    const back = .{ .id = hand_id, .access_mode = @as([]const u8, "full_access") };
+    try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(try testPrRpc(&daemon, arena, schedules.METHOD_UPDATE, .{ .id = hand_id, .access_mode = back.access_mode, .chat_key = boss_key })));
+    try std.testing.expectEqualStrings("full_access", P.level(try P.made(try testPrRpc(&daemon, arena, schedules.METHOD_UPDATE, back))));
+    try std.testing.expectEqualStrings("full", try P.runs(&daemon, arena, hand_id, null));
+}
+
+test "an agent that could be a supervised chat changes, uses up and hides nothing in a person's schedule" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    daemon.test_force_chat_stub = true;
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const A = AccessTest;
+    try A.addWorkspace(&daemon, root);
+    // A full-access orchestrator without a key, one with a key, and a
+    // supervised chat that has nothing to do with either.
+    _ = try A.running(&daemon, "ws", "boss", .codex, .full_access);
+    const boss_key = try A.key(&daemon, arena, try A.running(&daemon, "ws", "keyed", .claude, .full_access));
+    const phone = try A.running(&daemon, "ws", "phone", .codex, .supervised);
+    const careful_key = try A.key(&daemon, arena, try A.running(&daemon, "ws", "careful", .claude, .supervised));
+    const P = struct {
+        const Marks = struct { via_mcp: ?bool = null, via_agent: ?bool = null, chat_key: ?[]const u8 = null };
+        const Edit = struct { name: ?[]const u8 = null, prompt: ?[]const u8 = null, enabled: ?bool = null, provider: ?[]const u8 = null, minutes: ?i64 = null, access_mode: ?[]const u8 = null };
+
+        fn call(d: *Daemon, a: std.mem.Allocator, method: []const u8, id: ?[]const u8, provider: ?[]const u8, repeat: ?std.json.Value, what: Edit, marks: Marks) !std.json.Value {
+            const target: ?std.json.Value = if (provider) |name| try value(a, .{ .kind = "new_chat", .workspace_id = "ws", .provider = name }) else null;
+            const raw = try std.json.Stringify.valueAlloc(a, .{
+                .id = id,
+                .name = what.name,
+                .prompt = what.prompt,
+                .enabled = what.enabled,
+                .target = target,
+                .repeat = repeat,
+                .access_mode = what.access_mode,
+                .via_mcp = marks.via_mcp,
+                .via_agent = marks.via_agent,
+                .chat_key = marks.chat_key,
+            }, .{ .emit_null_optional_fields = false });
+            return try testPrRpc(d, a, method, try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}));
+        }
+        fn value(a: std.mem.Allocator, from: anytype) !std.json.Value {
+            return try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, from, .{}), .{});
+        }
+        fn create(d: *Daemon, a: std.mem.Allocator, provider: []const u8, once: bool, asked: ?[]const u8, marks: Marks) !std.json.Value {
+            const repeat = if (once) try value(a, .{ .kind = "once", .at_ms = nowMs() + std.time.ms_per_day }) else try value(a, .{ .kind = "interval", .every_minutes = 60 });
+            return try call(d, a, schedules.METHOD_CREATE, null, provider, repeat, .{ .prompt = "Check CI", .access_mode = asked }, marks);
+        }
+        fn update(d: *Daemon, a: std.mem.Allocator, id: []const u8, edit: Edit, marks: Marks) !std.json.Value {
+            const repeat = if (edit.minutes) |minutes| try value(a, .{ .kind = "interval", .every_minutes = minutes }) else null;
+            return try call(d, a, schedules.METHOD_UPDATE, id, edit.provider, repeat, edit, marks);
+        }
+        fn run(d: *Daemon, a: std.mem.Allocator, id: []const u8, marks: Marks) !std.json.Value {
+            return try call(d, a, schedules.METHOD_RUN, id, null, null, .{}, marks);
+        }
+        fn idOf(reply: std.json.Value) ![]const u8 {
+            return (try testIssueResult(reply)).get("schedule").?.object.get("id").?.string;
+        }
+        fn stored(d: *Daemon, a: std.mem.Allocator, id: []const u8) !schedules.Schedule {
+            const svc = d.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            return (try schedules.get(svc.store.conn, a, id)).?;
+        }
+        fn count(d: *Daemon, a: std.mem.Allocator) !usize {
+            const svc = d.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            return (try schedules.list(svc.store.conn, a, null)).len;
+        }
+        /// Refused as more than the caller may do, with `needle` as the reason.
+        fn refused(reply: std.json.Value, needle: []const u8) !void {
+            try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(reply));
+            const message = reply.object.get("error").?.object.get("message").?.string;
+            if (std.mem.indexOf(u8, message, needle) == null) {
+                std.debug.print("{s}\n", .{message});
+                return error.TestUnexpectedText;
+            }
+        }
+        /// What an agent is told: the level, and the reason in words.
+        fn told(reply: std.json.Value, level: []const u8, needle: []const u8) !void {
+            const result = try testIssueResult(reply);
+            try std.testing.expectEqualStrings(level, result.get(access_level.FIELD).?.string);
+            const note = result.get(access_level.NOTE_FIELD).?.string;
+            if (std.mem.indexOf(u8, note, needle) == null) {
+                std.debug.print("{s}\n", .{note});
+                return error.TestUnexpectedText;
+            }
+        }
+    };
+    const guesses = [_]P.Marks{ .{ .via_mcp = true }, .{ .via_agent = true } };
+    const keyed: P.Marks = .{ .via_mcp = true, .chat_key = boss_key };
+    const careful: P.Marks = .{ .via_mcp = true, .chat_key = careful_key };
+
+    const nightly = try P.idOf(try P.create(&daemon, arena, "codex", false, null, .{}));
+    // Its name, its time and whether it is on.
+    for (guesses) |marks| for ([_]P.Edit{ .{ .name = "CI" }, .{ .enabled = false }, .{ .enabled = true }, .{ .minutes = 90 } }) |edit| {
+        try P.told(try P.update(&daemon, arena, nightly, edit, marks), "full_access", "keep full access");
+        try std.testing.expect((try P.stored(&daemon, arena, nightly)).access_mode == null);
+    };
+    // What it does.
+    const before = try P.stored(&daemon, arena, nightly);
+    for (guesses) |marks| for ([_]P.Edit{ .{ .prompt = "Do more", .name = "More" }, .{ .provider = "pi" }, .{ .provider = "claude", .enabled = false } }) |edit| {
+        try P.refused(try P.update(&daemon, arena, nightly, edit, marks), "a supervised chat it could be is running. Try again when that chat has ended");
+        try std.testing.expectEqualDeep(before, try P.stored(&daemon, arena, nightly));
+    };
+    // Nobody else is held up: the user, and an agent that shows who it is.
+    _ = try testIssueResult(try P.update(&daemon, arena, nightly, .{ .prompt = "Check it" }, .{}));
+    try P.told(try P.update(&daemon, arena, nightly, .{ .prompt = "Do more" }, keyed), "full_access", "keep full access");
+    try P.told(try P.update(&daemon, arena, nightly, .{ .prompt = "Do less" }, careful), "supervised", "the chat that asked is supervised");
+    try P.told(try P.update(&daemon, arena, nightly, .{ .name = "Less" }, keyed), "supervised", "verde schedule access");
+    // A person's reply says it only in the schedule.
+    const given_back = try testIssueResult(try P.update(&daemon, arena, nightly, .{ .access_mode = "full_access" }, .{}));
+    try std.testing.expect(given_back.get(access_level.NOTE_FIELD) == null);
+    try std.testing.expectEqual(access_level.Level.full_access, (try P.stored(&daemon, arena, nightly)).access_mode.?);
+    _ = try testIssueResult(try P.update(&daemon, arena, nightly, .{ .provider = "opencode" }, .{}));
+
+    // Nor is a guess kept with a new one.
+    const count = try P.count(&daemon, arena);
+    for (guesses) |marks| {
+        try P.refused(try P.create(&daemon, arena, "codex", false, null, marks), "for good");
+        try P.refused(try P.create(&daemon, arena, "codex", false, "full_access", marks), "can't have full access");
+        try P.refused(try P.create(&daemon, arena, "pi", false, "supervised", marks), "can't make pi ask");
+    }
+    try std.testing.expectEqual(count, try P.count(&daemon, arena));
+    try P.told(try P.create(&daemon, arena, "codex", false, "supervised", guesses[0]), "supervised", "are supervised");
+    try P.told(try P.create(&daemon, arena, "pi", false, null, keyed), "full_access", "like the chat that asked");
+
+    // A one-time one on an agent that never asks isn't used up by a run that
+    // may not happen.
+    const once = try P.idOf(try P.create(&daemon, arena, "pi", true, null, .{}));
+    const untouched = try P.stored(&daemon, arena, once);
+    for (guesses) |marks| try P.refused(try P.run(&daemon, arena, once, marks), "a supervised chat it could be is running, and Verde can't make pi ask");
+    try P.refused(try P.run(&daemon, arena, once, careful), "because the chat that asked is supervised");
+    try std.testing.expectEqualDeep(untouched, try P.stored(&daemon, arena, once));
+    // As an older Verde can leave it: supervised, and on Pi. The person who
+    // runs it hears why, and that it's the schedule.
+    {
+        const svc = daemon.store_service.?;
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        try svc.store.conn.exec("update schedules set access_mode='supervised' where id=?", .{once});
+    }
+    try P.refused(try P.run(&daemon, arena, once, .{}), "The chats of this schedule are supervised");
+    try std.testing.expect((try P.stored(&daemon, arena, once)).enabled);
+    _ = try testIssueResult(try P.update(&daemon, arena, once, .{ .access_mode = "full_access" }, .{}));
+    const ran = try P.run(&daemon, arena, once, keyed);
+    try P.told(ran, "full_access", "as the schedule says");
+    _ = try A.settled(&daemon, (try testIssueResult(ran)).get("turn_id").?.string);
+    try std.testing.expect(!(try P.stored(&daemon, arena, once)).enabled);
+
+    // A run gets its own level, and says so.
+    const plain = try P.idOf(try P.create(&daemon, arena, "codex", false, null, .{}));
+    const by_guess = try P.run(&daemon, arena, plain, guesses[0]);
+    try P.told(by_guess, "supervised", "The schedule itself is unchanged");
+    _ = try A.settled(&daemon, (try testIssueResult(by_guess)).get("turn_id").?.string);
+    try std.testing.expect((try P.stored(&daemon, arena, plain)).access_mode == null);
+
+    // The guess passes with the chat.
+    phone.worker_done = true;
+    phone.status = .completed;
+    try P.told(try P.update(&daemon, arena, plain, .{ .prompt = "Do more" }, guesses[0]), "full_access", "keep full access");
 }
 
 test "a supervised turn counts until its agent has ended, also after Stop" {

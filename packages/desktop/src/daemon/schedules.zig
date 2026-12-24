@@ -76,6 +76,29 @@ pub const Target = union(enum) {
             inline else => |value| value.workspace_id,
         };
     }
+
+    /// The agent of the chats it opens; null when it writes to a chat that
+    /// exists, which has its own access level.
+    pub fn newChatProvider(self: Target) ?[]const u8 {
+        return switch (self) {
+            .thread => null,
+            .new_chat => |value| value.provider,
+        };
+    }
+
+    fn eql(self: Target, other: Target) bool {
+        return switch (self) {
+            .thread => |a| switch (other) {
+                .thread => |b| std.mem.eql(u8, a.workspace_id, b.workspace_id) and std.mem.eql(u8, a.thread_id, b.thread_id),
+                .new_chat => false,
+            },
+            .new_chat => |a| switch (other) {
+                .thread => false,
+                .new_chat => |b| std.mem.eql(u8, a.workspace_id, b.workspace_id) and std.mem.eql(u8, a.provider, b.provider) and
+                    std.mem.eql(u8, a.model orelse "", b.model orelse ""),
+            },
+        };
+    }
 };
 
 pub const Repeat = union(enum) {
@@ -106,20 +129,30 @@ pub const Schedule = struct {
     pending_run_id: ?[]const u8,
     pending_late: bool,
     pending_thread_id: ?[]const u8,
-    /// The level of the chats it opens, set when an agent created or changed
-    /// it. Null as for any chat without one: full access.
+    /// The level of the chats it opens, set when an agent created it, when a
+    /// supervised one changed what it does, or by the user. Null as for any
+    /// chat without one: full access.
     access_mode: ?access_level.Level,
 
-    pub const NEVER_ASKS = "the chats of this schedule are supervised, and Verde can't make that provider ask before it acts; use claude, codex, cursor, grok, antigravity, fx or muse, or ask the user to create the schedule";
-
-    /// Whether a run would open a chat that is supervised in name only.
-    pub fn neverAsks(target: Target, access_mode: ?access_level.Level) bool {
-        return switch (target) {
-            .thread => false,
-            .new_chat => |chat| access_mode == .supervised and !access_level.asksFirstNamed(chat.provider),
-        };
+    /// Why no run can open its chat, for whoever reads it: the schedule is
+    /// supervised, and its agent never asks. Only an older Verde, which doesn't
+    /// know the level, leaves one like that. Null when it can run.
+    pub fn stuck(self: Schedule, arena: std.mem.Allocator) error{OutOfMemory}!?[]const u8 {
+        if (!neverAsks(self.target, self.access_mode)) return null;
+        return try std.fmt.allocPrint(
+            arena,
+            "The chats of this schedule are supervised, and Verde can't make {s} ask before it acts. " ++
+                "Give the schedule another agent, or its chats full access with `verde schedule access {s} full_access` (only the user can).",
+            .{ self.target.newChatProvider().?, self.id },
+        );
     }
 };
+
+/// Whether a run would open a chat that is supervised in name only.
+fn neverAsks(target: Target, access_mode: ?access_level.Level) bool {
+    const provider = target.newChatProvider() orelse return false;
+    return access_mode == .supervised and !access_level.asksFirstNamed(provider);
+}
 
 /// Human message for the `invalid_params` reply.
 pub const Diagnostic = struct {
@@ -128,6 +161,12 @@ pub const Diagnostic = struct {
     pub fn fail(self: *Diagnostic, message: []const u8) error{InvalidParams} {
         self.message = message;
         return error.InvalidParams;
+    }
+
+    /// Not a mistake in the request, but more than its sender may do.
+    pub fn refuse(self: *Diagnostic, message: []const u8) error{AccessDenied} {
+        self.message = message;
+        return error.AccessDenied;
     }
 };
 
@@ -150,14 +189,11 @@ pub const Patch = struct {
     target: ?Target = null,
     repeat: ?Repeat = null,
     enabled: ?bool = null,
-    /// The level of the agent that edits it, which can only lower the
-    /// schedule's. Never read from the request.
-    access_limit: ?access_level.Level = null,
-
-    /// Pausing opens no chat, so it leaves the schedule's level alone.
-    fn onlyPauses(self: Patch) bool {
-        return self.enabled == false and self.name == null and self.prompt == null and self.target == null and self.repeat == null;
-    }
+    /// Only the user may name one.
+    access_mode: ?access_level.Level = null,
+    /// What the agent that edits it may do; null for the user. Never read
+    /// from the request.
+    access_limit: ?access_level.Limit = null,
 };
 
 // ---- JSON params ------------------------------------------------------------
@@ -279,6 +315,7 @@ pub fn parsePatch(params: std.json.Value, diag: *Diagnostic) !Patch {
         if (value != .bool) return diag.fail("enabled must be a boolean");
         patch.enabled = value.bool;
     }
+    patch.access_mode = access_level.parse(try stringField(object, access_level.FIELD, diag, access_level.INVALID)) catch return diag.fail(access_level.INVALID);
     return patch;
 }
 
@@ -842,7 +879,6 @@ pub fn create(conn: zqlite.Conn, arena: std.mem.Allocator, zone: Zone, input: Cr
     const name = if (input.name) |text| std.mem.trim(u8, text, " \t") else try defaultNameAlloc(arena, input.prompt);
     try validateText(input.prompt, name, diag);
     if (input.created_by) |label| if (label.len > MAX_LABEL_BYTES) return diag.fail("created_by must be at most 32 bytes");
-    if (Schedule.neverAsks(input.target, input.access_mode)) return diag.fail(Schedule.NEVER_ASKS);
     if (input.enabled) try validateRepeatTime(input.repeat, now_ms, diag);
     try validateTarget(conn, input.target, diag);
     var parent_workspace_id = input.parent_workspace_id;
@@ -863,6 +899,54 @@ pub fn create(conn: zqlite.Conn, arena: std.mem.Allocator, zone: Zone, input: Cr
     return (try get(conn, arena, id)).?;
 }
 
+/// The level a schedule has after an edit. It is kept for good, so only an
+/// agent that is proven to be supervised lowers it, and only with an edit that
+/// changes what a run does. An edit that might have to lower it is refused.
+fn updatedAccess(arena: std.mem.Allocator, current: Schedule, patch: Patch, prompt: []const u8, target: Target, diag: *Diagnostic) !?access_level.Level {
+    if (patch.access_mode) |level| {
+        if (patch.access_limit != null) return diag.refuse(try std.fmt.allocPrint(
+            arena,
+            "Nothing changed: only the user can set the access of a schedule's chats, with `verde schedule access {s} {s}`.",
+            .{ current.id, @tagName(level) },
+        ));
+        const provider = target.newChatProvider() orelse
+            return diag.fail("this schedule writes to a chat that exists, and that chat's own access counts; nothing changed");
+        if (neverAsks(target, level)) return diag.fail(try std.fmt.allocPrint(
+            arena,
+            "Verde can't make {s} ask before it acts, so the chats of this schedule can't be supervised; nothing changed",
+            .{provider},
+        ));
+        return level;
+    }
+    const retargeted = !target.eql(current.target);
+    if (!retargeted and std.mem.eql(u8, prompt, current.prompt)) return current.access_mode;
+    const limit = patch.access_limit orelse
+        // The user may pick any agent, and one that never asks has full access.
+        return if (retargeted and neverAsks(target, current.access_mode)) null else current.access_mode;
+    const provider = target.newChatProvider() orelse return current.access_mode;
+    if (current.access_mode == .supervised) {
+        if (retargeted and neverAsks(target, .supervised)) return diag.refuse(try std.fmt.allocPrint(
+            arena,
+            "Nothing changed: the chats of this schedule are supervised, and Verde can't make {s} ask before it acts. Use " ++ access_level.ASKING_PROVIDERS ++ ", or let the user change it.",
+            .{provider},
+        ));
+        return .supervised;
+    }
+    if (limit.level == .full_access) return current.access_mode;
+    const why = limit.reason.sentence(.supervised);
+    if (limit.reason != .opener) return diag.refuse(try std.fmt.allocPrint(
+        arena,
+        "Nothing changed: this edit would make the chats of the schedule supervised for good, {s}. {s}",
+        .{ why, if (limit.reason == .unproven) "Try again when that chat has ended, or let the user change it." else "Let the user change it." },
+    ));
+    if (neverAsks(target, .supervised)) return diag.refuse(try std.fmt.allocPrint(
+        arena,
+        "Nothing changed: this edit would make the chats of the schedule supervised, {s}, and Verde can't make {s} ask before it acts. Use " ++ access_level.ASKING_PROVIDERS ++ ", or let the user change it.",
+        .{ why, provider },
+    ));
+    return .supervised;
+}
+
 /// Applies a partial edit. `next_run_ms` is recomputed when the repeat or the
 /// enabled flag changes; a disable or a new target drops any run still
 /// waiting for its chat.
@@ -879,8 +963,7 @@ pub fn update(conn: zqlite.Conn, arena: std.mem.Allocator, zone: Zone, id: []con
     if (reschedule and enabled) try validateRepeatTime(repeat, now_ms, diag);
     const next_run_ms: ?i64 = if (!enabled) null else if (reschedule) nextRunMs(zone, repeat, now_ms) else current.next_run_ms;
     const drop_pending = !enabled or patch.target != null;
-    const access_mode = if (patch.access_limit == .supervised and !patch.onlyPauses()) .supervised else current.access_mode;
-    if ((patch.target != null or access_mode != current.access_mode) and Schedule.neverAsks(target, access_mode)) return diag.fail(Schedule.NEVER_ASKS);
+    const access_mode = try updatedAccess(arena, current, patch, prompt, target, diag);
     try conn.exec(
         "update schedules set name=?,prompt=?,workspace_id=?,target_json=?,repeat_json=?,enabled=?,next_run_ms=?,updated_at_ms=?,access_mode=?," ++
             "pending_run_id=case when ? then null else pending_run_id end,pending_thread_id=case when ? then null else pending_thread_id end where id=?",
@@ -946,7 +1029,8 @@ fn idsTargetingThread(conn: zqlite.Conn, arena: std.mem.Allocator, workspace_id:
 
 /// Claims every enabled schedule that is due: records a pending run keyed by
 /// its due time (a stable turn identity across retries and restarts) and
-/// moves `next_run_ms` on from now. A `once` is disabled once claimed.
+/// moves `next_run_ms` on from now. A `once` is disabled once claimed. One that
+/// can't open its chat is left due and says why, so it runs once that is fixed.
 /// `late` marks runs found due on the daemon's startup catch-up.
 pub fn claimDue(conn: zqlite.Conn, arena: std.mem.Allocator, zone: Zone, now_ms: i64, late: bool) !usize {
     var due: std.ArrayList(Schedule) = .empty;
@@ -956,16 +1040,22 @@ pub fn claimDue(conn: zqlite.Conn, arena: std.mem.Allocator, zone: Zone, now_ms:
         while (rows.next()) |row| try due.append(arena, try fromRow(arena, row));
         if (rows.err) |err| return err;
     }
+    var claimed: usize = 0;
     for (due.items) |schedule| {
         const run_id = try std.fmt.allocPrint(arena, "schedule:{s}:{d}", .{ schedule.id, schedule.next_run_ms.? });
         const is_once = schedule.repeat == .once;
+        if (is_once) if (try schedule.stuck(arena)) |reason| {
+            try conn.exec("update schedules set last_status='failed',last_error=?1 where id=?2 and last_error is not ?1", .{ reason, schedule.id });
+            continue;
+        };
         const next: ?i64 = if (is_once) null else nextRunMs(zone, schedule.repeat, now_ms);
         try conn.exec(
             "update schedules set pending_run_id=?,pending_late=?,pending_thread_id=null,next_run_ms=?,enabled=case when ? then 0 else enabled end where id=? and pending_run_id is null",
             .{ run_id, @as(i64, @intFromBool(late)), next, @as(i64, @intFromBool(is_once)), schedule.id },
         );
+        claimed += 1;
     }
-    return due.items.len;
+    return claimed;
 }
 
 /// Starts a manual run now. It leaves `next_run_ms` alone except that a
@@ -1220,7 +1310,7 @@ test "store validates, claims due runs once, and records results" {
     try testing.expect(!try delete(conn, once.id));
 }
 
-test "schedules from before access levels keep opening chats without one, and an agent's edit can only lower that" {
+test "a schedule's level changes only by its user, or when a proven supervised agent changes what it does" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1233,25 +1323,117 @@ test "schedules from before access levels keep opening chats without one, and an
         \\{"prompt":"Check CI","target":{"kind":"new_chat","workspace_id":"ws","provider":"pi"},
         \\ "repeat":{"kind":"interval","every_minutes":60},"access_mode":"supervised"}
     , .{});
-    // The request can't name a level here; the daemon decides it.
+    // The daemon decides the level of a new one.
     const created = try create(conn, arena, zone, try parseCreate(params, &diag), now, &diag);
     try testing.expect(created.access_mode == null);
 
+    // Schedules from before there were levels have none.
     try conn.execNoArgs("alter table schedules drop column access_mode");
     try initialize(conn);
     try initialize(conn);
     try testing.expect((try get(conn, arena, created.id)).?.access_mode == null);
 
-    // Pausing opens no chat. Anything else by a supervised agent would have to
-    // lower the level, which Pi can't keep.
-    const paused = try update(conn, arena, zone, created.id, .{ .enabled = false, .access_limit = .supervised }, now, &diag);
-    try testing.expect(!paused.enabled and paused.access_mode == null);
-    try testing.expectError(error.InvalidParams, update(conn, arena, zone, created.id, .{ .prompt = "x", .access_limit = .supervised }, now, &diag));
-    try testing.expectEqualStrings(Schedule.NEVER_ASKS, diag.message);
-
+    const pi: Target = created.target;
     const codex: Target = .{ .new_chat = .{ .workspace_id = "ws", .provider = "codex" } };
-    const lowered = try update(conn, arena, zone, created.id, .{ .target = codex, .access_limit = .supervised }, now, &diag);
-    try testing.expect(lowered.access_mode == .supervised);
-    const kept = try update(conn, arena, zone, created.id, .{ .prompt = "x", .access_limit = .full_access }, now, &diag);
-    try testing.expect(kept.access_mode == .supervised);
+    const chat: Target = .{ .thread = .{ .workspace_id = "ws", .thread_id = "companion" } };
+    const supervised: access_level.Limit = .{ .level = .supervised, .reason = .opener };
+    const guess: access_level.Limit = .{ .level = .supervised, .reason = .unproven };
+    const dead_key: access_level.Limit = .{ .level = .supervised, .reason = .unknown_key };
+    const full: access_level.Limit = .{ .level = .full_access, .reason = .opener };
+    const T = struct {
+        c: zqlite.Conn,
+        a: std.mem.Allocator,
+        id: []const u8,
+        at: i64,
+
+        fn edit(self: @This(), patch: Patch) !?access_level.Level {
+            var d: Diagnostic = .{};
+            return (try update(self.c, self.a, .{ .fixed = 0 }, self.id, patch, self.at, &d)).access_mode;
+        }
+        fn refused(self: @This(), patch: Patch, err: anyerror, needle: []const u8) !void {
+            const before = (try get(self.c, self.a, self.id)).?;
+            var d: Diagnostic = .{};
+            try testing.expectError(err, update(self.c, self.a, .{ .fixed = 0 }, self.id, patch, self.at, &d));
+            if (std.mem.indexOf(u8, d.message, needle) == null) {
+                std.debug.print("{s}\n", .{d.message});
+                return error.TestUnexpectedText;
+            }
+            try testing.expectEqualDeep(before, (try get(self.c, self.a, self.id)).?);
+        }
+    };
+    const t: T = .{ .c = conn, .a = arena, .id = created.id, .at = now };
+
+    // Neither its name, its time nor whether it is on changes what it does,
+    // and nor do its own prompt and target, which the apps send along.
+    for ([_]access_level.Limit{ supervised, guess, dead_key, full }) |limit| for ([_]Patch{
+        .{ .name = "CI" },
+        .{ .enabled = false },
+        .{ .enabled = true },
+        .{ .repeat = .{ .interval = .{ .every_minutes = 90 } } },
+        .{ .prompt = created.prompt, .target = pi, .name = "CI again" },
+    }) |same| {
+        var patch = same;
+        patch.access_limit = limit;
+        try testing.expect(try t.edit(patch) == null);
+    };
+    // Whoever can't be told apart may not lower it by guess; the user always
+    // can change it, whatever runs.
+    for ([_]Patch{ .{ .prompt = "x" }, .{ .target = codex }, .{ .target = .{ .new_chat = .{ .workspace_id = "ws", .provider = "pi", .model = "m" } } } }) |work| {
+        var patch = work;
+        patch.access_limit = guess;
+        try t.refused(patch, error.AccessDenied, "Try again when that chat has ended");
+        patch.access_limit = dead_key;
+        try t.refused(patch, error.AccessDenied, "over or unknown");
+    }
+    try t.refused(.{ .prompt = "x", .access_limit = supervised }, error.AccessDenied, "can't make pi ask");
+    try testing.expect(try t.edit(.{ .prompt = "x", .access_limit = full }) == null);
+    try testing.expect(try t.edit(.{ .prompt = "Check CI" }) == null);
+    // The level of a chat that exists is its own.
+    try testing.expect(try t.edit(.{ .target = chat, .access_limit = guess }) == null);
+    try t.refused(.{ .access_mode = .supervised }, error.InvalidParams, "that chat's own access counts");
+
+    try testing.expect(try t.edit(.{ .target = codex, .access_limit = supervised }) == .supervised);
+    // Now it is supervised, a guess changes nothing about that.
+    for ([_]access_level.Limit{ supervised, guess, dead_key, full }) |limit|
+        try testing.expect(try t.edit(.{ .prompt = @tagName(limit.reason), .access_limit = limit }) == .supervised);
+    try testing.expect(try t.edit(.{ .prompt = "y" }) == .supervised);
+    try t.refused(.{ .target = pi, .access_limit = full }, error.AccessDenied, "are supervised");
+    try t.refused(.{ .access_mode = .full_access, .access_limit = full }, error.AccessDenied, "only the user can");
+    try testing.expect(try t.edit(.{ .access_mode = .full_access }) == .full_access);
+    try testing.expect(try t.edit(.{ .access_mode = .supervised }) == .supervised);
+    // Picking an agent that never asks is picking full access.
+    try testing.expect(try t.edit(.{ .target = pi }) == null);
+    try t.refused(.{ .access_mode = .supervised }, error.InvalidParams, "can't make pi ask");
+}
+
+test "a one-time schedule that can't open its chat waits for its user instead of being used up" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var conn = try testConn();
+    defer conn.close();
+    const zone: Zone = .{ .fixed = 0 };
+    const now = utcMs(2026, 10, 19, 8, 0);
+    var diag: Diagnostic = .{};
+    const later = now + std.time.ms_per_hour;
+    var input: CreateInput = .{
+        .prompt = "Check CI",
+        .target = .{ .new_chat = .{ .workspace_id = "ws", .provider = "pi" } },
+        .repeat = .{ .once = .{ .at_ms = now + std.time.ms_per_min } },
+        // As an older Verde leaves it when it gives a supervised one to Pi.
+        .access_mode = .supervised,
+    };
+    const once = try create(conn, arena, zone, input, now, &diag);
+    input.repeat = .{ .interval = .{ .every_minutes = 5 } };
+    _ = try create(conn, arena, zone, input, now, &diag);
+    // The other one is claimed and fails, and comes again.
+    try testing.expectEqual(@as(usize, 1), try claimDue(conn, arena, zone, later, false));
+    const waiting = (try get(conn, arena, once.id)).?;
+    try testing.expect(waiting.enabled and waiting.pending_run_id == null and waiting.next_run_ms.? == once.next_run_ms.?);
+    try testing.expectEqualStrings("failed", waiting.last_status.?);
+    try testing.expect(std.mem.indexOf(u8, waiting.last_error.?, "verde schedule access") != null);
+
+    _ = try update(conn, arena, zone, once.id, .{ .access_mode = .full_access }, later, &diag);
+    try testing.expectEqual(@as(usize, 1), try claimDue(conn, arena, zone, later, false));
+    try testing.expect((try get(conn, arena, once.id)).?.pending_run_id != null);
 }
