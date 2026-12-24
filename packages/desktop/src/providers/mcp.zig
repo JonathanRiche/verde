@@ -107,13 +107,29 @@ pub fn carriesChatKey(provider: provider_types.Provider) bool {
     };
 }
 
+/// Null ends the turn on this thread.
 pub fn setTurnChatKey(key: ?*const chat_keys.Key) void {
+    if (key == null) turn_key_withheld = null;
     if (turn_chat_key) |*old| std.crypto.secureZero(u8, old);
     turn_chat_key = if (key) |value| value.* else null;
 }
 
 pub fn turnChatKey() ?[]const u8 {
     return if (turn_chat_key) |*key| key else null;
+}
+
+/// Set once it is known that the turn's agent did not get its key, always
+/// before it can call a tool. A call without a key may then be this agent's
+/// (daemon/access_level.zig). `flag` has to last until `setTurnChatKey(null)`.
+threadlocal var turn_key_withheld: ?*std.atomic.Value(bool) = null;
+
+pub fn setTurnKeyWithheld(flag: *std.atomic.Value(bool)) void {
+    turn_key_withheld = flag;
+}
+
+/// The agent this thread runs gets no key. Nothing outside a chat's turn.
+pub fn noteKeyWithheld() void {
+    if (turn_key_withheld) |flag| flag.store(true, .release);
 }
 
 test "turn chat key is per thread and cleared on null" {
@@ -132,6 +148,21 @@ test "turn chat key is per thread and cleared on null" {
     try std.testing.expect(!seen);
     setTurnChatKey(null);
     try std.testing.expect(turnChatKey() == null);
+}
+
+test "a withheld key is noted for the turn on this thread, and not once it is over" {
+    noteKeyWithheld();
+    const key: chat_keys.Key = @splat('k');
+    var withheld: std.atomic.Value(bool) = .init(false);
+    setTurnKeyWithheld(&withheld);
+    setTurnChatKey(&key);
+    try std.testing.expect(!withheld.load(.acquire));
+    noteKeyWithheld();
+    try std.testing.expect(withheld.load(.acquire));
+    setTurnChatKey(null);
+    withheld.store(false, .release);
+    noteKeyWithheld();
+    try std.testing.expect(!withheld.load(.acquire));
 }
 
 /// Loads the daemon's authenticated loopback endpoint for provider-specific

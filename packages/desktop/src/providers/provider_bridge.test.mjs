@@ -1007,6 +1007,7 @@ test('the chat key rides on a copy of the user\'s own verde server', { timeout: 
   for (const request of [{}, { thread_id: 'resumed' }]) {
     const { options, events, probes } = await claudeOptionsWith({ request });
     assert.deepEqual(plain(options.mcpServers), { verde: { ...verdeServer, headers: { ...verdeServer.headers, 'X-Verde-Chat-Key': CHAT_KEY } } });
+    assert.ok(!events.some(e => e.type === 'chat_key_withheld'));
     assert.equal(options.strictMcpConfig, undefined);
     assert.equal(options.mcpServersDelivery, undefined);
     // Nowhere but in that header.
@@ -1047,9 +1048,11 @@ test('no session server where the user\'s own would not load as it is', { timeou
     'older config place': { [home]: userConfig(), '/home/u/.claude/.config.json': {} },
   };
   for (const [name, files] of Object.entries(cases)) {
-    const { options } = await claudeOptionsWith({ files });
+    const { options, events } = await claudeOptionsWith({ files });
     assert.ok(options, name);
     assert.equal(options.mcpServers, undefined, name);
+    // Verde hears of it before Claude says or does anything.
+    assert.equal(events[0].type, 'chat_key_withheld', name);
   }
   // Settings about other servers and other folders change nothing.
   const other = { [home]: userConfig({ projects: { '/elsewhere': { disabledMcpServers: ['verde'] }, '/work/repo': { disabledMcpServers: ['other'], mcpServers: {} } } }), '/work/repo/.mcp.json': { mcpServers: { db: {} } }, '/home/u/.claude/settings.json': { model: 'opus' } };

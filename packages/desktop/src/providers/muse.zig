@@ -1654,6 +1654,7 @@ fn makeSessionReadRequestAlloc(allocator: std.mem.Allocator, id: i64, session_id
 }
 
 fn writeMcpConfig(json: *std.json.Stringify, connection: ?mcp.HttpConnection) !void {
+    if (connection == null or mcp.turnChatKey() == null) mcp.noteKeyWithheld();
     const endpoint = connection orelse return;
     try json.objectField("config");
     try json.beginObject();

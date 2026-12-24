@@ -2075,6 +2075,8 @@ async function handleClaudeSendPrompt(sdk, request) {
     // A problem here must never cost the user the turn.
     const mcpServers = await claudeChatMcpServers(request).catch(() => undefined);
     if (mcpServers) options.mcpServers = mcpServers;
+    // Verde must know before Claude's first tool call.
+    else write({ type: "chat_key_withheld" });
   }
   const query = sdk.query({
     // A string prompt makes the SDK close stdin after Claude's first result,

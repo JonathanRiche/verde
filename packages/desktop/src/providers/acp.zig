@@ -802,6 +802,7 @@ pub fn makeTurnSessionRequestAlloc(
     setup: SessionSetup,
 ) ![]u8 {
     const server: ?McpServer = if (capabilities.mcp_http) (if (setup.mcp_http) |value| McpServer{ .http = value } else null) else null;
+    if (server == null or server.?.http.chat_key == null) @import("mcp.zig").noteKeyWithheld();
     const extra_dirs = if (capabilities.additional_directories) setup.additional_directories else &.{};
     const method = if (setup.session_id == null)
         "session/new"

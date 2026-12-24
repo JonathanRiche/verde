@@ -468,6 +468,7 @@ pub const Client = struct {
         else
             null;
         defer if (mcp_connection) |*connection| connection.deinit(allocator);
+        if (mcp_connection == null) provider_mcp.noteKeyWithheld();
 
         const bridge_request = BridgeSendPromptRequest{
             .provider = "claude",
@@ -686,6 +687,11 @@ pub const Client = struct {
         const kind = getOptionalObjectString(parsed.value, "type") orelse return;
         if (std.mem.eql(u8, kind, "error")) {
             response.replaceError(self.allocator, getOptionalObjectString(parsed.value, "message") orelse "Claude provider request failed.") catch {};
+            parsed.deinit();
+            return;
+        }
+        if (std.mem.eql(u8, kind, "chat_key_withheld")) {
+            provider_mcp.noteKeyWithheld();
             parsed.deinit();
             return;
         }
