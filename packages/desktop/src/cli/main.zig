@@ -89,6 +89,7 @@ fn dispatchArgs(allocator: std.mem.Allocator, io: std.Io, argv: []const []const 
         try printVersion(allocator, out, parsed.json);
         return .handled;
     }
+    markAgentRequests(io);
     if (std.mem.eql(u8, parsed.command, "links")) {
         try handleLinks(allocator, out, parsed.rest, parsed.json);
         return .handled;
@@ -105,8 +106,6 @@ fn dispatchArgs(allocator: std.mem.Allocator, io: std.Io, argv: []const []const 
         try printCapabilities(allocator, out, parsed.json);
         return .handled;
     }
-    for ([_][]const u8{ "core", "state", "schedule", "live" }) |reads_chats|
-        if (std.mem.eql(u8, parsed.command, reads_chats)) markAgentRequests(io);
     if (std.mem.eql(u8, parsed.command, "core")) {
         try handleCore(allocator, out, io, argv[0], parsed.rest);
         return .handled;

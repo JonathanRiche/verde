@@ -34,6 +34,19 @@ pub const Agent = struct {
 /// agent runs it. Null for a person.
 pub threadlocal var current: ?Agent = null;
 
+/// `request_json` with the mark of the agent this thread works for, or null for
+/// a person. Everything that carries a request to the daemon asks this. Free it
+/// with `freeMarked`.
+pub fn markedAlloc(allocator: std.mem.Allocator, request_json: []const u8) !?[]u8 {
+    return if (current) |agent| try markAlloc(allocator, request_json, agent) else null;
+}
+
+pub fn freeMarked(allocator: std.mem.Allocator, marked: ?[]u8) void {
+    const text = marked orelse return;
+    std.crypto.secureZero(u8, text);
+    allocator.free(text);
+}
+
 /// `request_json` with the mark of `agent`. Caller frees; it may hold a key.
 pub fn markAlloc(allocator: std.mem.Allocator, request_json: []const u8, agent: Agent) ![]u8 {
     const end = std.mem.lastIndexOfScalar(u8, request_json, '}') orelse return error.InvalidRequest;

@@ -115,11 +115,8 @@ pub const HeadlessTransport = struct {
         std.debug.assert(self.timeout_ms > 0);
         const endpoint = try socketPath(self.allocator, self.pref_path);
         defer self.allocator.free(endpoint);
-        const marked = if (request_caller.current) |agent| try request_caller.markAlloc(self.allocator, request_json, agent) else null;
-        defer if (marked) |text| {
-            std.crypto.secureZero(u8, text);
-            self.allocator.free(text);
-        };
+        const marked = try request_caller.markedAlloc(self.allocator, request_json);
+        defer request_caller.freeMarked(self.allocator, marked);
         return platform_ipc.requestAlloc(self.allocator, endpoint, marked orelse request_json, .{
             .max_message_bytes = MAX_MESSAGE_BYTES,
             .max_response_bytes = MAX_MESSAGE_BYTES,
@@ -150,7 +147,9 @@ pub fn sendRequestJsonAllocWithTimeout(
     std.debug.assert(timeout_ms > 0);
     const endpoint = try socketPath(allocator, pref_path);
     defer allocator.free(endpoint);
-    return platform_ipc.requestAlloc(allocator, endpoint, request_json, .{
+    const marked = try request_caller.markedAlloc(allocator, request_json);
+    defer request_caller.freeMarked(allocator, marked);
+    return platform_ipc.requestAlloc(allocator, endpoint, marked orelse request_json, .{
         .max_message_bytes = MAX_MESSAGE_BYTES,
         .max_response_bytes = MAX_MESSAGE_BYTES,
         .timeout_ms = timeout_ms,
@@ -243,7 +242,9 @@ const PeerTransport = struct {
         const self: *PeerTransport = @ptrCast(@alignCast(ctx));
         const endpoint = try socketPath(self.allocator, self.pref_path);
         defer self.allocator.free(endpoint);
-        const result = try platform_ipc.requestWithPeerAlloc(self.allocator, endpoint, request_json, .{
+        const marked = try request_caller.markedAlloc(self.allocator, request_json);
+        defer request_caller.freeMarked(self.allocator, marked);
+        const result = try platform_ipc.requestWithPeerAlloc(self.allocator, endpoint, marked orelse request_json, .{
             .max_message_bytes = MAX_MESSAGE_BYTES,
             .max_response_bytes = self.max_response_bytes,
             .timeout_ms = self.timeout_ms,
@@ -1669,6 +1670,10 @@ const FakeDaemon = struct {
     turn_waits: std.atomic.Value(bool) = .init(false),
     /// When the running turn is cancelled another one starts to wait like that.
     next_turn_waits: std.atomic.Value(bool) = .init(false),
+    /// The chat key an agent's mark on the last request had; "" for a person's.
+    asked_by_buf: [32]u8 = undefined,
+    asked_by: []const u8 = "",
+    asked: usize = 0,
     thread: ?std.Thread = null,
 
     const UNSIGNALLABLE_PID_BASE: usize = 2_000_000_000;
@@ -1725,6 +1730,10 @@ const FakeDaemon = struct {
         const id_number: i64 = if (id == .integer) id.integer else 0;
         const method = parsed.value.object.get("method").?.string;
         const params = parsed.value.object.get("params") orelse .null;
+        self.asked += 1;
+        const marks: ?request_caller.Marks = request_caller.marks(parsed.value);
+        const key = if (marks) |found| found.first.get("chat_key") orelse .null else .null;
+        self.asked_by = if (key == .string) std.fmt.bufPrint(&self.asked_by_buf, "{s}", .{key.string}) catch "" else "";
         const sessions = self.running_sessions.load(.acquire);
         const turns = self.running_turns.load(.acquire);
         if (std.mem.eql(u8, method, "status")) {
@@ -2121,5 +2130,46 @@ test "a spawned daemon appends to the GUI log and never keeps the launcher's std
     // Moved before exec: nothing it runs is ever in the launcher's unit.
     if (own_scope.available(std.testing.allocator)) {
         try std.testing.expect(std.mem.indexOf(u8, contents, "/verde-daemon-") != null);
+    }
+}
+
+test "every way to ask the daemon says whether an agent asks" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture = try UpgradeFixture.init(allocator);
+    defer fixture.deinit(allocator);
+    var daemon = try FakeDaemon.init(allocator, fixture.pref_path, 29, "", 1);
+    defer daemon.deinit();
+    try daemon.start();
+    const pref_path = fixture.pref_path;
+    const raw = "{\"id\":1,\"method\":\"chat.thread.get\",\"params\":{}}";
+    defer request_caller.current = null;
+    for ([_][]const u8{ "", "vck1_own", "" }) |key| {
+        request_caller.current = if (key.len > 0) .{ .chat_key = key } else null;
+        for (0..7) |way| {
+            const before = daemon.asked;
+            _ = switch (way) {
+                0 => try requestAlloc(arena, pref_path, "chat.thread.get", .{}, 1),
+                1 => try requestAllocWithTimeout(arena, pref_path, "chat.thread.get", .{}, 1, 5_000),
+                2 => try requestAllocMaxResponse(arena, pref_path, "chat.thread.get", .{}, 1, 4096),
+                3 => try sendRequestJsonAlloc(arena, pref_path, raw),
+                4 => try sendRequestJsonAllocWithTimeout(arena, pref_path, raw, 5_000),
+                5 => blk: {
+                    var connection: ReusableRequestConnection = .{};
+                    var scratch: [4096]u8 = undefined;
+                    break :blk try connection.requestAllocUsingBuffer(arena, pref_path, "chat.thread.get", .{}, 1, &scratch);
+                },
+                else => blk: {
+                    var transport: HeadlessTransport = .{ .allocator = arena, .pref_path = pref_path };
+                    break :blk try HeadlessTransport.send(&transport, raw);
+                },
+            };
+            errdefer std.debug.print("way {d}\n", .{way});
+            try std.testing.expectEqual(before + 1, daemon.asked);
+            try std.testing.expectEqualStrings(key, daemon.asked_by);
+        }
     }
 }
