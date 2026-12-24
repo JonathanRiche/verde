@@ -6485,6 +6485,8 @@ pub const Daemon = struct {
             .workspace_repository_upsert => |request| _ = captureRepositoryOrigins(self, service, request.workspace_id, .fill_missing),
             .workspace_repository_binding_upsert => |request| _ = captureRepositoryOrigins(self, service, request.workspace_id, .fill_missing),
             .snapshot_replace => self.endKeysOfDeletedChats(service),
+            // It is another chat now, and must be given its own key.
+            .thread_move => |request| codex_chat_keys.forgetChat(&self.chat_keys, .{ .workspace_id = request.workspace_id, .thread_id = request.local_thread_id }),
             else => {},
         }
         return try okValueResponse(self.allocator, id_value, write_result);
@@ -12533,6 +12535,10 @@ pub const Daemon = struct {
     /// `chat_keys.Registry.resolve`'s view of this daemon: a turn counts from
     /// acceptance until it is done, failed, stopped, handed over or put aside
     /// for a restart, also while it waits for an approval or an answer.
+    ///
+    /// Without a `turn_id` this only says that the chat is running: the id is
+    /// of the first of its turns, not of the one that called. `resolve` keeps
+    /// it from its callers.
     fn liveChatTurn(self: *Daemon, arena: std.mem.Allocator, chat: chat_keys.Chat, turn_id: ?[]const u8) error{OutOfMemory}!?[]const u8 {
         lockDaemon(self);
         defer self.mutex.unlock();
@@ -19588,6 +19594,8 @@ fn companionResponse(daemon: *Daemon, id_value: std.json.Value, method: []const 
                 break :blk .{ result, result.store_revision orelse (svc.store.storeRevision() catch 0) };
             };
             codex_chat_keys.forgetChat(&daemon.chat_keys, .{ .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = thread_id });
+            // Her earlier conversations went too.
+            daemon.endKeysOfDeletedChats(svc);
             daemon.appendJournalEntry(.companions, id, null, .{ .store = store_revision });
             return try okValueResponse(allocator, id_value, .{ .revision = deleted.revision });
         },
@@ -31548,6 +31556,8 @@ fn beginTurnChatKey(daemon: *Daemon, turn: *ChatTurn) void {
         .chat = .{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id },
         .outcome = &turn.codex_key,
     });
+    // A chat that left Codex: what still runs there is not its agent.
+    codex_chat_keys.forgetChat(&daemon.chat_keys, .{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id });
     if (!provider_mcp.carriesChatKey(turn.request.provider)) return;
     var key = daemon.chat_keys.issueForTurn(daemon.allocator, .{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id }, turn.turn_id) catch |err| {
         log.warn("chat key not issued turn_id={s}: {s}", .{ turn.turn_id, @errorName(err) });
@@ -31557,8 +31567,9 @@ fn beginTurnChatKey(daemon: *Daemon, turn: *ChatTurn) void {
     provider_mcp.setTurnChatKey(&key);
 }
 
-/// The key stopped working when the turn ended (`Daemon.liveChatTurn`); this
-/// forgets it.
+/// A turn key stopped working when the turn ended (`Daemon.liveChatTurn`);
+/// this forgets it. A Codex chat's key stays, and works again while the chat
+/// runs its next turn.
 fn endTurnChatKey(daemon: *Daemon, turn: *ChatTurn) void {
     leaveTurnChatKey();
     daemon.chat_keys.endTurn(daemon.allocator, .{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id }, turn.turn_id);
@@ -44372,7 +44383,8 @@ test "a Codex chat proves itself with one key in all its turns, from its own con
     try C.open(&daemon, arena, client_id, "copied", try C.shown(arena, &key, "c-peer", "c-peer"));
     try std.testing.expect(try H.starter(&daemon, arena, "copied") == null);
 
-    // Useless between turns, good again in the next, and it is the same key.
+    // Good only while the chat is running: refused between turns, and the same
+    // key again in the next, also for a command left over from the first.
     boss.status = .completed;
     endTurnChatKey(&daemon, boss);
     try H.refused(&daemon, arena, "turn-child", .{ .via_mcp = true, .chat_key = own });
@@ -44397,6 +44409,124 @@ test "a Codex chat proves itself with one key in all its turns, from its own con
     const left = try codex_chat_keys.chatsAlloc(arena, &daemon.chat_keys);
     try std.testing.expectEqual(@as(usize, 1), left.len);
     try std.testing.expectEqualStrings("peer", left[0].thread_id);
+}
+
+test "a Codex key ends when its chat moves, leaves Codex or its companion starts anew" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+
+    const K = struct {
+        d: *Daemon,
+        a: std.mem.Allocator,
+        turns: usize = 0,
+
+        /// One Codex turn of the chat, up to Codex loading `conversation`.
+        fn begin(self: *@This(), workspace_id: []const u8, thread_id: []const u8, conversation: []const u8) !struct { *ChatTurn, codex_chat_keys.Key } {
+            self.turns += 1;
+            const turn = try ApprovalTest.paused(self.d, try std.fmt.allocPrint(self.a, "k-{d}", .{self.turns}), workspace_id, thread_id);
+            turn.request.provider = .codex;
+            turn.status = .running;
+            beginTurnChatKey(self.d, turn);
+            defer leaveTurnChatKey();
+            return .{ turn, try codex_chat_keys.keyFor(codex_chat_keys.currentTurn().?, 1, conversation, .{ .url = "http://127.0.0.1:1/mcp", .cwd = "/repo" }) };
+        }
+        fn end(self: *@This(), turn: *ChatTurn) void {
+            turn.status = .completed;
+            turn.worker_done = true;
+            endTurnChatKey(self.d, turn);
+        }
+        /// The chat a call with this key proves, as its thread id.
+        fn proves(self: *@This(), key: *const codex_chat_keys.Key, conversation: []const u8) !?[]const u8 {
+            var params: std.json.ObjectMap = .empty;
+            try params.put(self.a, chat_keys.FIELD, .{ .string = try std.fmt.allocPrint(self.a, "{s} {s} {s}", .{ key, conversation, conversation }) });
+            return if (try provenCaller(self.d, self.a, params)) |chat| try std.fmt.allocPrint(self.a, "{s}/{s}", .{ chat.workspace_id, chat.thread_id }) else null;
+        }
+        fn call(self: *@This(), method: []const u8, params: anytype) !std.json.Value {
+            const reply = try testPrRpc(self.d, self.a, method, params);
+            try std.testing.expectEqualStrings("", testPrErrorCode(reply));
+            return reply.object.get("result").?;
+        }
+    };
+    var k: K = .{ .d = &daemon, .a = arena };
+    const client_id = (try k.call(headless.registry.METHOD_DAEMON_CLIENT_REGISTER, .{ .persistent = false })).object.get("client_id").?.string;
+    const juniper = blk: {
+        const service = daemon.store_service.?;
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        for ([_][]const u8{ "ws", "ws2" }) |id| _ = try service.store.upsertWorkspace(.{
+            .mutation = .{ .request_key = id, .client_id = client_id },
+            .workspace = .{ .workspace_id = id, .label = id, .path = try std.fs.path.join(arena, &.{ root, id }) },
+        });
+        break :blk (try companions.create(&service.store, std.testing.io, arena, root, .{ .name = "Juniper", .provider = "codex", .model = "gpt-5" }, 1)).companion;
+    };
+    _ = try k.call(store_protocol.METHOD_CHAT_THREAD_UPSERT, .{
+        .mutation = .{ .request_key = "open", .client_id = client_id },
+        .workspace_id = "ws",
+        .thread = .{ .local_thread_id = "boss", .title = "Boss", .provider = "codex", .harness = "local_cli" },
+    });
+
+    // Moved: the old key names no chat, wherever something runs afterwards.
+    var turn, const first = try k.begin("ws", "boss", "c-boss");
+    try std.testing.expectEqualStrings("ws/boss", (try k.proves(&first, "c-boss")).?);
+    k.end(turn);
+    _ = try k.call(store_protocol.METHOD_CHAT_THREAD_MOVE, .{
+        .mutation = .{ .request_key = "move", .client_id = client_id },
+        .workspace_id = "ws",
+        .local_thread_id = "boss",
+        .target_workspace_id = "ws2",
+    });
+    try std.testing.expectEqual(@as(usize, 0), (try codex_chat_keys.chatsAlloc(arena, &daemon.chat_keys)).len);
+    turn, const second = try k.begin("ws2", "boss", "c-boss");
+    try std.testing.expect(!std.mem.eql(u8, &first, &second));
+    try std.testing.expect(try k.proves(&first, "c-boss") == null);
+    try std.testing.expectEqualStrings("ws2/boss", (try k.proves(&second, "c-boss")).?);
+    k.end(turn);
+
+    // The chat goes on with another provider, and later with Codex again.
+    turn = try ApprovalTest.paused(&daemon, "claude-1", "ws2", "boss");
+    turn.request.provider = .claude;
+    turn.status = .running;
+    beginTurnChatKey(&daemon, turn);
+    try std.testing.expect(try k.proves(&second, "c-boss") == null);
+    k.end(turn);
+    turn, const third = try k.begin("ws2", "boss", "c-boss");
+    try std.testing.expect(try k.proves(&second, "c-boss") == null);
+    try std.testing.expectEqualStrings("ws2/boss", (try k.proves(&third, "c-boss")).?);
+
+    // A companion's new conversation is another chat with another key.
+    turn, const hers = try k.begin(companions.HOME_WORKSPACE_ID, juniper.thread_id, "c-1");
+    try std.testing.expect(try k.proves(&hers, "c-1") != null);
+    // Refused while she works, and then nothing changes.
+    const busy = try testPrRpc(&daemon, arena, companions.METHOD_NEW_CONVERSATION, .{ .id = juniper.id });
+    try std.testing.expectEqualStrings("companion_busy", testPrErrorCode(busy));
+    try std.testing.expect(try k.proves(&hers, "c-1") != null);
+    k.end(turn);
+    const renewed = try k.call(companions.METHOD_NEW_CONVERSATION, .{ .id = juniper.id });
+    const next_thread = renewed.object.get("companion").?.object.get("thread_id").?.string;
+    turn, const fresh = try k.begin(companions.HOME_WORKSPACE_ID, next_thread, "c-2");
+    try std.testing.expect(try k.proves(&hers, "c-1") == null and try k.proves(&hers, "c-2") == null);
+    try std.testing.expect(try k.proves(&fresh, "c-2") != null);
+    k.end(turn);
+
+    // Somebody went on in her old conversation. Deleting her ends all of them.
+    turn, _ = try k.begin(companions.HOME_WORKSPACE_ID, juniper.thread_id, "c-1");
+    k.end(turn);
+    _ = try k.call(companions.METHOD_DELETE, .{ .id = juniper.id });
+    const left = try codex_chat_keys.chatsAlloc(arena, &daemon.chat_keys);
+    try std.testing.expectEqual(@as(usize, 1), left.len);
+    try std.testing.expectEqualStrings("ws2", left[0].workspace_id);
 }
 
 test "an agent answers a tool request only for a chat it is proven to have started" {

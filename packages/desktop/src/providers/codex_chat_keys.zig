@@ -5,7 +5,13 @@
 //! turn. Codex forgets it whenever it unloads the chat, and Verde must then
 //! send it again: this table keeps the plain keys of the running app-server,
 //! in memory only. A key ends with its app-server, its chat or this table's
-//! daemon, whichever is first.
+//! daemon, whichever is first. The end of one of Verde's own connections to
+//! the app-server ends no key: every turn has a new one, and Codex still holds
+//! the key.
+//!
+//! The key works only while the chat is running, for whatever the chat's agent
+//! started, in any turn. One per turn would mean loading the chat anew each
+//! time, which ends its background commands.
 //!
 //! `codex.zig` decides when a chat gets its key. Whether the agent of the
 //! current turn really has one is reported per turn, in `Turn.outcome`.

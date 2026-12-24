@@ -1589,6 +1589,9 @@ pub const Client = struct {
     /// is set only then; otherwise the turn is settled as having none.
     fn startThreadWithKeyAlloc(self: *Client, request: provider_types.SendPromptRequest, given: *?codex_chat_keys.Turn) ![]u8 {
         const turn = chatKeyTurn(request) orelse return self.callThreadStartAlloc(request, null);
+        // The chat's earlier conversation speaks for it no more, whether or
+        // not the new one gets a key.
+        codex_chat_keys.forgetChat(turn.registry, turn.chat);
         var key = self.newThreadKey(turn, request) catch |err| {
             settleChatKey(turn, .none, @errorName(err));
             return self.callThreadStartAlloc(request, null);
@@ -1704,6 +1707,8 @@ pub const Client = struct {
         const server = try self.chatKeyServer();
         var held = try codex_chat_keys.held(self.allocator, turn, server, thread_id);
         defer if (held) |*value| value.deinit(self.allocator);
+        // Any key the chat still has is another conversation's.
+        if (held == null) if (turn) |value| codex_chat_keys.forgetChat(value.registry, value.chat);
         // Only a chat's own turn hands it a first key.
         if (held == null and turn == null) return;
 
@@ -7730,6 +7735,65 @@ test "a lost Codex key comes back only when nothing runs that it would end" {
     try std.testing.expectEqual(.given, try t.turn("boss", "c-0", null));
     try std.testing.expectEqual(.given, try t.turn("third", "c-0", null));
     try t.expectHolder("third", 0);
+}
+
+test "a Codex chat whose key ended gets a new one that reaches Codex" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const Way = enum { forgotten, moved, new_conversation, other_conversation, app_server_gone };
+    for (std.enums.values(Way)) |way| {
+        errdefer std.debug.print("{t}\n", .{way});
+        var t: ChatKeyTest = .{};
+        try t.start(true);
+        defer t.stop();
+        try std.testing.expectEqual(.given, try t.turn("boss", null, null));
+        try std.testing.expectEqual(.given, try t.turn("peer", null, null));
+        const old = t.codex.chats[0].key.?;
+        const peer = t.codex.chats[1].key.?;
+        const name: []const u8, const conversation: ?[]const u8, const index: usize = switch (way) {
+            // Deleted and made again, or moved to another workspace. Codex
+            // still has the conversation loaded, with the old key.
+            .forgotten => .{ "boss", "c-0", 0 },
+            .moved => .{ "third", "c-0", 0 },
+            .new_conversation => .{ "boss", null, 2 },
+            .other_conversation => .{ "boss", "c-2", 2 },
+            .app_server_gone => .{ "boss", "c-0", 0 },
+        };
+        switch (way) {
+            .forgotten, .moved => {
+                codex_chat_keys.forgetChat(&t.registry, ChatKeyTest.chat("boss"));
+                try t.expectHolder(null, 0);
+            },
+            .new_conversation => {},
+            .other_conversation => t.codex.count = 3,
+            .app_server_gone => {
+                try adoptOwnedServerForTest(t.server.url, &t.token);
+                try t.expectHolder(null, 0);
+                for (t.codex.chats[0..2]) |*chat| chat.* = .{};
+            },
+        }
+        try std.testing.expectEqual(.given, try t.turn(name, conversation, null));
+        try t.expectHolder(name, index);
+        try std.testing.expect(!std.mem.eql(u8, &old, &t.codex.chats[index].key.?));
+        // The old one is dead even now that the chat runs again.
+        t.codex.chats[0].key = old;
+        try t.expectHolder(null, 0);
+        // The other chat kept its own, unless Codex itself was gone.
+        t.codex.chats[1].key = peer;
+        try t.expectHolder(if (way == .app_server_gone) null else "peer", 1);
+    }
+
+    // A new conversation ends the old key also where it gets none itself.
+    for ([_]bool{ true, false }) |starting| {
+        var t: ChatKeyTest = .{};
+        try t.start(true);
+        defer t.stop();
+        _ = try t.turn("boss", null, null);
+        try t.expectHolder("boss", 0);
+        t.codex.layer = "project";
+        if (!starting) t.codex.count = 2;
+        try std.testing.expectEqual(.none, try t.turn("boss", if (starting) null else "c-1", null));
+        try t.expectHolder(null, 0);
+    }
 }
 
 test "a Codex chat that cannot take a key runs as before" {

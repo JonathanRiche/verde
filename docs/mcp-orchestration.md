@@ -108,12 +108,13 @@ the refusal then says how many terminals and chats had already ended. Some
 agents ask their own questions, or pass on those of an MCP server, as an
 approval; those count as approvals.
 
-A key works only while its turn runs, waiting for an answer included. It ends
-when the turn is done, fails, is stopped, or the daemon stops, so a subagent
-that outlives its turn can no longer prove its chat: it cannot answer a tool
-approval, and a chat it opens then belongs to no agent. Every other tool works
-as before. The next turn gets a new key and can answer for everything the chat
-opened with one. Keys are kept as hashes in memory (`daemon/chat_keys.zig`).
+A key works only while its turn runs, waiting for an answer included (Codex
+chats: see below). It ends when the turn is done, fails, is stopped, or the
+daemon stops, so a subagent that outlives its turn can no longer prove its
+chat: it cannot answer a tool approval, and a chat it opens then belongs to no
+agent. Every other tool works as before. The next turn gets a new key and can
+answer for everything the chat opened with one. Keys are kept as hashes in
+memory (`daemon/chat_keys.zig`).
 
 Claude, Grok, Cursor, Antigravity, fx and Muse chats get a key when Verde's MCP
 integration is on for that agent. Claude needs Claude Code 2.1.326 or newer and
@@ -128,11 +129,15 @@ answers.
 
 Codex chats get a key with Codex 0.146.0 or newer, also only on Verde's own
 user-level `verde` entry. One Codex process serves all chats and outlives their
-turns, so a Codex chat keeps the same key across turns. It still works only
-while one of them runs, and it ends with the Codex process, the daemon or the
-chat. Codex names the conversation behind each call, and a key shown by another
-one proves nothing. The chat's own sub-agents count as the chat where Codex
-names their session, as 0.179.0 does.
+turns, so a Codex chat keeps the same key across turns. It works only while the
+chat is running, and never for another chat. Unlike a key per turn, it works
+again in the chat's next turn, also for a command left over from an earlier
+one. It ends with the Codex process or the daemon, and when the chat is
+deleted, moves to another workspace, starts a new conversation or changes to
+another agent. The next Codex turn then gets a new one. Codex names the
+conversation behind each call, and a key shown by another one proves nothing.
+The chat's own sub-agents count as the chat where Codex names their session, as
+0.179.0 does.
 
 A chat that Codex loaded without its key, for example for a `/compact` before
 its first turn, gets it at the next turn, unless a background command or
