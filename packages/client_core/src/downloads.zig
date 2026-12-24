@@ -1034,7 +1034,8 @@ fn send(tx: *h.Transaction, e: *Entry) E!void {
 /// Null when an attempt may start now; otherwise what it waits for.
 fn gate(s: *const h.State, e: Entry) ?Waiting {
     if (!s.network_available) return .network;
-    if (e.transport == .system and passReady(s, e)) return if (s.config.https_url == null or pinOf(s) == null or s.auth.blocked) .host else null;
+    // The pass is only good for slices. Without any, a new pass is asked for, and that needs the host.
+    if (e.transport == .system and e.slices.len > 0 and passReady(s, e)) return if (s.config.https_url == null or pinOf(s) == null or s.auth.blocked) .host else null;
     // A background hold keeps what is open but starts nothing new.
     if (s.lifecycle != .foreground or link.holding(s)) return .app;
     if (s.config.https_url == null or s.auth.blocked or s.auth.proposal != null or s.rpc.bearer == null or s.rpc.spki_sha256 == null or !signedIn(s)) return .host;

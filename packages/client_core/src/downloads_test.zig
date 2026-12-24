@@ -1113,6 +1113,35 @@ test "a drop while the pass is asked for never fails the download" {
     };
 }
 
+test "Retry waits for the host when the slices are gone but their pass is still valid" {
+    // Tapped while the host can't be reached, or before that, without a network.
+    for ([_]bool{ false, true }) |offline| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        const parts = try slices(&f, "s1");
+        const since = f.now;
+        while ((try f.view("s1")).state != .failed) {
+            try expect(f.now - since < 2 * downloads.QUIET_LIMIT_MS);
+            _ = try f.fire();
+        }
+        for (parts) |part| _ = try f.done(part, int(part, "offset"), "cancelled");
+        // Another network, and the computer is off: no session.
+        _ = try f.event("network_changed", .{ .available = !offline, .network_id = "cell" });
+        try expect(f.host.state.rpc.bearer == null);
+        var tapped = try f.act("download_retry", "s1");
+        if (offline) {
+            try expectEqual(.network, (try f.view("s1")).waiting_for.?);
+            tapped = try f.event("network_changed", .{ .available = true, .network_id = "wifi" });
+        }
+        try expectEqual(0, count(tapped, "http_request") + count(tapped, "download_fetch"));
+        const waiting = try f.view("s1");
+        try expectEqual(.host, waiting.waiting_for.?);
+        try expect(waiting.@"error" == null);
+        const pass = try only(try f.connect("token-2"), "http_request");
+        try finish(&f, "s1", try fetches(&f, try passReply(&f, pass, 200, PASS_BODY)));
+    }
+}
+
 test "a host that refuses every pass request ends the download after five minutes" {
     var f = try Fixture.init();
     defer f.deinit();
