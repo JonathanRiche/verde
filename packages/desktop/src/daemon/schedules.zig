@@ -11,6 +11,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const zqlite = @import("zqlite");
 const chat_links = @import("chat_links.zig");
+const access_level = @import("access_level.zig");
 
 pub const METHOD_LIST = "schedule.list";
 pub const METHOD_CREATE = "schedule.create";
@@ -55,12 +56,15 @@ pub const SCHEMA_SQL: [:0]const u8 =
     \\ updated_at_ms integer not null,
     \\ pending_run_id text,
     \\ pending_late integer not null default 0,
-    \\ pending_thread_id text
+    \\ pending_thread_id text,
+    \\ access_mode text
     \\);
 ;
 
 pub fn initialize(conn: zqlite.Conn) !void {
     try conn.execNoArgs(SCHEMA_SQL);
+    var row = try conn.row("select 1 from pragma_table_info('schedules') where name='access_mode'", .{});
+    if (row) |*found| found.deinit() else try conn.execNoArgs("alter table schedules add column access_mode text");
 }
 
 pub const Target = union(enum) {
@@ -102,6 +106,19 @@ pub const Schedule = struct {
     pending_run_id: ?[]const u8,
     pending_late: bool,
     pending_thread_id: ?[]const u8,
+    /// The level of the chats it opens, set when an agent created or changed
+    /// it. Null as for any chat without one: full access.
+    access_mode: ?access_level.Level,
+
+    pub const NEVER_ASKS = "the chats of this schedule are supervised, and Verde can't make that provider ask before it acts; use claude, codex, cursor, grok, antigravity, fx or muse, or ask the user to create the schedule";
+
+    /// Whether a run would open a chat that is supervised in name only.
+    pub fn neverAsks(target: Target, access_mode: ?access_level.Level) bool {
+        return switch (target) {
+            .thread => false,
+            .new_chat => |chat| access_mode == .supervised and !access_level.asksFirstNamed(chat.provider),
+        };
+    }
 };
 
 /// Human message for the `invalid_params` reply.
@@ -123,6 +140,8 @@ pub const CreateInput = struct {
     parent_workspace_id: ?[]const u8 = null,
     parent_thread_id: ?[]const u8 = null,
     created_by: ?[]const u8 = null,
+    /// Never read from the request; the daemon decides it.
+    access_mode: ?access_level.Level = null,
 };
 
 pub const Patch = struct {
@@ -131,6 +150,14 @@ pub const Patch = struct {
     target: ?Target = null,
     repeat: ?Repeat = null,
     enabled: ?bool = null,
+    /// The level of the agent that edits it, which can only lower the
+    /// schedule's. Never read from the request.
+    access_limit: ?access_level.Level = null,
+
+    /// Pausing opens no chat, so it leaves the schedule's level alone.
+    fn onlyPauses(self: Patch) bool {
+        return self.enabled == false and self.name == null and self.prompt == null and self.target == null and self.repeat == null;
+    }
 };
 
 // ---- JSON params ------------------------------------------------------------
@@ -344,6 +371,10 @@ pub fn writeSchedule(s: *std.json.Stringify, schedule: Schedule) !void {
     try s.write(schedule.parent_thread_id);
     try s.objectField("created_by");
     try s.write(schedule.created_by);
+    if (schedule.access_mode) |level| {
+        try s.objectField(access_level.FIELD);
+        try s.write(@tagName(level));
+    }
     try s.objectField("next_run_ms");
     try s.write(schedule.next_run_ms);
     try s.objectField("last_run_ms");
@@ -699,7 +730,7 @@ pub fn describeRepeat(writer: *std.Io.Writer, zone: Zone, repeat: Repeat) !void 
 
 const COLUMNS = "id,name,prompt,target_json,repeat_json,enabled,parent_workspace_id,parent_thread_id,created_by," ++
     "next_run_ms,last_run_ms,last_status,last_error,last_thread_id,run_count,created_at_ms,updated_at_ms," ++
-    "pending_run_id,pending_late,pending_thread_id";
+    "pending_run_id,pending_late,pending_thread_id,access_mode";
 
 fn dupeOptional(allocator: std.mem.Allocator, value: ?[]const u8) !?[]const u8 {
     return if (value) |text| try allocator.dupe(u8, text) else null;
@@ -730,6 +761,7 @@ fn fromRow(arena: std.mem.Allocator, row: zqlite.Row) !Schedule {
         .pending_run_id = try dupeOptional(arena, row.nullableText(17)),
         .pending_late = row.int(18) != 0,
         .pending_thread_id = try dupeOptional(arena, row.nullableText(19)),
+        .access_mode = access_level.parse(row.nullableText(20)) catch return error.StoreCorrupt,
     };
 }
 
@@ -810,6 +842,7 @@ pub fn create(conn: zqlite.Conn, arena: std.mem.Allocator, zone: Zone, input: Cr
     const name = if (input.name) |text| std.mem.trim(u8, text, " \t") else try defaultNameAlloc(arena, input.prompt);
     try validateText(input.prompt, name, diag);
     if (input.created_by) |label| if (label.len > MAX_LABEL_BYTES) return diag.fail("created_by must be at most 32 bytes");
+    if (Schedule.neverAsks(input.target, input.access_mode)) return diag.fail(Schedule.NEVER_ASKS);
     if (input.enabled) try validateRepeatTime(input.repeat, now_ms, diag);
     try validateTarget(conn, input.target, diag);
     var parent_workspace_id = input.parent_workspace_id;
@@ -824,8 +857,8 @@ pub fn create(conn: zqlite.Conn, arena: std.mem.Allocator, zone: Zone, input: Cr
     const repeat_json = try encodeAlloc(arena, input.repeat, writeRepeat);
     const next_run_ms: ?i64 = if (input.enabled) nextRunMs(zone, input.repeat, now_ms) else null;
     try conn.exec(
-        "insert into schedules(id,name,prompt,workspace_id,target_json,repeat_json,enabled,parent_workspace_id,parent_thread_id,created_by,next_run_ms,created_at_ms,updated_at_ms) values(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        .{ id, name, input.prompt, input.target.workspaceId(), target_json, repeat_json, @as(i64, @intFromBool(input.enabled)), parent_workspace_id, input.parent_thread_id, input.created_by, next_run_ms, now_ms, now_ms },
+        "insert into schedules(id,name,prompt,workspace_id,target_json,repeat_json,enabled,parent_workspace_id,parent_thread_id,created_by,next_run_ms,created_at_ms,updated_at_ms,access_mode) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        .{ id, name, input.prompt, input.target.workspaceId(), target_json, repeat_json, @as(i64, @intFromBool(input.enabled)), parent_workspace_id, input.parent_thread_id, input.created_by, next_run_ms, now_ms, now_ms, if (input.access_mode) |level| @tagName(level) else null },
     );
     return (try get(conn, arena, id)).?;
 }
@@ -846,16 +879,18 @@ pub fn update(conn: zqlite.Conn, arena: std.mem.Allocator, zone: Zone, id: []con
     if (reschedule and enabled) try validateRepeatTime(repeat, now_ms, diag);
     const next_run_ms: ?i64 = if (!enabled) null else if (reschedule) nextRunMs(zone, repeat, now_ms) else current.next_run_ms;
     const drop_pending = !enabled or patch.target != null;
+    const access_mode = if (patch.access_limit == .supervised and !patch.onlyPauses()) .supervised else current.access_mode;
+    if ((patch.target != null or access_mode != current.access_mode) and Schedule.neverAsks(target, access_mode)) return diag.fail(Schedule.NEVER_ASKS);
     try conn.exec(
-        "update schedules set name=?,prompt=?,workspace_id=?,target_json=?,repeat_json=?,enabled=?,next_run_ms=?,updated_at_ms=?," ++
+        "update schedules set name=?,prompt=?,workspace_id=?,target_json=?,repeat_json=?,enabled=?,next_run_ms=?,updated_at_ms=?,access_mode=?," ++
             "pending_run_id=case when ? then null else pending_run_id end,pending_thread_id=case when ? then null else pending_thread_id end where id=?",
         .{
-            name,                                        prompt,
-            target.workspaceId(),                        try encodeAlloc(arena, target, writeTarget),
-            try encodeAlloc(arena, repeat, writeRepeat), @as(i64, @intFromBool(enabled)),
-            next_run_ms,                                 now_ms,
-            @as(i64, @intFromBool(drop_pending)),        @as(i64, @intFromBool(drop_pending)),
-            id,
+            name,                                               prompt,
+            target.workspaceId(),                               try encodeAlloc(arena, target, writeTarget),
+            try encodeAlloc(arena, repeat, writeRepeat),        @as(i64, @intFromBool(enabled)),
+            next_run_ms,                                        now_ms,
+            if (access_mode) |level| @tagName(level) else null, @as(i64, @intFromBool(drop_pending)),
+            @as(i64, @intFromBool(drop_pending)),               id,
         },
     );
     return (try get(conn, arena, id)).?;
@@ -1183,4 +1218,40 @@ test "store validates, claims due runs once, and records results" {
     try testing.expect(listed[0].enabled and !listed[1].enabled);
     try testing.expect(try delete(conn, once.id));
     try testing.expect(!try delete(conn, once.id));
+}
+
+test "schedules from before access levels keep opening chats without one, and an agent's edit can only lower that" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var conn = try testConn();
+    defer conn.close();
+    const zone: Zone = .{ .fixed = 0 };
+    const now = utcMs(2026, 10, 19, 8, 0);
+    var diag: Diagnostic = .{};
+    const params = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"prompt":"Check CI","target":{"kind":"new_chat","workspace_id":"ws","provider":"pi"},
+        \\ "repeat":{"kind":"interval","every_minutes":60},"access_mode":"supervised"}
+    , .{});
+    // The request can't name a level here; the daemon decides it.
+    const created = try create(conn, arena, zone, try parseCreate(params, &diag), now, &diag);
+    try testing.expect(created.access_mode == null);
+
+    try conn.execNoArgs("alter table schedules drop column access_mode");
+    try initialize(conn);
+    try initialize(conn);
+    try testing.expect((try get(conn, arena, created.id)).?.access_mode == null);
+
+    // Pausing opens no chat. Anything else by a supervised agent would have to
+    // lower the level, which Pi can't keep.
+    const paused = try update(conn, arena, zone, created.id, .{ .enabled = false, .access_limit = .supervised }, now, &diag);
+    try testing.expect(!paused.enabled and paused.access_mode == null);
+    try testing.expectError(error.InvalidParams, update(conn, arena, zone, created.id, .{ .prompt = "x", .access_limit = .supervised }, now, &diag));
+    try testing.expectEqualStrings(Schedule.NEVER_ASKS, diag.message);
+
+    const codex: Target = .{ .new_chat = .{ .workspace_id = "ws", .provider = "codex" } };
+    const lowered = try update(conn, arena, zone, created.id, .{ .target = codex, .access_limit = .supervised }, now, &diag);
+    try testing.expect(lowered.access_mode == .supervised);
+    const kept = try update(conn, arena, zone, created.id, .{ .prompt = "x", .access_limit = .full_access }, now, &diag);
+    try testing.expect(kept.access_mode == .supervised);
 }

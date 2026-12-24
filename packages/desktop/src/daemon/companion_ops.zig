@@ -8,6 +8,7 @@ const std = @import("std");
 const zqlite = @import("zqlite");
 const companions = @import("companions.zig");
 const caller_token = @import("caller_token.zig");
+const access_level = @import("access_level.zig");
 const companion_changes = @import("companion_changes.zig");
 const companion_decisions = @import("companion_decisions.zig");
 const companion_log = @import("companion_log.zig");
@@ -605,6 +606,8 @@ pub const ProposeParams = struct {
     prompt: []const u8,
     workspace_id: ?[]const u8 = null,
     precheck: ?[]const u8 = null,
+    /// The level of the companion's running turn, for the routine's chats.
+    access_mode: ?access_level.Level = null,
 };
 
 pub const Proposed = struct {
@@ -631,6 +634,7 @@ pub fn proposeRoutine(conn: zqlite.Conn, arena: std.mem.Allocator, zone: schedul
         .parent_workspace_id = if (params.workspace_id != null) HOME else null,
         .parent_thread_id = if (params.workspace_id != null) companion.thread_id else null,
         .created_by = "companion",
+        .access_mode = params.access_mode,
     }, now_ms, diag);
     if (!active) {
         try conn.exec(
