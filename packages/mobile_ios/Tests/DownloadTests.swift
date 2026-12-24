@@ -47,7 +47,7 @@ private final class ScriptedHost: URLProtocol {
     static func drop() {
         lock.lock(); let held = waiting; waiting = nil; lock.unlock()
         guard let held, let thread = held.thread else { return XCTFail("nothing is held open") }
-        held.perform(#selector(breakOff), on: thread, with: nil, waitUntilDone: false)
+        held.perform(#selector(ScriptedHost.breakOff), on: thread, with: nil, waitUntilDone: false)
     }
     @objc private func breakOff() { client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost)) }
     static var requests: [URLRequest] { lock.lock(); defer { lock.unlock() }; return seen }
@@ -375,6 +375,38 @@ final class DownloadTests: XCTestCase {
         XCTAssertEqual(rig.leftovers, [])
     }
 
+    func testSlicesOfAnOldVersionNeverCountForANewOne() throws {
+        let rig = makeRig()
+        // As if emptying the record had failed when the file changed.
+        try rig.files.create("host", DownloadRecord(id: "d1", path: "/w/file.bin", transport: .system, created: Date(), total: 9,
+                                                    validator: "\"v0\"", saved: [DownloadSpan(start: 0, end: 3)]))
+        try Data("old-bytes".utf8).write(to: XCTUnwrap(rig.files.part("host", "d1")))
+        let last = try XCTUnwrap(rig.slice("a", 3, 6))
+        XCTAssertEqual(rig.savedSlices, [])
+        XCTAssertEqual(rig.leftovers, ["d1.json"])
+        XCTAssertEqual(rig.record?.total, 6)
+        XCTAssertEqual(rig.record?.validator, Rig.tag)
+        try rig.deliver(last, "def", rig.answer(3, 6))
+        rig.write("a", offset: 3)
+        XCTAssertEqual(rig.savedSlices, [3])
+        XCTAssertEqual(rig.record?.isWhole, false, "the first slice is still missing")
+        XCTAssertEqual(rig.saved.count, 6, "nothing of the longer old file is left")
+    }
+
+    func testResultThatCannotBeRecordedStillEndsTheAttempt() throws {
+        let rig = makeRig()
+        try rig.add()
+        let task = try XCTUnwrap(rig.slice("a", 0, 6))
+        rig.progress(task, 1, rig.answer(0, 6))
+        // A record that can't be replaced, as on a full phone.
+        let folder = rig.root.appendingPathComponent("host").path
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder) }
+        rig.downloads.queue.sync { rig.downloads.transfer(task, host: "host", ended: nil, response: rig.answer(0, 6)) }
+        XCTAssertEqual(rig.ends.map { $0.error?.kind }, [.resource])
+        XCTAssertEqual(rig.ends.map(\.position), [0])
+    }
+
     func testRelaunchWithSavedAndRunningSlices() async throws {
         let before = makeRig()
         try before.add()
@@ -504,6 +536,7 @@ final class DownloadTests: XCTestCase {
         let task = try XCTUnwrap(rig.slice("a", 0, 3))
         try rig.deliver(task, "abc", rig.response(206, ["Content-Length": "3", "Content-Range": "bytes 0-2/6"]))
         XCTAssertEqual(rig.responses.map(\.status), [206])
+        XCTAssertEqual(rig.leftovers, ["d1.json"], "its bytes were never taken over")
         rig.stop("a")
         XCTAssertEqual(rig.leftovers, ["d1.json"])
     }
@@ -642,6 +675,7 @@ final class DownloadTests: XCTestCase {
         var calls = 0, onMain = false
         transfers.wake("woken") { calls += 1; onMain = Thread.isMainThread }
         let session = try XCTUnwrap(queue.sync { transfers.session("woken") })
+        try await Task.sleep(for: .milliseconds(200))
         XCTAssertEqual(calls, 0, "iOS may suspend verde only after its reports")
         queue.sync { session.urlSessionDidFinishEvents(forBackgroundURLSession: session.session) }
         try await waitUntil("completion") { calls == 1 }
@@ -742,6 +776,21 @@ final class DownloadTests: XCTestCase {
         XCTAssertEqual(notices.count, 2)
         XCTAssertFalse(notices[0].content(hidden: true).body.contains("a.bin"))
         XCTAssertEqual(DownloadTarget.parse(notices[0].content(hidden: false).userInfo), DownloadTarget(hostID: "host", downloadID: "d1"))
+    }
+
+    func testOpenScreenIsKnownWhetherOrNotItIsWatched() {
+        let center = DownloadCenter(nil) { _ in }
+        center.opened("host", "/w/a.bin"); center.opened("host", "/w/a.bin")
+        center.closed("host", "/w/a.bin")
+        XCTAssertTrue(center.isOpen("host", "/w/a.bin"), "one of two screens is left")
+        XCTAssertFalse(center.isOpen("other", "/w/a.bin"))
+        center.closed("host", "/w/a.bin")
+        XCTAssertFalse(center.isOpen("host", "/w/a.bin"))
+
+        let target = DownloadTarget(hostID: "host", downloadID: "d1")
+        XCTAssertEqual(center.path(target, view: DownloadsView(items: [item(.failed)])), "/w/a.bin")
+        XCTAssertNil(center.path(target, view: DownloadsView(items: [item(.cancelled)])))
+        XCTAssertNil(center.path(target, view: nil))
     }
 
     func testCurrentIgnoresCancelledAndOtherFiles() {

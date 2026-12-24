@@ -543,6 +543,7 @@ struct FileViewer: View {
     /// The finished download the share sheet shows; deleted once the user really sent or saved it.
     @State private var sharing: Download?
     @State private var watched: (host: String, path: String)?
+    @State private var tracked: (host: String, path: String)?
     @State private var downloadProblem: FileProblem?
     @State private var editor: FileEditor?
     @State private var activeEditTarget: FileEditTarget?
@@ -607,17 +608,17 @@ struct FileViewer: View {
         }
         .onChange(of: browse.hostID) { dismiss(); model.clear(); host = nil }
         .onChange(of: browse.state.host?.auth_state) { _, state in if state != "paired" { dismiss(); model.clear(); host = nil } }
-        .onAppear { watch(scenePhase == .active) }
+        .onAppear { track(true) }
         .onChange(of: scenePhase) { _, phase in watch(phase == .active) }
         // A download goes on without its screen (`DownloadCenter`).
-        .onDisappear { model.clear(); host = nil; share?.remove(); watch(false) }
+        .onDisappear { model.clear(); host = nil; share?.remove(); track(false) }
         .onChange(of: transfer?.state) { before, state in
             // Finished while the user was looking: straight on to sharing or saving it.
             // Not over an edit, another file or a message; the strip's Share button stays.
             if state == .finished, let before, before != .finished, scenePhase == .active,
                !editing, linkedFile == nil, ambiguousLink == nil, downloadProblem == nil { shareDownload() }
         }
-        .onChange(of: path) { watch(false); watch(scenePhase == .active) }
+        .onChange(of: path) { track(false); track(true) }
         .accessibleSheet(item: $share, onDismiss: { SharedFile.cleanup(); sharing = nil }) { [sharing = sharing] file in
             ShareFile(url: file.url) { if let sharing { removeDownload(sharing) } }
         }
@@ -947,6 +948,18 @@ struct FileViewer: View {
             if let refused = await action() { downloadProblem = FileProblem(title: "Couldn't download the file", detail: refused) }
         }
     }
+    /// Tells `DownloadCenter` which file this screen shows, for as long as it exists.
+    private func track(_ open: Bool) {
+        if open, tracked == nil, let hostID = browse.hostID, let path, skill == nil {
+            tracked = (hostID, path)
+            browse.hosts.downloads.opened(hostID, path)
+        } else if !open, let old = tracked {
+            tracked = nil
+            browse.hosts.downloads.closed(old.host, old.path)
+        }
+        watch(open && scenePhase == .active)
+    }
+    /// And whether the user is looking at it.
     private func watch(_ open: Bool) {
         if open, watched == nil, let hostID = browse.hostID, let path, skill == nil {
             watched = (hostID, path)

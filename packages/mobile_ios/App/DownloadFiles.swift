@@ -241,11 +241,25 @@ final class DownloadFiles: @unchecked Sendable {
     func delete(_ host: String, _ id: String) { remove(host, id) { _ in true } }
 
     /// Deletes a download's bytes and forgets which it had; the download itself goes on.
+    ///
+    /// The record must never name a slice that is gone, or a file with a hole would pass for complete. If
+    /// it can't be emptied, on a full phone for example, it goes before the bytes do, and is written anew
+    /// in the space they leave. If that fails too, the download has no record, and its next attempt fails.
     func reset(_ host: String, _ id: String) {
         locked {
-            // First the record: it must never name a slice that is gone.
-            _ = try? update(host, id) { $0.total = nil; $0.validator = nil; $0.saved = []; $0.tasks = [] }
-            remove(host, id) { $0 != id + ".json" }
+            guard var record = record(host, id) else { return remove(host, id) { $0 != id + ".json" } }
+            record.total = nil
+            record.validator = nil
+            record.saved = []
+            record.tasks = []
+            do {
+                try save(host, record)
+                remove(host, id) { $0 != id + ".json" }
+            } catch {
+                remove(host, id) { $0 == id + ".json" }
+                remove(host, id) { _ in true }
+                try? save(host, record)
+            }
         }
     }
 

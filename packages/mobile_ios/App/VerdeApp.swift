@@ -120,8 +120,8 @@ struct RootView: View {
     @State private var pendingShare: SharedShareBatch?
     /// The file a tapped download notice is about.
     @State private var downloadedFile: ViewerRequest?
-    /// The same, until nothing else covers the app.
-    @State private var waitingFile: ViewerRequest?
+    /// A tapped download notice, until nothing else covers the app.
+    @State private var waitingDownload: DownloadTarget?
     @State private var lastActiveChat: LastActiveChatRecord? = LastActiveChatPrefs.load()
     private var companionSurface: CompanionSurfaceState { navigation.companionSurface }
     @State private var companionSettings = false
@@ -813,27 +813,37 @@ struct RootView: View {
         openWhenStackIsFree([route], handoff: true)
     }
 
-    /// Opens the file's own screen, where a finished download is shared or saved and a stopped one goes on.
+    /// A tapped download notice leads to the file's own screen, where a finished download is shared or
+    /// saved and a stopped one goes on.
     private func openDownload() {
-        guard !hosts.loading, inbox.download != nil, let target = inbox.takeDownload(), hosts.row(target.hostID) != nil,
-              let file = hosts.downloads.path(target, view: hosts.session(target.hostID)?.store.downloads) else { return }
+        guard !hosts.loading, inbox.download != nil, let target = inbox.takeDownload(), downloadPath(target) != nil else { return }
         settings = false
         devicesSheet = false
         companionSettings = false
         companionCreating = false
         hosts.showPairing(nil)
-        waitingFile = ViewerRequest(citation: FileCitation(path: file), hostID: target.hostID)
+        waitingDownload = target
+    }
+
+    /// The file to open for a notice; nil when its download is gone or its screen is already open.
+    private func downloadPath(_ target: DownloadTarget) -> String? {
+        guard hosts.row(target.hostID) != nil,
+              let path = hosts.downloads.path(target, view: hosts.session(target.hostID)?.store.downloads),
+              !hosts.downloads.isOpen(target.hostID, path) else { return nil }
+        return path
     }
 
     /// SwiftUI drops a sheet shown while another one is up or closing. The app's own sheets were just
     /// closed; one inside a chat may hold unsaved work, so the file opens once the user has closed it.
-    private func showWaitingFile() async {
-        guard let request = waitingFile else { return }
+    private func showWaitingDownload() async {
+        guard let target = waitingDownload else { return }
         while NavigationSlide.presenting() || NavigationSlide.running() != nil {
             do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
         }
-        downloadedFile = request
-        waitingFile = nil
+        waitingDownload = nil
+        // Much may have happened meanwhile.
+        guard let path = downloadPath(target) else { return }
+        downloadedFile = ViewerRequest(citation: FileCitation(path: path), hostID: target.hostID)
     }
 
     /// Shows a notification's route. SwiftUI drops a path change made in the same frame as another
@@ -957,7 +967,7 @@ struct RootView: View {
                 PairingView(model: session) { hosts.showPairing(nil) }
             }
         }
-        .task(id: waitingFile?.id) { await showWaitingFile() }
+        .task(id: waitingDownload) { await showWaitingDownload() }
         .accessibleSheet(item: $downloadedFile) { request in
             FileViewer(browse: request.hostID.map { browse.pinned($0) } ?? browse, workspaceID: "", citation: request.citation)
                 .preferredColorScheme(appearance.resolvedScheme)

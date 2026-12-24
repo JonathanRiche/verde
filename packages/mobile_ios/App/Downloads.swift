@@ -138,6 +138,11 @@ final class DownloadExecutor: @unchecked Sendable {
         guard let end = effect.end, let total = effect.total, let validator = effect.validator else {
             return done(effect, emit, TransportFailure(kind: .network, code: .unknown))
         }
+        if record.validator != nil || !record.saved.isEmpty, record.total != total || record.validator != validator {
+            // Slices of another version must never count for this one, nor their bytes stay behind it.
+            for task in record.tasks { discard(task, of: record.id) }
+            files.reset(host, record.id)
+        }
         // The same slice is never fetched twice at once.
         for task in record.tasks where task.offset == effect.offset { discard(task, of: record.id) }
         do {
@@ -147,6 +152,8 @@ final class DownloadExecutor: @unchecked Sendable {
                 let saved = try files.update(host, record.id) {
                     $0.total = total
                     $0.validator = validator
+                    // In case iOS counts its tasks from the start again after a relaunch.
+                    $0.tasks.removeAll { $0.id == id }
                     $0.tasks.append(SystemTask(id: id, offset: effect.offset, end: end))
                 }
                 guard saved else { throw CocoaError(.fileNoSuchFile) }
@@ -161,7 +168,7 @@ final class DownloadExecutor: @unchecked Sendable {
     }
 
     private func attach(_ effect: EffectDownloadFetch, _ record: DownloadRecord, _ owner: ObjectIdentifier, _ emit: @escaping (Event) -> Void) {
-        guard let task = record.tasks.first(where: { $0.offset == effect.offset && $0.end == effect.end }) else {
+        guard let task = record.tasks.first(where: { $0.offset == effect.offset && $0.end == effect.end }), downloadID(of: task.id) == record.id else {
             return done(effect, emit, TransportFailure(kind: .cancelled, code: .cancelled))
         }
         let attempt = Attempt(effect, owner, task.id, emit)
@@ -293,7 +300,7 @@ final class DownloadExecutor: @unchecked Sendable {
     }
 
     private func savedTask(of attempt: Attempt) -> SystemTask? {
-        files.record(host, attempt.effect.download_id)?.tasks.first { $0.id == attempt.task }
+        files.record(host, attempt.effect.download_id)?.tasks.first { $0.id == attempt.task && $0.offset == attempt.effect.offset }
     }
 
     /// Ends a transfer and drops its bytes. Later reports about it find no download.
@@ -309,6 +316,7 @@ final class DownloadExecutor: @unchecked Sendable {
     private func keep(_ task: SystemTask, of download: String) throws {
         try files.join(host, download, task)
         let saved = try files.update(host, download) {
+            $0.saved.removeAll { $0.start == task.offset }
             $0.saved.append(task.span)
             $0.tasks.removeAll { $0.id == task.id }
         }
@@ -341,12 +349,14 @@ final class DownloadExecutor: @unchecked Sendable {
         result.failure = failure
         if unsaved.remove(id) != nil { result.failure = TransportFailure(kind: .resource, code: .unavailable) }
         else if failure == nil, response == nil { result.failure = TransportFailure(kind: .network, code: .unknown) }
-        if result.failure != nil { files.dropBody(host, download, offset: task.offset) }
-        // Saved before anything is reported: a relaunch continues from here.
-        _ = try? files.update(host, download) { record in
+        // Saved before anything is reported: a relaunch, or `download_write`, continues from here.
+        let recorded = (try? files.update(host, download) { record in
             if let index = record.tasks.firstIndex(where: { $0.id == id }) { record.tasks[index].result = result }
-        }
+        }) == true
+        if !recorded { result.failure = TransportFailure(kind: .resource, code: .unavailable) }
+        if result.failure != nil { files.dropBody(host, download, offset: task.offset) }
         if let attempt = attempts.values.first(where: { $0.task == id }) { settle(attempt, result) }
+        else if !recorded { discard(task, of: download) }
         else if !hasCore { joinAlone(download) }
     }
 

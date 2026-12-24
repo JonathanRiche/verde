@@ -18,6 +18,7 @@ final class DownloadCenter {
     private var started: [String: Core] = [:]
     private var states: [String: DownloadState] = [:]
     private var watching: [String: Int] = [:]
+    private var screens: [String: Int] = [:]
     private let notify: (DownloadNotice) -> Void
 
     init(_ downloads: Downloads?, notify: @escaping (DownloadNotice) -> Void = DownloadNotice.post) {
@@ -129,6 +130,11 @@ final class DownloadCenter {
     func watch(_ hostID: String, _ path: String) { watching[hostID + "\n" + path, default: 0] += 1 }
     func unwatch(_ hostID: String, _ path: String) { watching[hostID + "\n" + path, default: 1] -= 1 }
 
+    /// A file screen exists, also behind another one or while verde is in the background.
+    func opened(_ hostID: String, _ path: String) { screens[hostID + "\n" + path, default: 0] += 1 }
+    func closed(_ hostID: String, _ path: String) { screens[hostID + "\n" + path, default: 1] -= 1 }
+    func isOpen(_ hostID: String, _ path: String) -> Bool { (screens[hostID + "\n" + path] ?? 0) > 0 }
+
     func changed(_ hostID: String, _ view: DownloadsView?) {
         for item in view?.items ?? [] {
             let before = states.updateValue(item.state, forKey: item.download_id)
@@ -141,9 +147,10 @@ final class DownloadCenter {
         }
     }
 
-    /// Where a tapped notice leads. A download that can't be retried has no record any more, only its row.
+    /// Where a tapped notice leads, or nil when the download is gone. One that can't be retried has no
+    /// record any more, only its row.
     func path(_ target: DownloadTarget, view: DownloadsView?) -> String? {
-        downloads?.files.record(target.hostID, target.downloadID)?.path ?? view?.items.first { $0.download_id == target.downloadID }?.path
+        downloads?.files.record(target.hostID, target.downloadID)?.path ?? view?.items.first { $0.download_id == target.downloadID && $0.state != .cancelled }?.path
     }
 }
 
