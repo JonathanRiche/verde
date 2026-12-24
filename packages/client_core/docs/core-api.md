@@ -777,7 +777,8 @@ version are in `X-Verde-Slice: <from>-<to>/<total>` and `X-Verde-File-ETag`, whi
 core compares before anything is written; a 206 is never accepted.
 
 **Slices wait for their turn.** The gateway sends one slice per pass at a time, the
-lowest `from` first, and at most four at once to one phone. The requests for the
+lowest `from` first, and at most four at once to one phone, not counting ones that have
+stood still for a minute. The requests for the
 others stay open and get nothing, not even headers, until their turn comes; at 1
 Mbit/s one slice takes more than a minute. That is normal, not a stall:
 `idle_timeout_ms` doesn't apply to them. iOS allows 65 minutes of silence, a little

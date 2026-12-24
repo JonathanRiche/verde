@@ -12,10 +12,18 @@ const log = std.log.scoped(.web_slices);
 pub const Limits = struct {
     sending: usize = 16,
     sending_per_device: usize = 4,
+    /// So many more may stand still without taking a place from the others.
+    stalled: usize = 16,
+    stalled_per_device: usize = 4,
     waiting: usize = MAX_WAITING,
+    /// How long a client may take nothing before its slice counts as stalled,
+    /// and before it is ended.
+    stalled_ms: i64 = 60 * 1000,
+    give_up_ms: i64 = GIVE_UP_MS,
+    progress_check_ms: i64 = 5 * 1000,
 
     /// 256 at most: four downloads of 64 slices, all a phone's core asks for at once.
-    fn waitingPerDevice(self: Limits) usize {
+    pub fn waitingPerDevice(self: Limits) usize {
         return @max(1, self.waiting / 4);
     }
 
@@ -36,6 +44,8 @@ pub const Limits = struct {
 };
 
 pub const MAX_WAITING = 1024;
+pub const MAX_WAITING_PER_DEVICE = MAX_WAITING / 4;
+pub const GIVE_UP_MS = 15 * 60 * 1000;
 /// How soon a closed connection is noticed while its request waits.
 const HANGUP_CHECK_MS = 250;
 
@@ -57,6 +67,15 @@ pub const Place = struct {
     arrival: u64 = 0,
     /// Shared by the waiting slices of a pass. The lowest goes first.
     turn: u64 = 0,
+    /// Bytes of the slice the connection has taken so far.
+    written: std.atomic.Value(u64) = .init(0),
+    /// What the last look at the client's progress saw, and when it last moved.
+    seen_written: u64 = 0,
+    seen_unread: ?u64 = null,
+    unread: u64 = 0,
+    moved_ms: i64 = 0,
+    /// The client has taken nothing for a while. Not final: it may go on.
+    stalled: bool = false,
 
     fn sameSlice(self: *const Place, request: Request) bool {
         return self.request.from == request.from and self.samePass(request);
@@ -71,11 +90,42 @@ pub const Place = struct {
     }
 };
 
+/// One request whose turn has come, while it is answered.
+pub const Turn = struct {
+    queue: *Queue,
+    io: std.Io,
+    place: *Place,
+
+    /// Whether to refuse it, before anything was sent.
+    pub fn replaced(self: Turn) bool {
+        self.queue.mutex.lockUncancelable(self.io);
+        defer self.queue.mutex.unlock(self.io);
+        return self.place.replaced;
+    }
+
+    /// Call once the headers are out, and send no more if this returns false: the
+    /// slice was asked for again. From here on a repeated request ends the
+    /// connection. Not earlier: a proxy that sees it end without an answer
+    /// repeats the old request.
+    pub fn begin(self: Turn) bool {
+        self.queue.mutex.lockUncancelable(self.io);
+        defer self.queue.mutex.unlock(self.io);
+        if (self.place.replaced) return false;
+        self.place.state = .sending;
+        self.place.moved_ms = nowMillis(self.io);
+        return true;
+    }
+
+    pub fn wrote(self: Turn, bytes: usize) void {
+        _ = self.place.written.fetchAdd(bytes, .monotonic);
+    }
+};
+
 pub const Sender = struct {
     context: *anyopaque,
     /// Checks and answers one request whose turn has come. Must call
-    /// `Queue.begin` before the first byte of the slice. Doesn't close.
-    send: *const fn (context: *anyopaque, io: std.Io, queue: *Queue, place: *Place) void,
+    /// `Turn.begin` between the headers and the slice. Doesn't close.
+    send: *const fn (context: *anyopaque, turn: Turn) void,
     /// Answers a request that gave up its place. Never just close it: a proxy
     /// repeats a request whose connection ended without any answer, and the
     /// repeated one would replace the request that is still wanted.
@@ -86,12 +136,15 @@ pub const Queue = struct {
     allocator: std.mem.Allocator,
     sender: Sender,
     limits: Limits = .{},
+    /// The gateway's own port, to find its connections in the system's list.
+    port: u16 = 0,
     mutex: std.Io.Mutex = .init,
     changed: std.Io.Event = .unset,
     /// Waiting and sending. An entry leaves the list, under the mutex, before
     /// its connection is closed, so a listed descriptor is never a reused one.
     places: std.ArrayList(*Place) = .empty,
     counter: u64 = 0,
+    progress_checked_ms: i64 = 0,
     closed: bool = false,
 
     /// Starts slices until canceled, then ends every request it still holds.
@@ -101,9 +154,9 @@ pub const Queue = struct {
         defer senders.cancel(io);
         while (true) {
             self.changed.reset();
-            const waiting = self.startNext(io, &senders) catch return;
-            if (waiting) {
-                self.changed.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(HANGUP_CHECK_MS), .clock = .awake } }) catch |err| switch (err) {
+            const next_look_ms = self.startNext(io, &senders) catch return;
+            if (next_look_ms) |ms| {
+                self.changed.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } }) catch |err| switch (err) {
                     error.Timeout => {},
                     error.Canceled => return,
                 };
@@ -145,16 +198,6 @@ pub const Queue = struct {
         }
     }
 
-    /// Whether the slice may be sent now. False: it was asked for again, by a
-    /// request that is already in the queue.
-    pub fn begin(self: *Queue, io: std.Io, place: *Place) bool {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        if (place.replaced) return false;
-        place.state = .sending;
-        return true;
-    }
-
     /// Takes the older waiting request for the same slice off the list. Without
     /// one, a device at its limit gives up its own oldest: those are most likely
     /// requests of a link it has lost, and refusing the new one would use up the
@@ -187,17 +230,18 @@ pub const Queue = struct {
         return .{ .all = all, .device = device, .oldest = oldest };
     }
 
-    /// Returns whether requests are left waiting.
-    fn startNext(self: *Queue, io: std.Io, senders: *std.Io.Group) !bool {
+    /// Returns when to look again at the latest, null when nothing is open.
+    fn startNext(self: *Queue, io: std.Io, senders: *std.Io.Group) !?i64 {
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
         self.dropClosedLocked(io);
+        self.checkProgressLocked(io);
         while (self.nextPlaceLocked()) |place| {
             place.state = .checking;
             senders.concurrent(io, serve, .{ self, io, place }) catch |err| {
                 log.err("unable to start a slice: {s}", .{@errorName(err)});
                 place.state = .waiting;
-                return true;
+                return HANGUP_CHECK_MS;
             };
             // The pass goes to the back, behind every pass that waits now.
             const turn = self.nextLocked();
@@ -205,8 +249,8 @@ pub const Queue = struct {
                 if (other.state == .waiting and other.samePass(place.request)) other.turn = turn;
             }
         }
-        for (self.places.items) |place| if (place.state == .waiting) return true;
-        return false;
+        for (self.places.items) |place| if (place.state == .waiting) return @min(HANGUP_CHECK_MS, self.limits.progress_check_ms);
+        return if (self.places.items.len > 0) self.limits.progress_check_ms else null;
     }
 
     /// The first pass in line that may send, and its lowest slice.
@@ -223,18 +267,88 @@ pub const Queue = struct {
     fn maySendLocked(self: *const Queue, place: *const Place) bool {
         var all: usize = 0;
         var device: usize = 0;
+        var all_stalled: usize = 0;
+        var device_stalled: usize = 0;
         for (self.places.items) |other| {
             if (other.state == .waiting) continue;
-            all += 1;
-            if (other.sameDevice(place.request)) device += 1;
             // One that was replaced is ending: its successor needn't wait for it.
             if (!other.replaced and other.samePass(place.request)) return false;
+            const same: usize = @intFromBool(other.sameDevice(place.request));
+            if (other.stalled) {
+                all_stalled += 1;
+                device_stalled += same;
+            } else {
+                all += 1;
+                device += same;
+            }
         }
-        return all < self.limits.sending and device < self.limits.sending_per_device;
+        // A phone may have left them behind when it lost its link: a download
+        // started again has a new pass and replaces nothing. Beyond their own
+        // limits they count like the others.
+        return all + (all_stalled -| self.limits.stalled) < self.limits.sending and
+            device + (device_stalled -| self.limits.stalled_per_device) < self.limits.sending_per_device;
+    }
+
+    /// Notes which clients still take data. A slice moves when the connection takes
+    /// more of it, or when the client reads something it was already given. The
+    /// second needs the system's list: the connection takes nothing more until
+    /// the reader, in practice a proxy with megabytes of buffer, has emptied a good part of
+    /// it, which takes minutes on a slow link.
+    fn checkProgressLocked(self: *Queue, io: std.Io) void {
+        const now = nowMillis(io);
+        if (now - self.progress_checked_ms < self.limits.progress_check_ms) return;
+        self.progress_checked_ms = now;
+        // Errors are skipped below. A skipped cancellation would never come again,
+        // and stopping would hang.
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        var quiet = false;
+        for (self.places.items) |place| {
+            if (place.state != .sending) continue;
+            const written = place.written.load(.monotonic);
+            if (written != place.seen_written) {
+                place.seen_written = written;
+                place.seen_unread = null;
+                place.moved_ms = now;
+            } else quiet = true;
+            place.unread = 0;
+        }
+        if (quiet) self.countUnreadLocked(io);
+        for (self.places.items) |place| {
+            if (place.state != .sending) continue;
+            if (place.seen_unread != place.unread) {
+                if (place.seen_unread != null) place.moved_ms = now;
+                place.seen_unread = place.unread;
+            }
+            place.stalled = now - place.moved_ms >= self.limits.stalled_ms;
+            if (now - place.moved_ms >= self.limits.give_up_ms) place.request.stream.shutdown(io, .both) catch {};
+        }
+    }
+
+    /// What lies unread between the gateway and each client: Linux lists both ends
+    /// of a local connection, and every client of the gateway is local.
+    fn countUnreadLocked(self: *Queue, io: std.Io) void {
+        if (builtin.os.tag != .linux) return;
+        for ([_][]const u8{ "/proc/net/tcp", "/proc/net/tcp6" }) |path| {
+            const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch continue;
+            defer file.close(io);
+            var buffer: [16 * 1024]u8 = undefined;
+            var reader = file.reader(io, &buffer);
+            while (reader.interface.takeDelimiter('\n') catch null) |line| {
+                const connection = Connection.parse(line) orelse continue;
+                for (self.places.items) |place| {
+                    if (place.state != .sending) continue;
+                    const client = place.request.stream.socket.address.getPort();
+                    // Ports are enough: a stray match can only make a stalled slice look alive.
+                    if ((connection.local == self.port and connection.remote == client) or
+                        (connection.local == client and connection.remote == self.port)) place.unread += connection.queued;
+                }
+            }
+        }
     }
 
     fn serve(self: *Queue, io: std.Io, place: *Place) void {
-        self.sender.send(self.sender.context, io, self, place);
+        self.sender.send(self.sender.context, .{ .queue = self, .io = io, .place = place });
         {
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
@@ -294,8 +408,41 @@ pub const Queue = struct {
     }
 };
 
+/// A line of `/proc/net/tcp`: `0: 0100007F:1A7F 0100007F:E3C4 01 <sent>:<received> ...`.
+const Connection = struct {
+    local: u16,
+    remote: u16,
+    /// Not yet accepted by the other end, and not yet read by this one.
+    queued: u64,
+
+    fn parse(line: []const u8) ?Connection {
+        var words = std.mem.tokenizeScalar(u8, line, ' ');
+        _ = words.next();
+        const local = pair(words.next() orelse return null) orelse return null;
+        const remote = pair(words.next() orelse return null) orelse return null;
+        _ = words.next();
+        const queues = pair(words.next() orelse return null) orelse return null;
+        return .{
+            .local = std.fmt.parseInt(u16, local[1], 16) catch return null,
+            .remote = std.fmt.parseInt(u16, remote[1], 16) catch return null,
+            .queued = @as(u64, std.fmt.parseInt(u32, queues[0], 16) catch return null) + (std.fmt.parseInt(u32, queues[1], 16) catch return null),
+        };
+    }
+
+    fn pair(word: []const u8) ?[2][]const u8 {
+        const colon = std.mem.indexOfScalar(u8, word, ':') orelse return null;
+        return .{ word[0..colon], word[colon + 1 ..] };
+    }
+};
+
+/// Stands still while the computer sleeps, so nothing looks stalled afterwards.
+fn nowMillis(io: std.Io) i64 {
+    return std.Io.Clock.awake.now(io).toMilliseconds();
+}
+
 /// Requests over real loopback connections. The sender writes "s" once a slice
-/// is under way and ends when its client writes or leaves; "r" is a refusal.
+/// is under way and ends when its client writes or leaves; "r" is a refusal. A
+/// slice of pass "W" is endless data instead.
 const TestQueue = struct {
     const t = std.testing;
     const io = std.testing.io;
@@ -306,9 +453,10 @@ const TestQueue = struct {
 
     fn init(limits: Limits) !TestQueue {
         const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        const listener = try address.listen(io, .{});
         return .{
-            .listener = try address.listen(io, .{}),
-            .queue = .{ .allocator = t.allocator, .limits = limits, .sender = .{ .context = undefined, .send = send, .refuse = refuse } },
+            .listener = listener,
+            .queue = .{ .allocator = t.allocator, .limits = limits, .port = listener.socket.address.getPort(), .sender = .{ .context = undefined, .send = send, .refuse = refuse } },
         };
     }
 
@@ -318,10 +466,19 @@ const TestQueue = struct {
         self.listener.deinit(io);
     }
 
-    fn send(_: *anyopaque, _: std.Io, queue: *Queue, place: *Place) void {
-        const stream = place.request.stream;
-        if (!queue.begin(io, place)) return refuse(io, stream);
+    fn send(_: *anyopaque, turn: Turn) void {
+        const stream = turn.place.request.stream;
+        if (turn.replaced()) return refuse(io, stream);
         say(stream, "s");
+        if (!turn.begin()) return;
+        if (turn.place.request.pass[0] == 'W') {
+            const data: [4096]u8 = @splat('w');
+            var writer = stream.writer(io, &.{});
+            while (true) {
+                writer.interface.writeAll(&data) catch return;
+                turn.wrote(data.len);
+            }
+        }
         var buffer: [1]u8 = undefined;
         var reader = stream.reader(io, &buffer);
         _ = reader.interface.takeByte() catch {};
@@ -486,9 +643,11 @@ test "a repeated request replaces the older one, waiting or sending" {
     const newest = try idle.ask('p', 'a', 0);
     defer newest.close(io);
     try TestQueue.expect(null, checked);
-    try t.expect(!idle.queue.begin(io, place));
+    const old: Turn = .{ .queue = &idle.queue, .io = io, .place = place };
+    try t.expect(old.replaced() and !old.begin());
     try t.expect(idle.queue.nextPlaceLocked().? != place);
-    try t.expect(idle.queue.begin(io, idle.queue.places.items[1]));
+    const current: Turn = .{ .queue = &idle.queue, .io = io, .place = idle.queue.places.items[1] };
+    try t.expect(!current.replaced() and current.begin());
 }
 
 test "a closed connection gives its place back while it waits" {
@@ -545,7 +704,8 @@ test "a phone that waits with too many requests loses its own oldest" {
 test "stopping ends every waiting and sending request at once" {
     const t = std.testing;
     const io = t.io;
-    var q = try TestQueue.init(.{});
+    // Looking at the clients' progress all the time, which a stop has to interrupt.
+    var q = try TestQueue.init(.{ .progress_check_ms = 0 });
     defer q.deinit();
     try q.group.concurrent(io, Queue.run, .{ &q.queue, io });
     var clients: [100]std.Io.net.Stream = undefined;
@@ -557,4 +717,148 @@ test "stopping ends every waiting and sending request at once" {
     try t.expect(std.Io.Clock.awake.now(io).toMilliseconds() - start < 1_000);
     for (clients) |client| try TestQueue.expect(0, client);
     try t.expectError(error.SliceQueueClosed, q.ask('p', 'a', 0));
+}
+
+test "a stalled slice makes room for others, up to a limit, until it moves again" {
+    const io = std.testing.io;
+    // Their clients read the "s" and nothing more comes.
+    var q = try TestQueue.init(.{ .sending_per_device = 1, .stalled_per_device = 1, .progress_check_ms = 10, .stalled_ms = 600 });
+    defer q.deinit();
+    try q.group.concurrent(io, Queue.run, .{ &q.queue, io });
+    const first = try q.ask('p', 1, 0);
+    defer first.close(io);
+    try TestQueue.expect('s', first);
+    const same_pass = try q.ask('p', 1, 8);
+    defer same_pass.close(io);
+    const second = try q.ask('p', 2, 0);
+    defer second.close(io);
+    try TestQueue.expect(null, second);
+    try TestQueue.expect('s', second);
+    // Both stand still now, and only one goes uncounted.
+    const third = try q.ask('p', 3, 0);
+    defer third.close(io);
+    try std.testing.expectEqual(null, try TestQueue.next(third, 1_000));
+    try TestQueue.expect(null, same_pass);
+    // Neither was ended.
+    try TestQueue.finish(second);
+    try TestQueue.expect('s', third);
+    try TestQueue.finish(first);
+
+    // Total limit: four phones' stalled slices don't hold up a fifth phone.
+    var all = try TestQueue.init(.{ .sending = 4, .stalled = 4, .progress_check_ms = 10, .stalled_ms = 100 });
+    defer all.deinit();
+    try all.group.concurrent(io, Queue.run, .{ &all.queue, io });
+    var stuck: [4]std.Io.net.Stream = undefined;
+    for (&stuck, 0..) |*client, index| client.* = try all.ask(@intCast(index), @intCast(index), 0);
+    defer for (stuck) |client| client.close(io);
+    const fifth = try all.ask('z', 'z', 0);
+    defer fifth.close(io);
+    try TestQueue.expect('s', fifth);
+}
+
+test "a client that reads slowly isn't stalled, however full the buffers are" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const t = std.testing;
+    const io = t.io;
+    var q = try TestQueue.init(.{ .sending_per_device = 1, .progress_check_ms = 10, .stalled_ms = 800 });
+    defer q.deinit();
+    try q.group.concurrent(io, Queue.run, .{ &q.queue, io });
+    const slow = try q.ask('p', 'W', 0);
+    defer slow.close(io);
+    try TestQueue.expect('s', slow);
+    const other = try q.ask('p', 'b', 0);
+    defer other.close(io);
+    var buffer: [1024]u8 = undefined;
+    var reader = slow.reader(io, &buffer);
+    const read = struct {
+        fn some(r: *std.Io.net.Stream.Reader, client: std.Io.net.Stream) !?u8 {
+            for (0..30) |_| {
+                _ = try r.interface.take(1024);
+                if (try TestQueue.next(client, 40)) |byte| return byte;
+            }
+            return null;
+        }
+    }.some;
+    // 30 KiB in more than a second: far too little for the connection to take more.
+    try t.expectEqual(null, try read(&reader, other));
+    const place = q.queue.places.items[0];
+    const written = place.written.load(.monotonic);
+    try t.expectEqual(null, try read(&reader, other));
+    try t.expectEqual(written, place.written.load(.monotonic));
+    // It stops: the other one may start.
+    try TestQueue.expect('s', other);
+    // It goes on: it counts again, so the next has to wait although it could start before.
+    _ = try reader.interface.take(1024);
+    const deadline = nowMillis(io) + 5_000;
+    while (stalled: {
+        try q.queue.mutex.lock(io);
+        defer q.queue.mutex.unlock(io);
+        break :stalled place.stalled;
+    }) {
+        try t.expect(nowMillis(io) < deadline);
+        try std.Io.sleep(io, .fromMilliseconds(5), .awake);
+    }
+    try TestQueue.finish(other);
+    const next = try q.ask('p', 'c', 0);
+    defer next.close(io);
+    try t.expectEqual(null, try read(&reader, next));
+    try TestQueue.expect('s', next);
+}
+
+test "a client that takes nothing for too long is ended" {
+    const io = std.testing.io;
+    var q = try TestQueue.init(.{ .progress_check_ms = 10, .stalled_ms = 50, .give_up_ms = 200 });
+    defer q.deinit();
+    try q.group.concurrent(io, Queue.run, .{ &q.queue, io });
+    const stuck = try q.ask('p', 'a', 0);
+    defer stuck.close(io);
+    try TestQueue.expect('s', stuck);
+    const next = try q.ask('p', 'a', 8);
+    defer next.close(io);
+    try TestQueue.expect(0, stuck);
+    try TestQueue.expect('s', next);
+}
+
+test "a connection leaves the list before it is closed" {
+    const t = std.testing;
+    const Hook = struct {
+        var queue: *Queue = undefined;
+        var closed: usize = 0;
+        var listed: usize = 0;
+
+        fn netClose(userdata: ?*anyopaque, sockets: []const std.Io.net.Socket) void {
+            // Under the mutex, nobody else can use the list anyway.
+            if (queue.mutex.tryLock()) {
+                defer queue.mutex.unlock(t.io);
+                closed += 1;
+                for (queue.places.items) |place| {
+                    if (place.request.stream.socket.handle == sockets[0].handle) listed += 1;
+                }
+            }
+            t.io.vtable.netClose(userdata, sockets);
+        }
+    };
+    var vtable = t.io.vtable.*;
+    vtable.netClose = Hook.netClose;
+    const io: std.Io = .{ .userdata = t.io.userdata, .vtable = &vtable };
+    var q = try TestQueue.init(.{});
+    defer q.deinit();
+    Hook.queue = &q.queue;
+    try q.group.concurrent(io, Queue.run, .{ &q.queue, io });
+    for (0..20) |from| {
+        const client = try q.ask('p', 'a', from);
+        defer client.close(t.io);
+        try TestQueue.expect('s', client);
+        try TestQueue.finish(client);
+    }
+    try t.expect(Hook.closed > 0);
+    try t.expectEqual(0, Hook.listed);
+}
+
+test "the system's list of connections is read" {
+    const t = std.testing;
+    const line = "   0: 0100007F:1A7F 0100007F:E3C4 01 00000010:00000A00 00:00000000 00000000  1000        0 12345 1";
+    try t.expectEqual(Connection{ .local = 0x1A7F, .remote = 0xE3C4, .queued = 0xA10 }, Connection.parse(line).?);
+    for ([_][]const u8{ "", "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when", "0: 0100007F:1A7F" }) |bad|
+        try t.expect(Connection.parse(bad) == null);
 }

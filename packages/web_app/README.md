@@ -299,8 +299,8 @@ connection closes if it was edited meanwhile, so a mixed copy never looks comple
 Views leave that out: a log that keeps growing stays readable. A `download=1`
 client, or one with a [file pass](#file-passes), that makes no room for more data for
 15 minutes is disconnected (Linux). That is long because a slow reader, or a proxy
-in front of it, may take several megabytes before it reports room again. Views have no
-such limit: a media player may stay paused.
+in front of it, may take several megabytes before it reports room again. On macOS only
+slices have this limit. Views have none: a media player may stay paused.
 Office conversion at `/api/preview` retains its separate 32 MiB limit (413).
 
 Mobile clients should remove their 32 MiB download rejection and use this route
@@ -339,15 +339,28 @@ headers and without using one of the 64 connection slots:
 
 - At most 16 slices are sent at once, 4 per device. Passes take turns in the order they
   asked; after each slice a pass goes to the back.
+- A slice whose client has taken nothing for a minute, checked every 5 seconds, is
+  stalled: the phone may be offline, or have started the download again with a new pass.
+  It isn't ended, but up to 4 of them per device, 16 in total, no longer count above, so
+  the next one can start. One that moves again counts again: every slice under way goes
+  on, and no new one starts until the count is back below the limits. After 15 minutes
+  without progress it is ended.
+- A client that reads slowly isn't stalled. On Linux the gateway also looks at what the
+  client, in practice the proxy, has read of the data already handed over
+  (`/proc/net/tcp`), so 32 KiB a minute are enough. On macOS it only sees when the
+  connection takes more data.
 - A request for the same pass and `from` replaces the older one, waiting or being sent. A
   replaced request that has no answer yet gets 503 `slice_replaced`.
 - 1024 requests may wait, 256 per device: four downloads of 64 slices, the most the
   client core asks for at once. Beyond its 256 a device's oldest waiting request gets
   503 `slice_replaced` and the new one waits. Only when all 1024 places are taken is a
   new request refused, with 503 `slice_queue_full`. The numbers are lower if the
-  process may not open 2048 files.
-- A waiting request whose connection closes is dropped within a quarter of a second.
-- The connection closes after each slice. HEAD never waits.
+  process may not open 2048 files; the gateway then logs a warning at start.
+- A waiting request whose connection closes is dropped within a quarter of a second. On
+  Linux that includes a client that closes only its sending side: keep both open.
+- The connection closes after each slice, so send nothing more on it: further requests
+  aren't answered, and unread ones can reset it before the slice has arrived. HEAD
+  never waits.
 
 Every request is checked when it arrives, so a refusal comes at once, and again when its
 turn comes: the pass must still be valid, the daemon is asked whether the device is
@@ -362,9 +375,10 @@ the open file is compared with the version the pass was issued for:
 | 503 | The daemon can't be asked right now, or `slice_replaced` or `slice_queue_full` (above). |
 
 A pass survives token refreshes and ends after an hour (time the computer sleeps
-counts), when its device is unpaired, or when the gateway restarts. Slices still waiting
-are then refused; one being sent goes on. The gateway keeps only hashes, in memory:
-8 per device (the oldest goes first), 128 in total (then 503). Never put a pass in a URL or a log.
+counts), when its device is unpaired, or when the gateway restarts. After an hour or an
+unpairing, slices still waiting are refused and one being sent goes on; a restart just
+ends every connection. The gateway keeps only hashes, in memory: 8 per device (the
+oldest goes first), 128 in total (then 503). Never put a pass in a URL or a log.
 
 ## Attached video route
 

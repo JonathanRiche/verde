@@ -1,6 +1,8 @@
 //! Bounded-memory HTTP responses from an already-authorized descriptor.
 const std = @import("std");
 
+const slice_queue = @import("slice_queue.zig");
+
 pub const ByteRange = struct { start: u64, length: u64 };
 
 /// A single byte range only. Malformed, multipart and unsatisfiable ranges fail.
@@ -117,7 +119,7 @@ pub fn respond(io: std.Io, request: *std.http.Server.Request, file: std.Io.File,
         };
         return request.respond("invalid_range\n", .{ .status = .range_not_satisfiable, .extra_headers = headers[0..count] });
     }
-    try stream(io, request, file, stat, range, if (partial) .partial_content else .ok, headers[0..count], options.one_version);
+    try stream(io, request, file, stat, range, if (partial) .partial_content else .ok, headers[0..count], options.one_version, null);
 }
 
 /// `from..to` of a file, `to` exclusive. An empty file has the one slice 0..0.
@@ -135,8 +137,9 @@ pub const Slice = struct {
 /// One slice as a complete 200 response for a phone's system downloader. That
 /// downloader may resume a broken transfer with a Range of its own, so nothing
 /// here offers one: Range is ignored, and no Accept-Ranges, ETag or Last-Modified
-/// is sent. The slice, total and version are in Verde's headers instead.
-pub fn respondSlice(io: std.Io, request: *std.http.Server.Request, file: std.Io.File, stat: std.Io.File.Stat, slice: Slice, extra_headers: []const std.http.Header) !void {
+/// is sent. The slice, total and version are in Verde's headers instead. With a
+/// `turn` it ends as `SliceReplaced` after the headers if it was asked for again.
+pub fn respondSlice(io: std.Io, request: *std.http.Server.Request, file: std.Io.File, stat: std.Io.File.Stat, slice: Slice, extra_headers: []const std.http.Header, turn: ?slice_queue.Turn) !void {
     std.debug.assert(slice.from <= slice.to and slice.to <= stat.size);
     var slice_buffer: [96]u8 = undefined;
     var tag_buffer: [128]u8 = undefined;
@@ -145,7 +148,7 @@ pub fn respondSlice(io: std.Io, request: *std.http.Server.Request, file: std.Io.
     @memcpy(headers[0..extra_headers.len], extra_headers);
     headers[extra_headers.len] = .{ .name = "x-verde-slice", .value = std.fmt.bufPrint(&slice_buffer, "{d}-{d}/{d}", .{ slice.from, slice.to, stat.size }) catch unreachable };
     headers[extra_headers.len + 1] = .{ .name = "x-verde-file-etag", .value = entityTag(&tag_buffer, stat) };
-    try stream(io, request, file, stat, .{ .start = slice.from, .length = slice.to - slice.from }, .ok, headers[0 .. extra_headers.len + 2], true);
+    try stream(io, request, file, stat, .{ .start = slice.from, .length = slice.to - slice.from }, .ok, headers[0 .. extra_headers.len + 2], true, turn);
 }
 
 /// Whether the open file is still the version `stat` describes.
@@ -156,7 +159,7 @@ fn sameVersion(io: std.Io, file: std.Io.File, stat: std.Io.File.Stat) bool {
     return std.mem.eql(u8, entityTag(&before, stat), entityTag(&after, now));
 }
 
-fn stream(io: std.Io, request: *std.http.Server.Request, file: std.Io.File, stat: std.Io.File.Stat, range: ByteRange, status: std.http.Status, headers: []const std.http.Header, one_version: bool) !void {
+fn stream(io: std.Io, request: *std.http.Server.Request, file: std.Io.File, stat: std.Io.File.Stat, range: ByteRange, status: std.http.Status, headers: []const std.http.Header, one_version: bool, turn: ?slice_queue.Turn) !void {
     var buffer: [64 * 1024]u8 = undefined;
     // Discover an initial I/O failure before committing the success headers.
     // Once streaming starts, later failures must close the connection instead.
@@ -182,7 +185,12 @@ fn stream(io: std.Io, request: *std.http.Server.Request, file: std.Io.File, stat
         .respond_options = .{ .status = status, .extra_headers = headers },
     });
     if (request.head.method == .HEAD) return response.flush();
+    if (turn) |t| {
+        try response.flush();
+        if (!t.begin()) return error.SliceReplaced;
+    }
     try response.writer.writeAll(buffer[0..first_n]);
+    if (turn) |t| t.wrote(first_n);
     var offset = range.start + first_n;
     var remaining = range.length - first_n;
     while (remaining > 0) {
@@ -193,6 +201,7 @@ fn stream(io: std.Io, request: *std.http.Server.Request, file: std.Io.File, stat
         // changed meanwhile: the short body can't be taken for a complete one.
         if (one_version and n == remaining and !sameVersion(io, file, stat)) return error.FileChanged;
         try response.writer.writeAll(chunk[0..n]);
+        if (turn) |t| t.wrote(n);
         offset += n;
         remaining -= n;
     }
@@ -270,7 +279,7 @@ test "a file edited while it is sent never ends as a complete copy" {
             .save => respond(io, &request, file, stat, &.{}, .{ .one_version = true }),
             .view => respond(io, &request, file, stat, &.{}, .{}),
             // The last slice of the file is no exception.
-            .slice => respondSlice(io, &request, file, stat, .{ .from = 1024, .to = size }, &.{}),
+            .slice => respondSlice(io, &request, file, stat, .{ .from = 1024, .to = size }, &.{}, null),
         };
         try t.expect(out.edited);
         if (case.whole) {
@@ -310,7 +319,7 @@ test "a slice is a complete response that offers nothing to resume" {
         defer output.deinit();
         var server = std.http.Server.init(&input, &output.writer);
         var request = try server.receiveHead();
-        try respondSlice(io, &request, file, stat, .{ .from = case.from, .to = case.to }, &.{});
+        try respondSlice(io, &request, file, stat, .{ .from = case.from, .to = case.to }, &.{}, null);
         const response = output.written();
         const body_start = std.mem.indexOf(u8, response, "\r\n\r\n").? + 4;
         const head = response[0..body_start];
@@ -324,6 +333,55 @@ test "a slice is a complete response that offers nothing to resume" {
     try t.expectEqual(Slice{ .from = 3, .to = 9 }, try Slice.parse("3", "9"));
     for ([_][2]?[]const u8{ .{ null, "9" }, .{ "3", null }, .{ "9", "3" }, .{ "-1", "3" }, .{ "", "3" }, .{ "0", "18446744073709551616" } }) |bad|
         try t.expectError(error.InvalidRange, Slice.parse(bad[0], bad[1]));
+}
+
+test "a slice only counts as sent once its headers are out" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "text.txt", .data = "0123456789" });
+    const file = try tmp.dir.openFile(io, "text.txt", .{});
+    defer file.close(io);
+    var queue: slice_queue.Queue = .{ .allocator = t.allocator, .sender = undefined };
+    // Notes what has gone out by the time the slice counts as being sent.
+    const Wire = struct {
+        place: *slice_queue.Place,
+        writer: std.Io.Writer,
+        sent: [4096]u8 = undefined,
+        len: usize = 0,
+        len_before_begin: usize = 0,
+        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const self: *@This() = @fieldParentPtr("writer", w);
+            var n: usize = 0;
+            self.put(w.buffered());
+            w.end = 0;
+            for (data, 0..) |bytes, index| for (0..if (index + 1 == data.len) splat else 1) |_| {
+                self.put(bytes);
+                n += bytes.len;
+            };
+            if (self.place.state != .sending) self.len_before_begin = self.len;
+            return n;
+        }
+        fn put(self: *@This(), bytes: []const u8) void {
+            @memcpy(self.sent[self.len..][0..bytes.len], bytes);
+            self.len += bytes.len;
+        }
+    };
+    for ([_]bool{ false, true }) |replaced| {
+        var place: slice_queue.Place = .{ .request = undefined, .state = .checking, .replaced = replaced };
+        var buffer: [2048]u8 = undefined;
+        var wire: Wire = .{ .place = &place, .writer = .{ .vtable = &.{ .drain = Wire.drain }, .buffer = &buffer } };
+        var input = std.Io.Reader.fixed("GET /api/file HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        var server = std.http.Server.init(&input, &wire.writer);
+        var request = try server.receiveHead();
+        const result = respondSlice(io, &request, file, try file.stat(io), .{ .from = 2, .to = 6 }, &.{}, .{ .queue = &queue, .io = io, .place = &place });
+        if (replaced) try t.expectError(error.SliceReplaced, result) else try result;
+        const head = wire.sent[0..wire.len_before_begin];
+        try t.expect(std.mem.startsWith(u8, head, "HTTP/1.1 200 OK") and std.mem.endsWith(u8, head, "\r\n\r\n"));
+        try t.expectEqualStrings(if (replaced) "" else "2345", wire.sent[wire.len_before_begin..wire.len]);
+        try t.expectEqual(@as(u64, if (replaced) 0 else 4), place.written.load(.monotonic));
+    }
 }
 
 test "file HTTP responses preserve small text and implement range and HEAD headers" {

@@ -176,7 +176,15 @@ pub fn serve(
         .env_map = env_map,
         .devices = .{ .allocator = allocator, .daemon = daemon, .auth = auth },
     };
-    var runtime: Runtime = .{ .slices = .{ .allocator = allocator, .sender = slice_sender.interface(), .limits = .forProcess() } };
+    var runtime: Runtime = .{ .slices = .{
+        .allocator = allocator,
+        .sender = slice_sender.interface(),
+        .limits = .forProcess(),
+        .port = listener.socket.address.getPort(),
+    } };
+    const waiting = runtime.slices.limits.waitingPerDevice();
+    if (waiting < slice_queue.MAX_WAITING_PER_DEVICE)
+        log.warn("too few open files allowed: only {d} slices of a phone's downloads can wait instead of {d}, so some will be refused and asked for again", .{ waiting, slice_queue.MAX_WAITING_PER_DEVICE });
     var group: std.Io.Group = .init;
     defer auth.paired_clients.closeAll(allocator, io, daemon) catch {};
     defer group.cancel(io);
@@ -340,7 +348,7 @@ fn handleConnection(
 /// Linux doesn't restart it with every byte: a receiver reports new room only
 /// after it has emptied a good part of its buffer, and a proxy may first pass on
 /// megabytes over a slow link.
-const STALLED_DOWNLOAD_MS: u32 = 15 * 60 * 1000;
+const STALLED_DOWNLOAD_MS: u32 = slice_queue.GIVE_UP_MS;
 
 /// Responses that save a file. A paused media player also stops reading, for as
 /// long as it likes, so views are not limited.
@@ -351,7 +359,8 @@ fn savesFile(split: SplitTarget) bool {
 
 /// Ends the connection once its peer has made no room for `ms` (0: no limit),
 /// also while it keeps answering that its window is full. A reader so slow that
-/// it reports no new room for that long is cut off too. Linux only.
+/// it reports no new room for that long is cut off too. Linux only; elsewhere
+/// just the slice queue ends stalled clients.
 fn limitStalledWrites(stream: std.Io.net.Stream, ms: u32) void {
     if (builtin.os.tag != .linux) return;
     std.posix.setsockopt(stream.socket.handle, std.posix.IPPROTO.TCP, std.os.linux.TCP.USER_TIMEOUT, std.mem.asBytes(&ms)) catch |err|
@@ -1833,29 +1842,26 @@ fn SliceSender(comptime Devices: type) type {
             return .{ .context = self, .send = send, .refuse = refuse };
         }
 
-        fn send(context: *anyopaque, io: std.Io, queue: *slice_queue.Queue, place: *slice_queue.Place) void {
+        fn send(context: *anyopaque, turn: slice_queue.Turn) void {
             const self: *@This() = @ptrCast(@alignCast(context));
-            limitStalledWrites(place.request.stream, STALLED_DOWNLOAD_MS);
+            const stream = turn.place.request.stream;
+            limitStalledWrites(stream, STALLED_DOWNLOAD_MS);
             var answer: SliceAnswer = undefined;
-            const request = answer.init(io, place.request.stream);
-            self.sendChecked(io, queue, place, request) catch |err| switch (err) {
-                error.SliceReplaced => respondSliceReplaced(request),
-                error.Canceled => {},
+            self.sendChecked(turn, answer.init(turn.io, stream)) catch |err| switch (err) {
+                error.SliceReplaced, error.Canceled => {},
                 else => log.warn("slice ended early: {s}", .{@errorName(err)}),
             };
         }
 
-        fn sendChecked(self: *@This(), io: std.Io, queue: *slice_queue.Queue, place: *slice_queue.Place, request: *std.http.Server.Request) !void {
-            const split = splitTarget(place.request.target);
+        fn sendChecked(self: *@This(), turn: slice_queue.Turn, request: *std.http.Server.Request) !void {
+            const io = turn.io;
+            const split = splitTarget(turn.place.request.target);
             const path = try decodeQueryComponent(self.allocator, queryValue(split.query, "path") orelse "");
             defer self.allocator.free(path);
-            const pass = try self.auth.pair_credentials.findFilePass(io, place.request.pass, path, auth_mod.bootMillis(io)) orelse
+            const pass = try self.auth.pair_credentials.findFilePass(io, turn.place.request.pass, path, auth_mod.bootMillis(io)) orelse
                 return respondUnauthorized(request);
             if (!try respondDeviceStatus(self.devices.check(&pass.device_id, .repository_read), request)) return;
-            try serveWorkspaceFile(self.allocator, io, self.config, self.daemon, self.env_map, split, request, .{
-                .pass = pass,
-                .step = .{ .send = .{ .queue = queue, .place = place } },
-            });
+            try serveWorkspaceFile(self.allocator, io, self.config, self.daemon, self.env_map, split, request, .{ .pass = pass, .step = .{ .send = turn } });
         }
 
         fn refuse(io: std.Io, stream: std.Io.net.Stream) void {
@@ -1901,7 +1907,7 @@ const SliceStep = struct {
         /// Check everything and store the slice here instead of sending it.
         check: *?file_response.Slice,
         /// Its turn has come: send it, unless it was asked for again meanwhile.
-        send: struct { queue: *slice_queue.Queue, place: *slice_queue.Place },
+        send: slice_queue.Turn,
     } = .answer,
 };
 
@@ -2038,15 +2044,16 @@ fn serveWorkspaceFile(
     if (slice_step) |use| {
         const slice = file_response.Slice.parse(queryValue(split.query, "from"), queryValue(split.query, "to")) catch null;
         if (slice == null or slice.?.to > stat.size) return respondJson(request, .bad_request, "{\"ok\":false,\"error\":\"invalid_slice\"}");
-        switch (use.step) {
-            .answer => {},
+        const turn: ?slice_queue.Turn = switch (use.step) {
+            .answer => null,
             .check => |checked| {
                 checked.* = slice;
                 return;
             },
-            .send => |turn| if (!turn.queue.begin(io, turn.place)) return error.SliceReplaced,
-        }
-        return file_response.respondSlice(io, request, file, stat, slice.?, all_headers);
+            .send => |turn| turn,
+        };
+        if (turn) |t| if (t.replaced()) return respondSliceReplaced(request);
+        return file_response.respondSlice(io, request, file, stat, slice.?, all_headers, turn);
     }
     try file_response.respond(io, request, file, stat, all_headers, .{ .one_version = download });
 }
@@ -5190,6 +5197,214 @@ test "a slice waits without its handler and passes every check again when its tu
         try t.expect(std.mem.indexOf(u8, response, &pass) == null);
         if (case[0] == .nothing) try t.expect(std.mem.endsWith(u8, response, "\r\n\r\n\x00\x00\x00\x00"));
     }
+}
+
+/// The two questions the gateway asks the daemon about a device, over its real
+/// socket. One of the checks can be held up.
+const TestDaemon = struct {
+    const io = std.testing.io;
+
+    listener: std.Io.net.Server,
+    group: std.Io.Group = .init,
+    checks: std.atomic.Value(usize) = .init(0),
+    held_check: usize = 0,
+    holding: std.Io.Event = .unset,
+    release: std.Io.Event = .unset,
+
+    fn run(self: *TestDaemon) void {
+        while (self.listener.accept(io)) |stream| {
+            self.group.concurrent(io, answer, .{ self, stream }) catch stream.close(io);
+        } else |_| {}
+    }
+
+    fn answer(self: *TestDaemon, stream: std.Io.net.Stream) void {
+        defer stream.close(io);
+        var in: [4096]u8 = undefined;
+        var out: [1024]u8 = undefined;
+        var reader = stream.reader(io, &in);
+        var writer = stream.writer(io, &out);
+        const line = reader.interface.takeDelimiter('\n') catch return orelse return;
+        const Call = struct { id: u64, method: []const u8, params: struct { device_id: []const u8 = "" } = .{} };
+        const call = std.json.parseFromSlice(Call, std.testing.allocator, line, .{ .ignore_unknown_fields = true }) catch return;
+        defer call.deinit();
+        const id = call.value.id;
+        if (std.mem.eql(u8, call.value.method, "core.status")) {
+            writer.interface.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"runtime_id\":\"{s}\",\"instance_id\":\"{s}\",\"runtime_capabilities\":[\"rpc.target.v1\",\"access.pair.v1\"]}}}}\n", .{ id, @as([32]u8, @splat('1')), @as([32]u8, @splat('2')) }) catch return;
+        } else {
+            if (self.checks.fetchAdd(1, .monotonic) + 1 == self.held_check) {
+                self.holding.set(io);
+                self.release.wait(io) catch return;
+            }
+            writer.interface.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"access_protocol_version\":1,\"device_id\":\"{s}\",\"scopes\":[\"repository:read\"]}}}}\n", .{ id, call.value.params.device_id }) catch return;
+        }
+        writer.interface.flush() catch {};
+    }
+};
+
+test "a connection with a pass waits, is replaced, expires and answers HEAD as documented" {
+    const t = std.testing;
+    const io = t.io;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buffer[0..try tmp.dir.realPath(io, &path_buffer)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "token", .data = "test-only-gateway-token-01234567890123456789", .flags = .{ .permissions = .fromMode(0o600) } });
+    // Relative to the socket directory limit: a short name of its own.
+    const socket_path = try std.fmt.allocPrint(a, "/tmp/verde-web-test-{x}.sock", .{std.mem.readInt(u64, tmp.sub_path[0..8], .little)});
+    std.Io.Dir.deleteFileAbsolute(io, socket_path) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, socket_path) catch {};
+    const daemon_address = try std.Io.net.UnixAddress.init(socket_path);
+    var fake: TestDaemon = .{ .listener = try daemon_address.listen(io, .{}) };
+    defer fake.listener.deinit(io);
+    defer fake.group.cancel(io);
+    try fake.group.concurrent(io, TestDaemon.run, .{&fake});
+
+    const config: config_mod = .{ .sessionizer_endpoint = socket_path };
+    var auth = try auth_mod.Service.initFromTokenFile(t.allocator, io, try std.fs.path.join(a, &.{ root, "token" }), .{}, .{});
+    defer auth.deinit();
+    var daemon = daemon_mod.Daemon.init(t.allocator, io, config);
+    defer daemon.deinit();
+    try daemon.workspace_roots.roots.append(t.allocator, try t.allocator.dupe(u8, root));
+    daemon.workspace_roots.fetched_at_ms = auth_mod.nowMillis(io);
+    daemon.workspace_roots.ttl_ms = std.math.maxInt(i64);
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    const file = try tmp.dir.createFile(io, "app.bin", .{ .read = true });
+    defer file.close(io);
+    try file.setLength(io, 256 * 1024 * 1024);
+    const path = try std.fmt.allocPrint(a, "{s}/app.bin", .{root});
+    var tag_buffer: [128]u8 = undefined;
+    const tag = file_response.entityTag(&tag_buffer, try file.stat(io));
+    const pass = try auth.pair_credentials.issueFilePass(io, &@as([32]u8, @splat('a')), path, tag, auth_mod.bootMillis(io));
+
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    var sender: SliceSender(PairedDevices) = .{ .allocator = t.allocator, .config = config, .daemon = &daemon, .auth = &auth, .env_map = &env, .devices = .{ .allocator = t.allocator, .daemon = &daemon, .auth = &auth } };
+    var runtime: Runtime = .{ .slices = .{ .allocator = t.allocator, .sender = sender.interface(), .port = listener.socket.address.getPort() } };
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+    try group.concurrent(io, slice_queue.Queue.run, .{ &runtime.slices, io });
+
+    const Phone = struct {
+        arena: std.mem.Allocator,
+        listener: *std.Io.net.Server,
+        group: *std.Io.Group,
+        context: struct { config_mod, *daemon_mod.Daemon, *auth_mod.Service, *const std.process.Environ.Map, *Runtime },
+        path: []const u8,
+        pass: []const u8,
+
+        /// Sends one request through `handleConnection`, like `serve` does.
+        fn ask(self: @This(), method: []const u8, query: []const u8) !std.Io.net.Stream {
+            const client = try self.listener.socket.address.connect(io, .{ .mode = .stream });
+            errdefer client.close(io);
+            const config_, const daemon_, const auth_, const env_, const runtime_ = self.context;
+            try runtime_.connection_slots.wait(io);
+            try self.group.concurrent(io, handleConnection, .{ t.allocator, io, config_, daemon_, auth_, env_, runtime_, try self.listener.accept(io) });
+            var writer = client.writer(io, &.{});
+            try writer.interface.writeAll(try std.fmt.allocPrint(self.arena, "{s} /api/file?path={s}{s} HTTP/1.1\r\nHost: 127.0.0.1:6783\r\n{s}: {s}\r\n\r\n", .{ method, self.path, query, FILE_PASS_HEADER, self.pass }));
+            return client;
+        }
+
+        fn silent(client: std.Io.net.Stream, timeout_ms: i32) !bool {
+            var polled = [_]std.posix.pollfd{.{ .fd = client.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+            return try std.posix.poll(&polled, timeout_ms) == 0;
+        }
+
+        /// The headers and the first `len` bytes after them.
+        fn answer(self: @This(), client: std.Io.net.Stream, len: usize) ![]const u8 {
+            var buffer: [4096]u8 = undefined;
+            var reader = client.reader(io, &buffer);
+            var got: std.ArrayList(u8) = .empty;
+            while (true) {
+                if (std.mem.indexOf(u8, got.items, "\r\n\r\n")) |end| if (got.items.len >= end + 4 + len) return got.items;
+                if (reader.interface.bufferedLen() == 0 and try silent(client, 10_000)) return error.NoAnswer;
+                try got.append(self.arena, try reader.interface.takeByte());
+            }
+        }
+
+        fn ended(client: std.Io.net.Stream) !bool {
+            var buffer: [1]u8 = undefined;
+            var reader = client.reader(io, &buffer);
+            if (try silent(client, 10_000)) return false;
+            return if (reader.interface.takeByte()) |_| false else |_| true;
+        }
+
+        fn waiting(self: @This(), count: usize) !void {
+            const queue = &self.context[4].slices;
+            const deadline = auth_mod.nowMillis(io) + 10_000;
+            while (true) {
+                {
+                    try queue.mutex.lock(io);
+                    defer queue.mutex.unlock(io);
+                    var found: usize = 0;
+                    for (queue.places.items) |place| found += @intFromBool(place.state == .waiting);
+                    if (found == count) return;
+                }
+                if (auth_mod.nowMillis(io) > deadline) return error.NotWaiting;
+                try std.Io.sleep(io, .fromMilliseconds(2), .awake);
+            }
+        }
+    };
+    const phone: Phone = .{ .arena = a, .listener = &listener, .group = &group, .context = .{ config, &daemon, &auth, &env, &runtime }, .path = path, .pass = &pass };
+
+    // Under way until the client leaves.
+    const first = try phone.ask("GET", "&from=8&to=268435456");
+    var first_open = true;
+    defer if (first_open) first.close(io);
+    try t.expect(std.mem.indexOf(u8, try phone.answer(first, 0), "200 OK") != null);
+    // HEAD is answered meanwhile, and its connection stays usable.
+    const head = try phone.ask("HEAD", "&from=0&to=4");
+    defer head.close(io);
+    const described = try phone.answer(head, 0);
+    try t.expect(std.mem.indexOf(u8, described, "200 OK") != null and std.mem.indexOf(u8, described, "x-verde-slice: 0-4/") != null);
+    try t.expect(std.mem.indexOf(u8, described, "connection: close") == null);
+    // A waiting request holds no connection slot, and its connection stays open.
+    const old = try phone.ask("GET", "&from=0&to=4");
+    defer old.close(io);
+    try phone.waiting(1);
+    try t.expect(try Phone.silent(old, 100));
+    try t.expectEqual(MAX_CONNECTIONS - 1, runtime.connection_slots.permits);
+    // Asked for again: the old request is answered before its connection ends.
+    const new = try phone.ask("GET", "&from=0&to=4");
+    defer new.close(io);
+    const lost = "{\"ok\":false,\"error\":\"slice_replaced\"}";
+    const refused = try phone.answer(old, lost.len);
+    try t.expect(std.mem.indexOf(u8, refused, "503 Service Unavailable") != null and std.mem.endsWith(u8, refused, lost));
+    try t.expect(try Phone.ended(old));
+    // Asked for again while the daemon is still being asked at its turn: the same.
+    fake.held_check = fake.checks.load(.monotonic) + 1;
+    first.close(io);
+    first_open = false;
+    try fake.holding.wait(io);
+    const newest = try phone.ask("GET", "&from=0&to=4");
+    defer newest.close(io);
+    try t.expect(std.mem.endsWith(u8, try phone.answer(newest, 4), "\r\n\r\n\x00\x00\x00\x00"));
+    fake.release.set(io);
+    const refused_late = try phone.answer(new, lost.len);
+    try t.expect(std.mem.indexOf(u8, refused_late, "503 Service Unavailable") != null and std.mem.endsWith(u8, refused_late, lost));
+    try t.expect(try Phone.ended(new) and try Phone.ended(newest));
+    // The pass runs out during the wait.
+    const long = try phone.ask("GET", "&from=8&to=268435456");
+    var long_open = true;
+    defer if (long_open) long.close(io);
+    _ = try phone.answer(long, 0);
+    const late = try phone.ask("GET", "&from=0&to=4");
+    defer late.close(io);
+    try phone.waiting(1);
+    {
+        try auth.pair_credentials.mutex.lock(io);
+        defer auth.pair_credentials.mutex.unlock(io);
+        for (&auth.pair_credentials.file_passes) |*entry| if (entry.active) {
+            entry.deadline_ms = auth_mod.bootMillis(io);
+        };
+    }
+    long.close(io);
+    long_open = false;
+    try t.expect(std.mem.indexOf(u8, try phone.answer(late, 0), "401 Unauthorized") != null);
 }
 
 test "a download whose client stops reading gives its connection back" {
