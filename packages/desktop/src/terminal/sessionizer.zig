@@ -44884,6 +44884,46 @@ test "a companion's crew gets her level, also when the user is asked about the w
         try std.testing.expectEqual(@as(?access_level.Level, level), kept.access_mode);
         try std.testing.expectEqualStrings(@tagName(level), proposed.get(access_level.FIELD).?.string);
         try std.testing.expect(proposed.get(access_level.NOTE_FIELD).?.string.len > 0);
+        try std.testing.expectEqualStrings(juniper.id, kept.maker.?.companion_id.?);
+    }
+    // The same for a schedule. She has no key, so without her token she could
+    // be the supervised chat that is at work too.
+    for ([_]?[]const u8{ token, null }) |proof| {
+        const every_hour = .{ .kind = "interval", .every_minutes = 60 };
+        const made = try testPrRpc(&daemon, arena, schedules.METHOD_CREATE, .{
+            .prompt = "Check CI",
+            .target = .{ .kind = "new_chat", .workspace_id = "ws", .provider = "pi" },
+            .repeat = every_hour,
+            .via_mcp = true,
+            .caller_token = proof,
+        });
+        const routine = try testPrRpc(&daemon, arena, companion_ops.METHOD_ROUTINE_PROPOSE, .{
+            .thread_id = juniper.thread_id,
+            .title = "Check it",
+            .schedule = "0 9 * * *",
+            .prompt = "check it",
+            .workspace_id = "ws",
+            .via_mcp = true,
+            .caller_token = proof,
+        });
+        if (proof == null) {
+            for ([_]std.json.Value{ made, routine }) |reply| try std.testing.expectEqualStrings(access_level.REFUSAL_CODE, testPrErrorCode(reply));
+            continue;
+        }
+        _ = try testIssueResult(routine);
+        const id = (try testIssueResult(made)).get("schedule").?.object.get("id").?.string;
+        _ = try testIssueResult(try testPrRpc(&daemon, arena, schedules.METHOD_UPDATE, .{ .id = id, .prompt = "Do more", .via_mcp = true, .caller_token = proof }));
+        const ran = try testIssueResult(try testPrRpc(&daemon, arena, schedules.METHOD_RUN, .{ .id = id, .via_mcp = true, .caller_token = proof }));
+        try std.testing.expectEqualStrings("full_access", ran.get(access_level.FIELD).?.string);
+        _ = try A.settled(&daemon, ran.get("turn_id").?.string);
+        const svc = daemon.store_service.?;
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        const kept = (try schedules.get(svc.store.conn, arena, id)).?;
+        try std.testing.expect(kept.access_mode != .supervised);
+        try std.testing.expectEqualStrings(juniper.id, kept.maker.?.companion_id.?);
+        const starter = (try chat_starters.starterOf(svc.store.conn, arena, .{ .workspace_id = "ws", .thread_id = ran.get("thread_id").?.string })).?;
+        try std.testing.expectEqualStrings(juniper.id, starter.companion_id.?);
     }
 
     // Kept out of the workspace: nobody is asked for what would be refused,

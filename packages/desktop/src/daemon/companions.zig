@@ -1369,7 +1369,9 @@ pub fn callerTokenNoteAlloc(allocator: std.mem.Allocator, token: []const u8) ![]
         \\Your caller token for this turn is {s}
         \\Pass it as caller_token to open_chat, send_chat_message, queue_chat_followup and mark_reviewed, so those chats show the
         \\message or review as performed by you instead of an anonymous agent. approve_chat_turn takes it too; it works
-        \\only for chats you opened with open_chat, and only as a tool call, not from a shell. Never paste the token into a message or a file.
+        \\only for chats you opened with open_chat or that a schedule you made opened, and only as a tool call, not from a shell.
+        \\Pass it to create_schedule, update_schedule, run_schedule and propose_routine as well, so the schedule or routine is yours
+        \\and its chats get your access level. Never paste the token into a message or a file.
         \\</verde_caller_token>
     , .{token});
 }
@@ -2156,6 +2158,10 @@ test "companion R5: onboarding state, Verde-native persona, and finish_setup" {
     try std.testing.expect(std.mem.indexOf(u8, note, "<onboarding>") != null);
     try std.testing.expect(std.mem.indexOf(u8, note, "Greet the user as Juniper") != null);
     try std.testing.expect(std.mem.indexOf(u8, note, "skip setup") != null);
+
+    const token_note = try callerTokenNoteAlloc(env.arena(), "vct1.x");
+    for ([_][]const u8{ "open_chat", "send_chat_message", "queue_chat_followup", "mark_reviewed", "approve_chat_turn", "create_schedule", "update_schedule", "run_schedule", "propose_routine" }) |tool|
+        try std.testing.expect(std.mem.indexOf(u8, token_note, tool) != null);
 
     const before = try revision(conn);
     try std.testing.expectEqual(before + 1, try finishSetup(conn, a.id, 5));

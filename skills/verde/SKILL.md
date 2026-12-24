@@ -230,6 +230,8 @@ weekday at 9"), create a schedule instead of waiting:
   `delete_schedule`, `run_schedule` (fire now). Times are the desktop host's
   local time. The CLI equivalent is
   `verde schedule add|list|show|enable|disable|remove|run`.
+- Companions pass `caller_token` when they create, update or run a schedule, so
+  Verde knows whose it is.
 - `access_mode` and `access_note` in a result say which access its new chats get
   and why. Only the user can change that later, with
   `verde schedule access <id> supervised|full_access`.

@@ -6369,7 +6369,7 @@ fn mcpToolsList(allocator: std.mem.Allocator, out: output.Output, id_value: std.
     try writeMcpTypedTool(&s, "update_schedule", "Change a scheduled task by id. Only the fields you pass change; changing repeat or enabled recomputes the next run from now. Set enabled false to pause a task without deleting it. If you are supervised and change its prompt or target, the chats it opens become supervised too, and only the user can change that back. If Verde can't tell which chat you are while a supervised one is running, such a change is refused and nothing changes. A new name or time, pausing and resuming are never affected.", &SCHEDULE_UPDATE_MCP_INPUTS);
     try writeMcpTypedTool(&s, "delete_schedule", "Delete a scheduled task by id. Chats its earlier runs created are kept.", &SCHEDULE_ID_MCP_INPUTS);
     try writeMcpCompanionTools(&s);
-    try writeMcpTypedTool(&s, "run_schedule", "Run a scheduled task now without waiting for its next time. Its regular schedule is unchanged, except that a one-time task is used up. If you are supervised, this run's chat is too; when its provider can't be made to ask, the run is refused and nothing is used up. Returns the schedule, the thread_id the prompt went to, and the turn_id when a turn started. A busy target chat gets the prompt as a queued follow-up (status queued), never an error.", &SCHEDULE_ID_MCP_INPUTS);
+    try writeMcpTypedTool(&s, "run_schedule", "Run a scheduled task now without waiting for its next time. Its regular schedule is unchanged, except that a one-time task is used up. If you are supervised, this run's chat is too; when its provider can't be made to ask, the run is refused and nothing is used up. Returns the schedule, the thread_id the prompt went to, and the turn_id when a turn started. A busy target chat gets the prompt as a queued follow-up (status queued), never an error.", &SCHEDULE_RUN_MCP_INPUTS);
     try writeMcpTool(&s, "list_surfaces", "List registered live terminal control surfaces. Use list_panes for ordinary Verde terminal panes.");
     try writeMcpTool(&s, "inspect_surface", "Inspect one Verde terminal surface.");
     try writeMcpTypedTool(&s, "read_surface_screen", "Read terminal screen text. With pane_id uses the desktop Live server; with session_id talks to the session daemon directly (raw_tail fidelity, no GUI).", &TERMINAL_SURFACE_MCP_INPUTS);
@@ -6807,6 +6807,7 @@ const SCHEDULE_CREATE_MCP_INPUTS = [_]McpToolInput{
     .{ .name = "enabled", .type_name = "boolean", .description = "Optional; defaults to true. Pass false to create it paused." },
     .{ .name = "access_mode", .type_name = "string", .enum_values = &.{ "supervised", "full_access" }, .description = "Optional, for the new chats its runs open. They get your own access level when omitted; supervised makes them ask before they act, and more than you have is refused." },
     .{ .name = "created_by", .type_name = "string", .description = "Optional label for who created it, such as companion; defaults to mcp." },
+    OPTIONAL_CALLER_TOKEN_MCP_INPUT,
 };
 
 const SCHEDULE_UPDATE_MCP_INPUTS = [_]McpToolInput{
@@ -6816,11 +6817,14 @@ const SCHEDULE_UPDATE_MCP_INPUTS = [_]McpToolInput{
     .{ .name = "target", .type_name = "object", .description = SCHEDULE_TARGET_DESCRIPTION },
     .{ .name = "repeat", .type_name = "object", .description = SCHEDULE_REPEAT_DESCRIPTION },
     .{ .name = "enabled", .type_name = "boolean", .description = "Pause (false) or resume (true) the task." },
+    OPTIONAL_CALLER_TOKEN_MCP_INPUT,
 };
 
 const SCHEDULE_ID_MCP_INPUTS = [_]McpToolInput{
     .{ .name = "id", .type_name = "string", .description = "Schedule id from list_schedules or create_schedule.", .required = true },
 };
+
+const SCHEDULE_RUN_MCP_INPUTS = SCHEDULE_ID_MCP_INPUTS ++ [_]McpToolInput{OPTIONAL_CALLER_TOKEN_MCP_INPUT};
 
 const TERMINAL_SURFACE_MCP_INPUTS = [_]McpToolInput{
     .{ .name = "workspace", .type_name = "string", .description = "Optional workspace id, index, path, or current; defaults to the agent's workspace. Used with pane_id Live addressing." },
@@ -6951,6 +6955,7 @@ fn writeMcpCompanionTools(s: *std.json.Stringify) !void {
         .{ .name = "prompt", .type_name = "string", .description = "What each run should do.", .required = true },
         .{ .name = "workspace_id", .type_name = "string", .description = "Optional workspace for the work (must be in your scope)." },
         .{ .name = "precheck", .type_name = "string", .description = "Optional shell check shown to the user with the proposal." },
+        .{ .name = "caller_token", .type_name = "string", .description = "Your caller token from your instructions, so the routine is yours and its chats get your access level." },
     });
     try writeMcpTypedTool(s, "request_workspace", "Companions only: ask the user to let you work in a workspace outside your selected scope. The user answers on a Needs-you card (allow once, add, or deny).", &.{
         COMPANION_THREAD_INPUT,
@@ -12529,6 +12534,31 @@ test "schedule show and access say what access its chats have" {
 
 test {
     _ = lease_run;
+}
+
+test "every MCP tool that acts at its caller's access level takes a caller token" {
+    const a = std.testing.allocator;
+    var writer: std.Io.Writer.Allocating = .init(a);
+    defer writer.deinit();
+    try mcpToolsList(a, .{ .io = std.testing.io, .stdout_writer = &writer.writer }, .{ .integer = 1 });
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, writer.written(), .{});
+    defer parsed.deinit();
+    var seen: usize = 0;
+    for (parsed.value.object.get("result").?.object.get("tools").?.array.items) |tool| {
+        const name = tool.object.get("name").?.string;
+        for ([_][]const u8{
+            "open_chat",       "send_chat_message", "queue_chat_followup", "approve_chat_turn", "stop_chat_turn",
+            "create_schedule", "update_schedule",   "run_schedule",        "propose_routine",
+        }) |wanted| if (std.mem.eql(u8, name, wanted)) {
+            seen += 1;
+            const schema = tool.object.get("inputSchema").?.object;
+            try std.testing.expect(schema.get("properties").?.object.contains("caller_token"));
+            // Everybody else goes without.
+            for (schema.get("required").?.array.items) |required|
+                try std.testing.expect(!std.mem.eql(u8, required.string, "caller_token"));
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 9), seen);
 }
 
 test "MCP companion R9 tools: listed, caller-token only, argument checks" {
