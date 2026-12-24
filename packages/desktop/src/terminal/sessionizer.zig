@@ -44880,6 +44880,73 @@ test "an agent's turn never raises the level of its chat" {
     try std.testing.expectEqualStrings("supervised", try A.saved(&daemon, arena, "child"));
 }
 
+test "a chat opened without a model gets its opener's level and the usual model" {
+    const allocator = std.testing.allocator;
+    const config_path = try app_config.resolveConfigPath(allocator);
+    defer allocator.free(config_path);
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, config_path) catch {};
+    {
+        var config: app_config.AppConfig = .{};
+        defer config.deinit(allocator);
+        try config.rememberGuiModelSelection(allocator, .claude, "claude-opus-4-6", "max", false);
+        try app_config.saveAppConfig(allocator, &config);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    daemon.test_force_chat_stub = true;
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const A = AccessTest;
+    try A.addWorkspace(&daemon, root);
+    const boss_key = try A.key(&daemon, arena, try A.running(&daemon, "ws", "boss", .claude, .full_access));
+    const careful_key = try A.key(&daemon, arena, try A.running(&daemon, "ws", "careful", .claude, .supervised));
+
+    const Case = struct { turn_id: []const u8, key: ?[]const u8 = null, named: ?[]const u8 = null, level: access_level.Level, model: []const u8 };
+    for ([_]Case{
+        .{ .turn_id = "by-careful", .key = careful_key, .level = .supervised, .model = "claude-opus-4-6" },
+        .{ .turn_id = "by-boss", .key = boss_key, .level = .full_access, .model = "claude-opus-4-6" },
+        // A person's phone and browser run the default they show.
+        .{ .turn_id = "mobile:careful:1", .named = "supervised", .level = .supervised, .model = "opus" },
+        .{ .turn_id = "web-turn-full", .named = "full_access", .level = .full_access, .model = "opus" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.turn_id});
+        // Opened first, and made by the turn itself.
+        for ([_]bool{ true, false }) |opened| {
+            const suffix = if (opened) "-opened" else "-made";
+            const chat = try std.mem.concat(arena, u8, &.{ case.turn_id, suffix });
+            if (opened) _ = try testIssueResult(if (case.key) |key|
+                try A.open(&daemon, arena, chat, "claude", null, .{ .via_mcp = true, .chat_key = key })
+            else
+                try A.open(&daemon, arena, chat, "claude", case.named, .{}));
+            _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.turn.start", .{
+                .turn_id = chat,
+                .workspace_id = "ws",
+                .local_thread_id = chat,
+                .project_path = "/tmp",
+                .prompt = "work",
+                .thread_title = "Work",
+                .provider = "claude",
+                .harness = "local_cli",
+                .access_mode = case.named,
+                .chat_key = case.key,
+            }));
+            const request = (try A.settled(&daemon, chat)).request;
+            try std.testing.expectEqual(case.level, request.access_mode);
+            try std.testing.expectEqualStrings(case.model, request.model_ref.?);
+            try std.testing.expectEqualStrings(@tagName(case.level), try A.saved(&daemon, arena, chat));
+        }
+    }
+}
+
 test "a companion's crew gets her level, also when the user is asked about the workspace first" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
