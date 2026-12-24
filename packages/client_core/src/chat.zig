@@ -514,6 +514,9 @@ fn beginSend(tx: *h.Transaction, i: usize, intent_id: []const u8, followup: bool
     const turn_id = if (followup) t.saved.followup.?.next_turn_id else try std.fmt.allocPrint(a, "mobile:{s}:{d}", .{ tx.state.config.session_nonce, tx.state.next_id });
     const message_id = try std.fmt.allocPrint(a, "{s}:user", .{turn_id});
     t.send = .{ .intent = intent_id, .revision = t.saved.revision, .text = if (followup) t.saved.followup.?.text else if (std.mem.startsWith(u8, t.saved.text, "!!")) t.saved.text[1..] else t.saved.text, .inputs = if (followup) t.saved.followup_inputs else t.saved.inputs, .settings = if (followup) t.saved.followup_settings.? else metadata(t), .turn_id = turn_id, .message_id = message_id, .followup = followup, .voice = voice, .reply = if (followup) t.saved.followup_reply else t.saved.reply };
+    // A follow-up waited with the settings of the moment it was written. If the
+    // access was lowered since, here or on another device, that counts.
+    if (followup and eq(t.saved.selection.access orelse "", "supervised")) t.send.?.settings.access_mode = "supervised";
     t.send_intent = intent_id;
     const sending = hostSelection(t.send.?.settings);
     if (t.saved.selection_base) |base| t.selection_sent = if (sameSelection(base, sending)) null else sending;

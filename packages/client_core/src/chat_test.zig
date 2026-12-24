@@ -3881,3 +3881,47 @@ test "the host echoing a send does not undo a setting picked right after it" {
     try hostWrites(&f, .{ .reasoning_effort = "medium" });
     try eql("medium", (try shownSelection(&f)).effort.?);
 }
+
+test "a waiting follow-up doesn't undo that the chat was lowered, but keeps the access picked for it" {
+    const Case = struct { chat: []const u8, picked: ?[]const u8 = null, lowered: enum { no, here, elsewhere }, runs: []const u8 };
+    for ([_]Case{
+        .{ .chat = "full_access", .lowered = .no, .runs = "full_access" },
+        .{ .chat = "full_access", .lowered = .elsewhere, .runs = "supervised" },
+        .{ .chat = "full_access", .lowered = .here, .runs = "supervised" },
+        .{ .chat = "supervised", .picked = "full_access", .lowered = .no, .runs = "full_access" },
+        .{ .chat = "full_access", .picked = "supervised", .lowered = .no, .runs = "supervised" },
+    }) |case| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        try hostWrites(&f, .{ .access_mode = case.chat });
+        try openClaude(&f, "opus");
+        try f.seedTurn();
+        if (case.picked) |access| try pick(&f, .{ .access = @as(?[]const u8, access) });
+        try f.draft("next");
+        _ = try f.intent("followup_submit", .{ .draft_revision = try draftRevision(&f), .kind = "queue" });
+        try drainStorage(&f);
+        switch (case.lowered) {
+            .no => {},
+            .here => try pick(&f, .{ .access = @as(?[]const u8, "supervised") }),
+            .elsewhere => try hostWrites(&f, .{ .access_mode = "supervised" }),
+        }
+        try f.tail(.{
+            .status = "completed",
+            .user_message_id = "fixture-user",
+            .events = .{ .{ .seq = 1, .kind = "assistant_delta", .payload_json = "{\"text\":\"done\"}" }, .{ .seq = 2, .kind = "completed", .payload_json = "{}" } },
+            .next_seq = 3,
+            .page_last_seq = 2,
+            .has_more_events = false,
+        });
+        try f.recorded("chat.message.list", @embedFile("fixtures/chat/committed.json"));
+        try drainStorage(&f);
+        if (countRpc(&f, "daemon.client.register") > 0) try f.reply("daemon.client.register", .{ .client_id = "client" });
+        if (countRpc(&f, "chat.thread.upsert") > 0) {
+            try eql(case.runs, p.s(p.get(try f.params("chat.thread.upsert"), "thread"), "access_mode"));
+            try f.reply("chat.thread.upsert", .{ .store_revision = 2 });
+        }
+        const start = try f.params("chat.turn.start");
+        try eql("next", p.s(start, "prompt"));
+        try eql(case.runs, p.s(start, "access_mode"));
+    }
+}
