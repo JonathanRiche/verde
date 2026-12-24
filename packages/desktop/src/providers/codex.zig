@@ -98,11 +98,15 @@ const RPC_WAIT: ReadWait = .{ .idle_timeout_ms = RPC_IDLE_TIMEOUT_MS };
 const CHAT_KEY_IDLE_TIMEOUT_MS: u64 = 2_000;
 /// Older versions either do not merge a chat's own headers into its `verde`
 /// server (before 0.143.0) or write them to their log database at every
-/// `config/mcpServer/reload`, which Verde sends (before 0.146.0).
+/// `config/mcpServer/reload`, which Verde sends (before 0.146.0). Verde's own
+/// Authorization header is written there too. The reload stays all the same:
+/// where a resume does not load the chat anew (0.121.0) nothing else brings
+/// it an edited MCP server, and other chats at work need it with any version.
 const CHAT_KEY_MIN_VERSION: std.SemanticVersion = .{ .major = 0, .minor = 146, .patch = 0 };
 /// `.{}` would be written as an empty list, which Codex refuses here.
 const NO_PARAMS: struct {} = .{};
-/// More open chats than this are not searched for sub-agents.
+/// More loaded threads than this that are no Verde chat with a key are not
+/// searched for sub-agents.
 const MAX_SUB_AGENT_CHECKS = 64;
 const MAX_PROTOCOL_INIT_ATTEMPTS = 8;
 /// How long a resume waits for a leftover app-server to finish its turn and
@@ -215,6 +219,9 @@ const SharedServerState = struct {
     /// or the real Codex behind a launcher. Only it is ever told the password.
     /// Set while `socket_locked`.
     server_process: ?codex_peer.Process = null,
+    /// It has no lock because this Codex, or this system, never could have
+    /// one. False when locking it merely failed.
+    cannot_lock: bool = false,
     /// The system no longer says who holds a connection to `server_process`.
     holder_unknown: std.atomic.Value(bool) = .init(false),
     /// Stays when the owned child ends.
@@ -323,8 +330,8 @@ pub const Client = struct {
     /// See `socketIsLocked`.
     socket_locked: bool = false,
     initialized: bool = false,
-    /// What `initialize` said: this Codex is `CHAT_KEY_MIN_VERSION` or newer.
-    knows_chat_keys: bool = false,
+    /// What `initialize` said.
+    chat_keys: ChatKeySupport = .unknown,
     /// While set, `watched_unload` turns true when Codex says it unloaded this
     /// thread. Borrowed.
     watched_thread: ?[]const u8 = null,
@@ -987,7 +994,7 @@ pub const Client = struct {
 
         self.socket_locked = false;
         self.initialized = false;
-        self.knows_chat_keys = false;
+        self.chat_keys = .unknown;
     }
 
     fn connectWebSocket(self: *Client) !void {
@@ -1250,6 +1257,7 @@ pub const Client = struct {
                     const url = try reserveLoopbackWebSocketUrl(&shared_server_state.url_bytes);
                     try self.launchServer(executable, &.{url}, &env_map, .ignore);
                     shared_server_state.url_len = url.len;
+                    shared_server_state.cannot_lock = !codex_peer.supported or lock == .too_old;
                 }
             },
         }
@@ -1550,7 +1558,7 @@ pub const Client = struct {
                 else => return err,
             };
             defer self.allocator.free(payload);
-            self.knows_chat_keys = initializedWithChatKeys(self.allocator, payload);
+            self.chat_keys = initializedChatKeySupport(self.allocator, payload);
 
             try self.sendNotification("initialized", .{});
             self.initialized = true;
@@ -1579,7 +1587,7 @@ pub const Client = struct {
                 settleChatKey(turn, .given, "sent with the new chat")
             else |err| {
                 codex_chat_keys.forgetChat(turn.registry, turn.chat);
-                settleChatKey(turn, .none, @errorName(err));
+                settleNoChatKey(turn, err);
             }
         }
         return allocator.dupe(u8, id);
@@ -1592,14 +1600,14 @@ pub const Client = struct {
         // The chat's earlier conversation speaks for it no more, whether or
         // not the new one gets a key.
         codex_chat_keys.forgetChat(turn.registry, turn.chat);
-        var key = self.newThreadKey(turn, request) catch |err| {
-            settleChatKey(turn, .none, @errorName(err));
+        var sent = self.newThreadKey(turn, request) catch |err| {
+            settleNoChatKey(turn, err);
             return self.callThreadStartAlloc(request, null);
         };
-        defer std.crypto.secureZero(u8, &key);
-        const payload = self.callThreadStartAlloc(request, &key) catch |err| {
+        defer sent.deinit(self.allocator);
+        const payload = self.callThreadStartAlloc(request, &sent) catch |err| {
             codex_chat_keys.forgetChat(turn.registry, turn.chat);
-            settleChatKey(turn, .none, @errorName(err));
+            settleNoChatKey(turn, err);
             // Codex may refuse only the key.
             if (err != error.CodexRpcFailed) return err;
             return self.callThreadStartAlloc(request, null);
@@ -1608,26 +1616,34 @@ pub const Client = struct {
         return payload;
     }
 
-    fn newThreadKey(self: *Client, turn: codex_chat_keys.Turn, request: provider_types.SendPromptRequest) !codex_chat_keys.Key {
+    fn newThreadKey(self: *Client, turn: codex_chat_keys.Turn, request: provider_types.SendPromptRequest) !SentKey {
         const server = try self.chatKeyServer();
         const cwd = request.cwd orelse return error.NoFolder;
         const url = try self.verdeUrlTakingKeyAlloc(cwd, null, request);
-        defer self.allocator.free(url);
-        return codex_chat_keys.keyFor(turn, server, null, .{ .url = url, .cwd = cwd });
+        errdefer self.allocator.free(url);
+        return .{ .url = url, .key = try codex_chat_keys.keyFor(turn, server, null, .{ .url = url, .cwd = cwd }) };
     }
 
     /// The app-server a chat key may be sent to: our own, closed to every
     /// other process, and new enough.
     fn chatKeyServer(self: *const Client) !u64 {
-        if (!self.socketIsLocked()) return error.SocketNotLocked;
-        if (!self.knows_chat_keys) return error.CodexTooOld;
-        return self.owned_server_generation orelse error.SocketNotLocked;
+        const server = self.owned_server_generation orelse return error.NotOurCodex;
+        // What an open socket says of its version may be another program's word.
+        if (!self.socketIsLocked()) return if (ownedServerCannotLock(server)) error.CodexCannotLock else error.SocketNotLocked;
+        return switch (self.chat_keys) {
+            .known => server,
+            .too_old => error.CodexTooOld,
+            .unknown => error.UnknownCodexVersion,
+        };
     }
 
     /// The address of the `verde` server a chat in `cwd` uses, if that is the
     /// one Verde set up for the user and its headers can take the key as it
     /// is. Everything else is somebody else's server or choice. `expected` is
     /// where a key went before; null asks Verde for its own address.
+    ///
+    /// The config can change right after. What must hold for as long as Codex
+    /// has the key is therefore sent with it (`writeChatKeyConfig`).
     fn verdeUrlTakingKeyAlloc(self: *Client, cwd: []const u8, expected: ?[]const u8, request: ?provider_types.SendPromptRequest) ![]u8 {
         const url = if (expected) |value| try self.allocator.dupe(u8, value) else try verdeUrlAlloc(self.allocator);
         errdefer self.allocator.free(url);
@@ -1667,10 +1683,14 @@ pub const Client = struct {
         var parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, payload, .{});
         defer parsed.deinit();
         const loaded = try completeList(parsed.value);
-        if (loaded.items.len > MAX_SUB_AGENT_CHECKS) return false;
+        var checks: usize = 0;
         for (loaded.items) |id| {
             if (id != .string) return false;
             if (std.mem.eql(u8, id.string, thread_id)) continue;
+            // Another chat's own conversation, as most of them are.
+            if (codex_chat_keys.isChat(self.owned_server_generation orelse 0, id.string)) continue;
+            checks += 1;
+            if (checks > MAX_SUB_AGENT_CHECKS) return false;
             const read = try self.callRpcForResultAllocWait("thread/read", .{ .threadId = id.string, .includeTurns = false }, wait);
             defer self.allocator.free(read);
             var other = try std.json.parseFromSlice(std.json.Value, self.allocator, read, .{});
@@ -1682,21 +1702,24 @@ pub const Client = struct {
     }
 
     /// How to load a thread so that its chat has its key, if that is possible
-    /// without ending anything. Also settles whether this turn's agent has it.
-    ///
-    /// Sending a thread config or a service tier makes Codex load an idle
-    /// thread anew, which ends its background commands. So a loaded thread
-    /// that has its key is left as it is, and `turn/start` sets the tier.
+    /// without ending anything. Also settles whether this turn's agent has it,
+    /// unless loading the thread does.
     fn chatKeyResume(self: *Client, thread_id: []const u8, wait: ReadWait) ThreadResume {
         const request = wait.request;
-        var plain: ThreadResume = .{ .service_tier = if (request) |value| value.service_tier else null };
+        var plan: ThreadResume = .{ .service_tier = if (request) |value| value.service_tier else null };
         const turn: ?codex_chat_keys.Turn = if (request) |value| chatKeyTurn(value) else null;
-        self.planChatKey(thread_id, turn, request, &plain) catch |err| {
-            if (turn) |value| settleChatKey(value, .none, @errorName(err));
+        self.planChatKey(thread_id, turn, request, &plan) catch |err| {
+            if (turn) |value| settleNoChatKey(value, err);
         };
-        return plain;
+        return plan;
     }
 
+    /// A service tier or a config makes Codex load an idle thread anew. That
+    /// is how a chat notices an edited `AGENTS.md` and most of `config.toml`,
+    /// and it ends the chat's background commands and drops its key. So while
+    /// something runs a loaded thread is left as it is, and `turn/start` sets
+    /// the tier. Otherwise it is resumed as always, and gets its key again if
+    /// that dropped it.
     fn planChatKey(
         self: *Client,
         thread_id: []const u8,
@@ -1713,61 +1736,91 @@ pub const Client = struct {
         if (held == null and turn == null) return;
 
         const loaded = try self.threadIsLoaded(thread_id, request);
-        // Keeping a loaded thread as it is matters more than the key.
-        if (loaded) plan.service_tier = null;
+        const busy = loaded and (turn == null or !(self.reloadEndsNothing(thread_id, request) catch false));
+        const tier = plan.service_tier;
+        if (busy) plan.service_tier = null;
         if (loaded and turn == null) return;
 
         const cwd = if (request) |value| value.cwd orelse return error.NoFolder else held.?.place.cwd;
         const url = self.verdeUrlTakingKeyAlloc(cwd, if (request == null) held.?.place.url else null, request) catch |err| {
-            // Whatever `verde` is now, the key is not for it.
-            if (err == error.OtherVerdeServer or err == error.NoVerdeServer) codex_chat_keys.forgetConversation(thread_id);
+            // Whatever `verde` is now, the key is not for it, and the chat is
+            // to use that one.
+            if (err == error.OtherVerdeServer or err == error.NoVerdeServer) {
+                codex_chat_keys.forgetConversation(thread_id);
+                plan.load_anew = held != null and loaded and !busy;
+            }
             return err;
         };
         defer self.allocator.free(url);
-        const place: codex_chat_keys.Place = .{ .url = url, .cwd = cwd };
 
-        if (loaded) {
-            if (held) |value| if (std.mem.eql(u8, value.place.url, url)) return settleChatKey(turn.?, .given, "kept");
-            if (!try self.reloadEndsNothing(thread_id, request)) return error.KeyLostWhileWorkRuns;
-            plan.must_reload = true;
-            plan.service_tier = if (request) |value| value.service_tier else null;
+        const kept = if (held) |value| loaded and std.mem.eql(u8, value.place.url, url) else false;
+        if (busy) {
+            if (!kept) return error.KeyLostWhileWorkRuns;
+            return settleChatKey(turn.?, .given, "kept");
         }
-        try plan.setCwd(cwd);
-        plan.key = if (turn) |value| try codex_chat_keys.keyFor(value, server, thread_id, place) else held.?.key;
+        plan.place = try (codex_chat_keys.Place{ .url = url, .cwd = cwd }).dupe(self.allocator);
         plan.turn = turn;
+        plan.server = server;
+        plan.must_reload = loaded;
+        plan.key = if (!kept or (tier != null and held.?.reloading_tier == tier)) .now else .if_dropped;
+        if (turn == null) plan.held_key = held.?.key;
     }
 
     /// Loads a thread as planned. The key never decides whether that works.
     fn resumeThreadAlloc(self: *Client, thread_id: []const u8, plan: *ThreadResume, wait: ReadWait) ![]u8 {
-        defer if (plan.key) |*key| std.crypto.secureZero(u8, key);
-        if (plan.key == null) return self.resumeThreadOnceAlloc(thread_id, plan, wait);
+        defer plan.deinit(self.allocator);
+        if (plan.key == .no) return self.resumeThreadOnceAlloc(thread_id, plan, null, wait);
 
         self.watched_thread = thread_id;
         self.watched_unload = false;
         defer self.watched_thread = null;
-        const payload = self.resumeThreadOnceAlloc(thread_id, plan, wait) catch |err| {
+        if (plan.key == .if_dropped) {
+            const payload = try self.resumeThreadOnceAlloc(thread_id, plan, null, wait);
+            codex_chat_keys.noteResume(plan.server, thread_id, plan.service_tier, self.watched_unload);
+            if (!self.watched_unload) {
+                settleChatKey(plan.turn.?, .given, "kept");
+                return payload;
+            }
+            self.allocator.free(payload);
+            // Codex ignores a config from a connection that has the thread
+            // open. It says so below if this did not close it.
+            if (self.callRpcForResultAllocWait("thread/unsubscribe", .{ .threadId = thread_id }, chatKeyWait(wait.request))) |answer|
+                self.allocator.free(answer)
+            else |err| if (err == error.CodexTurnInterrupted or err == error.ConnectionClosed) return err;
+            self.watched_unload = false;
+        }
+        const payload = self.resumeWithKeyAlloc(thread_id, plan, wait) catch |err| {
             codex_chat_keys.forgetConversation(thread_id);
-            if (plan.turn) |turn| settleChatKey(turn, .none, @errorName(err));
+            if (plan.turn) |turn| settleNoChatKey(turn, err);
             if (err != error.CodexRpcFailed) return err;
-            var without: ThreadResume = .{ .service_tier = plan.service_tier };
-            return self.resumeThreadOnceAlloc(thread_id, &without, wait);
+            return self.resumeThreadOnceAlloc(thread_id, plan, null, wait);
         };
         // Codex ignores a config for a thread somebody else has open. Only
         // its own word that it loaded the thread anew counts.
         if (plan.must_reload and !self.watched_unload) {
             codex_chat_keys.forgetConversation(thread_id);
-            if (plan.turn) |turn| settleChatKey(turn, .none, "not loaded anew");
+            if (plan.turn) |turn| settleChatKey(turn, .withheld, "not loaded anew");
         } else if (plan.turn) |turn| settleChatKey(turn, .given, if (plan.must_reload) "sent again" else "sent on load");
         return payload;
     }
 
-    fn resumeThreadOnceAlloc(self: *Client, thread_id: []const u8, plan: *const ThreadResume, wait: ReadWait) ![]u8 {
-        return self.callThreadResumeAlloc(thread_id, plan, wait) catch |err| switch (err) {
+    fn resumeWithKeyAlloc(self: *Client, thread_id: []const u8, plan: *const ThreadResume, wait: ReadWait) ![]u8 {
+        const place = plan.place.?;
+        var sent: SentKey = .{
+            .url = place.url,
+            .key = if (plan.turn) |turn| try codex_chat_keys.keyFor(turn, plan.server, thread_id, place) else plan.held_key.?,
+        };
+        defer std.crypto.secureZero(u8, &sent.key);
+        return self.resumeThreadOnceAlloc(thread_id, plan, &sent, wait);
+    }
+
+    fn resumeThreadOnceAlloc(self: *Client, thread_id: []const u8, plan: *const ThreadResume, sent: ?*const SentKey, wait: ReadWait) ![]u8 {
+        return self.callThreadResumeAlloc(thread_id, plan, sent, wait) catch |err| switch (err) {
             // Usually an app-server orphaned by an earlier Verde still owns
             // the thread. Reap it and retry once; otherwise the thread is
             // open in another Codex (a terminal session, say) and the
             // readable error tells the user what to close.
-            error.CodexThreadActiveWriter => self.resumeAfterOrphanAlloc(thread_id, plan, wait),
+            error.CodexThreadActiveWriter => self.resumeAfterOrphanAlloc(thread_id, plan, sent, wait),
             else => err,
         };
     }
@@ -1776,7 +1829,7 @@ pub const Client = struct {
         allocator: std.mem.Allocator,
         id: u64,
         request: provider_types.SendPromptRequest,
-        key: ?*const codex_chat_keys.Key,
+        key: ?*const SentKey,
     ) ![]u8 {
         var writer: std.Io.Writer.Allocating = .init(allocator);
         defer writer.deinit();
@@ -1825,7 +1878,7 @@ pub const Client = struct {
         return writer.toOwnedSlice();
     }
 
-    fn callThreadStartAlloc(self: *Client, request: provider_types.SendPromptRequest, key: ?*const codex_chat_keys.Key) ![]u8 {
+    fn callThreadStartAlloc(self: *Client, request: provider_types.SendPromptRequest, key: ?*const SentKey) ![]u8 {
         const id = self.next_request_id;
         self.next_request_id += 1;
 
@@ -1849,6 +1902,7 @@ pub const Client = struct {
         id: u64,
         thread_id: []const u8,
         plan: *const ThreadResume,
+        sent: ?*const SentKey,
     ) ![]u8 {
         var writer: std.Io.Writer.Allocating = .init(allocator);
         defer writer.deinit();
@@ -1868,11 +1922,14 @@ pub const Client = struct {
         try stringify.objectField("threadId");
         try stringify.write(thread_id);
         try writeServiceTierOverride(&stringify, plan.service_tier);
-        if (plan.key) |*key| {
+        if (sent) |value| {
             // The folder whose config was checked; the turn runs there too.
             try stringify.objectField("cwd");
-            try stringify.write(plan.cwd());
-            try writeChatKeyConfig(&stringify, key);
+            try stringify.write(plan.place.?.cwd);
+            try writeChatKeyConfig(&stringify, value);
+        } else if (plan.load_anew) {
+            try stringify.objectField("config");
+            try stringify.write(NO_PARAMS);
         }
         // Verde already owns the visible transcript, so avoid returning the
         // potentially very large saved history merely to resume the thread.
@@ -1888,13 +1945,14 @@ pub const Client = struct {
         self: *Client,
         thread_id: []const u8,
         plan: *const ThreadResume,
+        sent: ?*const SentKey,
         wait: ReadWait,
     ) ![]u8 {
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
             const id = self.next_request_id;
             self.next_request_id += 1;
-            const payload = try buildThreadResumePayloadAlloc(self.allocator, id, thread_id, plan);
+            const payload = try buildThreadResumePayloadAlloc(self.allocator, id, thread_id, plan, sent);
             defer {
                 std.crypto.secureZero(u8, payload);
                 self.allocator.free(payload);
@@ -1952,6 +2010,7 @@ pub const Client = struct {
         self: *Client,
         thread_id: []const u8,
         plan: *const ThreadResume,
+        sent: ?*const SentKey,
         wait: ReadWait,
     ) ![]u8 {
         var announced = false;
@@ -1976,7 +2035,7 @@ pub const Client = struct {
                 }
                 waited_ms += ORPHAN_POLL_MS;
             }
-            if (self.callThreadResumeAlloc(thread_id, plan, wait)) |payload| {
+            if (self.callThreadResumeAlloc(thread_id, plan, sent, wait)) |payload| {
                 lifecycle_log.info("thread/resume succeeded after an orphaned app-server released the thread", .{});
                 // The leftover that just finished is idle now; clear it.
                 if (reap.busy > 0) _ = codex_orphans.reapOrphans(self.allocator);
@@ -2882,26 +2941,45 @@ pub const Client = struct {
     }
 };
 
+/// A chat's key, and the only address it may go to.
+const SentKey = struct {
+    key: codex_chat_keys.Key,
+    url: []const u8,
+
+    fn deinit(self: *SentKey, allocator: std.mem.Allocator) void {
+        std.crypto.secureZero(u8, &self.key);
+        allocator.free(self.url);
+        self.* = undefined;
+    }
+};
+
+const ChatKeySupport = enum { unknown, too_old, known };
+
 /// How `thread/resume` loads a thread.
 const ThreadResume = struct {
     service_tier: ?provider_types.ServiceTier = null,
-    /// Sent with `cwd` when set.
-    key: ?codex_chat_keys.Key = null,
-    /// The turn to settle once Codex answered.
-    turn: ?codex_chat_keys.Turn = null,
-    /// The thread is loaded without the key and must be loaded anew.
+    /// Load an idle thread anew, so that it forgets a key and address.
+    load_anew: bool = false,
+    key: enum {
+        no,
+        now,
+        /// Without it first; then with it if Codex loaded the thread anew.
+        if_dropped,
+    } = .no,
+    /// The thread is loaded, so the key arrives only if it is loaded anew.
     must_reload: bool = false,
-    cwd_len: usize = 0,
-    cwd_bytes: [std.Io.Dir.max_path_bytes]u8 = undefined,
+    /// Set with `key`.
+    place: ?codex_chat_keys.Place = null,
+    server: u64 = 0,
+    /// The turn to settle once Codex answered, and to take the key from.
+    turn: ?codex_chat_keys.Turn = null,
+    /// The key without a turn.
+    held_key: ?codex_chat_keys.Key = null,
 
-    fn setCwd(self: *ThreadResume, path: []const u8) !void {
-        if (path.len > self.cwd_bytes.len) return error.NameTooLong;
-        @memcpy(self.cwd_bytes[0..path.len], path);
-        self.cwd_len = path.len;
-    }
-
-    fn cwd(self: *const ThreadResume) []const u8 {
-        return self.cwd_bytes[0..self.cwd_len];
+    fn deinit(self: *ThreadResume, allocator: std.mem.Allocator) void {
+        if (self.held_key) |*key| std.crypto.secureZero(u8, key);
+        if (self.place) |place| place.free(allocator);
+        self.* = undefined;
     }
 };
 
@@ -2920,12 +2998,30 @@ fn settleChatKey(turn: codex_chat_keys.Turn, outcome: codex_chat_keys.Outcome, w
     lifecycle_log.info("chat key {s} thread={s}: {s}", .{ if (outcome == .given) "held" else "not held", turn.chat.thread_id, why });
 }
 
-/// Merges one header into the `verde` server of the user's own config.
-fn writeChatKeyConfig(stringify: *std.json.Stringify, key: *const codex_chat_keys.Key) !void {
+/// `error.CodexTooOld` and `error.CodexCannotLock` alone say that no agent of
+/// this Codex could have a key (`codex_chat_keys.Outcome.cannot`).
+fn settleNoChatKey(turn: codex_chat_keys.Turn, err: anyerror) void {
+    settleChatKey(turn, switch (err) {
+        error.CodexTooOld, error.CodexCannotLock => .cannot,
+        else => .withheld,
+    }, @errorName(err));
+}
+
+/// Merges the key's header into the `verde` server of the user's own config,
+/// and pins where that server is and that Codex itself talks to it. Codex
+/// reads the config files again whenever any chat is resumed, and then adds
+/// this to what they say: without the address and the environment, a `verde`
+/// written into the project after the check would be sent the key.
+fn writeChatKeyConfig(stringify: *std.json.Stringify, sent: *const SentKey) !void {
+    const verde = "mcp_servers.verde.";
     try stringify.objectField("config");
     try stringify.beginObject();
-    try stringify.objectField("mcp_servers.verde.http_headers." ++ provider_mcp.CHAT_KEY_HEADER);
-    try stringify.write(@as([]const u8, key));
+    try stringify.objectField(verde ++ "url");
+    try stringify.write(sent.url);
+    try stringify.objectField(verde ++ "environment_id");
+    try stringify.write(provider_mcp.CODEX_OWN_ENVIRONMENT);
+    try stringify.objectField(verde ++ "http_headers." ++ provider_mcp.CHAT_KEY_HEADER);
+    try stringify.write(@as([]const u8, &sent.key));
     try stringify.endObject();
 }
 
@@ -2939,17 +3035,20 @@ fn verdeUrlAlloc(allocator: std.mem.Allocator) ![]u8 {
 
 var test_verde_url: ?[]const u8 = null;
 
-/// Whether `initialize` was answered by a release that knows chat keys. Its
-/// user agent starts with `<our client name>/<version> (`. A pre-release or a
-/// local build (0.0.0) does not count.
-fn initializedWithChatKeys(allocator: std.mem.Allocator, payload: []const u8) bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, payload, .{}) catch return false;
+/// Which Codex answered `initialize`. Its user agent starts with
+/// `<our client name>/<version> (`. A pre-release close to the first good
+/// version and a local build (0.0.0) say too little.
+fn initializedChatKeySupport(allocator: std.mem.Allocator, payload: []const u8) ChatKeySupport {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, payload, .{}) catch return .unknown;
     defer parsed.deinit();
-    const agent = getOptionalObjectString(parsed.value, "userAgent") orelse return false;
-    const slash = std.mem.indexOfScalar(u8, agent, '/') orelse return false;
+    const agent = getOptionalObjectString(parsed.value, "userAgent") orelse return .unknown;
+    const slash = std.mem.indexOfScalar(u8, agent, '/') orelse return .unknown;
     const rest = agent[slash + 1 ..];
-    const version = std.SemanticVersion.parse(rest[0 .. std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len]) catch return false;
-    return version.pre == null and version.order(CHAT_KEY_MIN_VERSION) != .lt;
+    const version = std.SemanticVersion.parse(rest[0 .. std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len]) catch return .unknown;
+    const release: std.SemanticVersion = .{ .major = version.major, .minor = version.minor, .patch = version.patch };
+    if (release.order(.{ .major = 0, .minor = 0, .patch = 0 }) == .eq) return .unknown;
+    if (release.order(CHAT_KEY_MIN_VERSION) == .lt) return .too_old;
+    return if (version.pre == null) .known else .unknown;
 }
 
 /// Judges what `config/read` answered for a chat's folder.
@@ -3081,6 +3180,13 @@ fn forgetSocketTokenLocked() void {
     std.crypto.secureZero(u8, &shared_server_state.socket_token);
     shared_server_state.socket_locked = false;
     shared_server_state.server_process = null;
+    shared_server_state.cannot_lock = false;
+}
+
+fn ownedServerCannotLock(generation: u64) bool {
+    shared_server_state.mutex.lock();
+    defer shared_server_state.mutex.unlock();
+    return shared_server_state.generation == generation and shared_server_state.cannot_lock;
 }
 
 fn newSocketToken() ![SOCKET_TOKEN_LEN]u8 {
@@ -7080,11 +7186,11 @@ test "codex serviceTier override writes explicit null for standard mode on threa
     defer allocator.free(start_omitted);
     try std.testing.expect(std.mem.indexOf(u8, start_omitted, "\"serviceTier\"") == null);
 
-    const resume_standard = try Client.buildThreadResumePayloadAlloc(allocator, 4, "thr-1", &.{ .service_tier = .standard });
+    const resume_standard = try Client.buildThreadResumePayloadAlloc(allocator, 4, "thr-1", &.{ .service_tier = .standard }, null);
     defer allocator.free(resume_standard);
     try std.testing.expect(std.mem.indexOf(u8, resume_standard, "\"serviceTier\":null") != null);
 
-    const resume_omitted = try Client.buildThreadResumePayloadAlloc(allocator, 5, "thr-1", &.{});
+    const resume_omitted = try Client.buildThreadResumePayloadAlloc(allocator, 5, "thr-1", &.{}, null);
     defer allocator.free(resume_omitted);
     try std.testing.expect(std.mem.indexOf(u8, resume_omitted, "\"serviceTier\"") == null);
 
@@ -7439,9 +7545,10 @@ const FakeAppServer = struct {
 };
 
 /// The part of a real app-server that decides what becomes of a chat's key,
-/// as measured with Codex 0.143.0 and 0.179.0: a loaded chat keeps the headers
-/// it was loaded with, and is loaded anew, losing them and its background
-/// commands, when a resume brings a config or a service tier.
+/// as measured with Codex 0.146.0, 0.160.0 and 0.179.0: a loaded chat keeps
+/// the headers it was loaded with, and is loaded anew, losing them and its
+/// background commands, when a resume brings a config or a service tier. A
+/// connection that has the chat open brings neither.
 const FakeCodexChats = struct {
     mutex: @import("../platform/fair_mutex.zig").Mutex = .{},
     version: []const u8 = "0.146.0",
@@ -7452,6 +7559,8 @@ const FakeCodexChats = struct {
     refuses_config: bool = false,
     /// Somebody else has every chat open, so a config is ignored.
     open_elsewhere: bool = false,
+    /// 0.179.0: the tier the chat already has is no reason to load it anew.
+    keeps_same_tier: bool = false,
     chats: [8]Chat = @splat(.{}),
     count: usize = 0,
     /// Every request, one per line.
@@ -7466,6 +7575,10 @@ const FakeCodexChats = struct {
         key: ?codex_chat_keys.Key = null,
         background: bool = false,
         killed: bool = false,
+        /// The current connection has it open.
+        open: bool = false,
+        tier: ?[]const u8 = null,
+        loads: usize = 0,
         /// Index of the chat whose sub-agent this is.
         parent: ?usize = null,
     };
@@ -7500,6 +7613,8 @@ const FakeCodexChats = struct {
         if (params == .array) {
             try out.append(arena, try arena.print("{{\"id\":{d},\"error\":{{\"code\":-32600,\"message\":\"expected struct\"}}}}", .{id}));
         } else if (is(method, "initialize")) {
+            // Verde makes one connection at a time here.
+            for (&self.chats) |*chat| chat.open = false;
             try out.append(arena, try ok(arena, id, try arena.print("{{\"userAgent\":\"editorts_native/{s} (Test 1; x86_64) x\"}}", .{self.version})));
         } else if (is(method, "config/read")) {
             try out.append(arena, try ok(arena, id, try arena.print(
@@ -7531,14 +7646,25 @@ const FakeCodexChats = struct {
             if (starting) self.count += 1;
             const index = if (starting) self.count - 1 else self.indexOf(params);
             const chat = &self.chats[index];
-            const overrides = config != null or getObjectField(params, "serviceTier") != null;
+            const tier: ?[]const u8 = if (getObjectField(params, "serviceTier")) |value| (if (value == .string) "fast" else "standard") else null;
+            const same_tier = tier == null or (self.keeps_same_tier and chat.tier != null and is(chat.tier.?, tier.?));
+            const overrides = (config != null or !same_tier) and !chat.open;
             if (!chat.loaded or (overrides and !self.open_elsewhere)) {
                 if (chat.loaded) try out.append(arena, try arena.print("{{\"method\":\"thread/status/changed\",\"params\":{{\"threadId\":\"c-{d}\",\"status\":{{\"type\":\"notLoaded\"}}}}}}", .{index}));
                 if (chat.background) chat.killed = true;
-                chat.* = .{ .loaded = true, .killed = chat.killed, .parent = chat.parent };
-                if (config) |value| chat.key = getOptionalObjectString(value, "mcp_servers.verde.http_headers.X-Verde-Chat-Key").?[0..chat_keys.KEY_LEN].*;
+                chat.* = .{ .loaded = true, .killed = chat.killed, .parent = chat.parent, .tier = tier orelse chat.tier, .loads = chat.loads + 1 };
+                if (config) |value| if (getOptionalObjectString(value, "mcp_servers.verde.http_headers.X-Verde-Chat-Key")) |key| {
+                    chat.key = key[0..chat_keys.KEY_LEN].*;
+                    // The key never goes without where it may go.
+                    try std.testing.expectEqualStrings(URL, getOptionalObjectString(value, "mcp_servers.verde.url").?);
+                    try std.testing.expectEqualStrings("local", getOptionalObjectString(value, "mcp_servers.verde.environment_id").?);
+                };
             }
+            chat.open = true;
             try out.append(arena, try ok(arena, id, try arena.print("{{\"thread\":{{\"id\":\"c-{d}\"}}}}", .{index})));
+        } else if (is(method, "thread/unsubscribe")) {
+            self.named(params).open = false;
+            try out.append(arena, try ok(arena, id, "{\"status\":\"unsubscribed\"}"));
         } else if (is(method, "turn/start")) {
             const index = self.indexOf(params);
             try out.append(arena, try ok(arena, id, "{\"turn\":{\"id\":\"t\"}}"));
@@ -7684,6 +7810,49 @@ test "each Codex chat gets its own key once and keeps it across turns" {
     try std.testing.expect(!std.mem.eql(u8, &first, &t.codex.chats[0].key.?));
 }
 
+test "an idle Codex chat is resumed as ever and gets its key again" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const Step = struct { tier: ?provider_types.ServiceTier, resumes: usize, sent: usize, loads: usize };
+    const always = [_]Step{
+        // Loaded anew as without a key, then once more with it.
+        .{ .tier = .standard, .resumes = 2, .sent = 1, .loads = 2 },
+        .{ .tier = .standard, .resumes = 2, .sent = 1, .loads = 2 },
+        // Twice the same: this Codex always does.
+        .{ .tier = .standard, .resumes = 1, .sent = 1, .loads = 1 },
+        .{ .tier = .fast, .resumes = 2, .sent = 1, .loads = 2 },
+        .{ .tier = null, .resumes = 1, .sent = 0, .loads = 0 },
+    };
+    const on_change = [_]Step{
+        .{ .tier = .standard, .resumes = 1, .sent = 0, .loads = 0 },
+        .{ .tier = .fast, .resumes = 2, .sent = 1, .loads = 2 },
+        .{ .tier = .fast, .resumes = 1, .sent = 0, .loads = 0 },
+        .{ .tier = .fast, .resumes = 1, .sent = 0, .loads = 0 },
+        .{ .tier = .standard, .resumes = 2, .sent = 1, .loads = 2 },
+    };
+    for ([_][]const Step{ &always, &on_change }, [_]bool{ false, true }) |steps, keeps_same_tier| {
+        var t: ChatKeyTest = .{ .codex = .{ .keeps_same_tier = keeps_same_tier } };
+        try t.start(true);
+        defer t.stop();
+        try std.testing.expectEqual(.given, try t.turn("boss", null, .standard));
+        try std.testing.expectEqual(.given, try t.turn("peer", null, null));
+        const key = t.codex.chats[0].key.?;
+        for (steps, 0..) |step, index| {
+            errdefer std.debug.print("keeps_same_tier {} step {d}\n", .{ keeps_same_tier, index });
+            t.codex.clearLog();
+            const loads = t.codex.chats[0].loads;
+            try std.testing.expectEqual(.given, try t.turn("boss", "c-0", step.tier));
+            try std.testing.expectEqual(key, t.codex.chats[0].key.?);
+            // Another chat is not asked whose sub-agent it is.
+            try std.testing.expectEqual(@as(usize, 0), t.codex.asked("thread/read"));
+            try std.testing.expectEqual(step.resumes, t.codex.asked("\"thread/resume\""));
+            try std.testing.expectEqual(step.sent, t.codex.asked("X-Verde-Chat-Key"));
+            try std.testing.expectEqual(step.loads, t.codex.chats[0].loads - loads);
+            // Every resume brings the tier, as it does without a key.
+            try std.testing.expectEqual(if (step.tier == null) 0 else step.resumes + 1, t.codex.asked("serviceTier"));
+        }
+    }
+}
+
 test "a lost Codex key comes back only when nothing runs that it would end" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var t: ChatKeyTest = .{};
@@ -7701,7 +7870,7 @@ test "a lost Codex key comes back only when nothing runs that it would end" {
 
     lose(&t);
     t.codex.chats[0].background = true;
-    try std.testing.expectEqual(.none, try t.turn("boss", "c-0", .fast));
+    try std.testing.expectEqual(.withheld, try t.turn("boss", "c-0", .fast));
     try std.testing.expect(!t.codex.chats[0].killed and t.codex.chats[0].key == null);
     // Its command ended meanwhile.
     t.codex.chats[0].background = false;
@@ -7713,21 +7882,21 @@ test "a lost Codex key comes back only when nothing runs that it would end" {
     t.codex.count = 3;
     t.codex.chats[2] = .{ .loaded = true, .parent = 0 };
     lose(&t);
-    try std.testing.expectEqual(.none, try t.turn("boss", "c-0", null));
+    try std.testing.expectEqual(.withheld, try t.turn("boss", "c-0", null));
     try std.testing.expectEqual(@as(usize, 0), t.codex.asked("X-Verde-Chat-Key"));
     t.codex.chats[2] = .{ .loaded = true, .parent = 1 };
     try std.testing.expectEqual(.given, try t.turn("boss", "c-0", null));
     lose(&t);
     t.codex.open_elsewhere = true;
-    try std.testing.expectEqual(.none, try t.turn("boss", "c-0", null));
+    try std.testing.expectEqual(.withheld, try t.turn("boss", "c-0", null));
     try std.testing.expect(try codex_chat_keys.held(std.testing.allocator, null, shared_server_state.generation, "c-0") == null);
     t.codex.open_elsewhere = false;
     t.codex.refuses_config = true;
-    try std.testing.expectEqual(.none, try t.turn("boss", "c-0", null));
+    try std.testing.expectEqual(.withheld, try t.turn("boss", "c-0", null));
     t.codex.chats[0].loaded = false;
-    try std.testing.expectEqual(.none, try t.turn("boss", "c-0", null));
+    try std.testing.expectEqual(.withheld, try t.turn("boss", "c-0", null));
     try std.testing.expect(t.codex.chats[0].loaded and t.codex.chats[0].key == null);
-    try std.testing.expectEqual(.none, try t.turn("third", null, null));
+    try std.testing.expectEqual(.withheld, try t.turn("third", null, null));
 
     // A conversation that belongs to another chat now does not keep the key
     // of the first one.
@@ -7791,7 +7960,7 @@ test "a Codex chat whose key ended gets a new one that reaches Codex" {
         try t.expectHolder("boss", 0);
         t.codex.layer = "project";
         if (!starting) t.codex.count = 2;
-        try std.testing.expectEqual(.none, try t.turn("boss", if (starting) null else "c-1", null));
+        try std.testing.expectEqual(.withheld, try t.turn("boss", if (starting) null else "c-1", null));
         try t.expectHolder(null, 0);
     }
 }
@@ -7799,16 +7968,21 @@ test "a Codex chat whose key ended gets a new one that reaches Codex" {
 test "a Codex chat that cannot take a key runs as before" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const verde = FakeCodexChats.OUR_VERDE;
-    const Case = struct { version: []const u8 = "0.146.0", verde: []const u8 = verde, layer: []const u8 = "user", project_verde: bool = false, locked: bool = true, keyed: bool = false };
+    const Case = struct { version: []const u8 = "0.146.0", verde: []const u8 = verde, layer: []const u8 = "user", project_verde: bool = false, locked: bool = true, cannot_lock: bool = false, keyed: bool = false, cannot: bool = false };
     const headers = "{\"url\":\"" ++ FakeCodexChats.URL ++ "\",\"http_headers\":{\"X-Verde-MCP-Managed\":\"1\"";
     for ([_]Case{
         .{ .keyed = true },
         .{ .version = "1.0.0", .keyed = true },
-        .{ .version = "0.145.9" },
+        .{ .version = "0.145.9", .cannot = true },
+        .{ .version = "0.120.0-alpha.3", .cannot = true },
         .{ .version = "0.146.0-alpha.3" },
         .{ .version = "0.0.0" },
         .{ .version = "" },
+        // Locking it failed, which another program can cause. Then nothing it
+        // says counts, its version included.
         .{ .locked = false },
+        .{ .locked = false, .version = "0.145.9" },
+        .{ .locked = false, .cannot_lock = true, .cannot = true },
         .{ .layer = "project" },
         .{ .project_verde = true },
         .{ .layer = "sessionFlags" },
@@ -7816,6 +7990,9 @@ test "a Codex chat that cannot take a key runs as before" {
         .{ .verde = "{\"command\":\"verde\",\"args\":[\"mcp\"],\"env\":{\"VERDE_MCP_MANAGED\":\"1\"}}" },
         .{ .verde = headers ++ "},\"enabled\":false}" },
         .{ .verde = headers ++ "}}", .keyed = true },
+        .{ .verde = headers ++ "},\"environment_id\":null}", .keyed = true },
+        .{ .verde = headers ++ "},\"environment_id\":\"local\"}", .keyed = true },
+        .{ .verde = headers ++ "},\"environment_id\":\"box\"}" },
         .{ .verde = headers ++ ",\"x-verde-chat-key\":\"mine\"}}" },
         .{ .verde = headers ++ "},\"env_http_headers\":{\"X-VERDE-Chat-Key\":\"HOME\"}}" },
         .{ .verde = headers ++ "},\"http_headers_helper\":\"/bin/x\"}" },
@@ -7826,7 +8003,8 @@ test "a Codex chat that cannot take a key runs as before" {
         var t: ChatKeyTest = .{ .codex = .{ .version = case.version, .verde = case.verde, .layer = case.layer, .project_verde = case.project_verde } };
         try t.start(case.locked);
         defer t.stop();
-        const expected: codex_chat_keys.Outcome = if (case.keyed) .given else .none;
+        shared_server_state.cannot_lock = case.cannot_lock;
+        const expected: codex_chat_keys.Outcome = if (case.keyed) .given else if (case.cannot) .cannot else .withheld;
         try std.testing.expectEqual(expected, try t.turn("boss", null, .fast));
         t.codex.chats[0].loaded = false;
         try std.testing.expectEqual(expected, try t.turn("boss", "c-0", .fast));
@@ -7841,8 +8019,10 @@ test "a Codex chat that cannot take a key runs as before" {
     _ = try t.turn("boss", null, null);
     try t.expectHolder("boss", 0);
     t.codex.layer = "project";
-    try std.testing.expectEqual(.none, try t.turn("boss", "c-0", null));
+    try std.testing.expectEqual(.withheld, try t.turn("boss", "c-0", null));
     try t.expectHolder(null, 0);
+    // Codex forgot the key and address, so the chat uses that entry.
+    try std.testing.expect(t.codex.chats[0].key == null);
 }
 
 test "only a chat's own turn hands Codex a key" {
@@ -7868,7 +8048,7 @@ test "only a chat's own turn hands Codex a key" {
     const result = try ChatKeyTest.prompt(.{ .prompt = "hi" });
     std.testing.allocator.free(result.thread_id);
     std.testing.allocator.free(result.reply_text);
-    try std.testing.expectEqual(.none, outcome.load(.acquire));
+    try std.testing.expectEqual(.withheld, outcome.load(.acquire));
 }
 
 fn ownProcessForTest() codex_peer.Process {
@@ -8179,6 +8359,8 @@ test "a Codex app-server that is too old or has a configured URL starts as befor
         defer std.testing.allocator.free(expected);
         try std.testing.expectEqualStrings(expected, args);
         try std.testing.expect(!shared_server_state.socket_locked);
+        // Its agents can have no key, whoever interferes.
+        try std.testing.expect(ownedServerCannotLock(shared_server_state.generation));
         // Launched and asked once only, and not to be tried again.
         const probes = try old.read("probes");
         defer std.testing.allocator.free(probes);
@@ -8237,6 +8419,8 @@ test "a program on the port of a silent Codex never sees a password" {
         defer client.deinit();
         try std.testing.expect(!client.socketIsLocked());
         try std.testing.expect(shared_server_state.child != null);
+        // This one could have a lock, and somebody may have prevented it.
+        try std.testing.expectError(error.SocketNotLocked, client.chatKeyServer());
     }
     try std.testing.expect(!shared_server_state.socket_locked);
     try std.testing.expect(std.mem.allEqual(u8, &shared_server_state.socket_token, 0));

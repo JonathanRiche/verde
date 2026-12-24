@@ -909,9 +909,14 @@ fn jsonEntryManaged(entry: std.json.Value, environment_key: []const u8) bool {
     return marker == .string and std.mem.eql(u8, marker.string, MANAGED_ENV_VALUE);
 }
 
+/// Codex's name for itself among the environments that can run a server.
+/// Reserved: Codex does not start when `environments.toml` defines it.
+pub const CODEX_OWN_ENVIRONMENT = "local";
+
 /// Whether `server`, a `verde` entry as Codex reports it after merging its
-/// config files, is the HTTP server registered above at `url`, switched on,
-/// with nothing that would replace or join the chat key's header.
+/// config files, is the HTTP server registered above at `url`, switched on and
+/// reached directly, with nothing that would replace or join the chat key's
+/// header.
 pub fn isManagedCodexServer(server: std.json.Value, url: []const u8) bool {
     if (server != .object) return false;
     const own_url = server.object.get("url") orelse return false;
@@ -919,6 +924,11 @@ pub fn isManagedCodexServer(server: std.json.Value, url: []const u8) bool {
     if (server.object.get("enabled")) |enabled| if (enabled == .bool and !enabled.bool) return false;
     for ([_][]const u8{ "command", "http_headers_helper" }) |name|
         if (server.object.get(name)) |value| if (value != .null) return false;
+    // Another environment is a program or machine that makes the requests, and
+    // so reads their headers.
+    if (server.object.get("environment_id")) |environment| if (environment != .null) {
+        if (environment != .string or !std.mem.eql(u8, environment.string, CODEX_OWN_ENVIRONMENT)) return false;
+    };
     const headers = server.object.get("http_headers") orelse return false;
     if (headers != .object) return false;
     const marker = headers.object.get(MANAGED_HEADER_KEY) orelse return false;

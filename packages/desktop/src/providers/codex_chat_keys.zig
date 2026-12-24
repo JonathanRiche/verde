@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const chat_keys = @import("../daemon/chat_keys.zig");
+const ServiceTier = @import("types.zig").ServiceTier;
 const Mutex = @import("../platform/fair_mutex.zig").Mutex;
 
 pub const Key = chat_keys.Key;
@@ -28,8 +29,13 @@ pub const Outcome = enum(u8) {
     /// Not settled yet. No tool call of the turn can come before it is.
     undecided,
     given,
-    /// Codex could not be given it, so the agent has nothing to show.
-    none,
+    /// This Codex is too old for any key. Only what the installed Codex says of
+    /// itself decides that, never a config file, a failure or a time limit:
+    /// this is what makes a caller token count by itself, so nothing another
+    /// agent can bring about may lead here.
+    cannot,
+    /// Everything else that left the agent without one.
+    withheld,
 };
 
 /// The turn whose agent this thread is about to run. Only the daemon's turn
@@ -55,17 +61,36 @@ pub fn currentTurn() ?Turn {
 
 /// Where a key was sent: only a `verde` server that still has this address,
 /// as seen from this folder, may be sent it again.
-pub const Place = struct { url: []const u8, cwd: []const u8 };
+pub const Place = struct {
+    url: []const u8,
+    cwd: []const u8,
+
+    pub fn dupe(self: Place, allocator: std.mem.Allocator) !Place {
+        const url = try allocator.dupe(u8, self.url);
+        errdefer allocator.free(url);
+        return .{ .url = url, .cwd = try allocator.dupe(u8, self.cwd) };
+    }
+
+    pub fn free(self: Place, allocator: std.mem.Allocator) void {
+        allocator.free(self.url);
+        allocator.free(self.cwd);
+    }
+
+    fn eql(self: Place, other: Place) bool {
+        return std.mem.eql(u8, self.url, other.url) and std.mem.eql(u8, self.cwd, other.cwd);
+    }
+};
 
 /// A copy of a chat's key and place. Free with `deinit`.
 pub const Held = struct {
     key: Key,
     place: Place,
+    /// See `noteResume`.
+    reloading_tier: ?ServiceTier,
 
     pub fn deinit(self: *Held, allocator: std.mem.Allocator) void {
         std.crypto.secureZero(u8, &self.key);
-        allocator.free(self.place.url);
-        allocator.free(self.place.cwd);
+        self.place.free(allocator);
         self.* = undefined;
     }
 };
@@ -81,6 +106,8 @@ const Entry = struct {
     codex_thread: ?[]const u8,
     place: Place,
     key: Key,
+    resumed_tier: ?ServiceTier = null,
+    reloading_tier: ?ServiceTier = null,
 
     /// Ends the key too.
     fn destroy(self: *Entry) void {
@@ -90,8 +117,7 @@ const Entry = struct {
         allocator.free(self.chat.workspace_id);
         allocator.free(self.chat.thread_id);
         if (self.codex_thread) |id| allocator.free(id);
-        allocator.free(self.place.url);
-        allocator.free(self.place.cwd);
+        self.place.free(allocator);
         allocator.destroy(self);
     }
 };
@@ -109,7 +135,7 @@ pub fn keyFor(turn: Turn, server: u64, codex_thread: ?[]const u8, place: Place) 
     mutex.lock();
     defer mutex.unlock();
     if (codex_thread) |id| if (findLocked(turn, server, id)) |entry| {
-        if (std.mem.eql(u8, entry.place.url, place.url) and std.mem.eql(u8, entry.place.cwd, place.cwd)) return entry.key;
+        if (entry.place.eql(place)) return entry.key;
     };
     // One stable key per chat, one chat per conversation.
     removeLocked(.{ .chat = .{ .registry = turn.registry, .chat = turn.chat } });
@@ -124,10 +150,8 @@ pub fn keyFor(turn: Turn, server: u64, codex_thread: ?[]const u8, place: Place) 
     errdefer allocator.free(thread_id);
     const bound: ?[]const u8 = if (codex_thread) |id| try allocator.dupe(u8, id) else null;
     errdefer if (bound) |id| allocator.free(id);
-    const url = try allocator.dupe(u8, place.url);
-    errdefer allocator.free(url);
-    const cwd = try allocator.dupe(u8, place.cwd);
-    errdefer allocator.free(cwd);
+    const own_place = try place.dupe(allocator);
+    errdefer own_place.free(allocator);
     entry.* = .{
         .next = entries,
         .registry = turn.registry,
@@ -135,7 +159,7 @@ pub fn keyFor(turn: Turn, server: u64, codex_thread: ?[]const u8, place: Place) 
         .server = server,
         .chat = .{ .workspace_id = workspace_id, .thread_id = thread_id },
         .codex_thread = bound,
-        .place = .{ .url = url, .cwd = cwd },
+        .place = own_place,
         .key = try turn.registry.issueForChat(allocator, turn.chat),
     };
     entries = entry;
@@ -163,9 +187,27 @@ pub fn held(allocator: std.mem.Allocator, turn: ?Turn, server: u64, codex_thread
     mutex.lock();
     defer mutex.unlock();
     const entry = findLocked(turn, server, codex_thread) orelse return null;
-    const url = try allocator.dupe(u8, entry.place.url);
-    errdefer allocator.free(url);
-    return .{ .key = entry.key, .place = .{ .url = url, .cwd = try allocator.dupe(u8, entry.place.cwd) } };
+    return .{ .key = entry.key, .place = try entry.place.dupe(allocator), .reloading_tier = entry.reloading_tier };
+}
+
+/// Whether a conversation is one of the chats this app-server was given a key
+/// for.
+pub fn isChat(server: u64, codex_thread: []const u8) bool {
+    mutex.lock();
+    defer mutex.unlock();
+    return findLocked(null, server, codex_thread) != null;
+}
+
+/// Remembers what an ordinary resume with this service tier did to a loaded
+/// chat. Some Codex versions load it anew every time, others only when the
+/// tier changes. One that did so twice for the same tier is taken to do it
+/// always, and is then sent the key at once instead of being loaded twice.
+pub fn noteResume(server: u64, codex_thread: []const u8, tier: ?ServiceTier, loaded_anew: bool) void {
+    mutex.lock();
+    defer mutex.unlock();
+    const entry = findLocked(null, server, codex_thread) orelse return;
+    entry.reloading_tier = if (loaded_anew and entry.resumed_tier == tier) tier else null;
+    entry.resumed_tier = tier;
 }
 
 /// Whether a call that showed `key` was made by the conversation it was given

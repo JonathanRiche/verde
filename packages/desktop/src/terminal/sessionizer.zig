@@ -2357,9 +2357,11 @@ const ChatTurn = struct {
         return (self.status == .running or self.status == .waiting_approval) and !self.cancel_requested and !self.suspend_requested;
     }
 
-    /// Whether its agent has the chat's key, or may still get it.
+    /// Whether its agent has the chat's key, may still get it, or would have
+    /// one had nothing come in between. Another agent can see to it that Codex
+    /// is given none, so only a Codex too old for keys counts as having none.
     fn mayShowKey(self: *const ChatTurn) bool {
-        if (self.request.provider == .codex) return self.codex_key.load(.acquire) != .none;
+        if (self.request.provider == .codex) return self.codex_key.load(.acquire) != .cannot;
         return provider_mcp.carriesChatKey(self.request.provider);
     }
 
@@ -43899,7 +43901,7 @@ const ApprovalTest = struct {
     fn atWork(d: *Daemon, turn_id: []const u8, workspace_id: []const u8, thread_id: []const u8) !*ChatTurn {
         const turn = try paused(d, turn_id, workspace_id, thread_id);
         turn.request.provider = .codex;
-        turn.codex_key.store(.none, .release);
+        turn.codex_key.store(.cannot, .release);
         return turn;
     }
     fn starter(d: *Daemon, a: std.mem.Allocator, thread_id: []const u8) !?chat_starters.Chat {
@@ -44624,17 +44626,17 @@ test "an agent answers a tool request only for a chat it is proven to have start
         try std.testing.expectEqual(unkeyed, try H.starter(&daemon, arena, opened) != null);
     }
     juniper_works.request.provider = .codex;
-    // Where Codex has the chat's key, or that is not settled yet, it too must
-    // show it, whatever an earlier turn had.
+    // Only a Codex too old for keys may go without. With any other the key
+    // must be shown, also where it was withheld or that is not settled yet.
     const chat: chat_keys.Chat = .{ .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = juniper.thread_id };
     const stable = try daemon.chat_keys.issueForChat(allocator, chat);
     for (std.enums.values(codex_chat_keys.Outcome)) |outcome| {
         juniper_works.codex_key.store(outcome, .release);
         const marks = .{ .via_mcp = true, .caller_token = juniper_token };
-        if (outcome == .none) try H.accepted(&daemon, arena, "turn-child", marks) else try H.refused(&daemon, arena, "turn-child", marks);
+        if (outcome == .cannot) try H.accepted(&daemon, arena, "turn-child", marks) else try H.refused(&daemon, arena, "turn-child", marks);
         try H.accepted(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = juniper_token, .chat_key = @as([]const u8, &stable) });
     }
-    juniper_works.codex_key.store(.none, .release);
+    juniper_works.codex_key.store(.cannot, .release);
     daemon.chat_keys.forgetChat(allocator, chat);
     try H.refused(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = child_token });
     try H.refused(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = otto_token });

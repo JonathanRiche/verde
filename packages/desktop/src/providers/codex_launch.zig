@@ -347,17 +347,28 @@ fn askSocketLock(
     var threaded: std.Io.Threaded = .init(std.heap.page_allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    var child = try platform_process.spawn(allocator, io, .{
+    // Another program can open a pipe through /proc and take the answer away,
+    // which would read as `too_old`. It cannot open a socket.
+    const pair: ?OutputPair = if (comptime builtin.os.tag == .windows) null else try .open();
+    var output: ?std.Io.File = if (pair) |ends| ends.ours else null;
+    errdefer if (output) |file| file.close(io);
+    const spawned = platform_process.spawn(allocator, io, .{
         .argv = &.{ executable, "app-server", "--help" },
         .environ_map = env_map,
         .stdin = .ignore,
-        .stdout = .pipe,
+        .stdout = if (pair) |ends| .{ .file = ends.childs } else .pipe,
         .stderr = .ignore,
     });
+    if (pair) |ends| ends.childs.close(io);
+    var child = try spawned;
     defer if (child.child.id != null) child.kill(io);
-    const output = child.child.stdout.?;
-    child.child.stdout = null;
-    const watch = try OutputWatch.start(output, .token_option);
+    if (pair == null) {
+        output = child.child.stdout.?;
+        child.child.stdout = null;
+    }
+    const watched = output.?;
+    output = null;
+    const watch = try OutputWatch.start(watched, .token_option);
     defer watch.release();
 
     const term = while (true) {
