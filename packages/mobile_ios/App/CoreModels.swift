@@ -10220,6 +10220,8 @@ struct EffectDownloadFetch: Codable {
     var `headers`: [Header]
     var `offset`: Int64
     var `end`: Int64?
+    var `total`: Int64?
+    var `validator`: String?
     var `idle_timeout_ms`: UInt32
     var `tls`: Tls
 }
@@ -10235,6 +10237,8 @@ extension EffectDownloadFetch {
         case `headers`
         case `offset`
         case `end`
+        case `total`
+        case `validator`
         case `idle_timeout_ms`
         case `tls`
     }
@@ -10249,6 +10253,8 @@ extension EffectDownloadFetch {
         self.`headers` = try c.decode([Header].self, forKey: .`headers`)
         self.`offset` = try c.decode(Int64.self, forKey: .`offset`)
         self.`end` = try c.decodeIfPresent(Int64.self, forKey: .`end`)
+        self.`total` = try c.decodeIfPresent(Int64.self, forKey: .`total`)
+        self.`validator` = try c.decodeIfPresent(String.self, forKey: .`validator`)
         self.`idle_timeout_ms` = try c.decode(UInt32.self, forKey: .`idle_timeout_ms`)
         self.`tls` = try c.decode(Tls.self, forKey: .`tls`)
     }
@@ -10263,6 +10269,8 @@ extension EffectDownloadFetch {
         try c.encode(self.`headers`, forKey: .`headers`)
         try c.encode(self.`offset`, forKey: .`offset`)
         try c.encode(self.`end`, forKey: .`end`)
+        try c.encode(self.`total`, forKey: .`total`)
+        try c.encode(self.`validator`, forKey: .`validator`)
         try c.encode(self.`idle_timeout_ms`, forKey: .`idle_timeout_ms`)
         try c.encode(self.`tls`, forKey: .`tls`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
@@ -10354,6 +10362,7 @@ struct EffectDownloadDelete: Codable {
     var `effect_id`: String
     var `generation`: String
     var `download_id`: String
+    var `restart`: Bool
 }
 
 extension EffectDownloadDelete {
@@ -10361,18 +10370,21 @@ extension EffectDownloadDelete {
         case `effect_id`
         case `generation`
         case `download_id`
+        case `restart`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.`effect_id` = try c.decode(String.self, forKey: .`effect_id`)
         self.`generation` = try c.decode(String.self, forKey: .`generation`)
         self.`download_id` = try c.decode(String.self, forKey: .`download_id`)
+        self.`restart` = try c.decode(Bool.self, forKey: .`restart`)
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(self.`effect_id`, forKey: .`effect_id`)
         try c.encode(self.`generation`, forKey: .`generation`)
         try c.encode(self.`download_id`, forKey: .`download_id`)
+        try c.encode(self.`restart`, forKey: .`restart`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
         try tag.encode("download_delete", forKey: .type)
     }
@@ -12551,11 +12563,34 @@ enum DownloadFallback: String, Codable {
     case `not_supported`
 }
 
+struct DownloadSpan: Codable {
+    var `start`: Int64
+    var `end`: Int64
+}
+
+extension DownloadSpan {
+    private enum CodingKeys: String, CodingKey {
+        case `start`
+        case `end`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`start` = try c.decode(Int64.self, forKey: .`start`)
+        self.`end` = try c.decode(Int64.self, forKey: .`end`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`start`, forKey: .`start`)
+        try c.encode(self.`end`, forKey: .`end`)
+    }
+}
+
 struct DownloadResume: Codable {
-    var `received`: Int64
+    var `received`: Int64 = 0
     var `total`: Int64? = nil
     var `validator`: String? = nil
-    var `attach`: Bool = false
+    var `saved`: [DownloadSpan] = []
+    var `attached`: [DownloadSpan] = []
 }
 
 extension DownloadResume {
@@ -12563,19 +12598,25 @@ extension DownloadResume {
         case `received`
         case `total`
         case `validator`
-        case `attach`
+        case `saved`
+        case `attached`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`received`) { self.`received` = 0 } else {
         self.`received` = try c.decode(Int64.self, forKey: .`received`)
+        }
         if !c.contains(.`total`) { self.`total` = nil } else {
         self.`total` = try c.decodeIfPresent(Int64.self, forKey: .`total`)
         }
         if !c.contains(.`validator`) { self.`validator` = nil } else {
         self.`validator` = try c.decodeIfPresent(String.self, forKey: .`validator`)
         }
-        if !c.contains(.`attach`) { self.`attach` = false } else {
-        self.`attach` = try c.decode(Bool.self, forKey: .`attach`)
+        if !c.contains(.`saved`) { self.`saved` = [] } else {
+        self.`saved` = try c.decode([DownloadSpan].self, forKey: .`saved`)
+        }
+        if !c.contains(.`attached`) { self.`attached` = [] } else {
+        self.`attached` = try c.decode([DownloadSpan].self, forKey: .`attached`)
         }
     }
     func encode(to encoder: Encoder) throws {
@@ -12583,7 +12624,8 @@ extension DownloadResume {
         try c.encode(self.`received`, forKey: .`received`)
         try c.encode(self.`total`, forKey: .`total`)
         try c.encode(self.`validator`, forKey: .`validator`)
-        try c.encode(self.`attach`, forKey: .`attach`)
+        try c.encode(self.`saved`, forKey: .`saved`)
+        try c.encode(self.`attached`, forKey: .`attached`)
     }
 }
 

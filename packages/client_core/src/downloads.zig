@@ -5,6 +5,11 @@
 //!
 //! Attempts are correlated by the entries below, not by `State.pending`: losing
 //! or replacing the transport does not cancel a download that still gets bytes.
+//!
+//! `app` downloads are one stream resumed with Range. `system` downloads are cut
+//! into slices, each a complete response fetched by its own task of the phone's
+//! downloader, because that downloader may resume a Range request in the wrong
+//! place and loses a whole task's bytes when it fails.
 const std = @import("std");
 const h = @import("host.zig");
 const auth = @import("auth.zig");
@@ -21,10 +26,19 @@ const RETRY_TIMER = "download_retry";
 const PASS_KEY = "download_pass";
 const PASS_PATH = "/api/file/pass";
 pub const PASS_HEADER = "X-Verde-File-Pass";
+/// A slice response names its place and version only here, never in standard
+/// headers the phone's downloader could resume by.
+pub const SLICE_HEADER = "X-Verde-Slice";
+pub const SLICE_ETAG_HEADER = "X-Verde-File-ETag";
 
 /// Attempts that may run at once per host; later ones wait in `queue`.
 pub const MAX_ACTIVE = 2;
+/// Fewer than the gateway's passes per device, since each uses one.
+pub const MAX_SYSTEM_ACTIVE = 4;
 pub const MAX_ENTRIES = 16;
+/// Slices are this long, or longer so that a file has at most `MAX_SLICES`.
+pub const SLICE_BYTES: i64 = 8 * 1024 * 1024;
+pub const MAX_SLICES = 64;
 /// No total limit: an attempt ends when nothing arrives for this long.
 pub const IDLE_TIMEOUT_MS: u32 = 30_000;
 /// Platforms report progress at most this often.
@@ -54,11 +68,33 @@ pub const Fallback = enum { host_too_old, not_supported };
 /// bytes already saved instead of starting over.
 pub const Download = struct { download_id: []const u8, path: []const u8, state: Status, received: i64, total: ?i64 = null, transport: Transport, fallback: ?Fallback = null, waiting_for: ?Waiting = null, can_resume: bool = false, @"error": ?h.LocalError = null };
 pub const View = struct { items: []const Download = &.{} };
-/// What a platform saved from `download_write`, to continue after its process
-/// ended. `attach`: an OS transfer that began at `received` still runs or has finished.
-pub const Resume = struct { received: i64, total: ?i64 = null, validator: ?[]const u8 = null, attach: bool = false };
+/// Bytes `start..end` of the file, `end` exclusive.
+pub const Span = struct { start: i64, end: i64 };
+/// What a platform saved to continue after its process ended. `app`: `received`
+/// bytes from the start. `system`: the `saved` slices, and in `attached` those the
+/// phone's downloader still runs or has finished without being heard.
+pub const Resume = struct { received: i64 = 0, total: ?i64 = null, validator: ?[]const u8 = null, saved: []const Span = &.{}, attached: []const Span = &.{} };
 
-const Phase = enum { waiting, backoff, pass, requesting, receiving, stopping, finished, failed, cancelled };
+const SliceState = enum { pending, running, stopping, saved };
+const Slice = struct {
+    start: i64,
+    end: i64,
+    state: SliceState = .pending,
+    /// The running attempt, empty otherwise.
+    effect_id: []const u8 = "",
+    /// An OS task from an earlier process already fetches this one.
+    attach: bool = false,
+    accepted: bool = false,
+    arrived: i64 = 0,
+    retries: u8 = 0,
+    retry_at_ms: i64 = 0,
+    /// Which pass the attempt carries.
+    pass: u64 = 0,
+};
+
+/// `requesting`, `receiving` and `stopping` belong to `app`; a `system` entry
+/// stays `waiting` while its slices keep their own state.
+const Phase = enum { waiting, backoff, requesting, receiving, stopping, finished, failed, cancelled };
 const Next = enum { again, retry, restart, fail };
 const Entry = struct {
     id: []const u8,
@@ -68,13 +104,16 @@ const Entry = struct {
     phase: Phase = .waiting,
     /// The host identity the bytes came from; another one discards them.
     identity: ?[]const u8 = null,
-    /// The running attempt (or pass request), empty otherwise.
+    /// The running `app` attempt, empty otherwise.
     effect_id: []const u8 = "",
+    /// `system`: the whole file in order, once its size is known.
+    slices: []const Slice = &.{},
+    /// The pass request under way, empty otherwise.
+    pass_id: []const u8 = "",
     /// First byte the running attempt asked for.
     offset: i64 = 0,
     /// The running attempt was given `download_write`.
     accepted: bool = false,
-    attach: bool = false,
     next: Next = .again,
     received: i64 = 0,
     total: ?i64 = null,
@@ -110,7 +149,8 @@ pub fn isEvent(tag: []const u8) bool {
 
 pub fn receiptFields(context: []const u8) ?[]const u8 {
     if (eq(context, "download_start")) return "download_id path transport resume";
-    if (eq(context, "resume")) return "received total validator attach";
+    if (eq(context, "resume")) return "received total validator saved attached";
+    if (eq(context, "saved") or eq(context, "attached")) return "start end";
     if (owns(context)) return "download_id";
     return null;
 }
@@ -168,11 +208,19 @@ fn start(tx: *h.Transaction, id: []const u8, r: Start) E!void {
         e.fallback = .not_supported;
     }
     if (r.@"resume") |saved| {
-        e.received = saved.received;
         e.total = saved.total;
         e.validator = saved.validator;
-        e.started = saved.received > 0;
-        e.attach = saved.attach and e.transport == .system;
+        if (e.transport == .app) {
+            e.received = saved.received;
+        } else if (try restored(tx.allocator(), saved)) |slices| {
+            e.slices = slices;
+            tally(&e);
+        } else {
+            // Nothing says which version these bytes are, or they contradict each other.
+            forget(&e);
+            _ = try tx.emit("download_delete", .{ .download_id = e.id, .restart = true });
+        }
+        e.started = e.received > 0;
     }
     const old = s.downloads.entries;
     const next = try tx.allocator().alloc(Entry, old.len + 1);
@@ -185,24 +233,32 @@ fn start(tx: *h.Transaction, id: []const u8, r: Start) E!void {
 /// Platform reports for one attempt. An unknown or replaced attempt changes nothing.
 pub fn event(tx: *h.Transaction, tag: []const u8, value: V) E!void {
     const id = try h.string(value, "effect_id");
-    const e = for (@constCast(tx.state.downloads.entries)) |*item| {
-        if (item.effect_id.len > 0 and item.phase != .pass and eq(item.effect_id, id)) break item;
-    } else null;
+    const e: ?*Entry, const slice: ?*Slice = find: for (@constCast(tx.state.downloads.entries)) |*item| {
+        if (item.effect_id.len > 0 and eq(item.effect_id, id)) break .{ item, null };
+        for (@constCast(item.slices)) |*part| if (part.effect_id.len > 0 and eq(part.effect_id, id)) break :find .{ item, part };
+    } else .{ null, null };
     if (eq(tag, "download_response")) {
         const r = try h.decode(Response, tx.allocator(), value);
         if (r.status < 100 or r.status > 599) return error.InvalidArgument;
-        if (e) |item| if (item.phase == .requesting) {
-            try respond(tx, item, r);
-            tx.changed = true;
-        };
+        const item = e orelse return;
+        if (slice) |part| {
+            if (part.state == .running and !part.accepted) try respondSlice(tx, item, part, r);
+        } else if (item.phase == .requesting) try respond(tx, item, r);
+        tx.changed = true;
         return;
     }
     const position = try h.integer(value, "position");
     if (position < 0) return error.InvalidArgument;
     if (eq(tag, "download_progress")) {
         const item = e orelse return;
-        if (item.phase != .receiving or position <= item.received or position > item.total.?) return;
-        item.received = position;
+        if (slice) |part| {
+            if (part.state != .running or !part.accepted or position <= part.start + part.arrived or position > part.end) return;
+            part.arrived = position - part.start;
+            tally(item);
+        } else {
+            if (item.phase != .receiving or position <= item.received or position > item.total.?) return;
+            item.received = position;
+        }
         // Announced alone and at a bounded rate, so progress never re-reads chats or workspaces.
         const now = tx.state.now_ms orelse 0;
         if (now - item.announced_ms < PROGRESS_INTERVAL_MS / 2) return;
@@ -211,10 +267,9 @@ pub fn event(tx: *h.Transaction, tag: []const u8, value: V) E!void {
         return;
     }
     const done = try h.decode(struct { @"error": ?h.TransportFailure }, tx.allocator(), value);
-    if (e) |item| {
-        try finishAttempt(tx, item, position, done.@"error");
-        tx.changed = true;
-    }
+    const item = e orelse return;
+    if (slice) |part| try finishSlice(tx, item, part, position, done.@"error") else try finishAttempt(tx, item, position, done.@"error");
+    tx.changed = true;
 }
 
 const Response = struct { status: u16, headers: []const struct { name: []const u8, value: []const u8 } };
@@ -296,20 +351,19 @@ fn respond(tx: *h.Transaction, e: *Entry, r: Response) E!void {
             if (e.auth_retried) return stop(tx, e, .fail, failure("unauthorized", "This phone's access was refused.", true));
             // Refresh only the bearer this attempt used; another one may already have replaced it.
             const current = tx.state.rpc.bearer;
-            if (e.transport == .system) {
-                e.pass = null;
-                e.auth_retried = true;
-            } else if (current != null and fingerprint(current.?) == e.bearer) {
+            if (current != null and fingerprint(current.?) == e.bearer) {
                 e.auth_retried = true;
                 try auth.unauthorized(tx, false);
             }
             try stop(tx, e, .again, null);
         },
+        // Our gateway never refuses a precondition here, but it could only mean another version.
+        409, 412 => try stop(tx, e, .restart, null),
         408, 425, 429, 500, 502...599 => try stop(tx, e, .retry, failure("server_unavailable", "The host couldn't send this file.", true)),
         403 => try stop(tx, e, .fail, failure("forbidden", "The host refused access to this file.", true)),
         404, 410 => {
             forget(e);
-            try stop(tx, e, .fail, failure("not_found", "This file no longer exists on the host.", false));
+            try stop(tx, e, .fail, gone());
         },
         413 => try stop(tx, e, .fail, failure("host_file_too_large", "This host only serves files up to 32 MB. Open it on your computer.", false)),
         else => try stop(tx, e, .fail, unusable()),
@@ -350,7 +404,6 @@ fn finishAttempt(tx: *h.Transaction, e: *Entry, position: i64, transport: ?h.Tra
     if (!accepted and position > e.offset) forget(e) else e.received = position;
     e.effect_id = "";
     e.accepted = false;
-    e.attach = false;
     const wanted = e.@"error";
     e.@"error" = null;
     if (e.received - e.offset >= REAL_PROGRESS) clearBudget(e);
@@ -375,13 +428,158 @@ fn finishAttempt(tx: *h.Transaction, e: *Entry, position: i64, transport: ?h.Tra
     } else {
         const failed: h.TransportFailure = transport orelse .{ .kind = .network, .code = .reset };
         switch (failed.kind) {
-            .tls => try fail(tx, e, failure("identity", "The host's identity couldn't be verified.", true)),
-            .resource => try fail(tx, e, failure("storage_unavailable", "The phone couldn't save this file. Free up some space, then try again.", true)),
+            .tls => try fail(tx, e, untrusted()),
+            .resource => try fail(tx, e, unsaved()),
             .server_unavailable => try retry(tx, e, failure("server_unavailable", "The host couldn't send this file.", true), false),
             .timeout => try retry(tx, e, failure("timeout", "The host stopped sending data.", true), !accepted),
             .network, .cancelled => try retry(tx, e, failure("connection_lost", "The connection to the host kept dropping.", true), !accepted and failed.kind == .network),
         }
     }
+}
+
+/// A slice is joined only as a complete 200 for exactly these bytes of this
+/// version. Anything else, a 206 included, writes nothing.
+fn respondSlice(tx: *h.Transaction, e: *Entry, slice: *Slice, r: Response) E!void {
+    switch (r.status) {
+        200 => {
+            const plain = if (header(r, "content-encoding")) |coding| std.ascii.eqlIgnoreCase(coding, "identity") else true;
+            const tag = header(r, SLICE_ETAG_HEADER);
+            const place = header(r, SLICE_HEADER);
+            if (tag != null and !eq(tag.?, e.validator.?)) return restart(tx, e);
+            const wanted = try std.fmt.allocPrint(tx.allocator(), "{d}-{d}/{d}", .{ slice.start, slice.end, e.total.? });
+            const length = if (header(r, "content-length")) |value| size(value) else null;
+            if (!plain or tag == null or place == null or !eq(place.?, wanted) or length != slice.end - slice.start) {
+                try stopSlice(tx, slice);
+                return retrySlice(tx, e, slice, unusable());
+            }
+            slice.accepted = true;
+            e.started = true;
+            e.auth_retried = false;
+            _ = try tx.emit("download_write", .{
+                .request_id = slice.effect_id,
+                .download_id = e.id,
+                .offset = slice.start,
+                .truncate = false,
+                .total = e.total.?,
+                .validator = e.validator,
+                .progress_interval_ms = PROGRESS_INTERVAL_MS,
+            });
+        },
+        // Expired, or unknown to a restarted gateway. The slice waits for the next pass at no cost.
+        401 => {
+            try stopSlice(tx, slice);
+            const current = e.pass orelse return;
+            if (fingerprint(current) != slice.pass) return;
+            if (e.auth_retried) return fail(tx, e, failure("unauthorized", "This phone's access was refused.", true));
+            e.auth_retried = true;
+            e.pass = null;
+        },
+        // The pass was issued for another version of the file.
+        409, 412 => try restart(tx, e),
+        206, 408, 425, 429, 500...599 => {
+            try stopSlice(tx, slice);
+            try retrySlice(tx, e, slice, if (r.status == 206) unusable() else failure("server_unavailable", "The host couldn't send this file.", true));
+        },
+        403 => try fail(tx, e, failure("forbidden", "The host refused access to this file.", true)),
+        404, 410 => {
+            forget(e);
+            try fail(tx, e, gone());
+        },
+        else => try fail(tx, e, unusable()),
+    }
+}
+
+fn stopSlice(tx: *h.Transaction, slice: *Slice) E!void {
+    _ = try tx.emit("download_stop", .{ .request_id = slice.effect_id });
+    slice.state = .stopping;
+}
+
+fn finishSlice(tx: *h.Transaction, e: *Entry, slice: *Slice, position: i64, transport: ?h.TransportFailure) E!void {
+    const whole = slice.accepted and transport == null and position == slice.end;
+    const stopping = slice.state == .stopping;
+    slice.effect_id = "";
+    slice.attach = false;
+    slice.accepted = false;
+    slice.arrived = 0;
+    slice.state = if (whole) .saved else .pending;
+    tally(e);
+    if (whole) return clearBudget(e);
+    if (stopping or settled(e.*)) return;
+    const failed: h.TransportFailure = transport orelse .{ .kind = .network, .code = .reset };
+    switch (failed.kind) {
+        .tls => try fail(tx, e, untrusted()),
+        .resource => try fail(tx, e, unsaved()),
+        .server_unavailable => try retrySlice(tx, e, slice, failure("server_unavailable", "The host couldn't send this file.", true)),
+        .timeout => try retrySlice(tx, e, slice, failure("timeout", "The host stopped sending data.", true)),
+        .network, .cancelled => try retrySlice(tx, e, slice, failure("connection_lost", "The connection to the host kept dropping.", true)),
+    }
+}
+
+/// Like `retry`, for one slice: the others go on. Any saved slice resets every count.
+fn retrySlice(tx: *h.Transaction, e: *Entry, slice: *Slice, err: h.LocalError) E!void {
+    if (gate(&tx.state, e.*) != null) return;
+    slice.retries += 1;
+    if (slice.retries > MAX_RETRIES) return fail(tx, e, err);
+    slice.retry_at_ms = if (tx.state.lifecycle == .foreground) (tx.state.now_ms orelse 0) +| try backoff(tx, slice.retries) else 0;
+}
+
+/// Another version of the file: nothing saved so far may stay, whichever tasks still run.
+fn restart(tx: *h.Transaction, e: *Entry) E!void {
+    forget(e);
+    e.pass = null;
+    e.restarts += 1;
+    if (e.restarts > MAX_RESTARTS) return fail(tx, e, changing());
+    _ = try tx.emit("download_delete", .{ .download_id = e.id, .restart = true });
+}
+
+fn backoff(tx: *h.Transaction, retries: u8) E!i64 {
+    const jitter: u32 = @intCast((tx.state.config.jitter_seed +% tx.state.next_id) % (connection.RECONNECT_MAX_JITTER_MS + 1));
+    return @intCast(connection.reconnectDelayMs(retries, jitter) catch return error.InvalidArgument);
+}
+
+/// The file cut into slices. `null` when the saved record can't be of one file.
+fn restored(a: A, saved: Resume) E!?[]const Slice {
+    const total = saved.total orelse return null;
+    if (saved.validator == null) return null;
+    const spans = saved.saved;
+    if (spans.len + saved.attached.len > 2 * MAX_SLICES) return null;
+    const known = try a.alloc(Slice, spans.len + saved.attached.len);
+    for (spans, known[0..spans.len]) |span, *slice| slice.* = .{ .start = span.start, .end = span.end, .state = .saved };
+    for (saved.attached, known[spans.len..]) |span, *slice| slice.* = .{ .start = span.start, .end = span.end, .attach = true };
+    std.mem.sort(Slice, known, {}, struct {
+        fn before(_: void, x: Slice, y: Slice) bool {
+            return x.start < y.start;
+        }
+    }.before);
+    return plan(a, total, known);
+}
+
+/// Cuts what `known` leaves open. The cut depends on the size alone, so it is
+/// the same again after a relaunch.
+fn plan(a: A, total: i64, known: []const Slice) E!?[]const Slice {
+    if (total == 0) {
+        if (known.len > 1 or (known.len == 1 and (known[0].start != 0 or known[0].end != 0))) return null;
+        return if (known.len == 1) known else try a.dupe(Slice, &.{.{ .start = 0, .end = 0 }});
+    }
+    const step = @max(SLICE_BYTES, @divFloor(total - 1, MAX_SLICES) + 1);
+    var slices: std.ArrayList(Slice) = .empty;
+    var at: i64 = 0;
+    for (0..known.len + 1) |i| {
+        const until = if (i < known.len) known[i].start else total;
+        if (until < at) return null;
+        while (at < until) : (at = slices.items[slices.items.len - 1].end) try slices.append(a, .{ .start = at, .end = @min(at +| step, until) });
+        if (i == known.len) break;
+        if (known[i].end <= known[i].start or known[i].end > total) return null;
+        try slices.append(a, known[i]);
+        at = known[i].end;
+    }
+    return slices.items;
+}
+
+/// Saved plus arriving bytes. A slice that fails gives its bytes back.
+fn tally(e: *Entry) void {
+    e.received = 0;
+    for (e.slices) |slice| e.received += if (slice.state == .saved) slice.end - slice.start else slice.arrived;
 }
 
 /// Backs off, or gives up once the budget is spent. Time without a usable
@@ -399,22 +597,29 @@ fn retry(tx: *h.Transaction, e: *Entry, err: h.LocalError, unreachable_host: boo
         tx.state.stale = true;
         return;
     }
+    // Slices the OS still fetches need no new pass, so their download goes on.
+    if (busy(e.*)) e.retries = @min(e.retries, MAX_RETRIES);
     if (e.retries > MAX_RETRIES) return fail(tx, e, err);
-    // The OS paces its own downloader, and a suspended app may never see a timer.
-    if (tx.state.lifecycle != .foreground) return;
-    const jitter: u32 = @intCast((tx.state.config.jitter_seed +% tx.state.next_id) % (connection.RECONNECT_MAX_JITTER_MS + 1));
-    const delay = connection.reconnectDelayMs(e.retries, jitter) catch return error.InvalidArgument;
     e.phase = .backoff;
-    e.retry_at_ms = (tx.state.now_ms orelse 0) +| @as(i64, @intCast(delay));
+    e.retry_at_ms = (tx.state.now_ms orelse 0) +| try backoff(tx, e.retries);
 }
 
 fn fail(tx: *h.Transaction, e: *Entry, err: h.LocalError) E!void {
     e.phase = .failed;
     e.@"error" = err;
+    e.pass_id = "";
+    if (e.slices.len > 0) {
+        for (@constCast(e.slices)) |*slice| {
+            if (slice.state == .running) try stopSlice(tx, slice);
+            slice.arrived = 0;
+            slice.retry_at_ms = 0;
+        }
+        tally(e);
+    }
     // Nothing to continue from: don't leave a useless file behind.
     if (!resumable(e.*)) {
         forget(e);
-        _ = try tx.emit("download_delete", .{ .download_id = e.id });
+        _ = try tx.emit("download_delete", .{ .download_id = e.id, .restart = err.retryable });
     }
     tx.changed = true;
 }
@@ -431,6 +636,7 @@ fn complete(tx: *h.Transaction, e: *Entry) void {
 pub fn pump(tx: *h.Transaction) E!void {
     const s = &tx.state;
     if (s.downloads.entries.len == 0) return;
+    // The OS keeps its own tasks after this process; the next one attaches to them.
     if (s.lifecycle == .stopped) {
         for (@constCast(s.downloads.entries)) |*e| if (streaming(e.*)) try stop(tx, e, .again, null);
         return;
@@ -450,35 +656,41 @@ pub fn pump(tx: *h.Transaction) E!void {
                 continue;
             }
         }
-        if (e.phase == .pass and !tracked(s, e.effect_id)) {
-            e.phase = .waiting;
-            e.effect_id = "";
-        }
+        // Lost with the transport.
+        if (e.pass_id.len > 0 and !tracked(s, e.pass_id)) e.pass_id = "";
         // The platform's own connection pauses in the background, and while trust in the host is
         // unsettled. Every byte stays; the OS downloader keeps running by itself.
-        if (e.transport == .app and streaming(e.*) and (s.lifecycle == .background or s.auth.blocked or s.auth.proposal != null)) try stop(tx, e, .again, null);
+        if (streaming(e.*) and (s.lifecycle == .background or s.auth.blocked or s.auth.proposal != null)) try stop(tx, e, .again, null);
         if (e.phase == .backoff and (gate(s, e.*) != null or (s.now_ms orelse 0) >= e.retry_at_ms)) e.phase = .waiting;
     }
     var active: usize = 0;
-    for (s.downloads.entries) |e| active += @intFromBool(streaming(e) or e.phase == .stopping or e.phase == .pass);
+    var system: usize = 0;
+    for (s.downloads.entries) |e| {
+        active += @intFromBool(streaming(e) or e.phase == .stopping);
+        system += @intFromBool(!settled(e) and (busy(e) or e.pass_id.len > 0));
+    }
     for (@constCast(s.downloads.entries)) |*e| {
-        if (e.phase != .waiting) continue;
-        if (e.received > 0 and e.total != null and e.received == e.total.? and e.validator != null and !e.attach) {
-            complete(tx, e);
+        if (settled(e.*)) continue;
+        if (e.transport == .system) {
+            try pumpSystem(tx, e, &system);
             continue;
         }
-        // The OS already runs this one, so it needs neither a slot nor a connection.
-        if (e.attach) {
-            try send(tx, e);
+        if (e.phase != .waiting) continue;
+        if (e.received > 0 and e.total != null and e.received == e.total.? and e.validator != null) {
+            complete(tx, e);
         } else if (active < MAX_ACTIVE and gate(s, e.*) == null) {
-            try begin(tx, e);
-            active += @intFromBool(e.phase != .waiting);
+            try send(tx, e);
+            active += 1;
         }
     }
     var due: ?i64 = null;
-    for (s.downloads.entries) |e| if (e.phase == .backoff) {
-        due = @min(due orelse e.retry_at_ms, e.retry_at_ms);
-    };
+    const now = s.now_ms orelse 0;
+    for (s.downloads.entries) |e| {
+        if (e.phase == .backoff) due = @min(due orelse e.retry_at_ms, e.retry_at_ms);
+        if (!settled(e)) for (e.slices) |slice| if (slice.state == .pending and slice.retry_at_ms > now) {
+            due = @min(due orelse slice.retry_at_ms, slice.retry_at_ms);
+        };
+    }
     // Re-armed here because transport invalidation cancels every timer.
     if (due) |at| {
         for (s.pending) |p| if (p.kind == .timer and eq(p.purpose, RETRY_TIMER) and p.deadline <= at) return;
@@ -486,11 +698,38 @@ pub fn pump(tx: *h.Transaction) E!void {
     }
 }
 
+fn pumpSystem(tx: *h.Transaction, e: *Entry, active: *usize) E!void {
+    const s = &tx.state;
+    var missing = e.slices.len == 0;
+    var ready = missing;
+    for (@constCast(e.slices)) |*slice| {
+        // The OS already runs these, so they need neither a pass nor a connection.
+        if (slice.state == .pending and slice.attach) try fetchSlice(tx, e, slice);
+        missing = missing or slice.state != .saved;
+        ready = ready or sendable(s, slice.*);
+    }
+    if (!missing) return complete(tx, e);
+    if (!ready or e.phase != .waiting or e.pass_id.len > 0 or gate(s, e.*) != null) return;
+    if (!busy(e.*)) {
+        if (active.* >= MAX_SYSTEM_ACTIVE) return;
+        active.* += 1;
+    }
+    if (e.slices.len == 0 or !passReady(s, e.*)) return requestPass(tx, e);
+    // All at once: the OS delays tasks that are created in the background.
+    for (@constCast(e.slices)) |*slice| if (sendable(s, slice.*)) try fetchSlice(tx, e, slice);
+}
+
+/// The OS paces its own tasks, and a suspended app may never see a timer, so in
+/// the background nothing waits for its backoff.
+fn sendable(s: *const h.State, slice: Slice) bool {
+    return slice.state == .pending and (slice.retry_at_ms <= (s.now_ms orelse 0) or s.lifecycle != .foreground);
+}
+
 /// A changed network leaves the platform's connections on a dead route: end
 /// them now, and `pump` continues when the host is connected again.
 pub fn networkChanged(tx: *h.Transaction) E!void {
     for (@constCast(tx.state.downloads.entries)) |*e| {
-        if (e.transport == .app and streaming(e.*)) try stop(tx, e, .again, null);
+        if (streaming(e.*)) try stop(tx, e, .again, null);
     }
 }
 
@@ -499,15 +738,14 @@ pub fn timerOrPass(tx: *h.Transaction, p: h.Pending, value: V) E!bool {
     if (p.kind == .timer) return eq(p.purpose, RETRY_TIMER);
     if (p.kind != .http or !eq(p.key, PASS_KEY)) return false;
     const e = for (@constCast(tx.state.downloads.entries)) |*item| {
-        if (item.phase == .pass and eq(item.effect_id, p.id)) break item;
+        if (item.pass_id.len > 0 and eq(item.pass_id, p.id)) break item;
     } else return true;
-    e.phase = .waiting;
-    e.effect_id = "";
+    e.pass_id = "";
     tx.changed = true;
     const err = try h.field(value, "error");
     if (err != .null) {
         if (eq(try h.string(err, "kind"), "tls")) {
-            try fail(tx, e, failure("identity", "The host's identity couldn't be verified.", true));
+            try fail(tx, e, untrusted());
         } else try retry(tx, e, failure("connection_lost", "The connection to the host kept dropping.", true), true);
         return true;
     }
@@ -518,12 +756,28 @@ pub fn timerOrPass(tx: *h.Transaction, p: h.Pending, value: V) E!bool {
                 try fail(tx, e, unusable());
                 return true;
             };
+            if (e.slices.len > 0 and (e.total.? != issued.size or !eq(e.validator.?, issued.etag))) {
+                try restart(tx, e);
+                if (e.phase == .failed) return true;
+            }
+            if (e.slices.len == 0) {
+                e.total = issued.size;
+                e.validator = issued.etag;
+                e.slices = (try plan(tx.allocator(), issued.size, &.{})).?;
+            }
             e.pass = issued.pass;
             e.pass_expires_ms = tx.state.wall_time_ms +| issued.expires_in_ms;
+            e.retries = 0;
             e.pass_auth_retried = false;
         },
-        // Gateways without passes have no such route: continue over the app's own connection.
-        404, 405 => {
+        404, 405 => if (try missingFile(tx, value)) {
+            forget(e);
+            try fail(tx, e, gone());
+        } else {
+            // Gateways without passes have no such route. The app's own connection takes over:
+            // the access token never goes to the OS's downloader.
+            if (e.slices.len > 0) _ = try tx.emit("download_delete", .{ .download_id = e.id, .restart = true });
+            forget(e);
             e.transport = .app;
             e.fallback = .host_too_old;
         },
@@ -537,83 +791,112 @@ pub fn timerOrPass(tx: *h.Transaction, p: h.Pending, value: V) E!bool {
             }
         },
         403 => try fail(tx, e, failure("forbidden", "The host refused access to this file.", true)),
-        429, 500...599 => try retry(tx, e, failure("server_unavailable", "The host couldn't send this file.", true), false),
+        408, 425, 429, 500...599 => try retry(tx, e, failure("server_unavailable", "The host couldn't send this file.", true), false),
         else => try fail(tx, e, unusable()),
     }
     return true;
 }
 
 /// The lifetime is relative: the phone's clock may be hours off the host's.
-const Pass = struct { pass: []const u8, expires_in_ms: i64 };
+const Pass = struct { pass: []const u8, expires_in_ms: i64, size: i64, etag: []const u8 };
 
 fn readPass(tx: *h.Transaction, value: V) E!Pass {
     const a = tx.allocator();
     const body = try auth.decode64(a, try h.string(value, "body_base64"));
     const issued = try h.decode(Pass, a, try h.parse(a, body));
-    if (issued.pass.len == 0 or issued.pass.len > 256 or !headerSafe(issued.pass) or issued.expires_in_ms <= PASS_MARGIN_MS) return error.InvalidArgument;
+    if (issued.pass.len == 0 or !headerSafe(issued.pass) or issued.expires_in_ms <= PASS_MARGIN_MS) return error.InvalidArgument;
+    if (issued.size < 0 or issued.etag.len <= 2 or issued.etag[0] != '"' or !headerSafe(issued.etag)) return error.InvalidArgument;
     return issued;
 }
 
-fn begin(tx: *h.Transaction, e: *Entry) E!void {
+/// A gateway with passes says why there is none; one without has no such route.
+fn missingFile(tx: *h.Transaction, value: V) E!bool {
     const a = tx.allocator();
-    if (e.received > 0 and !resumable(e.*)) forget(e);
-    if (e.transport == .system and !passReady(&tx.state, e.*)) {
-        const origin = tx.state.config.https_url.?;
-        const bearer = tx.state.rpc.bearer.?;
-        const id = try tx.emit("http_request", .{
-            .method = "POST",
-            .url = try std.fmt.allocPrint(a, "{s}{s}", .{ std.mem.trimEnd(u8, origin, "/"), PASS_PATH }),
-            .headers = .{
-                .{ .name = "Authorization", .value = try std.fmt.allocPrint(a, "Bearer {s}", .{bearer}) },
-                .{ .name = "Content-Type", .value = "application/json" },
-            },
-            .body_base64 = try auth.encode64(a, try h.encode(a, .{ .path = e.path })),
-            .timeout_ms = @as(u32, 15_000),
-            .max_response_bytes = @as(u32, 4096),
-            .tls = .{ .origin = origin, .spki_sha256 = pinOf(&tx.state).? },
-        });
-        try tx.track(.http, id, PASS_KEY);
-        e.phase = .pass;
-        e.effect_id = id;
-        e.bearer = fingerprint(bearer);
-        tx.changed = true;
-        return;
-    }
-    try send(tx, e);
+    const encoded = try h.field(value, "body_base64");
+    if (encoded != .string) return false;
+    const body = auth.decode64(a, encoded.string) catch |err| return if (err == error.OutOfMemory) err else false;
+    const answer = h.parse(a, body) catch |err| return if (err == error.OutOfMemory) err else false;
+    if (answer != .object) return false;
+    const code = answer.object.get("error") orelse return false;
+    return code == .string and eq(code.string, "file_not_found");
 }
 
+fn requestPass(tx: *h.Transaction, e: *Entry) E!void {
+    const a = tx.allocator();
+    const origin = tx.state.config.https_url.?;
+    const bearer = tx.state.rpc.bearer.?;
+    const id = try tx.emit("http_request", .{
+        .method = "POST",
+        .url = try std.fmt.allocPrint(a, "{s}{s}", .{ std.mem.trimEnd(u8, origin, "/"), PASS_PATH }),
+        .headers = .{
+            .{ .name = "Authorization", .value = try std.fmt.allocPrint(a, "Bearer {s}", .{bearer}) },
+            .{ .name = "Content-Type", .value = "application/json" },
+        },
+        .body_base64 = try auth.encode64(a, try h.encode(a, .{ .path = e.path })),
+        .timeout_ms = @as(u32, 15_000),
+        .max_response_bytes = @as(u32, 4096),
+        .tls = .{ .origin = origin, .spki_sha256 = pinOf(&tx.state).? },
+    });
+    try tx.track(.http, id, PASS_KEY);
+    e.pass_id = id;
+    e.bearer = fingerprint(bearer);
+    tx.changed = true;
+}
+
+/// One slice as its own request. It carries the pass and never the access
+/// token, and no Range: the slice is in the URL.
+fn fetchSlice(tx: *h.Transaction, e: *Entry, slice: *Slice) E!void {
+    const a = tx.allocator();
+    const Header = @import("wire.zig").Header;
+    const origin = tx.state.config.https_url orelse "";
+    const pass = if (slice.attach) "" else e.pass.?;
+    slice.effect_id = try tx.emit("download_fetch", .{
+        .download_id = e.id,
+        .transport = e.transport,
+        .attach = slice.attach,
+        .url = if (slice.attach) "" else try std.fmt.allocPrint(a, "{s}&from={d}&to={d}", .{ try files.downloadUrl(a, origin, e.path), slice.start, slice.end }),
+        .headers = if (slice.attach) &[_]Header{} else &[_]Header{ .{ .name = PASS_HEADER, .value = pass }, .{ .name = "Accept-Encoding", .value = "identity" } },
+        .offset = slice.start,
+        .end = slice.end,
+        .total = e.total,
+        .validator = e.validator,
+        .idle_timeout_ms = IDLE_TIMEOUT_MS,
+        .tls = .{ .origin = origin, .spki_sha256 = pinOf(&tx.state) orelse "" },
+    });
+    slice.state = .running;
+    slice.pass = fingerprint(pass);
+    slice.retry_at_ms = 0;
+    tx.changed = true;
+}
+
+/// The `app` stream: the rest of the file from the last saved byte.
 fn send(tx: *h.Transaction, e: *Entry) E!void {
     const a = tx.allocator();
     const Header = @import("wire.zig").Header;
-    var url: []const u8 = "";
+    if (e.received > 0 and !resumable(e.*)) forget(e);
+    const origin = tx.state.config.https_url.?;
+    const bearer = tx.state.rpc.bearer.?;
     var headers: std.ArrayList(Header) = .empty;
-    const origin = tx.state.config.https_url orelse "";
-    if (!e.attach) {
-        url = try files.downloadUrl(a, origin, e.path);
-        if (e.transport == .system) {
-            try headers.append(a, .{ .name = PASS_HEADER, .value = e.pass.? });
-        } else {
-            const bearer = tx.state.rpc.bearer.?;
-            e.bearer = fingerprint(bearer);
-            try headers.append(a, .{ .name = "Authorization", .value = try std.fmt.allocPrint(a, "Bearer {s}", .{bearer}) });
-        }
-        try headers.append(a, .{ .name = "Accept-Encoding", .value = "identity" });
-        if (e.received > 0) {
-            try headers.append(a, .{ .name = "Range", .value = try std.fmt.allocPrint(a, "bytes={d}-", .{e.received}) });
-            try headers.append(a, .{ .name = "If-Range", .value = e.validator.? });
-        }
+    try headers.append(a, .{ .name = "Authorization", .value = try std.fmt.allocPrint(a, "Bearer {s}", .{bearer}) });
+    try headers.append(a, .{ .name = "Accept-Encoding", .value = "identity" });
+    if (e.received > 0) {
+        try headers.append(a, .{ .name = "Range", .value = try std.fmt.allocPrint(a, "bytes={d}-", .{e.received}) });
+        try headers.append(a, .{ .name = "If-Range", .value = e.validator.? });
     }
     e.effect_id = try tx.emit("download_fetch", .{
         .download_id = e.id,
         .transport = e.transport,
-        .attach = e.attach,
-        .url = url,
+        .attach = false,
+        .url = try files.downloadUrl(a, origin, e.path),
         .headers = headers.items,
         .offset = e.received,
         .end = @as(?i64, null),
+        .total = @as(?i64, null),
+        .validator = @as(?[]const u8, null),
         .idle_timeout_ms = IDLE_TIMEOUT_MS,
-        .tls = .{ .origin = origin, .spki_sha256 = pinOf(&tx.state) orelse "" },
+        .tls = .{ .origin = origin, .spki_sha256 = pinOf(&tx.state).? },
     });
+    e.bearer = fingerprint(bearer);
     e.phase = .requesting;
     e.accepted = false;
     e.offset = e.received;
@@ -652,6 +935,12 @@ fn streaming(e: Entry) bool {
     return e.phase == .requesting or e.phase == .receiving;
 }
 
+/// `system`: the OS holds at least one of its tasks.
+fn busy(e: Entry) bool {
+    for (e.slices) |slice| if (slice.state == .running or slice.state == .stopping) return true;
+    return false;
+}
+
 fn settled(e: Entry) bool {
     return e.phase == .finished or e.phase == .failed or e.phase == .cancelled;
 }
@@ -665,21 +954,24 @@ fn clearBudget(e: *Entry) void {
     e.rechecked = false;
     e.auth_retried = false;
     e.pass_auth_retried = false;
+    for (@constCast(e.slices)) |*slice| slice.retries = 0;
 }
 
-/// The next attempt starts at zero; its `download_write` truncates the file.
+/// The next attempt starts at zero; an `app` one's `download_write` truncates the file.
 fn forget(e: *Entry) void {
+    e.slices = &.{};
     e.received = 0;
     e.total = null;
     e.validator = null;
 }
 
-/// Ends an entry for good: `download_delete` also stops a running attempt.
+/// Ends an entry for good: `download_delete` also stops running attempts.
 fn discard(tx: *h.Transaction, e: *Entry, phase: Phase, err: ?h.LocalError) E!void {
-    _ = try tx.emit("download_delete", .{ .download_id = e.id });
+    _ = try tx.emit("download_delete", .{ .download_id = e.id, .restart = false });
     forget(e);
     e.phase = phase;
     e.effect_id = "";
+    e.pass_id = "";
     e.pass = null;
     e.@"error" = err;
     tx.changed = true;
@@ -720,7 +1012,7 @@ fn view(a: A, s: *const h.State) E!View {
             .finished => .finished,
             .failed => .failed,
             .cancelled => .cancelled,
-            else => if (e.started) .reconnecting else .waiting,
+            else => if (!e.started) .waiting else if (running(e) and s.network_available) .downloading else .reconnecting,
         };
         item.* = .{
             .download_id = e.id,
@@ -730,12 +1022,29 @@ fn view(a: A, s: *const h.State) E!View {
             .total = e.total,
             .transport = e.transport,
             .fallback = e.fallback,
-            .waiting_for = if (e.phase == .waiting or e.phase == .stopping) gate(s, e) orelse if (e.phase == .waiting) .queue else null else null,
+            .waiting_for = waitingFor(s, e),
             .can_resume = e.phase == .failed and resumable(e),
             .@"error" = if (e.phase == .failed) e.@"error" else null,
         };
     }
     return .{ .items = items };
+}
+
+fn waitingFor(s: *const h.State, e: Entry) ?Waiting {
+    if (e.phase != .waiting and e.phase != .stopping) return null;
+    if (running(e)) return if (s.network_available) null else .network;
+    if (gate(s, e)) |reason| return reason;
+    if (e.phase == .stopping or busy(e) or e.pass_id.len > 0) return null;
+    // All that is missing backs off after a failure.
+    if (e.slices.len > 0) for (e.slices) |slice| {
+        if (sendable(s, slice)) break;
+    } else return null;
+    return .queue;
+}
+
+fn running(e: Entry) bool {
+    for (e.slices) |slice| if (slice.state == .running) return true;
+    return false;
 }
 
 fn find(tx: *h.Transaction, id: []const u8) ?*Entry {
@@ -768,6 +1077,18 @@ fn size(value: []const u8) ?i64 {
     if (value.len == 0) return null;
     for (value) |c| if (!std.ascii.isDigit(c)) return null;
     return std.fmt.parseInt(i64, value, 10) catch null;
+}
+
+fn gone() h.LocalError {
+    return failure("not_found", "This file no longer exists on the host.", false);
+}
+
+fn untrusted() h.LocalError {
+    return failure("identity", "The host's identity couldn't be verified.", true);
+}
+
+fn unsaved() h.LocalError {
+    return failure("storage_unavailable", "The phone couldn't save this file. Free up some space, then try again.", true);
 }
 
 fn unusable() h.LocalError {

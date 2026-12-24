@@ -45,6 +45,9 @@ const photo_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z
 const step_timeout_ms = 30_000;
 const download_name = "my app.apk";
 const download_bytes = 300_000;
+/// Three slices for the system downloader.
+const sliced_name = "sliced.apk";
+const sliced_bytes = 2 * 8 * 1024 * 1024 + 12_345;
 const watchdog_ms = 240_000;
 
 // ---------------------------------------------------------------------------
@@ -726,14 +729,27 @@ const World = struct {
         }
     }
 
+    fn patternByte(i: usize, version: u8) u8 {
+        return @as(u8, @truncate(i *% 31 +% (i >> 8))) ^ version;
+    }
+
+    /// Writes one version of a file in place, like a rebuild would.
+    fn writePattern(w: *World, name: []const u8, size: usize, version: u8) !void {
+        const bytes = try gpa.alloc(u8, size);
+        defer gpa.free(bytes);
+        for (bytes, 0..) |*byte, i| byte.* = patternByte(i, version);
+        const target = try std.fmt.allocPrint(gpa, "{s}/project/{s}", .{ w.root, name });
+        defer gpa.free(target);
+        const file = try std.Io.Dir.createFileAbsolute(w.io, target, .{ .truncate = false });
+        defer file.close(w.io);
+        try file.writePositionalAll(w.io, bytes, 0);
+    }
+
     /// Owner-side seeding (the desktop's role): one workspace whose project
     /// directory lives in the temporary tree.
     fn seedWorkspace(w: *World) !void {
-        var pattern: [download_bytes]u8 = undefined;
-        for (&pattern, 0..) |*byte, i| byte.* = @truncate(i *% 31 +% (i >> 8));
-        const big = try std.Io.Dir.createFileAbsolute(w.io, w.path("{s}/project/" ++ download_name, .{w.root}), .{});
-        defer big.close(w.io);
-        try big.writeStreamingAll(w.io, &pattern);
+        try w.writePattern(download_name, download_bytes, 0);
+        try w.writePattern(sliced_name, sliced_bytes, 0);
         var scratch = std.heap.ArenaAllocator.init(gpa);
         defer scratch.deinit();
         const a = scratch.allocator();
@@ -873,16 +889,47 @@ const World = struct {
 
 const Timer = struct { id: []u8, generation: []u8, deadline: i64 };
 
-/// The platform side of one download: a private partial file held in memory.
+/// The platform side of one download: a private partial file held in memory,
+/// and every attempt at it.
 const Partial = struct {
+    const Attempt = struct { effect_id: []const u8, body: []const u8, slice: bool };
     /// Outlives the core's per-step scratch memory.
     arena: std.heap.ArenaAllocator = .init(gpa),
     bytes: std.ArrayList(u8) = .empty,
-    effect_id: []const u8 = "",
-    answer: []const u8 = "",
+    attempts: std.ArrayList(Attempt) = .empty,
     requests: std.ArrayList([]const u8) = .empty,
     /// End the next attempt with a dropped connection after this many bytes.
     drop_after: ?usize = null,
+    /// Replace the file on the host before this request.
+    change_before: ?usize = null,
+    restarts: usize = 0,
+
+    fn reset(d: *Partial) void {
+        const arena = d.arena;
+        d.* = .{ .arena = arena };
+        _ = d.arena.reset(.free_all);
+    }
+
+    fn find(d: *Partial, id: []const u8) !Attempt {
+        for (d.attempts.items) |attempt| if (h.eq(attempt.effect_id, id)) return attempt;
+        return error.UnknownAttempt;
+    }
+
+    /// Writes one accepted body and returns the position and failure to report.
+    fn write(d: *Partial, effect: V) !struct { usize, ?Failure } {
+        const attempt = try d.find(str(effect, "request_id"));
+        const offset: usize = @intCast(get(effect, "offset").integer);
+        const dropped = d.drop_after;
+        d.drop_after = null;
+        const lost: ?Failure = if (dropped != null) .{ .kind = "network", .code = "reset" } else null;
+        // The OS keeps nothing of a slice that failed.
+        if (attempt.slice and dropped != null) return .{ offset, lost };
+        const body = attempt.body[0..@min(dropped orelse attempt.body.len, attempt.body.len)];
+        if (get(effect, "truncate").bool) d.bytes.shrinkRetainingCapacity(offset);
+        if (d.bytes.items.len < offset + body.len) try d.bytes.resize(d.arena.allocator(), offset + body.len);
+        @memcpy(d.bytes.items[offset..][0..body.len], body);
+        return .{ offset + body.len, lost };
+    }
 };
 
 const Core = struct {
@@ -995,16 +1042,13 @@ const Core = struct {
             } else if (h.eq(kind, "download_fetch")) {
                 try core.fetchDownload(effect);
             } else if (h.eq(kind, "download_write")) {
-                const d = &core.download;
-                if (!h.eq(str(effect, "request_id"), d.effect_id)) return error.UnknownAttempt;
-                d.bytes.shrinkRetainingCapacity(@intCast(get(effect, "offset").integer));
-                const count = @min(d.drop_after orelse d.answer.len, d.answer.len);
-                try d.bytes.appendSlice(d.arena.allocator(), d.answer[0..count]);
-                push("download_done", .{ .effect_id = d.effect_id, .position = d.bytes.items.len, .@"error" = if (d.drop_after == null) null else @as(?Failure, .{ .kind = "network", .code = "reset" }) });
-                d.drop_after = null;
+                const position, const lost = try core.download.write(effect);
+                push("download_done", .{ .effect_id = str(effect, "request_id"), .position = position, .@"error" = lost });
             } else if (h.eq(kind, "download_stop")) {
-                push("download_done", .{ .effect_id = str(effect, "request_id"), .position = core.download.bytes.items.len, .@"error" = @as(?Failure, .{ .kind = "cancelled", .code = "cancelled" }) });
+                const attempt = try core.download.find(str(effect, "request_id"));
+                push("download_done", .{ .effect_id = attempt.effect_id, .position = if (attempt.slice) 0 else core.download.bytes.items.len, .@"error" = @as(?Failure, .{ .kind = "cancelled", .code = "cancelled" }) });
             } else if (h.eq(kind, "download_delete")) {
+                core.download.restarts += @intFromBool(get(effect, "restart").bool);
                 core.download.bytes.clearRetainingCapacity();
             } else if (h.eq(kind, "http_cancel")) {
                 const id = str(effect, "request_id");
@@ -1102,15 +1146,19 @@ const Core = struct {
         var request: std.ArrayList(u8) = .empty;
         try request.print(a, "GET {s} HTTP/1.1\r\nHost: " ++ public_authority ++ "\r\nConnection: close\r\n", .{url[public_origin.len..]});
         for (items(get(effect, "headers"))) |item| try request.print(a, "{s}: {s}\r\n", .{ str(item, "name"), str(item, "value") });
+        const slice = h.eq(str(effect, "transport"), "system");
+        // What Apple's downloader may do by itself: it must not matter.
+        if (slice) try request.appendSlice(a, "Range: bytes=100-\r\n");
         try request.appendSlice(a, "\r\n");
+        if (core.download.change_before == core.download.requests.items.len) try core.world.writePattern(sliced_name, sliced_bytes, 1);
         try core.download.requests.append(a, request.items);
-        const answer = switch (try httpExchange(a, core.world.proxy.?.port, request.items, 10_000, 1024 * 1024, null)) {
+        const answer = switch (try httpExchange(a, core.world.proxy.?.port, request.items, 10_000, 9 * 1024 * 1024, null)) {
             .response => |response| response,
             .failure => return error.FileFetchFailed,
         };
-        core.download.effect_id = try a.dupe(u8, str(effect, "effect_id"));
-        core.download.answer = answer.body;
-        push("download_response", .{ .effect_id = core.download.effect_id, .status = answer.status, .headers = answer.headers });
+        const id = try a.dupe(u8, str(effect, "effect_id"));
+        try core.download.attempts.append(a, .{ .effect_id = id, .body = answer.body, .slice = slice });
+        push("download_response", .{ .effect_id = id, .status = answer.status, .headers = answer.headers });
     }
 
     fn downloadState(core: *Core, id: []const u8) ![]const u8 {
@@ -1118,12 +1166,9 @@ const Core = struct {
         return "";
     }
 
-    /// Downloads the seeded file with one dropped connection and compares every byte.
-    fn downloadFile(core: *Core, id: []const u8, transport: []const u8) !void {
-        core.download.drop_after = 100_000;
-        core.download.bytes.clearRetainingCapacity();
-        core.download.requests.clearRetainingCapacity();
-        const path = try std.fmt.allocPrint(core.download.arena.allocator(), "{s}/project/" ++ download_name, .{core.world.root});
+    /// Downloads a seeded file and compares every byte with `version` of it.
+    fn downloadFile(core: *Core, id: []const u8, transport: []const u8, name: []const u8, size: usize, version: u8) !void {
+        const path = try std.fmt.allocPrint(core.download.arena.allocator(), "{s}/project/{s}", .{ core.world.root, name });
         try core.intent("download_start", .{ .intent_id = id, .download_id = id, .path = path, .transport = transport });
         try core.waitFor("download", step_timeout_ms, id, struct {
             fn pred(k: *Core, key: []const u8) !bool {
@@ -1132,12 +1177,8 @@ const Core = struct {
                 return h.eq(state, "finished");
             }
         }.pred);
-        try std.testing.expectEqual(@as(usize, 2), core.download.requests.items.len);
-        const second = core.download.requests.items[1];
-        try std.testing.expect(std.mem.indexOf(u8, second, "Range: bytes=100000-\r\n") != null);
-        try std.testing.expect(std.mem.indexOf(u8, second, "If-Range: \"") != null);
-        try std.testing.expectEqual(@as(usize, download_bytes), core.download.bytes.items.len);
-        for (core.download.bytes.items, 0..) |byte, i| if (byte != @as(u8, @truncate(i *% 31 +% (i >> 8)))) return error.WrongDownloadedByte;
+        try std.testing.expectEqual(size, core.download.bytes.items.len);
+        for (core.download.bytes.items, 0..) |byte, i| if (byte != World.patternByte(i, version)) return error.WrongDownloadedByte;
     }
 
     /// Opens `path` like the phone's viewer and returns the operation's state.
@@ -1562,13 +1603,29 @@ test "K-14 contract: real core pairs, syncs, runs an approval turn, and signs ou
         try std.testing.expectEqualStrings("failed", try core.openFile("k14-clip-unknown", unknown, "audio"));
         try std.testing.expectEqual(@as(u16, 404), core.file_status);
     }
-    // A dropped download resumes with a Range, by bearer and by file pass.
-    try core.downloadFile("k14-app", "app");
+    // A dropped download of the app's own resumes with a Range.
+    core.download.drop_after = 100_000;
+    try core.downloadFile("k14-app", "app", download_name, download_bytes, 0);
+    try std.testing.expectEqual(@as(usize, 2), core.download.requests.items.len);
     try std.testing.expect(std.mem.indexOf(u8, core.download.requests.items[0], "Authorization: Bearer ") != null);
-    try core.downloadFile("k14-system", "system");
-    const pass_request = core.download.requests.items[0];
-    try std.testing.expect(std.mem.indexOf(u8, pass_request, "X-Verde-File-Pass: ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, pass_request, "Authorization") == null);
+    try std.testing.expect(std.mem.indexOf(u8, core.download.requests.items[1], "Range: bytes=100000-\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, core.download.requests.items[1], "If-Range: \"") != null);
+    // The system downloader's slices: a dropped one is asked for again, alone.
+    core.download.reset();
+    core.download.drop_after = 100_000;
+    try core.downloadFile("k14-system", "system", sliced_name, sliced_bytes, 0);
+    try std.testing.expectEqual(@as(usize, 4), core.download.requests.items.len);
+    for (core.download.requests.items) |request| {
+        try std.testing.expect(std.mem.indexOf(u8, request, "X-Verde-File-Pass: ") != null);
+        try std.testing.expect(std.mem.indexOf(u8, request, "Authorization") == null);
+    }
+    // Rewritten in place between two slices: only the new version arrives.
+    core.download.reset();
+    core.download.change_before = 1;
+    try core.downloadFile("k14-changed", "system", sliced_name, sliced_bytes, 1);
+    try std.testing.expectEqual(@as(usize, 1), core.download.restarts);
+    try std.testing.expectEqual(@as(usize, 6), core.download.requests.items.len);
+    const pass_request = core.download.requests.items[5];
     // Sign-out refuses to race a secure-store write: let the cleared draft's write finish.
     try core.waitFor("draft write settled", step_timeout_ms, {}, struct {
         fn pred(k: *Core, _: void) !bool {

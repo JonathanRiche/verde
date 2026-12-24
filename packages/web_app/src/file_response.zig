@@ -58,9 +58,13 @@ pub fn entityTag(buffer: *[128]u8, stat: std.Io.File.Stat) []const u8 {
     }) catch unreachable;
 }
 
+/// `one_version` (saved files): a file edited during the response never ends as
+/// a complete one. Views leave it off, so a log that still grows can be read.
+pub const Options = struct { one_version: bool = false };
+
 /// Send only from the confined file, never reopen a path. Memory is 64 KiB
 /// regardless of file size; a truncated file/failed read aborts the connection.
-pub fn respond(io: std.Io, request: *std.http.Server.Request, file: std.Io.File, stat: std.Io.File.Stat, extra_headers: []const std.http.Header) !void {
+pub fn respond(io: std.Io, request: *std.http.Server.Request, file: std.Io.File, stat: std.Io.File.Stat, extra_headers: []const std.http.Header, options: Options) !void {
     var range_value: ?[]const u8 = null;
     var invalid = false;
     var if_range: ?[]const u8 = null;
@@ -113,6 +117,46 @@ pub fn respond(io: std.Io, request: *std.http.Server.Request, file: std.Io.File,
         };
         return request.respond("invalid_range\n", .{ .status = .range_not_satisfiable, .extra_headers = headers[0..count] });
     }
+    try stream(io, request, file, stat, range, if (partial) .partial_content else .ok, headers[0..count], options.one_version);
+}
+
+/// `from..to` of a file, `to` exclusive. An empty file has the one slice 0..0.
+pub const Slice = struct {
+    from: u64,
+    to: u64,
+
+    pub fn parse(from: ?[]const u8, to: ?[]const u8) !Slice {
+        const slice: Slice = .{ .from = try decimal(from orelse return error.InvalidRange), .to = try decimal(to orelse return error.InvalidRange) };
+        if (slice.to < slice.from) return error.InvalidRange;
+        return slice;
+    }
+};
+
+/// One slice as a complete 200 response for a phone's system downloader. That
+/// downloader may resume a broken transfer with a Range of its own, so nothing
+/// here offers one: Range is ignored, and no Accept-Ranges, ETag or Last-Modified
+/// is sent. The slice, total and version are in Verde's headers instead.
+pub fn respondSlice(io: std.Io, request: *std.http.Server.Request, file: std.Io.File, stat: std.Io.File.Stat, slice: Slice, extra_headers: []const std.http.Header) !void {
+    std.debug.assert(slice.from <= slice.to and slice.to <= stat.size);
+    var slice_buffer: [96]u8 = undefined;
+    var tag_buffer: [128]u8 = undefined;
+    var headers: [32]std.http.Header = undefined;
+    std.debug.assert(extra_headers.len + 2 <= headers.len);
+    @memcpy(headers[0..extra_headers.len], extra_headers);
+    headers[extra_headers.len] = .{ .name = "x-verde-slice", .value = std.fmt.bufPrint(&slice_buffer, "{d}-{d}/{d}", .{ slice.from, slice.to, stat.size }) catch unreachable };
+    headers[extra_headers.len + 1] = .{ .name = "x-verde-file-etag", .value = entityTag(&tag_buffer, stat) };
+    try stream(io, request, file, stat, .{ .start = slice.from, .length = slice.to - slice.from }, .ok, headers[0 .. extra_headers.len + 2], true);
+}
+
+/// Whether the open file is still the version `stat` describes.
+fn sameVersion(io: std.Io, file: std.Io.File, stat: std.Io.File.Stat) bool {
+    var before: [128]u8 = undefined;
+    var after: [128]u8 = undefined;
+    const now = file.stat(io) catch return false;
+    return std.mem.eql(u8, entityTag(&before, stat), entityTag(&after, now));
+}
+
+fn stream(io: std.Io, request: *std.http.Server.Request, file: std.Io.File, stat: std.Io.File.Stat, range: ByteRange, status: std.http.Status, headers: []const std.http.Header, one_version: bool) !void {
     var buffer: [64 * 1024]u8 = undefined;
     // Discover an initial I/O failure before committing the success headers.
     // Once streaming starts, later failures must close the connection instead.
@@ -130,11 +174,12 @@ pub fn respond(io: std.Io, request: *std.http.Server.Request, file: std.Io.File,
         }
     else
         0;
-    if (request.head.method != .HEAD and range.length != 0 and first_n == 0)
+    if (request.head.method != .HEAD and ((range.length != 0 and first_n == 0) or
+        (one_version and first_n == range.length and !sameVersion(io, file, stat))))
         return request.respond("file_changed\n", .{ .status = .internal_server_error });
     var response = try request.respondStreaming(&.{}, .{
         .content_length = range.length,
-        .respond_options = .{ .status = if (partial) .partial_content else .ok, .extra_headers = headers[0..count] },
+        .respond_options = .{ .status = status, .extra_headers = headers },
     });
     if (request.head.method == .HEAD) return response.flush();
     try response.writer.writeAll(buffer[0..first_n]);
@@ -144,6 +189,9 @@ pub fn respond(io: std.Io, request: *std.http.Server.Request, file: std.Io.File,
         const chunk = buffer[0..@intCast(@min(remaining, buffer.len))];
         const n = try file.readPositional(io, &.{chunk}, offset);
         if (n == 0) return error.UnexpectedEndOfFile;
+        // Every byte has been read by now. Hold back the last ones if the file
+        // changed meanwhile: the short body can't be taken for a complete one.
+        if (one_version and n == remaining and !sameVersion(io, file, stat)) return error.FileChanged;
         try response.writer.writeAll(chunk[0..n]);
         offset += n;
         remaining -= n;
@@ -177,8 +225,105 @@ fn testResponse(file: std.Io.File, method: []const u8, range: []const u8) ![]u8 
     try respond(std.testing.io, &request, file, try file.stat(std.testing.io), &.{
         .{ .name = "content-type", .value = "text/plain; charset=utf-8" },
         .{ .name = "content-disposition", .value = "inline" },
-    });
+    }, .{});
     return output.toOwnedSlice();
+}
+
+test "a file edited while it is sent never ends as a complete copy" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const size = 1024 * 1024;
+    const file = try tmp.dir.createFile(io, "app.apk", .{ .read = true });
+    defer file.close(io);
+    try file.setLength(io, size);
+    // Rewrites one byte in place once the response is under way.
+    const Editing = struct {
+        file: std.Io.File,
+        writer: std.Io.Writer,
+        sent: usize = 0,
+        edited: bool = false,
+        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const self: *@This() = @fieldParentPtr("writer", w);
+            var n: usize = 0;
+            for (data[0 .. data.len - 1]) |bytes| n += bytes.len;
+            n += data[data.len - 1].len * splat;
+            self.sent += w.end + n;
+            w.end = 0;
+            if (!self.edited and self.sent > 100_000) {
+                self.edited = true;
+                self.file.writePositionalAll(std.testing.io, "x", size / 2) catch return error.WriteFailed;
+            }
+            return n;
+        }
+    };
+    const Case = struct { mode: enum { save, view, slice }, whole: bool };
+    for ([_]Case{ .{ .mode = .save, .whole = false }, .{ .mode = .slice, .whole = false }, .{ .mode = .view, .whole = true } }) |case| {
+        var input = std.Io.Reader.fixed("GET /api/file HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        var out_buffer: [4096]u8 = undefined;
+        var out: Editing = .{ .file = file, .writer = .{ .vtable = &.{ .drain = Editing.drain }, .buffer = &out_buffer } };
+        var server = std.http.Server.init(&input, &out.writer);
+        var request = try server.receiveHead();
+        const stat = try file.stat(io);
+        const result = switch (case.mode) {
+            .save => respond(io, &request, file, stat, &.{}, .{ .one_version = true }),
+            .view => respond(io, &request, file, stat, &.{}, .{}),
+            // The last slice of the file is no exception.
+            .slice => respondSlice(io, &request, file, stat, .{ .from = 1024, .to = size }, &.{}),
+        };
+        try t.expect(out.edited);
+        if (case.whole) {
+            try result;
+            try t.expect(out.sent > size);
+        } else {
+            try t.expectError(error.FileChanged, result);
+            try t.expect(out.sent < size - 1024);
+        }
+    }
+}
+
+test "a slice is a complete response that offers nothing to resume" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "text.txt", .data = "0123456789" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "empty", .data = "" });
+    const Case = struct { file: []const u8 = "text.txt", method: []const u8 = "GET", from: u64, to: u64, slice: []const u8, length: []const u8, body: []const u8 };
+    for ([_]Case{
+        .{ .from = 0, .to = 4, .slice = "x-verde-slice: 0-4/10\r\n", .length = "content-length: 4\r\n", .body = "0123" },
+        .{ .from = 4, .to = 10, .slice = "x-verde-slice: 4-10/10\r\n", .length = "content-length: 6\r\n", .body = "456789" },
+        .{ .method = "HEAD", .from = 4, .to = 10, .slice = "x-verde-slice: 4-10/10\r\n", .length = "content-length: 6\r\n", .body = "" },
+        .{ .file = "empty", .from = 0, .to = 0, .slice = "x-verde-slice: 0-0/0\r\n", .length = "content-length: 0\r\n", .body = "" },
+    }) |case| {
+        const file = try tmp.dir.openFile(io, case.file, .{});
+        defer file.close(io);
+        const stat = try file.stat(io);
+        var tag_buffer: [128]u8 = undefined;
+        const tag = entityTag(&tag_buffer, stat);
+        // A downloader that adds a Range of its own still gets the whole slice.
+        const wire = try std.fmt.allocPrint(t.allocator, "{s} /api/file HTTP/1.1\r\nHost: localhost\r\nRange: bytes=2-\r\nIf-Range: {s}\r\n\r\n", .{ case.method, tag });
+        defer t.allocator.free(wire);
+        var input = std.Io.Reader.fixed(wire);
+        var output: std.Io.Writer.Allocating = .init(t.allocator);
+        defer output.deinit();
+        var server = std.http.Server.init(&input, &output.writer);
+        var request = try server.receiveHead();
+        try respondSlice(io, &request, file, stat, .{ .from = case.from, .to = case.to }, &.{});
+        const response = output.written();
+        const body_start = std.mem.indexOf(u8, response, "\r\n\r\n").? + 4;
+        const head = response[0..body_start];
+        try t.expect(std.mem.indexOf(u8, head, "200 OK") != null);
+        try t.expect(std.mem.indexOf(u8, head, case.slice) != null);
+        try t.expect(std.mem.indexOf(u8, head, case.length) != null);
+        try t.expect(std.mem.indexOf(u8, head, "x-verde-file-etag: \"") != null and std.mem.indexOf(u8, head, tag) != null);
+        for ([_][]const u8{ "\r\netag:", "last-modified:", "accept-ranges:", "content-range:" }) |name| try t.expect(std.mem.indexOf(u8, head, name) == null);
+        try t.expectEqualStrings(case.body, response[body_start..]);
+    }
+    try t.expectEqual(Slice{ .from = 3, .to = 9 }, try Slice.parse("3", "9"));
+    for ([_][2]?[]const u8{ .{ null, "9" }, .{ "3", null }, .{ "9", "3" }, .{ "-1", "3" }, .{ "", "3" }, .{ "0", "18446744073709551616" } }) |bad|
+        try t.expectError(error.InvalidRange, Slice.parse(bad[0], bad[1]));
 }
 
 test "file HTTP responses preserve small text and implement range and HEAD headers" {

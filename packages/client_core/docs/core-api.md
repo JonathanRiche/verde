@@ -664,7 +664,7 @@ give up. The platform moves bytes and reports facts; it makes no such decision.
 
 | Intent | Payload |
 | --- | --- |
-| `download_start` | `download_id,path,transport:app\|system,resume?:{received,total?,validator?,attach}`. `download_id` is chosen by the platform (`[A-Za-z0-9_-]{1,64}`), names its private partial file and is never reused. `path` is what `file_open` takes: an absolute host path or a `verde-attachment:` video reference. `resume` continues a file saved by an earlier process. Fails with `invalid_path`, `unavailable` (not paired) or `busy` (same ID, or 16 unfinished downloads). |
+| `download_start` | `download_id,path,transport:app\|system,resume?:{received,total?,validator?,saved:[{start,end}],attached:[{start,end}]}`. `download_id` is chosen by the platform (`[A-Za-z0-9_-]{1,64}`), names its private partial file and is never reused. `path` is what `file_open` takes: an absolute host path or a `verde-attachment:` video reference. `resume` continues a file saved by an earlier process. Fails with `invalid_path`, `unavailable` (not paired) or `busy` (same ID, or 16 unfinished downloads). |
 | `download_retry` | `download_id`; a `failed` download continues from its saved bytes with a fresh retry budget. |
 | `download_cancel` | `download_id`; ends it and deletes its bytes. Final, also when it races with the last byte. |
 | `download_dismiss` | `download_id`; removes a finished, failed or cancelled entry **and its private file**. Send it after the finished file has been copied to its destination. |
@@ -680,13 +680,15 @@ total?,transport,fallback?,waiting_for?,can_resume,error?}`.
 | --- | --- |
 | `waiting` | Not started yet. |
 | `downloading` | Bytes are arriving: `received` of `total`. |
-| `reconnecting` | Was running and will continue by itself from `received`. |
+| `reconnecting` | Was running and will continue by itself from the bytes already saved. |
 | `finished` | The private file is complete (`received == total`). |
 | `failed` | `error.message` is the reason in plain words. `error.retryable`: show Retry. `can_resume`: Retry continues from `received`; otherwise it starts over. |
 | `cancelled` | The user ended it; its bytes are gone. |
 
 `waiting_for` explains `waiting`/`reconnecting`: `network`, `host` (not connected),
-`app` (verde must be open), `queue` (two run at a time). `fallback` is set when a
+`app` (verde must be open), `queue` (two `app` or four `system` downloads run at a
+time). In `system` downloads `received` is the saved slices plus the bytes arriving
+in others, so it drops when a slice fails and has to start again. `fallback` is set when a
 `system` download continues as `app`: `host_too_old` (the gateway has no file
 passes) or `not_supported` (attached videos have none). `transport` then says
 `app`: tell the user it runs only while verde is open.
@@ -700,18 +702,18 @@ Error codes: `forbidden`, `not_found`, `unauthorized`, `identity`,
 
 | Effect | Executor contract |
 | --- | --- |
-| `download_fetch` | `effect_id` names the **attempt**. `download_id,transport,attach,url,headers,offset,end?,idle_timeout_ms,tls`. Send one GET with exactly these headers. `end` (inclusive last byte) is null today; it is reserved for several ranges at once. |
-| `download_write` | `request_id` (the attempt), `download_id,offset,truncate,total,validator?,progress_interval_ms`. Permission to write that attempt's body, its first byte at `offset`. With `truncate`, first cut the file to `offset`. |
+| `download_fetch` | `effect_id` names the **attempt**. `download_id,transport,attach,url,headers,offset,end?,total?,validator?,idle_timeout_ms,tls`. Send one GET with exactly these headers. `app`: one attempt at a time, from `offset` to the end of the file; `end`, `total` and `validator` are null. `system`: one slice, file bytes `offset..end` (`end` **exclusive**), of the version `validator` with `total` bytes. |
+| `download_write` | `request_id` (the attempt), `download_id,offset,truncate,total,validator?,progress_interval_ms`. Permission to write that attempt's body, its first byte at `offset`. With `truncate` (`app`), first cut the file to `offset`. Without (`system`), other slices may already be saved behind it: never cut the file. |
 | `download_stop` | `request_id`; end that attempt, **keep** its bytes, then report `download_done`. Unknown or finished attempts are ignored. |
-| `download_delete` | `download_id`; end any attempt and delete the private file. Report nothing. Idempotent. |
+| `download_delete` | `download_id,restart`; end **every** attempt first, then delete the bytes and the list of saved slices. Report nothing. Idempotent. `restart: true`: the file changed or its bytes can't be used, and the download goes on or can be retried under the same ID, so keep its record (path, destination); `download_fetch` may follow in the same batch. `false`: it is over, delete the record too. |
 
 ### Platform events
 
 | Event | Payload |
 | --- | --- |
-| `download_response` | `effect_id,status,headers:[{name,value}]`, once per attempt, before any byte is written. Include at least Content-Length, Content-Range, Content-Encoding, ETag and Last-Modified, as received. |
+| `download_response` | `effect_id,status,headers:[{name,value}]`, once per attempt, before any byte is written. Include at least Content-Length, Content-Range, Content-Encoding, ETag, Last-Modified, X-Verde-Slice and X-Verde-File-ETag, as received (names match in any case). |
 | `download_progress` | `effect_id,position`: absolute file position on disk, at most every `progress_interval_ms`. |
-| `download_done` | `effect_id,position,error:TransportFailure\|null`: exactly once per attempt, also after `download_stop` (kind `cancelled`). `position` is the file's length once this attempt's bytes are written out. |
+| `download_done` | `effect_id,position,error:TransportFailure\|null`: exactly once per attempt, also after `download_stop` (kind `cancelled`). `position` is where this attempt's bytes in the file end once they are written out: the file's length for `app`, and `end` for a complete slice. |
 
 ### What a platform must do
 
@@ -725,7 +727,7 @@ Error codes: `forbidden`, `not_found`, `unauthorized`, `identity`,
    before `download_write`. The core answers in the same batch, with
    `download_write` or `download_stop`.
 4. Write at positions from `offset`, not by blind append. Keep state per attempt
-   (`effect_id`), never one global "current download": two run at once, and a late
+   (`effect_id`), never one global "current download": several run at once, and a late
    callback of an old attempt must not touch the new one's bytes.
 5. Report `position` only for bytes already written. Report a failed write (full
    storage) as `resource/unavailable`, a certificate or pin failure as kind `tls`,
@@ -740,48 +742,99 @@ Error codes: `forbidden`, `not_found`, `unauthorized`, `identity`,
 8. When `finished` appears, export the private file, then send `download_dismiss`.
    If the destination can't be written, keep the file and offer another
    destination; nothing has to be downloaded again.
-9. `shutdown` only stops attempts. At startup delete every private file that is not
-   passed back through `resume`; the core persists nothing about downloads.
+9. `shutdown` stops `app` attempts; the OS keeps `system` tasks. At startup delete
+   every private file that is not passed back through `resume`; the core persists
+   nothing about downloads.
 10. Sign-out, removing the host, a revoked pairing and a changed host identity
     arrive as `download_delete`.
 
-To continue after process death, persist `download_id`, `path`, `transport` and the last
+To continue an `app` download after process death, persist `download_id`, `path`, `transport` and the last
 `download_write`'s `total` and `validator` with the file, then send
 `download_start` with `resume.received` = the file's length. Without `total` and
 `validator` the core starts over.
 
 ### `system`: iOS's background downloader
 
-The access token lives 15 minutes and is replaced on refresh, so the core first
-trades it for a **file pass** (`POST /api/file/pass`, one file, one hour) and puts
-the pass into `headers` in place of `Authorization`. This needs verde open;
-afterwards attempts start in the background too, until the pass expires
-(`waiting_for: app`). The pass is a secret: only in that request, never stored or logged.
+**The access token never goes to the system downloader**, whatever the host's
+version. It lives 15 minutes, while the OS keeps a task's headers for as long as
+the task waits. The core first trades it for a **file pass** (`POST /api/file/pass`;
+[gateway contract](../../web_app/README.md#file-passes)): read-only, bound to this
+phone, this file and this version of it (size, modification and change time,
+inode), valid for one hour. Only the pass is in a `system` attempt's `headers`.
+Getting one needs verde open. The pass is a secret: it belongs in that request
+only, never in a URL, a record or a log.
 
-- Use one background `URLSession` download task per attempt, with the given
-  headers. Background sessions give no response callback for download tasks:
-  report `download_response` on the first `didWriteData`, or on completion if that
-  comes first. A status other than 200/206 has an error body, never file bytes.
-- The OS writes its own temporary file holding only this response's bytes. Until
-  the task ends, `position` is `offset` + bytes received. On completion move the
-  temporary file somewhere private inside the delegate callback, wait for
-  `download_write`, truncate the partial file to `offset`, append, delete the
-  temporary file, and then report `download_done`. If the OS discarded a failed
-  task's bytes, `position` is the unchanged file length (OS resume data isn't used).
-- After a relaunch, recreate the host, restore the pairing, then send
-  `download_start` with `transport:system` and `resume` **including** `attach:true` for
-  each task the session still has or has just finished; `received` is the
-  `offset` that task began at. The core answers with `download_fetch{attach:true}`
-  and empty `url`/`headers`, at once and without a connection. Bind that `effect_id` to
-  the existing task and report as usual; the pin stays the one the task was
-  created with. If the task is gone, report `download_done` with the file's length
-  and `cancelled`; a normal attempt follows.
-- A gateway without passes answers 404. The core then continues as `app` with
-  `fallback: host_too_old`, with no action needed beyond showing it.
+**Slices.** The answer with the pass names the file's size and ETag, so the core
+cuts the file at once: 8 MiB each, longer for files over 512 MiB so that there are
+at most 64. It emits one `download_fetch` per slice, all in one batch, because the
+OS delays tasks created in the background. Each slice is in the URL
+(`from`, exclusive `to`) and answered by a complete **200** whose Content-Length is
+the slice. Requests carry no Range or If-Range, and answers no Accept-Ranges, ETag or
+Last-Modified, so the OS has nothing to resume by and restarts a broken slice
+from its first byte. The gateway ignores a Range the OS adds anyway. The slice and
+version are in `X-Verde-Slice: <from>-<to>/<total>` and `X-Verde-File-ETag`, which the
+core compares before anything is written; a 206 is never accepted.
+
+What the platform does, besides the list above:
+
+- Create one background `URLSession` download task per `download_fetch`, for all of
+  them at once, with exactly the given headers. **Before** resuming a task,
+  persist in the download's record `total`, `validator` and the slice (`offset`, `end`),
+  and tie the task to it (for example `taskDescription` = ID, `offset`, `end`).
+- Background sessions give no response callback for download tasks: report
+  `download_response` on the first `didWriteData`, or on completion if that comes
+  first. A status other than 200 has an error body, never file bytes.
+- The OS writes its own temporary file. Until the task ends, report progress as
+  `position` = `offset` + bytes received. If the OS restarts the slice, `position`
+  goes back; the core keeps showing the highest one.
+- On completion move the temporary file somewhere private inside the delegate
+  callback and wait for `download_write`. Copy it into the partial file **at**
+  `offset` (slices finish in any order; the file may have holes), flush it, only then
+  add the slice to the record's saved list, delete the temporary file, and report
+  `download_done` with `position` = `end`. If the body is not exactly `end - offset`
+  bytes long, don't add it, and report `position` = `offset` and `network`. In that order a crash can lose a slice but
+  never claims one that isn't there. Any other end reports the failure with
+  `position` = `offset`; nothing of a partial slice is kept.
+- `download_delete` cancels all of the ID's tasks, deletes the partial and temporary
+  files and empties the saved list **before** later effects of the batch run.
+- Don't trust the partial file's length: the last slice may be saved first. The
+  download is complete only when the view says `finished`.
+
+After a relaunch, recreate the host, restore the pairing, then send `download_start`
+with `transport: system` and `resume`:
+
+| Field | Value |
+| --- | --- |
+| `total`, `validator` | From the record. Without both the core deletes and starts over. |
+| `saved` | Every slice in the saved list. |
+| `attached` | Every slice whose task the session still has, or that finished without `download_done` having been reported. A slice is in `saved` or `attached`, never in both. |
+| `received` | Not used. A download that fell back to `app` is recorded as `app` and continues with `transport: app` and its `received`. |
+
+The core answers with one `download_fetch{attach:true}` per attached slice, with empty
+`url`/`headers`, at once and without a connection, also in the background. Bind that
+`effect_id` to the existing task by `offset` and report as usual; the pin stays the
+one the task was created with. If the task is gone, report `download_done` with
+`position` = `offset` and `cancelled`. Slices in neither list are fetched when verde is
+open and has a new pass.
+
+What happens when something goes wrong:
+
+- **A slice fails:** it alone is asked for again, with the same pass while that is
+  valid, also in the background. After five failures without any slice being saved
+  the download fails; saved slices stay, and Retry fetches the missing ones.
+- **The pass expires** (401): saved slices stay, running tasks end one by one, and the
+  download waits (`waiting_for: app`) until verde is open to get a new pass. A
+  fresh pass that is refused too is `unauthorized`.
+- **The file changes** (412, or a new pass for another size or ETag):
+  `download_delete{restart:true}`, then all slices again with a new pass.
+- **The phone is unpaired, or loses `repository:read`** (403): `forbidden`.
+- **The gateway has no passes** (404 or 405 without `file_not_found`): the download runs
+  as `app` with `fallback: host_too_old`, inside the app and only while it is open.
+  The platform does nothing but show it, and records `transport: app`.
 
 ### Core rules (for reference)
 
-- Resume sends `Range: bytes=<received>-` and `If-Range` with the strong ETag, or
+- `app` resume sends `Range: bytes=<received>-` and `If-Range` with the strong ETag, or
   Last-Modified from gateways without ETags. Weak ETags are ignored.
 - 206 is joined only if start, last byte, total and validator all match. 200, another
   total or another validator starts from zero. 416 finishes only when every byte
@@ -790,10 +843,17 @@ afterwards attempts start in the background too, until the pass expires
   a row; an attempt that adds 64 KiB resets the count. Waiting for the network or
   host costs nothing. After three failed connections in a row the core re-checks
   the host connection once.
-- 401 gets one fresh token (or pass). 403, 404/410, a TLS identity failure and
+- 409 and 412 mean another version and start from zero. 401 gets one fresh token (or pass). 403, 404/410, a TLS identity failure and
   full storage are not retried automatically.
-- Known limits: with an old gateway a change of equal size within one second can't
-  be seen, and a file edited while one response streams isn't detected at all.
+- A file edited while it is being sent: before the last bytes the gateway checks the
+  open file again and drops the connection if it changed, so the copy is never
+  complete; the next attempt sees the new version.
+- Known limits: older gateways don't make that check, and send only Last-Modified, so
+  a change of equal size within one second can't be seen. The check trusts the
+  file system's times: writes through a memory map may show up late, and on Linux
+  before 6.13 so may a write within a few milliseconds of the previous look.
+  Unpairing refuses the next request, but doesn't cut a response already running.
+  A slice that never gets through in one piece makes no progress.
 
 ## Per-chat Git changes (mobile)
 

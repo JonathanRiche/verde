@@ -293,7 +293,12 @@ return 500. These errors contain short JSON reasons. Authentication failures
 retain the existing 401/403 behavior, except that an unreachable daemon answers a
 paired device with 503, so a client retries instead of reading a refusal. If a read or client connection fails after
 headers are sent, the connection closes with a truncated body rather than falsely
-completing the advertised length. Concurrent file edits are not snapshotted.
+completing the advertised length. Concurrent file edits are not snapshotted; with
+`download=1` the open file is checked again before the last bytes, and the
+connection closes if it was edited meanwhile, so a mixed copy never looks complete.
+Views leave that out: a log that keeps growing stays readable. A `download=1`
+client that accepts no byte for two minutes is disconnected (Linux); a slow one
+that still reads, and a paused media player, are not.
 Office conversion at `/api/preview` retains its separate 32 MiB limit (413).
 
 Mobile clients should remove their 32 MiB download rejection and use this route
@@ -306,20 +311,40 @@ check `ETag` (or `Last-Modified`) and size before appending since workspace file
 ### File passes
 
 `POST /api/file/pass` with `{"path":"<absolute host path>"}` lets a paired device with
-`repository:read` trade its Bearer credential for a pass that reads that one file:
-`{"pass":"<64 hex>","expires_in_ms":3600000}`. It exists for a phone's system
-downloader, which outlives the 15-minute access token. Browser sessions and the
-owner token get 403; the path is checked for shape only, so 404 always means
-a gateway without passes.
+`repository:read` trade its Bearer credential for a pass that reads this version of
+that one file, in slices:
+`{"pass":"<64 hex>","expires_in_ms":3600000,"size":<bytes>,"etag":"<ETag>"}`.
+It exists for a phone's system downloader, which outlives the 15-minute access token
+and must never hold it. Browser sessions and the owner token get 403. The file goes
+through the checks of `/api/file`: 403 `path_outside_workspace`, 404 `file_not_found`.
+A gateway without passes answers 404 `not_found`.
 
-Send it as `X-Verde-File-Pass` on `GET|HEAD /api/file` with the same `path`; the
-gateway then ignores other credentials. Ranges work as above; every other
-route, method and path refuses it. Each use asks the daemon whether the device is
-still paired with `repository:read` (otherwise 403) and goes through the same
-confinement. A pass survives token refreshes and ends after an hour, when its
-device is unpaired, or when the gateway restarts (401). The gateway keeps only
-hashes, in memory: 8 per device (the oldest goes first), 128 in total (then 503).
-Never put a pass in a URL or a log.
+Send it as `X-Verde-File-Pass` on
+`GET|HEAD /api/file?path=<same path>&from=<first byte>&to=<exclusive end>[&download=1]`;
+the gateway then ignores other credentials. Every other route, method and path
+refuses it. The answer is a complete 200 for just that slice:
+
+- `Content-Length` is the slice, `X-Verde-Slice: <from>-<to>/<total>` its place and
+  `X-Verde-File-ETag` the file's ETag. A missing, reversed or too long slice is 400
+  `invalid_slice`; an empty file has the slice `0-0/0`.
+- There is no `ETag`, `Last-Modified`, `Accept-Ranges` or 206, and Range and If-Range are
+  ignored: a system downloader that resumes by itself can't join wrong bytes.
+
+Each use asks the daemon whether the device is still paired with `repository:read`,
+goes through the same confinement, and compares the open file with the version the
+pass was issued for:
+
+| Answer | Meaning |
+| --- | --- |
+| 401 | Unknown or expired pass, or one for another path. Ask for a new one. |
+| 403 | The device is unpaired or lost its scope, or the file is outside every workspace. |
+| 412 `file_changed` | The file is another version now. Start over with a new pass. |
+| 503 | The daemon can't be asked right now. |
+
+A pass survives token refreshes and ends after an hour (time the computer sleeps
+counts), when its device is unpaired, or when the gateway restarts. The gateway
+keeps only hashes, in memory: 8 per device (the oldest goes first), 128 in total
+(then 503). Never put a pass in a URL or a log.
 
 ## Attached video route
 

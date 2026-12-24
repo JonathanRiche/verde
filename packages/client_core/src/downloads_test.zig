@@ -576,7 +576,52 @@ fn passReply(f: *Fixture, request: V, status: u16, body: []const u8) !V {
     return f.event("http_response", .{ .effect_id = str(request, "effect_id"), .generation = str(request, "generation"), .status = status, .headers = &[_]H{}, .body_base64 = encoded, .@"error" = null });
 }
 
-test "the system downloader gets a pass, keeps running in the background and replaces an expired pass" {
+const PASS_BODY = "{\"pass\":\"secret-pass\",\"expires_in_ms\":3600000,\"size\":98566144,\"etag\":\"\\\"v1\\\"\"}";
+const SLICE = downloads.SLICE_BYTES;
+
+/// Starts a `system` download and returns its slices, in order.
+fn slices(f: *Fixture, id: []const u8) ![]V {
+    const ask = try only(try f.startWith(id, PATH, "system", null), "http_request");
+    return fetches(f, try passReply(f, ask, 200, PASS_BODY));
+}
+
+/// Every slice request in a batch. Whatever the batch is about, no request for
+/// the OS's downloader carries the access token, a Range or the pass in its URL.
+fn fetches(f: *Fixture, batch: V) ![]V {
+    var found: std.ArrayList(V) = .empty;
+    for (batch.object.get("effects").?.array.items) |e| if (h.eq(str(e, "type"), "download_fetch")) {
+        try eql("system", str(e, "transport"));
+        for ([_][]const u8{ "Authorization", "Range", "If-Range" }) |name| try expect(header(e, name) == null);
+        try expect(std.mem.indexOf(u8, str(e, "url"), "secret") == null);
+        try found.append(f.a(), e);
+    };
+    return found.items;
+}
+
+fn sliceAnswer(f: *Fixture, fetch: V, etag: []const u8) ![]const H {
+    const from = int(fetch, "offset");
+    const to = int(fetch, "end");
+    const headers = [_]H{
+        .{ .name = "Content-Length", .value = try std.fmt.allocPrint(f.a(), "{d}", .{to - from}) },
+        .{ .name = "X-Verde-Slice", .value = try std.fmt.allocPrint(f.a(), "{d}-{d}/{d}", .{ from, to, int(fetch, "total") }) },
+        .{ .name = "X-Verde-File-Etag", .value = etag },
+    };
+    return f.a().dupe(H, &headers);
+}
+
+fn accept(f: *Fixture, fetch: V) !void {
+    const write = try only(try f.respond(fetch, 200, try sliceAnswer(f, fetch, ETAG)), "download_write");
+    try eql(str(fetch, "effect_id"), str(write, "request_id"));
+    try expectEqual(int(fetch, "offset"), int(write, "offset"));
+    try expect(!write.object.get("truncate").?.bool);
+}
+
+fn save(f: *Fixture, fetch: V) !V {
+    try accept(f, fetch);
+    return f.done(fetch, int(fetch, "end"), null);
+}
+
+test "a system download is cut into slices up front and finishes with the last one, in any order" {
     var f = try Fixture.init();
     defer f.deinit();
     const started = try f.startWith("s1", PATH, "system", null);
@@ -584,51 +629,339 @@ test "the system downloader gets a pass, keeps running in the background and rep
     const ask = try only(started, "http_request");
     try eql("https://host.example/api/file/pass", str(ask, "url"));
     try eql("POST", str(ask, "method"));
-    const body = "{\"pass\":\"secret-pass\",\"expires_in_ms\":3600000}";
-    const fetch = try only(try passReply(&f, ask, 200, body), "download_fetch");
-    try eql("system", str(fetch, "transport"));
-    try eql("secret-pass", header(fetch, downloads.PASS_HEADER).?);
-    try expect(header(fetch, "Authorization") == null);
-    try expect(std.mem.indexOf(u8, str(fetch, "url"), "pass") == null);
+    const parts = try fetches(&f, try passReply(&f, ask, 200, PASS_BODY));
+    // 94 MB: every slice is handed over at once, and they cover the file without gaps.
+    try expectEqual(12, parts.len);
+    var at: i64 = 0;
+    for (parts) |part| {
+        try expectEqual(at, int(part, "offset"));
+        at = int(part, "end");
+        try expect(at - int(part, "offset") <= SLICE);
+        try eql(try std.fmt.allocPrint(f.a(), "https://host.example/api/file?download=1&path=/home/u/a%20b.apk&from={d}&to={d}", .{ int(part, "offset"), at }), str(part, "url"));
+        try eql("secret-pass", header(part, downloads.PASS_HEADER).?);
+        // What a platform records with the OS task.
+        try expectEqual(TOTAL, int(part, "total"));
+        try eql(ETAG, str(part, "validator"));
+    }
+    try expectEqual(TOTAL, at);
+    try expectEqual(.waiting, (try f.view("s1")).state);
     // The pass is in no view.
     try expect(std.mem.indexOf(u8, try f.host.query("downloads", f.a()), "secret") == null);
-    try f.ok(fetch);
 
-    // Neither the background nor a new network stops the OS, and its failures resume without a bearer.
+    _ = try save(&f, parts[11]);
+    try accept(&f, parts[3]);
+    _ = try f.progress(parts[3], 3 * SLICE + MB);
+    // Saved plus arriving bytes. A position outside the slice is not believed.
+    _ = try f.progress(parts[3], 5 * SLICE);
+    const now = try f.view("s1");
+    try expectEqual(.downloading, now.state);
+    try expectEqual(TOTAL - 11 * SLICE + MB, now.received);
+    try expectEqual(TOTAL, now.total.?);
+
+    // Neither the background, a new network nor a shutdown stops the OS.
     try expectEqual(0, count(try f.event("background", .{ .grace_ms = 0 }), "download_stop"));
     try expectEqual(0, count(try f.event("network_changed", .{ .available = true, .network_id = "cell" }), "download_stop"));
-    const second = try only(try f.done(fetch, 20 * MB, "network"), "download_fetch");
-    try eql("bytes=20971520-", header(second, "Range").?);
-    try eql("secret-pass", header(second, downloads.PASS_HEADER).?);
-
-    // Expired or unknown to a restarted gateway: a new one, once verde is open again.
-    _ = try f.respond(second, 401, &.{});
-    try expectEqual(0, count(try f.done(second, 20 * MB, "cancelled"), "download_fetch"));
-    try expectEqual(.app, (try f.view("s1")).waiting_for.?);
-    _ = try f.event("foreground", .{});
-    const renew = try only(try f.connect("token-2"), "http_request");
-    const third = try only(try passReply(&f, renew, 200, body), "download_fetch");
-    try expectEqual(20 * MB, int(third, "offset"));
-    // Close to its expiry the pass is replaced before it is used again.
-    _ = try f.partial(third, 20 * MB, TOTAL, ETAG);
-    _ = try f.done(third, 30 * MB, "network");
-    f.wall += 60 * 60 * 1000;
-    _ = try only(try f.fire(), "http_request");
+    _ = try f.done(parts[3], 4 * SLICE, null);
+    var i: usize = 10;
+    while (i > 0) : (i -= 1) if (i != 3) {
+        _ = try save(&f, parts[i]);
+    };
+    // Slice 0 is still missing, although the file already ends at its full length.
+    const almost = try f.view("s1");
+    try expectEqual(.downloading, almost.state);
+    try expectEqual(TOTAL - SLICE, almost.received);
+    try expectEqual(0, count(try save(&f, parts[0]), "download_fetch"));
+    const whole = try f.view("s1");
+    try expectEqual(.finished, whole.state);
+    try expectEqual(TOTAL, whole.received);
 }
 
-test "a gateway without passes, or a file without one, falls back to the app's connection" {
+test "big files get at most 64 slices and an empty file one" {
+    for ([_]struct { i64, usize }{ .{ 0, 1 }, .{ 1, 1 }, .{ SLICE, 1 }, .{ SLICE + 1, 2 }, .{ 64 * SLICE, 64 }, .{ 64 * SLICE + 1, 64 }, .{ 5_000_000_000_001, 64 } }) |case| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        const ask = try only(try f.startWith("s1", PATH, "system", null), "http_request");
+        const parts = try fetches(&f, try passReply(&f, ask, 200, try std.fmt.allocPrint(f.a(), "{{\"pass\":\"secret-pass\",\"expires_in_ms\":3600000,\"size\":{d},\"etag\":\"\\\"v1\\\"\"}}", .{case[0]})));
+        try expectEqual(case[1], parts.len);
+        try expectEqual(case[0], int(parts[parts.len - 1], "end"));
+        for (parts) |part| _ = try save(&f, part);
+        try expectEqual(.finished, (try f.view("s1")).state);
+    }
+}
+
+test "only a complete answer for exactly this slice of this version is written" {
+    const Case = struct { status: u16 = 200, headers: []const H };
+    const length: H = .{ .name = "content-length", .value = "8388608" };
+    const place: H = .{ .name = "x-verde-slice", .value = "0-8388608/98566144" };
+    const tag: H = .{ .name = "x-verde-file-etag", .value = ETAG };
+    for ([_]Case{
+        // The OS added a Range and something on the way honoured it.
+        .{ .status = 206, .headers = &.{ .{ .name = "content-length", .value = "8388508" }, .{ .name = "content-range", .value = "bytes 100-8388607/98566144" }, place, tag } },
+        .{ .headers = &.{ .{ .name = "content-length", .value = "98566144" }, place, tag } },
+        .{ .headers = &.{ length, .{ .name = "x-verde-slice", .value = "8388608-16777216/98566144" }, tag } },
+        .{ .headers = &.{ length, .{ .name = "x-verde-slice", .value = "0-8388608/98566145" }, tag } },
+        .{ .headers = &.{ length, tag } },
+        .{ .headers = &.{ length, place } },
+        .{ .headers = &.{ length, place, tag, .{ .name = "content-encoding", .value = "gzip" } } },
+    }) |case| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        const parts = try slices(&f, "s1");
+        _ = try save(&f, parts[1]);
+        const answer = try f.respond(parts[0], case.status, case.headers);
+        try expectEqual(0, count(answer, "download_write"));
+        try eql(str(parts[0], "effect_id"), str(try only(answer, "download_stop"), "request_id"));
+        _ = try f.done(parts[0], 0, "cancelled");
+        // Only this slice is asked for again; the saved one stays.
+        const again = try fetches(&f, try f.fire());
+        try expectEqual(1, again.len);
+        try expectEqual(0, int(again[0], "offset"));
+        try expectEqual(SLICE, (try f.view("s1")).received);
+    }
+}
+
+test "a failed slice is retried alone, and one out of retries keeps the others for Retry" {
     var f = try Fixture.init();
     defer f.deinit();
-    const ask = try only(try f.startWith("s1", PATH, "system", null), "http_request");
-    const fetch = try only(try passReply(&f, ask, 404, "{\"ok\":false,\"error\":\"not_found\"}"), "download_fetch");
-    try eql("app", str(fetch, "transport"));
-    try eql("Bearer token-1", header(fetch, "Authorization").?);
-    const view = try f.view("s1");
-    try expectEqual(.app, view.transport);
-    try expectEqual(.host_too_old, view.fallback.?);
-    const video = try only(try f.startWith("s2", "verde-attachment:ws/chat/" ++ RUNTIME ++ "/trip.mp4", "system", null), "download_fetch");
+    const parts = try slices(&f, "s1");
+    _ = try save(&f, parts[2]);
+    var fetch = parts[5];
+    // A short body without an error is no complete slice either.
+    try accept(&f, fetch);
+    _ = try f.progress(fetch, 5 * SLICE + MB);
+    _ = try f.done(fetch, 5 * SLICE + MB, null);
+    try expectEqual(SLICE, (try f.view("s1")).received);
+    for (0..downloads.MAX_RETRIES - 1) |_| {
+        const again = try fetches(&f, try f.fire());
+        try expectEqual(1, again.len);
+        try expectEqual(5 * SLICE, int(again[0], "offset"));
+        fetch = again[0];
+        _ = try f.done(fetch, 5 * SLICE, "network");
+    }
+    // Another slice arriving is progress: the count starts again.
+    _ = try save(&f, parts[7]);
+    for (0..downloads.MAX_RETRIES) |_| {
+        fetch = (try fetches(&f, try f.fire()))[0];
+        _ = try f.respond(fetch, 503, &.{});
+        _ = try f.done(fetch, 5 * SLICE, "cancelled");
+    }
+    fetch = (try fetches(&f, try f.fire()))[0];
+    try accept(&f, parts[8]);
+    const gave_up = try f.done(fetch, 5 * SLICE, "network");
+    try expectEqual(9, count(gave_up, "download_stop"));
+    try expectEqual(0, count(gave_up, "download_delete"));
+    const failed = try f.view("s1");
+    try expectEqual(.failed, failed.state);
+    try expect(failed.can_resume);
+    try expectEqual(2 * SLICE, failed.received);
+    // One that completed just before the stop still counts; the rest come back with Retry.
+    _ = try f.done(parts[8], 9 * SLICE, null);
+    for (parts, 0..) |part, i| if (i != 2 and i != 5 and i != 7 and i != 8) {
+        _ = try f.done(part, int(part, "offset"), "cancelled");
+    };
+    const rest = try fetches(&f, try f.act("download_retry", "s1"));
+    try expectEqual(9, rest.len);
+    for (rest) |part| _ = try save(&f, part);
+    try expectEqual(.finished, (try f.view("s1")).state);
+}
+
+test "refusals of a slice end the whole download" {
+    const Case = struct { status: u16 = 0, failure: ?[]const u8 = null, code: []const u8, keeps: bool };
+    for ([_]Case{
+        .{ .status = 403, .code = "forbidden", .keeps = true },
+        .{ .status = 404, .code = "not_found", .keeps = false },
+        .{ .status = 400, .code = "invalid_response", .keeps = true },
+        .{ .failure = "tls", .code = "identity", .keeps = true },
+        .{ .failure = "resource", .code = "storage_unavailable", .keeps = true },
+    }) |case| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        const parts = try slices(&f, "s1");
+        _ = try save(&f, parts[0]);
+        const ended = if (case.failure) |kind| try f.done(parts[1], SLICE, kind) else try f.respond(parts[1], case.status, &.{});
+        try expectEqual(0, count(ended, "download_fetch") + count(ended, "set_timer"));
+        const failed = try f.view("s1");
+        try expectEqual(.failed, failed.state);
+        try eql(case.code, failed.@"error".?.code);
+        try expectEqual(case.keeps, failed.can_resume);
+        if (case.keeps) try expect(count(ended, "download_stop") >= 10) else {
+            // The deletion ends the tasks, and nothing is left to go on with.
+            try expect(!(try only(ended, "download_delete")).object.get("restart").?.bool);
+        }
+    }
+}
+
+test "a file changed between slices starts over with a new pass" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const parts = try slices(&f, "s1");
+    _ = try save(&f, parts[0]);
+    _ = try save(&f, parts[4]);
+    const changed = try f.respond(parts[1], 412, &.{});
+    // The deletion ends every task of the old version, but the download goes on.
+    try expect((try only(changed, "download_delete")).object.get("restart").?.bool);
+    try expectEqual(0, (try f.view("s1")).received);
+    const ask = try only(changed, "http_request");
+    // Late reports of the old version's tasks change nothing.
+    _ = try f.done(parts[2], 3 * SLICE, null);
+    try expectEqual(0, (try f.view("s1")).received);
+    const fresh = try fetches(&f, try passReply(&f, ask, 200, "{\"pass\":\"secret-2\",\"expires_in_ms\":3600000,\"size\":10000000,\"etag\":\"\\\"v2\\\"\"}"));
+    try expectEqual(2, fresh.len);
+    try eql("\"v2\"", str(fresh[0], "validator"));
+    for (fresh) |part| {
+        _ = try only(try f.respond(part, 200, try sliceAnswer(&f, part, "\"v2\"")), "download_write");
+        _ = try f.done(part, int(part, "end"), null);
+    }
+    const whole = try f.view("s1");
+    try expectEqual(.finished, whole.state);
+    try expectEqual(10000000, whole.received);
+
+    // The same through a renewed pass, or a slice that names another version; and not forever.
+    const more = try slices(&f, "s2");
+    var batch = try f.respond(more[0], 200, try sliceAnswer(&f, more[0], "\"v3\""));
+    for (0..downloads.MAX_RESTARTS) |i| {
+        try expect((try only(batch, "download_delete")).object.get("restart").?.bool);
+        const next = try fetches(&f, try passReply(&f, try only(batch, "http_request"), 200, PASS_BODY));
+        batch = try f.respond(next[i], 412, &.{});
+    }
+    try expectEqual(0, count(batch, "http_request"));
+    try eql("file_changed", (try f.view("s2")).@"error".?.code);
+}
+
+test "a pass that expires halfway keeps the saved slices and continues when verde is next open" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const parts = try slices(&f, "s1");
+    for (parts[0..6]) |part| _ = try save(&f, part);
+    _ = try f.event("background", .{ .grace_ms = 0 });
+    // The OS starts the rest after the hour, or the gateway restarted: every one is refused.
+    for (parts[6..]) |part| {
+        _ = try only(try f.respond(part, 401, &.{}), "download_stop");
+        const ended = try f.done(part, int(part, "offset"), "cancelled");
+        try expectEqual(0, count(ended, "download_fetch") + count(ended, "http_request"));
+    }
+    const paused = try f.view("s1");
+    try expectEqual(.reconnecting, paused.state);
+    try expectEqual(.app, paused.waiting_for.?);
+    try expectEqual(6 * SLICE, paused.received);
+    _ = try f.event("foreground", .{});
+    const renew = try only(try f.connect("token-2"), "http_request");
+    const rest = try fetches(&f, try passReply(&f, renew, 200, PASS_BODY));
+    try expectEqual(6, rest.len);
+    try expectEqual(6 * SLICE, int(rest[0], "offset"));
+    // A fresh pass refused straight away is no expiry.
+    _ = try f.respond(rest[0], 401, &.{});
+    try eql("unauthorized", (try f.view("s1")).@"error".?.code);
+}
+
+test "a failed slice needs no open app while the pass lasts, and a new pass near its end" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const parts = try slices(&f, "s1");
+    _ = try f.event("background", .{ .grace_ms = 0 });
+    const again = try fetches(&f, try f.done(parts[0], 0, "timeout"));
+    try expectEqual(1, again.len);
+    try eql("secret-pass", header(again[0], downloads.PASS_HEADER).?);
+    f.wall += 60 * 60 * 1000;
+    try expectEqual(0, count(try f.done(again[0], 0, "timeout"), "download_fetch"));
+    _ = try f.event("foreground", .{});
+    const renew = try only(try f.connect("token-2"), "http_request");
+    // The host changed the file meanwhile: seen before a byte of it is asked for.
+    const switched = try passReply(&f, renew, 200, "{\"pass\":\"secret-2\",\"expires_in_ms\":3600000,\"size\":98566144,\"etag\":\"\\\"v2\\\"\"}");
+    try expect((try only(switched, "download_delete")).object.get("restart").?.bool);
+    try expectEqual(12, (try fetches(&f, switched)).len);
+}
+
+test "a relaunched app keeps saved slices, attaches to running ones and asks for the rest" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    _ = try f.event("background", .{ .grace_ms = 0 });
+    const kept = [_]downloads.Span{ .{ .start = 2 * SLICE, .end = 3 * SLICE }, .{ .start = 0, .end = SLICE } };
+    const held = [_]downloads.Span{ .{ .start = 11 * SLICE, .end = TOTAL }, .{ .start = SLICE, .end = 2 * SLICE }, .{ .start = 5 * SLICE, .end = 6 * SLICE } };
+    const back = try f.startWith("s1", PATH, "system", .{ .total = TOTAL, .validator = ETAG, .saved = &kept, .attached = &held });
+    // Bound to the OS's tasks at once, without a connection or a pass.
+    const bound = try fetches(&f, back);
+    try expectEqual(3, bound.len);
+    for (bound, [_]i64{ SLICE, 5 * SLICE, 11 * SLICE }) |part, offset| {
+        try expect(part.object.get("attach").?.bool);
+        try expectEqual(offset, int(part, "offset"));
+        try expectEqual(0, part.object.get("headers").?.array.items.len);
+        try eql("", str(part, "url"));
+    }
+    try expectEqual(2 * SLICE, (try f.view("s1")).received);
+    try expectEqual(.downloading, (try f.view("s1")).state);
+    // Finished while verde was away; the OS lost another one.
+    _ = try save(&f, bound[2]);
+    _ = try f.done(bound[1], 5 * SLICE, "cancelled");
+    _ = try f.event("foreground", .{});
+    const ask = try only(try f.connect("token-2"), "http_request");
+    const rest = try fetches(&f, try passReply(&f, ask, 200, PASS_BODY));
+    try expectEqual(8, rest.len);
+    for (rest) |part| _ = try save(&f, part);
+    // An attached task whose pass expired doesn't cost the new pass.
+    _ = try f.respond(bound[0], 401, &.{});
+    const last = try fetches(&f, try f.done(bound[0], SLICE, "cancelled"));
+    try expectEqual(1, last.len);
+    _ = try save(&f, last[0]);
+    try expectEqual(.finished, (try f.view("s1")).state);
+
+    // All there already: finished without a request.
+    const whole = try f.startWith("s2", PATH, "system", .{ .total = SLICE, .validator = ETAG, .saved = &.{.{ .start = 0, .end = SLICE }} });
+    try expectEqual(0, count(whole, "http_request"));
+    try expectEqual(.finished, (try f.view("s2")).state);
+
+    // A record that can't be of one file is not patched up: start over.
+    for ([_]downloads.Resume{
+        .{ .total = TOTAL, .saved = &kept },
+        .{ .validator = ETAG, .saved = &kept },
+        .{ .total = TOTAL, .validator = ETAG, .saved = &kept, .attached = &.{.{ .start = SLICE - 1, .end = 2 * SLICE }} },
+        .{ .total = 3 * SLICE - 1, .validator = ETAG, .saved = &kept },
+        .{ .total = TOTAL, .validator = ETAG, .saved = &.{.{ .start = 5, .end = 5 }} },
+    }) |record| {
+        const over = try f.startWith("s3", PATH, "system", record);
+        try expect((try only(over, "download_delete")).object.get("restart").?.bool);
+        try expectEqual(0, count(over, "download_fetch"));
+        try expectEqual(0, (try f.view("s3")).received);
+        _ = try f.act("download_cancel", "s3");
+        _ = try f.act("download_dismiss", "s3");
+    }
+}
+
+test "a host too old for passes downloads inside the app and never hands the OS its token" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    for ([_]u16{ 404, 405 }, [_][]const u8{ "s1", "s2" }) |status, id| {
+        const ask = try only(try f.startWith(id, PATH, "system", null), "http_request");
+        const fetch = try only(try passReply(&f, ask, status, "{\"ok\":false,\"error\":\"not_found\"}"), "download_fetch");
+        try eql("app", str(fetch, "transport"));
+        try eql("Bearer token-1", header(fetch, "Authorization").?);
+        try expect(fetch.object.get("end").? == .null);
+        const view = try f.view(id);
+        try expectEqual(.app, view.transport);
+        try expectEqual(.host_too_old, view.fallback.?);
+        _ = try f.act("download_cancel", id);
+    }
+    const video = try only(try f.startWith("s3", "verde-attachment:ws/chat/" ++ RUNTIME ++ "/trip.mp4", "system", null), "download_fetch");
     try eql("https://host.example/api/attachment/video?download=1&workspace_id=ws&thread_id=chat&id=" ++ RUNTIME, str(video, "url"));
-    try expectEqual(.not_supported, (try f.view("s2")).fallback.?);
+    try eql("app", str(video, "transport"));
+    try expectEqual(.not_supported, (try f.view("s3")).fallback.?);
+    // A gateway with passes that has no such file is not an old one.
+    for ([_]struct { u16, []const u8, []const u8 }{ .{ 404, "file_not_found", "not_found" }, .{ 403, "path_outside_workspace", "forbidden" } }, [_][]const u8{ "s4", "s5" }) |case, id| {
+        const ask = try only(try f.startWith(id, PATH, "system", null), "http_request");
+        const answer = try passReply(&f, ask, case[0], try std.fmt.allocPrint(f.a(), "{{\"ok\":false,\"error\":\"{s}\"}}", .{case[1]}));
+        try expectEqual(0, count(answer, "download_fetch"));
+        const failed = try f.view(id);
+        try eql(case[2], failed.@"error".?.code);
+        try expect(failed.fallback == null);
+    }
+    // Slices saved before the host went back to an old version can't be joined to its stream.
+    const parts = try slices(&f, "s6");
+    _ = try save(&f, parts[0]);
+    f.wall += 60 * 60 * 1000;
+    _ = try f.done(parts[1], SLICE, "network");
+    const down = try passReply(&f, try only(try f.fire(), "http_request"), 404, "not found\n");
+    try expect((try only(down, "download_delete")).object.get("restart").?.bool);
+    try expectEqual(0, int(try only(down, "download_fetch"), "offset"));
 }
 
 test "a pass request survives a token refresh and stops at a second refusal" {
@@ -645,22 +978,18 @@ test "a pass request survives a token refresh and stops at a second refusal" {
     try eql("unauthorized", (try f.view("s1")).@"error".?.code);
 }
 
-test "a relaunched app hands a finished system transfer back without a connection" {
+test "sign-out and cancel end every slice of a system download" {
     var f = try Fixture.init();
     defer f.deinit();
-    _ = try f.event("background", .{ .grace_ms = 0 });
-    const attached = try only(try f.startWith("s1", PATH, "system", .{ .received = 20 * MB, .total = TOTAL, .validator = ETAG, .attach = true }), "download_fetch");
-    try expect(attached.object.get("attach").?.bool);
-    try expectEqual(0, attached.object.get("headers").?.array.items.len);
-    const write = try only(try f.partial(attached, 20 * MB, TOTAL, ETAG), "download_write");
-    try expectEqual(20 * MB, int(write, "offset"));
-    _ = try f.done(attached, TOTAL, null);
-    try expectEqual(.finished, (try f.view("s1")).state);
-    // The OS lost it: a normal attempt follows when the app can make one.
-    const lost = try only(try f.startWith("s2", PATH, "system", .{ .received = 5 * MB, .total = TOTAL, .validator = ETAG, .attach = true }), "download_fetch");
-    _ = try f.done(lost, 5 * MB, "cancelled");
-    _ = try f.event("foreground", .{});
-    _ = try only(try f.connect("token-2"), "http_request");
+    const parts = try slices(&f, "s1");
+    const cancelled = try f.act("download_cancel", "s1");
+    try expect(!(try only(cancelled, "download_delete")).object.get("restart").?.bool);
+    try expectEqual(0, count(try f.respond(parts[0], 200, try sliceAnswer(&f, parts[0], ETAG)), "download_write"));
+    _ = try slices(&f, "s2");
+    f.serial += 1;
+    // The cancelled one is wiped again: its record goes with the host.
+    try expectEqual(2, count(try f.event("forget_host", .{ .intent_id = "forget", .host_id = "files" }), "download_delete"));
+    try expectEqual(0, f.host.state.downloads.entries.len);
 }
 
 const h_auth = @import("auth.zig");

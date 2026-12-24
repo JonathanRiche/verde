@@ -440,8 +440,8 @@ pub const MAX_WEBSOCKET_TICKETS: usize = 256;
 pub const DEFAULT_ACCESS_TOKEN_TTL_MS: i64 = 15 * 60 * 1000;
 pub const DEFAULT_WEBSOCKET_TICKET_TTL_MS: i64 = 30 * 1000;
 
-/// One pass reads one file for up to an hour, long enough for a phone's system
-/// downloader on a slow link.
+/// One pass reads one version of one file for up to an hour, long enough for a
+/// phone's system downloader on a slow link. Its clock is `bootMillis`.
 pub const FILE_PASS_TTL_MS: i64 = 60 * 60 * 1000;
 pub const MAX_FILE_PASSES: usize = 128;
 pub const MAX_FILE_PASSES_PER_DEVICE: usize = 8;
@@ -493,13 +493,24 @@ pub const PairCredentialManager = struct {
         },
     };
     const TicketEntry = AccessEntry;
-    /// Only digests: neither the pass nor the path it opens is kept.
+    /// Only digests: neither the pass nor the path or version it opens is kept.
     const FilePassEntry = struct {
         active: bool = false,
         digest: Digest = @splat(0),
         path_digest: Digest = @splat(0),
+        version_digest: Digest = @splat(0),
         device_id: [32]u8 = @splat(0),
         deadline_ms: i64 = 0,
+    };
+
+    pub const FilePass = struct {
+        device_id: [32]u8,
+        version_digest: Digest,
+
+        /// Whether the pass was issued for the version of the file `version` names.
+        pub fn covers(self: FilePass, version: []const u8) bool {
+            return std.crypto.timing_safe.eql(Digest, self.version_digest, digestSecret(version));
+        }
     };
 
     mutex: std.Io.Mutex = .init,
@@ -620,7 +631,8 @@ pub const PairCredentialManager = struct {
         return null;
     }
 
-    /// Issue a read-only pass for exactly `path`. It outlives the access token
+    /// Issue a read-only pass for exactly `path` while it is `version` (the
+    /// file's entity tag). It outlives the access token
     /// that asked for it, but not `clearDeviceCredentials`; the caller also
     /// re-authorizes the device on every use. A device at its limit loses its
     /// oldest pass, never another device's.
@@ -629,7 +641,8 @@ pub const PairCredentialManager = struct {
         io: std.Io,
         device_id: *const [32]u8,
         path: []const u8,
-        now_ms: i64,
+        version: []const u8,
+        boot_ms: i64,
     ) ![PAIR_TOKEN_BYTES]u8 {
         var entropy: [PAIR_TOKEN_ENTROPY_BYTES]u8 = undefined;
         defer std.crypto.secureZero(u8, entropy[0..]);
@@ -637,7 +650,7 @@ pub const PairCredentialManager = struct {
         const value = std.fmt.bytesToHex(entropy, .lower);
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
-        self.pruneLocked(now_ms);
+        self.prunePassesLocked(boot_ms);
         var held: usize = 0;
         var free: ?*FilePassEntry = null;
         var oldest: ?*FilePassEntry = null;
@@ -654,29 +667,30 @@ pub const PairCredentialManager = struct {
             .active = true,
             .digest = digestSecret(&value),
             .path_digest = digestSecret(path),
+            .version_digest = digestSecret(version),
             .device_id = device_id.*,
-            .deadline_ms = saturatingAdd(now_ms, FILE_PASS_TTL_MS),
+            .deadline_ms = saturatingAdd(boot_ms, FILE_PASS_TTL_MS),
         };
         return value;
     }
 
-    /// The device a live pass for exactly `path` was issued to.
+    /// The device and version a live pass for exactly `path` was issued to.
     pub fn validateFilePass(
         self: *PairCredentialManager,
         io: std.Io,
         presented: []const u8,
         path: []const u8,
-        now_ms: i64,
-    ) !?[32]u8 {
-        if (presented.len != PAIR_TOKEN_BYTES or now_ms < 0) return null;
+        boot_ms: i64,
+    ) !?FilePass {
+        if (presented.len != PAIR_TOKEN_BYTES or boot_ms < 0) return null;
         const candidate = digestSecret(presented);
         const wanted = digestSecret(path);
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
-        self.pruneLocked(now_ms);
+        self.prunePassesLocked(boot_ms);
         for (&self.file_passes) |*entry| {
             if (!entry.active or !std.crypto.timing_safe.eql(Digest, entry.digest, candidate)) continue;
-            return if (std.crypto.timing_safe.eql(Digest, entry.path_digest, wanted)) entry.device_id else null;
+            return if (std.crypto.timing_safe.eql(Digest, entry.path_digest, wanted)) .{ .device_id = entry.device_id, .version_digest = entry.version_digest } else null;
         }
         return null;
     }
@@ -746,8 +760,12 @@ pub const PairCredentialManager = struct {
         for (self.ticket_entries[0..self.options.max_websocket_tickets]) |*entry| {
             if (entry.active and (entry.ticket_deadline_ms orelse entry.claims.deadline_ms) <= now_ms) clearPairEntry(entry);
         }
+    }
+
+    /// Separate from `pruneLocked`: passes run on another clock.
+    fn prunePassesLocked(self: *PairCredentialManager, boot_ms: i64) void {
         for (&self.file_passes) |*entry| {
-            if (entry.active and entry.deadline_ms <= now_ms) entry.* = .{};
+            if (entry.active and entry.deadline_ms <= boot_ms) entry.* = .{};
         }
     }
 };
@@ -930,6 +948,11 @@ pub fn formatClearSessionCookie(buffer: []u8) ![]const u8 {
 
 pub fn nowMillis(io: std.Io) i64 {
     return std.Io.Clock.awake.now(io).toMilliseconds();
+}
+
+/// Keeps counting while the computer sleeps, so an hour is an hour.
+pub fn bootMillis(io: std.Io) i64 {
+    return std.Io.Clock.boot.now(io).toMilliseconds();
 }
 
 pub fn unixNowMillis(io: std.Io) i64 {
@@ -1346,11 +1369,13 @@ test "file passes open one path for an hour, stay bounded and end with their dev
     const tablet: [32]u8 = @splat('b');
     var token = try manager.issueAccessToken(io, &phone, 1, 0, 0);
     defer token.clear();
-    const pass = try manager.issueFilePass(io, &phone, "/w/app.apk", 10);
+    const pass = try manager.issueFilePass(io, &phone, "/w/app.apk", "v1", 10);
     // The table holds digests only.
     try t.expect(std.mem.indexOf(u8, std.mem.asBytes(&manager.file_passes), &pass) == null);
     try t.expect(std.mem.indexOf(u8, std.mem.asBytes(&manager.file_passes), "/w/app.apk") == null);
-    try t.expectEqualStrings(&phone, &(try manager.validateFilePass(io, &pass, "/w/app.apk", 11)).?);
+    const grant = (try manager.validateFilePass(io, &pass, "/w/app.apk", 11)).?;
+    try t.expectEqualStrings(&phone, &grant.device_id);
+    try t.expect(grant.covers("v1") and !grant.covers("v2") and !grant.covers(""));
     try t.expect((try manager.validateFilePass(io, &pass, "/w/other.apk", 11)) == null);
     try t.expect((try manager.validateFilePass(io, pass[0..63], "/w/app.apk", 11)) == null);
     try t.expect((try manager.validateFilePass(io, &token.value, "/w/app.apk", 11)) == null);
@@ -1360,11 +1385,11 @@ test "file passes open one path for an hour, stay bounded and end with their dev
     try t.expect((try manager.validateFilePass(io, &pass, "/w/app.apk", 9 + FILE_PASS_TTL_MS)) != null);
     try t.expect((try manager.validateFilePass(io, &pass, "/w/app.apk", 10 + FILE_PASS_TTL_MS)) == null);
 
-    const other = try manager.issueFilePass(io, &tablet, "/w/app.apk", 20);
-    const first = try manager.issueFilePass(io, &phone, "/w/0", 20);
-    for (1..MAX_FILE_PASSES_PER_DEVICE) |i| _ = try manager.issueFilePass(io, &phone, "/w/n", 20 + @as(i64, @intCast(i)));
+    const other = try manager.issueFilePass(io, &tablet, "/w/app.apk", "v1", 20);
+    const first = try manager.issueFilePass(io, &phone, "/w/0", "v1", 20);
+    for (1..MAX_FILE_PASSES_PER_DEVICE) |i| _ = try manager.issueFilePass(io, &phone, "/w/n", "v1", 20 + @as(i64, @intCast(i)));
     try t.expect((try manager.validateFilePass(io, &first, "/w/0", 40)) != null);
-    const last = try manager.issueFilePass(io, &phone, "/w/last", 40);
+    const last = try manager.issueFilePass(io, &phone, "/w/last", "v1", 40);
     try t.expect((try manager.validateFilePass(io, &first, "/w/0", 41)) == null);
     try manager.clearDeviceCredentials(io, &phone);
     try t.expect((try manager.validateFilePass(io, &last, "/w/last", 41)) == null);
@@ -1375,8 +1400,8 @@ test "file passes open one path for an hour, stay bounded and end with their dev
     var filled: usize = 1;
     while (filled < MAX_FILE_PASSES) : (filled += 1) {
         id[0] = @intCast('d' + filled / MAX_FILE_PASSES_PER_DEVICE);
-        _ = try manager.issueFilePass(io, &id, "/w/x", 50);
+        _ = try manager.issueFilePass(io, &id, "/w/x", "v1", 50);
     }
-    try t.expectError(error.TooManyFilePasses, manager.issueFilePass(io, &phone, "/w/app.apk", 51));
+    try t.expectError(error.TooManyFilePasses, manager.issueFilePass(io, &phone, "/w/app.apk", "v1", 51));
     try t.expect((try manager.validateFilePass(io, &other, "/w/app.apk", 51)) != null);
 }

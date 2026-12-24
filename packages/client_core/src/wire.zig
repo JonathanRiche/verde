@@ -189,14 +189,14 @@ pub const Effect = union(enum) {
     /// spools max_response_bytes=0 downloads to private disk, and reports
     /// `http_response` with `body_base64: null`; see files.zig.
     file_fetch: struct { effect_id: []const u8, generation: []const u8, intent_id: []const u8, url: []const u8, headers: []const Header, timeout_ms: u32, max_response_bytes: u32, tls: Tls },
-    /// Resumable downloads (docs/core-api.md §13): run one ranged GET, but write nothing until `download_write`.
-    download_fetch: struct { effect_id: []const u8, generation: []const u8, download_id: []const u8, transport: downloads.Transport, attach: bool, url: []const u8, headers: []const Header, offset: i64, end: ?i64, idle_timeout_ms: u32, tls: Tls },
+    /// Resumable downloads (docs/core-api.md §13): run one GET (`offset..end` of the file, `end` exclusive or null for the rest), but write nothing until `download_write`.
+    download_fetch: struct { effect_id: []const u8, generation: []const u8, download_id: []const u8, transport: downloads.Transport, attach: bool, url: []const u8, headers: []const Header, offset: i64, end: ?i64, total: ?i64, validator: ?[]const u8, idle_timeout_ms: u32, tls: Tls },
     /// Accepts the response of attempt `request_id`: write its body at `offset`.
     download_write: struct { effect_id: []const u8, generation: []const u8, request_id: []const u8, download_id: []const u8, offset: i64, truncate: bool, total: i64, validator: ?[]const u8, progress_interval_ms: u32 },
     /// End attempt `request_id`, keep its bytes and report `download_done`.
     download_stop: struct { effect_id: []const u8, generation: []const u8, request_id: []const u8 },
-    /// End any attempt of this download and delete its file; nothing is reported.
-    download_delete: struct { effect_id: []const u8, generation: []const u8, download_id: []const u8 },
+    /// End every attempt of this download and delete its bytes; nothing is reported. Unless `restart`, the download is over.
+    download_delete: struct { effect_id: []const u8, generation: []const u8, download_id: []const u8, restart: bool },
 };
 pub const EffectBatch = struct { api_version: u32, revision: []const u8, effects: []const Effect };
 pub const TrustProposal = struct { id: []const u8, origin: []const u8, spki_sha256: []const u8, runtime_id: ?[]const u8 };

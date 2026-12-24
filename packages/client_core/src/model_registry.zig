@@ -134,6 +134,7 @@ pub const types = .{
     .{ "DownloadState", downloads.Status },
     .{ "DownloadWaiting", downloads.Waiting },
     .{ "DownloadFallback", downloads.Fallback },
+    .{ "DownloadSpan", downloads.Span },
     .{ "DownloadResume", downloads.Resume },
     .{ "Download", downloads.Download },
     .{ "DownloadsView", downloads.View },

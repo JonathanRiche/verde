@@ -2474,6 +2474,8 @@ data class EffectDownloadFetch(
     val `headers`: List<Header>,
     val `offset`: Long,
     val `end`: Long?,
+    val `total`: Long?,
+    val `validator`: String?,
     val `idle_timeout_ms`: Long,
     val `tls`: Tls,
 ) : Effect()
@@ -2506,6 +2508,7 @@ data class EffectDownloadDelete(
     val `effect_id`: String,
     val `generation`: String,
     val `download_id`: String,
+    val `restart`: Boolean,
 ) : Effect()
 
 @Serializable
@@ -3077,11 +3080,18 @@ enum class DownloadFallback {
 }
 
 @Serializable
+data class DownloadSpan(
+    val `start`: Long,
+    val `end`: Long,
+)
+
+@Serializable
 data class DownloadResume(
-    val `received`: Long,
+    val `received`: Long = 0,
     val `total`: Long? = null,
     val `validator`: String? = null,
-    val `attach`: Boolean = false,
+    val `saved`: List<DownloadSpan> = emptyList(),
+    val `attached`: List<DownloadSpan> = emptyList(),
 )
 
 @Serializable
