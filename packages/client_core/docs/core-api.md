@@ -783,8 +783,8 @@ others stay open and get nothing, not even headers, until their turn comes; at 1
 Mbit/s one slice takes more than a minute. That is normal, not a stall:
 `idle_timeout_ms` doesn't apply to them. The OS, or a proxy on the way, may still end a
 waiting request after about a minute, whatever timeout the app asked for (the iOS
-simulator does, with `NSURLErrorTimedOut`). Report that as `timeout`; it costs the
-download nothing (below). So a dropped link costs the slice being sent and what was
+simulator does, with `NSURLErrorTimedOut`). Report that as `timeout`; for a slice that
+was still waiting it costs the download nothing (below). So a dropped link costs the slice being sent and what was
 buffered on the way, not a part of every slice. Asking for a slice again replaces the
 older request for it. The gateway repeats all its checks when the turn comes, so 401,
 403 and 412 can also arrive after a long wait. It ends a transfer when the phone's side
@@ -834,20 +834,32 @@ open and has a new pass.
 
 What happens when something goes wrong:
 
-- **A slice is given up while it waits** (`timeout`), or its connection is lost, or it
-  gets a 5xx, while bytes of any slice of the download arrived since it was asked for:
-  it alone is asked for again after one second, however often that happens. A
-  `timeout` never counts, even if nothing arrived.
-- **A slice fails otherwise:** it is asked for again with a growing delay. After five
-  such failures without any slice being saved the download fails; saved slices stay,
-  and Retry fetches the missing ones. An answer that can't be used always counts.
+- **The rule:** a slice that was accepted and then breaks counts, and so does an answer
+  that can't be used (such as a 206). Every other failure of a slice is free: a
+  `timeout` or lost connection before the answer, a refused connection, 408, 425, 429
+  and 5xx. What ends a download that gets nothing is five minutes without anything
+  from the host.
+- **A failure that counts** may have cost a whole slice of mobile data. The slice is
+  asked for again after about 0.5, 1, 2, 4 and 8 s; its sixth such failure without any
+  slice of the download being saved in between fails the download. Saved slices stay,
+  and Retry fetches the missing ones.
+- **A free failure** is repeated after about a second if the slice had waited for at
+  least 30 s, as when the OS gives up one whose turn hasn't come. One that is refused
+  sooner is repeated after about 1, 2, 4, 8 and 16 s, then every 30 s. A saved slice
+  lets all the others go at once.
 - **Nothing arrives at all:** with verde open and nothing else to wait for, the
-  download fails with `timeout` after five minutes without a byte of any slice. The
-  core measures this itself and doesn't rely on the OS's timeouts. Retry continues.
+  download fails with `timeout` once neither an accepted answer nor a byte has arrived
+  for five minutes, for any `system` download of this host: they share its turns, so
+  one that waits behind another isn't stuck. The core measures this itself and doesn't
+  rely on the OS's timeouts. Retry continues.
 - **In the background** slices are asked for again at once, with the same pass while that is
-  valid. Silence isn't judged there, because a suspended app hears nothing; the pass
-  ends the repeats after an hour. Slices the OS gave up while verde was suspended
-  are asked for when it next wakes verde, and the OS may delay those.
+  valid, because a suspended app may see no timer. One that is refused four times in a
+  row, each time within 30 s, waits for its delay (8, 16, then 30 s) there too, so a
+  dead link causes no busy loop while verde still runs. If verde is suspended
+  meanwhile, that slice is asked for when verde is next woken or opened. Silence isn't
+  judged in the background; the pass ends the repeats after an hour. Slices the OS gave
+  up while verde was suspended are asked for when it next wakes verde, and the OS may
+  delay those.
 - **The pass expires** (401): saved slices stay, tasks still waiting at the gateway end one
   by one, the slice being sent goes on, and the download waits (`waiting_for: app`)
   until verde is open to get a new pass. A
@@ -885,7 +897,11 @@ What happens when something goes wrong:
   Unpairing refuses the next request and every slice still waiting, but doesn't cut a
   response already running. A `system` download that takes longer than an hour needs
   verde open again for a new pass.
-  A slice that never gets through in one piece makes no progress.
+  A link that never carries one slice in one piece can't finish a `system` download; it
+  fails after the sixth broken attempt, or later if other slices get through.
+  The gateway sends at most 16 slices at once to all phones together. While other phones
+  hold all of those places, a waiting download gets nothing and fails after five minutes,
+  although nothing is wrong with it; Retry continues.
 
 ## Per-chat Git changes (mobile)
 

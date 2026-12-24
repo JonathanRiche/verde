@@ -45,11 +45,13 @@ pub const IDLE_TIMEOUT_MS: u32 = 30_000;
 pub const PROGRESS_INTERVAL_MS: u32 = 250;
 /// Automatic attempts in a row without real progress before giving up.
 pub const MAX_RETRIES = 5;
-/// A slice that failed while the download went on is asked for again this soon.
-/// The delay never grows: the gateway should always have a next slice to send.
-pub const REASK_MS: i64 = 1_000;
+/// A slice given up after at least this long only waited its turn, and is asked for again after
+/// about a second. One refused sooner waits longer each time, up to 30 s.
+pub const LONG_WAIT_MS: i64 = 30_000;
+/// In the background a refused slice is asked for again at once this often in a row.
+pub const BACKGROUND_REPEATS = 3;
 /// A `system` download ends when verde is open, nothing holds it back, and still
-/// no byte of any slice has arrived for this long.
+/// nothing has arrived from its host, for any `system` download, for this long.
 pub const QUIET_LIMIT_MS: i64 = 5 * 60_000;
 /// Bytes one attempt must add to count as real progress.
 pub const REAL_PROGRESS: i64 = 64 * 1024;
@@ -92,10 +94,14 @@ const Slice = struct {
     attach: bool = false,
     accepted: bool = false,
     arrived: i64 = 0,
+    /// Failures that count: see `retrySlice`.
     retries: u8 = 0,
+    /// Failures in a row that don't, each soon after the slice was asked for.
+    refusals: u8 = 0,
     retry_at_ms: i64 = 0,
-    /// `Entry.heard` when the attempt began.
-    heard: u64 = 0,
+    /// When the attempt began, by both clocks: the monotonic one may stand still while the phone sleeps.
+    asked_ms: i64 = 0,
+    asked_wall_ms: i64 = 0,
     /// Which pass the attempt carries.
     pass: u64 = 0,
 };
@@ -116,9 +122,7 @@ const Entry = struct {
     effect_id: []const u8 = "",
     /// `system`: the whole file in order, once its size is known.
     slices: []const Slice = &.{},
-    /// `system`: counts the reports of arriving bytes, of any slice.
-    heard: u64 = 0,
-    /// Since when nothing has arrived although it could; null while verde can't tell.
+    /// `system`: since when something could have arrived; null while verde can't tell.
     quiet_since_ms: ?i64 = null,
     /// The pass request under way, empty otherwise.
     pass_id: []const u8 = "",
@@ -145,7 +149,14 @@ const Entry = struct {
     announced_ms: i64 = 0,
     @"error": ?h.LocalError = null,
 };
-pub const State = struct { entries: []const Entry = &.{} };
+pub const State = struct {
+    entries: []const Entry = &.{},
+    /// When something last arrived for any `system` download. They share the host's turns, so one
+    /// that waits behind another isn't stuck.
+    heard_ms: i64 = 0,
+    /// verde was not in the foreground when `pump` last ran.
+    away: bool = false,
+};
 
 const Start = struct { download_id: []const u8, path: []const u8, transport: Transport = .app, @"resume": ?Resume = null };
 const intent_tags = [_][]const u8{ "download_start", "download_retry", "download_cancel", "download_dismiss" };
@@ -266,7 +277,7 @@ pub fn event(tx: *h.Transaction, tag: []const u8, value: V) E!void {
         if (slice) |part| {
             if (part.state != .running or !part.accepted or position <= part.start or position > part.end) return;
             // Also when the OS began this slice again: bytes do arrive.
-            hear(item, tx.state.now_ms orelse 0);
+            hear(tx);
             if (position <= part.start + part.arrived) return;
             part.arrived = position - part.start;
             tally(item);
@@ -465,10 +476,10 @@ fn respondSlice(tx: *h.Transaction, e: *Entry, slice: *Slice, r: Response) E!voi
             const length = if (header(r, "content-length")) |value| size(value) else null;
             if (!plain or tag == null or place == null or !eq(place.?, wanted) or length != slice.end - slice.start) {
                 try stopSlice(tx, slice);
-                return retrySlice(tx, e, slice, unusable(), .answered);
+                return retrySlice(tx, e, slice, unusable(), true);
             }
             slice.accepted = true;
-            hear(e, tx.state.now_ms orelse 0);
+            hear(tx);
             e.started = true;
             e.auth_retried = false;
             _ = try tx.emit("download_write", .{
@@ -494,8 +505,8 @@ fn respondSlice(tx: *h.Transaction, e: *Entry, slice: *Slice, r: Response) E!voi
         409, 412 => try restart(tx, e),
         206, 408, 425, 429, 500...599 => {
             try stopSlice(tx, slice);
-            if (r.status == 206) return retrySlice(tx, e, slice, unusable(), .answered);
-            try retrySlice(tx, e, slice, failure("server_unavailable", "The host couldn't send this file.", true), .lost);
+            if (r.status == 206) return retrySlice(tx, e, slice, unusable(), true);
+            try retrySlice(tx, e, slice, failure("server_unavailable", "The host couldn't send this file.", true), false);
         },
         403 => try fail(tx, e, failure("forbidden", "The host refused access to this file.", true)),
         404, 410 => {
@@ -514,6 +525,7 @@ fn stopSlice(tx: *h.Transaction, slice: *Slice) E!void {
 fn finishSlice(tx: *h.Transaction, e: *Entry, slice: *Slice, position: i64, transport: ?h.TransportFailure) E!void {
     const whole = slice.accepted and transport == null and position == slice.end;
     const stopping = slice.state == .stopping;
+    const broken = slice.accepted;
     slice.effect_id = "";
     slice.attach = false;
     slice.accepted = false;
@@ -521,7 +533,7 @@ fn finishSlice(tx: *h.Transaction, e: *Entry, slice: *Slice, position: i64, tran
     slice.state = if (whole) .saved else .pending;
     tally(e);
     if (whole) {
-        hear(e, tx.state.now_ms orelse 0);
+        hear(tx);
         return clearBudget(e);
     }
     if (stopping or settled(e.*)) return;
@@ -529,37 +541,42 @@ fn finishSlice(tx: *h.Transaction, e: *Entry, slice: *Slice, position: i64, tran
     switch (failed.kind) {
         .tls => try fail(tx, e, untrusted()),
         .resource => try fail(tx, e, unsaved()),
-        .server_unavailable => try retrySlice(tx, e, slice, failure("server_unavailable", "The host couldn't send this file.", true), .lost),
-        .timeout => try retrySlice(tx, e, slice, stalled(), .silent),
-        .network, .cancelled => try retrySlice(tx, e, slice, failure("connection_lost", "The connection to the host kept dropping.", true), .lost),
+        .server_unavailable => try retrySlice(tx, e, slice, failure("server_unavailable", "The host couldn't send this file.", true), broken),
+        .timeout => try retrySlice(tx, e, slice, stalled(), broken),
+        .network, .cancelled => try retrySlice(tx, e, slice, failure("connection_lost", "The connection to the host kept dropping.", true), broken),
     }
 }
-
-/// How an attempt at a slice failed. `silent`: nothing came until the OS gave up. `lost`: the
-/// connection, or something on the way, ended it. `answered`: the host sent something unusable.
-const Loss = enum { silent, lost, answered };
 
 /// Like `retry`, for one slice: the others go on.
 ///
-/// Most slices get nothing until it is their turn, and the OS, or a proxy on the way, may end such a
-/// wait after a minute. So an attempt costs nothing if bytes of any slice arrived meanwhile, and a
-/// silent one never does: `quietTooLong` ends a download that gets nothing at all. Any saved slice
-/// resets every count.
-fn retrySlice(tx: *h.Transaction, e: *Entry, slice: *Slice, err: h.LocalError, loss: Loss) E!void {
+/// `counts`: the slice was accepted and then broke, or its answer can't be used. Such a failure may
+/// cost a whole slice of mobile data, so after `MAX_RETRIES` of one slice the download ends. Any
+/// saved slice resets every count.
+///
+/// Every other failure is free, however often it comes: most slices get nothing until it is their
+/// turn, the OS or a proxy on the way may end that wait after a minute, and while the link is down
+/// each request is refused at once. `quietTooLong` ends a download whose host sends nothing at all.
+fn retrySlice(tx: *h.Transaction, e: *Entry, slice: *Slice, err: h.LocalError, counts: bool) E!void {
     if (gate(&tx.state, e.*) != null) return;
-    var delay = REASK_MS;
-    if (loss == .answered or (loss == .lost and slice.heard == e.heard)) {
+    const now = tx.state.now_ms orelse 0;
+    var delay: i64 = undefined;
+    if (counts) {
+        slice.refusals = 0;
         slice.retries += 1;
         if (slice.retries > MAX_RETRIES) return fail(tx, e, err);
         delay = try backoff(tx, slice.retries);
+    } else {
+        const lasted = @max(now -| slice.asked_ms, tx.state.wall_time_ms -| slice.asked_wall_ms);
+        if (lasted >= LONG_WAIT_MS) slice.refusals = 0;
+        slice.refusals +|= 1;
+        delay = try backoff(tx, slice.refusals +| 1);
     }
-    slice.retry_at_ms = if (tx.state.lifecycle == .foreground) (tx.state.now_ms orelse 0) +| delay else 0;
+    slice.retry_at_ms = now +| delay;
 }
 
-/// Bytes of some slice arrived.
-fn hear(e: *Entry, now: i64) void {
-    e.heard += 1;
-    if (e.quiet_since_ms != null) e.quiet_since_ms = now;
+/// An answer or bytes of some slice arrived.
+fn hear(tx: *h.Transaction) void {
+    tx.state.downloads.heard_ms = tx.state.now_ms orelse 0;
 }
 
 /// Judged only while verde is open and the download could run. A suspended app hears nothing, so
@@ -570,9 +587,14 @@ fn quietTooLong(s: *const h.State, e: *Entry) bool {
         return false;
     }
     const now = s.now_ms orelse 0;
-    const since = e.quiet_since_ms orelse now;
-    e.quiet_since_ms = since;
-    return now - since >= QUIET_LIMIT_MS;
+    if (e.quiet_since_ms == null) e.quiet_since_ms = now;
+    return now >= quietUntil(s, e.*).?;
+}
+
+/// When the download ends if nothing arrives before.
+fn quietUntil(s: *const h.State, e: Entry) ?i64 {
+    const since = e.quiet_since_ms orelse return null;
+    return @max(since, s.downloads.heard_ms) +| QUIET_LIMIT_MS;
 }
 
 /// Another version of the file: nothing saved so far may stay, whichever tasks still run.
@@ -694,6 +716,14 @@ pub fn pump(tx: *h.Transaction) E!void {
         return;
     }
     if (eq(s.auth_state, "signing_out") or eq(s.auth_state, "signed_out") or eq(s.auth_state, "unpaired")) return wipe(tx);
+    const away = s.lifecycle != .foreground;
+    if (away and !s.downloads.away) {
+        // verde may be suspended soon and see no timer: the OS gets every slice that waits for one.
+        for (s.downloads.entries) |e| for (@constCast(e.slices)) |*slice| {
+            slice.refusals = 0;
+        };
+    }
+    s.downloads.away = away;
     const refused = eq(s.auth_state, "repair_required");
     const current = try identity(tx);
     for (@constCast(s.downloads.entries)) |*e| {
@@ -740,7 +770,7 @@ pub fn pump(tx: *h.Transaction) E!void {
     for (s.downloads.entries) |e| {
         if (e.phase == .backoff) due = @min(due orelse e.retry_at_ms, e.retry_at_ms);
         if (settled(e)) continue;
-        if (e.quiet_since_ms) |since| due = @min(due orelse since + QUIET_LIMIT_MS, since + QUIET_LIMIT_MS);
+        if (quietUntil(s, e)) |at| due = @min(due orelse at, at);
         for (e.slices) |slice| if (slice.state == .pending and slice.retry_at_ms > now) {
             due = @min(due orelse slice.retry_at_ms, slice.retry_at_ms);
         };
@@ -777,10 +807,11 @@ fn pumpSystem(tx: *h.Transaction, e: *Entry, active: *usize) E!void {
     for (@constCast(e.slices)) |*slice| if (sendable(s, slice.*)) try fetchSlice(tx, e, slice);
 }
 
-/// The OS paces its own tasks, and a suspended app may never see a timer, so in
-/// the background nothing waits for its backoff.
+/// A suspended app may never see a timer, so in the background nothing waits for its delay, except
+/// a slice that was refused several times in a row: asking at once forever would be a busy loop.
 fn sendable(s: *const h.State, slice: Slice) bool {
-    return slice.state == .pending and (slice.retry_at_ms <= (s.now_ms orelse 0) or s.lifecycle != .foreground);
+    if (slice.state != .pending) return false;
+    return slice.retry_at_ms <= (s.now_ms orelse 0) or (s.lifecycle != .foreground and slice.refusals <= BACKGROUND_REPEATS);
 }
 
 /// A changed network leaves the platform's connections on a dead route: end
@@ -922,7 +953,8 @@ fn fetchSlice(tx: *h.Transaction, e: *Entry, slice: *Slice) E!void {
         .tls = .{ .origin = origin, .spki_sha256 = pinOf(&tx.state) orelse "" },
     });
     slice.state = .running;
-    slice.heard = e.heard;
+    slice.asked_ms = tx.state.now_ms orelse 0;
+    slice.asked_wall_ms = tx.state.wall_time_ms;
     slice.pass = fingerprint(pass);
     slice.retry_at_ms = 0;
     tx.changed = true;
@@ -1013,7 +1045,12 @@ fn clearBudget(e: *Entry) void {
     e.rechecked = false;
     e.auth_retried = false;
     e.pass_auth_retried = false;
-    for (@constCast(e.slices)) |*slice| slice.retries = 0;
+    for (@constCast(e.slices)) |*slice| {
+        slice.retries = 0;
+        slice.refusals = 0;
+        // The gateway has room for the next one now.
+        slice.retry_at_ms = 0;
+    }
 }
 
 /// The next attempt starts at zero; an `app` one's `download_write` truncates the file.

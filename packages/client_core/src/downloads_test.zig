@@ -733,21 +733,24 @@ test "a failed slice is retried alone, and one out of retries keeps the others f
     _ = try f.done(fetch, 5 * SLICE + MB, null);
     try expectEqual(SLICE, (try f.view("s1")).received);
     for (0..downloads.MAX_RETRIES - 1) |_| {
-        const again = try fetches(&f, try f.fire());
+        const again = try asked(&f);
         try expectEqual(1, again.len);
         try expectEqual(5 * SLICE, int(again[0], "offset"));
         fetch = again[0];
+        try accept(&f, fetch);
         _ = try f.done(fetch, 5 * SLICE, "network");
     }
-    // Another slice arriving is progress: the count starts again.
-    _ = try save(&f, parts[7]);
+    // Another slice is saved: the count starts again, and what is missing needn't wait any longer.
+    const freed = try fetches(&f, try save(&f, parts[7]));
+    try expectEqual(1, freed.len);
+    fetch = freed[0];
     for (0..downloads.MAX_RETRIES) |_| {
-        fetch = (try fetches(&f, try f.fire()))[0];
-        _ = try f.respond(fetch, 503, &.{});
+        try accept(&f, fetch);
         _ = try f.done(fetch, 5 * SLICE, "cancelled");
+        fetch = (try asked(&f))[0];
     }
     try accept(&f, parts[8]);
-    fetch = (try fetches(&f, try f.fire()))[0];
+    try accept(&f, fetch);
     const gave_up = try f.done(fetch, 5 * SLICE, "network");
     try expectEqual(9, count(gave_up, "download_stop"));
     try expectEqual(0, count(gave_up, "download_delete"));
@@ -805,7 +808,7 @@ test "slices that only wait their turn cost nothing while another one slowly arr
         }
         const again = try asked(&f);
         // Asked for again soon, the last time like the first, but not at once.
-        try expect(f.now - before >= 900 and f.now - before <= 1_100);
+        try expect(f.now - before >= 900 and f.now - before <= 1_600);
         var found: usize = 0;
         for (again) |fetch| for (&waiting) |*old| if (int(old.*, "offset") == int(fetch, "offset")) {
             old.* = fetch;
@@ -904,6 +907,182 @@ test "a gateway that sends nothing ends the download after five minutes, and Ret
         for (rest) |part| _ = try save(&f, part);
         try expectEqual(.finished, (try f.view(id)).state);
     }
+}
+
+/// Refuses these requests and every later one at once, with a status or without an answer, until
+/// `until` or until the download fails. Returns the requests that are open then.
+fn refuse(f: *Fixture, id: []const u8, first: []V, status: ?u16, until: i64) !struct { open: []V, made: usize } {
+    var open = first;
+    var made: usize = 0;
+    while (true) {
+        // A slice may fall due during any event, not only with the timer.
+        var next: std.ArrayList(V) = .empty;
+        for (open) |part| {
+            if (status) |code| try next.appendSlice(f.a(), try fetches(f, try f.respond(part, code, &.{})));
+            try next.appendSlice(f.a(), try fetches(f, try f.done(part, int(part, "offset"), if (status == null) "network" else "cancelled")));
+        }
+        while (next.items.len == 0 and (try f.view(id)).state != .failed) try next.appendSlice(f.a(), try fetches(f, try f.fire()));
+        open = next.items;
+        if (f.now >= until or open.len == 0) return .{ .open = open, .made = made };
+        made += open.len;
+    }
+}
+
+/// Everything works from now on: the open requests, and those that follow, are answered in full.
+fn finish(f: *Fixture, id: []const u8, first: []V) !void {
+    var open: std.ArrayList(V) = .empty;
+    try open.appendSlice(f.a(), first);
+    var i: usize = 0;
+    while (i < open.items.len) : (i += 1) {
+        const part = open.items[i];
+        try open.appendSlice(f.a(), try fetches(f, try f.respond(part, 200, try sliceAnswer(f, part, ETAG))));
+        try open.appendSlice(f.a(), try fetches(f, try f.done(part, int(part, "end"), null)));
+    }
+    const whole = try f.view(id);
+    try expectEqual(.finished, whole.state);
+    try expectEqual(TOTAL, whole.received);
+}
+
+test "a slice that is accepted and always breaks ends the download, however it breaks" {
+    for ([_]?[]const u8{ "network", "timeout", "cancelled", "server_unavailable", null }) |kind| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        const parts = try slices(&f, "s1");
+        var fetch = parts[0];
+        var last: i64 = 0;
+        for (0..downloads.MAX_RETRIES) |_| {
+            waited(&f, OS_PATIENCE);
+            try accept(&f, fetch);
+            _ = try f.progress(fetch, 7 * MB);
+            const broke = f.now;
+            _ = try f.done(fetch, 0, kind);
+            fetch = (try asked(&f))[0];
+            // Every repeat may cost a whole slice, so they come less and less often.
+            try expect(f.now - broke > last);
+            last = f.now - broke;
+        }
+        try accept(&f, fetch);
+        try expectEqual(.downloading, (try f.view("s1")).state);
+        _ = try f.done(fetch, 0, kind);
+        const failed = try f.view("s1");
+        try expectEqual(.failed, failed.state);
+        try expect(failed.@"error".?.retryable);
+    }
+}
+
+test "a download waits behind another one of the same host for as long as that one receives" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const ahead = try slices(&f, "s1");
+    const behind = try slices(&f, "s2");
+    _ = try save(&f, behind[0]);
+    // Each slice takes longer than the whole time something may be silent. (A pass lasts an hour.)
+    for (ahead[0..6]) |part| {
+        try accept(&f, part);
+        for (1..7) |minute| {
+            waited(&f, 60_000);
+            _ = try f.progress(part, int(part, "offset") + @as(i64, @intCast(minute)) * MB);
+        }
+        _ = try f.done(part, int(part, "end"), null);
+        try expect((try f.view("s2")).state != .failed);
+    }
+    try finish(&f, "s1", ahead[6..]);
+    // Its turn has come: only from here on is silence its own.
+    const since = f.now;
+    while ((try f.view("s2")).state != .failed) _ = try f.fire();
+    try expect(f.now - since >= downloads.QUIET_LIMIT_MS and f.now - since < downloads.QUIET_LIMIT_MS + 1_000);
+    for (behind[1..]) |part| _ = try f.done(part, int(part, "offset"), "cancelled");
+    try finish(&f, "s2", try fetches(&f, try f.act("download_retry", "s2")));
+}
+
+test "slices refused at once are asked for less and less often while another one arrives" {
+    for ([_]?u16{ 503, 429, null }) |status| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        const parts = try slices(&f, "s1");
+        try accept(&f, parts[0]);
+        _ = try f.progress(parts[0], MB);
+        const refused = try refuse(&f, "s1", parts[1..], status, f.now + 61_000);
+        // After about 1, 3, 7, 15, 31 and 61 seconds, for each of the eleven.
+        try expect(refused.made >= 11 * 4 and refused.made <= 11 * 6);
+        try expectEqual(.downloading, (try f.view("s1")).state);
+        // A saved slice frees its place: the others don't sit out their delay.
+        var open: std.ArrayList(V) = .empty;
+        try open.appendSlice(f.a(), refused.open);
+        try open.appendSlice(f.a(), try fetches(&f, try f.done(parts[0], SLICE, null)));
+        try expectEqual(11, open.items.len);
+        try finish(&f, "s1", open.items);
+    }
+}
+
+test "a drop that refuses every connection at once never fails the download" {
+    for ([_]i64{ 15_000, 60_000, 240_000 }) |outage| for ([_]bool{ true, false }) |receiving| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        const parts = try slices(&f, "s1");
+        if (receiving) {
+            try accept(&f, parts[0]);
+            _ = try f.progress(parts[0], MB);
+        }
+        const back = f.now + outage;
+        const later = try refuse(&f, "s1", parts, null, back);
+        try expect((try f.view("s1")).state != .failed);
+        // Asked for again soon after the link is back.
+        try expect(f.now - back <= 31_000);
+        try finish(&f, "s1", later.open);
+    };
+}
+
+test "a host that refuses every connection ends the download after five minutes" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const since = f.now;
+    const parts = try slices(&f, "s1");
+    const refused = try refuse(&f, "s1", parts, null, std.math.maxInt(i64));
+    try expect(f.now - since >= downloads.QUIET_LIMIT_MS and f.now - since < downloads.QUIET_LIMIT_MS + 1_000);
+    try expect(refused.made <= 12 * 15);
+    const failed = try f.view("s1");
+    try eql("timeout", failed.@"error".?.code);
+    try expect(failed.@"error".?.retryable);
+    const pass = try only(try f.act("download_retry", "s1"), "http_request");
+    try finish(&f, "s1", try fetches(&f, try passReply(&f, pass, 200, PASS_BODY)));
+}
+
+test "in the background a refused slice is repeated at once only a few times" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const parts = try slices(&f, "s1");
+    var fetch = parts[0];
+    // Refused in the foreground until it waits half a minute.
+    for (0..6) |_| {
+        _ = try f.done(fetch, 0, "network");
+        fetch = (try asked(&f))[0];
+    }
+    _ = try f.done(fetch, 0, "network");
+    // verde may see no timer from here on, so the OS gets it now.
+    const left = try fetches(&f, try f.event("background", .{ .grace_ms = 0 }));
+    try expectEqual(1, left.len);
+    fetch = left[0];
+    for (0..downloads.BACKGROUND_REPEATS) |_| {
+        const again = try fetches(&f, try f.done(fetch, 0, "network"));
+        try expectEqual(1, again.len);
+        fetch = again[0];
+    }
+    // While verde still runs, a link that is down is no reason for a busy loop.
+    const before = f.now;
+    try expectEqual(0, count(try f.done(fetch, 0, "network"), "download_fetch"));
+    fetch = (try asked(&f))[0];
+    try expect(f.now - before >= 8_000);
+    // What the OS gave up while the phone slept waited long, though verde's own clock stood still.
+    for (0..2 * downloads.MAX_RETRIES) |_| {
+        f.wall += OS_PATIENCE;
+        const again = try fetches(&f, try f.done(fetch, 0, "timeout"));
+        try expectEqual(1, again.len);
+        fetch = again[0];
+    }
+    _ = try save(&f, fetch);
+    for (parts[1..]) |part| _ = try save(&f, part);
+    try expectEqual(.finished, (try f.view("s1")).state);
 }
 
 test "silence is not held against a download that can't run" {

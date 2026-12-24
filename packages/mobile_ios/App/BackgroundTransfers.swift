@@ -216,7 +216,7 @@ final class BackgroundTransfers: SystemTransfers, @unchecked Sendable {
             session.policy = policy
         }
         let task = session.session.downloadTask(with: request)
-        session.tasks[task.taskIdentifier] = task
+        session.add(task)
         return SystemTaskID(session: identifier, task: task.taskIdentifier)
     }
 
@@ -271,11 +271,14 @@ final class BackgroundTransfers: SystemTransfers, @unchecked Sendable {
 final class PinnedBackgroundSession: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     let identifier: String
     var policy: BackgroundTransfers.Policy?
-    fileprivate var tasks: [Int: URLSessionTask] = [:]
+    fileprivate(set) var tasks: [Int: URLSessionTask] = [:]
     private weak var owner: BackgroundTransfers?
     private(set) var session: URLSession!
-    /// Set by a refused challenge until a good one: explains the tasks it ends.
-    private var rejection: TransportFailure?
+    /// Set by a refused challenge until a good one: explains the tasks it ends. iOS doesn't say which
+    /// those are, so it holds for every task there was at the time.
+    private var rejection: TransportFailure? { didSet { newer = [] } }
+    /// Tasks created after that refusal. What ends them has its own cause.
+    private var newer: Set<Int> = []
     private var refused: [Int: TransportFailure] = [:]
 
     init(_ identifier: String, policy: BackgroundTransfers.Policy?, owner: BackgroundTransfers, configuration: URLSessionConfiguration) {
@@ -285,6 +288,11 @@ final class PinnedBackgroundSession: NSObject, URLSessionDownloadDelegate, @unch
         delegates.maxConcurrentOperationCount = 1
         delegates.underlyingQueue = owner.queue
         session = URLSession(configuration: configuration, delegate: self, delegateQueue: delegates)
+    }
+
+    fileprivate func add(_ task: URLSessionTask) {
+        tasks[task.taskIdentifier] = task
+        if rejection != nil { newer.insert(task.taskIdentifier) }
     }
 
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
@@ -332,9 +340,10 @@ final class PinnedBackgroundSession: NSObject, URLSessionDownloadDelegate, @unch
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         DownloadLog.ended(id(task), received: task.countOfBytesReceived, status: (task.response as? HTTPURLResponse)?.statusCode, error: error)
         tasks[task.taskIdentifier] = nil
+        let isNewer = newer.remove(task.taskIdentifier) != nil
         let refusal = refused.removeValue(forKey: task.taskIdentifier)
         guard let policy else { return }
-        let failure = refusal ?? error.map(explain)
+        let failure = refusal ?? error.map { isNewer ? downloadFailure($0) : explain($0) }
         owner?.observer?.transfer(id(task), host: policy.host, ended: failure, response: failure?.kind == .tls ? nil : task.response as? HTTPURLResponse)
     }
 

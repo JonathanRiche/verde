@@ -156,6 +156,58 @@ final class TLSPolicyTests: XCTestCase {
         }
     }
 
+    /// A Wi-Fi login page is refused once. That ends the tasks of that moment for good, but not what
+    /// Retry starts later, unless its own certificate is refused.
+    func testBackgroundRefusalDoesNotOutliveItsTasks() async throws {
+        final class Observer: SystemTransferObserver {
+            var ends: [TransportFailure?] = []
+            func transfer(_ id: SystemTaskID, host: String, received: Int64, response: HTTPURLResponse?) {}
+            func transfer(_ id: SystemTaskID, host: String, finished file: URL, response: HTTPURLResponse?) {}
+            func transfer(_ id: SystemTaskID, host: String, ended failure: TransportFailure?, response: HTTPURLResponse?) { ends.append(failure) }
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("verde-refusal-tests-" + UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let queue = DispatchQueue(label: "background.refusal.fixture")
+        let transfers = BackgroundTransfers(root: root, queue: queue, configuration: { _ in .ephemeral })
+        let observer = Observer()
+        transfers.observer = observer
+        let request = URLRequest(url: try XCTUnwrap(URL(string: "https://bridge.invalid/api/file")))
+        let tls = Tls(origin: "https://bridge.invalid", spki_sha256: String(repeating: "0", count: 64))
+        let wrong = try challenge()
+        // In one go on the queue: the tasks never start, so only the test reports.
+        try queue.sync {
+            let ids = try (0..<2).map { _ in try transfers.create(request, host: "host", tls: tls) }
+            let session = try XCTUnwrap(transfers.session(ids[0].session))
+            let old = try ids.map { try XCTUnwrap(session.tasks[$0.task]) }
+            func refuse() {
+                session.urlSession(session.session, didReceive: wrong) { disposition, _ in
+                    XCTAssertEqual(disposition, .cancelAuthenticationChallenge)
+                }
+            }
+            func end(_ task: URLSessionTask, _ code: URLError.Code) {
+                session.urlSession(session.session, task: task, didCompleteWithError: URLError(code))
+            }
+            func add() throws -> URLSessionTask {
+                let id = try transfers.create(request, host: "host", tls: tls)
+                return try XCTUnwrap(session.tasks[id.task])
+            }
+            refuse()
+            let retried = try add()
+            end(old[0], .cancelled)
+            end(retried, .secureConnectionFailed)
+            end(old[1], .secureConnectionFailed)
+            // Everything it belonged to has ended.
+            end(try add(), .secureConnectionFailed)
+            // The login page is still there: refused again, for the new task too.
+            let again = try add()
+            refuse()
+            end(again, .cancelled)
+            transfers.forget(host: "host")
+        }
+        XCTAssertEqual(observer.ends.map { $0?.kind }, [.tls, .network, .tls, .network, .tls])
+        XCTAssertEqual(observer.ends.first??.code, .pin_mismatch)
+    }
+
     func testProbeCancelsBeforeHTTPAndReturnsPeer() async throws {
         let session = URLSession(configuration: .ephemeral)
         defer { session.invalidateAndCancel() }

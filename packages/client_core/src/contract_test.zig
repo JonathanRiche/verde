@@ -906,6 +906,8 @@ const Partial = struct {
     /// slices that wait. Meanwhile the first slice arrives slowly; it ends with the last give-up.
     give_ups: usize = 0,
     slow: ?struct { effect_id: []const u8, position: usize, end: usize } = null,
+    /// How far those waits, which the test doesn't sit out, have moved the wall clock on.
+    waited_ms: i64 = 0,
     restarts: usize = 0,
 
     fn reset(d: *Partial) void {
@@ -1016,7 +1018,7 @@ const Core = struct {
         try value.object.put(a, "api_version", .{ .integer = 1 });
         try value.object.put(a, "type", .{ .string = tag });
         try value.object.put(a, "now_ms", .{ .integer = core.now() });
-        try value.object.put(a, "wall_time_ms", .{ .integer = wallMs() });
+        try value.object.put(a, "wall_time_ms", .{ .integer = wallMs() + core.download.waited_ms });
         const input = try h.encode(a, value);
         defer std.crypto.secureZero(u8, input);
         const batch = core.host.handle(input, a) catch |err| {
@@ -1159,6 +1161,7 @@ const Core = struct {
         const offset = get(effect, "offset").integer;
         if (slice and offset > 0 and core.download.give_ups > 0) {
             core.download.give_ups -= 1;
+            core.download.waited_ms += h.downloads.LONG_WAIT_MS;
             if (core.download.slow) |*slow| {
                 slow.position += 1000;
                 push("download_progress", .{ .effect_id = slow.effect_id, .position = slow.position });
