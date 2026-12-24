@@ -5491,8 +5491,11 @@ fn mcpLinkOpenedChat(allocator: std.mem.Allocator, io: std.Io, response: []const
     return try std.json.Stringify.valueAlloc(allocator, applied, .{});
 }
 
-/// An open response with `result.reasoning_choices` from the check that allowed
-/// it, plus `result.reasoning_note` when the chat was left on Auto (owned copy).
+const OPEN_CHAT_NEXT_STEP = "Chat created and idle — no turn has started yet. Call send_chat_message with this local_thread_id to start work.";
+
+/// An open response with `result.next_step`, `result.reasoning_choices` from
+/// the check that allowed it, plus `result.reasoning_note` when the chat was
+/// left on Auto (owned copy).
 fn chatOpenWithReasoningAlloc(allocator: std.mem.Allocator, response: []const u8, check: std.json.Value) ![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
@@ -5501,6 +5504,7 @@ fn chatOpenWithReasoningAlloc(allocator: std.mem.Allocator, response: []const u8
     if (parsed != .object or !(jsonBool(parsed.object.get("ok") orelse .null) orelse false)) return allocator.dupe(u8, response);
     const result = parsed.object.getPtr("result") orelse return allocator.dupe(u8, response);
     if (result.* != .object) return allocator.dupe(u8, response);
+    try result.object.put(arena, "next_step", .{ .string = OPEN_CHAT_NEXT_STEP });
     const checked = if (check == .object) check.object.get("result") orelse .null else .null;
     const choices_value = if (checked == .object) checked.object.get("reasoning_choices") orelse .null else .null;
     const on_auto = (result.object.get("reasoning_effort") orelse .null) == .null and (result.object.get("reasoning_variant") orelse .null) == .null;
@@ -5861,7 +5865,7 @@ fn mcpToolsList(allocator: std.mem.Allocator, out: output.Output, id_value: std.
         .{ .name = "kind", .type_name = "string", .description = "chat or terminal; omit to use the user's configured default." },
         .{ .name = "workspace", .type_name = "string", .description = "Optional workspace id, index, path, or current; defaults to the desktop-selected workspace." },
     });
-    try writeMcpTypedTool(&s, "open_chat", "Create a durable chat thread in an explicitly selected Verde workspace and return its stable ids. The workspace row must already exist in the session daemon store (the desktop dual-write creates it; open_chat never creates workspaces). With the desktop GUI running the chat runs in the background, listed in the sidebar with no pane and no focus change, unless present is true (or target_pane_id is set) to open it in a tabspace; with no GUI it is created daemon-direct. Choose an explicit reasoning_effort for the task: low or medium suits most work, high suits complex work. Without one the chat runs on Auto, and the result says so and lists the valid values (reasoning_choices).", &OPEN_CHAT_MCP_INPUTS);
+    try writeMcpTypedTool(&s, "open_chat", "Create a durable chat thread in an explicitly selected Verde workspace and return its stable ids. Opening a chat only creates an idle thread and does not start work; call send_chat_message with the returned local_thread_id to start a turn. The workspace row must already exist in the session daemon store (the desktop dual-write creates it; open_chat never creates workspaces). With the desktop GUI running the chat runs in the background, listed in the sidebar with no pane and no focus change, unless present is true (or target_pane_id is set) to open it in a tabspace; with no GUI it is created daemon-direct. Choose an explicit reasoning_effort for the task: low or medium suits most work, high suits complex work. Without one the chat runs on Auto, and the result says so and lists the valid values (reasoning_choices).", &OPEN_CHAT_MCP_INPUTS);
     try writeMcpTypedTool(&s, "present_chat", "Present an existing durable chat thread in the desktop GUI without changing focus. Use this to recover a headless or deferred open_chat result.", &CHAT_PRESENT_MCP_INPUTS);
     try writeMcpTypedTool(&s, "set_chat_draft", "Stage or append a composer draft without sending it. Address either a live pane_id or a durable local_thread_id.", &CHAT_DRAFT_SET_MCP_INPUTS);
     try writeMcpTypedTool(&s, "get_chat_draft", "Read a staged composer draft without sending it. Address either a live pane_id or a durable local_thread_id.", &CHAT_DRAFT_GET_MCP_INPUTS);
@@ -11373,16 +11377,39 @@ test "an open result lists effort choices and says when the chat is on Auto" {
         }
     }.result;
     const auto = try run(arena, "{\"ok\":true,\"result\":{\"reasoning_effort\":null}}", check);
+    try std.testing.expectEqualStrings(OPEN_CHAT_NEXT_STEP, auto.get("next_step").?.string);
     try std.testing.expect(std.mem.indexOf(u8, auto.get("reasoning_note").?.string, "on Auto") != null);
     try std.testing.expect(std.mem.indexOf(u8, auto.get("reasoning_note").?.string, "Valid values: low, high.") != null);
     try std.testing.expectEqual(@as(usize, 2), auto.get("reasoning_choices").?.object.get("values").?.array.items.len);
     const chosen = try run(arena, "{\"ok\":true,\"result\":{\"reasoning_effort\":\"low\"}}", check);
+    try std.testing.expectEqualStrings(OPEN_CHAT_NEXT_STEP, chosen.get("next_step").?.string);
     try std.testing.expect(chosen.get("reasoning_note") == null);
     // A GUI that sends no choices still gets the reminder.
     const older = try run(arena, "{\"ok\":true,\"result\":{}}", .null);
+    try std.testing.expectEqualStrings(OPEN_CHAT_NEXT_STEP, older.get("next_step").?.string);
     try std.testing.expect(older.get("reasoning_note") != null);
     const failed = try chatOpenWithReasoningAlloc(arena, "{\"ok\":false,\"error\":{}}", check);
     try std.testing.expectEqualStrings("{\"ok\":false,\"error\":{}}", failed);
+}
+
+test "open_chat MCP tool description states that send_chat_message starts work" {
+    const allocator = std.testing.allocator;
+    var out_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer out_buf.deinit();
+    try mcpToolsList(allocator, .{ .io = std.testing.io, .stdout_writer = &out_buf.writer }, .{ .integer = 1 });
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out_buf.written(), .{});
+    defer parsed.deinit();
+    const tools = parsed.value.object.get("result").?.object.get("tools").?.array.items;
+    var found: ?[]const u8 = null;
+    for (tools) |tool| {
+        if (std.mem.eql(u8, tool.object.get("name").?.string, "open_chat")) {
+            found = tool.object.get("description").?.string;
+            break;
+        }
+    }
+    const description = found orelse return error.TestExpectedEqual;
+    try std.testing.expect(std.mem.indexOf(u8, description, "does not start work") != null);
+    try std.testing.expect(std.mem.indexOf(u8, description, "send_chat_message") != null);
 }
 
 test "live chat send accepts effort flags" {

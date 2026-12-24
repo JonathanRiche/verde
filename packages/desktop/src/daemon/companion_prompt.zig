@@ -567,6 +567,7 @@ pub fn sessionStartAlloc(allocator: std.mem.Allocator, inputs: Inputs) ![]u8 {
     if (snapshot.len > 0) try w.print("Your last verified state (re-check before relying on anything time-sensitive):\n{s}\n", .{snapshot});
     try w.print(
         \\Tool guide (the Verde MCP schemas list the tools; this is what they do not say):
+        \\- open_chat only creates an idle thread; never report work as running until send_chat_message returns accepted or queued.
         \\- Choose an explicit reasoning_effort for every open_chat: low or medium suits most work, high suits complex work.
         \\- Call list_models before guessing a provider model ID for open_chat; use read_chat_thread with last_n and include_tools: false for long threads.
         \\- link: true on send_chat_message / queue_chat_followup when you hand a chat work you will watch (it joins
@@ -1574,4 +1575,39 @@ test "companion prompt skills: unreadable skills say nothing and keep the last h
     const root = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "companions", .data = "" });
     try std.testing.expectEqual(@as(?[]const u8, null), skillsIndexAlloc(arena, std.testing.io, root, "cmp_a", root));
+}
+
+test "companion tool guide warns not to report work as running before send_chat_message" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = try sessionStartAlloc(arena, .{
+        .companion = .{
+            .id = "cmp_moss",
+            .name = "Moss",
+            .look = "leaf",
+            .shape = "circle",
+            .color = "green",
+            .scope = "all",
+            .scope_workspace_ids = &.{},
+            .autonomy = "steady",
+            .provider = "claude",
+            .model = "opus",
+            .workspace_id = companions.HOME_WORKSPACE_ID,
+            .thread_id = "companion-thread-1",
+            .orders = "",
+            .sort_index = 0,
+            .created_at_ms = 0,
+            .updated_at_ms = 0,
+            .host_access = "none",
+            .setup_state = "done",
+        },
+        .memory_dir = "/tmp/moss",
+        .soul = "",
+        .user = "",
+        .memory = "",
+        .scope = &.{},
+        .context = .{},
+    });
+    try std.testing.expect(std.mem.indexOf(u8, text, "open_chat only creates an idle thread; never report work as running until send_chat_message returns accepted or queued.") != null);
 }

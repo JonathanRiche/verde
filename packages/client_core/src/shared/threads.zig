@@ -114,7 +114,46 @@ pub fn selectedCommittedThreadIndex(project: anytype) usize {
     return if (committed_index == 0) 0 else fallback_index;
 }
 
-/// Builds a short title from the first prompt text.
+fn isMarkdownWordChar(char: u8) bool {
+    return std.ascii.isAlphanumeric(char);
+}
+
+const MarkdownLink = struct {
+    label_end: usize,
+    close_paren: usize,
+};
+
+fn findMarkdownLink(text: []const u8, open_bracket: usize) ?MarkdownLink {
+    var i = open_bracket + 1;
+    var depth: usize = 1;
+    while (i < text.len) : (i += 1) {
+        if (text[i] == '\n' or text[i] == '\r') return null;
+        if (text[i] == '[') {
+            depth += 1;
+        } else if (text[i] == ']') {
+            depth -= 1;
+            if (depth == 0) break;
+        }
+    }
+    if (i >= text.len or text[i] != ']') return null;
+    const label_end = i;
+    if (label_end + 1 >= text.len or text[label_end + 1] != '(') return null;
+    var j = label_end + 2;
+    var paren_depth: usize = 1;
+    while (j < text.len) : (j += 1) {
+        if (text[j] == '\n' or text[j] == '\r') return null;
+        if (text[j] == '(') {
+            paren_depth += 1;
+        } else if (text[j] == ')') {
+            paren_depth -= 1;
+            if (paren_depth == 0) return .{ .label_end = label_end, .close_paren = j };
+        }
+    }
+    return null;
+}
+
+/// Builds a short plain-text fallback title from the first prompt text,
+/// stripping inline/block markdown marks and truncating at a word boundary.
 pub fn makeThreadTitle(allocator: std.mem.Allocator, prompt: []const u8) ![:0]const u8 {
     const trimmed = std.mem.trim(u8, prompt, &std.ascii.whitespace);
     if (trimmed.len == 0) return try allocator.dupeSentinel(u8, "New chat", 0);
@@ -122,21 +161,146 @@ pub fn makeThreadTitle(allocator: std.mem.Allocator, prompt: []const u8) ![:0]co
     var compact: [96]u8 = undefined;
     var count: usize = 0;
     var saw_space = false;
-    for (trimmed) |char| {
+    var truncated_mid_word = false;
+    var at_line_start = true;
+    var link_label_end: ?usize = null;
+    var link_close_paren: usize = 0;
+    var i: usize = 0;
+
+    while (i < trimmed.len) {
+        if (at_line_start) {
+            while (i < trimmed.len and (trimmed[i] == ' ' or trimmed[i] == '\t')) i += 1;
+            if (i >= trimmed.len) break;
+            if (trimmed[i] == '\n' or trimmed[i] == '\r') {
+                i += 1;
+                continue;
+            }
+            // Strip blockquotes (`> `), ATX headings (`### `), and bullet prefixes (`- `, `* `, `+ `).
+            if (trimmed[i] == '>') {
+                i += 1;
+                if (i < trimmed.len and trimmed[i] == ' ') i += 1;
+                continue;
+            }
+            if (trimmed[i] == '#') {
+                var hashes = i;
+                while (hashes < trimmed.len and trimmed[hashes] == '#') hashes += 1;
+                if (hashes < trimmed.len and (trimmed[hashes] == ' ' or trimmed[hashes] == '\t')) {
+                    i = hashes + 1;
+                    while (i < trimmed.len and (trimmed[i] == ' ' or trimmed[i] == '\t')) i += 1;
+                    at_line_start = false;
+                    continue;
+                }
+            }
+            if ((trimmed[i] == '-' or trimmed[i] == '*' or trimmed[i] == '+') and
+                i + 1 < trimmed.len and (trimmed[i + 1] == ' ' or trimmed[i + 1] == '\t'))
+            {
+                i += 2;
+                while (i < trimmed.len and (trimmed[i] == ' ' or trimmed[i] == '\t')) i += 1;
+                at_line_start = false;
+                continue;
+            }
+            at_line_start = false;
+        }
+
+        if (link_label_end) |label_end| {
+            if (i == label_end) {
+                i = link_close_paren + 1;
+                link_label_end = null;
+                continue;
+            }
+        }
+
+        const char = trimmed[i];
+        if (char == '\n' or char == '\r') {
+            if (count > 0 and !saw_space) {
+                if (count < compact.len) {
+                    compact[count] = ' ';
+                    count += 1;
+                }
+                saw_space = true;
+            }
+            at_line_start = true;
+            link_label_end = null;
+            i += 1;
+            continue;
+        }
+
+        if (link_label_end == null) {
+            if (char == '!' and i + 1 < trimmed.len and trimmed[i + 1] == '[') {
+                if (findMarkdownLink(trimmed, i + 1)) |link| {
+                    link_label_end = link.label_end;
+                    link_close_paren = link.close_paren;
+                    i += 2;
+                    continue;
+                }
+            } else if (char == '[') {
+                if (findMarkdownLink(trimmed, i)) |link| {
+                    link_label_end = link.label_end;
+                    link_close_paren = link.close_paren;
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+
+        if (char == '`') {
+            i += 1;
+            continue;
+        }
+        if ((char == '*' or char == '~') and i + 1 < trimmed.len and trimmed[i + 1] == char) {
+            i += 2;
+            continue;
+        }
+        if (char == '*') {
+            const prev_ws = i == 0 or std.ascii.isWhitespace(trimmed[i - 1]);
+            const next_ws = i + 1 >= trimmed.len or std.ascii.isWhitespace(trimmed[i + 1]);
+            if (!(prev_ws and next_ws)) {
+                i += 1;
+                continue;
+            }
+        }
+        if (char == '_') {
+            var run_end = i + 1;
+            while (run_end < trimmed.len and trimmed[run_end] == '_') run_end += 1;
+            const prev_word = i > 0 and isMarkdownWordChar(trimmed[i - 1]);
+            const next_word = run_end < trimmed.len and isMarkdownWordChar(trimmed[run_end]);
+            if (run_end - i <= 2 and !(prev_word and next_word)) {
+                i = run_end;
+                continue;
+            }
+        }
+
         const normalized = if (std.ascii.isWhitespace(char)) ' ' else char;
         if (normalized == ' ') {
-            if (count == 0 or saw_space) continue;
+            if (count == 0 or saw_space) {
+                i += 1;
+                continue;
+            }
             saw_space = true;
-        } else {
-            saw_space = false;
+            if (count < compact.len) {
+                compact[count] = ' ';
+                count += 1;
+            }
+            i += 1;
+            continue;
         }
-        if (count == compact.len) break;
+        if (count == compact.len) {
+            if (!saw_space) truncated_mid_word = true;
+            break;
+        }
+        saw_space = false;
         compact[count] = normalized;
         count += 1;
+        i += 1;
     }
 
     // The byte limit can split a multibyte character.
     while (count > 0 and !std.unicode.utf8ValidateSlice(compact[0..count])) count -= 1;
+    if (truncated_mid_word) {
+        if (std.mem.lastIndexOfScalar(u8, compact[0..count], ' ')) |last_space| {
+            if (last_space > 0) count = last_space;
+        }
+    }
     while (count > 0 and compact[count - 1] == ' ') {
         count -= 1;
     }
@@ -277,6 +441,27 @@ test "prompt title truncation preserves complete UTF-8 characters" {
     const title = try makeThreadTitle(std.testing.allocator, prefix ++ "🎮");
     defer std.testing.allocator.free(title);
     try std.testing.expectEqualStrings(prefix, title);
+}
+
+test "prompt fallback title strips markdown and cuts at a word boundary" {
+    const allocator = std.testing.allocator;
+    const crew_prompt =
+        "You own **Track 1: World Variety (`feat/world-variety`)** for Shovel Builder " ++
+        "(`/home/volt/.local/share/verde/workspaces/workspace-2/shovel-builder`). Two other agents are working.";
+    const crew_title = try makeThreadTitle(allocator, crew_prompt);
+    defer allocator.free(crew_title);
+    try std.testing.expectEqualStrings(
+        "You own Track 1: World Variety (feat/world-variety) for Shovel Builder",
+        crew_title,
+    );
+
+    const heading = try makeThreadTitle(allocator, "### Fix [auth bug](https://example.com/1) in `login_handler.zig` with _care_ and __speed__");
+    defer allocator.free(heading);
+    try std.testing.expectEqualStrings("Fix auth bug in login_handler.zig with care and speed", heading);
+
+    const only_marks = try makeThreadTitle(allocator, "``` *** ```");
+    defer allocator.free(only_marks);
+    try std.testing.expectEqualStrings("New chat", only_marks);
 }
 
 test "generated thread title strips response framing" {

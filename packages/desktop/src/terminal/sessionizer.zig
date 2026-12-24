@@ -20213,6 +20213,7 @@ fn remoteOpenChatResponse(
         .fast_mode = fast_mode,
         .presented = false,
         .rule_applied = link_rule_applied,
+        .next_step = "Chat created and idle — no turn has started yet. Call send_chat_message with this local_thread_id to start work.",
     });
 }
 
@@ -33379,11 +33380,21 @@ fn toolCallPayloadAlloc(allocator: std.mem.Allocator, tool_call: harness.ToolCal
     return try writer.toOwnedSlice();
 }
 
+/// True when a streamed event proves the provider accepted and began executing
+/// the turn (tool calls, file diffs, or shell command messages). Plain status
+/// messages may be retry or failure notices, so they do not start the title.
+fn streamEventStartsInFlightTitle(event: harness.StreamEvent) bool {
+    return switch (event) {
+        .tool_call, .diff => true,
+        .message => |message| std.mem.eql(u8, message.title, "Ran command") or
+            std.mem.eql(u8, message.title, "Command failed") or
+            std.mem.eql(u8, message.title, "Background command"),
+    };
+}
+
 fn chatSinkEvent(context: ?*anyopaque, event: harness.StreamEvent) void {
     const turn = chatTurnFromContext(context) orelse return;
-    // A tool call proves the provider accepted the turn; plain messages may
-    // be retry or failure notices, so they do not start the title.
-    if (event == .tool_call) startArmedInFlightAutomaticChatTurnTitle(turn);
+    if (streamEventStartsInFlightTitle(event)) startArmedInFlightAutomaticChatTurnTitle(turn);
     if (turn.daemon) |daemon| switch (event) {
         .tool_call => |tool| if (tool.kind == .mcp and tool.status == .completed) {
             if (tool.output) |raw| captureChildToolResult(daemon, turn, raw, 0) catch |err| log.warn("child link capture failed: {s}", .{@errorName(err)});
@@ -37933,6 +37944,27 @@ test "in-flight chat title waits for provider output and never starts for a fail
     chatSinkDelta(settled, "late text");
     try std.testing.expect(!settled.title_armed);
     try std.testing.expect(settled.title_thread == null);
+
+    // Command execution messages and diffs prove the turn is running (Claude
+    // emits Bash commands as "Ran command" messages rather than tool_call
+    // events), while retry/status notices leave the title armed.
+    try std.testing.expect(streamEventStartsInFlightTitle(.{ .tool_call = .{ .call_id = "c1", .title = "Read" } }));
+    try std.testing.expect(streamEventStartsInFlightTitle(.{ .diff = .{ .files = &.{}, .scope = .incremental } }));
+    try std.testing.expect(streamEventStartsInFlightTitle(.{ .message = .{ .title = "Ran command", .body = "git status" } }));
+    try std.testing.expect(streamEventStartsInFlightTitle(.{ .message = .{ .title = "Command failed", .body = "exit 1" } }));
+    try std.testing.expect(streamEventStartsInFlightTitle(.{ .message = .{ .title = "Background command", .body = "npm run dev" } }));
+    try std.testing.expect(!streamEventStartsInFlightTitle(.{ .message = .{ .title = "Muse retrying", .body = "transient" } }));
+    try std.testing.expect(!streamEventStartsInFlightTitle(.{ .message = .{ .title = "Mode", .body = "plan" } }));
+
+    // A retry notice leaves the armed title waiting; a command message disarms
+    // it (failed status prevents spawning a worker in unit tests).
+    const cmd_turn = try appendTestChatTurn(&daemon, allocator, "title-cmd", "title-ws", "/tmp/title", "hello", "hello", .failed, 10);
+    cmd_turn.daemon = &daemon;
+    armInFlightAutomaticChatTurnTitle(cmd_turn);
+    chatSinkEvent(cmd_turn, .{ .message = .{ .title = "Muse retrying", .body = "retrying" } });
+    try std.testing.expect(cmd_turn.title_armed);
+    chatSinkEvent(cmd_turn, .{ .message = .{ .title = "Ran command", .body = "git status" } });
+    try std.testing.expect(!cmd_turn.title_armed);
 }
 
 test "answer-ready is durable and consumable while the provider worker still drains" {
