@@ -31827,6 +31827,13 @@ fn dispatchParentDeliveries(daemon: *Daemon) void {
     publishOrchestratingChange(daemon);
 }
 
+/// A copy of what a chat reported, as its parent is to read it.
+fn dupeHidden(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
+    const copy = try arena.dupe(u8, text);
+    secret_text.hide(copy);
+    return copy;
+}
+
 fn dispatchParentDeliveriesOnce(daemon: *Daemon) !void {
     lockDaemon(daemon);
     const service = if (daemon.accepting_mutations) daemon.store_service else null;
@@ -31848,7 +31855,7 @@ fn dispatchParentDeliveriesOnce(daemon: *Daemon) !void {
             \\where d.delivered=0 and l.delivery_enabled=1 order by d.rowid
         , .{});
         defer rows.deinit();
-        while (rows.next()) |row| try pending.append(arena, .{ .task = try arena.dupe(u8, row.text(0)), .link = try arena.dupe(u8, row.text(1)), .revision = row.int(2), .workspace = try arena.dupe(u8, row.text(3)), .parent = try arena.dupe(u8, row.text(4)), .child = try arena.dupe(u8, row.text(5)), .status = try arena.dupe(u8, row.text(6)), .summary = try arena.dupe(u8, row.text(7)), .child_workspace = try arena.dupe(u8, row.text(8)) });
+        while (rows.next()) |row| try pending.append(arena, .{ .task = try arena.dupe(u8, row.text(0)), .link = try arena.dupe(u8, row.text(1)), .revision = row.int(2), .workspace = try arena.dupe(u8, row.text(3)), .parent = try arena.dupe(u8, row.text(4)), .child = try arena.dupe(u8, row.text(5)), .status = try arena.dupe(u8, row.text(6)), .summary = try dupeHidden(arena, row.text(7)), .child_workspace = try arena.dupe(u8, row.text(8)) });
         if (rows.err) |err| return err;
     }
     // One turn per parent per dispatch: a backlog of child results (parent
@@ -31938,10 +31945,10 @@ fn dispatchParentDeliveriesOnce(daemon: *Daemon) !void {
             .child = try arena.dupe(u8, row.text(6)),
             .runtime_id = try arena.dupe(u8, row.text(7)),
             .host_label = try arena.dupe(u8, row.text(8)),
-            .title = try arena.dupe(u8, row.text(9)),
+            .title = try dupeHidden(arena, row.text(9)),
             .status = try arena.dupe(u8, row.text(10)),
-            .summary = try arena.dupe(u8, row.text(11)),
-            .approval_json = if (row.nullableText(12)) |v| try arena.dupe(u8, v) else null,
+            .summary = try dupeHidden(arena, row.text(11)),
+            .approval_json = if (row.nullableText(12)) |v| try dupeHidden(arena, v) else null,
         });
         if (rrows.err) |err| return err;
     }
@@ -44645,6 +44652,48 @@ test "a queued message keeps its sender and no token, also over a restart" {
         try std.testing.expectEqualStrings(author, row.text(0));
         try std.testing.expectEqualStrings("go on", row.text(1));
         try std.testing.expectEqualStrings(if (std.mem.eql(u8, author, "Juniper")) juniper.id else "", row.text(2));
+    }
+}
+
+test "what a child reports reaches its parent without tokens" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: KeptOpenTest = undefined;
+    try t.start(arena, root, db_path, null);
+    defer t.stop();
+    const juniper = try t.create();
+    const token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, juniper.thread_id);
+    const store = &t.daemon.store_service.?.store;
+    for ([_][]const u8{ "parent-a", "parent-b", "done", "stuck" }) |id| _ = try store.upsertThread(.{
+        .mutation = .{ .request_key = id, .client_id = "test" },
+        .workspace_id = "ws",
+        .thread = .{ .local_thread_id = id, .title = id, .provider = "codex", .harness = "local_cli" },
+    });
+    try t.conn().execNoArgs("drop trigger quiet");
+    const said = try std.fmt.allocPrint(arena, "I used {s} for it", .{token});
+    // One report stands in the message, the other in the private note.
+    for ([_][3][]const u8{ .{ "parent-a", "done", "completed" }, .{ "parent-b", "stuck", "blocked" } }) |c| {
+        try chat_links.linkAcross(t.conn(), allocator, "ws", c[0], "ws", c[1]);
+        try chat_links.createTask(t.conn(), c[1], "ws", c[1], "mcp", 1);
+        try chat_links.setOrigin(t.conn(), c[1], c[0]);
+        try chat_links.updateTask(t.conn(), c[1], c[2], said, null, null, 2);
+    }
+    try dispatchParentDeliveriesOnce(&t.daemon);
+    t.settle();
+    try std.testing.expectEqual(2, t.daemon.chat_turns.items.len);
+    for (t.daemon.chat_turns.items) |turn| {
+        const told = try std.fmt.allocPrint(arena, "{s}\n{s}", .{ turn.request.prompt, turn.orchestration_note.? });
+        try std.testing.expect(std.mem.indexOf(u8, told, "I used vct1.***") != null);
+        try std.testing.expect(std.mem.indexOf(u8, told, "** for it") != null);
+        try std.testing.expect(std.mem.indexOf(u8, told, token) == null);
     }
 }
 
