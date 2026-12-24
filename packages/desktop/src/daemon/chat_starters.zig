@@ -40,6 +40,9 @@ pub const Start = struct {
 
 pub fn initialize(conn: zqlite.Conn) !void {
     try conn.execNoArgs(SQL);
+    // Development builds made the table before it had this column.
+    var row = try conn.row("select 1 from pragma_table_info('chat_starters') where name='starter_companion_id'", .{});
+    if (row) |*found| found.deinit() else try conn.execNoArgs("alter table chat_starters add column starter_companion_id text");
 }
 
 /// Whether the daemon knows nothing of `chat` yet, so a create call really
@@ -190,4 +193,25 @@ test "a deleted chat leaves no starter row behind, on either side" {
     try forgetDeleted(conn);
     try std.testing.expect(try starterOf(conn, arena, chat("a")) != null);
     for ([_][]const u8{ "b", "c" }) |id| try std.testing.expect(try starterOf(conn, arena, chat(id)) == null);
+}
+
+test "a table from before the companion column gets it and keeps its rows" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const conn = try zqlite.open(":memory:", zqlite.OpenFlags.Create | zqlite.OpenFlags.EXResCode);
+    defer conn.close();
+    try conn.execNoArgs(
+        \\create table chat_starters(workspace_id text not null,local_thread_id text not null,starter_workspace_id text not null,
+        \\ starter_thread_id text not null,started_at_ms integer not null,primary key(workspace_id,local_thread_id));
+        \\insert into chat_starters values('ws','old','ws','boss',1);
+    );
+    try initialize(conn);
+    try initialize(conn);
+    const boss: Chat = .{ .workspace_id = "ws", .thread_id = "boss" };
+    const child: Chat = .{ .workspace_id = "ws", .thread_id = "child" };
+    try record(conn, child, .{ .starter = boss, .companion_id = "cmp", .started_at_ms = 2 });
+    try std.testing.expectEqualStrings("cmp", (try starterOf(conn, arena, child)).?.companion_id.?);
+    const old = (try starterOf(conn, arena, .{ .workspace_id = "ws", .thread_id = "old" })).?;
+    try std.testing.expect(old.starter.eql(boss) and old.companion_id == null);
 }
