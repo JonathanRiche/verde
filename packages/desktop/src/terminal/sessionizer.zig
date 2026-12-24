@@ -2361,6 +2361,14 @@ const ChatTurn = struct {
         return (self.status == .running or self.status == .waiting_approval) and !self.cancel_requested and !self.suspend_requested;
     }
 
+    /// Whether its agent may still be running, also once it was told to stop
+    /// or its answer is out. Takes the turn's lock.
+    fn agentMayRun(self: *ChatTurn) bool {
+        lockTurn(self);
+        defer self.mutex.unlock();
+        return !self.worker_done and !self.worker_exited;
+    }
+
     /// Whether its agent has the chat's key, may still get it, or would have
     /// one had nothing come in between. Another agent can see to it that Codex
     /// is given none, so only a Codex too old for keys counts as having none.
@@ -12626,7 +12634,8 @@ pub const Daemon = struct {
     const Opener = union(enum) { chat: chat_keys.Chat, any_without_key, any };
 
     /// The lowest access level among the running turns an agent's call may
-    /// come from; null without one.
+    /// come from; null without one. A proven chat must be at work, but a call
+    /// that proves nothing may come from any agent that hasn't ended yet.
     fn lowestAccess(self: *Daemon, from: Opener) ?access_level.Level {
         lockDaemon(self);
         defer self.mutex.unlock();
@@ -12637,7 +12646,7 @@ pub const Daemon = struct {
                 .any_without_key => turn.mayCallWithoutKey(),
                 .any => true,
             }) continue;
-            if (!turn.isAtWork()) continue;
+            if (!(if (from == .chat) turn.isAtWork() else turn.agentMayRun())) continue;
             lowest = access_level.lower(lowest orelse .full_access, turn.request.access_mode);
         }
         return lowest;
@@ -44514,6 +44523,7 @@ test "a chat an agent opens gets the level of its opener's running turn, never m
     // Whoever has a key is not taken for it.
     try A.gets(&daemon, arena, "keyed", try A.open(&daemon, arena, "keyed", "opencode", null, .{ .via_mcp = true, .chat_key = boss_key }), .full_access);
     pi.status = .completed;
+    pi.worker_done = true;
     try A.gets(&daemon, arena, "keyless-5", try A.open(&daemon, arena, "keyless-5", "codex", null, .{ .via_mcp = true }), .full_access);
 
     // A key that is dead, unknown or somebody else's never gives more.
@@ -44821,6 +44831,49 @@ test "the chats of a schedule get the level of the agent that made, changed or r
     try std.testing.expectEqualStrings("supervised", P.level(try P.made(try U.update(&daemon, arena, hand_id, null, "Do more", careful_key))));
     for ([_]?[]const u8{ boss_key, null }) |key|
         try std.testing.expectEqualStrings("supervised", P.level(try P.made(try U.update(&daemon, arena, hand_id, null, "Again", key))));
+}
+
+test "a supervised turn counts until its agent has ended, also after Stop" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    daemon.test_force_chat_stub = true;
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const A = AccessTest;
+    try A.addWorkspace(&daemon, root);
+    const turn = try A.running(&daemon, "ws", "phone", .codex, .supervised);
+    const careful = try A.running(&daemon, "ws", "careful", .claude, .supervised);
+    const key = try A.key(&daemon, arena, careful);
+    const mcp = .{ .via_mcp = true };
+
+    // Told to stop, put aside for a restart, or answered but not gone yet.
+    turn.cancel_requested = true;
+    try A.gets(&daemon, arena, "late-1", try A.open(&daemon, arena, "late-1", "codex", null, mcp), .supervised);
+    turn.cancel_requested = false;
+    turn.suspend_requested = true;
+    try A.gets(&daemon, arena, "late-2", try A.open(&daemon, arena, "late-2", "codex", null, mcp), .supervised);
+    turn.suspend_requested = false;
+    turn.status = .completed;
+    try A.gets(&daemon, arena, "late-3", try A.open(&daemon, arena, "late-3", "codex", null, mcp), .supervised);
+    turn.worker_done = true;
+    try A.gets(&daemon, arena, "late-4", try A.open(&daemon, arena, "late-4", "codex", null, mcp), .full_access);
+    // It still counts for a command, which could be any chat's.
+    careful.cancel_requested = true;
+    try A.gets(&daemon, arena, "late-5", try A.open(&daemon, arena, "late-5", "codex", null, .{ .via_agent = true }), .supervised);
+    // A chat that was stopped proves nothing any more.
+    try A.gets(&daemon, arena, "late-6", try A.open(&daemon, arena, "late-6", "codex", null, .{ .via_mcp = true, .chat_key = key }), .supervised);
+    careful.worker_done = true;
+    try A.gets(&daemon, arena, "late-7", try A.open(&daemon, arena, "late-7", "codex", null, .{ .via_agent = true }), .full_access);
 }
 
 test "a caller token and a chat key are hidden wherever an agent's words come in or go out" {
