@@ -244,9 +244,9 @@ fn waitGone(pid: u32, budget_ms: u64) bool {
     return false;
 }
 
-const StatFields = struct { state: u8, session: u32, start_time: u64 };
+pub const StatFields = struct { state: u8, parent: u32, session: u32, start_time: u64 };
 
-fn readStat(pid: u32) ?StatFields {
+pub fn readStat(pid: u32) ?StatFields {
     var path_buf: [64]u8 = undefined;
     const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/stat", .{pid}) catch return null;
     var buffer: [1024]u8 = undefined;
@@ -259,12 +259,14 @@ fn readStat(pid: u32) ?StatFields {
 pub fn parseStat(contents: []const u8) ?StatFields {
     const close = std.mem.lastIndexOfScalar(u8, contents, ')') orelse return null;
     var fields = std.mem.tokenizeScalar(u8, contents[close + 1 ..], ' ');
-    // Field 3 (state) is the first token; session is field 6, starttime 22.
+    // Field 3 (state) is the first token; the parent is field 4, session 6,
+    // starttime 22.
     var index: usize = 3;
-    var result: StatFields = .{ .state = 0, .session = 0, .start_time = 0 };
+    var result: StatFields = .{ .state = 0, .parent = 0, .session = 0, .start_time = 0 };
     while (fields.next()) |field| : (index += 1) {
         switch (index) {
             3 => result.state = if (field.len > 0) field[0] else 0,
+            4 => result.parent = std.fmt.parseInt(u32, field, 10) catch return null,
             6 => result.session = std.fmt.parseInt(u32, field, 10) catch return null,
             22 => {
                 result.start_time = std.fmt.parseInt(u64, field, 10) catch return null;
@@ -378,6 +380,7 @@ test "proc stat parsing tolerates spaces and parentheses in the command name" {
     const stat = "1844372 (codex (app) srv) S 1200 1844372 1844034 0 -1 4194560 1 2 3 4 5 6 7 8 20 0 30 0 987654 0 0";
     const parsed = parseStat(stat).?;
     try std.testing.expectEqual(@as(u8, 'S'), parsed.state);
+    try std.testing.expectEqual(@as(u32, 1200), parsed.parent);
     try std.testing.expectEqual(@as(u32, 1844034), parsed.session);
     try std.testing.expectEqual(@as(u64, 987654), parsed.start_time);
     try std.testing.expectEqual(@as(?Identity, .{ .pid = 12, .start_time = 34 }), parseOwner("12:34"));

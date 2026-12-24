@@ -3127,6 +3127,7 @@ pub const Daemon = struct {
     pub fn deinit(self: *Daemon) void {
         // Workers use shared daemon state until they exit; join before freeing any.
         self.joinChatTurnWorkers();
+        harness.refuseCodexStarts(false);
         self.file_search_indexes.deinit(self.allocator);
         self.voice_catalog.deinit();
         self.git_changes.deinit();
@@ -3178,6 +3179,7 @@ pub const Daemon = struct {
                 return;
             };
             self.mutex.unlock();
+            harness.refuseCodexStarts(true);
             if (turn.worker_thread) |worker| worker.join();
             joinSideWorker(turn);
             lockTurn(turn);
@@ -6931,6 +6933,7 @@ pub const Daemon = struct {
                     turn.title_stop = true;
                 }
             }
+            harness.refuseCodexStarts(true);
         }
         // Accepted handoff: terminate parked core.changes long-polls with the
         // structured drain response NOW (atomics + futex only — safe under

@@ -334,3 +334,10 @@ pub fn shutdownOwnedProviderProcesses() void {
 pub fn releaseOwnedCodexServer() void {
     codex.shutdownOwnedServer();
 }
+
+/// While Verde shuts down no Codex app-server is started, and one that is
+/// starting is given up. Only once every turn knows that it ends, because one
+/// whose Codex does not start would otherwise count as failed.
+pub fn refuseCodexStarts(refuse: bool) void {
+    codex.refuseStarts(refuse);
+}

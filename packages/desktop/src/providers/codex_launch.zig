@@ -1,7 +1,8 @@
 //! What Verde has to learn from Codex around launching `codex app-server`:
 //! whether it can lock its socket with a password, and which address it
 //! listens on. Both come from the output of our own child, never from a port
-//! that another program could hold.
+//! that another program could hold. Which process is behind that address is
+//! checked separately (codex_peer.zig).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -19,15 +20,134 @@ const LINE_CAPACITY = 512;
 /// still holds the pipe open.
 const RELEASED_CHECK_MS = if (builtin.is_test) 50 else 30_000;
 
+/// How many callers wait to stop the app-server. Whoever is starting one gives
+/// up then, because it holds the lock they need.
+var stops_waiting: std.atomic.Value(u32) = .init(0);
+/// Set while Verde shuts down.
+var starts_refused: std.atomic.Value(bool) = .init(false);
+
+pub fn beginStop() void {
+    _ = stops_waiting.fetchAdd(1, .acq_rel);
+}
+
+pub fn endStop() void {
+    _ = stops_waiting.fetchSub(1, .acq_rel);
+}
+
+pub fn refuseStarts(refuse: bool) void {
+    starts_refused.store(refuse, .release);
+}
+
+/// Whether starting or reaching Codex should be given up.
+pub fn stopping() bool {
+    return starts_refused.load(.acquire) or stops_waiting.load(.acquire) != 0;
+}
+
+/// Also passed as soon as Verde wants to stop Codex.
 pub const Deadline = struct {
     at_ms: i64,
+    /// Goes on until then even so.
+    despite_stop_ms: i64 = std.math.minInt(i64),
 
     pub fn after(ms: i64) Deadline {
         return .{ .at_ms = nowMs() + ms };
     }
 
     pub fn passed(self: Deadline) bool {
-        return nowMs() >= self.at_ms;
+        const now = nowMs();
+        return now >= self.at_ms or (stopping() and now >= self.despite_stop_ms);
+    }
+
+    /// For reaching a Codex that already runs, which Verde does while it stops
+    /// too: that is how it ends the turns.
+    pub fn despiteStop(self: Deadline, ms: i64) Deadline {
+        return .{ .at_ms = self.at_ms, .despite_stop_ms = nowMs() + ms };
+    }
+
+    /// `ms` from now, if that is sooner.
+    pub fn within(self: Deadline, ms: i64) Deadline {
+        return .{ .at_ms = @min(self.at_ms, nowMs() + ms), .despite_stop_ms = self.despite_stop_ms };
+    }
+
+    /// Leaves `ms` for what comes after.
+    pub fn leaving(self: Deadline, ms: i64) Deadline {
+        return .{ .at_ms = self.at_ms - ms, .despite_stop_ms = self.despite_stop_ms };
+    }
+};
+
+/// When to try again to lock the socket of a Codex that failed at it. Outlives
+/// the app-server, so that a restart does not repeat a wait that just failed.
+pub const LockRetry = struct {
+    failures: u32 = 0,
+    /// Null after a success, or when this Codex has no lock.
+    not_before_ms: ?i64 = null,
+    /// The Codex this is about.
+    file: ?FileIdentity = null,
+
+    const DELAYS_MS = [_]i64{ 10 * 60_000, 60 * 60_000, 24 * 60 * 60_000 };
+
+    pub fn failed(self: *LockRetry, file: ?FileIdentity) void {
+        if (self.isAnother(file)) self.failures = 0;
+        const delay = DELAYS_MS[@min(self.failures, DELAYS_MS.len - 1)];
+        self.* = .{ .failures = self.failures +| 1, .not_before_ms = nowMs() + delay, .file = file };
+    }
+
+    pub fn mayTry(self: *const LockRetry, file: ?FileIdentity) bool {
+        const due = self.not_before_ms orelse return true;
+        return nowMs() >= due or self.isAnother(file);
+    }
+
+    /// Whether replacing a running app-server without a lock is worth it.
+    pub fn isDue(self: *const LockRetry, file: ?FileIdentity) bool {
+        return self.isAnother(file) or (self.not_before_ms != null and self.mayTry(file));
+    }
+
+    fn isAnother(self: *const LockRetry, file: ?FileIdentity) bool {
+        const known = self.file orelse return false;
+        return !std.meta.eql(known, file orelse return false);
+    }
+};
+
+/// Changes when a file is replaced or rewritten.
+pub const FileIdentity = struct {
+    path_hash: u64,
+    inode: u64,
+    size: u64,
+    changed_ns: i128,
+    modified_ns: i128,
+
+    pub fn of(path: []const u8) ?FileIdentity {
+        var threaded = std.Io.Threaded.init_single_threaded;
+        const stat = std.Io.Dir.cwd().statFile(threaded.io(), path, .{}) catch return null;
+        return .{
+            .path_hash = std.hash.Wyhash.hash(0, path),
+            .inode = @intCast(stat.inode),
+            .size = stat.size,
+            .changed_ns = stat.ctime.toNanoseconds(),
+            .modified_ns = stat.mtime.toNanoseconds(),
+        };
+    }
+};
+
+/// Two ends for a child's output. Other programs of the same user can open a
+/// pipe through /proc/<pid>/fd and write into it; a socket they cannot.
+pub const OutputPair = struct {
+    ours: std.Io.File,
+    childs: std.Io.File,
+
+    pub fn open() !OutputPair {
+        if (comptime builtin.os.tag == .windows) @compileError("Windows children write into a pipe");
+        var fds: [2]std.posix.fd_t = undefined;
+        // macOS has no flag for it.
+        const cloexec: c_uint = if (builtin.os.tag == .linux) std.posix.SOCK.CLOEXEC else 0;
+        if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM | cloexec, 0, &fds) != 0) return error.SystemResources;
+        if (builtin.os.tag != .linux) for (fds) |fd| {
+            _ = std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+        };
+        return .{
+            .ours = .{ .handle = fds[0], .flags = .{ .nonblocking = false } },
+            .childs = .{ .handle = fds[1], .flags = .{ .nonblocking = false } },
+        };
     }
 };
 
@@ -204,14 +324,13 @@ pub const SocketLock = enum {
 
 /// Asks this Codex whether it can lock its socket. Its own help is the
 /// reliable answer: version numbers say nothing about forks and local builds.
-/// Asks once more after a failure, both within `timeout_ms`.
+/// Asks once more after a failure, both before the deadline.
 pub fn socketLock(
     allocator: std.mem.Allocator,
     executable: []const u8,
     env_map: *const std.process.Environ.Map,
-    timeout_ms: i64,
+    deadline: Deadline,
 ) SocketLock {
-    const deadline: Deadline = .after(timeout_ms);
     for (0..2) |_| {
         const answer = askSocketLock(allocator, executable, env_map, deadline) catch .unknown;
         if (answer != .unknown or deadline.passed()) return answer;
@@ -274,18 +393,80 @@ test "only Codex's own banner line names the address" {
     }) |line| try testing.expectEqual(@as(?u16, null), listenPort(line));
 }
 
-/// Runs a shell script with one end of the watched pipe as its stderr.
+test "a Codex that cannot be locked is tried less and less often, a new one at once" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "codex", .data = "one" });
+    const path = try tmp.dir.realPathFileAlloc(testing.io, "codex", testing.allocator);
+    defer testing.allocator.free(path);
+    const first = FileIdentity.of(path).?;
+    try testing.expectEqual(first, FileIdentity.of(path).?);
+
+    var retry: LockRetry = .{};
+    try testing.expect(retry.mayTry(first) and !retry.isDue(first));
+    for ([_]i64{ 10, 60, 24 * 60, 24 * 60 }) |minutes| {
+        const before = nowMs();
+        retry.failed(first);
+        const wait = retry.not_before_ms.? - before;
+        try testing.expect(wait >= minutes * 60_000 and wait < minutes * 60_000 + 30_000);
+        try testing.expect(!retry.mayTry(first) and !retry.isDue(first));
+        // A file that cannot be looked at says nothing new.
+        try testing.expect(!retry.mayTry(null));
+    }
+    retry.not_before_ms = nowMs();
+    try testing.expect(retry.mayTry(first) and retry.isDue(first));
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "codex", .data = "another" });
+    const second = FileIdentity.of(path).?;
+    retry.failed(first);
+    try testing.expect(retry.mayTry(second) and retry.isDue(second));
+    retry.failed(second);
+    try testing.expectEqual(@as(u32, 1), retry.failures);
+    // One without the option is asked again when it is replaced, not before.
+    retry = .{ .file = first };
+    try testing.expect(!retry.isDue(first) and retry.isDue(second));
+}
+
+test "every wait for Codex ends when Verde wants to stop it" {
+    const deadline: Deadline = .after(60_000);
+    try testing.expect(!deadline.passed());
+    beginStop();
+    try testing.expect(deadline.passed());
+    try testing.expect(!deadline.despiteStop(30_000).passed());
+    try testing.expect(deadline.despiteStop(0).passed());
+    endStop();
+    refuseStarts(true);
+    try testing.expect(deadline.passed());
+    refuseStarts(false);
+    try testing.expect(!deadline.passed());
+    try testing.expect(deadline.within(0).passed() and deadline.leaving(60_000).passed());
+}
+
+test "another program cannot write into a child's output" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var run = try watchScript("exec sleep 60");
+    defer run.child.kill(testing.io);
+    defer run.watch.release();
+    const script = try testing.allocator.print("echo '  listening on: ws://127.0.0.1:4321' > /proc/{d}/fd/2", .{run.child.processId().?});
+    defer testing.allocator.free(script);
+    var forger = try platform_process.spawn(testing.allocator, testing.io, .{ .argv = &.{ "sh", "-c", script }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    const term = try forger.wait(testing.io);
+    try testing.expect(term != .exited or term.exited != 0);
+    try testing.expectEqual(@as(?u32, null), run.watch.wait(.after(100)));
+}
+
+/// Runs a shell script with one end of the watched pair as its stderr.
 fn watchScript(script: []const u8) !struct { child: platform_process.OwnedChild, watch: OutputWatch } {
-    var child = try platform_process.spawn(testing.allocator, testing.io, .{
+    const pair: OutputPair = try .open();
+    defer pair.childs.close(testing.io);
+    errdefer pair.ours.close(testing.io);
+    const child = try platform_process.spawn(testing.allocator, testing.io, .{
         .argv = &.{ "sh", "-c", script },
         .stdin = .ignore,
         .stdout = .ignore,
-        .stderr = .pipe,
+        .stderr = .{ .file = pair.childs },
     });
-    errdefer child.kill(testing.io);
-    const output = child.child.stderr.?;
-    child.child.stderr = null;
-    return .{ .child = child, .watch = try .start(output, .listen_port) };
+    return .{ .child = child, .watch = try .start(pair.ours, .listen_port) };
 }
 
 test "a child's output is read to its end, whatever its length" {
@@ -372,12 +553,12 @@ test "only a Codex that answers without the option is too old for a password" {
         tmp.dir.deleteFile(testing.io, "codex.asked") catch {};
         try tmp.dir.writeFile(testing.io, .{ .sub_path = "codex", .data = script, .flags = .{ .permissions = .fromMode(0o755) } });
         const started = nowMs();
-        try testing.expectEqual(case.answer, socketLock(testing.allocator, executable, &env_map, case.timeout_ms));
+        try testing.expectEqual(case.answer, socketLock(testing.allocator, executable, &env_map, .after(case.timeout_ms)));
         if (case.timeout_ms < 30_000) try testing.expect(nowMs() - started < 10_000);
         const log = try tmp.dir.readFileAlloc(testing.io, "codex.asked", testing.allocator, .limited(4096));
         defer testing.allocator.free(log);
         try testing.expectEqual(case.asked, std.mem.count(u8, log, "\n"));
     }
 
-    try testing.expectEqual(SocketLock.unknown, socketLock(testing.allocator, "/nonexistent/codex", &env_map, 1_000));
+    try testing.expectEqual(SocketLock.unknown, socketLock(testing.allocator, "/nonexistent/codex", &env_map, .after(1_000)));
 }
