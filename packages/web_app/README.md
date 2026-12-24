@@ -297,8 +297,10 @@ completing the advertised length. Concurrent file edits are not snapshotted; wit
 `download=1` the open file is checked again before the last bytes, and the
 connection closes if it was edited meanwhile, so a mixed copy never looks complete.
 Views leave that out: a log that keeps growing stays readable. A `download=1`
-client that accepts no byte for two minutes is disconnected (Linux); a slow one
-that still reads, and a paused media player, are not.
+client, or one with a [file pass](#file-passes), that makes no room for more data for
+15 minutes is disconnected (Linux). That is long because a slow reader, or a proxy
+in front of it, may take several megabytes before it reports room again. Views have no
+such limit: a media player may stay paused.
 Office conversion at `/api/preview` retains its separate 32 MiB limit (413).
 
 Mobile clients should remove their 32 MiB download rejection and use this route
@@ -330,21 +332,39 @@ refuses it. The answer is a complete 200 for just that slice:
 - There is no `ETag`, `Last-Modified`, `Accept-Ranges` or 206, and Range and If-Range are
   ignored: a system downloader that resumes by itself can't join wrong bytes.
 
-Each use asks the daemon whether the device is still paired with `repository:read`,
-goes through the same confinement, and compares the open file with the version the
-pass was issued for:
+A phone's system downloader asks for all slices at once. The gateway sends **one slice
+per pass at a time, the lowest `from` first**, so a lost link costs one slice and what
+was buffered on the way, not a part of every slice. The other requests wait, without
+headers and without using one of the 64 connection slots:
+
+- At most 16 slices are sent at once, 4 per device. Passes take turns in the order they
+  asked; after each slice a pass goes to the back.
+- A request for the same pass and `from` replaces the older one, waiting or being sent. A
+  replaced request that has no answer yet gets 503 `slice_replaced`.
+- 1024 requests may wait, 256 per device: four downloads of 64 slices, the most the
+  client core asks for at once. Beyond its 256 a device's oldest waiting request gets
+  503 `slice_replaced` and the new one waits. Only when all 1024 places are taken is a
+  new request refused, with 503 `slice_queue_full`. The numbers are lower if the
+  process may not open 2048 files.
+- A waiting request whose connection closes is dropped within a quarter of a second.
+- The connection closes after each slice. HEAD never waits.
+
+Every request is checked when it arrives, so a refusal comes at once, and again when its
+turn comes: the pass must still be valid, the daemon is asked whether the device is
+still paired with `repository:read`, the path goes through the same confinement, and
+the open file is compared with the version the pass was issued for:
 
 | Answer | Meaning |
 | --- | --- |
 | 401 | Unknown or expired pass, or one for another path. Ask for a new one. |
 | 403 | The device is unpaired or lost its scope, or the file is outside every workspace. |
 | 412 `file_changed` | The file is another version now. Start over with a new pass. |
-| 503 | The daemon can't be asked right now. |
+| 503 | The daemon can't be asked right now, or `slice_replaced` or `slice_queue_full` (above). |
 
 A pass survives token refreshes and ends after an hour (time the computer sleeps
-counts), when its device is unpaired, or when the gateway restarts. The gateway
-keeps only hashes, in memory: 8 per device (the oldest goes first), 128 in total
-(then 503). Never put a pass in a URL or a log.
+counts), when its device is unpaired, or when the gateway restarts. Slices still waiting
+are then refused; one being sent goes on. The gateway keeps only hashes, in memory:
+8 per device (the oldest goes first), 128 in total (then 503). Never put a pass in a URL or a log.
 
 ## Attached video route
 

@@ -7,6 +7,7 @@ const config_mod = @import("config.zig");
 const daemon_mod = @import("daemon.zig");
 const http_mod = @import("http.zig");
 const served_files_mod = @import("served_files.zig");
+const slice_queue_mod = @import("slice_queue.zig");
 const theme_mod = @import("theme.zig");
 
 pub fn main(init: std.process.Init) void {
@@ -66,5 +67,6 @@ test {
     _ = daemon_mod;
     _ = http_mod;
     _ = served_files_mod;
+    _ = slice_queue_mod;
     _ = theme_mod;
 }

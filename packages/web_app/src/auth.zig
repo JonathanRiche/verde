@@ -504,6 +504,8 @@ pub const PairCredentialManager = struct {
     };
 
     pub const FilePass = struct {
+        /// Names the pass while a request waits, without keeping the pass.
+        digest: Digest,
         device_id: [32]u8,
         version_digest: Digest,
 
@@ -682,15 +684,27 @@ pub const PairCredentialManager = struct {
         path: []const u8,
         boot_ms: i64,
     ) !?FilePass {
-        if (presented.len != PAIR_TOKEN_BYTES or boot_ms < 0) return null;
-        const candidate = digestSecret(presented);
+        if (presented.len != PAIR_TOKEN_BYTES) return null;
+        return self.findFilePass(io, digestSecret(presented), path, boot_ms);
+    }
+
+    /// `validateFilePass` for a pass that was presented before: whether it is
+    /// still live.
+    pub fn findFilePass(
+        self: *PairCredentialManager,
+        io: std.Io,
+        candidate: Digest,
+        path: []const u8,
+        boot_ms: i64,
+    ) !?FilePass {
+        if (boot_ms < 0) return null;
         const wanted = digestSecret(path);
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
         self.prunePassesLocked(boot_ms);
         for (&self.file_passes) |*entry| {
             if (!entry.active or !std.crypto.timing_safe.eql(Digest, entry.digest, candidate)) continue;
-            return if (std.crypto.timing_safe.eql(Digest, entry.path_digest, wanted)) .{ .device_id = entry.device_id, .version_digest = entry.version_digest } else null;
+            return if (std.crypto.timing_safe.eql(Digest, entry.path_digest, wanted)) .{ .digest = entry.digest, .device_id = entry.device_id, .version_digest = entry.version_digest } else null;
         }
         return null;
     }

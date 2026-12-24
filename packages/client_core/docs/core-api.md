@@ -722,7 +722,8 @@ Error codes: `forbidden`, `not_found`, `unauthorized`, `identity`,
 2. On `download_fetch`, enforce the TLS pin as in §4, follow **no** redirects, add no
    cookies, transparent decompression or automatic retry, and set no total time
    limit. If nothing arrives for `idle_timeout_ms` (connecting and waiting for
-   the headers included), end the attempt as `timeout`.
+   the headers included), end an `app` attempt as `timeout`. `system` slices don't
+   use it: most of them wait silently for their turn (below).
 3. Report `download_response` for every status and then **wait**: write nothing
    before `download_write`. The core answers in the same batch, with
    `download_write` or `download_stop`.
@@ -775,6 +776,17 @@ from its first byte. The gateway ignores a Range the OS adds anyway. The slice a
 version are in `X-Verde-Slice: <from>-<to>/<total>` and `X-Verde-File-ETag`, which the
 core compares before anything is written; a 206 is never accepted.
 
+**Slices wait for their turn.** The gateway sends one slice per pass at a time, the
+lowest `from` first, and at most four at once to one phone. The requests for the
+others stay open and get nothing, not even headers, until their turn comes; at 1
+Mbit/s one slice takes more than a minute. That is normal, not a stall:
+`idle_timeout_ms` doesn't apply to them. iOS allows 65 minutes of silence, a little
+longer than a pass is valid. So a dropped link costs the slice being sent and what was
+buffered on the way, not a part of every slice. Asking for a slice again replaces the
+older request for it. The gateway repeats all its checks when the turn comes, so 401,
+403 and 412 can also arrive after a long wait. It ends a transfer when the phone's side
+takes no more data for 15 minutes.
+
 What the platform does, besides the list above:
 
 - Create one background `URLSession` download task per `download_fetch`, for all of
@@ -822,8 +834,9 @@ What happens when something goes wrong:
 - **A slice fails:** it alone is asked for again, with the same pass while that is
   valid, also in the background. After five failures without any slice being saved
   the download fails; saved slices stay, and Retry fetches the missing ones.
-- **The pass expires** (401): saved slices stay, running tasks end one by one, and the
-  download waits (`waiting_for: app`) until verde is open to get a new pass. A
+- **The pass expires** (401): saved slices stay, tasks still waiting at the gateway end one
+  by one, the slice being sent goes on, and the download waits (`waiting_for: app`)
+  until verde is open to get a new pass. A
   fresh pass that is refused too is `unauthorized`.
 - **The file changes** (412, or a new pass for another size or ETag):
   `download_delete{restart:true}`, then all slices again with a new pass.
@@ -852,7 +865,12 @@ What happens when something goes wrong:
   a change of equal size within one second can't be seen. The check trusts the
   file system's times: writes through a memory map may show up late, and on Linux
   before 6.13 so may a write within a few milliseconds of the previous look.
-  Unpairing refuses the next request, but doesn't cut a response already running.
+  A single very large write into the same file can go unnoticed: Linux sets the times
+  when the write begins, so a pass issued, or a slice sent, while it runs may mix old
+  and new bytes under one version. Building to a new file and renaming it is safe.
+  Unpairing refuses the next request and every slice still waiting, but doesn't cut a
+  response already running. A `system` download that takes longer than an hour needs
+  verde open again for a new pass.
   A slice that never gets through in one piece makes no progress.
 
 ## Per-chat Git changes (mobile)

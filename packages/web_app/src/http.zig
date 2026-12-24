@@ -9,6 +9,7 @@ const config_mod = @import("config.zig");
 const daemon_mod = @import("daemon.zig");
 const office_preview = @import("office_preview.zig");
 const served_files = @import("served_files.zig");
+const slice_queue = @import("slice_queue.zig");
 const file_response = @import("file_response.zig");
 const theme_mod = @import("theme.zig");
 const desktop_mod = @import("desktop.zig");
@@ -117,6 +118,7 @@ const Runtime = struct {
     connection_slots: std.Io.Semaphore = .{ .permits = MAX_CONNECTIONS },
     active_websockets: std.atomic.Value(usize) = .init(0),
     desktop_active: std.atomic.Value(bool) = .init(false),
+    slices: slice_queue.Queue,
 
     fn tryAcquireWebSocket(self: *Runtime) bool {
         var active = self.active_websockets.load(.acquire);
@@ -166,11 +168,20 @@ pub fn serve(
         std.debug.print("  access          SSH tunnel to this loopback listener\n", .{});
     }
 
-    var runtime: Runtime = .{};
+    var slice_sender: SliceSender(PairedDevices) = .{
+        .allocator = allocator,
+        .config = config,
+        .daemon = daemon,
+        .auth = auth,
+        .env_map = env_map,
+        .devices = .{ .allocator = allocator, .daemon = daemon, .auth = auth },
+    };
+    var runtime: Runtime = .{ .slices = .{ .allocator = allocator, .sender = slice_sender.interface(), .limits = .forProcess() } };
     var group: std.Io.Group = .init;
     defer auth.paired_clients.closeAll(allocator, io, daemon) catch {};
     defer group.cancel(io);
     try group.concurrent(io, reapPairedClients, .{ allocator, io, daemon, auth });
+    try group.concurrent(io, slice_queue.Queue.run, .{ &runtime.slices, io });
 
     while (true) {
         try runtime.connection_slots.wait(io);
@@ -218,10 +229,9 @@ fn handleConnection(
     stream: std.Io.net.Stream,
 ) void {
     defer runtime.connection_slots.post(io);
-    defer {
-        var copy = stream;
-        copy.close(io);
-    }
+    // A slice that has to wait takes the connection along.
+    var handed_over = false;
+    defer if (!handed_over) stream.close(io);
 
     // `receiveHead` cannot consume more than this backing buffer, so the
     // advertised 4 KiB header ceiling is also the parser's allocation ceiling.
@@ -293,7 +303,17 @@ fn handleConnection(
                 return;
             },
             .none => {
-                const download = savesFile(splitTarget(request.head.target));
+                const split = splitTarget(request.head.target);
+                if (std.mem.eql(u8, split.path, "/api/file") and hasHeader(&request, FILE_PASS_HEADER)) {
+                    const devices: PairedDevices = .{ .allocator = allocator, .daemon = daemon, .auth = auth };
+                    handed_over = handleSliceRequest(allocator, io, config, request_envelope, daemon, auth, devices, env_map, &runtime.slices, stream, &request) catch |err| {
+                        log.err("request failed: {s}", .{@errorName(err)});
+                        return;
+                    };
+                    if (handed_over or !request.head.keep_alive) return;
+                    continue;
+                }
+                const download = savesFile(split);
                 if (download or limited) limitStalledWrites(stream, if (download) STALLED_DOWNLOAD_MS else 0);
                 limited = download;
                 handleRequest(
@@ -316,10 +336,11 @@ fn handleConnection(
     }
 }
 
-/// A download whose client takes nothing for this long gives its connection
-/// slot back. Phones give up after 30 s of silence, and a proxy may take its
-/// next bytes only after draining a large buffer over a slow link.
-const STALLED_DOWNLOAD_MS: u32 = 120_000;
+/// A download whose client takes nothing for this long is ended. Long, because
+/// Linux doesn't restart it with every byte: a receiver reports new room only
+/// after it has emptied a good part of its buffer, and a proxy may first pass on
+/// megabytes over a slow link.
+const STALLED_DOWNLOAD_MS: u32 = 15 * 60 * 1000;
 
 /// Responses that save a file. A paused media player also stops reading, for as
 /// long as it likes, so views are not limited.
@@ -328,9 +349,9 @@ fn savesFile(split: SplitTarget) bool {
         queryValue(split.query, "download") != null;
 }
 
-/// Ends the connection once its peer has accepted no byte for `ms` (0: no limit),
-/// also while it keeps answering that its window is full. Any progress starts
-/// the time again, so a slow reader is never cut off. Linux only.
+/// Ends the connection once its peer has made no room for `ms` (0: no limit),
+/// also while it keeps answering that its window is full. A reader so slow that
+/// it reports no new room for that long is cut off too. Linux only.
 fn limitStalledWrites(stream: std.Io.net.Stream, ms: u32) void {
     if (builtin.os.tag != .linux) return;
     std.posix.setsockopt(stream.socket.handle, std.posix.IPPROTO.TCP, std.os.linux.TCP.USER_TIMEOUT, std.mem.asBytes(&ms)) catch |err|
@@ -562,17 +583,6 @@ fn handleRequest(
         if (request.head.method != .GET and request.head.method != .HEAD) return respondMethodNotAllowed(request);
         try respondAuthAsset(request, "text/javascript; charset=utf-8", LOGIN_JS);
         return;
-    }
-
-    if (std.mem.eql(u8, split.path, "/api/file") and hasHeader(request, FILE_PASS_HEADER)) {
-        if (!requestOriginAllowed(config, request_envelope, request, false)) {
-            eraseHeaderValues(request, FILE_PASS_HEADER);
-            try respondJson(request, .forbidden, "{\"ok\":false,\"error\":\"origin_forbidden\"}");
-            return;
-        }
-        const devices: PairedDevices = .{ .allocator = allocator, .daemon = daemon, .auth = auth };
-        const pass = try acceptFilePass(allocator, io, auth, devices, split, request) orelse return;
-        return serveWorkspaceFile(allocator, io, config, daemon, env_map, split, request, pass);
     }
 
     if (isApiPath(split.path)) {
@@ -1769,6 +1779,132 @@ fn acceptFilePass(
     return if (try respondDeviceStatus(devices.check(&pass.device_id, .repository_read), request)) pass else null;
 }
 
+/// Answers a request that presents a pass, or, when it asks for the bytes of a
+/// slice, lets it wait for its turn. Returns whether the queue has taken over
+/// the connection. Everything is checked before the wait, so a refusal comes at
+/// once, and again when the turn comes.
+fn handleSliceRequest(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    config: config_mod,
+    request_envelope: RequestEnvelope,
+    daemon: *daemon_mod.Daemon,
+    auth: *auth_mod.Service,
+    devices: anytype,
+    env_map: *const std.process.Environ.Map,
+    queue: *slice_queue.Queue,
+    stream: std.Io.net.Stream,
+    request: *std.http.Server.Request,
+) !bool {
+    if (!requestOriginAllowed(config, request_envelope, request, false)) {
+        eraseHeaderValues(request, FILE_PASS_HEADER);
+        try respondJson(request, .forbidden, "{\"ok\":false,\"error\":\"origin_forbidden\"}");
+        return false;
+    }
+    const target = request.head.target;
+    const split = splitTarget(target);
+    const pass = try acceptFilePass(allocator, io, auth, devices, split, request) orelse return false;
+    if (request.head.method == .HEAD) {
+        try serveWorkspaceFile(allocator, io, config, daemon, env_map, split, request, .{ .pass = pass });
+        return false;
+    }
+    var checked: ?file_response.Slice = null;
+    try serveWorkspaceFile(allocator, io, config, daemon, env_map, split, request, .{ .pass = pass, .step = .{ .check = &checked } });
+    const slice = checked orelse return false;
+    queue.enter(io, .{ .stream = stream, .device_id = pass.device_id, .pass = pass.digest, .from = slice.from, .target = target }) catch |err| {
+        if (err == error.Canceled) return err;
+        try respondJson(request, .service_unavailable, "{\"ok\":false,\"error\":\"slice_queue_full\"}");
+        return false;
+    };
+    return true;
+}
+
+/// Answers slices whose turn has come. `devices` is injected so tests can refuse one.
+fn SliceSender(comptime Devices: type) type {
+    return struct {
+        allocator: std.mem.Allocator,
+        config: config_mod,
+        daemon: *daemon_mod.Daemon,
+        auth: *auth_mod.Service,
+        env_map: *const std.process.Environ.Map,
+        devices: Devices,
+
+        fn interface(self: *@This()) slice_queue.Sender {
+            return .{ .context = self, .send = send, .refuse = refuse };
+        }
+
+        fn send(context: *anyopaque, io: std.Io, queue: *slice_queue.Queue, place: *slice_queue.Place) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            limitStalledWrites(place.request.stream, STALLED_DOWNLOAD_MS);
+            var answer: SliceAnswer = undefined;
+            const request = answer.init(io, place.request.stream);
+            self.sendChecked(io, queue, place, request) catch |err| switch (err) {
+                error.SliceReplaced => respondSliceReplaced(request),
+                error.Canceled => {},
+                else => log.warn("slice ended early: {s}", .{@errorName(err)}),
+            };
+        }
+
+        fn sendChecked(self: *@This(), io: std.Io, queue: *slice_queue.Queue, place: *slice_queue.Place, request: *std.http.Server.Request) !void {
+            const split = splitTarget(place.request.target);
+            const path = try decodeQueryComponent(self.allocator, queryValue(split.query, "path") orelse "");
+            defer self.allocator.free(path);
+            const pass = try self.auth.pair_credentials.findFilePass(io, place.request.pass, path, auth_mod.bootMillis(io)) orelse
+                return respondUnauthorized(request);
+            if (!try respondDeviceStatus(self.devices.check(&pass.device_id, .repository_read), request)) return;
+            try serveWorkspaceFile(self.allocator, io, self.config, self.daemon, self.env_map, split, request, .{
+                .pass = pass,
+                .step = .{ .send = .{ .queue = queue, .place = place } },
+            });
+        }
+
+        fn refuse(io: std.Io, stream: std.Io.net.Stream) void {
+            var answer: SliceAnswer = undefined;
+            respondSliceReplaced(answer.init(io, stream));
+        }
+    };
+}
+
+fn respondSliceReplaced(request: *std.http.Server.Request) void {
+    respondJson(request, .service_unavailable, "{\"ok\":false,\"error\":\"slice_replaced\"}") catch {};
+}
+
+/// Answers on a connection whose request was read, checked and discarded before
+/// the wait. The connection ends with this answer.
+const SliceAnswer = struct {
+    const HEAD = "GET /api/file HTTP/1.1\r\nConnection: close\r\n\r\n";
+
+    head: [HEAD.len]u8,
+    input: std.Io.Reader,
+    send_buffer: [16 * 1024]u8,
+    writer: std.Io.net.Stream.Writer,
+    server: std.http.Server,
+    request: std.http.Server.Request,
+
+    /// Keeps pointers into `self`, which must not move.
+    fn init(self: *SliceAnswer, io: std.Io, stream: std.Io.net.Stream) *std.http.Server.Request {
+        self.head = HEAD.*;
+        self.input = .fixed(&self.head);
+        self.writer = stream.writer(io, &self.send_buffer);
+        self.server = .init(&self.input, &self.writer.interface);
+        self.request = self.server.receiveHead() catch unreachable;
+        return &self.request;
+    }
+};
+
+/// How a request with a pass goes through `serveWorkspaceFile`.
+const SliceStep = struct {
+    pass: FilePass,
+    step: union(enum) {
+        /// HEAD: nothing to wait for.
+        answer,
+        /// Check everything and store the slice here instead of sending it.
+        check: *?file_response.Slice,
+        /// Its turn has come: send it, unless it was asked for again meanwhile.
+        send: struct { queue: *slice_queue.Queue, place: *slice_queue.Place },
+    } = .answer,
+};
+
 const OpenedFile = struct { file: std.Io.File, stat: std.Io.File.Stat };
 
 /// Opens a regular file beneath a registered workspace root. Answers the
@@ -1813,7 +1949,7 @@ fn openWorkspaceFile(
 }
 
 /// Serves an already authorized request: path confinement, type rules, then
-/// bytes. With a `pass`, only the version it was issued for and only a slice.
+/// bytes. With a pass, only the version it was issued for and only a slice.
 fn serveWorkspaceFile(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1822,7 +1958,7 @@ fn serveWorkspaceFile(
     env_map: *const std.process.Environ.Map,
     split: SplitTarget,
     request: *std.http.Server.Request,
-    pass: ?FilePass,
+    slice_step: ?SliceStep,
 ) !void {
     if (request.head.method != .GET and request.head.method != .HEAD) return respondMethodNotAllowed(request);
 
@@ -1844,7 +1980,7 @@ fn serveWorkspaceFile(
     const served_path = path_buffer[0..path_len];
     var tag_buffer: [128]u8 = undefined;
     // 412, unlike 401 (expired) and 403 (not allowed): start over with a new pass.
-    if (pass) |issued| if (!issued.covers(file_response.entityTag(&tag_buffer, stat)))
+    if (slice_step) |use| if (!use.pass.covers(file_response.entityTag(&tag_buffer, stat)))
         return respondJson(request, .precondition_failed, "{\"ok\":false,\"error\":\"file_changed\"}");
     // Attachments are never rendered, so SVG/HTML may download; only inline
     // responses refuse documents that would execute in the gateway's origin.
@@ -1899,9 +2035,17 @@ fn serveWorkspaceFile(
     };
     const download_headers = headers ++ [_]std.http.Header{.{ .name = "x-frame-options", .value = "DENY" }};
     const all_headers: []const std.http.Header = if (download) &download_headers else &headers;
-    if (pass != null) {
+    if (slice_step) |use| {
         const slice = file_response.Slice.parse(queryValue(split.query, "from"), queryValue(split.query, "to")) catch null;
         if (slice == null or slice.?.to > stat.size) return respondJson(request, .bad_request, "{\"ok\":false,\"error\":\"invalid_slice\"}");
+        switch (use.step) {
+            .answer => {},
+            .check => |checked| {
+                checked.* = slice;
+                return;
+            },
+            .send => |turn| if (!turn.queue.begin(io, turn.place)) return error.SliceReplaced,
+        }
         return file_response.respondSlice(io, request, file, stat, slice.?, all_headers);
     }
     try file_response.respond(io, request, file, stat, all_headers, .{ .one_version = download });
@@ -4800,7 +4944,7 @@ test "a file pass reads slices of one version of one file for its paired device 
         fn run(self: @This(), request: *std.http.Server.Request) !void {
             const split = splitTarget(request.head.target);
             if (try acceptFilePass(self.arena, std.testing.io, self.auth, self.devices, split, request)) |pass|
-                try serveWorkspaceFile(self.arena, std.testing.io, .{}, self.daemon, self.env, split, request, pass);
+                try serveWorkspaceFile(self.arena, std.testing.io, .{}, self.daemon, self.env, split, request, .{ .pass = pass });
         }
     };
     const pair: AuthContext = .{ .pair = .{ .device_id = @splat('a'), .scope_mask = headless.access_protocol.scopeBit(.repository_read), .deadline_ms = std.math.maxInt(i64) } };
@@ -4900,6 +5044,152 @@ test "a file pass reads slices of one version of one file for its paired device 
     // Unpairing ends the pass.
     try auth.pair_credentials.clearDeviceCredentials(io, &@as([32]u8, @splat('a')));
     try t.expect(std.mem.indexOf(u8, try Call.send(a, "GET", last, header, "", use), "401 Unauthorized") != null);
+}
+
+test "a slice waits without its handler and passes every check again when its turn comes" {
+    const t = std.testing;
+    const io = t.io;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buffer[0..try tmp.dir.realPath(io, &path_buffer)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "token", .data = "test-only-gateway-token-01234567890123456789", .flags = .{ .permissions = .fromMode(0o600) } });
+    var auth = try auth_mod.Service.initFromTokenFile(t.allocator, io, try std.fs.path.join(a, &.{ root, "token" }), .{}, .{});
+    defer auth.deinit();
+    var daemon = daemon_mod.Daemon.init(t.allocator, io, .{});
+    defer daemon.deinit();
+    try daemon.workspace_roots.roots.append(t.allocator, try t.allocator.dupe(u8, root));
+    daemon.workspace_roots.fetched_at_ms = auth_mod.nowMillis(io);
+    daemon.workspace_roots.ttl_ms = std.math.maxInt(i64);
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    const Devices = struct {
+        status: *const std.atomic.Value(u8),
+        fn check(self: @This(), _: *const [32]u8, _: headless.access_protocol.Scope) DeviceAuthorizationStatus {
+            return switch (self.status.load(.acquire)) {
+                0 => .{ .authorized = null },
+                1 => .rejected,
+                else => .unavailable,
+            };
+        }
+    };
+    const Phone = struct {
+        arena: std.mem.Allocator,
+        listener: *std.Io.net.Server,
+        queue: *slice_queue.Queue,
+        sender: *SliceSender(Devices),
+        path: []const u8,
+        pass: []const u8,
+
+        /// Sends one request through the handler. Returns the client's end, the
+        /// gateway's, and whether the request now waits without the handler.
+        fn ask(self: @This(), query: []const u8) !struct { std.Io.net.Stream, std.Io.net.Stream, bool } {
+            const client = try self.listener.socket.address.connect(io, .{ .mode = .stream });
+            errdefer client.close(io);
+            var client_writer = client.writer(io, &.{});
+            try client_writer.interface.writeAll(try std.fmt.allocPrint(self.arena, "GET /api/file?path={s}{s} HTTP/1.1\r\nHost: 127.0.0.1:6783\r\n{s}: {s}\r\n\r\n", .{ self.path, query, FILE_PASS_HEADER, self.pass }));
+            const served = try self.listener.accept(io);
+            var in: [MAX_HEADER_BYTES]u8 = undefined;
+            var out: [4096]u8 = undefined;
+            var reader = served.reader(io, &in);
+            var writer = served.writer(io, &out);
+            var server = std.http.Server.init(&reader.interface, &writer.interface);
+            var request = try server.receiveHead();
+            const s = self.sender;
+            const waits = try handleSliceRequest(self.arena, io, s.config, .loopback, s.daemon, s.auth, s.devices, s.env_map, self.queue, served, &request);
+            if (!waits) served.close(io);
+            return .{ client, served, waits };
+        }
+
+        fn answer(self: @This(), client: std.Io.net.Stream) ![]const u8 {
+            try awaitBytes(client);
+            var buffer: [4096]u8 = undefined;
+            var reader = client.reader(io, &buffer);
+            return reader.interface.allocRemaining(self.arena, .limited(64 * 1024));
+        }
+
+        fn awaitBytes(client: std.Io.net.Stream) !void {
+            var polled = [_]std.posix.pollfd{.{ .fd = client.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+            if (try std.posix.poll(&polled, 10_000) == 0) return error.NoAnswer;
+        }
+    };
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    const big = 256 * 1024 * 1024;
+    const Change = enum { nothing, unpaired, daemon_gone, pass_ended, edited, moved_out };
+    const cases = [_]struct { Change, []const u8, []const u8 }{
+        .{ .nothing, "200 OK", "x-verde-slice: 0-4/" },
+        .{ .unpaired, "403 Forbidden", "insufficient_scope" },
+        .{ .daemon_gone, "503 Service Unavailable", "daemon_unavailable" },
+        .{ .pass_ended, "401 Unauthorized", "unauthorized" },
+        .{ .edited, "412 Precondition Failed", "file_changed" },
+        .{ .moved_out, "403 Forbidden", "path_outside_workspace" },
+    };
+    for (cases) |case| {
+        tmp.dir.deleteFile(io, "app.bin") catch {};
+        const file = try tmp.dir.createFile(io, "app.bin", .{ .read = true });
+        defer file.close(io);
+        try file.setLength(io, big);
+        var status: std.atomic.Value(u8) = .init(0);
+        var tag_buffer: [128]u8 = undefined;
+        const path = try std.fmt.allocPrint(a, "{s}/app.bin", .{root});
+        const pass = try auth.pair_credentials.issueFilePass(io, &@as([32]u8, @splat('a')), path, file_response.entityTag(&tag_buffer, try file.stat(io)), auth_mod.bootMillis(io));
+        var sender: SliceSender(Devices) = .{ .allocator = t.allocator, .config = .{}, .daemon = &daemon, .auth = &auth, .env_map = &env, .devices = .{ .status = &status } };
+        var queue: slice_queue.Queue = .{ .allocator = t.allocator, .sender = sender.interface() };
+        var group: std.Io.Group = .init;
+        defer group.cancel(io);
+        try group.concurrent(io, slice_queue.Queue.run, .{ &queue, io });
+        const phone: Phone = .{ .arena = a, .listener = &listener, .queue = &queue, .sender = &sender, .path = path, .pass = &pass };
+        // Refused at once, without a wait.
+        {
+            const client, _, const waits = try phone.ask("&from=9&to=4");
+            defer client.close(io);
+            try t.expect(!waits);
+            try t.expect(std.mem.indexOf(u8, try phone.answer(client), "invalid_slice") != null);
+        }
+        // Too large for the buffers between them: under way until the client leaves.
+        const first, const first_served, const first_waits = try phone.ask("&from=8&to=268435456");
+        var first_open = true;
+        defer if (first_open) first.close(io);
+        try t.expect(first_waits);
+        try Phone.awaitBytes(first);
+        var byte: [1]u8 = undefined;
+        var first_reader = first.reader(io, &byte);
+        try t.expectEqual('H', try first_reader.interface.takeByte());
+        // The stall limit covers every slice, also without `download=1`.
+        if (builtin.os.tag == .linux) {
+            var limit: u32 = 0;
+            var len: std.posix.socklen_t = @sizeOf(u32);
+            try t.expectEqual(0, std.os.linux.getsockopt(first_served.socket.handle, std.posix.IPPROTO.TCP, std.os.linux.TCP.USER_TIMEOUT, @ptrCast(&limit), &len));
+            try t.expectEqual(15 * 60 * 1000, limit);
+        }
+        const second, _, const second_waits = try phone.ask("&from=0&to=4");
+        defer second.close(io);
+        try t.expect(second_waits);
+        switch (case[0]) {
+            .nothing => {},
+            .unpaired => status.store(1, .release),
+            .daemon_gone => status.store(2, .release),
+            .pass_ended => try auth.pair_credentials.clearDeviceCredentials(io, &@as([32]u8, @splat('a'))),
+            .edited => try file.writePositionalAll(io, "x", 1000),
+            .moved_out => {
+                try tmp.dir.deleteFile(io, "app.bin");
+                try tmp.dir.symLink(io, "/etc/hostname", "app.bin", .{});
+            },
+        }
+        first.close(io);
+        first_open = false;
+        const response = try phone.answer(second);
+        errdefer std.debug.print("{s}: {s}\n", .{ @tagName(case[0]), response });
+        try t.expect(std.mem.indexOf(u8, response, case[1]) != null and std.mem.indexOf(u8, response, case[2]) != null);
+        try t.expect(std.mem.indexOf(u8, response, "connection: close") != null);
+        try t.expect(std.mem.indexOf(u8, response, &pass) == null);
+        if (case[0] == .nothing) try t.expect(std.mem.endsWith(u8, response, "\r\n\r\n\x00\x00\x00\x00"));
+    }
 }
 
 test "a download whose client stops reading gives its connection back" {
