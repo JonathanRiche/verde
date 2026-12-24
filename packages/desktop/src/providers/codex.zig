@@ -102,7 +102,16 @@ const CHAT_KEY_IDLE_TIMEOUT_MS: u64 = 2_000;
 /// Authorization header is written there too. The reload stays all the same:
 /// where a resume does not load the chat anew (0.121.0) nothing else brings
 /// it an edited MCP server, and other chats at work need it with any version.
-const CHAT_KEY_MIN_VERSION: std.SemanticVersion = .{ .major = 0, .minor = 146, .patch = 0 };
+///
+/// On Windows a file in the user's own Codex folder, `managed_config.toml`,
+/// outranks what Verde sends for a chat, its address included, until 0.149.0.
+///
+/// Before relying on a Codex newer than 0.180.0, the last one compared, compare
+/// the settings of its MCP servers (`McpServerConfig`): Verde does not notice a
+/// new one that sends requests elsewhere (`writeChatKeyConfig` pins those known).
+fn chatKeyMinVersion(os: std.Target.Os.Tag) std.SemanticVersion {
+    return .{ .major = 0, .minor = if (os == .windows) 149 else 146, .patch = 0 };
+}
 /// `.{}` would be written as an empty list, which Codex refuses here.
 const NO_PARAMS: struct {} = .{};
 /// More loaded threads than this that are no Verde chat with a key are not
@@ -1558,7 +1567,7 @@ pub const Client = struct {
                 else => return err,
             };
             defer self.allocator.free(payload);
-            self.chat_keys = initializedChatKeySupport(self.allocator, payload);
+            self.chat_keys = initializedChatKeySupport(self.allocator, payload, builtin.os.tag);
 
             try self.sendNotification("initialized", .{});
             self.initialized = true;
@@ -3053,7 +3062,7 @@ var test_verde_url: ?[]const u8 = null;
 /// Which Codex answered `initialize`. Its user agent starts with
 /// `<our client name>/<version> (`. A pre-release close to the first good
 /// version and a local build (0.0.0) say too little.
-fn initializedChatKeySupport(allocator: std.mem.Allocator, payload: []const u8) ChatKeySupport {
+fn initializedChatKeySupport(allocator: std.mem.Allocator, payload: []const u8, os: std.Target.Os.Tag) ChatKeySupport {
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, payload, .{}) catch return .unknown;
     defer parsed.deinit();
     const agent = getOptionalObjectString(parsed.value, "userAgent") orelse return .unknown;
@@ -3062,7 +3071,7 @@ fn initializedChatKeySupport(allocator: std.mem.Allocator, payload: []const u8) 
     const version = std.SemanticVersion.parse(rest[0 .. std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len]) catch return .unknown;
     const release: std.SemanticVersion = .{ .major = version.major, .minor = version.minor, .patch = version.patch };
     if (release.order(.{ .major = 0, .minor = 0, .patch = 0 }) == .eq) return .unknown;
-    if (release.order(CHAT_KEY_MIN_VERSION) == .lt) return .too_old;
+    if (release.order(chatKeyMinVersion(os)) == .lt) return .too_old;
     return if (version.pre == null) .known else .unknown;
 }
 
@@ -8071,6 +8080,22 @@ test "a Codex chat that cannot take a key runs as before" {
     try t.expectHolder(null, 0);
     // Codex forgot the key and address, so the chat uses that entry.
     try std.testing.expect(t.codex.chats[0].key == null);
+}
+
+test "Windows needs a newer Codex for chat keys" {
+    for ([_]struct { []const u8, ChatKeySupport, ChatKeySupport }{
+        .{ "0.145.9", .too_old, .too_old },
+        .{ "0.146.0", .known, .too_old },
+        .{ "0.148.9", .known, .too_old },
+        .{ "0.149.0-alpha.1", .unknown, .unknown },
+        .{ "0.149.0", .known, .known },
+    }) |case| {
+        const payload = try std.testing.allocator.print("{{\"userAgent\":\"editorts_native/{s} (x)\"}}", .{case[0]});
+        defer std.testing.allocator.free(payload);
+        try std.testing.expectEqual(case[1], initializedChatKeySupport(std.testing.allocator, payload, .linux));
+        try std.testing.expectEqual(case[1], initializedChatKeySupport(std.testing.allocator, payload, .macos));
+        try std.testing.expectEqual(case[2], initializedChatKeySupport(std.testing.allocator, payload, .windows));
+    }
 }
 
 test "only a chat's own turn hands Codex a key" {

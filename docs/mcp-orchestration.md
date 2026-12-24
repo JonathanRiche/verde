@@ -122,25 +122,30 @@ Verde's own user-level `verde` entry: where a project or a policy replaces,
 restricts or turns off that server, or has a settings file there that is not a
 regular file or is over 2 MB, the chat keeps exactly what it has and gets no
 key. In those chats, with an older Claude Code and in side replies the user
-answers, also for a companion. For OpenCode, Pi and custom agents, and for
-a Codex older than 0.146.0, the user answers, unless a companion passes its
-caller token while it works. For Amp and terminal agents the user answers.
+answers, also for a companion. For OpenCode, Pi and custom agents, and for a
+Codex older than 0.146.0 (0.149.0 on Windows), the user answers, unless a
+companion passes its caller token while it works. For Amp and terminal agents
+the user answers.
 
-Codex chats get a key with Codex 0.146.0 or newer, also only on Verde's own
-user-level `verde` entry. One Codex process serves all chats and outlives their
-turns, so a Codex chat keeps the same key across turns. It works only while the
-chat is running, and never for another chat. Unlike a key per turn, it works
-again in the chat's next turn, also for a command left over from an earlier
-one. It ends with the Codex process or the daemon, and when the chat is
-deleted, moves to another workspace, starts a new conversation or changes to
+Codex chats get a key with Codex 0.146.0 or newer, on Windows 0.149.0, also only
+on Verde's own user-level `verde` entry. One Codex process serves all chats and
+outlives their turns, so a Codex chat keeps the same key across turns. It works
+only while the chat is running, and never for another chat. Unlike a key per
+turn, it works again in the chat's next turn, also for a command left over from
+an earlier one. It ends with the Codex process or the daemon, and when the chat
+is deleted, moves to another workspace, starts a new conversation or changes to
 another agent. The next Codex turn then gets a new one. Codex names the
 conversation behind each call, and a key shown by another one proves nothing.
 The chat's own sub-agents count as the chat where Codex names their session, as
 0.179.0 does.
 
-The key goes to Verde's own address and nowhere else. Codex reads its config
-files again whenever any chat is resumed, so Verde sends that address along
-with the key, and a `verde` written into the project later cannot redirect it.
+Codex is told to send the key to Verde's own address. It reads its config files
+again whenever any chat is resumed, so Verde sends that address along with the
+key, and a `verde` written into the project later cannot redirect it. A proxy
+can still see the key, as it sees the rest of the request: Codex follows one
+from its environment or `~/.codex/.env` even to this machine, unless `NO_PROXY`
+names `127.0.0.1`. Verde does not check for that, because it cannot reliably see
+which proxy Codex ended up with.
 
 Any other reason to have no key counts against the chat: with a Codex that knows
 keys, a caller token by itself proves nothing, since another agent could have
@@ -154,13 +159,14 @@ while Verde could not lock its connection to Codex; the log says so.
 
 Codex notices an edited `AGENTS.md` and most `config.toml` settings only when it
 loads a chat anew. Between turns Verde makes it do so as it always has, and then
-gives the chat its key again. That would end a background command or sub-agent
-that is still running, so until those are done the chat is left as it is: it
-keeps its key, and such edits count from the first turn after they ended. A
-chat that Codex loaded without its key, for example for a `/compact` before its
-first turn, gets it at the next turn, with the same exception; the user answers
-until then. The daemon log says for each turn whether the chat has its key and
-why (`providers/codex.zig`, `providers/codex_chat_keys.zig`).
+gives the chat its key again. That would end a background command that is still
+running or a sub-agent that is still loaded, so until those are gone the chat is
+left as it is: it keeps its key, and such edits count from the first turn after
+that. Codex may keep a finished sub-agent loaded for about a minute. A chat that
+Codex loaded without its key, for example for a `/compact` before its first
+turn, gets it at the next turn, with the same exception; the user answers until
+then. The daemon log says for each turn whether the chat has its key and why
+(`providers/codex.zig`, `providers/codex_chat_keys.zig`).
 
 Verde takes caller tokens and chat keys out of what agents say: tool calls and
 their results, messages, errors, tool requests, imported history, and messages
