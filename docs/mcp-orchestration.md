@@ -121,9 +121,25 @@ Verde's own user-level `verde` entry: where a project or a policy replaces,
 restricts or turns off that server, or has a settings file there that is not a
 regular file or is over 2 MB, the chat keeps exactly what it has and gets no
 key. In those chats, with an older Claude Code and in side replies the user
-answers, also for a companion. For Codex, OpenCode, Pi and custom agents the
-user answers, unless a companion passes its caller token while it works. For
-Amp and terminal agents the user answers.
+answers, also for a companion. For OpenCode, Pi and custom agents, and for
+Codex where it could not be given the key, the user answers, unless a companion
+passes its caller token while it works. For Amp and terminal agents the user
+answers.
+
+Codex chats get a key with Codex 0.146.0 or newer, also only on Verde's own
+user-level `verde` entry. One Codex process serves all chats and outlives their
+turns, so a Codex chat keeps the same key across turns. It still works only
+while one of them runs, and it ends with the Codex process, the daemon or the
+chat. Codex names the conversation behind each call, and a key shown by another
+one proves nothing. The chat's own sub-agents count as the chat where Codex
+names their session, as 0.179.0 does.
+
+A chat that Codex loaded without its key, for example for a `/compact` before
+its first turn, gets it at the next turn, unless a background command or
+sub-agent of the chat is still there. Sending the key would end those, so that
+turn has none and the user answers. The daemon log says for each turn whether
+the chat has its key and why (`providers/codex.zig`,
+`providers/codex_chat_keys.zig`).
 
 Verde takes caller tokens and chat keys out of what agents say: tool calls and
 their results, messages, errors, tool requests, imported history, and messages

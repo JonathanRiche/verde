@@ -2307,6 +2307,7 @@ test {
     _ = @import("providers/acp.zig");
     _ = @import("providers/claude.zig");
     _ = @import("providers/codex.zig");
+    _ = @import("providers/codex_chat_keys.zig");
     _ = @import("providers/codex_launch.zig");
     _ = @import("providers/codex_peer.zig");
     _ = @import("providers/codex_stop.zig");

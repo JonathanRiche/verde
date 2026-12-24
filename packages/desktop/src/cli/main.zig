@@ -21,6 +21,7 @@ const own_scope = @import("../platform/own_scope.zig");
 const agent_origin = @import("../platform/agent_origin.zig");
 const process_env = @import("../platform/env.zig");
 const provider_hooks = @import("../providers/hooks.zig");
+const codex_chat_keys = @import("../providers/codex_chat_keys.zig");
 const spec = @import("spec.zig");
 const schedules = @import("../daemon/schedules.zig");
 const approval_policy = @import("../daemon/approval_policy.zig");
@@ -5634,6 +5635,20 @@ fn handleMcpMessage(
             return true;
         }
     }
+
+    // Codex shows one key for all calls on a chat's connection, and says in
+    // `_meta` which conversation made this one.
+    const shown_key = mcp_transport_chat_key;
+    defer mcp_transport_chat_key = shown_key;
+    const key_and_caller = if (shown_key) |key|
+        try codex_chat_keys.Shown.writeAlloc(allocator, key, if (params == .object) params.object.get("_meta") orelse .null else .null)
+    else
+        null;
+    defer if (key_and_caller) |text| {
+        std.crypto.secureZero(u8, text);
+        allocator.free(text);
+    };
+    if (key_and_caller) |text| mcp_transport_chat_key = text;
 
     if (std.mem.eql(u8, method, "initialize")) {
         try mcpInitialize(allocator, out, id_value, params);

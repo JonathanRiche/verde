@@ -100,8 +100,9 @@ pub const CHAT_KEY_HEADER = chat_keys.HEADER;
 pub fn carriesChatKey(provider: provider_types.Provider) bool {
     return switch (provider) {
         .claude, .grok, .cursor, .antigravity, .fx, .muse => true,
-        // Codex keeps one connection for all its chats, OpenCode shares its
-        // server, and the others get no `verde` connection from Verde.
+        // Codex keeps a chat's connection across turns, so each turn settles
+        // whether it has the chat's key (codex_chat_keys.zig). OpenCode shares
+        // its server, and the others get no `verde` connection from Verde.
         .codex, .opencode, .pi, .custom_acp => false,
     };
 }
@@ -906,6 +907,28 @@ fn jsonEntryManaged(entry: std.json.Value, environment_key: []const u8) bool {
     if (headers != .object) return false;
     const marker = headers.object.get(MANAGED_HEADER_KEY) orelse return false;
     return marker == .string and std.mem.eql(u8, marker.string, MANAGED_ENV_VALUE);
+}
+
+/// Whether `server`, a `verde` entry as Codex reports it after merging its
+/// config files, is the HTTP server registered above at `url`, switched on,
+/// with nothing that would replace or join the chat key's header.
+pub fn isManagedCodexServer(server: std.json.Value, url: []const u8) bool {
+    if (server != .object) return false;
+    const own_url = server.object.get("url") orelse return false;
+    if (own_url != .string or !std.mem.eql(u8, own_url.string, url)) return false;
+    if (server.object.get("enabled")) |enabled| if (enabled == .bool and !enabled.bool) return false;
+    for ([_][]const u8{ "command", "http_headers_helper" }) |name|
+        if (server.object.get(name)) |value| if (value != .null) return false;
+    const headers = server.object.get("http_headers") orelse return false;
+    if (headers != .object) return false;
+    const marker = headers.object.get(MANAGED_HEADER_KEY) orelse return false;
+    if (marker != .string or !std.mem.eql(u8, marker.string, MANAGED_ENV_VALUE)) return false;
+    for ([_]std.json.Value{ headers, server.object.get("env_http_headers") orelse .null }) |set| {
+        if (set == .null) continue;
+        if (set != .object) return false;
+        for (set.object.keys()) |name| if (std.ascii.eqlIgnoreCase(name, CHAT_KEY_HEADER)) return false;
+    }
+    return true;
 }
 
 fn jsonManagedEntry(

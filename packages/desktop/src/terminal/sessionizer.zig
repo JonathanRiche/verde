@@ -59,6 +59,7 @@ const caller_token = @import("../daemon/caller_token.zig");
 const chat_starters = @import("../daemon/chat_starters.zig");
 const kept_open = @import("../daemon/kept_open.zig");
 const chat_keys = @import("../daemon/chat_keys.zig");
+const codex_chat_keys = @import("../providers/codex_chat_keys.zig");
 const secret_text = @import("../daemon/secret_text.zig");
 const approval_policy = @import("../daemon/approval_policy.zig");
 const mid_task = @import("../daemon/mid_task.zig");
@@ -2165,6 +2166,9 @@ const ChatTurn = struct {
     delta_bytes: usize = 0,
     mutex: ParkingMutex = .{},
     worker_thread: ?std.Thread = null,
+    /// Codex only: whether this turn's agent holds the chat's key. Settled
+    /// before the agent can call a tool (providers/codex_chat_keys.zig).
+    codex_key: std.atomic.Value(codex_chat_keys.Outcome) = .init(.undecided),
     events: std.ArrayList(ChatEvent) = .empty,
     /// Skills this turn's calls opened (`chat.skill_uses.v1`), one per skill;
     /// `chat.skill.read` finds them here until the turn commits. Owned.
@@ -2351,6 +2355,12 @@ const ChatTurn = struct {
         lockTurn(self);
         defer self.mutex.unlock();
         return (self.status == .running or self.status == .waiting_approval) and !self.cancel_requested and !self.suspend_requested;
+    }
+
+    /// Whether its agent has the chat's key, or may still get it.
+    fn mayShowKey(self: *const ChatTurn) bool {
+        if (self.request.provider == .codex) return self.codex_key.load(.acquire) != .none;
+        return provider_mcp.carriesChatKey(self.request.provider);
     }
 
     fn appendEvent(self: *ChatTurn, allocator: std.mem.Allocator, kind: []const u8, payload_json: []const u8) void {
@@ -3135,6 +3145,7 @@ pub const Daemon = struct {
         for (self.rewind_locks.items) |key| self.allocator.free(key);
         self.rewind_locks.deinit(self.allocator);
         self.issue_cache.deinit();
+        codex_chat_keys.forgetRegistry(&self.chat_keys);
         self.chat_keys.deinit(self.allocator);
         if (self.pref_path.len != 0) self.allocator.free(self.pref_path);
         self.allocator.free(self.runtime_id);
@@ -3584,6 +3595,7 @@ pub const Daemon = struct {
             return try storeErrorResponse(self.allocator, envelope.id, err);
         };
         service.mutex.unlock();
+        self.endKeysOfDeletedChats(service);
         return try okValueResponse(self.allocator, envelope.id, write_result);
     }
 
@@ -6472,6 +6484,7 @@ pub const Daemon = struct {
             .workspace_upsert => |request| _ = captureRepositoryOrigins(self, service, request.workspace.workspace_id, .fill_missing),
             .workspace_repository_upsert => |request| _ = captureRepositoryOrigins(self, service, request.workspace_id, .fill_missing),
             .workspace_repository_binding_upsert => |request| _ = captureRepositoryOrigins(self, service, request.workspace_id, .fill_missing),
+            .snapshot_replace => self.endKeysOfDeletedChats(service),
             else => {},
         }
         return try okValueResponse(self.allocator, id_value, write_result);
@@ -12493,6 +12506,30 @@ pub const Daemon = struct {
         return null;
     }
 
+    /// Ends the Codex key of every chat that was deleted. Take no lock before
+    /// calling.
+    fn endKeysOfDeletedChats(self: *Daemon, svc: *StoreService) void {
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const chats = codex_chat_keys.chatsAlloc(arena_state.allocator(), &self.chat_keys) catch return;
+        for (chats) |chat| {
+            {
+                lockStoreService(svc);
+                defer svc.mutex.unlock();
+                var row = (svc.store.conn.row(
+                    "select 1 from threads t join workspaces w on w.id=t.workspace_id where w.workspace_id=?1 and t.local_thread_id=?2",
+                    .{ chat.workspace_id, chat.thread_id },
+                ) catch continue);
+                if (row) |*found| {
+                    found.deinit();
+                    continue;
+                }
+            }
+            // A chat may run its first turn before it is saved.
+            if (!threadTurnBusy(self, chat.workspace_id, chat.thread_id)) codex_chat_keys.forgetChat(&self.chat_keys, chat);
+        }
+    }
+
     /// `chat_keys.Registry.resolve`'s view of this daemon: a turn counts from
     /// acceptance until it is done, failed, stopped, handed over or put aside
     /// for a restart, also while it waits for an approval or an answer.
@@ -12511,14 +12548,13 @@ pub const Daemon = struct {
     /// the token can send it, so it counts only while the chat is at work with
     /// an agent that has no key to show instead.
     fn tokenAloneProves(self: *Daemon, chat: chat_keys.Chat) bool {
-        if (self.chat_keys.hasChatKey(chat)) return false;
         lockDaemon(self);
         defer self.mutex.unlock();
         var at_work = false;
         for (self.chat_turns.items) |turn| {
             if (!chat.eql(.{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id })) continue;
             if (!turn.isAtWork()) continue;
-            if (provider_mcp.carriesChatKey(turn.request.provider)) return false;
+            if (turn.mayShowKey()) return false;
             at_work = true;
         }
         return at_work;
@@ -19551,6 +19587,7 @@ fn companionResponse(daemon: *Daemon, id_value: std.json.Value, method: []const 
                 const result = companions.delete(&svc.store, io, arena, pref_path, id) catch |err| return try companionErrorResponse(allocator, id_value, err);
                 break :blk .{ result, result.store_revision orelse (svc.store.storeRevision() catch 0) };
             };
+            codex_chat_keys.forgetChat(&daemon.chat_keys, .{ .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = thread_id });
             daemon.appendJournalEntry(.companions, id, null, .{ .store = store_revision });
             return try okValueResponse(allocator, id_value, .{ .revision = deleted.revision });
         },
@@ -19585,6 +19622,7 @@ fn companionResponse(daemon: *Daemon, id_value: std.json.Value, method: []const 
                 companion_ops.decorate(svc.store.conn, arena, &result.companion, view) catch {};
                 break :blk result;
             };
+            codex_chat_keys.forgetChat(&daemon.chat_keys, .{ .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = current.thread_id });
             daemon.appendJournalEntry(.companions, id, null, .{ .store = created.store_revision });
             return try okValueResponse(allocator, id_value, .{ .revision = created.revision, .companion = created.companion });
         },
@@ -21968,7 +22006,9 @@ fn provenCaller(daemon: *Daemon, arena: std.mem.Allocator, params: std.json.Obje
         return if (daemon.tokenAloneProves(named)) named else null;
     }
     if (key != .string) return null;
-    const live = (try daemon.chat_keys.resolve(arena, key.string, daemon, Daemon.liveChatTurn)) orelse return null;
+    const shown = codex_chat_keys.Shown.parse(key.string);
+    const live = (try daemon.chat_keys.resolve(arena, shown.key, daemon, Daemon.liveChatTurn)) orelse return null;
+    if (!codex_chat_keys.isOwnCall(shown.key, shown.codex_thread, shown.codex_session)) return null;
     if (by_token) |named| if (!named.eql(live.chat)) return null;
     return live.chat;
 }
@@ -31500,6 +31540,14 @@ test "a daemon that is told to stop is noticed after its agent is gone" {
 /// Gives the agent this worker is about to run its proof of which chat it is.
 /// Best effort: without a key the turn runs and proves nothing.
 fn beginTurnChatKey(daemon: *Daemon, turn: *ChatTurn) void {
+    // One Codex process serves all chats and outlives their turns, so each
+    // chat has a stable key there, given out where Codex loads the chat.
+    if (turn.request.provider == .codex) return codex_chat_keys.setTurn(.{
+        .registry = &daemon.chat_keys,
+        .allocator = daemon.allocator,
+        .chat = .{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id },
+        .outcome = &turn.codex_key,
+    });
     if (!provider_mcp.carriesChatKey(turn.request.provider)) return;
     var key = daemon.chat_keys.issueForTurn(daemon.allocator, .{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id }, turn.turn_id) catch |err| {
         log.warn("chat key not issued turn_id={s}: {s}", .{ turn.turn_id, @errorName(err) });
@@ -31512,8 +31560,14 @@ fn beginTurnChatKey(daemon: *Daemon, turn: *ChatTurn) void {
 /// The key stopped working when the turn ended (`Daemon.liveChatTurn`); this
 /// forgets it.
 fn endTurnChatKey(daemon: *Daemon, turn: *ChatTurn) void {
-    provider_mcp.setTurnChatKey(null);
+    leaveTurnChatKey();
     daemon.chat_keys.endTurn(daemon.allocator, .{ .workspace_id = turn.workspace_id, .thread_id = turn.local_thread_id }, turn.turn_id);
+}
+
+/// From here on this thread does not run the chat's own agent any more.
+fn leaveTurnChatKey() void {
+    provider_mcp.setTurnChatKey(null);
+    codex_chat_keys.setTurn(null);
 }
 
 fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
@@ -33872,7 +33926,7 @@ fn chatSinkAnswerReady(context: ?*anyopaque, reply_text: []const u8) void {
     }
     if (turn.daemon) |daemon| {
         // The title's own session is not this chat's agent.
-        provider_mcp.setTurnChatKey(null);
+        leaveTurnChatKey();
         maybeGenerateAutomaticChatTurnTitle(daemon, turn);
         publishChatTurnDurable(daemon, turn, false);
     }
@@ -43834,6 +43888,7 @@ const ApprovalTest = struct {
     fn atWork(d: *Daemon, turn_id: []const u8, workspace_id: []const u8, thread_id: []const u8) !*ChatTurn {
         const turn = try paused(d, turn_id, workspace_id, thread_id);
         turn.request.provider = .codex;
+        turn.codex_key.store(.none, .release);
         return turn;
     }
     fn starter(d: *Daemon, a: std.mem.Allocator, thread_id: []const u8) !?chat_starters.Chat {
@@ -44237,6 +44292,113 @@ test "a caller token and a chat key are hidden wherever an agent's words come in
     try std.testing.expect(!Daemon.returnsForeignText("chat.turn.tail") and !Daemon.returnsForeignText("chat.thread.get"));
 }
 
+test "a Codex chat proves itself with one key in all its turns, from its own conversation only" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+
+    const H = ApprovalTest;
+    const C = struct {
+        /// A turn whose worker got as far as Codex loading the chat.
+        fn turn(d: *Daemon, thread_id: []const u8, turn_id: []const u8, conversation: []const u8) !struct { *ChatTurn, codex_chat_keys.Key } {
+            const running = try H.paused(d, turn_id, "ws", thread_id);
+            running.request.provider = .codex;
+            running.status = .running;
+            beginTurnChatKey(d, running);
+            defer leaveTurnChatKey();
+            // No turn key: nothing in the shared process could keep it apart.
+            try std.testing.expect(provider_mcp.turnChatKey() == null);
+            const key = try codex_chat_keys.keyFor(codex_chat_keys.currentTurn().?, 1, conversation, .{ .url = "http://127.0.0.1:1/mcp", .cwd = "/repo" });
+            return .{ running, key };
+        }
+        fn shown(a: std.mem.Allocator, key: *const codex_chat_keys.Key, thread: []const u8, session: []const u8) ![]const u8 {
+            const meta = try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{ .threadId = thread, .sessionId = session }, .{}), .{});
+            return codex_chat_keys.Shown.writeAlloc(a, key, meta);
+        }
+        fn open(d: *Daemon, a: std.mem.Allocator, client_id: []const u8, thread_id: []const u8, key: ?[]const u8) !void {
+            const reply = try testPrRpc(d, a, store_protocol.METHOD_CHAT_THREAD_UPSERT, .{
+                .mutation = .{ .request_key = try std.fmt.allocPrint(a, "open:{s}", .{thread_id}), .client_id = client_id },
+                .workspace_id = "ws",
+                .thread = .{ .local_thread_id = thread_id, .title = "New Chat", .provider = "codex", .harness = "local_cli" },
+                .chat_key = key,
+            });
+            try std.testing.expectEqualStrings("", testPrErrorCode(reply));
+        }
+    };
+    const registered = try testPrRpc(&daemon, arena, headless.registry.METHOD_DAEMON_CLIENT_REGISTER, .{ .persistent = false });
+    const client_id = registered.object.get("result").?.object.get("client_id").?.string;
+    {
+        const service = daemon.store_service.?;
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        _ = try service.store.upsertWorkspace(.{
+            .mutation = .{ .request_key = "ws", .client_id = client_id },
+            .workspace = .{ .workspace_id = "ws", .label = "Project", .path = root },
+        });
+    }
+    try C.open(&daemon, arena, client_id, "boss", null);
+    const boss, const key = try C.turn(&daemon, "boss", "boss-1", "c-boss");
+    const peer, const peer_key = try C.turn(&daemon, "peer", "peer-1", "c-peer");
+    _ = peer;
+    const own = try C.shown(arena, &key, "c-boss", "c-boss");
+    try C.open(&daemon, arena, client_id, "child", own);
+    try std.testing.expectEqualStrings("boss", (try H.starter(&daemon, arena, "child")).?.thread_id);
+    _ = try H.paused(&daemon, "turn-child", "ws", "child");
+
+    // The chat itself and a sub-agent inside it.
+    try H.accepted(&daemon, arena, "turn-child", .{ .via_mcp = true, .chat_key = own });
+    try H.accepted(&daemon, arena, "turn-child", .{ .via_mcp = true, .chat_key = try C.shown(arena, &key, "c-sub", "c-boss") });
+    // Another conversation with a copy of the key, one Codex does not name,
+    // and a conversation with its own key.
+    for ([_][]const u8{
+        try C.shown(arena, &key, "c-peer", "c-peer"),
+        try C.shown(arena, &key, "", ""),
+        &key,
+        try C.shown(arena, &peer_key, "c-boss", "c-boss"),
+        try C.shown(arena, &peer_key, "c-peer", "c-peer"),
+    }) |proof| try H.refused(&daemon, arena, "turn-child", .{ .via_mcp = true, .chat_key = proof });
+    // The call goes through all the same; it only proves nothing.
+    try C.open(&daemon, arena, client_id, "copied", try C.shown(arena, &key, "c-peer", "c-peer"));
+    try std.testing.expect(try H.starter(&daemon, arena, "copied") == null);
+
+    // Useless between turns, good again in the next, and it is the same key.
+    boss.status = .completed;
+    endTurnChatKey(&daemon, boss);
+    try H.refused(&daemon, arena, "turn-child", .{ .via_mcp = true, .chat_key = own });
+    const next, const kept = try C.turn(&daemon, "boss", "boss-2", "c-boss");
+    try std.testing.expectEqual(key, kept);
+    try H.accepted(&daemon, arena, "turn-child", .{ .via_mcp = true, .chat_key = own });
+    // What the policy may ask about each turn.
+    try std.testing.expectEqual(codex_chat_keys.Outcome.undecided, next.codex_key.load(.acquire));
+
+    // Deleted chats lose their key, except one that has yet to be saved.
+    next.status = .completed;
+    for ([_]*ChatTurn{ boss, next }) |ended| ended.worker_done = true;
+    daemon.endKeysOfDeletedChats(daemon.store_service.?);
+    try std.testing.expectEqual(@as(usize, 2), (try codex_chat_keys.chatsAlloc(arena, &daemon.chat_keys)).len);
+    {
+        const service = daemon.store_service.?;
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        try service.store.conn.exec("delete from threads where local_thread_id='boss'", .{});
+    }
+    daemon.endKeysOfDeletedChats(daemon.store_service.?);
+    const left = try codex_chat_keys.chatsAlloc(arena, &daemon.chat_keys);
+    try std.testing.expectEqual(@as(usize, 1), left.len);
+    try std.testing.expectEqualStrings("peer", left[0].thread_id);
+}
+
 test "an agent answers a tool request only for a chat it is proven to have started" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -44332,11 +44494,18 @@ test "an agent answers a tool request only for a chat it is proven to have start
         try std.testing.expectEqual(unkeyed, try H.starter(&daemon, arena, opened) != null);
     }
     juniper_works.request.provider = .codex;
-    // Once Codex holds a stable key it too must show it.
-    const stable = try daemon.chat_keys.issueForChat(allocator, .{ .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = juniper.thread_id });
-    try H.refused(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = juniper_token });
-    try H.accepted(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = juniper_token, .chat_key = @as([]const u8, &stable) });
-    daemon.chat_keys.forgetChat(allocator, .{ .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = juniper.thread_id });
+    // Where Codex has the chat's key, or that is not settled yet, it too must
+    // show it, whatever an earlier turn had.
+    const chat: chat_keys.Chat = .{ .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = juniper.thread_id };
+    const stable = try daemon.chat_keys.issueForChat(allocator, chat);
+    for (std.enums.values(codex_chat_keys.Outcome)) |outcome| {
+        juniper_works.codex_key.store(outcome, .release);
+        const marks = .{ .via_mcp = true, .caller_token = juniper_token };
+        if (outcome == .none) try H.accepted(&daemon, arena, "turn-child", marks) else try H.refused(&daemon, arena, "turn-child", marks);
+        try H.accepted(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = juniper_token, .chat_key = @as([]const u8, &stable) });
+    }
+    juniper_works.codex_key.store(.none, .release);
+    daemon.chat_keys.forgetChat(allocator, chat);
     try H.refused(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = child_token });
     try H.refused(&daemon, arena, "turn-child", .{ .via_mcp = true, .caller_token = otto_token });
     try H.refused(&daemon, arena, "turn-child", .{ .via_mcp = true });
