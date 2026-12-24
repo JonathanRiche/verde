@@ -31,8 +31,7 @@ class VerdeApplication : Application() {
             signals.foreground.drop(1).collectLatest { front ->
                 if (front) DownloadNotices.clearPaused(this@VerdeApplication)
                 else {
-                    // Without a job Android closes verde's connections about this long after it left the screen.
-                    delay(5_000)
+                    delay(DownloadJobs.pausesAfterMs())
                     if (center.pausesInBackground && !DownloadJobs.pending(this@VerdeApplication)) DownloadNotices.paused(this@VerdeApplication, center.unfinished())
                 }
             }

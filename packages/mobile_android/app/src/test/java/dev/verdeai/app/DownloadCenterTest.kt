@@ -794,6 +794,12 @@ class DownloadCenterTest {
         scheduler.cancelAll()
     }
 
+    @Test fun aDownloadIsCalledPausedOnlyOnceItIs() {
+        assertEquals(5_000, DownloadJobs.pausesAfterMs(sdk = 35))
+        // The core's own background hold is 30 seconds.
+        assertTrue(DownloadJobs.pausesAfterMs(sdk = 33) > 30_000)
+    }
+
     @Test fun onlyStopCountsAsStoppedByTheUser() {
         assertTrue(DownloadCenter.stoppedByUser(ApplicationExitInfo.REASON_USER_REQUESTED, "stop dev.verdeai.app due to from TaskManager"))
         assertTrue(DownloadCenter.stoppedByUser(ApplicationExitInfo.REASON_USER_REQUESTED, null))

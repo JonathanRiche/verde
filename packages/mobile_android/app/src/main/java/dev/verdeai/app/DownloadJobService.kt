@@ -46,6 +46,12 @@ internal object DownloadJobs {
         } catch (_: Exception) { /* Not allowed right now: the download pauses when verde is left. */ }
     }
 
+    /**
+     * How long a download without a job goes on after verde left the screen: newer Android versions close
+     * its connections after about five seconds, before that the core holds them for 30.
+     */
+    fun pausesAfterMs(sdk: Int = Build.VERSION.SDK_INT) = if (sdk >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) 5_000L else 31_000L
+
     /** The job runs, or the system will run it again once there is a network. */
     fun pending(context: Context) = supported && context.getSystemService(JobScheduler::class.java)?.getPendingJob(JOB_ID) != null
 
