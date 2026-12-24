@@ -473,6 +473,7 @@ pub const all_flags = [_][]const u8{
     "--reasoning-variant",
     "--fast",
     "--no-fast",
+    "--access",
     "--on",
     "--off",
     "--toggle",
@@ -552,6 +553,7 @@ pub const chat_open_flags = [_][]const u8{
     "--reasoning-variant",
     "--fast",
     "--no-fast",
+    "--access",
     "--pane",
     "--axis",
     "--no-focus",
@@ -591,6 +593,7 @@ pub const schedule_add_flags = [_][]const u8{
     "--weekdays",
     "--parent-thread-id",
     "--parent-workspace",
+    "--access",
     "--disabled",
     "--json",
 };
