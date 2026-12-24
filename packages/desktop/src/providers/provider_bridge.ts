@@ -3,7 +3,7 @@
 import readline from "node:readline";
 import { Buffer } from "node:buffer";
 import { execFile } from "node:child_process";
-import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, realpathSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, extname, join, resolve as resolvePath } from "node:path";
 import * as claudeSdkStatic from "@anthropic-ai/claude-agent-sdk";
@@ -1208,12 +1208,47 @@ function claudeTakesSessionMcp(request) {
   });
 }
 
-function readJsonFile(path) {
+// Claude Code's own limit for a project's `.mcp.json`.
+const CLAUDE_FILE_MAX = 2 * 1024 * 1024;
+// The user's own config lists every project it was ever used in.
+const CLAUDE_CONFIG_MAX = 64 * 1024 * 1024;
+// `gitdir: ` and one path.
+const GIT_FILE_MAX = 8 * 1024;
+
+// The text of a settings file; null when there is none to read. Throws for
+// what no settings file is: a project can hold a link to an endless device, or
+// a pipe nobody writes to, and this read would block the whole bridge.
+function readTextFile(path, max) {
+  let info;
+  // Checked before opening too: opening a device can already do something.
+  try { info = statSync(path); } catch { return null; }
+  if (!info.isFile()) throw new Error("not a regular file");
+  let fd;
+  try { fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0)); } catch { return null; }
   try {
-    return JSON.parse(readFileSync(path, "utf8"));
-  } catch {
-    return null;
+    if (!fstatSync(fd).isFile()) throw new Error("not a regular file");
+    // Counted while reading: files under /proc say they are empty.
+    const chunks = [];
+    for (let size = 0; ;) {
+      const chunk = Buffer.alloc(64 * 1024);
+      const length = readSync(fd, chunk, 0, chunk.length, null);
+      if (length === 0) return Buffer.concat(chunks).toString("utf8");
+      size += length;
+      if (size > max) throw new Error("file too large");
+      chunks.push(chunk.subarray(0, length));
+    }
+  } finally {
+    closeSync(fd);
   }
+}
+
+function readJsonFile(path, max = CLAUDE_FILE_MAX) {
+  const text = readTextFile(path, max);
+  try { return JSON.parse(text); } catch { return null; }
+}
+
+function isFolder(path) {
+  try { return statSync(path).isDirectory(); } catch { return false; }
 }
 
 // The folders whose Claude settings can apply to a chat in `cwd`: it and its
@@ -1229,8 +1264,10 @@ function claudeSettingsFolders(cwd) {
   addWithParents(cwd);
   try { addWithParents(realpathSync(cwd)); } catch { /* The plain path is all there is. */ }
   for (const folder of [...folders]) {
-    let main = null;
-    try { main = /^gitdir: (.+)[\\/]\.git[\\/]worktrees[\\/]/.exec(readFileSync(join(folder, ".git"), "utf8")); } catch { /* No worktree. */ }
+    const git = join(folder, ".git");
+    // An ordinary checkout.
+    if (isFolder(git)) continue;
+    const main = /^gitdir: (.+)[\\/]\.git[\\/]worktrees[\\/]/.exec(readTextFile(git, GIT_FILE_MAX));
     if (main) addWithParents(main[1]);
   }
   return [...folders];
@@ -1245,12 +1282,12 @@ function claudeManagedFolder() {
 // The user's own `verde` server when it is the one this chat loads and it is
 // the server at `url`; otherwise null. Any setting that could turn it off,
 // replace it or restrict it means null: a per-session server would go ahead of
-// that setting.
+// that setting. Throws when a file that could hold one is no plain file.
 function claudeUserVerdeServer(url, cwd) {
   const claudeFolder = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
   // Older installs keep their config here instead.
   if (existsSync(join(claudeFolder, ".config.json"))) return null;
-  const config = readJsonFile(join(process.env.CLAUDE_CONFIG_DIR || homedir(), ".claude.json"));
+  const config = readJsonFile(join(process.env.CLAUDE_CONFIG_DIR || homedir(), ".claude.json"), CLAUDE_CONFIG_MAX);
   const server = config?.mcpServers?.verde;
   if (server?.type !== "http" || server.url !== url || server.headers?.["X-Verde-MCP-Managed"] !== "1") return null;
   // Claude Code fills in variables; whether it would here too is not known.
@@ -1290,7 +1327,8 @@ function claudeUserVerdeServer(url, cwd) {
 async function claudeChatMcpServers(request) {
   const { url, chat_key: key } = request.verde_mcp ?? {};
   if (!url || !key || request.mid_task_reply) return undefined;
-  const server = claudeUserVerdeServer(url, request.cwd);
+  let server = null;
+  try { server = claudeUserVerdeServer(url, request.cwd); } catch { /* What applies here is not known. */ }
   if (!server || !await claudeTakesSessionMcp(request)) return undefined;
   return { verde: { ...server, headers: { ...server.headers, "X-Verde-Chat-Key": key } } };
 }

@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { posix } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import fs, { readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, posix } from 'node:path';
 import vm from 'node:vm';
 import test from 'node:test';
 
 // Exercise the bridge with an in-memory SDK, without stdin or a live provider.
+// Run with `node --test`: under Bun's node:vm a stand-in set on the context does
+// not replace the bridge's own function, so the chat key tests fail there.
 const source = readFileSync(new URL('./provider_bridge.ts', import.meta.url), 'utf8')
   .replace(/^import .*;\n/gm, '')
   .replace(/main\(\)\.catch\([\s\S]*$/, '');
@@ -971,12 +975,13 @@ const userConfig = (extra = {}) => ({ mcpServers: { verde: verdeServer, other: {
 async function claudeOptionsWith({ files = { '/home/u/.claude.json': userConfig() }, env = {}, version = '2.1.354 (Claude Code)', platform = 'linux', request = {}, sdk } = {}) {
   const { context, events } = bridge();
   const text = path => {
-    if (!(path in files)) throw new Error('ENOENT');
+    if (!(path in files)) return null;
     return typeof files[path] === 'string' ? files[path] : JSON.stringify(files[path]);
   };
   const probes = [];
   Object.assign(context, {
-    readFileSync: text,
+    readTextFile: text,
+    isFolder: () => false,
     existsSync: path => path in files,
     readdirSync: folder => {
       const names = Object.keys(files).filter(path => path.startsWith(`${folder}/`)).map(path => path.slice(folder.length + 1));
@@ -1053,6 +1058,55 @@ test('no session server where the user\'s own would not load as it is', { timeou
   const env = { CLAUDE_CONFIG_DIR: '/cfg' };
   assert.equal((await claudeOptionsWith({ env })).options.mcpServers, undefined);
   assert.ok((await claudeOptionsWith({ env, files: { '/cfg/.claude.json': userConfig() } })).options.mcpServers);
+});
+
+// With real files: the project's are not Verde's, and a clone can hold any link.
+test('a project file that is no plain file leaves the chat without a key, and never hangs', { timeout: 20000, skip: process.platform === 'win32' }, async t => {
+  const root = fs.mkdtempSync(join(tmpdir(), 'verde-bridge-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = join(root, 'home');
+  fs.mkdirSync(home);
+  fs.writeFileSync(join(home, '.claude.json'), JSON.stringify(userConfig()));
+  let count = 0;
+  const hasKey = async (put, prepare) => {
+    const { context } = bridge();
+    const work = join(root, `work-${count += 1}`);
+    fs.mkdirSync(join(work, '.claude'), { recursive: true });
+    prepare?.(work);
+    if (put) put(work);
+    Object.assign(context, {
+      Buffer, fsConstants: fs.constants, ...Object.fromEntries(['closeSync', 'existsSync', 'fstatSync', 'openSync', 'readSync', 'readdirSync', 'realpathSync', 'statSync'].map(name => [name, fs[name]])),
+      homedir: () => home, dirname: posix.dirname, join: posix.join, resolvePath: posix.resolve,
+      claudeManagedFolder: () => join(root, 'managed'),
+      execFile: (_file, _args, _options, done) => done(null, '2.1.354'),
+    });
+    let options;
+    const started = performance.now();
+    await context.handleClaudeSendPrompt({ async *query(args) { options = args.options; yield turn; } }, { prompt: 'test', cwd: work, verde_mcp: { url: VERDE_URL, chat_key: CHAT_KEY } });
+    assert.ok(options, 'the turn runs either way');
+    assert.ok(performance.now() - started < 2000);
+    return options.mcpServers !== undefined;
+  };
+  const link = (name, target) => work => fs.symlinkSync(target, join(work, name));
+  const file = (name, size, start = '') => work => fs.writeFileSync(join(work, name), start.padEnd(size, ' '));
+
+  // Plain files, none at all, a link to one or to nothing, and an ordinary checkout.
+  assert.ok(await hasKey());
+  assert.ok(await hasKey(file('.mcp.json', 2 * 1024 * 1024, '{}')));
+  assert.ok(await hasKey(link('.mcp.json', 'gone')));
+  assert.ok(await hasKey(link('.mcp.json', 'real.json'), file('real.json', 2, '{}')));
+  assert.ok(await hasKey(work => fs.mkdirSync(join(work, '.git'))));
+  assert.ok(await hasKey(file('.git', 0, 'gitdir: /main/.git/worktrees/w\n')));
+
+  for (const name of ['.mcp.json', '.claude/settings.json', '.claude/settings.local.json', '.git']) {
+    assert.ok(!await hasKey(link(name, '/dev/zero')), `${name}: device`);
+    assert.ok(!await hasKey(work => execFileSync('mkfifo', [join(work, name)])), `${name}: pipe`);
+    assert.ok(!await hasKey(link(name, 'pipe'), work => execFileSync('mkfifo', [join(work, name.includes('/') ? '.claude/pipe' : 'pipe')])), `${name}: link to a pipe`);
+    assert.ok(!await hasKey(file(name, 2 * 1024 * 1024 + 1, '{}')), `${name}: too large`);
+    if (name !== '.git') assert.ok(!await hasKey(work => fs.mkdirSync(join(work, name))), `${name}: folder`);
+    // Says it is an empty regular file, and has no end.
+    if (process.platform === 'linux') assert.ok(!await hasKey(link(name, '/proc/self/pagemap')), `${name}: endless file`);
+  }
 });
 
 test('only a turn gets a key', { timeout: 2000 }, async () => {

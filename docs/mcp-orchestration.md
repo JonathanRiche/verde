@@ -111,7 +111,8 @@ opened with one. Keys are kept as hashes in memory (`daemon/chat_keys.zig`).
 Claude, Grok, Cursor, Antigravity, fx and Muse chats get a key when Verde's MCP
 integration is on for that agent. Claude needs Claude Code 2.1.326 or newer and
 Verde's own user-level `verde` entry: where a project or a policy replaces,
-restricts or turns off that server, the chat keeps exactly that and gets no
+restricts or turns off that server, or has a settings file there that is not a
+regular file or is over 2 MB, the chat keeps exactly what it has and gets no
 key. In those chats, with an older Claude Code and in side replies the user
 answers, also for a companion. For Codex, OpenCode, Pi and custom agents the
 user answers, unless a companion passes its caller token while it works. For
