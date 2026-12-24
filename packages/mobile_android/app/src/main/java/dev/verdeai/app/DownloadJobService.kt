@@ -22,6 +22,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.util.concurrent.TimeUnit
 
@@ -171,10 +173,8 @@ internal object DownloadNotices {
     fun tappedDownload(intent: Intent): String? = intent.getStringExtra(EXTRA_DOWNLOAD)?.takeIf { it.matches(dev.verdeai.core.DownloadFiles.ID) }
 
     /** With app lock on, or not known yet, nothing outside verde names the file. */
-    fun hidden(context: Context): Boolean {
-        val lock = (context.applicationContext as? VerdeApplication)?.appLock?.state?.value ?: return true
-        return !lock.loaded || lock.settings.enabled
-    }
+    fun hidden(context: Context) = hidden((context.applicationContext as? VerdeApplication)?.appLock?.state?.value)
+    internal fun hidden(lock: AppLockState?) = lock == null || !lock.loaded || lock.settings.enabled
 
     /** A tap opens the screen of [download]'s file, or only verde when there isn't one. */
     private fun builder(context: Context, download: String?): NotificationCompat.Builder {
@@ -232,6 +232,21 @@ internal object DownloadNotices {
 
     /** The download goes on: verde is open again, or the job is. */
     fun clearPaused(context: Context) = NotificationManagerCompat.from(context).cancel(RESULT_ID)
+
+    /** The download runs again, or is gone: what [ended] said no longer holds. */
+    fun clearEnded(context: Context, id: String) = NotificationManagerCompat.from(context).cancel(id, RESULT_ID)
+
+    /** Tells the user once how [download] ended: as a notification, else as a message when verde is in front. */
+    fun tell(context: Context, scope: CoroutineScope, front: StateFlow<Boolean>, center: DownloadCenter, download: FileDownload) {
+        if (!front.value && ended(context, download)) { center.take(download.id); return }
+        scope.launch {
+            front.first { it }
+            // Its own screen may come back to the front with verde and show it.
+            delay(500)
+            val untold = download.phase == center.items.value[download.id]?.phase && !center.watched(download.hostId, download.path)
+            if (untold && (download.phase != DownloadPhase.Saved || center.take(download.id))) toast(context, download)
+        }
+    }
 
     /** Verde isn't in front. False when the user has turned these notifications off. */
     fun ended(context: Context, download: FileDownload): Boolean {

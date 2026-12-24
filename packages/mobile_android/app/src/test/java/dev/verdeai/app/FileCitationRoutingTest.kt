@@ -52,7 +52,7 @@ class FileCitationRoutingTest {
     private object NoTargets : DownloadTargets {
         override fun keep(uri: android.net.Uri) = Unit
         override fun open(uri: android.net.Uri) = error("not used")
-        override fun size(uri: android.net.Uri): Long? = null
+        override fun empty(uri: android.net.Uri) = true
         override fun sync(output: java.io.OutputStream) = Unit
         override fun release(uri: android.net.Uri) = Unit
         override fun delete(uri: android.net.Uri) = Unit

@@ -80,6 +80,10 @@ class DownloadCenterTest {
         fun releaseBackwards() { while (true) (synchronized(waiting) { waiting.removeLastOrNull() ?: run { held = false; null } } ?: return).run() }
     }
     private val destination = Uri.parse("content://picked/1")
+    private val context get() = androidx.test.core.app.ApplicationProvider.getApplicationContext<VerdeApplication>()
+    private val notifications get() = shadowOf(context.getSystemService(android.app.NotificationManager::class.java))
+    /** Verde is on the screen. */
+    private val front = MutableStateFlow(true)
 
     @After fun cleanup() {
         compose.runOnUiThread { models.forEach { it.clear() }; scopes.forEach { it.cancel() } }
@@ -120,7 +124,7 @@ class DownloadCenterTest {
         }.also { written[uri] = it } }
         private fun full() = IOException("write failed", android.system.ErrnoException("write", android.system.OsConstants.ENOSPC))
         override fun sync(output: OutputStream) { if (late && (output as ByteArrayOutputStream).size() > space) throw full() }
-        override fun size(uri: Uri): Long? = written[uri]?.size()?.toLong() ?: if (uri in existing) existing[uri] else 0
+        override fun empty(uri: Uri) = (written[uri]?.size()?.toLong() ?: if (uri in existing) existing[uri] else 0) == 0L
         override fun release(uri: Uri) { kept -= uri }
         override fun delete(uri: Uri) { deleted += uri }
     }
@@ -132,6 +136,8 @@ class DownloadCenterTest {
         @Volatile var auth = "paired"
         /** What it answers to Cancel and Dismiss, as for a download it doesn't know. */
         @Volatile var unknown = false
+        /** What happens on the host with the next event: everything read after it agrees. */
+        @Volatile var next: (() -> Unit)? = null
         private val operations = ConcurrentHashMap<String, Operation>()
         private var seq = 0
         private val row get() = HostView(saved.id, saved.label, "https://${saved.id}.example", "rt", null, "ready", Lifecycle.foreground, auth, "ready",
@@ -140,6 +146,7 @@ class DownloadCenterTest {
         override fun handle(host: Long, event: ByteArray): ByteArray {
             val decoded = CoreJson.decodeFromString<Event>(event.decodeToString())
             events += decoded
+            if (decoded is EventForeground) { next?.invoke(); next = null }
             val intent = when (decoded) {
                 is EventDownloadStart -> decoded.intent_id
                 is EventDownloadRetry -> decoded.intent_id
@@ -161,7 +168,8 @@ class DownloadCenterTest {
     }
 
     /** One process: its own center over the same disk, with verde open. */
-    private inner class Process(stopped: Boolean = false, open: Boolean = true, private val unreadable: Boolean = false) {
+    private inner class Process(stopped: Boolean = false, open: Boolean = true, private val unreadable: Boolean = false, auth: String = "paired", private val told: Boolean = false) {
+        private val firstAuth = auth
         lateinit var center: DownloadCenter
         lateinit var hosts: HostsModel
         lateinit var core: ScriptedCore
@@ -169,7 +177,8 @@ class DownloadCenterTest {
         init {
             secure.values[HostsModel.CATALOG_KEY] = CoreJson.encodeToString(HostCatalog(listOf(SavedHost("alpha", "Studio")), "alpha"))
             compose.runOnUiThread {
-                center = DownloadCenter(DownloadStore(root), targets, scope, disk, userStopped = { stopped }, tapped = { taps.incrementAndGet() }, ended = { ended += it })
+                center = DownloadCenter(DownloadStore(root), targets, scope, disk, userStopped = { stopped }, tapped = { taps.incrementAndGet() },
+                    ended = { ended += it; if (told) DownloadNotices.tell(context, scope, front, center, it) }, outdated = { if (told) DownloadNotices.clearEnded(context, it) })
                 if (open) open()
             }
         }
@@ -178,7 +187,7 @@ class DownloadCenterTest {
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T = HostsModel(secure) { saved ->
                     if (unreadable) throw IOException("fixture")
-                    core = ScriptedCore(saved)
+                    core = ScriptedCore(saved).also { it.auth = firstAuth }
                     CoreHost.create(dev.verdeai.core.Config(1, saved.id, saved.label, null, null, 1, "", 0uL), EffectExecutor(secure, saved.id), core)
                 } as T
             })[HostsModel::class.java]
@@ -189,10 +198,16 @@ class DownloadCenterTest {
             val before = starts()
             compose.runOnUiThread { center.start("alpha", "w", path, path.substringAfterLast('/'), to) }
             await { (starts() - before.toSet()).isNotEmpty() }
-            return (starts() - before.toSet()).single()
+            val event = core.events.filterIsInstance<EventDownloadStart>().last()
+            // Everything this start changed is published.
+            await { hosts.currentCoreOrNull("alpha")!!.operations.value?.data?.items.orEmpty().any { it.intent_id == event.intent_id } }
+            pump()
+            return event.download_id
         }
-        fun show(vararg downloads: Download) {
-            core.items = downloads.toList()
+        fun show(vararg downloads: Download) = happen { core.items = downloads.toList() }
+        fun happen(change: () -> Unit) {
+            await { core.next == null }
+            core.next = change
             compose.runOnUiThread { scope.launch { hosts.currentCoreOrNull("alpha")!!.send { n, w -> EventForeground(now_ms = n, wall_time_ms = w) } } }
         }
         fun item(id: String) = center.items.value[id]
@@ -205,7 +220,7 @@ class DownloadCenterTest {
             partial(id, content.toByteArray())
             show(download(id, DownloadState.finished, content.length.toLong(), content.length.toLong()))
         }
-        fun auth(state: String) { core.auth = state; compose.runOnUiThread { scope.launch { hosts.currentCoreOrNull("alpha")!!.send { n, w -> EventForeground(now_ms = n, wall_time_ms = w) } } } }
+        fun auth(state: String) = happen { core.auth = state }
         /** Ends like a killed process: nothing is told to anyone. */
         fun kill() = compose.runOnUiThread { scope.cancel() }
     }
@@ -416,15 +431,15 @@ class DownloadCenterTest {
             val running = app.start("/w/b.apk", Uri.parse("content://picked/b"))
             app.partial(running, ByteArray(40), 100)
             ended.clear()
-            // The core gives up its downloads in the same step.
-            app.core.items = listOf(download(running, DownloadState.failed, 40, error = LocalError("file", "unauthorized", "This phone is no longer paired with the host.", retryable = false), path = "/w/b.apk"))
+            val lost = listOf(download(running, DownloadState.failed, 40, error = LocalError("file", "unauthorized", "This phone is no longer paired with the host.", retryable = false), path = "/w/b.apk"))
             val seen = CopyOnWriteArrayList<String?>()
             val host = app.hosts.currentCoreOrNull("alpha")!!
             val before = host.downloads.value
             val watcher = CoroutineScope(Dispatchers.Unconfined).also { scopes += it }.launch {
                 host.downloads.collect { if (it != before) seen += host.hosts.value?.data?.items?.single()?.auth_state }
             }
-            app.auth(state)
+            // The core gives up its downloads in the same step.
+            app.happen { app.core.items = lost; app.core.auth = state }
             await { app.center.items.value.isEmpty() && File(root, "alpha").listFiles().orEmpty().isEmpty() }
             assertTrue(state, ended.isEmpty())
             // Whoever sees the downloads end already sees why.
@@ -432,6 +447,249 @@ class DownloadCenterTest {
             watcher.cancel()
             app.kill()
         }
+    }
+
+    /** Pairing again keeps the core, and with it everything that follows this host. */
+    @Test fun aHostThatNeedsPairingAgainRefusesAloudAndDownloadsAfterwards() {
+        for (state in listOf("repair_required", "signed_out")) for (known in listOf(true, false)) {
+            taps.set(0)
+            val app = Process(auth = if (known) "paired" else state)
+            if (known) {
+                val lost = app.start("/w/before.apk")
+                app.auth(state)
+                await { app.item(lost) == null }
+                taps.set(0)
+            }
+            compose.runOnUiThread { app.center.start("alpha", "w", "/w/app.apk", "app.apk", destination) }
+            fun refused() = app.center.items.value.values.singleOrNull()?.takeIf { it.phase == DownloadPhase.Failed && it.retryable }
+            await { refused()?.message?.contains("Pair again") == true }
+            val id = refused()!!.id
+            // Still so after another look at the host, and after a Retry that comes too early.
+            app.show(); repeat(5) { pump() }
+            assertNotNull(refused())
+            compose.runOnUiThread { app.center.retry(id) }
+            await { refused() != null }
+            assertTrue(app.core.events.none { it is EventDownloadStart && it.download_id == id })
+            if (known) assertEquals(0, taps.get())
+
+            app.auth("paired")
+            await { app.hosts.currentCoreOrNull("alpha")!!.hosts.value?.data?.items?.single()?.auth_state == "paired" }
+            compose.runOnUiThread { app.center.retry(id) }
+            await { app.core.events.any { it is EventDownloadStart && it.download_id == id } }
+            app.finish(id)
+            await { app.item(id)?.phase == DownloadPhase.Saved }
+            app.center.take(id)
+            val next = app.start("/w/next.apk")
+            app.partial(next, "bytes".toByteArray())
+            app.show(download(next, DownloadState.finished, 5, 5, path = "/w/next.apk"))
+            await { app.item(next)?.phase == DownloadPhase.Saved }
+            app.kill()
+            root.listFiles()!!.forEach { it.deleteRecursively() }
+        }
+    }
+
+    @Test fun theHintCountsFromTheDownloadNotFromTheScreen() {
+        val app = Process()
+        await { !app.hosts.state.value.loading }
+        val model = viewer(app)
+        compose.setContent { MaterialTheme { FileViewerScreen(model, null, {}, {}) } }
+        fun hint() = compose.onAllNodesWithText("Keep verde open", substring = true).fetchSemanticsNodes().isNotEmpty()
+        fun later(ms: Long) { repeat((ms / 100).toInt()) { pump(); compose.mainClock.advanceTimeBy(100); assertFalse("after $it", hint()) } }
+        compose.mainClock.autoAdvance = false
+        later(10_000)
+        val id = app.start()
+        later(2_500)
+        assertEquals(DownloadPhase.Waiting, app.item(id)?.phase)
+        compose.mainClock.advanceTimeBy(1_000)
+        assertTrue(hint())
+        // A Retry gets the same time.
+        app.show(download(id, DownloadState.failed, 0, error = LocalError("file", "timeout", "The host stopped sending data.", retryable = true)))
+        repeat(20) { pump(); compose.mainClock.advanceTimeBy(500) }
+        assertEquals(DownloadPhase.Failed, app.item(id)?.phase)
+        compose.runOnUiThread { app.center.retry(id) }
+        later(2_500)
+        compose.mainClock.advanceTimeBy(1_000)
+        assertTrue(hint())
+    }
+
+    private fun viewer(app: Process) = compose.runOnUiThread<FileViewerModel> {
+        ViewModelProvider(ViewModelStore().also { models += it }, object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T = FileViewerModel(app.hosts, "alpha", "/w/app.apk", downloads = app.center, workspaceId = "w") as T
+        })[FileViewerModel::class.java]
+    }
+
+    private fun shownNotices() = notifications.allNotifications.map { it.extras.getCharSequence(android.app.Notification.EXTRA_TITLE).toString() to it.extras.getCharSequence(android.app.Notification.EXTRA_TEXT).toString() }
+    private fun toasts() = ShadowToast.shownToastCount()
+    /** Long enough for a message that waits for the file's screen. */
+    private fun settle() = repeat(5) { shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(400)) }
+
+    @Test fun everyResultIsToldExactlyOnce() {
+        await { context.appLock.state.value.loaded }
+        val app = Process(told = true)
+        ShadowToast.reset()
+        // Verde was left: a notification, and nothing more at the return.
+        var id = app.start()
+        front.value = false
+        app.finish(id)
+        await { ended.size == 1 }; settle()
+        assertEquals(listOf("Download finished" to "app.apk is saved"), shownNotices())
+        assertNull(app.item(id))
+        front.value = true; settle()
+        assertEquals(0, toasts())
+        context.getSystemService(android.app.NotificationManager::class.java).cancelAll()
+
+        // Notifications are off: a message at the return, once.
+        notifications.setNotificationsEnabled(false)
+        id = app.start()
+        front.value = false
+        app.finish(id)
+        await { ended.size == 2 }; settle()
+        assertEquals(0, toasts())
+        assertEquals(DownloadPhase.Saved, app.item(id)?.phase)
+        front.value = true; settle()
+        assertEquals("Saved app.apk", ShadowToast.getTextOfLatestToast())
+        assertNull(app.item(id))
+        front.value = false; front.value = true; settle()
+        assertEquals(1, toasts())
+        assertTrue(shownNotices().isEmpty())
+
+        // The same, but verde returns on the file's screen, which says it itself.
+        id = app.start()
+        front.value = false
+        app.finish(id)
+        await { ended.size == 3 }; settle()
+        val screen = compose.runOnUiThread<Job> { app.scope.launch { app.center.watch("alpha", "/w/app.apk") } }
+        front.value = true; settle()
+        assertEquals(1, toasts())
+        assertTrue(app.center.take(id))
+        compose.runOnUiThread { screen.cancel() }
+
+        // In front, on another screen.
+        notifications.setNotificationsEnabled(true)
+        id = app.start()
+        app.finish(id)
+        await { ended.size == 4 }; settle()
+        assertEquals(2, toasts())
+        assertNull(app.item(id))
+        assertTrue(shownNotices().isEmpty())
+    }
+
+    @Test fun aStoppedNoticeGoesWhenItNoLongerHolds() {
+        await { context.appLock.state.value.loaded }
+        val app = Process(told = true)
+        val id = app.start()
+        app.partial(id, ByteArray(30), 100)
+        front.value = false
+        fun stop() {
+            app.show(download(id, DownloadState.failed, 30, error = LocalError("file", "timeout", "The host stopped sending data.", retryable = true), resume = true))
+            await { shownNotices() == listOf("Download stopped" to "app.apk: The host stopped sending data.") }
+        }
+        stop()
+        app.show(download(id, DownloadState.downloading, 40))
+        await { shownNotices().isEmpty() }
+        stop()
+        compose.runOnUiThread { app.center.cancel(id) }
+        assertTrue(shownNotices().isEmpty())
+
+        // Of an earlier process: until the download really goes on.
+        val other = app.start(); app.partial(other, ByteArray(30), 100)
+        app.show(download(other, DownloadState.failed, 30, error = LocalError("file", "timeout", "The host stopped sending data.", retryable = true), resume = true))
+        await { shownNotices().size == 1 }
+        app.kill()
+        val next = Process(told = true, open = false)
+        await { next.item(other) != null }
+        assertEquals(1, shownNotices().size)
+        compose.runOnUiThread { next.open() }
+        await { shownNotices().isEmpty() }
+    }
+
+    @Test fun appLockHidesTheNameInEveryNotice() {
+        assertTrue(DownloadNotices.hidden(null as AppLockState?))
+        assertTrue(DownloadNotices.hidden(AppLockState(loaded = false)))
+        assertFalse(DownloadNotices.hidden(AppLockState(loaded = true)))
+        assertTrue(DownloadNotices.hidden(AppLockState(loaded = true, settings = LockSettings(enabled = true))))
+
+        shadowOf(context.getSystemService(android.app.KeyguardManager::class.java)).setIsDeviceSecure(true)
+        val lock = context.appLock
+        await { lock.state.value.loaded }
+        val file = FileDownload("d", "alpha", "/w/app.apk", "app.apk", DownloadPhase.Saved)
+        ShadowToast.reset()
+        compose.runOnUiThread { DownloadNotices.ended(context, file); DownloadNotices.toast(context, file) }
+        assertEquals("app.apk is saved", shownNotices().single().second)
+        assertEquals("Saved app.apk", ShadowToast.getTextOfLatestToast())
+        compose.runOnUiThread { lock.setEnabled(true, object : DeviceAuth {
+            override fun available() = true
+            override fun authenticate(title: String, done: (AuthOutcome) -> Unit): () -> Unit { done(AuthOutcome.Success); return {} }
+        }) }
+        await { lock.state.value.settings.enabled }
+        compose.runOnUiThread { lock.lock() }
+        assertTrue(lock.state.value.covered)
+        try {
+            for (phase in listOf(DownloadPhase.Saved, DownloadPhase.SaveFailed, DownloadPhase.Failed)) compose.runOnUiThread {
+                DownloadNotices.ended(context, file.copy(phase = phase, message = "It stopped."))
+                DownloadNotices.toast(context, file.copy(phase = phase))
+                assertFalse("app.apk" in shownNotices().single().toString())
+                assertFalse("app.apk" in ShadowToast.getTextOfLatestToast())
+            }
+            assertEquals("Download stopped" to "The file: It stopped.", shownNotices().single())
+        } finally { compose.runOnUiThread { lock.setEnabled(false, object : DeviceAuth {
+            override fun available() = true
+            override fun authenticate(title: String, done: (AuthOutcome) -> Unit): () -> Unit = {}
+        }) } }
+    }
+
+    /** What the system's file providers answer, and what they get wrong. */
+    @Test fun onlyADocumentThatIsCertainlyEmptyCountsAsEmpty() {
+        val sizes = HashMap<String, Long?>()
+        val provider = object : android.content.ContentProvider() {
+            override fun onCreate() = true
+            override fun query(uri: Uri, projection: Array<String>?, selection: String?, args: Array<String>?, order: String?) =
+                android.database.MatrixCursor(arrayOf(android.provider.OpenableColumns.SIZE)).apply { addRow(arrayOf<Any?>(sizes[uri.lastPathSegment])) }
+            override fun getType(uri: Uri): String? = null
+            override fun insert(uri: Uri, values: android.content.ContentValues?): Uri? = null
+            override fun delete(uri: Uri, selection: String?, args: Array<String>?) = 0
+            override fun update(uri: Uri, values: android.content.ContentValues?, selection: String?, args: Array<String>?) = 0
+        }
+        org.robolectric.shadows.ShadowContentResolver.registerProviderInternal("sizes", provider)
+        val resolver = context.contentResolver
+        val real = AndroidDownloadTargets(resolver)
+        fun empty(name: String, size: Long?, content: String?): Boolean {
+            sizes[name] = size
+            val uri = Uri.parse("content://sizes/$name")
+            shadowOf(resolver).registerInputStreamSupplier(uri) { content?.byteInputStream() ?: object : java.io.InputStream() { override fun read(): Int = throw IOException("fixture") } }
+            return try { real.empty(uri) } catch (_: IOException) { false }
+        }
+        assertTrue(empty("new", 0, ""))
+        assertFalse(empty("wrong", 0, "mine"))
+        assertFalse(empty("unreadable", 0, null))
+        assertFalse(empty("unknown", null, ""))
+        assertFalse(empty("full", 4, "mine"))
+    }
+
+    @Test fun anotherPlaceLeavesTheOldOneToADownloadThatUsesIt() {
+        val app = Process()
+        targets.refuse += destination
+        val first = app.start("/w/a.apk")
+        app.partial(first, "bytes".toByteArray())
+        app.show(download(first, DownloadState.finished, 5, 5, path = "/w/a.apk"))
+        await { app.item(first)?.phase == DownloadPhase.SaveFailed }
+        app.start("/w/b.apk")
+        val other = Uri.parse("content://picked/2")
+        compose.runOnUiThread { app.center.saveTo(first, other) }
+        await { app.item(first)?.phase == DownloadPhase.Saved }
+        assertEquals("bytes", targets.written[other].toString())
+        assertTrue(targets.deleted.isEmpty() && destination in targets.kept)
+        app.kill()
+
+        // The same for one that expired.
+        File(root, "beta").mkdirs()
+        val old = File(root, "beta/old.json").apply { writeText(CoreJson.encodeToString(DownloadRecord("old", "w", "/w/c", "c", destination.toString()))) }
+        old.setLastModified(System.currentTimeMillis() - DownloadStore.KEEP_MS - 60_000)
+        val next = Process()
+        await { next.center.items.value.size == 1 && !old.exists() }
+        repeat(5) { pump() }
+        assertTrue(targets.deleted.isEmpty())
     }
 
     @Test fun aCoreThatForgotTheDownloadChangesNothing() {

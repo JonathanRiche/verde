@@ -59,8 +59,8 @@ internal interface DownloadTargets {
     /** Returns once everything written to [output] is stored; throws when it couldn't be. */
     fun sync(output: OutputStream)
     fun release(uri: Uri)
-    /** How many bytes the document holds; null when its provider doesn't say. */
-    fun size(uri: Uri): Long?
+    /** True only for a document that certainly holds nothing; may throw. */
+    fun empty(uri: Uri): Boolean
     fun delete(uri: Uri)
 }
 
@@ -76,8 +76,10 @@ internal class AndroidDownloadTargets(private val resolver: ContentResolver) : D
         catch (e: ErrnoException) { if (e.errno != OsConstants.EINVAL && e.errno != OsConstants.EROFS) throw IOException("sync", e) }
     }
     override fun release(uri: Uri) = resolver.releasePersistableUriPermission(uri, access)
-    override fun size(uri: Uri): Long? = resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use {
-        if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else null
+    /** Some providers report 0 for a size they don't know, so a first byte must be missing as well. */
+    override fun empty(uri: Uri): Boolean {
+        val size = resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else null }
+        return size == 0L && resolver.openInputStream(uri)?.use { it.read() } == -1
     }
     override fun delete(uri: Uri) { DocumentsContract.deleteDocument(resolver, uri) }
 }
@@ -156,12 +158,18 @@ internal class DownloadCenter(
      * A saved one stays in [items] until somebody [took][take] it over to tell the user.
      */
     private val ended: (FileDownload) -> Unit = {},
+    /** What was told about this download's end no longer holds: it runs again, or is gone. */
+    private val outdated: (id: String) -> Unit = {},
 ) {
     private class Item(val hostId: String, val record: DownloadRecord) {
         /** The record is on disk; nothing starts before. */
         var written = false
         /** This connection's core has it. */
         var started = false
+        /** Asked for by a tap, with no byte yet. If the pairing turns out to be over, the user hears why. */
+        var fresh = false
+        /** It was refused for that reason, and waits for Retry. */
+        var refused = false
         var export: Job? = null
     }
     private val records = LinkedHashMap<String, Item>()
@@ -183,7 +191,10 @@ internal class DownloadCenter(
     private val restored = scope.async {
         val saved = try { withContext(io) {
             val stopped = userStopped()
-            store.restore(expired = { drop(Uri.parse(it.destination)) }).flatMap { (hostId, list) -> list.map { record ->
+            val expired = ArrayList<DownloadRecord>()
+            val kept = store.restore(expired = expired::add)
+            expired.map { it.destination }.toSet().minus(kept.values.flatten().map { it.destination }.toSet()).forEach { drop(Uri.parse(it)) }
+            kept.flatMap { (hostId, list) -> list.map { record ->
                 val now = if (stopped && !record.stopped) record.copy(stopped = true) else record
                 // On a full phone it is still stopped now; only the next start doesn't know.
                 if (now !== record) try { store.put(hostId, now) } catch (_: Exception) { }
@@ -249,12 +260,11 @@ internal class DownloadCenter(
         scope.launch {
             restored.await()
             val record = DownloadRecord(UUID.randomUUID().toString(), workspaceId, path, name, destination.toString())
-            val item = add(hostId, record)
+            val item = add(hostId, record).also { it.fresh = true }
             // An earlier attempt at this file that already ended makes room for the new one.
             records.values.filter { it !== item && it.hostId == hostId && it.record.path == path && !running(it.record.id) }.forEach { discard(it) }
             if (!write(item)) return@launch
-            tapped()
-            follow(hostId)
+            hand(item)
         }
     }
 
@@ -271,16 +281,21 @@ internal class DownloadCenter(
                     tapped()
                     intent(item) { n, w, intent -> EventDownloadRetry(now_ms = n, wall_time_ms = w, intent_id = intent, download_id = id) }
                 } else scope.launch {
-                    val next = Item(item.hostId, item.record.copy(stopped = false))
+                    val next = Item(item.hostId, item.record.copy(stopped = false)).also { it.fresh = item.fresh }
                     records[id] = next
                     // Always: the first attempt may have failed for want of space to write it.
                     if (!write(next)) return@launch
-                    tapped()
-                    follow(next.hostId)
+                    hand(next)
                 }
             }
             else -> Unit
         }
+    }
+
+    /** After a tap: asks for a job and hands the download to its host. */
+    private fun hand(item: Item) {
+        if (gone(core(item))) refuse(item) else tapped()
+        follow(item.hostId)
     }
 
     /**
@@ -309,16 +324,17 @@ internal class DownloadCenter(
     fun saveTo(id: String, destination: Uri) {
         val item = records[id] ?: return
         if (mutableItems.value[id]?.phase != DownloadPhase.SaveFailed) return
-        val old = Uri.parse(item.record.destination)
+        val old = item.record.destination
         val next = Item(item.hostId, item.record.copy(destination = destination.toString())).also { it.started = item.started; it.written = true }
         records[id] = next
+        val needed = old == next.record.destination || shared(id, old)
         update(id) { it.copy(phase = DownloadPhase.Saving, message = null) }
         scope.launch {
             withContext(io) {
                 try { targets.keep(destination) } catch (_: Exception) { }
                 // The copy goes on without it: only another restart would try the old place again.
                 try { store.put(next.hostId, next.record) } catch (_: Exception) { }
-                if (old != destination) drop(old)
+                if (!needed) drop(Uri.parse(old))
             }
             if (records[id] === next) export(next) else if (records[id] == null) clean(next)
         }
@@ -363,6 +379,7 @@ internal class DownloadCenter(
         val after = change(before)
         if (after == before) return
         mutableItems.update { it + (id to after) }
+        if (after.phase.running && !before.phase.running) outdated(id)
         if (announce && after.phase != before.phase && !after.phase.running && !watched(after.hostId, after.path)) ended(after)
     }
 
@@ -384,18 +401,31 @@ internal class DownloadCenter(
                 val core = try { model.core(hostId) } catch (e: CancellationException) { throw e } catch (_: Exception) { return@collectLatest }
                 if (core == null) { ofHost(hostId).forEach(::forget); return@collectLatest }
                 ofHost(hostId).forEach { it.started = false }
-                val auth = core.hosts.map { q -> q?.data?.items?.firstOrNull()?.auth_state }
-                    .first { it != null && it != "loading" }
-                if (auth in GONE) { ofHost(hostId).forEach(::forget); return@collectLatest }
-                begin(hostId, core)
-                // Also finished files that wait for another place.
-                launch { core.hosts.first { q -> q?.data?.items?.firstOrNull()?.auth_state in GONE }; ofHost(hostId).forEach(::forget) }
-                core.downloads.collect { view ->
-                    if (core.hosts.value?.data?.items?.firstOrNull()?.auth_state in GONE) ofHost(hostId).forEach(::forget)
-                    else view?.items.orEmpty().forEach { apply(hostId, it) }
+                coroutineScope {
+                    // Pairing again keeps the core, so this goes on after the pairing is over.
+                    launch { core.hosts.map(::auth).distinctUntilChanged().collect { auth ->
+                        if (auth in GONE) lose(hostId)
+                        else if (auth != null && auth != "loading") launch { begin(hostId, core) }
+                    } }
+                    core.downloads.collect { view -> if (gone(core)) lose(hostId) else view?.items.orEmpty().forEach { apply(hostId, it) } }
                 }
             }
         }
+    }
+
+    private fun auth(hosts: HostsQuery?) = hosts?.data?.items?.firstOrNull()?.auth_state
+    private fun gone(core: CoreHost?) = auth(core?.hosts?.value) in GONE
+
+    /** The pairing is over: everything from that host goes, also finished files that wait for another place. */
+    private fun lose(hostId: String) = ofHost(hostId).forEach { item ->
+        if (item.refused) return@forEach
+        // Never handed over, so there is nothing to delete, only a tap to answer.
+        if (item.fresh && !item.started) { if (item.written && running(item.record.id)) refuse(item) } else forget(item)
+    }
+
+    private fun refuse(item: Item) {
+        item.refused = true
+        fail(item.record.id, "This phone has to pair with the host again before it can download files. Pair again, then retry.")
     }
 
     private fun ofHost(hostId: String) = records.values.filter { it.hostId == hostId }
@@ -406,6 +436,9 @@ internal class DownloadCenter(
             val id = item.record.id
             if (item.started || !item.written || !running(id)) continue
             item.started = true
+            item.fresh = false
+            // Of an earlier process: its notification may still be there.
+            outdated(id)
             val saved = withContext(io) { store.files(hostId).resume(id) }
             if (records[id] !== item || !item.started) continue
             send(item, core) { n, w, intent -> EventDownloadStart(now_ms = n, wall_time_ms = w, intent_id = intent,
@@ -536,6 +569,7 @@ internal class DownloadCenter(
         val id = item.record.id
         if (records[id] !== item) return
         records.remove(id)
+        outdated(id)
         item.export?.cancel()
         mutableItems.update { it - id }
         clean(item)
@@ -544,18 +578,20 @@ internal class DownloadCenter(
     /** Deletes what a download left on disk. */
     private fun clean(item: Item) {
         val record = item.record
-        // The user may have picked the same document again for a newer download.
-        val shared = records.values.any { it.record.id != record.id && it.record.destination == record.destination }
+        val needed = shared(record.id, record.destination)
         scope.launch(io) {
             item.export?.join()
             store.remove(item.hostId, record.id)
-            if (!shared) drop(Uri.parse(record.destination))
+            if (!needed) drop(Uri.parse(record.destination))
         }
     }
 
+    /** The user may have picked the same document for another download. */
+    private fun shared(id: String, destination: String) = records.values.any { it.record.id != id && it.record.destination == destination }
+
     /** Deletes the document only while it is empty: the picker also offers to overwrite a file the user already had. */
     private fun drop(destination: Uri) {
-        try { if (targets.size(destination) == 0L) targets.delete(destination) } catch (_: Exception) { }
+        try { if (targets.empty(destination)) targets.delete(destination) } catch (_: Exception) { }
         try { targets.release(destination) } catch (_: Exception) { }
     }
 
@@ -563,9 +599,9 @@ internal class DownloadCenter(
         /** The pairing is over, so what came from that host goes. */
         private val GONE = HostsModel.WIPED + "repair_required"
 
-        fun create(context: Context, scope: CoroutineScope, tapped: () -> Unit, ended: (FileDownload) -> Unit) = DownloadCenter(
+        fun create(context: Context, scope: CoroutineScope, tapped: () -> Unit, ended: (FileDownload) -> Unit, outdated: (String) -> Unit) = DownloadCenter(
             DownloadStore(File(context.noBackupFilesDir, "downloads")), AndroidDownloadTargets(context.contentResolver), scope,
-            userStopped = { stoppedByUser(context) }, tapped = tapped, ended = ended)
+            userStopped = { stoppedByUser(context) }, tapped = tapped, ended = ended, outdated = outdated)
 
         /**
          * Stop in the system's list of active apps (or Force stop) kills the process without a word to

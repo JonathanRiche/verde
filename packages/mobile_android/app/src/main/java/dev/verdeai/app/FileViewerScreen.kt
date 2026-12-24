@@ -246,7 +246,8 @@ internal fun FileViewerScreen(
     }) { Column(Modifier.fillMaxSize()) {
         // A new job takes a moment to start, so only say so when none came.
         val background = appDownloads()?.background?.collectAsState()?.value == true
-        val alone by produceState(false, background) { value = false; if (!background) { if (DownloadJobs.supported) delay(3_000); value = true } }
+        val running = transfer?.phase?.running == true
+        val alone by produceState(false, background, transfer?.id, running) { value = false; if (running && !background) { if (DownloadJobs.supported) delay(3_000); value = true } }
         if (transfer != null && transfer.phase != DownloadPhase.Saved) DownloadBanner(transfer, alone, onRetry = model::retryDownload,
             onChoose = download, onCancel = model::cancelDownload)
         Box(Modifier.weight(1f).fillMaxWidth()) {

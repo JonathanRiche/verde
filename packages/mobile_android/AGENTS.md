@@ -49,10 +49,11 @@ and [core rules](../client_core/AGENTS.md) when changing the native bridge.
   connections about five seconds after it left the screen, unless a job runs.
   No foreground service type and no WorkManager for downloads.
 - The picked document may be a file the user already had (the picker offers to
-  overwrite). Delete it only while its size is known to be 0; after a failed
-  copy, empty it first.
+  overwrite). Delete it only while its size is known to be 0, no first byte can
+  be read and no other download uses it; after a failed copy, empty it first.
 - Forget a host's downloads only when the host is gone or its pairing is over
   (`GONE`, `repair_required` included), never because it couldn't be opened.
+  Keep following that host: pairing again keeps its core.
 - A download's result is shown by its file's screen while that is `RESUMED`,
   otherwise by a notification, otherwise by a toast at the next return. With
   app lock on, or not loaded yet, neither notification nor toast names the file.

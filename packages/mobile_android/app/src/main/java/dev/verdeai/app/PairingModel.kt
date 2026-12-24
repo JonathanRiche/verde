@@ -22,19 +22,10 @@ class VerdeApplication : Application() {
     internal val downloads: DownloadCenter by lazy {
         val scope = MainScope()
         lateinit var center: DownloadCenter
-        center = DownloadCenter.create(this, scope, tapped = {
+        center = DownloadCenter.create(this, scope, outdated = { DownloadNotices.clearEnded(this, it) }, tapped = {
             // The file picker returns just before verde is in front again.
             scope.launch { withTimeoutOrNull(5_000) { signals.foreground.first { it } }?.let { DownloadJobs.schedule(this@VerdeApplication, following = center.background.value) } }
-        }) { download ->
-            if (!signals.foreground.value && DownloadNotices.ended(this, download)) center.take(download.id)
-            else scope.launch {
-                signals.foreground.first { it }
-                // Its own screen may come back to the front with verde and show it.
-                delay(500)
-                val untold = download.phase == center.items.value[download.id]?.phase && !center.watched(download.hostId, download.path)
-                if (untold && (download.phase != DownloadPhase.Saved || center.take(download.id))) DownloadNotices.toast(this@VerdeApplication, download)
-            }
-        }
+        }, ended = { DownloadNotices.tell(this, scope, signals.foreground, center, it) })
         scope.launch {
             // Not the value at the start: a push may start verde in the background.
             signals.foreground.drop(1).collectLatest { front ->
