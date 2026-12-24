@@ -98,11 +98,13 @@ pub const session_commands = [_][]const u8{
 
 pub const schedule_commands = [_][]const u8{
     "list",
+    "show",
     "add",
     "enable",
     "disable",
     "remove",
     "run",
+    "access",
 };
 
 pub const core_commands = [_][]const u8{
