@@ -56,8 +56,10 @@ const companion_ops = @import("../daemon/companion_ops.zig");
 const companion_memory = @import("../daemon/companion_memory.zig");
 const message_senders = @import("../daemon/message_senders.zig");
 const caller_token = @import("../daemon/caller_token.zig");
+const chat_origins = @import("../daemon/chat_origins.zig");
 const chat_starters = @import("../daemon/chat_starters.zig");
 const kept_open = @import("../daemon/kept_open.zig");
+const request_caller = @import("../daemon/request_caller.zig");
 const chat_keys = @import("../daemon/chat_keys.zig");
 const codex_chat_keys = @import("../providers/codex_chat_keys.zig");
 const secret_text = @import("../daemon/secret_text.zig");
@@ -3672,6 +3674,7 @@ pub const Daemon = struct {
             self.allocator.free(response);
             return try errorResponseAlloc(self.allocator, id_value, "response_too_large", "response exceeds transport limit");
         }
+        if (request_caller.marks(parsed.value)) |marks| recordProvenLink(self, parsed.arena.allocator(), marks, method, params, response);
         // Rows from before tokens were hidden on their way in, and whatever
         // else quotes one.
         if (!returnsForeignText(method)) secret_text.hideWhole(response);
@@ -22283,6 +22286,61 @@ fn agentTurnAccess(daemon: *Daemon, arena: std.mem.Allocator, params: std.json.O
     const saved = try savedAccess(svc.store.conn, arena, workspace_id, thread_id);
     const counts = if (saved == null or asked == .supervised) asked else null;
     return try agentThreadAccess(svc.store.conn, arena, limit, workspace_id, thread_id, provider, counts);
+}
+
+// ---- proven links (chat_origins.zig) ----
+
+/// The chat behind an agent's marks, or null when it proves none.
+fn provenAgent(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks) error{OutOfMemory}!?chat_starters.Chat {
+    if (try provenCaller(daemon, arena, marks.first)) |chat| return chat;
+    // A key that is not good (any more) settles it, whatever else is there.
+    if ((marks.first.get(chat_keys.FIELD) orelse .null) != .null) return null;
+    return if (marks.second) |second| try provenCaller(daemon, arena, second) else null;
+}
+
+/// Best effort, after an agent's call linked a chat: the link stands either
+/// way, and without the row nobody is proven to have made it.
+fn recordProvenLink(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks, method: []const u8, params: std.json.Value, response: []const u8) void {
+    for ([_][]const u8{ "chat.links.create", "chat.turn.start", "chat.turn.steer", "chat.followup", "chat.subagent.open" }) |linking| {
+        if (std.mem.eql(u8, method, linking)) break;
+    } else return;
+    if (params != .object) return;
+    const link = jsonBool(params.object.get("link") orelse .null);
+    const named_parent = jsonString(params.object.get("parent_thread_id") orelse .null);
+    if (link == false or (named_parent == null and link != true)) return;
+    recordProvenLinkFallible(daemon, arena, marks, params.object, named_parent, response) catch |err|
+        log.warn("proven link not recorded: {s}", .{@errorName(err)});
+}
+
+fn recordProvenLinkFallible(daemon: *Daemon, arena: std.mem.Allocator, marks: request_caller.Marks, params: std.json.ObjectMap, named_parent: ?[]const u8, response: []const u8) !void {
+    const answer = try std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{});
+    const result = if (answer == .object) answer.object.get("result") orelse return else return;
+    // A companion's standing rule kept the chat unlinked.
+    if (result != .object or jsonBool(result.object.get("linked") orelse .null) == false or (result.object.get("rule_applied") orelse .null) != .null) return;
+    const linker = (try provenAgent(daemon, arena, marks)) orelse return;
+
+    lockDaemon(daemon);
+    const service = daemon.store_service;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    daemon.mutex.unlock();
+    const svc = service orelse return;
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    const conn = svc.store.conn;
+    const chat: chat_starters.Chat = blk: {
+        if (jsonString(params.get("workspace_id") orelse .null)) |workspace_id| if (jsonString(params.get("local_thread_id") orelse .null)) |thread_id|
+            break :blk .{ .workspace_id = workspace_id, .thread_id = thread_id };
+        const turn_id = jsonString(params.get("turn_id") orelse .null) orelse return;
+        var row = (try conn.row("select workspace_id,local_thread_id from chat_turns where turn_id=?", .{turn_id})) orelse return;
+        defer row.deinit();
+        break :blk .{ .workspace_id = try arena.dupe(u8, row.text(0)), .thread_id = try arena.dupe(u8, row.text(1)) };
+    };
+    const parent: chat_starters.Chat = if (named_parent) |thread_id| .{
+        .workspace_id = (try chat_links.resolveParentWorkspace(conn, arena, jsonString(params.get("parent_workspace_id") orelse .null) orelse chat.workspace_id, thread_id)) orelse return,
+        .thread_id = thread_id,
+    } else linker;
+    try chat_origins.recordLink(conn, arena, linker, parent, chat, nowMs());
 }
 
 /// Null unless `starter` is proven and `chat` does not exist yet. A named
@@ -45750,6 +45808,170 @@ test "a chat lowered just as a message starts stays lowered, unless it is the us
     // What Verde itself sends to a chat, such as a schedule's prompt.
     try std.testing.expectEqual(ThreadPromptDelivery.started, try deliverThreadPrompt(&daemon, arena, daemon.store_service.?, "ws", "chat", "by-verde", "work", null));
     try std.testing.expect((try A.settled(&daemon, "by-verde")).capped_by_chat);
+}
+
+/// For the tests of proven links: chats at work whose
+/// agents hold a key.
+const ChatsTest = struct {
+    daemon: *Daemon,
+    arena: std.mem.Allocator,
+    wren: companions.Companion,
+    boss: []const u8,
+    peer: []const u8,
+    secret: []const u8,
+    her: []const u8,
+
+    /// "boss", "peer", "secret" and "third" in "ws"; the companion Wren
+    /// started "secret". Its words all have "tulip" in them.
+    fn init(d: *Daemon, a: std.mem.Allocator, root: []const u8) !ChatsTest {
+        const H = ApprovalTest;
+        var self: ChatsTest = .{ .daemon = d, .arena = a, .wren = undefined, .boss = "", .peer = "", .secret = "", .her = "" };
+        {
+            const svc = d.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            _ = try svc.store.upsertWorkspace(.{
+                .mutation = .{ .request_key = "ws", .client_id = "test" },
+                .workspace = .{ .workspace_id = "ws", .label = "Project", .path = root },
+            });
+            for ([_][]const u8{ "boss", "peer", "secret", "third" }) |id| _ = try svc.store.upsertThread(.{
+                .mutation = .{ .request_key = id, .client_id = "test" },
+                .workspace_id = "ws",
+                .thread = .{
+                    .local_thread_id = id,
+                    .title = if (std.mem.eql(u8, id, "secret")) "Tulip plans" else id,
+                    .provider = "codex",
+                    .harness = "local_cli",
+                    .provider_thread_id = try std.fmt.allocPrint(a, "session-{s}", .{id}),
+                    .draft = if (std.mem.eql(u8, id, "secret")) "tulip draft" else "a draft",
+                },
+            });
+            for ([_][]const u8{ "boss", "peer", "secret", "third" }) |id| _ = try svc.store.appendMessage(.{
+                .mutation = .{ .request_key = try std.fmt.allocPrint(a, "m-{s}", .{id}), .client_id = "test" },
+                .workspace_id = "ws",
+                .thread_id = id,
+                .message = .{ .message_id = try std.fmt.allocPrint(a, "m-{s}", .{id}), .role = "assistant", .author = "Codex", .body = if (std.mem.eql(u8, id, "secret")) "buy tulip bulbs" else "a daisy and a tulip" },
+            });
+            self.wren = (try companions.create(&svc.store, std.testing.io, a, root, .{ .name = "Wren", .provider = "codex", .model = "gpt-5" }, 1)).companion;
+            const conn = svc.store.conn;
+            try chat_starters.record(conn, chat("secret"), .{ .starter = .{ .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = self.wren.thread_id }, .companion_id = self.wren.id, .started_at_ms = 1 });
+            try chat_links.linkAcross(conn, a, companions.HOME_WORKSPACE_ID, self.wren.thread_id, "ws", "secret");
+            try chat_links.link(conn, a, "ws", "boss", "secret");
+            try conn.execNoArgs(
+                \\insert into chat_turns(turn_id,workspace_id,local_thread_id,status,started_at_ms,finished_at_ms,provider,error_message) values('secret-old','ws','secret','failed',1,2,'codex','tulip rot');
+            );
+            try chat_links.createTask(conn, "secret-task", "ws", "secret", "mcp", 10);
+            try chat_links.updateTask(conn, "secret-task", "completed", "tulip done", null, "{\"text\":\"tulip result\"}", 11);
+        }
+        for ([_][]const u8{ "boss", "peer", "secret" }) |id| {
+            const turn = try H.paused(d, try std.fmt.allocPrint(a, "{s}-1", .{id}), "ws", id);
+            turn.status = .running;
+        }
+        const her_turn = try H.paused(d, "wren-1", companions.HOME_WORKSPACE_ID, self.wren.thread_id);
+        her_turn.status = .running;
+        _ = try d.registry.ensureWorkspace(d.allocator, "ws");
+        self.boss = try self.key(chat("boss"));
+        self.peer = try self.key(chat("peer"));
+        self.secret = try self.key(chat("secret"));
+        self.her = try self.key(.{ .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = self.wren.thread_id });
+        return self;
+    }
+
+    fn chat(id: []const u8) chat_starters.Chat {
+        return .{ .workspace_id = "ws", .thread_id = id };
+    }
+
+    fn key(self: ChatsTest, of: chat_starters.Chat) ![]const u8 {
+        const issued = try self.daemon.chat_keys.issueForChat(self.daemon.allocator, .{ .workspace_id = of.workspace_id, .thread_id = of.thread_id });
+        return self.arena.dupe(u8, &issued);
+    }
+
+    /// The raw answer. `caller` is the JSON of `request_caller.FIELD`, "" for
+    /// none, as a person's app or an older bridge sends.
+    fn ask(self: ChatsTest, method: []const u8, params: []const u8, caller: []const u8) ![]const u8 {
+        const request = try std.fmt.allocPrint(self.arena, "{{\"id\":1,\"method\":\"{s}\",\"params\":{s}{s}{s}}}", .{ method, params, if (caller.len > 0) ",\"caller\":" else "", caller });
+        // The socket's own entry: some methods run under the daemon's lock.
+        const response = try handleSessionizerRequestBytes(self.daemon, request);
+        defer self.daemon.allocator.free(response);
+        // The time it was asked is no part of the answer.
+        const polled = "\"polled_at_ms\":";
+        if (std.mem.indexOf(u8, response, polled)) |at| {
+            var digit = at + polled.len;
+            while (std.ascii.isDigit(response[digit])) : (digit += 1) response[digit] = '1';
+        }
+        return self.arena.dupe(u8, response);
+    }
+
+    fn withKey(self: ChatsTest, chat_key: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(self.arena, "{{\"via_agent\":true,\"chat_key\":\"{s}\"}}", .{chat_key});
+    }
+
+    fn has(text: []const u8, needle: []const u8) bool {
+        return std.ascii.findIgnoreCase(text, needle) != null;
+    }
+
+    fn provenLinks(self: ChatsTest, id: []const u8) ![]const chat_origins.ProvenLink {
+        const svc = self.daemon.store_service.?;
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        return chat_origins.provenLinks(svc.store.conn, self.arena, chat(id));
+    }
+};
+
+test "the daemon records a link only for the chat that proved it made it" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    const root = std.fs.path.dirname(db_path).?;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const H = ApprovalTest;
+    const T = ChatsTest;
+    const t = try T.init(&daemon, arena, root);
+    const by_boss = "{\"workspace_id\":\"ws\",\"parent_thread_id\":\"boss\",\"local_thread_id\":\"third\"}";
+
+    // A person, an agent that proves nothing, and one that names another chat.
+    for ([_][]const u8{ "", "{\"via_agent\":true}", "true", try t.withKey("vck1_nope"), try t.withKey(t.peer) }) |caller| {
+        try std.testing.expect(T.has(try t.ask("chat.links.create", by_boss, caller), "\"linked\":true"));
+        try std.testing.expectEqual(@as(usize, 0), (try t.provenLinks("third")).len);
+    }
+    // Its own key, in either place the marks travel.
+    try std.testing.expect(T.has(try t.ask("chat.links.create", by_boss, try t.withKey(t.boss)), "\"linked\":true"));
+    const link = (try t.provenLinks("third"))[0];
+    try std.testing.expect(link.linker.eql(T.chat("boss")) and link.linked_at_ms > 0);
+    const in_params = try std.fmt.allocPrint(arena, "{{\"workspace_id\":\"ws\",\"parent_thread_id\":\"peer\",\"local_thread_id\":\"third\",\"via_mcp\":true,\"chat_key\":\"{s}\"}}", .{t.peer});
+    _ = try t.ask("chat.links.create", in_params, "{\"via_agent\":true}");
+    try std.testing.expectEqual(@as(usize, 2), (try t.provenLinks("third")).len);
+    // A bad key next to a token or key elsewhere proves nothing.
+    const mixed = try std.fmt.allocPrint(arena, "{{\"workspace_id\":\"ws\",\"parent_thread_id\":\"peer\",\"local_thread_id\":\"boss\",\"via_mcp\":true,\"chat_key\":\"{s}\"}}", .{t.peer});
+    _ = try t.ask("chat.links.create", mixed, try t.withKey("vck1_nope"));
+    try std.testing.expectEqual(@as(usize, 0), (try t.provenLinks("boss")).len);
+
+    // It opens nothing: not a starter, no answer to a tool request, no stop.
+    try std.testing.expect(try H.starter(&daemon, arena, "third") == null);
+    const waiting = try H.paused(&daemon, "third-1", "ws", "third");
+    try H.refused(&daemon, arena, "third-1", .{ .via_mcp = true, .chat_key = t.boss });
+    const stop = try testPrRpc(&daemon, arena, "chat.turn.cancel", .{ .turn_id = "third-1", .via_mcp = true, .chat_key = t.boss });
+    try std.testing.expectEqualStrings(approval_policy.REFUSAL_CODE, testPrErrorCode(stop));
+    try std.testing.expect(waiting.status == .waiting_approval and !waiting.cancel_requested);
+
+    // Cleared through the daemon, the proof goes with the link.
+    _ = try t.ask("chat.links.clear", "{\"workspace_id\":\"ws\",\"parent_thread_id\":\"boss\",\"completed_only\":false}", "");
+    const left = try t.provenLinks("third");
+    try std.testing.expect(left.len == 1 and left[0].linker.eql(T.chat("peer")));
+
+    // A chat it opened has a starter, which says more than a link does.
+    const sub = try testPrRpc(&daemon, arena, "chat.subagent.open", .{ .workspace_id = "ws", .parent_thread_id = "boss", .provider = "codex", .local_thread_id = "own", .chat_key = t.boss });
+    try std.testing.expectEqualStrings("", testPrErrorCode(sub));
+    try std.testing.expectEqual(@as(usize, 0), (try t.provenLinks("own")).len);
+    try std.testing.expectEqualStrings("boss", (try H.starter(&daemon, arena, "own")).?.thread_id);
 }
 
 test "a caller token and a chat key are hidden wherever an agent's words come in or go out" {

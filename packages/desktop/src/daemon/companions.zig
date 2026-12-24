@@ -1419,13 +1419,14 @@ pub fn noteForThread(conn: zqlite.Conn, allocator: std.mem.Allocator, pref_path:
 
 // ---- tests ----------------------------------------------------------------------
 
-const TestEnv = struct {
+/// Also for the tests of what hangs on a companion's chats.
+pub const TestEnv = struct {
     tmp: std.testing.TmpDir,
     pref: []u8,
     store: Store,
     arena_state: std.heap.ArenaAllocator,
 
-    fn init(self: *TestEnv) !void {
+    pub fn init(self: *TestEnv) !void {
         self.tmp = std.testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
         var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -1438,29 +1439,44 @@ const TestEnv = struct {
         self.arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     }
 
-    fn deinit(self: *TestEnv) void {
+    pub fn deinit(self: *TestEnv) void {
         self.arena_state.deinit();
         self.store.deinit();
         std.testing.allocator.free(self.pref);
         self.tmp.cleanup();
     }
 
-    fn arena(self: *TestEnv) std.mem.Allocator {
+    pub fn arena(self: *TestEnv) std.mem.Allocator {
         return self.arena_state.allocator();
     }
 
-    fn create(self: *TestEnv, params: CreateParams) !Created {
+    pub fn create(self: *TestEnv, params: CreateParams) !Created {
         var with_brain = params;
         if (with_brain.provider == null) with_brain.provider = "codex";
         if (with_brain.model == null) with_brain.model = "gpt-5";
         return companions_create(&self.store, std.testing.io, self.arena(), self.pref, with_brain, 1_000);
     }
 
-    fn addWorkspace(self: *TestEnv, id: []const u8) !void {
+    pub fn addWorkspace(self: *TestEnv, id: []const u8) !void {
         _ = try self.store.upsertWorkspace(.{
             .mutation = .{ .request_key = id, .client_id = "test" },
             .workspace = .{ .workspace_id = id, .label = id, .path = id },
         });
+    }
+
+    pub fn addThread(self: *TestEnv, workspace_id: []const u8, id: []const u8) !void {
+        _ = try self.store.upsertThread(.{
+            .mutation = .{ .request_key = try std.fmt.allocPrint(self.arena(), "{s}/{s}", .{ workspace_id, id }), .client_id = "test" },
+            .workspace_id = workspace_id,
+            .thread = .{ .local_thread_id = id, .title = id },
+        });
+    }
+
+    /// Reopens the store, as a restart does.
+    pub fn restart(self: *TestEnv) !void {
+        const db_path = try std.fs.path.join(self.arena(), &.{ self.pref, "state.sqlite" });
+        self.store.deinit();
+        self.store = try Store.init(std.testing.allocator, db_path);
     }
 
     fn exists(self: *TestEnv, sub_path: []const u8) bool {

@@ -13,6 +13,7 @@ const platform_ipc = @import("../platform/ipc.zig");
 const own_scope = @import("../platform/own_scope.zig");
 const process_env = @import("../platform/env.zig");
 const platform_runtime = @import("platform_runtime");
+const request_caller = @import("request_caller.zig");
 const runtime_log = @import("../runtime/log.zig");
 
 const log = std.log.scoped(.daemon_client);
@@ -114,7 +115,12 @@ pub const HeadlessTransport = struct {
         std.debug.assert(self.timeout_ms > 0);
         const endpoint = try socketPath(self.allocator, self.pref_path);
         defer self.allocator.free(endpoint);
-        return platform_ipc.requestAlloc(self.allocator, endpoint, request_json, .{
+        const marked = if (request_caller.current) |agent| try request_caller.markAlloc(self.allocator, request_json, agent) else null;
+        defer if (marked) |text| {
+            std.crypto.secureZero(u8, text);
+            self.allocator.free(text);
+        };
+        return platform_ipc.requestAlloc(self.allocator, endpoint, marked orelse request_json, .{
             .max_message_bytes = MAX_MESSAGE_BYTES,
             .max_response_bytes = MAX_MESSAGE_BYTES,
             .timeout_ms = self.timeout_ms,

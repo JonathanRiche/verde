@@ -19,6 +19,7 @@ const platform_paths = @import("platform_paths");
 const platform_runtime = @import("platform_runtime");
 const own_scope = @import("../platform/own_scope.zig");
 const agent_origin = @import("../platform/agent_origin.zig");
+const request_caller = @import("../daemon/request_caller.zig");
 const process_env = @import("../platform/env.zig");
 const provider_hooks = @import("../providers/hooks.zig");
 const codex_chat_keys = @import("../providers/codex_chat_keys.zig");
@@ -104,6 +105,8 @@ fn dispatchArgs(allocator: std.mem.Allocator, io: std.Io, argv: []const []const 
         try printCapabilities(allocator, out, parsed.json);
         return .handled;
     }
+    for ([_][]const u8{ "core", "live" }) |links_chats|
+        if (std.mem.eql(u8, parsed.command, links_chats)) markAgentRequests(io);
     if (std.mem.eql(u8, parsed.command, "core")) {
         try handleCore(allocator, out, io, argv[0], parsed.rest);
         return .handled;
@@ -4013,6 +4016,12 @@ fn handleLiveChat(allocator: std.mem.Allocator, out: output.Output, io: std.Io, 
     try sendLiveRequest(allocator, out, io, method, commonPaneParams(argv), json);
 }
 
+/// Tells the daemon when an agent runs this command.
+fn markAgentRequests(io: std.Io) void {
+    const caller = cliApprovalCaller(io);
+    if (caller.via_agent) request_caller.current = .{ .caller_token = caller.token };
+}
+
 const CliApprovalCaller = struct { via_agent: bool, token: ?[]const u8 };
 
 /// Whether `verde live chat approve` or `stop` runs for an agent, which must
@@ -5629,6 +5638,8 @@ pub fn handleMcp(allocator: std.mem.Allocator, out: output.Output, io: std.Io) !
     const fallback_owner = try std.fmt.bufPrint(&fallback_owner_buffer, "mcp:stdio:{d}", .{platform_runtime.processId()});
     const default_owner = getenvSlice("VERDE_MCP_OWNER") orelse getenvSlice("VERDE_SESSION_ID") orelse fallback_owner;
     mcp_transport_caller_token = getenvSlice("VERDE_CALLER_TOKEN");
+    request_caller.current = .{ .caller_token = mcp_transport_caller_token };
+    defer request_caller.current = null;
 
     const stdin_file = std.Io.File.stdin();
     var read_buffer: [256 * 1024]u8 = undefined;
@@ -5665,8 +5676,9 @@ threadlocal var mcp_transport_caller_token: ?[]const u8 = null;
 
 /// The transport's chat key for the tool call being handled: the
 /// `X-Verde-Chat-Key` header on HTTP, never anything on stdio. It is the
-/// proof of which chat calls, so it never comes from tool arguments and goes
-/// only to the daemon requests that act on it (daemon/chat_keys.zig).
+/// proof of which chat calls, so it never comes from tool arguments. Every
+/// request to the daemon carries it (daemon/request_caller.zig); in `params` it
+/// goes only to those that act on it (daemon/chat_keys.zig).
 threadlocal var mcp_transport_chat_key: ?[]const u8 = null;
 
 fn mcpCallerToken(arguments: std.json.Value) ?[]const u8 {
@@ -5691,6 +5703,8 @@ pub fn handleMcpHttpRequest(
     defer mcp_transport_caller_token = null;
     mcp_transport_chat_key = context.chat_key;
     defer mcp_transport_chat_key = null;
+    request_caller.current = .{ .caller_token = context.caller_token, .chat_key = context.chat_key };
+    defer request_caller.current = null;
     if (context.internal_task_watch) {
         var parsed = try std.json.parseFromSlice(std.json.Value, allocator, request, .{});
         defer parsed.deinit();

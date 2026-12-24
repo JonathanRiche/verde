@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const zqlite = @import("zqlite");
+const chat_origins = @import("chat_origins.zig");
 
 pub const SQL: [:0]const u8 =
     \\create table if not exists chat_starters (
@@ -44,6 +45,7 @@ pub fn initialize(conn: zqlite.Conn) !void {
     // Development builds made the table before it had this column.
     var row = try conn.row("select 1 from pragma_table_info('chat_starters') where name='starter_companion_id'", .{});
     if (row) |*found| found.deinit() else try conn.execNoArgs("alter table chat_starters add column starter_companion_id text");
+    try chat_origins.createTables(conn);
 }
 
 /// Whether the daemon knows nothing of `chat` yet, so a create call really
@@ -94,25 +96,33 @@ pub fn move(conn: zqlite.Conn, from: Chat, to_workspace_id: []const u8) !void {
         "update chat_starters set starter_workspace_id=? where starter_workspace_id=? and starter_thread_id=?",
         .{ to_workspace_id, from.workspace_id, from.thread_id },
     );
+    try chat_origins.move(conn, from, to_workspace_id);
 }
 
 /// Drops every row that names a deleted chat, as the one started or as the
 /// starter: a chat created later under the same id must not inherit it.
 pub fn forget(conn: zqlite.Conn, chat: Chat) !void {
+    try chat_origins.starterLeaves(conn, chat);
     try conn.exec(
         "delete from chat_starters where (workspace_id=?1 and local_thread_id=?2) or (starter_workspace_id=?1 and starter_thread_id=?2)",
         .{ chat.workspace_id, chat.thread_id },
     );
+    try chat_origins.forget(conn, chat);
 }
 
-/// `forget` for chats deleted in bulk: every one that `isNew` would report.
+/// SQL: whether the chat these columns name is one that `isNew` would report.
+pub fn goneSql(comptime table: []const u8, comptime workspace: []const u8, comptime thread: []const u8) [:0]const u8 {
+    return "(not exists(select 1 from threads t join workspaces w on w.id=t.workspace_id where w.workspace_id=" ++ table ++ "." ++ workspace ++
+        " and t.local_thread_id=" ++ table ++ "." ++ thread ++ ") and not exists(select 1 from chat_turns k where k.workspace_id=" ++ table ++ "." ++ workspace ++
+        " and k.local_thread_id=" ++ table ++ "." ++ thread ++ "))";
+}
+
+/// `forget` for chats deleted in bulk.
 pub fn forgetDeleted(conn: zqlite.Conn) !void {
-    const gone =
-        \\not exists(select 1 from threads t join workspaces w on w.id=t.workspace_id where w.workspace_id=chat_starters.{0s}workspace_id and t.local_thread_id=chat_starters.{1s})
-        \\ and not exists(select 1 from chat_turns k where k.workspace_id=chat_starters.{0s}workspace_id and k.local_thread_id=chat_starters.{1s})
-    ;
-    try conn.execNoArgs(std.fmt.comptimePrint("delete from chat_starters where (" ++ gone ++ ") or (", .{ "", "local_thread_id" }) ++
-        std.fmt.comptimePrint(gone ++ ")", .{ "starter_", "starter_thread_id" }));
+    try chat_origins.deletedStartersLeave(conn);
+    try conn.execNoArgs("delete from chat_starters where " ++ comptime (goneSql("chat_starters", "workspace_id", "local_thread_id") ++
+        " or " ++ goneSql("chat_starters", "starter_workspace_id", "starter_thread_id")));
+    try chat_origins.forgetDeleted(conn);
 }
 
 test "the first proven starter stands and moves with its chat" {

@@ -140,6 +140,7 @@ const MAY_NAME = [_][]const u8{
     "desktop/src/daemon/connection_approvals_test.zig",
     "desktop/src/daemon/connection_approval_rpc.zig",
     "desktop/src/daemon/connection_approval_text.zig",
+    "desktop/src/daemon/chat_origins.zig", // says who asks, in their types
     "desktop/src/terminal/sessionizer.zig", // answers them
 };
 const NAMES = [_][]const u8{ "connection.approval", "connection_approval", "connectionApproval", "ConnectionApproval" };

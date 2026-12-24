@@ -1,0 +1,73 @@
+//! Says on a request that an agent makes it, next to `params`.
+//!
+//! The marks in `params` (approval_policy.zig) each change what a method does,
+//! so most calls never carried them. This one is only read by the check on who
+//! proved a link (chat_origins.zig). Older daemons ignore it, and it is never
+//! stored: it can hold the turn's chat key.
+
+const std = @import("std");
+const approval_policy = @import("approval_policy.zig");
+const chat_keys = @import("chat_keys.zig");
+
+pub const FIELD = "caller";
+
+pub const Agent = struct {
+    caller_token: ?[]const u8 = null,
+    chat_key: ?[]const u8 = null,
+};
+
+/// The agent this thread is working for: the MCP bridge, and the CLI when an
+/// agent runs it. Null for a person.
+pub threadlocal var current: ?Agent = null;
+
+/// `request_json` with the mark of `agent`. Caller frees; it may hold a key.
+pub fn markAlloc(allocator: std.mem.Allocator, request_json: []const u8, agent: Agent) ![]u8 {
+    const end = std.mem.lastIndexOfScalar(u8, request_json, '}') orelse return error.InvalidRequest;
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer {
+        std.crypto.secureZero(u8, out.written());
+        out.deinit();
+    }
+    try out.writer.writeAll(request_json[0..end]);
+    try out.writer.writeAll(",\"" ++ FIELD ++ "\":");
+    try std.json.Stringify.value(.{ .via_agent = true, .caller_token = agent.caller_token, .chat_key = agent.chat_key }, .{ .emit_null_optional_fields = false }, &out.writer);
+    try out.writer.writeAll(request_json[end..]);
+    return out.toOwnedSlice();
+}
+
+/// The marks of the agent behind a request, best proof first. Null means a
+/// person. Anything in the field makes it an agent's, also when garbled.
+pub fn marks(request: std.json.Value) ?Marks {
+    const params = request.object.get("params") orelse .null;
+    const own: ?std.json.ObjectMap = if (params == .object and approval_policy.fromAgent(params.object)) params.object else null;
+    const field = request.object.get(FIELD) orelse .null;
+    if (field == .null) return if (own) |object| .{ .first = object } else null;
+    return .{ .first = if (field == .object) field.object else .empty, .second = own };
+}
+
+pub const Marks = struct { first: std.json.ObjectMap, second: ?std.json.ObjectMap = null };
+
+test "a request says whether an agent makes it" {
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const plain = "{\"id\":1,\"method\":\"chat.thread.get\",\"params\":{\"a\":\"}\"}}";
+    const parse = struct {
+        fn run(a: std.mem.Allocator, text: []const u8) !std.json.Value {
+            return std.json.parseFromSliceLeaky(std.json.Value, a, text, .{});
+        }
+    }.run;
+    try std.testing.expect(marks(try parse(arena, plain)) == null);
+
+    const marked = try markAlloc(allocator, plain, .{ .chat_key = "k" });
+    defer allocator.free(marked);
+    const request = try parse(arena, marked);
+    try std.testing.expectEqualStrings("}", request.object.get("params").?.object.get("a").?.string);
+    try std.testing.expectEqualStrings("k", marks(request).?.first.get(chat_keys.FIELD).?.string);
+    try std.testing.expect(marks(request).?.first.get("caller_token") == null);
+
+    // The marks other calls carry in their params count too, and so does a garbled field.
+    try std.testing.expect(marks(try parse(arena, "{\"params\":{\"via_mcp\":true}}")) != null);
+    for ([_][]const u8{ "{\"caller\":true}", "{\"caller\":{}}", "{\"caller\":false}" }) |text| try std.testing.expect(marks(try parse(arena, text)) != null);
+}
