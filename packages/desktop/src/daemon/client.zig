@@ -1040,15 +1040,18 @@ pub fn restartDaemon(
     return report;
 }
 
-/// One forced-restart round: ends what the last refusal reported. Turns come
-/// first, and those that wait for an approval before the others, because only
-/// they can be refused.
+/// One forced-restart round: ends what the last refusal reported. A person may
+/// have typed it in one of the terminals, and is gone with that: turns come
+/// after them, so that chats go on when nothing is restarted. For an agent
+/// turns come first, and those that wait for an approval before the others,
+/// because only they can be refused.
 fn endDaemonWork(allocator: std.mem.Allocator, pref_path: []const u8, blocking: BlockingWork, options: RestartOptions, report: *RestartReport) error{TurnStopRefused}!void {
+    if (options.agent == null and blocking.running_sessions != 0) report.ended_sessions += killRunningSessions(allocator, pref_path);
     if (blocking.keep_alive_turns != 0) {
         for ([_][]const u8{ "waiting_approval", "running" }) |status|
             report.cancelled_turns += try cancelTurns(allocator, pref_path, status, options);
     }
-    if (blocking.running_sessions != 0) report.ended_sessions += killRunningSessions(allocator, pref_path);
+    if (options.agent != null and blocking.running_sessions != 0) report.ended_sessions += killRunningSessions(allocator, pref_path);
     if (blocking.managed_processes != 0 and stopManagedProcesses(allocator, pref_path)) report.stopped_processes = true;
 }
 
@@ -1643,6 +1646,8 @@ const FakeDaemon = struct {
     stop: std.atomic.Value(bool) = .init(false),
     prepare_calls: std.atomic.Value(u32) = .init(0),
     kill_calls: std.atomic.Value(u32) = .init(0),
+    /// Turns still running when the terminals were ended.
+    turns_at_kill: std.atomic.Value(u32) = .init(0),
     cancel_calls: std.atomic.Value(u32) = .init(0),
     /// The running turn waits for an approval no agent here may answer.
     turn_waits: std.atomic.Value(bool) = .init(false),
@@ -1734,6 +1739,7 @@ const FakeDaemon = struct {
         , .{ id_number, if (sessions != 0) "true" else "false" });
         if (std.mem.eql(u8, method, "session.kill")) {
             _ = self.kill_calls.fetchAdd(1, .acq_rel);
+            self.turns_at_kill.store(turns, .release);
             self.running_sessions.store(0, .release);
             return std.fmt.allocPrint(self.allocator,
                 \\{{"jsonrpc":"2.0","id":{d},"result":{{"accepted":true}}}}
@@ -1954,6 +1960,8 @@ test "restart reports blocking work without force and ends it with force" {
     try std.testing.expectEqual(@as(u32, 28), forced.previous_protocol.?);
     try std.testing.expectEqual(@as(u32, 1), fake_spawn_count.load(.acquire));
     try std.testing.expect(pendingUpgrade(fixture.pref_path) == null);
+    // Typed in one of the terminals it ends itself there, not the chats too.
+    try std.testing.expectEqual(@as(u32, 1), old.turns_at_kill.load(.acquire));
 }
 
 test "a forced restart by an agent leaves a chat that waits for an approval alone" {
