@@ -1134,6 +1134,89 @@ test "real addressed control seams roll back missing daemon prerequisites" {
     try std.testing.expect(thread.send_state.control_error_message != null);
 }
 
+test "a person's stop is sent although an agent's under way is refused" {
+    const allocator = std.testing.allocator;
+    const Location = struct { project_index: usize, thread_index: usize };
+    const FakeState = struct {
+        allocator: std.mem.Allocator,
+        chat_controller: State = .{},
+        runtime_service: void = {},
+        project_controller: struct {
+            projects: struct { items: []FakeProject },
+        },
+
+        const FakeProject = struct { id: []const u8, threads: struct { items: []ChatThread } };
+
+        pub fn projectThreadIndexByLocalId(_: *const @This(), _: []const u8, _: []const u8) ?Location {
+            return .{ .project_index = 0, .thread_index = 0 };
+        }
+        pub fn cancelDaemonChatTurn(_: *@This(), _: []const u8, _: bool) !void {
+            return error.TestUnexpectedLocalStop;
+        }
+        pub fn providerExecutionTargetForProjectThread(_: *@This(), _: usize, _: *const ChatThread, _: usize) ?ProviderExecutionTarget {
+            return null;
+        }
+        pub fn interruptThreadViaHarness(_: *@This(), _: ProviderExecutionTarget, _: Provider, _: []const u8, _: ?[]u8) !void {
+            return error.TestUnexpectedLocalStop;
+        }
+        pub fn setSidebarNotice(_: *@This(), _: []const u8) void {}
+
+        /// The other machine's answer to the only stop on its way.
+        fn answer(self: *@This(), accepted: bool) !void {
+            const items = &self.chat_controller.remote_control_dispatches;
+            try std.testing.expectEqual(@as(usize, 1), items.items.len);
+            _ = applyRemoteControlCompletion(self, &items.items[0], accepted);
+            var removed = items.swapRemove(0);
+            removed.deinit(self.allocator);
+        }
+        fn sentAsAgents(self: *@This()) !bool {
+            const items = self.chat_controller.remote_control_dispatches.items;
+            try std.testing.expectEqual(@as(usize, 1), items.len);
+            return items[0].action.cancel.via_agent;
+        }
+    };
+    var threads = [_]ChatThread{try ChatThread.init(allocator, "On B")};
+    const thread = &threads[0];
+    defer thread.deinit(allocator);
+    try std.testing.expectEqual(.updated, try thread.selectRuntimeRoute(allocator, .{
+        .profile_id = "profile-b",
+        .repository_id = chat_types.PRIMARY_REPOSITORY_ID,
+    }));
+    try thread.pinRuntimeRoute(allocator, "0123456789abcdef0123456789abcdef");
+    var projects = [_]FakeState.FakeProject{.{ .id = "ws", .threads = .{ .items = &threads } }};
+    var fake: FakeState = .{ .allocator = allocator, .project_controller = .{ .projects = .{ .items = &projects } } };
+    defer fake.chat_controller.deinit(allocator);
+    const send_state = thread.send_state;
+    send_state.status = .pending;
+    send_state.daemon_owned = true;
+    send_state.daemon_turn_id = try std.heap.page_allocator.dupe(u8, "turn-b");
+
+    // Refused with nobody else asking, an agent's stop is over.
+    try std.testing.expect(abortThreadSend(&fake, thread, true));
+    issuePendingThreadStop(&fake, 0, "/tmp", thread);
+    try std.testing.expect(try fake.sentAsAgents());
+    try fake.answer(false);
+    try std.testing.expect(!send_state.stop_requested and send_state.control_error_message != null);
+
+    // The person presses Stop while the agent's is on its way.
+    try std.testing.expect(abortThreadSend(&fake, thread, true));
+    issuePendingThreadStop(&fake, 0, "/tmp", thread);
+    try std.testing.expect(abortThreadSend(&fake, thread, false));
+    issuePendingThreadStop(&fake, 0, "/tmp", thread);
+    try std.testing.expect(try fake.sentAsAgents());
+    try fake.answer(false);
+    try std.testing.expect(send_state.stop_requested and !send_state.stop_signal_sent);
+    issuePendingThreadStop(&fake, 0, "/tmp", thread);
+    try std.testing.expect(!try fake.sentAsAgents());
+    // A failure of their own stop is told, not sent for ever.
+    try fake.answer(false);
+    try std.testing.expect(!send_state.stop_requested and send_state.control_error_message != null);
+    try std.testing.expect(abortThreadSend(&fake, thread, false));
+    issuePendingThreadStop(&fake, 0, "/tmp", thread);
+    try fake.answer(true);
+    try std.testing.expect(send_state.stop_signal_sent and send_state.control_error_message == null);
+}
+
 test "thread-addressed prompt staging is transactional and alias safe" {
     const allocator = std.testing.allocator;
     var thread = try ChatThread.init(allocator, "Companion");
@@ -9130,6 +9213,9 @@ fn applyRemoteControlCompletion(self: anytype, dispatch: *const RemoteControlDis
         .cancel => {
             if (!daemonStopIdentityMatches(send_state, dispatch.target.started_at_ms, dispatch.target.turn_id)) return false;
             if (!accepted) {
+                // Refused to an agent, but the person has pressed Stop since:
+                // `issuePendingThreadStop` sends it again, as theirs.
+                if (dispatch.action.cancel.via_agent and !send_state.stop_via_agent) return false;
                 rollbackStopLocked(send_state, "Failed to stop the remote provider reply. Try again.");
                 return true;
             }

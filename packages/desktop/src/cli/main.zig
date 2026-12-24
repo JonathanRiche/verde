@@ -3786,19 +3786,20 @@ fn handleLiveChat(allocator: std.mem.Allocator, out: output.Output, io: std.Io, 
         // see who is asking, in case the chat waits for an approval.
         const caller = cliApprovalCaller(io);
         if (args.optionValue(argv, "--turn")) |turn_id| {
-            const response = chatDaemonCallEnvelopeAlloc(allocator, io, "chat.turn.cancel", .{
+            const answer = chatDaemonCallEnvelopeAlloc(allocator, io, "chat.turn.cancel", .{
                 .turn_id = turn_id,
                 .followup_pending = false,
                 .via_agent = caller.via_agent,
                 .caller_token = caller.token,
             }) catch |err| return chatDaemonCliFailure(out, err);
+            const response = try stopAnswerAlloc(allocator, answer);
             defer allocator.free(response);
             try out.stdout("{s}\n", .{response});
             exitIfResponseFailed(response);
             return;
         }
         if (caller.via_agent) {
-            const response = try agentPaneStopAlloc(allocator, out, io, argv, caller, json);
+            const response = try stopAnswerAlloc(allocator, try agentPaneStopAlloc(allocator, out, io, argv, caller, json));
             defer allocator.free(response);
             if (json) try out.stdout("{s}\n", .{response}) else try printLiveResponse(out, response);
             exitIfResponseFailed(response);
@@ -3894,6 +3895,25 @@ fn cliApprovalCaller(io: std.Io) CliApprovalCaller {
     const marked = getenvSlice(agent_origin.ENV_NAME) != null;
     const at_prompt = std.Io.File.stdin().isTty(io) catch false;
     return .{ .via_agent = agent_origin.startedByAgent(marked, at_prompt), .token = null };
+}
+
+/// No agent's shell can prove its chat, so one that is refused here may still
+/// be the chat that started the other: its own MCP connection can tell.
+const STOP_BY_TOOL = " If you are that chat, use the stop_chat_turn tool instead: a command in a shell can't prove which chat runs it.";
+
+/// `answer` to a stop, with the way that works added to a refusal. Frees
+/// `answer`.
+fn stopAnswerAlloc(allocator: std.mem.Allocator, answer: []u8) ![]u8 {
+    errdefer allocator.free(answer);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, answer, .{}) catch return answer;
+    const failure = liveFailureText(root) orelse return answer;
+    if (!std.mem.eql(u8, failure.code, approval_policy.REFUSAL_CODE)) return answer;
+    const refused = try chatDaemonErrorEnvelopeAlloc(allocator, failure.code, try std.mem.concat(arena, u8, &.{ failure.message, STOP_BY_TOOL }));
+    allocator.free(answer);
+    return refused;
 }
 
 /// Answers the request paused in a chat pane as an agent: finds the pane's
@@ -5114,7 +5134,20 @@ const DaemonStatusJson = struct {
 
 /// What an agent hears instead of a restart that would end a request it may
 /// not answer (daemon/approval_policy.zig).
-const RESTART_REFUSAL = "A chat is waiting for an approval, so the background service was not restarted. Only the person, or the chat that started that chat, can end its request.";
+const RESTART_REFUSAL = "A chat is waiting for an approval, so the background service was not restarted. Only the person, or the chat that started that chat, can end its request." ++
+    " If you are the chat that started it, stop it with the stop_chat_turn tool first and run this again.";
+
+/// The same for a forced restart, which may have ended work before a chat
+/// began to wait.
+fn restartRefusalAlloc(allocator: std.mem.Allocator, report: daemon_client.RestartReport) ![]u8 {
+    if (!report.endedAnything()) return std.mem.concat(allocator, u8, &.{ RESTART_REFUSAL, " Nothing was ended." });
+    return std.fmt.allocPrint(allocator, "{s} Before that chat began to wait, the restart had already ended {d} terminal sessions and {d} running chats{s}.", .{
+        RESTART_REFUSAL,
+        report.ended_sessions,
+        report.cancelled_turns,
+        if (report.stopped_processes) ", and stopped the managed processes" else "",
+    });
+}
 
 /// `verde daemon status|restart`: the CLI side of deferred daemon upgrades.
 fn handleDaemon(allocator: std.mem.Allocator, out: output.Output, io: std.Io, exe_path: []const u8, argv: []const []const u8) !void {
@@ -5151,14 +5184,6 @@ fn handleDaemon(allocator: std.mem.Allocator, out: output.Output, io: std.Io, ex
             .force = force,
             .agent = if (caller.via_agent) .{ .caller_token = caller.token } else null,
         }) catch |err| {
-            if (err == error.TurnStopRefused) {
-                if (json) {
-                    try out.jsonValue(allocator, .{ .ok = false, .@"error" = .{ .code = approval_policy.REFUSAL_CODE, .message = RESTART_REFUSAL } });
-                } else {
-                    try out.stderr("{s}\n", .{RESTART_REFUSAL});
-                }
-                std.process.exit(1);
-            }
             if (json) {
                 try out.jsonValue(allocator, .{ .ok = false, .@"error" = .{ .code = "restart_failed", .message = @errorName(err) } });
             } else {
@@ -5166,6 +5191,22 @@ fn handleDaemon(allocator: std.mem.Allocator, out: output.Output, io: std.Io, ex
             }
             std.process.exit(1);
         };
+        if (report.refused) {
+            const refusal = try restartRefusalAlloc(allocator, report);
+            defer allocator.free(refusal);
+            if (json) {
+                try out.jsonValue(allocator, .{ .ok = false, .@"error" = .{ .code = approval_policy.REFUSAL_CODE, .message = refusal }, .result = .{
+                    .restarted = false,
+                    .forced = force,
+                    .ended_sessions = report.ended_sessions,
+                    .cancelled_turns = report.cancelled_turns,
+                    .stopped_managed_processes = report.stopped_processes,
+                } });
+            } else {
+                try out.stderr("{s}\n", .{refusal});
+            }
+            std.process.exit(1);
+        }
         const blocking = report.blocking;
         if (json) {
             try out.jsonValue(allocator, .{
@@ -5222,6 +5263,28 @@ fn daemonRestartRefusalAlloc(allocator: std.mem.Allocator, blocking: daemon_clie
         blocking.managed_processes,
         if (upgrade_pending) "It restarts by itself when they finish. " else "",
     });
+}
+
+test "a refused stop or forced restart names the way that works and what was ended" {
+    const allocator = std.testing.allocator;
+    const refused = try stopAnswerAlloc(allocator, try chatDaemonErrorEnvelopeAlloc(allocator, approval_policy.REFUSAL_CODE, approval_policy.WAITING_REFUSAL));
+    defer allocator.free(refused);
+    try std.testing.expect(std.mem.indexOf(u8, refused, "stop_chat_turn") != null);
+    try std.testing.expect(std.mem.indexOf(u8, refused, "waiting for an approval") != null);
+    // Every other answer is passed on as it is.
+    for ([_][]const u8{ "{\"ok\":true,\"result\":{}}", "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"turn not found\"}}", "no json" }) |answer| {
+        const same = try stopAnswerAlloc(allocator, try allocator.dupe(u8, answer));
+        defer allocator.free(same);
+        try std.testing.expectEqualStrings(answer, same);
+    }
+
+    const nothing = try restartRefusalAlloc(allocator, .{ .refused = true });
+    defer allocator.free(nothing);
+    try std.testing.expect(std.mem.indexOf(u8, nothing, "stop_chat_turn") != null);
+    try std.testing.expect(std.mem.endsWith(u8, nothing, "Nothing was ended."));
+    const some = try restartRefusalAlloc(allocator, .{ .refused = true, .ended_sessions = 2, .cancelled_turns = 1, .stopped_processes = true });
+    defer allocator.free(some);
+    try std.testing.expect(std.mem.endsWith(u8, some, "already ended 2 terminal sessions and 1 running chats, and stopped the managed processes."));
 }
 
 test "daemon restart refusal promises a restart only when an upgrade is pending" {

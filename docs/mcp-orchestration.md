@@ -100,9 +100,13 @@ before; one waiting for an answer to a question card is not waiting for an
 approval. The daemon looks at the turn in the same step that stops it, and a
 refused stop changes nothing. The rule covers `stop_chat_turn`, MCP
 `tasks/cancel`, `verde live chat stop` by turn or pane, and
-`verde daemon restart --force` run by an agent, which ends nothing if a waiting
-chat is not the agent's to stop. Some agents ask their own questions, or pass on
-those of an MCP server, as an approval; those count as approvals.
+`verde daemon restart --force` run by an agent. Both commands refuse even the
+chat's own orchestrator, because an agent's shell can't prove its chat; its
+`stop_chat_turn` tool works. The restart looks for waiting chats before it ends
+anything. A chat that only starts to wait during the restart still stops it, and
+the refusal then says how many terminals and chats had already ended. Some
+agents ask their own questions, or pass on those of an MCP server, as an
+approval; those count as approvals.
 
 A key works only while its turn runs, waiting for an answer included. It ends
 when the turn is done, fails, is stopped, or the daemon stops, so a subagent
