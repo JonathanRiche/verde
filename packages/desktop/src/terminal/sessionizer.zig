@@ -39139,6 +39139,65 @@ fn testPrErrorCode(reply: std.json.Value) []const u8 {
     return err.object.get("code").?.string;
 }
 
+fn testConnectionApprovalChat(daemon: *Daemon, workspace_id: []const u8, thread_id: []const u8) !void {
+    const conn = daemon.store_service.?.store.conn;
+    try conn.exec("insert or ignore into workspaces(workspace_id,sort_index,label,path) values(?1,(select count(*) from workspaces),?1,?1)", .{workspace_id});
+    try conn.exec("insert into threads(workspace_id,sort_index,title,local_thread_id,provider,harness,committed) select id,0,?2,?2,0,0,1 from workspaces where workspace_id=?1", .{ workspace_id, thread_id });
+}
+
+test "moving a chat or deleting a companion ends the connection approvals of that chat" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var daemon = Daemon.init(allocator);
+    defer daemon.deinit();
+    try attachTestStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const store = &daemon.store_service.?.store;
+    try testConnectionApprovalChat(&daemon, "from", "moves");
+    try testConnectionApprovalChat(&daemon, "to", "stays");
+    const companion = (try companions.create(store, std.testing.io, arena, std.fs.path.dirname(db_path).?, .{ .name = "Juniper", .provider = "codex", .model = "gpt-5" }, 1_000)).companion;
+
+    const approvals = connectionApprovals(&daemon);
+    var ids: [3]connection_approvals.Id = undefined;
+    const chats = [_]connection_approvals.Chat{
+        .{ .workspace_id = "from", .thread_id = "moves" },
+        .{ .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = companion.thread_id },
+        .{ .workspace_id = "to", .thread_id = "stays" },
+    };
+    for (&ids, chats) |*id, chat| id.* = (try approvals.ask(.{
+        .connection_id = "conn-fake",
+        .account_id = "account-1",
+        .account_label = "me@example.test",
+        .kind = .send,
+        .summary = "Mail",
+        .action = "x",
+        .chat = chat,
+        .starter = .person,
+    })).id;
+    try std.testing.expectEqual(3, (try approvals.list(arena)).len);
+    _ = try store.moveThread(.{
+        .mutation = .{ .request_key = "move", .client_id = "test" },
+        .workspace_id = "from",
+        .local_thread_id = "moves",
+        .target_workspace_id = "to",
+    });
+    _ = try companions.delete(store, std.testing.io, arena, std.fs.path.dirname(db_path).?, companion.id);
+    const left = try approvals.list(arena);
+    try std.testing.expectEqual(1, left.len);
+    try std.testing.expectEqualStrings("stays", left[0].thread_id);
+    for (ids[0..2]) |*id| {
+        const ended = (try approvals.get(arena, id)).item;
+        try std.testing.expectEqual(connection_approvals.State.cancelled, ended.state);
+        try std.testing.expectEqualStrings("chat_gone", ended.outcome);
+    }
+}
+
 test "connection approvals answer only an unmarked local request" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -39153,6 +39212,7 @@ test "connection approvals answer only an unmarked local request" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const wire = connection_approval_rpc.wire;
+    try testConnectionApprovalChat(&daemon, "ws", "chat");
 
     const chat: connection_approvals.Chat = .{ .workspace_id = "ws", .thread_id = "chat" };
     const asked = try connectionApprovals(&daemon).ask(.{
@@ -39161,8 +39221,9 @@ test "connection approvals answer only an unmarked local request" {
         .account_label = "me@example.test",
         .kind = .send,
         .summary = "PLANTEDsummary",
-        .action = "PLANTEDbody",
+        .action = "{\"body\":\"PLANTEDbody\"}",
         .chat = chat,
+        .starter = .person,
     });
     const digest = (try connectionApprovals(&daemon).get(arena, &asked.id)).digest.?;
 
@@ -39215,7 +39276,12 @@ test "connection approvals answer only an unmarked local request" {
     const listed = try testPrRpc(&daemon, arena, wire.METHOD_LIST, .{});
     try std.testing.expectEqual(1, listed.object.get("result").?.object.get("items").?.array.items.len);
     const card = (try testPrRpc(&daemon, arena, wire.METHOD_GET, .{ .id = &asked.id })).object.get("result").?.object;
-    try std.testing.expectEqualStrings("PLANTEDbody", card.get("action").?.string);
+    try std.testing.expectEqualStrings("{\"body\":\"PLANTEDbody\"}", card.get("action").?.string);
+    try std.testing.expectEqual(22, card.get("action_length").?.integer);
+    const field = card.get("fields").?.array.items[0].object;
+    try std.testing.expectEqualStrings("body", field.get("name").?.string);
+    try std.testing.expectEqualStrings("PLANTEDbody", field.get("value").?.string);
+    try std.testing.expect(!field.get("literal").?.bool);
     try std.testing.expectEqualStrings(digest, card.get("digest").?.string);
     try std.testing.expectEqualStrings("digest_mismatch", testPrErrorCode(try testPrRpc(&daemon, arena, wire.METHOD_DECIDE, .{ .id = &asked.id, .digest = "00", .decision = "approve" })));
     // `chat.turn.approve` is another path and does not reach it.

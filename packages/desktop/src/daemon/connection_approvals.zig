@@ -20,8 +20,13 @@
 //! program that poses as the app can list and decide. Text that merely looks
 //! alike (a Cyrillic letter, a similar address) is not caught either.
 //!
-//! The words on a card live in their own table and go when the request ends;
-//! ids, digests, times and the outcome stay for `KEEP_ENDED_MS`.
+//! The words on a card live in their own table and are removed from Verde's
+//! store when the request ends: overwritten in the file and emptied from its
+//! log. Copies the disk or file system keeps, such as snapshots, are out of
+//! reach. Ids, digests, times and the outcome stay for `KEEP_ENDED_MS`.
+//!
+//! A card belongs to its chat. Once that chat is deleted or lives in another
+//! workspace, its open requests end by themselves, whoever moved it.
 
 const std = @import("std");
 const zqlite = @import("zqlite");
@@ -45,19 +50,25 @@ pub const MAX_WAIT_MS: i64 = 10 * MINUTE_MS;
 pub const KEEP_ENDED_MS: i64 = 30 * 24 * HOUR_MS;
 const MAX_KEPT_ENDED: i64 = 2_000;
 
-/// Cards one chat, and all chats together, may have waiting.
+/// Cards that may wait: of one chat, of all chats behind one `Starter`, and of
+/// all chats that companions or other chats started. The totals leave out
+/// chats the person started, so those always have room.
 pub const MAX_PENDING_PER_CHAT: i64 = 5;
+pub const MAX_PENDING_PER_STARTER: i64 = 10;
 pub const MAX_PENDING_TOTAL: i64 = 25;
-/// New cards within an hour. The total stops an agent that opens more chats.
+/// New cards within an hour, counted the same way.
 pub const MAX_NEW_PER_CHAT: i64 = 20;
+pub const MAX_NEW_PER_STARTER: i64 = 30;
 pub const MAX_NEW_TOTAL: i64 = 60;
 /// After this many denials within an hour a chat has to wait.
 pub const MAX_DENIALS_PER_CHAT: i64 = 5;
 /// The very same action may come back once after a denial, then not that day.
 pub const MAX_SAME_DENIALS: i64 = 2;
+/// How long a card warns that the same action already ran.
+pub const WARN_BEFORE_MS: i64 = 24 * HOUR_MS;
 
 pub const MAX_ACTION_BYTES: usize = 128 * 1024;
-const MAX_MARKED_ACTION_BYTES: usize = 512 * 1024;
+const ACTION_TEXT: card_text.Options = .{ .max_bytes = MAX_ACTION_BYTES, .max_marked_bytes = 512 * 1024, .multiline = true };
 pub const MAX_SUMMARY_BYTES: usize = 500;
 pub const MAX_LABEL_BYTES: usize = 200;
 const MAX_ID_BYTES: usize = 256;
@@ -72,15 +83,18 @@ pub const TICK_MS: i64 = MINUTE_MS;
 const WAIT_SLICE_MS: i64 = std.time.ms_per_s;
 const SCRUB_BUSY_MS: c_int = 50;
 
+const COUNT = "select count(*) from connection_approvals";
+
 const SCHEMA_SQL: [:0]const u8 =
     \\create table if not exists connection_approvals (
     \\ id text primary key,
     \\ connection_id text not null,
     \\ workspace_id text not null,
     \\ thread_id text not null,
+    \\ starter text not null,
     \\ kind text not null,
     \\ action_sha256 text not null,
-    \\ ask_sha256 text not null,
+    \\ same_sha256 text not null,
     \\ shown_sha256 text not null,
     \\ state text not null check (state in ('pending','approved','running','done','failed','unknown','denied','expired','cancelled')),
     \\ created_at_ms integer not null,
@@ -94,6 +108,7 @@ const SCHEMA_SQL: [:0]const u8 =
     \\);
     \\create index if not exists connection_approvals_state_idx on connection_approvals(state, expires_tick);
     \\create index if not exists connection_approvals_chat_idx on connection_approvals(workspace_id, thread_id, created_tick);
+    \\create index if not exists connection_approvals_same_idx on connection_approvals(same_sha256, ended_tick);
     \\create table if not exists connection_approval_content (
     \\ id text primary key,
     \\ account_id blob not null,
@@ -145,8 +160,10 @@ pub const Error = error{
     DigestMismatch,
     NotPending,
     NotApproved,
-    /// Access or account changed since the card was made.
+    /// Access or account changed since the card was made; the request ended.
     NoLongerAllowed,
+    /// Access and account could not be checked; the approval still stands.
+    CheckFailed,
     NotRunning,
     StoreUnavailable,
     OutOfMemory,
@@ -165,7 +182,8 @@ pub fn describe(err: Error) []const u8 {
         error.DigestMismatch => "This is not what the card showed. Open the card again.",
         error.NotPending => "This approval was already answered or has ended.",
         error.NotApproved => "This approval cannot be used: it is not approved, was already used or has ended.",
-        error.NoLongerAllowed => "Access or the account changed after the approval was asked for. It was cancelled.",
+        error.NoLongerAllowed => "This chat may no longer do this, or the connection now uses another account. The approval was cancelled and nothing was done.",
+        error.CheckFailed => "Verde could not check the connection just now, so nothing was done. The approval still stands: try again in a minute, without asking the user again.",
         error.NotRunning => "This run already ended.",
         error.StoreUnavailable => "Approvals are unavailable right now.",
         error.OutOfMemory => "Out of memory.",
@@ -176,6 +194,35 @@ pub const Chat = struct { workspace_id: []const u8, thread_id: []const u8 };
 
 /// One companion between the chat and the person, the chat's own first.
 pub const Link = struct { id: []const u8, name: []const u8 };
+
+/// Who is behind a chat, as far as the daemon has proved it. Only limits
+/// depend on it. Go up the chain of proven starters to its top: a chat opened
+/// by a chat a crew opened still counts for that crew.
+pub const Starter = union(enum) {
+    /// The person opened this chat. Say so only on proof; no record of a
+    /// starter is not one.
+    person,
+    /// Id of the companion that talks in this chat or stands at the top.
+    companion: []const u8,
+    /// The chat at the top, when no companion does.
+    chat: Chat,
+    /// Nobody knows. All such chats share one share.
+    unproven,
+
+    fn keyAlloc(self: Starter, arena: Allocator) ![]const u8 {
+        switch (self) {
+            .person, .unproven => return @tagName(self),
+            .companion => |id| {
+                if (!validId(id)) return error.InvalidRequest;
+                return std.fmt.allocPrint(arena, "companion {s}", .{id});
+            },
+            .chat => |chat| {
+                if (!validId(chat.workspace_id) or !validId(chat.thread_id)) return error.InvalidRequest;
+                return std.fmt.allocPrint(arena, "chat {s} {s}", .{ chat.workspace_id, chat.thread_id });
+            },
+        }
+    }
+};
 
 /// Everything here has to come from what the daemon knows about the caller and
 /// the connection, not from fields an agent filled in. Only `summary` and
@@ -191,16 +238,23 @@ pub const Ask = struct {
     /// Must be UTF-8, because the card shows all of it.
     action: []const u8,
     chat: Chat,
+    starter: Starter,
     chain: []const Link = &.{},
 };
+
+/// The same action ran for this chat within `WARN_BEFORE_MS` before the card:
+/// `done`, or `unknown` when it may have.
+pub const Before = struct { state: State, ended_at_ms: i64, age_ms: i64 };
 
 pub const Id = [32]u8;
 
 pub const Asked = struct {
     id: Id,
     state: State,
-    /// The same action was already open for this chat; no new card.
+    /// The same action was already open for this chat, maybe described in
+    /// other words; no new card.
     joined: bool,
+    before: ?Before = null,
 };
 
 pub const Status = struct {
@@ -225,13 +279,23 @@ pub const Item = struct {
     account_label: ?[]const u8 = null,
     summary: ?[]const u8 = null,
     chain: ?[]const Link = null,
+    /// Not null: the card has to warn that this may be a repeat.
+    before: ?Before = null,
 };
 
+/// Whatever draws a card shows only strings from here, as they are. It never
+/// parses `action` itself, because what it resolved would be unmarked.
 pub const Card = struct {
     item: Item,
+    /// The values of a JSON action, resolved and then marked. Null when it is
+    /// not JSON or can't be listed safely: show `action` instead.
+    fields: ?[]const card_text.Field = null,
     /// The whole action with disguising characters marked, and the digest a
     /// decision must carry. Null once the request ended.
     action: ?[]const u8 = null,
+    /// Characters in the whole action as it will run, so the card can say how
+    /// long it is and that there is more below.
+    action_length: ?usize = null,
     digest: ?[]const u8 = null,
     /// Characters were marked: the card should warn.
     marked: bool = false,
@@ -253,8 +317,9 @@ pub const Subject = struct {
 };
 
 /// Asks again whether the chat still has access and the connection still
-/// belongs to `account_id`. False or any error cancels the approval. Called
-/// without locks, so it may use the network.
+/// belongs to `account_id`. False means it certainly does not and cancels the
+/// approval. An error, such as a network fault, only refuses this attempt.
+/// Called without locks, so it may use the network.
 pub const Recheck = struct {
     context: *anyopaque,
     check: *const fn (context: *anyopaque, subject: *const Subject) anyerror!bool,
@@ -294,8 +359,9 @@ pub const Book = struct {
     clock_went_back: bool = false,
     /// Runs left over from an earlier process are settled.
     recovered: bool = false,
-    /// Ended content may still be in the write-ahead log.
-    scrub_due: std.atomic.Value(bool) = .init(false),
+    /// Ended content may still be in the write-ahead log. True at the start,
+    /// because an earlier process may have stopped before emptying it.
+    scrub_due: std.atomic.Value(bool) = .init(true),
     /// Nothing is open, so the tick has nothing to do.
     idle: std.atomic.Value(bool) = .init(false),
     next_tick_ms: std.atomic.Value(i64) = .init(std.math.minInt(i64)),
@@ -311,7 +377,9 @@ pub const Book = struct {
 /// `tick` counts the milliseconds approvals have aged. It takes the larger
 /// step of the wall clock and the monotonic clock and never goes back, so
 /// setting the clock back cannot revive a card or keep one alive, and sleep and
-/// downtime still count. A clock set forward ends cards early.
+/// downtime still count. A clock set forward ends cards early. While the
+/// daemon is down only the wall clock counts: set back then by less than the
+/// time that passed, it hides that much.
 const Clock = struct { tick: i64, wall: i64, mono: i64 };
 
 pub const Approvals = struct {
@@ -320,7 +388,7 @@ pub const Approvals = struct {
     time: TimeSource = .{},
 
     /// Makes a card, or joins the one this chat already has open for exactly
-    /// the same action.
+    /// the same action. That one keeps its first summary.
     pub fn ask(self: Approvals, request: Ask) Error!Asked {
         return self.askInner(request) catch |err| clean(err);
     }
@@ -332,40 +400,52 @@ pub const Approvals = struct {
         const content = try Content.fromAsk(arena, request);
         const chat = request.chat;
         const action_sha = hexSha256(request.action);
-        const ask_sha = askDigest(request.connection_id, request.kind, chat, content, &action_sha);
+        const same_sha = sameDigest(request.connection_id, request.kind, chat, content.account_id, &action_sha);
         const id = try randomHex();
-        const shown_sha = shownDigest(&id, &ask_sha);
+        const shown_sha = shownDigest(&id, request.connection_id, request.kind, chat, content, &action_sha);
+        const starter = try request.starter.keyAlloc(arena);
 
         var session = try Session.begin(self, true);
         errdefer session.abandon();
         const conn = session.conn;
-        if (try findOpen(conn, &ask_sha)) |found| {
+        if (try session.findOpen(&same_sha)) |found| {
             try session.commit();
             return found;
         }
         const hour_ago = session.now - HOUR_MS;
         const in_chat = " where workspace_id=? and thread_id=? and ";
-        if (try count(conn, "select count(*) from connection_approvals" ++ in_chat ++ "state='pending'", .{ chat.workspace_id, chat.thread_id }) >= MAX_PENDING_PER_CHAT or
-            try count(conn, "select count(*) from connection_approvals where state='pending'", .{}) >= MAX_PENDING_TOTAL)
-            return error.TooManyWaiting;
-        if (try count(conn, "select count(*) from connection_approvals" ++ in_chat ++ "ask_sha256=? and state='denied' and ended_tick>?", .{ chat.workspace_id, chat.thread_id, &ask_sha, session.now - LIFETIME_MS }) >= MAX_SAME_DENIALS or
-            try count(conn, "select count(*) from connection_approvals" ++ in_chat ++ "state='denied' and ended_tick>?", .{ chat.workspace_id, chat.thread_id, hour_ago }) >= MAX_DENIALS_PER_CHAT)
+        const pending = "state='pending'";
+        const recent = "created_tick>?";
+        if (try count(conn, COUNT ++ in_chat ++ pending, .{ chat.workspace_id, chat.thread_id }) >= MAX_PENDING_PER_CHAT) return error.TooManyWaiting;
+        if (try count(conn, COUNT ++ in_chat ++ "same_sha256=? and state='denied' and ended_tick>?", .{ chat.workspace_id, chat.thread_id, &same_sha, session.now - LIFETIME_MS }) >= MAX_SAME_DENIALS or
+            try count(conn, COUNT ++ in_chat ++ "state='denied' and ended_tick>?", .{ chat.workspace_id, chat.thread_id, hour_ago }) >= MAX_DENIALS_PER_CHAT)
             return error.DeniedBefore;
-        if (try count(conn, "select count(*) from connection_approvals" ++ in_chat ++ "created_tick>?", .{ chat.workspace_id, chat.thread_id, hour_ago }) >= MAX_NEW_PER_CHAT or
-            try count(conn, "select count(*) from connection_approvals where created_tick>?", .{hour_ago}) >= MAX_NEW_TOTAL)
-            return error.TooManyRequests;
+        if (try count(conn, COUNT ++ in_chat ++ recent, .{ chat.workspace_id, chat.thread_id, hour_ago }) >= MAX_NEW_PER_CHAT) return error.TooManyRequests;
+        if (request.starter != .person) {
+            const behind = " where starter=? and ";
+            if (try count(conn, COUNT ++ behind ++ pending, .{starter}) >= MAX_PENDING_PER_STARTER) return error.TooManyWaiting;
+            if (try count(conn, COUNT ++ behind ++ recent, .{ starter, hour_ago }) >= MAX_NEW_PER_STARTER) return error.TooManyRequests;
+        }
+        // Chats nobody can place have a share of their own, so that crews can't
+        // take it: one of them may be the person's.
+        if (request.starter == .companion or request.starter == .chat) {
+            const placed = " where starter not in ('person','unproven') and ";
+            if (try count(conn, COUNT ++ placed ++ pending, .{}) >= MAX_PENDING_TOTAL) return error.TooManyWaiting;
+            if (try count(conn, COUNT ++ placed ++ recent, .{hour_ago}) >= MAX_NEW_TOTAL) return error.TooManyRequests;
+        }
 
         try conn.exec(
-            \\insert into connection_approvals(id,connection_id,workspace_id,thread_id,kind,action_sha256,ask_sha256,shown_sha256,state,created_at_ms,created_tick,expires_tick)
-            \\values(?,?,?,?,?,?,?,?,'pending',?,?,?)
-        , .{ &id, request.connection_id, chat.workspace_id, chat.thread_id, @tagName(request.kind), &action_sha, &ask_sha, &shown_sha, session.wall, session.now, session.now + LIFETIME_MS });
+            \\insert into connection_approvals(id,connection_id,workspace_id,thread_id,starter,kind,action_sha256,same_sha256,shown_sha256,state,created_at_ms,created_tick,expires_tick)
+            \\values(?,?,?,?,?,?,?,?,?,'pending',?,?,?)
+        , .{ &id, request.connection_id, chat.workspace_id, chat.thread_id, starter, @tagName(request.kind), &action_sha, &same_sha, &shown_sha, session.wall, session.now, session.now + LIFETIME_MS });
         try conn.exec(
             "insert into connection_approval_content(id,account_id,account_label,summary,chain_json,action) values(?,?,?,?,?,?)",
             .{ &id, zqlite.blob(content.account_id), zqlite.blob(content.account_label), zqlite.blob(content.summary), zqlite.blob(content.chain_json), zqlite.blob(content.action) },
         );
+        const before = try session.before(&same_sha, session.now);
         session.changed = true;
         try session.commit();
-        return .{ .id = id, .state = .pending, .joined = false };
+        return .{ .id = id, .state = .pending, .joined = false, .before = before };
     }
 
     /// Where a request stands, for the chat that asked. Strings live in
@@ -422,11 +502,20 @@ pub const Approvals = struct {
 
         // Outside the lock, and before the approval is used up: nothing has
         // happened yet if the daemon stops here.
-        const allowed = recheck.check(recheck.context, &subject) catch false;
+        const allowed: ?bool = recheck.check(recheck.context, &subject) catch |err| failed: {
+            note(err);
+            break :failed null;
+        };
 
         var session = try Session.begin(self, true);
         errdefer session.abandon();
-        if (!allowed) {
+        if (allowed == null) {
+            const row = try Row.load(session.conn, arena, id);
+            try session.commit();
+            // It may have ended meanwhile.
+            return if (row.state == .approved) error.CheckFailed else error.NotApproved;
+        }
+        if (allowed == false) {
             // Only if nobody else took it meanwhile: a started run stays.
             const dropped = try session.end("id=? and state='approved'", .{id}, .cancelled, "recheck_failed");
             try session.commit();
@@ -446,6 +535,7 @@ pub const Approvals = struct {
             .id = id[0..32].*,
             .token = token,
             .connection_id = subject.connection_id,
+            .account_id = subject.account_id,
             .kind = subject.kind,
             .action = subject.action,
         };
@@ -475,12 +565,14 @@ pub const Approvals = struct {
         return self.cancelWhere("id=? and workspace_id=? and thread_id=?", .{ id, chat.workspace_id, chat.thread_id }, .agent) catch |err| clean(err);
     }
 
-    /// For a chat that was deleted, or whose access was turned off or lowered.
+    /// For a chat whose access was turned off or lowered; do that first, so no
+    /// new request slips in. A deleted or moved chat needs no call.
     pub fn cancelForChat(self: Approvals, chat: Chat) Error!Cancelled {
         return self.cancelWhere("workspace_id=? and thread_id=?", .{ chat.workspace_id, chat.thread_id }, .chat) catch |err| clean(err);
     }
 
-    /// For a connection that was removed, signed out or signed in again.
+    /// For a connection that was removed, signed out or signed in again, after
+    /// that took effect.
     pub fn cancelForConnection(self: Approvals, connection_id: []const u8) Error!Cancelled {
         return self.cancelWhere("connection_id=?", .{connection_id}, .connection) catch |err| clean(err);
     }
@@ -572,12 +664,23 @@ pub const Approvals = struct {
         const mono = self.time.read(self.time.context).mono_ms;
         if (mono < self.book.next_tick_ms.load(.monotonic)) return;
         self.book.next_tick_ms.store(mono + TICK_MS, .monotonic);
-        if (self.book.idle.load(.acquire)) return;
+        if (self.book.idle.load(.acquire) or self.neverUsed()) return;
         var session = Session.begin(self, false) catch return;
         session.commit() catch |err| {
             session.abandon();
             note(err);
         };
+    }
+
+    /// Whether the store has no request, not even an ended one. Then nothing
+    /// is open and no words are left anywhere, so a daemon that never sees a
+    /// connection does not write to the store for it.
+    fn neverUsed(self: Approvals) bool {
+        const opened = self.gate.open(self.gate.context, false) orelse return false;
+        defer self.gate.close(self.gate.context, opened.token);
+        const rows = count(opened.conn, "select exists(select 1 from connection_approvals)", .{}) catch return false;
+        if (rows == 0) self.book.idle.store(true, .release);
+        return rows == 0;
     }
 };
 
@@ -588,6 +691,9 @@ pub const Run = struct {
     id: Id,
     token: Id,
     connection_id: []const u8,
+    /// The account the person approved. Compare it with the sign-in at the
+    /// moment that is taken: it may have changed since the check.
+    account_id: []const u8,
     kind: Kind,
     /// Exactly the bytes the person approved.
     action: []const u8,
@@ -667,9 +773,41 @@ const Session = struct {
             _ = try self.end("state='running'", .{}, .unknown, "restarted");
             if (book.clock_went_back) _ = try self.end("state in ('pending','approved')", .{}, .expired, "clock_went_back");
         }
+        // Here and not where chats are moved and deleted, so no such place can
+        // be missed. A turn counts, as its chat may not be saved yet.
+        _ = try self.end("state in ('pending','approved')" ++
+            " and not exists (select 1 from threads t join workspaces w on w.id=t.workspace_id where w.workspace_id=connection_approvals.workspace_id and t.local_thread_id=connection_approvals.thread_id)" ++
+            " and not exists (select 1 from chat_turns c where c.workspace_id=connection_approvals.workspace_id and c.local_thread_id=connection_approvals.thread_id)", .{}, .cancelled, "chat_gone");
         _ = try self.end("state in ('pending','approved') and expires_tick<=?", .{self.now}, .expired, "expired");
         _ = try self.end("state='running' and started_tick<=?", .{self.now - RUN_LIMIT_MS}, .unknown, "no_answer");
         return self;
+    }
+
+    fn findOpen(self: *Session, same_sha256: []const u8) !?Asked {
+        const row = (try self.conn.row("select id, state, created_tick from connection_approvals where same_sha256=? and state in ('pending','approved','running') limit 1", .{same_sha256})) orelse return null;
+        defer row.deinit();
+        if (row.text(0).len != 32) return error.StoreUnavailable;
+        return .{
+            .id = row.text(0)[0..32].*,
+            .state = std.meta.stringToEnum(State, row.text(1)) orelse return error.StoreUnavailable,
+            .joined = true,
+            .before = try self.before(same_sha256, row.int(2)),
+        };
+    }
+
+    /// The last run of the same action before a card made at `created_tick`.
+    /// Counted from the card, so its warning does not go away while it waits.
+    fn before(self: *Session, same_sha256: []const u8, created_tick: i64) !?Before {
+        const row = (try self.conn.row(
+            "select state, ended_at_ms, ended_tick from connection_approvals where same_sha256=? and state in ('done','unknown') and ended_tick between ? and ? order by ended_tick desc, rowid desc limit 1",
+            .{ same_sha256, created_tick - WARN_BEFORE_MS, created_tick },
+        )) orelse return null;
+        defer row.deinit();
+        return .{
+            .state = std.meta.stringToEnum(State, row.text(0)) orelse return error.StoreUnavailable,
+            .ended_at_ms = row.int(1),
+            .age_ms = self.now - row.int(2),
+        };
     }
 
     /// Ends every row matching `where` and overwrites what its card said.
@@ -725,12 +863,16 @@ const Session = struct {
         item.account_label = shown.account_label;
         item.summary = shown.summary;
         item.chain = try shown.chain(arena);
+        item.before = try self.before(row.same_sha256, row.created_tick);
         const action = try markedAction(arena, shown.action);
+        const fields = try card_text.fieldsAlloc(arena, shown.action, ACTION_TEXT);
         return .{
             .item = item,
+            .fields = if (fields) |listed| listed.items else null,
             .action = action.text,
+            .action_length = std.unicode.utf8CountCodepoints(shown.action) catch return error.StoreUnavailable,
             .digest = row.shown_sha256,
-            .marked = action.marks > 0 or hasMark(shown.account_label) or hasMark(shown.summary) or hasMark(shown.chain_json),
+            .marked = action.marks > 0 or (fields != null and fields.?.marks > 0) or hasMark(shown.account_label) or hasMark(shown.summary) or hasMark(shown.chain_json),
         };
     }
 
@@ -837,8 +979,8 @@ const Content = struct {
             .action = try arena.dupe(u8, found.blob(4)),
         };
         const action_sha = hexSha256(self.action);
-        const ask_sha = askDigest(row.connection_id, row.kind, .{ .workspace_id = row.workspace_id, .thread_id = row.thread_id }, self, &action_sha);
-        if (!std.mem.eql(u8, &shownDigest(row.id, &ask_sha), row.shown_sha256)) return error.Damaged;
+        const shown_sha = shownDigest(row.id, row.connection_id, row.kind, .{ .workspace_id = row.workspace_id, .thread_id = row.thread_id }, self, &action_sha);
+        if (!std.mem.eql(u8, &shown_sha, row.shown_sha256)) return error.Damaged;
         return self;
     }
 
@@ -854,6 +996,7 @@ const Row = struct {
     thread_id: []const u8,
     kind: Kind,
     state: State,
+    same_sha256: []const u8,
     shown_sha256: []const u8,
     created_at_ms: i64,
     created_tick: i64,
@@ -861,7 +1004,7 @@ const Row = struct {
     outcome: []const u8,
 
     fn load(conn: zqlite.Conn, arena: Allocator, id: []const u8) !Row {
-        const row = (try conn.row("select id,connection_id,workspace_id,thread_id,kind,state,shown_sha256,created_at_ms,created_tick,expires_tick,outcome from connection_approvals where id=?", .{id})) orelse return error.NotFound;
+        const row = (try conn.row("select id,connection_id,workspace_id,thread_id,kind,state,same_sha256,shown_sha256,created_at_ms,created_tick,expires_tick,outcome from connection_approvals where id=?", .{id})) orelse return error.NotFound;
         defer row.deinit();
         return .{
             .id = try arena.dupe(u8, row.text(0)),
@@ -870,11 +1013,12 @@ const Row = struct {
             .thread_id = try arena.dupe(u8, row.text(3)),
             .kind = std.meta.stringToEnum(Kind, row.text(4)) orelse return error.StoreUnavailable,
             .state = std.meta.stringToEnum(State, row.text(5)) orelse return error.StoreUnavailable,
-            .shown_sha256 = try arena.dupe(u8, row.text(6)),
-            .created_at_ms = row.int(7),
-            .created_tick = row.int(8),
-            .expires_tick = row.int(9),
-            .outcome = try arena.dupe(u8, row.text(10)),
+            .same_sha256 = try arena.dupe(u8, row.text(6)),
+            .shown_sha256 = try arena.dupe(u8, row.text(7)),
+            .created_at_ms = row.int(8),
+            .created_tick = row.int(9),
+            .expires_tick = row.int(10),
+            .outcome = try arena.dupe(u8, row.text(11)),
         };
     }
 
@@ -883,17 +1027,6 @@ const Row = struct {
         if (!std.mem.eql(u8, self.workspace_id, chat.workspace_id) or !std.mem.eql(u8, self.thread_id, chat.thread_id)) return error.NotFound;
     }
 };
-
-fn findOpen(conn: zqlite.Conn, ask_sha256: []const u8) !?Asked {
-    const row = (try conn.row("select id, state from connection_approvals where ask_sha256=? and state in ('pending','approved','running') limit 1", .{ask_sha256})) orelse return null;
-    defer row.deinit();
-    if (row.text(0).len != 32) return error.StoreUnavailable;
-    return .{
-        .id = row.text(0)[0..32].*,
-        .state = std.meta.stringToEnum(State, row.text(1)) orelse return error.StoreUnavailable,
-        .joined = true,
-    };
-}
 
 fn oneLine(arena: Allocator, value: []const u8, max_bytes: usize) ![]const u8 {
     if (value.len == 0) return error.InvalidRequest;
@@ -905,14 +1038,29 @@ fn hasMark(value: []const u8) bool {
 }
 
 fn markedAction(arena: Allocator, action: []const u8) !card_text.Marked {
-    return card_text.markAlloc(arena, action, .{ .max_bytes = MAX_ACTION_BYTES, .max_marked_bytes = MAX_MARKED_ACTION_BYTES, .multiline = true });
+    return card_text.markAlloc(arena, action, ACTION_TEXT);
 }
 
-/// Everything on the card except which request it is. Two requests with the
-/// same value ask for the same thing in the same chat.
-fn askDigest(connection_id: []const u8, kind: Kind, chat: Chat, content: Content, action_sha256: []const u8) [64]u8 {
+/// Two requests with the same value would do the same thing for the same chat.
+/// Leaves out what an agent may word differently on a retry.
+fn sameDigest(connection_id: []const u8, kind: Kind, chat: Chat, account_id: []const u8, action_sha256: []const u8) [64]u8 {
     return hexDigest(&.{
-        "verde.connection.approval.ask.v1",
+        "verde.connection.approval.same.v1",
+        connection_id,
+        account_id,
+        @tagName(kind),
+        chat.workspace_id,
+        chat.thread_id,
+        action_sha256,
+    });
+}
+
+/// What a decision has to name: everything on the card. The id is part of it,
+/// so an answer to one card never fits another, even for the same action.
+fn shownDigest(id: []const u8, connection_id: []const u8, kind: Kind, chat: Chat, content: Content, action_sha256: []const u8) [64]u8 {
+    return hexDigest(&.{
+        "verde.connection.approval.shown.v1",
+        id,
         connection_id,
         content.account_id,
         content.account_label,
@@ -923,12 +1071,6 @@ fn askDigest(connection_id: []const u8, kind: Kind, chat: Chat, content: Content
         content.chain_json,
         action_sha256,
     });
-}
-
-/// What a decision has to name. The id is part of it, so an answer to one card
-/// never fits another, even for the same action.
-fn shownDigest(id: []const u8, ask_sha256: []const u8) [64]u8 {
-    return hexDigest(&.{ "verde.connection.approval.shown.v1", id, ask_sha256 });
 }
 
 /// SHA-256 over length-prefixed fields, so no two field lists share bytes.
@@ -989,6 +1131,7 @@ fn clean(err: anyerror) Error {
         error.NotPending => error.NotPending,
         error.NotApproved => error.NotApproved,
         error.NoLongerAllowed => error.NoLongerAllowed,
+        error.CheckFailed => error.CheckFailed,
         error.NotRunning => error.NotRunning,
         error.OutOfMemory => error.OutOfMemory,
         else => error.StoreUnavailable,

@@ -145,7 +145,7 @@ fn isModifier(cp: u21) bool {
     return cp == 0xFE0F or cp == 0xFE0E or cp == 0x20E3 or (cp >= 0x1F3FB and cp <= 0x1F3FF) or (cp >= 0xE0020 and cp <= 0xE007F);
 }
 
-fn isEmojiBase(cp: u21) bool {
+pub fn isEmojiBase(cp: u21) bool {
     // A lone regional indicator is half a flag, not an emoji.
     if (isRegionalIndicator(cp) or (cp >= 0x1F3FB and cp <= 0x1F3FF)) return false;
     return (cp >= 0x1F000 and cp <= 0x1FAFF) or

@@ -7,7 +7,10 @@
 //! - a request may carry nothing but the fields listed here. An agent mark, a
 //!   caller token, a chat key, a gateway's `target` or `_gateway_actor`, and
 //!   any mark added later is refused for being there, whatever its value.
-//!   Every gateway names a `target`, so an older one is refused as well;
+//!   Gateways since v0.1.113 name a `target`, so one that does not know this
+//!   family yet is refused too. Up to v0.1.112 they forward a request as it
+//!   comes, which cannot be told from the desktop app: such a gateway must not
+//!   run next to a daemon that has connections;
 //! - the gateway blocks the whole method prefix before forwarding;
 //! - a test below reads the source tree and fails when another file names the
 //!   methods or starts to forward requests as they come.
@@ -107,6 +110,7 @@ fn refusal(err: approvals_mod.Error) Reply {
             error.NotPending,
             error.NotApproved,
             error.NoLongerAllowed,
+            error.CheckFailed,
             error.NotRunning,
             => protocol.ERR_INVALID_STATE,
         },
