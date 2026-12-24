@@ -18,8 +18,16 @@ class VerdeApplication : Application() {
     val secureStore by lazy { AndroidSecureStore(this) }
     val viewCache by lazy { AndroidSecureStore(this, "view-cache") }
     internal val signals: AppSignals by lazy { AndroidAppSignals(this) }
-    /** For host connections: a Live call keeps them up while verde is in the background. */
-    internal val coreSignals: AppSignals by lazy { CallAwareSignals(signals, kotlinx.coroutines.MainScope()) }
+    /** Downloads to a picked document; process-wide, so they outlive the file's screen and the activity. */
+    internal val downloads: DownloadCenter by lazy {
+        val scope = MainScope()
+        DownloadCenter.create(this, scope, tapped = {
+            // The file picker returns just before verde is in front again.
+            scope.launch { withTimeoutOrNull(5_000) { signals.foreground.first { it } }?.let { DownloadJobs.schedule(this@VerdeApplication) } }
+        }) { DownloadNotices.ended(this, it, signals.foreground.value) }
+    }
+    /** For host connections: a Live call or a background download keeps them up while verde is in the background. */
+    internal val coreSignals: AppSignals by lazy { CallAwareSignals(signals, MainScope(), downloads.background) }
     /** Process-scoped so rotation and Activity recreation never relock; gates UI only. */
     internal val appLock by lazy { AppLockModel(secureStore, signals.foreground, { deviceSecure(this) }) }
     /** D-14 push; Firebase is initialized here only when this build has its config. */
@@ -30,6 +38,8 @@ class VerdeApplication : Application() {
         // Channels and FirebaseApp must exist before FCM delivers into VerdeMessagingService.
         PushChannels.create(this)
         initFirebase(this, PushBuild.current.firebase)
+        // Now rather than with the first download: partial files nobody will continue are deleted.
+        downloads
     }
 }
 

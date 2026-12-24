@@ -9,7 +9,6 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import androidx.compose.foundation.text.selection.SelectionContainer
 import kotlinx.coroutines.delay
-import android.provider.DocumentsContract
 import android.webkit.WebView
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -56,6 +55,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -85,6 +89,8 @@ internal const val FILE_SVG_TAG = "file-svg"
 internal const val FILE_EDITOR_TAG = "file-editor"
 internal const val FILE_EDIT_ERROR_TAG = "file-edit-error"
 internal const val FILE_EDIT_SAVING_TAG = "file-edit-saving"
+internal const val FILE_DOWNLOAD_TAG = "file-download"
+internal const val FILE_DOWNLOAD_PROGRESS_TAG = "file-download-progress"
 
 /**
  * D-12 entry: resolves a citation or diff path against the workspace root and opens it on the
@@ -103,6 +109,7 @@ internal fun FileRoute(
     hostId: String? = null,
     devices: List<DeviceProjection> = emptyList(),
     explorerRoots: List<ExplorerRoot> = emptyList(),
+    downloads: DownloadCenter? = appDownloads(),
 ) {
     val browseState by browse.state.collectAsState()
     val targetHostId = remember(hostId) { hostId?.takeIf { it.isNotEmpty() } ?: browse.state.value.hostId }
@@ -135,6 +142,7 @@ internal fun FileRoute(
                     targetResolver = if (!attached && editTarget == null && resolved != null) {
                         { host -> resolveWorkspaceEditTarget(host, resolved, workspaceId, workspaces?.items.orEmpty(), explorerRoots) }
                     } else null,
+                    downloads = downloads,
                 )
             }
         })
@@ -142,6 +150,10 @@ internal fun FileRoute(
     // Relative citations inside a viewed markdown file resolve against the same workspace and host.
     FileViewerScreen(model, LineTarget.of(line, endLine), onCitation, onBack, title = basename(rawPath), hostLabel = crossHostLabel)
 }
+
+/** The app's downloads; null in previews and tests that run without [VerdeApplication]. */
+@Composable
+internal fun appDownloads(): DownloadCenter? = (LocalContext.current.applicationContext as? VerdeApplication)?.downloads
 
 @Composable
 internal fun FileViewerScreen(
@@ -155,7 +167,9 @@ internal fun FileViewerScreen(
     val state by model.state.collectAsState()
     val media = LocalMediaPreviews.current?.previews
     val playOnOpen = remember(model) { media?.takePlay(model.path) == true }
-    val saving = model.download.collectAsState().value == DownloadStatus.Saving
+    val transfer = model.download.collectAsState().value
+    // One download per file: the banner replaces the Download buttons while it has something to say.
+    val saving = transfer != null
     val download = rememberDownload(model, title)
     // A cited line is only visible in the source; a plain markdown link opens formatted.
     var formatted by remember(model) { mutableStateOf(if (model.kind == ViewerKind.Html) ViewerPreferences.htmlPreview else target == null) }
@@ -222,11 +236,13 @@ internal fun FileViewerScreen(
             ) { Text(if (fullWidth) "Readable" else "Full width") }
             if (toggle != null) TextButton(onClick = { formatted = !formatted; if (model.kind == ViewerKind.Html) ViewerPreferences.htmlPreview = formatted }, modifier = buttonModifier.named(if (formatted) "Show source" else "Preview").testTag(FILE_MODE_TOGGLE_TAG)) { Text(toggle) }
             if (model.canDownload && state.problem != FileProblem.GatewayTooLarge) {
-                if (saving) CircularProgressIndicator(Modifier.padding(12.dp).size(24.dp).testTag("file-saving"), strokeWidth = 2.dp)
-                else IconButton(onClick = download, modifier = Modifier.named("Download file")) { Icon(DownloadIcon, contentDescription = null) }
+                if (!saving) IconButton(onClick = download, modifier = Modifier.named("Download file")) { Icon(DownloadIcon, contentDescription = null) }
             }
         }
-    }) {
+    }) { Column(Modifier.fillMaxSize()) {
+        if (transfer != null && transfer.phase != DownloadPhase.Saved) DownloadBanner(transfer, onRetry = model::retryDownload,
+            onChoose = download, onCancel = model::cancelDownload)
+        Box(Modifier.weight(1f).fillMaxWidth()) {
         val content = state.content
         val problem = state.problem
         when {
@@ -266,7 +282,8 @@ internal fun FileViewerScreen(
                 if (model.canDownload && problem in DOWNLOADABLE_PROBLEMS) download else null, saving)
             else -> Centered { CircularProgressIndicator(Modifier.testTag("file-loading")) }
         }
-    }
+        }
+    } }
     if (edit?.conflict == true) AlertDialog(onDismissRequest = model::dismissConflict,
         title = { Text("This file changed on the computer") },
         text = { SelectionContainer(modifier = Modifier.pointerHoverIcon(PointerIcon.Text)) {
@@ -321,36 +338,62 @@ private fun TextEditor(model: FileViewerModel, edit: FileEdit) {
 
 /**
  * Save-as for the original file, like the web viewer's Download: the system picker creates the
- * target document, then the model fetches the bytes and writes them there. Returns the launcher.
+ * target document, then [DownloadCenter] fetches the file and copies it there. Returns the launcher.
  */
 @Composable
 private fun rememberDownload(model: FileViewerModel, name: String): () -> Unit {
     val context = LocalContext.current
-    val status by model.download.collectAsState()
-    LaunchedEffect(status) {
-        val message = when (val current = status) {
-            DownloadStatus.Saved -> "Saved $name"
-            else -> null
-        } ?: return@LaunchedEffect
-        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    val saved = model.download.collectAsState().value?.takeIf { it.phase == DownloadPhase.Saved }
+    LaunchedEffect(saved?.id) {
+        if (saved == null) return@LaunchedEffect
+        Toast.makeText(context, "Saved ${saved.name}", Toast.LENGTH_SHORT).show()
         model.downloadShown()
-    }
-    (status as? DownloadStatus.Failed)?.let { failed ->
-        val (title, detail) = problemText(failed.problem, model.limit)
-        AlertDialog(onDismissRequest = model::downloadShown, title = { Text(title) },
-            text = { SelectionContainer(modifier = Modifier.pointerHoverIcon(PointerIcon.Text)) { Text(detail) } },
-            confirmButton = { TextButton(onClick = model::downloadShown) { Text("OK") } })
     }
     val mime = remember(model.path) { model.path?.let(::downloadMime) ?: "application/octet-stream" }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(mime)) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        val resolver = context.contentResolver
-        model.save(
-            write = { bytes -> (resolver.openOutputStream(uri, "wt") ?: error("unwritable")).use { bytes.copyTo(it, 64 * 1024) } },
-            discard = { DocumentsContract.deleteDocument(resolver, uri) },
-        )
+        if (uri != null) model.save(name, uri)
     }
     return remember(picker, name) { { picker.launch(name) } }
+}
+
+/** One strip above the file: how far its download is, with Cancel, or why it stopped, with Retry. */
+@Composable
+internal fun DownloadBanner(download: FileDownload, onRetry: () -> Unit, onChoose: () -> Unit, onCancel: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val failed = !download.phase.running
+    val button = Modifier.heightIn(min = 48.dp).pointerHoverIcon(PointerIcon.Hand)
+    val text = if (failed) colors.onErrorContainer else colors.onSurfaceVariant
+    Column(Modifier.fillMaxWidth().background(if (failed) colors.errorContainer else colors.surfaceVariant).testTag(FILE_DOWNLOAD_TAG)) {
+        Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            SelectionContainer(Modifier.weight(1f).padding(vertical = 8.dp).pointerHoverIcon(PointerIcon.Text)) {
+                Column {
+                    Text(downloadStatusText(download), style = MaterialTheme.typography.bodySmall, color = text,
+                        // Failures are announced; the running numbers are not.
+                        modifier = if (failed) Modifier.semantics { liveRegion = LiveRegionMode.Polite } else Modifier)
+                    val detail = when {
+                        download.phase == DownloadPhase.Failed && download.canResume && download.retryable ->
+                            "${downloadAmount(download.received, download.total)} is saved. Retry continues from there."
+                        !failed && download.phase != DownloadPhase.Saving && !DownloadJobs.supported ->
+                            "Keep verde open. If you leave, the download pauses and continues when you return."
+                        else -> null
+                    }
+                    if (detail != null) Text(detail, style = MaterialTheme.typography.bodySmall, color = text)
+                }
+            }
+            if (download.phase == DownloadPhase.SaveFailed) TextButton(onClick = onChoose, modifier = button.named("Choose another place")) { Text("Choose") }
+            else if (failed && download.retryable) TextButton(onClick = onRetry, modifier = button.named("Retry download")) { Text("Retry") }
+            if (download.phase != DownloadPhase.Saving) TextButton(onClick = onCancel,
+                modifier = button.named(if (failed) "Dismiss download" else "Cancel download")) { Text(if (failed) "Dismiss" else "Cancel") }
+        }
+        if (!failed) {
+            val spoken = "Download progress"
+            val state = downloadStatusText(download)
+            val fraction = download.fraction
+            val bar = Modifier.fillMaxWidth().testTag(FILE_DOWNLOAD_PROGRESS_TAG).semantics { contentDescription = spoken; stateDescription = state }
+            if (fraction == null || download.phase == DownloadPhase.Saving) LinearProgressIndicator(bar)
+            else LinearProgressIndicator({ fraction }, bar)
+        }
+    }
 }
 
 /** Material "Download" (the core icon set has none). */
@@ -408,26 +451,6 @@ internal fun problemText(problem: FileProblem, limit: Long): Pair<String, String
     FileProblem.Failed -> "Couldn't open the file" to "Something went wrong loading it."
 }
 
-internal fun downloadFailureText(problem: FileProblem): String = when (problem) {
-    FileProblem.Storage -> "The phone could not save this file. Check its free space and try again."
-    FileProblem.GatewayTooLarge -> "This file is too large to open on your phone (over 32 MB). Open it on your computer."
-    FileProblem.TooLarge -> "Too large to download (over ${sizeLabel(MAX_DOCUMENT_BYTES)})"
-    FileProblem.NotFound -> "File not found on the host"
-    FileProblem.Forbidden -> "Host refused file access. Check shared workspaces and phone permissions"
-    FileProblem.Offline -> "Can't reach the host. Check Tailscale and your connection"
-    FileProblem.Unavailable -> "Host not connected. Reconnect and try again"
-    FileProblem.Connecting -> "Wait for the connection, then try again."
-    FileProblem.Timeout -> "Download timed out. Try again"
-    FileProblem.Interrupted -> "Download interrupted. Return to verde and try again"
-    FileProblem.Busy -> "Too many files loading. Wait and try again"
-    FileProblem.ServerUnavailable -> "Host couldn't serve the file. Check verde on the host and retry"
-    FileProblem.Unauthorized -> "Phone access refused. Reconnect or pair this phone again"
-    FileProblem.Identity -> "Host identity not verified. Check the host's trust settings"
-    // Hosts before attachment downloads refuse HTML/SVG/scripts outright.
-    FileProblem.Unsupported -> "Update verde on the host to download this file type"
-    else -> "Couldn't download the file"
-}
-
 internal fun partialText(partial: FilePartial): String =
     "Showing the first ${sizeLabel(partial.shown)}" + if (partial.total > partial.shown) " of ${sizeLabel(partial.total)}" else ""
 
@@ -477,7 +500,7 @@ private fun ProblemState(message: Pair<String, String>, onRetry: (() -> Unit)?, 
         }
         if (onDownload != null) {
             Spacer(Modifier.height(12.dp))
-            Button(onClick = onDownload, enabled = !saving) { Text(if (saving) "Downloading…" else "Download file") }
+            Button(onClick = onDownload, enabled = !saving) { Text("Download file") }
         }
     }
 }

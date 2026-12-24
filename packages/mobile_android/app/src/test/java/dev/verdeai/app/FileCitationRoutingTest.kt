@@ -25,7 +25,6 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
-import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
 import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
@@ -48,6 +47,13 @@ class FileCitationRoutingTest {
     @After fun cleanup() {
         compose.runOnUiThread { models.clear() }
         compose.waitForIdle()
+    }
+
+    private object NoTargets : DownloadTargets {
+        override fun keep(uri: android.net.Uri) = Unit
+        override fun open(uri: android.net.Uri) = error("not used")
+        override fun release(uri: android.net.Uri) = Unit
+        override fun delete(uri: android.net.Uri) = Unit
     }
 
     private fun pump() = shadowOf(Looper.getMainLooper()).idle()
@@ -501,32 +507,28 @@ class FileCitationRoutingTest {
         await { compose.onAllNodesWithText("\"pdfs\":46", substring = true).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithContentDescription("Edit file").assertIsDisplayed()
 
-        // 4. DOCX previews as PDF (via /api/preview fallback when workspace.files.read returns external), downloads original .docx, and never offers text Edit.
+        // 4. DOCX previews as PDF (via /api/preview fallback when workspace.files.read returns external), offers the original .docx for download (DownloadCenterTest), and never offers text Edit.
+        val downloads = DownloadCenter(DownloadStore(java.nio.file.Files.createTempDirectory("downloads").toFile()), NoTargets, kotlinx.coroutines.MainScope())
         val docxModel = FileViewerModel(
             hosts, "sls", docxPath, decoders = TestDecoders,
             reader = { host -> readWorkspaceFile(host, "b9fb95249045d321", HOME_ROOT, "bi-platform/report-bundles/2026-fall/Fall-2026-Report-Bundle-Guide.docx") },
             saver = { host, save -> saveWorkspaceFile(host, "b9fb95249045d321", HOME_ROOT, "bi-platform/report-bundles/2026-fall/Fall-2026-Report-Bundle-Guide.docx", save) },
+            downloads = downloads,
         )
         await { docxModel.state.value.content is FileContent.Pdf }
         assertFalse(docxModel.canEdit())
-        val downloadedDocx = ByteArrayOutputStream()
-        docxModel.save(write = { it.copyTo(downloadedDocx) }, discard = {})
-        await { docxModel.download.value == DownloadStatus.Saved }
-        assertEquals("PK\u0003\u0004docx-original", downloadedDocx.toString(Charsets.UTF_8.name()))
+        assertTrue(docxModel.canDownload)
 
-        // 5. 25.3 MB ZIP shows Unsupported (no text Edit) and streams cleanly on Download.
+        // 5. 25.3 MB ZIP shows Unsupported (no text Edit) and offers Download.
         val zipModel = FileViewerModel(
             hosts, "sls", zipPath, decoders = TestDecoders,
             reader = { host -> readWorkspaceFile(host, "b9fb95249045d321", HOME_ROOT, "bi-platform/report-bundles/2026-fall/mirage_bundled_reports_fall_2026.zip") },
             saver = { host, save -> saveWorkspaceFile(host, "b9fb95249045d321", HOME_ROOT, "bi-platform/report-bundles/2026-fall/mirage_bundled_reports_fall_2026.zip", save) },
+            downloads = downloads,
         )
         await { zipModel.state.value.content is FileContent.Unsupported }
         assertFalse(zipModel.canEdit())
-        val downloadedZip = ByteArrayOutputStream()
-        zipModel.save(write = { it.copyTo(downloadedZip) }, discard = {})
-        await { zipModel.download.value == DownloadStatus.Saved }
-        assertEquals(1024, downloadedZip.size())
-        assertTrue(slsCore.fileOpens.any { it.path == zipPath && it.kind == FileKind.download })
+        assertTrue(zipModel.canDownload)
 
         // 6. Unauthorized path stays on Lightning and returns Forbidden ("No access") without Edit.
         val forbiddenModel = FileViewerModel(hosts, "lightning", "/etc/passwd", decoders = TestDecoders)

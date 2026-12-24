@@ -87,6 +87,9 @@ class CoreHost private constructor(
     /** Intent outcomes; announced only when a receipt is added, settled or evicted. */
     private val mutableOperations = MutableStateFlow<OperationsQuery?>(null)
     val operations = mutableOperations.asStateFlow()
+    /** Resumable downloads, up to four times a second while bytes arrive. */
+    private val mutableDownloads = MutableStateFlow<DownloadsView?>(null)
+    val downloads: StateFlow<DownloadsView?> = mutableDownloads.asStateFlow()
     private val mutableHome = MutableStateFlow<HomeQuery?>(null)
     val home = mutableHome.asStateFlow()
     /** The core's one "needs you" set (A5-9): every badge reads `needs_you` / `needs` from here. */
@@ -408,6 +411,7 @@ class CoreHost private constructor(
                             nextHosts = hosts; hostsChanged = true
                         }
                         "operations" -> { nextOperations = CoreJson.decodeFromJsonElement<OperationsQuery>(snapshot); operationsChanged = true }
+                        "downloads" -> mutableDownloads.value = CoreJson.decodeFromJsonElement<DownloadsQuery>(snapshot).data
                         "home" -> if (!wiped) { nextHome = CoreJson.decodeFromJsonElement<HomeQuery>(snapshot); homeChanged = true }
                         "attention" -> if (!wiped) { nextAttention = try { CoreJson.decodeFromJsonElement<AttentionQuery>(snapshot) } catch (_: Exception) { nextAttention }; attentionChanged = true }
                         "workspaces" -> if (!wiped) { nextWorkspaces = CoreJson.decodeFromJsonElement<WorkspacesQuery>(snapshot); workspacesChanged = true }

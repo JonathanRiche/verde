@@ -211,10 +211,12 @@ class LiveCallService : Service() {
 /**
  * The app's signals for host connections: a Live call counts as foreground, so the companion's tools
  * and transcript saving keep working while verde is in the background, as a call app's connection does.
+ * A file download the system lets run in the background ([DownloadJobService]) does the same.
  * App lock and push still follow the real foreground.
  */
-internal class CallAwareSignals(private val base: AppSignals, scope: CoroutineScope) : AppSignals {
-    override val foreground: StateFlow<Boolean> = combine(base.foreground, LiveCalls.active) { front, call -> front || call }
-        .stateIn(scope, SharingStarted.Eagerly, base.foreground.value || LiveCalls.active.value)
+internal class CallAwareSignals(private val base: AppSignals, scope: CoroutineScope,
+    downloads: StateFlow<Boolean> = MutableStateFlow(false)) : AppSignals {
+    override val foreground: StateFlow<Boolean> = combine(base.foreground, LiveCalls.active, downloads) { front, call, download -> front || call || download }
+        .stateIn(scope, SharingStarted.Eagerly, base.foreground.value || LiveCalls.active.value || downloads.value)
     override val network get() = base.network
 }

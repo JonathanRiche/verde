@@ -27,8 +27,8 @@ import java.util.UUID
 /**
  * D-12 file viewer. Bytes come from the core's authenticated `file_open` fetch (the host's bearer and TLS pin). Bounded previews stay in memory; downloads use private temporary
  * files, and range-capable hosts supply native audio through bounded reads. PDFs are handed to [PdfRenderer] through an anonymous in-memory file (memfd).
- * The one exception is an explicit Download, which writes the original bytes only to the
- * document the user picked in the system file picker.
+ * The one exception is an explicit Download, which [DownloadCenter] writes to the document the user
+ * picked in the system file picker; it outlives this viewer.
  */
 internal enum class ViewerKind { Text, Markdown, Image, Svg, Pdf, Office, Audio, Video, Html }
 
@@ -275,13 +275,6 @@ internal sealed interface FileContent {
 internal val DOWNLOADABLE_PROBLEMS = setOf(FileProblem.TooLarge, FileProblem.Unsupported, FileProblem.PreviewUnavailable,
     FileProblem.Binary, FileProblem.PdfNeedsNewerAndroid, FileProblem.Unreadable)
 
-internal sealed interface DownloadStatus {
-    data object Idle : DownloadStatus
-    data object Saving : DownloadStatus
-    data object Saved : DownloadStatus
-    data class Failed(val problem: FileProblem) : DownloadStatus
-}
-
 internal data class FileViewState(
     val loading: Boolean = true,
     val content: FileContent? = null,
@@ -435,6 +428,7 @@ internal class FileViewerModel(
     private val targetResolver: (suspend (CoreHost) -> WorkspaceFileTarget?)? = null,
     /** False when [path] is only a name, not a file the host would serve (a skill). */
     downloadable: Boolean = true,
+    private val downloads: DownloadCenter? = null,
 ) : ViewModel(), HighlightSource {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mutableState = MutableStateFlow(FileViewState(loading = path != null,
@@ -442,15 +436,15 @@ internal class FileViewerModel(
     val state = mutableState.asStateFlow()
     val kind = path?.let(::viewerKind) ?: ViewerKind.Text
     val limit = viewerLimit(kind)
-    val canDownload = path != null && downloadable
+    val canDownload = path != null && hostId != null && downloadable && downloads != null
     private var core: CoreHost? = null
     private var job: Job? = null
     private var fullLoadJob: Job? = null
     private var resolvedTarget: WorkspaceFileTarget? = null
     private val highlights = RenderCache(64).highlight
     private val highlightLock = Any()
-    private val mutableDownload = MutableStateFlow<DownloadStatus>(DownloadStatus.Idle)
-    val download = mutableDownload.asStateFlow()
+    /** This file's download, also one started earlier; null when there is none. */
+    val download: StateFlow<FileDownload?> = (downloads?.of(hostId, path) ?: flowOf(null)).stateIn(scope, SharingStarted.Eagerly, null)
     private val mutableEdit = MutableStateFlow<FileEdit?>(null)
     /** Non-null while the text editor is open. */
     val edit = mutableEdit.asStateFlow()
@@ -466,6 +460,7 @@ internal class FileViewerModel(
 
     init {
         if (path != null) scope.launch { observe(hostId) }
+        if (downloads != null) scope.launch { downloads.watch(hostId, path) }
     }
 
     private suspend fun observe(id: String?) = coroutineScope {
@@ -492,32 +487,17 @@ internal class FileViewerModel(
         load(host)
     }
 
-    /**
-     * Fetches the original file (never the Office preview) and hands it to [write], which targets
-     * the document the user just picked. [discard] removes that document if nothing was saved.
-     */
-    fun save(write: (java.io.InputStream) -> Unit, discard: () -> Unit) {
-        val target = path ?: return
-        if (state.value.problem == FileProblem.GatewayTooLarge) return
-        if (download.value == DownloadStatus.Saving) return
-        val host = core ?: run { discard(); mutableDownload.value = DownloadStatus.Failed(FileProblem.Unavailable); return }
-        mutableDownload.value = DownloadStatus.Saving
-        scope.launch {
-            val next = try {
-                when (val bytes = fetchBytes(host, target, FileKind.download, MAX_DOCUMENT_BYTES)) {
-                    is FileBody -> { withContext(Dispatchers.IO) { bytes.use { it.openStream().use(write) } }; DownloadStatus.Saved }
-                    else -> DownloadStatus.Failed((bytes as FileViewState).problem ?: FileProblem.Failed)
-                }
-            } catch (e: CancellationException) { withContext(NonCancellable + Dispatchers.IO) { runCatching(discard) }; throw e }
-                catch (_: Exception) { DownloadStatus.Failed(FileProblem.Failed) }
-            if (next is DownloadStatus.Failed) withContext(Dispatchers.IO) { runCatching(discard) }
-            if (next is DownloadStatus.Failed && next.problem == FileProblem.GatewayTooLarge) replace(FileViewState(loading = false, problem = FileProblem.GatewayTooLarge))
-            mutableDownload.value = next
-        }
+    /** Downloads the original file (never the Office preview) to the document the user just picked. */
+    fun save(name: String, destination: android.net.Uri) {
+        val center = downloads ?: return
+        val running = download.value
+        if (running?.phase == DownloadPhase.SaveFailed) center.saveTo(running.id, destination)
+        else if (running?.phase?.running != true) center.start(hostId ?: return, path ?: return, name, destination)
     }
-
-    /** Clears a reported save result. */
-    fun downloadShown() { if (download.value != DownloadStatus.Saving) mutableDownload.value = DownloadStatus.Idle }
+    fun retryDownload() { download.value?.let { downloads?.retry(it.id) } }
+    fun cancelDownload() { download.value?.let { downloads?.cancel(it.id) } }
+    /** Clears a reported result. */
+    fun downloadShown() { download.value?.let { downloads?.shown(it.id) } }
 
     private fun activeReader(): (suspend (CoreHost) -> Any?)? =
         reader ?: resolvedTarget?.let { t -> { host -> readWorkspaceFile(host, t.workspaceId, t.root, t.path) } }

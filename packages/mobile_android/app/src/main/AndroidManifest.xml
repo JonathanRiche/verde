@@ -14,6 +14,8 @@
     <!-- Live calls continue while verde is in the background (LiveCallService). -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <!-- A file download the user started continues in the background (DownloadJobService, Android 14+). -->
+    <uses-permission android:name="android.permission.RUN_USER_INITIATED_JOBS" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <!-- Android 11+ package visibility for the speech recognizer and text-to-speech services. -->
     <queries>
@@ -94,6 +96,9 @@
         <!-- D-14 push. Data-only FCM; the service decrypts through the core and posts the notification. -->
         <!-- A Live call in the background: microphone foreground service with an ongoing-call notification. -->
         <service android:name=".LiveCallService" android:exported="false" android:foregroundServiceType="microphone" />
+        <!-- A user-initiated data transfer job; only the system can bind to it. -->
+        <service android:name=".DownloadJobService" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
+        <receiver android:name=".DownloadCancelReceiver" android:exported="false" />
         <service android:name=".VerdeMessagingService" android:exported="false">
             <intent-filter>
                 <action android:name="com.google.firebase.MESSAGING_EVENT" />

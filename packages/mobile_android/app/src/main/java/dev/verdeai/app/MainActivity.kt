@@ -37,7 +37,7 @@ class MainActivity : ComponentActivity() {
             override fun <T : ViewModel> create(modelClass: Class<T>): T = when (modelClass) {
                 HostsModel::class.java -> HostsModel(app.secureStore, app.coreSignals, cache) { saved ->
                     CoreHost.create(Config(1, saved.id, saved.label, null, null, 1, "", 0uL),
-                        EffectExecutor(app.secureStore, saved.id, socketTrace = ConnectionDiagnostics::socket, terminalTiming = if (ConnectionDiagnostics.enabled) ConnectionDiagnostics::terminal else null),
+                        EffectExecutor(app.secureStore, saved.id, downloads = app.downloads.files(saved.id), socketTrace = ConnectionDiagnostics::socket, terminalTiming = if (ConnectionDiagnostics.enabled) ConnectionDiagnostics::terminal else null),
                         traceMetadata = if (ConnectionDiagnostics.enabled) ConnectionDiagnostics::core else null)
                 }
                 BrowseModel::class.java -> BrowseModel(hosts, cache, app.coreSignals)
@@ -48,6 +48,7 @@ class MainActivity : ComponentActivity() {
             } as T
         })
         hosts = provider[HostsModel::class.java]
+        app.downloads.attach(hosts)
         browse = provider[BrowseModel::class.java]
         val actions = provider[NotificationActionsModel::class.java]
         val push = pushControls(app, actions)
@@ -92,6 +93,8 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         pushDirectory?.let { (application as VerdeApplication).push.registrar.detach(it) }
         if (isFinishing) (application as VerdeApplication).appLock.cancelPrompt()
+        // The hosts' connections close with the activity; a rotation keeps them.
+        if (!isChangingConfigurations) (application as VerdeApplication).downloads.detach(hosts)
         super.onDestroy()
     }
     override fun onNewIntent(intent: Intent) {

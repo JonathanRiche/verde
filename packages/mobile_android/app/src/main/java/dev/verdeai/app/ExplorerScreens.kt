@@ -532,6 +532,7 @@ internal fun WorkspaceFileRoute(hosts: HostsModel, browse: BrowseModel, workspac
     onCitation: (FileCitation) -> Unit, onOpenThread: (String, String) -> Unit, onBack: () -> Unit) {
     val (explorer, hostId) = rememberExplorer(hosts, browse, workspaceId)
     val workspace = browse.state.collectAsState().value.workspaces?.items?.find { it.workspace_id == workspaceId }
+    val downloads = appDownloads()
     val model: FileViewerModel = viewModel(key = "wfile:$hostId:$workspaceId:${dirKey(root, path)}", factory = viewModelFactory {
         initializer {
             FileViewerModel(
@@ -542,6 +543,7 @@ internal fun WorkspaceFileRoute(hosts: HostsModel, browse: BrowseModel, workspac
                 previewRoot = absolute.takeIf { it.endsWith(path) }?.removeSuffix(path)?.trimEnd('/'),
                 saver = { host, save -> saveWorkspaceFile(host, workspaceId, root, path, save) },
                 fullReader = { host -> readWorkspaceFile(host, workspaceId, root, path, full = true) },
+                downloads = downloads,
             )
         }
     })

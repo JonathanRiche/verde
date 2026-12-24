@@ -44,6 +44,8 @@ class EffectExecutor(
     private val baseClient: OkHttpClient = OkHttpClient(),
     /** D-12: bodies of `file_fetch` effects, held in memory only until the viewer takes them. */
     val files: FileSink = FileSink(),
+    /** Partial files of resumable downloads; without it every download fails as "can't save". */
+    private val downloads: DownloadFiles? = null,
     private val socketTrace: (SocketTrace) -> Unit = {},
     private val terminalTiming: ((TerminalTiming) -> Unit)? = null,
 ) : AutoCloseable {
@@ -134,8 +136,13 @@ class EffectExecutor(
             is EffectTerminalOutput -> emit { n, w -> EventTerminalApplied(now_ms=n, wall_time_ms=w,
                 effect_id=effect.effect_id, generation=effect.generation, terminal_id=effect.terminal_id,
                 grid_revision="0", error=PlatformFailure(PlatformFailureCode.unavailable)) }
-            // Only emitted after download_start, which this app does not send yet.
-            is EffectDownloadFetch, is EffectDownloadWrite, is EffectDownloadStop, is EffectDownloadDelete -> Unit
+            is EffectDownloadFetch -> download(effect)
+            is EffectDownloadWrite -> attempts[effect.request_id]?.write(effect)
+            is EffectDownloadStop -> attempts[effect.request_id]?.stop()
+            is EffectDownloadDelete -> {
+                attempts.values.filter { it.effect.download_id == effect.download_id }.forEach { it.delete() }
+                downloads?.delete(effect.download_id)
+            }
             is EffectStateChanged -> error("state_change_requires_host")
         }
     }
@@ -162,7 +169,8 @@ class EffectExecutor(
         return url
     }
 
-    private fun client(url: HttpUrl, tls: Tls, timeout: Long): OkHttpClient {
+    /** [download]: `timeout` limits silence only, on a connection of its own. */
+    private fun client(url: HttpUrl, tls: Tls, timeout: Long, download: Boolean = false): OkHttpClient {
         require(tls.spki_sha256.matches(Regex("[0-9a-f]{64}"))) { "invalid_pin" }
         val digest = tls.spki_sha256.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
         val okhttpPin = "sha256/" + Base64.getEncoder().encodeToString(digest)
@@ -170,7 +178,7 @@ class EffectExecutor(
         // A trust-scoped pool avoids a TCP/TLS handshake for every terminal key/poll.
         var originalHeaders: Headers? = null
         val sent = AtomicBoolean(false)
-        return baseClient.newBuilder().dispatcher(networkDispatcher).connectionPool(pool(url, tls))
+        return baseClient.newBuilder().dispatcher(networkDispatcher).connectionPool(if (download) ConnectionPool(0, 1, TimeUnit.MILLISECONDS) else pool(url, tls))
             .eventListener(object : EventListener() {
                 override fun requestHeadersStart(call: Call) {
                     if (!sent.compareAndSet(false, true)) call.cancel()
@@ -195,10 +203,10 @@ class EffectExecutor(
             .certificatePinner(CertificatePinner.Builder().add(url.host, okhttpPin).build())
             // Bound connect/write timeouts at 5s so dead half-open sockets fail fast instead of
             // hanging 10s; parked chat tails still get their full `timeout` for read/call.
-            .connectTimeout(timeout.coerceIn(1, 5_000), TimeUnit.MILLISECONDS)
+            .connectTimeout(timeout.coerceIn(1, if (download) 15_000 else 5_000), TimeUnit.MILLISECONDS)
             .writeTimeout(timeout.coerceIn(1, 5_000), TimeUnit.MILLISECONDS)
             .readTimeout(timeout.coerceAtLeast(1), TimeUnit.MILLISECONDS)
-            .callTimeout(timeout.coerceAtLeast(1), TimeUnit.MILLISECONDS)
+            .callTimeout(if (download) 0 else timeout.coerceAtLeast(1), TimeUnit.MILLISECONDS)
             .build().also { clients.add(it) }
     }
 
@@ -385,6 +393,92 @@ class EffectExecutor(
         } catch (error: Exception) { client?.let(::release); done(null, transport(error)) }
     }
 
+    private val attempts = ConcurrentHashMap<String, DownloadAttempt>()
+
+    /** One `download_fetch`. The core's answer to its response decides whether a byte is written. */
+    private inner class DownloadAttempt(val effect: EffectDownloadFetch) {
+        private val decision = java.util.concurrent.LinkedBlockingQueue<java.util.Optional<EffectDownloadWrite>>()
+        @Volatile var call: Call? = null
+        @Volatile var stopped = false
+        @Volatile private var deleted = false
+        fun write(permission: EffectDownloadWrite) { decision.offer(java.util.Optional.of(permission)) }
+        fun stop() { stopped = true; decision.offer(java.util.Optional.empty()); call?.cancel() }
+        fun delete() { deleted = true; stop() }
+        /** Waits for `download_write`; null once the attempt was stopped instead. */
+        fun permission(): EffectDownloadWrite? = decision.take().orElse(null)?.takeUnless { stopped }
+        /** Under the same lock as [delete]'s file removal, so a deleted file is never created again. */
+        fun open(store: DownloadFiles, write: EffectDownloadWrite): DownloadFiles.Writer? = synchronized(store) {
+            if (stopped) null else store.open(effect.download_id, write.offset, write.total, write.validator)
+        }
+        fun done(position: Long, error: TransportFailure?) {
+            attempts.remove(effect.effect_id)
+            if (deleted) return
+            val result = if (stopped) failure(TransportFailureKind.cancelled, TransportFailureCode.cancelled) else error
+            emit { n, w -> EventDownloadDone(now_ms=n, wall_time_ms=w, effect_id=effect.effect_id, position=position, error=result) }
+        }
+    }
+
+    /**
+     * One GET of a resumable download into its private partial file (core-api.md §13). Pinned like
+     * every request, no redirects and no retries of its own; it ends only when nothing arrives.
+     */
+    private fun download(e: EffectDownloadFetch) {
+        val attempt = DownloadAttempt(e)
+        attempts[e.effect_id] = attempt
+        var client: OkHttpClient? = null
+        try {
+            val store = downloads ?: throw FileWriteFailure()
+            val url = secureUrl(e.url, e.tls)
+            val active = client(url, e.tls, e.idle_timeout_ms, download = true).also { client = it }
+            val request = Request.Builder().url(url).get()
+            e.headers.forEach { request.addHeader(it.name, it.value) }
+            val call = active.newCall(request.build())
+            attempt.call = call
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, error: IOException) { release(active); attempt.done(e.offset, transport(error)) }
+                override fun onResponse(call: Call, response: Response) {
+                    var position = e.offset
+                    val error = try { response.use { receive(attempt, store, it) { at -> position = at } }; null }
+                        catch (_: DownloadFiles.StalePartial) { position = 0; failure(TransportFailureKind.network, TransportFailureCode.reset) }
+                        catch (error: Exception) { transport(error) }
+                    release(active)
+                    attempt.done(position, error)
+                }
+            })
+            if (attempt.stopped) call.cancel()
+        } catch (error: Exception) { client?.let(::release); attempt.done(e.offset, transport(error)) }
+    }
+
+    private fun receive(attempt: DownloadAttempt, store: DownloadFiles, response: Response, moved: (Long) -> Unit) {
+        val id = attempt.effect.effect_id
+        val headers = response.headers.map { Header(it.first, it.second) }
+        emit { n, w -> EventDownloadResponse(now_ms=n, wall_time_ms=w, effect_id=id, status=response.code, headers=headers) }
+        val write = attempt.permission() ?: return
+        val input = response.body?.byteStream() ?: throw IOException()
+        // Before opening: after a restart at zero the old bytes no longer count, whatever happens next.
+        moved(write.offset)
+        val output = try { attempt.open(store, write) } catch (stale: DownloadFiles.StalePartial) { throw stale }
+            catch (_: IOException) { throw FileWriteFailure() } ?: return
+        var position = write.offset
+        try {
+            val buffer = ByteArray(64 * 1024)
+            var reported = now()
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                try { output.write(buffer, count) } catch (_: IOException) { throw FileWriteFailure() }
+                position += count
+                moved(position)
+                val at = now()
+                if (at - reported >= write.progress_interval_ms) {
+                    reported = at
+                    val reached = position
+                    emit { n, w -> EventDownloadProgress(now_ms=n, wall_time_ms=w, effect_id=id, position=reached) }
+                }
+            }
+        } finally { try { output.close() } catch (_: IOException) { } }
+    }
+
     private fun httpDone(e: EffectHttpRequest, status: Int?, headers: List<Header>, body: String?, error: TransportFailure?) = emit { n,w ->
         EventHttpResponse(now_ms=n, wall_time_ms=w, effect_id=e.effect_id, generation=e.generation, status=status, headers=headers, body_base64=body, error=error)
     }
@@ -494,6 +588,7 @@ class EffectExecutor(
         if (!closed.compareAndSet(false, true)) return
         completion = null
         calls.values.forEach { it.cancel() }; calls.clear()
+        attempts.values.forEach { it.stop() }
         sockets.values.forEach { it.trace(SocketTraceEvent.ExecutorClosed); it.socket.cancel() }; sockets.clear()
         probes.forEach { try { it.close() } catch (_: IOException) {} }; probes.clear()
         timers.values.forEach { it.cancel() }; timers.clear()

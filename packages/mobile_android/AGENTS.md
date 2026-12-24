@@ -34,6 +34,19 @@ and [core rules](../client_core/AGENTS.md) when changing the native bridge.
   push takes over. No foreground service for this. A Live call is the
   exception: it keeps the WS up from a microphone foreground service
   (`LiveCallService`) until the call ends or verde is swiped away.
+- File downloads (`DownloadCenter`, `DownloadFiles`): the core decides about
+  resuming and failing (`core-api.md` §13), the app moves the bytes. One
+  connection per download. They belong to the application, not to the file
+  screen, and everything needed to resume is on disk before it is needed,
+  because Stop in the system's Task Manager kills the process without a word.
+  Such a download comes back as stopped and waits for Retry.
+- On Android 14+ a user-initiated data transfer job (`DownloadJobService`)
+  keeps the host connection up while downloads run. Schedule it only from a tap
+  on Download or Retry with verde in front (an Android and Play rule); a
+  download that goes on by itself runs without one. Before Android 14, and
+  whenever the job isn't allowed, a download pauses in the background and
+  continues when verde is opened. No foreground service type and no WorkManager
+  for downloads.
 - Network change: reconnect with the core's jittered backoff (it also ends a
   background hold).
 - Connection UI: show nothing until the host's `connection_notice`; then a slim,
