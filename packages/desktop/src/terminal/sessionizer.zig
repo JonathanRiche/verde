@@ -20836,20 +20836,74 @@ fn findRemoteTaskForCall(conn: zqlite.Conn, arena: std.mem.Allocator, params: st
     return findRemoteTaskFor(conn, arena, if (sender) |companion| companion.companion_id else null, turn_id);
 }
 
-/// Why an agent without the right to answer for this remote turn may not stop
-/// it; null when it may, because the turn is not waiting as far as A knows. The
-/// stop is then marked as an agent's (`via_agent`), so that a B that knows this
-/// rule still refuses if the turn began to wait since. An older B stops it.
-/// `sender`: whether the caller is the companion that sent the turn.
-fn remoteStopRefusal(svc: *StoreService, arena: std.mem.Allocator, task: remote_hosts_store.RemoteTask, sender: bool) ?[]const u8 {
-    const state = remote_hosts_store.TaskState.parse(task.state) orelse return approval_policy.REFUSAL;
-    if (!state.mayBeWaiting()) return null;
-    if (!sender or state != .waiting_approval) return approval_policy.REFUSAL;
-    lockStoreService(svc);
-    defer svc.mutex.unlock();
-    // On an error too: it may not be allowed to watch.
-    const hidden = companion_rules.checkRemote(svc.store.conn, arena, task.companion_id, task.runtime_id, task.workspace_id, task.local_thread_id, .watch) catch return approval_policy.REFUSAL;
-    return if (hidden == null) approval_policy.WAITING_REFUSAL else approval_policy.REFUSAL;
+/// A turn on another machine that an agent without the right to answer for it
+/// wants to stop.
+const RemoteStop = struct {
+    profile_id: []const u8,
+    runtime_id: []const u8,
+    instance_id: ?[]const u8 = null,
+    host_label: []const u8,
+    turn_id: []const u8,
+    /// Its record on this machine, if it has one.
+    task: ?remote_hosts_store.RemoteTask,
+    /// The companion that may hear what the turn is doing, unless its rules
+    /// hide the chat. Null: only that it was refused.
+    teller: ?[]const u8,
+    workspace_id: []const u8,
+    thread_id: ?[]const u8,
+};
+
+/// What `chat.turn.tail` on the other machine says about a stop. Anything it
+/// does not know is `unclear`: a newer Verde may wait under another name.
+fn remoteTurnStoppable(reply_json: []const u8, arena: std.mem.Allocator) enum { waiting, stoppable, unclear } {
+    const reply = std.json.parseFromSliceLeaky(std.json.Value, arena, reply_json, .{}) catch return .unclear;
+    const result = if (reply == .object) reply.object.get("result") orelse return .unclear else return .unclear;
+    if (result != .object) return .unclear;
+    if ((result.object.get("pending_approval") orelse .null) != .null) return .waiting;
+    const status = jsonString(result.object.get("status") orelse .null) orelse return .unclear;
+    if (std.mem.eql(u8, status, "waiting_approval")) return .waiting;
+    for ([_][]const u8{ "accepted", "running", "completed", "failed", "aborted", "interrupted" }) |known|
+        if (std.mem.eql(u8, status, known)) return .stoppable;
+    return .unclear;
+}
+
+/// The answer to an agent that may not stop this remote turn; null when it may,
+/// because the turn is not waiting. What this machine last heard decides; for a
+/// turn it has no record of, or no contact about, it asks the other machine. The
+/// stop then goes out marked as an agent's (`via_agent`), so that a B that knows
+/// this rule still refuses if the turn began to wait since. An older B stops it.
+fn remoteStopRefusal(daemon: *Daemon, svc: *StoreService, arena: std.mem.Allocator, id_value: std.json.Value, stop: RemoteStop) !?[]u8 {
+    const allocator = daemon.allocator;
+    const recorded: ?remote_hosts_store.TaskState = if (stop.task) |task| remote_hosts_store.TaskState.parse(task.state) else null;
+    if (recorded) |state| if (!state.mayBeWaiting()) return null;
+    if (recorded != .waiting_approval) {
+        var params: std.json.ObjectMap = .empty;
+        try params.put(arena, "turn_id", .{ .string = stop.turn_id });
+        // Past every event: only what the turn is doing.
+        try params.put(arena, "after_seq", .{ .integer = std.math.maxInt(u32) });
+        try params.put(arena, "max_bytes", .{ .integer = REMOTE_CHAT_TAIL_MAX_BYTES });
+        var outcome = daemon.remote_hosts.call(.foreground, stop.profile_id, stop.runtime_id, stop.instance_id, "chat.turn.tail", .{ .object = params }) catch |err| {
+            var err_info = try mapRemoteCallError(arena, err, stop.host_label, remote_hosts.toolRequiredScope("tail_chat_turn"));
+            err_info.message = try std.fmt.allocPrint(arena, "{s} The chat was not stopped, because Verde can't tell whether it is waiting for an approval.", .{err_info.message});
+            return try remoteHostErrorResponse(allocator, id_value, err_info);
+        };
+        defer outcome.deinit(allocator);
+        if (outcome.rpc_error_code) |code| return try errorResponseAlloc(allocator, id_value, code, outcome.rpc_error_message orelse "the other machine did not say what this chat is doing, so it was not stopped");
+        switch (remoteTurnStoppable(outcome.json, arena)) {
+            .stoppable => return null,
+            .waiting => {},
+            .unclear => return try errorResponseAlloc(allocator, id_value, approval_policy.REFUSAL_CODE, try std.fmt.allocPrint(arena, "Verde can't tell what this chat on \"{s}\" is doing, so it was not stopped. Try again, or ask the user to stop it.", .{stop.host_label})),
+        }
+    }
+    const told = blk: {
+        const companion_id = stop.teller orelse break :blk false;
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        // On an error too: it may not be allowed to watch.
+        const hidden = companion_rules.checkRemote(svc.store.conn, arena, companion_id, stop.runtime_id, stop.workspace_id, stop.thread_id, .watch) catch break :blk false;
+        break :blk hidden == null;
+    };
+    return try errorResponseAlloc(allocator, id_value, approval_policy.REFUSAL_CODE, if (told) approval_policy.WAITING_REFUSAL else approval_policy.REFUSAL);
 }
 
 fn remoteTurnControlResponse(
@@ -20876,16 +20930,13 @@ fn remoteTurnControlResponse(
         break :blk try findRemoteTaskFor(svc.store.conn, arena, companion.id, requested_turn_id);
     };
     const turn_id = if (maybe_task) |task| task.turn_id else requested_turn_id;
-    // Without a task of its own the companion has no proof it sent this turn,
-    // nor can this machine tell whether the turn waits for an approval.
+    // Without a task of its own the companion has no proof it sent this turn.
     const here = if (maybe_task) |task| std.mem.eql(u8, task.runtime_id, host_runtime_id) else false;
     const own = here and std.mem.eql(u8, maybe_task.?.companion_id, companion.id);
     const stopping = std.mem.eql(u8, tool_name, "stop_chat_turn");
-    if (std.mem.eql(u8, tool_name, "approve_chat_turn") or (stopping and !here)) {
-        if (!own or !proven) {
-            auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, null, null, "companion_restricted", "task_owner");
-            return try errorResponseAlloc(allocator, id_value, approval_policy.REFUSAL_CODE, approval_policy.REFUSAL);
-        }
+    if (std.mem.eql(u8, tool_name, "approve_chat_turn") and !(own and proven)) {
+        auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, null, null, "companion_restricted", "task_owner");
+        return try errorResponseAlloc(allocator, id_value, approval_policy.REFUSAL_CODE, approval_policy.REFUSAL);
     }
     if (maybe_task) |task| {
         if (!std.mem.eql(u8, task.companion_id, companion.id) and !std.mem.eql(u8, task.parent_thread_id, companion.thread_id)) {
@@ -20893,10 +20944,26 @@ fn remoteTurnControlResponse(
             auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, task.workspace_id, task.local_thread_id, "companion_restricted", "task_owner");
             return try remoteHostErrorResponse(allocator, id_value, err_info);
         }
-        if (stopping and !(own and proven)) if (remoteStopRefusal(svc, arena, task, own)) |refusal| {
-            auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, task.workspace_id, task.local_thread_id, approval_policy.REFUSAL_CODE, "waiting_approval");
-            return try errorResponseAlloc(allocator, id_value, approval_policy.REFUSAL_CODE, refusal);
-        };
+    }
+    // The record of a turn on another machine says nothing about this one.
+    const task_here = if (here) maybe_task else null;
+    if (stopping and !(own and proven)) {
+        const workspace_id = if (task_here) |task| task.workspace_id else jsonString(args_obj.get("workspace_id") orelse .null) orelse "";
+        const thread_id = if (task_here) |task| task.local_thread_id else jsonString(args_obj.get("local_thread_id") orelse .null);
+        if (try remoteStopRefusal(daemon, svc, arena, id_value, .{
+            .profile_id = resolved.profile_id,
+            .runtime_id = host_runtime_id,
+            .host_label = resolved.label,
+            .turn_id = turn_id,
+            .task = task_here,
+            // Without a record it could look at the turn itself.
+            .teller = if (own or !here) companion.id else null,
+            .workspace_id = workspace_id,
+            .thread_id = thread_id,
+        })) |refusal| {
+            auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, workspace_id, thread_id, approval_policy.REFUSAL_CODE, "may_be_waiting");
+            return refusal;
+        }
     }
 
     const rpc_method: []const u8 = if (std.mem.eql(u8, tool_name, "tail_chat_turn"))
@@ -20944,7 +21011,7 @@ fn remoteTurnControlResponse(
     }
 
     // Update local remote_tasks cache after approval or cancel.
-    if (maybe_task) |task| {
+    if (task_here) |task| {
         if (std.mem.eql(u8, tool_name, "approve_chat_turn")) {
             const decision = jsonString(args_obj.get("decision") orelse .null) orelse "approve";
             lockStoreService(svc);
@@ -21049,10 +21116,20 @@ fn forwardRemoteTurnRpc(
     }
 
     const unproven_stop = !may_end_request and std.mem.eql(u8, rpc_method, "chat.turn.cancel");
-    // Through MCP only the companion that sent the turn gets this far.
-    if (unproven_stop) if (remoteStopRefusal(svc, arena, task, via_mcp)) |refusal| {
-        auditRemoteCall(daemon, task.companion_id, task.runtime_id, task.host_label, tool_name, task.workspace_id, task.local_thread_id, approval_policy.REFUSAL_CODE, "waiting_approval");
-        return try errorResponseAlloc(allocator, id_value, approval_policy.REFUSAL_CODE, refusal);
+    if (unproven_stop) if (try remoteStopRefusal(daemon, svc, arena, id_value, .{
+        .profile_id = task.profile_id,
+        .runtime_id = task.runtime_id,
+        .instance_id = if (task.instance_id.len > 0) task.instance_id else null,
+        .host_label = task.host_label,
+        .turn_id = task.turn_id,
+        .task = task,
+        // Through MCP only the companion that sent the turn gets this far.
+        .teller = if (via_mcp) task.companion_id else null,
+        .workspace_id = task.workspace_id,
+        .thread_id = task.local_thread_id,
+    })) |refusal| {
+        auditRemoteCall(daemon, task.companion_id, task.runtime_id, task.host_label, tool_name, task.workspace_id, task.local_thread_id, approval_policy.REFUSAL_CODE, "may_be_waiting");
+        return refusal;
     };
 
     if (!daemon.remote_hosts.isEnabled()) {
@@ -44894,6 +44971,13 @@ test "an agent stops a turn waiting for an approval only where it could answer i
             try std.testing.expectEqualStrings(approval_policy.REFUSAL_CODE, err.get("code").?.string);
             try std.testing.expectEqualStrings(message, err.get("message").?.string);
         }
+        fn outOfContact(d: *Daemon, a: std.mem.Allocator, marks: anytype) !void {
+            const err = (try S.stop(d, a, "turn-remote", marks)) orelse return error.TestExpectedRefusal;
+            const message = err.get("message").?.string;
+            try std.testing.expect(!std.mem.eql(u8, err.get("code").?.string, approval_policy.REFUSAL_CODE));
+            try std.testing.expect(std.mem.indexOf(u8, message, "Office") != null);
+            try std.testing.expect(std.mem.indexOf(u8, message, "was not stopped") != null);
+        }
         /// Allowed here, so it fails only on reaching the machine.
         fn forwarded(d: *Daemon, a: std.mem.Allocator, marks: anytype) !void {
             const code = try S.failed(d, a, "turn-remote", marks);
@@ -44904,7 +44988,7 @@ test "an agent stops a turn waiting for an approval only where it could answer i
     const hers = .{ .via_mcp = true, .caller_token = fresh_token };
     // Hers, but without proof: a key that is not hers beside her token.
     const unproven = .{ .via_mcp = true, .caller_token = fresh_token, .chat_key = peer_key };
-    for ([_][]const u8{ "waiting_approval", "unreachable", "lost", "running" }, 0..) |value, index| {
+    for ([_][]const u8{ "waiting_approval", "unreachable", "lost", "access_revoked", "running" }, 0..) |value, index| {
         try S.state(&daemon, value);
         try R.forwarded(&daemon, arena, hers);
         try R.forwarded(&daemon, arena, .{});
@@ -44913,10 +44997,11 @@ test "an agent stops a turn waiting for an approval only where it could answer i
                 try R.refusedWith(&daemon, arena, unproven, waiting);
                 try R.refusedWith(&daemon, arena, .{ .via_agent = true }, approval_policy.REFUSAL);
             },
-            // Out of contact nobody here knows whether it waits.
-            1, 2 => {
-                try R.refusedWith(&daemon, arena, unproven, approval_policy.REFUSAL);
-                try R.refusedWith(&daemon, arena, .{ .via_agent = true }, approval_policy.REFUSAL);
+            // Out of contact nobody here knows whether it waits: the machine
+            // is asked, and can't be reached. That is what the agent hears.
+            1, 2, 3 => {
+                try R.outOfContact(&daemon, arena, unproven);
+                try R.outOfContact(&daemon, arena, .{ .via_agent = true });
             },
             else => {
                 try R.forwarded(&daemon, arena, unproven);
@@ -44927,6 +45012,22 @@ test "an agent stops a turn waiting for an approval only where it could answer i
         try std.testing.expectEqualStrings("companion_restricted", try S.failed(&daemon, arena, "turn-remote", .{ .via_mcp = true, .caller_token = otto_token }));
         try std.testing.expectEqualStrings("companion_caller_required", try S.failed(&daemon, arena, "turn-remote", .{ .via_mcp = true }));
     }
+}
+
+test "only a remote turn known not to wait may be stopped" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        \\{"result":{"status":"waiting_approval","pending_approval":null}}
+        ,
+        \\{"result":{"status":"running","pending_approval":{"call_id":"c"}}}
+        ,
+    }) |reply| try std.testing.expectEqual(.waiting, remoteTurnStoppable(reply, arena));
+    for ([_][]const u8{ "accepted", "running", "completed", "failed", "aborted", "interrupted" }) |status|
+        try std.testing.expectEqual(.stoppable, remoteTurnStoppable(try std.fmt.allocPrint(arena, "{{\"result\":{{\"status\":\"{s}\"}}}}", .{status}), arena));
+    for ([_][]const u8{ "", "[]", "{}", "{\"result\":1}", "{\"result\":{}}", "{\"result\":{\"status\":\"paused_for_review\"}}" }) |reply|
+        try std.testing.expectEqual(.unclear, remoteTurnStoppable(reply, arena));
 }
 
 test "a turn that starts to wait just as an agent stops it follows the rule" {

@@ -1441,6 +1441,33 @@ pub fn run(
             try waitTurnTerminalOnClient(io, &client_b, turn_id);
             try waitRemoteTaskState(io, runner_a.daemon(), conn_a, turn_id, "canceled");
         }
+        // A lost touch with it (`lost` is final here): B is asked, whichever
+        // way she names the turn, and only one that waits is left alone.
+        const write_a = try zqlite.open(db_a_path, zqlite.OpenFlags.ReadWrite | zqlite.OpenFlags.EXResCode);
+        defer write_a.close();
+        try write_a.busyTimeout(5_000);
+        for ([_][]const u8{ "orchestration approval", "slow steer target", "slow steer target" }, [_][]const u8{ "waiting_approval", "running", "running" }, [_][]const u8{ "remote-it-t4d-lost-waits", "remote-it-t4d-lost-runs", "remote-it-t4d-lost-runs-host" }, 0..) |prompt, state, id, index| {
+            const next = try callMcpTool(arena, io, "send_chat_message", .{ .host = "lightning", .workspace_id = "ws-b", .local_thread_id = remote_thread_t3, .parent_thread_id = cmp_thread, .turn_id = id, .prompt = prompt }, cmp_token);
+            if (next.is_error) return error.T4dSendFailed;
+            const turn_id = jsonStr(jsonObjField(next.payload, "turn_id")) orelse return error.T4dSendFailed;
+            try waitRemoteTaskState(io, runner_a.daemon(), conn_a, turn_id, state);
+            try write_a.exec("update remote_tasks set state='lost' where turn_id=?", .{turn_id});
+            const by_id = try callMcpTool(arena, io, "stop_chat_turn", .{ .turn_id = turn_id }, if (index == 2) null else cmp_token);
+            if (index == 1) {
+                if (by_id.is_error) return error.T4dLostStopRefused;
+            } else if (!by_id.is_error) return error.T4dLostStopNotRefused;
+            if (index == 0 and !std.mem.eql(u8, errorCodeOf(by_id) orelse "", "access_denied")) return error.T4dLostStopNotRefused;
+            if (index != 1) {
+                const named = try callMcpTool(arena, io, "stop_chat_turn", .{ .host = "lightning", .turn_id = turn_id }, cmp_token);
+                if (named.is_error != (index == 0)) return error.T4dLostHostStop;
+            }
+            if (index == 0) {
+                const kept = try client_b.call("chat.turn.tail", .{ .turn_id = turn_id });
+                if (!std.mem.eql(u8, jsonStr(jsonObjField(kept.response.result, "status")) orelse "", "waiting_approval")) return error.T4dTurnOnBWasStopped;
+                _ = try client_b.call("chat.turn.cancel", .{ .turn_id = turn_id });
+            }
+            try waitTurnTerminalOnClient(io, &client_b, turn_id);
+        }
         std.debug.print("remote_hosts_it: PASS T4d (tasks/cancel needs the companion)\n", .{});
     }
 
@@ -1462,10 +1489,20 @@ pub fn run(
 
         // She is at work, so nothing but the turn itself stands in the way.
         try holdCompanionAtWork(io, &client_a, cmp_thread, "juniper-works-3");
-        // A has no record of it, so it cannot tell that B waits. (Once she has
+        // A has no record of it, so it asks B, which waits. (Once she has
         // sent something under this id, the id means her own turn to her.)
         const stop = try callMcpTool(arena, io, "stop_chat_turn", .{ .host = "lightning", .turn_id = person_turn }, cmp_token);
         if (!stop.is_error or !std.mem.eql(u8, errorCodeOf(stop) orelse "", "access_denied")) return error.T4eStoppedPersonsTurn;
+        if (std.mem.indexOf(u8, stop.raw_text, "is waiting for an approval") == null) return error.T4eRefusalText;
+        // One that only runs she stops, as any chat here; one B does not have is not found.
+        _ = try client_b.call("chat.turn.start", .{ .turn_id = "persons-running-turn", .workspace_id = "ws-b", .repository_id = "primary", .local_thread_id = "persons-other-chat", .prompt = "slow steer target", .thread_title = "Person's other chat", .provider = "codex", .harness = "local_cli" });
+        const running = try callMcpTool(arena, io, "stop_chat_turn", .{ .host = "lightning", .turn_id = "persons-running-turn" }, cmp_token);
+        if (running.is_error) return error.T4eRunningStopRefused;
+        try waitTurnTerminalOnClient(io, &client_b, "persons-running-turn");
+        const stopped = try client_b.call("chat.turn.tail", .{ .turn_id = "persons-running-turn" });
+        if (!std.mem.eql(u8, jsonStr(jsonObjField(stopped.response.result, "status")) orelse "", "aborted")) return error.T4eRunningNotStopped;
+        const missing = try callMcpTool(arena, io, "stop_chat_turn", .{ .host = "lightning", .turn_id = "no-such-turn-on-b" }, cmp_token);
+        if (!missing.is_error or !std.mem.eql(u8, errorCodeOf(missing) orelse "", "not_found")) return error.T4eMissingTurn;
         // Into the person's own chat and into one of hers, twice each: a retry claims nothing either.
         for ([_][]const u8{ person_chat, remote_thread_t3 }) |thread| for (0..2) |_| {
             const claim = try callMcpTool(arena, io, "send_chat_message", .{ .host = "lightning", .workspace_id = "ws-b", .local_thread_id = thread, .parent_thread_id = cmp_thread, .turn_id = person_turn, .prompt = "hi" }, cmp_token);
@@ -1612,6 +1649,16 @@ pub fn run(
             const d_n = dc.int(0);
             dc.deinit();
             if (d_n != 0) return error.T8UnreachableSpammedDelivery;
+        }
+
+        // She has no turn of her own, so her stop needs to know what t8 is
+        // doing. Neither way of asking says it waits: B can't be reached.
+        for ([_]McpCallResult{
+            try callMcpTool(arena, io, "stop_chat_turn", .{ .turn_id = t8 }, cmp_token),
+            try callMcpTool(arena, io, "stop_chat_turn", .{ .host = "lightning", .turn_id = t8 }, cmp_token),
+        }) |stop| {
+            if (!stop.is_error or !std.mem.eql(u8, errorCodeOf(stop) orelse "", "host_offline")) return error.T8StopDidNotSayOffline;
+            if (std.mem.indexOf(u8, stop.raw_text, "retry") == null) return error.T8StopDidNotSayRetry;
         }
 
         // Send while offline fails fast with `host_offline` and leaves NO row in remote_tasks!
