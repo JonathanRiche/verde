@@ -44707,6 +44707,66 @@ test "a chat an agent opens gets the level of its opener's running turn, never m
     try std.testing.expectEqualStrings("full_access", try A.saved(&daemon, arena, "keyless-2"));
 }
 
+test "a Codex chat with a proven key gives its own level on, and one without counts as unproven" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const A = AccessTest;
+    try A.addWorkspace(&daemon, root);
+
+    const C = struct {
+        /// What the MCP layer passes on for a chat whose key Codex was given.
+        fn proof(d: *Daemon, a: std.mem.Allocator, turn: *ChatTurn, conversation: []const u8) ![]const u8 {
+            beginTurnChatKey(d, turn);
+            defer leaveTurnChatKey();
+            const own = try codex_chat_keys.keyFor(codex_chat_keys.currentTurn().?, 1, conversation, .{ .url = "http://127.0.0.1:1/mcp", .cwd = "/repo" });
+            turn.codex_key.store(.given, .release);
+            return std.fmt.allocPrint(a, "{s} {s} {s}", .{ own, conversation, conversation });
+        }
+    };
+    const boss = try A.running(&daemon, "ws", "boss", .codex, .full_access);
+    const boss_proof = try C.proof(&daemon, arena, boss, "c-boss");
+    const careful = try A.running(&daemon, "ws", "careful", .codex, .supervised);
+    const careful_proof = try C.proof(&daemon, arena, careful, "c-careful");
+
+    // Proven: each gives on its own level, whoever else is running.
+    const from_careful = try A.open(&daemon, arena, "from-careful", "claude", null, .{ .via_mcp = true, .chat_key = careful_proof });
+    try A.gets(&daemon, arena, "from-careful", from_careful, .supervised);
+    try std.testing.expect(std.mem.indexOf(u8, (try testIssueResult(from_careful)).get(access_level.NOTE_FIELD).?.string, access_level.Reason.opener.sentence(.supervised)) != null);
+    try A.refused(&daemon, arena, "more", try A.open(&daemon, arena, "more", "claude", "full_access", .{ .via_mcp = true, .chat_key = careful_proof }));
+    try A.gets(&daemon, arena, "from-boss", try A.open(&daemon, arena, "from-boss", "opencode", null, .{ .via_mcp = true, .chat_key = boss_proof }), .full_access);
+    // The key counts in its own conversation only.
+    const borrowed = try std.fmt.allocPrint(arena, "{s} c-careful c-careful", .{boss_proof[0..std.mem.indexOfScalar(u8, boss_proof, ' ').?]});
+    try A.gets(&daemon, arena, "borrowed", try A.open(&daemon, arena, "borrowed", "claude", null, .{ .via_mcp = true, .chat_key = borrowed }), .supervised);
+    // Codex has its key, so a call without one is not from there.
+    try A.gets(&daemon, arena, "keyless", try A.open(&daemon, arena, "keyless", "claude", null, .{ .via_mcp = true }), .full_access);
+
+    for ([_]codex_chat_keys.Outcome{ .withheld, .cannot, .undecided }) |outcome| {
+        errdefer std.debug.print("{t}\n", .{outcome});
+        careful.codex_key.store(outcome, .release);
+        const name = @tagName(outcome);
+        const reply = try A.open(&daemon, arena, name, "claude", null, .{ .via_mcp = true });
+        try A.gets(&daemon, arena, name, reply, .supervised);
+        try std.testing.expect(std.mem.indexOf(u8, (try testIssueResult(reply)).get(access_level.NOTE_FIELD).?.string, access_level.Reason.unproven.sentence(.supervised)) != null);
+        const wants_more = try std.fmt.allocPrint(arena, "more-{s}", .{name});
+        try A.refused(&daemon, arena, wants_more, try A.open(&daemon, arena, wants_more, "claude", "full_access", .{ .via_mcp = true }));
+        // That is no reason to hold back one that proves itself.
+        const proven = try std.fmt.allocPrint(arena, "boss-{s}", .{name});
+        try A.gets(&daemon, arena, proven, try A.open(&daemon, arena, proven, "claude", null, .{ .via_mcp = true, .chat_key = boss_proof }), .full_access);
+    }
+}
+
 test "an agent's turn never raises the level of its chat" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
