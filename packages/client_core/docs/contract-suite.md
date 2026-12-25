@@ -12,6 +12,8 @@ mise run mobile-core-contract   # zig build contract --release=safe
 It is a separate task, not a dependency of `mobile-core-test`. The step first
 builds `verde-daemon` (`daemon-exe`, no provider bridge bundle) and `verde-web`
 into `zig-out/contract/`, then runs the suite. It runs on Linux only.
+`.github/workflows/mobile-core-contract.yml` runs it on pushes to master that
+touch its sources.
 
 ## Topology
 

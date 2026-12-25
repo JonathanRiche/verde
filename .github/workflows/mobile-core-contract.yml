@@ -1,0 +1,68 @@
+name: Mobile core contract
+# The real mobile core against a real daemon and verde-web (packages/client_core/docs/contract-suite.md).
+on:
+  push:
+    branches: [master]
+    # Everything the three are built from. The daemon's sources live in packages/desktop/src.
+    paths:
+      - .github/workflows/mobile-core-contract.yml
+      - packages/client_core/**
+      - packages/daemon/**
+      - packages/desktop/src/**
+      - packages/fff_build/**
+      - packages/headless/**
+      - packages/web_app/build.zig*
+      - packages/web_app/src/**
+      - packages/zig_dif/**
+      - packages/zig_markdown/**
+      - packages/zig_treesitter/**
+      - vendor/fff/**
+      # The desktop's screens, except the few files the daemon shares.
+      - '!packages/desktop/src/ui/**'
+      - packages/desktop/src/ui/colors.zig
+      - packages/desktop/src/ui/host.zig
+      - packages/desktop/src/ui/theme.zig
+      - '!packages/**/*.md'
+permissions:
+  contents: read
+concurrency:
+  group: mobile-core-contract-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      ZIG_VERSION: 0.17.1
+      ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.cache/zig-global
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            .cache/zig-global
+            ~/.cargo/registry
+            vendor/fff/target
+          key: mobile-core-contract-zig-${{ env.ZIG_VERSION }}-${{ hashFiles('packages/daemon/build.zig.zon', 'packages/client_core/build.zig.zon', 'vendor/fff/Cargo.lock') }}
+          restore-keys: |
+            mobile-core-contract-zig-${{ env.ZIG_VERSION }}-
+
+      # fff (Rust) generates its zlob bindings with libclang and compiles vendored C.
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang libclang-dev
+          rustup toolchain install stable --profile minimal --no-self-update
+
+      - name: Install Zig
+        run: |
+          curl -fL --retry 5 --retry-delay 2 "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
+          tar -xf zig.tar.xz
+          echo "$PWD/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
+
+      - name: Run the contract suite
+        working-directory: packages/client_core
+        run: zig build contract --release=safe
