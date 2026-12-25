@@ -661,8 +661,9 @@ final class LiveVoice {
                 let model = TranscriptModel(browse: companion.browse, workspaceID: item.workspaceID, threadID: item.threadID)
                 model.start()
                 model.setVisible(true)
-                let sent = await model.decideFromNotification(.init(decision: approve ? .approve : .deny, turnID: nil), wait: .seconds(10))
-                model.setVisible(false)
+                defer { model.setVisible(false) }
+                guard let open = await model.openApproval() else { return toolError("not_pending") }
+                let sent = await model.decideFromNotification(.init(decision: approve ? .approve : .deny, turnID: open.turn_id, callID: open.call_id), wait: .seconds(10))
                 if sent { note((approve ? "✓ Approved " : "✕ Denied ") + item.title) }
                 return sent ? jsonString(["ok": true, "chat": item.title, "decision": approve ? "approved" : "denied"]) : toolError("not_pending")
             }

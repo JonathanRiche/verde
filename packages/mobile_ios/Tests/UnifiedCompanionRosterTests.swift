@@ -525,12 +525,13 @@ final class UnifiedCompanionRosterTests: XCTestCase {
             core.runtimeID = "rt-" + saved.id
             core.onDecide = { core, intent in
                 decided.add(saved.id)
-                core.setOperation(intent, "succeeded")
+                let late = decided.all.count > 2
+                core.setOperation(intent, late ? "failed" : "succeeded", late ? LocalError(code: "remote_error", message: "", rpc_code: "not_found") : nil)
             }
             return CoreHost(core: core, store: store, transport: NullTransport(), storage: HostScopedStorage(base: storage, hostID: saved.id))
         }
         let rpc = FakeCompanionRPC()
-        rpc.replies[.needsYouRefresh] = [.ok("{}"), .ok("{}")]
+        rpc.replies[.needsYouRefresh] = [.ok("{}"), .ok("{}"), .ok("{}")]
         CompanionModel.makeRPC = { _, _ in rpc }
         defer { CompanionModel.makeRPC = CompanionModel.liveRPC }
         let browse = BrowseModel(hosts: hosts)
@@ -552,6 +553,8 @@ final class UnifiedCompanionRosterTests: XCTestCase {
         let unpaired = await model.decide(card(CompanionLinkHost(runtime_id: "rt-far", label: "Far Mac")), .approve)
         XCTAssertEqual(unpaired, "It runs on Far Mac, which isn't paired with this phone.")
         XCTAssertEqual(decided.all, ["studio", "home"], "nothing is sent for a machine this phone can't reach")
+        let refused = await model.decide(card(nil), .approve)
+        XCTAssertEqual(refused, approvalGone, "a request that is gone is said, not reported as approved")
         await hosts.close()
         FocusClaim.owner = nil
     }

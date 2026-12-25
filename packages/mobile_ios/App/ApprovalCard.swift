@@ -22,6 +22,107 @@ enum ApprovalAnnouncer {
     }
 }
 
+/// How many lines stay hidden when a text shows `limit`, from the heights of all of it, of one line
+/// and of two. Nil while nothing is measured.
+func hiddenLines(all: CGFloat, one: CGFloat, two: CGFloat, limit: Int) -> Int? {
+    guard all > 0, one > 0, two > one else { return nil }
+    return max(0, Int(((all - one) / (two - one)).rounded()) + 1 - limit)
+}
+
+/// The button under a text that shows `limit` lines, or nil when nothing is hidden. Until the text
+/// is measured a long one is taken for cut, so a cut is never without its sign.
+func moreLinesLabel(_ text: String, hidden: Int?, limit: Int, opened: Bool) -> String? {
+    guard let hidden else {
+        let long = text.utf8.count > 40 * limit || text.utf8.reduce(1) { $0 + ($1 == 10 ? 1 : 0) } > limit
+        return long ? (opened ? "Show less" : "Show all") : nil
+    }
+    if hidden == 0 { return nil }
+    return opened ? "Show less" : "\(hidden) more \(hidden == 1 ? "line" : "lines") · Show all"
+}
+
+/// A text of a request in a few lines. A cut one says how much is hidden, and one tap opens it.
+struct CutText: View {
+    let text: String
+    var styled: AttributedString?
+    var font: Font = VerdeTheme.ui(13)
+    var color: Color = .primary
+    let limit: Int
+    let key: String
+    let disclosure: DisclosureStore
+    @State private var all: CGFloat = 0
+    @State private var one: CGFloat = 0
+    @State private var two: CGFloat = 0
+
+    private var content: Text { styled.map { Text($0) } ?? Text(verbatim: text) }
+
+    private func measured(_ text: Text, _ report: @escaping (CGFloat) -> Void) -> some View {
+        text.font(font).fixedSize(horizontal: false, vertical: true)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { report($0) }
+    }
+
+    var body: some View {
+        let opened = disclosure.flag(key)
+        VStack(alignment: .leading, spacing: 0) {
+            content.font(font).foregroundStyle(color).textSelection(.enabled)
+                .lineLimit(opened ? nil : limit)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(alignment: .topLeading) {
+                    ZStack(alignment: .topLeading) {
+                        measured(content) { all = $0 }
+                        measured(Text(verbatim: "X")) { one = $0 }
+                        measured(Text(verbatim: "X\nX")) { two = $0 }
+                    }
+                    .opacity(0).accessibilityHidden(true).allowsHitTesting(false)
+                }
+            if let label = moreLinesLabel(text, hidden: hiddenLines(all: all, one: one, two: two, limit: limit), limit: limit, opened: opened) {
+                Button { disclosure.toggle(key) } label: { TargetText(label) }
+                    .font(VerdeTheme.ui(13, bold: true)).foregroundStyle(VerdeTheme.accent).buttonStyle(.plain)
+            }
+        }
+    }
+}
+
+/// A change's lines, tinted like the app's diffs. Every character stays as it is.
+func approvalChangeText(_ text: String) -> AttributedString {
+    var out = AttributedString()
+    for (index, line) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+        var part = AttributedString((index == 0 ? "" : "\n") + String(line))
+        if line.hasPrefix("+"), !line.hasPrefix("+++ ") { part.backgroundColor = changeBackground(.add) }
+        else if line.hasPrefix("-"), !line.hasPrefix("--- ") { part.backgroundColor = changeBackground(.remove) }
+        out += part
+    }
+    return out
+}
+
+/// What the request asks: first what will run, then what Verde notes, then the agent's own words
+/// under its name, never in place of the command.
+private struct ApprovalRequestParts: View {
+    let request: ChatApprovalRequest
+    let key: String
+    let disclosure: DisclosureStore
+
+    var body: some View {
+        let question = request.kind == "question"
+        if question { Text(verbatim: "\(request.speaker) says:").font(VerdeTheme.ui(13)).foregroundStyle(VerdeTheme.muted) }
+        if !request.text.isEmpty {
+            CutText(text: request.text, styled: request.kind == "file_change" ? approvalChangeText(request.text) : nil,
+                    font: question ? VerdeTheme.ui(14) : VerdeTheme.mono(), limit: 6, key: key + ":text", disclosure: disclosure)
+                .padding(.horizontal, 10).padding(.vertical, 8)
+                .background(VerdeTheme.alternate, in: RoundedRectangle(cornerRadius: 8))
+        }
+        ForEach(Array(request.warnings.enumerated()), id: \.offset) { index, line in
+            CutText(text: line, color: VerdeTheme.warning, limit: 4, key: key + ":warning\(index)", disclosure: disclosure)
+        }
+        ForEach(Array(request.notes.enumerated()), id: \.offset) { index, line in
+            CutText(text: line, color: VerdeTheme.muted, limit: 4, key: key + ":note\(index)", disclosure: disclosure)
+        }
+        if let says = request.says {
+            CutText(text: "\(request.speaker) says: \(says)", color: VerdeTheme.muted, limit: 4, key: key + ":says", disclosure: disclosure)
+        }
+    }
+}
+
 func approvalTitle(_ approval: ChatApproval) -> String {
     approval.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Permission required" : approval.title
 }
@@ -32,26 +133,33 @@ struct ApprovalCard: View {
     let controller: ApprovalController
     let disclosure: DisclosureStore
     @State private var lastPhase: ApprovalPhase?
+    @State private var copyFailed = false
 
     var body: some View {
         let phase = approvalPhase(approval, controller.local)
-        let preview = approvalPreview(approval)
         let title = approvalTitle(approval)
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Circle().fill(VerdeTheme.warning).frame(width: 9, height: 9).accessibilityHidden(true)
                 // One title: the request's own, else "Permission required".
-                Text(title).font(.subheadline.weight(.semibold)).lineLimit(3)
+                Text(title).font(.subheadline.weight(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityLabel("Approval required: \(title)")
                     .accessibilityAddTraits(.isHeader)
                 // S12: Copy request is a 44-point icon button in the card header.
-                if !approval.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    CopyIconButton(label: "Copy request") { approval.body }
+                if !(approval.request?.text ?? approval.body).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    CopyIconButton(label: "Copy request") { copy(); return nil }
                 }
             }
-            ApprovalSummary(preview: preview)
-            ApprovalDetails(approval: approval, preview: preview, disclosure: disclosure)
+            if let request = approval.request {
+                ApprovalRequestParts(request: request, key: "approval:\(approval.key)", disclosure: disclosure)
+            } else {
+                let preview = approvalPreview(approval)
+                ApprovalSummary(preview: preview, key: "approval:\(approval.key)", disclosure: disclosure)
+                ApprovalDetails(approval: approval, preview: preview, disclosure: disclosure)
+            }
+            if copyFailed { Text("Could not copy the text of this request. Try again.").font(VerdeTheme.ui(13)).foregroundStyle(VerdeTheme.danger) }
             if let text = phaseText(phase) {
                 HStack(spacing: 8) {
                     if case .sending = phase { ProgressView().controlSize(.mini) }
@@ -91,6 +199,15 @@ struct ApprovalCard: View {
         }
     }
 
+    private func copy() {
+        copyFailed = false
+        Task {
+            let text = await controller.realText(approval)
+            if let text { UIPasteboard.general.string = text }
+            copyFailed = text == nil
+        }
+    }
+
     private func decide(_ decision: ApprovalDecision) {
         if controller.decide(approval, decision) { ApprovalHaptics.perform(tapFeedback(decision)) }
     }
@@ -98,6 +215,8 @@ struct ApprovalCard: View {
 
 private struct ApprovalSummary: View {
     let preview: ApprovalPreview
+    let key: String
+    let disclosure: DisclosureStore
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private func changeLines(wrap: Bool) -> some View {
@@ -129,13 +248,12 @@ private struct ApprovalSummary: View {
                 }
             }
         }
-        if let reason = preview.reason { Text(reason) .font(VerdeTheme.ui(13)).lineLimit(4) }
+        if let reason = preview.reason { CutText(text: reason, limit: 4, key: key + ":reason", disclosure: disclosure) }
         if let command = preview.command {
-            Text("$ \(command)").font(VerdeTheme.mono()).lineLimit(6)
+            CutText(text: "$ \(command)", font: VerdeTheme.mono(), limit: 6, key: key + ":command", disclosure: disclosure)
                 .padding(.horizontal, 10).padding(.vertical, 8)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(VerdeTheme.alternate, in: RoundedRectangle(cornerRadius: 8))
-                .accessibilityLabel("Command: \(command)")
         }
         if !preview.changes.isEmpty {
             // Plain request text, and everything at the accessibility sizes, wraps; only a diff
@@ -222,7 +340,14 @@ struct ApprovalBanner: View {
 
     var body: some View {
         Group {
-            if let approval, !cardVisible {
+            if let outcome = controller.outcome, approval == nil || outcome.outcome.important {
+                Text(outcome.outcome.text).font(.subheadline.weight(.medium)).multilineTextAlignment(.center)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(VerdeTheme.panel, in: RoundedRectangle(cornerRadius: 18))
+                    .accessibilityIdentifier("approval-outcome")
+                    .onAppear { ApprovalAnnouncer.post(ApprovalAnnouncement(text: outcome.outcome.text, urgent: outcome.outcome.important)) }
+                    .id(outcome.serial)
+            } else if let approval, !cardVisible {
                 let phase = approvalPhase(approval, controller.local)
                 Button(action: onJump) {
                     HStack(spacing: 8) {
@@ -237,13 +362,6 @@ struct ApprovalBanner: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("approval-banner")
-            } else if approval == nil, let outcome = controller.outcome {
-                Text(outcome.outcome.text).font(.subheadline.weight(.medium))
-                    .padding(.horizontal, 14).padding(.vertical, 8)
-                    .background(VerdeTheme.panel, in: Capsule())
-                    .accessibilityIdentifier("approval-outcome")
-                    .onAppear { ApprovalAnnouncer.post(ApprovalAnnouncement(text: outcome.outcome.text, urgent: false)) }
-                    .id(outcome.serial)
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 6)

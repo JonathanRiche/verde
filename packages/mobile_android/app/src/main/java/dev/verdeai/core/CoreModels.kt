@@ -207,6 +207,18 @@ data class ChatTurn(
 )
 
 @Serializable
+data class ChatApprovalRequest(
+    val `kind`: String,
+    val `text`: String,
+    val `exact`: Boolean = false,
+    val `whole`: Boolean = false,
+    val `speaker`: String = "",
+    val `says`: String? = null,
+    val `notes`: List<String> = emptyList(),
+    val `warnings`: List<String> = emptyList(),
+)
+
+@Serializable
 data class ChatApproval(
     val `turn_id`: String,
     val `call_id`: String,
@@ -214,6 +226,8 @@ data class ChatApproval(
     val `body`: String,
     val `resolution`: String = "idle",
     val `error`: LocalError? = null,
+    val `request`: ChatApprovalRequest? = null,
+    val `real`: String? = null,
 )
 
 @Serializable
@@ -1083,6 +1097,19 @@ data class EventApprovalDecide(
     val `turn_id`: String,
     val `call_id`: String,
     val `decision`: EventApprovalDecideDecision,
+) : Event()
+
+@Serializable
+@SerialName("approval_text")
+data class EventApprovalText(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `workspace_id`: String,
+    val `thread_id`: String,
+    val `turn_id`: String,
+    val `call_id`: String,
 ) : Event()
 
 @Serializable
@@ -4192,6 +4219,7 @@ data class CompanionNeedsYouCard(
     val `schedule_id`: String = "",
     val `request_id`: String = "",
     val `call_id`: String = "",
+    val `cut`: Boolean = false,
     val `schedule`: String = "",
     val `prompt`: String = "",
     val `workspace_label`: String = "",

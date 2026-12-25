@@ -17,8 +17,8 @@ const E = h.ApiError;
 const eq = h.eq;
 const add = c.append;
 const A = std.mem.Allocator;
-const Kind = enum { page, legacy, tail, followup_tail, followup_page, followup_legacy, register, upsert, create, append, commit, start, cancel, approve, steer, ask, shell, slash_list, slash_run, model_list, mentions, history, react, question_list, question_answer };
-const Request = struct { id: u64, thread: usize, kind: Kind, intent: []const u8 = "", cursor: ?[]const u8 = null, reconcile: bool = false, epoch: u64 = 0 };
+const Kind = enum { page, legacy, tail, followup_tail, followup_page, followup_legacy, register, upsert, create, append, commit, start, cancel, approve, steer, ask, approval_text, shell, slash_list, slash_run, model_list, mentions, history, react, question_list, question_answer };
+const Request = struct { id: u64, thread: usize, kind: Kind, intent: []const u8 = "", cursor: ?[]const u8 = null, reconcile: bool = false, epoch: u64 = 0, turn_id: []const u8 = "", call_id: []const u8 = "" };
 /// `orchestration_note` for a `send`/queued follow-up with `voice: true` (exact text is a
 /// cross-platform contract; the daemon appends it to the provider prompt only).
 pub const VOICE_NOTE = "<voice_turn>The user spoke this message aloud from their phone and will hear your reply read aloud. Start with one short spoken acknowledgement sentence before using tools. Keep the reply brief and conversational: plain sentences, no markdown, no code blocks, no tables, no lists of file paths; say numbers and names naturally. Put anything long in a follow-up chat instead of reading it out.</voice_turn>";
@@ -761,7 +761,7 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
         return true;
     }
     var owned = false;
-    inline for (.{ "chat_react", "chat_watch", "focus", "thread_open", "thread_load_older", "history_search", "history_load_more", "draft_set", "composer_select", "composer_reply", "send", "turn_cancel", "followup_submit", "followup_retry", "followup_send_again", "followup_dismiss", "followup_pull_back", "followup_cancel", "approval_decide", "shell_prepare", "shell_confirm", "slash_search", "slash_run", "mention_search" }) |name| {
+    inline for (.{ "chat_react", "chat_watch", "focus", "thread_open", "thread_load_older", "history_search", "history_load_more", "draft_set", "composer_select", "composer_reply", "send", "turn_cancel", "followup_submit", "followup_retry", "followup_send_again", "followup_dismiss", "followup_pull_back", "followup_cancel", "approval_decide", "approval_text", "shell_prepare", "shell_confirm", "slash_search", "slash_run", "mention_search" }) |name| {
         if (eq(tag, name)) owned = true;
     }
     if (!owned) return false;
@@ -1193,16 +1193,32 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
         t.turn.?.stop_pending = true;
         try call(tx, i, .cancel, "chat.turn.cancel", .{ .turn_id = t.turn.?.turn_id }, true, id);
     } else if (eq(tag, "approval_decide")) {
-        const approval = t.approval orelse {
-            reject(tx, id, "stale_approval");
-            return true;
-        };
-        if (!active(t) or !eq(approval.turn_id, p.s(event, "turn_id")) or !eq(approval.call_id, p.s(event, "call_id")) or eq(approval.resolution, "pending")) {
+        const turn_id = p.s(event, "turn_id");
+        const call_id = p.s(event, "call_id");
+        const shown = approvalIs(t, turn_id, call_id);
+        // Only an open chat is followed. A companion's card can answer another one, whose
+        // requests only the daemon knows: it refuses the answer when that one is gone.
+        const stale = if (t.focused or t.watched) !active(t) or !shown else turn_id.len == 0 or call_id.len == 0;
+        if (stale or (shown and eq(t.approval.?.resolution, "pending"))) {
             reject(tx, id, "stale_approval");
             return true;
         }
-        t.approval.?.resolution = "pending";
-        try call(tx, i, .approve, "chat.turn.approve", .{ .turn_id = approval.turn_id, .call_id = approval.call_id, .decision = p.s(event, "decision") }, true, id);
+        if (shown) t.approval.?.resolution = "pending";
+        try call(tx, i, .approve, "chat.turn.approve", .{ .turn_id = turn_id, .call_id = call_id, .decision = p.s(event, "decision") }, true, id);
+        aboutApproval(tx, turn_id, call_id);
+    } else if (eq(tag, "approval_text")) {
+        const turn_id = p.s(event, "turn_id");
+        const call_id = p.s(event, "call_id");
+        if (!approvalIs(t, turn_id, call_id)) {
+            reject(tx, id, "stale_approval");
+            return true;
+        }
+        if (t.approval.?.real != null) {
+            operation(tx, id, "succeeded", null);
+            return true;
+        }
+        try call(tx, i, .approval_text, "chat.turn.tail", .{ .turn_id = turn_id, .approval_text = call_id }, false, id);
+        aboutApproval(tx, turn_id, call_id);
     } else if (eq(tag, "shell_prepare")) {
         if (!scope(tx, "terminal:write")) {
             reject(tx, id, "insufficient_scope");
@@ -1725,15 +1741,49 @@ fn receivePage(tx: *h.Transaction, request: Request, result: V) E!void {
         };
     };
 }
-fn approvalFromTurn(t: *Thread, value_: V) void {
+fn approvalIs(t: *const Thread, turn_id: []const u8, call_id: []const u8) bool {
+    const approval = t.approval orelse return false;
+    return eq(approval.turn_id, turn_id) and eq(approval.call_id, call_id);
+}
+/// Notes which request the call just made is about: another may be open when its reply comes.
+fn aboutApproval(tx: *h.Transaction, turn_id: []const u8, call_id: []const u8) void {
+    const request = @constCast(&tx.state.chat.requests[tx.state.chat.requests.len - 1]);
+    request.turn_id = turn_id;
+    request.call_id = call_id;
+}
+/// Null from an older host, and in a form this version doesn't know: title and body say it then.
+fn approvalRequest(a: A, value_: V) E!?m.ApprovalRequest {
+    if (p.get(value_, "text") != .string or p.s(value_, "speaker").len == 0) return null;
+    const kind = p.s(value_, "kind");
+    for ([_][]const u8{ "command", "file_change", "tool", "permissions", "question" }) |known| {
+        if (eq(kind, known)) break;
+    } else return null;
+    return .{
+        .kind = kind,
+        .text = p.s(value_, "text"),
+        .exact = p.yes(p.get(value_, "exact")),
+        .whole = p.yes(p.get(value_, "whole")),
+        .speaker = p.s(value_, "speaker"),
+        .says = if (p.s(value_, "says").len > 0) p.s(value_, "says") else null,
+        .notes = try sentences(a, p.get(value_, "notes")),
+        .warnings = try sentences(a, p.get(value_, "warnings")),
+    };
+}
+fn sentences(a: A, value_: V) E![]const []const u8 {
+    var out: []const []const u8 = &.{};
+    for (p.rows(value_)) |item| if (item == .string) try add([]const u8, a, &out, item.string);
+    return out;
+}
+fn approvalFromTurn(tx: *h.Transaction, t: *Thread, value_: V) E!void {
     const approval = p.get(value_, "pending_approval");
     if (!active(t) or p.s(approval, "call_id").len == 0 or p.get(approval, "title") != .string or p.get(approval, "body") != .string) {
         t.approval = null;
         return;
     }
     const old = t.approval;
-    t.approval = .{ .turn_id = t.turn.?.turn_id, .call_id = p.s(approval, "call_id"), .title = p.s(approval, "title"), .body = p.s(approval, "body") };
+    t.approval = .{ .turn_id = t.turn.?.turn_id, .call_id = p.s(approval, "call_id"), .title = p.s(approval, "title"), .body = p.s(approval, "body"), .request = try approvalRequest(tx.allocator(), p.get(approval, "request")) };
     if (old) |previous| if (eq(previous.turn_id, t.approval.?.turn_id) and eq(previous.call_id, t.approval.?.call_id)) {
+        t.approval.?.real = previous.real;
         t.approval.?.resolution = previous.resolution;
         t.approval.?.@"error" = previous.@"error";
     };
@@ -1854,7 +1904,7 @@ fn receiveTail(tx: *h.Transaction, i: usize, result: V) E!void {
     t.turn.?.after_seq = try decimal(tx.allocator(), t.after_seq);
     t.turn.?.started_at_ms = p.num(p.get(result, "started_at_ms"));
     if (p.get(result, "provider_thread_id") == .string) t.metadata.provider_thread_id = p.s(result, "provider_thread_id");
-    approvalFromTurn(t, result);
+    try approvalFromTurn(tx, t, result);
     const user_sender = senderOf(p.get(result, "user_sender"));
     const user_reply_to = replyToOf(p.get(result, "user_reply_to"));
     var has_user_row = false;
@@ -1950,6 +2000,18 @@ fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback:
         operation(tx, request.intent, if (eq(failure.delivery orelse "", "uncertain")) "uncertain" else "failed", failure);
         return;
     }
+    if (request.kind == .approve or request.kind == .approval_text) {
+        // About one request, which its card or the receipt says; the chat itself is fine.
+        if (request.kind == .approve) {
+            if (approvalIs(t, request.turn_id, request.call_id)) {
+                t.approval.?.resolution = "failed";
+                t.approval.?.@"error" = failure;
+            }
+            t.retry_at = 0;
+        }
+        operation(tx, request.intent, if (eq(failure.delivery orelse "", "uncertain")) "uncertain" else "failed", failure);
+        return;
+    }
     const rpc_code = failure.rpc_code orelse "";
     if (request.kind == .ask and eq(rpc_code, "rate_limited")) {
         var limited = failure;
@@ -2025,12 +2087,6 @@ fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback:
             if (online(tx) and !t.loading) try page(tx, request.thread, false, "");
         }
         if (t.saved.followup) |f| if (eq(f.delivery, "uncertain")) operation(tx, t.followup_intent, "uncertain", failure);
-    } else if (request.kind == .approve) {
-        if (t.approval) |*approval| {
-            approval.resolution = "failed";
-            approval.@"error" = failure;
-        }
-        t.retry_at = 0;
     } else if (request.kind == .cancel) {
         // Uncertain cancellation remains pending until tail confirms terminal state.
         if (!eq(failure.delivery orelse "", "uncertain") and t.turn != null) {
@@ -2189,6 +2245,10 @@ fn receiveResult(tx: *h.Transaction, request: Request, result: V) E!void {
         },
         .cancel, .approve => {
             t.retry_at = 0;
+        },
+        .approval_text => {
+            if (p.get(result, "approval_text") != .string) return failed(tx, request, err("invalid_approval_text"), false);
+            if (approvalIs(t, request.turn_id, request.call_id)) t.approval.?.real = p.s(result, "approval_text");
         },
         .shell => {
             t.reconcile = true;
@@ -2422,7 +2482,7 @@ pub fn pump(tx: *h.Transaction) E!void {
                 t.after_seq = 0;
                 t.retry_at = 0;
                 t.@"error" = null;
-                approvalFromTurn(t, next);
+                try approvalFromTurn(tx, t, next);
             }
         }
         if (t.followup_dispatch and t.storage_id == null and t.loaded and t.saved.followup != null) {

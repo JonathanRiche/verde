@@ -53,14 +53,14 @@ struct DisclosureChevron: View {
     }
 }
 
-/// A 44-point icon-only Copy button.
+/// A 44-point icon-only Copy button. `text` may return nil and copy by itself, once it has the text.
 struct CopyIconButton: View {
     let label: String
-    let text: () -> String
+    let text: () -> String?
     @ScaledMetric(relativeTo: .footnote) private var glyph: CGFloat = 14
 
     var body: some View {
-        Button { UIPasteboard.general.string = text() } label: {
+        Button { if let value = text() { UIPasteboard.general.string = value } } label: {
             Image(systemName: "doc.on.doc").font(.system(size: glyph)).foregroundStyle(VerdeTheme.muted).minTarget()
         }
         .buttonStyle(.plain)

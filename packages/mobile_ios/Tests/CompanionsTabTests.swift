@@ -163,6 +163,9 @@ final class CompanionsTabTests: XCTestCase {
     func testCardActions() {
         let approval = CompanionNeedsYouCard(kind: "approval", thread_id: "t", turn_id: "u", call_id: "c")
         XCTAssertEqual(companionCardActions(approval, name: "Juniper"), ["Approve", "Deny", "Open"])
+        var cut = approval
+        cut.cut = true
+        XCTAssertEqual(companionCardActions(cut, name: "Juniper"), ["Deny", "Open"], "only the chat shows all of it")
         XCTAssertEqual(companionCardActions(CompanionNeedsYouCard(kind: "workspace_request", request_id: "r"), name: "Juniper"),
                        ["Allow once", "Add to Juniper's workspaces", "Deny"])
         XCTAssertEqual(companionCardActions(CompanionNeedsYouCard(kind: "routine_proposal", schedule_id: "s"), name: "Juniper"), ["Approve", "Deny"])

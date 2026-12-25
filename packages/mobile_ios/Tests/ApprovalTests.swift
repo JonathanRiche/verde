@@ -86,6 +86,91 @@ final class ApprovalTests: XCTestCase {
         try await host.shutdown()
     }
 
+    /// The next request is already on screen when the answer to the earlier one is refused.
+    func testARefusedAnswerIsSaidAndNeverReachesTheNextRequest() async throws {
+        let model = try await open()
+        let first = try XCTUnwrap(model.thread?.approval)
+        XCTAssertTrue(model.approvals.decide(first, .approve))
+        try await waitUntil("decision") { decisions.count == 1 }
+        harness.deliver { $0.thread = "approval-request" }
+        try await waitUntil("next request") { model.thread?.approval?.call_id == "call-next" }
+        XCTAssertNil(model.approvals.outcome, "its receipt says what became of the answer")
+        XCTAssertEqual(phase(model), .idle)
+        let id = decisions[0].intent_id
+        harness.deliver { $0.operation(id, "failed", LocalError(code: "remote_error", message: "", rpc_code: "not_found")) }
+        try await waitUntil("notice") { model.approvals.outcome?.outcome == .refused }
+        XCTAssertEqual(ApprovalOutcome.refused.text, "Your answer had no effect. That request is no longer waiting.")
+        XCTAssertEqual(phase(model), .idle, "the next request still waits for its own answer")
+        XCTAssertEqual(decisions.count, 1)
+    }
+
+    func testAnAnswerThatCameTooLateIsNotReportedAsApproved() async throws {
+        let model = try await open()
+        XCTAssertTrue(model.approvals.decide(try XCTUnwrap(model.thread?.approval), .approve))
+        try await waitUntil("decision") { decisions.count == 1 }
+        harness.deliver { $0.thread = "approval-resolved" }
+        try await waitUntil("gone") { model.thread != nil && model.thread?.approval == nil }
+        XCTAssertNil(model.approvals.outcome)
+        let id = decisions[0].intent_id
+        harness.deliver { $0.operation(id, "failed", LocalError(code: "stale_approval", message: "")) }
+        try await waitUntil("notice") { model.approvals.outcome?.outcome == .refused }
+    }
+
+    /// A notification or the voice names its request. Another one, or none, is not answered.
+    func testAnAnswerForAnotherRequestSendsNothing() async throws {
+        let model = try await open("approval-request")
+        for call in ["call-cmd", nil] {
+            let sent = await model.decideFromNotification(.init(decision: .approve, turnID: "fixture-turn", callID: call), wait: .seconds(2))
+            XCTAssertFalse(sent)
+            XCTAssertEqual(model.approvals.outcome?.outcome, .refused)
+        }
+        XCTAssertEqual(decisions.count, 0)
+        let sent = await model.decideFromNotification(.init(decision: .deny, turnID: "fixture-turn", callID: "call-next"), wait: .seconds(2))
+        XCTAssertTrue(sent)
+        try await waitUntil("decision") { decisions.count == 1 }
+        XCTAssertEqual(decisions[0].call_id, "call-next")
+    }
+
+    func testRequestPartsAndTheRealText() async throws {
+        let model = try await open("approval-request")
+        let approval = try XCTUnwrap(model.thread?.approval)
+        let request = try XCTUnwrap(approval.request)
+        // The command that will run, not the one its own text spells.
+        XCTAssertEqual(request.text, #"echo "{ \"command\": \"ls\" }" ‹U+202E›txt"#)
+        XCTAssertEqual(request.says, "List files")
+        XCTAssertEqual(request.speaker, "Claude")
+        XCTAssertEqual(request.warnings.count, 1)
+        // Marked: Copy asks the computer, and says so when it can't have the text.
+        let missing = await model.approvals.realText(approval)
+        XCTAssertNil(missing)
+        harness.core.approvalText = "echo \u{202E}txt"
+        let real = await model.approvals.realText(approval)
+        XCTAssertEqual(real, "echo \u{202E}txt")
+        var exact = approval
+        exact.request?.exact = true
+        let shown = await model.approvals.realText(exact)
+        XCTAssertEqual(shown, request.text)
+        exact.request = nil
+        let old = await model.approvals.realText(exact)
+        XCTAssertEqual(old, approval.body)
+    }
+
+    func testCutTextSaysHowMuchIsHidden() {
+        XCTAssertNil(hiddenLines(all: 0, one: 0, two: 0, limit: 6))
+        XCTAssertEqual(hiddenLines(all: 100, one: 20, two: 40, limit: 6), 0)
+        XCTAssertEqual(hiddenLines(all: 400, one: 20, two: 40, limit: 6), 14)
+        XCTAssertNil(moreLinesLabel("make", hidden: 0, limit: 6, opened: false))
+        XCTAssertEqual(moreLinesLabel("make", hidden: 14, limit: 6, opened: false), "14 more lines · Show all")
+        XCTAssertEqual(moreLinesLabel("make", hidden: 1, limit: 6, opened: false), "1 more line · Show all")
+        XCTAssertEqual(moreLinesLabel("make", hidden: 14, limit: 6, opened: true), "Show less")
+        // Not measured yet: a long text is taken for cut.
+        XCTAssertEqual(moreLinesLabel(String(repeating: "x", count: 500), hidden: nil, limit: 6, opened: false), "Show all")
+        XCTAssertNil(moreLinesLabel("make", hidden: nil, limit: 6, opened: false))
+        // Tinting changes no character.
+        let change = "--- a\n+++ a\n-one\n+two\n\n x"
+        XCTAssertEqual(String(approvalChangeText(change).characters), change)
+    }
+
     func testPhaseRules() throws {
         func approval(_ name: String) throws -> ChatApproval { try XCTUnwrap(SharedFixtures.thread("d09", name).data?.approval) }
         let idle = try approval("approval-command"), pending = try approval("approval-pending")

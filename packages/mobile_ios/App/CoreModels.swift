@@ -887,6 +887,64 @@ extension ChatTurn {
     }
 }
 
+struct ChatApprovalRequest: Codable {
+    var `kind`: String
+    var `text`: String
+    var `exact`: Bool = false
+    var `whole`: Bool = false
+    var `speaker`: String = ""
+    var `says`: String? = nil
+    var `notes`: [String] = []
+    var `warnings`: [String] = []
+}
+
+extension ChatApprovalRequest {
+    private enum CodingKeys: String, CodingKey {
+        case `kind`
+        case `text`
+        case `exact`
+        case `whole`
+        case `speaker`
+        case `says`
+        case `notes`
+        case `warnings`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`kind` = try c.decode(String.self, forKey: .`kind`)
+        self.`text` = try c.decode(String.self, forKey: .`text`)
+        if !c.contains(.`exact`) { self.`exact` = false } else {
+        self.`exact` = try c.decode(Bool.self, forKey: .`exact`)
+        }
+        if !c.contains(.`whole`) { self.`whole` = false } else {
+        self.`whole` = try c.decode(Bool.self, forKey: .`whole`)
+        }
+        if !c.contains(.`speaker`) { self.`speaker` = "" } else {
+        self.`speaker` = try c.decode(String.self, forKey: .`speaker`)
+        }
+        if !c.contains(.`says`) { self.`says` = nil } else {
+        self.`says` = try c.decodeIfPresent(String.self, forKey: .`says`)
+        }
+        if !c.contains(.`notes`) { self.`notes` = [] } else {
+        self.`notes` = try c.decode([String].self, forKey: .`notes`)
+        }
+        if !c.contains(.`warnings`) { self.`warnings` = [] } else {
+        self.`warnings` = try c.decode([String].self, forKey: .`warnings`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`kind`, forKey: .`kind`)
+        try c.encode(self.`text`, forKey: .`text`)
+        try c.encode(self.`exact`, forKey: .`exact`)
+        try c.encode(self.`whole`, forKey: .`whole`)
+        try c.encode(self.`speaker`, forKey: .`speaker`)
+        try c.encode(self.`says`, forKey: .`says`)
+        try c.encode(self.`notes`, forKey: .`notes`)
+        try c.encode(self.`warnings`, forKey: .`warnings`)
+    }
+}
+
 struct ChatApproval: Codable {
     var `turn_id`: String
     var `call_id`: String
@@ -894,6 +952,8 @@ struct ChatApproval: Codable {
     var `body`: String
     var `resolution`: String = "idle"
     var `error`: LocalError? = nil
+    var `request`: ChatApprovalRequest? = nil
+    var `real`: String? = nil
 }
 
 extension ChatApproval {
@@ -904,6 +964,8 @@ extension ChatApproval {
         case `body`
         case `resolution`
         case `error`
+        case `request`
+        case `real`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -917,6 +979,12 @@ extension ChatApproval {
         if !c.contains(.`error`) { self.`error` = nil } else {
         self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
         }
+        if !c.contains(.`request`) { self.`request` = nil } else {
+        self.`request` = try c.decodeIfPresent(ChatApprovalRequest.self, forKey: .`request`)
+        }
+        if !c.contains(.`real`) { self.`real` = nil } else {
+        self.`real` = try c.decodeIfPresent(String.self, forKey: .`real`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -926,6 +994,8 @@ extension ChatApproval {
         try c.encode(self.`body`, forKey: .`body`)
         try c.encode(self.`resolution`, forKey: .`resolution`)
         try c.encode(self.`error`, forKey: .`error`)
+        try c.encode(self.`request`, forKey: .`request`)
+        try c.encode(self.`real`, forKey: .`real`)
     }
 }
 
@@ -2226,6 +2296,7 @@ enum Event: Codable {
     case `followup_pull_back`(EventFollowupPullBack)
     case `followup_cancel`(EventFollowupCancel)
     case `approval_decide`(EventApprovalDecide)
+    case `approval_text`(EventApprovalText)
     case `shell_prepare`(EventShellPrepare)
     case `slash_search`(EventSlashSearch)
     case `slash_run`(EventSlashRun)
@@ -2376,6 +2447,7 @@ enum Event: Codable {
         case "followup_pull_back": self = .`followup_pull_back`(try EventFollowupPullBack(from: decoder))
         case "followup_cancel": self = .`followup_cancel`(try EventFollowupCancel(from: decoder))
         case "approval_decide": self = .`approval_decide`(try EventApprovalDecide(from: decoder))
+        case "approval_text": self = .`approval_text`(try EventApprovalText(from: decoder))
         case "shell_prepare": self = .`shell_prepare`(try EventShellPrepare(from: decoder))
         case "slash_search": self = .`slash_search`(try EventSlashSearch(from: decoder))
         case "slash_run": self = .`slash_run`(try EventSlashRun(from: decoder))
@@ -2527,6 +2599,7 @@ enum Event: Codable {
         case .`followup_pull_back`(let value): try value.encode(to: encoder)
         case .`followup_cancel`(let value): try value.encode(to: encoder)
         case .`approval_decide`(let value): try value.encode(to: encoder)
+        case .`approval_text`(let value): try value.encode(to: encoder)
         case .`shell_prepare`(let value): try value.encode(to: encoder)
         case .`slash_search`(let value): try value.encode(to: encoder)
         case .`slash_run`(let value): try value.encode(to: encoder)
@@ -4709,6 +4782,56 @@ extension EventApprovalDecide {
         try c.encode(self.`decision`, forKey: .`decision`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
         try tag.encode("approval_decide", forKey: .type)
+    }
+}
+
+struct EventApprovalText: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `workspace_id`: String
+    var `thread_id`: String
+    var `turn_id`: String
+    var `call_id`: String
+}
+
+extension EventApprovalText {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `workspace_id`
+        case `thread_id`
+        case `turn_id`
+        case `call_id`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        self.`thread_id` = try c.decode(String.self, forKey: .`thread_id`)
+        self.`turn_id` = try c.decode(String.self, forKey: .`turn_id`)
+        self.`call_id` = try c.decode(String.self, forKey: .`call_id`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`thread_id`, forKey: .`thread_id`)
+        try c.encode(self.`turn_id`, forKey: .`turn_id`)
+        try c.encode(self.`call_id`, forKey: .`call_id`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("approval_text", forKey: .type)
     }
 }
 
@@ -17237,6 +17360,7 @@ struct CompanionNeedsYouCard: Codable {
     var `schedule_id`: String = ""
     var `request_id`: String = ""
     var `call_id`: String = ""
+    var `cut`: Bool = false
     var `schedule`: String = ""
     var `prompt`: String = ""
     var `workspace_label`: String = ""
@@ -17263,6 +17387,7 @@ extension CompanionNeedsYouCard {
         case `schedule_id`
         case `request_id`
         case `call_id`
+        case `cut`
         case `schedule`
         case `prompt`
         case `workspace_label`
@@ -17310,6 +17435,9 @@ extension CompanionNeedsYouCard {
         if !c.contains(.`call_id`) { self.`call_id` = "" } else {
         self.`call_id` = try c.decode(String.self, forKey: .`call_id`)
         }
+        if !c.contains(.`cut`) { self.`cut` = false } else {
+        self.`cut` = try c.decode(Bool.self, forKey: .`cut`)
+        }
         if !c.contains(.`schedule`) { self.`schedule` = "" } else {
         self.`schedule` = try c.decode(String.self, forKey: .`schedule`)
         }
@@ -17355,6 +17483,7 @@ extension CompanionNeedsYouCard {
         try c.encode(self.`schedule_id`, forKey: .`schedule_id`)
         try c.encode(self.`request_id`, forKey: .`request_id`)
         try c.encode(self.`call_id`, forKey: .`call_id`)
+        try c.encode(self.`cut`, forKey: .`cut`)
         try c.encode(self.`schedule`, forKey: .`schedule`)
         try c.encode(self.`prompt`, forKey: .`prompt`)
         try c.encode(self.`workspace_label`, forKey: .`workspace_label`)

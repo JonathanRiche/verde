@@ -503,6 +503,32 @@ test "memory reads every file, validates writes and re-reads after one" {
     try expect((try f.companions()).len == 2);
 }
 
+test "an approval card says when its text is cut, also from an older host" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loadedR2(&f);
+    _ = try f.intent("companion_needs_you_refresh", .{});
+    const long: [280]u8 = @splat('x');
+    const row = struct {
+        fn of(summary: []const u8, cut: ?bool) struct { kind: []const u8, companion_id: []const u8, turn_id: []const u8, call_id: []const u8, summary: []const u8, cut: ?bool } {
+            return .{ .kind = "approval", .companion_id = "cmp_a", .turn_id = "t", .call_id = "c", .summary = summary, .cut = cut };
+        }
+    }.of;
+    _ = try f.reply("companion.needs_you.list", try h.encode(f.a(), .{ .cards = .{
+        row("make all", false),
+        row("make …\nCut. Open the chat to read all of it.", true),
+        row(&long, false),
+        row(&long, null),
+        row("make all", null),
+    } }));
+    const cards = p.rows(p.get(try f.panel("companion_needs_you"), "cards"));
+    for (cards, [_]bool{ false, true, false, true, false }) |card, cut| {
+        try expect(p.yes(p.get(card, "cut")) == cut);
+        try expect(std.mem.endsWith(u8, p.s(card, "summary"), "Cut. Open the chat to read all of it.") == cut);
+        try expect(std.mem.count(u8, p.s(card, "summary"), "Cut.") == @intFromBool(cut));
+    }
+}
+
 test "needs-you cards keep their details; decisions are validated and re-read the cards" {
     var f = try Fixture.init(all_scopes);
     defer f.deinit();

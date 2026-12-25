@@ -50,7 +50,13 @@ pub const SkillUse = struct { name: []const u8, path: []const u8 = "", companion
 /// `skill_uses`: one entry per skill, on the row that first opened it in its turn.
 pub const Row = struct { id: []const u8, role: []const u8, kind: []const u8 = "message", author: []const u8 = "", body: []const u8, created_at_ms: ?i64 = null, delivery: []const u8 = "committed", attachments: []const Attachment = &.{}, tool: ?Tool = null, message_id: ?[]const u8 = null, background: ?Background = null, updated_at_ms: ?i64 = null, sender: ?Sender = null, reactions: []const Reaction = &.{}, reply_to: ?ReplyTo = null, skill_uses: []const SkillUse = &.{} };
 pub const Turn = struct { turn_id: []const u8, status: []const u8, after_seq: []const u8 = "0", started_at_ms: ?i64 = null, elapsed_ms: i64 = 0, stop_pending: bool = false };
-pub const Approval = struct { turn_id: []const u8, call_id: []const u8, title: []const u8, body: []const u8, resolution: []const u8 = "idle", @"error": ?h.LocalError = null };
+/// What an approval asks, in the parts the daemon makes once for every app
+/// (`daemon/approval_request.zig`): `text` first, then `warnings` and `notes`, then `says` under
+/// `speaker`'s name. `exact` is false when `text` is marked or cut, so Copy needs `approval_text`.
+pub const ApprovalRequest = struct { kind: []const u8, text: []const u8, exact: bool = false, whole: bool = false, speaker: []const u8 = "", says: ?[]const u8 = null, notes: []const []const u8 = &.{}, warnings: []const []const u8 = &.{} };
+/// `request` is null from an older host: then `body` is all there is. `real` is the request's real
+/// text once `approval_text` got it.
+pub const Approval = struct { turn_id: []const u8, call_id: []const u8, title: []const u8, body: []const u8, resolution: []const u8 = "idle", @"error": ?h.LocalError = null, request: ?ApprovalRequest = null, real: ?[]const u8 = null };
 pub const Followup = struct { id: []const u8, kind: []const u8, state: []const u8 = "pending", delivery: []const u8 = "unsent", turn_id: []const u8, steer_id: []const u8, next_turn_id: []const u8, text: []const u8, attachments: []const Attachment = &.{}, voice: bool = false, paused: bool = false, can_retry: bool = false, can_pull_back: bool = true, can_dismiss: bool = false, can_send_again: bool = false, checking: bool = false, @"error": ?h.LocalError = null };
 pub const Selection = struct { provider: ?[]const u8 = null, model: ?[]const u8 = null, effort: ?[]const u8 = null, access: ?[]const u8 = null, speed: ?[]const u8 = null };
 pub const Choice = struct { id: []const u8, label: []const u8, enabled: bool = true, reason: ?[]const u8 = null, favorite: bool = false };

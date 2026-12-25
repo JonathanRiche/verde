@@ -1,6 +1,6 @@
 # D-09 approval fixtures
 
-Every `approval-*.json` file is a verbatim `thread:` query envelope returned by the real client
+Every `approval-*.json` file, except `approval-request.json`, is a verbatim `thread:` query envelope returned by the real client
 core for `["chat-fixture-ws","chat-fixture-thread"]`. `ApprovalTest` replays them; its fake core
 only synthesizes operation receipts (as in D-06), never thread projections.
 
@@ -18,6 +18,7 @@ emits it (`{call_id,title,body}`).
 | `approval-stale.json` | `chat.turn.approve` answered JSON-RPC `not_found` ("approval not found", as the daemon does for a resolved/replaced call): `resolution: failed`, `rpc_code: not_found`; the core mirrors it into `thread.error` |
 | `approval-failed.json` | `approval_decide` (deny) then a transport timeout: `resolution: failed`, `delivery: uncertain` |
 | `approval-sent.json` | `chat.turn.approve` accepted; still `pending` until the tail clears it |
+| `approval-request.json` | the next request, from a daemon that sends its parts (`request`). Not recorded: `approval-command.json` with the approval that `chat_test.zig` builds from such a tail |
 | `approval-resolved.json` | the next tail reports `pending_approval: null` with the turn still running |
 
 ## Regenerating

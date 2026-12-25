@@ -70,6 +70,23 @@ func currentApprovalTarget(host: CoreHost, workspaceID: String, threadID: String
     return ApprovalTarget(workspaceID: workspaceID, threadID: threadID, approval: approval)
 }
 
+/// Follows an accepted intent until the core settles it, or nil when that takes too long.
+func settledOperation(host: CoreHost, intentID: String, wait: Duration = .seconds(10)) async -> Operation? {
+    let deadline = ContinuousClock.now.advanced(by: wait)
+    while ContinuousClock.now < deadline {
+        if let data = try? await host.query("operations"),
+           let items = (try? JSONDecoder().decode(OperationsQuery.self, from: data))?.data?.items,
+           let op = items.first(where: { $0.intent_id == intentID }), op.state != "pending" { return op }
+        try? await Task.sleep(for: .milliseconds(100))
+    }
+    return nil
+}
+
+/// Every app says this when a request was gone, or another one had taken its place, before the answer
+/// arrived. It holds for Approve and Deny, whoever answered first.
+let approvalGone = "Your answer had no effect. That request is no longer waiting."
+let approvalUnconfirmed = "Couldn't confirm that your answer arrived. Open the chat to see where it stands."
+
 private let staleCodes: Set<String> = ["stale_approval", "not_found"]
 
 /// Codes meaning "this request is no longer the one waiting" (answered elsewhere or expired).
@@ -141,14 +158,20 @@ func approvalPhase(_ approval: ChatApproval, _ local: LocalDecision?) -> Approva
 /// What happened to an approval that just left the transcript.
 enum ApprovalOutcome: Equatable {
     case approved, denied, elsewhere, closed
+    /// This phone's answer came too late, or nobody knows what became of it.
+    case refused, unconfirmed
     var text: String {
         switch self {
         case .approved: return "Approved"
         case .denied: return "Denied"
         case .elsewhere: return "Approval answered on another device"
         case .closed: return "Approval request closed"
+        case .refused: return approvalGone
+        case .unconfirmed: return approvalUnconfirmed
         }
     }
+    /// Shown even while the next request is on screen.
+    var important: Bool { self == .refused || self == .unconfirmed }
 }
 
 struct OutcomeNotice: Equatable {
@@ -167,7 +190,7 @@ func phaseText(_ phase: ApprovalPhase) -> String? {
         }
     case .sent(let decision):
         return decision == .deny ? "Denied — waiting for the agent." : "Approved — waiting for the agent to continue."
-    case .stale: return "This request is no longer waiting. It was answered elsewhere or expired."
+    case .stale: return approvalGone
     case .failed(_, let uncertain):
         return uncertain ? "Couldn't confirm your decision reached the host. Try again." : "Couldn't send your decision. Try again."
     }
@@ -216,7 +239,8 @@ final class ApprovalController {
     @ObservationIgnored private var last: ChatApproval?
     @ObservationIgnored private var serial = 0
     @ObservationIgnored private var clearing: Task<Void, Never>?
-    @ObservationIgnored private var pending: (key: String, intentID: String)?
+    /// Answers on their way. Each belongs to its request, which may leave the screen before its receipt comes.
+    @ObservationIgnored private var pending: [(key: String, intentID: String, decision: ApprovalDecision)] = []
 
     init(workspaceID: String, threadID: String, host: @escaping () -> CoreHost?,
          operations: @escaping () -> [Operation]?, outcomeDelay: TimeInterval = ApprovalController.outcomeDelay) {
@@ -234,44 +258,70 @@ final class ApprovalController {
         let previous = last
         last = current
         if let previous, current?.key != previous.key { resolved(previous, view) }
-        if current != nil && outcome != nil { outcome = nil }
+        if current != nil, let outcome, !outcome.outcome.important { self.outcome = nil }
     }
 
     /// Settles this phone's in-flight decision from the core receipt.
     func settle(operations: [Operation]?) {
-        guard let pending, let op = operations?.first(where: { $0.intent_id == pending.intentID }), op.state != "pending" else { return }
-        self.pending = nil
-        let next: (LocalDecision.State, LocalError?)
-        if op.state == "succeeded" { next = (.sent, nil) }
-        else if staleApprovalError(op.error) { next = (.stale, op.error) }
-        else { next = (.failed, op.error) }
-        if var mine = local, mine.key == pending.key {
-            mine.state = next.0
-            mine.error = next.1
+        for sent in pending {
+            guard let op = operations?.first(where: { $0.intent_id == sent.intentID }), op.state != "pending" else { continue }
+            pending.removeAll { $0.intentID == sent.intentID }
+            if op.state == "succeeded" { settled(sent.key, sent.decision, .sent, nil) }
+            else { settled(sent.key, sent.decision, staleApprovalError(op.error) ? .stale : .failed, op.error) }
+        }
+    }
+
+    /// What became of an answer: on its card, or as a notice when the card has left.
+    private func settled(_ key: String, _ decision: ApprovalDecision, _ state: LocalDecision.State, _ error: LocalError?) {
+        guard last?.key == key else {
+            if local?.key == key { local = nil }
+            switch state {
+            case .sent: show(decision == .approve ? .approved : .denied)
+            case .stale: show(.refused)
+            default: show(.unconfirmed)
+            }
+            return
+        }
+        if var mine = local, mine.key == key {
+            mine.state = state
+            mine.error = error
             local = mine
         }
     }
+
+    /// A notification or the voice answered a request that isn't waiting any more, or no chat answered in time.
+    func missed(gone: Bool) { show(gone ? .refused : .unconfirmed) }
 
     /// Host switch: nothing carries over.
     func reset() {
         local = nil
         outcome = nil
         last = nil
-        pending = nil
+        pending = []
         clearing?.cancel()
     }
 
     private func resolved(_ previous: ChatApproval, _ view: ChatThreadView) {
         let mine = local?.key == previous.key ? local : nil
+        // Its receipt says whether the answer still counted.
+        if mine?.state == .sending { return }
         let result: ApprovalOutcome
-        if let mine, mine.state == .sending || mine.state == .sent {
+        if let mine, mine.state == .sent {
             result = mine.decision == .approve ? .approved : .denied
+        } else if mine?.state == .stale {
+            result = .refused
         } else if let turn = view.turn, activeTurn(turn.status), turn.turn_id == previous.turn_id {
             result = .elsewhere
         } else {
             result = .closed
         }
-        if mine != nil { local = nil; pending = nil }
+        if mine != nil { local = nil }
+        show(result)
+    }
+
+    private func show(_ result: ApprovalOutcome) {
+        // The next request is on screen; only what the person has to know may cover it.
+        if last != nil && !result.important { return }
         serial += 1
         outcome = OutcomeNotice(outcome: result, serial: serial)
         clearing?.cancel()
@@ -295,17 +345,29 @@ final class ApprovalController {
             guard let self else { return }
             switch result {
             case .sent(let id):
-                self.pending = (key, id)
+                self.pending.append((key, id, decision))
                 self.settle(operations: self.operations())
-            case .rejected, .failed:
-                if var mine = self.local, mine.key == key {
-                    mine.state = .failed
-                    mine.error = nil
-                    self.local = mine
-                }
+            case .rejected, .failed: self.settled(key, decision, .failed, nil)
             }
         }
         return true
+    }
+
+    /// The real text, for Copy: what a card shows can be marked or cut. Nil when it can't be had.
+    func realText(_ approval: ChatApproval) async -> String? {
+        guard let request = approval.request else { return approval.body }
+        if request.exact { return request.text }
+        if let real = approval.real { return real }
+        guard let host = host() else { return nil }
+        let id = UUID().uuidString
+        let selector = chatSelector("thread", workspaceID, threadID)
+        guard (try? await host.send(.approval_text(EventApprovalText(now_ms: 0, wall_time_ms: 0, intent_id: id,
+                  workspace_id: workspaceID, thread_id: threadID, turn_id: approval.turn_id, call_id: approval.call_id)))) != nil,
+              await settledOperation(host: host, intentID: id)?.state == "succeeded",
+              let data = try? await host.query(selector),
+              let current = (try? JSONDecoder().decode(ThreadQuery.self, from: data))?.data?.approval,
+              current.key == approval.key else { return nil }
+        return current.real
     }
 }
 
@@ -318,7 +380,8 @@ struct PreviewLine: Equatable {
     let text: String
 }
 
-/// Structured view of an approval body. Providers send free text: Claude's bridge sends
+/// Structured view of an approval body from an older host; a current one sends `request`, and then
+/// `body` is never read. Providers send free text: Claude's bridge sends
 /// `Tool:`/`Path:`/`Reason:` sections plus the tool input as JSON, Codex sends the bare command,
 /// OpenCode an `Action:` line. Anything unrecognised is still shown verbatim in the details.
 struct ApprovalPreview: Equatable {

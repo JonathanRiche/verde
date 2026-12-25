@@ -706,11 +706,14 @@ final class CompanionModel {
         guard let host = await session.host else { return companionErrorText("offline") }
         let target = ApprovalTarget(workspaceID: card.workspace_id, threadID: card.thread_id, turnID: card.turn_id, callID: card.call_id)
         switch await decideApproval(host: host, target: target, decision: decision) {
-        case .sent:
+        case .sent(let id):
+            let op = await settledOperation(host: host, intentID: id)
             _ = await perform(.needsYouRefresh, ["id": .string(card.companion_id)])
-            return nil
-        case .rejected: return "That approval is no longer waiting. Open the chat to see where it stands."
-        case .failed: return companionErrorText(nil)
+            guard let op else { return approvalUnconfirmed }
+            if op.state == "succeeded" { return nil }
+            if staleApprovalError(op.error) { return approvalGone }
+            return op.error?.delivery == "uncertain" ? approvalUnconfirmed : "Couldn't send your answer. Open the chat and try there."
+        case .rejected, .failed: return companionErrorText(nil)
         }
     }
 

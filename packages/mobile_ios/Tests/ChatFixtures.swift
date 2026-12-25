@@ -107,6 +107,10 @@ final class ChatCore: HostCore {
     var fallbackRenders: Int { locked { _fallbackRenders } }
     /// Runs under the core lock for `approval_decide` (defaults to a pending receipt + projection).
     var onDecide: ((ChatCore, String) -> Void)? { get { locked { _onDecide } } set { locked { _onDecide = newValue } } }
+    /// The open approval's real text once `approval_text` asked for it; nil fails the intent.
+    var approvalText: String? { get { locked { _approvalText } } set { locked { _approvalText = newValue } } }
+    private var _approvalText: String?
+    private var approvalTextRead = false
     var operations: [String: CoreOperation] { locked { _operations } }
     /// The host's runtime ID (what a quote's `reply_to.host_id` names); nil by default.
     var runtimeID: String? { get { locked { row.runtime_id } } set { locked { row.runtime_id = newValue } } }
@@ -246,6 +250,9 @@ final class ChatCore: HostCore {
         case .approval_decide(let e):
             if let onDecide = _onDecide { onDecide(self, e.intent_id) }
             else { _thread = "approval-pending"; setOperation(e.intent_id, "pending") }
+        case .approval_text(let e):
+            approvalTextRead = _approvalText != nil
+            setOperation(e.intent_id, approvalTextRead ? "succeeded" : "failed", approvalTextRead ? nil : LocalError(code: "stale_approval", message: ""))
         default: break
         }
         // Like the real core: `hosts`/`operations` are announced only when they changed.
@@ -280,8 +287,9 @@ final class ChatCore: HostCore {
             if selector.hasPrefix("thread:") {
                 guard _ensured else { return Self.notFound }
                 let recorded = SharedFixtures.data(directory, "\(_thread).json")
-                guard !extraRows.isEmpty, var thread = try JSONDecoder().decode(ThreadQuery.self, from: recorded).data else { return recorded }
+                guard !extraRows.isEmpty || approvalTextRead, var thread = try JSONDecoder().decode(ThreadQuery.self, from: recorded).data else { return recorded }
                 thread.rows += extraRows
+                if approvalTextRead { thread.approval?.real = _approvalText }
                 return try encoded(ThreadQuery(api_version: 1, revision: String(sequence), data: thread, error: nil))
             }
             if selector.hasPrefix("composer:") {

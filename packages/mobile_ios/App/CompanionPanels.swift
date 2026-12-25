@@ -9,7 +9,8 @@ import UIKit
 /// The buttons a card offers, in order (pure, for tests and VoiceOver).
 func companionCardActions(_ card: CompanionNeedsYouCard, name: String) -> [String] {
     switch card.cardKind {
-    case .approval?: return ["Approve", "Deny"] + (card.thread_id.isEmpty ? [] : ["Open"])
+    // A cut request can be refused here, but only the chat shows what an approval would allow.
+    case .approval?: return (card.cut ? ["Deny"] : ["Approve", "Deny"]) + (card.thread_id.isEmpty ? [] : ["Open"])
     case .workspaceRequest?: return ["Allow once", "Add to \(name)'s workspaces", "Deny"]
     case .routineProposal?, .selfChange?: return ["Approve", "Deny"]
     case .decision?: return (card.thread_id.isEmpty ? [] : ["Open"]) + ["Snooze", "Dismiss"]
@@ -61,7 +62,9 @@ struct CompanionNeedsYouCardView: View {
                 card.prompt,
             ].filter { !$0.isEmpty }
             ForEach(Array(detail.enumerated()), id: \.offset) { _, line in
-                Text(line).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted).lineLimit(6).textSelection(.enabled)
+                // The computer keeps an approval's text short and says when it is cut, so nothing more is cut here.
+                Text(line).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted)
+                    .lineLimit(card.cardKind == .approval ? nil : 6).textSelection(.enabled)
             }
             HStack(spacing: 8) { actions }
                 .disabled(working)
@@ -77,7 +80,7 @@ struct CompanionNeedsYouCardView: View {
     @ViewBuilder private var actions: some View {
         switch card.cardKind {
         case .approval?:
-            button("Approve", primary: true) { await model.decide(card, .approve) }
+            if !card.cut { button("Approve", primary: true) { await model.decide(card, .approve) } }
             button("Deny") { await model.decide(card, .deny) }
             if !card.thread_id.isEmpty { openButton }
         case .workspaceRequest?:

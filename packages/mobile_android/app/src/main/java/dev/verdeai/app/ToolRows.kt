@@ -306,10 +306,11 @@ internal fun Chevron(expanded: Boolean, modifier: Modifier = Modifier) {
         modifier = modifier.size(20.dp).rotate(if (expanded) 90f else 0f))
 }
 
+/** [text] may return null and copy by itself, once it has the text. */
 @Composable
-internal fun CopyIconButton(label: String, text: () -> String) {
+internal fun CopyIconButton(label: String, text: () -> String?) {
     @Suppress("DEPRECATION") val clipboard = LocalClipboardManager.current
-    IconButton(onClick = { clipboard.setText(AnnotatedString(text())) }, modifier = Modifier.named(label)) {
+    IconButton(onClick = { text()?.let { clipboard.setText(AnnotatedString(it)) } }, modifier = Modifier.named(label)) {
         Icon(painterResource(R.drawable.ic_copy), contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.size(18.dp))
     }

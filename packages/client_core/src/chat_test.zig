@@ -271,6 +271,64 @@ test "chat approvals reconcile from tail and reject stale or duplicate decisions
     try expect(announced);
 }
 
+test "chat approvals carry their parts, and an answer or a copied text reaches only its own request" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try f.seedTurn();
+    const first = .{ .call_id = "call", .title = "Claude wants to run a command", .body = "{ \"command\": \"make ‹U+200B›all\" }", .request = .{ .kind = "command", .text = "make ‹U+200B›all", .exact = false, .whole = true, .speaker = "Claude", .says = "Build", .notes = .{"Runs in the background."}, .warnings = .{"Hidden characters are shown as ‹U+…›."}, .card = .{ .text = "make", .cut = false }, .later = 1 } };
+    try f.tail(.{ .status = "running", .events = .{}, .pending_approval = first });
+    const view = p.get(p.get(p.get(try f.query("thread"), "data"), "approval"), "request");
+    try eql("make ‹U+200B›all", p.s(view, "text"));
+    try eql("Build", p.s(view, "says"));
+    try eql("Claude", p.s(view, "speaker"));
+    try expect(!p.yes(p.get(view, "exact")) and p.yes(p.get(view, "whole")));
+    try eql("Runs in the background.", p.rows(p.get(view, "notes"))[0].string);
+    try expect(p.rows(p.get(view, "warnings")).len == 1);
+
+    // Copy gets the real text, once, and a tail in between keeps it.
+    _ = try f.intent("approval_text", .{ .turn_id = "fixture-turn", .call_id = "earlier" });
+    try expect(f.host.state.chat.threads[0].approval.?.real == null);
+    // Without a tail in flight the text's own call is the only one.
+    try expect(countRpc(&f, "chat.turn.tail") == 0);
+    _ = try f.intent("approval_text", .{ .turn_id = "fixture-turn", .call_id = "call" });
+    try eql("call", p.s(try f.params("chat.turn.tail"), "approval_text"));
+    try f.reply("chat.turn.tail", .{ .approval_text = "make \u{200B}all" });
+    try eql("make \u{200B}all", f.host.state.chat.threads[0].approval.?.real.?);
+    try expect(f.host.state.chat.threads[0].@"error" == null);
+
+    // The answer is on its way when the next request opens: its refusal is not about that one.
+    _ = try f.intent("approval_decide", .{ .turn_id = "fixture-turn", .call_id = "call", .decision = "approve" });
+    if (countRpc(&f, "chat.turn.tail") == 0) try f.tick(2000);
+    // A form this version doesn't know leaves title and body.
+    try f.tail(.{ .status = "running", .events = .{}, .pending_approval = .{ .call_id = "call#1", .title = "Claude wants to fly", .body = "up", .request = .{ .kind = "flight", .text = "up", .speaker = "Claude" } } });
+    const next = f.host.state.chat.threads[0].approval.?;
+    try eql("call#1", next.call_id);
+    try expect(next.request == null and next.real == null);
+    const refused = try f.response("chat.turn.approve", .null, .{ .code = "not_found", .message = "gone" });
+    _ = refused;
+    try eql("idle", f.host.state.chat.threads[0].approval.?.resolution);
+    try expect(f.host.state.chat.threads[0].@"error" == null);
+    const receipts = f.host.state.receipts;
+    try eql("failed", receipts[receipts.len - 1].operation.state);
+    try eql("not_found", receipts[receipts.len - 1].operation.@"error".?.rpc_code.?);
+
+    // A card for a chat that isn't open names its request; the daemon decides whether it still waits.
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        tx.state.chat.threads[0].focused = false;
+        _ = try tx.commit(&f.host, f.a());
+    }
+    _ = try f.intent("approval_decide", .{ .turn_id = "other-turn", .call_id = "other", .decision = "deny" });
+    const sent = try f.params("chat.turn.approve");
+    try eql("other-turn", p.s(sent, "turn_id"));
+    try eql("other", p.s(sent, "call_id"));
+    try eql("idle", f.host.state.chat.threads[0].approval.?.resolution);
+    _ = try f.intent("approval_decide", .{ .turn_id = "other-turn", .call_id = "", .decision = "approve" });
+    try expect(countRpc(&f, "chat.turn.approve") == 1);
+}
+
 test "chat follow-up requires durable receipt and uncertain steer is never automatically queued" {
     var f = try Fixture.init();
     defer f.deinit();

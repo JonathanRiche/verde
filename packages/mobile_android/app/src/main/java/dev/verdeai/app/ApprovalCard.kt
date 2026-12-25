@@ -9,6 +9,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -16,15 +17,23 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import dev.verdeai.core.ChatApproval
+import dev.verdeai.core.ChatApprovalRequest
 import kotlinx.coroutines.launch
 
 internal const val APPROVAL_CARD = "approval-card"
@@ -48,10 +57,80 @@ internal fun phaseText(phase: ApprovalPhase): String? = when (phase) {
         ApprovalDecision.Deny -> "Denied — waiting for the agent."
         else -> "Approved — waiting for the agent to continue."
     }
-    ApprovalPhase.Stale -> "This request is no longer waiting. It was answered elsewhere or expired."
+    ApprovalPhase.Stale -> APPROVAL_GONE
     is ApprovalPhase.Failed ->
         if (phase.uncertain) "Couldn't confirm your decision reached the host. Try again."
         else "Couldn't send your decision. Try again."
+}
+
+/**
+ * The button under a text that shows [limit] lines, or null when nothing is hidden. Until the text is
+ * measured ([hidden] null) a long one is taken for cut, so a cut is never without its sign.
+ */
+internal fun moreLinesLabel(text: String, hidden: Int?, limit: Int, opened: Boolean): String? {
+    if (hidden == null) {
+        val long = text.length > 40 * limit || text.count { it == '\n' } >= limit
+        return if (!long) null else if (opened) "Show less" else "Show all"
+    }
+    if (hidden <= 0) return null
+    return if (opened) "Show less" else "$hidden more ${if (hidden == 1) "line" else "lines"} \u00b7 Show all"
+}
+
+/** A text of a request in a few lines. A cut one says how much is hidden, and one tap opens it. */
+@Composable
+private fun CutText(key: String, text: AnnotatedString, style: TextStyle, limit: Int, modifier: Modifier = Modifier,
+                    color: Color = MaterialTheme.colorScheme.onSurface) {
+    var opened by rememberSaveable(key) { mutableStateOf(false) }
+    var width by remember { mutableIntStateOf(0) }
+    val measurer = rememberTextMeasurer()
+    val hidden = remember(text, style, width, measurer) {
+        if (width == 0) null else maxOf(0, measurer.measure(text, style, constraints = Constraints(maxWidth = width)).lineCount - limit)
+    }
+    Column(modifier) {
+        SelectionContainer {
+            Text(text, Modifier.fillMaxWidth().onSizeChanged { width = it.width }, style = style, color = color,
+                maxLines = if (opened) Int.MAX_VALUE else limit, overflow = TextOverflow.Ellipsis)
+        }
+        moreLinesLabel(text.text, hidden, limit, opened)?.let { label ->
+            TextButton(onClick = { opened = !opened }, contentPadding = PaddingValues(horizontal = 0.dp)) { Text(label) }
+        }
+    }
+}
+
+/** A change's lines, tinted like the app's diffs. Every character stays as it is. */
+internal fun approvalChangeText(text: String, added: Color, removed: Color): AnnotatedString = buildAnnotatedString {
+    text.split('\n').forEachIndexed { index, line ->
+        if (index > 0) append('\n')
+        val background = when {
+            line.startsWith("+") && !line.startsWith("+++ ") -> added
+            line.startsWith("-") && !line.startsWith("--- ") -> removed
+            else -> null
+        }
+        if (background == null) append(line) else withStyle(SpanStyle(background = background)) { append(line) }
+    }
+}
+
+/**
+ * What the request asks: first what will run, then what Verde notes, then the agent's own words
+ * under its name, never in place of the command.
+ */
+@Composable
+private fun ApprovalRequestParts(key: String, request: ChatApprovalRequest) {
+    val colors = MaterialTheme.colorScheme
+    val plain = MaterialTheme.typography.bodySmall
+    val question = request.kind == "question"
+    if (question) Text("${request.speaker} says:", style = plain, color = colors.onSurfaceVariant)
+    if (request.text.isNotEmpty()) {
+        val text = remember(request.text, request.kind) {
+            if (request.kind == "file_change") approvalChangeText(request.text, VerdeColors.DiffAdd.copy(alpha = .08f), VerdeColors.Danger.copy(alpha = .10f))
+            else AnnotatedString(request.text)
+        }
+        CutText("$key:text", text, if (question) MaterialTheme.typography.bodyMedium else plain.copy(fontFamily = VerdeMono), 6,
+            Modifier.fillMaxWidth().background(colors.surfaceContainerHighest, RoundedCornerShape(8.dp)).padding(horizontal = 10.dp, vertical = 8.dp))
+    }
+    request.warnings.forEachIndexed { index, line -> CutText("$key:warning$index", AnnotatedString(line), plain, 4, color = VerdeColors.Warning) }
+    request.notes.forEachIndexed { index, line -> CutText("$key:note$index", AnnotatedString(line), plain, 4, color = colors.onSurfaceVariant) }
+    request.says?.let { CutText("$key:says", AnnotatedString("${request.speaker} says: $it"), plain, 4, color = colors.onSurfaceVariant) }
 }
 
 @Composable
@@ -60,7 +139,10 @@ internal fun ApprovalCard(approval: ChatApproval, controller: ApprovalController
     val phase = approvalPhase(approval, local)
     val haptics = LocalHapticFeedback.current
     @Suppress("DEPRECATION") val clipboard = LocalClipboardManager.current
-    val preview = remember(approval.title, approval.body) { approvalPreview(approval) }
+    val scope = rememberCoroutineScope()
+    var copyFailed by remember(approval.key) { mutableStateOf(false) }
+    val parts = approval.request
+    val preview = remember(approval.title, approval.body, parts == null) { if (parts == null) approvalPreview(approval) else ApprovalPreview() }
     val colors = MaterialTheme.colorScheme
     val title = approval.title.ifBlank { "Permission required" }
     // A failure the user didn't just cause (e.g. a retried send) still gets felt once.
@@ -83,14 +165,28 @@ internal fun ApprovalCard(approval: ChatApproval, controller: ApprovalController
             // Announced once when the card appears (TalkBack reads polite live regions on change).
             // V: the card's own description carries the request, once ("Approval needed: <request>").
             val request = listOfNotNull(title.takeIf { !it.equals("Approval needed", ignoreCase = true) },
-                preview.command ?: preview.reason ?: approval.body.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() })
+                // The parts below are read on their own; a long one isn't cut here without a sign.
+                if (parts != null) parts.text.takeIf { it.isNotBlank() && it.length <= 200 }
+                else preview.command ?: preview.reason ?: approval.body.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() })
                 .distinct().joinToString(". ").ifEmpty { title }
             Text(title, Modifier.weight(1f).semantics { heading(); liveRegion = LiveRegionMode.Polite; contentDescription = "Approval needed: $request" },
-                style = MaterialTheme.typography.titleSmall, color = colors.onSurface, maxLines = 3, overflow = TextOverflow.Ellipsis)
-            if (approval.body.isNotBlank()) CopyIconButton("Copy request") { approval.body }
+                style = MaterialTheme.typography.titleSmall, color = colors.onSurface)
+            if ((parts?.text ?: approval.body).isNotBlank()) CopyIconButton("Copy request") {
+                copyFailed = false
+                scope.launch {
+                    val text = controller.realText(approval)
+                    if (text != null) clipboard.setText(AnnotatedString(text))
+                    copyFailed = text == null
+                }
+                null
+            }
         }
-        ApprovalSummary(preview)
-        ApprovalDetails(approval, preview)
+        if (parts != null) ApprovalRequestParts(approval.key, parts) else {
+            ApprovalSummary(approval.key, preview)
+            ApprovalDetails(approval, preview)
+        }
+        if (copyFailed) Text("Could not copy the text of this request. Try again.", style = MaterialTheme.typography.bodySmall, color = colors.error,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Assertive })
         phaseText(phase)?.let { text ->
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (phase is ApprovalPhase.Sending) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
@@ -125,7 +221,7 @@ internal fun ApprovalCard(approval: ChatApproval, controller: ApprovalController
 }
 
 @Composable
-private fun ApprovalSummary(preview: ApprovalPreview) {
+private fun ApprovalSummary(key: String, preview: ApprovalPreview) {
     val colors = MaterialTheme.colorScheme
     val mono = MaterialTheme.typography.bodySmall.copy(fontFamily = VerdeMono)
     if (preview.tool != null || preview.path != null) {
@@ -136,11 +232,10 @@ private fun ApprovalSummary(preview: ApprovalPreview) {
                 modifier = Modifier.semantics { contentDescription = "File ${basename(it)}" }) }
         }
     }
-    preview.reason?.let { Text(it, style = MaterialTheme.typography.bodySmall, maxLines = 4, overflow = TextOverflow.Ellipsis) }
+    preview.reason?.let { CutText("$key:reason", AnnotatedString(it), MaterialTheme.typography.bodySmall, 4) }
     preview.command?.let { command ->
-        Text("$ $command", Modifier.fillMaxWidth().background(colors.surfaceContainerHighest, RoundedCornerShape(8.dp))
-            .padding(horizontal = 10.dp, vertical = 8.dp).semantics { contentDescription = "Command: $command" },
-            style = mono, maxLines = 6, overflow = TextOverflow.Ellipsis)
+        CutText("$key:command", AnnotatedString("$ $command"), mono, 6, Modifier.fillMaxWidth()
+            .background(colors.surfaceContainerHighest, RoundedCornerShape(8.dp)).padding(horizontal = 10.dp, vertical = 8.dp))
     }
     if (preview.changes.isNotEmpty()) ChangePreview(preview)
 }
@@ -219,7 +314,16 @@ internal fun ApprovalBanner(reversed: List<TranscriptItem>, list: LazyListState,
     }
     val colors = MaterialTheme.colorScheme
     Box(modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), contentAlignment = Alignment.TopCenter) {
+        val notice = outcome?.outcome?.takeIf { approval == null || it.important }
         when {
+            notice != null -> {
+                Surface(shape = RoundedCornerShape(20.dp), color = colors.secondaryContainer, tonalElevation = 3.dp) {
+                    Text(notice.text, Modifier.testTag(APPROVAL_OUTCOME)
+                        .semantics { liveRegion = if (notice.important) LiveRegionMode.Assertive else LiveRegionMode.Polite }
+                        .padding(horizontal = 14.dp, vertical = 8.dp), style = MaterialTheme.typography.labelLarge,
+                        color = colors.onSecondaryContainer)
+                }
+            }
             approval != null && !cardVisible -> {
                 val phase = approvalPhase(approval, local)
                 Surface(
@@ -235,13 +339,6 @@ internal fun ApprovalBanner(reversed: List<TranscriptItem>, list: LazyListState,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text("View", style = MaterialTheme.typography.labelLarge, color = colors.tertiary, fontWeight = FontWeight.SemiBold)
                     }
-                }
-            }
-            approval == null && outcome != null -> {
-                Surface(shape = RoundedCornerShape(20.dp), color = colors.secondaryContainer, tonalElevation = 3.dp) {
-                    Text(outcome!!.outcome.text, Modifier.testTag(APPROVAL_OUTCOME).semantics { liveRegion = LiveRegionMode.Polite }
-                        .padding(horizontal = 14.dp, vertical = 8.dp), style = MaterialTheme.typography.labelLarge,
-                        color = colors.onSecondaryContainer)
                 }
             }
         }

@@ -249,7 +249,8 @@ Optional values below may be null. These are new local names, not RPC names.
 | `followup_retry` / `followup_pull_back` / `followup_cancel` | `workspace_id,thread_id,followup_id`; enforce delivery state, not just UI button state. |
 | `question_list` | Optional `thread_id` filters to one thread including resolved cards. Omit it to fetch all open human questions and companion decisions. Cards may include `ask`, `why`, `companion_id`, `companion_name`, `companion_thread_id`, `context_message_id` and `actions`. Open companion context for details. Requires `chat.questions.v1` and `chat:read`. After success query `questions:<intent_id>` for `data.items`. |
 | `question_answer` | Send the card `id` and `answers:[{id,selected:[string],other?,text?}]`. For an advertised action send `answers:[]` and `action` set to `snooze`, `dismiss` or `delegate`. Requires `chat.questions.v1` and `chat:write`. After success query `questions:<intent_id>` for the card in `data`. Remove `resolved`, `snoozed`, `dismissed` and `delegated` cards from open lists. Both question intents share a memory-only cache of the eight most recent successful responses. Refresh the list if a reply has expired. |
-| `approval_decide` | `workspace_id,thread_id,turn_id,call_id,decision:approve|deny`; explicit current approval only. |
+| `approval_decide` | `workspace_id,thread_id,turn_id,call_id,decision:approve|deny`; explicit current approval only. In a chat that isn't open (a companion's card) the core can't tell and lets the daemon decide. A request that is gone or was replaced fails with `stale_approval`, or `rpc_code` `not_found` from the daemon: tell the person that the answer had no effect. |
+| `approval_text` | `workspace_id,thread_id,turn_id,call_id`; gets the real text of the open chat's approval, for Copy when `request.exact` is false. After success it is in `approval.real`. |
 | `shell_prepare` / `shell_confirm` | `workspace_id,thread_id,command` / `confirmation_id,accept`; confirmation is bound to exact command, cwd, host and thread. |
 | `slash_search` / `slash_run` | `workspace_id,thread_id,query` / `workspace_id,thread_id,command,args`; use daemon catalogs. |
 | `mention_search` | `workspace_id,thread_id,query`; latest query wins; no local file reads. |
@@ -392,7 +393,8 @@ Supporting shapes:
 - `Attachment`: `{local_id,name,mime,byte_size,attachment_id?,reference?,
   uploaded_bytes,status,error?}`; `reference` is daemon-returned, not a phone path.
 - `Turn`: `{turn_id,status,after_seq,started_at_ms?,elapsed_ms,stop_pending}`.
-- `Approval`: `{turn_id,call_id,title,body,resolution:idle|pending|failed,error?}`.
+- `Approval`: `{turn_id,call_id,title,body,resolution:idle|pending|failed,error?,request?,real?}`;
+  `request` is `{kind,text,exact,whole,speaker,says?,notes,warnings}` (below), null from an older host.
 - `Followup`: `{id,kind:queue|steer,state:pending|sent_inline|fallback_next_turn,
   delivery:unsent|sending|uncertain|accepted,turn_id,steer_id,next_turn_id,text,
   attachments:[Attachment],paused,can_retry,can_pull_back,error?}`.

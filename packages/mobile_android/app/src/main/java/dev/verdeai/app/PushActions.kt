@@ -135,7 +135,7 @@ internal enum class ActionOutcome(val message: String?) {
     Opened(null),
     Approved("Approved"),
     Denied("Denied"),
-    AlreadyAnswered("This approval was already answered."),
+    AlreadyAnswered(APPROVAL_GONE),
     Answered("Answer sent"),
     QuestionClosed("This question is no longer waiting."),
     ReplySent("Reply sent"),

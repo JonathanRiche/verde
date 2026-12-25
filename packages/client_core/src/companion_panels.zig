@@ -130,6 +130,8 @@ pub const NeedsYouCard = struct {
     request_id: []const u8 = "",
     /// `approval`: the tool call to pass to `chat.turn.approve`.
     call_id: []const u8 = "",
+    /// `approval`: `summary` leaves something out and says so. Then the card offers Deny and Open.
+    cut: bool = false,
     /// `routine_proposal`: cron text and prompt.
     schedule: []const u8 = "",
     prompt: []const u8 = "",
@@ -725,12 +727,14 @@ fn needsRead(tx: *h.Transaction, r: rpc.Result) E!void {
         const schedule = p.s(row, "schedule_id");
         const decision = p.s(row, "decision_id");
         const own = p.s(row, "id");
+        const summary, const cut = try cardSummary(a, kind, p.s(row, "summary"), p.get(row, "cut"));
         try add(NeedsYouCard, a, &cards, .{
             .kind = kind,
             .id = if (own.len > 0) own else if (decision.len > 0) decision else if (approval.len > 0) approval else if (request.len > 0) request else schedule,
             .companion_id = p.s(row, "companion_id"),
             .title = p.s(row, "title"),
-            .summary = p.s(row, "summary"),
+            .summary = summary,
+            .cut = cut,
             .workspace_id = p.s(row, "workspace_id"),
             .thread_id = p.s(row, "thread_id"),
             .turn_id = p.s(row, "turn_id"),
@@ -753,6 +757,16 @@ fn needsRead(tx: *h.Transaction, r: rpc.Result) E!void {
     ps.needs_you.cards = cards;
     ps.needs_you.loaded = true;
     c.receipt(tx, id, "succeeded", null);
+}
+
+/// An older host clips a summary to 280 bytes, a little less when a character would break, and
+/// doesn't say so.
+const OLD_SUMMARY_BYTES = 280;
+fn cardSummary(a: std.mem.Allocator, kind: []const u8, text: []const u8, cut: std.json.Value) E!struct { []const u8, bool } {
+    if (!eq(kind, "approval") or !(if (cut == .bool) cut.bool else text.len > OLD_SUMMARY_BYTES - 4)) return .{ text, false };
+    const sign = @import("headless").provider_types.ApprovalSummary.CUT;
+    if (std.mem.indexOf(u8, text, sign) != null) return .{ text, true };
+    return .{ try std.fmt.allocPrint(a, "{s}{s}\n{s}", .{ text, if (std.mem.indexOf(u8, text, "…") != null) "" else " …", sign }), true };
 }
 
 /// `runtime_id` and `host_label` are sent only for a chat on another machine.

@@ -249,10 +249,11 @@ extension Notification.Name {
 
 /// Approve/Deny from a notification, waiting for its chat screen.
 enum ApprovalHandoff {
+    /// The one request the notification was shown for. Without both ids nothing is answered.
     struct Request: Equatable {
         var decision: ApprovalDecision
         var turnID: String?
-        var callID: String? = nil
+        var callID: String?
     }
     private static var pending: [String: Request] = [:]
     private static func key(_ host: String?, _ workspace: String, _ thread: String) -> String {
@@ -264,22 +265,44 @@ enum ApprovalHandoff {
 }
 
 extension TranscriptModel {
+    /// The request this (now focused) thread waits with, or nil when none shows up in time.
+    func openApproval(wait: Duration = .seconds(10)) async -> ChatApproval? {
+        let deadline = ContinuousClock.now.advanced(by: wait)
+        while !closed, ContinuousClock.now < deadline {
+            if let view = thread, !view.stale, let approval = view.approval, approval.resolution != "pending" { return approval }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        return nil
+    }
+
     /// Waits for this (now focused) thread's approval and answers it only when it belongs to the
-    /// notified turn and is the notified request. Returns whether a decision was sent.
+    /// notified turn and is the notified request. Otherwise nothing is answered, and the chat says so.
+    /// Returns whether a decision was sent.
     func decideFromNotification(_ request: ApprovalHandoff.Request, wait: Duration = .seconds(60)) async -> Bool {
         let deadline = ContinuousClock.now.advanced(by: wait)
+        /// Since when the loaded turn has no open request. It can take a moment to show one.
+        var quiet: ContinuousClock.Instant?
         while !closed, ContinuousClock.now < deadline {
             if let view = thread {
                 if let approval = view.approval {
-                    guard request.turnID == nil || approval.turn_id == request.turnID,
-                          request.callID == nil || approval.call_id == request.callID else { return false }
+                    guard approval.turn_id == request.turnID, approval.call_id == request.callID else {
+                        approvals.missed(gone: true)
+                        return false
+                    }
                     if approval.resolution != "pending" { return approvals.decide(approval, request.decision) }
-                } else if !view.stale, let turn = request.turnID, view.turn?.turn_id != turn {
-                    return false // That turn moved on: answered elsewhere or finished.
+                } else if !view.stale {
+                    // That turn moved on, or its request was answered elsewhere.
+                    let since = quiet ?? ContinuousClock.now
+                    quiet = since
+                    if since.duration(to: .now) > .seconds(5) {
+                        approvals.missed(gone: true)
+                        return false
+                    }
                 }
             }
             try? await Task.sleep(for: .milliseconds(100))
         }
+        if !closed { approvals.missed(gone: false) }
         return false
     }
 }

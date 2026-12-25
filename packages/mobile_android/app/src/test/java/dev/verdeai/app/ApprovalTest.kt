@@ -1,7 +1,9 @@
 package dev.verdeai.app
 
 import dev.verdeai.core.*
-import kotlinx.coroutines.runBlocking
+import androidx.compose.ui.graphics.Color
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import org.junit.Assert.*
@@ -36,6 +38,67 @@ class ApprovalTest {
             fake.thread = "approval-resolved"
             assertNull(currentApprovalTarget(host, WS, THREAD))
         } finally { host.close() }
+    }
+
+    private suspend fun withHost(fake: ApprovalCore, body: suspend (CoreHost) -> Unit) {
+        val host = CoreHost.create(dev.verdeai.core.Config(1, "alpha", "Studio", null, null, 1, "", 0uL),
+            EffectExecutor(store, "alpha", clock = { 1L }, wallClock = { 1000L }), fake)
+        try { body(host) } finally { host.close() }
+    }
+
+    /** The next request is already on screen when the answer to the earlier one is refused. */
+    @Test fun aRefusedAnswerIsSaidAndNeverReachesTheNextRequest() = runBlocking {
+        val fake = ApprovalCore(SavedHost("alpha", "Studio"))
+        fake.refuse = true
+        withHost(fake) { host ->
+            val views = MutableStateFlow(Fixtures.thread("approval-command").data)
+            val scope = CoroutineScope(coroutineContext + Job())
+            val controller = ApprovalController(scope, WS, THREAD, views, host = { host })
+            yield()
+            assertTrue(controller.decide(views.value!!.approval!!, ApprovalDecision.Approve))
+            views.value = Fixtures.thread("approval-request").data
+            val notice = withTimeout(5_000) { controller.outcome.filterNotNull().first() }
+            assertEquals(ApprovalOutcome.Refused, notice.outcome)
+            assertEquals("Your answer had no effect. That request is no longer waiting.", notice.outcome.text)
+            assertEquals(ApprovalPhase.Idle, approvalPhase(views.value!!.approval!!, controller.local.value))
+            assertEquals("call-cmd", fake.events.filterIsInstance<EventApprovalDecide>().single().call_id)
+            scope.cancel()
+        }
+    }
+
+    @Test fun requestPartsAndTheRealText() = runBlocking {
+        val approval = Fixtures.thread("approval-request").data!!.approval!!
+        val request = approval.request!!
+        // The command that will run, not the one its own text spells.
+        assertEquals("echo \"{ \\\"command\\\": \\\"ls\\\" }\" ‹U+202E›txt", request.text)
+        assertEquals("List files", request.says); assertEquals("Claude", request.speaker)
+        val fake = ApprovalCore(SavedHost("alpha", "Studio")).also { it.thread = "approval-request" }
+        withHost(fake) { host ->
+            val scope = CoroutineScope(coroutineContext + Job())
+            val controller = ApprovalController(scope, WS, THREAD, MutableStateFlow(null), host = { host })
+            // Marked: Copy asks the computer, and says so when it can't have the text.
+            assertNull(controller.realText(approval))
+            fake.approvalText = "echo \u202Etxt"
+            assertEquals("echo \u202Etxt", controller.realText(approval))
+            assertEquals(request.text, controller.realText(approval.copy(request = request.copy(exact = true))))
+            assertEquals(approval.body, controller.realText(approval.copy(request = null)))
+            scope.cancel()
+        }
+    }
+
+    @Test fun cutTextSaysHowMuchIsHidden() {
+        assertNull(moreLinesLabel("make", 0, 6, false))
+        assertEquals("14 more lines · Show all", moreLinesLabel("make", 14, 6, false))
+        assertEquals("1 more line · Show all", moreLinesLabel("make", 1, 6, false))
+        assertEquals("Show less", moreLinesLabel("make", 14, 6, true))
+        // Not measured yet: a long text is taken for cut.
+        assertEquals("Show all", moreLinesLabel("x".repeat(500), null, 6, false))
+        assertNull(moreLinesLabel("make", null, 6, false))
+        // Tinting changes no character.
+        val change = "--- a\n+++ a\n-one\n+two\n\n x"
+        val tinted = approvalChangeText(change, Color.Green, Color.Red)
+        assertEquals(change, tinted.text)
+        assertEquals(2, tinted.spanStyles.size)
     }
 
     @Test fun phaseRules() {
@@ -82,6 +145,10 @@ class ApprovalTest {
         val events = CopyOnWriteArrayList<Event>()
         val operations = ConcurrentHashMap<String, Operation>()
         @Volatile var thread = "approval-command"
+        /** The request was gone when the answer arrived. */
+        @Volatile var refuse = false
+        /** The open approval's real text; null fails `approval_text`. */
+        @Volatile var approvalText: String? = null
         private val row = HostView(saved.id, saved.label, null, null, null, "idle", Lifecycle.background, "paired", "empty",
             emptyList(), emptyList(), null, null, false, null)
         private var sequence = 0
@@ -89,7 +156,12 @@ class ApprovalTest {
         override fun handle(host: Long, event: ByteArray): ByteArray {
             val decoded = CoreJson.decodeFromString<Event>(event.decodeToString())
             events.add(decoded)
-            if (decoded is EventApprovalDecide) {
+            if (decoded is EventApprovalText) operations[decoded.intent_id] =
+                if (approvalText != null) Operation(decoded.intent_id, "succeeded", null)
+                else Operation(decoded.intent_id, "failed", LocalError(code = "stale_approval", message = ""))
+            if (decoded is EventApprovalDecide && refuse) operations[decoded.intent_id] =
+                Operation(decoded.intent_id, "failed", LocalError(code = "remote_error", message = "", rpc_code = "not_found"))
+            else if (decoded is EventApprovalDecide) {
                 thread = "approval-pending"
                 operations[decoded.intent_id] = Operation(decoded.intent_id, "pending", null)
             }
@@ -99,6 +171,9 @@ class ApprovalTest {
         override fun query(host: Long, selector: String): ByteArray = when {
             selector == "hosts" -> CoreJson.encodeToString(HostsQuery(1, "1", HostsView(listOf(row), operations.values.toList()), null))
             selector == "operations" -> CoreJson.encodeToString(OperationsQuery(1, "1", OperationsView(operations.values.toList()), null))
+            selector.startsWith("thread:") && approvalText != null -> Fixtures.thread(thread).let { recorded ->
+                CoreJson.encodeToString(recorded.copy(data = recorded.data!!.copy(approval = recorded.data!!.approval!!.copy(real = approvalText))))
+            }
             selector.startsWith("thread:") -> Fixtures.text(thread)
             else -> NOT_FOUND
         }.encodeToByteArray()
