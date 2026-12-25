@@ -30,6 +30,13 @@ export function readApprovalRequest(value: unknown): ApprovalRequest | undefined
 export const sameApproval = (a: ApprovalId | null | undefined, b: ApprovalId): boolean =>
   a?.turn_id === b.turn_id && a.call_id === b.call_id
 
+/** Whoever answered it first, and whether that was Approve or Deny. */
+export const APPROVAL_GONE = 'Your answer had no effect. That request is no longer waiting.'
+
+/** Why the daemon refused an answer. Older ones say only "approval not found". */
+export const approvalRefusal = (error: { code?: string | number; message?: string } | null | undefined): string =>
+  error?.code === 'not_found' ? APPROVAL_GONE : error?.message ?? 'Could not resolve the approval'
+
 export const APPROVAL_CUT = 'Cut. Open the chat to read all of it.'
 /** Older daemons clip a card to this many bytes and don't say so. */
 const OLD_CARD_BYTES = 280

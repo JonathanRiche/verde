@@ -1218,7 +1218,14 @@ fn chatCommandResponse(allocator: std.mem.Allocator, id_value: std.json.Value, s
     } else if (std.mem.eql(u8, command, "approve")) {
         const decision = parseApprovalDecision(stringParam(params, "decision") orelse return try errorResponseAlloc(allocator, id_value, "invalid_request", "chat.approve requires decision")) orelse
             return try errorResponseAlloc(allocator, id_value, "invalid_request", "invalid approval decision");
-        accepted = state.approveWorkspaceChatPaneForProject(target.project_index, target.pane_id, decision);
+        const turn_id = stringParam(params, "turn_id");
+        const call_id = stringParam(params, "call_id");
+        if (turn_id == null or call_id == null) return try errorResponseAlloc(allocator, id_value, "invalid_request", "chat.approve requires the turn_id and call_id that chat.status shows under pending_approval");
+        switch (state.approveWorkspaceChatPaneForProject(target.project_index, target.pane_id, turn_id.?, call_id.?, decision)) {
+            .sent, .queued => accepted = true,
+            .gone => return try errorResponseAlloc(allocator, id_value, "not_found", headless.provider_types.APPROVAL_GONE),
+            .failed => {},
+        }
     } else {
         return try errorResponseAlloc(allocator, id_value, "method_not_found", command);
     }
@@ -4927,6 +4934,8 @@ fn writePendingApproval(s: *std.json.Stringify, thread: *const app_state.ChatThr
     }
     const approval = send_state.pending_approval.?;
     try s.beginObject();
+    try s.objectField("turn_id");
+    try s.write(send_state.daemon_turn_id orelse "");
     try s.objectField("call_id");
     try s.write(approval.call_id);
     try s.objectField("title");

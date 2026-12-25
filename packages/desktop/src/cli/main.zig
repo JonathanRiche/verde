@@ -341,7 +341,8 @@ fn printHelp(out: output.Output) !void {
         \\  stack status|start|stop|restart ...
         \\
         \\Chat approvals:
-        \\  chat approve --pane <id>|--focused|--turn <id> --call <id> [--decision approve|deny]
+        \\  chat approve --turn <id> --call <id> [--pane <id>|--focused] [--decision approve|deny]
+        \\                  Both ids are under pending_approval in chat status
         \\  chat stop --pane <id>|--focused|--turn <id>     Ends the request of a chat that waits
         \\  Run by an agent, both are usually refused while a chat waits, and the request waits
         \\  for you; agents use the approve_chat_turn and stop_chat_turn MCP tools for chats
@@ -3879,13 +3880,17 @@ fn handleLiveChat(allocator: std.mem.Allocator, out: output.Output, io: std.Io, 
         return;
     }
     if (std.mem.eql(u8, subcommand, "approve")) {
-        // M4-P5: turn-addressed approval goes daemon-direct.
-        if (args.optionValue(argv, "--turn")) |turn_id| {
-            const call_id = args.optionValue(argv, "--call") orelse {
-                try out.stderr("verde live chat approve --turn requires --call\n", .{});
-                std.process.exit(2);
-            };
-            const caller = cliApprovalCaller(io);
+        const turn_id = args.optionValue(argv, "--turn");
+        const call_id = args.optionValue(argv, "--call");
+        if (turn_id == null or call_id == null) {
+            try out.stderr("verde live chat approve requires --turn and --call: the turn_id and call_id that `verde live chat status` shows under pending_approval\n", .{});
+            std.process.exit(2);
+        }
+        // The desktop answers as the person using it, so an agent's answer
+        // never goes through it: the daemon has to see who is asking.
+        const caller = cliApprovalCaller(io);
+        const in_pane = args.optionValue(argv, "--pane") != null or args.hasFlag(argv, "--focused");
+        if (caller.via_agent or !in_pane) {
             const response = chatDaemonCallEnvelopeAlloc(allocator, io, "chat.turn.approve", .{
                 .turn_id = turn_id,
                 .call_id = call_id,
@@ -3898,21 +3903,12 @@ fn handleLiveChat(allocator: std.mem.Allocator, out: output.Output, io: std.Io, 
             exitIfResponseFailed(response);
             return;
         }
-        // The desktop answers as the person using it, so an agent's answer
-        // never goes through it: the daemon has to see who is asking.
-        const caller = cliApprovalCaller(io);
-        if (caller.via_agent) {
-            const response = try agentPaneApprovalAlloc(allocator, out, io, argv, caller, json);
-            defer allocator.free(response);
-            if (json) try out.stdout("{s}\n", .{response}) else try printLiveResponse(out, response);
-            exitIfResponseFailed(response);
-            return;
-        }
         try sendLiveRequest(allocator, out, io, "chat.approve", .{
             .workspace = workspaceOption(argv),
             .pane = try paneOption(out, argv),
             .focused = args.hasFlag(argv, "--focused"),
-            .call_id = args.optionValue(argv, "--call"),
+            .turn_id = turn_id,
+            .call_id = call_id,
             .decision = args.optionValue(argv, "--decision") orelse "approve",
         }, json);
         return;
@@ -4059,40 +4055,6 @@ fn stopAnswerAlloc(allocator: std.mem.Allocator, answer: []u8) ![]u8 {
     return refused;
 }
 
-/// Answers the request paused in a chat pane as an agent: finds the pane's
-/// turn, then asks the daemon like `--turn` does. When there is none the
-/// daemon still gives the answer, so a refused agent hears the same either way.
-fn agentPaneApprovalAlloc(allocator: std.mem.Allocator, out: output.Output, io: std.Io, argv: []const []const u8, caller: CliApprovalCaller, json: bool) ![]u8 {
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const status = sendLiveRequestAlloc(arena, io, "chat.status", .{
-        .workspace = workspaceOption(argv),
-        .pane = try paneOption(out, argv),
-        .focused = args.hasFlag(argv, "--focused"),
-    }, 1) catch |err| liveUnavailable(out, err, json);
-    if (!envelopeOk(arena, status)) return allocator.dupe(u8, status);
-    const turns = chatDaemonCallEnvelopeAlloc(arena, io, "chat.turn.list", .{}) catch |err| {
-        try chatDaemonCliFailure(out, err);
-        unreachable;
-    };
-    const pending = pendingTurnForPane(
-        try std.json.parseFromSliceLeaky(std.json.Value, arena, status, .{}),
-        try std.json.parseFromSliceLeaky(std.json.Value, arena, turns, .{}),
-        .waiting,
-    ) orelse PendingTurn{ .turn_id = "none", .call_id = "none" };
-    return chatDaemonCallEnvelopeAlloc(allocator, io, "chat.turn.approve", .{
-        .turn_id = pending.turn_id,
-        .call_id = args.optionValue(argv, "--call") orelse pending.call_id,
-        .decision = args.optionValue(argv, "--decision") orelse "approve",
-        .via_agent = true,
-        .caller_token = caller.token,
-    }) catch |err| {
-        try chatDaemonCliFailure(out, err);
-        unreachable;
-    };
-}
-
 /// Stops the turn running in a chat pane as an agent. The daemon stops it, or
 /// refuses, like `--turn` does. The desktop stops only what this daemon does
 /// not run (a shell command, a chat on another machine), told that an agent
@@ -4114,9 +4076,9 @@ fn agentPaneStopAlloc(allocator: std.mem.Allocator, out: output.Output, io: std.
         unreachable;
     };
     const shown = try std.json.parseFromSliceLeaky(std.json.Value, arena, status, .{});
-    if (pendingTurnForPane(shown, try std.json.parseFromSliceLeaky(std.json.Value, arena, turns, .{}), .active)) |turn| {
+    if (activeTurnForPane(shown, try std.json.parseFromSliceLeaky(std.json.Value, arena, turns, .{}))) |turn_id| {
         const stopped = chatDaemonCallEnvelopeAlloc(arena, io, "chat.turn.cancel", .{
-            .turn_id = turn.turn_id,
+            .turn_id = turn_id,
             .via_agent = true,
             .caller_token = caller.token,
         }) catch |err| {
@@ -4143,13 +4105,10 @@ fn paneShowsApproval(status: std.json.Value) bool {
     return (pane.object.get("pending_approval") orelse return false) != .null;
 }
 
-/// `call_id` is empty for a turn that is not waiting.
-const PendingTurn = struct { turn_id: []const u8, call_id: []const u8 };
-
-/// The turn waiting for an approval (`active`: or just running) in the chat a
-/// `chat.status` response shows. An older desktop does not name the workspace;
+/// The turn running, or waiting for an approval, in the chat a `chat.status`
+/// response shows. An older desktop does not name the workspace;
 /// two chats that share an id across workspaces are then never guessed between.
-fn pendingTurnForPane(status: std.json.Value, turns: std.json.Value, wanted_turn: enum { waiting, active }) ?PendingTurn {
+fn activeTurnForPane(status: std.json.Value, turns: std.json.Value) ?[]const u8 {
     const field = struct {
         fn get(value: std.json.Value, name: []const u8) std.json.Value {
             return if (value == .object) value.object.get(name) orelse .null else .null;
@@ -4160,18 +4119,16 @@ fn pendingTurnForPane(status: std.json.Value, turns: std.json.Value, wanted_turn
     const workspace_id = jsonString(field(pane, "workspace_id"));
     const listed = field(field(turns, "result"), "turns");
     if (listed != .array) return null;
-    var found: ?PendingTurn = null;
+    var found: ?[]const u8 = null;
     for (listed.array.items) |turn| {
         if (!std.mem.eql(u8, jsonString(field(turn, "local_thread_id")) orelse continue, thread_id)) continue;
         if (workspace_id) |wanted| if (!std.mem.eql(u8, jsonString(field(turn, "workspace_id")) orelse continue, wanted)) continue;
-        const call_id = jsonString(field(field(turn, "pending_approval"), "call_id")) orelse none: {
-            if (wanted_turn == .waiting) continue;
+        if (field(turn, "pending_approval") != .object) {
             const turn_status = jsonString(field(turn, "status")) orelse continue;
             if (!std.mem.eql(u8, turn_status, "running") and !std.mem.eql(u8, turn_status, "waiting_approval")) continue;
-            break :none "";
-        };
+        }
         if (found != null) return null;
-        found = .{ .turn_id = jsonString(field(turn, "turn_id")) orelse continue, .call_id = call_id };
+        found = jsonString(field(turn, "turn_id")) orelse continue;
     }
     return found;
 }
@@ -6079,7 +6036,7 @@ test "a refused tasks/cancel is not acknowledged, a late one is" {
 }
 
 /// `tasks/update` answers a task's paused tool request, by the same rule as
-/// `approve_chat_turn`. An answer that comes too late is still acknowledged.
+/// `approve_chat_turn`. Only an answer that counted is acknowledged.
 fn mcpTaskUpdate(allocator: std.mem.Allocator, out: output.Output, io: std.Io, id: std.json.Value, task: []const u8, params: std.json.Value) !void {
     const responses = params.object.get("inputResponses") orelse return mcpError(allocator, out, id, -32602, "missing inputResponses");
     if (responses != .object or responses.object.count() != 1) return mcpError(allocator, out, id, -32602, "one approval response required");
@@ -6099,7 +6056,36 @@ fn mcpTaskUpdate(allocator: std.mem.Allocator, out: output.Output, io: std.Io, i
     });
     defer allocator.free(response);
     if (liveResponseErrorCodeEquals(allocator, response, approval_policy.REFUSAL_CODE)) return mcpError(allocator, out, id, -32000, approval_policy.REFUSAL);
+    if (try mcpAnswerRefusalAlloc(allocator, response)) |refusal| {
+        defer allocator.free(refusal);
+        return mcpError(allocator, out, id, -32000, refusal);
+    }
     return mcpTaskAck(allocator, out, id);
+}
+
+/// Why an answer to a request didn't count; null when it did.
+fn mcpAnswerRefusalAlloc(allocator: std.mem.Allocator, response: []const u8) !?[]u8 {
+    if (envelopeOk(allocator, response)) return null;
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, response, .{});
+    defer parsed.deinit();
+    const failure = liveFailureText(parsed.value) orelse return try allocator.dupe(u8, "Verde could not tell whether the answer arrived.");
+    // An older Verde on the other machine says it in fewer words.
+    if (std.mem.eql(u8, failure.code, headless.protocol.ERR_NOT_FOUND)) return try allocator.dupe(u8, headless.provider_types.APPROVAL_GONE);
+    return try allocator.dupe(u8, failure.message);
+}
+
+test "an answer that didn't count is told, not acknowledged" {
+    const a = std.testing.allocator;
+    for ([_][2][]const u8{
+        .{ "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"approval not found\"}}", headless.provider_types.APPROVAL_GONE },
+        .{ "{\"ok\":false,\"error\":{\"code\":\"companion_restricted\",\"message\":\"not yours\"}}", "not yours" },
+        .{ "{}", "Verde could not tell whether the answer arrived." },
+    }) |case| {
+        const refusal = (try mcpAnswerRefusalAlloc(a, case[0])).?;
+        defer a.free(refusal);
+        try std.testing.expectEqualStrings(case[1], refusal);
+    }
+    try std.testing.expect(try mcpAnswerRefusalAlloc(a, "{\"ok\":true,\"result\":{\"accepted\":true}}") == null);
 }
 
 /// Links an opened chat under `parent`. Returns the owned `rule_applied`
@@ -13689,36 +13675,6 @@ test "MCP exposes durable chat search and explicitly addressed pane closure" {
     try std.testing.expect(search and close);
 }
 
-test "an agent's pane approval finds only the turn waiting in that chat" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const parse = struct {
-        fn json(a: std.mem.Allocator, raw: []const u8) !std.json.Value {
-            return std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
-        }
-    }.json;
-    const turns = try parse(arena,
-        \\{"ok":true,"result":{"turns":[
-        \\ {"turn_id":"idle","workspace_id":"ws","local_thread_id":"chat","pending_approval":null},
-        \\ {"turn_id":"here","workspace_id":"ws","local_thread_id":"chat","pending_approval":{"call_id":"c1"}},
-        \\ {"turn_id":"there","workspace_id":"other","local_thread_id":"chat","pending_approval":{"call_id":"c2"}},
-        \\ {"turn_id":"solo","workspace_id":"other","local_thread_id":"alone","pending_approval":{"call_id":"c3"}}]}}
-    );
-    for ([_]struct { status: []const u8, turn: ?[]const u8 }{
-        .{ .status = "{\"result\":{\"workspace_id\":\"ws\",\"thread\":{\"local_thread_id\":\"chat\"}}}", .turn = "here" },
-        .{ .status = "{\"result\":{\"workspace_id\":\"other\",\"thread\":{\"local_thread_id\":\"chat\"}}}", .turn = "there" },
-        // A desktop that does not name the workspace: only an unambiguous chat.
-        .{ .status = "{\"result\":{\"thread\":{\"local_thread_id\":\"alone\"}}}", .turn = "solo" },
-        .{ .status = "{\"result\":{\"thread\":{\"local_thread_id\":\"chat\"}}}", .turn = null },
-        .{ .status = "{\"result\":{\"workspace_id\":\"ws\",\"thread\":{\"local_thread_id\":\"alone\"}}}", .turn = null },
-        .{ .status = "{\"result\":{\"workspace_id\":\"ws\",\"thread\":null}}", .turn = null },
-    }) |case| {
-        const found = pendingTurnForPane(try parse(arena, case.status), turns, .waiting);
-        if (case.turn) |turn| try std.testing.expectEqualStrings(turn, found.?.turn_id) else try std.testing.expect(found == null);
-    }
-}
-
 test "an agent's pane stop finds the turn running in that chat" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -13727,18 +13683,22 @@ test "an agent's pane stop finds the turn running in that chat" {
         \\{"ok":true,"result":{"turns":[
         \\ {"turn_id":"done","workspace_id":"ws","local_thread_id":"busy","status":"completed","pending_approval":null},
         \\ {"turn_id":"busy","workspace_id":"ws","local_thread_id":"busy","status":"running","pending_approval":null},
-        \\ {"turn_id":"waits","workspace_id":"ws","local_thread_id":"waits","status":"waiting_approval","pending_approval":{"call_id":"c1"}}]}}
+        \\ {"turn_id":"waits","workspace_id":"ws","local_thread_id":"waits","status":"waiting_approval","pending_approval":{"call_id":"c1"}},
+        \\ {"turn_id":"elsewhere","workspace_id":"other","local_thread_id":"waits","status":"running","pending_approval":null}]}}
     , .{});
     for ([_]struct { status: []const u8, turn: ?[]const u8, approval: bool = false }{
         .{ .status = "{\"result\":{\"workspace_id\":\"ws\",\"thread\":{\"local_thread_id\":\"busy\"},\"pending_approval\":null}}", .turn = "busy" },
         .{ .status = "{\"result\":{\"workspace_id\":\"ws\",\"thread\":{\"local_thread_id\":\"waits\"},\"pending_approval\":{\"call_id\":\"c1\"}}}", .turn = "waits", .approval = true },
+        // Named without its workspace, only when no other chat has that id.
+        .{ .status = "{\"result\":{\"thread\":{\"local_thread_id\":\"busy\"}}}", .turn = "busy" },
+        .{ .status = "{\"result\":{\"thread\":{\"local_thread_id\":\"waits\"}}}", .turn = null },
         // Not this daemon's, such as a chat on another machine.
         .{ .status = "{\"result\":{\"workspace_id\":\"ws\",\"thread\":{\"local_thread_id\":\"far\"},\"pending_approval\":{\"call_id\":\"c2\"}}}", .turn = null, .approval = true },
         .{ .status = "{\"result\":{\"workspace_id\":\"ws\",\"thread\":{\"local_thread_id\":\"idle\"}}}", .turn = null },
     }) |case| {
         const status = try std.json.parseFromSliceLeaky(std.json.Value, arena, case.status, .{});
-        const found = pendingTurnForPane(status, turns, .active);
-        if (case.turn) |turn| try std.testing.expectEqualStrings(turn, found.?.turn_id) else try std.testing.expect(found == null);
+        const found = activeTurnForPane(status, turns);
+        if (case.turn) |turn| try std.testing.expectEqualStrings(turn, found.?) else try std.testing.expect(found == null);
         try std.testing.expectEqual(case.approval, paneShowsApproval(status));
     }
 }

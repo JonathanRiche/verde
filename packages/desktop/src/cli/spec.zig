@@ -565,7 +565,7 @@ pub const chat_open_flags = [_][]const u8{
 };
 pub const chat_draft_flags = [_][]const u8{ "--workspace", "--pane", "--focused", "--thread", "--text", "--json" };
 pub const chat_send_flags = [_][]const u8{ "--workspace", "--pane", "--focused", "--prompt", "--text", "--reasoning", "--reasoning-variant", "--parent-thread-id", "--json" };
-pub const chat_approve_flags = [_][]const u8{ "--workspace", "--pane", "--focused", "--call", "--decision", "--json" };
+pub const chat_approve_flags = [_][]const u8{ "--workspace", "--pane", "--focused", "--turn", "--call", "--decision", "--json" };
 pub const terminal_write_flags = [_][]const u8{ "--workspace", "--pane", "--focused", "--text", "--json" };
 pub const terminal_key_flags = [_][]const u8{ "--workspace", "--pane", "--focused", "--key", "--chord", "--ctrl", "--alt", "--shift", "--super", "--json" };
 pub const browser_eval_flags = [_][]const u8{ "--script", "--json" };

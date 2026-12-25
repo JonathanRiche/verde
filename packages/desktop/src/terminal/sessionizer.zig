@@ -10306,8 +10306,8 @@ pub const Daemon = struct {
                 lockTurn(turn);
                 self.mutex.unlock();
                 defer turn.mutex.unlock();
-                const approval = turn.pending_approval orelse return try errorResponseAlloc(self.allocator, id_value, "not_found", "approval not found");
-                if (!std.mem.eql(u8, approval.call_id, call_id)) return try errorResponseAlloc(self.allocator, id_value, "not_found", "approval not found");
+                const approval = turn.pending_approval orelse return try errorResponseAlloc(self.allocator, id_value, "not_found", "That request is no longer waiting.");
+                if (!std.mem.eql(u8, approval.call_id, call_id)) return try errorResponseAlloc(self.allocator, id_value, "not_found", "That request is no longer waiting.");
                 return try okValueResponse(self.allocator, id_value, .{ .approval_text = if (approval.texts) |texts| texts.full else approval.body });
             }
             // Otherwise it may be on a paired machine, below.
@@ -10428,10 +10428,10 @@ pub const Daemon = struct {
             lockTurn(turn);
             self.mutex.unlock();
             defer turn.mutex.unlock();
-            if (turn.pending_approval == null or !std.mem.eql(u8, turn.pending_approval.?.call_id, call_id)) return try errorResponseAlloc(self.allocator, id_value, "not_found", "approval not found");
+            if (turn.pending_approval == null or !std.mem.eql(u8, turn.pending_approval.?.call_id, call_id)) return try errorResponseAlloc(self.allocator, id_value, "not_found", headless.provider_types.APPROVAL_GONE);
             // The first answer counts; the agent may already act on it.
             if (turn.approval_decision) |given| {
-                if (given != decision) return try errorResponseAlloc(self.allocator, id_value, "not_found", "approval already answered");
+                if (given != decision) return try errorResponseAlloc(self.allocator, id_value, "not_found", headless.provider_types.APPROVAL_GONE);
                 return try okValueResponse(self.allocator, id_value, .{ .accepted = true });
             }
             const answered = try self.allocator.dupe(u8, call_id);
@@ -10443,7 +10443,7 @@ pub const Daemon = struct {
         const service = self.store_service;
         if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
         self.mutex.unlock();
-        const svc = service orelse return try errorResponseAlloc(self.allocator, id_value, "not_found", "turn not found");
+        const svc = service orelse return try errorResponseAlloc(self.allocator, id_value, "not_found", headless.provider_types.APPROVAL_GONE);
         defer _ = svc.in_flight.fetchSub(1, .monotonic);
         var remote_arena = std.heap.ArenaAllocator.init(self.allocator);
         defer remote_arena.deinit();
@@ -10455,7 +10455,7 @@ pub const Daemon = struct {
         if (remote_task) |task| {
             return try forwardRemoteTurnRpc(self, svc, id_value, task, "chat.turn.approve", params, true);
         }
-        return try errorResponseAlloc(self.allocator, id_value, "not_found", "turn not found");
+        return try errorResponseAlloc(self.allocator, id_value, "not_found", headless.provider_types.APPROVAL_GONE);
     }
 
     /// Answers a text message about a running local turn without disturbing it.
@@ -49537,6 +49537,7 @@ test "an answer reaches only the request it was given for, and only the first on
     try attachTestRuntimeStoreService(&daemon, db_path);
     defer detachTestStoreService(&daemon);
     const turn = try appendTestChatTurn(&daemon, allocator, "asking", "ws", "/tmp", "Chat", "work", .running, 1);
+    const other_turn = try appendTestChatTurn(&daemon, allocator, "elsewhere", "ws", "/tmp", "Other", "work", .running, 1);
 
     const real = "echo \u{202E}one";
     // An agent that uses the same id for each of its requests.
@@ -49555,6 +49556,9 @@ test "an answer reaches only the request it was given for, and only the first on
         fn answer(d: *Daemon, a: std.mem.Allocator, call_id: []const u8, decision: []const u8) ![]const u8 {
             return testPrErrorCode(try testPrRpc(d, a, "chat.turn.approve", .{ .turn_id = "asking", .call_id = call_id, .decision = decision }));
         }
+        fn other(target: *ChatTurn, decision: *harness.ApprovalDecision) void {
+            decision.* = chatSinkApproval(target, .{ .call_id = "other", .details = .{ .agent = "Codex", .kind = .command, .command = "ls" } });
+        }
     };
     var ids: [2][]const u8 = undefined;
     for (&ids, [_][]const u8{ "deny", "approve" }, [_][]const u8{ "approve", "deny" }, 0..) |*id, first, second, round| {
@@ -49571,9 +49575,34 @@ test "an answer reaches only the request it was given for, and only the first on
         const full = try testPrRpc(&daemon, arena, "chat.turn.tail", .{ .turn_id = "asking", .approval_text = id.* });
         try std.testing.expectEqualStrings(real, full.object.get("result").?.object.get("approval_text").?.string);
         if (round == 1) {
-            // The answer to the earlier one changes nothing here.
+            // The answer to the earlier one changes nothing here, and says so.
             try std.testing.expect(!std.mem.eql(u8, ids[0], ids[1]));
             try std.testing.expectEqualStrings("not_found", try Ask.answer(&daemon, arena, ids[0], "deny"));
+            const late = try testPrRpc(&daemon, arena, "chat.turn.approve", .{ .turn_id = "asking", .call_id = ids[0], .decision = "approve" });
+            try std.testing.expectEqualStrings(headless.provider_types.APPROVAL_GONE, late.object.get("error").?.object.get("message").?.string);
+            // Nor does one without an id, or with one that waits in another turn.
+            try std.testing.expectEqualStrings("invalid_params", testPrErrorCode(try testPrRpc(&daemon, arena, "chat.turn.approve", .{ .turn_id = "asking", .decision = "approve" })));
+            try std.testing.expectEqualStrings("invalid_params", testPrErrorCode(try testPrRpc(&daemon, arena, "chat.turn.approve", .{ .call_id = id.*, .decision = "approve" })));
+            for ([_][]const u8{ "", "call", "other", "asking" }) |wrong| if (!std.mem.eql(u8, wrong, id.*))
+                try std.testing.expectEqualStrings("not_found", try Ask.answer(&daemon, arena, wrong, "approve"));
+            var other_decision: harness.ApprovalDecision = .approve;
+            const other_asking = try std.Thread.spawn(.{}, Ask.other, .{ other_turn, &other_decision });
+            while (true) {
+                const tail = try testPrRpc(&daemon, arena, "chat.turn.tail", .{ .turn_id = "elsewhere" });
+                if (tail.object.get("result").?.object.get("pending_approval").? == .object) break;
+                sleepMs(5);
+            }
+            try std.testing.expectEqualStrings("not_found", try Ask.answer(&daemon, arena, "other", "approve"));
+            try std.testing.expectEqualStrings("not_found", testPrErrorCode(try testPrRpc(&daemon, arena, "chat.turn.approve", .{ .turn_id = "elsewhere", .call_id = id.*, .decision = "approve" })));
+            // Both still wait: none of these counted as an answer.
+            for ([_]*ChatTurn{ turn, other_turn }) |waits| {
+                lockTurn(waits);
+                defer waits.mutex.unlock();
+                try std.testing.expect(waits.pending_approval != null and waits.approval_decision == null);
+            }
+            try std.testing.expectEqualStrings("", testPrErrorCode(try testPrRpc(&daemon, arena, "chat.turn.approve", .{ .turn_id = "elsewhere", .call_id = "other", .decision = "deny" })));
+            other_asking.join();
+            try std.testing.expectEqual(harness.ApprovalDecision.deny, other_decision);
             try std.testing.expectEqualStrings("not_found", testPrErrorCode(try testPrRpc(&daemon, arena, "chat.turn.tail", .{ .turn_id = "asking", .approval_text = ids[0] })));
         }
         try std.testing.expectEqualStrings("", try Ask.answer(&daemon, arena, id.*, first));

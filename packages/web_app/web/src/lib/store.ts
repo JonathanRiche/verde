@@ -18,7 +18,7 @@ import { COMPANIONS_WORKSPACE_ID, selectableWorkspaceId, userWorkspaces } from '
 import { dynamicModelOptions, newChatSettings, type DynamicModelRow, type ModelOption } from './models'
 import { writePane } from './pty'
 import { sidePanel } from './side_panel'
-import { approvalCardText, createApprovalTracker, readApprovalRequest, sameApproval } from './approvals'
+import { APPROVAL_GONE, approvalCardText, approvalRefusal, createApprovalTracker, readApprovalRequest, sameApproval } from './approvals'
 import { createSendAttempts, turnAlreadyTaken, type SendBox } from './send_attempts'
 import { createFollowupApi, followupKind, followupRpcError, FollowupRejectedError } from './followups'
 import { watchNotifications } from './notify'
@@ -829,7 +829,7 @@ export async function requestApprovalResolution(
     turn_id: approval.turn_id, call_id: approval.call_id, decision,
   })
   if (response.error || response.ok === false) {
-    throw new Error(response.error?.message ?? 'Could not resolve the approval')
+    throw new Error(approvalRefusal(response.error))
   }
 }
 
@@ -2651,12 +2651,8 @@ export function createAppStore() {
   /// Answers the request the person was shown, never one that took its place.
   const resolveApproval = async (pane: LivePane, decision: ApprovalDecision, shown: Pick<PendingApproval, 'turn_id' | 'call_id'>): Promise<boolean> => {
     const approval = pendingApproval(pane)
-    if (!approval) {
-      setNotice('This chat has no pending approval.')
-      return false
-    }
-    if (!sameApproval(approval, shown)) {
-      setNotice('This request changed. Review the current request.')
+    if (!approval || !sameApproval(approval, shown)) {
+      setNotice(APPROVAL_GONE)
       return false
     }
     try {

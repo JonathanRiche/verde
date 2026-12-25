@@ -2950,8 +2950,7 @@ var drawn_approval: struct { key: ?u64 = null, cut: bool = true } = .{};
 fn answerApproval(state: *runtime.AppState, decision: @import("headless").provider_types.ApprovalDecision) void {
     // Already answered: the card only waits for the daemon to clear it.
     const key = drawn_approval.key orelse return;
-    const resolved = state.resolveCurrentCompanionApproval(decision, key);
-    state.companion_controller.ui_error = if (resolved) null else "This request changed. Review the current request.";
+    state.companion_controller.ui_error = state.resolveCurrentCompanionApproval(decision, key).failure();
 }
 
 // The companion's own pending approval, pinned above the composer.
@@ -5861,7 +5860,7 @@ fn cardKey(card: *const controller.NeedsCard) u64 {
 fn handleCardAction(state: *runtime.AppState, index: usize, choice: u8) void {
     const companion = &state.companion_controller;
     if (index >= companion.card_count or cardKey(&companion.cards[index]) != drawn_cards[index]) {
-        return state.setSidebarNotice("This request changed. Review the current request.");
+        return state.setSidebarNotice("This request changed, so nothing was answered. Review the current request.");
     }
     if (index < companion.card_count and companion.cards[index].kind == .blocked and choice == 1) {
         // In-place Dismiss for blocked cards so every Needs-you item is resolvable.

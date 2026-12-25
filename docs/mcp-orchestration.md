@@ -415,7 +415,8 @@ version in `_meta["io.modelcontextprotocol/protocolVersion"]`.
 3. `tasks/get` provides reconciliation. `tasks/update` answers pending approval
    input requests, for chats the caller is
    [proven to have started](#who-may-answer-a-tool-approval-or-stop-the-chat-that-asks). Otherwise it
-   returns an error and the request keeps waiting. `tasks/cancel` requests cancellation; while the task waits for an
+   returns an error and the request keeps waiting. An answer for a request that no longer waits is an
+   error too and has no effect. `tasks/cancel` requests cancellation; while the task waits for an
    approval the same rule applies, and a refusal is an error, not an acknowledgement. These methods require
    `Mcp-Name` to equal `taskId`, plus the normal matching protocol/method headers.
 

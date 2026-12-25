@@ -57,6 +57,10 @@ verde live chat followup --workspace <id> --pane <pane-id> --prompt "..." --json
 verde live chat status --workspace <id> --pane <pane-id> --json
 ```
 
+`--turn` and `--call` name the request you answer; `chat status` shows both under
+`pending_approval`. If it is no longer waiting, the answer has no effect and you
+get `not_found`.
+
 Run by an agent, `chat approve` usually returns `access_denied`: a shell can't
 prove which chat it belongs to. So does `chat stop` for a chat that is waiting
 for a tool approval. Use the `approve_chat_turn` and `stop_chat_turn` tools

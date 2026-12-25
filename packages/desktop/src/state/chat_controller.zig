@@ -24,7 +24,6 @@ const loop_wakeup = @import("loop_wakeup");
 const platform_process = @import("../platform/process.zig");
 const platform_runtime = @import("platform_runtime");
 const chat_types = @import("chat_types.zig");
-const read_out = @import("../live_voice/read_out.zig");
 const issue_controller = @import("issue_controller.zig");
 const command_controller = @import("command_controller.zig");
 const herdr_types = @import("herdr_types.zig");
@@ -1109,31 +1108,32 @@ test "real addressed control seams roll back missing daemon prerequisites" {
     try std.testing.expect(!abortThreadSend(&fake, &thread, true));
     try std.testing.expect(!thread.send_state.stop_requested and thread.send_state.approval_decision == null);
     fake.reject_approval = true;
-    try std.testing.expect(!resolveThreadPendingApproval(&fake, &thread, .approve));
+    try std.testing.expectEqual(chat_types.ApprovalAnswer.failed, answerApproval(&fake, &thread, .approve, approvalKeyLocked(&thread).?));
     try std.testing.expect(thread.send_state.pending_approval != null);
     try std.testing.expect(thread.send_state.approval_decision == null);
     try std.testing.expect(thread.send_state.control_error_message != null);
     fake.reject_approval = false;
     fake.approval_mutation = .replace;
     const reviewed = approvalKeyLocked(&thread).?;
-    try std.testing.expect(!resolveThreadPendingApproval(&fake, &thread, .approve));
+    // The answer counted; the request that came meanwhile waits for its own.
+    try std.testing.expectEqual(chat_types.ApprovalAnswer.sent, answerApproval(&fake, &thread, .approve, reviewed));
     try std.testing.expectEqualStrings("new-call", thread.send_state.pending_approval.?.call_id);
     try std.testing.expect(thread.send_state.approval_decision == null);
-    try std.testing.expect(thread.send_state.control_error_message != null);
+    try std.testing.expect(thread.send_state.control_error_message == null);
     fake.approval_mutation = .clear;
     // A stale Needs you control must not dispatch to the replacement call.
-    try std.testing.expect(!resolveReviewedApproval(&fake, &thread, .approve, reviewed));
+    try std.testing.expectEqual(chat_types.ApprovalAnswer.gone, answerApproval(&fake, &thread, .approve, reviewed));
     try std.testing.expectEqualStrings("new-call", thread.send_state.pending_approval.?.call_id);
-    try std.testing.expect(!resolveThreadPendingApproval(&fake, &thread, .approve));
+    try std.testing.expectEqual(chat_types.ApprovalAnswer.sent, answerApproval(&fake, &thread, .approve, approvalKeyLocked(&thread).?));
     try std.testing.expect(thread.send_state.pending_approval == null);
-    try std.testing.expect(thread.send_state.control_error_message != null);
+    try std.testing.expect(thread.send_state.control_error_message == null);
     thread.send_state.pending_approval = .{
         .call_id = try std.heap.page_allocator.dupe(u8, "final-call"),
         .title = try std.heap.page_allocator.dupe(u8, "Final"),
         .body = try std.heap.page_allocator.dupe(u8, "Proceed"),
     };
     fake.approval_mutation = .none;
-    try std.testing.expect(resolveThreadPendingApproval(&fake, &thread, .approve));
+    try std.testing.expectEqual(chat_types.ApprovalAnswer.sent, answerApproval(&fake, &thread, .approve, approvalKeyLocked(&thread).?));
     try std.testing.expectEqual(provider_types.ApprovalDecision.approve, thread.send_state.approval_decision.?);
     try std.testing.expect(thread.send_state.control_error_message == null);
 
@@ -1166,13 +1166,14 @@ test "real addressed control seams roll back missing daemon prerequisites" {
     try std.testing.expect(thread.send_state.control_error_message != null);
 }
 
-test "a person's stop is sent although an agent's under way is refused" {
+test "answers and stops for a chat on another machine say what became of them" {
     const allocator = std.testing.allocator;
     const Location = struct { project_index: usize, thread_index: usize };
     const FakeState = struct {
         allocator: std.mem.Allocator,
         chat_controller: State = .{},
         runtime_service: void = {},
+        notice: []const u8 = "",
         project_controller: struct {
             projects: struct { items: []FakeProject },
         },
@@ -1191,13 +1192,21 @@ test "a person's stop is sent although an agent's under way is refused" {
         pub fn interruptThreadViaHarness(_: *@This(), _: ProviderExecutionTarget, _: Provider, _: []const u8, _: ?[]u8) !void {
             return error.TestUnexpectedLocalStop;
         }
-        pub fn setSidebarNotice(_: *@This(), _: []const u8) void {}
+        pub fn setSidebarNotice(self: *@This(), text: []const u8) void {
+            self.notice = text;
+        }
+        pub fn approveDaemonChatTurn(_: *@This(), _: []const u8, _: []const u8, _: provider_types.ApprovalDecision) !void {
+            return error.TestUnexpectedLocalAnswer;
+        }
+        pub fn threadByLocalId(self: *@This(), _: []const u8, _: []const u8) ?*ChatThread {
+            return &self.project_controller.projects.items[0].threads.items[0];
+        }
 
-        /// The other machine's answer to the only stop on its way.
-        fn answer(self: *@This(), accepted: bool) !void {
+        /// What came of the only answer or stop on its way.
+        fn answer(self: *@This(), outcome: RemoteControlOutcome) !void {
             const items = &self.chat_controller.remote_control_dispatches;
             try std.testing.expectEqual(@as(usize, 1), items.items.len);
-            _ = applyRemoteControlCompletion(self, &items.items[0], accepted);
+            _ = applyRemoteControlCompletion(self, &items.items[0], outcome);
             var removed = items.swapRemove(0);
             removed.deinit(self.allocator);
         }
@@ -1227,7 +1236,7 @@ test "a person's stop is sent although an agent's under way is refused" {
     try std.testing.expect(abortThreadSend(&fake, thread, true));
     issuePendingThreadStop(&fake, 0, "/tmp", thread);
     try std.testing.expect(try fake.sentAsAgents());
-    try fake.answer(false);
+    try fake.answer(.failed);
     try std.testing.expect(!send_state.stop_requested and send_state.control_error_message != null);
 
     // The person presses Stop while the agent's is on its way.
@@ -1236,17 +1245,36 @@ test "a person's stop is sent although an agent's under way is refused" {
     try std.testing.expect(abortThreadSend(&fake, thread, false));
     issuePendingThreadStop(&fake, 0, "/tmp", thread);
     try std.testing.expect(try fake.sentAsAgents());
-    try fake.answer(false);
+    try fake.answer(.failed);
     try std.testing.expect(send_state.stop_requested and !send_state.stop_signal_sent);
     issuePendingThreadStop(&fake, 0, "/tmp", thread);
     try std.testing.expect(!try fake.sentAsAgents());
     // A failure of their own stop is told, not sent for ever.
-    try fake.answer(false);
+    try fake.answer(.failed);
     try std.testing.expect(!send_state.stop_requested and send_state.control_error_message != null);
     try std.testing.expect(abortThreadSend(&fake, thread, false));
     issuePendingThreadStop(&fake, 0, "/tmp", thread);
-    try fake.answer(true);
+    try fake.answer(.accepted);
     try std.testing.expect(send_state.stop_signal_sent and send_state.control_error_message == null);
+
+    // An answer names its turn and its request. Any other one answers nothing.
+    send_state.pending_approval = .{
+        .call_id = try std.heap.page_allocator.dupe(u8, "call"),
+        .title = try std.heap.page_allocator.dupe(u8, "Approve"),
+        .body = try std.heap.page_allocator.dupe(u8, "Proceed?"),
+    };
+    defer chat_types.freePendingApproval(std.heap.page_allocator, &send_state.pending_approval);
+    for ([_][2][]const u8{ .{ "turn-a", "call" }, .{ "turn-b", "earlier" }, .{ "", "call" }, .{ "turn-b", "" } }) |other|
+        try std.testing.expectEqual(chat_types.ApprovalAnswer.gone, answerApprovalById(&fake, "ws", thread.local_thread_id, other[0], other[1], .approve));
+    try std.testing.expectEqual(@as(usize, 0), fake.chat_controller.remote_control_dispatches.items.len);
+    // The other machine says that it no longer waits there.
+    try std.testing.expectEqual(chat_types.ApprovalAnswer.queued, answerApprovalById(&fake, "ws", thread.local_thread_id, "turn-b", "call", .approve));
+    try fake.answer(.gone);
+    try std.testing.expectEqualStrings(provider_types.APPROVAL_GONE, fake.notice);
+    try std.testing.expect(send_state.approval_decision == null);
+    try std.testing.expectEqual(chat_types.ApprovalAnswer.queued, answerApprovalById(&fake, "ws", thread.local_thread_id, "turn-b", "call", .deny));
+    try fake.answer(.accepted);
+    try std.testing.expectEqual(provider_types.ApprovalDecision.deny, send_state.approval_decision.?);
 }
 
 test "thread-addressed prompt staging is transactional and alias safe" {
@@ -9252,7 +9280,17 @@ fn enqueueRemoteApprovalForState(
     }
 }
 
-fn applyRemoteControlCompletion(self: anytype, dispatch: *const RemoteControlDispatch, accepted: bool) bool {
+/// `gone`: the other machine, or this one before it was sent, found that the
+/// request no longer waits.
+const RemoteControlOutcome = enum { accepted, gone, failed };
+
+fn applyRemoteControlCompletion(self: anytype, dispatch: *const RemoteControlDispatch, outcome: RemoteControlOutcome) bool {
+    const accepted = outcome == .accepted;
+    // The chat may show another request by now, or be closed.
+    if (dispatch.action == .approve and outcome == .gone) {
+        self.setSidebarNotice(provider_types.APPROVAL_GONE);
+        return true;
+    }
     const resolved = self.projectThreadIndexByLocalId(dispatch.target.workspace_id, dispatch.target.local_thread_id) orelse return false;
     const thread = &self.project_controller.projects.items[resolved.project_index].threads.items[resolved.thread_index];
     if (!remoteTargetMatchesThread(&dispatch.target, thread)) return false;
@@ -9350,7 +9388,7 @@ fn serviceRemoteControls(self: anytype) bool {
         };
         var result = service.takeRpcResult(ticket) catch |err| {
             log.warn("failed to drain remote chat control ticket: {s}", .{@errorName(err)});
-            changed = applyRemoteControlCompletion(self, dispatch, false) or changed;
+            changed = applyRemoteControlCompletion(self, dispatch, .failed) or changed;
             var removed = self.chat_controller.remote_control_dispatches.swapRemove(index);
             removed.deinit(self.allocator);
             continue;
@@ -9358,18 +9396,19 @@ fn serviceRemoteControls(self: anytype) bool {
             index += 1;
             continue;
         };
-        const accepted = switch (result) {
+        const outcome: RemoteControlOutcome = switch (result) {
             .response => |response| blk: {
                 if (dispatch.action == .copy) {
-                    copyApprovalResponse(self, response.json) catch break :blk false;
-                    break :blk true;
+                    copyApprovalResponse(self, response.json) catch break :blk .failed;
+                    break :blk .accepted;
                 }
-                ensureJsonRpcOk(self.allocator, response.json) catch break :blk false;
-                break :blk true;
+                if (dispatch.action == .approve and approvalGone(self.allocator, response.json)) break :blk .gone;
+                ensureJsonRpcOk(self.allocator, response.json) catch break :blk .failed;
+                break :blk .accepted;
             },
-            .failed, .canceled => false,
+            .failed, .canceled => .failed,
         };
-        changed = applyRemoteControlCompletion(self, dispatch, accepted) or changed;
+        changed = applyRemoteControlCompletion(self, dispatch, outcome) or changed;
         result.deinit();
         var removed = self.chat_controller.remote_control_dispatches.swapRemove(index);
         removed.deinit(self.allocator);
@@ -9391,7 +9430,7 @@ fn serviceRemoteControls(self: anytype) bool {
         else
             false;
         if (!target_current or !remoteServiceCanAddressTarget(service, &dispatch.target)) {
-            changed = applyRemoteControlCompletion(self, dispatch, false) or changed;
+            changed = applyRemoteControlCompletion(self, dispatch, if (target_current) .failed else .gone) or changed;
             var removed = self.chat_controller.remote_control_dispatches.swapRemove(index);
             removed.deinit(self.allocator);
             continue;
@@ -9417,7 +9456,7 @@ fn serviceRemoteControls(self: anytype) bool {
                 continue;
             }
             log.warn("failed to start remote chat control: {s}", .{@errorName(err)});
-            changed = applyRemoteControlCompletion(self, dispatch, false) or changed;
+            changed = applyRemoteControlCompletion(self, dispatch, .failed) or changed;
             var removed = self.chat_controller.remote_control_dispatches.swapRemove(index);
             removed.deinit(self.allocator);
             continue;
@@ -10292,9 +10331,18 @@ pub fn pendingApprovalSnapshotCached(self: anytype) ?*const PendingApproval {
     return if (cache.approval) |*value| value else null;
 }
 
-pub fn resolveThreadApprovalByLocalId(self: anytype, workspace_id: []const u8, local_thread_id: []const u8, decision: provider_types.ApprovalDecision) bool {
-    const thread = self.threadByLocalId(workspace_id, local_thread_id) orelse return false;
-    return resolveThreadPendingApproval(self, thread, decision);
+/// Answers the request with these ids, and only while it waits in that chat.
+pub fn answerApprovalById(self: anytype, workspace_id: []const u8, local_thread_id: []const u8, turn_id: []const u8, call_id: []const u8, decision: provider_types.ApprovalDecision) chat_types.ApprovalAnswer {
+    const thread = self.threadByLocalId(workspace_id, local_thread_id) orelse return .gone;
+    const send_state = thread.send_state;
+    send_state.mutex.lock();
+    const waiting = if (send_state.pending_approval) |approval|
+        std.mem.eql(u8, approval.call_id, call_id) and std.mem.eql(u8, send_state.daemon_turn_id orelse "", turn_id)
+    else
+        false;
+    const key = if (waiting) approvalKeyLocked(thread) else null;
+    send_state.mutex.unlock();
+    return answerApproval(self, thread, decision, key orelse return .gone);
 }
 
 fn liveProjectIndexForThread(self: anytype, target: *const ChatThread) ?usize {
@@ -10308,10 +10356,6 @@ fn liveProjectIndexForThread(self: anytype, target: *const ChatThread) ?usize {
     } else {
         return null;
     }
-}
-
-fn resolveThreadPendingApproval(self: anytype, thread: *ChatThread, decision: provider_types.ApprovalDecision) bool {
-    return resolveReviewedApproval(self, thread, decision, null);
 }
 
 /// Binds a button to the exact request the user reviewed. An approval can be
@@ -10329,25 +10373,11 @@ pub fn approvalKeyLocked(thread: *const ChatThread) ?u64 {
     return hash.final();
 }
 
-/// `key` still names the request that waits in `thread`.
-pub fn approvalIs(thread: *const ChatThread, key: u64) bool {
-    thread.send_state.mutex.lock();
-    defer thread.send_state.mutex.unlock();
-    return approvalKeyLocked(thread) == key;
-}
-
-pub fn resolveReviewedApproval(self: anytype, thread: *ChatThread, decision: provider_types.ApprovalDecision, expected: ?u64) bool {
-    return switch (answerApproval(self, thread, decision, expected)) {
-        .sent, .queued => true,
-        .gone, .failed => false,
-    };
-}
-
 /// Answers the request `expected` names, and only while it is the one waiting.
-pub fn answerApproval(self: anytype, thread: *ChatThread, decision: provider_types.ApprovalDecision, expected: ?u64) chat_types.ApprovalAnswer {
+pub fn answerApproval(self: anytype, thread: *ChatThread, decision: provider_types.ApprovalDecision, expected: u64) chat_types.ApprovalAnswer {
     const send_state = thread.send_state;
     send_state.mutex.lock();
-    if (expected != null and approvalKeyLocked(thread) != expected) {
+    if (approvalKeyLocked(thread) != expected) {
         send_state.mutex.unlock();
         return .gone;
     }
@@ -10361,12 +10391,6 @@ pub fn answerApproval(self: anytype, thread: *ChatThread, decision: provider_typ
         self.allocator.dupe(u8, approval.call_id) catch null
     else
         null;
-    if (send_state.pending_approval == null) {
-        send_state.mutex.unlock();
-        if (daemon_turn_id) |id| self.allocator.free(id);
-        if (call_id) |id| self.allocator.free(id);
-        return .gone;
-    }
     if (send_state.daemon_owned and (daemon_turn_id == null or call_id == null)) {
         setControlFailureLocked(send_state, "Could not address the pending approval. Try again.");
         send_state.mutex.unlock();
@@ -10405,29 +10429,20 @@ pub fn answerApproval(self: anytype, thread: *ChatThread, decision: provider_typ
         }
         self.approveDaemonChatTurn(turn_id, approval_call_id, decision) catch |err| {
             log.warn("failed to approve daemon chat turn: {s}", .{@errorName(err)});
+            const answer: chat_types.ApprovalAnswer = if (err == error.ApprovalGone) .gone else .failed;
             send_state.mutex.lock();
-            setControlFailureLocked(send_state, if (err == error.ApprovalGone) read_out.GONE else "Failed to send approval decision. Try again.");
+            setControlFailureLocked(send_state, answer.failure().?);
             send_state.mutex.unlock();
-            return if (err == error.ApprovalGone) .gone else .failed;
+            return answer;
         };
         send_state.mutex.lock();
-        const current_approval = send_state.pending_approval orelse {
-            setControlFailureLocked(send_state, "The approval changed before the decision completed. Review the current request.");
-            send_state.mutex.unlock();
-            return .failed;
-        };
-        if (!std.mem.eql(u8, current_approval.call_id, approval_call_id)) {
-            setControlFailureLocked(send_state, "The approval changed before the decision completed. Review the current request.");
-            send_state.mutex.unlock();
-            return .failed;
-        }
+        defer send_state.mutex.unlock();
         clearControlFailureLocked(send_state);
-        if (!resolveApprovalLocked(send_state, decision)) {
-            setControlFailureLocked(send_state, "The approval is no longer actionable.");
-            send_state.mutex.unlock();
-            return .failed;
+        // The answer counted. When the next request is already here, it waits
+        // for its own.
+        if (send_state.pending_approval) |current| {
+            if (std.mem.eql(u8, current.call_id, approval_call_id)) _ = resolveApprovalLocked(send_state, decision);
         }
-        send_state.mutex.unlock();
         return .sent;
     } else if (call_id) |id| {
         clearControlFailureLocked(send_state);

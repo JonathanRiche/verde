@@ -633,21 +633,16 @@ pub fn stopWorkspaceChatPane(self: anytype, pane_id: WorkspacePaneId) bool {
     return self.stopWorkspaceChatPaneForProject(self.project_controller.selected_index, pane_id, false);
 }
 
-pub fn approveWorkspaceChatPaneForProject(self: anytype, project_index: usize, pane_id: WorkspacePaneId, decision: provider_types.ApprovalDecision) bool {
-    if (project_index >= self.project_controller.projects.items.len) return false;
+pub fn approveWorkspaceChatPaneForProject(self: anytype, project_index: usize, pane_id: WorkspacePaneId, turn_id: []const u8, call_id: []const u8, decision: provider_types.ApprovalDecision) chat_types.ApprovalAnswer {
+    if (project_index >= self.project_controller.projects.items.len) return .gone;
     const project = &self.project_controller.projects.items[project_index];
-    const pane = project.workspace_layout.paneById(pane_id) orelse return false;
+    const pane = project.workspace_layout.paneById(pane_id) orelse return .gone;
     const thread_index = switch (pane.ref) {
         .chat => |ref| ref.thread_index,
-        else => return false,
+        else => return .gone,
     };
-    if (thread_index >= project.threads.items.len) return false;
-    return self.resolveThreadApprovalByLocalId(project.id, project.threads.items[thread_index].local_thread_id, decision);
-}
-
-pub fn approveWorkspaceChatPane(self: anytype, pane_id: WorkspacePaneId, decision: provider_types.ApprovalDecision) bool {
-    if (self.project_controller.projects.items.len == 0) return false;
-    return self.approveWorkspaceChatPaneForProject(self.project_controller.selected_index, pane_id, decision);
+    if (thread_index >= project.threads.items.len) return .gone;
+    return self.answerApprovalById(project.id, project.threads.items[thread_index].local_thread_id, turn_id, call_id, decision);
 }
 
 pub fn writeWorkspaceTerminalPaneForProject(self: anytype, project_index: usize, pane_id: WorkspacePaneId, bytes: []const u8) !bool {

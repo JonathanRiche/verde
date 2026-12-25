@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
-import { APPROVAL_CUT, approvalCardText, createApprovalTracker, readApprovalRequest, sameApproval } from './approvals'
-import { parseNeedsCards } from './companion_r2'
-import { approvalFromTurn, pendingApprovalForPane, mergeLocalTurnSnapshot, isLocalTurnRequest } from './store'
+import { APPROVAL_CUT, APPROVAL_GONE, approvalCardText, createApprovalTracker, readApprovalRequest, sameApproval } from './approvals'
+import { answerApproval, parseNeedsCards } from './companion_r2'
+import { approvalFromTurn, pendingApprovalForPane, mergeLocalTurnSnapshot, isLocalTurnRequest, requestApprovalResolution } from './store'
 
 const details = { call_id: 'call-1', title: 'Run command?', body: 'Permission to run the command' }
 const turn = { turn_id: 'turn-1', workspace_id: 'w', local_thread_id: 'thread-1', status: 'waiting_approval', pending_approval: details }
@@ -182,6 +182,21 @@ describe('what a request shows', () => {
 })
 
 describe('approval RPC', () => {
+  test('both cards name the request and say it when that one no longer waits', async () => {
+    const sent = []
+    const reply = (error) => async (method, params) => { sent.push([method, params]); return error ? { ok: false, error } : { ok: true, result: { accepted: true } } }
+    const answers = [
+      (call) => requestApprovalResolution(approval, 'approve', call),
+      (call) => answerApproval(call, 'turn-1', 'call-1', 'approve'),
+    ]
+    for (const answer of answers) {
+      await answer(reply())
+      await expect(answer(reply({ code: 'not_found', message: 'approval not found' }))).rejects.toThrow(APPROVAL_GONE)
+      await expect(answer(reply({ code: 'access_denied', message: 'not yours' }))).rejects.toThrow('not yours')
+    }
+    expect(sent).toHaveLength(6)
+    for (const call of sent) expect(call).toEqual(['chat.turn.approve', { turn_id: 'turn-1', call_id: 'call-1', decision: 'approve' }])
+  })
   test('paired local turns do not require the owner-only catalog; remote turns never fall back', () => {
     expect(isLocalTurnRequest(pane, [turn], { turn_id: 'turn-1' })).toBe(true)
     expect(isLocalTurnRequest(pane, [{ ...turn, profile_id: 'remote' }], { turn_id: 'turn-1' })).toBe(false)

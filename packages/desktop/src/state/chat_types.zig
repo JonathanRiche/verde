@@ -1190,6 +1190,15 @@ pub const ApprovalAnswer = enum {
     /// That request is no longer the one waiting. Nothing was answered.
     gone,
     failed,
+
+    /// What the person is told where they answered.
+    pub fn failure(self: ApprovalAnswer) ?[]const u8 {
+        return switch (self) {
+            .sent, .queued => null,
+            .gone => provider_types.APPROVAL_GONE,
+            .failed => "Failed to send approval decision. Try again.",
+        };
+    }
 };
 
 /// Composer snapshots (queued follow-up pin, approval card) cached across

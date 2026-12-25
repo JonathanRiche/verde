@@ -574,7 +574,7 @@ fn run(state: *runtime.AppState, action: StopAction) void {
         .card => |control| {
             const cards = composer_mentions.cards();
             if (control.index >= cards.len or cardKey(&cards[control.index]) != control.key) {
-                return state.setSidebarNotice("This request changed. Review the current request.");
+                return state.setSidebarNotice("This request changed, so nothing was answered. Review the current request.");
             }
             if (control.action == .open) return showCompanion(state, cards[control.index].companion_id.slice(), null, null);
             composer_mentions.runCardAction(state, control.index, control.action);
@@ -589,7 +589,7 @@ fn run(state: *runtime.AppState, action: StopAction) void {
             if (a.index >= panel.inbox_count) return;
             const row = &panel.inbox[a.index];
             const thread = state.threadByLocalId(row.workspace_id.slice(), row.thread_id.slice()) orelse return unavailable(state);
-            if (!chat_controller.resolveReviewedApproval(state, thread, if (a.allow) .approve else .deny, a.key)) state.setSidebarNotice("This approval changed. Review the current request.");
+            if (chat_controller.answerApproval(state, thread, if (a.allow) .approve else .deny, a.key).failure()) |failure| state.setSidebarNotice(failure);
         },
         .inbox => |item| {
             const panel = &state.companion_controller;

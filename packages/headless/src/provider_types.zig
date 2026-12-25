@@ -268,6 +268,10 @@ pub const ApprovalView = struct {
     card: ApprovalSummary = .{},
 };
 
+/// Said wherever an answer came for a request that isn't the one waiting, or
+/// isn't any more. It holds for Approve and Deny, whoever answered first.
+pub const APPROVAL_GONE = "Your answer had no effect. That request is no longer waiting.";
+
 /// The request in a few lines, for a companion's cards. `cut` when it needs
 /// more: then it can't be approved there.
 pub const ApprovalSummary = struct {

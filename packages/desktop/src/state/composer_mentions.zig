@@ -1208,7 +1208,9 @@ pub fn poll(state: anytype) void {
                 state.setSidebarNotice(std.fmt.bufPrint(&buf, "Could not undo that memory{s}{s}.", .{ if (code.len > 0) ": " else "", code }) catch "Could not undo that memory.");
             },
             .approve, .routine_resolve, .access_resolve, .budget_extend, .self_change_resolve, .decision_update => {
-                if (!ok) {
+                if (job.kind == .approve and std.mem.eql(u8, code, "not_found")) {
+                    state.setSidebarNotice(@import("headless").provider_types.APPROVAL_GONE);
+                } else if (!ok) {
                     var buf: [160]u8 = undefined;
                     state.setSidebarNotice(std.fmt.bufPrint(&buf, "That action did not go through{s}{s}.", .{ if (code.len > 0) ": " else "", code }) catch "That action did not go through.");
                 }

@@ -8,7 +8,7 @@
 /// (`chat.links.list` for crew, the snapshot's approvals for Needs you,
 /// `schedule.list` for routines).
 
-import { approvalCardText } from './approvals'
+import { approvalCardText, approvalRefusal } from './approvals'
 import { crewStatusPill, type Companion, type CrewLink } from './companion'
 import { toolRefused } from './companion_change'
 import { parseChatHost, type ChatHost } from './connections'
@@ -363,8 +363,10 @@ export const fetchNeeds = (call: Call, id?: string) =>
   read(call, 'companion.needs_you.list', id ? { id } : {}, parseNeedsCards)
 
 /// Answers an approval card directly (no pane needed).
-export const answerApproval = (call: Call, turn_id: string, call_id: string, decision: 'approve' | 'deny') =>
-  write(call, 'chat.turn.approve', { turn_id, call_id, decision }, 'Could not answer the approval')
+export async function answerApproval(call: Call, turn_id: string, call_id: string, decision: 'approve' | 'deny'): Promise<void> {
+  const response = await call('chat.turn.approve', { turn_id, call_id, decision })
+  if (failed(response)) throw new RpcError(response.error?.code ?? 'rpc_error', approvalRefusal(response.error))
+}
 
 export const resolveAccess = (call: Call, id: string, request_id: string, action: 'allow_once' | 'add' | 'deny') =>
   write(call, 'companion.access.resolve', { id, request_id, action }, 'Could not answer the request')

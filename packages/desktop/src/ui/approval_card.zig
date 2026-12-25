@@ -302,8 +302,9 @@ fn answer(state: *runtime.AppState, allow: bool) void {
     const key = drawn.key orelse return;
     if (state.project_controller.projects.items.len == 0) return;
     const thread = state.currentThreadMutable();
-    if (!chat_controller.approvalIs(thread, key)) return state.setSidebarNotice("This request changed. Review the current request.");
-    _ = chat_controller.resolveReviewedApproval(state, thread, if (allow) .approve else .deny, key);
+    // A failure to send it is shown in the chat.
+    const result = chat_controller.answerApproval(state, thread, if (allow) .approve else .deny, key);
+    if (result == .gone) state.setSidebarNotice(result.failure().?);
 }
 
 pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, down: bool, clicks: u8) bool {

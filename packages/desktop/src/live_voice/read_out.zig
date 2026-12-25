@@ -6,7 +6,7 @@
 const std = @import("std");
 const provider_types = @import("headless").provider_types;
 
-pub const GONE = "Your answer had no effect. That request is no longer waiting.";
+pub const GONE = provider_types.APPROVAL_GONE;
 const TEXT_MAX = 200;
 const HEARD_MAX = 4096;
 /// After this many readings that weren't complete it is left to the chat.

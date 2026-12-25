@@ -9248,7 +9248,7 @@ pub const AppState = struct {
         self.change_cursor_loop.join();
         self.change_cursor_loop.shutdown.store(false, .release);
     }
-    pub const resolveThreadApprovalByLocalId = chat_controller.resolveThreadApprovalByLocalId;
+    pub const answerApprovalById = chat_controller.answerApprovalById;
     pub const applyPersisted = persistence.applyPersisted;
     pub const applyPersistedReusing = persistence.applyPersistedReusing;
     pub const applyDaemonSessionProjection = terminal_controller.applyDaemonSessionProjection;
@@ -12609,7 +12609,6 @@ pub const AppState = struct {
     pub const stopWorkspaceChatPaneForProject = workspace_controller.stopWorkspaceChatPaneForProject;
     pub const stopWorkspaceChatPane = workspace_controller.stopWorkspaceChatPane;
     pub const approveWorkspaceChatPaneForProject = workspace_controller.approveWorkspaceChatPaneForProject;
-    pub const approveWorkspaceChatPane = workspace_controller.approveWorkspaceChatPane;
     pub const writeWorkspaceTerminalPaneForProject = workspace_controller.writeWorkspaceTerminalPaneForProject;
     pub const writeWorkspaceTerminalPane = workspace_controller.writeWorkspaceTerminalPane;
     pub const writeWorkspaceTerminalKeyForProject = workspace_controller.writeWorkspaceTerminalKeyForProject;
@@ -14453,7 +14452,10 @@ pub const AppState = struct {
                     self.markDirty();
                 }
             },
-            .rejected => |rejected| self.noteCompanionFailure(rejected.mutation, companionErrorMessage(rejected.code.slice())),
+            .rejected => |rejected| self.noteCompanionFailure(rejected.mutation, if (rejected.mutation == .turn_approve and std.mem.eql(u8, rejected.code.slice(), "not_found"))
+                provider_types.APPROVAL_GONE
+            else
+                companionErrorMessage(rejected.code.slice())),
             .failed => |mutation| if (mutation) |value| self.noteCompanionFailure(value, "Could not reach the daemon. Your change was not saved."),
             .read => |read| {
                 defer self.allocator.free(read.json);
@@ -15842,14 +15844,14 @@ pub const AppState = struct {
     }
 
     /// `key`: the request the pressed card showed.
-    pub fn resolveCurrentCompanionApproval(self: *AppState, decision: provider_types.ApprovalDecision, key: u64) bool {
-        const location = self.activeCompanionThreadLocation() orelse return false;
+    pub fn resolveCurrentCompanionApproval(self: *AppState, decision: provider_types.ApprovalDecision, key: u64) chat_types.ApprovalAnswer {
+        const location = self.activeCompanionThreadLocation() orelse return .gone;
         const project = &self.project_controller.projects.items[location.project_index];
         const thread = &project.threads.items[location.thread_index];
         const frame = &self.companion_controller.presentation;
         if (!frame.has_approval or !std.mem.eql(u8, frame.workspace_id.slice(), project.id) or
-            !std.mem.eql(u8, frame.thread_id.slice(), thread.local_thread_id)) return false;
-        return chat_controller.resolveReviewedApproval(self, thread, decision, key);
+            !std.mem.eql(u8, frame.thread_id.slice(), thread.local_thread_id)) return .gone;
+        return chat_controller.answerApproval(self, thread, decision, key);
     }
 
     fn afterCompanionRosterChange(self: *AppState) void {
