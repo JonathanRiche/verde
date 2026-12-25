@@ -1,5 +1,5 @@
 //! Hermetic two-daemon integration scenario (`VERDE_IT_SCENARIO=remote_hosts`)
-//! covering acceptance criteria T1 through T18 from the companion remote hosts plan.
+//! covering acceptance criteria T1 through T19 from the companion remote hosts plan.
 //!
 //! Spawns two completely isolated in-process Verde daemons (A = origin, B = destination),
 //! each with its own temporary directory, SQLite store, stub provider (`chat_stub_mode = true`),
@@ -27,6 +27,9 @@ const profile = @import("runtime/profile.zig");
 const profile_store = @import("runtime/profile_store.zig");
 const manager_mod = @import("runtime/manager.zig");
 const connection = @import("runtime/connection.zig");
+const RuntimeService = @import("runtime/service.zig");
+const companion_roster = @import("state/companion_roster.zig");
+const RemoteCompanionSync = @import("state/remote_companion_sync.zig");
 const pair_client = @import("runtime/pair_client.zig");
 const zqlite = @import("zqlite");
 const paired_clients = @import("web_gateway_paired_clients");
@@ -867,6 +870,82 @@ fn waitDeliveryCount(io: std.Io, conn_a: zqlite.Conn, task_id: []const u8, statu
         }
         try io.sleep(.fromMilliseconds(20), .awake);
     }
+}
+
+/// The desktop's own side of a paired machine: its connection, its roster and
+/// the messages its companion panel sends.
+const DesktopClient = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    service: RuntimeService,
+    sync: RemoteCompanionSync = .{},
+    roster: companion_roster = .{},
+    last_turn_id: companion_roster.Text(64) = .{},
+
+    fn create(allocator: std.mem.Allocator, io: std.Io, profiles_path: []const u8, bridge: *GatewayBridge, device: PairedDeviceCreds, runtime_id: []const u8, instance_id: []const u8) !*DesktopClient {
+        const profile_id = try savePairedProfile(allocator, io, profiles_path, "lightning", device.device_id, runtime_id, instance_id);
+        defer allocator.free(profile_id);
+        const self = try allocator.create(DesktopClient);
+        errdefer allocator.destroy(self);
+        self.* = .{ .allocator = allocator, .io = io, .service = try RuntimeService.init(allocator, io, profiles_path, bridge.dependencies()) };
+        errdefer self.service.deinit();
+        try self.service.runtime_manager.hydrateDeviceCredential(profile_id, device.device_credential);
+        try self.service.enable(profile_id, @intCast(std.Io.Clock.awake.now(io).toMilliseconds()));
+        return self;
+    }
+
+    fn destroy(self: *DesktopClient) void {
+        self.sync.deinit(self.allocator);
+        self.service.deinit();
+        self.allocator.destroy(self);
+    }
+
+    fn poll(self: *DesktopClient) !void {
+        try self.service.poll(@intCast(std.Io.Clock.awake.now(self.io).toMilliseconds()));
+        _ = self.sync.poll(self.allocator, &self.service, &self.roster, platform_runtime.unixTimestampMs());
+    }
+
+    fn companion(self: *DesktopClient, id: []const u8) !*const companion_roster.Companion {
+        const deadline = platform_runtime.unixTimestampMs() + 10_000;
+        while (platform_runtime.unixTimestampMs() < deadline) {
+            try self.poll();
+            for (self.roster.items()) |*entry| if (entry.is_remote and entry.host_online and entry.id.eql(id)) return entry;
+            try self.io.sleep(.fromMilliseconds(5), .awake);
+        }
+        return error.DesktopCompanionNotListed;
+    }
+
+    /// Types `text`, presses Enter and waits until the message is settled.
+    /// Returns why it was not sent, or null.
+    fn send(self: *DesktopClient, id: []const u8, text: []const u8) !?[]const u8 {
+        const outbox = &self.sync.outbox;
+        {
+            const entry = try self.companion(id);
+            try outbox.setDraft(self.allocator, entry, text);
+            if (!try self.sync.sendRemotePrompt(self.allocator, entry, text, text, platform_runtime.unixTimestampMs())) return error.DesktopDidNotSend;
+            self.last_turn_id = outbox.messages.items[0].turn_id;
+        }
+        const deadline = platform_runtime.unixTimestampMs() + 40_000;
+        while (platform_runtime.unixTimestampMs() < deadline) {
+            try self.poll();
+            for (self.roster.items()) |*entry| {
+                if (entry.is_remote and entry.id.eql(id) and !outbox.isSending(entry)) return outbox.failure(entry);
+            }
+            try self.io.sleep(.fromMilliseconds(5), .awake);
+        }
+        return error.DesktopStillSending;
+    }
+
+    fn draft(self: *DesktopClient, id: []const u8) ![]const u8 {
+        return self.sync.outbox.draft(try self.companion(id));
+    }
+};
+
+/// How often B's transcript has this text as a person's message.
+fn sentOnB(conn_b: zqlite.Conn, thread_id: []const u8, text: []const u8) !i64 {
+    var row = (try conn_b.row("select count(*) from messages m join threads t on t.id=m.thread_id where t.local_thread_id=? and m.role=0 and m.body=?", .{ thread_id, text })).?;
+    defer row.deinit();
+    return row.int(0);
 }
 
 const RouterConfigureCtx = struct {
@@ -1855,6 +1934,74 @@ pub fn run(
     }
 
     // =========================================================================
+    // T19: The desktop's companion panel sends to a companion on B
+    // =========================================================================
+    {
+        var made = try client_b.call("companion.create", .{ .name = "Fern", .provider = "codex", .model = "gpt-5-codex", .effort = "high", .speed = "fast" });
+        if (!made.response.isOk()) return error.T19CompanionCreate;
+        const fern = jsonObjField(made.response.result, "companion").?;
+        const fern_id = try arena.dupe(u8, jsonStr(jsonObjField(fern, "id")).?);
+        const fern_thread = try arena.dupe(u8, jsonStr(jsonObjField(fern, "thread_id")).?);
+        try waitTurnTerminalOnClient(io, &client_b, try std.fmt.allocPrint(arena, "onboard:{s}", .{fern_id}));
+        const readFern = struct {
+            fn settings(a: std.mem.Allocator, conn: zqlite.Conn, thread_id: []const u8) ![]const u8 {
+                var row = (try conn.row("select provider, model_ref, reasoning_effort, fast_mode, access_mode, cwd from threads where local_thread_id=?", .{thread_id})).?;
+                defer row.deinit();
+                return std.fmt.allocPrint(a, "{d}|{s}|{s}|{?d}|{?d}|{s}", .{ row.int(0), row.text(1), row.text(2), row.nullableInt(3), row.nullableInt(4), row.text(5) });
+            }
+        }.settings;
+        _ = try client_b.call(headless.store.METHOD_CHAT_THREAD_UPSERT, .{
+            .mutation = .{ .request_key = "it-fern-supervised", .client_id = cid_b },
+            .workspace_id = "verde-companions",
+            .thread = .{ .local_thread_id = fern_thread, .title = "Fern", .provider = "codex", .harness = "local_cli", .model_ref = "gpt-5-codex", .reasoning_effort = "high", .fast_mode = "on", .access_mode = "supervised", .cwd = jsonStr(jsonObjField(fern, "memory_dir")) orelse pref_b },
+        });
+        const before = try readFern(arena, conn_b, fern_thread);
+
+        const desktop_profiles = try std.fs.path.join(arena, &.{ root_dir, "desktop_profiles.json" });
+        const device = try pairDeviceOnB(arena, &client_b, "Desktop", null);
+        const desktop = try DesktopClient.create(allocator, io, desktop_profiles, &bridge, device, b_runtime_id, b_instance_id);
+        defer desktop.destroy();
+
+        if (try desktop.send(fern_id, "hello Fern")) |why| {
+            std.debug.print("T19 delivery: {s}\n", .{why});
+            return error.T19NotDelivered;
+        }
+        if ((try desktop.draft(fern_id)).len != 0) return error.T19BoxNotEmptied;
+        try waitTurnTerminalOnClient(io, &client_b, desktop.last_turn_id.slice());
+        var mode_buf: [64]u8 = undefined;
+        if (!std.mem.eql(u8, bridge.lastAccessMode(&mode_buf), "supervised")) return error.T19LostItsLevel;
+        if (try sentOnB(conn_b, fern_thread, "hello Fern") != 1) return error.T19NotInTranscript;
+        const after = try readFern(arena, conn_b, fern_thread);
+        if (!std.mem.eql(u8, before, after)) {
+            std.debug.print("T19 settings: {s} became {s}\n", .{ before, after });
+            return error.T19ChangedHerSettings;
+        }
+
+        // The answer is lost on the way back: it arrives once all the same.
+        bridge.drop_next_turn_start_response.store(true, .release);
+        if (try desktop.send(fern_id, "only once")) |why| {
+            std.debug.print("T19 lost answer: {s}\n", .{why});
+            return error.T19LostAnswerNotSettled;
+        }
+        try waitTurnTerminalOnClient(io, &client_b, desktop.last_turn_id.slice());
+        if (try sentOnB(conn_b, fern_thread, "only once") != 1) return error.T19SentTwice;
+
+        // B refuses a device that may only watch: the text stays, with the reason.
+        const watch_profiles = try std.fs.path.join(arena, &.{ root_dir, "desktop_watch_profiles.json" });
+        const watcher = try pairDeviceOnB(arena, &client_b, "Watching desktop", .monitor);
+        const watch = try DesktopClient.create(allocator, io, watch_profiles, &bridge, watcher, b_runtime_id, b_instance_id);
+        defer watch.destroy();
+        const why = try watch.send(fern_id, "not allowed") orelse return error.T19RefusalNotReported;
+        if (!std.mem.eql(u8, why, "Not sent: lightning doesn't let this device send messages.")) {
+            std.debug.print("T19 refusal: {s}\n", .{why});
+            return error.T19RefusalReason;
+        }
+        if (!std.mem.eql(u8, try watch.draft(fern_id), "not allowed")) return error.T19RefusalLostTheText;
+        if (try sentOnB(conn_b, fern_thread, "not allowed") != 0) return error.T19RefusedYetSent;
+        std.debug.print("remote_hosts_it: PASS T19 (the desktop's companion panel sends to B)\n", .{});
+    }
+
+    // =========================================================================
     // T18: User-configured `host_access` via `companion.update` AND `set_scope` + self-widening card
     // =========================================================================
     {
@@ -2713,5 +2860,5 @@ pub fn run(
         std.debug.print("remote_hosts_it: PASS P1-P5 (mobile peer introductions, scoping, guest rejection, offline retry, revocations, 403 & bearer eviction)\n", .{});
     }
 
-    std.debug.print("headless-daemon-it: remote_hosts passed (T1-T18 + P1-P5)\n", .{});
+    std.debug.print("headless-daemon-it: remote_hosts passed (T1-T19 + P1-P5)\n", .{});
 }

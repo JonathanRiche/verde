@@ -3248,7 +3248,7 @@ fn companionComposerPromptEvent(context: ?*anyopaque, event: palette.ComposerPro
             if (state.hasActiveCompanionMentionSearch() and state.acceptPrimaryFileSearchResult()) return;
             const expanded = state.expandDraftMentionsForTarget(.companion, text) catch null;
             defer if (expanded) |buf| state.allocator.free(buf);
-            if (submitCompanionPrompt(state, expanded orelse text)) {
+            if (submitCompanionPrompt(state, expanded orelse text, text)) {
                 state.clearDraftMentionsForTarget(.companion);
                 state.clearFileSearch();
             }
@@ -3296,29 +3296,32 @@ fn canonicalizeCompanionTextChange(state: anytype, text: []const u8) !void {
 }
 
 /// Sends to the active machine companion. Its thread lives in its home
-/// workspace, which need not be the workspace on screen. Returns true when accepted.
-fn submitCompanionPrompt(state: anytype, text: []const u8) bool {
+/// workspace, which need not be the workspace on screen. `box` is what the
+/// composer holds, empty for a button. Returns true when accepted; a message
+/// to a paired machine stays in the box until she has it, so that one is false.
+fn submitCompanionPrompt(state: anytype, text: []const u8, box: []const u8) bool {
     if (std.mem.trim(u8, text, &std.ascii.whitespace).len == 0) return false;
     if (state.companion_roster.activeConst()) |active_comp| {
         if (active_comp.is_remote) {
-            const service = state.runtime_service orelse {
+            if (state.runtime_service == null) {
                 state.companion_controller.ui_error = "This companion's home device is not connected.";
                 state.markDirty();
                 return false;
-            };
-            if (!state.remote_companion_sync.sendRemotePrompt(service, active_comp, text)) {
-                const msg = state.remote_companion_sync.active_remote_chat.error_message.slice();
-                state.companion_controller.ui_error = if (msg.len > 0) msg else "Could not reach this companion's home device.";
-                state.markDirty();
+            }
+            const sync = &state.remote_companion_sync;
+            // Her last message leaves the box once she has it.
+            if (sync.outbox.isSending(active_comp)) {
+                state.setSidebarNotice("Your last message is still being sent.");
                 return false;
             }
-            state.companion_controller.ui_error = null;
-            const callbacks = state.companion_composer.callbacks;
-            state.companion_composer.setCallbacks(.{});
-            state.companion_composer.setText(state.allocator, "") catch {};
-            state.companion_composer.setCallbacks(callbacks);
+            const sent = sync.sendRemotePrompt(state.allocator, active_comp, text, box, unixTimestampMs()) catch |err| blk: {
+                log.err("failed to send to a remote companion: {s}", .{@errorName(err)});
+                break :blk false;
+            };
+            state.companion_controller.ui_error = if (sent or sync.outbox.failure(active_comp) != null) null else "Could not send to the companion.";
+            if (sent) state.clearFileSearch();
             state.markDirty();
-            return true;
+            return false;
         }
     }
     // Mid-turn, Enter steers the running turn like the chat composer does.
@@ -14109,7 +14112,7 @@ pub const AppState = struct {
         var frame: companion_controller.Frame = .{ .has_thread = true };
         _ = frame.setOwner(chat.host_id.slice(), chat.thread_id.slice());
         projectRemoteCompanionTranscript(&frame, chat, entry.hostLabelSlice());
-        frame.working = chat.sending;
+        frame.working = sync.outbox.isSending(entry);
         if (!owner_matches) self.companion_controller.clearHits();
         self.companion_controller.setFrame(frame);
     }
@@ -14453,7 +14456,9 @@ pub const AppState = struct {
                     _ = self.remote_companion_sync.refreshActiveRemoteChat(service, entry, unixTimestampMs());
                 }
             }
-            if (self.remote_companion_sync.poll(self.allocator, service, &self.companion_roster, unixTimestampMs())) {
+            const synced = self.remote_companion_sync.poll(self.allocator, service, &self.companion_roster, unixTimestampMs());
+            self.noteRemoteCompanionMessages();
+            if (synced) {
                 if (self.remote_companion_sync.takeCreateOutcome()) |outcome| {
                     self.companion_controller.sheet.submitting = false;
                     if (outcome.succeeded) {
@@ -14483,6 +14488,20 @@ pub const AppState = struct {
                 // not mark persistence dirty on its 10s poll cadence.
             }
         }
+    }
+
+    /// Follows up on messages to companions on paired machines: a delivered
+    /// one takes its mentions along, a failed one is told outside her panel too.
+    fn noteRemoteCompanionMessages(self: *AppState) void {
+        const outbox = &self.remote_companion_sync.outbox;
+        for (self.companion_roster.items()) |*entry| {
+            if (!entry.is_remote or !outbox.takeEmptied(entry)) continue;
+            var key_buf: [192]u8 = undefined;
+            self.file_search_controller.clearChipsFor(self.allocator, file_search_controller.companionOwnerKey(entry, &key_buf));
+        }
+        const on_screen = if (self.companion_controller.visibility == .sidecar_open) self.companion_roster.activeConst() else null;
+        var buf: [320]u8 = undefined;
+        if (outbox.takeUnseenFailure(on_screen, &buf)) |message| self.setSidebarNotice(message);
     }
 
     fn applyCompanionList(self: *AppState, json: []const u8) void {
@@ -15624,7 +15643,10 @@ pub const AppState = struct {
     pub fn syncCompanionDraftFromText(self: *AppState, text: []const u8) void {
         if (self.companion_roster.activeConst()) |cur| {
             if (cur.is_remote) {
-                self.remote_companion_sync.drafts.save(cur.hostIdSlice(), cur.id.slice(), text);
+                self.remote_companion_sync.outbox.setDraft(self.allocator, cur, text) catch |err| {
+                    log.err("failed to keep a remote companion's draft: {s}", .{@errorName(err)});
+                    self.companion_controller.ui_error = "Could not save the companion draft.";
+                };
                 self.markDirty();
                 return;
             }
@@ -15635,20 +15657,26 @@ pub const AppState = struct {
         };
     }
 
+    /// Shows the active companion's own unsent text in the box.
+    fn projectCompanionDraft(self: *AppState) void {
+        if (self.companion_controller.editingSettings()) return;
+        const draft = blk: {
+            if (self.companion_roster.activeConst()) |cur| if (cur.is_remote) break :blk self.remote_companion_sync.outbox.draft(cur);
+            break :blk if (self.activeCompanionThread()) |thread| thread.currentDraft() else "";
+        };
+        if (std.mem.eql(u8, self.companion_composer.text(), draft)) return;
+        const callbacks = self.companion_composer.callbacks;
+        self.companion_composer.setCallbacks(.{});
+        self.companion_composer.setText(self.allocator, draft) catch {};
+        self.companion_composer.setCallbacks(callbacks);
+    }
+
     pub fn syncCompanionComposer(self: *AppState, rect: palette.Rect) void {
         if (self.project_controller.projects.items.len == 0) return;
         const rename = self.companion_controller.editingSettings();
         const thread = self.activeCompanionThread();
-        const active_remote = if (self.companion_roster.activeConst()) |cur| cur.is_remote else false;
-        if (!rename and !active_remote) {
-            const canonical_draft = if (thread) |value| value.currentDraft() else "";
-            if (!std.mem.eql(u8, self.companion_composer.text(), canonical_draft)) {
-                const callbacks = self.companion_composer.callbacks;
-                self.companion_composer.setCallbacks(.{});
-                self.companion_composer.setText(self.allocator, canonical_draft) catch {};
-                self.companion_composer.setCallbacks(callbacks);
-            }
-        }
+        const sending = if (self.companion_roster.activeConst()) |cur| cur.is_remote and self.remote_companion_sync.outbox.isSending(cur) else false;
+        self.projectCompanionDraft();
         self.companion_composer.setCallbacks(.{
             .context = self,
             .on_event = companionComposerPromptEvent,
@@ -15673,7 +15701,7 @@ pub const AppState = struct {
         const show_stop = !rename and pending;
         const has_draft = std.mem.trim(u8, self.companion_composer.text(), &std.ascii.whitespace).len > 0;
         self.companion_composer.setShowStopButton(show_stop);
-        self.companion_composer.setSendState(if (show_stop and !has_draft) .disabled else .send);
+        self.companion_composer.setSendState(if ((show_stop and !has_draft) or (sending and !rename)) .disabled else .send);
         self.companion_composer.setStopPulseFactor(if (show_stop) theme.activityPulse(profiler.nowNs()) else 1.0);
         var placeholder_buffer: [128]u8 = undefined;
         const placeholder = if (self.companion_controller.orders_mode)
@@ -15891,20 +15919,11 @@ pub const AppState = struct {
     pub fn selectCompanion(self: *AppState, index: usize) void {
         self.companion_controller.rename_mode = false;
         self.companion_controller.orders_mode = false;
-        // Persist any unsent companion composer draft under the outgoing (host_id, companion_id).
-        if (self.companion_roster.activeConst()) |prev| {
-            self.remote_companion_sync.drafts.save(prev.hostIdSlice(), prev.id.slice(), self.companion_composer.text());
-        }
         if (self.companion_roster.select(index)) {
             if (self.companion_roster.activeConst()) |next| {
                 if (!next.is_remote) self.sendCompanionSetActive();
-                // Restore the incoming companion's isolated draft.
-                const saved_draft = self.remote_companion_sync.drafts.load(next.hostIdSlice(), next.id.slice());
-                const callbacks = self.companion_composer.callbacks;
-                self.companion_composer.setCallbacks(.{});
-                self.companion_composer.setText(self.allocator, saved_draft) catch {};
-                self.companion_composer.setCallbacks(callbacks);
             }
+            self.projectCompanionDraft();
         }
         self.afterCompanionRosterChange();
     }
@@ -15932,7 +15951,10 @@ pub const AppState = struct {
         self.companion_controller.rename_mode = false;
         self.companion_controller.orders_mode = false;
         if (self.companion_roster.cycleTarget(forward)) |index| {
-            if (self.companion_roster.select(index)) self.sendCompanionSetActive();
+            if (self.companion_roster.select(index)) {
+                self.sendCompanionSetActive();
+                self.projectCompanionDraft();
+            }
         }
         self.afterCompanionRosterChange();
     }
@@ -16352,7 +16374,7 @@ pub const AppState = struct {
         var buffer: [160]u8 = undefined;
         const prompt = std.fmt.bufPrint(&buffer, "Catch me up: I was away for about {d} minutes. What finished, what is still running, and what needs me?", .{minutes}) catch
             "Catch me up on what happened while I was away.";
-        _ = submitCompanionPrompt(self, prompt);
+        _ = submitCompanionPrompt(self, prompt, "");
         self.markDirty();
     }
 
@@ -16504,7 +16526,7 @@ pub const AppState = struct {
 
     pub fn sendCompanionSuggestion(self: *AppState, index: usize) void {
         if (index >= COMPANION_SUGGESTIONS.len) return;
-        _ = submitCompanionPrompt(self, COMPANION_SUGGESTIONS[index]);
+        _ = submitCompanionPrompt(self, COMPANION_SUGGESTIONS[index], "");
         self.markDirty();
     }
 

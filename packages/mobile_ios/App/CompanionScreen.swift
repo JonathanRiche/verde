@@ -501,7 +501,9 @@ struct CompanionSheet: View {
         return CompanionStarter(busy: model.saving, name: active.name, voice: voice, browse: scopedBrowse,
                                 activeThreadID: active.thread_id.isEmpty ? nil : active.thread_id, send: { prompt in
             surface.pendingPrompt = prompt
-            Task { if await model.ensureConversation() == nil { surface.pendingPrompt = nil } }
+            if await model.ensureConversation() != nil { return true }
+            surface.pendingPrompt = nil
+            return false
         }, sendVoice: { transcript in
             voice.pendingPrompt = transcript
             Task { if await model.ensureConversation() == nil { voice.pendingPrompt = nil } }
@@ -1052,7 +1054,8 @@ struct CompanionStarter: View {
     let voice: CompanionVoice
     var browse: BrowseModel? = nil
     var activeThreadID: String? = nil
-    let send: (String) -> Void
+    /// False when there is no conversation to send it to; the text then stays.
+    let send: @MainActor (String) async -> Bool
     let sendVoice: (String) -> Void
     @Environment(\.companionEntry) private var companionEntry
     @State private var text = ""
@@ -1115,7 +1118,7 @@ struct CompanionStarter: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Ask \(name) to run or check anything across your workspaces.")
                         .font(VerdeTheme.ui(14)).foregroundStyle(VerdeTheme.muted)
-                    SuggestionList(enabled: !busy) { send($0) }
+                    SuggestionList(enabled: !busy) { prompt in Task { _ = await send(prompt) } }
                 }.padding(14)
             }
             .liveTranscriptAnchor()
@@ -1164,10 +1167,13 @@ struct CompanionStarter: View {
                         let expanded = ComposerMentions.expand(draft: text, chips: draftMentions)
                         let prompt = expanded.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !prompt.isEmpty else { return }
-                        text = ""
-                        draftMentions.removeAll()
-                        draftMentionSubtitles.removeAll()
-                        send(prompt)
+                        let sent = text
+                        Task {
+                            guard await send(prompt), text == sent else { return }
+                            text = ""
+                            draftMentions.removeAll()
+                            draftMentionSubtitles.removeAll()
+                        }
                     } label: {
                         Group {
                             if busy { ProgressView() }

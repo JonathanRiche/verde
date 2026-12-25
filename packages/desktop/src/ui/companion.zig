@@ -2904,6 +2904,9 @@ fn renderCrewStripPopover(state: *runtime.AppState, geometry: Geometry) void {
 fn errorMessage(state: *runtime.AppState) []const u8 {
     const companion = &state.companion_controller;
     if (companion.ui_error) |message| return message;
+    if (state.companion_roster.activeConst()) |entry| if (entry.is_remote) {
+        if (state.remote_companion_sync.outbox.failure(entry)) |message| return message;
+    };
     const frame = &companion.presentation;
     if (frame.provider_error.slice().len > 0) return frame.provider_error.slice();
     if (frame.control_error.slice().len > 0) return frame.control_error.slice();
@@ -8582,6 +8585,7 @@ fn deinitTestState(allocator: std.mem.Allocator, state: *runtime.AppState) void 
     for (state.project_controller.projects.items) |*project| project.deinit(allocator);
     state.project_controller.projects.deinit(allocator);
     state.companion_sync.deinit();
+    state.remote_companion_sync.deinit(allocator);
     state.companion_controller.memory_docs.deinit(allocator);
     state.companion_composer.deinit(allocator);
     state.palette_overlay_batch.deinit(allocator);
@@ -10231,6 +10235,58 @@ test "a remote companion shows its host transcript and names where its needs wai
     state.palette_overlay_batch.clear();
     render(&state, 1360.0, 860.0);
     try std.testing.expect(batchHasText(&state.palette_overlay_batch, "All clear"));
+}
+
+test "a message to a paired machine that is not sent stays in its own companion's box, with the reason" {
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+    var service: @typeInfo(@TypeOf(state.runtime_service.?)).pointer.child = undefined;
+    state.runtime_service = &service;
+    defer state.runtime_service = null;
+    addTestCompanion(&state, 0, "cmp_fern", "Fern");
+    addTestCompanion(&state, 1, "cmp_moss", "Moss");
+    for (state.companion_roster.entries[0..2]) |*entry| {
+        entry.is_remote = true;
+        entry.host_online = false;
+        entry.profile_id.set("prof-lightning");
+        entry.host_id.set("prof-lightning");
+        entry.host_label.set("Lightning");
+        entry.thread_id.set(entry.id.slice());
+    }
+    openTestPanel(&state, 1360.0, 860.0);
+    render(&state, 1360.0, 860.0);
+
+    // Typed and sent while Lightning is away.
+    const box = &state.companion_composer;
+    try box.setText(allocator, "hello Fern");
+    const on_event = box.callbacks.on_event.?;
+    on_event(box.callbacks.context, .{ .text_changed = "hello Fern" });
+    on_event(box.callbacks.context, .{ .submitted = "hello Fern" });
+    state.palette_overlay_batch.clear();
+    render(&state, 1360.0, 860.0);
+    try std.testing.expectEqualStrings("hello Fern", box.text());
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Not sent: Lightning is offline."));
+
+    // Moss has her own box, and it shows nothing of Fern's.
+    state.companion_roster.active_index = 1;
+    state.palette_overlay_batch.clear();
+    render(&state, 1360.0, 860.0);
+    try std.testing.expectEqualStrings("", box.text());
+    try std.testing.expect(!batchHasText(&state.palette_overlay_batch, "Not sent"));
+    on_event(box.callbacks.context, .{ .text_changed = "for Moss" });
+
+    // Closing the panel changes nothing.
+    state.companion_roster.active_index = 0;
+    state.companion_controller.visibility = .collapsed_chip;
+    openTestPanel(&state, 1360.0, 860.0);
+    state.palette_overlay_batch.clear();
+    render(&state, 1360.0, 860.0);
+    try std.testing.expectEqualStrings("hello Fern", box.text());
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Not sent: Lightning is offline."));
+    try std.testing.expectEqualStrings("for Moss", state.remote_companion_sync.outbox.draft(&state.companion_roster.entries[1]));
 }
 
 test "full view needs-you cards carry their actions and activity and memory render" {

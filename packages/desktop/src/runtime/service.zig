@@ -786,6 +786,11 @@ pub fn takeRpcResult(
     return self.runtime_manager.takeRpcResult(ticket);
 }
 
+/// Releases a ticket its owner will never take; see `Manager.abandonRpc`.
+pub fn abandonRpc(self: *Self, ticket: RpcTicket) void {
+    self.runtime_manager.abandonRpc(ticket);
+}
+
 /// Remote-terminal `session.*` RPC on the profile's own terminal lane; see
 /// `Manager.beginTerminalRpc`. Never shares the `beginRpc` slot.
 pub fn beginTerminalRpc(

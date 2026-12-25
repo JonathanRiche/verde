@@ -404,6 +404,9 @@ const Entry = struct {
     handshake: ?*HandshakeTask = null,
     rpc_task: ?*RpcTask = null,
     rpc_result: ?CompletedRpc = null,
+    /// The owner abandoned the in-flight ticket; its result is dropped on
+    /// collection, or every later RPC would find the slot taken.
+    rpc_abandoned: bool = false,
     /// Separate one-request lane for remote terminal `session.*` RPCs, so a
     /// terminal's tail polling never occupies the chat/readiness slot above.
     terminal_rpc_task: ?*RpcTask = null,
@@ -1086,6 +1089,7 @@ pub const Manager = struct {
             request_json,
             rpcFailureContext(method),
         );
+        entry.rpc_abandoned = false;
         return ticket;
     }
 
@@ -1105,6 +1109,26 @@ pub const Manager = struct {
             }
         }
         return error.UnknownRuntimeRpcTicket;
+    }
+
+    /// Releases a ticket its owner will never take, so the profile's one
+    /// general slot is not left holding an unread result.
+    pub fn abandonRpc(self: *Manager, ticket: RpcTicket) void {
+        for (self.entries.items) |*entry| {
+            if (entry.rpc_task) |task| switch (task.kind) {
+                .heartbeat => {},
+                .user => |active| if (active.id == ticket.id) {
+                    entry.rpc_abandoned = true;
+                    return;
+                },
+            };
+            if (entry.rpc_result) |*completed| {
+                if (completed.ticket.id != ticket.id) continue;
+                completed.result.deinit();
+                entry.rpc_result = null;
+                return;
+            }
+        }
     }
 
     /// Starts one bounded remote-terminal RPC (`session.*` only) on the
@@ -2413,7 +2437,13 @@ fn terminalLaneHoldsRelay(entry: *const Entry) bool {
 
 fn publishRpcResult(entry: *Entry, lane: RpcLane, completed: CompletedRpc) void {
     switch (lane) {
-        .general => entry.rpc_result = completed,
+        .general => if (entry.rpc_abandoned) {
+            entry.rpc_abandoned = false;
+            var dropped = completed.result;
+            dropped.deinit();
+        } else {
+            entry.rpc_result = completed;
+        },
         .terminal => if (entry.terminal_rpc_abandoned) {
             entry.terminal_rpc_abandoned = false;
             var dropped = completed.result;
@@ -3912,6 +3942,62 @@ test "terminal RPC lane is session-only, separate from the general slot, and aba
     try manager.disable(configured.id);
     try waitForManagerCleanup(&manager, configured.id);
     try std.testing.expectEqual(@as(usize, 0), rpc.retained.load(.acquire));
+}
+
+test "an abandoned request frees the general slot, whether or not its answer is already there" {
+    var configured = try createTestProfile("Abandoned request");
+    defer configured.deinit(std.testing.allocator);
+    try configured.setExpectedIdentity(std.testing.allocator, TEST_RUNTIME_A, TEST_INSTANCE);
+    var ports: TestPorts = .{ .values = &.{43_130} };
+    var tunnel: TestTunnel = .{};
+    tunnel.allow_ready.store(true, .release);
+    var rpc: TestLaneRpc = .{};
+    var manager = try Manager.init(std.testing.allocator, std.testing.io, &.{configured}, .{
+        .port_selector = .{ .context = &ports, .select = TestPorts.select },
+        .tunnel_backend = tunnel.backend(),
+        .rpc_backend = rpc.backend(),
+    });
+    defer manager.deinit();
+    try manager.hydrateToken(configured.id, TEST_TOKEN_A);
+    try manager.enable(configured.id, 0);
+    try waitForExecutionReady(&manager, configured.id, 1_000);
+
+    var now: u64 = 2_000;
+    for ([_]bool{ false, true }) |answered| {
+        const dropped = try manager.beginRpc(configured.id, "chat.thread.get", .{});
+        for (0..2_000) |_| {
+            if (!answered or manager.entries.items[0].rpc_result != null) break;
+            now += 1;
+            try manager.poll(now);
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+        manager.abandonRpc(dropped);
+        const next = for (0..2_000) |_| {
+            now += 1;
+            try manager.poll(now);
+            break manager.beginRpc(configured.id, "chat.thread.get", .{}) catch |err| switch (err) {
+                error.RuntimeRpcBusy => {
+                    try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+                    continue;
+                },
+                else => return err,
+            };
+        } else return error.TestSlotStillTaken;
+        for (0..2_000) |_| {
+            now += 1;
+            try manager.poll(now);
+            if (try manager.takeRpcResult(next)) |result| {
+                var owned = result;
+                defer owned.deinit();
+                try std.testing.expect(owned == .response);
+                break;
+            }
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        } else return error.TestExpectedGeneralRpcResult;
+    }
+
+    try manager.disable(configured.id);
+    try waitForManagerCleanup(&manager, configured.id);
 }
 
 test "oversized user RPC returns response_too_large without invalidating ready connection, while oversized heartbeat still fails protocol" {

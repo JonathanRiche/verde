@@ -794,13 +794,16 @@ pub fn ownerKeyForTarget(self: anytype, target: Target, buf: *[192]u8) []const u
         },
         .companion => {
             if (comptime @hasField(std.meta.Child(@TypeOf(self)), "companion_roster")) {
-                if (self.companion_roster.activeConst()) |cur| {
-                    return std.fmt.bufPrint(buf, "sidecar:{s}:{s}", .{ cur.hostIdSlice(), cur.id.slice() }) catch "sidecar:default";
-                }
+                if (self.companion_roster.activeConst()) |cur| return companionOwnerKey(cur, buf);
             }
             return "sidecar:default";
         },
     }
+}
+
+/// Owner of the mentions in one companion's box.
+pub fn companionOwnerKey(entry: anytype, buf: *[192]u8) []const u8 {
+    return std.fmt.bufPrint(buf, "sidecar:{s}:{s}", .{ entry.hostIdSlice(), entry.id.slice() }) catch "sidecar:default";
 }
 
 pub fn hasDraftMentionsForTarget(self: anytype, target: Target) bool {

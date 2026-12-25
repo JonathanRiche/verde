@@ -730,7 +730,9 @@ struct CompanionMainScreen: View {
             CompanionStarter(busy: model.saving, name: row.name, voice: voice, browse: browse,
                              activeThreadID: row.thread_id.isEmpty ? nil : row.thread_id, send: { prompt in
                 pendingPrompt = prompt
-                Task { if await model.ensureConversation() == nil { pendingPrompt = nil } }
+                if await model.ensureConversation() != nil { return true }
+                pendingPrompt = nil
+                return false
             }, sendVoice: { transcript in
                 voice.pendingPrompt = transcript
                 Task { if await model.ensureConversation() == nil { voice.pendingPrompt = nil } }

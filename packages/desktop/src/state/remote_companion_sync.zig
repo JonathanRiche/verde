@@ -11,6 +11,7 @@ const Self = @This();
 
 const std = @import("std");
 const roster_mod = @import("companion_roster.zig");
+const outbox_mod = @import("remote_companion_outbox.zig");
 const runtime_service_mod = @import("../runtime/service.zig");
 const skill_uses = @import("skill_uses.zig");
 
@@ -25,8 +26,6 @@ pub const CHAT_REFRESH_INTERVAL_MS: i64 = 30_000;
 pub const ACTIVE_CHAT_REFRESH_MS: i64 = 3_000;
 pub const BUSY_RETRY_MS: i64 = 350;
 pub const MAX_REMOTE_PROFILES: usize = roster_mod.MAX_REMOTE_HOSTS;
-pub const MAX_ISOLATED_DRAFTS: usize = roster_mod.MAX_UNIFIED_COMPANIONS;
-pub const MAX_DRAFT_BYTES: usize = 8192;
 pub const MAX_REMOTE_WORKSPACES_PER_HOST: usize = 64;
 pub const MAX_REMOTE_CHATS_PER_HOST: usize = 48;
 
@@ -83,80 +82,6 @@ pub const RemoteChatPreview = struct {
     in_flight: ?runtime_service_mod.RpcTicket = null,
     ready_text: ?[:0]u8 = null,
     error_message: roster_mod.Text(160) = .{},
-};
-
-pub const DraftEntry = struct {
-    host_id: roster_mod.Text(64) = .{},
-    companion_id: roster_mod.Text(64) = .{},
-    bytes: [MAX_DRAFT_BYTES]u8 = undefined,
-    len: usize = 0,
-    occupied: bool = false,
-
-    pub fn text(self: *const DraftEntry) []const u8 {
-        return self.bytes[0..@min(self.len, MAX_DRAFT_BYTES)];
-    }
-
-    pub fn setText(self: *DraftEntry, value: []const u8) void {
-        const clipped = value[0..@min(value.len, MAX_DRAFT_BYTES)];
-        @memcpy(self.bytes[0..clipped.len], clipped);
-        self.len = clipped.len;
-    }
-};
-
-/// Isolated per-(host_id, companion_id) draft store so switching between
-/// identically named companions across hosts (or on the same host) never leaks
-/// or discards unsent text.
-pub const DraftStore = struct {
-    slots: [MAX_ISOLATED_DRAFTS]DraftEntry = @as([MAX_ISOLATED_DRAFTS]DraftEntry, @splat(.{})),
-
-    pub fn save(self: *DraftStore, host_id: []const u8, companion_id: []const u8, value: []const u8) void {
-        if (host_id.len == 0 or companion_id.len == 0) return;
-        for (&self.slots) |*slot| {
-            if (slot.occupied and slot.host_id.eql(host_id) and slot.companion_id.eql(companion_id)) {
-                if (value.len == 0) {
-                    slot.occupied = false;
-                    slot.len = 0;
-                } else {
-                    slot.setText(value);
-                }
-                return;
-            }
-        }
-        if (value.len == 0) return;
-        for (&self.slots) |*slot| {
-            if (!slot.occupied) {
-                slot.occupied = true;
-                slot.host_id.set(host_id);
-                slot.companion_id.set(companion_id);
-                slot.setText(value);
-                return;
-            }
-        }
-        // Evict slot 0 if completely full.
-        self.slots[0].occupied = true;
-        self.slots[0].host_id.set(host_id);
-        self.slots[0].companion_id.set(companion_id);
-        self.slots[0].setText(value);
-    }
-
-    pub fn load(self: *const DraftStore, host_id: []const u8, companion_id: []const u8) []const u8 {
-        if (host_id.len == 0 or companion_id.len == 0) return "";
-        for (&self.slots) |*slot| {
-            if (slot.occupied and slot.host_id.eql(host_id) and slot.companion_id.eql(companion_id)) {
-                return slot.text();
-            }
-        }
-        return "";
-    }
-
-    pub fn purgeHost(self: *DraftStore, host_id: []const u8) void {
-        for (&self.slots) |*slot| {
-            if (slot.occupied and slot.host_id.eql(host_id)) {
-                slot.occupied = false;
-                slot.len = 0;
-            }
-        }
-    }
 };
 
 pub const RemoteMessage = struct {
@@ -271,10 +196,8 @@ pub const RemoteChatView = struct {
     messages: [MAX_REMOTE_MESSAGES]RemoteMessage = @as([MAX_REMOTE_MESSAGES]RemoteMessage, @splat(.{})),
     message_count: usize = 0,
     loading: bool = false,
-    sending: bool = false,
     error_message: roster_mod.Text(160) = .{},
     in_flight_read: ?runtime_service_mod.RpcTicket = null,
-    in_flight_send: ?runtime_service_mod.RpcTicket = null,
     in_flight_action: ?runtime_service_mod.RpcTicket = null,
     last_read_ms: i64 = 0,
 
@@ -294,7 +217,8 @@ pub const RemoteChatView = struct {
 
 trackers: [MAX_REMOTE_PROFILES]ProfileTracker = @as([MAX_REMOTE_PROFILES]ProfileTracker, @splat(.{})),
 tracker_count: usize = 0,
-drafts: DraftStore = .{},
+/// Unsent text and messages on their way, for every remote companion.
+outbox: outbox_mod.Outbox = .{},
 active_remote_chat: RemoteChatView = .{},
 /// Bumped whenever `active_remote_chat` changes, so the panel rebuilds its
 /// frame only when the remote transcript or its status actually moved.
@@ -311,6 +235,7 @@ pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
     self.remote_workspaces.deinit(allocator);
     self.remote_chats.deinit(allocator);
     if (self.remote_chat_preview.ready_text) |text| allocator.free(text);
+    self.outbox.deinit(allocator);
     self.* = .{};
 }
 
@@ -369,6 +294,7 @@ pub fn beginRemoteChatPreview(
         allocator.free(old);
         self.remote_chat_preview.ready_text = null;
     }
+    abandon(service, self.remote_chat_preview.in_flight);
     self.remote_chat_preview = .{};
     self.remote_chat_preview.host_id.set(profile_id);
     self.remote_chat_preview.host_label.set(host_label);
@@ -513,8 +439,16 @@ pub fn poll(
         }
     }
 
-    // 2. Collect active remote companion chat reads/sends/mutations and create catalog/create RPCs.
-    if (self.pollActiveRemoteChat(allocator, service, now_ms)) {
+    // 2. Messages first: every reader below shares the one request slot per host.
+    if (self.outbox.step(allocator, service, now_ms)) {
+        // Show the host's transcript and roster as they are after it.
+        self.active_remote_chat.last_read_ms = 0;
+        if (self.findTracker(self.active_remote_chat.host_id.slice())) |t| t.last_list_ms = 0;
+        self.active_chat_revision +%= 1;
+        changed = true;
+    }
+    // Collect active remote companion chat reads/mutations and create catalog/create RPCs.
+    if (self.pollActiveRemoteChat(allocator, service)) {
         self.active_chat_revision +%= 1;
         changed = true;
     }
@@ -531,11 +465,9 @@ pub fn poll(
             if (self.removeTracker(snap.profile_id)) changed = true;
             self.purgeRemoteHostChats(snap.profile_id);
             roster.revokeRemoteHost(snap.profile_id);
-            self.drafts.purgeHost(snap.profile_id);
             if (self.active_remote_chat.host_id.eql(snap.profile_id)) {
                 self.active_remote_chat.error_message.set("Access to this device was revoked. Re-pair to continue.");
                 self.active_remote_chat.loading = false;
-                self.active_remote_chat.sending = false;
                 self.active_chat_revision +%= 1;
                 changed = true;
             }
@@ -572,7 +504,7 @@ pub fn poll(
             changed = true;
         }
 
-        if (tracker.in_flight != null or now_ms < tracker.next_retry_ms) continue;
+        if (tracker.in_flight != null or now_ms < tracker.next_retry_ms or self.outbox.needsProfile(snap.profile_id)) continue;
 
         const companions_due = just_reconnected or tracker.last_list_ms == 0 or (now_ms - tracker.last_list_ms >= REFRESH_INTERVAL_MS);
         if (companions_due) {
@@ -640,15 +572,37 @@ pub fn poll(
             const gone_id = self.trackers[i].profile_id;
             self.purgeRemoteHostChats(gone_id.slice());
             roster.revokeRemoteHost(gone_id.slice());
-            self.drafts.purgeHost(gone_id.slice());
             _ = self.removeTrackerAt(i);
             changed = true;
         } else {
             i += 1;
         }
     }
+    self.outbox.keepMachines(allocator, KnownMachines{ .service = service, .snapshots = snapshots }, KnownMachines.has);
 
     return changed;
+}
+
+/// The paired machines, connected or not, by runtime id or (before the first
+/// handshake) by profile id.
+const KnownMachines = struct {
+    service: *runtime_service_mod,
+    snapshots: []const runtime_service_mod.Snapshot,
+
+    fn has(self: KnownMachines, machine: []const u8) bool {
+        for (self.snapshots) |*snap| {
+            if (std.mem.eql(u8, snap.profile_id, machine)) return true;
+            if (snap.runtime) |rt| if (std.mem.eql(u8, rt.runtime_id, machine)) return true;
+            if (self.service.runtime_manager.expectedRuntimeId(snap.profile_id)) |id| if (std.mem.eql(u8, id, machine)) return true;
+        }
+        return false;
+    }
+};
+
+/// Lets go of a request nobody waits for any more. Its unread answer would
+/// keep the host's one request slot taken, and every later message out.
+fn abandon(service: *runtime_service_mod, ticket: ?runtime_service_mod.RpcTicket) void {
+    if (ticket) |value| service.abandonRpc(value);
 }
 
 /// Begins reading the authoritative message transcript for a remote companion.
@@ -662,6 +616,8 @@ pub fn openRemoteCompanion(
     const host_id = entry.profile_id.slice();
     if (host_id.len == 0) return false;
     if (!self.active_remote_chat.matches(host_id, entry.id.slice())) {
+        abandon(service, self.active_remote_chat.in_flight_read);
+        abandon(service, self.active_remote_chat.in_flight_action);
         self.active_remote_chat.resetFor(host_id, entry.id.slice(), entry.home_workspace_id.slice(), entry.thread_id.slice());
     }
     self.active_chat_revision +%= 1;
@@ -687,12 +643,12 @@ pub fn refreshActiveRemoteChat(
 ) bool {
     if (!entry.is_remote or !entry.host_online) return false;
     if (!self.active_remote_chat.matches(entry.profile_id.slice(), entry.id.slice())) return false;
-    if (!activeReadDue(&self.active_remote_chat, now_ms)) return false;
+    if (self.outbox.needsProfile(entry.profile_id.slice()) or !activeReadDue(&self.active_remote_chat, now_ms)) return false;
     return self.beginActiveRead(service, now_ms);
 }
 
 fn activeReadDue(chat: *const RemoteChatView, now_ms: i64) bool {
-    if (chat.in_flight_read != null or chat.in_flight_send != null) return false;
+    if (chat.in_flight_read != null) return false;
     return chat.last_read_ms == 0 or now_ms - chat.last_read_ms >= ACTIVE_CHAT_REFRESH_MS;
 }
 
@@ -710,38 +666,19 @@ fn beginActiveRead(self: *Self, service: *runtime_service_mod, now_ms: i64) bool
     return true;
 }
 
-/// Sends a user prompt directly to the remote companion's authoritative home
-/// daemon via `chat.turn.start`. Refuses offline/revoked hosts (no local fallback).
+/// Sends a message to a companion on her own machine, never on this one. The
+/// text stays in `box` (what the composer holds; empty for a button) until she
+/// has it. False when it could not go out; `outbox.failure` says why.
 pub fn sendRemotePrompt(
     self: *Self,
-    service: *runtime_service_mod,
+    allocator: std.mem.Allocator,
     entry: *const roster_mod.Companion,
     prompt: []const u8,
-) bool {
-    if (!entry.is_remote or prompt.len == 0) return false;
-    if (!entry.host_online) {
-        self.active_remote_chat.error_message.set("Cannot send: this companion's home device is offline.");
-        self.active_chat_revision +%= 1;
-        return false;
-    }
-    const host_id = entry.profile_id.slice();
-    if (host_id.len == 0 or entry.thread_id.isEmpty()) return false;
-    const ws = if (entry.home_workspace_id.isEmpty()) roster_mod.HOME_WORKSPACE_ID else entry.home_workspace_id.slice();
-    const ticket = service.beginRpc(host_id, "chat.turn.start", .{
-        .workspace_id = ws,
-        .local_thread_id = entry.thread_id.slice(),
-        .prompt = prompt,
-    }) catch {
-        self.active_remote_chat.error_message.set("Could not reach the companion's home device.");
-        self.active_chat_revision +%= 1;
-        return false;
-    };
-    self.active_remote_chat.in_flight_send = ticket;
-    self.active_remote_chat.sending = true;
-    self.active_remote_chat.error_message.set("");
+    box: []const u8,
+    now_ms: i64,
+) !bool {
     self.active_chat_revision +%= 1;
-    self.drafts.save(entry.hostIdSlice(), entry.id.slice(), "");
-    return true;
+    return self.outbox.send(allocator, entry, prompt, box, now_ms);
 }
 
 /// Routes a remote companion rename (`companion.update`) to its authoritative home daemon.
@@ -784,6 +721,8 @@ pub fn fetchCreateCatalog(
     service: *runtime_service_mod,
     profile_id: []const u8,
 ) void {
+    abandon(service, self.create_catalog.in_flight_providers);
+    abandon(service, self.create_catalog.in_flight_models);
     self.create_catalog.resetFor(profile_id);
     if (profile_id.len == 0) return;
     if (service.beginRpc(profile_id, "providers.status", .{})) |ticket| {
@@ -1010,7 +949,6 @@ fn pollActiveRemoteChat(
     self: *Self,
     allocator: std.mem.Allocator,
     service: *runtime_service_mod,
-    now_ms: i64,
 ) bool {
     var changed = false;
     if (self.active_remote_chat.in_flight_read) |ticket| {
@@ -1026,25 +964,13 @@ fn pollActiveRemoteChat(
                         if (parsed.value == .object) {
                             if (parsed.value.object.get("result")) |val| {
                                 self.applyRemoteMessages(val);
+                                self.noteDeliveredMessages(allocator, val);
                             }
                         }
                     } else |_| {}
                 },
                 .failed, .canceled => {},
             }
-            changed = true;
-        }
-    }
-    if (self.active_remote_chat.in_flight_send) |ticket| {
-        if (service.takeRpcResult(ticket) catch null) |res_const| {
-            var res = res_const;
-            defer res.deinit();
-            self.active_remote_chat.in_flight_send = null;
-            self.active_remote_chat.sending = false;
-            self.active_remote_chat.last_read_ms = 0;
-            // Re-read the remote host's companion list + messages shortly.
-            if (self.findTracker(self.active_remote_chat.host_id.slice())) |t| t.last_list_ms = 0;
-            _ = now_ms;
             changed = true;
         }
     }
@@ -1058,6 +984,18 @@ fn pollActiveRemoteChat(
         }
     }
     return changed;
+}
+
+/// A message whose answer was lost shows up in the transcript: it arrived.
+fn noteDeliveredMessages(self: *Self, allocator: std.mem.Allocator, val: std.json.Value) void {
+    if (val != .object) return;
+    const rows = val.object.get("messages") orelse return;
+    if (rows != .array) return;
+    for (rows.array.items) |row| {
+        if (row != .object) continue;
+        const id = row.object.get("message_id") orelse continue;
+        if (id == .string) _ = self.outbox.noteTranscriptMessage(allocator, id.string);
+    }
 }
 
 fn applyRemoteMessages(self: *Self, val: std.json.Value) void {
@@ -1326,34 +1264,9 @@ test "the open remote companion transcript re-reads on its cadence and right aft
     chat.last_read_ms = 1_000;
     try std.testing.expect(!activeReadDue(&chat, 1_000 + ACTIVE_CHAT_REFRESH_MS - 1));
     try std.testing.expect(activeReadDue(&chat, 1_000 + ACTIVE_CHAT_REFRESH_MS));
-    // Never stacks a read on an in-flight read or send.
-    chat.in_flight_send = .{ .id = 1 };
-    try std.testing.expect(!activeReadDue(&chat, 1_000 + ACTIVE_CHAT_REFRESH_MS));
-    chat.in_flight_send = null;
+    // Never stacks a read on an in-flight read.
     chat.in_flight_read = .{ .id = 2 };
     try std.testing.expect(!activeReadDue(&chat, 1_000 + ACTIVE_CHAT_REFRESH_MS));
-}
-
-test "isolated draft store separates identically named companions across hosts and purges revoked hosts" {
-    var store: DraftStore = .{};
-    store.save("local", "cmp_j", "Draft for local Juniper");
-    store.save("prof-lightning", "cmp_j", "Draft for Lightning Juniper");
-    store.save("prof-sls", "cmp_j", "Draft for SLS Juniper");
-
-    try std.testing.expectEqualStrings("Draft for local Juniper", store.load("local", "cmp_j"));
-    try std.testing.expectEqualStrings("Draft for Lightning Juniper", store.load("prof-lightning", "cmp_j"));
-    try std.testing.expectEqualStrings("Draft for SLS Juniper", store.load("prof-sls", "cmp_j"));
-
-    // Clearing one companion's draft never affects the other hosts' drafts.
-    store.save("prof-lightning", "cmp_j", "");
-    try std.testing.expectEqualStrings("", store.load("prof-lightning", "cmp_j"));
-    try std.testing.expectEqualStrings("Draft for local Juniper", store.load("local", "cmp_j"));
-    try std.testing.expectEqualStrings("Draft for SLS Juniper", store.load("prof-sls", "cmp_j"));
-
-    // Revoking SLS purges SLS drafts while keeping local intact.
-    store.purgeHost("prof-sls");
-    try std.testing.expectEqualStrings("", store.load("prof-sls", "cmp_j"));
-    try std.testing.expectEqualStrings("Draft for local Juniper", store.load("local", "cmp_j"));
 }
 
 test "a chat's machine matches by canonical runtime id only, connected route first" {
