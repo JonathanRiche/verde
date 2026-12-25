@@ -19244,6 +19244,7 @@ fn chatTailMetadataUpperBound(turn: *const ChatTurn, include_prompt: bool, inclu
             total = saturatedAdd(total, 256);
             total = saturatedAdd(total, jsonStringUpperBound(texts.view.text));
             total = saturatedAdd(total, jsonStringUpperBound(texts.view.speaker));
+            total = saturatedAdd(total, jsonStringUpperBound(texts.view.card.text));
             if (texts.view.says) |words| total = saturatedAdd(total, jsonStringUpperBound(words));
             for ([_][]const []const u8{ texts.view.notes, texts.view.warnings }) |list|
                 for (list) |line| {
@@ -19918,7 +19919,8 @@ fn companionPendingApprovals(daemon: *Daemon, arena: std.mem.Allocator) []const 
             .turn_id = arena.dupe(u8, turn.turn_id) catch continue,
             .call_id = arena.dupe(u8, approval.call_id) catch continue,
             .title = arena.dupe(u8, approval.title) catch continue,
-            .body = arena.dupe(u8, approval.body) catch continue,
+            .summary = arena.dupe(u8, if (approval.texts) |texts| texts.view.card.text else approval.body) catch continue,
+            .cut = if (approval.texts) |texts| texts.view.card.cut else null,
             .requested_at_ms = turn.started_at_ms,
         }) catch continue;
     }
@@ -32801,7 +32803,7 @@ fn attentionPayloadLocked(daemon: *Daemon, turn: *ChatTurn, arena: std.mem.Alloc
         .workspace_id = try arena.dupe(u8, turn.workspace_id),
         .thread_id = try arena.dupe(u8, turn.local_thread_id),
         .turn_id = try arena.dupe(u8, turn.turn_id),
-        .approval = if (turn.pending_approval) |approval| .{ .turn_id = try arena.dupe(u8, turn.turn_id), .call_id = try arena.dupe(u8, approval.call_id) } else null,
+        .approval = if (turn.pending_approval) |approval| .{ .turn_id = try arena.dupe(u8, turn.turn_id), .call_id = try arena.dupe(u8, approval.call_id), .whole = if (approval.texts) |texts| texts.push_whole else false } else null,
         .kind = kind,
         .title = try arena.dupe(u8, turn.request.thread_title),
         .snippet = try arena.dupe(u8, if (turn.pending_approval) |approval| (if (approval.texts) |texts| texts.push else approval.title) else turn.blocked_reason orelse ""),
@@ -32884,7 +32886,16 @@ fn publishTaskApproval(daemon: *Daemon, turn: *ChatTurn, waiting: bool) !void {
             const approval = turn.pending_approval orelse return;
             summary = try std.fmt.allocPrint(arena, "{s}\n{s}", .{ approval.title, approval.body });
             var requests: std.json.ObjectMap = .empty;
-            const value = try std.json.Stringify.valueAlloc(arena, .{ .method = "elicitation/create", .params = .{ .mode = "form", .message = summary, .requestedSchema = .{ .type = "object", .properties = .{} } } }, .{});
+            const value = try std.json.Stringify.valueAlloc(arena, .{
+                .method = "elicitation/create",
+                .params = .{
+                    .mode = "form",
+                    .message = summary,
+                    .requestedSchema = .{ .type = "object", .properties = .{} },
+                    // For the companion's card on a paired machine.
+                    ._meta = .{ .@"verde/card" = if (approval.texts) |texts| texts.view.card else null },
+                },
+            }, .{});
             const parsed = try std.json.parseFromSlice(std.json.Value, arena, value, .{});
             try requests.put(arena, approval.call_id, parsed.value);
             approval_json = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = requests }, .{});

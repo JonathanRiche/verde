@@ -153,6 +153,8 @@ on release and turn server VAD off). It isn't needed for v1.
   when the turn finishes so the voice reads the reply out.
   `companion_status` reports crew and inbox. `decide_approval` matches the
   named chat in inbox, crew, or the Companion's own approval and resolves it.
+  The voice doesn't get the text of a request, so its instructions let it deny
+  one but not approve it; the user approves in the chat.
 - State machine (`live_voice/session.zig`): off → connecting → live
   (listening / thinking / speaking) → reconnecting (up to 3 times on drop or
   `goAway`) → failed. Silence for 2 min ends the session.

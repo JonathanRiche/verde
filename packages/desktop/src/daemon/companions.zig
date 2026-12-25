@@ -2024,9 +2024,9 @@ test "companion R2: crew index, approval cards and private blockers, and ask pro
     try std.testing.expect(std.mem.indexOf(u8, crew_json, "\"updated_at_ms\":9") != null);
 
     const approvals = [_]ops.PendingApproval{
-        .{ .workspace_id = "ws", .thread_id = "child-1", .turn_id = "turn-1", .call_id = "call-1", .title = "Run tests", .body = "npm test", .requested_at_ms = 20 },
-        .{ .workspace_id = HOME_WORKSPACE_ID, .thread_id = a.thread_id, .turn_id = "turn-2", .call_id = "call-2", .title = "Push", .body = "git push", .requested_at_ms = 30 },
-        .{ .workspace_id = "ws", .thread_id = "solo", .turn_id = "turn-3", .call_id = "call-3", .title = "Not ours", .body = "", .requested_at_ms = 40 },
+        .{ .workspace_id = "ws", .thread_id = "child-1", .turn_id = "turn-1", .call_id = "call-1", .title = "Run tests", .summary = "npm test", .cut = true, .requested_at_ms = 20 },
+        .{ .workspace_id = HOME_WORKSPACE_ID, .thread_id = a.thread_id, .turn_id = "turn-2", .call_id = "call-2", .title = "Push", .summary = "git push", .requested_at_ms = 30 },
+        .{ .workspace_id = "ws", .thread_id = "solo", .turn_id = "turn-3", .call_id = "call-3", .title = "Not ours", .summary = "", .requested_at_ms = 40 },
     };
     const view: ops.View = .{ .day = "2026-12-02", .approvals = &approvals };
     const cards = try ops.needsYou(conn, arena, view, null);
@@ -2034,6 +2034,8 @@ test "companion R2: crew index, approval cards and private blockers, and ask pro
     try std.testing.expectEqualStrings("approval", cards[0].kind);
     try std.testing.expectEqualStrings("call-2", cards[0].call_id.?);
     try std.testing.expectEqualStrings("approval", cards[1].kind);
+    try std.testing.expectEqualStrings("npm test", cards[1].summary);
+    try std.testing.expect(cards[1].cut.? and cards[0].cut == null);
     try std.testing.expect(std.mem.indexOf(u8, crew_json, "Needs a token") == null);
     try std.testing.expectEqualStrings("approval", (try ops.crewList(conn, arena, &approvals))[1].attention);
     var decorated = (try find(conn, arena, a.id)).?;

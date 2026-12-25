@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const zqlite = @import("zqlite");
+const ApprovalSummary = @import("headless").provider_types.ApprovalSummary;
 
 pub const MAX_SEND_RETRY_ATTEMPTS: i64 = 3;
 pub const SEND_RETRY_WINDOW_MS: i64 = 60 * 1000;
@@ -884,6 +885,8 @@ pub const ApprovalDetails = struct {
     call_id: []const u8,
     title: []const u8,
     message: []const u8,
+    /// As the other machine prepared it; an older Verde didn't.
+    card: ?ApprovalSummary = null,
 };
 
 pub fn extractApprovalDetails(arena: std.mem.Allocator, approval_json: ?[]const u8) ?ApprovalDetails {
@@ -897,19 +900,25 @@ pub fn extractApprovalDetails(arena: std.mem.Allocator, approval_json: ?[]const 
         if (cid == .string and cid.string.len > 0) {
             const title = if (parsed.object.get("title")) |t| (if (t == .string) t.string else "Approval needed") else "Approval needed";
             const body = if (parsed.object.get("body")) |b| (if (b == .string) b.string else "") else "";
-            return .{ .call_id = cid.string, .title = title, .message = body };
+            const request = parsed.object.get("request") orelse std.json.Value.null;
+            const card = if (request == .object) readCard(arena, request.object.get("card")) else null;
+            return .{ .call_id = cid.string, .title = title, .message = body, .card = card };
         }
     }
     var it = parsed.object.iterator();
     if (it.next()) |entry| {
         const call_id = entry.key_ptr.*;
         var msg: []const u8 = "";
+        var card: ?ApprovalSummary = null;
         if (entry.value_ptr.* == .object) {
             if (entry.value_ptr.object.get("params")) |p| {
                 if (p == .object) {
                     if (p.object.get("message")) |m| {
                         if (m == .string) msg = m.string;
                     }
+                    if (p.object.get("_meta")) |meta| if (meta == .object) {
+                        card = readCard(arena, meta.object.get("verde/card"));
+                    };
                 }
             }
         }
@@ -918,9 +927,14 @@ pub fn extractApprovalDetails(arena: std.mem.Allocator, approval_json: ?[]const 
             .call_id = call_id,
             .title = if (first_line.len > 0) first_line else "Tool approval needed",
             .message = msg,
+            .card = card,
         };
     }
     return null;
+}
+
+fn readCard(arena: std.mem.Allocator, value: ?std.json.Value) ?ApprovalSummary {
+    return std.json.parseFromValueLeaky(ApprovalSummary, arena, value orelse return null, .{ .ignore_unknown_fields = true }) catch null;
 }
 
 // ---- Per-companion host_access & host-qualified workspace scope -----------------
@@ -1278,4 +1292,30 @@ test "remote hosts store: host_access and host-qualified workspace grants" {
     try addRemoteWorkspaceGrant(conn, "cmp_1", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "ws-r");
     try std.testing.expect(try remoteWorkspaceAllowed(conn, "cmp_1", "selected", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "ws-r", true));
     try std.testing.expect(!try remoteWorkspaceAllowed(conn, "cmp_1", "selected", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "ws-r", true));
+}
+
+test "a paired machine's request keeps the text it prepared, and an older one has none" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        \\{"c1":{"method":"elicitation/create","params":{"message":"Codex wants to run a command\n{}","_meta":{"verde/card":{"text":"make all","cut":true}}}}}
+        ,
+        \\{"call_id":"c1","title":"Codex wants to run a command","body":"{}","request":{"kind":"command","card":{"text":"make all","cut":true}}}
+        ,
+    }) |json| {
+        const details = extractApprovalDetails(arena, json).?;
+        try std.testing.expectEqualStrings("c1", details.call_id);
+        try std.testing.expectEqualStrings("Codex wants to run a command", details.title);
+        try std.testing.expectEqualStrings("make all", details.card.?.text);
+        try std.testing.expect(details.card.?.cut);
+    }
+    for ([_][]const u8{
+        \\{"c1":{"method":"elicitation/create","params":{"message":"Run\nmake all","_meta":{"verde/card":null}}}}
+        ,
+        \\{"c1":{"method":"elicitation/create","params":{"message":"Run\nmake all"}}}
+        ,
+        \\{"call_id":"c1","title":"Run","body":"make all"}
+        ,
+    }) |json| try std.testing.expect(extractApprovalDetails(arena, json).?.card == null);
 }

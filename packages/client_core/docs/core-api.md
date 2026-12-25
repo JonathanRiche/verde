@@ -501,6 +501,9 @@ not only an approval event. `chat.turn.approve` uses `turn_id`, `call_id` and
 - `whole`: nothing is missing or cut. `more`: how many characters follow `text`.
 - `exact`: `text` is the real text. If not, `chat.turn.tail` with
   `approval_text: <call_id>` returns the real one as `approval_text`, for Copy.
+- `card`: `{text, cut}`, the same in at most 280 bytes. It is the `summary` and
+  `cut` of a companion's needs-you card. With `cut` true such a card offers Deny
+  and Open, but no Approve.
 
 Draw `request` when it is there and never look into `body` then; `body` is the
 same request for apps that don't know `request`. A `call_id` names one request

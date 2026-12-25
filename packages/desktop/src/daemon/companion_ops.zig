@@ -77,7 +77,9 @@ pub const PendingApproval = struct {
     turn_id: []const u8,
     call_id: []const u8,
     title: []const u8,
-    body: []const u8,
+    summary: []const u8,
+    /// `ApprovalSummary.cut`.
+    cut: ?bool = null,
     requested_at_ms: i64,
 };
 
@@ -271,6 +273,9 @@ pub const Card = struct {
     companion_id: []const u8,
     title: []const u8,
     summary: []const u8,
+    /// `approval`: whether `summary` leaves something out. Apps then offer no
+    /// Approve here. Null when it isn't known, for an older paired machine.
+    cut: ?bool = null,
     created_at_ms: i64,
     workspace_id: ?[]const u8 = null,
     thread_id: ?[]const u8 = null,
@@ -319,7 +324,8 @@ pub fn needsYou(conn: zqlite.Conn, arena: std.mem.Allocator, view: View, compani
             .id = try std.fmt.allocPrint(arena, "approval:{s}:{s}", .{ approval.turn_id, approval.call_id }),
             .companion_id = owner,
             .title = approval.title,
-            .summary = clip(approval.body, MAX_SUMMARY_BYTES),
+            .summary = approval.summary,
+            .cut = approval.cut,
             .created_at_ms = approval.requested_at_ms,
             .workspace_id = approval.workspace_id,
             .thread_id = approval.thread_id,
@@ -492,12 +498,15 @@ pub fn needsYou(conn: zqlite.Conn, arena: std.mem.Allocator, view: View, compani
         const details = remote_hosts_store.extractApprovalDetails(arena, entry.approval_json);
         const cid = if (details) |d| d.call_id else "";
         const tid = entry.turn_id orelse "";
+        const shown = if (details) |d| d.card else null;
+        const sent = if (details) |d| (if (d.message.len > 0) d.message else entry.summary) else entry.summary;
         try cards.append(arena, .{
             .kind = "approval",
             .id = try std.fmt.allocPrint(arena, "approval:{s}:{s}", .{ tid, cid }),
             .companion_id = entry.companion_id,
             .title = try std.fmt.allocPrint(arena, "{s} on {s}", .{ if (details) |d| d.title else chat_title, hlabel }),
-            .summary = clip(if (details) |d| (if (d.message.len > 0) d.message else entry.summary) else entry.summary, MAX_SUMMARY_BYTES),
+            .summary = if (shown) |card| clip(card.text, 2 * MAX_SUMMARY_BYTES) else try std.fmt.allocPrint(arena, "{s}{s}\nFrom an older Verde. The text may be incomplete.", .{ clip(sent, MAX_SUMMARY_BYTES), if (sent.len > MAX_SUMMARY_BYTES) " …" else "" }),
+            .cut = if (shown) |card| card.cut or card.text.len > 2 * MAX_SUMMARY_BYTES else if (sent.len > MAX_SUMMARY_BYTES) true else null,
             .created_at_ms = entry.updated_at_ms,
             .workspace_id = entry.workspace_id,
             .thread_id = entry.thread_id,

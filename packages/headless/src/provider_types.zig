@@ -265,6 +265,14 @@ pub const ApprovalView = struct {
     says: ?[]const u8 = null,
     notes: []const []const u8 = &.{},
     warnings: []const []const u8 = &.{},
+    card: ApprovalSummary = .{},
+};
+
+/// The request in a few lines, for a companion's cards. `cut` when it needs
+/// more: then it can't be approved there.
+pub const ApprovalSummary = struct {
+    text: []const u8 = "",
+    cut: bool = true,
 };
 
 /// `error_text` of a `cancelled` tool call that somebody refused; other cancelled calls were

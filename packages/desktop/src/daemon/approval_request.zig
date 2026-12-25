@@ -29,6 +29,9 @@ const NOTE_MAX: usize = 4 * 1024;
 const NOTES_MAX: usize = 12;
 /// What a notification shows of it.
 const PUSH_MAX: usize = 200;
+/// What a companion's card shows of it.
+const CARD_MAX: usize = 280;
+const CARD_CUT: []const u8 = "Cut. Open the chat to read all of it.";
 
 pub const Built = struct {
     title: []const u8,
@@ -40,6 +43,9 @@ pub const Built = struct {
     /// For a notification. A lock screen can show it, so what goes into a file
     /// or a tool stays out.
     push: []const u8,
+    /// Whether `push` shows all of the request, so that it can be approved
+    /// from the notification.
+    push_whole: bool = false,
 };
 
 /// Everything in the result is `arena`'s.
@@ -103,7 +109,7 @@ pub fn build(arena: Allocator, request: types.ApprovalRequest) Error!Built {
     const cut_words = cut_input or name.more > 0 or cut_notes or (says != null and says.?.more > 0);
     const warnings: Warnings = .{ .missing = missing, .cut_words = cut_words, .marks = marks > 0, .returns = std.mem.indexOf(u8, real, "\r\n") != null };
 
-    const view: types.ApprovalView = .{
+    var view: types.ApprovalView = .{
         .kind = details.kind,
         .text = text.text,
         .exact = text.more == 0 and std.mem.eql(u8, text.text, real),
@@ -114,12 +120,14 @@ pub fn build(arena: Allocator, request: types.ApprovalRequest) Error!Built {
         .notes = notes.items,
         .warnings = try warnings.write(arena, text.more, if (real.len > FULL_MAX) "Copy gives the first 256 KB." else "Copy gives all of it.", " Copy gives the real text."),
     };
+    view.card = try cardAlloc(arena, view, try warnings.write(arena, 0, "", ""), view.whole or (missing != null and text.more == 0 and !cut_words));
     return .{
         .title = title,
         .body = try bodyAlloc(arena, details, .{ .name = name.text, .input = input, .real = real, .view = view, .warnings = warnings }),
         .view = view,
         .full = real[0..utf8End(real, FULL_MAX)],
         .push = try pushAlloc(arena, details, view),
+        .push_whole = pushIsWhole(details.kind, view),
     };
 }
 
@@ -128,18 +136,20 @@ fn plain(arena: Allocator, request: types.ApprovalRequest) Error!Built {
     const real = try clean(arena, request.body);
     const text = try show(arena, real, TEXT_MAX, true);
     const warnings: Warnings = .{ .marks = text.marks > 0 };
+    var view: types.ApprovalView = .{
+        .kind = .tool,
+        .text = text.text,
+        .exact = text.more == 0 and std.mem.eql(u8, text.text, real),
+        .whole = text.more == 0,
+        .more = text.more,
+        .speaker = "The agent",
+        .warnings = try warnings.write(arena, text.more, "Copy gives more of it.", " Copy gives the real text."),
+    };
+    view.card = try cardAlloc(arena, view, try warnings.write(arena, 0, "", ""), view.whole);
     return .{
         .title = (try show(arena, try clean(arena, request.title), NAME_MAX, false)).text,
         .body = text.text,
-        .view = .{
-            .kind = .tool,
-            .text = text.text,
-            .exact = text.more == 0 and std.mem.eql(u8, text.text, real),
-            .whole = text.more == 0,
-            .more = text.more,
-            .speaker = "The agent",
-            .warnings = try warnings.write(arena, text.more, "Copy gives more of it.", " Copy gives the real text."),
-        },
+        .view = view,
         .full = real[0..utf8End(real, FULL_MAX)],
         .push = try excerpt(arena, text.text, text.more == 0, true),
     };
@@ -288,6 +298,20 @@ fn quoted(arena: Allocator, text: []const u8) Error![]const u8 {
     return std.json.Stringify.valueAlloc(arena, text, .{});
 }
 
+// A companion's cards. ----------------------------------------------------------
+
+fn cardAlloc(arena: Allocator, view: types.ApprovalView, warnings: []const []const u8, complete: bool) Error!types.ApprovalSummary {
+    var out: std.ArrayList(u8) = .empty;
+    if (view.kind == .question) try out.print(arena, "{s} says: ", .{view.speaker});
+    try out.appendSlice(arena, std.mem.trim(u8, view.text, &std.ascii.whitespace));
+    const text_end = out.items.len;
+    for ([_][]const []const u8{ warnings, view.notes }) |list| for (list) |line| try out.print(arena, "\n{s}", .{line});
+    if (view.says) |words| try out.print(arena, "\n{s} says: {s}", .{ view.speaker, words });
+    if (complete and out.items.len <= CARD_MAX) return .{ .text = out.items, .cut = false };
+    const end = utf8End(out.items[0..text_end], CARD_MAX - CARD_CUT.len - " …\n".len);
+    return .{ .text = try std.fmt.allocPrint(arena, "{s} …\n{s}", .{ std.mem.trimEnd(u8, out.items[0..end], &std.ascii.whitespace), CARD_CUT }) };
+}
+
 // Notifications. ----------------------------------------------------------------
 
 fn pushAlloc(arena: Allocator, details: types.ApprovalDetails, view: types.ApprovalView) Error![]const u8 {
@@ -308,6 +332,17 @@ fn pushAlloc(arena: Allocator, details: types.ApprovalDetails, view: types.Appro
     const notes = try std.mem.join(arena, " ", view.notes);
     const end = utf8End(notes, PUSH_MAX);
     return std.fmt.allocPrint(arena, "{s} ({s}{s})", .{ text, notes[0..end], if (end < notes.len) "…" else "" });
+}
+
+/// A file or a tool is only named there.
+fn pushIsWhole(kind: types.ApprovalKind, view: types.ApprovalView) bool {
+    if (kind != .command and kind != .question) return false;
+    if (!view.whole or !view.exact or view.warnings.len > 0) return false;
+    if (std.mem.indexOfScalar(u8, std.mem.trim(u8, view.text, &std.ascii.whitespace), '\n') != null) return false;
+    var length = view.text.len;
+    for (view.notes) |note| length += note.len + 1;
+    // Of a question the notes don't stand there.
+    return length <= PUSH_MAX and (kind == .command or view.notes.len == 0);
 }
 
 /// The first line, and a word for the rest.
@@ -533,6 +568,9 @@ test "a command stands before the agent's words, in every text" {
     try testing.expectEqual(@as(usize, 0), built.view.warnings.len);
     try testing.expect(built.view.exact and built.view.whole);
     try testing.expectEqualStrings("make all (Runs in the background. With timeout: 5)", built.push);
+    try testing.expect(built.push_whole);
+    try testing.expectEqualStrings("make all\nRuns in the background.\nWith timeout: 5\nClaude says: Build the project", built.view.card.text);
+    try testing.expect(!built.view.card.cut);
     try testing.expectEqualStrings(
         "Reason: Runs in the background.\n\n{ \"command\": \"make all\",\n  \"with\": {\"timeout\":5},\n  \"Claude says\": \"Build the project\"\n}",
         built.body,
@@ -549,6 +587,7 @@ test "a request says when it isn't the chat's own" {
     try testing.expectEqualStrings("Another Grok session", foreign.view.speaker);
     try testing.expectEqualStrings("Comes from another Grok session.", foreign.view.notes[0]);
     try testing.expectEqualStrings("make all (Comes from another Grok session. Runs in the background.)", foreign.push);
+    try testing.expectEqualStrings("make all\nComes from another Grok session.\nRuns in the background.\nAnother Grok session says: Build it", foreign.view.card.text);
     try testing.expect(std.mem.startsWith(u8, foreign.body, "Reason: Comes from another Grok session. Runs in the background.\n\n{ \"command\": \"make all\""));
 
     details.agent = "OpenCode";
@@ -688,7 +727,7 @@ test "a tool shows its whole input, and a notification only its name" {
             .{ .agent = "Claude", .kind = .command, .command = "make", .input = deep },
         }) |details| {
             const shortened = try testBuild(arena, details);
-            try testing.expect(!shortened.view.whole);
+            try testing.expect(!shortened.view.whole and shortened.view.card.cut and !shortened.push_whole);
             try testing.expectEqualStrings("Verde cut some details.", shortened.view.warnings[0]);
         }
     }
@@ -705,4 +744,26 @@ test "a request that names nothing says so" {
     const short = try testBuild(arena, .{ .agent = "FX", .kind = .command, .command = "make all", .missing = "FX sent only a shortened command." });
     try testing.expectEqualStrings("make all … (incomplete, open to see more)", short.push);
     try testing.expectEqualStrings("Reason: FX sent only a shortened command.\n\n{ \"command\": \"make all\"\n}", short.body);
+}
+
+test "a request that doesn't fit is marked as cut on cards and can't be approved from a notification" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const long = "echo " ++ @as([300]u8, @splat('x'));
+    const built = try testBuild(arena, .{ .agent = "Codex", .kind = .command, .command = long });
+    try testing.expect(built.view.whole and built.view.card.cut and !built.push_whole);
+    try testing.expect(built.view.card.text.len <= CARD_MAX and std.mem.endsWith(u8, built.view.card.text, "x …\n" ++ CARD_CUT));
+    // Words that don't fit count as well: they are part of what was sent.
+    const talking = try testBuild(arena, .{ .agent = "Codex", .kind = .command, .command = "ls", .says = long });
+    try testing.expectEqualStrings("ls …\n" ++ CARD_CUT, talking.view.card.text);
+    for ([_]types.ApprovalDetails{
+        .{ .agent = "Codex", .kind = .command, .command = "ls\nmake" },
+        .{ .agent = "Codex", .kind = .command, .command = "ls \u{200B}" },
+        .{ .agent = "Codex", .kind = .command, .command = "ls", .missing = "Codex didn't say it all." },
+        .{ .agent = "Codex", .kind = .command, .command = "ls", .notes = &.{long} },
+        .{ .agent = "Codex", .kind = .file_change, .files = &.{.{ .path = "a", .kind = .create }} },
+        .{ .agent = "Codex", .kind = .tool, .name = "t" },
+        .{ .agent = "Codex", .kind = .permissions, .input = .{ .bool = true } },
+    }) |details| try testing.expect(!(try testBuild(arena, details)).push_whole);
 }

@@ -807,8 +807,9 @@ pub fn instructionsAlloc(allocator: std.mem.Allocator, name: []const u8, charact
         \\An empty crew does not mean nothing is running or that a chat does not exist. For workspace-wide status,
         \\finished work, finding threads, commits, pushes, releases, or pane cleanup, call ask_companion to inspect them.
         \\If asked to stop work, call stop_companion and report its actual outcome.
-        \\Only call decide_approval after the user clearly
-        \\says to approve or deny a specific chat, and read back what you approved.{s}{s}
+        \\You don't see what a waiting approval would run, so you can deny it but never approve it. If the user wants to approve,
+        \\tell them to open that chat, read the request there and allow it. Only call decide_approval with approve=false, after the user
+        \\clearly says to deny a specific chat, and say which chat you denied.{s}{s}
     , .{ name, character_tagline, name, name, if (trimmed.len > 0) "\nStanding orders from the user: " else "", trimmed });
 }
 
@@ -818,7 +819,7 @@ pub const TOOLS_JSON =
     \\ {"name":"ask_companion","description":"Ask the companion to inspect history, find open or finished chats, check commits/releases, manage panes, or run work across workspaces. A busy companion may be steered or receive a queued follow-up. Acceptance is not completion; a reply arrives later as companion_update.","parameters":{"type":"object","properties":{"request":{"type":"string","description":"The self-contained task, including the intended workspace/chat and the full corrected request when the user corrects you."},"supersedes_previous":{"type":"boolean","description":"True only when this corrects or replaces an earlier request; retires outdated spoken replies. False for independent work."},"supersedes_request_id":{"type":"string","description":"The earlier request_id being corrected, when known. Omit to supersede only the latest request."}},"required":["request"]}},
     \\ {"name":"stop_companion","description":"Stop the companion's current work right now, when the user asks to stop, cancel, or interrupt it.","parameters":{"type":"object","properties":{}}},
     \\ {"name":"companion_status","description":"Limited snapshot of the companion's linked crew and chats needing attention. Not a list of all running, open, or finished chats. An empty result does not establish that no work exists. Use ask_companion to find other chats or inspect previous work.","parameters":{"type":"object","properties":{}}},
-    \\ {"name":"decide_approval","description":"Approve or deny a pending approval for a specific chat, only after the user explicitly asked to.","parameters":{"type":"object","properties":{"chat":{"type":"string","description":"Chat title or id from companion_status."},"approve":{"type":"boolean"}},"required":["chat","approve"]}}
+    \\ {"name":"decide_approval","description":"Deny a pending approval for a specific chat, only after the user explicitly asked to. It cannot approve: the user does that in the chat.","parameters":{"type":"object","properties":{"chat":{"type":"string","description":"Chat title or id from companion_status."},"approve":{"type":"boolean","description":"Always false."}},"required":["chat","approve"]}}
     \\]
 ;
 

@@ -27,6 +27,7 @@ pub const ApprovalKind = provider_types.ApprovalKind;
 pub const ApprovalDetails = provider_types.ApprovalDetails;
 pub const ApprovalFile = provider_types.ApprovalFile;
 pub const ApprovalView = provider_types.ApprovalView;
+pub const ApprovalSummary = provider_types.ApprovalSummary;
 pub const StreamDiffFile = provider_types.StreamDiffFile;
 pub const StreamDiffScope = provider_types.StreamDiffScope;
 pub const StreamDiffUpdate = provider_types.StreamDiffUpdate;
