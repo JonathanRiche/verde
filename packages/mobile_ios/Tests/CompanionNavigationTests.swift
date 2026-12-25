@@ -173,7 +173,8 @@ final class CompanionNavigationTests: XCTestCase {
             pushed = await poll(seconds: 5) { shell.navigation.path == [self.companionRoute] && self.stackSettled(shell) }
             if !pushed { print("companion nav: push not shown after 5 s; \(diagnosis(shell))"); shell.navigation.path = [] }
         }
-        XCTAssertTrue(pushed, "Juniper pushed; \(diagnosis(shell))")
+        // Stop here: the path was just emptied, so going on would report a route lost by the app.
+        _ = try XCTUnwrap(pushed ? shell : nil, "Juniper pushed; \(diagnosis(shell))")
         // ChatCore only publishes the thread and composer after the screen's onAppear sends focus.
         // Give navigation and the subsequent asynchronous decode separate bounded waits.
         try await waitUntil("Juniper presented and focused", timeout: 10) {
