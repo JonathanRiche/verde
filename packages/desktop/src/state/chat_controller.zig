@@ -10202,16 +10202,12 @@ pub fn pendingApprovalSnapshotCached(self: anytype) ?*const PendingApproval {
             };
             cache.approval = .{ .call_id = call_id, .title = title, .body = body };
         }
+        cache.approval_key = approvalKeyLocked(self.currentThread());
         cache.approval_send_state = identity;
         cache.approval_revision = revision;
         cache.approval_valid = true;
     }
     return if (cache.approval) |*value| value else null;
-}
-
-pub fn resolvePendingApproval(self: anytype, decision: provider_types.ApprovalDecision) void {
-    if (self.project_controller.projects.items.len == 0) return;
-    _ = resolveThreadPendingApproval(self, self.currentThreadMutable(), decision);
 }
 
 pub fn resolveThreadApprovalByLocalId(self: anytype, workspace_id: []const u8, local_thread_id: []const u8, decision: provider_types.ApprovalDecision) bool {
@@ -10236,8 +10232,8 @@ fn resolveThreadPendingApproval(self: anytype, thread: *ChatThread, decision: pr
     return resolveReviewedApproval(self, thread, decision, null);
 }
 
-/// Bind a Needs you button to the exact request the user reviewed. An
-/// approval can be replaced while the pointer or keyboard is still down.
+/// Binds a button to the exact request the user reviewed. An approval can be
+/// replaced while the pointer or keyboard is still down.
 pub fn approvalKeyLocked(thread: *const ChatThread) ?u64 {
     const send = thread.send_state;
     const approval = send.pending_approval orelse return null;
@@ -10249,6 +10245,13 @@ pub fn approvalKeyLocked(thread: *const ChatThread) ?u64 {
     hash.update(approval.title);
     hash.update(approval.body);
     return hash.final();
+}
+
+/// `key` still names the request that waits in `thread`.
+pub fn approvalIs(thread: *const ChatThread, key: u64) bool {
+    thread.send_state.mutex.lock();
+    defer thread.send_state.mutex.unlock();
+    return approvalKeyLocked(thread) == key;
 }
 
 pub fn resolveReviewedApproval(self: anytype, thread: *ChatThread, decision: provider_types.ApprovalDecision, expected: ?u64) bool {

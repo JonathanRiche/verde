@@ -26,6 +26,7 @@ const terminal_panel = @import("terminal_panel.zig");
 const agent_prompt_popover = @import("agent_prompt_popover.zig");
 const companion = @import("companion.zig");
 const needs_you_view = @import("needs_you_view.zig");
+const approval_card = @import("approval_card.zig");
 const companion_chat_bits = @import("companion_chat_bits.zig");
 const companion_transcript = @import("companion_transcript.zig");
 const companion_rules_panel = @import("companion_rules_panel.zig");
@@ -240,6 +241,7 @@ fn rectContainsModalPoint(rect: palette.Rect, x: f32, y: f32) bool {
 pub fn renderRoot(state: *runtime.AppState, width: f32, height: f32) void {
     state.resetUiDebugFrame();
     needs_you_view.beginFrame();
+    approval_card.beginFrame();
     // Keep companion window dimensions current before panes lay out composers
     // so the composer's outside footer strip clears any floating corner dock.
     state.companion_controller.frame_width = width;

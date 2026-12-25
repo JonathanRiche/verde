@@ -117,6 +117,8 @@ test {
     _ = @import("ui/companion_change_detail.zig");
     _ = @import("state/companion_changes.zig");
     _ = @import("ui/line_selection.zig");
+    _ = @import("ui/approval_card.zig");
+    _ = @import("ui/wrapped_lines.zig");
     _ = @import("state/live_voice_controller.zig");
     _ = @import("state/live_voice_settings.zig");
     _ = @import("live_voice/protocol.zig");

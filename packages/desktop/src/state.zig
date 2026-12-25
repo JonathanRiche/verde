@@ -20315,7 +20315,6 @@ pub const AppState = struct {
     pub const isPickerPending = chat_controller.isPickerPending;
     pub const pendingApprovalSnapshot = chat_controller.pendingApprovalSnapshot;
     pub const pendingApprovalSnapshotCached = chat_controller.pendingApprovalSnapshotCached;
-    pub const resolvePendingApproval = chat_controller.resolvePendingApproval;
     pub const applySendSuccess = chat_controller.applySendSuccess;
     pub const applyPendingTimelineEvents = chat_controller.applyPendingTimelineEvents;
     pub const reconcileCodexBackgroundSnapshot = chat_controller.reconcileCodexBackgroundSnapshot;

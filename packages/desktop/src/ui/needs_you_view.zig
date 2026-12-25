@@ -25,6 +25,7 @@ const companion_ui = @import("companion.zig");
 const composer_mentions = @import("../state/composer_mentions.zig");
 const companion_controller = @import("../state/companion_controller.zig");
 const LineSelection = @import("line_selection.zig");
+const wrapped_lines = @import("wrapped_lines.zig");
 const profiler = @import("../runtime/profiler.zig");
 
 /// Between the workspace panes (and their popovers) and the Companion
@@ -42,6 +43,8 @@ pub const StopAction = union(enum) {
     disposition: struct { card: u64, action: questions.Action },
     card: struct { index: usize, key: u64, action: composer_mentions.CardAction },
     approval: struct { index: usize, key: u64, allow: bool },
+    /// Show all of a request, or only its first lines.
+    fold: u64,
     /// Open an inbox chat (`companion_controller.inbox` index).
     inbox: struct { index: usize, key: u64 },
 };
@@ -163,6 +166,8 @@ const View = struct {
     inline_key: ?u64 = null,
     tab_key: ?u64 = null,
     expanded: bool = false,
+    /// The request shown with all its lines.
+    open_request: ?u64 = null,
     rect: palette.Rect = .{},
     body_rect: palette.Rect = .{},
     scroll_y: f32 = 0.0,
@@ -465,7 +470,7 @@ fn renderInboxRow(state: *runtime.AppState, x: f32, top: f32, w: f32, index: usi
     var block = inboxBlock(index);
     const approval = approvalInfo(state, row) orelse return top;
     var y = lines(state, x, top, w, print(state, "{s} · {s}", .{ row.title.slice(), approval.title }), true, clip, &block) + gap;
-    y = lines(state, x, y, w, approval.body, false, clip, &block) + gap;
+    y = requestLines(state, x, y, w, approval.body, approval.key, clip, &block) + gap;
     y = lines(state, x, y, w, "The provider needs your approval before it can continue.", true, clip, &block) + gap;
     var actions = Actions.init(state, x, y, w, clip);
     actions.add("Approve", .{ .approval = .{ .index = index, .key = approval.key, .allow = true } }, true);
@@ -570,6 +575,7 @@ fn run(state: *runtime.AppState, action: StopAction) void {
             view.expanded = !view.expanded;
             view.scroll_y = 0;
         },
+        .fold => |key| view.open_request = if (view.open_request == key) null else key,
         .approval => |a| {
             const panel = &state.companion_controller;
             if (a.index >= panel.inbox_count) return;
@@ -1276,6 +1282,30 @@ fn lines(state: *runtime.AppState, x: f32, y: f32, w: f32, value: []const u8, mu
     return top;
 }
 
+/// Lines of a request before it is opened.
+const REQUEST_LINES: usize = 12;
+
+/// What a person approves: every line, or the first ones and a button that
+/// says how many more there are.
+fn requestLines(state: *runtime.AppState, x: f32, y: f32, w: f32, value: []const u8, key: u64, clip: palette.Rect, block: *u32) f32 {
+    const font = theme.scaledUi(14);
+    const rows = wrapped_lines.wrapAlloc(state.palette_frame_text_arena.allocator(), .ui, font, value, w) catch return y;
+    const open = view.open_request == key;
+    const shown = if (open or rows.len <= REQUEST_LINES + 1) rows.len else REQUEST_LINES;
+    const h = font * 1.45;
+    var top = y;
+    for (rows[0..shown]) |line| {
+        selectableLabel(state, block.*, .{ .x = x, .y = top, .w = w, .h = h }, line, color(theme.COLOR_WHITE), font, clip);
+        block.* += 1;
+        top += h;
+    }
+    if (rows.len <= REQUEST_LINES + 1) return top;
+    const label = if (open) "Show less" else print(state, "{d} more lines \u{00B7} Show all", .{rows.len - shown});
+    const button_w = @min(w, textWidth(theme.scaledUi(theme.ui.FONT_BODY), label) + theme.scaledUi(22));
+    controlButton(state, snap(.{ .x = x, .y = top + theme.scaledUi(4), .w = button_w, .h = theme.scaledUi(26) }), label, .{ .fold = key }, false, clip);
+    return top + theme.scaledUi(34);
+}
+
 fn controlButton(state: *runtime.AppState, r: palette.Rect, label: []const u8, action: StopAction, primary: bool, clip: palette.Rect) void {
     button(state, r, label, action, primary, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y, clip);
 }
@@ -1610,7 +1640,8 @@ fn cardBlock(index: usize) u32 {
 }
 
 fn inboxBlock(index: usize) u32 {
-    return 2000000 + @as(u32, @intCast(index)) * 512;
+    // Room for the lines of an opened request.
+    return 2000000 + @as(u32, @intCast(index)) * 100000;
 }
 
 fn wrapLines(value: []const u8, max_w: f32, font: f32, out: [][]const u8) usize {
@@ -2219,4 +2250,45 @@ test "answered questions settle into transcript history and never stay pinned ab
     const prose_count = formatDecisionResolvedLines(&state, .user, prose_body, &out_lines);
     try testing.expectEqual(@as(usize, 1), prose_count);
     try testing.expectEqualStrings("✓ Re-grant Sigil Host permissions on Mac Mini · Answered: ok I did both", out_lines[0]);
+}
+
+test "a long request in Needs you says how many lines are left out" {
+    const storage_mod = @import("../state/storage.zig");
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, .{}, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    view = .{};
+    defer {
+        view = .{};
+        text.reset();
+    }
+    var long: std.ArrayList(u8) = .empty;
+    defer long.deinit(allocator);
+    for (0..300) |index| try long.print(allocator, "{s}step {d}", .{ if (index > 0) "\n" else "", index });
+    const clip: palette.Rect = .{ .x = 0, .y = 0, .w = 600, .h = 100_000 };
+    view.body_rect = clip;
+    for ([_]struct { value: []const u8, open: bool, lines: usize, button: bool }{
+        .{ .value = "make all", .open = false, .lines = 1, .button = false },
+        .{ .value = long.items, .open = false, .lines = REQUEST_LINES, .button = true },
+        .{ .value = long.items, .open = true, .lines = 300, .button = true },
+    }) |case| {
+        prepareStops(&state);
+        text.beginFrame(clip);
+        view.open_request = null;
+        if (case.open) run(&state, .{ .fold = 7 });
+        var block = inboxBlock(0);
+        _ = requestLines(&state, 0, 0, 600, case.value, 7, clip, &block);
+        try testing.expectEqual(case.lines, block - inboxBlock(0));
+        try testing.expectEqual(@as(usize, if (case.button) 1 else 0), view.stop_count);
+        if (case.button) try testing.expectEqual(@as(u64, 7), view.stops[0].action.fold);
+    }
 }

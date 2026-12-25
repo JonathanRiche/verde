@@ -17,7 +17,7 @@ const theme = @import("theme.zig");
 
 pub const MAX_LINES: usize = 128;
 pub const MAX_LINE_BYTES: usize = 320;
-/// Labels draw through the `.ui` role; measure that face so highlights line up.
+/// The face most labels draw in; a line in another one says so (`recordRoleLine`).
 const ROLE: palette.FontRole = .ui;
 const MENU_ROWS = [_][]const u8{ "Copy", "Select all" };
 
@@ -27,6 +27,8 @@ pub const Line = struct {
     y: f32,
     h: f32,
     font: f32,
+    /// Measured in the face it is drawn in, so highlights line up.
+    role: palette.FontRole = ROLE,
     clip: palette.Rect,
     len: usize,
     bytes: [MAX_LINE_BYTES]u8,
@@ -37,7 +39,7 @@ pub const Line = struct {
 
     /// Where glyphs are drawn (the I-beam region), clipped.
     pub fn box(self: *const Line) palette.Rect {
-        const w = text_measure.textWidth(ROLE, self.font, self.value());
+        const w = text_measure.textWidth(self.role, self.font, self.value());
         return intersect(.{ .x = self.x, .y = self.y, .w = w + self.font * 0.35, .h = self.h }, self.clip);
     }
 };
@@ -87,11 +89,15 @@ pub fn hasSelection(self: *const Self) bool {
 /// Records one drawn line and paints its highlight; call right before
 /// queuing the line's text. `block` must be stable across frames.
 pub fn recordLine(self: *Self, state: *runtime.AppState, block: u32, rect: palette.Rect, value: []const u8, font: f32, clip: palette.Rect) void {
+    self.recordRoleLine(state, block, rect, value, font, ROLE, clip);
+}
+
+pub fn recordRoleLine(self: *Self, state: *runtime.AppState, block: u32, rect: palette.Rect, value: []const u8, font: f32, role: palette.FontRole, clip: palette.Rect) void {
     if (self.line_count >= MAX_LINES) return;
     var len = @min(value.len, MAX_LINE_BYTES);
     while (len > 0 and len < value.len and value[len] & 0xC0 == 0x80) len -= 1;
     const entry = &self.lines[self.line_count];
-    entry.* = .{ .block = block, .x = rect.x, .y = rect.y, .h = rect.h, .font = font, .clip = intersect(rect, clip), .len = len, .bytes = undefined };
+    entry.* = .{ .block = block, .x = rect.x, .y = rect.y, .h = rect.h, .font = font, .role = role, .clip = intersect(rect, clip), .len = len, .bytes = undefined };
     @memcpy(entry.bytes[0..len], value[0..len]);
     self.line_count += 1;
     self.drawHighlight(state, self.line_count - 1);
@@ -253,7 +259,7 @@ fn byteAtX(line: *const Line, x: f32) usize {
     while (index < value.len) {
         const step = std.unicode.utf8ByteSequenceLength(value[index]) catch 1;
         index = @min(index + step, value.len);
-        const w = text_measure.textPrefixWidth(ROLE, value, line.font, index);
+        const w = text_measure.textPrefixWidth(line.role, value, line.font, index);
         if (line.x + (previous_w + w) * 0.5 >= x) return previous_boundary;
         previous_boundary = index;
         previous_w = w;
@@ -360,8 +366,8 @@ fn drawHighlight(self: *const Self, state: *runtime.AppState, index: usize) void
         to = @min(if (cur_pos == end_pos) end_off else line.len, line.len);
         extends_past = cur_pos < end_pos;
     }
-    const x0 = line.x + text_measure.textPrefixWidth(ROLE, line.value(), line.font, from);
-    var x1 = line.x + text_measure.textPrefixWidth(ROLE, line.value(), line.font, to);
+    const x0 = line.x + text_measure.textPrefixWidth(line.role, line.value(), line.font, from);
+    var x1 = line.x + text_measure.textPrefixWidth(line.role, line.value(), line.font, to);
     if (extends_past) x1 += line.font * 0.35;
     if (x1 <= x0) return;
     const tint = theme.withAlpha(theme.selection(), 90);

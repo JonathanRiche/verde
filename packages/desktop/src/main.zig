@@ -35,6 +35,7 @@ const context_menu_ui = @import("ui/context_menu.zig");
 const agent_prompt_popover_ui = @import("ui/agent_prompt_popover.zig");
 const file_viewer_ui = @import("ui/file_viewer.zig");
 const sidebar_ui = @import("ui/sidebar.zig");
+const approval_card_ui = @import("ui/approval_card.zig");
 const chat_panel_ui = @import("ui/chat_panel.zig");
 const browser_ui = @import("ui/browser.zig");
 const debug_ui = @import("ui/debug.zig");
@@ -975,7 +976,7 @@ fn syncMouseCursor(state: *AppState, cache: *CursorState) void {
         (sidebar_ui.wantsPointerAt(state, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y) or
             chat_panel_ui.fileSearchWantsPointerAt(state, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y) or
             chat_panel_ui.workspaceHeaderWantsPointerAt(state, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y) or
-            chat_panel_ui.approvalActionWantsPointerAt(state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y) or
+            chat_panel_ui.bannerActionWantsPointerAt(state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y) or
             chat_panel_ui.backgroundTaskPinWantsPointerAt(state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y) or
             chat_panel_ui.linkedChatsWantsPointerAt(state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y) or
             chat_panel_ui.transcriptActionWantsPointerAt(state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y)))
@@ -983,6 +984,10 @@ fn syncMouseCursor(state: *AppState, cache: *CursorState) void {
         applySystemCursor(cache, .pointer);
         return;
     }
+    if (!modal_hit) if (approval_card_ui.systemCursorAt(state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y)) |shape| {
+        applySystemCursor(cache, shape);
+        return;
+    };
     // One transcript pass answers both the link pointer and the text I-beam.
     const transcript_cursor: chat_panel_ui.TranscriptCursor = if (modal_hit)
         .none
@@ -2310,7 +2315,7 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 syncWindowTextInput(window, state);
                 return true;
             }
-            if (chat_panel_ui.handleMediaTileKey(state, key_event)) {
+            if (approval_card_ui.handleKeyDown(state, key_event) or chat_panel_ui.handleMediaTileKey(state, key_event)) {
                 return true;
             }
             if (!state.composer_controller.composer.focused and keyboard.workspaceFocusPromptForEvent(key_event)) {
@@ -2579,6 +2584,9 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
             if (state.routeComposerPopoverMouseMotion(motion_event, ui_scale)) {
                 return true;
             }
+            if (approval_card_ui.handleMouseMotion(state, motion_event.x, motion_event.y)) {
+                return true;
+            }
             chat_panel_ui.handleTranscriptPaletteMouseMotion(state);
             if (side_panel_ui.handleMouseMotion(state, motion_event.x, motion_event.y)) {
                 return true;
@@ -2731,9 +2739,12 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 syncWindowTextInput(window, state);
                 return true;
             }
-            // The approval card overlays the gap between transcript and
-            // composer, so it must receive clicks before pane/browser routing.
-            if (button_event.button == 1 and chat_panel_ui.handleApprovalPaletteMouseButton(state, button_event.x, button_event.y, button_event.down)) {
+            // The banners and the approval card overlay the gap between
+            // transcript and composer, so they receive clicks before
+            // pane/browser routing.
+            if ((button_event.button == 1 and chat_panel_ui.handleBannerPaletteMouseButton(state, button_event.x, button_event.y, button_event.down)) or
+                approval_card_ui.handleMouseButton(state, button_event.x, button_event.y, button_event.button, button_event.down, button_event.clicks))
+            {
                 syncWindowTextInput(window, state);
                 return true;
             }
@@ -2982,6 +2993,9 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 return true;
             }
             if (terminal_panel_ui.handlePaletteWheel(state, wheel_event.mouse_x, wheel_event.mouse_y, wheel_event.y)) {
+                return true;
+            }
+            if (approval_card_ui.handleWheel(state, wheel_event.mouse_x, wheel_event.mouse_y, wheel_event.y)) {
                 return true;
             }
             if (chat_panel_ui.handleLinkedChatsWheel(state, wheel_event.mouse_x, wheel_event.mouse_y, wheel_event.y)) {

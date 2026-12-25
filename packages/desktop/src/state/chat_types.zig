@@ -1138,6 +1138,8 @@ pub const PendingUiSnapshotCache = struct {
     approval_revision: u64 = 0,
     approval_valid: bool = false,
     approval: ?PendingApproval = null,
+    /// Names the drawn request (`approvalKeyLocked`); null once it is answered.
+    approval_key: ?u64 = null,
 
     pub fn deinit(self: *PendingUiSnapshotCache, allocator: std.mem.Allocator) void {
         if (self.followup) |*followup| followup.deinit(allocator);

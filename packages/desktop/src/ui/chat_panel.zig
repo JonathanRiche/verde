@@ -5,6 +5,7 @@ const companion_ui = @import("companion.zig");
 const companion_chat_bits = @import("companion_chat_bits.zig");
 const companion_transcript = @import("companion_transcript.zig");
 const needs_you_view = @import("needs_you_view.zig");
+const approval_card = @import("approval_card.zig");
 const companion_roster = @import("../state/companion_roster.zig");
 const companion_controller = @import("../state/companion_controller.zig");
 const message_senders = @import("../state/message_senders.zig");
@@ -101,7 +102,8 @@ const FOLLOWUP_PIN_HEIGHT: f32 = 60.0;
 const COMPOSER_BACKGROUND_TASK_PIN_Z: i32 = 126;
 const MAX_PINNED_BACKGROUND_COMMANDS: usize = 8;
 const BANG_MODE_BANNER_HEIGHT: f32 = 54.0;
-const APPROVAL_CARD_HEIGHT: f32 = 164.0;
+/// An opened approval card takes at most this much of the pane, then it scrolls.
+const APPROVAL_CARD_SHARE: f32 = 0.6;
 /// File mention search must sit above composer chrome and toolbar menus.
 const COMPOSER_FILE_SEARCH_Z: i32 = 150;
 /// Pane-header Commit / Open dropdowns: the same layer as the pane "…"
@@ -329,14 +331,6 @@ var transcript_scrollbar_drag_grab_offset: f32 = 0.0;
 var transcript_scrollbar_drag_active: bool = false;
 var transcript_scrollbar_drag_pane_id: ?app_state.WorkspacePaneId = null;
 
-const ApprovalHitCache = struct {
-    pane_id: ?app_state.WorkspacePaneId = null,
-    copy_rect: palette.Rect = .{},
-    approve_rect: palette.Rect = .{},
-    deny_rect: palette.Rect = .{},
-};
-var approval_hits: ApprovalHitCache = .{};
-
 /// Banner shown above the composer when the thread's selected remote runtime
 /// cannot run a send. Rendered per frame; hits are cached like approvals.
 const RUNTIME_BLOCK_BANNER_HEIGHT: f32 = 64.0;
@@ -454,12 +448,6 @@ fn planRuntimeBannerButtons(
     }
     return plan;
 }
-
-const ApprovalAction = enum {
-    copy,
-    approve,
-    deny,
-};
 
 const FileSearchHitCache = struct {
     panel_rect: palette.Rect = .{},
@@ -913,7 +901,7 @@ pub fn renderWorkspaceAtForPaneWithReserveAndTranscriptLayoutWidth(
     const pending_approval = if (live_composer) state.pendingApprovalSnapshotCached() else null;
     const unfocused_approval_pending = !live_composer and state.currentThread().activityStatusForUi() == .waiting;
     const approval_card_h: f32 = if (pending_approval) |approval|
-        approvalCardHeight(approval.*, chatContentColumn(rect.x, rect.w).w)
+        approval_card.height(state, approval.*, state.pending_ui_snapshot_cache.approval_key, chatContentColumn(rect.x, rect.w).w, rect.h * APPROVAL_CARD_SHARE)
     else if (unfocused_approval_pending)
         theme.scaledUi(40.0)
     else
@@ -1112,14 +1100,14 @@ pub fn renderWorkspaceAtForPaneWithReserveAndTranscriptLayoutWidth(
         }
     }
     if (pending_approval) |approval| {
-        const card_h = approvalCardHeight(approval.*, composer_rect.w);
+        const card_h = approval_card.height(state, approval.*, state.pending_ui_snapshot_cache.approval_key, composer_rect.w, rect.h * APPROVAL_CARD_SHARE);
         const card_rect = palette.Rect{
             .x = composer_rect.x,
             .y = composer_rect.y - bang_mode_reserve - attachment_reserve - background_task_reserve - followup_reserve - card_h - theme.scaledUi(8.0),
             .w = composer_rect.w,
             .h = card_h,
         };
-        renderApprovalCard(state, card_rect, approval.*, pane_id);
+        approval_card.render(state, card_rect, approval.*, state.pending_ui_snapshot_cache.approval_key, pane_id);
     } else if (unfocused_approval_pending) {
         const banner_h = theme.scaledUi(40.0);
         const banner_rect = palette.Rect{
@@ -1129,8 +1117,6 @@ pub fn renderWorkspaceAtForPaneWithReserveAndTranscriptLayoutWidth(
             .h = banner_h,
         };
         renderUnfocusedApprovalBanner(state, banner_rect);
-    } else if (live_composer) {
-        approval_hits = .{};
     }
     // Topmost of the composer stack so the explanation is visible even when an
     // approval card or follow-up pin is also present.
@@ -3376,14 +3362,14 @@ pub fn handleFollowupPinMouseButton(state: *app_state.AppState, x: f32, y: f32, 
     return true;
 }
 
-/// True when the mouse rests on a pending-approval or banner action.
-pub fn approvalActionWantsPointerAt(x: f32, y: f32) bool {
-    return approvalActionAt(x, y) != null or runtimeBannerActionAt(x, y) != null or daemonBannerActionAt(x, y) != null;
+/// True when the mouse rests on a banner action.
+pub fn bannerActionWantsPointerAt(x: f32, y: f32) bool {
+    return runtimeBannerActionAt(x, y) != null or daemonBannerActionAt(x, y) != null;
 }
 
-/// Handles the approval card and runtime banner before pane and transcript
-/// routing because both overlay the strip between those two regions.
-pub fn handleApprovalPaletteMouseButton(state: *app_state.AppState, x: f32, y: f32, down: bool) bool {
+/// Handles the banners above the composer before pane and transcript routing:
+/// they overlay the strip between those two regions.
+pub fn handleBannerPaletteMouseButton(state: *app_state.AppState, x: f32, y: f32, down: bool) bool {
     if (daemonBannerActionAt(x, y)) |banner_action| {
         if (!down) return true;
         if (daemon_banner_hits.pane_id) |id| _ = state.focusCurrentProjectWorkspacePane(id);
@@ -3407,21 +3393,7 @@ pub fn handleApprovalPaletteMouseButton(state: *app_state.AppState, x: f32, y: f
         state.noteInteraction();
         return true;
     }
-    const action = approvalActionAt(x, y) orelse return false;
-    if (!down) return true;
-
-    if (approval_hits.pane_id) |id| _ = state.focusCurrentProjectWorkspacePane(id);
-    switch (action) {
-        .copy => {
-            _ = state.consumeCodeCopyButtonClick(x, y);
-            return true;
-        },
-        .approve => state.resolvePendingApproval(.approve),
-        .deny => state.resolvePendingApproval(.deny),
-    }
-    approval_hits = .{};
-    state.noteInteraction();
-    return true;
+    return false;
 }
 
 pub fn handleTranscriptPaletteWheel(state: *app_state.AppState, x: f32, y: f32, wheel_y: f32) bool {
@@ -4145,16 +4117,6 @@ pub fn handleTranscriptPaletteMouseButton(state: *app_state.AppState, x: f32, y:
     return false;
 }
 
-fn approvalCardHeight(approval: app_state.PendingApproval, card_w: f32) f32 {
-    const pad = theme.scaledUi(16.0);
-    const font_size = theme.scaledUi(13.0);
-    const inner_w = @max(card_w - pad * 2.0, theme.scaledUi(120.0));
-    const chars_per_line = @max(@as(usize, @intFromFloat(inner_w / (font_size * FIXED_TEXT_CELL_EM))), 1);
-    const lines = std.math.clamp(wrappedLineCount(approval.body, chars_per_line), 2, 6);
-    const body_h = @as(f32, @floatFromInt(lines)) * font_size * 1.38;
-    return @max(theme.scaledUi(APPROVAL_CARD_HEIGHT), theme.scaledUi(38.0) + body_h + theme.scaledUi(16.0) + theme.scaledUi(36.0) + pad);
-}
-
 fn renderUnfocusedApprovalBanner(state: *app_state.AppState, rect: palette.Rect) void {
     const pad = theme.scaledUi(14.0);
     queuePanel(state, snapRect(rect), paletteColor(theme.mix(theme.COLOR_PANEL_ALT, theme.warning(), 0.14)), paletteColor(theme.warning()), theme.scaledUi(10.0), @max(@round(theme.scaledUi(1.0)), 1.0));
@@ -4164,49 +4126,7 @@ fn renderUnfocusedApprovalBanner(state: *app_state.AppState, rect: palette.Rect)
     queueChromeLabel(state, .{ .x = rect.x + pad + dot + theme.scaledUi(8.0), .y = rect.y + (rect.h - font * 1.35) * 0.5, .w = @max(rect.w - pad * 2.0 - dot - theme.scaledUi(8.0), 0.0), .h = font * 1.35 }, "Approval needed \u{00B7} Click this pane to review", paletteColor(theme.COLOR_WHITE), font, rect);
 }
 
-// Pending provider approval card above the composer.
-fn renderApprovalCard(state: *app_state.AppState, rect: palette.Rect, approval: app_state.PendingApproval, pane_id: ?app_state.WorkspacePaneId) void {
-    const pad = theme.scaledUi(16.0);
-    const button_h = theme.scaledUi(36.0);
-    const button_w = theme.scaledUi(96.0);
-    const gap = theme.scaledUi(12.0);
-    queuePanel(state, snapRect(rect), paletteColor(theme.COLOR_PANEL_ALT), paletteColor(theme.warning()), theme.scaledUi(12.0), @max(@round(theme.scaledUi(1.0)), 1.0));
-    queueText(state, .{ .x = rect.x + pad, .y = rect.y + theme.scaledUi(12.0), .w = rect.w - pad * 2.0, .h = theme.scaledUi(20.0) }, approval.title, paletteColor(theme.COLOR_WHITE), theme.scaledUi(14.0), rect);
-    const body_rect = palette.Rect{
-        .x = rect.x + pad,
-        .y = rect.y + theme.scaledUi(38.0),
-        .w = @max(rect.w - pad * 2.0, theme.scaledUi(80.0)),
-        .h = @max(rect.h - button_h - pad * 2.0 - theme.scaledUi(42.0), theme.scaledUi(36.0)),
-    };
-    renderWrappedBody(state, body_rect, approval.body, paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(13.0), body_rect);
-
-    const deny_rect = palette.Rect{ .x = rect.x + rect.w - pad - button_w * 2.0 - gap, .y = rect.y + rect.h - pad - button_h, .w = button_w, .h = button_h };
-    const approve_rect = palette.Rect{ .x = deny_rect.x + button_w + gap, .y = deny_rect.y, .w = button_w, .h = button_h };
-    const copy_rect = palette.Rect{ .x = deny_rect.x - gap - theme.scaledUi(72.0), .y = deny_rect.y, .w = theme.scaledUi(72.0), .h = button_h };
-    const copy_hovered = rectContains(copy_rect, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
-    const deny_hovered = rectContains(deny_rect, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
-    const approve_hovered = rectContains(approve_rect, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
-    queueRounded(state, copy_rect, paletteColor(if (copy_hovered) theme.raise(theme.COLOR_PANEL_MUTED, 0.10) else theme.COLOR_PANEL_MUTED), theme.scaledUi(8.0));
-    queueBorder(state, copy_rect, paletteColor(if (copy_hovered) theme.COLOR_TEXT_MUTED else theme.borderMuted()), theme.scaledUi(8.0), theme.scaledUi(1.0));
-    queueApprovalButtonLabel(state, copy_rect, "Copy", paletteColor(if (copy_hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED));
-    state.recordTranscriptCopyHit(copy_rect, approval.body, toolCopyIdentity(@intFromPtr(approval.body.ptr), approval.body));
-    queueRounded(state, deny_rect, paletteColor(if (deny_hovered) theme.raise(theme.COLOR_PANEL_MUTED, 0.10) else theme.COLOR_PANEL_MUTED), theme.scaledUi(8.0));
-    queueBorder(state, deny_rect, paletteColor(if (deny_hovered) theme.COLOR_TEXT_MUTED else theme.borderMuted()), theme.scaledUi(8.0), theme.scaledUi(1.0));
-    queueApprovalButtonLabel(state, deny_rect, "Decline", paletteColor(if (deny_hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED));
-    const approve_fill = if (approve_hovered) theme.raise(theme.COLOR_GREEN, 0.08) else theme.COLOR_GREEN;
-    queueRounded(state, approve_rect, paletteColor(approve_fill), theme.scaledUi(8.0));
-    queueApprovalButtonLabel(state, approve_rect, "Allow", paletteColor(theme.foregroundOn(approve_fill)));
-    approval_hits = .{ .pane_id = pane_id, .copy_rect = copy_rect, .approve_rect = approve_rect, .deny_rect = deny_rect };
-}
-
-fn approvalActionAt(x: f32, y: f32) ?ApprovalAction {
-    if (rectContains(approval_hits.copy_rect, x, y)) return .copy;
-    if (rectContains(approval_hits.approve_rect, x, y)) return .approve;
-    if (rectContains(approval_hits.deny_rect, x, y)) return .deny;
-    return null;
-}
-
-fn queueApprovalButtonLabel(state: *app_state.AppState, rect: palette.Rect, label: []const u8, color: palette.Color) void {
+fn queueBannerButtonLabel(state: *app_state.AppState, rect: palette.Rect, label: []const u8, color: palette.Color) void {
     const font_size = theme.scaledUi(13.0);
     const label_w = text_measure.textWidth(.ui, font_size, label);
     const label_h = theme.scaledUi(18.0);
@@ -14104,7 +14024,7 @@ fn renderRuntimeBlockBanner(state: *app_state.AppState, rect: palette.Rect, bloc
         const fill = if (button.primary) theme.accent() else theme.COLOR_PANEL_MUTED;
         queueRounded(state, button.rect, paletteColor(if (hovered) theme.raise(fill, 0.10) else fill), theme.scaledUi(8.0));
         if (!button.primary) queueBorder(state, button.rect, paletteColor(if (hovered) theme.COLOR_TEXT_MUTED else theme.borderMuted()), theme.scaledUi(8.0), theme.scaledUi(1.0));
-        queueApprovalButtonLabel(state, button.rect, button.label, paletteColor(if (button.primary or hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED));
+        queueBannerButtonLabel(state, button.rect, button.label, paletteColor(if (button.primary or hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED));
     }
 
     // Text occupies exactly what the buttons leave. The plan keeps this at
@@ -14198,7 +14118,7 @@ fn renderDaemonUpgradeBanner(state: *app_state.AppState, rect: palette.Rect, not
         queueRounded(state, button.rect, paletteColor(if (hovered) theme.raise(fill, 0.10) else fill), theme.scaledUi(8.0));
         if (!button.primary) queueBorder(state, button.rect, paletteColor(if (hovered) theme.COLOR_TEXT_MUTED else theme.borderMuted()), theme.scaledUi(8.0), theme.scaledUi(1.0));
         const label_color = if (button.primary) theme.foregroundOn(fill) else if (hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED;
-        queueApprovalButtonLabel(state, button.rect, button.label, paletteColor(label_color));
+        queueBannerButtonLabel(state, button.rect, button.label, paletteColor(label_color));
     }
 
     const text_w = @max(cursor_x - rect.x - pad, 0.0);
