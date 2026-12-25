@@ -2005,6 +2005,13 @@ fn sideAnswer(daemon: *Daemon, turn: *ChatTurn, arena: std.mem.Allocator, reques
     return mid_task.parse(arena, result.reply_text);
 }
 
+fn sideFailureReply(arena: std.mem.Allocator, err: anyerror) []const u8 {
+    const plain = "I couldn't get a quick reply. No changes were sent to the task.";
+    const reason = supervisedErrorText(err);
+    if (std.mem.eql(u8, reason, @errorName(err))) return plain;
+    return std.fmt.allocPrint(arena, plain ++ "\n\n{s}", .{reason}) catch plain;
+}
+
 const SideDelivery = enum { answered, steering, pending, queued, uncertain, failed };
 
 fn deliverSideChange(daemon: *Daemon, turn: *ChatTurn, arena: std.mem.Allocator, identity: []const u8, prompt: []const u8, label: mid_task.Label) !SideDelivery {
@@ -2061,7 +2068,7 @@ fn sideWorker(daemon: *Daemon, turn: *ChatTurn, request: SideRequest) void {
     var state = std.heap.ArenaAllocator.init(daemon.allocator);
     defer state.deinit();
     const arena = state.allocator();
-    const answer = sideAnswer(daemon, turn, arena, request) catch mid_task.Answer{ .label = .status, .reply = "I couldn't get a quick reply. No changes were sent to the task." };
+    const answer = sideAnswer(daemon, turn, arena, request) catch |err| mid_task.Answer{ .label = .status, .reply = sideFailureReply(arena, err) };
     if (chatSinkShouldStop(turn)) return;
     const identity = std.fmt.allocPrint(arena, "turn:{s}:mid-task:{s}", .{ turn.turn_id, request.key }) catch return;
     const delivery = deliverSideChange(daemon, turn, arena, identity, request.prompt, answer.label) catch .uncertain;
@@ -12429,7 +12436,7 @@ pub const Daemon = struct {
                 .supervised => .supervised,
                 .full_access => .full_access,
             },
-        }, .{}) catch |err| return try providerTitleFailureResponse(self.allocator, id_value, @errorName(err));
+        }, .{}) catch |err| return try providerTitleFailureResponse(self.allocator, id_value, providerErrorText(err));
         defer self.allocator.free(send_result.provider_thread_id);
         defer self.allocator.free(send_result.reply_text);
 
@@ -12502,7 +12509,7 @@ pub const Daemon = struct {
             .on_approval_request = ProviderTriageGuard.denyApproval,
         }) catch |err| {
             log.warn("bug report triage failed provider={s} err={s}", .{ @tagName(provider), @errorName(err) });
-            const message = try std.fmt.allocPrint(arena, "The default provider ({s}) could not answer: {s}", .{ @tagName(provider), @errorName(err) });
+            const message = try std.fmt.allocPrint(arena, "The default provider ({s}) could not answer: {s}", .{ @tagName(provider), supervisedErrorText(err) });
             return try providerTriageFailureResponse(self.allocator, id_value, message);
         };
         defer self.allocator.free(send_result.provider_thread_id);
@@ -31776,6 +31783,21 @@ fn providerErrorText(err: anyerror) []const u8 {
     if (err == error.CursorRunsEverything) return "Not sent. Cursor's own settings (`cli-config.json`) let it run everything without asking, so Verde can't supervise this chat. In Cursor Agent, open `/config` and change Approval mode from Run Everything to Allowlist, then send again." ++ OR_FULL_ACCESS;
     if (err == error.AgentSettingsUnknown) return "Not sent. Verde can't find your home folder, so it can't check whether this agent would ask before it runs commands. Start Verde with " ++ (if (builtin.os.tag == .windows) "`USERPROFILE`" else "`HOME`") ++ " set, then send again." ++ OR_FULL_ACCESS;
     return @errorName(err);
+}
+
+/// The same for a turn that is always supervised: full access is no way out.
+fn supervisedErrorText(err: anyerror) []const u8 {
+    const text = providerErrorText(err);
+    return std.mem.cutSuffix(u8, text, OR_FULL_ACCESS) orelse text;
+}
+
+test "quick replies say why they failed" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const reply = sideFailureReply(arena.allocator(), error.CursorRunsEverything);
+    try std.testing.expect(std.mem.startsWith(u8, reply, "I couldn't get a quick reply. No changes were sent to the task.\n\nNot sent. Cursor's own settings"));
+    try std.testing.expect(std.mem.endsWith(u8, reply, "then send again."));
+    try std.testing.expectEqualStrings("I couldn't get a quick reply. No changes were sent to the task.", sideFailureReply(arena.allocator(), error.InvalidReply));
 }
 
 test "codex writer conflicts explain how to recover" {
