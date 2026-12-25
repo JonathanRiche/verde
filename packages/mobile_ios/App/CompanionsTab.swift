@@ -716,9 +716,7 @@ struct CompanionMainScreen: View {
                                   threadID: conversation.thread,
                                   starterKey: CompanionVoice.starterKey(host: browse.hostID, companion: row.id), onHosts: onHosts,
                                   openBrain: { brainSheet = true }, brainResolved: { model.resolvedBrainName = $0 },
-                                  selectionChanged: { picked, effort, speed in
-                                      Task { await model.saveBrainSettings(model: picked, effort: effort, speed: speed) }
-                                  },
+                                  selectionChanged: { model.saveComposerBrain(row, $0, input: $1) },
                                   crewSummary: summary, crewLinks: links, openCrew: open)
                 .id(conversation.workspace + "/" + conversation.thread)
                 .environment(\.companionTranscriptExtras, companionTranscriptExtras(model: model, row: row, open: open, report: { error = $0 },

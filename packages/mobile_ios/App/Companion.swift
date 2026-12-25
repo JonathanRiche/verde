@@ -1048,6 +1048,26 @@ func companionBrainPatch(_ row: CompanionRow, model modelID: String?, effort: St
     return patch
 }
 
+/// What `row` has saved, as a composer selection ("" is the harness default). Access is the chat's own.
+func companionSavedSelection(_ row: CompanionRow) -> ChatSelection {
+    func value(_ saved: String) -> String? { saved.isEmpty ? nil : saved }
+    return ChatSelection(provider: value(row.provider), model: value(row.model), effort: value(row.effort), speed: value(row.speed))
+}
+
+/// Why a choice made in the companion's composer wasn't saved. Same wording as Android's `brainSaveError`.
+func companionBrainErrorText(_ code: String?) -> String {
+    switch code {
+    case "offline"?, "unavailable"?, "not_loaded"?: return "Couldn't reach the computer, so that change wasn't saved."
+    // Sent, but the answer never came: it may have been saved.
+    case nil, "failed"?, "network"?, "timeout"?, "cancelled"?, "server_unavailable"?:
+        return "Lost the connection while saving. Check the setting and try again."
+    case "insufficient_scope"?, "scope_denied"?: return "This phone isn't allowed to change companions. Pair again with chat access."
+    case "companion_busy"?: return "Your companion is still working. Wait for the current turn to finish, then try again."
+    case "not_found"?: return "That companion was removed on another device."
+    default: return "The computer didn't accept that change, so it wasn't saved."
+    }
+}
+
 /// R3: an effort or speed choice as the composer would pick it: the catalog's selection when it is
 /// offered, else "" (the harness default) when the catalog has a default entry, else its first choice.
 func companionDefaultSetting(selection: String?, choices: [ChatChoice]) -> String {

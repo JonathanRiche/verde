@@ -472,6 +472,30 @@ final class ComposerModel {
         notice = result.state == "failed" ? result.error?.message ?? "The setting could not be saved." : nil
     }
 
+    /// The companion couldn't save `refused`: shows `saved` again, and says `why`. A choice made
+    /// since then is left alone.
+    func selectionRefused(_ refused: ChatSelection, saved: ChatSelection, why: String) {
+        enqueue { [self] in
+            guard var next = displayedSelection, sameBrain(next, refused) else { return }
+            let version = selectionVersion
+            next = ChatSelection(provider: saved.provider, model: saved.model, effort: saved.effort, access: next.access, speed: saved.speed)
+            let result = await choose(next)
+            // The saved model may no longer offer the saved effort or speed.
+            if result?.state == "failed", result?.error?.code == "invalid_selection" {
+                next.effort = nil; next.speed = nil
+                _ = await choose(next)
+            }
+            guard version == selectionVersion else { return }
+            selectionReceipt = nil
+            pendingSelection = nil
+            notice = why
+        }
+    }
+
+    private func sameBrain(_ a: ChatSelection, _ b: ChatSelection) -> Bool {
+        a.provider == b.provider && a.model == b.model && a.effort == b.effort && a.speed == b.speed
+    }
+
     private func choose(_ next: ChatSelection) async -> Operation? {
         await dispatch({ id in .composer_select(EventComposerSelect(now_ms: 0, wall_time_ms: 0,
             intent_id: id, workspace_id: chat.workspaceID, thread_id: chat.threadID,

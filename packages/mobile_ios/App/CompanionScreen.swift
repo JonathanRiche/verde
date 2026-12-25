@@ -480,9 +480,7 @@ struct CompanionSheet: View {
             browse: scopedBrowse, voice: voice, name: active.name, workspaceID: workspace,
             threadID: thread, starterKey: CompanionVoice.starterKey(host: hostPrefix, companion: active.id), onHosts: onHosts,
             openBrain: { brainPicker = true }, surface: surface, brainResolved: { model.resolvedBrainName = $0 },
-            selectionChanged: { picked, effort, speed in
-                Task { await model.saveBrainSettings(model: picked, effort: effort, speed: speed) }
-            },
+            selectionChanged: { model.saveComposerBrain(active, $0, input: $1) },
             hostID: hostPrefix.isEmpty ? nil : hostPrefix,
             crewSummary: summary,
             crewLinks: links,
@@ -1223,7 +1221,7 @@ struct CompanionConversation: View {
     /// Reports the brain's resolved name so settings and Conversations use the same one.
     var brainResolved: (String?) -> Void = { _ in }
     /// R3: the composer's model, effort or speed changed; the companion's brain follows.
-    var selectionChanged: (_ model: String?, _ effort: String?, _ speed: String?) -> Void = { _, _, _ in }
+    var selectionChanged: (ChatSelection, ComposerModel) -> Void = { _, _ in }
     /// Explicit home host so cached companion TranscriptModels stay pinned across host switches.
     var hostID: String? = nil
     /// Active crew summary & links for the crew strip above the composer (from `client_core`, zero polling).
@@ -1302,8 +1300,8 @@ struct CompanionConversation: View {
         .onChange(of: model.flatMap(selectionKey)) { old, new in
             // A harness change is a brain switch (Settings › Brain), never a quiet model save.
             guard let old, let new, old.components(separatedBy: "|").first == new.components(separatedBy: "|").first,
-                  let selection = model?.input.displayedSelection else { return }
-            selectionChanged(selection.model, selection.effort, selection.speed)
+                  let input = model?.input, let selection = input.displayedSelection else { return }
+            selectionChanged(selection, input)
         }
         // The next message (typed or spoken) retires an old mic notice.
         .onChange(of: model?.thread?.rows.last?.id) { _, _ in if !voice.listening { voice.notice = nil } }

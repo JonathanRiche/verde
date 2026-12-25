@@ -357,8 +357,13 @@ final class CompanionModel {
 
     /// Runs one mutation; returns its error text (nil on success).
     private func mutate(_ body: (CompanionClient) async throws -> Void) async -> String? {
+        await attempt(body).map { companionErrorText($0.code) }
+    }
+
+    /// Runs one mutation; returns why it failed (nil on success).
+    private func attempt(_ body: (CompanionClient) async throws -> Void) async -> CompanionRPCError? {
         resetIfHostChanged()
-        guard !saving, let host = browse.hostID, let rpc = rpc(host) else { return companionErrorText(nil) }
+        guard !saving, let host = browse.hostID, let rpc = rpc(host) else { return CompanionRPCError.invalidResponse }
         saving = true
         defer { saving = false }
         do {
@@ -368,7 +373,7 @@ final class CompanionModel {
             return nil
         } catch {
             if case .unsupported? = error as? CompanionRPCError { failed(error, host: host) }
-            return companionErrorText((error as? CompanionRPCError)?.code)
+            return (error as? CompanionRPCError) ?? CompanionRPCError.invalidResponse
         }
     }
 
@@ -446,7 +451,11 @@ final class CompanionModel {
         guard !patch.isEmpty else { return nil }
         if let name = patch.name, cleanCompanionName(name).isEmpty { return companionErrorText("invalid_name") }
         if let name = patch.name, list?.nameTaken(cleanCompanionName(name), except: id) == true { return companionErrorText("duplicate_name") }
-        return await mutate { client in
+        return await write(id, patch).map { companionErrorText($0.code) }
+    }
+
+    private func write(_ id: String, _ patch: CompanionPatch) async -> CompanionRPCError? {
+        await attempt { client in
             let reply = try await client.update(id, patch)
             adopt(revision: reply.revision) { list in
                 if let row = reply.companion, let index = list.companions.firstIndex(where: { $0.id == id }) { list.companions[index] = row }
@@ -807,7 +816,36 @@ final class CompanionModel {
         if let error = await update(id, patch) { notice = error }
     }
 
-    /// R3: the composer's (or Brain page's) model, effort and speed become the companion's brain.
+    /// The newest composer save per companion: a failure an even newer choice replaced stays quiet.
+    @ObservationIgnored private var composerSaves: [String: Int] = [:]
+    @ObservationIgnored private var composerSave: Task<Void, Never>?
+
+    /// R3: the companion composer's model, effort or speed changed; the companion's brain follows, so
+    /// new conversations and routines use it too. A failed save is reported in that composer, which
+    /// then shows what is saved.
+    func saveComposerBrain(_ row: CompanionRow, _ selection: ChatSelection, input: ComposerModel) {
+        let id = row.id
+        let turn = (composerSaves[id] ?? 0) + 1
+        composerSaves[id] = turn
+        let host = browse.hostID, before = composerSave
+        composerSave = Task {
+            await before?.value
+            // Another companion change is still being written; this one waits instead of being dropped.
+            while saving { try? await Task.sleep(for: .milliseconds(50)) }
+            let here = browse.hostID == host
+            let current = here ? companions.first { $0.id == id } : nil
+            let patch = companionBrainPatch(current ?? row, model: selection.model, effort: selection.effort, speed: selection.speed)
+            guard !patch.isEmpty else { return }
+            let failure: CompanionRPCError?
+            if current == nil { failure = .remote(code: here ? "not_found" : "offline") } else { failure = await write(id, patch) }
+            guard let error = failure, composerSaves[id] == turn else { return }
+            let saved = (browse.hostID == host ? companions.first { $0.id == id } : nil) ?? row
+            input.selectionRefused(selection, saved: companionSavedSelection(saved),
+                                   why: companionBrainErrorText(error == .unsupported ? "unsupported" : error.code))
+        }
+    }
+
+    /// R3: the Brain page's model, effort and speed become the companion's brain.
     /// Only changed fields are sent; a "default" model choice never replaces the saved model.
     func saveBrainSettings(model modelID: String?, effort: String?, speed: String?) async {
         guard let active else { return }
