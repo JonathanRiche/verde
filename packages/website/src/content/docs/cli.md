@@ -234,6 +234,7 @@ verde live chat draft append --pane <pane-id> --text " and more" [--json]
 verde live chat send --pane <pane-id> [--prompt "fix the tests"] [--json]
 verde live chat followup --pane <pane-id> --prompt "now run the linter" [--json]
 verde live chat stop --pane <pane-id> [--json]
+verde live chat approve --pane <pane-id> [--json]
 verde live chat approve --pane <pane-id> --turn <turn-id> --call <call-id> --decision approve|deny [--json]
 ```
 
@@ -270,9 +271,12 @@ verde live chat approve --pane <pane-id> --turn <turn-id> --call <call-id> --dec
   missing pane or thread. Steering currently supports Claude local-CLI turns;
   other provider harnesses return a structured unsupported error.
 - `stop` aborts the current send for that chat thread.
-- `approve` answers one request, named by `--turn` and `--call`. `status` shows
-  both under `pending_approval`. `--decision` accepts `approve` or `deny`. If
-  that request is no longer waiting, nothing is answered and the command says so.
+- `approve` answers one request, named by `--turn` and `--call`. Without them it
+  shows the request that waits in the pane, with the commands to answer it, then
+  answers nothing and exits with status 2. In a script, read both ids from
+  `pending_approval` in `status --json`. `--decision` accepts `approve`
+  or `deny`. If that request is no longer waiting, nothing is answered and the
+  command says so.
   When an agent runs it, it usually returns `access_denied` and the request
   waits for you: a shell can't prove which chat it belongs to. Agents use the
   `approve_chat_turn` tool instead.

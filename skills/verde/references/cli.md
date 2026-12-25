@@ -58,8 +58,9 @@ verde live chat status --workspace <id> --pane <pane-id> --json
 ```
 
 `--turn` and `--call` name the request you answer; `chat status` shows both under
-`pending_approval`. If it is no longer waiting, the answer has no effect and you
-get `not_found`.
+`pending_approval`. With `--pane` and without the ids, `chat approve` only shows
+the waiting request and exits with status 2. If the request is no longer
+waiting, the answer has no effect and you get `not_found`.
 
 Run by an agent, `chat approve` usually returns `access_denied`: a shell can't
 prove which chat it belongs to. So does `chat stop` for a chat that is waiting

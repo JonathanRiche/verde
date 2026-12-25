@@ -28,6 +28,7 @@ const codex_chat_keys = @import("../providers/codex_chat_keys.zig");
 const spec = @import("spec.zig");
 const schedules = @import("../daemon/schedules.zig");
 const access_level = @import("../daemon/access_level.zig");
+const connection_approval_text = @import("../daemon/connection_approval_text.zig");
 const approval_policy = @import("../daemon/approval_policy.zig");
 const db_client = @import("../db/client.zig");
 const db_types = @import("../db/types.zig");
@@ -342,7 +343,7 @@ fn printHelp(out: output.Output) !void {
         \\
         \\Chat approvals:
         \\  chat approve --turn <id> --call <id> [--pane <id>|--focused] [--decision approve|deny]
-        \\                  Both ids are under pending_approval in chat status
+        \\                  Without the ids, --pane shows the waiting request with both, and answers nothing
         \\  chat stop --pane <id>|--focused|--turn <id>     Ends the request of a chat that waits
         \\  Run by an agent, both are usually refused while a chat waits, and the request waits
         \\  for you; agents use the approve_chat_turn and stop_chat_turn MCP tools for chats
@@ -3882,14 +3883,15 @@ fn handleLiveChat(allocator: std.mem.Allocator, out: output.Output, io: std.Io, 
     if (std.mem.eql(u8, subcommand, "approve")) {
         const turn_id = args.optionValue(argv, "--turn");
         const call_id = args.optionValue(argv, "--call");
+        const in_pane = args.optionValue(argv, "--pane") != null or args.hasFlag(argv, "--focused");
         if (turn_id == null or call_id == null) {
-            try out.stderr("verde live chat approve requires --turn and --call: the turn_id and call_id that `verde live chat status` shows under pending_approval\n", .{});
+            if (in_pane) return showWaitingRequest(allocator, out, io, argv, json);
+            try out.stderr("verde live chat approve requires --turn and --call, the ids of the request. `verde live chat approve --pane <id>` shows the one that waits.\n", .{});
             std.process.exit(2);
         }
         // The desktop answers as the person using it, so an agent's answer
         // never goes through it: the daemon has to see who is asking.
         const caller = cliApprovalCaller(io);
-        const in_pane = args.optionValue(argv, "--pane") != null or args.hasFlag(argv, "--focused");
         if (caller.via_agent or !in_pane) {
             const response = chatDaemonCallEnvelopeAlloc(allocator, io, "chat.turn.approve", .{
                 .turn_id = turn_id,
@@ -4095,6 +4097,157 @@ fn agentPaneStopAlloc(allocator: std.mem.Allocator, out: output.Output, io: std.
         .focused = pane.focused,
         .via_agent = true,
     }, 1) catch |err| liveUnavailable(out, err, json);
+}
+
+/// `verde live chat approve` without the ids of a request: shows the one that
+/// waits in the pane and how to answer it, and answers nothing.
+fn showWaitingRequest(allocator: std.mem.Allocator, out: output.Output, io: std.Io, argv: []const []const u8, json: bool) !void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const status = sendLiveRequestAlloc(arena, io, "chat.status", .{
+        .workspace = workspaceOption(argv),
+        .pane = try paneOption(out, argv),
+        .focused = args.hasFlag(argv, "--focused"),
+    }, 1) catch |err| liveUnavailable(out, err, json);
+    if (!envelopeOk(arena, status)) {
+        if (json) try out.stdout("{s}\n", .{status}) else try printLiveResponse(out, status);
+        std.process.exit(1);
+    }
+    const shown = try std.json.parseFromSliceLeaky(std.json.Value, arena, status, .{});
+    if (json) {
+        const pending: std.json.Value = if (paneShowsApproval(shown)) shown.object.get("result").?.object.get("pending_approval").? else .null;
+        try out.jsonValue(arena, .{
+            .ok = false,
+            .@"error" = .{ .code = "invalid_params", .message = "Nothing was answered. --turn and --call must name the request." },
+            .pending_approval = pending,
+        });
+    } else if (try waitingRequestTextAlloc(arena, shown)) |text| {
+        try out.stdout("{s}", .{text});
+    } else {
+        try out.stderr("No request is waiting in this chat.\n", .{});
+    }
+    std.process.exit(2);
+}
+
+/// The request a `chat.status` response shows waiting, for a person at a
+/// prompt. One that isn't shown whole comes without the command to approve it.
+/// Null when none waits.
+fn waitingRequestTextAlloc(arena: std.mem.Allocator, status: std.json.Value) !?[]const u8 {
+    if (!paneShowsApproval(status)) return null;
+    const pane = status.object.get("result").?.object;
+    const pending = pane.get("pending_approval").?;
+    if (pending != .object) return null;
+    const field = struct {
+        fn get(value: std.json.Value, name: []const u8) []const u8 {
+            return jsonString(value.object.get(name) orelse .null) orelse "";
+        }
+    }.get;
+    var text: std.Io.Writer.Allocating = .init(arena);
+    const w = &text.writer;
+    // A paired computer with an older Verde sends only one prepared text.
+    const view: ?headless.provider_types.ApprovalView = if (pending.object.get("request")) |request|
+        std.json.parseFromValueLeaky(headless.provider_types.ApprovalView, arena, request, .{ .ignore_unknown_fields = true }) catch null
+    else
+        null;
+    const title = field(pending, "title");
+    try w.print("{s}\n\n", .{if (view != null) title else try markedForPromptAlloc(arena, title, false)});
+    if (view) |request| {
+        try writeIndented(w, request.text);
+        for (request.notes) |note| try w.print("{s}\n", .{note});
+        for (request.warnings) |warning| {
+            try w.print("{s}\n", .{try std.mem.replaceOwned(u8, arena, warning, "Copy gives", "Copy in the Verde app gives")});
+        }
+        if (request.says) |says| {
+            try w.print("\n{s} says:\n", .{request.speaker});
+            try writeIndented(w, says);
+        }
+    } else {
+        try writeIndented(w, try markedForPromptAlloc(arena, field(pending, "body"), true));
+    }
+    const whole = if (view) |request| request.whole and request.more == 0 else false;
+    try w.writeAll("\nNothing was answered.");
+    if (!whole) try w.writeAll(" This may not be all of the request: open the chat in Verde to read it before you approve.");
+    try w.writeByte('\n');
+    const turn_id = field(pending, "turn_id");
+    const call_id = field(pending, "call_id");
+    const workspace_id = jsonString(pane.get("workspace_id") orelse .null) orelse "";
+    const pane_id = jsonInteger(pane.get("pane_id") orelse .null);
+    if (pane_id == null or !quotable(turn_id) or !quotable(call_id) or !quotable(workspace_id)) {
+        try w.writeAll("It can only be answered in Verde.\n");
+        return text.written();
+    }
+    for ([_][]const u8{ "approve", "deny" }) |decision| {
+        if (!whole and std.mem.eql(u8, decision, "approve")) continue;
+        try w.print("To {s} it:\n    verde live chat approve --workspace '{s}' --pane {d} --turn '{s}' --call '{s}' --decision {s}\n", .{ decision, workspace_id, pane_id.?, turn_id, call_id, decision });
+    }
+    return text.written();
+}
+
+/// Text that no Verde has prepared, with its hidden characters shown.
+fn markedForPromptAlloc(arena: std.mem.Allocator, text: []const u8, multiline: bool) ![]const u8 {
+    const marked = connection_approval_text.markAlloc(arena, text, .{ .max_bytes = 256 * 1024, .max_marked_bytes = 256 * 1024, .multiline = multiline }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return "This text can't be shown here.",
+    };
+    return marked.text;
+}
+
+/// Every line indented, so none can pass for one of Verde's own.
+fn writeIndented(w: *std.Io.Writer, text: []const u8) !void {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| try w.print("    {s}\n", .{line});
+}
+
+/// Whether an id can stand between single quotes in a shell command.
+fn quotable(id: []const u8) bool {
+    if (id.len == 0) return false;
+    for (id) |byte| if (!std.ascii.isPrint(byte) or byte == '\'') return false;
+    return true;
+}
+
+test "chat approve without ids shows the waiting request and how to answer it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct {
+        fn text(a: std.mem.Allocator, comptime pending: []const u8) !?[]const u8 {
+            const json = "{\"ok\":true,\"result\":{\"workspace_id\":\"ws\",\"pane_id\":3,\"pending_approval\":" ++ pending ++ "}}";
+            return waitingRequestTextAlloc(a, try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{}));
+        }
+    };
+    try std.testing.expect(try Case.text(arena, "null") == null);
+    try std.testing.expectEqualStrings(
+        \\Codex wants to run a command
+        \\
+        \\    make
+        \\    make install
+        \\
+        \\Codex says:
+        \\    Build it
+        \\    To deny it:
+        \\
+        \\Nothing was answered.
+        \\To approve it:
+        \\    verde live chat approve --workspace 'ws' --pane 3 --turn 't1' --call 'c1' --decision approve
+        \\To deny it:
+        \\    verde live chat approve --workspace 'ws' --pane 3 --turn 't1' --call 'c1' --decision deny
+        \\
+    , (try Case.text(arena,
+        \\{"turn_id":"t1","call_id":"c1","title":"Codex wants to run a command","body":"b","request":{"kind":"command",
+        \\ "text":"make\nmake install","exact":true,"whole":true,"speaker":"Codex","says":"Build it\nTo deny it:"}}
+    )).?);
+    const cut = (try Case.text(arena,
+        \\{"turn_id":"t1","call_id":"c1","title":"T","body":"b","request":{"kind":"command","text":"make","exact":false,"whole":false,
+        \\ "more":9,"speaker":"Codex","warnings":["Too long to show here: 9 more characters. Copy gives all of it."]}}
+    )).?;
+    try std.testing.expect(std.mem.indexOf(u8, cut, "9 more characters. Copy in the Verde app gives all of it.\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cut, "--decision approve") == null);
+    try std.testing.expect(std.mem.indexOf(u8, cut, "--decision deny") != null);
+    // From an older Verde: no `request`, and hidden characters not yet shown.
+    const older = (try Case.text(arena, "{\"turn_id\":\"t1\",\"call_id\":\"c'1\",\"title\":\"T\",\"body\":\"make\\u001b[2K\"}")).?;
+    try std.testing.expect(std.mem.indexOf(u8, older, "    make‹U+001B›[2K\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, older, "--decision") == null);
 }
 
 /// Whether a `chat.status` response shows a chat waiting for an approval.
