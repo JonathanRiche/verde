@@ -2,8 +2,10 @@
 //! exposed by `muse serve` over newline-delimited JSON-RPC.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const mcp = @import("mcp.zig");
 const acp = @import("acp.zig");
+const chat_temp = @import("chat_temp.zig");
 const platform_process = @import("../platform/process.zig");
 const process_env = @import("../platform/env.zig");
 const provider_types = @import("types.zig");
@@ -107,11 +109,23 @@ const OPAQUE_HISTORY_NOTICE =
 /// see `setupReport` for the one difference.
 const SUPERVISED_PROFILE = ":ask-me";
 const SUPERVISED_APPROVAL_MODE = "onRequest";
+/// Muse asks before every command, also inside its sandbox. For supervised
+/// chats that cannot have a `/tmp` of their own.
+const ASK_ALWAYS_APPROVAL_MODE = "promptUnmatched";
+const PRIVATE_TMP_PROBE_TIMEOUT_MS: i64 = 5_000;
 /// 1.4.9 is the first release known to confirm every supervised chat. Verde goes
 /// by what Muse reports, not by its version.
 const SUPERVISION_UNCONFIRMED_NOTICE =
     "Your message was not sent. This chat is supervised, and Muse did not confirm its \"Ask me\" permissions. " ++
     "Supervised chats need Muse 1.4.9 or newer: update Muse, then send the message again. If Muse is already up to date, your organization's Muse settings may not allow \"Ask me\" approvals.";
+
+const NO_TEMP_FOLDER_NOTICE =
+    "Your message was not sent. Verde could not set up a private folder for this chat's temporary files.";
+const PRIVATE_TMP_NOTICE =
+    "This chat has a temp folder of its own and doesn't see the computer's `/tmp`. " ++
+    "`sudo`, rootless Podman, AppImages, X11 programs and an SSH agent in `/tmp` don't work here.";
+/// In front of the session's id where a temp folder notes its chat.
+const TEMP_FOLDER_MARK = "muse:";
 
 /// Probe ticks to wait, after the last background workload settles, for the
 /// turn Muse starts to deliver its result. Muse starts it within milliseconds;
@@ -126,6 +140,7 @@ pub const Config = struct {
     executable: []const u8 = DEFAULT_EXECUTABLE,
     cwd: ?[]const u8 = null,
     model: ?[]const u8 = null,
+    bwrap: []const u8 = "bwrap",
 };
 
 pub const Client = struct {
@@ -320,13 +335,24 @@ pub const Client = struct {
         allocator: std.mem.Allocator,
         request: provider_types.SendPromptRequest,
     ) !provider_types.SendPromptResult {
+        const supervised = isSupervised(request);
         const disable_sandbox = (request.sandbox_mode orelse .workspace_write) == .danger_full_access;
-        var proc = try self.spawnServer(allocator, disable_sandbox);
+        var approval_mode: []const u8 = "allowAll";
+        const temp_dir = if (supervised) tempFolderAlloc(allocator, request.thread_id) catch |err| {
+            if (request.on_failure) |callback| callback(request.stream_context, NO_TEMP_FOLDER_NOTICE);
+            return err;
+        } else null;
+        // Whether the session goes on after this turn, and its folder with it.
+        var keep_temp_dir = request.thread_id != null;
+        defer if (temp_dir) |path| {
+            if (!keep_temp_dir) chat_temp.discard(path);
+            allocator.free(path);
+        };
+        var proc = if (temp_dir) |path| try self.spawnSupervised(allocator, request, path, &approval_mode) else try self.spawnServer(allocator, disable_sandbox);
         defer proc.deinit();
 
         var read_buffer: [16 * 1024]u8 = undefined;
         var reader = proc.process.child.stdout.?.reader(proc.threaded.io(), &read_buffer);
-        const supervised = isSupervised(request);
         try handshake(&proc, allocator, &reader, supervised);
 
         const cwd = try self.cwdAbsoluteAllocForRequest(allocator, request);
@@ -335,7 +361,6 @@ pub const Client = struct {
         defer if (connection) |*value| value.deinit(allocator);
         const setup_command_id = try uuidV7Alloc(allocator, proc.threaded.io());
         defer allocator.free(setup_command_id);
-        const approval_mode = approvalModeForPolicy(request.approval_policy);
         if (request.thread_id) |thread_id| {
             try proc.writeLine(try makeSessionResumeRequestAlloc(allocator, 2, setup_command_id, thread_id, supervised, connection));
         } else {
@@ -374,10 +399,18 @@ pub const Client = struct {
             // Set on every turn, so the chat's current access always applies.
             const mode_command_id = try uuidV7Alloc(allocator, proc.threaded.io());
             defer allocator.free(mode_command_id);
-            try proc.writeLine(try makeSessionSetApprovalModeRequestAlloc(allocator, 3, mode_command_id, session_id));
-            waitForSupervisedMode(allocator, &reader) catch |err| return refuseUnconfirmed(request, err);
+            try proc.writeLine(try makeSessionSetApprovalModeRequestAlloc(allocator, 3, mode_command_id, session_id, approval_mode));
+            waitForSupervisedMode(allocator, &reader, approval_mode) catch |err| return refuseUnconfirmed(request, err);
         }
         if (request.on_thread_id) |callback| callback(request.stream_context, session_id);
+        // Nobody learns the session of a quick reply or a short question.
+        if (temp_dir != null and !keep_temp_dir and !request.mid_task_reply and request.on_thread_id != null) {
+            try bindTempFolder(allocator, temp_dir.?, session_id);
+            keep_temp_dir = true;
+            if (std.mem.eql(u8, approval_mode, SUPERVISED_APPROVAL_MODE)) {
+                if (request.on_stream_event) |callback| callback(request.stream_context, .{ .message = .{ .title = "Supervised chat", .body = PRIVATE_TMP_NOTICE } });
+            }
+        }
 
         var active: ActiveProcesses.Entry = .{
             .child = &proc.process,
@@ -734,16 +767,39 @@ pub const Client = struct {
     }
 
     fn spawnServer(self: *Client, allocator: std.mem.Allocator, disable_sandbox: bool) !acp.Process {
+        return self.startServer(allocator, try process_env.buildAugmentedEnvMap(allocator), &.{}, disable_sandbox);
+    }
+
+    /// Starts Muse with the chat's own temporary folder, on Linux as its `/tmp`,
+    /// and sets the approval mode that goes with it.
+    fn spawnSupervised(self: *Client, allocator: std.mem.Allocator, request: provider_types.SendPromptRequest, temp_dir: []const u8, approval_mode: *[]const u8) !acp.Process {
+        var arena_state: std.heap.ArenaAllocator = .init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const cwd = try self.cwdAbsoluteAllocForRequest(arena, request);
         var env_map = try process_env.buildAugmentedEnvMap(allocator);
+        const wrapper = privateTmpArgvAlloc(arena, &env_map, self.config.bwrap, temp_dir, cwd) catch null;
+        approval_mode.* = if (wrapper == null) ASK_ALWAYS_APPROVAL_MODE else SUPERVISED_APPROVAL_MODE;
+        {
+            errdefer env_map.deinit();
+            for ([_][]const u8{ "TMPDIR", "TMP", "TEMP" }) |name| try env_map.put(name, if (wrapper == null) temp_dir else "/tmp");
+        }
+        return self.startServer(allocator, env_map, wrapper orelse &.{}, false);
+    }
+
+    /// Takes over `environ`. `wrapper` is a command that starts the one behind it.
+    fn startServer(self: *Client, allocator: std.mem.Allocator, environ: std.process.Environ.Map, wrapper: []const []const u8, disable_sandbox: bool) !acp.Process {
+        var env_map = environ;
         errdefer env_map.deinit();
         const executable = try resolveMuseExecutableAlloc(allocator, &env_map, self.config.executable);
         errdefer allocator.free(executable);
         var threaded: std.Io.Threaded = .init(allocator, .{});
         errdefer threaded.deinit();
-        const argv_default = [_][]const u8{ executable, "serve", "--trust-workspace" };
-        const argv_full_access = [_][]const u8{ executable, "serve", "--trust-workspace", "--disable-sandbox" };
+        const command = [_][]const u8{ executable, "serve", "--trust-workspace", "--disable-sandbox" };
+        const argv = try std.mem.concat(allocator, []const u8, &.{ wrapper, command[0..if (disable_sandbox) 4 else 3] });
+        defer allocator.free(argv);
         var child = try platform_process.spawn(allocator, threaded.io(), .{
-            .argv = if (disable_sandbox) argv_full_access[0..] else argv_default[0..],
+            .argv = argv,
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .inherit,
@@ -773,6 +829,108 @@ pub const Client = struct {
         return self.cwdAbsoluteAlloc(allocator);
     }
 };
+
+/// The session's folder for temporary files, or one for a new session.
+fn tempFolderAlloc(allocator: std.mem.Allocator, thread_id: ?[]const u8) ![]u8 {
+    chat_temp.removeUnusedOf(allocator, TEMP_FOLDER_MARK);
+    if (thread_id) |id| {
+        const chat = try std.mem.concat(allocator, u8, &.{ TEMP_FOLDER_MARK, id });
+        defer allocator.free(chat);
+        return chat_temp.ensureAlloc(allocator, chat) orelse error.NoTempFolder;
+    }
+    const path = chat_temp.createAlloc(allocator) orelse return error.NoTempFolder;
+    chat_temp.bind(path, TEMP_FOLDER_MARK);
+    return path;
+}
+
+fn bindTempFolder(allocator: std.mem.Allocator, path: []const u8, session_id: []const u8) !void {
+    const chat = try std.mem.concat(allocator, u8, &.{ TEMP_FOLDER_MARK, session_id });
+    defer allocator.free(chat);
+    chat_temp.bind(path, chat);
+}
+
+fn isInTmp(path: []const u8) bool {
+    return std.mem.startsWith(u8, path, "/tmp") and (path.len == 4 or path[4] == '/');
+}
+
+/// More than one level below `/tmp`. The folders in between would be the chat's,
+/// and its commands could put something else in their place.
+fn isDeepInTmp(path: []const u8) bool {
+    return isInTmp(path) and std.mem.findScalarPos(u8, path, "/tmp/".len, '/') != null;
+}
+
+/// Under bwrap root's files seem to belong to somebody else, and `ssh` refuses
+/// such a settings file if another one includes it. So the person's own copies,
+/// made in `folder`, take the place of `start` and what it includes. What can't
+/// be copied is left out.
+fn bindSshSettings(arena: std.mem.Allocator, io: std.Io, argv: *std.ArrayList([]const u8), folder: []const u8, start: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    var files: std.ArrayList([]const u8) = .empty;
+    try files.append(arena, start);
+    var index: usize = 0;
+    while (index < files.items.len and index < 64) : (index += 1) {
+        const real = cwd.realPathFileAlloc(io, files.items[index], arena) catch continue;
+        const text = cwd.readFileAlloc(io, real, arena, .limited(64 * 1024)) catch continue;
+        const copy = try arena.print("{s}/ssh{d}", .{ folder, index });
+        cwd.writeFile(io, .{ .sub_path = copy, .data = text, .flags = .{ .permissions = .fromMode(0o600) } }) catch continue;
+        try argv.appendSlice(arena, &.{ "--ro-bind", copy, real });
+        var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+        while (lines.next()) |line| {
+            var words = std.mem.tokenizeAny(u8, line, " \t=\"");
+            if (!std.ascii.eqlIgnoreCase(words.next() orelse "", "include")) continue;
+            while (words.next()) |word| {
+                const path = try std.fs.path.resolve(arena, &.{ std.fs.path.dirname(start).?, word });
+                try files.append(arena, path);
+                if (std.mem.findScalar(u8, path, '*') == null) continue;
+                // All that is in the folder: more than the pattern names does no harm.
+                const parent = std.fs.path.dirname(path).?;
+                var dir = cwd.openDir(io, parent, .{ .iterate = true }) catch continue;
+                defer dir.close(io);
+                var entries = dir.iterate();
+                while (entries.next(io) catch null) |entry| try files.append(arena, try std.fs.path.join(arena, &.{ parent, entry.name }));
+            }
+        }
+    }
+}
+
+/// The command that gives what it starts `temp_dir` as `/tmp`, or null where
+/// that does not work. A project directly in `/tmp` stays there.
+fn privateTmpArgvAlloc(arena: std.mem.Allocator, env_map: *const std.process.Environ.Map, bwrap: []const u8, temp_dir: []const u8, cwd: []const u8) !?[]const []const u8 {
+    if (builtin.os.tag != .linux) return null;
+    var threaded: std.Io.Threaded = .init(arena, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const executable = try process_env.resolveExecutableInEnvMapAlloc(arena, env_map, bwrap);
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &.{ executable, "--dev-bind", "/", "/", "--bind", temp_dir, "/tmp" });
+    const project = try std.Io.Dir.cwd().realPathFileAlloc(io, cwd, arena);
+    if (isDeepInTmp(project) or isDeepInTmp(cwd)) return null;
+    try bindSshSettings(arena, io, &argv, std.fs.path.dirname(temp_dir).?, "/etc/ssh/ssh_config");
+    if (isInTmp(project)) try argv.appendSlice(arena, &.{ "--bind", project, project });
+    if (isInTmp(cwd) and !std.mem.eql(u8, cwd, project)) try argv.appendSlice(arena, &.{ "--bind", project, cwd });
+    try argv.append(arena, "--");
+    // An installed bwrap is no proof: the system may not allow what it does.
+    // Muse's own sandbox must also start inside, so a second one is tried there.
+    // It must find a file that only `temp_dir` has.
+    var temp = try std.Io.Dir.openDirAbsolute(io, temp_dir, .{});
+    defer temp.close(io);
+    const mark = try std.mem.concat(arena, u8, &.{ ".verde-", try uuidV7Alloc(arena, io) });
+    try temp.writeFile(io, .{ .sub_path = mark, .data = "" });
+    defer temp.deleteFile(io, mark) catch {};
+    const probe = try std.mem.concat(arena, []const u8, &.{
+        &.{ executable, "--die-with-parent" },
+        argv.items[1..],
+        &.{ executable, "--die-with-parent", "--unshare-user", "--unshare-net", "--ro-bind", "/", "/", "--" },
+        &.{ "/bin/sh", "-c", "test -e \"/tmp/$0\" && test \"$1\" -ef .", mark, cwd },
+    });
+    const result = try std.process.run(arena, io, .{
+        .argv = probe,
+        .cwd = .{ .path = cwd },
+        .environ_map = env_map,
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(PRIVATE_TMP_PROBE_TIMEOUT_MS), .clock = .awake } },
+    });
+    return if (result.term == .exited and result.term.exited == 0) argv.items else null;
+}
 
 fn readMuseLine(allocator: std.mem.Allocator, reader: *std.Io.File.Reader) anyerror!?[]u8 {
     return acp.takeLineAlloc(allocator, reader);
@@ -939,13 +1097,13 @@ fn reportsSupervised(response: std.json.Value, report: SetupReport) bool {
         std.mem.eql(u8, acp.getOptionalObjectString(state, "reviewerAuthority") orelse "", "human");
 }
 
-fn waitForSupervisedMode(allocator: std.mem.Allocator, reader: anytype) !void {
+fn waitForSupervisedMode(allocator: std.mem.Allocator, reader: anytype, mode: []const u8) !void {
     const response = waitForResponseAlloc(allocator, reader, 3) catch |err|
         return if (err == error.MuseProtocolFailed) error.MuseSupervisionUnconfirmed else err;
     defer response.deinit();
     const result = acp.getObjectField(response.value, "result") orelse return error.MuseSupervisionUnconfirmed;
     const effective = acp.getObjectField(result, "effectiveMode") orelse return error.MuseSupervisionUnconfirmed;
-    if (!std.mem.eql(u8, acp.getOptionalObjectString(effective, "mode") orelse "", SUPERVISED_APPROVAL_MODE)) return error.MuseSupervisionUnconfirmed;
+    if (!std.mem.eql(u8, acp.getOptionalObjectString(effective, "mode") orelse "", mode)) return error.MuseSupervisionUnconfirmed;
 }
 
 fn failIfRpcError(value: std.json.Value) !void {
@@ -984,13 +1142,6 @@ fn isApprovalModeRejected(message: []const u8) bool {
     return std.mem.indexOf(u8, message, "approvalMode") != null or
         std.mem.indexOf(u8, message, "approval mode") != null or
         std.mem.indexOf(u8, message, "ApprovalMode") != null;
-}
-
-fn approvalModeForPolicy(policy: ?provider_types.ApprovalPolicy) ?[]const u8 {
-    return switch (policy orelse .on_request) {
-        .never => "allowAll",
-        .on_request => SUPERVISED_APPROVAL_MODE,
-    };
 }
 
 fn isTextField(field: []const u8) bool {
@@ -1813,7 +1964,7 @@ fn makeSessionStartRequestAlloc(
     if (approval_mode) |mode| {
         try json.objectField("approvalMode");
         try json.write(mode);
-        if (std.mem.eql(u8, mode, SUPERVISED_APPROVAL_MODE)) try writeSupervisedProfile(&json);
+        if (!std.mem.eql(u8, mode, "allowAll")) try writeSupervisedProfile(&json);
     }
     try json.endObject();
     try json.endObject();
@@ -1845,12 +1996,12 @@ fn makeSessionResumeRequestAlloc(allocator: std.mem.Allocator, id: i64, command_
     return writer.toOwnedSlice();
 }
 
-fn makeSessionSetApprovalModeRequestAlloc(allocator: std.mem.Allocator, id: i64, command_id: []const u8, session_id: []const u8) ![]u8 {
+fn makeSessionSetApprovalModeRequestAlloc(allocator: std.mem.Allocator, id: i64, command_id: []const u8, session_id: []const u8, mode: []const u8) ![]u8 {
     return std.json.Stringify.valueAlloc(allocator, .{
         .jsonrpc = "2.0",
         .id = id,
         .method = "session/setApprovalMode",
-        .params = .{ .commandId = command_id, .sessionId = session_id, .mode = SUPERVISED_APPROVAL_MODE },
+        .params = .{ .commandId = command_id, .sessionId = session_id, .mode = mode },
     }, .{});
 }
 
@@ -2457,17 +2608,24 @@ test "Muse session MCP rejection retains a specific failure reason" {
 /// sent and answers from the given lines.
 const FixtureRun = struct {
     args: []u8,
+    /// Its variables for temporary files, and what bwrap was given, if it ran.
+    env: []u8,
+    wrapper: []u8,
+    /// The folder that stays for session `s1`, if any.
+    temp_dir: []u8,
     sent: []u8,
     notice: []const u8,
     thread_id: bool,
     answered: bool,
     commands: usize,
+    /// Folders left for temporary files, and lines shown to the person.
+    folders: usize = 0,
+    messages: usize = 0,
     asked: usize = 0,
     asked_unnamed: bool = false,
 
     fn deinit(self: FixtureRun, a: std.mem.Allocator) void {
-        a.free(self.args);
-        a.free(self.sent);
+        for ([_][]u8{ self.args, self.env, self.wrapper, self.temp_dir, self.sent }) |text| a.free(text);
     }
 
     /// The parameters Verde sent with `method`, or null when it never sent it.
@@ -2484,9 +2642,16 @@ const FixtureRun = struct {
 const FixtureMuse = struct {
     version: []const u8 = "1.5.5",
     setup: []const u8 = "{\"id\":2,\"result\":{\"session\":{\"sessionId\":\"s1\",\"approvalMode\":{\"mode\":\"onRequest\"},\"permissionState\":{\"profileId\":\":ask-me\",\"reviewerAuthority\":\"human\"}}}}",
-    mode: []const u8 = "{\"id\":3,\"result\":{\"applyOutcome\":\"completed\",\"effectiveMode\":{\"mode\":\"onRequest\"}}}",
+    /// Null confirms the mode that belongs to `bwrap`.
+    mode: ?[]const u8 = null,
     /// How many decisions the fixture's command needs.
     decisions: []const u8 = "0",
+    bwrap: enum { works, missing, fails } = .works,
+    temp_folder: bool = true,
+
+    fn approvalMode(self: FixtureMuse) []const u8 {
+        return if (builtin.os.tag == .linux and self.bwrap == .works) "onRequest" else "promptUnmatched";
+    }
 };
 
 fn runFixture(a: std.mem.Allocator, muse: FixtureMuse, base: provider_types.SendPromptRequest) !FixtureRun {
@@ -2496,6 +2661,7 @@ fn runFixture(a: std.mem.Allocator, muse: FixtureMuse, base: provider_types.Send
     const script =
         \\#!/bin/sh
         \\printf '%s\n' "$*" > "$0.args"
+        \\printf '%s\n' "${TMPDIR-}" "${TMP-}" "${TEMP-}" > "$0.env"
         \\decided=0; needed=$(cat "$0.decisions"); used=' '
         \\finish() {
         \\  echo '{"method":"item/started","params":{"item":{"kind":"toolCallArguments","itemId":"p1","turnId":"t1","callId":"c1","tool":"bash","status":"inProgress"}}}'
@@ -2530,25 +2696,50 @@ fn runFixture(a: std.mem.Allocator, muse: FixtureMuse, base: provider_types.Send
         \\
     ;
     try tmp.dir.writeFile(io, .{ .sub_path = "muse", .data = script, .flags = .{ .permissions = .fromMode(0o755) } });
+    // Stands in for the real one, which not every computer can run: the trial
+    // start has its own answer, any other runs what follows the options.
+    try tmp.dir.writeFile(io, .{ .sub_path = "bwrap", .data = if (muse.bwrap == .fails) "#!/bin/sh\nexit 1\n" else
+        \\#!/bin/sh
+        \\case "$*" in *'/bin/sh -c'*) exit 0 ;; esac
+        \\printf '%s\n' "$*" > "$0.args"
+        \\while [ "$1" != -- ]; do shift; done
+        \\shift
+        \\exec "$@"
+        \\
+    , .flags = .{ .permissions = .fromMode(0o755) } });
+    const mode = try a.print("{{\"id\":3,\"result\":{{\"applyOutcome\":\"completed\",\"effectiveMode\":{{\"mode\":\"{s}\"}}}}}}", .{muse.approvalMode()});
+    defer a.free(mode);
+    const answers = .{ .version = muse.version, .setup = muse.setup, .mode = muse.mode orelse mode, .decisions = muse.decisions };
     inline for (.{ "version", "setup", "mode", "decisions" }) |name| {
-        const line = try a.print("{s}\n", .{@field(muse, name)});
+        const line = try a.print("{s}\n", .{@field(answers, name)});
         defer a.free(line);
         try tmp.dir.writeFile(io, .{ .sub_path = "muse." ++ name, .data = line });
     }
     const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(cwd);
+    // Muse asks before every command in a checkout there.
+    if (builtin.os.tag == .linux and isDeepInTmp(cwd)) return error.SkipZigTest;
     const executable = try std.fs.path.join(a, &.{ cwd, "muse" });
     defer a.free(executable);
 
-    var run: FixtureRun = .{ .args = &.{}, .sent = &.{}, .notice = "", .thread_id = false, .answered = false, .commands = 0 };
+    const bwrap = try std.fs.path.join(a, &.{ cwd, if (muse.bwrap == .missing) "no-bwrap" else "bwrap" });
+    defer a.free(bwrap);
+
+    var run: FixtureRun = .{ .args = &.{}, .env = &.{}, .wrapper = &.{}, .temp_dir = &.{}, .sent = &.{}, .notice = "", .thread_id = false, .answered = false, .commands = 0 };
     var request = base;
     request.prompt = "fixture prompt";
+    const folders_path = try std.fs.path.join(a, &.{ cwd, "data", "temp" });
+    defer a.free(folders_path);
+    chat_temp.test_base = if (muse.temp_folder) folders_path else null;
+    defer chat_temp.test_base = null;
     request.stream_context = &run;
     request.on_failure = struct {
         fn note(context: ?*anyopaque, text: []const u8) void {
             // Every notice under test is a constant.
             const target: *FixtureRun = @ptrCast(@alignCast(context.?));
-            target.notice = if (std.mem.eql(u8, text, SUPERVISION_UNCONFIRMED_NOTICE)) SUPERVISION_UNCONFIRMED_NOTICE else "another notice";
+            target.notice = for ([_][]const u8{ SUPERVISION_UNCONFIRMED_NOTICE, NO_TEMP_FOLDER_NOTICE }) |notice| {
+                if (std.mem.eql(u8, text, notice)) break notice;
+            } else "another notice";
         }
     }.note;
     request.on_thread_id = struct {
@@ -2569,17 +2760,31 @@ fn runFixture(a: std.mem.Allocator, muse: FixtureMuse, base: provider_types.Send
         fn note(context: ?*anyopaque, event: provider_types.StreamEvent) void {
             const target: *FixtureRun = @ptrCast(@alignCast(context.?));
             if (event == .tool_call and event.tool_call.kind == .execute) target.commands += 1;
+            if (event == .message) target.messages += 1;
         }
     }.note;
-    var client = try Client.init(a, .{ .executable = executable, .cwd = cwd });
+    var client = try Client.init(a, .{ .executable = executable, .cwd = cwd, .bwrap = bwrap });
     defer client.deinit();
     if (client.sendPrompt(a, request)) |result| {
         run.answered = std.mem.eql(u8, result.reply_text, "done");
         a.free(result.thread_id);
         a.free(result.reply_text);
     } else |_| {}
+    run.temp_dir = chat_temp.existingAlloc(a, TEMP_FOLDER_MARK ++ "s1") orelse try a.dupe(u8, "");
+    errdefer a.free(run.temp_dir);
+    if (!muse.temp_folder) return run;
+    if (tmp.dir.openDir(io, "data/temp", .{ .iterate = true })) |opened| {
+        var folders = opened;
+        defer folders.close(io);
+        var entries = folders.iterate();
+        while (try entries.next(io)) |_| run.folders += 1;
+    } else |_| {}
     run.args = try tmp.dir.readFileAlloc(io, "muse.args", a, .limited(4096));
     errdefer a.free(run.args);
+    run.env = try tmp.dir.readFileAlloc(io, "muse.env", a, .limited(4096));
+    errdefer a.free(run.env);
+    run.wrapper = tmp.dir.readFileAlloc(io, "bwrap.args", a, .limited(4096)) catch try a.dupe(u8, "");
+    errdefer a.free(run.wrapper);
     run.sent = try tmp.dir.readFileAlloc(io, "muse.sent", a, .limited(64 * 1024));
     return run;
 }
@@ -2596,18 +2801,33 @@ test "Muse supervised turns set who approves on every start and resume" {
         .{ .request = .{ .prompt = "", .approval_policy = .on_request, .thread_id = "s1" } },
         // A chat that was switched to supervised.
         .{ .muse = .{ .setup = SUPERVISED_SETUP_FROM_FULL_ACCESS }, .request = .{ .prompt = "", .approval_policy = .on_request, .thread_id = "s1" } },
+        // Without a `/tmp` of its own, Muse asks before every command.
+        .{ .muse = .{ .bwrap = .missing }, .request = .{ .prompt = "" } },
+        .{ .muse = .{ .bwrap = .fails }, .request = .{ .prompt = "" } },
+        .{ .muse = .{ .bwrap = .fails, .setup = SUPERVISED_SETUP_FROM_FULL_ACCESS }, .request = .{ .prompt = "", .thread_id = "s1" } },
     }) |case| {
         const run = try runFixture(a, case.muse, case.request);
         defer run.deinit(a);
         var arena: std.heap.ArenaAllocator = .init(a);
         defer arena.deinit();
         try std.testing.expectEqualStrings("serve --trust-workspace\n", run.args);
+        // The person's own temporary folder is in none of the variables.
+        const private = std.mem.eql(u8, case.muse.approvalMode(), "onRequest");
+        const temp = if (private) "/tmp" else run.temp_dir;
+        try std.testing.expectEqualStrings(try arena.allocator().print("{s}\n{s}\n{s}\n", .{ temp, temp, temp }), run.env);
+        const start = try arena.allocator().print("--dev-bind / / --bind {s} /tmp ", .{run.temp_dir});
+        try std.testing.expectEqual(private, std.mem.startsWith(u8, run.wrapper, start));
+        try std.testing.expectEqual(private, run.wrapper.len > 0);
+        try std.testing.expect(run.temp_dir.len > 0 and run.folders == 1);
+        // One line in a new chat about what does not work there.
+        try std.testing.expectEqual(@intFromBool(private and case.request.thread_id == null), run.messages);
         const initialize = (try run.params(arena.allocator(), "initialize")).?;
         try std.testing.expect(acp.getObjectField(acp.getObjectField(initialize, "capabilities").?, "experimentalApi").?.bool);
         const setup = (try run.params(arena.allocator(), if (case.request.thread_id == null) "session/start" else "session/resume")).?;
         try std.testing.expectEqualStrings(":ask-me", acp.getOptionalObjectString(setup, "permissionProfile").?);
         const mode = (try run.params(arena.allocator(), "session/setApprovalMode")).?;
-        try std.testing.expectEqualStrings("onRequest", acp.getOptionalObjectString(mode, "mode").?);
+        try std.testing.expectEqualStrings(case.muse.approvalMode(), acp.getOptionalObjectString(mode, "mode").?);
+        if (case.request.thread_id == null) try std.testing.expectEqualStrings(case.muse.approvalMode(), acp.getOptionalObjectString(setup, "approvalMode").?);
         try std.testing.expectEqualStrings("s1", acp.getOptionalObjectString(mode, "sessionId").?);
         // Both are settled before the prompt goes out.
         try std.testing.expect(std.mem.indexOf(u8, run.sent, "session/setApprovalMode").? < std.mem.indexOf(u8, run.sent, "turn/start").?);
@@ -2639,14 +2859,16 @@ test "Muse supervised turns stop before the prompt when Muse does not confirm" {
         // The mode did not change.
         .{ .mode = "{\"id\":3,\"result\":{\"effectiveMode\":{\"mode\":\"allowAll\"}}}" },
         .{ .setup = ok.setup, .mode = "{\"id\":3,\"result\":{}}" },
+        .{ .bwrap = .fails, .mode = "{\"id\":3,\"result\":{\"effectiveMode\":{\"mode\":\"onRequest\"}}}" },
     }) |muse| for ([_]?[]const u8{ null, "s1" }) |thread_id| {
-        errdefer std.debug.print("version={s} setup={s} mode={s}\n", .{ muse.version, muse.setup, muse.mode });
+        errdefer std.debug.print("version={s} setup={s} mode={s}\n", .{ muse.version, muse.setup, muse.mode orelse "confirmed" });
         const run = try runFixture(a, muse, .{ .prompt = "", .approval_policy = .on_request, .thread_id = thread_id });
         defer run.deinit(a);
         try std.testing.expect(std.mem.indexOf(u8, run.sent, "turn/start") == null);
         try std.testing.expect(std.mem.indexOf(u8, run.sent, "fixture prompt") == null);
         try std.testing.expectEqual(1, std.mem.count(u8, run.sent, if (thread_id == null) "session/start" else "session/resume"));
         try std.testing.expect(!run.answered and !run.thread_id);
+        try std.testing.expectEqual(@intFromBool(thread_id != null), run.folders);
         try std.testing.expectEqualStrings(SUPERVISION_UNCONFIRMED_NOTICE, run.notice);
     };
 }
@@ -2656,7 +2878,7 @@ test "Muse supervised turns stop before the prompt when Muse does not confirm" {
 test "Muse quick replies work without a permissions report, other supervised turns don't" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
-    const Case = struct { session: []const u8, mode: []const u8 = (FixtureMuse{}).mode, thread_id: ?[]const u8 = null, quick: bool = true, sent: bool };
+    const Case = struct { session: []const u8, mode: ?[]const u8 = null, thread_id: ?[]const u8 = null, quick: bool = true, sent: bool };
     for ([_]Case{
         .{ .session = "", .sent = true },
         .{ .session = ",\"permissionState\":{\"profileId\":\":ask-me\",\"reviewerAuthority\":\"human\"}", .sent = true },
@@ -2667,7 +2889,7 @@ test "Muse quick replies work without a permissions report, other supervised tur
         .{ .session = "", .thread_id = "s1", .sent = false },
         .{ .session = "", .quick = false, .sent = false },
     }) |case| {
-        errdefer std.debug.print("session={s} mode={s}\n", .{ case.session, case.mode });
+        errdefer std.debug.print("session={s} mode={s}\n", .{ case.session, case.mode orelse "confirmed" });
         const setup = try a.print("{{\"id\":2,\"result\":{{\"session\":{{\"sessionId\":\"s1\"{s}}}}}}}", .{case.session});
         defer a.free(setup);
         const run = try runFixture(a, .{ .setup = setup, .mode = case.mode }, .{ .prompt = "", .approval_policy = .on_request, .mid_task_reply = case.quick, .thread_id = case.thread_id });
@@ -2675,6 +2897,7 @@ test "Muse quick replies work without a permissions report, other supervised tur
         try std.testing.expectEqual(case.sent, std.mem.indexOf(u8, run.sent, "turn/start") != null);
         try std.testing.expectEqual(case.sent, run.answered);
         try std.testing.expect(std.mem.indexOf(u8, run.sent, "\"permissionProfile\":\":ask-me\"") != null);
+        if (case.quick and case.thread_id == null) try std.testing.expectEqual(0, run.folders);
     }
 }
 
@@ -2692,6 +2915,9 @@ test "Muse full access turns keep their requests and need no confirmation" {
         var arena: std.heap.ArenaAllocator = .init(a);
         defer arena.deinit();
         try std.testing.expectEqualStrings("serve --trust-workspace --disable-sandbox\n", run.args);
+        try std.testing.expectEqualStrings("", run.wrapper);
+        try std.testing.expectEqual(0, run.folders + run.messages);
+        try std.testing.expect(std.mem.indexOf(u8, run.env, "data/temp") == null);
         for ([_][]const u8{ "experimentalApi", "permissionProfile", "session/setApprovalMode" }) |absent| {
             try std.testing.expect(std.mem.indexOf(u8, run.sent, absent) == null);
         }
@@ -2719,5 +2945,97 @@ test "Muse asks once for each decision and finishes the turn" {
         try std.testing.expectEqual(0, full.asked);
         try std.testing.expectEqual(count, std.mem.count(u8, full.sent, "approval/decide"));
         try std.testing.expect(full.answered);
+    }
+}
+
+test "supervised Muse is not started without a folder for temporary files" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    for ([_]?[]const u8{ null, "s1" }) |thread_id| {
+        const run = try runFixture(a, .{ .temp_folder = false }, .{ .prompt = "", .thread_id = thread_id });
+        defer run.deinit(a);
+        try std.testing.expectEqualStrings("", run.args);
+        try std.testing.expect(!run.answered and !run.thread_id);
+        try std.testing.expectEqualStrings(NO_TEMP_FOLDER_NOTICE, run.notice);
+    }
+}
+
+// With the real bwrap, where the computer allows it.
+test "supervised Muse gets the chat's folder as /tmp and keeps a project there" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const temp_dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    if (isDeepInTmp(temp_dir)) return error.SkipZigTest;
+    const project = try arena.print("/tmp/verde-muse-project-{s}", .{tmp.sub_path});
+    try std.Io.Dir.createDirAbsolute(io, project, .default_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, project) catch {};
+    var env_map = try process_env.buildAugmentedEnvMap(arena);
+
+    const wrapper = (privateTmpArgvAlloc(arena, &env_map, "bwrap", temp_dir, project) catch null) orelse return error.SkipZigTest;
+    const script = "echo x > /tmp/in-temp && echo x > in-project && pwd";
+    const result = try std.process.run(arena, io, .{
+        .argv = try std.mem.concat(arena, []const u8, &.{ wrapper, &.{ "/bin/sh", "-c", script } }),
+        .cwd = .{ .path = project },
+    });
+    try std.testing.expectEqualStrings(try arena.print("{s}\n", .{project}), result.stdout);
+    try tmp.dir.access(io, "in-temp", .{});
+    try std.Io.Dir.cwd().access(io, try arena.print("{s}/in-project", .{project}), .{});
+    // The whole of `/tmp` as the project leaves nothing to keep apart.
+    try std.testing.expect(try privateTmpArgvAlloc(arena, &env_map, "bwrap", temp_dir, "/tmp") == null);
+
+    // Further down, whether the path itself says so or a link in it.
+    const inner = try arena.print("{s}/inner", .{project});
+    const outer = try arena.print("{s}/outer", .{temp_dir});
+    try std.Io.Dir.createDirAbsolute(io, inner, .default_dir);
+    try std.Io.Dir.symLinkAbsolute(io, project, outer, .{});
+    try std.Io.Dir.symLinkAbsolute(io, temp_dir, try arena.print("{s}/away", .{project}), .{});
+    for ([_][]const u8{ inner, try arena.print("{s}/inner", .{outer}), try arena.print("{s}/away", .{project}) }) |cwd|
+        try std.testing.expect(try privateTmpArgvAlloc(arena, &env_map, "bwrap", temp_dir, cwd) == null);
+    try std.testing.expect(try privateTmpArgvAlloc(arena, &env_map, "bwrap", temp_dir, outer) != null);
+}
+
+test "supervised Muse gets the person's own copies of the computer's ssh settings" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    for ([_][]const u8{ "folder", "etc/more", "usr" }) |path| try tmp.dir.createDirPath(io, path);
+    for ([_][2][]const u8{
+        .{ "etc/main", "Host *\n  include \"more/*.conf\"  gone\n# Include usr/not\n" },
+        .{ "etc/more/one.conf", try arena.print("Include={s}/usr/policy\n", .{root}) },
+        .{ "usr/linked", "User linked\n" },
+        .{ "usr/policy", "User policy\n" },
+        .{ "usr/not", "" },
+    }) |file| try tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
+    try tmp.dir.symLink(io, "../../usr/linked", "etc/more/two.conf", .{});
+    try tmp.dir.symLink(io, "../../usr/gone", "etc/more/broken.conf", .{});
+
+    // The second start makes them anew.
+    for (0..2) |_| {
+        var argv: std.ArrayList([]const u8) = .empty;
+        try bindSshSettings(arena, io, &argv, try arena.print("{s}/folder", .{root}), try arena.print("{s}/etc/main", .{root}));
+        try std.testing.expectEqual(@as(usize, 4 * 3), argv.items.len);
+        for ([_][]const u8{ "etc/main", "etc/more/one.conf", "usr/linked", "usr/policy" }) |path| {
+            const real = try arena.print("{s}/{s}", .{ root, path });
+            const at = for (argv.items, 0..) |item, index| {
+                if (std.mem.eql(u8, item, real)) break index;
+            } else return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings("--ro-bind", argv.items[at - 2]);
+            const wanted = try tmp.dir.readFileAlloc(io, path, arena, .limited(4096));
+            try std.testing.expectEqualStrings(wanted, try std.Io.Dir.cwd().readFileAlloc(io, argv.items[at - 1], arena, .limited(4096)));
+            const mode = @backingInt((try std.Io.Dir.cwd().statFile(io, argv.items[at - 1], .{})).permissions);
+            try std.testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(mode & 0o777)));
+        }
+        try tmp.dir.writeFile(io, .{ .sub_path = "usr/policy", .data = "User new\n" });
     }
 }

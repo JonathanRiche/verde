@@ -67,7 +67,12 @@ pub fn discard(path: []const u8) void {
 
 /// Only while Codex has no chat loaded: a loaded one keeps its folder's name.
 pub fn removeUnused(allocator: std.mem.Allocator) void {
-    removeUnusedAt(allocator, std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .real).nanoseconds) catch |err| {
+    removeUnusedOf(allocator, "");
+}
+
+/// Removes only the folders of chats whose name starts with `mark`.
+pub fn removeUnusedOf(allocator: std.mem.Allocator, mark: []const u8) void {
+    removeUnusedAt(allocator, std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .real).nanoseconds, mark) catch |err| {
         if (err != error.FileNotFound and err != error.NoFolder) log.warn("old temp folders not removed: {s}", .{@errorName(err)});
     };
 }
@@ -166,7 +171,7 @@ fn tryExistingAlloc(allocator: std.mem.Allocator, thread_id: []const u8) !?[]u8 
     return null;
 }
 
-fn removeUnusedAt(allocator: std.mem.Allocator, now: i128) !void {
+fn removeUnusedAt(allocator: std.mem.Allocator, now: i128, mark: []const u8) !void {
     var threaded = std.Io.Threaded.init_single_threaded;
     const io = threaded.io();
     const path = try baseAlloc(allocator);
@@ -181,11 +186,20 @@ fn removeUnusedAt(allocator: std.mem.Allocator, now: i128) !void {
     var folders = base.iterate();
     while (try folders.next(io)) |entry| {
         if (!isUnused(io, base, entry.name, now)) continue;
+        if (!hasMark(io, base, entry.name, mark)) continue;
         const name = try allocator.dupe(u8, entry.name);
         errdefer allocator.free(name);
         try old.append(allocator, name);
     }
     for (old.items) |name| removeIfUnused(io, base, name, now) catch |err| stays(err);
+}
+
+/// Without its `chat` file a folder has no mark.
+fn hasMark(io: std.Io, base: std.Io.Dir, name: []const u8, mark: []const u8) bool {
+    var path: [std.Io.Dir.max_name_bytes + "/chat".len]u8 = undefined;
+    const chat = std.fmt.bufPrint(&path, "{s}/chat", .{name}) catch return false;
+    var buffer: [256]u8 = undefined;
+    return std.mem.startsWith(u8, base.readFile(io, chat, &buffer) catch "", mark);
 }
 
 fn isUnused(io: std.Io, base: std.Io.Dir, name: []const u8, now: i128) bool {
@@ -373,9 +387,14 @@ test "a chat's temp folder goes a week after its last message" {
 
     const now = std.Io.Timestamp.now(io, .real).nanoseconds;
     try testing.expectEqual(@as(usize, 2), try fixture.count());
-    try removeUnusedAt(allocator, now + UNUSED_NS - std.time.ns_per_min);
+    try removeUnusedAt(allocator, now + UNUSED_NS - std.time.ns_per_min, "");
     try testing.expectEqual(@as(usize, 2), try fixture.count());
-    try removeUnusedAt(allocator, now + UNUSED_NS + std.time.ns_per_min);
+    const other = try Fixture.ensure("other:one");
+    defer allocator.free(other);
+    try removeUnusedAt(allocator, now + UNUSED_NS + std.time.ns_per_min, "other:");
+    try testing.expect(existingAlloc(allocator, "other:one") == null);
+    try testing.expectEqual(@as(usize, 2), try fixture.count());
+    try removeUnusedAt(allocator, now + UNUSED_NS + std.time.ns_per_min, "");
     try testing.expectEqual(@as(usize, 0), try fixture.count());
 }
 
@@ -395,13 +414,13 @@ test "a chat's temp folder stays while somebody's other disk is mounted in it" {
     const later = std.Io.Timestamp.now(io, .real).nanoseconds + UNUSED_NS + std.time.ns_per_min;
     test_mount = "server";
     defer test_mount = null;
-    try removeUnusedAt(allocator, later);
+    try removeUnusedAt(allocator, later, "");
     for ([_][]const u8{ "work/server/photos/one", "work/note" }) |file| try dir.access(io, file, .{});
     const again = existingAlloc(allocator, "one").?;
     defer allocator.free(again);
     try testing.expectEqualStrings(one, again);
     test_mount = null;
-    try removeUnusedAt(allocator, later);
+    try removeUnusedAt(allocator, later, "");
     try testing.expectEqual(@as(usize, 0), try fixture.count());
     // The system names a real one.
     if (builtin.os.tag == .linux) {
@@ -437,7 +456,7 @@ test "a chat that comes back in time keeps its temp folder" {
     defer allocator.free(aside);
     try base.rename(name, base, aside, io);
     try testing.expect(existingAlloc(allocator, "one") == null);
-    try removeUnusedAt(allocator, later + UNUSED_NS);
+    try removeUnusedAt(allocator, later + UNUSED_NS, "");
     try testing.expectEqual(@as(usize, 0), try fixture.count());
 }
 

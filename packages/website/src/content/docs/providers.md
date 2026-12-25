@@ -290,7 +290,19 @@ Verde drives Muse through the Muse Session Protocol that `muse serve` exposes
 session for follow-up turns. **Full access** threads add `--disable-sandbox`.
 Supervised threads run with Muse's **Ask me** permissions, whatever your own Muse
 default is, and each approval request Muse sends becomes an approval card in Verde.
-Muse runs commands it considers safe inside its sandbox without asking.
+Each supervised thread has a temporary folder of its own. On Linux Muse sees it as
+`/tmp`, and it runs commands it considers safe inside its sandbox without asking. A
+project directly in `/tmp` stays available; the rest of the computer's `/tmp` isn't
+visible. Some things don't work there, even after you approve them: `sudo` and other
+programs that need root's rights (`pkexec`, rootless Podman, AppImages), X11 programs,
+an SSH agent or `tmux` session whose socket is in the computer's `/tmp`, and seeing
+which program outside the chat uses a port. Use a terminal or a **Full access** thread
+for those.
+This needs `bwrap` (Bubblewrap) and a system that allows it. On macOS, on Linux where
+that doesn't work, and for a project deeper inside `/tmp`, Muse asks before every
+command instead; its file tool can still write to the computer's temporary folder
+without asking. Verde removes a thread's temporary files about a week after its last
+message.
 Verde sets these permissions at every turn, also after you switch a chat from full
 access. If Muse doesn't confirm them, Verde doesn't send the message and the chat
 says why. Supervised threads need Muse 1.4.9 or newer; after an update, a stopped
