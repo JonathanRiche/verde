@@ -58,11 +58,15 @@ core (test thread) -> adapter workers -> envelope proxy (127.0.0.1:0) -> verde-w
    the stub's `orch-approval` request.
 6. `approval_decide` approves the request. The turn must reach `completed`,
    with committed user and `stub-ok` assistant rows.
-7. D-04 `sign_out` makes the core send targeted `device.self.revoke` over its
+7. Companions are created, updated and brain-switched with speed `off` and `on`.
+   The daemon must store `standard` and `fast`, and the core must show `off` and
+   `on` again. The daemon must also accept `off`/`on` sent to it directly, as
+   apps up to 0.1.136 do.
+8. D-04 `sign_out` makes the core send targeted `device.self.revoke` over its
    authenticated RPC. The host must then reach `signed_out` with a succeeded
    operation, after acknowledged deletes of the `credential` and `profile`
    secure-store records. The CLI must show `revoked_at_ms` for the device.
-8. No hosts, workspace, thread or composer view, and no secure-store record,
+9. No hosts, workspace, thread or composer view, and no secure-store record,
    may contain the pairing code.
 
 ## Deadlines and teardown

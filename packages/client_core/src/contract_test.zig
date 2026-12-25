@@ -1424,6 +1424,89 @@ fn hasRow(view: V, role: []const u8, body: []const u8, delivery: ?[]const u8) bo
     return false;
 }
 
+fn saved(core: *Core, intent_id: []const u8) !void {
+    try core.waitFor(intent_id, step_timeout_ms, intent_id, struct {
+        fn pred(k: *Core, id: []const u8) !bool {
+            try k.requireNotFailed(id);
+            return h.eq(k.operationState(id), "succeeded");
+        }
+    }.pred);
+}
+
+fn companionNamed(list: V, name: []const u8) V {
+    for (items(get(list, "companions"))) |row| if (h.eq(str(row, "name"), name)) return row;
+    return .null;
+}
+
+/// The daemon stores `stored` for the companion, and the core's view shows `shown`.
+fn expectSpeed(core: *Core, name: []const u8, stored: []const u8, shown: []const u8) !void {
+    try std.testing.expectEqualStrings(stored, str(companionNamed(try core.rpcCall("companion.list", .{}, false), name), "speed"));
+    const Ctx = struct { name: []const u8, shown: []const u8 };
+    try core.waitFor("companion speed in the view", step_timeout_ms, Ctx{ .name = name, .shown = shown }, struct {
+        fn pred(k: *Core, ctx: Ctx) !bool {
+            return h.eq(str(companionNamed(try k.query("companion"), ctx.name), "speed"), ctx.shown);
+        }
+    }.pred);
+}
+
+/// A companion's speed as the phone apps pick it (`off`/`on`), through every core intent that
+/// carries one, and as apps up to 0.1.136 sent it straight to the daemon.
+fn companionSpeeds(core: *Core) !void {
+    // Ids outlive the core's per-step scratch memory.
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The core keeps the list current once an app has loaded it.
+    try core.intent("companion_refresh", .{ .intent_id = "k14-companions" });
+    try saved(core, "k14-companions");
+    const Speed = struct { name: []const u8, provider: []const u8, model: []const u8, app: []const u8, daemon: []const u8 };
+    const off: Speed = .{ .name = "Fern", .provider = "claude", .model = "opus", .app = "off", .daemon = "standard" };
+    const on: Speed = .{ .name = "Moss", .provider = "codex", .model = "gpt-5", .app = "on", .daemon = "fast" };
+    for ([_][2]Speed{ .{ off, on }, .{ on, off } }) |pair| {
+        const first, const second = pair;
+        const name = first.name;
+        const create_id = try std.fmt.allocPrint(a, "k14-create-{s}", .{name});
+        try core.intent("companion_create", .{ .intent_id = create_id, .name = name, .provider = first.provider, .model = first.model, .speed = first.app });
+        try saved(core, create_id);
+        try expectSpeed(core, name, first.daemon, first.app);
+        const id = try a.dupe(u8, str(companionNamed(try core.query("companion"), name), "id"));
+
+        for ([_]Speed{ second, first }) |next| {
+            const update_id = try std.fmt.allocPrint(a, "k14-update-{s}-{s}", .{ name, next.app });
+            try core.intent("companion_update", .{ .intent_id = update_id, .id = id, .speed = next.app });
+            try saved(core, update_id);
+            try expectSpeed(core, name, next.daemon, next.app);
+        }
+        // The new companion's first turn has to finish before its brain can switch.
+        var attempt: usize = 0;
+        const deadline = monoMs() + step_timeout_ms;
+        for ([_]Speed{ second, first }) |next| while (true) : (attempt += 1) {
+            const switch_id = try std.fmt.allocPrint(a, "k14-switch-{s}-{s}-{d}", .{ name, next.app, attempt });
+            try core.intent("companion_brain_switch", .{ .intent_id = switch_id, .companion_id = id, .provider = next.provider, .model = next.model, .speed = next.app, .brief = false });
+            try core.waitFor("brain switch answer", step_timeout_ms, switch_id, struct {
+                fn pred(k: *Core, wanted: []const u8) !bool {
+                    return !h.eq(k.operationState(wanted), "pending");
+                }
+            }.pred);
+            if (h.eq(str(get(try core.query("companion"), "brain_switch"), "error_code"), "companion_busy") and monoMs() < deadline) {
+                sleepMs(50);
+                continue;
+            }
+            try core.requireNotFailed(switch_id);
+            try expectSpeed(core, name, next.daemon, next.app);
+            break;
+        };
+        // Installed apps.
+        const old_name = try std.fmt.allocPrint(a, "Old {s}", .{name});
+        const old = get(try core.rpcCall("companion.create", .{ .name = old_name, .provider = first.provider, .model = first.model, .speed = first.app }, true), "companion");
+        try std.testing.expectEqualStrings(first.daemon, str(old, "speed"));
+        const old_id = try a.dupe(u8, str(old, "id"));
+        const changed = get(try core.rpcCall("companion.update", .{ .id = old_id, .speed = second.app }, true), "companion");
+        try std.testing.expectEqualStrings(second.daemon, str(changed, "speed"));
+        for ([_][]const u8{ id, old_id }) |gone| _ = try core.rpcCall("companion.delete", .{ .id = gone }, true);
+    }
+}
+
 test "K-14 contract: real core pairs, syncs, runs an approval turn, and signs out (self-revoke) via a temporary daemon and verde-web" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const io = std.testing.io;
@@ -1572,6 +1655,8 @@ test "K-14 contract: real core pairs, syncs, runs an approval turn, and signs ou
         const read = try core.rpcCall("chat.thread.get", .{ .workspace_id = workspace_id, .local_thread_id = thread_id }, false);
         try std.testing.expectEqualStrings("K-14 renamed", str(get(read, "thread"), "title"));
     }
+
+    try companionSpeeds(&core);
 
     // A photo on a thread created without repository metadata: the host stages uploads only for
     // repository routes, so the core routes the turn through the workspace manifest.

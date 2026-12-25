@@ -628,8 +628,8 @@ test "effort and speed ride on create, update and brain switch, checked like the
     _ = try f.intent("companion_create", .{ .name = "Fern", .provider = "codex", .model = "gpt-5", .effort = "high", .speed = "on" });
     var sent = try f.params("companion.create");
     try eql("high", p.s(sent, "effort"));
-    try eql("on", p.s(sent, "speed"));
-    _ = try f.reply("companion.create", "{\"revision\":10,\"companion\":{\"id\":\"cmp_c\",\"name\":\"Fern\",\"provider\":\"codex\",\"model\":\"gpt-5\",\"effort\":\"high\",\"speed\":\"on\",\"sort_index\":3}}");
+    try eql("fast", p.s(sent, "speed")); // the daemon's spelling
+    _ = try f.reply("companion.create", "{\"revision\":10,\"companion\":{\"id\":\"cmp_c\",\"name\":\"Fern\",\"provider\":\"codex\",\"model\":\"gpt-5\",\"effort\":\"high\",\"speed\":\"fast\",\"sort_index\":3}}");
     const rows = try f.companions();
     try eql("high", p.s(rows[2], "effort"));
     try eql("on", p.s(rows[2], "speed"));
@@ -648,11 +648,15 @@ test "effort and speed ride on create, update and brain switch, checked like the
     sent = try f.params("companion.update");
     try eql("", p.s(sent, "effort"));
     try expect(p.get(sent, "speed") == .string);
-    _ = try f.reply("companion.update", "{\"revision\":11,\"companion\":{\"id\":\"cmp_b\",\"name\":\"Moss\",\"provider\":\"codex\",\"model\":\"gpt-5\",\"sort_index\":2}}");
+    try eql("", p.s(sent, "speed"));
+    _ = try f.reply("companion.update", "{\"revision\":11,\"companion\":{\"id\":\"cmp_b\",\"name\":\"Moss\",\"provider\":\"codex\",\"model\":\"gpt-5\",\"speed\":\"standard\",\"sort_index\":2}}");
+    try eql("off", p.s((try f.companions())[1], "speed"));
+    _ = try f.intent("companion_update", .{ .id = "cmp_b", .speed = "on" });
+    try eql("fast", p.s(try f.params("companion.update"), "speed"));
     _ = try f.intent("companion_brain_switch", .{ .companion_id = "cmp_b", .provider = "codex", .model = "gpt-5", .effort = "low", .speed = "off" });
     sent = try f.params("companion.brain.switch");
     try eql("low", p.s(sent, "effort"));
-    try eql("off", p.s(sent, "speed"));
+    try eql("standard", p.s(sent, "speed"));
 }
 
 // ---- Revision R5 ----

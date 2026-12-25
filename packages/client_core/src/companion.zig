@@ -84,7 +84,7 @@ pub const Companion = struct {
     needs_you: i64 = 0,
     /// R2: "may create routines freely" (proposals skip the needs-you card).
     routines_freely: bool = false,
-    /// R3: reasoning effort and speed (fast mode) for the brain; "" = the harness default.
+    /// R3: reasoning effort and speed (`off`/`on`, as in `composer_select`) for the brain; "" = the harness default.
     effort: []const u8 = "",
     speed: []const u8 = "",
     /// R5: `pending` while first-run onboarding runs ("Setting up · <Name> is getting to know you").
@@ -929,7 +929,7 @@ pub fn parseCompanion(a: A, v: V, workspace_id: []const u8) E!?Companion {
         .needs_you = @max(0, p.num(p.get(v, "needs_you")) orelse 0),
         .routines_freely = p.yes(p.get(v, "routines_freely")),
         .effort = p.s(v, "effort"),
-        .speed = p.s(v, "speed"),
+        .speed = speedShown(p.s(v, "speed")),
         .setup_state = std.meta.stringToEnum(SetupState, p.s(v, "setup_state")) orelse .done,
     };
 }
@@ -1338,7 +1338,17 @@ fn token(v: []const u8) bool {
 
 fn putSelection(a: A, params: *std.json.ObjectMap, effort: ?[]const u8, speed: ?[]const u8) E!void {
     if (effort) |v| try params.put(a, "effort", .{ .string = v });
-    if (speed) |v| try params.put(a, "speed", .{ .string = v });
+    if (speed) |v| try params.put(a, "speed", .{ .string = speedSent(v) });
+}
+
+/// The daemon names a companion's speed `standard`/`fast`; the composer catalogs and both apps
+/// use a thread's `off`/`on`.
+fn speedSent(v: []const u8) []const u8 {
+    return if (eq(v, "on")) "fast" else if (eq(v, "off")) "standard" else v;
+}
+
+fn speedShown(v: []const u8) []const u8 {
+    return if (eq(v, "fast")) "on" else if (eq(v, "standard")) "off" else v;
 }
 
 fn invalidBrain(autonomy: ?[]const u8, provider: ?[]const u8, model: ?[]const u8, orders: ?[]const u8) ?h.LocalError {

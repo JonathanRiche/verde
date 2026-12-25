@@ -748,7 +748,11 @@ pub fn normalizeEffort(raw: []const u8) Failure![]const u8 {
     return oneOf(&EFFORTS, raw) orelse error.InvalidParams;
 }
 
+/// Also takes a thread's `fast_mode` spelling ("on" | "off"), which phone apps
+/// up to 0.1.136 send; only `SPEEDS` are ever stored.
 pub fn normalizeSpeed(raw: []const u8) Failure![]const u8 {
+    if (std.mem.eql(u8, raw, "on")) return "fast";
+    if (std.mem.eql(u8, raw, "off")) return "standard";
     return oneOf(&SPEEDS, raw) orelse error.InvalidParams;
 }
 
@@ -932,12 +936,12 @@ pub fn setBrain(conn: zqlite.Conn, id: []const u8, provider: []const u8, model: 
     _ = try normalizeProvider(provider);
     _ = try normalizeModel(model);
     if (effort) |value| _ = try normalizeEffort(value);
-    if (speed) |value| _ = try normalizeSpeed(value);
+    const saved_speed: ?[]const u8 = if (speed) |value| try normalizeSpeed(value) else null;
     try conn.execNoArgs("begin immediate");
     errdefer conn.rollback();
     try conn.exec(
         "update companions set provider=?,model=?,effort=coalesce(?,effort),speed=coalesce(?,speed),updated_at_ms=? where id=?",
-        .{ provider, model, effort, speed, now_ms, id },
+        .{ provider, model, effort, saved_speed, now_ms, id },
     );
     if (conn.changes() == 0) {
         conn.rollback();
@@ -2135,6 +2139,29 @@ test "companion R3: effort and speed are saved, migrated, and applied to the thr
     const migrated = (try find(conn, arena, plain.id)).?;
     try std.testing.expectEqualStrings("", migrated.effort);
     try std.testing.expectEqualStrings("", migrated.speed);
+}
+
+test "companion speed: a phone's on and off are stored as fast and standard" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const conn = env.store.conn;
+    const arena = env.arena();
+    for ([_][3][]const u8{ .{ "Juniper", "on", "fast" }, .{ "Moss", "off", "standard" } }) |case| {
+        const name, const sent, const stored = case;
+        const made = (try env.create(.{ .name = name, .speed = sent })).companion;
+        try std.testing.expectEqualStrings(stored, made.speed);
+        // The new thread runs at that speed.
+        var row = (try conn.row("select fast_mode from threads where local_thread_id=?", .{made.thread_id})).?;
+        defer row.deinit();
+        try std.testing.expectEqual(@as(?i64, @intFromBool(std.mem.eql(u8, sent, "on"))), row.nullableInt(0));
+
+        _ = try update(conn, arena, .{ .id = made.id, .speed = "" }, 2);
+        try std.testing.expectEqualStrings(stored, (try update(conn, arena, .{ .id = made.id, .speed = sent }, 3)).companion.speed);
+        _ = try update(conn, arena, .{ .id = made.id, .speed = "" }, 4);
+        _ = (try setBrain(conn, made.id, "claude", "opus", null, sent, 5)).?;
+        try std.testing.expectEqualStrings(stored, (try find(conn, arena, made.id)).?.speed);
+    }
 }
 
 test "companion R5: onboarding state, Verde-native persona, and finish_setup" {
