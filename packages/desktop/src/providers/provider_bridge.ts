@@ -121,6 +121,8 @@ const pendingApprovals = new Map();
 let activeClaudePromptChannel = null;
 let activeClaudeQuery = null;
 let activeClaudeBackground = null;
+// The lines about the turn's commands, see `createClaudeCommandLines`.
+let activeClaudeCommands = null;
 // While Verde stops the turn: called with the first sign that it has ended.
 let claudeInterruptSettled = null;
 let claudeTurnEnded = false;
@@ -200,11 +202,13 @@ async function waitForClaudeCommandsToEnd(commands) {
 // background commands.
 async function interruptClaude() {
   const query = activeClaudeQuery;
+  const commandLines = activeClaudeCommands;
   try {
     if (query) {
       // Windows needs no wait: Verde ends the whole job there, background
       // commands included.
-      const processes = process.platform === "win32" ? [] : await readProcesses();
+      const processes = process.platform === "win32" ? null : await readProcesses();
+      if (processes && runningCommands(processes, process.pid).length === 0) commandLines?.nothingRuns();
       const settled = claudeTurnEnded ? null : new Promise((resolve) => { claudeInterruptSettled = resolve; });
       claudeInterruptSettled ??= () => {};
       const agents = (activeClaudeBackground?.liveBackgroundTasks ?? []).filter((task) => CLAUDE_IN_PROCESS_TASKS.has(task?.task_type));
@@ -218,6 +222,7 @@ async function interruptClaude() {
   } catch {
     // Verde ends the process either way.
   }
+  commandLines?.end();
   write({ type: "interrupted" });
 }
 
@@ -259,6 +264,7 @@ function handleInputLine(line) {
 async function requestToolApproval(toolName, input, options) {
   const requestId = nextApprovalRequestId++;
   const longRunning = longRunningClaudeCommand(toolName, input);
+  activeClaudeCommands?.ask(options?.toolUseID);
   write({
     type: "approval_request",
     request_id: requestId,
@@ -280,6 +286,8 @@ async function requestToolApproval(toolName, input, options) {
     }, { once: true });
   });
 
+  if (allowed) activeClaudeCommands?.allow(options?.toolUseID);
+  else if (!options?.signal?.aborted) activeClaudeCommands?.refuse(options?.toolUseID);
   return allowed
     ? {
       behavior: "allow",
@@ -448,6 +456,88 @@ function subagentFromClaudeToolUse(item) {
   return { title, input: jsonText(item.input) };
 }
 
+// ---- When a command's line is written ----
+//
+// Claude Code names a command before it decides about it, or a person does. In
+// a supervised chat its line therefore waits for a sign that the command runs:
+// the person's yes, a task event (after about 3 s, newer versions only), or its
+// result. A command that didn't run gets a line that says so. With full access
+// nobody is asked, so the line comes at once.
+//
+// A line has `start(over)`, `over` when the command has already ended, and
+// `notRun(title, reason)`. With `refused()` it leaves a person's no to Verde,
+// which shows the refused call itself.
+function createClaudeCommandLines(supervised) {
+  const waiting = new Map();
+  const seen = new Set();
+  const undecided = new Set();
+  const allowed = new Set();
+  const refused = new Set();
+  let nothingRuns = false;
+  const start = (id, over = false) => {
+    const line = waiting.get(id);
+    waiting.delete(id);
+    line?.start(over);
+  };
+  return {
+    supervised,
+    add(id, line) {
+      if (!supervised || typeof id !== "string") return line.start(false);
+      if (seen.has(id)) return;
+      seen.add(id);
+      waiting.set(id, line);
+      if (allowed.has(id)) start(id);
+    },
+    ask(id) { undecided.add(id); },
+    allow(id) {
+      undecided.delete(id);
+      allowed.add(id);
+      start(id);
+    },
+    refuse(id) { refused.add(id); },
+    runs(id) { start(id); },
+    // For a command's result. False when the command didn't run: that is said
+    // here, and the result needs no line of its own.
+    finish(item) {
+      const line = waiting.get(item.tool_use_id);
+      if (!line) return true;
+      const text = item.is_error === true ? claudeToolResultText(item) ?? "" : "";
+      const unclear = /^(\[Request interrupted|The user doesn't want to )/.test(text);
+      if (line.refused && refused.has(item.tool_use_id)) line.refused();
+      else if (undecided.has(item.tool_use_id)) line.notRun("Command not run", "It wasn't allowed, so it didn't run.");
+      else if (CLAUDE_NOT_RUN.test(text)) line.notRun("Command not run", `Claude Code didn't run it: ${truncateChildText(text)}`);
+      else if (unclear) line.notRun("Command stopped", "It was stopped. It may have run in part.");
+      else {
+        start(item.tool_use_id, true);
+        return true;
+      }
+      waiting.delete(item.tool_use_id);
+      return false;
+    },
+    // Said when Verde stops the turn: whatever still waits then hasn't run.
+    nothingRuns() { nothingRuns = true; },
+    // The turn is over, and no more results come.
+    end() {
+      for (const [id, line] of waiting) {
+        if (nothingRuns || undecided.has(id)) line.notRun("Command not run", "The turn ended before it ran.");
+        else line.notRun("Command stopped", "The turn ended. It may have run in part.");
+      }
+      waiting.clear();
+    },
+  };
+}
+
+// The result of a command that Claude Code turned down by itself. One that ran
+// and failed starts with its exit code.
+const CLAUDE_NOT_RUN = /^(?!Exit code )(<tool_use_error>|PreToolUse:|Permission to use [\s\S]*denied|[\s\S]*(requires? approval|haven't granted it yet|don't ask mode))/;
+
+// The reason comes first: apps take a row that starts with a shell for a
+// command that ran.
+function writeClaudeCommandNotRun(command, title, reason) {
+  const fence = "`".repeat(Math.max(3, ...Array.from(command.matchAll(/`+/g), ([ticks]) => ticks.length + 1)));
+  write({ type: "stream_event", title, body: `${reason}\n\n${fence}\n${command}\n${fence}` });
+}
+
 const CHILD_TOOL_RESULT_LIMIT = 4000;
 
 // Provider-neutral kind for a tool the child agent invoked, so the subagent
@@ -536,7 +626,7 @@ function finishResumedClaudeSubagents(subagentByToolUseId, backgroundState) {
   backgroundState.resumedSubagentIds.clear();
 }
 
-function emitClaudeChildTranscript(message, subagentByToolUseId, nestedAncestorByToolUseId, backgroundState) {
+function emitClaudeChildTranscript(message, subagentByToolUseId, nestedAncestorByToolUseId, backgroundState, commandLines) {
   const originId = message?.parent_tool_use_id;
   if (typeof originId !== "string" || originId.length === 0) return false;
   if (message.type !== "assistant" && message.type !== "user") return false;
@@ -549,8 +639,25 @@ function emitClaudeChildTranscript(message, subagentByToolUseId, nestedAncestorB
   // Text in a child `user` message is the task prompt the SDK echoes back
   // (the pane already shows it as the "You" row); only tool results matter.
   const keepText = message.type === "assistant";
-  const entries = [];
+  let entries = [];
   const push = (entry) => entries.push(nestedId ? { ...entry, parent: nestedId } : entry);
+  const send = () => {
+    if (entries.length === 0) return;
+    write({
+      type: "tool_call_event",
+      call_id: parentId,
+      title: subagentByToolUseId.get(parentId) ?? "",
+      kind: "subagent",
+      transcript: entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n",
+    });
+    entries = [];
+  };
+  // What a command's line adds after this message has been sent.
+  let sent = false;
+  const add = (...later) => {
+    later.forEach(push);
+    if (sent) send();
+  };
   if (typeof content === "string") {
     if (keepText && content.length > 0) push({ type: "text", text: content });
   } else if (Array.isArray(content)) {
@@ -564,20 +671,20 @@ function emitClaudeChildTranscript(message, subagentByToolUseId, nestedAncestorB
         // Deeper levels resolve to the same top-level ancestor, so one lookup
         // routes any depth while `parent` still names the immediate agent.
         if (kind === "subagent") nestedAncestorByToolUseId.set(item.id, parentId);
-        push({ type: "tool_use", id: item.id, kind, title: claudeChildToolTitle(item, kind), input: claudeChildToolInput(item, kind) });
+        const call = { type: "tool_use", id: item.id, kind, title: claudeChildToolTitle(item, kind), input: claudeChildToolInput(item, kind) };
+        if (kind === "execute") {
+          commandLines.add(item.id, {
+            start: () => add(call),
+            notRun: (title, reason) => add({ ...call, kind: "other", title }, { type: "tool_result", id: item.id, is_error: true, output: reason }),
+          });
+        } else push(call);
       } else if (item?.type === "tool_result" && typeof item.tool_use_id === "string") {
-        push({ type: "tool_result", id: item.tool_use_id, is_error: item.is_error === true, output: truncateChildText(claudeToolResultText(item)) });
+        if (commandLines.finish(item)) push({ type: "tool_result", id: item.tool_use_id, is_error: item.is_error === true, output: truncateChildText(claudeToolResultText(item)) });
       }
     }
   }
-  if (entries.length === 0) return true;
-  write({
-    type: "tool_call_event",
-    call_id: parentId,
-    title: subagentByToolUseId.get(parentId) ?? "",
-    kind: "subagent",
-    transcript: entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n",
-  });
+  send();
+  sent = true;
   return true;
 }
 
@@ -912,8 +1019,9 @@ function claudeSubagentLaunchedAsync(message, resultText) {
 
 // Calls that may open a skill become tool rows with a real outcome, so the
 // daemon can show "Using skill": Claude's `Skill` tool, a `Read` of a SKILL.md
-// and a shell command that names one. Other Reads stay hidden, and other
-// commands stay "Ran command" messages in chats that never ask.
+// and a shell command that names one. Other Reads stay hidden. Other commands
+// are such rows in a supervised chat (`commandCallFromClaudeToolUse`) and "Ran
+// command" messages with full access.
 function skillCallFromClaudeToolUse(item) {
   if (item?.type !== "tool_use" || typeof item.id !== "string") return null;
   const input = item.input && typeof item.input === "object" ? item.input : {};
@@ -926,10 +1034,15 @@ function skillCallFromClaudeToolUse(item) {
     const path = text(input.file_path);
     return path && /[\\/]SKILL\.md$/.test(path) ? { kind: "read", title: `Read ${path}`, input: jsonText(item.input) } : null;
   }
+  const call = commandCallFromClaudeToolUse(item);
+  return call?.input.includes("SKILL.md") ? { ...call, keepOutput: true } : null;
+}
+
+function commandCallFromClaudeToolUse(item) {
   const command = commandFromClaudeToolUse(item);
-  if (typeof command !== "string" || !command.includes("SKILL.md")) return null;
+  if (typeof command !== "string" || command.length === 0 || typeof item.id !== "string") return null;
   // Background commands report through their own notifications.
-  if (backgroundCommandMode(command) !== null || input.run_in_background === true) return null;
+  if (backgroundCommandMode(command) !== null || item.input?.run_in_background === true) return null;
   return { kind: "execute", title: "", input: command };
 }
 
@@ -940,7 +1053,7 @@ function finishClaudeSkillCall(callId, call, failed, result, path) {
     title: call.title,
     kind: call.kind,
     status: failed ? "failed" : "completed",
-    output: failed ? undefined : truncateChildText(result),
+    output: failed || (call.kind === "execute" && !call.keepOutput) ? undefined : truncateChildText(result),
     error_text: failed ? truncateChildText(result) || "Failed" : undefined,
     locations: path ? JSON.stringify([{ path }]) : undefined,
   });
@@ -971,29 +1084,33 @@ function settleClaudeSkills(message, skillState) {
   finishClaudeSkillCall(call.id, call, false, call.result, `${dir}/SKILL.md`);
 }
 
-function emitClaudeToolEvents(message, commandByToolUseId, mcpByToolUseId, subagentByToolUseId, query, backgroundState, skillState, callState) {
+function emitClaudeToolEvents(message, commandByToolUseId, mcpByToolUseId, subagentByToolUseId, query, backgroundState, skillState, commandLines, announcedDiffs) {
   const content = message?.message?.content ?? message?.content;
   if (!Array.isArray(content)) return;
   for (const item of content) {
     // Files count as changed once Claude says so: the edit may still be refused or fail.
     const diff = diffFromClaudeToolUse(item);
-    if (diff && typeof item.id === "string") callState.diffs.set(item.id, diff);
-    if (item?.type === "tool_result" && callState.diffs.has(item.tool_use_id)) {
-      if (item.is_error !== true) write({ type: "diff_event", files: [callState.diffs.get(item.tool_use_id)] });
-      callState.diffs.delete(item.tool_use_id);
+    if (diff && typeof item.id === "string") announcedDiffs.set(item.id, diff);
+    if (item?.type === "tool_result" && announcedDiffs.has(item.tool_use_id)) {
+      if (item.is_error !== true) write({ type: "diff_event", files: [announcedDiffs.get(item.tool_use_id)] });
+      announcedDiffs.delete(item.tool_use_id);
     }
 
-    const skillCall = skillCallFromClaudeToolUse(item);
-    if (skillCall) {
-      skillState.calls.set(item.id, skillCall);
-      write({
-        type: "tool_call_event",
-        call_id: item.id,
-        title: skillCall.title,
-        kind: skillCall.kind,
-        status: "in_progress",
-        input: skillCall.input,
-      });
+    const call = skillCallFromClaudeToolUse(item) ?? (commandLines.supervised ? commandCallFromClaudeToolUse(item) : null);
+    if (call) {
+      const start = () => {
+        skillState.calls.set(item.id, call);
+        write({
+          type: "tool_call_event",
+          call_id: item.id,
+          title: call.title,
+          kind: call.kind,
+          status: "in_progress",
+          input: call.input,
+        });
+      };
+      if (call.kind === "execute") commandLines.add(item.id, { start, notRun: (title, reason) => writeClaudeCommandNotRun(call.input, title, reason), refused: () => {} });
+      else start();
       continue;
     }
 
@@ -1003,12 +1120,17 @@ function emitClaudeToolEvents(message, commandByToolUseId, mcpByToolUseId, subag
       : rawCommand;
     if (typeof command === "string" && command.length > 0) {
       if (typeof item.id === "string") commandByToolUseId.set(item.id, command);
-      // A command that may wait for an answer gets a row that says how it went.
-      if (callState.asks && typeof item.id === "string") write({ type: "tool_call_event", ...claudeToolRow({ ...item, input: { command } }), status: "in_progress" });
-      else write({ type: "stream_event", title: "Ran command", body: command });
-      if (commandShouldTrackUntilNotification(command, item)) {
-        scheduleBackgroundTask(query, item.id, command, backgroundState, item?.input?.run_in_background === true);
-      }
+      const ownBackground = item?.input?.run_in_background === true;
+      commandLines.add(item.id, {
+        start: (over) => {
+          write({ type: "stream_event", title: "Ran command", body: command });
+          if (commandShouldTrackUntilNotification(command, item) && (ownBackground || !over)) {
+            scheduleBackgroundTask(query, item.id, command, backgroundState, ownBackground);
+          }
+        },
+        notRun: (title, reason) => writeClaudeCommandNotRun(command, title, reason),
+        refused: () => {},
+      });
       continue;
     }
 
@@ -1042,6 +1164,7 @@ function emitClaudeToolEvents(message, commandByToolUseId, mcpByToolUseId, subag
     }
 
     if (item?.type === "tool_result" && typeof item.tool_use_id === "string") {
+      if (!commandLines.finish(item)) continue;
       const finishedCall = skillState.calls.get(item.tool_use_id);
       if (finishedCall) {
         skillState.calls.delete(item.tool_use_id);
@@ -1091,18 +1214,7 @@ function emitClaudeToolEvents(message, commandByToolUseId, mcpByToolUseId, subag
       }
     }
 
-    if (callState.asks && item?.type === "tool_result" && commandByToolUseId.has(item.tool_use_id)) {
-      const failed = item.is_error === true;
-      if (failed) backgroundState.trackedToolUseIds.delete(item.tool_use_id);
-      write({
-        type: "tool_call_event",
-        call_id: item.tool_use_id,
-        title: "",
-        kind: "execute",
-        status: failed ? "failed" : "completed",
-        error_text: failed ? truncateChildText(claudeToolResultText(item)) || "Failed" : undefined,
-      });
-    } else if (item?.type === "tool_result" && item.is_error === true) {
+    if (item?.type === "tool_result" && item.is_error === true) {
       const failedCommand = commandByToolUseId.get(item.tool_use_id);
       if (failedCommand) {
         backgroundState.trackedToolUseIds.delete(item.tool_use_id);
@@ -2539,7 +2651,7 @@ async function handleClaudeSendPrompt(sdk, request) {
   const nestedAncestorByToolUseId = new Map();
   const skillState = { calls: new Map(), launched: [] };
   const options = buildClaudeOptions(request);
-  const callState = { asks: options.canUseTool !== undefined, diffs: new Map() };
+  const announcedDiffs = new Map();
   options.stderr = (data) => {
     if (typeof data === "string" && data.length > 0) stderrChunks.push(data);
   };
@@ -2563,6 +2675,8 @@ async function handleClaudeSendPrompt(sdk, request) {
     options,
   });
   activeClaudeQuery = query;
+  const commandLines = createClaudeCommandLines(options.permissionMode !== undefined && options.permissionMode !== "bypassPermissions");
+  activeClaudeCommands = commandLines;
   claudeTurnEnded = false;
 
   try {
@@ -2658,13 +2772,14 @@ async function handleClaudeSendPrompt(sdk, request) {
         if (message.state === "idle" && resultInputGeneration === promptChannel.generation && backgroundWorkDone()) finishInput();
         continue;
       }
-      if (emitClaudeChildTranscript(message, subagentByToolUseId, nestedAncestorByToolUseId, backgroundState)) continue;
+      if (emitClaudeChildTranscript(message, subagentByToolUseId, nestedAncestorByToolUseId, backgroundState, commandLines)) continue;
+      if (message?.type === "system" && message?.subtype === "task_started") commandLines.runs(message.tool_use_id);
       // Claude auto-continues after background task notifications. Keep the
       // query open so it can inspect the result and finish the turn itself.
       nameResumedClaudeSubagent(message, subagentByToolUseId, backgroundState);
       emitClaudeTaskNotification(message, commandByToolUseId, backgroundState, subagentByToolUseId);
       emitClaudeSdkMessage(message);
-      emitClaudeToolEvents(message, commandByToolUseId, mcpByToolUseId, subagentByToolUseId, query, backgroundState, skillState, callState);
+      emitClaudeToolEvents(message, commandByToolUseId, mcpByToolUseId, subagentByToolUseId, query, backgroundState, skillState, commandLines, announcedDiffs);
       const delta = textFromContent(message?.message?.content ?? message?.content);
       if (message?.type === "assistant" && delta) {
         const unstreamed = claudeUnstreamedText(delta, streamedText);
@@ -2682,9 +2797,11 @@ async function handleClaudeSendPrompt(sdk, request) {
     }
 
     settleClaudeSkills(null, skillState);
+    commandLines.end();
     write({ type: "result", thread_id: sessionId, reply_text: reply });
   } catch (err) {
     settleClaudeSkills(null, skillState);
+    commandLines.end();
     finishInput();
     const stderr = stderrChunks.join("").trim();
     // The GUI matches the sign-in text exactly to offer a sign-in action.
@@ -2696,6 +2813,7 @@ async function handleClaudeSendPrompt(sdk, request) {
     if (activeClaudeQuery === query) {
       activeClaudeQuery = null;
       activeClaudeBackground = null;
+      activeClaudeCommands = null;
     }
   }
 }

@@ -931,7 +931,7 @@ test('mid-task replies are isolated and an add-on rides the next step without be
 });
 
 // Runs a turn whose SDK query stays open until Verde kills Claude Code.
-function interruptedTurn({ before = [], after = [], interrupt = async () => {}, processTable }) {
+function interruptedTurn({ before = [], after = [], interrupt = async () => {}, processTable, request }) {
   const { context, events } = bridge();
   context.processTable = processTable;
   const calls = [];
@@ -952,7 +952,7 @@ function interruptedTurn({ before = [], after = [], interrupt = async () => {}, 
     generator.interrupt = async () => { calls.push('interrupt'); interrupted(); await interrupt(); };
     generator.stopTask = async id => { calls.push(`stop ${id}`); };
     return generator;
-  } }, { prompt: 'test' });
+  } }, { prompt: 'test', ...request });
   return { events, calls };
 }
 const until = async (check) => { while (!check()) await new Promise(resolve => setTimeout(resolve, 5)); };
@@ -1113,6 +1113,175 @@ test('a shell command naming a SKILL.md reports its outcome; others stay as they
     ['b2', 'execute', 'failed', null, 'Exit code 1\ncat: no such file'],
   ]);
   assert.deepEqual(events.filter(e => e.type === 'stream_event').map(e => [e.title, e.body.split('\n')[0]]), [['Ran command', 'ls'], ['Command failed', 'ls'], ['Ran command', 'tail -f /s/tiny/SKILL.md']]);
+});
+
+// ---- When a command's line is written ----
+
+const ASK = Symbol();
+const started = id => ({ type: 'system', subtype: 'task_started', tool_use_id: id });
+const childOf = (parent, message) => ({ ...message, parent_tool_use_id: parent });
+// What a chat shows. `steps` are Claude's messages and functions called in
+// between; `{ [ASK]: id, answer }` is a question, answered by a person.
+async function linesFor(steps, { request = SUPERVISED, query = {} } = {}) {
+  const { context, events } = bridge();
+  const shown = [];
+  const look = () => shown.push(events.length);
+  const calls = new Map();
+  await context.handleClaudeSendPrompt({ query({ prompt, options }) {
+    const messages = (async function* () {
+      await prompt[Symbol.asyncIterator]().next();
+      for (const step of steps) {
+        if (typeof step === 'function') { step({ context, events }); continue; }
+        if (step[ASK] === undefined) {
+          for (const item of step.message?.content ?? []) if (item.type === 'tool_use') calls.set(item.id, item.input);
+          yield step;
+          continue;
+        }
+        const decision = options.canUseTool('Bash', calls.get(step[ASK]), { toolUseID: step[ASK], signal: new AbortController().signal });
+        look();
+        const asked = events.findLast(e => e.type === 'approval_request');
+        context.handleInputLine(JSON.stringify({ type: 'approval_response', request_id: asked.request_id, decision: step.answer }));
+        await decision;
+      }
+      yield turn;
+    })();
+    return Object.assign(messages, query);
+  } }, { prompt: 'test', ...request });
+  // Rows as an app keeps them: an update changes the row of its call.
+  const rows = list => {
+    const found = [];
+    for (const e of list) {
+      if (e.type === 'stream_event') found.push([e.title, e.body]);
+      if (e.type !== 'tool_call_event' || e.kind !== 'execute') continue;
+      const title = e.status === 'failed' ? 'Command failed' : 'Ran command';
+      const row = found.find(r => r.id === e.call_id);
+      if (row) Object.assign(row, { 0: title, 2: e.status, 3: e.error_text });
+      else found.push(Object.assign([title, e.input, e.status, e.error_text], { id: e.call_id }));
+    }
+    return found.map(r => Array.from(r));
+  };
+  return { events, rows: rows(events), atQuestions: shown.map(count => rows(events.slice(0, count))) };
+}
+const bash = (command, id, more = {}) => tool('Bash', { command, ...more }, id);
+const ask = (id, answer) => ({ [ASK]: id, answer });
+const NOT_ALLOWED = "It wasn't allowed, so it didn't run.";
+const quoted = (reason, command) => `${reason}\n\n\`\`\`\n${command}\n\`\`\``;
+
+test('a supervised command gets its line once it may run, and only one', { timeout: 2000 }, async () => {
+  const { rows, atQuestions, events } = await linesFor([
+    bash('make', 'a'), ask('a', 'approve'), toolResult('a', 'secret output'),
+    bash('make test', 'b'), ask('b', 'approve'), toolResult('b', 'Exit code 2\nbroken', true),
+    bash('bash -lc "make clean"', 'c'), ask('c', 'deny'), toolResult('c', 'Denied by user', true),
+    bash('ls', 'd'), toolResult('d', 'a.txt'),
+  ]);
+  const made = ['Ran command', 'make', 'completed', undefined], failed = ['Command failed', 'make test', 'failed', 'Exit code 2\nbroken'];
+  // Verde itself shows the refused one.
+  assert.deepEqual(rows, [made, failed, ['Ran command', 'ls', 'completed', undefined]]);
+  assert.deepEqual(atQuestions, [[], [made], [made, failed]]);
+  assert.ok(!JSON.stringify(events.filter(e => e.type === 'tool_call_event')).includes('secret output'));
+});
+
+test('a command that waits behind a question has no line yet; a running one shows', { timeout: 2000 }, async () => {
+  const now = [];
+  const look = ({ events }) => now.push(events.filter(e => e.type === 'tool_call_event').map(e => `${e.call_id} ${e.status}`));
+  const { rows, atQuestions } = await linesFor([
+    bash('make', 'a'), bash('make install', 'b'), bash('sleep 9', 'c'),
+    ask('a', 'approve'), look, toolResult('a', 'ok'),
+    ask('b', 'deny'), toolResult('b', 'Denied by user', true),
+    look, started('c'), look, toolResult('c', 'ok'),
+  ]);
+  assert.deepEqual(atQuestions[0], []);
+  assert.deepEqual(now, [['a in_progress'], ['a in_progress', 'a completed'], ['a in_progress', 'a completed', 'c in_progress']]);
+  assert.deepEqual(rows.map(r => r[0]), ['Ran command', 'Ran command']);
+});
+
+test('a command Claude Code turns down by itself says why, whatever it is called', { timeout: 2000 }, async () => {
+  for (const text of [
+    'Permission to use Bash with command whoami has been denied.',
+    'PreToolUse:Bash hook error: [./check]: no',
+    'This command requires approval',
+    '<tool_use_error>Cancelled: parallel tool call</tool_use_error>',
+  ]) for (const request of [SUPERVISED, { approval_policy: 'never', sandbox_mode: 'workspace_write' }]) {
+    const { rows } = await linesFor([bash('echo ``` $X', 'a'), toolResult('a', text, true)], { request });
+    assert.deepEqual(rows, [['Command not run', `Claude Code didn't run it: ${text}\n\n\`\`\`\`\necho \`\`\` $X\n\`\`\`\``]]);
+  }
+  const { rows } = await linesFor([bash('./x', 'a'), toolResult('a', 'Exit code 1\nthis requires approval', true)]);
+  assert.equal(rows[0][0], 'Command failed');
+});
+
+test('a background command of a supervised chat starts its lines when it may run', { timeout: 5000 }, async () => {
+  const asked = [];
+  const query = { backgroundTasks: async id => { asked.push(id); return true; } };
+  const own = { run_in_background: true };
+  const { rows, atQuestions } = await linesFor([
+    bash('make', 'a', own), ask('a', 'approve'), started('a'), toolResult('a', 'Command running in background with ID: x'),
+    { type: 'system', subtype: 'task_notification', tool_use_id: 'a', status: 'completed', summary: 'done' },
+    bash('make b', 'b', own), ask('b', 'deny'), toolResult('b', 'Denied by user', true),
+    bash('gh run watch 1', 'c'), ask('c', 'approve'), toolResult('c', 'ok'),
+    { type: 'system', subtype: 'task_notification', tool_use_id: 'c', status: 'completed' },
+    bash('npm run dev', 'd'), ask('d', 'approve'), toolResult('d', 'Verde background task started.'),
+    bash('npm run dev', 'e'), ask('e', 'deny'), toolResult('e', 'Denied by user', true),
+  ], { query });
+  assert.deepEqual(rows.map(r => [r[0], r[1].split('\n')[0]]), [
+    ['Ran command', 'make'], ['Background command', 'make'], ['Background task completed', 'make'],
+    ['Ran command', 'gh run watch 1'], ['Background command', 'gh run watch 1'], ['Background task completed', 'gh run watch 1'],
+    ['Ran command', 'npm run dev'], ['Background command', 'npm run dev'],
+  ]);
+  assert.deepEqual(atQuestions.map(r => r.length), [0, 3, 3, 6, 8]);
+  assert.deepEqual(asked, ['c']);
+});
+
+test('a sub-agent\'s commands follow the same rule in its own transcript', { timeout: 2000 }, async () => {
+  const seen = [];
+  const entries = ({ events }) => events.filter(e => e.transcript).flatMap(e => e.transcript.trim().split('\n').map(line => JSON.parse(line)));
+  const look = at => seen.push(entries(at).map(e => [e.type, e.id, e.kind, e.title]));
+  const all = await linesFor([
+    tool('Agent', { description: 'child', prompt: 'p' }, 'agent'),
+    childOf('agent', bash('make', 'a')), look, ask('a', 'approve'), look, childOf('agent', toolResult('a', 'ok')),
+    childOf('agent', bash('make b', 'b')), look, ask('b', 'deny'), childOf('agent', toolResult('b', 'Denied by user', true)),
+    childOf('agent', bash('sleep 9', 'c')), started('c'), look, childOf('agent', toolResult('c', 'ok')),
+    childOf('agent', tool('Read', { file_path: '/x' }, 'd')), look,
+  ]);
+  const [none, running, second, third, read] = seen;
+  assert.deepEqual(none, []);
+  assert.deepEqual(running, [['tool_use', 'a', 'execute', '']]);
+  assert.equal(second.length, 2);
+  assert.deepEqual(entries(all).slice(2, 4), [
+    { type: 'tool_use', id: 'b', kind: 'other', title: 'Command not run', input: 'make b' },
+    { type: 'tool_result', id: 'b', is_error: true, output: NOT_ALLOWED },
+  ]);
+  assert.deepEqual(third.at(-1), ['tool_use', 'c', 'execute', '']);
+  assert.deepEqual(read.at(-1), ['tool_use', 'd', 'read', 'Read /x']);
+  assert.deepEqual(all.rows, []);
+});
+
+test('with full access the lines are as before', { timeout: 2000 }, async () => {
+  const seen = [];
+  const look = ({ events }) => seen.push(events.filter(e => e.type === 'stream_event').length);
+  const { rows, events } = await linesFor([
+    bash('ls', 'a'), look, toolResult('a', 'ok'), bash('false', 'b'), look, toolResult('b', 'Exit code 1', true),
+    tool('Agent', { description: 'child', prompt: 'p' }, 'agent'), childOf('agent', bash('make', 'c')),
+  ], { request: FULL_ACCESS });
+  assert.deepEqual(rows, [['Ran command', 'ls'], ['Ran command', 'false'], ['Command failed', 'false\n\nExit code 1']]);
+  assert.deepEqual(seen, [1, 2]);
+  assert.equal(JSON.parse(events.findLast(e => e.transcript).transcript).kind, 'execute');
+});
+
+test('Stop says of a waiting command that it did not run, unless one was running', { timeout: 2000 }, async () => {
+  for (const [processTable, title, reason] of [
+    ['  2 1 1 Sl\n  3 2 1 Sl\n', 'Command not run', 'The turn ended before it ran.'],
+    ['  2 1 1 Sl\n  5 2 5 Ss\n', 'Command stopped', 'The turn ended. It may have run in part.'],
+  ]) {
+    let reads = 0;
+    const { events } = interruptedTurn({
+      request: SUPERVISED, before: [state('running'), bash('make', 'a')], processTable: () => reads++ ? '' : processTable,
+      // Claude Code says this of a command that was running too.
+      after: [toolResult('a', "The user doesn't want to proceed with this tool use. The tool use was rejected", true), aborted, state('idle')],
+    });
+    await until(() => answered(events));
+    assert.deepEqual(events.filter(e => e.type === 'stream_event').map(e => [e.title, e.body]), [[title, quoted(reason, 'make')]]);
+    assert.equal(events.at(-1).type, 'interrupted');
+  }
 });
 
 // ---- The chat key on the chat's own `verde` server ----
@@ -1397,7 +1566,7 @@ async function supervisedTurn(answers) {
 
 test('a supervised chat reports no command and no change before the answer', { timeout: 2000 }, async () => {
   const { events, seen } = await supervisedTurn(['approve', 'approve']);
-  assert.deepEqual(seen[0], ['tool_call_event', 'approval_request']);
+  assert.deepEqual(seen[0], ['approval_request']);
   assert.ok(!seen[1].includes('diff_event'));
   assert.deepEqual(events.filter(e => e.type === 'tool_call_event').map(e => [e.call_id, e.kind, e.status]), [['b1', 'execute', 'in_progress'], ['b1', 'execute', 'completed']]);
   assert.deepEqual(events.filter(e => e.type === 'diff_event').map(e => e.files[0].path), ['a.txt']);
