@@ -243,10 +243,10 @@ verde live chat approve --pane <pane-id> --decision approve|deny [--call <id>] [
 - `open --parent-thread-id <id>` links the new chat to an existing chat (for
   example a Companion delegating work), so it shows in that chat's crew and
   reports back to it, the same as MCP `open_chat` with `parent_thread_id`.
-- `open --access supervised` makes the new chat ask before it acts; chats you
-  open have full access otherwise. When an agent runs the command, the chat is
-  supervised while any supervised chat is running, and `--access full_access` is
-  then refused.
+- `open --access supervised` opens the new chat as
+  [**Supervised**](/docs/chat#configure-a-run); chats you open have full access
+  otherwise. When an agent runs the command, the chat is supervised while any
+  supervised chat is running, and `--access full_access` is then refused.
 - An agent can change the effort of a chat it started or orchestrates:
   `verde live chat send --thread <id> --reasoning <effort> --parent-thread-id <own-thread-id>`.
   It applies from that turn on. An effort the model does not support is refused
@@ -531,9 +531,10 @@ discovery.
 - `approve_chat_turn` answers only for chats the calling agent is proven to
   have started, itself or through a schedule it made. For any other chat, and
   always for the agent's own, it returns `access_denied` and the request waits
-  for you. Chats running on Claude (2.1.326 or newer), Grok, Cursor, Antigravity,
-  fx or Muse can prove that with Verde's MCP integration on, and so can
-  companions on Codex, OpenCode and Pi.
+  for you. Chats running on Claude (2.1.326 or newer), Codex (0.146.0 or newer,
+  on Windows 0.149.0), Grok, Cursor, Antigravity, fx or Muse can prove that with
+  Verde's MCP integration on, and so can companions on OpenCode, Pi and an older
+  Codex.
 - Capabilities are granular: a tool that cannot run in the current
   configuration returns `capability_unavailable` instead of failing
   ambiguously. Discover the active surface with `verde capabilities --json`.

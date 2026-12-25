@@ -43,14 +43,18 @@ On a paired host, the values are checked against that host's model list.
 
 ### Access
 
-A chat an agent opens never gets more access than the chat that opens it. From
-a chat with full access it has full access; from a supervised chat it is
-supervised, and so are the chats it opens itself. What counts is the level of
-the opener's running turn. The result's `access_mode` says what the chat got,
-and `access_note` why.
+A chat an agent opens gets at most the access of the chat that opens it, apart
+from the gaps named at the end of this section. From a chat with full access it
+has full access; from a supervised chat it is supervised, and so are the chats
+it opens itself. What counts is the level of the opener's running turn. The
+result's `access_mode` says what the chat got, and `access_note` why.
 
 - `open_chat` takes `access_mode: "supervised"` to ask for less. Asking for more
   than you have is refused with `access_denied`, and no chat is created.
+- Supervised doesn't mean that an agent asks before everything it does. Codex
+  works inside its sandbox without asking, and asks when it needs more. Verde's
+  own tools don't ask first in Codex, so a supervised Codex chat can still use
+  them, including to write to a terminal and to answer for chats it opened.
 - Verde can't make OpenCode, Pi and custom agents ask before they act. Where a
   chat would have to be supervised, these are refused rather than opened as
   supervised in name only.
@@ -98,7 +102,8 @@ Nothing changes for chats the user opens in an app or at a shell prompt. The
 rule is `packages/desktop/src/daemon/access_level.zig`. It covers opening chats,
 not sending work to a chat that already has full access, and it can't see an
 agent that poses as the user (`daemon/approval_policy.zig`) or one started in a
-terminal.
+terminal. Something that a supervised Codex chat without a key (see below) left
+running can still open a chat with full access once that chat's turn has ended.
 
 Completion, failure, cancellation, and approval-needed events enter a durable
 outbox. A running parent receives a steering message when its provider supports

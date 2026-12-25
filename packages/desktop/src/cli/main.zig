@@ -1071,8 +1071,8 @@ fn finishScheduleCommand(allocator: std.mem.Allocator, out: output.Output, respo
     }
 }
 
-/// Whether the new chats of a schedule ask before they act. A chat that exists
-/// has its own access.
+/// Whether the new chats of a schedule are supervised. A chat that exists has
+/// its own access.
 fn scheduleIsSupervised(schedule: std.json.ObjectMap) bool {
     const target = schedule.get("target") orelse return false;
     if (target != .object or !std.mem.eql(u8, jsonString(target.object.get("kind") orelse .null) orelse "", "new_chat")) return false;
@@ -1104,7 +1104,7 @@ fn writeScheduleDetails(w: *std.Io.Writer, schedule: std.json.ObjectMap, all: bo
     if (provider == null)
         try w.writeAll("  access: that of the chat it writes to\n")
     else if (scheduleIsSupervised(schedule))
-        try w.print("  access: supervised, so its chats ask before they act; `verde schedule access {s} full_access` changes that\n", .{id})
+        try w.print("  access: supervised; `verde schedule access {s} full_access` changes that\n", .{id})
     else
         try w.writeAll("  access: full access\n");
     if (all) try w.print("  prompt: {s}\n", .{jsonString(schedule.get("prompt") orelse .null) orelse ""});
@@ -6737,7 +6737,7 @@ const OPEN_CHAT_MCP_INPUTS = [_]McpToolInput{
     .{ .name = "reasoning_effort", .type_name = "string", .description = "Effort for this task. Always choose one: low or medium suits most work, high suits complex work; when omitted the chat runs on Auto. Typical values: low, medium, high, xhigh, max. An unsupported value is refused with the valid ones for the model. OpenCode and Cursor take reasoning_variant instead." },
     .{ .name = "reasoning_variant", .type_name = "string", .description = "Effort for OpenCode and Cursor models, which use model-specific values (list_models shows them); cannot be combined with reasoning_effort." },
     .{ .name = "fast_mode", .type_name = "boolean", .description = "Optional explicit Fast setting. Pass false to guarantee Fast is off." },
-    .{ .name = "access_mode", .type_name = "string", .enum_values = &.{ "supervised", "full_access" }, .description = "Optional. The chat gets your own access level when omitted. Pass supervised to make it ask before it acts; asking for more than you have is refused." },
+    .{ .name = "access_mode", .type_name = "string", .enum_values = &.{ "supervised", "full_access" }, .description = "Optional. The chat gets your own access level when omitted. Pass supervised to give it less; asking for more than you have is refused." },
     .{ .name = "target_pane_id", .type_name = "integer", .description = "Optional pane beside which to place the chat; defaults to the workspace's focused pane." },
     .{ .name = "axis", .type_name = "string", .description = "Optional split axis: horizontal or vertical; defaults to horizontal." },
     .{ .name = "present", .type_name = "boolean", .description = "Open the chat in its own desktop tabspace (without taking focus). Default false: the chat runs in the background, listed in the sidebar while it works, and the user can open it or drag it into a tab. Pass true only when the user asks to see it; present_chat shows it later. A target_pane_id implies true." },
@@ -6878,7 +6878,7 @@ const SCHEDULE_CREATE_MCP_INPUTS = [_]McpToolInput{
     .{ .name = "parent_thread_id", .type_name = "string", .description = "Your Verde local thread id. New chats a run opens are linked under it and report their results back to you." },
     .{ .name = "parent_workspace_id", .type_name = "string", .description = "Optional workspace of parent_thread_id; resolved automatically when omitted." },
     .{ .name = "enabled", .type_name = "boolean", .description = "Optional; defaults to true. Pass false to create it paused." },
-    .{ .name = "access_mode", .type_name = "string", .enum_values = &.{ "supervised", "full_access" }, .description = "Optional, for the new chats its runs open. They get your own access level when omitted; supervised makes them ask before they act, and more than you have is refused." },
+    .{ .name = "access_mode", .type_name = "string", .enum_values = &.{ "supervised", "full_access" }, .description = "Optional, for the new chats its runs open. They get your own access level when omitted; supervised gives them less, and more than you have is refused." },
     .{ .name = "created_by", .type_name = "string", .description = "Optional label for who created it, such as companion; defaults to mcp." },
     OPTIONAL_CALLER_TOKEN_MCP_INPUT,
 };
@@ -12570,7 +12570,7 @@ test "schedule show and access say what access its chats have" {
     ;
     const Case = struct { id: []const u8, supervised: bool, text: []const u8 };
     for ([_]Case{
-        .{ .id = "sch-1", .supervised = true, .text = "  opens a new codex chat in workspace ws with gpt-5\n  access: supervised, so its chats ask before they act; `verde schedule access sch-1 full_access` changes that\n  prompt: Check CI\n" },
+        .{ .id = "sch-1", .supervised = true, .text = "  opens a new codex chat in workspace ws with gpt-5\n  access: supervised; `verde schedule access sch-1 full_access` changes that\n  prompt: Check CI\n" },
         .{ .id = "sch-2", .supervised = false, .text = "  opens a new pi chat in workspace ws\n  access: full access\n  prompt: ping\n" },
         .{ .id = "sch-3", .supervised = false, .text = "  writes to chat t-1 in workspace ws\n  access: that of the chat it writes to\n  prompt: ping\n" },
     }) |case| {

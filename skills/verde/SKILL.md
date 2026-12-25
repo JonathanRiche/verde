@@ -79,9 +79,11 @@ Full parameter lists: [references/mcp-tools.md](references/mcp-tools.md) and
    `opencode`, `cursor`), optional `model` / `reasoning_effort`, and
    `parent_thread_id` = **your** thread id. It returns the child's
    `local_thread_id` and shows it beside you without taking focus.
-   The child never gets more access than you have: `access_mode` in the result
-   says what it got. If you are supervised, use a provider that asks before it
-   acts (not `opencode` or `pi`).
+   The child gets at most the access you have: `access_mode` in the result
+   says what it got. If you are supervised, `opencode`, `pi` and custom
+   agents are refused. Verde's own tools don't ask first in Codex, so a
+   supervised Codex chat can still use them, including to write to a terminal
+   and to answer for chats it opened.
 3. `send_chat_message` with `workspace_id`, `local_thread_id`, a self-contained
    `prompt`, `parent_thread_id`, and a short `title`. It returns a `turn_id`. If
    the child is busy, the prompt is queued as its next turn.

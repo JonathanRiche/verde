@@ -44,9 +44,11 @@ pub fn parse(text: ?[]const u8) error{InvalidParams}!?Level {
     return std.meta.stringToEnum(Level, text orelse return null) orelse error.InvalidParams;
 }
 
-/// Whether a supervised chat of this provider asks before it acts. OpenCode
-/// allows everything unless its user set it up otherwise, Pi has no approvals
-/// at all, and what a custom agent does is up to that agent.
+/// Whether this provider's agent can be made to ask at all. When it asks is up
+/// to the agent: Codex works in its sandbox without asking, and never asks for
+/// Verde's own tools (providers/mcp.zig). OpenCode allows everything unless its
+/// user set it up otherwise, Pi has no approvals at all, and what a custom agent
+/// does is up to that agent.
 pub fn asksFirst(provider: provider_types.Provider) bool {
     return switch (provider) {
         .claude, .codex, .cursor, .grok, .antigravity, .fx, .muse => true,
@@ -133,10 +135,10 @@ pub fn decide(arena: std.mem.Allocator, limit: Limit, asked: ?Level, provider: [
     return .{ .granted = .{
         .level = level,
         .note = if (level != limit.level)
-            "Supervised, as you asked: it asks before it acts."
+            "Supervised, as you asked."
         else switch (level) {
             .full_access => try std.fmt.allocPrint(arena, "Full access, {s}.", .{why}),
-            .supervised => try std.fmt.allocPrint(arena, "Supervised, {s}: it asks before it acts.{s}", .{
+            .supervised => try std.fmt.allocPrint(arena, "Supervised, {s}.{s}", .{
                 why, if (limit.reason == .unproven) " The user can change this chat's access." else "",
             }),
         },
@@ -172,10 +174,10 @@ pub fn decideSchedule(arena: std.mem.Allocator, limit: Limit, asked: ?Level, can
     return .{ .granted = .{
         .level = level,
         .note = if (level != limit.level)
-            "The chats of this schedule are supervised, as you asked: they ask before they act."
+            "The chats of this schedule are supervised, as you asked."
         else switch (level) {
             .full_access => try std.fmt.allocPrint(arena, "The chats of this schedule have full access, {s}.", .{why}),
-            .supervised => try std.fmt.allocPrint(arena, "The chats of this schedule are supervised, {s}: they ask before they act.", .{why}),
+            .supervised => try std.fmt.allocPrint(arena, "The chats of this schedule are supervised, {s}.", .{why}),
         },
         .named = true,
     } };

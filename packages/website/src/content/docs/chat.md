@@ -51,15 +51,18 @@ The **Run** pill groups the settings that affect the next agent run:
   reasoning-effort control.
 - **Speed** appears for Codex and for Cursor models that support fast mode.
   Choose **Default** or **Fast**.
-- **Access** is always available. **Supervised** asks before risky commands;
-  **Full access** lets the agent run commands without asking first.
+- **Access** is always available. **Supervised** limits what the agent does
+  without asking; how much depends on the agent, see below. **Full access** lets
+  the agent run commands without asking first.
 
 For Claude, **Default** is always the current Opus (Opus 5.6 with Claude Code
 2.1.354 or later). It does not follow your Claude plan's default or the model in
 `~/.claude/settings.json`; pick Sonnet or a pinned version such as Opus 5.5
 yourself if you want one.
 
-OpenCode, Pi and custom agents don't ask, even when set to **Supervised**.
+OpenCode, Pi and custom agents don't ask, even when set to **Supervised**. Codex
+works in the chat's folders without asking, and asks when it needs more. It can
+use Verde's own tools without asking, too.
 
 A chat that an agent opens gets at most the access of the chat that opened it, so
 a supervised chat can only open supervised ones, and none with OpenCode, Pi or a
@@ -212,8 +215,8 @@ forms are not supported yet; Verde marks the input request unsupported and
 declines it rather than guessing an answer.
 
 Agents can't approve their own requests or those of chats they didn't start.
-A companion, or a chat running on Claude, Grok, Cursor, Antigravity, fx or
-Muse, can answer for the chats it opened itself while it is working, and for the
+A companion, or a chat running on Claude, Codex (0.146.0 or newer, on Windows
+0.149.0), Grok, Cursor, Antigravity, fx or Muse, can answer for the chats it opened itself while it is working, and for the
 chats opened by a schedule or routine it made. Stopping a chat that waits for an
 approval ends its request, so the same applies: only you, or the chat that
 started it, can stop it then.

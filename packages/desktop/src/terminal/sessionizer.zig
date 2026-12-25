@@ -20684,7 +20684,7 @@ fn remoteOpenChatResponse(
         .fast_mode = fast_mode,
         // The host holds every turn from here to this device's limit there.
         .access_mode = @tagName(if (host_capped) .supervised else access.level),
-        .access_note = if (host_capped and access.level != .supervised) "Supervised, because this machine may not have more there: it asks before it acts." else access.note,
+        .access_note = if (host_capped and access.level != .supervised) "Supervised, because this machine may not have more there." else access.note,
         .presented = false,
         .rule_applied = link_rule_applied,
         .next_step = "Chat created and idle — no turn has started yet. Call send_chat_message with this local_thread_id to start work.",
@@ -24523,7 +24523,7 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
                     else if (before != null and before.?.access_mode == .supervised)
                         try std.fmt.allocPrint(arena, "The chats of this schedule stay supervised. Only the user can change that, with `verde schedule access {s} full_access`.", .{id})
                     else
-                        try std.fmt.allocPrint(arena, "The chats of this schedule are supervised from now on, {s}: they ask before they act. Only the user can change that, with `verde schedule access {s} full_access`.", .{ most.reason.sentence(.supervised), id });
+                        try std.fmt.allocPrint(arena, "The chats of this schedule are supervised from now on, {s}. Only the user can change that, with `verde schedule access {s} full_access`.", .{ most.reason.sentence(.supervised), id });
                 };
                 break :blk after;
             };
@@ -24591,9 +24591,9 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
                 try writeAccessNote(&s, level, if (level == .full_access)
                     "This run's chat has full access, as the schedule says."
                 else if (own_access == .supervised)
-                    "This run's chat is supervised, like all chats of this schedule: it asks before it acts."
+                    "This run's chat is supervised, like all chats of this schedule."
                 else
-                    try std.fmt.allocPrint(arena, "This run's chat is supervised, {s}: it asks before it acts. The schedule itself is unchanged.", .{most.reason.sentence(.supervised)}));
+                    try std.fmt.allocPrint(arena, "This run's chat is supervised, {s}. The schedule itself is unchanged.", .{most.reason.sentence(.supervised)}));
             };
             try s.endObject();
             try s.endObject();
