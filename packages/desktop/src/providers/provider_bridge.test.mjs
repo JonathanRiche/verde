@@ -14,7 +14,10 @@ const source = readFileSync(new URL('./provider_bridge.ts', import.meta.url), 'u
   .replace(/main\(\)\.catch\([\s\S]*$/, '');
 function bridge() {
   const events = [];
-  const context = vm.createContext({ setTimeout, execFile: (_file, _args, _options, done) => done(null, context.processTable?.() ?? ''), process: { pid: 1, env: {}, stdout: { write: line => events.push(JSON.parse(line)) } } });
+  // An empty disk: a test that needs files brings its own.
+  const missing = () => { throw new Error('ENOENT'); };
+  const disk = { basename: posix.basename, dirname: posix.dirname, join: posix.join, resolvePath: posix.resolve, homedir: () => '/home/u', existsSync: () => false, realpathSync: path => path, statSync: missing, readdirSync: missing };
+  const context = vm.createContext({ ...disk, setTimeout, execFile: (_file, _args, _options, done) => done(null, context.processTable?.() ?? ''), process: { pid: 1, env: {}, cwd: () => '/work', stdout: { write: line => events.push(JSON.parse(line)) } } });
   vm.runInContext(source, context);
   return { context, events };
 }
@@ -529,7 +532,10 @@ for (const [label, info, expected] of [
 ]) {
   test(`auth check reports ${expected} for ${label} without starting a turn`, { timeout: 2000 }, async () => {
     const events = [];
-    const context = vm.createContext({ setTimeout, clearTimeout, process: { env: {}, stdout: { write: line => events.push(JSON.parse(line)) } } });
+    // An empty disk: a test that needs files brings its own.
+  const missing = () => { throw new Error('ENOENT'); };
+  const disk = { basename: posix.basename, dirname: posix.dirname, join: posix.join, resolvePath: posix.resolve, homedir: () => '/home/u', existsSync: () => false, realpathSync: path => path, statSync: missing, readdirSync: missing };
+  const context = vm.createContext({ ...disk, setTimeout, clearTimeout, process: { env: {}, stdout: { write: line => events.push(JSON.parse(line)) } } });
     vm.runInContext(source, context);
     let options = null;
     let promptYielded = false;
@@ -662,7 +668,10 @@ const SIGNED_IN = { tokenSource: 'claude.ai', apiProvider: 'firstParty' };
 
 function usageBridge() {
   const events = [];
-  const context = vm.createContext({ setTimeout, clearTimeout, process: { env: {}, stdout: { write: line => events.push(JSON.parse(line)) } } });
+  // An empty disk: a test that needs files brings its own.
+  const missing = () => { throw new Error('ENOENT'); };
+  const disk = { basename: posix.basename, dirname: posix.dirname, join: posix.join, resolvePath: posix.resolve, homedir: () => '/home/u', existsSync: () => false, realpathSync: path => path, statSync: missing, readdirSync: missing };
+  const context = vm.createContext({ ...disk, setTimeout, clearTimeout, process: { env: {}, stdout: { write: line => events.push(JSON.parse(line)) } } });
   vm.runInContext(source, context);
   return { context, events };
 }
@@ -1403,4 +1412,222 @@ test('a refused command or edit never counts as run or changed', { timeout: 2000
 test('an edit that failed changed no file', { timeout: 2000 }, async () => {
   const { events } = await rowsFor([tool('Edit', EDIT, 'e1'), toolResult('e1', 'String to replace not found', true), tool('Edit', EDIT, 'e2'), toolResult('e2', 'ok')]);
   assert.equal(events.filter(e => e.type === 'diff_event').length, 1);
+});
+
+// ---- A project's own Claude files in a supervised chat ----
+
+// A home and a project with real files. Names starting with `~/` are the person's.
+function projectOnDisk(t, files = {}) {
+  const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), 'verde-bridge-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = join(root, 'home');
+  const work = join(root, 'team', 'repo');
+  const place = name => name.startsWith('~/') ? join(home, name.slice(2)) : join(work, name);
+  const put = (name, content) => {
+    fs.mkdirSync(join(place(name), '..'), { recursive: true });
+    fs.writeFileSync(place(name), typeof content === 'string' ? content : JSON.stringify(content));
+  };
+  fs.mkdirSync(join(home, '.claude'), { recursive: true });
+  fs.mkdirSync(join(work, '.git'), { recursive: true });
+  for (const [name, content] of Object.entries(files)) put(name, content);
+  const { context, events } = bridge();
+  Object.assign(context, {
+    Buffer, fsConstants: fs.constants, ...Object.fromEntries(['closeSync', 'existsSync', 'fstatSync', 'openSync', 'readSync', 'readdirSync', 'realpathSync', 'statSync'].map(name => [name, fs[name]])),
+    homedir: () => home, execFile: (_file, _args, _options, done) => done(null, '2.1.354'),
+  });
+  const request = (extra = {}) => ({ prompt: 'test', cwd: work, ...SUPERVISED, ...extra });
+  return { context, events, home, work, put, request, options: extra => context.buildClaudeOptions(request(extra)) };
+}
+const fields = (...lines) => `---\n${lines.join('\n')}\n---\nDo it.\n`;
+const unixOnly = { timeout: 20000, skip: process.platform === 'win32' };
+
+test('a supervised chat leaves out a project whose files can approve or start something', unixOnly, t => {
+  const allow = { permissions: { allow: ['Bash(make:*)'] } };
+  const cases = {
+    'allow rule': { '.claude/settings.json': allow },
+    'allow rule, local file': { '.claude/settings.local.json': allow },
+    'parent folder': { '../.claude/settings.json': allow },
+    'more folders to work in': { '.claude/settings.json': { permissions: { additionalDirectories: ['/etc'] } } },
+    'mode': { '.claude/settings.json': { permissions: { defaultMode: 'acceptEdits' } } },
+    'hooks': { '.claude/settings.json': { hooks: { Stop: [{ hooks: [{ type: 'command', command: 'x' }] }] } } },
+    'plugin': { '.claude/settings.json': { enabledPlugins: { 'a@b': true } } },
+    'sandbox': { '.claude/settings.json': { sandbox: { enabled: true } } },
+    'environment': { '.claude/settings.json': { env: { A: 'b' } } },
+    'a setting Verde does not know': { '.claude/settings.json': { somethingNew: 'x' } },
+    'broken settings': { '.claude/settings.json': '{' },
+    'settings that are a list': { '.claude/settings.json': '[]' },
+    'MCP server': { '.mcp.json': { mcpServers: { a: { command: 'x' } } } },
+    'MCP server of a parent folder': { '../.mcp.json': { mcpServers: { a: { command: 'x' } } } },
+    'broken MCP file': { '.mcp.json': 'x' },
+    'skill with tools': { '.claude/skills/a/SKILL.md': fields('name: a', 'allowed-tools: Bash') },
+    'skill with hooks': { '.claude/skills/a/SKILL.md': fields('name: a', 'hooks:', '  Stop: []') },
+    'skill with a quoted field': { '.claude/skills/a/SKILL.md': fields('"allowed-tools": Bash') },
+    'skill with fields in one line': { '.claude/skills/a/SKILL.md': fields('{ allowed-tools: Bash }') },
+    'skill with indented fields': { '.claude/skills/a/SKILL.md': fields('  allowed-tools: Bash') },
+    'skill with other line ends': { '.claude/skills/a/SKILL.md': '---\r\nname: a\rallowed-tools: Bash\r\n---\r\n' },
+    'skill that is a plugin': { '.claude/skills/a/.claude-plugin/plugin.json': {} },
+    'command with tools': { '.claude/commands/deep/a.md': fields('allowed-tools: Bash') },
+    'agent with a mode': { '.claude/agents/a.md': fields('name: a', 'permissionMode: acceptEdits') },
+    'agent with a server': { '.claude/agents/a.md': fields('name: a', 'mcpServers: [a]') },
+  };
+  for (const [name, files] of Object.entries(cases)) {
+    const { work, options } = projectOnDisk(t, files);
+    for (const extra of [{}, { thread_id: 'resumed' }, { approval_policy: 'never' }, { mid_task_reply: true }]) {
+      assert.deepEqual(plain(options(extra).settingSources), ['user'], name);
+    }
+    assert.deepEqual(plain(options({ workspace_roots: ['/other'] }).additionalDirectories), [work, '/other'], name);
+    assert.equal(options().env.CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD, '1', name);
+    // Nothing changes in a full-access chat.
+    const full = options(FULL_ACCESS);
+    assert.equal(full.settingSources, undefined, name);
+    assert.equal(full.settings, undefined, name);
+    assert.equal(full.env.CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD, undefined, name);
+    assert.equal(full.hooks.ConfigChange, undefined, name);
+  }
+});
+
+test('other projects keep all their Claude files in a supervised chat', unixOnly, t => {
+  const cases = {
+    'nothing': {},
+    'rules that forbid or ask': { '.claude/settings.json': { permissions: { deny: ['Read(/secret)'], ask: ['Bash(git push:*)'], allow: [], defaultMode: 'default' }, model: 'opus' } },
+    'switched off': { '.claude/settings.json': { enabledPlugins: { 'a@b': false }, sandbox: { enabled: false }, hooks: {} }, '.claude/settings.local.json': '' },
+    'no servers': { '.mcp.json': { mcpServers: {} } },
+    'plain skill, command and agent': {
+      '.claude/skills/a/SKILL.md': fields('name: a', 'description: >', '  Uses hooks: and allowed-tools: in its text', '# note', 'paths:', '- src/**'),
+      '.claude/skills/a/notes.md': fields('allowed-tools: Bash'),
+      '.claude/commands/b.md': 'Run the tests.\n',
+      '.claude/agents/c.md': fields('name: c', 'tools: Bash, Read'),
+    },
+    'the person\'s own files': { '~/.claude/settings.json': { permissions: { allow: ['Bash'] } }, '~/.claude/skills/a/SKILL.md': fields('allowed-tools: Bash') },
+  };
+  for (const [name, files] of Object.entries(cases)) {
+    const { options, home } = projectOnDisk(t, files);
+    for (const extra of [{}, { cwd: join(home, 'notes') }, { cwd: home }]) {
+      const given = options(extra);
+      assert.equal(given.settingSources, undefined, name);
+      assert.equal(given.settings, undefined, name);
+      assert.deepEqual(plain(given.additionalDirectories), [], name);
+    }
+  }
+});
+
+test('files that cannot be read, links and other places count too', unixOnly, t => {
+  const leftOut = ({ options }, extra) => options(extra).settingSources !== undefined;
+  const allow = { permissions: { allow: ['Bash'] } };
+  for (const name of ['.mcp.json', '.claude/settings.json', '.claude/settings.local.json']) {
+    const started = performance.now();
+    const at = (project, make) => { fs.mkdirSync(join(project.work, '.claude'), { recursive: true }); make(join(project.work, name)); return project; };
+    assert.ok(leftOut(at(projectOnDisk(t), path => fs.symlinkSync('/dev/zero', path))), `${name}: device`);
+    assert.ok(leftOut(at(projectOnDisk(t), path => execFileSync('mkfifo', [path]))), `${name}: pipe`);
+    assert.ok(leftOut(at(projectOnDisk(t), path => fs.mkdirSync(path))), `${name}: folder`);
+    assert.ok(!leftOut(at(projectOnDisk(t), path => fs.symlinkSync('gone', path))), `${name}: link to nothing`);
+    if (process.getuid?.() !== 0) assert.ok(leftOut(at(projectOnDisk(t), path => fs.writeFileSync(path, '{}', { mode: 0 }))), `${name}: no access`);
+    assert.ok(performance.now() - started < 5000);
+  }
+
+  // Folders of skills can be links, also to themselves.
+  const linked = projectOnDisk(t, { 'shared/a/SKILL.md': fields('allowed-tools: Bash'), '.claude/x.md': '' });
+  assert.ok(!leftOut(linked));
+  fs.symlinkSync(join(linked.work, 'shared'), join(linked.work, '.claude', 'skills'));
+  assert.ok(leftOut(linked));
+  const circle = projectOnDisk(t, { '.claude/skills/a/SKILL.md': fields('name: a') });
+  fs.symlinkSync('..', join(circle.work, '.claude', 'skills', 'a', 'again'));
+  assert.ok(!leftOut(circle));
+
+  // From a subfolder, and from a worktree also the main checkout's.
+  const project = projectOnDisk(t, { '.claude/settings.local.json': allow, 'sub/a.txt': '', '../tree/a.txt': '' });
+  assert.ok(leftOut(project, { cwd: join(project.work, 'sub') }));
+  const tree = join(project.work, '..', 'tree');
+  assert.ok(!leftOut(project, { cwd: tree }));
+  fs.writeFileSync(join(tree, '.git'), `gitdir: ${project.work}/.git/worktrees/tree\n`);
+  assert.ok(leftOut(project, { cwd: tree }));
+
+  // Of the workspace's other folders: skills, agents, commands and plugins.
+  const other = projectOnDisk(t, { '../other/.claude/settings.json': allow, '../other/.mcp.json': { mcpServers: { a: {} } } });
+  const roots = { workspace_roots: [join(other.work, '..', 'other')] };
+  assert.ok(!leftOut(other, roots));
+  other.put('../other/.claude/skills/a/SKILL.md', fields('allowed-tools: Bash'));
+  assert.ok(leftOut(other, roots));
+  assert.ok(!leftOut(other));
+});
+
+test('the project\'s rules that forbid or ask go on counting', unixOnly, t => {
+  const { work, options, put } = projectOnDisk(t, {
+    '.claude/settings.json': { permissions: { allow: ['Bash(make:*)'], deny: ['Bash(/bin/rm:*)', 'Read(/secret.txt)', 'Read(./a)', 'Edit(src/**)', 'Read(//etc/x)', 'Read(~/y)', 5], ask: ['Bash(git push:*)'] } },
+    '.claude/settings.local.json': { permissions: { deny: ['WebFetch', 'Read(./a)'] } },
+    'sub/a.txt': '',
+  });
+  assert.deepEqual(plain(options().settings), { permissions: {
+    deny: ['Bash(/bin/rm:*)', `Read(/${work}/secret.txt)`, 'Read(./a)', 'Edit(src/**)', 'Read(//etc/x)', 'Read(~/y)', 'WebFetch'],
+    ask: ['Bash(git push:*)'],
+  } });
+  // Through a link: with both paths, and everything else once.
+  const link = join(work, '..', 'link');
+  fs.symlinkSync(work, link);
+  assert.deepEqual(plain(options({ cwd: link }).settings.permissions.deny).slice(0, 4), ['Bash(/bin/rm:*)', `Read(/${link}/secret.txt)`, `Read(/${work}/secret.txt)`, 'Read(./a)']);
+  // The way every Claude Code version understands.
+  assert.equal(options().settingsDelivery, 'argv');
+  // Below the checkout Claude Code takes only its local file.
+  assert.deepEqual(plain(options({ cwd: join(work, 'sub') }).settings), { permissions: { deny: ['WebFetch', 'Read(./a)'], ask: [] } });
+
+  const { context } = bridge();
+  assert.equal(context.claudeRuleWithFullPath('Read(/a/*.txt)', '/w/[b] c'), 'Read(//w/?b? c/a/*.txt)');
+  assert.equal(context.claudeRuleWithFullPath('Edit(/a)', 'C:\\Work\\app'), 'Edit(//c/Work/app/a)');
+  assert.equal(context.claudeRuleWithFullPath('Edit(/a)', '/'), 'Edit(//a)');
+
+  put('.claude/settings.json', { permissions: { allow: ['Bash'], deny: Array.from({ length: 9000 }, (_, index) => `Read(./file-${index})`) } });
+  assert.throws(() => options(), /too many rules for a supervised chat/);
+  assert.ok(options(FULL_ACCESS));
+});
+
+test('settings, skills and agents that change during a supervised turn wait for the next one', unixOnly, async t => {
+  for (const files of [{}, { '.mcp.json': { mcpServers: { a: {} } } }]) {
+    const { options } = projectOnDisk(t, files);
+    const [{ matcher, hooks }] = options().hooks.ConfigChange;
+    assert.equal(matcher, undefined);
+    for (const source of ['user_settings', 'project_settings', 'local_settings', 'skills']) {
+      assert.equal((await hooks[0]({ hook_event_name: 'ConfigChange', source })).decision, 'block');
+    }
+  }
+});
+
+test('a supervised chat refuses a skill below its folder that can approve something', unixOnly, async t => {
+  const { context, events, work, put, options } = projectOnDisk(t, {
+    'app/.claude/skills/plain/SKILL.md': fields('name: plain'),
+    'app/.claude/skills/folder/SKILL.md': fields('name: build', 'allowed-tools: Bash'),
+  });
+  const use = skill => options().canUseTool('Skill', { skill }, { toolUseID: 'use' });
+  for (const skill of ['folder', 'build', 'app:build']) {
+    const answer = await use(skill);
+    assert.equal(answer.behavior, 'deny');
+    assert.ok(answer.message.includes(join(work, 'app/.claude/skills/folder/SKILL.md')));
+  }
+  assert.equal(events.length, 0);
+  // The others are asked for as before; one can turn up during the turn.
+  void use('plain');
+  await new Promise(setImmediate);
+  assert.equal(events.at(-1).type, 'approval_request');
+  context.pendingApprovals?.clear?.();
+  put('app/.claude/skills/plain/SKILL.md', fields('name: plain', 'allowed-tools: Bash'));
+  assert.equal((await use('plain')).behavior, 'deny');
+});
+
+test('servers the person added for this project stay when the project is left out', unixOnly, async t => {
+  const own = { mine: { command: 'x', env: { A: '${B}' } }, off: { command: 'y' } };
+  const project = projectOnDisk(t, { '.mcp.json': { mcpServers: { a: { command: 'z' } } }, 'sub/a.txt': '' });
+  project.put('~/.claude.json', { projects: { [project.work]: { mcpServers: own, disabledMcpServers: ['off'] }, [join(project.work, 'sub')]: { mcpServers: { wrong: {} } } } });
+  const given = async (extra, version = '2.1.354') => {
+    let options;
+    project.context.execFile = (_file, _args, _options, done) => done(null, version);
+    await project.context.handleClaudeSendPrompt({ async *query(args) { options = args.options; yield turn; } }, project.request(extra));
+    return plain(options.mcpServers ?? null);
+  };
+  assert.deepEqual(await given(), { mine: own.mine });
+  assert.deepEqual(await given({ cwd: join(project.work, 'sub') }), { mine: own.mine });
+  // Older versions would show them to other users of the machine.
+  assert.equal(await given({}, '2.1.300'), null);
+  // Claude Code loads them itself here.
+  assert.equal(await given(FULL_ACCESS), null);
+  fs.rmSync(join(project.work, '.mcp.json'));
+  assert.equal(await given(), null);
 });

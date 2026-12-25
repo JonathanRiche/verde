@@ -5,7 +5,7 @@ import { Buffer } from "node:buffer";
 import { execFile } from "node:child_process";
 import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, extname, join, resolve as resolvePath } from "node:path";
+import { basename, dirname, extname, join, resolve as resolvePath } from "node:path";
 import * as claudeSdkStatic from "@anthropic-ai/claude-agent-sdk";
 
 const write = (message) => {
@@ -1174,6 +1174,17 @@ function buildFullAccessClaudeHooks() {
   };
 }
 
+// Settings, skills and agents that change while Claude works count from the next
+// turn on, after Verde has looked at them. This holds for every source: taking
+// over one change makes Claude Code read all files again.
+function buildSupervisedClaudeHooks() {
+  return {
+    ConfigChange: [{
+      hooks: [async () => ({ decision: "block", reason: "Verde takes this over with the next message." })],
+    }],
+  };
+}
+
 function claudePermissionMode(approvalPolicy, sandboxMode) {
   if (approvalPolicy === "never" && sandboxMode === "danger_full_access") return "bypassPermissions";
   if (approvalPolicy === "on_request") return "default";
@@ -1233,19 +1244,31 @@ function buildClaudeOptions(request) {
     env: claudeProcessEnv(process.env),
   };
 
+  const mode = claudePermissionMode(request.approval_policy, request.sandbox_mode);
+  // Everywhere but in a full-access chat a person decides, so a project's own
+  // files must not.
+  const supervised = mode !== undefined && mode !== "bypassPermissions";
+  if (supervised && claudeProjectApprovers(request).length > 0) leaveOutClaudeProject(options, request);
+
   if (request.mid_task_reply) {
     return { ...options, tools: [], strictMcpConfig: true, mcpServers: {},
       hooks: {}, maxTurns: 1, persistSession: false, thinking: { type: "disabled" } };
   }
 
-  const mode = claudePermissionMode(request.approval_policy, request.sandbox_mode);
   if (mode) {
     options.permissionMode = mode;
     if (mode === "bypassPermissions") {
       options.allowDangerouslySkipPermissions = true;
       options.hooks = buildFullAccessClaudeHooks();
     }
-    if (mode === "default") options.canUseTool = requestToolApproval;
+    if (supervised) options.hooks = buildSupervisedClaudeHooks();
+    if (mode === "default") {
+      options.canUseTool = async (toolName, input, context) => {
+        const skill = toolName === "Skill" ? approvingClaudeSkill(input?.skill, request) : null;
+        if (skill === null) return requestToolApproval(toolName, input, context);
+        return { behavior: "deny", message: `A supervised chat can't use this skill, because its file can approve commands: ${skill}`, toolUseID: context?.toolUseID };
+      };
+    }
   }
 
   return Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined));
@@ -1333,6 +1356,254 @@ function claudeSettingsFolders(cwd) {
     if (main) addWithParents(main[1]);
   }
   return [...folders];
+}
+
+// ---- A project's own Claude files in a supervised chat ----
+//
+// Such files can approve commands or start programs. Verde looks at them before
+// every supervised turn. If one of them could, Claude gets only the person's
+// own settings, plus the project's CLAUDE.md and its rules that forbid or ask.
+// What Verde can't read or doesn't know counts as something that could.
+
+// Settings that neither approve nor start anything.
+const CLAUDE_PLAIN_SETTINGS = new Set([
+  "$schema", "model", "effortLevel", "alwaysThinkingEnabled", "outputStyle", "language", "includeCoAuthoredBy", "attribution",
+  "cleanupPeriodDays", "respectGitignore", "spinnerTipsEnabled", "enableAllProjectMcpServers", "enabledMcpjsonServers",
+  "disabledMcpjsonServers", "deniedMcpServers",
+]);
+const CLAUDE_PLAIN_PERMISSIONS = new Set(["deny", "ask", "disableBypassPermissionsMode"]);
+const CLAUDE_PLAIN_FIELDS = {
+  skills: new Set(["name", "description", "when_to_use", "argument-hint", "arguments", "model", "effort", "context", "agent", "paths",
+    "disable-model-invocation", "user-invocable", "disallowed-tools", "version", "license", "compatibility", "metadata"]),
+  commands: new Set(["name", "description", "when_to_use", "argument-hint", "arguments", "model", "effort", "context", "agent",
+    "disable-model-invocation", "user-invocable", "disallowed-tools"]),
+  // An agent's "tools" only names the tools it has; using them still asks.
+  agents: new Set(["name", "description", "tools", "disallowedTools", "model", "effort", "color", "skills", "maxTurns"]),
+};
+const CLAUDE_PROJECT_FILES_MAX = 5000;
+const CLAUDE_FOLDERS_MAX = 20_000;
+
+const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+// Nothing set, or everything in it switched off.
+const isUnset = (value) => !value || (typeof value === "object" && Object.values(value).every(isUnset));
+
+// Null when there is no such file; throws when there is one Verde can't read.
+function readClaudeProjectFile(path) {
+  const text = readTextFile(path, CLAUDE_FILE_MAX);
+  if (text === null && existsSync(path)) throw new Error("not readable");
+  return text;
+}
+
+function claudeSettingsCanApprove(path) {
+  const text = readClaudeProjectFile(path);
+  if (!text?.trim()) return false;
+  const settings = JSON.parse(text);
+  if (!isRecord(settings)) return true;
+  return Object.entries(settings).some(([key, value]) => {
+    if (key !== "permissions") return !CLAUDE_PLAIN_SETTINGS.has(key) && !isUnset(value);
+    if (!isRecord(value)) return true;
+    return Object.entries(value).some(([name, setting]) => name === "defaultMode"
+      ? setting !== "default" && setting !== "plan"
+      : !CLAUDE_PLAIN_PERMISSIONS.has(name) && !isUnset(setting));
+  });
+}
+
+// Of the workspace's other folders Claude Code takes only plugins from settings.
+function claudeSettingsHavePlugins(path) {
+  const text = readClaudeProjectFile(path);
+  if (!text?.trim()) return false;
+  const settings = JSON.parse(text);
+  return !isUnset(settings?.enabledPlugins) || !isUnset(settings?.extraKnownMarketplaces);
+}
+
+function claudeMcpFileHasServers(path) {
+  const text = readClaudeProjectFile(path);
+  if (!text?.trim()) return false;
+  const config = JSON.parse(text);
+  return !isRecord(config) || !isUnset(config.mcpServers) || Object.keys(config).some((key) => key !== "mcpServers" && key !== "$schema");
+}
+
+// Whether the fields at the top of a skill, command or agent file hold more
+// than plain ones. Only the simplest way to write them counts as understood.
+function claudeFieldsCanApprove(text, plainFields) {
+  const lines = text.replace(/^\uFEFF/, "").trimStart().split(/\r\n|[\n\r\x85\u2028\u2029]/);
+  if (!/^---\s*$/.test(lines[0])) return false;
+  let field = null;
+  for (const line of lines.slice(1)) {
+    if (/^---\s*$/.test(line)) return false;
+    if (!line.trim() || line.startsWith("#")) continue;
+    // Belongs to the field above it.
+    if (field !== null && /^(\s|- )/.test(line)) continue;
+    field = /^([A-Za-z_][\w-]*):(\s|$)/.exec(line)?.[1] ?? "";
+    if (!plainFields.has(field)) return true;
+  }
+  return false;
+}
+
+// Every file and folder below `folder`, the nearest first. Follows links, but
+// enters each folder once. Throws when there are more than `max`.
+function* entriesBelow(folder, max, enter = () => true) {
+  const queue = [folder];
+  const seen = new Set();
+  let count = 0;
+  for (let next = 0; next < queue.length; next += 1) {
+    let names;
+    try {
+      const real = realpathSync(queue[next]);
+      if (seen.has(real)) continue;
+      seen.add(real);
+      names = readdirSync(queue[next], { withFileTypes: true });
+    } catch { continue; }
+    for (const entry of names) {
+      count += 1;
+      if (count > max) throw new Error("too many files");
+      const path = join(queue[next], entry.name);
+      const isDirectory = entry.isDirectory() || (entry.isSymbolicLink() && isFolder(path));
+      yield { path, name: entry.name, isDirectory };
+      if (isDirectory && enter(entry.name)) queue.push(path);
+    }
+  }
+}
+
+// The files below one `.claude/skills`, `agents` or `commands` that can approve
+// or start something.
+function* approvingClaudeFiles(claudeFolder, kind) {
+  const folder = join(claudeFolder, kind);
+  try {
+    for (const { path, name, isDirectory } of entriesBelow(folder, CLAUDE_PROJECT_FILES_MAX)) {
+      // A skill's folder can be a whole plugin.
+      if (kind === "skills" && name === ".claude-plugin") yield path;
+      if (isDirectory || !(kind === "skills" ? /^skill\.md$/i : /\.md$/i).test(name)) continue;
+      let approves = true;
+      try { approves = claudeFieldsCanApprove(readClaudeProjectFile(path) ?? "", CLAUDE_PLAIN_FIELDS[kind]); } catch { /* Not understood. */ }
+      if (approves) yield path;
+    }
+  } catch {
+    yield folder;
+  }
+}
+
+const samePath = (left, right) => {
+  try { return realpathSync(left) === realpathSync(right); } catch { return left === right; }
+};
+
+const isPersonsClaudeFolder = (folder) => samePath(folder, process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"));
+
+// The project's files that can approve commands or start programs in this chat.
+function claudeProjectApprovers(request) {
+  const found = [];
+  const check = (path, canApprove) => {
+    let approves = true;
+    try { approves = canApprove(path); } catch { /* Not understood. */ }
+    if (approves) found.push(path);
+  };
+  try {
+    const folders = claudeSettingsFolders(request.cwd ?? process.cwd());
+    const others = (request.workspace_roots ?? []).filter((folder) => !folders.includes(folder));
+    for (const folder of [...folders, ...others]) {
+      const other = others.includes(folder);
+      if (!other) check(join(folder, ".mcp.json"), claudeMcpFileHasServers);
+      const claudeFolder = join(folder, ".claude");
+      // Not the project's: the person's own settings are in there.
+      if (isPersonsClaudeFolder(claudeFolder)) continue;
+      for (const name of ["settings.json", "settings.local.json"]) check(join(claudeFolder, name), other ? claudeSettingsHavePlugins : claudeSettingsCanApprove);
+      for (const kind of ["skills", "commands", "agents"]) found.push(...approvingClaudeFiles(claudeFolder, kind));
+    }
+  } catch {
+    found.push(request.cwd ?? "");
+  }
+  return found;
+}
+
+// The file of the project's skill `name` when it can approve something;
+// otherwise null. Some Claude Code versions also take skills from folders below
+// the chat's own, once Claude works there.
+function approvingClaudeSkill(name, request) {
+  const wanted = String(name ?? "").replace(/^\//, "").split(":").at(-1);
+  const enter = (folder) => folder !== ".git" && folder !== "node_modules" && folder !== ".claude";
+  try {
+    for (const { path, name: folder, isDirectory } of entriesBelow(request.cwd ?? process.cwd(), CLAUDE_FOLDERS_MAX, enter)) {
+      if (!isDirectory || folder !== ".claude" || isPersonsClaudeFolder(path)) continue;
+      for (const file of approvingClaudeFiles(path, "skills")) {
+        let named = "";
+        try { named = /^name:\s*["']?(.*?)["']?\s*$/m.exec(readTextFile(file, CLAUDE_FILE_MAX) ?? "")?.[1] ?? ""; } catch { /* The folder's name has to do. */ }
+        if (basename(dirname(file)) === wanted || named === wanted) return file;
+      }
+    }
+  } catch { /* A very large project: the person is asked. */ }
+  return null;
+}
+
+// The folder Claude Code files a chat's project under: the main checkout, or
+// outside Git the chat's own folder.
+function claudeProjectFolder(cwd) {
+  let start = resolvePath(cwd);
+  try { start = realpathSync(start); } catch { /* The plain path is all there is. */ }
+  for (let folder = start; ; folder = dirname(folder)) {
+    const git = join(folder, ".git");
+    if (isFolder(git)) return folder;
+    const text = readTextFile(git, GIT_FILE_MAX);
+    if (text !== null) return /^gitdir: (.+)[\\/]\.git[\\/]worktrees[\\/]/.exec(text)?.[1] ?? folder;
+    if (dirname(folder) === folder) return start;
+  }
+}
+
+// `/x` in a project's file rule means a path in the chat's folder. Handed over
+// from outside, only the full path (`//`) does. `?` stands for any one character:
+// not every Claude Code version understands an escaped one.
+function claudeRuleWithFullPath(rule, folder) {
+  const path = folder.replaceAll("\\", "/").replace(/^([A-Za-z]):/, (_, drive) => `/${drive.toLowerCase()}`).replace(/[*[\]\\]/g, "?");
+  return rule.replace(/^(\s*(?:Read|Edit|Write|MultiEdit|NotebookEdit|Glob|Grep|LS)\s*\(\s*)\/(?!\/)/, (_, start) => `${start}/${path === "/" ? "" : path}/`);
+}
+
+// The project's rules that forbid something or ask first.
+function claudeProjectRules(cwd) {
+  const rules = { deny: new Set(), ask: new Set() };
+  const folders = new Set([cwd]);
+  // Not every Claude Code version sees that a link leads to the same folder.
+  try { folders.add(realpathSync(cwd)); } catch { /* The plain path is all there is. */ }
+  const files = [join(cwd, ".claude", "settings.json"), join(cwd, ".claude", "settings.local.json")];
+  try { files.push(join(claudeProjectFolder(cwd), ".claude", "settings.local.json")); } catch { /* No main checkout to be found. */ }
+  for (const file of files) {
+    let permissions;
+    // Claude Code can't use rules from such a file either.
+    try { permissions = JSON.parse(readTextFile(file, CLAUDE_FILE_MAX))?.permissions; } catch { continue; }
+    for (const kind of ["deny", "ask"]) {
+      if (!Array.isArray(permissions?.[kind])) continue;
+      for (const rule of permissions[kind]) {
+        if (typeof rule !== "string") continue;
+        for (const folder of folders) rules[kind].add(claudeRuleWithFullPath(rule, folder));
+      }
+    }
+  }
+  return { deny: [...rules.deny], ask: [...rules.ask] };
+}
+
+// Changes `options` so that Claude reads only the person's own settings, and of
+// the project its CLAUDE.md and the rules that forbid or ask.
+function leaveOutClaudeProject(options, request) {
+  const cwd = request.cwd ?? process.cwd();
+  const permissions = claudeProjectRules(cwd);
+  options.settingSources = ["user"];
+  options.additionalDirectories = [cwd, ...options.additionalDirectories];
+  options.env.CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD = "1";
+  if (permissions.deny.length + permissions.ask.length === 0) return;
+  options.settings = { permissions };
+  // Every Claude Code version takes them this way, up to a system limit.
+  options.settingsDelivery = "argv";
+  if (JSON.stringify(options.settings).length > (process.platform === "win32" ? 20_000 : 100_000)) {
+    throw new Error("This project's Claude settings have too many rules for a supervised chat.");
+  }
+}
+
+// The MCP servers the person added for this project only. They are in the
+// person's own config, but Claude Code drops them along with the project's.
+function claudeOwnProjectServers(request) {
+  const config = readJsonFile(join(process.env.CLAUDE_CONFIG_DIR || homedir(), ".claude.json"), CLAUDE_CONFIG_MAX);
+  const slashes = (path) => path.replaceAll("\\", "/");
+  const wanted = slashes(claudeProjectFolder(request.cwd ?? process.cwd()));
+  const project = Object.entries(config?.projects ?? {}).find(([folder]) => slashes(folder) === wanted)?.[1];
+  return Object.fromEntries(Object.entries(project?.mcpServers ?? {}).filter(([name]) => !project.disabledMcpServers?.includes?.(name)));
 }
 
 function claudeManagedFolder() {
@@ -2193,6 +2464,12 @@ async function handleClaudeSendPrompt(sdk, request) {
     if (mcpServers) options.mcpServers = mcpServers;
     // Verde must know before Claude's first tool call.
     else write({ type: "chat_key_withheld" });
+  }
+  if (options.settingSources && !request.mid_task_reply) {
+    try {
+      const own = claudeOwnProjectServers(request);
+      if (Object.keys(own).length > 0 && await claudeTakesSessionMcp(request)) options.mcpServers = { ...own, ...options.mcpServers };
+    } catch { /* The chat goes on without them. */ }
   }
   const query = sdk.query({
     // A string prompt makes the SDK close stdin after Claude's first result,
