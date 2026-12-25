@@ -9,6 +9,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const acp = @import("acp.zig");
 const grok_settings = @import("grok_settings.zig");
+const supervised_notice = @import("supervised_notice.zig");
 const platform_process = @import("../platform/process.zig");
 const platform_runtime = @import("platform_runtime");
 const process_env = @import("../platform/env.zig");
@@ -718,6 +719,7 @@ pub const Client = struct {
                         }
                         var prompt_caps = state.capabilities;
                         prompt_caps.image = GROK_ACCEPTS_IMAGES or state.capabilities.image;
+                        supervised_notice.lookAndSend(allocator, proc.threaded.io(), request, grok_settings.supervisedNotice, .{ &proc.env_map, cwd });
                         try proc.writeLine(try acp.makePromptRequestWithCapabilitiesAlloc(allocator, 3, session_id, request, prompt_caps));
                         state.prompt_submitted = true;
                     }

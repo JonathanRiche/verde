@@ -85,8 +85,7 @@ pub const Look = struct {
     }
 
     pub fn add(look: *Look, list: *std.ArrayList([]const u8), item: []const u8) error{OutOfMemory}!void {
-        for (list.items) |known| if (std.mem.eql(u8, known, item)) return;
-        try list.append(look.arena, item);
+        return addOnce(look.arena, list, item);
     }
 
     pub fn path(look: *Look, parts: []const []const u8) error{OutOfMemory}![]const u8 {
@@ -165,6 +164,102 @@ pub const Look = struct {
         }
     }
 };
+
+/// The person's own rules that allow everything of a kind. With all file
+/// changes an agent can also write what the next command runs. They are the
+/// person's choice and count, so the chat only names them.
+pub const WideRules = struct {
+    pub const Kind = struct {
+        commands: bool = false,
+        files: bool = false,
+
+        fn without(kind: Kind, held: Kind) Kind {
+            return .{ .commands = kind.commands and !held.commands, .files = kind.files and !held.files };
+        }
+    };
+    const Rule = struct { kind: Kind, whose: []const u8, text: []const u8 };
+
+    look: *Look,
+    /// The agent that goes by these rules.
+    agent: []const u8,
+    home: []const u8,
+    allowed: std.ArrayList(Rule) = .empty,
+    /// What the person also has a rule for that asks or forbids. It wins.
+    held: Kind = .{},
+
+    /// Adds `rule` as it is written in `file`, the settings of `whose` program.
+    pub fn allow(rules: *WideRules, kind: Kind, rule: []const u8, whose: []const u8, file: []const u8) error{OutOfMemory}!void {
+        const arena = rules.look.arena;
+        const shown = if (std.mem.cutPrefix(u8, file, rules.home)) |below|
+            if (below.len > 0 and std.fs.path.isSep(below[0])) try std.mem.concat(arena, u8, &.{ "~", below }) else file
+        else
+            file;
+        const text_ = try arena.print("`{s}` in `{s}`", .{ std.mem.trim(u8, rule, &std.ascii.whitespace), shown });
+        try rules.allowed.append(arena, .{ .kind = kind, .whose = whose, .text = text_ });
+    }
+
+    pub fn hold(rules: *WideRules, kind: Kind) void {
+        if (kind.commands) rules.held.commands = true;
+        if (kind.files) rules.held.files = true;
+    }
+
+    /// The sentences for the chat; null when no rule allows everything. They
+    /// name every such rule, because each one is enough. Tried with Grok and
+    /// Cursor: without these entries they ask again from the next message on.
+    pub fn text(rules: *WideRules) error{OutOfMemory}!?[]const u8 {
+        const arena = rules.look.arena;
+        var all: Kind = .{};
+        var whose: std.ArrayList([]const u8) = .empty;
+        var entries: std.ArrayList([]const u8) = .empty;
+        for (rules.allowed.items) |rule| {
+            const kind = rule.kind.without(rules.held);
+            if (!kind.commands and !kind.files) continue;
+            all = .{ .commands = all.commands or kind.commands, .files = all.files or kind.files };
+            try addOnce(arena, &whose, rule.whose);
+            try addOnce(arena, &entries, rule.text);
+        }
+        if (entries.items.len == 0) return null;
+        var what: std.ArrayList([]const u8) = .empty;
+        var does: std.ArrayList([]const u8) = .empty;
+        if (all.commands) {
+            try what.append(arena, "every command");
+            // It still asks before some, such as ones with a redirect.
+            try does.append(arena, "runs most commands");
+        }
+        if (all.files) {
+            try what.append(arena, "every file change");
+            try does.append(arena, "changes files");
+        }
+        return try arena.print("Your {s} settings allow {s} ({s}), so {s} doesn't ask before it {s} here.{s} Remove {s} to be asked again.", .{
+            try listAlloc(arena, whose.items, "and"),
+            try listAlloc(arena, what.items, "and"),
+            try std.mem.join(arena, ", ", entries.items),
+            rules.agent,
+            try listAlloc(arena, does.items, "or"),
+            if (all.files and !all.commands) " It can use that to run commands without asking, too." else "",
+            if (entries.items.len == 1) "that entry" else "those entries",
+        });
+    }
+};
+
+fn addOnce(arena: std.mem.Allocator, list: *std.ArrayList([]const u8), item: []const u8) error{OutOfMemory}!void {
+    for (list.items) |known| if (std.mem.eql(u8, known, item)) return;
+    try list.append(arena, item);
+}
+
+/// "a, b and c".
+fn listAlloc(arena: std.mem.Allocator, items: []const []const u8, word: []const u8) error{OutOfMemory}![]const u8 {
+    if (items.len < 2) return if (items.len == 1) items[0] else "";
+    const last = items.len - 1;
+    return arena.print("{s} {s} {s}", .{ try std.mem.join(arena, ", ", items[0..last]), word, items[last] });
+}
+
+/// The sentences that are there as one text; null when there is none.
+pub fn joinAlloc(arena: std.mem.Allocator, sentences: []const ?[]const u8) error{OutOfMemory}!?[]const u8 {
+    var found: std.ArrayList([]const u8) = .empty;
+    for (sentences) |sentence| try found.append(arena, sentence orelse continue);
+    return if (found.items.len > 0) try std.mem.join(arena, " ", found.items) else null;
+}
 
 pub fn homeFolder(env: *const std.process.Environ.Map) ?[]const u8 {
     const home = env.get("HOME") orelse env.get("USERPROFILE") orelse return null;

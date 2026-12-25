@@ -6,6 +6,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const acp = @import("acp.zig");
 const provider_types = @import("types.zig");
+const supervised_notice = @import("supervised_notice.zig");
 const toml = @import("toml");
 
 const MAX_SETTINGS_BYTES: usize = 4 * 1024 * 1024;
@@ -93,6 +94,82 @@ pub fn checkSettingsAsk(parent: std.mem.Allocator, env_map: *const std.process.E
         if (mode == .string) for (ACTING_CLAUDE_MODES) |acting| if (std.mem.eql(u8, mode.string, acting)) return file.acts;
         return file.other;
     }
+}
+
+/// Names the person's own rules that allow all commands or all file changes, in
+/// Grok's settings and in Claude's, which Grok follows.
+pub fn supervisedNotice(look: *supervised_notice.Look, env_map: *const std.process.Environ.Map, cwd: []const u8) !?[]const u8 {
+    const arena = look.arena;
+    const home = nonBlankEnv(env_map, if (builtin.os.tag == .windows) "USERPROFILE" else "HOME") orelse return null;
+    const grok_home = nonBlankEnv(env_map, "GROK_HOME") orelse try std.fs.path.join(arena, &.{ home, ".grok" });
+    var rules: supervised_notice.WideRules = .{ .look = look, .agent = "Grok", .home = home };
+
+    const config_file = try std.fs.path.resolve(arena, &.{ cwd, grok_home, "config.toml" });
+    const config = try readToml(arena, &.{config_file});
+    if (tomlTable(config, "permission")) |permission| {
+        for (tomlItems(permission, "allow")) |rule| if (rule == .string) try rules.allow(ruleKind(rule.string), rule.string, "Grok", config_file);
+        for ([_][]const u8{ "ask", "deny" }) |list| for (tomlItems(permission, list)) |rule| if (rule == .string) rules.hold(ruleKind(rule.string));
+        for (tomlItems(permission, "rules")) |rule| {
+            if (rule != .table) continue;
+            const action = rule.table.get("action") orelse continue;
+            if (action != .string) continue;
+            const kind = tableKind(rule.table);
+            if (std.mem.eql(u8, action.string, "allow"))
+                try rules.allow(kind, if (kind.commands and kind.files) "action = \"allow\"" else if (kind.files) "tool = \"edit\"" else "tool = \"bash\"", "Grok", config_file)
+            else
+                rules.hold(kind);
+        }
+    }
+    // After an import only Claude's rules that ask or forbid still count.
+    const imported = tomlFlag(config, "claude_compat", "imported") orelse false;
+    for ([_][]const u8{ "settings.local.json", "settings.json" }) |name| {
+        const file = try std.fs.path.resolve(arena, &.{ cwd, home, ".claude", name });
+        const settings = try parseJson(arena, try readSettings(arena, &.{file}) orelse continue) orelse continue;
+        const permissions = acp.getObjectField(settings, "permissions") orelse continue;
+        for ([_][]const u8{ "allow", "ask", "deny" }, 0..) |list, index| {
+            const items = acp.getObjectField(permissions, list) orelse continue;
+            if (items != .array) continue;
+            for (items.array.items) |rule| {
+                if (rule != .string) continue;
+                if (index > 0) rules.hold(ruleKind(rule.string)) else if (!imported) try rules.allow(ruleKind(rule.string), rule.string, "Claude", file);
+            }
+        }
+    }
+    return rules.text();
+}
+
+/// What a rule such as `Edit(**)` allows without a limit. Each spelling was
+/// tried with 0.2.121, 1.0.116 and 2.0.25. `Shell` and `search_replace` are left
+/// out because 0.2.121 doesn't go by them.
+fn ruleKind(rule: []const u8) supervised_notice.WideRules.Kind {
+    const text = std.mem.trim(u8, rule, &std.ascii.whitespace);
+    if (isOneOf(text, &.{ "*", "**" })) return .{ .commands = true, .files = true };
+    const open = std.mem.indexOfScalar(u8, text, '(') orelse text.len;
+    const inner = if (open == text.len) "" else std.mem.cutSuffix(u8, text[open + 1 ..], ")") orelse return .{};
+    const pattern = std.mem.trim(u8, inner, &std.ascii.whitespace);
+    const tool = std.mem.trimEnd(u8, text[0..open], &std.ascii.whitespace);
+    return .{
+        .commands = std.mem.eql(u8, tool, "Bash") and isOneOf(pattern, &.{ "", "*", "**", ":*", "*:*", "* *" }),
+        .files = isOneOf(tool, &.{ "Edit", "Write" }) and isOneOf(pattern, &.{ "", "*", "**", "/**", "**/*" }),
+    };
+}
+
+/// The same for `{ action = "allow", tool = "edit", pattern = "**" }`, where
+/// fewer patterns mean everything.
+fn tableKind(rule: *const toml.Table) supervised_notice.WideRules.Kind {
+    const pattern = rule.get("pattern") orelse toml.Value{ .string = "**" };
+    const tool = rule.get("tool") orelse toml.Value{ .string = "any" };
+    if (pattern != .string or tool != .string) return .{};
+    const any = std.mem.eql(u8, tool.string, "any");
+    return .{
+        .commands = (any or std.mem.eql(u8, tool.string, "bash")) and isOneOf(pattern.string, &.{ "*", "**" }),
+        .files = (any or std.mem.eql(u8, tool.string, "edit")) and isOneOf(pattern.string, &.{ "*", "**", "/**", "**/*" }),
+    };
+}
+
+fn isOneOf(text: []const u8, all: []const []const u8) bool {
+    for (all) |one| if (std.mem.eql(u8, one, text)) return true;
+    return false;
 }
 
 /// Fails when the project's own files can approve commands, start programs or
@@ -650,5 +727,53 @@ test "grok supervised turns stop in a trusted project whose files can act" {
         // The way back names the entry in the list, if there is one.
         const entry = try arena.print("remove `{s}/{s}` from `{s}/home/.grok/trusted_folders.toml`", .{ root, case.trusted, root });
         try std.testing.expectEqual(case.trusted.len > 0, std.mem.indexOf(u8, text.?, entry) != null);
+    }
+}
+
+test "grok supervised chats name the person's own rules that allow everything" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var folders: supervised_notice.TestFolders = try .init();
+    defer folders.deinit();
+    const GROK = "home/.grok/config.toml";
+    const CLAUDE = "home/.claude/settings.json";
+    const FILES = ", so Grok doesn't ask before it changes files here. It can use that to run commands without asking, too. Remove ";
+    const COMMANDS = ", so Grok doesn't ask before it runs most commands here. Remove ";
+    const BOTH = ", so Grok doesn't ask before it runs most commands or changes files here. Remove ";
+    const ONE = "that entry to be asked again.";
+    const ALL = "those entries to be asked again.";
+    const cases = [_]struct { grok: []const u8 = "", claude: []const u8 = "{}", expected: ?[]const u8 = null }{
+        .{},
+        .{ .grok = "[permission]\nallow = [\"Bash(ls *)\", \"Edit\"]\n", .expected = "Your Grok settings allow every file change (`Edit` in `~/.grok/config.toml`), so Grok doesn't ask before it changes files here. It can use that to run commands without asking, too. Remove that entry to be asked again." },
+        // Each of them is enough, so all are named.
+        .{ .grok = "[permission]\nallow = [\"Write(**)\", \"Edit\"]\n", .expected = "Your Grok settings allow every file change (`Write(**)` in `~/.grok/config.toml`, `Edit` in `~/.grok/config.toml`)" ++ FILES ++ ALL },
+        .{ .grok = "[permission]\nallow = [\"Edit\", \"Edit\"]\n", .expected = "Your Grok settings allow every file change (`Edit` in `~/.grok/config.toml`)" ++ FILES ++ ONE },
+        .{ .grok = "[permission]\nallow = [\"Bash(*)\"]\n", .expected = "Your Grok settings allow every command (`Bash(*)` in `~/.grok/config.toml`)" ++ COMMANDS ++ ONE },
+        .{ .grok = "[permission]\nallow = [\"*\", \"Edit\"]\n", .expected = "Your Grok settings allow every command and every file change (`*` in `~/.grok/config.toml`, `Edit` in `~/.grok/config.toml`)" ++ BOTH ++ ALL },
+        .{ .grok = "[[permission.rules]]\naction = \"allow\"\ntool = \"edit\"\n", .expected = "Your Grok settings allow every file change (`tool = \"edit\"` in `~/.grok/config.toml`)" ++ FILES ++ ONE },
+        .{ .claude = "{\"permissions\":{\"allow\":[\"Edit(**)\"]}}", .expected = "Your Claude settings allow every file change (`Edit(**)` in `~/.claude/settings.json`)" ++ FILES ++ ONE },
+        .{
+            .grok = "[permission]\nallow = [\"Edit\"]\n",
+            .claude = "{\"permissions\":{\"allow\":[\"Bash\"]}}",
+            .expected = "Your Grok and Claude settings allow every command and every file change (`Edit` in `~/.grok/config.toml`, `Bash` in `~/.claude/settings.json`)" ++ BOTH ++ ALL,
+        },
+        .{ .claude = "{\"permissions\":{\"allow\":[\"Bash( * )\"]}}", .expected = "Your Claude settings allow every command (`Bash( * )` in `~/.claude/settings.json`)" ++ COMMANDS ++ ONE },
+        .{ .grok = "[permission]\nallow = [\"Edit (**)\"]\n", .expected = "Your Grok settings allow every file change (`Edit (**)` in `~/.grok/config.toml`)" ++ FILES ++ ONE },
+        .{ .grok = "[[permission.rules]]\naction = \"allow\"\n", .expected = "Your Grok settings allow every command and every file change (`action = \"allow\"` in `~/.grok/config.toml`)" ++ BOTH ++ ONE },
+        .{ .claude = "{\"permissions\":{\"allow\":[\"*\"],\"ask\":[\"Bash\"]}}", .expected = "Your Claude settings allow every file change (`*` in `~/.claude/settings.json`)" ++ FILES ++ ONE },
+        // Limited rules, and spellings Grok doesn't go by.
+        .{ .grok = "[permission]\nallow = [\"Edit(src/**)\", \"Bash(git *)\", \"Read\", \"edit\", \"MultiEdit\", \"Edit(//**)\", \"Edit(***)\"]\n" },
+        // A rule that asks or forbids wins, wherever it is.
+        .{ .grok = "[permission]\nallow = [\"Edit\"]\nask = [\"Edit\"]\n" },
+        .{ .grok = "[permission]\nallow = [\"Edit\"]\n", .claude = "{\"permissions\":{\"deny\":[\"Write\"]}}" },
+        .{ .grok = "[permission]\nallow = [\"Edit\"]\ndeny = [\"Edit(~/.ssh/**)\"]\n", .expected = "Your Grok settings allow every file change (`Edit` in `~/.grok/config.toml`)" ++ FILES ++ ONE },
+        .{ .grok = "[permission]\nallow = [\"Edit\"]\n", .claude = "{\"permissions\":{\"ask\":[\"*\"]}}" },
+        .{ .grok = "[permission]\nallow = \"Edit\"\n" },
+        .{ .grok = "[permission]\nrules = [{ action = \"allow\", tool = \"Edit\" }, { action = \"allow\", tool = \"write\" }, { action = \"allow\", tool = \"*\" }, { action = \"Allow\", tool = \"edit\" }, { action = \"allow\", tool = \"edit\", pattern = \"\" }, { action = \"allow\", tool = \"bash\", pattern = \":*\" }]\n" },
+        .{ .grok = "[claude_compat]\nimported = true\n", .claude = "{\"permissions\":{\"allow\":[\"Edit\"]}}" },
+    };
+    for (cases) |case| {
+        try folders.put(GROK, case.grok);
+        try folders.put(CLAUDE, case.claude);
+        try folders.expectNotice(case.expected, "project", supervisedNotice, .{});
     }
 }
