@@ -18058,6 +18058,7 @@ fn handleSessionizerServerRequest(raw_context: *anyopaque, request: []u8) anyerr
 fn handleSessionizerRequestBytes(daemon: *Daemon, request: []u8) anyerror![]u8 {
     defer platform_ipc.secureZeroBytes(request);
     const trimmed = std.mem.trim(u8, request, "\r");
+    if (headless.protocol.tooDeep(trimmed)) return errorResponseAlloc(daemon.allocator, .null, headless.protocol.ERR_INVALID_REQUEST, headless.protocol.JSON_TOO_DEEP);
 
     // One envelope parse outside lockDaemon classifies W5 slow-work vs store vs
     // normal. Store methods run unlocked (handleStoreRequest takes a short
@@ -37034,6 +37035,35 @@ fn testSessionRpc(daemon: *Daemon, request: []const u8) ![]u8 {
     const owned = try daemon.allocator.dupe(u8, request);
     defer daemon.allocator.free(owned);
     return handleSessionizerRequestBytes(daemon, owned);
+}
+
+test "a request that is nested too deep is refused, whatever its method" {
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.init(allocator);
+    defer daemon.deinit();
+    const deep = headless.protocol.TEST_DEEP_JSON;
+    for ([_][]const u8{
+        "chat.turn.start",
+        "chat.turn.steer",
+        "chat.turn.approve",
+        "remote.hosts.call",
+        "device.client_info.report",
+        store_protocol.METHOD_STATE_SNAPSHOT_REPLACE,
+        headless.registry.METHOD_PROCESS_START,
+        "no.such.method",
+    }) |method| for ([_][]const u8{
+        try arena.print("{{\"id\":1,\"method\":\"{s}\",\"params\":{{\"turn_id\":\"t\",\"extra\":{s}}}}}", .{ method, deep }),
+        try arena.print("{{\"id\":{s},\"method\":\"{s}\",\"params\":{{}}}}", .{ deep, method }),
+    }) |request| {
+        const response = try testSessionRpc(&daemon, request);
+        defer allocator.free(response);
+        const failure = (try std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{ .allocate = .alloc_always })).object.get("error").?.object;
+        try std.testing.expectEqualStrings("invalid_request", failure.get("code").?.string);
+        try std.testing.expectEqualStrings(headless.protocol.JSON_TOO_DEEP, failure.get("message").?.string);
+    };
 }
 
 test "other children do not inherit a terminal's handle" {

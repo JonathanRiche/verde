@@ -1766,18 +1766,19 @@ pub const Manager = struct {
         }
 
         switch (worker_result.?) {
-            .response_too_large => {
+            .response_too_large, .response_too_deep => {
                 // An oversized single user RPC response (for example an unbounded
                 // `chat.turn.tail` from a mixed-build peer) is scoped to this call;
                 // the verified runtime connection remains compatible and healthy.
                 // Heartbeats (`core.status`) must stay small and still invalidate
                 // the connection if they violate the runtime message limit.
                 if (kind == .user) {
+                    const deep = worker_result.? == .response_too_deep;
                     if (headless.encodeErrorResponse(
                         task_allocator,
                         request_id,
-                        "response_too_large",
-                        "remote RPC response exceeds runtime message size limit",
+                        if (deep) "response_too_deep" else "response_too_large",
+                        if (deep) headless.protocol.JSON_TOO_DEEP else "remote RPC response exceeds runtime message size limit",
                     )) |encoded| {
                         publishRpcResult(entry, lane, .{
                             .ticket = kind.user,
@@ -2482,12 +2483,13 @@ const RpcFailureContext = enum {
 const RpcWorkerResult = union(enum) {
     response: []u8,
     response_too_large,
+    response_too_deep,
     failed: connection.FailureKind,
 
     fn deinit(self: *RpcWorkerResult, allocator: std.mem.Allocator) void {
         switch (self.*) {
             .response => |response| allocator.free(response),
-            .response_too_large, .failed => {},
+            .response_too_large, .response_too_deep, .failed => {},
         }
         self.* = undefined;
     }
@@ -2601,6 +2603,11 @@ fn rpcWorker(task: *RpcTask) void {
         if (response.len > headless.protocol.RUNTIME_MAX_MESSAGE_BYTES) {
             task.allocator.free(response);
             break :blk .response_too_large;
+        }
+        // What another machine sends is written on, into rows and answers.
+        if (headless.protocol.tooDeep(response)) {
+            task.allocator.free(response);
+            break :blk .response_too_deep;
         }
         break :blk .{ .response = response };
     } else |err| .{ .failed = mapTransportFailure(err) };
@@ -4061,10 +4068,11 @@ test "an abandoned request frees the general slot, whether or not its answer is 
     try waitForManagerCleanup(&manager, configured.id);
 }
 
-test "oversized user RPC returns response_too_large without invalidating ready connection, while oversized heartbeat still fails protocol" {
+test "oversized or too deep user RPC returns its error without invalidating ready connection, while oversized heartbeat still fails protocol" {
     const OversizedRpc = struct {
         oversize_next_user: std.atomic.Value(bool) = .init(false),
         oversize_next_status: std.atomic.Value(bool) = .init(false),
+        deepen_next_user: std.atomic.Value(bool) = .init(false),
         retained: std.atomic.Value(usize) = .init(0),
 
         fn retain(raw: ?*anyopaque) void {
@@ -4100,6 +4108,8 @@ test "oversized user RPC returns response_too_large without invalidating ready c
                 @memset(big, 'a');
                 return big;
             }
+            if (self.deepen_next_user.swap(false, .acq_rel))
+                return std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{s}}}", .{ parsed.request.id, headless.protocol.TEST_DEEP_JSON }) catch return error.OutOfMemory;
             return headless.encodeOkResponse(allocator, parsed.request.id, .{ .ok = true }) catch return error.OutOfMemory;
         }
     };
@@ -4126,26 +4136,28 @@ test "oversized user RPC returns response_too_large without invalidating ready c
     try manager.enable(configured.id, 0);
     try waitForExecutionReady(&manager, configured.id, 1_000);
 
-    // 1. Oversized user RPC returns JSON-RPC `response_too_large` and keeps host execution_ready.
-    rpc.oversize_next_user.store(true, .release);
-    const big_ticket = try manager.beginRpc(configured.id, "chat.turn.tail", .{ .turn_id = "t1" });
-    var big_result: ?RpcCallResult = null;
-    for (0..2_000) |iteration| {
-        try manager.poll(2_000 + iteration);
-        if (try manager.takeRpcResult(big_ticket)) |res| {
-            big_result = res;
-            break;
+    // 1. Such a user RPC returns its JSON-RPC error and keeps host execution_ready.
+    for ([_]*std.atomic.Value(bool){ &rpc.oversize_next_user, &rpc.deepen_next_user }, [_][]const u8{ "\"response_too_large\"", "\"response_too_deep\"" }) |next, code| {
+        next.store(true, .release);
+        const big_ticket = try manager.beginRpc(configured.id, "chat.turn.tail", .{ .turn_id = "t1" });
+        var big_result: ?RpcCallResult = null;
+        for (0..2_000) |iteration| {
+            try manager.poll(2_000 + iteration);
+            if (try manager.takeRpcResult(big_ticket)) |res| {
+                big_result = res;
+                break;
+            }
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        var owned_big = big_result orelse return error.TestExpectedGeneralRpcResult;
+        defer owned_big.deinit();
+        try std.testing.expect(owned_big == .response);
+        try std.testing.expect(std.mem.indexOf(u8, owned_big.response.json, code) != null);
+        const after_big = manager.snapshot(configured.id).?;
+        try std.testing.expectEqual(connection.Phase.ready, after_big.phase);
+        try std.testing.expect(after_big.execution_ready);
+        try std.testing.expect(after_big.failure == null);
     }
-    var owned_big = big_result orelse return error.TestExpectedGeneralRpcResult;
-    defer owned_big.deinit();
-    try std.testing.expect(owned_big == .response);
-    try std.testing.expect(std.mem.indexOf(u8, owned_big.response.json, "\"response_too_large\"") != null);
-    const after_big = manager.snapshot(configured.id).?;
-    try std.testing.expectEqual(connection.Phase.ready, after_big.phase);
-    try std.testing.expect(after_big.execution_ready);
-    try std.testing.expect(after_big.failure == null);
 
     // 2. Subsequent normal user RPC succeeds immediately without reconnect.
     const next_ticket = try manager.beginRpc(configured.id, "workspace.list", .{});

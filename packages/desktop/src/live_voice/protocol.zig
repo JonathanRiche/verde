@@ -6,6 +6,7 @@
 //! transcripts are never logged.
 
 const std = @import("std");
+const tooDeep = @import("headless").protocol.tooDeep;
 
 pub const OUTPUT_RATE: u32 = 24_000;
 
@@ -328,6 +329,7 @@ fn writeToolFields(s: *std.json.Stringify, tool: std.json.Value) !void {
 
 /// Parses one provider text message. Events and their slices live in `arena`.
 pub fn parse(arena: std.mem.Allocator, kind: Kind, text: []const u8) ![]const Event {
+    if (tooDeep(text)) return &.{.ignored};
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch return &.{.ignored};
     if (root != .object) return &.{.ignored};
     return switch (kind) {
@@ -427,6 +429,7 @@ fn parseGemini(arena: std.mem.Allocator, message: std.json.ObjectMap) ![]const E
 /// Function arguments arrive as a JSON string; anything unreadable is an empty object.
 fn toolArguments(arena: std.mem.Allocator, raw: ?[]const u8) std.json.Value {
     const text = raw orelse return emptyObject();
+    if (tooDeep(text)) return emptyObject();
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch return emptyObject();
     return if (value == .object) value else emptyObject();
 }
@@ -645,6 +648,16 @@ test "openai events normalize audio, transcripts, barge-in, tools, and errors" {
     try testing.expectEqualStrings("invalid_api_key", (try parse(arena, .openai_ga, "{\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\"}}"))[0].failure);
     try testing.expect((try parse(arena, .openai_ga, "not json"))[0] == .ignored);
     try testing.expect((try parse(arena, .openai_ga, "{\"type\":\"rate_limits.updated\"}"))[0] == .ignored);
+}
+
+test "messages and arguments that are nested too deep are not used" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deep = @import("headless").protocol.TEST_DEEP_JSON;
+    try testing.expect((try parse(arena, .gemini, "{\"toolCall\":{\"functionCalls\":[{\"id\":\"c\",\"name\":\"ask_companion\",\"args\":{\"request\":" ++ deep ++ "}}]}}"))[0] == .ignored);
+    const call = (try parse(arena, .openai_ga, "{\"type\":\"response.function_call_arguments.done\",\"call_id\":\"c1\",\"name\":\"ask_companion\",\"arguments\":\"{\\\"request\\\":" ++ deep ++ "}\"}"))[0].tool_call;
+    try testing.expectEqual(@as(usize, 0), call.arguments.object.count());
 }
 
 test "gemini messages split into several events" {

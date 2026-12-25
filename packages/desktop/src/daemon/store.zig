@@ -724,6 +724,7 @@ pub const Store = struct {
     /// workspace starts fresh shells. Unparseable layouts are kept verbatim.
     fn closedTerminalLayout(allocator: std.mem.Allocator, raw: ?[]const u8, docks: bool) !?[]const u8 {
         const text = raw orelse return null;
+        if (headless.protocol.tooDeep(text)) return text;
         var parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return text,
@@ -10608,6 +10609,11 @@ test "thread sync replaces durable history atomically and preserves metadata" {
     const row = (try store.conn.row("select body from messages order by sort_index", .{})).?;
     defer row.deinit();
     try std.testing.expectEqualStrings("question", row.text(0));
+}
+
+test "a saved terminal layout that is nested too deep is kept as it is" {
+    const deep = "{\"tabs\":[{\"nodes\":[{\"session_id\":\"s\"}]}],\"extra\":" ++ headless.protocol.TEST_DEEP_JSON ++ "}";
+    try std.testing.expectEqualStrings(deep, (try Store.closedTerminalLayout(std.testing.allocator, deep, false)).?);
 }
 
 test "workspace close replays provider background tasks and preserves other workspaces" {

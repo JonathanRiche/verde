@@ -5882,6 +5882,11 @@ fn handleMcpMessage(
         return true;
     }
     const id = parsed.value.object.get("id");
+    if (headless.protocol.tooDeep(message)) {
+        if (id == null) return false;
+        try mcpError(allocator, out, mcp_http.plainId(id.?), -32600, headless.protocol.JSON_TOO_DEEP);
+        return true;
+    }
     const id_value = id orelse .null;
     if (!std.mem.eql(u8, jsonString(parsed.value.object.get("jsonrpc") orelse .null) orelse "", "2.0")) {
         try mcpError(allocator, out, id_value, -32600, "jsonrpc must be 2.0");
@@ -11823,6 +11828,8 @@ fn workspaceProcessResponseOk(root: std.json.Value) bool {
 }
 
 fn mcpToolResponseWithNameAlloc(allocator: std.mem.Allocator, text: []const u8, tool_name: []const u8) ![]u8 {
+    // What a web page answered can be nested to any depth; it goes on as it is.
+    if (headless.protocol.tooDeep(text)) return allocator.dupe(u8, text);
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{}) catch
         return allocator.dupe(u8, text);
     defer parsed.deinit();
@@ -13151,6 +13158,31 @@ test "MCP invalid requests respond while notifications remain silent" {
         ));
         try std.testing.expectEqual(@as(usize, 0), writer.written().len);
     }
+}
+
+test "MCP requests that are nested too deep are refused, and deep results pass unchanged" {
+    const a = std.testing.allocator;
+    const deep = headless.protocol.TEST_DEEP_JSON;
+    for ([_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"send_chat_message\",\"arguments\":{\"prompt\":" ++ deep ++ "}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tasks/update\",\"params\":{\"taskId\":\"t\",\"inputResponses\":" ++ deep ++ "}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":" ++ deep ++ ",\"method\":\"no/such\"}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"extra\":" ++ deep ++ "}}",
+    }, [_]?[]const u8{ "\"id\":7", "\"id\":7", "\"id\":null", null }) |request, id| {
+        var writer: std.Io.Writer.Allocating = .init(a);
+        defer writer.deinit();
+        try std.testing.expectEqual(id != null, try handleMcpMessage(a, .{ .io = std.testing.io, .stdout_writer = &writer.writer }, std.testing.io, request, null, "test-owner"));
+        const expected = id orelse {
+            try std.testing.expectEqual(@as(usize, 0), writer.written().len);
+            continue;
+        };
+        try std.testing.expect(std.mem.indexOf(u8, writer.written(), headless.protocol.JSON_TOO_DEEP) != null);
+        try std.testing.expect(std.mem.indexOf(u8, writer.written(), expected) != null);
+    }
+    const page = "{\"ok\":true,\"result\":{\"value\":" ++ deep ++ "}}";
+    const passed = try mcpToolResponseWithNameAlloc(a, page, "evaluate_browser_js");
+    defer a.free(passed);
+    try std.testing.expectEqualStrings(page, passed);
 }
 
 test "MCP tool argument failures answer the call instead of ending the server" {

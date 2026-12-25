@@ -8,6 +8,7 @@
 const std = @import("std");
 const zqlite = @import("zqlite");
 const ApprovalSummary = @import("headless").provider_types.ApprovalSummary;
+const protocol = @import("headless").protocol;
 
 pub const MAX_SEND_RETRY_ATTEMPTS: i64 = 3;
 pub const SEND_RETRY_WINDOW_MS: i64 = 60 * 1000;
@@ -790,13 +791,14 @@ pub fn writeRemoteTask(conn: zqlite.Conn, allocator: std.mem.Allocator, s: *std.
     try s.write(row.text(8));
     try s.objectField("lastUpdatedAt");
     try s.write(row.text(9));
-    if (row.nullableText(3)) |approval_json| {
+    // A row from before answers were checked on their way in can be too deep.
+    if (row.nullableText(3)) |approval_json| if (!protocol.tooDeep(approval_json)) {
         if (std.json.parseFromSlice(std.json.Value, allocator, approval_json, .{})) |parsed| {
             defer parsed.deinit();
             try s.objectField("inputRequests");
             try s.write(parsed.value);
         } else |_| {}
-    }
+    };
     if (!working and !approval) {
         try s.objectField("result");
         try s.write(.{
@@ -1292,6 +1294,37 @@ test "remote hosts store: host_access and host-qualified workspace grants" {
     try addRemoteWorkspaceGrant(conn, "cmp_1", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "ws-r");
     try std.testing.expect(try remoteWorkspaceAllowed(conn, "cmp_1", "selected", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "ws-r", true));
     try std.testing.expect(!try remoteWorkspaceAllowed(conn, "cmp_1", "selected", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "ws-r", true));
+}
+
+test "a stored request that is nested too deep is left out of the task" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var conn = try zqlite.open(":memory:", zqlite.OpenFlags.Create | zqlite.OpenFlags.EXResCode);
+    defer conn.close();
+    try initialize(conn);
+    try std.testing.expect(try insertSendingTask(conn, .{
+        .turn_id = "turn-1",
+        .runtime_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        .instance_id = "11111111111111111111111111111111",
+        .profile_id = "prof-1",
+        .host_label = "lightning",
+        .workspace_id = "ws-remote",
+        .local_thread_id = "rt-1",
+        .title = "Fix flaky test",
+        .parent_workspace_id = "verde-companions",
+        .parent_thread_id = "cmp-thread-1",
+        .companion_id = "cmp_1",
+        .prompt_json = "{}",
+        .now_ms = 1000,
+    }));
+    for ([_][]const u8{ "{\"c1\":{}}", "{\"c1\":" ++ protocol.TEST_DEEP_JSON ++ "}" }, [_]bool{ true, false }) |approval_json, shown| {
+        try conn.exec("update remote_tasks set state='waiting_approval', approval_json=? where turn_id='turn-1'", .{approval_json});
+        var writer: std.Io.Writer.Allocating = .init(arena);
+        var s: std.json.Stringify = .{ .writer = &writer.writer };
+        _ = try writeRemoteTask(conn, arena, &s, "turn-1");
+        try std.testing.expectEqual(shown, std.mem.indexOf(u8, writer.written(), "\"inputRequests\":{\"c1\"") != null);
+    }
 }
 
 test "a paired machine's request keeps the text it prepared, and an older one has none" {

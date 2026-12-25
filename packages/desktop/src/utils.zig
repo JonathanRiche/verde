@@ -1,4 +1,5 @@
-const provider_types = @import("headless").provider_types;
+const headless = @import("headless");
+const provider_types = headless.provider_types;
 const chat_types = @import("state/chat_types.zig");
 const platform_runtime = @import("platform_runtime");
 const provider_models = @import("state/provider_models.zig");
@@ -1555,6 +1556,8 @@ fn toolCallBodyAlloc(allocator: std.mem.Allocator, tool_call: provider_types.Too
 
 fn prettyJsonContainerAlloc(allocator: std.mem.Allocator, text: []const u8) !?[]u8 {
     if (text.len < 2 or (text[0] != '{' and text[0] != '[')) return null;
+    // Shown as it came, in one line.
+    if (headless.protocol.tooDeep(text)) return null;
 
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{}) catch return null;
     defer parsed.deinit();
@@ -1568,6 +1571,15 @@ fn prettyJsonContainerAlloc(allocator: std.mem.Allocator, text: []const u8) !?[]
     };
     try stringify.write(parsed.value);
     return try writer.toOwnedSlice();
+}
+
+test "tool JSON is laid out for reading, and shown as it came when nested too deep" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "{\"a\":1}", headless.protocol.TEST_DEEP_JSON }, [_][]const u8{ "Input:\n{\n  \"a\": 1\n}", "Input:\n" ++ headless.protocol.TEST_DEEP_JSON }) |input, expected| {
+        const body = (try toolCallBodyAlloc(a, .{ .call_id = "c", .title = "", .kind = .mcp, .input = input })).?;
+        defer a.free(body);
+        try std.testing.expectEqualStrings(expected, body);
+    }
 }
 
 fn hasVisibleText(value: ?[]const u8) bool {

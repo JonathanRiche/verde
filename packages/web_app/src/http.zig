@@ -1476,6 +1476,7 @@ fn handleApi(
             return respondJson(request, .payload_too_large, "{\"ok\":false,\"error\":{\"message\":\"Connection request too large\"}}");
         };
         defer allocator.free(body);
+        if (headless.protocol.tooDeep(body)) return respondJson(request, .bad_request, "{\"ok\":false,\"error\":{\"message\":\"" ++ headless.protocol.JSON_TOO_DEEP ++ "\"}}");
         const Input = struct { profile_id: []const u8, runtime_id: []const u8, method: []const u8, params: std.json.Value };
         var input = std.json.parseFromSlice(Input, allocator, body, .{}) catch
             return respondJson(request, .bad_request, "{\"ok\":false,\"error\":{\"message\":\"Invalid connection request\"}}");
@@ -2217,6 +2218,11 @@ fn handleRpc(
         return;
     };
     defer parsed.deinit();
+    if (headless.protocol.tooDeep(trimmed)) {
+        const refused = try headless.encodeErrorResponse(allocator, parsed.request.id, headless.protocol.ERR_INVALID_REQUEST, headless.protocol.JSON_TOO_DEEP);
+        defer allocator.free(refused);
+        return respondJson(request, .bad_request, refused);
+    }
     if (blockedRpcMethod(parsed.request.method)) {
         const unsupported = try headless.encodeErrorResponse(
             allocator,
@@ -2617,6 +2623,12 @@ fn serveWebSocket(
                     continue;
                 };
                 defer parsed.deinit();
+                if (headless.protocol.tooDeep(trimmed)) {
+                    const encoded = try headless.encodeErrorResponse(allocator, parsed.request.id, headless.protocol.ERR_INVALID_REQUEST, headless.protocol.JSON_TOO_DEEP);
+                    defer allocator.free(encoded);
+                    session.send(encoded) catch {};
+                    continue;
+                }
                 if (blockedRpcMethod(parsed.request.method)) {
                     const encoded = try headless.encodeErrorResponse(
                         allocator,
@@ -5268,7 +5280,7 @@ test "a ticket or RPC answers 503 while the daemon gives no verdict and 403 once
 
     const device: [32]u8 = @splat('a');
     const granted = headless.access_protocol.webSocketBootstrapScopeMask();
-    const Route = enum { ticket, rpc };
+    const Route = enum { ticket, rpc, deep_rpc };
     const Phone = struct {
         arena: std.mem.Allocator,
         auth: *auth_mod.Service,
@@ -5282,6 +5294,7 @@ test "a ticket or RPC answers 503 while the daemon gives no verdict and 403 once
             const sent = switch (route) {
                 .ticket => "{\"access_protocol_version\":1}",
                 .rpc => "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"core.snapshot\",\"params\":{}}",
+                .deep_rpc => "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"core.snapshot\",\"params\":{\"extra\":" ++ headless.protocol.TEST_DEEP_JSON ++ "}}",
             };
             const wire = try std.fmt.allocPrint(self.arena, "POST / HTTP/1.1\r\nHost: 127.0.0.1:6783\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ &token.value, sent.len, sent });
             var input = std.Io.Reader.fixed(wire);
@@ -5290,7 +5303,7 @@ test "a ticket or RPC answers 503 while the daemon gives no verdict and 403 once
             var request = try server.receiveHead();
             switch (route) {
                 .ticket => try handleWebSocketTicket(t.allocator, io, self.daemon, self.auth, "phone", &request),
-                .rpc => try handleRpc(t.allocator, self.daemon, self.auth, .{ .pair = .{ .device_id = device, .scope_mask = mask, .deadline_ms = if (expired) now_ms else now_ms + 60_000 } }, &request),
+                .rpc, .deep_rpc => try handleRpc(t.allocator, self.daemon, self.auth, .{ .pair = .{ .device_id = device, .scope_mask = mask, .deadline_ms = if (expired) now_ms else now_ms + 60_000 } }, &request),
             }
             errdefer std.debug.print("{s}: {s}\n", .{ @tagName(route), output.written() });
             try t.expect(std.mem.startsWith(u8, output.written(), status));
@@ -5301,6 +5314,10 @@ test "a ticket or RPC answers 503 while the daemon gives no verdict and 403 once
     const phone: Phone = .{ .arena = a, .auth = &auth, .daemon = &daemon };
     const unavailable = .{ "HTTP/1.1 503 ", "{\"ok\":false,\"error\":\"daemon_unavailable\"}", true };
     const refused = .{ "HTTP/1.1 403 ", "{\"ok\":false,\"error\":\"insufficient_scope\"}" };
+
+    // Nested too deep: refused before the daemon is asked, and the bearer stays.
+    const too_deep = try headless.encodeErrorResponse(a, 1, "invalid_request", headless.protocol.JSON_TOO_DEEP);
+    try phone.expect(.deep_rpc, granted, false, "HTTP/1.1 400 ", too_deep, true);
 
     // Nothing listens: no verdict. What the gateway refuses by itself stays refused.
     const chat_only = headless.access_protocol.scopeBit(.chat_read);

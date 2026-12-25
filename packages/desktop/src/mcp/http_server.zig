@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const headless = @import("headless");
 const endpoint_mod = @import("endpoint.zig");
 const telemetry = @import("telemetry.zig");
 const waiting = @import("waiting.zig");
@@ -460,6 +461,10 @@ fn handleRequest(state: *State, io: std.Io, request: *std.http.Server.Request, s
         return respondJsonRpcError(request, .bad_request, .null, -32600, "request must be an object");
     }
     const id_value = parsed.value.object.get("id") orelse .null;
+    if (headless.protocol.tooDeep(body)) {
+        recordHttpFailure(state, io, &headers, "invalid", null, -32600, headless.protocol.JSON_TOO_DEEP, started_ns);
+        return respondJsonRpcError(request, .bad_request, plainId(id_value), -32600, headless.protocol.JSON_TOO_DEEP);
+    }
     const method = jsonString(parsed.value.object.get("method") orelse .null) orelse {
         recordHttpFailure(state, io, &headers, "invalid", null, -32600, "missing method", started_ns);
         return respondJsonRpcError(request, .bad_request, id_value, -32600, "missing method");
@@ -540,6 +545,11 @@ fn handleRequest(state: *State, io: std.Io, request: *std.http.Server.Request, s
         return if (gone) {} else sent;
     }
     return request.respond("", .{ .status = .accepted, .keep_alive = false });
+}
+
+/// An id is a text or a number. Anything else is not repeated.
+pub fn plainId(id: std.json.Value) std.json.Value {
+    return if (id == .object or id == .array) .null else id;
 }
 
 fn taskCapability(params: std.json.Value) bool {

@@ -201,6 +201,7 @@ fn transportHandleRequest(context: *anyopaque, request_json: []u8) ![]u8 {
 }
 
 fn handleRequest(allocator: std.mem.Allocator, state: *app_state.AppState, request_json: []const u8) ![]u8 {
+    if (headless.protocol.tooDeep(request_json)) return try errorResponseAlloc(allocator, null, "invalid_request", headless.protocol.JSON_TOO_DEEP);
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, request_json, .{});
     defer parsed.deinit();
     const root = parsed.value;
@@ -2348,6 +2349,19 @@ const BROWSER_CRASHED_ERROR_CODE = "browser_crashed";
 
 fn browserWebProcessFailureMessageAlloc(allocator: std.mem.Allocator, failure: []const u8) ![]u8 {
     return std.fmt.allocPrint(allocator, "{s} Navigate, reload, or restart the browser to load the page in a new web process.", .{failure});
+}
+
+test "a live request that is nested too deep is refused before anything reads it" {
+    const deep = headless.protocol.TEST_DEEP_JSON;
+    for ([_][]const u8{
+        "{\"id\":1,\"method\":\"status\",\"params\":{\"extra\":" ++ deep ++ "}}",
+        "{\"id\":" ++ deep ++ ",\"method\":\"status\"}",
+    }) |request| {
+        // The state is not looked at.
+        const response = try handleRequest(std.testing.allocator, undefined, request);
+        defer std.testing.allocator.free(response);
+        try std.testing.expect(std.mem.indexOf(u8, response, headless.protocol.JSON_TOO_DEEP) != null);
+    }
 }
 
 test "browser crash errors name the crash and the recovery" {

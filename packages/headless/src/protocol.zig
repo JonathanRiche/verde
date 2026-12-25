@@ -98,6 +98,49 @@ pub fn negotiateProtocolVersion(client: ProtocolRange, daemon: ProtocolRange) !u
 /// Soft upper bound for a single envelope. Oversized input is rejected as invalid_request.
 pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 
+/// Lists and objects inside each other in one envelope. Well below the 256
+/// levels the standard JSON writer can write, as answers wrap what came in.
+pub const MAX_JSON_DEPTH: usize = 128;
+pub const JSON_TOO_DEEP: []const u8 = std.fmt.comptimePrint("Lists and objects are nested too deep. At most {d} levels are accepted.", .{MAX_JSON_DEPTH});
+
+/// Checked on every text that comes from outside, before anything of it is
+/// used. Only for valid JSON; the parser refuses the rest.
+pub fn tooDeep(json: []const u8) bool {
+    var depth: usize = 0;
+    var in_string = false;
+    var index: usize = 0;
+    while (index < json.len) : (index += 1) {
+        switch (json[index]) {
+            '"' => in_string = !in_string,
+            '\\' => index += 1,
+            '[', '{' => if (!in_string) {
+                depth += 1;
+                if (depth > MAX_JSON_DEPTH) return true;
+            },
+            ']', '}' => if (!in_string) {
+                depth -|= 1;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// 300 lists inside each other, for tests.
+pub const TEST_DEEP_JSON: []const u8 = &(@as([300]u8, @splat('[')) ++ @as([300]u8, @splat(']')));
+
+test "JSON is too deep by its open lists and objects, not by its texts" {
+    const open: []const u8 = &@as([MAX_JSON_DEPTH]u8, @splat('['));
+    const close: []const u8 = &@as([MAX_JSON_DEPTH]u8, @splat(']'));
+    try std.testing.expect(!tooDeep(open ++ close));
+    try std.testing.expect(tooDeep(open ++ "{}" ++ close));
+    try std.testing.expect(tooDeep("{\"a\\\"[\":" ++ TEST_DEEP_JSON ++ "}"));
+    // Side by side, and inside a text.
+    const side = open[1..] ++ close[1..];
+    try std.testing.expect(!tooDeep("[" ++ side ++ "," ++ side ++ "]"));
+    try std.testing.expect(!tooDeep("[\"\\\"" ++ TEST_DEEP_JSON ++ "\"]"));
+}
+
 // Stable machine-readable error codes. Keep these strings frozen once published.
 pub const ERR_INVALID_REQUEST: []const u8 = "invalid_request";
 pub const ERR_UNKNOWN_METHOD: []const u8 = "unknown_method";
