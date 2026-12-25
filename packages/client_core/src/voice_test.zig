@@ -139,6 +139,7 @@ test "backgrounding drops the session token and an old host is unsupported" {
     var f = try Fixture.init(all_scopes);
     defer f.deinit();
     _ = try f.intent("voice_session_create", .{});
+    try expect(p.get(try f.params("voice.session.create"), "reads_approvals").bool);
     _ = try f.reply("voice.session.create", session_json);
     const companion = p.get(p.get(try f.view(), "session"), "companion");
     try std.testing.expectEqualStrings("verde-companions", p.s(companion, "workspace_id"));

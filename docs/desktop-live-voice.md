@@ -152,9 +152,17 @@ on release and turn server VAD off). It isn't needed for v1.
   appended to any draft as mobile does, and injects `companion_update: …`
   when the turn finishes so the voice reads the reply out.
   `companion_status` reports crew and inbox. `decide_approval` matches the
-  named chat in inbox, crew, or the Companion's own approval and resolves it.
-  The voice doesn't get the text of a request, so its instructions let it deny
-  one but not approve it; the user approves in the chat.
+  named chat in inbox, crew, or the Companion's own approval.
+- Approving by voice (`live_voice/read_out.zig`): `decide_approval` answers one
+  request, named by its id. The first yes returns `say`, the whole command to
+  read out, and the app compares it with what the voice said and with what was
+  played. Only then, and after the user has spoken again, does a yes count, and
+  only for that request; if another one has taken its place, nothing is answered
+  and the voice says so. Only a plain command of up to 200 characters can be
+  approved; for everything else the voice can deny, or send the user to the
+  chat. The phone apps have the same rules. Apps send `reads_approvals: true`
+  with `voice.session.create`; the voice of an app that doesn't is told to deny
+  only.
 - State machine (`live_voice/session.zig`): off → connecting → live
   (listening / thinking / speaking) → reconnecting (up to 3 times on drop or
   `goAway`) → failed. Silence for 2 min ends the session.

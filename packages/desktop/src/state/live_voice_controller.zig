@@ -19,6 +19,8 @@ const Transcript = @import("../live_voice/transcript.zig");
 const Machine = @import("../live_voice/session.zig");
 const protocol = @import("../live_voice/protocol.zig");
 const Request = @import("../live_voice/request.zig");
+const read_out = @import("../live_voice/read_out.zig");
+const chat_types = @import("chat_types.zig");
 const StatusRequest = @import("../live_voice/status_request.zig");
 pub const Settings = @import("live_voice_settings.zig");
 
@@ -71,6 +73,9 @@ pub const Presentation = struct {
 
 /// A chat with a pending approval the voice may decide.
 pub const ApprovalCandidate = struct { workspace_id: []const u8, thread_id: []const u8, title: []const u8 };
+
+/// The request a chat waits with, and what the voice may say about it.
+pub const OpenApproval = struct { key: u64, offer: read_out.Offer };
 
 pub const ApprovalMatch = union(enum) { found: ApprovalCandidate, not_found, ambiguous };
 
@@ -155,6 +160,8 @@ settings: Settings = .{},
 status: Engine.Status = .{},
 error_message: ?[]const u8 = null,
 notes: std.ArrayList(Engine.Note) = .empty,
+/// The request the voice last read out. A yes counts only for that one.
+reading: read_out.Reading = .{},
 
 pub fn deinit(self: *Self) void {
     for (self.status_requests.items) |job| job.destroy();
@@ -249,6 +256,7 @@ pub fn start(self: *Self, host: anytype) void {
     self.mint = mint;
     self.transcript = record;
     self.last_save_ms = nowMs();
+    self.reading.clear();
     self.status = engine.status();
     requestFrame();
 }
@@ -376,6 +384,17 @@ pub fn tick(self: *Self, host: anytype) void {
 // ---- notes and tools ---------------------------------------------------------------
 
 fn handleNote(self: *Self, host: anytype, engine: *Engine, item: Engine.Note, now: i64) void {
+    switch (item) {
+        // A new conversation knows nothing of an earlier reading.
+        .connected => self.reading.clear(),
+        .assistant_text => |text| self.reading.said(text),
+        .response_started => self.reading.began(),
+        .turn_done => self.reading.ended(),
+        .played => self.reading.played(),
+        .interrupted => self.reading.interrupted(),
+        inline .user_partial, .user_text => |words| if (words.text.len > 0) self.reading.userSpoke(),
+        .tool_call, .tick, .ended => {},
+    }
     const record = self.transcript orelse return;
     const changed = switch (item) {
         .connected => |v| blk: {
@@ -412,7 +431,7 @@ fn handleNote(self: *Self, host: anytype, engine: *Engine, item: Engine.Note, no
             self.runTool(host, engine, call.call_id, call.name, call.arguments, now);
             break :blk true;
         },
-        .ended => false,
+        .played, .ended => false,
     };
     if (changed) requestFrame();
 }
@@ -463,19 +482,66 @@ fn toolOutput(self: *Self, host: anytype, arena: std.mem.Allocator, name: []cons
         var buffer: [MAX_APPROVAL_CANDIDATES]ApprovalCandidate = undefined;
         const candidates = buffer[0..host.liveApprovalCandidates(&buffer)];
         const target = switch (matchApproval(protocol.stringOf(fields.get("chat")) orelse "", candidates)) {
-            .not_found => return objectOf(arena, .{ .@"error" = "not_found" }),
+            .not_found => {
+                if (self.reading.request == null) return objectOf(arena, .{ .@"error" = "not_found" });
+                self.reading.clear();
+                return objectOf(arena, .{ .@"error" = "request_gone", .say = read_out.GONE });
+            },
             .ambiguous => return objectOf(arena, .{ .@"error" = "ambiguous" }),
             .found => |candidate| candidate,
         };
-        const title = try arena.dupe(u8, target.title);
-        if (!host.liveResolveApproval(target.workspace_id, target.thread_id, approve)) return objectOf(arena, .{ .chat = title, .@"error" = "no_pending_approval" });
-        if (self.transcript) |record| {
-            const line = try std.fmt.allocPrint(arena, "{s} {s}", .{ if (approve) "✓ Approved" else "✗ Denied", title });
-            record.system(line, now) catch {};
-        }
-        return objectOf(arena, .{ .chat = title, .ok = true, .decision = if (approve) "approved" else "denied" });
+        return self.decideApproval(host, arena, target, approve, now);
     }
     return objectOf(arena, .{ .@"error" = "unknown_tool" });
+}
+
+const ASK_AGAIN = "Say this word for word, every symbol included, then stop and wait. Call decide_approval again only with the user's answer.";
+
+/// Answers the one request the voice spoke about. A yes counts only after the
+/// whole command was read out; until then it is offered to be read.
+fn decideApproval(self: *Self, host: anytype, arena: std.mem.Allocator, target: ApprovalCandidate, approve: bool, now: i64) !std.json.Value {
+    const title = try arena.dupe(u8, target.title);
+    var hash = std.hash.Wyhash.init(0);
+    hash.update(target.workspace_id);
+    hash.update("\x00");
+    hash.update(target.thread_id);
+    const chat = hash.final();
+    const spoken = if (self.reading.chat == chat) self.reading.request else null;
+    const open: OpenApproval = try host.liveOpenApproval(arena, target.workspace_id, target.thread_id) orelse {
+        self.reading.clear();
+        if (spoken != null) return objectOf(arena, .{ .chat = title, .@"error" = "request_gone", .say = read_out.GONE });
+        return objectOf(arena, .{ .chat = title, .@"error" = "no_pending_approval" });
+    };
+    if (spoken != null and spoken.? != open.key) {
+        self.reading.offer(chat, open.key, open.offer.required);
+        const say = try std.fmt.allocPrint(arena, "{s} There is a new one.\n{s}", .{ read_out.GONE, open.offer.say });
+        return objectOf(arena, .{ .chat = title, .@"error" = "request_gone", .say = say, .next = ASK_AGAIN });
+    }
+    const heard: read_out.Reading.Answer = if (spoken == null) .unread else self.reading.answer();
+    if (approve) switch (heard) {
+        .counts => {},
+        .wait => return objectOf(arena, .{ .chat = title, .@"error" = "wait_for_the_answer" }),
+        .unread, .never => {
+            self.reading.offer(chat, open.key, open.offer.required);
+            const say = if (open.offer.required != null and self.reading.answer() == .never) "I could not read this request out in full. Open the chat to approve it. I can deny it for you." else open.offer.say;
+            return objectOf(arena, .{ .chat = title, .@"error" = if (self.reading.answer() == .never) "approve_in_the_chat" else "read_it_out_first", .say = say, .next = ASK_AGAIN });
+        },
+    };
+    const given = host.liveResolveApproval(target.workspace_id, target.thread_id, approve, open.key);
+    if (given != .failed) self.reading.clear();
+    switch (given) {
+        .sent, .queued => {},
+        .gone => return objectOf(arena, .{ .chat = title, .@"error" = "request_gone", .say = read_out.GONE }),
+        .failed => return objectOf(arena, .{ .chat = title, .@"error" = "failed", .say = "I couldn't send your answer. Open the chat and try there." }),
+    }
+    if (self.transcript) |record| {
+        const line = try std.fmt.allocPrint(arena, "{s} {s}", .{ if (approve) "✓ Approved" else "✗ Denied", title });
+        record.system(line, now) catch {};
+    }
+    const what = open.offer.command orelse title;
+    // Another machine hasn't confirmed it yet.
+    const say = try std.fmt.allocPrint(arena, "{s}: {s}", .{ if (given == .queued) (if (approve) "I sent your yes" else "I sent your no") else if (approve) "Allowed" else "Denied", what });
+    return objectOf(arena, .{ .chat = title, .ok = true, .decision = if (approve) "approved" else "denied", .say = say });
 }
 
 fn startRequest(self: *Self, host: anytype, engine: *Engine, call_id: []const u8, fields: std.json.ObjectMap, now: i64) !void {
@@ -848,6 +914,8 @@ fn mintSession(context: ?*anyopaque, allocator: std.mem.Allocator) Engine.MintRe
     var client = daemon_client.headlessClient(arena, &transport);
     var params: std.json.ObjectMap = .empty;
     if (mint.companion_id.len > 0) params.put(arena, "companion_id", .{ .string = mint.companion_id }) catch {};
+    // `decideApproval` checks that a request was read out.
+    params.put(arena, "reads_approvals", .{ .bool = true }) catch {};
     var parsed = client.call("voice.session.create", std.json.Value{ .object = params }) catch return .{ .failure = .daemon_unavailable };
     defer parsed.deinit();
     if (parsed.response.err) |err| return .{ .failure = Machine.Failure.fromDaemonCode(err.code) };
@@ -959,6 +1027,8 @@ const HostContract = struct {
     reply: ?[]const u8 = null,
     approvals: []const ApprovalCandidate = &.{},
     resolved: ?bool = null,
+    open: ?OpenApproval = null,
+    answer: chat_types.ApprovalAnswer = .sent,
 
     pub fn livePrefPath(_: *HostContract) []const u8 {
         return "/nonexistent";
@@ -989,9 +1059,13 @@ const HostContract = struct {
         @memcpy(out[0..n], self.approvals[0..n]);
         return n;
     }
-    pub fn liveResolveApproval(self: *HostContract, _: []const u8, _: []const u8, approve: bool) bool {
-        self.resolved = approve;
-        return true;
+    pub fn liveOpenApproval(self: *HostContract, _: std.mem.Allocator, _: []const u8, _: []const u8) !?OpenApproval {
+        return self.open;
+    }
+    pub fn liveResolveApproval(self: *HostContract, _: []const u8, _: []const u8, approve: bool, key: u64) chat_types.ApprovalAnswer {
+        std.debug.assert(key == self.open.?.key);
+        if (self.answer == .sent) self.resolved = approve;
+        return self.answer;
     }
 };
 
@@ -1027,9 +1101,47 @@ test "tools route to the companion and approvals" {
     var decide: std.json.ObjectMap = .empty;
     try decide.put(arena, "chat", .{ .string = "deploy" });
     try decide.put(arena, "approve", .{ .bool = true });
-    const decided = try controller.toolOutput(&host, arena, "decide_approval", decide, 3);
-    try testing.expectEqualStrings("approved", decided.object.get("decision").?.string);
+    const Tool = struct {
+        fn field(c: *Self, h: *HostContract, a: std.mem.Allocator, args: std.json.ObjectMap, name: []const u8) ![]const u8 {
+            return ((try c.toolOutput(h, a, "decide_approval", args, 3)).object.get(name) orelse return "").string;
+        }
+    };
+    try testing.expectEqualStrings("no_pending_approval", try Tool.field(&controller, &host, arena, decide, "error"));
+
+    // The first yes gets the command to read out, the next one counts.
+    host.open = .{ .key = 1, .offer = .{ .say = "Codex wants to run: make all", .required = "make all", .command = "make all" } };
+    try testing.expectEqualStrings("Codex wants to run: make all", try Tool.field(&controller, &host, arena, decide, "say"));
+    try testing.expectEqualStrings("read_it_out_first", try Tool.field(&controller, &host, arena, decide, "error"));
+    controller.reading.said("Codex wants to run make all. Allow it?");
+    controller.reading.played();
+    try testing.expectEqualStrings("wait_for_the_answer", try Tool.field(&controller, &host, arena, decide, "error"));
+    controller.reading.userSpoke();
+    try testing.expect(host.resolved == null);
+    // The request was replaced meanwhile: the yes is not for the new one.
+    host.open.?.key = 2;
+    try testing.expect(std.mem.startsWith(u8, try Tool.field(&controller, &host, arena, decide, "say"), read_out.GONE));
+    try testing.expect(host.resolved == null);
+    controller.reading.said("Codex wants to run make all. Allow it?");
+    controller.reading.played();
+    controller.reading.interrupted();
+    host.answer = .gone;
+    try testing.expectEqualStrings("request_gone", try Tool.field(&controller, &host, arena, decide, "error"));
+    host.answer = .sent;
+    try testing.expectEqualStrings("read_it_out_first", try Tool.field(&controller, &host, arena, decide, "error"));
+    controller.reading.said("Codex wants to run make all. Allow it?");
+    controller.reading.played();
+    controller.reading.userSpoke();
+    try testing.expectEqualStrings("Allowed: make all", try Tool.field(&controller, &host, arena, decide, "say"));
     try testing.expect(host.resolved.?);
+
+    // One that can't be read out takes only a no.
+    host.resolved = null;
+    host.open = .{ .key = 3, .offer = .{ .say = "This request is too long to read out." } };
+    for (0..3) |_| try testing.expectEqualStrings("approve_in_the_chat", try Tool.field(&controller, &host, arena, decide, "error"));
+    try testing.expect(host.resolved == null);
+    try decide.put(arena, "approve", .{ .bool = false });
+    try testing.expectEqualStrings("Denied: Deploy", try Tool.field(&controller, &host, arena, decide, "say"));
+    try testing.expect(!host.resolved.?);
 
     var undecided: std.json.ObjectMap = .empty;
     try undecided.put(arena, "chat", .{ .string = "deploy" });

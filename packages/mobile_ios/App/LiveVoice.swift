@@ -95,6 +95,8 @@ final class LiveVoice {
     @ObservationIgnored private var watchers: [Task<Void, Never>] = []
     @ObservationIgnored private let handoffCalls = LiveHandoffCalls()
     @ObservationIgnored private let responseGate = LiveResponseGate()
+    /// The request the voice last read out. A yes counts only for that one.
+    @ObservationIgnored private var reading = ApprovalReading()
     @ObservationIgnored private var acceptedRequests = Set<String>()
     @ObservationIgnored private var answeredCalls = Set<String>()
     @ObservationIgnored private var transcript: TranscriptModel?
@@ -258,6 +260,8 @@ final class LiveVoice {
 
     // MARK: Transcript
 
+    /// Seconds of a clock that never jumps.
+    private var steady: TimeInterval { ProcessInfo.processInfo.systemUptime }
     private var now: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
 
     private func note(_ text: String) { record?.system(text, at: now) }
@@ -386,6 +390,8 @@ final class LiveVoice {
 
     private func connect(_ session: LiveVoiceSession, generation current: Int) throws {
         answeredCalls = []
+        // A new conversation knows nothing of an earlier reading.
+        reading.clear()
         responseGate.reset()
         let proto = RealtimeProtocol(protocolName: session.protocolName, provider: session.provider)
         // A reconnect resumes the xAI conversation, so the model keeps its context.
@@ -526,26 +532,32 @@ final class LiveVoice {
             goLiveIfReady()
         case .responseStarted:
             responseGate.started()
+            reading.began()
         case .audio(let data):
             responseGate.started()
             outputLevel = audio?.play(data) ?? 0
+            reading.audio(bytes: data.count, rate: proto?.outputRate ?? 24000, now: steady)
             lastActivity = Date()
         case .assistantText(let delta):
             responseGate.started()
             assistantCaption = String((assistantCaption + delta).suffix(Self.captionLimit))
             record?.assistant(delta, at: now)
+            reading.said(delta)
             lastActivity = Date()
         case .userText(let text, let item):
             record?.user(text, final: true, cumulative: true, item: item, at: now)
+            if !text.isEmpty { reading.userSpoke(now: steady) }
             userCaption = String((record?.currentUserText ?? "").suffix(Self.captionLimit))
             lastActivity = Date()
         case .userTextPartial(let text, let cumulative, let item):
             record?.user(text, final: false, cumulative: cumulative, item: item, at: now)
+            if !text.isEmpty { reading.userSpoke(now: steady) }
             userCaption = String((record?.currentUserText ?? "").suffix(Self.captionLimit))
             lastActivity = Date()
         case .speechStarted, .interrupted:
             audio?.flush()
             outputLevel = 0
+            reading.interrupted(now: steady)
             if event == .speechStarted {
                 assistantCaption = ""
                 record?.speechStarted()
@@ -579,6 +591,7 @@ final class LiveVoice {
             watchers.append(task)
         case .turnComplete:
             responseGate.finished()
+            reading.ended()
             outputLevel = 0
             record?.endResponse(newTurn: proto?.kind == .geminiLive)
         case .goAway:
@@ -656,20 +669,67 @@ final class LiveVoice {
             guard let approve = boolArgument(args["approve"]) else { return toolError("missing_approve") }
             switch matchApproval(stringArgument(args["chat"]) ?? "", companion.needsYou) {
             case .ambiguous: return toolError("ambiguous")
-            case .notFound: return toolError("not_found")
-            case .found(let item):
-                let model = TranscriptModel(browse: companion.browse, workspaceID: item.workspaceID, threadID: item.threadID)
-                model.start()
-                model.setVisible(true)
-                defer { model.setVisible(false) }
-                guard let open = await model.openApproval() else { return toolError("not_pending") }
-                let sent = await model.decideFromNotification(.init(decision: approve ? .approve : .deny, turnID: open.turn_id, callID: open.call_id), wait: .seconds(10))
-                if sent { note((approve ? "✓ Approved " : "✕ Denied ") + item.title) }
-                return sent ? jsonString(["ok": true, "chat": item.title, "decision": approve ? "approved" : "denied"]) : toolError("not_pending")
+            case .notFound:
+                guard reading.request != nil else { return toolError("not_found") }
+                reading.clear()
+                return jsonString(["error": "request_gone", "say": approvalGone])
+            case .found(let item): return await answerApproval(item, approve: approve, generation: current)
             }
         default:
             return toolError("unknown_tool")
         }
+    }
+
+    /// Answers the one request the voice spoke about. A yes counts only after the whole command was
+    /// read out; until then it is offered to be read.
+    private func answerApproval(_ item: NeedsYouItem, approve: Bool, generation current: Int) async -> String {
+        let chat = item.id
+        let heard = reading.answer(now: steady)
+        let spoken = reading.chat == chat ? reading.request : nil
+        let model = TranscriptModel(browse: companion.browse, workspaceID: item.workspaceID, threadID: item.threadID)
+        model.start()
+        model.setVisible(true)
+        defer { model.setVisible(false) }
+        let found = await model.openApproval()
+        guard current == generation else { return toolError("not_pending") }
+        guard let open = found, let host = model.host else {
+            guard spoken != nil, let view = model.thread, !view.stale else { return toolError("not_pending") }
+            reading.clear()
+            return jsonString(["chat": item.title, "error": "request_gone", "say": approvalGone])
+        }
+        let offer = approvalOffer(open.request)
+        let next = "Say this word for word, every symbol included, then stop and wait. Call decide_approval again only with the user's answer."
+        if let spoken, spoken != open.key {
+            reading.offer(chat: chat, request: open.key, required: offer.required)
+            return jsonString(["chat": item.title, "error": "request_gone", "say": approvalGone + " There is a new one.\n" + offer.say, "next": next])
+        }
+        if approve {
+            switch spoken == nil ? .unread : heard {
+            case .counts: break
+            case .wait: return jsonString(["chat": item.title, "error": "wait_for_the_answer"])
+            case .unread, .never:
+                reading.offer(chat: chat, request: open.key, required: offer.required)
+                let never = reading.answer(now: steady) == .never
+                let say = never && offer.required != nil ? "I could not read this request out in full. Open the chat to approve it. I can deny it for you." : offer.say
+                return jsonString(["chat": item.title, "error": never ? "approve_in_the_chat" : "read_it_out_first", "say": say, "next": next])
+            }
+        }
+        let target = ApprovalTarget(workspaceID: item.workspaceID, threadID: item.threadID, approval: open)
+        var given: Operation?
+        if case .sent(let id) = await decideApproval(host: host, target: target, decision: approve ? .approve : .deny) {
+            given = await settledOperation(host: host, intentID: id)
+        }
+        guard given?.state == "succeeded" else {
+            if staleApprovalError(given?.error) {
+                reading.clear()
+                return jsonString(["chat": item.title, "error": "request_gone", "say": approvalGone])
+            }
+            return jsonString(["chat": item.title, "error": "failed", "say": approvalUnconfirmed])
+        }
+        reading.clear()
+        note((approve ? "✓ Approved " : "✕ Denied ") + item.title)
+        return jsonString(["ok": true, "chat": item.title, "decision": approve ? "approved" : "denied",
+                           "say": (approve ? "Allowed: " : "Denied: ") + (offer.command ?? item.title)])
     }
 
     /// The companion chat, kept focused while Live runs so its replies stream in.

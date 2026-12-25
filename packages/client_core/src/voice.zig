@@ -177,6 +177,8 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!void {
     if (r.model) |v| try params.put(a, "model", .{ .string = v });
     if (r.voice) |v| try params.put(a, "voice", .{ .string = v });
     if (r.companion_id) |v| try params.put(a, "companion_id", .{ .string = v });
+    // Both phone apps check that a request was read out before a yes counts.
+    try params.put(a, "reads_approvals", .{ .bool = true });
     s.session_id = try rpc.request(tx, "voice.session.create", V{ .object = params }, .{ .intent_id = "@voice", .timeout_ms = SESSION_TIMEOUT_MS });
     receipt(tx, id, "pending", null);
 }

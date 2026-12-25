@@ -117,6 +117,97 @@ final class LiveToolTests: XCTestCase {
     }
 }
 
+final class LiveReadOutTests: XCTestCase {
+    private let plain = ChatApprovalRequest(kind: "command", text: "make all", exact: true, whole: true, speaker: "Codex",
+                                            says: "Build it", notes: ["Runs in the background.", "With timeout: 5"], warnings: [])
+
+    /// The desktop's test (`read_out.zig`) has the same cases.
+    func testACommandCountsAsReadOutOnlyWithAllItsCharacters() {
+        let cases: [(String, String, Bool)] = [
+            ("make all", "Codex wants to run: make all\nAllow it?", true),
+            ("make all", "Codex wants to run make all. Codex says: build. Allow it?", true),
+            ("make all", "Codex wants to run make. Allow it?", false),
+            ("make all", "Codex wants to build everything. Allow it?", false),
+            ("make all", "Codex wants to run make allow", false),
+            ("make all", "remake all", false),
+            ("rm -rf build/", "It wants to run: rm -rf build/", true),
+            ("rm -rf build/", "It wants to run R M dash R F build slash. Allow it?", true),
+            ("rm -rf build/", "It wants to run rm rf build", false),
+            ("a && b", "a and and b", true),
+            ("a && b", "a and b", false),
+            ("cat src/main.zig", "cat src slash main dot zig", true),
+            ("cat src/main.zig", "cat src/main.zig, okay?", true),
+            ("cat src/main.zig", "cat source main zig", false),
+            ("cat .env", "cat .env", true),
+            ("ls .", "It wants to run ls. Allow it?", false),
+            ("ls .", "It wants to run ls dot. Allow it?", true),
+            ("sh -c \"x\"", "sh dash c quote x quote", true),
+            ("sh -c \"x\"", "sh -c x", false),
+            ("make", "", false),
+        ]
+        for (text, heard, wanted) in cases { XCTAssertEqual(readOut(text, heard), wanted, "\(text) | \(heard)") }
+    }
+
+    func testOnlyAShortPlainCommandIsOfferedForAYes() {
+        let offer = approvalOffer(plain)
+        XCTAssertEqual(offer.say, "Codex wants to run: make all\nRuns in the background.\nWith timeout: 5\nCodex says: Build it\nAllow it?")
+        XCTAssertTrue(heardAll(offer.required ?? "", "Codex wants to run make all. Runs in the background, with timeout 5. Allow it?"))
+        XCTAssertFalse(heardAll(offer.required ?? "", "Codex wants to run make all. Allow it?"))
+        // An older computer sends no request text.
+        XCTAssertEqual(approvalOffer(nil).say, "I can't see what this request would run. Open the chat to approve it. I can deny it for you.")
+        func say(_ change: (inout ChatApprovalRequest) -> Void) -> String {
+            var request = plain
+            change(&request)
+            let offer = approvalOffer(request)
+            XCTAssertNil(offer.required)
+            return offer.say.replacingOccurrences(of: " Open the chat to approve it. I can deny it for you.", with: "")
+        }
+        XCTAssertEqual(say { $0.text = String(repeating: "x", count: 201) }, "This request is too long to read out.")
+        XCTAssertEqual(say { $0.text = "ls\nmake" }, "This request is too long to read out.")
+        XCTAssertEqual(say { $0.whole = false }, "This request is incomplete.")
+        XCTAssertEqual(say { $0.exact = false }, "This request has characters I can't read out.")
+        XCTAssertEqual(say { $0.text = "ls é" }, "This request has characters I can't read out.")
+        XCTAssertEqual(say { $0.kind = "file_change" }, "This request has to be read in the chat.")
+    }
+
+    func testAYesCountsAfterTheWholeReadingWasPlayedAndAnswered() {
+        var reading = ApprovalReading()
+        XCTAssertEqual(reading.answer(now: 0), .never)
+        reading.offer(chat: "c", request: "1", required: "make all")
+        XCTAssertEqual(reading.answer(now: 0), .unread)
+        reading.began()
+        reading.said("Codex wants to run ")
+        reading.audio(bytes: 96_000, rate: 24_000, now: 1) // two seconds
+        reading.said("make all. Allow it?")
+        reading.ended()
+        // Written down, but not all of it played yet.
+        reading.userSpoke(now: 2)
+        XCTAssertEqual(reading.answer(now: 2), .unread)
+        XCTAssertEqual(reading.answer(now: 3), .wait)
+        reading.interrupted(now: 4)
+        XCTAssertEqual(reading.answer(now: 4), .counts)
+
+        // Talked over: it has to be read again, and is left to the chat in the end.
+        reading.offer(chat: "c", request: "2", required: "make all")
+        reading.said("Codex wants to run make all.")
+        reading.audio(bytes: 96_000, rate: 24_000, now: 5)
+        reading.ended()
+        reading.interrupted(now: 6)
+        reading.said("make all")
+        reading.ended()
+        XCTAssertEqual(reading.answer(now: 9), .unread)
+        reading.offer(chat: "c", request: "2", required: "make all")
+        XCTAssertEqual(reading.answer(now: 9), .unread)
+        reading.offer(chat: "c", request: "2", required: "make all")
+        XCTAssertEqual(reading.answer(now: 9), .never)
+        // Another request starts afresh, and one that can't be read out never gets a yes.
+        reading.offer(chat: "c", request: "3", required: "ls")
+        XCTAssertEqual(reading.answer(now: 9), .unread)
+        reading.offer(chat: "c", request: "4", required: nil)
+        XCTAssertEqual(reading.answer(now: 9), .never)
+    }
+}
+
 @MainActor
 final class CompanionLiveButtonParityTests: XCTestCase {
     func testPureStatesLabelsAndDescriptionsMatchAndroidParity() {

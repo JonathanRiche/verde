@@ -122,6 +122,7 @@ test {
     _ = @import("state/live_voice_controller.zig");
     _ = @import("state/live_voice_settings.zig");
     _ = @import("live_voice/protocol.zig");
+    _ = @import("live_voice/read_out.zig");
     _ = @import("live_voice/transcript.zig");
     _ = @import("live_voice/pcm.zig");
     _ = @import("live_voice/session.zig");

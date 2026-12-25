@@ -783,7 +783,9 @@ fn httpFetch(allocator: std.mem.Allocator, method: std.http.Method, url: []const
 
 /// Instructions for the real-time model: it is the companion's voice, and
 /// the companion thread does the real work through `ask_companion`.
-pub fn instructionsAlloc(allocator: std.mem.Allocator, name: []const u8, character_tagline: []const u8, orders: []const u8) ![]u8 {
+/// `reads_approvals`: the app checks that a request was read out before a yes
+/// counts. An app that doesn't say so may only deny.
+pub fn instructionsAlloc(allocator: std.mem.Allocator, name: []const u8, character_tagline: []const u8, orders: []const u8, reads_approvals: bool) ![]u8 {
     const trimmed = std.mem.trim(u8, orders, " \t\r\n");
     return std.fmt.allocPrint(allocator,
         \\You are {s}, the user's Verde companion, speaking with them live by voice. ({s}.)
@@ -807,19 +809,47 @@ pub fn instructionsAlloc(allocator: std.mem.Allocator, name: []const u8, charact
         \\An empty crew does not mean nothing is running or that a chat does not exist. For workspace-wide status,
         \\finished work, finding threads, commits, pushes, releases, or pane cleanup, call ask_companion to inspect them.
         \\If asked to stop work, call stop_companion and report its actual outcome.
-        \\You don't see what a waiting approval would run, so you can deny it but never approve it. If the user wants to approve,
-        \\tell them to open that chat, read the request there and allow it. Only call decide_approval with approve=false, after the user
-        \\clearly says to deny a specific chat, and say which chat you denied.{s}{s}
-    , .{ name, character_tagline, name, name, if (trimmed.len > 0) "\nStanding orders from the user: " else "", trimmed });
+        \\{s}{s}{s}
+    , .{ name, character_tagline, name, name, if (reads_approvals) APPROVE_BY_READING else DENY_ONLY, if (trimmed.len > 0) "\nStanding orders from the user: " else "", trimmed });
 }
 
+const DENY_ONLY =
+    \\You don't see what a waiting approval would run, so you can deny it but never approve it. If the user wants to approve,
+    \\tell them to open that chat, read the request there and allow it. Only call decide_approval with approve=false, after the user
+    \\clearly says to deny a specific chat, and say which chat you denied.
+;
+
+const APPROVE_BY_READING =
+    \\When the user wants to approve or deny a waiting request, call decide_approval for that chat. A yes counts only after you
+    \\have read the whole request out: the tool answers with `say`. Speak `say` word for word, with every symbol by its name,
+    \\even though it is a command, then stop and wait. Call decide_approval again only with the user's own answer to it.
+    \\Never answer for the user, and never say that something was approved or denied unless the tool says ok.
+;
+
 /// Tool schemas shared by every provider adapter (JSON Schema parameters).
-pub const TOOLS_JSON =
+pub fn toolsJson(reads_approvals: bool) []const u8 {
+    return if (reads_approvals)
+        toolsWith("Approve or deny the waiting request of a specific chat. The first yes returns `say`, the request to read out word for word; a yes counts only after that and the user's answer.", "The user's own answer.")
+    else
+        toolsWith("Deny a pending approval for a specific chat, only after the user explicitly asked to. It cannot approve: the user does that in the chat.", "Always false.");
+}
+
+fn toolsWith(comptime decide: []const u8, comptime approve: []const u8) []const u8 {
+    return TOOLS_START ++ decide ++ TOOLS_MIDDLE ++ approve ++ TOOLS_END;
+}
+
+const TOOLS_START =
     \\[
     \\ {"name":"ask_companion","description":"Ask the companion to inspect history, find open or finished chats, check commits/releases, manage panes, or run work across workspaces. A busy companion may be steered or receive a queued follow-up. Acceptance is not completion; a reply arrives later as companion_update.","parameters":{"type":"object","properties":{"request":{"type":"string","description":"The self-contained task, including the intended workspace/chat and the full corrected request when the user corrects you."},"supersedes_previous":{"type":"boolean","description":"True only when this corrects or replaces an earlier request; retires outdated spoken replies. False for independent work."},"supersedes_request_id":{"type":"string","description":"The earlier request_id being corrected, when known. Omit to supersede only the latest request."}},"required":["request"]}},
     \\ {"name":"stop_companion","description":"Stop the companion's current work right now, when the user asks to stop, cancel, or interrupt it.","parameters":{"type":"object","properties":{}}},
     \\ {"name":"companion_status","description":"Limited snapshot of the companion's linked crew and chats needing attention. Not a list of all running, open, or finished chats. An empty result does not establish that no work exists. Use ask_companion to find other chats or inspect previous work.","parameters":{"type":"object","properties":{}}},
-    \\ {"name":"decide_approval","description":"Deny a pending approval for a specific chat, only after the user explicitly asked to. It cannot approve: the user does that in the chat.","parameters":{"type":"object","properties":{"chat":{"type":"string","description":"Chat title or id from companion_status."},"approve":{"type":"boolean","description":"Always false."}},"required":["chat","approve"]}}
+    \\ {"name":"decide_approval","description":"
+;
+const TOOLS_MIDDLE =
+    \\","parameters":{"type":"object","properties":{"chat":{"type":"string","description":"Chat title or id from companion_status."},"approve":{"type":"boolean","description":"
+;
+const TOOLS_END =
+    \\"}},"required":["chat","approve"]}}
     \\]
 ;
 
@@ -1013,7 +1043,11 @@ test "saved voice stays listed and selected; eve is the xAI default" {
 }
 
 test "voice tools parse and include the companion controls" {
-    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, TOOLS_JSON, .{});
+    for ([_]bool{ false, true }) |reads_approvals| try expectTools(reads_approvals);
+}
+
+fn expectTools(reads_approvals: bool) !void {
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, toolsJson(reads_approvals), .{});
     defer parsed.deinit();
     var names: [8][]const u8 = undefined;
     var count: usize = 0;
@@ -1027,6 +1061,12 @@ test "voice tools parse and include the companion controls" {
         } else false;
         try std.testing.expect(found);
     }
+    // Only an app that checks the reading is told that it may approve.
+    const instructions = try instructionsAlloc(std.testing.allocator, "Moss", "calm", "", reads_approvals);
+    defer std.testing.allocator.free(instructions);
+    try std.testing.expectEqual(reads_approvals, std.mem.find(u8, instructions, DENY_ONLY) == null);
+    try std.testing.expectEqual(reads_approvals, std.mem.find(u8, instructions, APPROVE_BY_READING) != null);
+    try std.testing.expectEqual(reads_approvals, std.mem.find(u8, toolsJson(reads_approvals), "It cannot approve") == null);
 }
 
 const CapturePost = struct {

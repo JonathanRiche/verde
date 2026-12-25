@@ -69,6 +69,7 @@ const remote_companion_sync_mod = @import("state/remote_companion_sync.zig");
 const remote_companion_change_mod = @import("state/remote_companion_change.zig");
 const schedules_sync_mod = @import("state/schedules_sync.zig");
 const live_voice_controller_mod = @import("state/live_voice_controller.zig");
+const read_out = @import("live_voice/read_out.zig");
 const linked_chats_controller = @import("state/linked_chats_controller.zig");
 const orchestrating_chats_mod = @import("state/orchestrating_chats.zig");
 pub const resource_waiters_controller = @import("state/resource_waiters.zig");
@@ -16674,8 +16675,19 @@ pub const AppState = struct {
         return count;
     }
 
-    pub fn liveResolveApproval(self: *AppState, workspace_id: []const u8, thread_id: []const u8, approve: bool) bool {
-        return self.resolveThreadApprovalByLocalId(workspace_id, thread_id, if (approve) .approve else .deny);
+    /// The request that chat waits with; null when it doesn't.
+    pub fn liveOpenApproval(self: *AppState, arena: std.mem.Allocator, workspace_id: []const u8, thread_id: []const u8) !?live_voice_controller_mod.OpenApproval {
+        const thread = self.threadByLocalId(workspace_id, thread_id) orelse return null;
+        thread.send_state.mutex.lock();
+        defer thread.send_state.mutex.unlock();
+        const key = chat_controller.approvalKeyLocked(thread) orelse return null;
+        const request = thread.send_state.pending_approval.?.request;
+        return .{ .key = key, .offer = try read_out.offerAlloc(arena, if (request) |parts| parts.view() else null) };
+    }
+
+    pub fn liveResolveApproval(self: *AppState, workspace_id: []const u8, thread_id: []const u8, approve: bool, key: u64) chat_types.ApprovalAnswer {
+        const thread = self.threadByLocalId(workspace_id, thread_id) orelse return .gone;
+        return chat_controller.answerApproval(self, thread, if (approve) .approve else .deny, key);
     }
 
     /// Collapses the panel and returns focus to the chat composer when it

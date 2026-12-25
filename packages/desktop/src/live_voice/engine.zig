@@ -64,6 +64,8 @@ pub const Note = union(enum) {
     response_started,
     interrupted,
     turn_done,
+    /// The answer is finished and all of its audio was played.
+    played,
     tool_call: struct { call_id: []u8, name: []u8, arguments: []u8 },
     /// Once a second while live (transcript idle closing).
     tick,
@@ -90,7 +92,7 @@ pub const Note = union(enum) {
                 allocator.free(v.name);
                 allocator.free(v.arguments);
             },
-            .response_started, .interrupted, .turn_done, .tick, .ended => {},
+            .response_started, .interrupted, .turn_done, .played, .tick, .ended => {},
         }
     }
 };
@@ -362,6 +364,9 @@ const Conversation = struct {
     socket: ?*websocket.Client = null,
     decoded: std.ArrayList(i16) = .empty,
     output_level: f32 = 0,
+    /// The current answer has audio, and none of it was cut off or lost.
+    speaking: bool = false,
+    lost: bool = false,
     outcome: ?Ending = null,
     /// The voice asked for; compared with the one the provider reports.
     voice: []const u8 = "",
@@ -390,6 +395,8 @@ const Conversation = struct {
                 try self.decoded.resize(engine.allocator, bytes.len / 2);
                 const count = pcm.decodeSamples(bytes, self.decoded.items);
                 const written = self.playback.write(self.decoded.items[0..count]);
+                if (written < count) self.lost = true;
+                self.speaking = !self.lost;
                 if (written < count) log.warn("live playback buffer full; dropped {d} samples", .{count - written});
                 self.output_level = @max(self.output_level * 0.8, pcm.level(self.decoded.items[0..count]));
                 const was = engine.machine.activity;
@@ -415,12 +422,14 @@ const Conversation = struct {
                 engine.note(.response_started);
             },
             .interrupted => {
+                self.speaking = false;
                 self.playback.requestFlush();
                 engine.machine.observe(.interrupted, now);
                 engine.publish();
                 engine.note(.interrupted);
             },
             .turn_done => {
+                self.lost = false;
                 engine.machine.observe(.turn_done, now);
                 engine.publish();
                 engine.note(.turn_done);
@@ -461,6 +470,13 @@ const Conversation = struct {
             },
             .ignored => {},
         };
+    }
+
+    /// Tells the GUI once that a finished answer was played to its end.
+    fn notePlayed(self: *Conversation) void {
+        if (!self.speaking or !self.engine.machine.turn_finished or self.playback.available() > 0) return;
+        self.speaking = false;
+        self.engine.note(.played);
     }
 
     fn deinit(self: *Conversation) void {
@@ -618,6 +634,7 @@ fn converse(self: *Self, json: []const u8) Ending {
             self.machine.observe(.playback_idle, now);
             self.publish();
         }
+        conversation.notePlayed();
 
         // Echo-cancel nodes that never linked: fall back to plain devices.
         if (watchdog_armed and now - started_ms > CAPTURE_WATCHDOG_MS) {
@@ -669,6 +686,7 @@ fn drainCommands(self: *Self, commands: *std.ArrayList(Command), conversation: *
         .send => |message| socket.sendText(message) catch return self.dropped(false),
         .stop => return .stopped,
         .interrupt => {
+            conversation.speaking = false;
             conversation.playback.requestFlush();
             self.machine.observe(.interrupted, nowMs());
             self.publish();
@@ -722,6 +740,42 @@ test "a resumed conversation replays without transcript notes and keeps its id" 
     // Confirmed: a later provider error ends the call as usual.
     try std.testing.expectError(error.Ending, conversation.onMessage("{\"type\":\"error\",\"error\":{\"code\":\"x\"}}"));
     try std.testing.expect(conversation.outcome.? == .failed);
+}
+
+test "an answer counts as played at its end, and not when it was cut off" {
+    var engine = testEngine();
+    defer {
+        for (engine.notes.items) |item| item.deinit(std.testing.allocator);
+        engine.notes.deinit(std.testing.allocator);
+    }
+    var conversation = try testConversation(&engine, false);
+    defer conversation.deinit();
+    const audio_delta = "{\"type\":\"response.output_audio.delta\",\"delta\":\"AAAAAA==\"}";
+    const done = "{\"type\":\"response.done\"}";
+    const played = struct {
+        fn count(notes: []const Note) usize {
+            var n: usize = 0;
+            for (notes) |item| n += @intFromBool(item == .played);
+            return n;
+        }
+    }.count;
+    var samples: [16]i16 = undefined;
+
+    try conversation.onMessage(audio_delta);
+    try conversation.onMessage(done);
+    conversation.notePlayed();
+    try std.testing.expectEqual(@as(usize, 0), played(engine.notes.items));
+    _ = conversation.playback.read(&samples);
+    conversation.notePlayed();
+    conversation.notePlayed();
+    try std.testing.expectEqual(@as(usize, 1), played(engine.notes.items));
+
+    try conversation.onMessage(audio_delta);
+    try conversation.onMessage("{\"type\":\"input_audio_buffer.speech_started\"}");
+    try conversation.onMessage(done);
+    _ = conversation.playback.read(&samples);
+    conversation.notePlayed();
+    try std.testing.expectEqual(@as(usize, 1), played(engine.notes.items));
 }
 
 test "a conversation that can't resume reconnects fresh within the budget" {

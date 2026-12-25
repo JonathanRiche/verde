@@ -142,6 +142,92 @@ class LiveVoiceTest {
     private fun pane(title: String, thread: String, ws: String = "w", status: String = "waiting_approval") =
         Pane(id = "p-$thread", workspace_id = ws, kind = "chat", title = title, thread_id = thread, status = status, attention = true, attention_kind = "needs_approval")
 
+    // ---- Approving by voice ----
+
+    private val plain = ChatApprovalRequest(kind = "command", text = "make all", exact = true, whole = true, speaker = "Codex",
+        says = "Build it", notes = listOf("Runs in the background.", "With timeout: 5"))
+
+    /** The desktop's test (`read_out.zig`) has the same cases. */
+    @Test fun aCommandCountsAsReadOutOnlyWithAllItsCharacters() {
+        for ((text, heard, wanted) in listOf(
+            Triple("make all", "Codex wants to run: make all\nAllow it?", true),
+            Triple("make all", "Codex wants to run make all. Codex says: build. Allow it?", true),
+            Triple("make all", "Codex wants to run make. Allow it?", false),
+            Triple("make all", "Codex wants to build everything. Allow it?", false),
+            Triple("make all", "Codex wants to run make allow", false),
+            Triple("make all", "remake all", false),
+            Triple("rm -rf build/", "It wants to run: rm -rf build/", true),
+            Triple("rm -rf build/", "It wants to run R M dash R F build slash. Allow it?", true),
+            Triple("rm -rf build/", "It wants to run rm rf build", false),
+            Triple("a && b", "a and and b", true),
+            Triple("a && b", "a and b", false),
+            Triple("cat src/main.zig", "cat src slash main dot zig", true),
+            Triple("cat src/main.zig", "cat src/main.zig, okay?", true),
+            Triple("cat src/main.zig", "cat source main zig", false),
+            Triple("cat .env", "cat .env", true),
+            Triple("ls .", "It wants to run ls. Allow it?", false),
+            Triple("ls .", "It wants to run ls dot. Allow it?", true),
+            Triple("sh -c \"x\"", "sh dash c quote x quote", true),
+            Triple("sh -c \"x\"", "sh -c x", false),
+            Triple("make", "", false),
+        )) assertEquals("$text | $heard", wanted, readOut(text, heard))
+    }
+
+    @Test fun onlyAShortPlainCommandIsOfferedForAYes() {
+        val offer = approvalOffer(plain)
+        assertEquals("Codex wants to run: make all\nRuns in the background.\nWith timeout: 5\nCodex says: Build it\nAllow it?", offer.say)
+        assertTrue(heardAll(offer.required!!, "Codex wants to run make all. Runs in the background, with timeout 5. Allow it?"))
+        assertFalse(heardAll(offer.required!!, "Codex wants to run make all. Allow it?"))
+        // An older computer sends no request text.
+        val chat = " Open the chat to approve it. I can deny it for you."
+        assertEquals(ApprovalOffer("I can't see what this request would run.$chat"), approvalOffer(null))
+        for ((request, say) in listOf(
+            plain.copy(text = "x".repeat(201)) to "This request is too long to read out.",
+            plain.copy(text = "ls\nmake") to "This request is too long to read out.",
+            plain.copy(whole = false) to "This request is incomplete.",
+            plain.copy(exact = false) to "This request has characters I can't read out.",
+            plain.copy(text = "ls é") to "This request has characters I can't read out.",
+            plain.copy(kind = "file_change") to "This request has to be read in the chat.",
+        )) assertEquals(ApprovalOffer(say + chat), approvalOffer(request))
+    }
+
+    @Test fun aYesCountsAfterTheWholeReadingWasPlayedAndAnswered() {
+        val reading = ApprovalReading()
+        assertEquals(ApprovalReading.Answer.Never, reading.answer(0))
+        reading.offer("c", "1", "make all")
+        assertEquals(ApprovalReading.Answer.Unread, reading.answer(0))
+        reading.began()
+        reading.said("Codex wants to run ")
+        reading.audio(96_000, 24_000, 1_000) // two seconds
+        reading.said("make all. Allow it?")
+        reading.ended()
+        // Written down, but not all of it played yet.
+        reading.userSpoke(2_000)
+        assertEquals(ApprovalReading.Answer.Unread, reading.answer(2_000))
+        assertEquals(ApprovalReading.Answer.Wait, reading.answer(3_000))
+        reading.interrupted(4_000)
+        assertEquals(ApprovalReading.Answer.Counts, reading.answer(4_000))
+
+        // Talked over: it has to be read again, and is left to the chat in the end.
+        reading.offer("c", "2", "make all")
+        reading.said("Codex wants to run make all.")
+        reading.audio(96_000, 24_000, 5_000)
+        reading.ended()
+        reading.interrupted(6_000)
+        reading.said("make all")
+        reading.ended()
+        assertEquals(ApprovalReading.Answer.Unread, reading.answer(9_000))
+        reading.offer("c", "2", "make all")
+        assertEquals(ApprovalReading.Answer.Unread, reading.answer(9_000))
+        reading.offer("c", "2", "make all")
+        assertEquals(ApprovalReading.Answer.Never, reading.answer(9_000))
+        // Another request starts afresh, and one that can't be read out never gets a yes.
+        reading.offer("c", "3", "ls")
+        assertEquals(ApprovalReading.Answer.Unread, reading.answer(9_000))
+        reading.offer("c", "4", null)
+        assertEquals(ApprovalReading.Answer.Never, reading.answer(9_000))
+    }
+
     @Test fun approvalMatchingNeedsAUniqueChat() {
         val crew = listOf(CompanionLink(link_id = "l", workspace_id = "x", local_thread_id = "deploy-1", title = "Deploy staging", status = "waiting_approval"),
             CompanionLink(link_id = "m", workspace_id = "x", local_thread_id = "run-1", title = "Run things", status = "running"))

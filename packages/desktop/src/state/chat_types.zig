@@ -1182,6 +1182,16 @@ pub const ApprovalParts = struct {
     }
 };
 
+/// What became of an answer to a request.
+pub const ApprovalAnswer = enum {
+    sent,
+    /// On its way to another machine; its refusal comes back later.
+    queued,
+    /// That request is no longer the one waiting. Nothing was answered.
+    gone,
+    failed,
+};
+
 /// Composer snapshots (queued follow-up pin, approval card) cached across
 /// frames keyed on the owning send-state identity plus its ui_revision, so
 /// steady-state rendering stops re-duplicating and freeing them every frame.

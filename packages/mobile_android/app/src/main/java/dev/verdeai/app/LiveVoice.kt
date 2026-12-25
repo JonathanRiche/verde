@@ -147,6 +147,10 @@ internal class LiveVoice(
     private val replyJobs = mutableListOf<Job>()
     private val handoffCalls = LiveHandoffCalls()
     private val responseGate = LiveResponseGate()
+    /** The request the voice last read out. A yes counts only for that one. */
+    private val reading = ApprovalReading()
+    /** Milliseconds of a clock that never jumps. */
+    private fun steady() = System.nanoTime() / 1_000_000
     private val acceptedRequests = MutableStateFlow<Set<String>>(emptySet())
     private var replyRevision = 0L
     private var latestRequestId: String? = null
@@ -413,6 +417,8 @@ internal class LiveVoice(
     /** One WebSocket conversation; returns how it ended. */
     private suspend fun converse(session: VoiceSession, proto: LiveProtocol, started: Long, resume: LiveResume): Ending {
         responseGate.reset()
+        // A new conversation knows nothing of an earlier reading.
+        reading.clear()
         val channel = Channel<Signal>(Channel.UNLIMITED)
         val answeredCalls = mutableSetOf<String>()
         signals = channel
@@ -484,16 +490,20 @@ internal class LiveVoice(
                             Log.w(TAG, "the provider doesn't know the chosen voice and is using its default")
                         goLive()
                     }
-                    is LiveEvent.Audio -> { responseGate.started(); speaker.play(event.pcm); lastActivity = System.currentTimeMillis() }
+                    is LiveEvent.Audio -> { responseGate.started(); speaker.play(event.pcm); reading.audio(event.pcm.size, proto.outputRate, steady()); lastActivity = System.currentTimeMillis() }
                     // Transcript events: merged per utterance/response in the record; captions show the same lines.
-                    is LiveEvent.AssistantText, LiveEvent.ResponseStarted -> { responseGate.started(); transcribe(event) }
-                    LiveEvent.TurnDone -> { responseGate.finished(); transcribe(event) }
+                    is LiveEvent.AssistantText -> { responseGate.started(); reading.said(event.delta); transcribe(event) }
+                    LiveEvent.ResponseStarted -> { responseGate.started(); reading.began(); transcribe(event) }
+                    LiveEvent.TurnDone -> { responseGate.finished(); reading.ended(); transcribe(event) }
                     is LiveEvent.UserText, is LiveEvent.UserPartial -> {
+                        val words = if (event is LiveEvent.UserText) event.text else (event as LiveEvent.UserPartial).text
+                        if (words.isNotEmpty()) reading.userSpoke(steady())
                         lastActivity = System.currentTimeMillis()
                         transcribe(event)
                     }
                     LiveEvent.Interrupted -> {
                         speaker.flush()
+                        reading.interrupted(steady())
                         lastActivity = System.currentTimeMillis()
                         transcribe(event)
                     }
@@ -684,37 +694,76 @@ internal class LiveVoice(
         }
     }
 
+    /**
+     * Answers the one request the voice spoke about. A yes counts only after the whole command was
+     * read out; until then it is offered to be read.
+     */
     private suspend fun decide(chat: String, approve: Boolean?): JsonObject {
-        if (approve == null) return buildJsonObject { put("error", "missing_decision") }
-        val current = snapshot() ?: return buildJsonObject { put("error", "not_ready") }
+        fun answer(error: String, say: String? = null, next: String? = null, title: String? = null) = buildJsonObject {
+            title?.let { put("chat", it) }
+            put("error", error)
+            say?.let { put("say", it) }
+            next?.let { put("next", it) }
+        }
+        if (approve == null) return answer("missing_decision")
+        val current = snapshot() ?: return answer("not_ready")
         val target = when (val match = matchApproval(chat, approvalCandidates(current.needs, current.crew))) {
-            ApprovalMatch.NotFound -> return buildJsonObject { put("error", "not_found") }
-            ApprovalMatch.Ambiguous -> return buildJsonObject { put("error", "ambiguous") }
+            ApprovalMatch.NotFound -> {
+                if (reading.request == null) return answer("not_found")
+                reading.clear()
+                return answer("request_gone", APPROVAL_GONE)
+            }
+            ApprovalMatch.Ambiguous -> return answer("ambiguous")
             is ApprovalMatch.Found -> match.candidate
         }
-        val host = core() ?: return buildJsonObject { put("error", "offline") }
+        val place = target.workspaceId + "\u0000" + target.threadId
+        val heard = reading.answer(steady())
+        val spoken = reading.request.takeIf { reading.chat == place }
+        val call = socket
+        val host = core() ?: return answer("offline")
         try {
             host.send { n, w -> EventThreadOpen(now_ms = n, wall_time_ms = w, intent_id = UUID.randomUUID().toString(),
                 workspace_id = target.workspaceId, thread_id = target.threadId) }
-        } catch (e: CancellationException) { throw e } catch (_: Exception) { return buildJsonObject { put("error", "offline") } }
+        } catch (e: CancellationException) { throw e } catch (_: Exception) { return answer("offline") }
         val selector = chatSelector("thread", target.workspaceId, target.threadId)
-        val approval = host.awaitView(selector, APPROVAL_WAIT_MS) { value ->
-            CoreJson.decodeFromJsonElement<ThreadQuery>(value).data?.approval?.takeIf { it.resolution != "pending" }
-        } ?: return buildJsonObject { put("error", "no_pending_approval") }
-        val decision = if (approve) ApprovalDecision.Approve else ApprovalDecision.Deny
-        val sent = decideApproval(host, ApprovalTarget.of(target.workspaceId, target.threadId, approval), decision) as? DecideResult.Sent
-            ?: return buildJsonObject { put("error", "failed") }
-        val op = withTimeoutOrNull(APPROVAL_WAIT_MS) { awaitOperation(host, sent.intentId) }
-        return buildJsonObject {
-            put("chat", target.title)
-            when {
-                op?.state == "succeeded" -> {
-                    put("ok", true); put("decision", if (approve) "approved" else "denied")
-                    transcript?.system((if (approve) "\u2713 Approved " else "\u2717 Denied ") + target.title, System.currentTimeMillis())
-                }
-                staleApprovalError(op?.error) -> put("error", "already_answered")
-                else -> put("error", "failed")
+        val open = host.awaitView(selector, APPROVAL_WAIT_MS) { value ->
+            CoreJson.decodeFromJsonElement<ThreadQuery>(value).data?.takeIf { !it.stale }?.approval?.takeIf { it.resolution != "pending" }
+        }
+        if (socket !== call) return answer("no_pending_approval")
+        if (open == null) {
+            val loaded = host.awaitView(selector, 1_000) { value -> CoreJson.decodeFromJsonElement<ThreadQuery>(value).data?.takeIf { !it.stale } }
+            if (spoken == null || loaded == null) return answer("no_pending_approval")
+            reading.clear()
+            return answer("request_gone", APPROVAL_GONE, title = target.title)
+        }
+        val offer = approvalOffer(open.request)
+        if (spoken != null && spoken != open.key) {
+            reading.offer(place, open.key, offer.required)
+            return answer("request_gone", "$APPROVAL_GONE There is a new one.\n${offer.say}", ASK_AGAIN, target.title)
+        }
+        if (approve) when (if (spoken == null) ApprovalReading.Answer.Unread else heard) {
+            ApprovalReading.Answer.Counts -> {}
+            ApprovalReading.Answer.Wait -> return answer("wait_for_the_answer", title = target.title)
+            ApprovalReading.Answer.Unread, ApprovalReading.Answer.Never -> {
+                reading.offer(place, open.key, offer.required)
+                val never = reading.answer(steady()) == ApprovalReading.Answer.Never
+                val say = if (never && offer.required != null) "I could not read this request out in full. Open the chat to approve it. I can deny it for you." else offer.say
+                return answer(if (never) "approve_in_the_chat" else "read_it_out_first", say, ASK_AGAIN, target.title)
             }
+        }
+        val decision = if (approve) ApprovalDecision.Approve else ApprovalDecision.Deny
+        val sent = decideApproval(host, ApprovalTarget.of(target.workspaceId, target.threadId, open), decision) as? DecideResult.Sent
+        val op = sent?.let { withTimeoutOrNull(APPROVAL_WAIT_MS) { awaitOperation(host, it.intentId) } }
+        if (op?.state != "succeeded") {
+            if (!staleApprovalError(op?.error)) return answer("failed", ApprovalOutcome.Unconfirmed.text, title = target.title)
+            reading.clear()
+            return answer("request_gone", APPROVAL_GONE, title = target.title)
+        }
+        reading.clear()
+        transcript?.system((if (approve) "\u2713 Approved " else "\u2717 Denied ") + target.title, System.currentTimeMillis())
+        return buildJsonObject {
+            put("chat", target.title); put("ok", true); put("decision", if (approve) "approved" else "denied")
+            put("say", (if (approve) "Allowed: " else "Denied: ") + (offer.command ?: target.title))
         }
     }
 
@@ -731,6 +780,7 @@ internal class LiveVoice(
         /** A8-4: "Connecting…" stays up at least this long before a failure replaces it. */
         const val MIN_CONNECTING_MS = 700L
         const val APPROVAL_WAIT_MS = 15_000L
+        private const val ASK_AGAIN = "Say this word for word, every symbol included, then stop and wait. Call decide_approval again only with the user's answer."
         const val ASK_WAIT_MS = 30 * 60_000L
         const val SAVE_WAIT_MS = 60_000L
         const val SAVE_RETRY_MS = 5_000L

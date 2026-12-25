@@ -24,6 +24,7 @@ const loop_wakeup = @import("loop_wakeup");
 const platform_process = @import("../platform/process.zig");
 const platform_runtime = @import("platform_runtime");
 const chat_types = @import("chat_types.zig");
+const read_out = @import("../live_voice/read_out.zig");
 const issue_controller = @import("issue_controller.zig");
 const command_controller = @import("command_controller.zig");
 const herdr_types = @import("herdr_types.zig");
@@ -4379,7 +4380,18 @@ pub fn approveDaemonChatTurn(self: anytype, turn_id: []const u8, call_id: []cons
         .decision = @tagName(decision),
     }, 4);
     defer self.allocator.free(response);
+    if (approvalGone(self.allocator, response)) return error.ApprovalGone;
     try ensureJsonRpcOk(self.allocator, response);
+}
+
+/// The daemon refused an answer because that request is no longer the one waiting.
+fn approvalGone(allocator: std.mem.Allocator, response: []const u8) bool {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const err = parsed.value.object.get("error") orelse return false;
+    if (err != .object) return false;
+    return std.mem.eql(u8, jsonValueString(err.object.get("code") orelse .null) orelse "", headless.protocol.ERR_NOT_FOUND);
 }
 
 pub fn consumeDaemonChatTurn(self: anytype, turn_id: ?[]u8) void {
@@ -10325,11 +10337,19 @@ pub fn approvalIs(thread: *const ChatThread, key: u64) bool {
 }
 
 pub fn resolveReviewedApproval(self: anytype, thread: *ChatThread, decision: provider_types.ApprovalDecision, expected: ?u64) bool {
+    return switch (answerApproval(self, thread, decision, expected)) {
+        .sent, .queued => true,
+        .gone, .failed => false,
+    };
+}
+
+/// Answers the request `expected` names, and only while it is the one waiting.
+pub fn answerApproval(self: anytype, thread: *ChatThread, decision: provider_types.ApprovalDecision, expected: ?u64) chat_types.ApprovalAnswer {
     const send_state = thread.send_state;
     send_state.mutex.lock();
     if (expected != null and approvalKeyLocked(thread) != expected) {
         send_state.mutex.unlock();
-        return false;
+        return .gone;
     }
     const remote_runtime = send_state.daemon_owned and threadUsesRemoteRuntime(thread);
     const addressed_started_at_ms = send_state.started_at_ms;
@@ -10345,26 +10365,26 @@ pub fn resolveReviewedApproval(self: anytype, thread: *ChatThread, decision: pro
         send_state.mutex.unlock();
         if (daemon_turn_id) |id| self.allocator.free(id);
         if (call_id) |id| self.allocator.free(id);
-        return false;
+        return .gone;
     }
     if (send_state.daemon_owned and (daemon_turn_id == null or call_id == null)) {
         setControlFailureLocked(send_state, "Could not address the pending approval. Try again.");
         send_state.mutex.unlock();
         if (daemon_turn_id) |id| self.allocator.free(id);
         if (call_id) |id| self.allocator.free(id);
-        return false;
+        return .failed;
     }
     if (daemon_turn_id) |turn_id| {
         send_state.mutex.unlock();
         defer self.allocator.free(turn_id);
-        const approval_call_id = call_id orelse return false;
+        const approval_call_id = call_id orelse return .failed;
         defer self.allocator.free(approval_call_id);
         if (remote_runtime) {
             const project_index = liveProjectIndexForThread(self, thread) orelse {
                 send_state.mutex.lock();
                 setControlFailureLocked(send_state, "Could not address the remote approval. Try again.");
                 send_state.mutex.unlock();
-                return false;
+                return .failed;
             };
             enqueueRemoteApprovalForState(
                 self,
@@ -10379,47 +10399,47 @@ pub fn resolveReviewedApproval(self: anytype, thread: *ChatThread, decision: pro
                 send_state.mutex.lock();
                 setControlFailureLocked(send_state, "Failed to queue the remote approval decision. Try again.");
                 send_state.mutex.unlock();
-                return false;
+                return .failed;
             };
-            return true;
+            return .queued;
         }
         self.approveDaemonChatTurn(turn_id, approval_call_id, decision) catch |err| {
             log.warn("failed to approve daemon chat turn: {s}", .{@errorName(err)});
             send_state.mutex.lock();
-            setControlFailureLocked(send_state, "Failed to send approval decision. Try again.");
+            setControlFailureLocked(send_state, if (err == error.ApprovalGone) read_out.GONE else "Failed to send approval decision. Try again.");
             send_state.mutex.unlock();
-            return false;
+            return if (err == error.ApprovalGone) .gone else .failed;
         };
         send_state.mutex.lock();
         const current_approval = send_state.pending_approval orelse {
             setControlFailureLocked(send_state, "The approval changed before the decision completed. Review the current request.");
             send_state.mutex.unlock();
-            return false;
+            return .failed;
         };
         if (!std.mem.eql(u8, current_approval.call_id, approval_call_id)) {
             setControlFailureLocked(send_state, "The approval changed before the decision completed. Review the current request.");
             send_state.mutex.unlock();
-            return false;
+            return .failed;
         }
         clearControlFailureLocked(send_state);
         if (!resolveApprovalLocked(send_state, decision)) {
             setControlFailureLocked(send_state, "The approval is no longer actionable.");
             send_state.mutex.unlock();
-            return false;
+            return .failed;
         }
         send_state.mutex.unlock();
-        return true;
+        return .sent;
     } else if (call_id) |id| {
         clearControlFailureLocked(send_state);
         _ = resolveApprovalLocked(send_state, decision);
         send_state.mutex.unlock();
         self.allocator.free(id);
-        return true;
+        return .sent;
     } else {
         clearControlFailureLocked(send_state);
         _ = resolveApprovalLocked(send_state, decision);
         send_state.mutex.unlock();
-        return true;
+        return .sent;
     }
 }
 
