@@ -59,6 +59,11 @@ final class CompanionNavigationTests: XCTestCase {
 
     private var window: UIWindow?
     private var harness: ChatHarness?
+    /// Each change of the stack seen while waiting, in seconds after launch, for a failure message.
+    private var trace: [String] = []
+    private var traceStart = Date()
+    private var tracedState = ""
+    private var tracedAt = Date()
 
     override func tearDown() async throws {
         window?.isHidden = true
@@ -149,6 +154,8 @@ final class CompanionNavigationTests: XCTestCase {
                                                                            lock: AppLock(storage: MemoryStorage())))
         window.makeKeyAndVisible()
         self.window = window
+        traceStart = Date()
+        tracedAt = traceStart
         let shell = Shell(harness: harness, navigation: navigation, companion: companion, window: window)
         // The first root-view launch in a full run can take well over 10 s to show the roster (the
         // roster arrives, just late); the screenshot tests allow 30 s for the same first launch.
@@ -171,7 +178,11 @@ final class CompanionNavigationTests: XCTestCase {
             try await settleSteadily(shell)
             shell.navigation.openCompanion(host: companionRoute.host)
             pushed = await poll(seconds: 5) { shell.navigation.path == [self.companionRoute] && self.stackSettled(shell) }
-            if !pushed { print("companion nav: push not shown after 5 s; \(diagnosis(shell))"); shell.navigation.path = [] }
+            if !pushed {
+                print("companion nav: push not shown after 5 s; \(diagnosis(shell))")
+                await watchStack(shell, "push not shown after 5 s")
+                shell.navigation.path = []
+            }
         }
         // Stop here: the path was just emptied, so going on would report a route lost by the app.
         _ = try XCTUnwrap(pushed ? shell : nil, "Juniper pushed; \(diagnosis(shell))")
@@ -208,8 +219,67 @@ final class CompanionNavigationTests: XCTestCase {
     /// this instead of sleeping for an animation's length.
     private func stackSettled(_ shell: Shell) -> Bool {
         let stacks = navigationControllers(in: shell.window.rootViewController)
+        record(shell, stacks)
         guard let content = stacks.max(by: { $0.viewControllers.count < $1.viewControllers.count }) else { return false }
         return stacks.allSatisfy { $0.transitionCoordinator == nil } && content.viewControllers.count == shell.navigation.path.count + 1
+    }
+
+    /// Notes the stack's state when it changed, and any second or more in which nothing could look at it.
+    private func record(_ shell: Shell, _ stacks: [UINavigationController]) {
+        let now = Date()
+        let gap = now.timeIntervalSince(tracedAt)
+        let screens = stacks.map { stack in "\(stack.viewControllers.count)" + (stack.transitionCoordinator == nil ? "" : "+moving") }
+        let state = "path \(shell.navigation.path.count) stacks " + screens.joined(separator: ",")
+        if state != tracedState || gap >= 1 {
+            let late = gap >= 1 ? String(format: " (last looked %.1f s before)", gap) : ""
+            trace.append(String(format: "%.1f s ", now.timeIntervalSince(traceStart)) + state + late)
+        }
+        tracedState = state
+        tracedAt = now
+    }
+
+    /// With TEST_RUNNER_VERDE_NAV_TRACE set, leaves a stack that missed its deadline alone for up to a
+    /// minute and prints whether it settles by itself (slow) or never does (stuck). Only for finding a
+    /// cause: a slide left alone can also make the next try pass, so don't compare such runs' counts.
+    private func watchStack(_ shell: Shell, _ message: String) async {
+        guard ProcessInfo.processInfo.environment["VERDE_NAV_TRACE"] != nil else { return }
+        let start = Date()
+        let settled = await poll(seconds: 60) { self.stackSettled(shell) }
+        let seconds = String(format: "%.1f", Date().timeIntervalSince(start))
+        print("companion nav: \(message), then \(settled ? "settled by itself" : "still not settled") after \(seconds) s more; \(diagnosis(shell))")
+    }
+
+    /// The top bar's items as UIKit holds them, its views, and what accessibility reports there: tells
+    /// a button missing from the bar from one that is there but not in the accessibility tree.
+    private func barDiagnosis(_ shell: Shell) -> String {
+        let stacks = navigationControllers(in: shell.window.rootViewController)
+        guard let stack = stacks.max(by: { $0.viewControllers.count < $1.viewControllers.count }) else { return "no stack" }
+        func items(_ groups: [UIBarButtonItemGroup]) -> [String] {
+            groups.flatMap { $0.barButtonItems }.map { item in
+                let name = item.accessibilityLabel ?? item.title ?? "unnamed"
+                let view = item.customView.map { "\($0.frame.integral)" } ?? "no custom view"
+                return name + " " + view + (item.isHidden ? " hidden" : "")
+            }
+        }
+        let item = stack.topViewController?.navigationItem
+        var views: [String] = []
+        func visit(_ view: UIView) {
+            let frame = view.convert(view.bounds, to: shell.window).integral
+            let name = String(describing: type(of: view)).prefix(40)
+            views.append("\(name) \(frame)" + (view.isHidden ? " hidden" : "") + (view.alpha < 1 ? " alpha \(view.alpha)" : ""))
+            view.subviews.forEach(visit)
+        }
+        visit(stack.navigationBar)
+        var reported: [String] = []
+        let bottom = shell.window.frame.minY + 120
+        _ = element(in: shell.window) { node in
+            if node.accessibilityFrame.midY < bottom {
+                reported.append((node.accessibilityLabel ?? "unlabelled") + " \(node.accessibilityFrame.integral)")
+            }
+            return false
+        }
+        return "leading \(items(item?.leadingItemGroups ?? [])), trailing \(items(item?.trailingItemGroups ?? [])), "
+            + "accessibility \(reported), bar views \(views.prefix(80))"
     }
 
     /// What the stack, the scene's windows and the app-lock read look like, for a failure message.
@@ -222,7 +292,8 @@ final class CompanionNavigationTests: XCTestCase {
         let lock: String
         do { lock = try KeychainStorage().get("ios/1/app-lock") == nil ? "none" : "saved" } catch { lock = "error \(error)" }
         return "path \(shell.navigation.path.count), stacks \(stacks), windows \(windows), lock read \(lock), "
-            + "state \(UIApplication.shared.applicationState.rawValue), roster \(shell.companion.active != nil)"
+            + "state \(UIApplication.shared.applicationState.rawValue), roster \(shell.companion.active != nil), "
+            + "trace \(trace.suffix(40))"
     }
 
     /// Whether `condition` holds within `seconds`, without recording a failure.
@@ -249,7 +320,8 @@ final class CompanionNavigationTests: XCTestCase {
             }
             try await Task.sleep(for: .milliseconds(10))
         }
-        XCTFail("deadline: stack settled for 0.5 s", file: file, line: line)
+        XCTFail("deadline: stack settled for 0.5 s; \(diagnosis(shell))", file: file, line: line)
+        await watchStack(shell, "stack not settled within 20 s")
     }
 
     private func settle(_ shell: Shell, _ message: String, file: StaticString = #filePath, line: UInt = #line) async throws {
@@ -440,6 +512,16 @@ final class CompanionNavigationTests: XCTestCase {
             found = self.element(in: shell.window, match)
             return found != nil
         }
+        if found == nil {
+            let bar = barDiagnosis(shell)
+            // Looks once more with the tree built afresh; the test has already failed.
+            setAccessibilityAutomation(false)
+            try await Task.sleep(for: .seconds(1))
+            setAccessibilityAutomation(true)
+            let later = await poll(seconds: 5) { self.element(in: shell.window, match) != nil }
+            print("companion nav: \(message) not found; with accessibility off and on again: "
+                + "\(later ? "found" : "still missing"); \(bar); \(diagnosis(shell))")
+        }
         return try XCTUnwrap(found, message).accessibilityFrame
     }
 
@@ -473,7 +555,11 @@ final class CompanionNavigationTests: XCTestCase {
             XCTAssertEqual(button?.accessibilityActivate(), true)
             setAccessibilityAutomation(false)
             opened = await poll(seconds: 20) { isCompanionRoute(shell.navigation.path.last?.route) && self.stackSettled(shell) }
-            if !opened { print("companion nav: tap not shown after 20 s; \(diagnosis(shell))"); shell.navigation.path = under + [chat] }
+            if !opened {
+                print("companion nav: tap not shown after 20 s; \(diagnosis(shell))")
+                await watchStack(shell, "tap not shown after 20 s")
+                shell.navigation.path = under + [chat]
+            }
         }
         XCTAssertTrue(opened, "the companion opens at \(width); \(diagnosis(shell))")
         try await settleSteadily(shell)
