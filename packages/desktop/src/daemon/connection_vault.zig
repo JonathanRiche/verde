@@ -45,6 +45,8 @@ pub const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
 /// A writer may be waiting on the secure store, which has its own time limit.
 const LOCK_WAIT_MS: i64 = 45_000;
 const LOCK_POLL_MS: i64 = 10;
+/// In a row, about a second. After that the data folder itself is gone.
+const LOCK_MISSING_TRIES: usize = 100;
 /// Each costs a question to the secure store, so only the newest that have
 /// sign-ins in them count.
 const MAX_SET_ASIDE_ASKED_ABOUT: usize = 8;
@@ -969,24 +971,51 @@ pub const Vault = struct {
     };
 
     /// Held across read, change and replace, so writers in any process take
-    /// turns. The lock file stays: deleting it would let two writers in.
+    /// turns. The lock file stays: a writer that finds it replaced starts over.
     fn lockFile(self: *Vault) Error!Guard {
         const io = self.io;
         var dir = self.openDir() catch return error.WriteFailed;
         errdefer dir.close(io);
+        const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + LOCK_WAIT_MS;
+        var times_missing: usize = 0;
+        while (true) {
+            switch (try self.tryLockFile(dir)) {
+                .locked => |file| return .{ .dir = dir, .file = file },
+                .taken => times_missing = 0,
+                .missing => {
+                    times_missing += 1;
+                    if (times_missing >= LOCK_MISSING_TRIES) return error.WriteFailed;
+                },
+            }
+            if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.Busy;
+            io.sleep(.fromMilliseconds(LOCK_POLL_MS), .awake) catch return error.Busy;
+        }
+    }
+
+    const LockTry = union(enum) {
+        locked: std.Io.File,
+        /// Another writer has it, or put another file in its place.
+        taken,
+        missing,
+    };
+
+    fn tryLockFile(self: *Vault, dir: std.Io.Dir) Error!LockTry {
+        const io = self.io;
+        // macOS can answer "not found" when several writers create one file at
+        // the same moment. It is there on a later try, unless the folder is gone.
         var file = dir.createFile(io, LOCK_NAME, .{
             .read = true,
             .truncate = false,
             .permissions = PRIVATE_PERMISSIONS,
             .resolve_beneath = true,
-        }) catch return error.WriteFailed;
-        errdefer file.close(io);
-        const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + LOCK_WAIT_MS;
-        while (!(file.tryLock(io, .exclusive) catch return error.WriteFailed)) {
-            if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.Busy;
-            io.sleep(.fromMilliseconds(LOCK_POLL_MS), .awake) catch return error.Busy;
-        }
-        return .{ .dir = dir, .file = file };
+        }) catch |err| return if (err == error.FileNotFound) .missing else error.WriteFailed;
+        var keep = false;
+        defer if (!keep) file.close(io);
+        if (!(file.tryLock(io, .exclusive) catch return error.WriteFailed)) return .taken;
+        // Writers only keep each other out while they lock the same file.
+        if (!(isStillNamed(io, dir, file, LOCK_NAME) catch return error.WriteFailed)) return .taken;
+        keep = true;
+        return .{ .locked = file };
     }
 
     fn openDir(self: *Vault) !std.Io.Dir {
@@ -1053,6 +1082,14 @@ pub const Vault = struct {
         return fault.crash and fault.reached;
     }
 };
+
+/// Whether `name` leads to the open `file`. Both are in `dir`, so on one file
+/// system, and an open file's number isn't given to another one.
+fn isStillNamed(io: std.Io, dir: std.Io.Dir, file: std.Io.File, name: []const u8) !bool {
+    const opened = try file.stat(io);
+    const named = dir.statFile(io, name, .{}) catch |err| return if (err == error.FileNotFound) false else err;
+    return opened.inode == named.inode;
+}
 
 /// Opens without following a link, and without waiting for a writer when the
 /// name turns out to be a pipe: the caller refuses that by its type.
@@ -2853,6 +2890,67 @@ test "writers don't lose each other's sign-ins" {
     try testing.expectEqual(threads.len * 8, items.len);
     for (items) |item| try expectSecret(&shared, item.id, item.id);
     try testing.expectEqual(1, home.store.items.count());
+}
+
+test "one writer at a time holds the lock, also when its file is new or replaced" {
+    const Writers = struct {
+        home: *Home,
+        /// Makes the next writer meet a new lock file.
+        removes: bool,
+        ready: std.atomic.Value(u32) = .init(0),
+        inside: std.atomic.Value(u32) = .init(0),
+        together: std.atomic.Value(u32) = .init(0),
+        failed: std.atomic.Value(u32) = .init(0),
+
+        fn run(self: *@This(), turns: usize) void {
+            self.work(turns) catch {
+                _ = self.failed.fetchAdd(1, .monotonic);
+            };
+        }
+
+        /// Without the wait between two tries, so that writers often open a
+        /// file that is replaced before they lock it.
+        fn lockAtOnce(vault: *Vault) !Vault.Guard {
+            var dir = try vault.openDir();
+            errdefer dir.close(testing.io);
+            while (true) switch (try vault.tryLockFile(dir)) {
+                .locked => |file| return .{ .dir = dir, .file = file },
+                .taken, .missing => std.atomic.spinLoopHint(),
+            };
+        }
+
+        fn work(self: *@This(), turns: usize) !void {
+            var vault = self.home.open();
+            defer if (vault) |*open| open.close() else |_| {};
+            _ = self.ready.fetchAdd(1, .acq_rel);
+            while (self.ready.load(.acquire) < 6) std.atomic.spinLoopHint();
+            const own = if (vault) |*open| open else |err| return err;
+            for (0..turns) |_| {
+                var guard = if (self.removes) try lockAtOnce(own) else try own.lockFile();
+                defer guard.release(testing.io);
+                if (self.inside.fetchAdd(1, .acq_rel) != 0) _ = self.together.fetchAdd(1, .monotonic);
+                try testing.io.sleep(.fromMicroseconds(50), .awake);
+                _ = self.inside.fetchSub(1, .acq_rel);
+                if (self.removes) try guard.dir.deleteFile(testing.io, LOCK_NAME);
+            }
+        }
+    };
+    // Windows keeps the name of an open file that was deleted.
+    const replaced_rounds: usize = if (builtin.os.tag == .windows) 0 else 1;
+    for (0..40 + replaced_rounds) |round| {
+        var home: Home = undefined;
+        try home.init();
+        defer home.deinit();
+        const removes = round >= 40;
+        var writers: Writers = .{ .home = &home, .removes = removes };
+        var threads: [6]std.Thread = undefined;
+        for (&threads) |*thread| {
+            thread.* = std.Thread.spawn(.{}, Writers.run, .{ &writers, if (removes) @as(usize, 500) else 2 }) catch @panic("no thread");
+        }
+        for (threads) |thread| thread.join();
+        try testing.expectEqual(0, writers.failed.load(.monotonic));
+        try testing.expectEqual(0, writers.together.load(.monotonic));
+    }
 }
 
 test "neither secrets nor the key reach any file or log line" {
