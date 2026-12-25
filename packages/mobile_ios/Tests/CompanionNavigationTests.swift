@@ -649,6 +649,7 @@ final class CompanionNavigationTests: XCTestCase {
         try await waitUntil("opened again", timeout: 10) {
             shell.navigation.path == [self.companionRoute] && self.stackSettled(shell)
         }
+        if !stackSettled(shell) { print("companion nav: not opened again; \(diagnosis(shell))") }
         XCTAssertEqual(shell.navigation.companionSurface.tabs["juniper"], .memory)
         XCTAssertTrue(conversation(shell) === model)
         XCTAssertEqual(model.input.text, "Half-written thought")

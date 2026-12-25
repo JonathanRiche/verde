@@ -56,12 +56,57 @@ final class EventLog {
     }
 }
 
+/// Ticks on a thread of its own, so a wait can tell a frozen machine (the ticks stop too) from an app
+/// whose main thread is blocked (they go on).
+private final class Heartbeat: @unchecked Sendable {
+    private let lock = NSLock()
+    private var last = Date()
+    private var missed: TimeInterval = 0
+    private var stopped = false
+
+    init() {
+        let thread = Thread { [self] in while tick() { Thread.sleep(forTimeInterval: 0.1) } }
+        thread.qualityOfService = .userInteractive
+        thread.start()
+    }
+
+    private func tick() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        missed += gap(); last = Date()
+        return !stopped
+    }
+    private func gap() -> TimeInterval { let late = Date().timeIntervalSince(last); return late >= 1 ? late : 0 }
+
+    /// Seconds without a tick so far, in gaps of a second or more, the present one included.
+    var frozen: TimeInterval { lock.lock(); defer { lock.unlock() }; return missed + gap() }
+    func stop() { lock.lock(); stopped = true; lock.unlock() }
+}
+
+/// CI machines can freeze for longer than a whole wait, so a stall in which the heartbeat stopped too
+/// doesn't count against it, up to 30 s in all (a test gets 60 s by default). Any other stall does.
 @MainActor
 func waitUntil(_ message: String = "condition", timeout: TimeInterval = 5,
                file: StaticString = #filePath, line: UInt = #line, _ condition: () -> Bool) async throws {
-    let deadline = Date().addingTimeInterval(timeout)
-    while !condition() && Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
-    XCTAssertTrue(condition(), "deadline: \(message)", file: file, line: line)
+    let heartbeat = Heartbeat()
+    defer { heartbeat.stop() }
+    let start = Date()
+    var looked = start, frozen: TimeInterval = 0, excused: TimeInterval = 0, stalls = ""
+    while !condition() {
+        let now = Date(), total = heartbeat.frozen, late = now.timeIntervalSince(looked)
+        if late >= 1 {
+            let machine = min(late, total - frozen), app = late - machine
+            var stall = String(format: "; stalled %.1f s: machine frozen %.1f s", late, machine)
+            if app >= 1 { stall += String(format: ", app's main thread blocked %.1f s", app) }
+            if excused + machine > 30 { stall += ", over the 30 s a wait may leave out" }
+            excused = min(30, excused + machine)
+            stalls += stall
+            print("wait for \(message)\(stall)")
+        }
+        looked = now; frozen = total
+        guard now.timeIntervalSince(start) < timeout + excused else { break }
+        try await Task.sleep(nanoseconds: 10_000_000)
+    }
+    XCTAssertTrue(condition(), "deadline: \(message)\(stalls)", file: file, line: line)
 }
 
 func hostView(_ id: String, _ label: String, phase: String = "ready", lifecycle: Lifecycle = .background,
