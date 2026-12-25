@@ -27,6 +27,7 @@ const palette = @import("palette");
 const runtime = @import("runtime.zig");
 const theme = @import("theme.zig");
 const text_measure = @import("text_measure.zig");
+const wrapped_lines = @import("wrapped_lines.zig");
 const companion_ui = @import("companion.zig");
 const companion_chat_bits = @import("companion_chat_bits.zig");
 const companion_rules_panel = @import("companion_rules_panel.zig");
@@ -56,6 +57,21 @@ const REMEMBERED_H_CSS: f32 = 28.0;
 const APPROVAL_H_CSS: f32 = 104.0;
 const GAP_CSS: f32 = 8.0;
 const MAX_W_CSS: f32 = 680.0;
+
+/// Lines a crew approval shows of its request.
+const APPROVAL_LINES: usize = 3;
+const APPROVAL_LINE_H_CSS: f32 = 20.0;
+
+/// Room for the request's lines. Without the width: only a short single line
+/// is known to need one.
+fn itemHeight(extra: Extra) f32 {
+    const base = height(extra.kind);
+    const cards = composer_mentions.cards();
+    if (extra.kind != .approval or extra.ref >= cards.len) return base;
+    const summary = cards[extra.ref].summary.slice();
+    if (summary.len <= 60 and std.mem.indexOfScalar(u8, summary, '\n') == null) return base;
+    return base + theme.scaledUi(APPROVAL_LINE_H_CSS) * @as(f32, APPROVAL_LINES - 1);
+}
 
 pub fn height(kind: Kind) f32 {
     return theme.scaledUi(switch (kind) {
@@ -209,7 +225,7 @@ pub fn blockHeight(extras: []const Extra, start: usize, end: usize) f32 {
     var total: f32 = 0.0;
     for (extras) |extra| {
         if (extra.anchor < start or extra.anchor >= end) continue;
-        total += theme.scaledUi(GAP_CSS) + height(extra.kind);
+        total += theme.scaledUi(GAP_CSS) + itemHeight(extra);
     }
     return total;
 }
@@ -299,6 +315,7 @@ pub fn extrasFor(state: *runtime.AppState, thread: *const chat_types.ChatThread)
             in_rows += 1;
             hasher.update(std.mem.asBytes(&extra.anchor));
             hasher.update(std.mem.asBytes(&extra.kind));
+            hasher.update(std.mem.asBytes(&itemHeight(extra)));
         }
         cache.layout_hash = if (in_rows == 0) 0 else hasher.final();
     }
@@ -499,7 +516,7 @@ pub fn renderBlock(state: *runtime.AppState, extras: []const Extra, start: usize
     for (extras, 0..) |extra, extra_index| {
         if (extra.anchor < start or extra.anchor >= end) continue;
         y += theme.scaledUi(GAP_CSS);
-        const rect = snap(.{ .x = column.x, .y = y, .w = @min(column.w, theme.scaledUi(MAX_W_CSS)), .h = height(extra.kind) });
+        const rect = snap(.{ .x = column.x, .y = y, .w = @min(column.w, theme.scaledUi(MAX_W_CSS)), .h = itemHeight(extra) });
         renderItem(state, extra, extra_index, rect, clip, live);
         y += rect.h;
     }
@@ -701,8 +718,8 @@ fn renderRemembered(state: *runtime.AppState, extra: Extra, extra_index: usize, 
     }
 }
 
-/// Approval card for a crew chat: title and command line (selectable), then
-/// Approve / Deny / Open.
+/// Approval card for a crew chat: title and request (selectable), then
+/// Approve / Deny / Open. No Approve when the card leaves something out.
 fn renderApproval(state: *runtime.AppState, extra: Extra, extra_index: usize, rect: palette.Rect, clip: palette.Rect, visible: bool, live: bool) void {
     const cards = composer_mentions.cards();
     if (extra.ref >= cards.len) return;
@@ -711,6 +728,11 @@ fn renderApproval(state: *runtime.AppState, extra: Extra, extra_index: usize, re
     const button_h = theme.scaledUi(28.0);
     const by = rect.y + rect.h - pad - button_h;
     var bx = rect.x + pad;
+    const arena = state.palette_frame_text_arena.allocator();
+    const body_font = theme.scaledUi(14.0);
+    const line_h = theme.scaledUi(APPROVAL_LINE_H_CSS);
+    const room: usize = if (rect.h > height(.approval) + line_h * 0.5) APPROVAL_LINES else 1;
+    const request: wrapped_lines.Short = wrapped_lines.shortAlloc(arena, .ui, body_font, card.summary.slice(), rect.w - pad * 2.0, room) catch .{ .lines = &.{}, .cut = true };
     const actions = [_]struct { kind: companion_chat_bits.HitKind, label: []const u8 }{
         .{ .kind = .approve, .label = "Approve" },
         .{ .kind = .deny, .label = "Deny" },
@@ -718,6 +740,8 @@ fn renderApproval(state: *runtime.AppState, extra: Extra, extra_index: usize, re
     };
     var button_rects: [actions.len]palette.Rect = undefined;
     for (actions, 0..) |action, index| {
+        button_rects[index] = .{};
+        if (action.kind == .approve and (request.cut or !composer_mentions.cardOffers(card, .approve))) continue;
         const bw = textWidth(theme.scaledUi(13.0), action.label) + theme.scaledUi(24.0);
         button_rects[index] = snap(.{ .x = bx, .y = by, .w = bw, .h = button_h });
         companion_chat_bits.registerHit(.{ .rect = button_rects[index], .kind = action.kind, .index = extra_index, .live = live, .clip = clip });
@@ -725,9 +749,7 @@ fn renderApproval(state: *runtime.AppState, extra: Extra, extra_index: usize, re
     }
     if (!visible) return;
     panelClipped(state, rect, theme.ui.surfaceElevated(), theme.mix(theme.ui.dividerColor(), theme.warning(), 0.55), theme.scaledUi(theme.ui.RADIUS_MD), clip);
-    const arena = state.palette_frame_text_arena.allocator();
     const title_font = theme.scaledUi(12.5);
-    const body_font = theme.scaledUi(14.0);
     const dot = theme.scaledUi(7.0);
     var line_y = rect.y + pad;
     roundedClipped(state, .{ .x = rect.x + pad, .y = line_y + (title_font * 1.4 - dot) * 0.5, .w = dot, .h = dot }, theme.warning(), dot * 0.5, clip);
@@ -735,10 +757,14 @@ fn renderApproval(state: *runtime.AppState, extra: Extra, extra_index: usize, re
     const inner_x = rect.x + pad + dot + theme.scaledUi(8.0);
     selectable(state, blockFor(extra_index, 0), .{ .x = inner_x, .y = line_y, .w = rect.x + rect.w - pad - inner_x, .h = title_font * 1.4 }, title, theme.COLOR_TEXT_MUTED, title_font, clip);
     line_y += title_font * 1.4 + theme.scaledUi(4.0);
-    selectable(state, blockFor(extra_index, 1), .{ .x = rect.x + pad, .y = line_y, .w = rect.w - pad * 2.0, .h = body_font * 1.4 }, card.summary.slice(), theme.COLOR_WHITE, body_font, clip);
+    for (request.lines, 1..) |line, nth| {
+        selectable(state, blockFor(extra_index, @intCast(nth)), .{ .x = rect.x + pad, .y = line_y, .w = rect.w - pad * 2.0, .h = body_font * 1.4 }, line, theme.COLOR_WHITE, body_font, clip);
+        line_y += line_h;
+    }
     const mx = state.transcript_controller.palette_mouse_x;
     const my = state.transcript_controller.palette_mouse_y;
     for (actions, button_rects) |action, button_rect| {
+        if (button_rect.w <= 0) continue;
         const hovered = contains(intersect(button_rect, clip), mx, my);
         const primary = action.kind == .approve;
         const base = theme.mix(theme.background(), theme.COLOR_WHITE, 0.08);

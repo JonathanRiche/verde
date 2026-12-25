@@ -6,7 +6,7 @@ import { focusChatPrompt } from '../lib/command_requests'
 import { chatImageUrl } from '../lib/live'
 import { renderMarkdown as renderSafeMarkdown } from '../lib/markdown'
 import { clipboardImageFiles, store } from '../lib/store'
-import { type Attachment, type LivePane, type Message, isSubagentThreadId } from '../lib/types'
+import { type Attachment, type LivePane, type Message, type PendingApproval, isSubagentThreadId } from '../lib/types'
 import { effortLabel, effortOptionsIn, modelOptionsFor, modelRow, modelSupportsFast, variantOptionsIn } from '../lib/models'
 import type { ModelOption } from '../lib/models'
 import { QuestionDock } from './QuestionCard'
@@ -692,7 +692,7 @@ function Chevron(props: { open: boolean }) {
   )
 }
 
-function CopyPill(props: { payload: string; label?: string; class?: string }) {
+function CopyPill(props: { payload: string | (() => Promise<string>); label?: string; class?: string }) {
   const [status, setStatus] = createSignal('')
   let timer: ReturnType<typeof setTimeout> | undefined
   onCleanup(() => clearTimeout(timer))
@@ -707,7 +707,7 @@ function CopyPill(props: { payload: string; label?: string; class?: string }) {
           event.stopPropagation()
           clearTimeout(timer)
           try {
-            await copyText(props.payload)
+            await copyText(typeof props.payload === 'string' ? props.payload : await props.payload())
             setStatus('Copied')
             timer = setTimeout(() => setStatus(''), 1800)
           } catch { setStatus('Copy failed. Select and copy manually.') }
@@ -1313,18 +1313,18 @@ export function ApprovalCard(props: { pane: LivePane }) {
   // Busy is keyed to the call so a follow-up approval starts enabled.
   const callKey = () => {
     const current = approval()
-    return current ? current.call_id || current.turn_id : undefined
+    return current ? `${current.turn_id}:${current.call_id}` : undefined
   }
   const [busyCall, setBusyCall] = createSignal<string | null>(null)
   const [sent, setSent] = createSignal<'approve' | 'deny' | null>(null)
   let release: ReturnType<typeof setTimeout> | undefined
   onCleanup(() => clearTimeout(release))
-  const resolve = async (decision: 'approve' | 'deny') => {
-    const key = callKey()
-    if (!key || busyCall() === key) return
+  const resolve = async (decision: 'approve' | 'deny', shown: PendingApproval) => {
+    const key = `${shown.turn_id}:${shown.call_id}`
+    if (busyCall() === key) return
     setBusyCall(key)
     setSent(decision)
-    const ok = await store.resolveApproval(props.pane, decision).catch(() => false)
+    const ok = await store.resolveApproval(props.pane, decision, shown).catch(() => false)
     // Success keeps the buttons disabled until the card leaves (the key
     // changes); only a failure hands them back. The timer is a safety net for
     // a resolution the daemon accepted but never reflected.
@@ -1337,17 +1337,20 @@ export function ApprovalCard(props: { pane: LivePane }) {
   const viewHeight = () => window.visualViewport?.height ?? window.innerHeight
   const [short, setShort] = createSignal(viewHeight() < 420)
   const [details, setDetails] = createSignal(false)
-  const onViewport = () => setShort(viewHeight() < 420)
+  // The text scrolls inside the card: say so while some of it is out of sight.
+  const [below, setBelow] = createSignal(false)
+  let box: HTMLPreElement | undefined
+  const measure = () => setBelow(Boolean(box?.isConnected && box.scrollHeight - box.scrollTop - box.clientHeight > 4))
+  const onViewport = () => { setShort(viewHeight() < 420); requestAnimationFrame(measure) }
   const viewport: EventTarget = window.visualViewport ?? window
   viewport.addEventListener('resize', onViewport)
   onCleanup(() => viewport.removeEventListener('resize', onViewport))
   const button = 'min-h-[44px] min-w-[88px] rounded-[8px] px-4 text-[13px] font-medium disabled:cursor-default focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] lg:min-h-[32px]'
   const dimmed = (decision: 'approve' | 'deny') => (busy() && sent() !== decision ? 'opacity-40' : busy() ? 'opacity-80' : '')
   return (
-    // Keyed by call id (turn id when the provider sends none): snapshot polls
-    // hand back fresh objects, which must not remount (and re-animate) the card.
+    // Keyed by turn and call id: snapshot polls hand back fresh objects, which must not remount (and re-animate) the card.
     <Show when={callKey()} keyed>
-      {(_key) => { const current = approval()!; return (
+      {(_key) => { const current = approval()!; const request = current.request; const text = request?.text ?? current.body; return (
         <div class="flex min-h-0 shrink flex-col px-3 pb-2 lg:px-5">
           <span class="sr-only" aria-live="polite">{`Approval required: ${current.title}`}</span>
           <section
@@ -1360,38 +1363,65 @@ export function ApprovalCard(props: { pane: LivePane }) {
               <span aria-hidden="true" class="cmd-dot-pulse h-2 w-2 shrink-0 rounded-full bg-[var(--warning)]" />
               <div class="min-w-0 flex-1">
                 <div class="text-[11px] tracking-wide text-[var(--warning)]">Approval required</div>
-                <div class="line-clamp-2 text-[14px] font-medium lg:line-clamp-none lg:truncate" title={current.title}>{current.title}</div>
+                <div class="select-text break-words text-[14px] font-medium">{current.title}</div>
               </div>
-              <CopyPill payload={current.body} />
+              <CopyPill label="Copy the request" payload={() => store.approvalText(props.pane, current)} />
             </div>
-            <Show when={current.body.length > 0}>
+            <Show when={request?.kind === 'question'}>
+              <div class="shrink-0 text-[12px] text-[var(--text-muted)]">{request!.speaker} says:</div>
+            </Show>
+            <Show when={text.length > 0}>
               <Show
                 when={!short() || details()}
                 fallback={
                   <button
                     type="button"
-                    class="min-h-[40px] shrink-0 self-start rounded-[6px] px-2 text-[12px] text-[var(--text-muted)] hover:bg-[var(--panel-muted)] hover:text-[var(--text)]"
+                    class="min-h-[40px] shrink-0 self-stretch rounded-[6px] px-2 text-left text-[12px] text-[var(--text-muted)] hover:bg-[var(--panel-muted)] hover:text-[var(--text)]"
                     aria-expanded="false"
-                    onClick={() => setDetails(true)}
+                    onClick={() => { setDetails(true); requestAnimationFrame(measure) }}
                   >
-                    Show details
+                    <span class="line-clamp-1 break-all font-mono text-[var(--text)]">{text}</span>
+                    Show all
                   </button>
                 }
               >
                 <pre
+                  ref={(element) => { box = element; requestAnimationFrame(measure) }}
+                  onScroll={measure}
                   tabindex="0"
                   role="region"
                   aria-label="Approval details"
-                  class="max-h-[calc(var(--app-height,100dvh)*0.22)] min-h-[3.5em] flex-1 overflow-auto overscroll-contain whitespace-pre-wrap break-words rounded-[6px] bg-[var(--chat-black)] px-2.5 py-2 font-mono text-[12px] leading-[1.45] text-[var(--text-muted)] scrollbar-thin lg:max-h-[calc(var(--app-height,100dvh)*0.3)]"
-                >{current.body}</pre>
+                  class="max-h-[calc(var(--app-height,100dvh)*0.22)] min-h-[3.5em] flex-1 overflow-auto overscroll-contain whitespace-pre-wrap break-words rounded-[6px] bg-[var(--chat-black)] px-2.5 py-2 font-mono text-[12px] leading-[1.45] text-[var(--text)] scrollbar-thin lg:max-h-[calc(var(--app-height,100dvh)*0.3)]"
+                >{text}</pre>
+                <Show when={below()}>
+                  <button
+                    type="button"
+                    class="shrink-0 self-start rounded-[6px] px-1 text-[12px] text-[var(--warning)] hover:text-[var(--text)]"
+                    onClick={() => box?.scrollBy({ top: box.clientHeight * 0.9 })}
+                  >
+                    More below ↓
+                  </button>
+                </Show>
               </Show>
+            </Show>
+            {/* What Verde notes, then the agent's own words, never in place of the command. */}
+            <Show when={request}>
+              {(parts) => (
+                <div class="max-h-[calc(var(--app-height,100dvh)*0.16)] shrink-0 select-text overflow-auto text-[12px] leading-[1.45] scrollbar-thin">
+                  <For each={parts().warnings}>{(line) => <p class="whitespace-pre-wrap break-words text-[var(--warning)]">{line}</p>}</For>
+                  <For each={parts().notes}>{(line) => <p class="whitespace-pre-wrap break-words text-[var(--text-muted)]">{line}</p>}</For>
+                  <Show when={parts().says}>
+                    <p class="whitespace-pre-wrap break-words text-[var(--text-muted)]">{parts().speaker} says: {parts().says}</p>
+                  </Show>
+                </div>
+              )}
             </Show>
             <div class="flex shrink-0 justify-end gap-2">
               <button
                 type="button"
                 class={`${button} border border-[var(--border-muted)] bg-[var(--panel-muted)] text-[var(--text)] enabled:hover:bg-[var(--border-muted)] ${dimmed('deny')}`}
                 disabled={busy()}
-                onClick={() => void resolve('deny')}
+                onClick={() => void resolve('deny', current)}
               >
                 {busy() && sent() === 'deny' ? 'Sending…' : 'Decline'}
               </button>
@@ -1399,7 +1429,7 @@ export function ApprovalCard(props: { pane: LivePane }) {
                 type="button"
                 class={`${button} bg-[var(--accent)] text-[var(--chat-black)] enabled:hover:bg-[var(--accent-hi)] ${dimmed('approve')}`}
                 disabled={busy()}
-                onClick={() => void resolve('approve')}
+                onClick={() => void resolve('approve', current)}
               >
                 {busy() && sent() === 'approve' ? 'Sending…' : 'Allow'}
               </button>

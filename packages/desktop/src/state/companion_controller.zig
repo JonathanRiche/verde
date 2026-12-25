@@ -602,9 +602,12 @@ pub const Frame = struct {
     partial_text: PresentationText = .{},
     event_author: PresentationText = .{},
     event_body: PresentationText = .{},
-    approval_identity: PresentationText = .{},
+    /// Names the request (`chat_controller.approvalKeyLocked`).
+    approval_key: ?u64 = null,
     approval_title: PresentationText = .{},
     approval_body: PresentationText = .{},
+    /// `approval_body` leaves something out.
+    approval_cut: bool = false,
     provider_error: PresentationText = .{},
     control_error: PresentationText = .{},
     ui_error: PresentationText = .{},
@@ -833,6 +836,8 @@ pub const NeedsCard = struct {
     ref: ShortText = .{},
     /// thread_id (approval, blocked) or workspace label (workspace_request).
     ref2: ShortText = .{},
+    /// approval: `summary` leaves something out, so it can't be approved here.
+    cut: bool = false,
     /// approval: turn_id and call_id for `chat.turn.approve`.
     turn_id: ShortText = .{},
     call_id: ShortText = .{},

@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
-import { createApprovalTracker } from './approvals'
+import { APPROVAL_CUT, approvalCardText, createApprovalTracker, readApprovalRequest, sameApproval } from './approvals'
+import { parseNeedsCards } from './companion_r2'
 import { approvalFromTurn, pendingApprovalForPane, mergeLocalTurnSnapshot, isLocalTurnRequest } from './store'
 
 const details = { call_id: 'call-1', title: 'Run command?', body: 'Permission to run the command' }
@@ -135,6 +136,48 @@ describe('approval recovery and tail state', () => {
     for (const pending_approval of [null, true, { call_id: 'call-1' }, { ...details, call_id: '' }]) {
       expect(approvalFromTurn({ ...turn, pending_approval })).toBeNull()
     }
+  })
+})
+
+describe('what a request shows', () => {
+  const request = {
+    kind: 'command', text: 'make all', exact: true, whole: true, more: 0, speaker: 'Claude', says: 'Build',
+    notes: ['Runs in the background.'], warnings: [], card: { text: 'make all\nClaude says: Build', cut: false },
+  }
+  test('the parts come from the turn; an older or unknown form leaves title and body', () => {
+    expect(approvalFromTurn({ ...turn, pending_approval: { ...details, request } }).request).toEqual({
+      kind: 'command', text: 'make all', exact: true, whole: true, speaker: 'Claude', says: 'Build',
+      notes: ['Runs in the background.'], warnings: [], card: { text: 'make all\nClaude says: Build', cut: false },
+    })
+    for (const bad of [undefined, null, 'make all', {}, { ...request, text: 5 }]) {
+      expect(approvalFromTurn({ ...turn, pending_approval: { ...details, request: bad } })).toEqual(approval)
+    }
+    // What isn't known to be complete counts as cut.
+    const bare = readApprovalRequest({ kind: 'tool', text: 'x', speaker: 'Grok' })
+    expect([bare.exact, bare.whole, bare.card.cut]).toEqual([false, false, true])
+  })
+  test('a cut card says so, also from a daemon that does not', () => {
+    expect(approvalCardText('make all', false)).toEqual({ text: 'make all', cut: false })
+    expect(approvalCardText('make all', undefined)).toEqual({ text: 'make all', cut: false })
+    expect(approvalCardText(`make …\n${APPROVAL_CUT}`, true)).toEqual({ text: `make …\n${APPROVAL_CUT}`, cut: true })
+    const old = approvalCardText('y'.repeat(280), undefined)
+    expect(old.cut).toBe(true)
+    expect(old.text.endsWith(APPROVAL_CUT)).toBe(true)
+    // Bytes count, not characters.
+    expect(approvalCardText('é'.repeat(140), undefined).cut).toBe(true)
+    const [cut, whole, proposal] = parseNeedsCards({ cards: [
+      { kind: 'approval', id: 'a', summary: 'make …', cut: true, turn_id: 't', call_id: 'c' },
+      { kind: 'approval', id: 'b', summary: 'make all', cut: false, turn_id: 't', call_id: 'd' },
+      { kind: 'routine_proposal', id: 'r', prompt: 'z'.repeat(400) },
+    ] })
+    expect([cut.cut, whole.cut, proposal.cut]).toEqual([true, false, undefined])
+    expect(proposal.body).toBe('z'.repeat(400))
+  })
+  test('only the same turn and call are the same request', () => {
+    expect(sameApproval(approval, approval)).toBe(true)
+    expect(sameApproval({ ...approval, call_id: 'call-2' }, approval)).toBe(false)
+    expect(sameApproval({ ...approval, turn_id: 'turn-2' }, approval)).toBe(false)
+    expect(sameApproval(null, approval)).toBe(false)
   })
 })
 

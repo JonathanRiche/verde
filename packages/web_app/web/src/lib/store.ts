@@ -18,7 +18,7 @@ import { COMPANIONS_WORKSPACE_ID, selectableWorkspaceId, userWorkspaces } from '
 import { dynamicModelOptions, newChatSettings, type DynamicModelRow, type ModelOption } from './models'
 import { writePane } from './pty'
 import { sidePanel } from './side_panel'
-import { createApprovalTracker } from './approvals'
+import { approvalCardText, createApprovalTracker, readApprovalRequest, sameApproval } from './approvals'
 import { createSendAttempts, turnAlreadyTaken, type SendBox } from './send_attempts'
 import { createFollowupApi, followupKind, followupRpcError, FollowupRejectedError } from './followups'
 import { watchNotifications } from './notify'
@@ -144,7 +144,7 @@ export interface SnapshotTurn {
   local_thread_id?: string
   provider_thread_id?: string | null
   status?: string
-  pending_approval?: { call_id: string; title: string; body: string } | null
+  pending_approval?: { call_id: string; title: string; body: string; request?: unknown } | null
   next_seq?: number
   /// Daemon acceptance timestamp; absent on daemons predating the field.
   started_at_ms?: number
@@ -791,7 +791,7 @@ export function approvalFromTurn(turn: SnapshotTurn): PendingApproval | null {
   if (!turn.turn_id || !turnIsActive(turn.status) || !approval ||
       typeof approval.call_id !== 'string' || !approval.call_id ||
       typeof approval.title !== 'string' || typeof approval.body !== 'string') return null
-  return { turn_id: turn.turn_id, call_id: approval.call_id, title: approval.title, body: approval.body }
+  return { turn_id: turn.turn_id, call_id: approval.call_id, title: approval.title, body: approval.body, request: readApprovalRequest(approval.request) }
 }
 
 export function pendingApprovalForPane(
@@ -2648,10 +2648,15 @@ export function createAppStore() {
     const approval = pendingApprovalForPane(pane, lastTurns(), tailApprovals())
     return approval && !approvalTracker.isSubmitted(approval) ? approval : null
   }
-  const resolveApproval = async (pane: LivePane, decision: ApprovalDecision): Promise<boolean> => {
+  /// Answers the request the person was shown, never one that took its place.
+  const resolveApproval = async (pane: LivePane, decision: ApprovalDecision, shown: Pick<PendingApproval, 'turn_id' | 'call_id'>): Promise<boolean> => {
     const approval = pendingApproval(pane)
     if (!approval) {
       setNotice('This chat has no pending approval.')
+      return false
+    }
+    if (!sameApproval(approval, shown)) {
+      setNotice('This request changed. Review the current request.')
       return false
     }
     try {
@@ -2661,6 +2666,15 @@ export function createAppStore() {
       setNotice(error instanceof Error ? error.message : 'Could not resolve the approval')
       return false
     }
+  }
+  /// The real text of a request whose card marks or cuts it, for Copy.
+  const approvalText = async (pane: LivePane, approval: PendingApproval): Promise<string> => {
+    if (!approval.request) return approval.body
+    if (approval.request.exact) return approval.request.text
+    const response = await paneRpc(pane, 'chat.turn.tail', { turn_id: approval.turn_id, approval_text: approval.call_id })
+    const text = asRecord(unwrapResult<unknown>(response))?.approval_text
+    if (response.error || typeof text !== 'string') throw new Error(response.error?.message ?? 'Could not get the text')
+    return text
   }
   const turnTails = new Map<string, TurnTail>()
   const [overlays, setOverlays] = createSignal<TranscriptMap>({})
@@ -4977,6 +4991,11 @@ export function createAppStore() {
       workspace_label: workspaces().find((row) => row.workspace_id === workspace_id)?.label ?? workspace_id,
       title: chatTitle(workspace_id, local_thread_id),
       approval_title: approval?.title ?? 'Waiting for approval',
+      approval,
+      approval_card: approval
+        ? approval.request?.card ?? approvalCardText(`${approval.title}\n${approval.body}`.trim(), undefined)
+        : { text: 'Waiting for approval', cut: true },
+      remote: Boolean(turn.profile_id && turn.profile_id !== 'local'),
     }]
   }))
 
@@ -5724,6 +5743,7 @@ export function createAppStore() {
     stopTurn,
     pendingApproval,
     resolveApproval,
+    approvalText,
     paneWorking,
     updateThreadSettings,
     createWorkspace,

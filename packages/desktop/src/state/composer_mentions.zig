@@ -14,6 +14,7 @@ const daemon_client = @import("../daemon/client.zig");
 const companion_roster = @import("companion_roster.zig");
 const companion_controller = @import("companion_controller.zig");
 const message_reactions = @import("message_reactions.zig");
+const CUT = @import("headless").provider_types.ApprovalSummary.CUT;
 
 const log = std.log.scoped(.composer_mentions);
 
@@ -316,7 +317,9 @@ pub const Card = struct {
     id: companion_roster.Text(96) = .{},
     companion_id: companion_roster.Text(64) = .{},
     title: companion_roster.Text(160) = .{},
-    summary: companion_roster.Text(320) = .{},
+    summary: companion_roster.Text(640) = .{},
+    /// `approval`: `summary` leaves something out, so it can only be denied here.
+    cut: bool = false,
     workspace_id: companion_roster.Ref = .{},
     thread_id: companion_roster.Ref = .{},
     turn_id: companion_roster.Ref = .{},
@@ -377,13 +380,16 @@ pub fn cardActions(kind: CardKind) []const CardAction {
 
 pub const CardRequest = struct { kind: JobKind, method: []const u8, params_json: []u8 };
 
+/// `cardActions`, without Approve for a request the card doesn't show whole.
+pub fn cardOffers(card: *const Card, action: CardAction) bool {
+    if (action == .approve and card.kind == .approval and card.cut) return false;
+    return std.mem.indexOfScalar(CardAction, cardActions(card.kind), action) != null;
+}
+
 /// The daemon request behind a card button; null for Open (local navigation)
 /// or an action the card does not offer.
 pub fn cardRequestAlloc(allocator: std.mem.Allocator, card: *const Card, action: CardAction) !?CardRequest {
-    const offered = for (cardActions(card.kind)) |candidate| {
-        if (candidate == action) break true;
-    } else false;
-    if (!offered or action == .open) return null;
+    if (!cardOffers(card, action) or action == .open) return null;
     const companion_id = card.companion_id.slice();
     return switch (card.kind) {
         .approval => .{ .kind = .approve, .method = METHOD_APPROVE, .params_json = try std.json.Stringify.valueAlloc(allocator, .{
@@ -514,6 +520,12 @@ pub fn applyCardsJson(allocator: std.mem.Allocator, json: []const u8) void {
         inline for (.{ "id", "companion_id", "title", "summary", "workspace_id", "thread_id", "turn_id", "call_id", "schedule_id", "request_id", "decision_id", "workspace_label", "reason", "waiting_on", "relevance", "schedule", "prompt" }) |field| {
             @field(card, field).set(jsonString(object, field));
         }
+        if (card.kind == .approval) card.cut = approvalCut(object, card.summary.slice());
+        if (card.cut and std.mem.indexOf(u8, card.summary.slice(), CUT) == null) {
+            var buffer: [640]u8 = undefined;
+            const kept = card.summary.slice();
+            card.summary.set(std.fmt.bufPrint(&buffer, "{s}{s}\n{s}", .{ kept, if (std.mem.indexOf(u8, kept, "…") == null) " …" else "", CUT }) catch CUT);
+        }
         card.used = jsonU32(object, "used");
         card.limit = jsonU32(object, "limit");
         card.paused = if (object.get("paused")) |value| value == .bool and value.bool else false;
@@ -521,6 +533,15 @@ pub fn applyCardsJson(allocator: std.mem.Allocator, json: []const u8) void {
         session.cards[session.card_count] = card;
         session.card_count += 1;
     }
+}
+
+/// Older daemons clip a summary to this many bytes and don't say so.
+const OLD_SUMMARY_MAX: usize = 280;
+
+fn approvalCut(object: std.json.ObjectMap, summary: []const u8) bool {
+    if (object.get("cut")) |value| if (value == .bool) return value.bool;
+    // A clip doesn't end inside a character, so it can be a little shorter.
+    return summary.len > OLD_SUMMARY_MAX - 4;
 }
 
 fn jsonString(object: std.json.ObjectMap, key: []const u8) []const u8 {
@@ -1350,6 +1371,27 @@ test "Needs-you card actions map to their daemon requests" {
             try std.testing.expectEqualStrings(method, value.method);
             try std.testing.expectEqualStrings(case.json, value.params_json);
         } else try std.testing.expect(request == null);
+    }
+}
+
+test "an approval card that is cut can only be denied or opened" {
+    const allocator = std.testing.allocator;
+    reset();
+    defer reset();
+    const long = &@as([280]u8, @splat('y'));
+    applyCardsJson(allocator, "{\"cards\":[" ++
+        "{\"kind\":\"approval\",\"id\":\"a\",\"summary\":\"make all\",\"cut\":false,\"turn_id\":\"t\",\"call_id\":\"c\"}," ++
+        "{\"kind\":\"approval\",\"id\":\"b\",\"summary\":\"make …\\nCut. Open the chat to read all of it.\",\"cut\":true,\"turn_id\":\"t\",\"call_id\":\"c\"}," ++
+        "{\"kind\":\"approval\",\"id\":\"c\",\"summary\":\"make all\",\"turn_id\":\"t\",\"call_id\":\"c\"}," ++
+        "{\"kind\":\"approval\",\"id\":\"d\",\"summary\":\"" ++ long ++ "\",\"turn_id\":\"t\",\"call_id\":\"c\"}]}");
+    for (cards(), [_]bool{ false, true, false, true }) |*card, cut| {
+        try std.testing.expectEqual(cut, card.cut);
+        try std.testing.expectEqual(cut, std.mem.endsWith(u8, card.summary.slice(), CUT));
+        const approve = try cardRequestAlloc(allocator, card, .approve);
+        if (approve) |request| allocator.free(request.params_json);
+        try std.testing.expectEqual(cut, approve == null);
+        const deny = (try cardRequestAlloc(allocator, card, .deny)).?;
+        allocator.free(deny.params_json);
     }
 }
 

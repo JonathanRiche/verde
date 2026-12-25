@@ -14612,6 +14612,11 @@ pub const AppState = struct {
                             card.ref2.set(jsonString(object, "thread_id"));
                             card.turn_id.set(jsonString(object, "turn_id"));
                             card.call_id.set(jsonString(object, "call_id"));
+                            // This card has room for three short lines.
+                            const said = jsonString(object, "summary");
+                            const cut = object.get("cut") orelse .null;
+                            card.cut = (cut == .bool and cut.bool) or said.len > 96 or std.mem.indexOfScalar(u8, said, '\n') != null;
+                            if (card.cut) card.summary.set(provider_types.ApprovalSummary.CUT);
                         },
                         // R5: `id` is the request id; `request_id` when sent.
                         .self_change => {
@@ -14693,7 +14698,9 @@ pub const AppState = struct {
                 }
             },
             // Crew approvals: Approve / Deny through `chat.turn.approve`; Open (2).
-            .approval => if (choice < 2 and card.turn_id.slice().len > 0) {
+            .approval => if (choice == 0 and card.cut) {
+                self.openCompanionCardChat(card);
+            } else if (choice < 2 and card.turn_id.slice().len > 0) {
                 _ = self.companion_sync.enqueue(.turn_approve, .{ .turn_id = card.turn_id.slice(), .call_id = card.call_id.slice(), .decision = if (choice == 0) "approve" else "deny" });
                 self.companion_sync.requestRead(.needs_you, companion_id);
             } else self.openCompanionCardChat(card),
@@ -14971,9 +14978,13 @@ pub const AppState = struct {
         projectCompanionProcesses(&frame, project, thread);
         frame.has_approval = send_state.status == .pending and send_state.pending_approval != null and send_state.approval_decision == null;
         if (frame.has_approval) {
-            frame.approval_identity.set(send_state.pending_approval.?.call_id);
-            frame.approval_title.set(send_state.pending_approval.?.title);
-            frame.approval_body.set(send_state.pending_approval.?.body);
+            const approval = send_state.pending_approval.?;
+            const card = if (approval.request) |request| request.view().card else null;
+            const body = if (card) |shown| shown.text else approval.body;
+            frame.approval_key = chat_controller.approvalKeyLocked(thread);
+            frame.approval_title.set(approval.title);
+            frame.approval_body.set(body);
+            frame.approval_cut = (if (card) |shown| shown.cut else false) or frame.approval_body.slice().len < body.len;
         }
         if (send_state.error_message) |message| frame.provider_error.set(message);
         if (send_state.control_error_message) |message| frame.control_error.set(message);
@@ -15829,14 +15840,15 @@ pub const AppState = struct {
         _ = self.companion_composer.handleInput(self.allocator, .{ .focus = false }) catch {};
     }
 
-    pub fn resolveCurrentCompanionApproval(self: *AppState, decision: provider_types.ApprovalDecision) bool {
+    /// `key`: the request the pressed card showed.
+    pub fn resolveCurrentCompanionApproval(self: *AppState, decision: provider_types.ApprovalDecision, key: u64) bool {
         const location = self.activeCompanionThreadLocation() orelse return false;
         const project = &self.project_controller.projects.items[location.project_index];
         const thread = &project.threads.items[location.thread_index];
         const frame = &self.companion_controller.presentation;
         if (!frame.has_approval or !std.mem.eql(u8, frame.workspace_id.slice(), project.id) or
             !std.mem.eql(u8, frame.thread_id.slice(), thread.local_thread_id)) return false;
-        return self.resolveThreadApprovalByLocalId(project.id, thread.local_thread_id, decision);
+        return chat_controller.resolveReviewedApproval(self, thread, decision, key);
     }
 
     fn afterCompanionRosterChange(self: *AppState) void {

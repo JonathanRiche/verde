@@ -1892,12 +1892,7 @@ pub fn providerLabel(provider: provider_models.Provider) [:0]const u8 {
     return chat_threads.providerLabel(provider);
 }
 pub fn freePendingApproval(allocator: std.mem.Allocator, approval: *?chat_types.PendingApproval) void {
-    if (approval.*) |pending| {
-        allocator.free(pending.call_id);
-        allocator.free(pending.title);
-        allocator.free(pending.body);
-        approval.* = null;
-    }
+    chat_types.freePendingApproval(allocator, approval);
 }
 pub fn freePendingApprovalLocked(allocator: std.mem.Allocator, approval: *?chat_types.PendingApproval) void {
     freePendingApproval(allocator, approval);

@@ -8,6 +8,7 @@
 /// (`chat.links.list` for crew, the snapshot's approvals for Needs you,
 /// `schedule.list` for routines).
 
+import { approvalCardText } from './approvals'
 import { crewStatusPill, type Companion, type CrewLink } from './companion'
 import { toolRefused } from './companion_change'
 import { parseChatHost, type ChatHost } from './connections'
@@ -302,6 +303,10 @@ export interface NeedsCard {
   /// `approval` cards resolve with `chat.turn.approve { turn_id, call_id }`.
   turn_id: string
   call_id: string
+  /// `approval`: `body` leaves something out, so the card has no Approve.
+  cut?: boolean
+  /// The chat is on another connected machine: only its open pane can answer.
+  pane_only?: boolean
   /// Set only when the card's chat lives on another machine.
   host?: ChatHost | null
 }
@@ -322,12 +327,15 @@ export function parseNeedsCards(result: unknown): NeedsCard[] {
     const decision_id = text(row.decision_id)
     const waiting_on = text(row.waiting_on)
     const relevance = text(row.relevance)
+    const body = text(row.summary) || text(row.body) || text(row.prompt)
+    const shown = kind === 'approval' ? approvalCardText(body, row.cut) : { text: body, cut: undefined }
     out.push({
       kind,
       key: text(row.id) || decision_id || request_id || schedule_id || approval_id || `${kind}-${index}`,
       companion_id: text(row.companion_id),
       title: text(row.title),
-      body: text(row.summary) || text(row.body) || text(row.prompt),
+      body: shown.text,
+      cut: shown.cut,
       meta: text(row.reason) || text(row.meta) || text(row.detail) || (kind === 'routine_proposal' ? text(row.schedule) : '') || (waiting_on ? `Waiting: ${waiting_on}` : ''),
       workspace_id: text(row.workspace_id),
       thread_id: text(row.thread_id),

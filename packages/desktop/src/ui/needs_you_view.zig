@@ -51,6 +51,7 @@ pub const StopAction = union(enum) {
 
 const Stop = struct { rect: palette.Rect, action: StopAction };
 
+const approval_card = @import("approval_card.zig");
 const features = @import("../daemon/features.zig");
 const chat_controller = @import("../state/chat_controller.zig");
 var tab_visible = false;
@@ -432,7 +433,9 @@ fn renderCard(state: *runtime.AppState, x: f32, top: f32, w: f32, index: usize, 
         .self_change => "Allow this change?",
         else => card.summary.slice(),
     };
-    y = lines(state, x, y, w, ask, false, clip, &block) + gap;
+    const key = cardKey(card);
+    // Every line of a command counts, also blank ones.
+    y = (if (card.kind == .approval) requestLines(state, x, y, w, ask, false, key, clip, &block) else lines(state, x, y, w, ask, false, clip, &block)) + gap;
     const why = switch (card.kind) {
         .approval => "The provider needs your approval before it can continue.",
         .routine_proposal => card.schedule.slice(),
@@ -440,9 +443,8 @@ fn renderCard(state: *runtime.AppState, x: f32, top: f32, w: f32, index: usize, 
     };
     if (why.len > 0) y = lines(state, x, y, w, print(state, "Why · {s}", .{why}), true, clip, &block) + gap;
     var actions = Actions.init(state, x, y, w, clip);
-    const key = cardKey(card);
     for (composer_mentions.cardActions(card.kind), 0..) |action, position| {
-        if (action == .open) continue;
+        if (action == .open or !composer_mentions.cardOffers(card, action)) continue;
         if (card.kind == .approval and (card.turn_id.len == 0 or card.call_id.len == 0)) continue;
         const label = if (action == .add) print(state, "Add to {s}'s workspaces", .{name}) else action.label();
         actions.add(label, .{ .card = .{ .index = index, .key = key, .action = action } }, position == 0);
@@ -451,7 +453,8 @@ fn renderCard(state: *runtime.AppState, x: f32, top: f32, w: f32, index: usize, 
     return actions.bottom();
 }
 
-const ApprovalInfo = struct { key: u64, title: []const u8, body: []const u8 };
+/// `whole`: this list shows all of the request, so it can be approved here.
+const ApprovalInfo = struct { key: u64, title: []const u8, parts: []const approval_card.Part, whole: bool };
 
 fn approvalInfo(state: *runtime.AppState, row: *const companion_controller.ChatRow) ?ApprovalInfo {
     const thread = state.threadByLocalId(row.workspace_id.slice(), row.thread_id.slice()) orelse return null;
@@ -461,7 +464,11 @@ fn approvalInfo(state: *runtime.AppState, row: *const companion_controller.ChatR
     const key = chat_controller.approvalKeyLocked(thread) orelse return null;
     const approval = send.pending_approval.?;
     const arena = state.palette_frame_text_arena.allocator();
-    return .{ .key = key, .title = arena.dupe(u8, approval.title) catch return null, .body = arena.dupe(u8, approval.body) catch return null };
+    const sent = if (approval.request) |request| request.view() else null;
+    const parts = arena.dupe(approval_card.Part, (approval_card.partsAlloc(arena, approval.title, approval.body, sent) catch return null)[1..]) catch return null;
+    // Its texts may be replaced before the frame is drawn.
+    for (parts) |*part| part.text = arena.dupe(u8, part.text) catch return null;
+    return .{ .key = key, .title = arena.dupe(u8, approval.title) catch return null, .parts = parts, .whole = sent == null or sent.?.whole };
 }
 
 fn renderInboxRow(state: *runtime.AppState, x: f32, top: f32, w: f32, index: usize, row: *const companion_controller.ChatRow, clip: palette.Rect) f32 {
@@ -470,10 +477,11 @@ fn renderInboxRow(state: *runtime.AppState, x: f32, top: f32, w: f32, index: usi
     var block = inboxBlock(index);
     const approval = approvalInfo(state, row) orelse return top;
     var y = lines(state, x, top, w, print(state, "{s} · {s}", .{ row.title.slice(), approval.title }), true, clip, &block) + gap;
-    y = requestLines(state, x, y, w, approval.body, approval.key, clip, &block) + gap;
+    // The command and the agent's words open on their own.
+    for (approval.parts, 0..) |part, nth| y = requestLines(state, x, y, w, part.text, part.style != .body, approval.key +% nth, clip, &block) + gap;
     y = lines(state, x, y, w, "The provider needs your approval before it can continue.", true, clip, &block) + gap;
     var actions = Actions.init(state, x, y, w, clip);
-    actions.add("Approve", .{ .approval = .{ .index = index, .key = approval.key, .allow = true } }, true);
+    if (approval.whole) actions.add("Approve", .{ .approval = .{ .index = index, .key = approval.key, .allow = true } }, true);
     actions.add("Deny", .{ .approval = .{ .index = index, .key = approval.key, .allow = false } }, false);
     actions.add("View details", .{ .inbox = .{ .index = index, .key = approval.key } }, false);
     return actions.bottom();
@@ -1287,15 +1295,15 @@ const REQUEST_LINES: usize = 12;
 
 /// What a person approves: every line, or the first ones and a button that
 /// says how many more there are.
-fn requestLines(state: *runtime.AppState, x: f32, y: f32, w: f32, value: []const u8, key: u64, clip: palette.Rect, block: *u32) f32 {
-    const font = theme.scaledUi(14);
+fn requestLines(state: *runtime.AppState, x: f32, y: f32, w: f32, value: []const u8, muted: bool, key: u64, clip: palette.Rect, block: *u32) f32 {
+    const font = theme.scaledUi(if (muted) 12 else 14);
     const rows = wrapped_lines.wrapAlloc(state.palette_frame_text_arena.allocator(), .ui, font, value, w) catch return y;
     const open = view.open_request == key;
     const shown = if (open or rows.len <= REQUEST_LINES + 1) rows.len else REQUEST_LINES;
     const h = font * 1.45;
     var top = y;
     for (rows[0..shown]) |line| {
-        selectableLabel(state, block.*, .{ .x = x, .y = top, .w = w, .h = h }, line, color(theme.COLOR_WHITE), font, clip);
+        selectableLabel(state, block.*, .{ .x = x, .y = top, .w = w, .h = h }, line, color(if (muted) theme.COLOR_TEXT_MUTED else theme.COLOR_WHITE), font, clip);
         block.* += 1;
         top += h;
     }
@@ -2286,7 +2294,7 @@ test "a long request in Needs you says how many lines are left out" {
         view.open_request = null;
         if (case.open) run(&state, .{ .fold = 7 });
         var block = inboxBlock(0);
-        _ = requestLines(&state, 0, 0, 600, case.value, 7, clip, &block);
+        _ = requestLines(&state, 0, 0, 600, case.value, false, 7, clip, &block);
         try testing.expectEqual(case.lines, block - inboxBlock(0));
         try testing.expectEqual(@as(usize, if (case.button) 1 else 0), view.stop_count);
         if (case.button) try testing.expectEqual(@as(u64, 7), view.stops[0].action.fold);

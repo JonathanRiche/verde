@@ -7,6 +7,7 @@ const palette = @import("palette");
 
 const line_selection = @import("line_selection.zig");
 const text_measure = @import("text_measure.zig");
+const CUT = @import("headless").provider_types.ApprovalSummary.CUT;
 
 /// The lines of `value` at `max_w`, as slices of it.
 pub fn wrapAlloc(arena: std.mem.Allocator, role: palette.FontRole, font: f32, value: []const u8, max_w: f32) ![]const []const u8 {
@@ -23,6 +24,18 @@ pub fn wrapAlloc(arena: std.mem.Allocator, role: palette.FontRole, font: f32, va
         if (end == value.len) return out.items;
         start = end + 1;
     }
+}
+
+/// A request on a small card: all of its lines, or the first ones and `CUT`,
+/// which the daemon writes too when it leaves something out.
+pub const Short = struct { lines: []const []const u8, cut: bool };
+
+pub fn shortAlloc(arena: std.mem.Allocator, role: palette.FontRole, font: f32, value: []const u8, max_w: f32, limit: usize) !Short {
+    const lines = try wrapAlloc(arena, role, font, std.mem.trim(u8, value, &std.ascii.whitespace), max_w);
+    if (lines.len <= limit) return .{ .lines = lines, .cut = false };
+    const out = try arena.dupe([]const u8, lines[0..limit]);
+    out[limit - 1] = CUT;
+    return .{ .lines = out, .cut = true };
 }
 
 /// How much of `line` fits, at least one character. Breaks after a space when
@@ -46,6 +59,18 @@ fn lineLen(role: palette.FontRole, font: f32, line: []const u8, max_w: f32) usiz
     if (line[fits] == ' ' and fits < window.len) return fits + 1;
     const space = std.mem.lastIndexOfScalar(u8, line[0..fits], ' ') orelse return fits;
     return if (std.mem.trim(u8, line[0..space], " ").len > 0) space + 1 else fits;
+}
+
+test "a small card shows a request whole or says that it is cut" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fits = try shortAlloc(arena, .ui, 14, "make all\nClaude says: Build\n", 1000, 3);
+    try std.testing.expect(!fits.cut and fits.lines.len == 2);
+    const cut = try shortAlloc(arena, .ui, 14, "one\ntwo\nthree\nfour", 1000, 3);
+    try std.testing.expect(cut.cut and cut.lines.len == 3);
+    try std.testing.expectEqualStrings("two", cut.lines[1]);
+    try std.testing.expectEqualStrings(CUT, cut.lines[2]);
 }
 
 test "wrapped lines keep every byte and whole characters" {

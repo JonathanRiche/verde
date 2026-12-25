@@ -651,6 +651,8 @@ const RemoteControlAction = union(enum) {
         call_id: []u8,
         decision: provider_types.ApprovalDecision,
     },
+    /// Asks for the real text of a request, to copy it.
+    copy: struct { call_id: []u8 },
 };
 
 const RemoteControlDispatch = struct {
@@ -662,6 +664,7 @@ const RemoteControlDispatch = struct {
         switch (self.action) {
             .cancel => {},
             .approve => |approval| allocator.free(approval.call_id),
+            .copy => |copy| allocator.free(copy.call_id),
         }
         self.target.deinit(allocator);
         self.* = undefined;
@@ -851,6 +854,7 @@ pub fn syncDaemonPendingApprovalLocked(send_state: *SendState, approval_value: s
         .call_id = owned_call_id,
         .title = owned_title,
         .body = owned_body,
+        .request = chat_types.ApprovalParts.read(approval_value.object.get("request")),
     };
     send_state.approval_decision = null;
     return true;
@@ -882,6 +886,33 @@ test "approval transitions replace clear and resolve pending state" {
     try std.testing.expect(send_state.pending_approval == null);
     try std.testing.expect(send_state.approval_decision == null);
     try std.testing.expect(!try syncDaemonPendingApprovalLocked(&send_state, .null));
+
+    // The parts are kept as sent, and shared by copies. A form this version
+    // doesn't know leaves title and body.
+    for ([_]struct { json: []const u8, text: ?[]const u8 }{
+        .{ .json =
+        \\{"call_id":"2","title":"Claude wants to run a command","body":"make all\nClaude says: Build","request":{"kind":"command","text":"make all","exact":true,"whole":true,"speaker":"Claude","says":"Build","notes":["Runs in the background."],"later":1}}
+        , .text = "make all" },
+        .{ .json =
+        \\{"call_id":"3","title":"Claude wants to fly","body":"up","request":{"kind":"flight","text":"up","exact":true,"whole":true,"speaker":"Claude"}}
+        , .text = null },
+    }) |case| {
+        var sent = try std.json.parseFromSlice(std.json.Value, allocator, case.json, .{});
+        defer sent.deinit();
+        try std.testing.expect(try syncDaemonPendingApprovalLocked(&send_state, sent.value));
+        const copy = try send_state.pending_approval.?.clone(allocator);
+        defer copy.deinit(allocator);
+        chat_types.freePendingApproval(std.heap.page_allocator, &send_state.pending_approval);
+        const text = case.text orelse {
+            try std.testing.expect(copy.request == null);
+            continue;
+        };
+        const view = copy.request.?.view();
+        try std.testing.expectEqualStrings(text, view.text);
+        try std.testing.expectEqualStrings("Build", view.says.?);
+        try std.testing.expectEqualStrings("Runs in the background.", view.notes[0]);
+        try std.testing.expect(view.card.cut);
+    }
 }
 
 test "real addressed control seams roll back missing daemon prerequisites" {
@@ -9097,7 +9128,7 @@ fn remoteCancelQueued(chat: *const State, profile_id: []const u8, turn_id: []con
 
 fn remoteApprovalQueued(chat: *const State, profile_id: []const u8, turn_id: []const u8, call_id: []const u8) bool {
     for (chat.remote_control_dispatches.items) |dispatch| switch (dispatch.action) {
-        .cancel => {},
+        .cancel, .copy => {},
         .approve => |approval| if (std.mem.eql(u8, dispatch.target.profile_id, profile_id) and
             std.mem.eql(u8, dispatch.target.turn_id, turn_id) and
             std.mem.eql(u8, approval.call_id, call_id)) return true,
@@ -9240,7 +9271,59 @@ fn applyRemoteControlCompletion(self: anytype, dispatch: *const RemoteControlDis
             clearControlFailureLocked(send_state);
             return resolveApprovalLocked(send_state, approval.decision);
         },
+        .copy => {
+            if (!accepted) self.setSidebarNotice(COPY_TEXT_FAILED);
+            return false;
+        },
     }
+}
+
+/// `ApprovalParts.view().exact` is false: what the card shows is marked or cut.
+/// Gets the real text of the request `key` names and copies it.
+pub fn copyApprovalText(self: anytype, thread: *ChatThread, key: u64) void {
+    copyApprovalTextInner(self, thread, key) catch |err| {
+        log.warn("failed to get the text of a request: {s}", .{@errorName(err)});
+        self.setSidebarNotice(COPY_TEXT_FAILED);
+    };
+}
+
+const COPY_TEXT_FAILED = "Could not copy the text of this request. Try again.";
+
+fn copyApprovalTextInner(self: anytype, thread: *ChatThread, key: u64) !void {
+    const send_state = thread.send_state;
+    send_state.mutex.lock();
+    const turn_id, const call_id, const started_at_ms = blk: {
+        defer send_state.mutex.unlock();
+        if (approvalKeyLocked(thread) != key) return error.ApprovalChanged;
+        const turn = try self.allocator.dupe(u8, send_state.daemon_turn_id orelse return error.NotADaemonTurn);
+        errdefer self.allocator.free(turn);
+        break :blk .{ turn, try self.allocator.dupe(u8, send_state.pending_approval.?.call_id), send_state.started_at_ms };
+    };
+    defer self.allocator.free(turn_id);
+    defer self.allocator.free(call_id);
+
+    if (threadUsesRemoteRuntime(thread)) {
+        const project_index = liveProjectIndexForThread(self, thread) orelse return error.WorkspaceNotFound;
+        if (self.chat_controller.remote_control_dispatches.items.len >= MAX_REMOTE_CONTROL_DISPATCHES) return error.TooManyRemoteControls;
+        var target = try OwnedRemoteTurnTarget.init(self.allocator, self.project_controller.projects.items[project_index].id, thread, turn_id, started_at_ms);
+        errdefer target.deinit(self.allocator);
+        const owned_call_id = try self.allocator.dupe(u8, call_id);
+        errdefer self.allocator.free(owned_call_id);
+        return self.chat_controller.remote_control_dispatches.append(self.allocator, .{ .target = target, .action = .{ .copy = .{ .call_id = owned_call_id } } });
+    }
+    const response = try daemon_client.requestAlloc(self.allocator, self.storage.pref_path, "chat.turn.tail", .{ .turn_id = turn_id, .approval_text = call_id }, 4);
+    defer self.allocator.free(response);
+    try copyApprovalResponse(self, response);
+}
+
+fn copyApprovalResponse(self: anytype, response: []const u8) !void {
+    var parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, response, .{});
+    defer parsed.deinit();
+    const result = try jsonRpcResult(parsed.value);
+    if (result != .object) return error.InvalidDaemonResponse;
+    const text = jsonValueString(result.object.get("approval_text") orelse .null) orelse return error.InvalidDaemonResponse;
+    if (!self.setClipboardText(text)) return error.ClipboardUnavailable;
+    self.setSidebarNotice("Copied the text of this request.");
 }
 
 fn serviceRemoteControls(self: anytype) bool {
@@ -9265,6 +9348,10 @@ fn serviceRemoteControls(self: anytype) bool {
         };
         const accepted = switch (result) {
             .response => |response| blk: {
+                if (dispatch.action == .copy) {
+                    copyApprovalResponse(self, response.json) catch break :blk false;
+                    break :blk true;
+                }
                 ensureJsonRpcOk(self.allocator, response.json) catch break :blk false;
                 break :blk true;
             },
@@ -9307,6 +9394,10 @@ fn serviceRemoteControls(self: anytype) bool {
                 .turn_id = dispatch.target.turn_id,
                 .call_id = approval.call_id,
                 .decision = @tagName(approval.decision),
+            }),
+            .copy => |copy| service.beginRpc(dispatch.target.profile_id, "chat.turn.tail", .{
+                .turn_id = dispatch.target.turn_id,
+                .approval_text = copy.call_id,
             }),
         } catch |err| {
             if (err == error.RuntimeRpcBusy or err == error.RuntimeRpcResultPending) {
@@ -10155,11 +10246,7 @@ pub fn pendingApprovalSnapshot(self: anytype) !?PendingApproval {
 
     if (send_state.status != .pending) return null;
     const approval = send_state.pending_approval orelse return null;
-    return .{
-        .call_id = try self.allocator.dupe(u8, approval.call_id),
-        .title = try self.allocator.dupe(u8, approval.title),
-        .body = try self.allocator.dupe(u8, approval.body),
-    };
+    return try approval.clone(self.allocator);
 }
 
 /// Render-thread view of the pending approval, cached like
@@ -10181,27 +10268,10 @@ pub fn pendingApprovalSnapshotCached(self: anytype) ?*const PendingApproval {
         cache.approval_revision == revision and
         (cache.approval != null) == present;
     if (!fresh) {
-        if (cache.approval) |*existing| {
-            self.allocator.free(existing.call_id);
-            self.allocator.free(existing.title);
-            self.allocator.free(existing.body);
-        }
+        if (cache.approval) |existing| existing.deinit(self.allocator);
         cache.approval = null;
         cache.approval_valid = false;
-        if (present) {
-            const approval = send_state.pending_approval.?;
-            const call_id = self.allocator.dupe(u8, approval.call_id) catch return null;
-            const title = self.allocator.dupe(u8, approval.title) catch {
-                self.allocator.free(call_id);
-                return null;
-            };
-            const body = self.allocator.dupe(u8, approval.body) catch {
-                self.allocator.free(call_id);
-                self.allocator.free(title);
-                return null;
-            };
-            cache.approval = .{ .call_id = call_id, .title = title, .body = body };
-        }
+        if (present) cache.approval = send_state.pending_approval.?.clone(self.allocator) catch return null;
         cache.approval_key = approvalKeyLocked(self.currentThread());
         cache.approval_send_state = identity;
         cache.approval_revision = revision;

@@ -1124,6 +1124,62 @@ pub const PendingApproval = struct {
     call_id: []u8,
     title: []u8,
     body: []u8,
+    /// The request in its parts. Null from an older daemon; then title and
+    /// body say what it is.
+    request: ?*ApprovalParts = null,
+
+    pub fn clone(self: PendingApproval, allocator: std.mem.Allocator) !PendingApproval {
+        const call_id = try allocator.dupe(u8, self.call_id);
+        errdefer allocator.free(call_id);
+        const title = try allocator.dupe(u8, self.title);
+        errdefer allocator.free(title);
+        const body = try allocator.dupe(u8, self.body);
+        errdefer allocator.free(body);
+        return .{ .call_id = call_id, .title = title, .body = body, .request = if (self.request) |request| request.retain() else null };
+    }
+
+    pub fn deinit(self: PendingApproval, allocator: std.mem.Allocator) void {
+        allocator.free(self.call_id);
+        allocator.free(self.title);
+        allocator.free(self.body);
+        if (self.request) |request| request.release();
+    }
+};
+
+/// `pending_approval.request`. It can be long and never changes, so copies of
+/// the approval share it.
+pub const ApprovalParts = struct {
+    refs: std.atomic.Value(usize) = .init(1),
+    parsed: std.json.Parsed(provider_types.ApprovalView),
+
+    /// Null when the daemon sent none, or one this version can't read.
+    pub fn read(value: ?std.json.Value) ?*ApprovalParts {
+        const object = value orelse return null;
+        if (object != .object) return null;
+        const page = std.heap.page_allocator;
+        const parsed = std.json.parseFromValue(provider_types.ApprovalView, page, object, .{ .ignore_unknown_fields = true }) catch return null;
+        const self = page.create(ApprovalParts) catch {
+            parsed.deinit();
+            return null;
+        };
+        self.* = .{ .parsed = parsed };
+        return self;
+    }
+
+    pub fn retain(self: *ApprovalParts) *ApprovalParts {
+        _ = self.refs.fetchAdd(1, .monotonic);
+        return self;
+    }
+
+    pub fn release(self: *ApprovalParts) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        self.parsed.deinit();
+        std.heap.page_allocator.destroy(self);
+    }
+
+    pub fn view(self: *const ApprovalParts) *const provider_types.ApprovalView {
+        return &self.parsed.value;
+    }
 };
 
 /// Composer snapshots (queued follow-up pin, approval card) cached across
@@ -1143,11 +1199,7 @@ pub const PendingUiSnapshotCache = struct {
 
     pub fn deinit(self: *PendingUiSnapshotCache, allocator: std.mem.Allocator) void {
         if (self.followup) |*followup| followup.deinit(allocator);
-        if (self.approval) |*approval| {
-            allocator.free(approval.call_id);
-            allocator.free(approval.title);
-            allocator.free(approval.body);
-        }
+        if (self.approval) |approval| approval.deinit(allocator);
         self.* = .{};
     }
 };
@@ -1230,9 +1282,7 @@ pub fn freePendingFollowup(allocator: std.mem.Allocator, followup: *?PendingFoll
 
 pub fn freePendingApproval(allocator: std.mem.Allocator, approval: *?PendingApproval) void {
     if (approval.*) |pending| {
-        allocator.free(pending.call_id);
-        allocator.free(pending.title);
-        allocator.free(pending.body);
+        pending.deinit(allocator);
         approval.* = null;
     }
 }

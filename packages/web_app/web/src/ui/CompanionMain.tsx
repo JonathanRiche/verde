@@ -9,6 +9,7 @@ import {
   visibleNeeds,
   isMemoryConflict, writeMemory, type ActivityEvent, type CrewEntry, type MemoryFile, type NeedsCard, type R2Read, type Routine,
 } from '../lib/companion_r2'
+import { sameApproval } from '../lib/approvals'
 import { call, companion } from '../lib/companion_state'
 import type { ChatHost } from '../lib/connections'
 import { questions } from '../lib/question_state'
@@ -740,18 +741,20 @@ function approvalCards(filter: (workspace_id: string, thread_id: string) => bool
     .filter((row) => filter(row.workspace_id, row.local_thread_id))
     .map((row) => ({
       kind: 'approval' as const,
-      key: `approval:${row.workspace_id}:${row.local_thread_id}`,
+      key: `approval:${row.workspace_id}:${row.local_thread_id}:${row.approval?.call_id ?? ''}`,
       companion_id: '',
       title: row.title,
-      body: row.approval_title,
+      body: row.approval_card.text,
+      cut: row.approval_card.cut,
       meta: '',
       workspace_id: row.workspace_id,
       thread_id: row.local_thread_id,
       approval_id: '',
       request_id: '',
       schedule_id: '',
-      turn_id: '',
-      call_id: '',
+      turn_id: row.approval?.turn_id ?? '',
+      call_id: row.approval?.call_id ?? '',
+      pane_only: row.remote,
     }))
 }
 
@@ -792,18 +795,15 @@ function NeedsCardView(props: { card: NeedsCard; onChanged: () => void; showOwne
     [...store.activePanes(), ...store.openPanes()].find((row) => row.kind === 'chat' && row.workspace_id === props.card.workspace_id && row.thread_id === props.card.thread_id)
   const done = (ok: boolean) => { if (ok) props.onChanged() }
   const openChat = () => void store.openChat(props.card.workspace_id, props.card.thread_id, props.card.host).then((ok) => { if (ok) companion.closeMain() })
-  const canAnswer = () => Boolean(pane() || (props.card.turn_id && props.card.call_id))
+  const canAnswer = () => Boolean(props.card.turn_id && props.card.call_id && (pane() || !props.card.pane_only))
+  // Only the request this card shows: the daemon refuses an id that is over.
   const approve = (decision: 'approve' | 'deny') => {
+    const { turn_id, call_id, pane_only } = props.card
     const live = pane()
-    if (live) {
-      void action.run(async () => { if (!await store.resolveApproval(live, decision)) throw new Error('Could not answer the approval') }, 'Could not answer the approval').then(done)
-      return
-    }
-    if (props.card.turn_id && props.card.call_id) {
-      void action.run(() => answerApproval(call, props.card.turn_id, props.card.call_id, decision), 'Could not answer the approval').then(done)
-      return
-    }
-    openChat()
+    void action.run(async () => {
+      if (live && (pane_only || sameApproval(store.pendingApproval(live), { turn_id, call_id }))) await store.resolveApproval(live, decision, { turn_id, call_id })
+      else await answerApproval(call, turn_id, call_id, decision)
+    }, 'Could not answer the approval').then(done)
   }
   const tone = () => 'var(--warning)'
   const name = () => owner()?.name ?? 'Your companion'
@@ -830,7 +830,7 @@ function NeedsCardView(props: { card: NeedsCard; onChanged: () => void; showOwne
         </Switch>
       </div>
       <Show when={props.card.kind === 'workspace_request'} fallback={
-        <Show when={props.card.body}><p class="mt-1 select-text text-[var(--text)]">{props.card.body}</p></Show>
+        <Show when={props.card.body}><p class={`mt-1 select-text text-[var(--text)] ${props.card.kind === 'approval' ? 'whitespace-pre-wrap break-words' : ''}`}>{props.card.body}</p></Show>
       }>
         <p class="mt-1 select-text">Access <b>{workspaceLabel(props.card.workspace_id)}</b>?</p>
       </Show>
@@ -838,7 +838,9 @@ function NeedsCardView(props: { card: NeedsCard; onChanged: () => void; showOwne
       <div class="mt-2 flex flex-wrap gap-1.5">
         <Switch>
           <Match when={props.card.kind === 'approval'}>
-            <button type="button" class={PRIMARY} disabled={action.busy() || !canAnswer()} title={canAnswer() ? undefined : 'Open the chat to answer'} onClick={() => approve('approve')}>Approve</button>
+            <Show when={!props.card.cut}>
+              <button type="button" class={PRIMARY} disabled={action.busy() || !canAnswer()} title={canAnswer() ? undefined : 'Open the chat to answer'} onClick={() => approve('approve')}>Approve</button>
+            </Show>
             <button type="button" class={DANGER} disabled={action.busy() || !canAnswer()} onClick={() => approve('deny')}>Deny</button>
             <button type="button" class={BUTTON} onClick={openChat}>Open</button>
           </Match>

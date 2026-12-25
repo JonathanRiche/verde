@@ -3,13 +3,20 @@
 //! opened, so its buttons stay in reach. Every button answers the request that
 //! was drawn, never one that took its place.
 //!
+//! The command comes first, then what Verde notes about it, and last the
+//! agent's own words, marked as such. Copy gives the real text, also when
+//! hidden characters are marked here or the text is too long to show.
+//!
 //! Keyboard: Tab from the transcript steps through the buttons, Enter/Space
 //! runs the focused one, Escape leaves. The text is selectable.
 
 const std = @import("std");
 const palette = @import("palette");
 
+const provider_types = @import("headless").provider_types;
+
 const chat_controller = @import("../state/chat_controller.zig");
+const chat_types = @import("../state/chat_types.zig");
 const LineSelection = @import("line_selection.zig");
 const runtime = @import("runtime.zig");
 const text_measure = @import("text_measure.zig");
@@ -24,23 +31,38 @@ const MIN_H: f32 = 164.0;
 /// Lines of a closed card.
 const TITLE_LINES: usize = 2;
 const BODY_LINES: usize = 6;
+const NOTE_LINES: usize = 4;
+const SAYS_LINES: usize = 2;
 
 const Action = enum { expand, copy, deny, approve };
 
-const Style = enum {
+pub const Style = enum {
     title,
     body,
+    /// Verde's own remarks: something is missing, cut or marked.
+    warning,
+    note,
+    says,
 
     fn font(self: Style) f32 {
         return theme.scaledUi(switch (self) {
             .title => 14.0,
             .body => 13.0,
+            .warning, .note, .says => 12.5,
         });
     }
     fn role(self: Style) palette.FontRole {
         return switch (self) {
-            .title => .ui,
             .body => .mono,
+            .title, .warning, .note, .says => .ui,
+        };
+    }
+    fn limit(self: Style) usize {
+        return switch (self) {
+            .title => TITLE_LINES,
+            .body => BODY_LINES,
+            .warning, .note => NOTE_LINES,
+            .says => SAYS_LINES,
         };
     }
     fn lineHeight(self: Style) f32 {
@@ -48,11 +70,31 @@ const Style = enum {
     }
     fn color(self: Style) palette.Color {
         return rgba(switch (self) {
-            .title => theme.COLOR_WHITE,
-            .body => theme.COLOR_TEXT_MUTED,
+            .title, .body => theme.COLOR_WHITE,
+            .warning => theme.warning(),
+            .note, .says => theme.COLOR_TEXT_MUTED,
         });
     }
 };
+
+pub const Part = struct { style: Style, text: []const u8 };
+
+/// The request in the order it is read, everything Verde knows about it.
+pub fn partsAlloc(arena: std.mem.Allocator, title: []const u8, body: []const u8, request: ?*const provider_types.ApprovalView) ![]const Part {
+    var out: std.ArrayList(Part) = .empty;
+    try out.append(arena, .{ .style = .title, .text = title });
+    const view = request orelse {
+        try out.append(arena, .{ .style = .body, .text = body });
+        return out.items;
+    };
+    // A question has no command; all of it is the agent's.
+    if (view.kind == .question) try out.append(arena, .{ .style = .says, .text = try arena.print("{s} says:", .{view.speaker}) });
+    try out.append(arena, .{ .style = .body, .text = view.text });
+    for (view.warnings) |warning| try out.append(arena, .{ .style = .warning, .text = warning });
+    for (view.notes) |note| try out.append(arena, .{ .style = .note, .text = note });
+    if (view.says) |words| try out.append(arena, .{ .style = .says, .text = try arena.print("{s} says: {s}", .{ view.speaker, words }) });
+    return out.items;
+}
 
 const Row = struct { text: []const u8, style: Style, y: f32 };
 
@@ -71,6 +113,8 @@ const Drawn = struct {
     pane_id: ?runtime.WorkspacePaneId = null,
     /// The request the buttons belong to; null once it is answered.
     key: ?u64 = null,
+    /// The card shows the real text; otherwise Copy asks the daemon for it.
+    exact: bool = true,
     text_rect: palette.Rect = .{},
     rects: std.EnumArray(Action, palette.Rect) = .initFill(.{}),
     visible: bool = false,
@@ -95,8 +139,11 @@ fn layoutFor(state: *runtime.AppState, approval: runtime.PendingApproval, key: ?
     var layout: Layout = .{ .open = key != null and open_key == key };
     var rows: std.ArrayList(Row) = .empty;
     var y: f32 = 0;
-    for ([_]struct { Style, []const u8, usize }{ .{ .title, approval.title, TITLE_LINES }, .{ .body, approval.body, BODY_LINES } }) |part| {
-        const style, const value, const limit = part;
+    const parts = partsAlloc(arena, approval.title, approval.body, if (approval.request) |request| request.view() else null) catch return layout;
+    for (parts) |part| {
+        const style = part.style;
+        const value = part.text;
+        const limit = style.limit();
         if (value.len == 0) continue;
         if (rows.items.len > 0) y += theme.scaledUi(6.0);
         const lines = wrapped_lines.wrapAlloc(arena, style.role(), style.font(), value, inner_w) catch return layout;
@@ -197,7 +244,9 @@ pub fn render(state: *runtime.AppState, rect: palette.Rect, approval: runtime.Pe
         const name_w = text_measure.textWidth(.ui, font, name);
         batch.roleText(allocator, snap(.{ .x = button.x + @max((button.w - name_w) * 0.5, 0), .y = button.y + (button.h - font * 1.4) * 0.5, .w = @min(name_w + 1.0, button.w), .h = font * 1.4 }), name, rgba(ink), font, .ui, null, button) catch {};
     }
-    state.recordTranscriptCopyHit(drawn.rects.get(.copy), approval.body, std.hash.Wyhash.hash(key orelse 0, approval.body));
+    const real = if (approval.request) |request| request.view().text else approval.body;
+    drawn.exact = if (approval.request) |request| request.view().exact else true;
+    if (drawn.exact) state.recordTranscriptCopyHit(drawn.rects.get(.copy), real, std.hash.Wyhash.hash(key orelse 0, real));
     if (focus) |action| if (drawn.rects.get(action).w <= 0) {
         focus = null;
     };
@@ -236,9 +285,11 @@ fn run(state: *runtime.AppState, action: Action) void {
             open_key = if (open_key == drawn.key) null else drawn.key;
             scroll_y = 0;
         },
-        .copy => {
+        .copy => if (drawn.exact) {
             const rect = drawn.rects.get(.copy);
             _ = state.consumeCodeCopyButtonClick(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+        } else if (drawn.key) |key| {
+            if (state.project_controller.projects.items.len > 0) chat_controller.copyApprovalText(state, state.currentThreadMutable(), key);
         },
         .approve, .deny => answer(state, action == .approve),
     }
@@ -370,11 +421,7 @@ const testing = std.testing;
 fn setTestRequest(state: *runtime.AppState, call_id: []const u8, title: []const u8, body: []const u8) !void {
     const page = std.heap.page_allocator;
     const send_state = state.currentThreadMutable().send_state;
-    if (send_state.pending_approval) |old| {
-        page.free(old.call_id);
-        page.free(old.title);
-        page.free(old.body);
-    }
+    chat_types.freePendingApproval(page, &send_state.pending_approval);
     send_state.status = .pending;
     send_state.started_at_ms = 1;
     send_state.pending_approval = .{ .call_id = try page.dupe(u8, call_id), .title = try page.dupe(u8, title), .body = try page.dupe(u8, body) };
@@ -398,6 +445,38 @@ fn clickTest(state: *runtime.AppState, action: Action) !void {
     try testing.expectEqual(@as(?palette.platform.CursorShape, .pointer), systemCursorAt(rect.x + 2, rect.y + 2));
     try testing.expect(handleMouseButton(state, rect.x + 2, rect.y + 2, 1, true, 1));
     try testing.expect(handleMouseButton(state, rect.x + 2, rect.y + 2, 1, false, 1));
+}
+
+test "the command comes first, and the agent's words are marked" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const view: provider_types.ApprovalView = .{
+        .kind = .command,
+        .text = "make all",
+        .exact = true,
+        .whole = true,
+        .speaker = "Claude",
+        .says = "Build the project",
+        .notes = &.{"Runs in the background."},
+        .warnings = &.{"It has Windows line ends (CR LF)."},
+    };
+    for (try partsAlloc(arena, "Claude wants to run a command", "unused", &view), [_]Part{
+        .{ .style = .title, .text = "Claude wants to run a command" },
+        .{ .style = .body, .text = "make all" },
+        .{ .style = .warning, .text = "It has Windows line ends (CR LF)." },
+        .{ .style = .note, .text = "Runs in the background." },
+        .{ .style = .says, .text = "Claude says: Build the project" },
+    }) |part, expected| {
+        try testing.expectEqual(expected.style, part.style);
+        try testing.expectEqualStrings(expected.text, part.text);
+    }
+    const asked: provider_types.ApprovalView = .{ .kind = .question, .text = "Go on?", .exact = true, .whole = true, .speaker = "Cursor" };
+    const parts = try partsAlloc(arena, "Cursor asks a question", "unused", &asked);
+    try testing.expectEqualStrings("Cursor says:", parts[1].text);
+    try testing.expectEqualStrings("Go on?", parts[2].text);
+    // An older daemon: title and body.
+    try testing.expectEqualStrings("ls", (try partsAlloc(arena, "Run command", "ls", null))[1].text);
 }
 
 test "the approval card says what it leaves out, and answers only the request it drew" {

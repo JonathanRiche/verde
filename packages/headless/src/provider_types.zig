@@ -271,6 +271,9 @@ pub const ApprovalView = struct {
 /// The request in a few lines, for a companion's cards. `cut` when it needs
 /// more: then it can't be approved there.
 pub const ApprovalSummary = struct {
+    /// Ends a card that leaves something out.
+    pub const CUT = "Cut. Open the chat to read all of it.";
+
     text: []const u8 = "",
     cut: bool = true,
 };

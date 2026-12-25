@@ -1,9 +1,47 @@
 import { createSignal } from 'solid-js'
 import type { SnapshotTurn } from './store'
-import type { PendingApproval } from './types'
+import type { ApprovalRequest, PendingApproval } from './types'
 
 const terminal = (turn: SnapshotTurn) => ['completed', 'failed', 'aborted'].includes(turn.status ?? '')
-const identity = (approval: PendingApproval) => JSON.stringify([approval.turn_id, approval.call_id])
+type ApprovalId = Pick<PendingApproval, 'turn_id' | 'call_id'>
+const identity = (approval: ApprovalId) => JSON.stringify([approval.turn_id, approval.call_id])
+
+const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item) => typeof item === 'string') : [])
+
+/** The request's parts, or undefined from an older daemon or in a form this version can't read. */
+export function readApprovalRequest(value: unknown): ApprovalRequest | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const raw = value as Record<string, unknown>
+  if (typeof raw.kind !== 'string' || typeof raw.text !== 'string' || typeof raw.speaker !== 'string') return undefined
+  const card = (raw.card ?? {}) as Record<string, unknown>
+  return {
+    kind: raw.kind,
+    text: raw.text,
+    exact: raw.exact === true,
+    whole: raw.whole === true,
+    speaker: raw.speaker,
+    says: typeof raw.says === 'string' ? raw.says : null,
+    notes: strings(raw.notes),
+    warnings: strings(raw.warnings),
+    card: { text: typeof card.text === 'string' ? card.text : '', cut: card.cut !== false },
+  }
+}
+
+export const sameApproval = (a: ApprovalId | null | undefined, b: ApprovalId): boolean =>
+  a?.turn_id === b.turn_id && a.call_id === b.call_id
+
+export const APPROVAL_CUT = 'Cut. Open the chat to read all of it.'
+/** Older daemons clip a card to this many bytes and don't say so. */
+const OLD_CARD_BYTES = 280
+
+/** A needs-you card's text. With `cut` it can only be denied or opened there. */
+export function approvalCardText(text: string, cut: unknown): { text: string; cut: boolean } {
+  const bytes = new TextEncoder().encode(text).length
+  // A clip doesn't end inside a character, so it can be a little shorter.
+  const short = typeof cut === 'boolean' ? cut : bytes > OLD_CARD_BYTES - 4
+  if (!short || text.includes(APPROVAL_CUT)) return { text, cut: short }
+  return { text: `${[...text].slice(0, OLD_CARD_BYTES).join('')}${text.includes('…') ? '' : ' …'}\n${APPROVAL_CUT}`, cut: true }
+}
 
 /** Reconcile full turn observations, independently of paginated event cursors. */
 export function createApprovalTracker() {

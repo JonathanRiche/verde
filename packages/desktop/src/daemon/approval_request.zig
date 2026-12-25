@@ -31,7 +31,7 @@ const NOTES_MAX: usize = 12;
 const PUSH_MAX: usize = 200;
 /// What a companion's card shows of it.
 const CARD_MAX: usize = 280;
-const CARD_CUT: []const u8 = "Cut. Open the chat to read all of it.";
+const CARD_CUT = types.ApprovalSummary.CUT;
 
 pub const Built = struct {
     title: []const u8,

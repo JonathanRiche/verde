@@ -4933,6 +4933,10 @@ fn writePendingApproval(s: *std.json.Stringify, thread: *const app_state.ChatThr
     try s.write(approval.title);
     try s.objectField("body");
     try s.write(approval.body);
+    if (approval.request) |request| {
+        try s.objectField("request");
+        try s.write(request.view());
+    }
     try s.endObject();
 }
 

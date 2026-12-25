@@ -16,6 +16,7 @@ const needs_view = @import("needs_you_view.zig");
 const daemon_features = @import("../daemon/features.zig");
 const theme = @import("theme.zig");
 const text_measure = @import("text_measure.zig");
+const wrapped_lines = @import("wrapped_lines.zig");
 const tooltip = @import("tooltip.zig");
 const context_menu = @import("context_menu.zig");
 const text_edit = @import("text_edit.zig");
@@ -88,7 +89,9 @@ const CREW_COLUMN_PAD: f32 = 12.0;
 const CREW_STACK_MAX_SHARE: f32 = 0.5;
 /// Preview tooltips on crew rows are capped to this width.
 const CREW_TOOLTIP_MAX: f32 = 360.0;
-const APPROVAL_HEIGHT: f32 = 104.0;
+/// Lines of the request on the approval card.
+const APPROVAL_LINES: usize = 4;
+const APPROVAL_HEIGHT: f32 = 104.0 + 16.0 * @as(f32, APPROVAL_LINES - 1);
 const ERROR_STRIP_HEIGHT: f32 = 30.0;
 const RECAP_HEIGHT: f32 = 42.0;
 /// Live voice strip: status row plus up to two caption lines.
@@ -420,10 +423,11 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
             // A bubble press opens on release, unless it turns into a drag.
             .open => if (down) state.companion_controller.beginDockPress(x, y),
             .collapse => state.closeCompanion(),
-            .approve, .deny => {
-                const resolved = state.resolveCurrentCompanionApproval(if (action == .approve) .approve else .deny);
-                state.companion_controller.ui_error = if (resolved) null else "Approval decision was not accepted.";
-            },
+            .approve => if (drawn_approval.cut)
+                openFullView(state, state.companion_roster.active_index, null)
+            else
+                answerApproval(state, .approve),
+            .deny => answerApproval(state, .deny),
             .switch_prev => state.cycleCompanion(false),
             .switch_next => state.cycleCompanion(true),
             .companion_menu => state.companion_controller.openMenu(.companions),
@@ -2940,6 +2944,16 @@ fn renderRecap(state: *runtime.AppState, geometry: Geometry) void {
     queueCenteredText(state, pill, "Catch me up", color(chrome.accent_fg), 11.0 * s, .ui_bold, pill);
 }
 
+/// What the approval card showed last. Its buttons answer only that request.
+var drawn_approval: struct { key: ?u64 = null, cut: bool = true } = .{};
+
+fn answerApproval(state: *runtime.AppState, decision: @import("headless").provider_types.ApprovalDecision) void {
+    // Already answered: the card only waits for the daemon to clear it.
+    const key = drawn_approval.key orelse return;
+    const resolved = state.resolveCurrentCompanionApproval(decision, key);
+    state.companion_controller.ui_error = if (resolved) null else "This request changed. Review the current request.";
+}
+
 // The companion's own pending approval, pinned above the composer.
 fn renderApproval(state: *runtime.AppState, geometry: Geometry) void {
     const frame = &state.companion_controller.presentation;
@@ -2949,6 +2963,7 @@ fn renderApproval(state: *runtime.AppState, geometry: Geometry) void {
 }
 
 /// Approval card with Deny / Approve (the conversation's and the Needs-you tab's).
+/// When it doesn't show all of the request, the second button opens the chat.
 fn renderApprovalCard(state: *runtime.AppState, card: palette.Rect, deny: palette.Rect, approve: palette.Rect) void {
     const frame = &state.companion_controller.presentation;
     const s = companionScale();
@@ -2957,11 +2972,15 @@ fn renderApprovalCard(state: *runtime.AppState, card: palette.Rect, deny: palett
     const text_w = @max(card.w - 24.0 * s, 0.0);
     const title = if (frame.approval_title.slice().len > 0) frame.approval_title.slice() else "Approval needed";
     queueBoldText(state, .{ .x = card.x + 12.0 * s, .y = card.y + 9.0 * s, .w = text_w, .h = 17.0 * s }, truncatedText(state, .ui_bold, 12.0 * s, text_w, singleLineText(state, title)), color(chrome.approval_title), 12.0 * s, card);
-    queueText(state, .{ .x = card.x + 12.0 * s, .y = card.y + 28.0 * s, .w = text_w, .h = 16.0 * s }, truncatedText(state, .ui, META_FONT * s, text_w, singleLineText(state, frame.approval_body.slice())), color(chrome.approval_body), META_FONT * s, card);
+    const request: wrapped_lines.Short = wrapped_lines.shortAlloc(state.palette_frame_text_arena.allocator(), .ui, META_FONT * s, frame.approval_body.slice(), text_w, APPROVAL_LINES) catch .{ .lines = &.{}, .cut = true };
+    drawn_approval = .{ .key = frame.approval_key, .cut = request.cut or frame.approval_cut };
+    for (request.lines, 0..) |line, index| {
+        queueText(state, .{ .x = card.x + 12.0 * s, .y = card.y + (28.0 + 16.0 * @as(f32, @floatFromInt(index))) * s, .w = text_w, .h = 16.0 * s }, line, color(chrome.approval_body), META_FONT * s, card);
+    }
     queuePanel(state, deny, color(surface()), color(chrome.border), 8.0 * s, 1.0 * s);
     queueCenteredText(state, deny, "Deny", color(chrome.text), 11.5 * s, .ui_bold, deny);
     queueRoundedRect(state, approve, color(chrome.warning), 8.0 * s);
-    queueCenteredText(state, approve, "Approve", color(chrome.warning_fg), 11.5 * s, .ui_bold, approve);
+    queueCenteredText(state, approve, if (drawn_approval.cut) "Open" else "Approve", color(chrome.warning_fg), 11.5 * s, .ui_bold, approve);
 }
 
 fn renderFooter(state: *runtime.AppState, geometry: Geometry) void {
@@ -5325,10 +5344,11 @@ fn cardButtons(state: *runtime.AppState, card: *const controller.NeedsCard, out:
                 out[0] = "View details";
                 break :blk 1;
             }
-            out[0] = "Approve";
+            // Cut: the first button opens it, see `resolveCompanionCard`.
+            out[0] = if (card.cut) "View details" else "Approve";
             out[1] = "Deny";
             out[2] = "View details";
-            break :blk 3;
+            break :blk if (card.cut) 2 else 3;
         },
         .blocked => blk: {
             out[0] = "View details";
@@ -5747,7 +5767,7 @@ fn renderRightPanel(state: *runtime.AppState, geometry: Geometry) void {
     switch (companion.full_tab) {
         .needs_you => {
             for (0..layout.card_count) |index| {
-                if (layout.card_rects[index].w > 0.0) renderNeedsCard(state, layout.card_rects[index], &companion.cards[index], layout.card_buttons[index][0..layout.card_button_count[index]]);
+                if (layout.card_rects[index].w > 0.0) renderNeedsCard(state, layout.card_rects[index], index, layout.card_buttons[index][0..layout.card_button_count[index]]);
             }
             if (layout.approval.w > 0.0) renderApprovalCard(state, layout.approval, layout.deny, layout.approve);
             for (layout.rows[0..layout.row_count], layout.row_ref[0..layout.row_count]) |rect, ref| renderInboxRow(state, rect, &companion.inbox[ref]);
@@ -5776,7 +5796,7 @@ fn renderRightPanel(state: *runtime.AppState, geometry: Geometry) void {
         },
         .routines => {
             for (0..layout.card_count) |index| {
-                if (layout.card_rects[index].w > 0.0) renderNeedsCard(state, layout.card_rects[index], &companion.cards[index], layout.card_buttons[index][0..layout.card_button_count[index]]);
+                if (layout.card_rects[index].w > 0.0) renderNeedsCard(state, layout.card_rects[index], index, layout.card_buttons[index][0..layout.card_button_count[index]]);
             }
             renderSchedules(state, geometry);
         },
@@ -5829,8 +5849,20 @@ fn renderNextUp(state: *runtime.AppState, layout: *const FullTabLayout) void {
     }
 }
 
+/// The cards as last drawn: a refresh can put another one at the same place.
+var drawn_cards: [controller.MAX_CARDS]u64 = @splat(0);
+
+fn cardKey(card: *const controller.NeedsCard) u64 {
+    var hash = std.hash.Wyhash.init(@backingInt(card.kind));
+    inline for (.{ "id", "turn_id", "call_id", "ref", "summary" }) |field| hash.update(&@field(card, field).storage);
+    return hash.final();
+}
+
 fn handleCardAction(state: *runtime.AppState, index: usize, choice: u8) void {
     const companion = &state.companion_controller;
+    if (index >= companion.card_count or cardKey(&companion.cards[index]) != drawn_cards[index]) {
+        return state.setSidebarNotice("This request changed. Review the current request.");
+    }
     if (index < companion.card_count and companion.cards[index].kind == .blocked and choice == 1) {
         // In-place Dismiss for blocked cards so every Needs-you item is resolvable.
         var i = index;
@@ -5855,7 +5887,9 @@ fn renderRailCard(state: *runtime.AppState, rect: palette.Rect, accent: [4]f32) 
 
 /// A needs-you card: semantic badge + bold title, wrapped summary/command body,
 /// and accessible action buttons.
-fn renderNeedsCard(state: *runtime.AppState, rect: palette.Rect, card: *const controller.NeedsCard, buttons: []const palette.Rect) void {
+fn renderNeedsCard(state: *runtime.AppState, rect: palette.Rect, index: usize, buttons: []const palette.Rect) void {
+    const card = &state.companion_controller.cards[index];
+    drawn_cards[index] = cardKey(card);
     const s = companionScale();
     const chrome = theme.companionChrome();
     const accent = switch (card.kind) {
@@ -5936,8 +5970,8 @@ fn renderNeedsCard(state: *runtime.AppState, rect: palette.Rect, card: *const co
 
     var labels: [MAX_CARD_BUTTONS][]const u8 = undefined;
     const names = cardButtons(state, card, &labels);
-    for (buttons, names, 0..) |button, label, index| {
-        const primary = index == 0 and !std.mem.eql(u8, label, "Open");
+    for (buttons, names, 0..) |button, label, nth| {
+        const primary = nth == 0 and !std.mem.eql(u8, label, "Open");
         const danger = std.mem.eql(u8, label, "Deny");
         const hovered = headerButtonHovered(state, button);
         const btn_fill = if (primary) theme.ui.primaryButtonFill(hovered) else if (hovered) theme.ui.surfaceControlHover() else theme.ui.surfaceControl();
@@ -10370,6 +10404,58 @@ test "full view needs-you cards carry their actions and activity and memory rend
     render(&state, 2000.0, 900.0);
     try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Calm and brief."));
     try std.testing.expect(batchHasText(&state.palette_overlay_batch, "SOUL.md"));
+}
+
+test "side panel approvals show the request, and only open the chat when it is cut" {
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+    addTestCompanion(&state, 0, "cmp_j", "Juniper");
+    openTestPanel(&state, 2000.0, 900.0);
+    const companion = &state.companion_controller;
+    defer drawn_approval = .{};
+
+    const card: palette.Rect = .{ .x = 0, .y = 0, .w = 400, .h = APPROVAL_HEIGHT };
+    const buttons = approvalButtons(card);
+    for ([_]struct { body: []const u8, cut: bool, shown: bool }{
+        .{ .body = "make all\nCodex says: Build", .cut = false, .shown = true },
+        .{ .body = "make …\nCut. Open the chat to read all of it.", .cut = true, .shown = false },
+        // More lines than there is room for.
+        .{ .body = "1\n2\n3\n4\n5", .cut = false, .shown = false },
+    }, 1..) |case, key| {
+        companion.presentation.approval_key = key;
+        companion.presentation.approval_title.set("Codex wants to run a command");
+        companion.presentation.approval_body = .{};
+        companion.presentation.approval_body.set(case.body);
+        companion.presentation.approval_cut = case.cut;
+        state.palette_overlay_batch.clear();
+        renderApprovalCard(&state, card, buttons[0], buttons[1]);
+        try std.testing.expectEqual(@as(?u64, key), drawn_approval.key);
+        try std.testing.expectEqual(!case.shown, drawn_approval.cut);
+        try std.testing.expectEqual(case.shown, batchHasText(&state.palette_overlay_batch, "Approve"));
+        try std.testing.expectEqual(!case.shown, batchHasText(&state.palette_overlay_batch, "Cut. Open the chat to read all of it."));
+    }
+
+    // A crew card: cut, it offers to open or deny. Its buttons belong to the
+    // card that was drawn.
+    state.applyCompanionRead(.needs_you, "cmp_j",
+        \\{"cards":[{"kind":"approval","id":"a","companion_id":"cmp_j","title":"Fix CI","summary":"make all","cut":false,"turn_id":"t","call_id":"c"},
+        \\ {"kind":"approval","id":"b","companion_id":"cmp_j","title":"Fix CI","summary":"make …","cut":true,"turn_id":"t","call_id":"d"}]}
+    );
+    try std.testing.expectEqual(@as(usize, 2), companion.card_count);
+    var labels: [MAX_CARD_BUTTONS][]const u8 = undefined;
+    try std.testing.expectEqualStrings("Approve", cardButtons(&state, &companion.cards[0], &labels)[0]);
+    const offered = cardButtons(&state, &companion.cards[1], &labels);
+    try std.testing.expectEqual(@as(usize, 2), offered.len);
+    try std.testing.expectEqualStrings("View details", offered[0]);
+    try std.testing.expectEqualStrings("Deny", offered[1]);
+    drawn_cards = @splat(0);
+    const queued = state.companion_sync.queue_len;
+    handleCardAction(&state, 0, 0);
+    try std.testing.expectEqual(queued, state.companion_sync.queue_len);
+    try std.testing.expect(state.companion_sync.job == null);
 }
 
 /// The body of the newest `companion.memory.write` request.

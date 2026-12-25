@@ -53,11 +53,28 @@ export interface PendingFollowup {
 
 export type ApprovalDecision = 'approve' | 'deny'
 
+/// `pending_approval.request`: the request in its parts, see core-api.md.
+export interface ApprovalRequest {
+  kind: string
+  /// What will run, change or be asked. Hidden characters are marked.
+  text: string
+  /// `text` is the real text; otherwise `store.approvalText` gets it.
+  exact: boolean
+  whole: boolean
+  speaker: string
+  says: string | null
+  notes: string[]
+  warnings: string[]
+  card: { text: string; cut: boolean }
+}
+
 export interface PendingApproval {
   turn_id: string
   call_id: string
   title: string
   body: string
+  /// Missing from an older daemon; then title and body say what it is.
+  request?: ApprovalRequest
 }
 
 export interface Thread {
