@@ -32897,6 +32897,8 @@ fn providerErrorText(err: anyerror) []const u8 {
     if (err == error.GrokFollowsClaudeLocalMode) return grokFollowsClaudeText("~/.claude/settings.local.json", CLAUDE_OTHER_MODE);
     if (err == error.GrokClaudeSettingsUnreadable) return claudeUnreadableText("~/.claude/settings.json");
     if (err == error.GrokClaudeLocalSettingsUnreadable) return claudeUnreadableText("~/.claude/settings.local.json");
+    // A chat gets a text that names the files instead.
+    if (err == error.GrokProjectActs) return "Not sent. This project is trusted in Grok, and its own files can approve commands, start programs or contact servers without asking you, so Verde can't supervise this chat. Use another agent here. To take the trust back, remove this project from `~/.grok/trusted_folders.toml`, then send again." ++ OR_FULL_ACCESS;
     if (err == error.CursorTooOldForSupervised) return "This version of Cursor Agent is too old for supervised chats, so nothing was sent. Update it, for example with `cursor-agent update`, then send again.";
     if (err == error.CursorRunsEverything) return "Not sent. Cursor's own settings (`cli-config.json`) let it run everything without asking, so Verde can't supervise this chat. In Cursor Agent, open `/config` and change Approval mode from Run Everything to Allowlist, then send again." ++ OR_FULL_ACCESS;
     if (err == error.AgentSettingsUnknown) return "Not sent. Verde can't find your home folder, so it can't check whether this agent would ask before it runs commands. Start Verde with " ++ (if (builtin.os.tag == .windows) "`USERPROFILE`" else "`HOME`") ++ " set, then send again." ++ OR_FULL_ACCESS;
@@ -32930,6 +32932,7 @@ test "codex writer conflicts explain how to recover" {
     try std.testing.expectEqualStrings("Not sent. Grok also follows your Claude settings, and Verde can't read `~/.claude/settings.json`, so Verde can't supervise this chat. Check that you can open the file and that it is valid JSON, then send again. Or give this chat full access.", providerErrorText(error.GrokClaudeSettingsUnreadable));
     for ([_]anyerror{ error.GrokFollowsClaudeLocalSettings, error.GrokFollowsClaudeLocalMode, error.GrokClaudeLocalSettingsUnreadable }) |err|
         try std.testing.expect(std.mem.indexOf(u8, providerErrorText(err), "`~/.claude/settings.local.json`") != null);
+    try std.testing.expectEqualStrings("Not sent. This project is trusted in Grok, and its own files can approve commands, start programs or contact servers without asking you, so Verde can't supervise this chat. Use another agent here. To take the trust back, remove this project from `~/.grok/trusted_folders.toml`, then send again. Or give this chat full access.", providerErrorText(error.GrokProjectActs));
     try std.testing.expect(std.mem.indexOf(u8, providerErrorText(error.CursorTooOldForSupervised), "cursor-agent update") != null);
     try std.testing.expect(std.mem.indexOf(u8, providerErrorText(error.CursorRunsEverything), "cli-config.json") != null);
     try std.testing.expect(std.mem.indexOf(u8, providerErrorText(error.AgentSettingsUnknown), "home folder") != null);
