@@ -24,7 +24,7 @@ class PushNotificationsTest {
         PushNotification(api_version = 1, opened = true, update_required = false, error = null, host_id = "a",
             workspace_id = "ws", thread_id = "th", turn_id = "tu", kind = kind, attention = "needs_approval",
             channel = channel, title = "Fix the build", body = "Run cargo test?", deep_link = "verde://thread",
-            actions = actions, dedupe_key = "d1", duplicate = false)
+            actions = actions, dedupe_key = "d1", duplicate = false, call_id = "1")
 
     @Before fun setUp() {
         shadowOf(context).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
@@ -44,6 +44,24 @@ class PushNotificationsTest {
         assertTrue(notification.actions.all { it.isAuthenticationRequired })
         val reply = notification.actions[2]
         assertEquals(NotificationIntents.REPLY_KEY, reply.remoteInputs.single().resultKey)
+    }
+
+    @Test fun approveAndDenyNameTheRequestTheyAnswer() {
+        val notification = PushNotifier(context).build(model().copy(call_id = "2"), hideContent = false)
+        for (action in notification.actions.take(2))
+            assertEquals("2", NotificationIntents.parse(shadowOf(action.actionIntent).savedIntent)?.callId)
+    }
+
+    @Test fun approveIsOfferedOnlyWithTheWholeRequestOnScreen() {
+        val notifier = PushNotifier(context)
+        fun titles(model: PushNotification, hide: Boolean = false) = notifier.build(model, hide).actions.orEmpty().map { it.title.toString() }
+        val whole = model(actions = listOf("open", "approve", "deny"))
+        assertEquals(listOf("Approve", "Deny"), titles(whole))
+        assertEquals(listOf("Deny", "Open"), titles(whole, hide = true))
+        assertEquals(listOf("Deny", "Open"), titles(model(actions = listOf("open", "deny"))))
+        // A host that names no request.
+        assertEquals(emptyList<String>(), titles(model(actions = listOf("open")).copy(call_id = null)))
+        assertEquals(emptyList<String>(), titles(whole.copy(call_id = null)))
     }
 
     @Test fun quickAnswersAreDistinctRequireUnlockAndRespectHiddenContent() {

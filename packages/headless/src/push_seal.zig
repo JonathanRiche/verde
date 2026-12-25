@@ -44,6 +44,14 @@ const base64 = std.base64.url_safe_no_pad;
 /// question_id identifies the card, id identifies its only prompt.
 pub const QuickAnswer = struct { id: []const u8, option_id: []const u8, label: []const u8 };
 
+/// The one request an approval notification is about. Its buttons answer only this one.
+pub const Approval = struct {
+    turn_id: []const u8,
+    call_id: []const u8,
+    /// The notification shows the whole request, so it can offer Approve.
+    whole: bool = false,
+};
+
 /// Envelope format version; the first raw byte of every envelope.
 pub const VERSION: u8 = 1;
 /// HKDF-Expand `info` string for version 1.

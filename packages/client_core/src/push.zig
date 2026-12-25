@@ -63,7 +63,8 @@ pub const Notification = struct {
     deep_link: []const u8,
     /// Subset of open, approve, deny, reply.
     actions: []const []const u8,
-    /// Host-scoped `host_id:turn_id:kind`; also the in-app `notify` id.
+    /// Host-scoped `host_id:turn_id:kind`, also the in-app `notify` id. An
+    /// approval ends in `:call_id` where the host names it.
     dedupe_key: ?[]const u8,
     duplicate: bool,
     /// The companion the notification is about (its own thread, or a crew chat under it
@@ -72,6 +73,9 @@ pub const Notification = struct {
     companion: ?Companion = null,
     question_id: ?[]const u8 = null,
     quick_answers: ?[]const QuickAnswer = null,
+    /// The request an approval is about; null from an older host. Approve and
+    /// Deny answer only this one, and aren't offered without it.
+    call_id: ?[]const u8 = null,
 };
 
 /// Companion avatar data from the daemon's push payload (contract "Push addendum").
@@ -86,7 +90,7 @@ pub const Companion = struct {
 };
 
 /// Plaintext sealed by the daemon (A-14 `push.Payload`).
-const Payload = struct { runtime_id: []const u8, workspace_id: []const u8 = "", thread_id: []const u8 = "", turn_id: []const u8 = "", question_id: ?[]const u8 = null, quick_answers: ?[]const QuickAnswer = null, kind: []const u8, title: []const u8 = "", snippet: []const u8 = "" };
+const Payload = struct { runtime_id: []const u8, workspace_id: []const u8 = "", thread_id: []const u8 = "", turn_id: []const u8 = "", approval: ?seal.Approval = null, question_id: ?[]const u8 = null, quick_answers: ?[]const QuickAnswer = null, kind: []const u8, title: []const u8 = "", snippet: []const u8 = "" };
 
 pub fn generic(code: ?[]const u8) Notification {
     return .{ .api_version = 1, .opened = false, .update_required = false, .@"error" = code, .host_id = null, .workspace_id = null, .thread_id = null, .turn_id = null, .kind = "generic", .attention = null, .channel = "attention", .title = GENERIC_TITLE, .body = GENERIC_BODY, .deep_link = "verde://open", .actions = &.{"open"}, .dedupe_key = null, .duplicate = false };
@@ -189,10 +193,13 @@ fn kindOf(kind: []const u8) Kind {
 }
 
 fn notification(a: A, host_id: []const u8, runtime_id: []const u8, plaintext: []const u8, recent: []const []const u8) !Notification {
-    const payload = try std.json.parseFromSliceLeaky(Payload, a, plaintext, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    var payload = try std.json.parseFromSliceLeaky(Payload, a, plaintext, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    const approval = if (h.eq(kindOf(payload.kind).name, "approval_pending")) payload.approval else null;
+    if (approval) |request| payload.turn_id = request.turn_id;
+    const call_id = if (approval) |request| request.call_id else null;
     if (!h.eq(payload.runtime_id, runtime_id)) return error.InvalidPayload;
     if (payload.kind.len == 0 or payload.kind.len > 64) return error.InvalidPayload;
-    for ([_][]const u8{ host_id, payload.workspace_id, payload.thread_id, payload.turn_id, payload.question_id orelse "" }) |id| {
+    for ([_][]const u8{ host_id, payload.workspace_id, payload.thread_id, payload.turn_id, call_id orelse "", payload.question_id orelse "" }) |id| {
         if (id.len > MAX_ID) return error.InvalidPayload;
         for (id) |c| if (c < 0x20 or c == 0x7f) return error.InvalidPayload;
     }
@@ -224,11 +231,14 @@ fn notification(a: A, host_id: []const u8, runtime_id: []const u8, plaintext: []
     const has_thread = payload.workspace_id.len > 0 and payload.thread_id.len > 0;
     var actions: std.ArrayList([]const u8) = .empty;
     try actions.append(a, "open");
-    if (has_thread and payload.turn_id.len > 0 and h.eq(kind.name, "approval_pending")) try actions.appendSlice(a, &.{ "approve", "deny" });
+    if (approval) |request| if (has_thread and request.turn_id.len > 0 and request.call_id.len > 0) {
+        if (request.whole) try actions.append(a, "approve");
+        try actions.append(a, "deny");
+    };
     if (has_thread and h.eq(kind.name, "completed")) try actions.append(a, "reply");
     const dedupe: ?[]const u8 = if (payload.question_id) |id|
         try dedupeKey(a, host_id, id, "question")
-    else if (payload.turn_id.len > 0 and !h.eq(kind.name, "test")) try dedupeKey(a, host_id, payload.turn_id, kind.name) else null;
+    else if (payload.turn_id.len > 0 and !h.eq(kind.name, "test")) try dedupeKey(a, host_id, payload.turn_id, if (call_id) |id| try std.fmt.allocPrint(a, "{s}:{s}", .{ kind.name, id }) else kind.name) else null;
     var duplicate = false;
     if (dedupe) |key| for (recent) |seen| {
         if (h.eq(seen, key)) duplicate = true;
@@ -244,6 +254,7 @@ fn notification(a: A, host_id: []const u8, runtime_id: []const u8, plaintext: []
         .turn_id = if (payload.turn_id.len > 0) payload.turn_id else null,
         .question_id = payload.question_id,
         .quick_answers = payload.quick_answers,
+        .call_id = call_id,
         .kind = kind.name,
         .attention = kind.attention,
         .channel = kind.channel,

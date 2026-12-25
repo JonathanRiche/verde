@@ -83,8 +83,9 @@ decrypt or payload problem instead returns a displayable `PushNotification`:
 | `channel` | `attention` (approval, input, failure) or `completed` |
 | `title`, `body` | display text (title ≤120, snippet ≤200 code points, controls removed) |
 | `deep_link` | `verde://open?host_id=…&workspace_id=…&thread_id=…` (percent-encoded) |
-| `actions` | `open`, plus `approve`/`deny` (approval) or `reply` (completed) |
-| `dedupe_key` | `<host_id>:<turn_id>:<kind>`, or `<host_id>:<question_id>:question` for structured cards |
+| `actions` | `open`, plus `deny` and maybe `approve` (approval) or `reply` (completed) |
+| `dedupe_key` | `<host_id>:<turn_id>:<kind>`, with `:<call_id>` after it for an approval that names one, or `<host_id>:<question_id>:question` for structured cards |
+| `call_id` | The request an approval is about, null from an older daemon |
 | `question_id` | Card ID for structured `input_needed` alerts |
 | `quick_answers` | Up to three buttons for a single prompt of kind `single` or `yes_no`. Each has a prompt `id`, `option_id` and `label`. Submit the chosen option with `question_answer` after checking the current card. Always offer opening the full form. |
 | `duplicate` | Suppress the alert when the key is in `recent` or the alert is `superseded` |
@@ -102,9 +103,18 @@ invalid even if it decrypts. The kind aliases `done` and `approval` normalize to
 All work uses a fixed 512 KiB scratch buffer that is zeroed afterwards, along
 with the decoded secrets and plaintext. Nothing is logged.
 
-The approve and deny actions carry no `call_id` (the payload does not include
-one). The platform resolves them by opening the thread and reading its pending
-approval, or it just opens the app. Only `approval_decide` sends a decision.
+A turn can ask more than once, so each request is a notification of its own. The
+platform resolves the approve and deny actions by opening the thread and reading
+its pending approval, or it just opens the app. It must send nothing when the
+pending request's `turn_id` and `call_id` are not the notification's. Only
+`approval_decide` sends a decision.
+
+The daemon names the request in `approval: {turn_id, call_id, whole}` and leaves
+the payload's own `turn_id` empty, so an app that doesn't know `approval` shows
+the notification without buttons. `whole` is true when the notification's text is
+the whole request. Without it there is no `approve`, only `deny` and `open`. A
+platform that hides the text, for example under app lock, leaves `approve` out
+too. For an approval from an older daemon there is only `open`.
 
 ## Attention
 

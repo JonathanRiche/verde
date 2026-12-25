@@ -149,8 +149,8 @@ internal enum class ActionOutcome(val message: String?) {
 
 /**
  * Runs one notification action against the selected host's core: selects the host, shows the
- * thread, waits for app lock (D-15), then opens the thread and performs the action. Push payloads
- * carry no `call_id`, so approvals are re-read from the opened thread and must match its turn.
+ * thread, waits for app lock (D-15), then opens the thread and performs the action. Approvals
+ * are re-read from the opened thread, and only the request the notification names is answered.
  */
 internal class NotificationActionRunner(
     private val hosts: HostsModel,
@@ -200,12 +200,13 @@ internal class NotificationActionRunner(
     }
 
     private suspend fun approve(core: CoreHost, action: NotificationAction, ws: String, thread: String): ActionOutcome {
+        if (action.turnId == null || action.callId == null) return ActionOutcome.Opened
         val decision = if (action.verb == NotificationVerb.Approve) ApprovalDecision.Approve else ApprovalDecision.Deny
         val selector = chatSelector("thread", ws, thread)
         // Wait for the thread to load, then for this turn's pending approval (it may never come).
         core.awaitView(selector, timeoutMs) { threadOf(it) } ?: return ActionOutcome.Unreachable
         val target = core.awaitView(selector, timeoutMs) { value ->
-            threadOf(value)?.approval?.takeIf { it.resolution != "pending" && (action.turnId == null || it.turn_id == action.turnId) }
+            threadOf(value)?.approval?.takeIf { it.resolution != "pending" && it.turn_id == action.turnId && it.call_id == action.callId }
         }?.let { ApprovalTarget.of(ws, thread, it) } ?: return ActionOutcome.AlreadyAnswered
         val sent = decideApproval(core, target, decision) as? DecideResult.Sent ?: return ActionOutcome.Failed
         val op = withTimeoutOrNull(timeoutMs) { awaitOperation(core, sent.intentId) } ?: return ActionOutcome.Failed

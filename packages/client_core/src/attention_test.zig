@@ -560,6 +560,33 @@ test "structured question push opens its form without offering an unstructured r
     try eql("blocked", model.attention.?);
 }
 
+test "each request of a turn is a notification of its own, and names what its buttons answer" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const device = seal.KeyPair.generateDeterministic(hex("5555555555555555555555555555555555555555555555555555555555555555"));
+    const keys = [_]push.OpenKey{.{ .host_id = "home", .record_base64 = try record(a, device, runtime_id) }};
+    const Case = struct { payload: struct { kind: []const u8, turn_id: []const u8 = "", approval: ?seal.Approval = null }, call: ?[]const u8 = null, key: []const u8, actions: []const []const u8 };
+    for ([_]Case{
+        .{ .payload = .{ .kind = "approval_pending", .approval = .{ .turn_id = "turn", .call_id = "2", .whole = true } }, .call = "2", .key = "home:turn:approval_pending:2", .actions = &.{ "open", "approve", "deny" } },
+        // Something is missing in the text.
+        .{ .payload = .{ .kind = "approval_pending", .approval = .{ .turn_id = "turn", .call_id = "2" } }, .call = "2", .key = "home:turn:approval_pending:2", .actions = &.{ "open", "deny" } },
+        // An older host names no request.
+        .{ .payload = .{ .kind = "approval_pending", .turn_id = "turn" }, .key = "home:turn:approval_pending", .actions = &.{"open"} },
+        .{ .payload = .{ .kind = "completed", .turn_id = "turn", .approval = .{ .turn_id = "other", .call_id = "2", .whole = true } }, .key = "home:turn:completed", .actions = &.{ "open", "reply" } },
+    }) |case| {
+        const payload = try h.encode(a, .{ .runtime_id = runtime_id, .kind = case.payload.kind, .workspace_id = "ws", .thread_id = "chat", .turn_id = case.payload.turn_id, .approval = case.payload.approval });
+        const envelope = try seal.seal(a, std.testing.io, device.public_key, payload);
+        const model = try push.open(a, try request(a, envelope, &keys, &.{"home:turn:approval_pending:1"}));
+        try expect(!model.duplicate);
+        try eql(case.key, model.dedupe_key.?);
+        try eql("turn", model.turn_id.?);
+        if (case.call) |id| try eql(id, model.call_id.?) else try expect(model.call_id == null);
+        try expect(model.actions.len == case.actions.len);
+        for (case.actions, model.actions) |wanted, action| try eql(wanted, action);
+    }
+}
+
 test "private blocker and stale crew pushes never return text, navigation or quick responses" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

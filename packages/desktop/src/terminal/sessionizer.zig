@@ -32756,6 +32756,7 @@ fn attentionPayloadLocked(daemon: *Daemon, turn: *ChatTurn, arena: std.mem.Alloc
         .workspace_id = try arena.dupe(u8, turn.workspace_id),
         .thread_id = try arena.dupe(u8, turn.local_thread_id),
         .turn_id = try arena.dupe(u8, turn.turn_id),
+        .approval = if (turn.pending_approval) |approval| .{ .turn_id = try arena.dupe(u8, turn.turn_id), .call_id = try arena.dupe(u8, approval.call_id) } else null,
         .kind = kind,
         .title = try arena.dupe(u8, turn.request.thread_title),
         .snippet = try arena.dupe(u8, if (turn.pending_approval) |approval| approvalPushText(arena, approval.body) else turn.blocked_reason orelse ""),

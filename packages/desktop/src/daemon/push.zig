@@ -118,6 +118,10 @@ pub const Payload = struct {
     workspace_id: []const u8 = "",
     thread_id: []const u8 = "",
     turn_id: []const u8 = "",
+    /// The request an approval is about: a turn can ask more than once, and each
+    /// one is a notification of its own. It is sealed without `turn_id`, so the
+    /// request is named here or nowhere.
+    approval: ?seal.Approval = null,
     kind: []const u8,
     title: []const u8,
     snippet: []const u8 = "",
@@ -146,11 +150,26 @@ pub const CompanionRef = struct {
     thread_id: []const u8 = "",
 };
 
+/// `id` can go into a payload and into the phone's dedupe key.
+fn shortId(id: []const u8) bool {
+    if (id.len == 0 or id.len > 100) return false;
+    for (id) |c| if (c < 0x21 or c > 0x7e) return false;
+    return true;
+}
+
 /// Trim whole UTF-8 codepoints, accounting for JSON escaping before sealing.
 pub fn encodePayload(allocator: std.mem.Allocator, payload: Payload) ![]u8 {
     var bounded = payload;
     bounded.snippet = snippetPrefix(bounded.snippet);
+    if (std.mem.eql(u8, bounded.kind, "approval_pending")) bounded.turn_id = "";
+    if (bounded.approval) |approval| if (!shortId(approval.turn_id) or !shortId(approval.call_id)) {
+        bounded.approval = null;
+    };
     while (true) {
+        // Approve belongs to the whole text only.
+        if (bounded.approval) |*approval| {
+            if (bounded.snippet.len != payload.snippet.len) approval.whole = false;
+        }
         const bytes = try std.json.Stringify.valueAlloc(allocator, bounded, .{ .emit_null_optional_fields = false });
         if (bytes.len <= MAX_PLAINTEXT_BYTES) return bytes;
         const excess = bytes.len - MAX_PLAINTEXT_BYTES;
@@ -210,8 +229,12 @@ pub fn enqueueQuestion(conn: zqlite.Conn, arena: std.mem.Allocator, io: std.Io, 
 pub fn enqueueAttention(conn: zqlite.Conn, allocator: std.mem.Allocator, io: std.Io, payload: Payload, now_ms: i64) !void {
     const dedupe = if (payload.question_id) |id|
         try std.fmt.allocPrint(allocator, "question:{s}", .{id})
-    else
-        try std.fmt.allocPrint(allocator, "{s}:{s}", .{ payload.turn_id, payload.kind });
+    else if (payload.approval) |approval| blk: {
+        // The id is the agent's own, of any length.
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(approval.call_id, &digest, .{});
+        break :blk try std.fmt.allocPrint(allocator, "{s}:{s}:{x}", .{ approval.turn_id, payload.kind, digest[0..16] });
+    } else try std.fmt.allocPrint(allocator, "{s}:{s}", .{ payload.turn_id, payload.kind });
     defer allocator.free(dedupe);
     // Only registered, unrevoked devices are eligible. Recent credential use is not a reliable
     // "looking at the app" signal (the app holds its socket for a while after it is backgrounded),
@@ -1036,6 +1059,53 @@ test "push outbox separately seals each structured question in one turn" {
         try complete(store.conn, event.id, 200, 100001);
     }
     try std.testing.expect(try next(store.conn, a, 100001) == null);
+
+    // Each request of a turn alerts once, not only the first.
+    const long = repeatString("x", 101);
+    for ([_][]const u8{ "1", "2", "2", long, long, long ++ "y" }) |id| try enqueueAttention(store.conn, a, std.testing.io, .{
+        .runtime_id = "runtime",
+        .turn_id = "asks",
+        .approval = .{ .turn_id = "asks", .call_id = id },
+        .kind = "approval_pending",
+        .title = "Attention",
+    }, 100002);
+    // An id that doesn't fit is left out. That notification only opens the chat.
+    for ([_]?[]const u8{ "1", "2", null, null }) |id| {
+        const event = (try next(store.conn, a, 100002)).?;
+        const notice = try std.json.parseFromSliceLeaky(Payload, a, try seal.open(a, key.secret_key, event.ciphertext), .{});
+        try std.testing.expectEqualStrings("", notice.turn_id);
+        if (id) |wanted| {
+            try std.testing.expectEqualStrings(wanted, notice.approval.?.call_id);
+            try std.testing.expectEqualStrings("asks", notice.approval.?.turn_id);
+        } else try std.testing.expect(notice.approval == null);
+        try complete(store.conn, event.id, 200, 100002);
+    }
+    try std.testing.expect(try next(store.conn, a, 100002) == null);
+}
+
+test "an approval notification offers Approve only with the whole text" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base: Payload = .{ .runtime_id = "runtime", .turn_id = "turn", .kind = "approval_pending", .title = "Build", .snippet = "make all", .approval = .{ .turn_id = "turn", .call_id = "1", .whole = true } };
+    const Case = struct { title: []const u8 = "Build", snippet: []const u8 = "make all", whole: bool = true, shown: bool };
+    for ([_]Case{
+        .{ .shown = true },
+        .{ .whole = false, .shown = false },
+        .{ .snippet = repeatString("a", 4000), .shown = false },
+        .{ .snippet = repeatString("\x01", 190), .title = repeatString("\x01", 4000), .shown = false },
+    }) |case| {
+        var payload = base;
+        payload.title = case.title;
+        payload.snippet = case.snippet;
+        payload.approval.?.whole = case.whole;
+        const sealed = try std.json.parseFromSliceLeaky(Payload, a, try encodePayload(a, payload), .{});
+        try std.testing.expectEqual(case.shown, sealed.approval.?.whole);
+        try std.testing.expectEqualStrings("", sealed.turn_id);
+    }
+    // Other notifications keep their turn.
+    const done = try std.json.parseFromSliceLeaky(Payload, a, try encodePayload(a, .{ .runtime_id = "runtime", .turn_id = "turn", .kind = "completed", .title = "Build" }), .{});
+    try std.testing.expectEqualStrings("turn", done.turn_id);
 }
 
 test "push question actions require a complete single-choice form and fit the relay budget" {

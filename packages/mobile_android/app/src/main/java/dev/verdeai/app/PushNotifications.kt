@@ -78,6 +78,8 @@ internal data class NotificationAction(
      */
     val companionId: String? = null,
     val choice: QuestionChoice? = null,
+    /** The request that Approve/Deny answers. Without one they only open the chat. */
+    val callId: String? = null,
 ) {
     val hasThread get() = hostId != null && workspaceId != null && threadId != null
 }
@@ -118,6 +120,7 @@ internal object NotificationIntents {
     private const val WORKSPACE = "workspace_id"
     private const val THREAD = "thread_id"
     private const val TURN = "turn_id"
+    private const val CALL = "call_id"
     private const val TAG = "tag"
     private const val ID = "notification_id"
     private const val COMPANION = "companion_id"
@@ -137,13 +140,14 @@ internal object NotificationIntents {
 
     /** Targets the non-exported [NotificationActionActivity], so no other app can forge an action. */
     fun intent(context: Context, verb: NotificationVerb, host: String?, workspace: String?, thread: String?,
-               turn: String?, tag: String, id: Int, companion: String? = null): Intent =
+               turn: String?, tag: String, id: Int, companion: String? = null, call: String? = null): Intent =
         Intent(context, NotificationActionActivity::class.java).setAction(ACTION).putExtras(Bundle().apply {
             putString(VERB, verb.wire)
             host?.let { putString(HOST, it) }
             workspace?.let { putString(WORKSPACE, it) }
             thread?.let { putString(THREAD, it) }
             turn?.let { putString(TURN, it) }
+            call?.let { putString(CALL, it) }
             putString(TAG, tag)
             putInt(ID, id)
             companion?.let { putString(COMPANION, it) }
@@ -171,7 +175,8 @@ internal object NotificationIntents {
         return NotificationAction(verb, intent.getStringExtra(HOST), intent.getStringExtra(WORKSPACE), intent.getStringExtra(THREAD),
             intent.getStringExtra(TURN), intent.getStringExtra(TAG) ?: NotificationTags.GENERIC,
             intent.getIntExtra(ID, NotificationTags.PUSH_ID), reply,
-            intent.getStringExtra(COMPANION)?.takeIf { it.isNotBlank() }, choice)
+            intent.getStringExtra(COMPANION)?.takeIf { it.isNotBlank() }, choice,
+            intent.getStringExtra(CALL)?.takeIf { it.isNotBlank() })
     }
 
     private const val MAX_REPLY = 16 * 1024
@@ -210,7 +215,7 @@ internal class PushNotifier(private val context: Context) {
         }
         // R9.4: shown as the companion, so a tap opens the companion's chat (crew pushes included).
         fun intent(verb: NotificationVerb) = NotificationIntents.intent(context, verb, model.host_id, model.workspace_id,
-            model.thread_id, model.turn_id, tag, id, fromCompanion?.id)
+            model.thread_id, model.turn_id, tag, id, fromCompanion?.id, model.call_id)
         val builder = NotificationCompat.Builder(context, PushChannels.of(model.channel))
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(title)
@@ -224,12 +229,16 @@ internal class PushNotifier(private val context: Context) {
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(publicVersion(PushChannels.of(model.channel)))
         val thread = model.host_id != null && model.workspace_id != null && model.thread_id != null
-        if (thread && model.turn_id != null && "approve" in model.actions) {
+        if (thread && model.turn_id != null && model.call_id != null && "deny" in model.actions) {
             // Decision 5: allowed from the lock screen, after a biometric/credential unlock.
-            builder.addAction(NotificationCompat.Action.Builder(0, "Approve",
+            // Approve needs the whole request on screen: the host says when it is, and app lock hides it.
+            val approve = "approve" in model.actions && !hideContent
+            if (approve) builder.addAction(NotificationCompat.Action.Builder(0, "Approve",
                 NotificationIntents.pending(context, intent(NotificationVerb.Approve))).setAuthenticationRequired(true).build())
             builder.addAction(NotificationCompat.Action.Builder(0, "Deny",
                 NotificationIntents.pending(context, intent(NotificationVerb.Deny))).setAuthenticationRequired(true).build())
+            if (!approve) builder.addAction(NotificationCompat.Action.Builder(0, "Open",
+                NotificationIntents.pending(context, intent(NotificationVerb.Open))).build())
         }
         if (thread && model.turn_id != null && model.question_id != null && model.opened &&
             model.kind == "input_needed" && !model.update_required && !hideContent) {

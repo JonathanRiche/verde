@@ -800,8 +800,8 @@ struct RootView: View {
         }
         guard let workspace = target.workspaceID, let thread = target.threadID else { return }
         switch target.action {
-        case .approve: ApprovalHandoff.put(host: target.hostID, workspace: workspace, thread: thread, .init(decision: .approve, turnID: target.turnID))
-        case .deny: ApprovalHandoff.put(host: target.hostID, workspace: workspace, thread: thread, .init(decision: .deny, turnID: target.turnID))
+        case .approve: ApprovalHandoff.put(host: target.hostID, workspace: workspace, thread: thread, .init(decision: .approve, turnID: target.turnID, callID: target.callID))
+        case .deny: ApprovalHandoff.put(host: target.hostID, workspace: workspace, thread: thread, .init(decision: .deny, turnID: target.turnID, callID: target.callID))
         case .reply(let text): PromptHandoff.put(host: target.hostID, workspace: workspace, thread: thread, text: text)
         case .answer(let answer):
             let session = hosts.session(target.hostID)

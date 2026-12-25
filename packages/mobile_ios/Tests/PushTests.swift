@@ -32,6 +32,12 @@ private enum Sealer {
         try JSONSerialization.data(withJSONObject: ["runtime_id": runtime, "workspace_id": "ws-1", "thread_id": "th-1",
             "turn_id": "turn-1", "kind": kind, "title": title, "snippet": snippet])
     }
+    /// The request is named in `approval`, never by the turn alone.
+    static func approval(call: String, whole: Bool) throws -> Data {
+        try JSONSerialization.data(withJSONObject: ["runtime_id": "rt-1", "workspace_id": "ws-1", "thread_id": "th-1", "turn_id": "",
+            "approval": ["turn_id": "turn-1", "call_id": call, "whole": whole] as [String: Any],
+            "kind": "approval_pending", "title": "Fix the build", "snippet": "Run the tests?"] as [String: Any])
+    }
 }
 
 private func placeholder(_ ciphertext: String?) -> UNMutableNotificationContent {
@@ -48,7 +54,7 @@ final class PushContentTests: XCTestCase {
     func testDecryptsApprovalIntoTitleBodyCategoryAndRoute() throws {
         let device = Curve25519.KeyAgreement.PrivateKey()
         let other = Curve25519.KeyAgreement.PrivateKey()
-        let envelope = try Sealer.seal(try Sealer.payload(kind: "approval_pending"), to: device.publicKey)
+        let envelope = try Sealer.seal(try Sealer.approval(call: "2", whole: true), to: device.publicKey)
         let records = [(host: "aaa", record: try Sealer.record(other, runtime: "rt-9")),
                        (host: "alpha", record: try Sealer.record(device, runtime: "rt-1"))]
         let content = PushContentBuilder.content(for: placeholder(envelope)) { records }
@@ -61,12 +67,29 @@ final class PushContentTests: XCTestCase {
         XCTAssertEqual(route["host_id"], "alpha")
         XCTAssertEqual(route["turn_id"], "turn-1")
         XCTAssertEqual(route["kind"], "approval_pending")
-        XCTAssertEqual(route["dedupe_key"], "alpha:turn-1:approval_pending")
+        XCTAssertEqual(route["dedupe_key"], "alpha:turn-1:approval_pending:2")
         XCTAssertTrue(route["deep_link"]?.hasPrefix("verde://open?host_id=alpha") == true)
 
         let target = try XCTUnwrap(PushTarget.parse(content.userInfo, action: PushCategory.approveAction))
         XCTAssertEqual(target, PushTarget(hostID: "alpha", workspaceID: "ws-1", threadID: "th-1", turnID: "turn-1",
-                                          kind: "approval_pending", action: .approve))
+                                          kind: "approval_pending", action: .approve, callID: "2"))
+    }
+
+    func testApproveIsOfferedOnlyWithTheWholeRequest() throws {
+        let device = Curve25519.KeyAgreement.PrivateKey()
+        let records = [(host: "alpha", record: try Sealer.record(device, runtime: "rt-1"))]
+        for (payload, titles, call) in [(try Sealer.approval(call: "2", whole: true), ["Approve", "Deny"], "2"),
+                                        (try Sealer.approval(call: "3", whole: false), ["Deny", "Open"], "3"),
+                                        (try Sealer.payload(kind: "approval_pending"), [], nil)] as [(Data, [String], String?)] {
+            let content = PushContentBuilder.content(for: placeholder(try Sealer.seal(payload, to: device.publicKey))) { records }
+            let category = try XCTUnwrap(PushTarget.categories().first { $0.identifier == content.categoryIdentifier })
+            XCTAssertEqual(category.actions.map(\.title), titles)
+            let deny = try XCTUnwrap(PushTarget.parse(content.userInfo, action: PushCategory.denyAction))
+            XCTAssertEqual(deny.callID, call)
+            // A host that names no request: the chat opens, nothing is answered.
+            XCTAssertEqual(deny.action, call == nil ? .open : .deny)
+            XCTAssertEqual(PushTarget.parse(content.userInfo, action: PushCategory.openAction)?.action, .open)
+        }
     }
 
     /// R9.4: a push shown as a companion opens the companion's chat, even for a crew child's completion.
@@ -145,7 +168,7 @@ final class PushContentTests: XCTestCase {
         let info: [AnyHashable: Any] = ["verde": ["host_id": "alpha", "workspace_id": "ws", "thread_id": "th", "kind": "completed"]]
         XCTAssertEqual(PushTarget.parse(info, action: PushCategory.replyAction, text: "  ship it \n")?.action, .reply("ship it"))
         XCTAssertEqual(PushTarget.parse(info, action: PushCategory.replyAction, text: "   ")?.action, .open)
-        XCTAssertEqual(PushTarget.parse(info, action: PushCategory.denyAction)?.action, .deny)
+        XCTAssertEqual(PushTarget.parse(info, action: PushCategory.denyAction)?.action, .open)
         // No thread: actions degrade to opening the host.
         let hostOnly = PushTarget.parse(["verde": ["host_id": "alpha", "workspace_id": "ws", "kind": "test"]], action: PushCategory.approveAction)
         XCTAssertEqual(hostOnly?.action, .open)

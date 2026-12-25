@@ -43,6 +43,8 @@ struct PushModel: Decodable, Equatable {
         let label: String
     }
     var quick_answers: [Choice]?
+    /// The request an approval is about; nil from an older host.
+    var call_id: String?
 }
 
 enum PushDecrypt {
@@ -65,10 +67,13 @@ enum PushDecryptError: Error { case status(Int32) }
 /// Notification categories and actions (registered by the app, chosen by the extension).
 enum PushCategory {
     static let approval = "verde.approval"
+    /// The notification doesn't show the whole request: Deny and Open, no Approve.
+    static let approvalOpen = "verde.approval.open"
     static let reply = "verde.reply"
     static let open = "verde.open"
     static let approveAction = "verde.approve"
     static let denyAction = "verde.deny"
+    static let openAction = "verde.open"
     static let replyAction = "verde.reply"
     static let yesNo = "verde.question.yesNo"
     static let answerActions = ["verde.answer.1", "verde.answer.2", "verde.answer.3"]
@@ -76,7 +81,7 @@ enum PushCategory {
 
     /// The core lists the allowed actions; approvals win over reply.
     static func identifier(for actions: [String]) -> String {
-        if actions.contains("approve") && actions.contains("deny") { return approval }
+        if actions.contains("deny") { return actions.contains("approve") ? approval : approvalOpen }
         if actions.contains("reply") { return reply }
         return open
     }
@@ -90,6 +95,7 @@ enum PushUserInfo {
     static let workspace = "workspace_id"
     static let thread = "thread_id"
     static let turn = "turn_id"
+    static let call = "call_id"
     static let question = "question_id"
     static let prompt = "prompt_id"
     static let kind = "kind"
@@ -123,6 +129,7 @@ enum PushContentBuilder {
         route[PushUserInfo.workspace] = model.workspace_id
         route[PushUserInfo.thread] = model.thread_id
         route[PushUserInfo.turn] = model.turn_id
+        route[PushUserInfo.call] = model.call_id
         route[PushUserInfo.dedupe] = model.dedupe_key
         if model.kind == "input_needed", let card = model.question_id {
             route[PushUserInfo.question] = card

@@ -62,8 +62,7 @@ func decideApproval(host: CoreHost, target: ApprovalTarget, decision: ApprovalDe
 }
 
 /// The open thread's current approval as a decision target, or nil. The core only tracks approvals
-/// for threads it has open (`focus`), so a push action must open the thread first: push payloads
-/// carry no `call_id`.
+/// for threads it has open (`focus`), so a push action must open the thread first.
 func currentApprovalTarget(host: CoreHost, workspaceID: String, threadID: String) async -> ApprovalTarget? {
     guard let data = try? await host.query(chatSelector("thread", workspaceID, threadID)),
           let approval = (try? JSONDecoder().decode(ThreadQuery.self, from: data))?.data?.approval,

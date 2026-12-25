@@ -3029,6 +3029,7 @@ data class PushNotification(
     val `companion`: PushCompanion? = null,
     val `question_id`: String? = null,
     val `quick_answers`: List<PushQuickAnswer>? = null,
+    val `call_id`: String? = null,
 )
 
 @Serializable

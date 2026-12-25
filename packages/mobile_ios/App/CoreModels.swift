@@ -12442,6 +12442,7 @@ struct PushNotification: Codable {
     var `companion`: PushCompanion? = nil
     var `question_id`: String? = nil
     var `quick_answers`: [PushQuickAnswer]? = nil
+    var `call_id`: String? = nil
 }
 
 extension PushNotification {
@@ -12466,6 +12467,7 @@ extension PushNotification {
         case `companion`
         case `question_id`
         case `quick_answers`
+        case `call_id`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -12495,6 +12497,9 @@ extension PushNotification {
         if !c.contains(.`quick_answers`) { self.`quick_answers` = nil } else {
         self.`quick_answers` = try c.decodeIfPresent([PushQuickAnswer].self, forKey: .`quick_answers`)
         }
+        if !c.contains(.`call_id`) { self.`call_id` = nil } else {
+        self.`call_id` = try c.decodeIfPresent(String.self, forKey: .`call_id`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -12518,6 +12523,7 @@ extension PushNotification {
         try c.encode(self.`companion`, forKey: .`companion`)
         try c.encode(self.`question_id`, forKey: .`question_id`)
         try c.encode(self.`quick_answers`, forKey: .`quick_answers`)
+        try c.encode(self.`call_id`, forKey: .`call_id`)
     }
 }
 

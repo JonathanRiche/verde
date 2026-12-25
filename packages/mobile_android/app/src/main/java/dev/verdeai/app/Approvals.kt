@@ -56,8 +56,7 @@ internal suspend fun awaitOperation(host: CoreHost, intentId: String): Operation
 
 /**
  * The open thread's current approval as a decision target, or null. The core only tracks approvals
- * for threads it has open (`thread_open`/`focus`), so a push action must open the thread first:
- * push payloads carry no `call_id` (push.md).
+ * for threads it has open (`thread_open`/`focus`), so a push action must open the thread first (push.md).
  */
 internal suspend fun currentApprovalTarget(host: CoreHost, workspaceId: String, threadId: String): ApprovalTarget? = try {
     val view = CoreJson.decodeFromJsonElement<ThreadQuery>(host.query(chatSelector("thread", workspaceId, threadId))).data

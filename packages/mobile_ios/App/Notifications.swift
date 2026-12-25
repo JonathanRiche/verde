@@ -27,6 +27,8 @@ struct PushTarget: Equatable, Sendable {
     /// R9.4: the companion the notification is shown as (its own turn, or a crew chat reporting
     /// to it). Opening it shows that companion's chat; the thread ids stay for Approve/Deny/Reply.
     var companionID: String? = nil
+    /// The request Approve/Deny answers. Without one they only open the chat.
+    var callID: String? = nil
 
     /// Where an Open goes: the companion's chat when shown as one, else the thread.
     var opensCompanion: String? { action == .open ? companionID : nil }
@@ -49,6 +51,7 @@ struct PushTarget: Equatable, Sendable {
         var target = PushTarget(hostID: host, workspaceID: id(PushUserInfo.workspace), threadID: id(PushUserInfo.thread),
                                 turnID: id(PushUserInfo.turn), kind: kind, action: .open)
         target.companionID = id(PushUserInfo.companion)
+        target.callID = id(PushUserInfo.call)
         if target.workspaceID == nil || target.threadID == nil { target.workspaceID = nil; target.threadID = nil }
         guard target.threadKey != nil else { return target }
         if kind == "input_needed", let card = id(PushUserInfo.question) {
@@ -63,8 +66,8 @@ struct PushTarget: Equatable, Sendable {
             return target
         }
         switch identifier {
-        case PushCategory.approveAction: target.action = .approve
-        case PushCategory.denyAction: target.action = .deny
+        case PushCategory.approveAction where target.turnID != nil && target.callID != nil: target.action = .approve
+        case PushCategory.denyAction where target.turnID != nil && target.callID != nil: target.action = .deny
         case PushCategory.replyAction:
             let reply = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if !reply.isEmpty { target.action = .reply(reply) }
@@ -81,8 +84,10 @@ struct PushTarget: Equatable, Sendable {
         let reply = UNTextInputNotificationAction(identifier: PushCategory.replyAction, title: "Reply",
                                                   options: [.authenticationRequired, .foreground],
                                                   textInputButtonTitle: "Send", textInputPlaceholder: "Reply to the agent")
+        let open = UNNotificationAction(identifier: PushCategory.openAction, title: "Open", options: [.foreground])
         var categories: Set<UNNotificationCategory> = [
             UNNotificationCategory(identifier: PushCategory.approval, actions: [approve, deny], intentIdentifiers: []),
+            UNNotificationCategory(identifier: PushCategory.approvalOpen, actions: [deny, open], intentIdentifiers: []),
             UNNotificationCategory(identifier: PushCategory.reply, actions: [reply], intentIdentifiers: []),
             UNNotificationCategory(identifier: PushCategory.open, actions: [], intentIdentifiers: []),
         ]
@@ -247,6 +252,7 @@ enum ApprovalHandoff {
     struct Request: Equatable {
         var decision: ApprovalDecision
         var turnID: String?
+        var callID: String? = nil
     }
     private static var pending: [String: Request] = [:]
     private static func key(_ host: String?, _ workspace: String, _ thread: String) -> String {
@@ -258,14 +264,15 @@ enum ApprovalHandoff {
 }
 
 extension TranscriptModel {
-    /// The push payload has no `call_id`: wait for this (now focused) thread's approval and answer
-    /// it only when it belongs to the notified turn. Returns whether a decision was sent.
+    /// Waits for this (now focused) thread's approval and answers it only when it belongs to the
+    /// notified turn and is the notified request. Returns whether a decision was sent.
     func decideFromNotification(_ request: ApprovalHandoff.Request, wait: Duration = .seconds(60)) async -> Bool {
         let deadline = ContinuousClock.now.advanced(by: wait)
         while !closed, ContinuousClock.now < deadline {
             if let view = thread {
                 if let approval = view.approval {
-                    guard request.turnID == nil || approval.turn_id == request.turnID else { return false }
+                    guard request.turnID == nil || approval.turn_id == request.turnID,
+                          request.callID == nil || approval.call_id == request.callID else { return false }
                     if approval.resolution != "pending" { return approvals.decide(approval, request.decision) }
                 } else if !view.stale, let turn = request.turnID, view.turn?.turn_id != turn {
                     return false // That turn moved on: answered elsewhere or finished.
