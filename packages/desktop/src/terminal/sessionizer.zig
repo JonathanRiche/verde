@@ -63,6 +63,7 @@ const kept_open = @import("../daemon/kept_open.zig");
 const request_caller = @import("../daemon/request_caller.zig");
 const chat_keys = @import("../daemon/chat_keys.zig");
 const codex_chat_keys = @import("../providers/codex_chat_keys.zig");
+const codex_reviewer = @import("../providers/codex_reviewer.zig");
 const secret_text = @import("../daemon/secret_text.zig");
 const approval_policy = @import("../daemon/approval_policy.zig");
 const access_level = @import("../daemon/access_level.zig");
@@ -28622,7 +28623,7 @@ fn gitChangesCommitMessageResponse(daemon: *Daemon, id_value: std.json.Value, pa
             .access_mode = .supervised,
         }, .{}) catch |err| {
             log.warn("commit message generation failed provider={s} err={s}", .{ @tagName(candidate), @errorName(err) });
-            last_error = @errorName(err);
+            last_error = providerErrorText(err);
             continue;
         };
         defer allocator.free(result.provider_thread_id);
@@ -29715,7 +29716,7 @@ fn gitChangesRunCommitModel(
             .access_mode = .supervised,
         }, .{}) catch |err| {
             log.warn("pull request text generation failed provider={s} err={s}", .{ @tagName(candidate), @errorName(err) });
-            last_error = @errorName(err);
+            last_error = providerErrorText(err);
             continue;
         };
         defer allocator.free(result.provider_thread_id);
@@ -31673,6 +31674,7 @@ fn providerFailureReasonForError(
 /// user what to do; everything else keeps its error name.
 fn providerErrorText(err: anyerror) []const u8 {
     if (err == error.CodexThreadActiveWriter) return "Another Codex process still has this thread open, so Verde can't resume it: a Codex session you have open, or one left over from before a restart that is still finishing. Close it or let it finish, then send again.";
+    if (codex_reviewer.refusalText(err)) |text| return text;
     if (err == error.AcpAgentExited) return "The agent stopped before it finished its reply. Send a message to continue.";
     if (err == error.GrokTooOldForSupervised) return "This version of Grok is too old for supervised chats, so nothing was sent. Update Grok, for example with `grok update`, then send again.";
     if (err == error.CursorTooOldForSupervised) return "This version of Cursor Agent is too old for supervised chats, so nothing was sent. Update it, for example with `cursor-agent update`, then send again.";

@@ -52,9 +52,11 @@ result's `access_mode` says what the chat got, and `access_note` why.
 - `open_chat` takes `access_mode: "supervised"` to ask for less. Asking for more
   than you have is refused with `access_denied`, and no chat is created.
 - Supervised doesn't mean that an agent asks before everything it does. Codex
-  works inside its sandbox without asking, and asks when it needs more. Verde's
-  own tools don't ask first in Codex, so a supervised Codex chat can still use
-  them, including to write to a terminal and to answer for chats it opened.
+  works inside its sandbox without asking, and asks you when it needs more. If
+  Codex doesn't confirm that you are the one who answers, the message isn't sent
+  and the chat says why. Verde's own tools don't ask first in Codex, so a
+  supervised Codex chat can still use them, including to write to a terminal and
+  to answer for chats it opened.
 - Verde can't make OpenCode, Pi and custom agents ask before they act. Where a
   chat would have to be supervised, these are refused rather than opened as
   supervised in name only.

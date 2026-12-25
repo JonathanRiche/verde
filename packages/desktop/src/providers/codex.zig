@@ -7,6 +7,7 @@ const codex_chat_keys = @import("codex_chat_keys.zig");
 const codex_launch = @import("codex_launch.zig");
 const codex_orphans = @import("codex_orphans.zig");
 const codex_peer = @import("codex_peer.zig");
+const codex_reviewer = @import("codex_reviewer.zig");
 const codex_stop = @import("codex_stop.zig");
 const chat_keys = @import("../daemon/chat_keys.zig");
 const secret_text = @import("../daemon/secret_text.zig");
@@ -341,12 +342,14 @@ pub const Client = struct {
     initialized: bool = false,
     /// What `initialize` said.
     chat_keys: ChatKeySupport = .unknown,
+    reviewer: codex_reviewer.Support = .answers,
     /// While set, `watched_unload` turns true when Codex says it unloaded this
     /// thread. Borrowed.
     watched_thread: ?[]const u8 = null,
     watched_unload: bool = false,
     next_request_id: u64 = 1,
-    loaded_threads: std.StringHashMap(void),
+    /// With what Codex last said about the reviewer.
+    loaded_threads: std.StringHashMap(codex_reviewer.Answer),
 
     pub fn init(allocator: std.mem.Allocator, config: Config) !Client {
         runtime_log.trace(
@@ -361,7 +364,7 @@ pub const Client = struct {
         var client: Client = .{
             .allocator = allocator,
             .config = config,
-            .loaded_threads = std.StringHashMap(void).init(allocator),
+            .loaded_threads = .init(allocator),
         };
         errdefer client.deinit();
         client.ensureConnected() catch |err| {
@@ -581,16 +584,19 @@ pub const Client = struct {
             break :blk try self.startThread(allocator, request);
         };
         errdefer allocator.free(thread_id);
+        const supervised = !shouldAutoApproveRequest(request);
+        const setup_wait: ReadWait = .{ .request = request, .idle_timeout_ms = RPC_IDLE_TIMEOUT_MS };
+        // A refused new conversation has no history, so the chat mustn't
+        // remember it: Codex couldn't resume it.
+        if (supervised and request.thread_id == null) try self.confirmPersonDecides(thread_id, request.cwd, setup_wait);
 
         if (request.on_thread_id) |on_thread_id| {
             on_thread_id(request.stream_context, thread_id);
         }
 
         runtime_log.trace("codex.sendPrompt ensuring thread loaded thread_id_len={d}", .{thread_id.len});
-        try self.ensureThreadLoaded(thread_id, .{
-            .request = request,
-            .idle_timeout_ms = RPC_IDLE_TIMEOUT_MS,
-        });
+        try self.ensureThreadLoaded(thread_id, setup_wait);
+        if (supervised and request.thread_id != null) try self.confirmPersonDecides(thread_id, request.cwd, setup_wait);
 
         runtime_log.trace("codex.sendPrompt starting turn thread_id_len={d}", .{thread_id.len});
         const reply = try self.startTurnAndCollectReply(allocator, thread_id, request);
@@ -693,6 +699,12 @@ pub const Client = struct {
             defer self.allocator.free(payload);
             return self.slashGoalResultAlloc(allocator, "Codex goal cleared.", payload);
         }
+
+        // From here on Codex may work towards the goal by itself.
+        if ((self.loaded_threads.get(thread_id) orelse codex_reviewer.Answer{}).asks and
+            (!isGoalStatus(args) or std.mem.eql(u8, args, "active")))
+            self.confirmPersonDecides(thread_id, request.cwd, RPC_WAIT) catch |err|
+                return self.slashTextResultAlloc(allocator, "Goal", "Codex goal not set.", codex_reviewer.refusalText(err) orelse return err);
 
         if (isGoalStatus(args)) {
             const payload = try self.callRpcForResultAlloc("thread/goal/set", .{
@@ -1004,6 +1016,7 @@ pub const Client = struct {
         self.socket_locked = false;
         self.initialized = false;
         self.chat_keys = .unknown;
+        self.reviewer = .answers;
     }
 
     fn connectWebSocket(self: *Client) !void {
@@ -1572,6 +1585,7 @@ pub const Client = struct {
             };
             defer self.allocator.free(payload);
             self.chat_keys = initializedChatKeySupport(self.allocator, payload, builtin.os.tag);
+            self.reviewer = codex_reviewer.support(self.allocator, payload);
 
             try self.sendNotification("initialized", .{});
             self.initialized = true;
@@ -1594,7 +1608,7 @@ pub const Client = struct {
 
         const thread = getObjectField(parsed.value, "thread") orelse return error.MissingThreadId;
         const id = getOptionalObjectString(thread, "id") orelse return error.MissingThreadId;
-        try self.rememberLoadedThread(id);
+        try self.rememberLoadedThread(id, parsed.value);
         if (given) |turn| {
             if (codex_chat_keys.bind(turn, self.owned_server_generation orelse 0, id)) |_|
                 settleChatKey(turn, .given, "sent with the new chat")
@@ -1719,7 +1733,11 @@ pub const Client = struct {
     /// unless loading the thread does.
     fn chatKeyResume(self: *Client, thread_id: []const u8, wait: ReadWait) ThreadResume {
         const request = wait.request;
-        var plan: ThreadResume = .{ .service_tier = if (request) |value| value.service_tier else null };
+        var plan: ThreadResume = .{
+            .service_tier = if (request) |value| value.service_tier else null,
+            // A command such as /goal doesn't know the access. Full access asks nobody.
+            .person_reviews = if (request) |value| !shouldAutoApproveRequest(value) else true,
+        };
         const turn: ?codex_chat_keys.Turn = if (request) |value| chatKeyTurn(value) else null;
         self.planChatKey(thread_id, turn, request, &plan) catch |err| {
             if (turn) |value| settleNoChatKey(value, err);
@@ -1727,12 +1745,13 @@ pub const Client = struct {
         return plan;
     }
 
-    /// A service tier or a config makes Codex load an idle thread anew. That
-    /// is how a chat notices an edited `AGENTS.md` and most of `config.toml`,
-    /// and it ends the chat's background commands and drops its key. So while
-    /// something runs a loaded thread is left as it is, and `turn/start` sets
-    /// the tier. Otherwise it is resumed as always, and gets its key again if
-    /// that dropped it.
+    /// A service tier, a config or another reviewer makes Codex load an idle
+    /// thread anew. That is how a chat notices an edited `AGENTS.md` and most
+    /// of `config.toml`, and it ends the chat's background commands and drops
+    /// its key. So while something runs a loaded thread is left as it is:
+    /// `turn/start` sets the tier, `confirmPersonDecides` the reviewer.
+    /// Otherwise it is resumed as always, and gets its key again if that
+    /// dropped it.
     fn planChatKey(
         self: *Client,
         thread_id: []const u8,
@@ -1754,7 +1773,7 @@ pub const Client = struct {
         const loaded = try self.threadIsLoaded(thread_id, request);
         const busy = loaded and (turn == null or !(self.reloadEndsNothing(thread_id, request) catch false));
         const tier = plan.service_tier;
-        if (busy) plan.service_tier = null;
+        if (busy) plan.leaveLoaded();
         if (loaded and turn == null) return;
 
         const cwd = if (request) |value| value.cwd orelse return error.NoFolder else held.?.place.cwd;
@@ -1790,7 +1809,7 @@ pub const Client = struct {
         if (!codex_chat_keys.isChat(self.owned_server_generation orelse return, thread_id)) return;
         const loaded = self.threadIsLoaded(thread_id, request) catch true;
         if (loaded and (turn == null or !(self.reloadEndsNothing(thread_id, request) catch false))) {
-            plan.service_tier = null;
+            plan.leaveLoaded();
         } else codex_chat_keys.forgetConversation(thread_id);
     }
 
@@ -1891,6 +1910,7 @@ pub const Client = struct {
             try stringify.objectField("sandbox");
             try stringify.write(if (request.mid_task_reply) "read-only" else sandboxModeString(sandbox_mode));
         }
+        if (!shouldAutoApproveRequest(request)) try writePersonReviews(&stringify);
         try stringify.objectField("experimentalRawEvents");
         try stringify.write(false);
         if (request.mid_task_reply) {
@@ -1950,6 +1970,7 @@ pub const Client = struct {
         try stringify.objectField("threadId");
         try stringify.write(thread_id);
         try writeServiceTierOverride(&stringify, plan.service_tier);
+        if (plan.person_reviews) try writePersonReviews(&stringify);
         if (sent) |value| {
             // The folder whose config was checked; the turn runs there too.
             try stringify.objectField("cwd");
@@ -2007,6 +2028,8 @@ pub const Client = struct {
         var plan = self.chatKeyResume(thread_id, wait);
         const payload = try self.resumeThreadAlloc(thread_id, &plan, wait);
         defer self.allocator.free(payload);
+        const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, payload, .{});
+        defer parsed.deinit();
 
         // Codex persists a thread's MCP policy snapshot. Refresh after resume
         // so chats created before Verde's managed approval mode inherit it.
@@ -2019,14 +2042,72 @@ pub const Client = struct {
             // thread remains useful there, even though its MCP snapshot stays.
             error.CodexRpcFailed => {
                 runtime_log.diagnostic("codex MCP config refresh after resume unavailable: {s}", .{@errorName(err)});
-                try self.rememberLoadedThread(thread_id);
+                try self.rememberLoadedThread(thread_id, parsed.value);
                 return;
             },
             else => return err,
         };
         defer self.allocator.free(reload_payload);
 
-        try self.rememberLoadedThread(thread_id);
+        try self.rememberLoadedThread(thread_id, parsed.value);
+    }
+
+    /// Lets a supervised turn start only once Codex said that a person answers
+    /// its requests. Everything unclear is a refusal (`codex_reviewer`).
+    fn confirmPersonDecides(self: *Client, thread_id: []const u8, cwd: ?[]const u8, wait: ReadWait) !void {
+        self.askWhoDecides(thread_id, cwd, wait) catch |err| return switch (err) {
+            error.CodexRpcFailed, error.MissingRpcResult => error.CodexReviewerNotConfirmed,
+            else => err,
+        };
+    }
+
+    fn askWhoDecides(self: *Client, thread_id: []const u8, cwd: ?[]const u8, wait: ReadWait) !void {
+        const answered = self.loaded_threads.getPtr(thread_id) orelse return error.CodexReviewerNotConfirmed;
+        switch (self.reviewer) {
+            .none => return,
+            .silent => return error.CodexReviewerTooOld,
+            .answers => {},
+        }
+        if (!answered.person) {
+            {
+                const payload = try self.callRpcForResultAllocWait("configRequirements/read", @as(?u8, null), wait);
+                defer self.allocator.free(payload);
+                const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, payload, .{});
+                defer parsed.deinit();
+                if (codex_reviewer.organizationForces(parsed.value)) return error.CodexReviewerForced;
+            }
+            // A loaded chat with something running wasn't told on resume
+            // (`ThreadResume.leaveLoaded`). This loads nothing anew.
+            self.allocator.free(try self.callRpcForResultAllocWait("thread/settings/update", .{ .threadId = thread_id, .approvalsReviewer = "user" }, wait));
+            const payload = try self.callRpcForResultAllocWait("thread/resume", .{ .threadId = thread_id, .excludeTurns = true }, wait);
+            defer self.allocator.free(payload);
+            const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, payload, .{});
+            defer parsed.deinit();
+            answered.* = codex_reviewer.answer(parsed.value);
+            if (!answered.person) return error.CodexReviewerNotConfirmed;
+        }
+        const payload = try self.callRpcForResultAllocWait("config/read", .{ .cwd = cwd, .includeLayers = false }, wait);
+        defer self.allocator.free(payload);
+        const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, payload, .{});
+        defer parsed.deinit();
+        if (getObjectField(parsed.value, "config") == null) return error.CodexReviewerNotConfirmed;
+        if (codex_reviewer.appsDiffer(parsed.value)) return error.CodexReviewerForApps;
+    }
+
+    /// Ends what a person no longer watches over. The turn asking may be a
+    /// sub-agent's, which the end of its parent's doesn't stop.
+    fn stopTakenOverTurn(self: *Client, thread_id: []const u8, turn_id: ?[]const u8, taken: codex_reviewer.TakenOver) void {
+        const turns = [_]codex_reviewer.TakenOver{ taken, .{ .thread_id = thread_id, .turn_id = turn_id } };
+        for (turns, 0..) |turn, index| {
+            const thread = turn.thread_id orelse continue;
+            const id = turn.turn_id orelse continue;
+            if (index == 0 and turn_id != null and std.mem.eql(u8, id, turn_id.?)) continue;
+            const payload = self.callRpcForResultAllocWait("turn/interrupt", .{ .threadId = thread, .turnId = id }, RPC_WAIT) catch |err| {
+                runtime_log.diagnostic("failed to stop a Codex turn nobody watches: {s}", .{@errorName(err)});
+                continue;
+            };
+            self.allocator.free(payload);
+        }
     }
 
     /// Another process holds the thread's writer lock. An idle server left
@@ -2075,7 +2156,8 @@ pub const Client = struct {
         }
     }
 
-    fn rememberLoadedThread(self: *Client, thread_id: []const u8) !void {
+    /// `result` is what Codex answered when it loaded the thread.
+    fn rememberLoadedThread(self: *Client, thread_id: []const u8, result: std.json.Value) !void {
         const owned = try self.allocator.dupe(u8, thread_id);
         errdefer self.allocator.free(owned);
 
@@ -2084,7 +2166,7 @@ pub const Client = struct {
             self.allocator.free(owned);
             return;
         }
-        gop.value_ptr.* = {};
+        gop.value_ptr.* = codex_reviewer.answer(result);
     }
 
     fn startTurnAndCollectReply(
@@ -2156,10 +2238,14 @@ pub const Client = struct {
                     on_input_tokens(request.stream_context, tokens);
                 }
             }
+            if (!shouldAutoApproveRequest(request)) if (codex_reviewer.takenOver(root, thread_id)) |taken| {
+                self.stopTakenOverTurn(thread_id, started_turn_id, taken);
+                return error.CodexReviewerTookOver;
+            };
             if (try self.maybeHandleServerRequest(root, request)) {
                 continue;
             }
-            if (try self.maybeHandleMatchingResponse(root, request_id)) {
+            if (try self.maybeHandleMatchingResponse(root, request_id, request)) {
                 turn_started = true;
                 if (started_turn_id == null) {
                     if (extractTurnIdFromStartResponse(root)) |turn_id| {
@@ -2804,7 +2890,7 @@ pub const Client = struct {
                     if (code == OVERLOAD_ERROR_CODE) return error.ServerOverloaded;
                 }
                 if (isActiveWriterConflict(getOptionalObjectString(rpc_error, "message"))) return error.CodexThreadActiveWriter;
-                return error.CodexRpcFailed;
+                return requestRefusal(rpc_error, wait.request);
             }
 
             const result = getObjectField(root, "result") orelse return error.MissingRpcResult;
@@ -2858,7 +2944,7 @@ pub const Client = struct {
         }
     }
 
-    fn maybeHandleMatchingResponse(self: *Client, root: std.json.Value, id: u64) !bool {
+    fn maybeHandleMatchingResponse(self: *Client, root: std.json.Value, id: u64, request: provider_types.SendPromptRequest) !bool {
         _ = self;
         const response_id = parseMessageId(root) orelse return false;
         if (response_id != id) return false;
@@ -2869,7 +2955,7 @@ pub const Client = struct {
                     return error.ServerOverloaded;
                 }
             }
-            return error.CodexRpcFailed;
+            return requestRefusal(rpc_error, request);
         }
 
         return true;
@@ -2986,6 +3072,8 @@ const ChatKeySupport = enum { unknown, too_old, known };
 /// How `thread/resume` loads a thread.
 const ThreadResume = struct {
     service_tier: ?provider_types.ServiceTier = null,
+    /// See `writePersonReviews`.
+    person_reviews: bool = false,
     /// Load an idle thread anew, so that it forgets a key and address.
     load_anew: bool = false,
     key: enum {
@@ -3003,6 +3091,12 @@ const ThreadResume = struct {
     turn: ?codex_chat_keys.Turn = null,
     /// The key without a turn.
     held_key: ?codex_chat_keys.Key = null,
+
+    /// Nothing that would make Codex load the thread anew.
+    fn leaveLoaded(self: *ThreadResume) void {
+        self.service_tier = null;
+        self.person_reviews = false;
+    }
 
     fn deinit(self: *ThreadResume, allocator: std.mem.Allocator) void {
         if (self.held_key) |*key| std.crypto.secureZero(u8, key);
@@ -6380,6 +6474,13 @@ fn shouldAutoApproveRequest(request: provider_types.SendPromptRequest) bool {
     return (request.approval_policy orelse .on_request) == .never;
 }
 
+/// An organization's rules can refuse full access too, but that isn't about who
+/// answers.
+fn requestRefusal(rpc_error: std.json.Value, request: ?provider_types.SendPromptRequest) (codex_reviewer.Refusal || error{CodexRpcFailed}) {
+    if (request) |value| if (shouldAutoApproveRequest(value)) return error.CodexRpcFailed;
+    return codex_reviewer.refusedFor(getOptionalObjectString(rpc_error, "message") orelse "") orelse error.CodexRpcFailed;
+}
+
 fn sandboxModeString(value: provider_types.SandboxMode) []const u8 {
     return switch (value) {
         .workspace_write => "workspace-write",
@@ -6387,10 +6488,18 @@ fn sandboxModeString(value: provider_types.SandboxMode) []const u8 {
     };
 }
 
+/// A supervised chat promises that a person is asked, so Verde names them every
+/// time.
+fn writePersonReviews(stringify: *std.json.Stringify) !void {
+    try stringify.objectField("approvalsReviewer");
+    try stringify.write("user");
+}
+
 fn writeTurnPolicyOverrides(
     stringify: *std.json.Stringify,
     request: provider_types.SendPromptRequest,
 ) !void {
+    if (!shouldAutoApproveRequest(request)) try writePersonReviews(stringify);
     if (request.approval_policy) |approval_policy| {
         try stringify.objectField("approvalPolicy");
         try stringify.write(approvalPolicyString(approval_policy));
@@ -6444,6 +6553,7 @@ test "turn policy overrides preserve supervised and full access on resumed threa
         const parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
         defer parsed.deinit();
         try std.testing.expectEqualStrings(case.expected_approval, parsed.value.object.get("approvalPolicy").?.string);
+        try std.testing.expectEqual(case.approval_policy == .on_request, parsed.value.object.get("approvalsReviewer") != null);
         const policy = parsed.value.object.get("sandboxPolicy").?.object;
         if (case.sandbox_mode == .workspace_write) {
             const roots = policy.get("writableRoots").?.array.items;
@@ -6455,6 +6565,40 @@ test "turn policy overrides preserve supervised and full access on resumed threa
             parsed.value.object.get("sandboxPolicy").?.object.get("type").?.string,
         );
     }
+}
+
+test "a supervised Codex chat names the person who answers approvals" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { request: provider_types.SendPromptRequest, person: bool }{
+        .{ .request = .{ .prompt = "hi", .approval_policy = .on_request, .sandbox_mode = .workspace_write }, .person = true },
+        .{ .request = .{ .prompt = "hi", .approval_policy = .on_request, .sandbox_mode = .workspace_write, .mid_task_reply = true }, .person = true },
+        // Verde asks here too (`shouldAutoApproveRequest`).
+        .{ .request = .{ .prompt = "hi" }, .person = true },
+        .{ .request = .{ .prompt = "hi", .approval_policy = .never, .sandbox_mode = .danger_full_access }, .person = false },
+    };
+    for (cases) |case| {
+        const start = try Client.buildThreadStartPayloadAlloc(allocator, 1, case.request, null);
+        defer allocator.free(start);
+        const turn = try Client.buildTurnStartPayloadAlloc(allocator, 2, "thr-1", case.request);
+        defer allocator.free(turn);
+        for ([_][]const u8{ start, turn }) |payload| {
+            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
+            defer parsed.deinit();
+            const reviewer = parsed.value.object.get("params").?.object.get("approvalsReviewer");
+            try std.testing.expectEqualStrings(if (case.person) "user" else "", if (reviewer) |value| value.string else "");
+        }
+    }
+
+    var plan: ThreadResume = .{ .service_tier = .fast, .person_reviews = true };
+    const asks = try Client.buildThreadResumePayloadAlloc(allocator, 3, "thr-1", &plan, null);
+    defer allocator.free(asks);
+    try std.testing.expect(std.mem.indexOf(u8, asks, "\"approvalsReviewer\":\"user\"") != null);
+    // A chat with something running must not be loaded anew.
+    plan.leaveLoaded();
+    const left = try Client.buildThreadResumePayloadAlloc(allocator, 4, "thr-1", &plan, null);
+    defer allocator.free(left);
+    try std.testing.expect(std.mem.indexOf(u8, left, "approvalsReviewer") == null);
+    try std.testing.expect(std.mem.indexOf(u8, left, "serviceTier") == null);
 }
 
 fn approvalDecisionString(value: provider_types.ApprovalDecision) []const u8 {
@@ -7589,6 +7733,20 @@ const FakeCodexChats = struct {
     open_elsewhere: bool = false,
     /// 0.179.0: the tier the chat already has is no reason to load it anew.
     keeps_same_tier: bool = false,
+    /// Who decides where nobody is named.
+    prefers: []const u8 = "user",
+    /// The only reviewer its rules allow.
+    allows_only: ?[]const u8 = null,
+    /// A Codex that doesn't know the reviewer Verde names, and one that
+    /// doesn't say who decides.
+    ignores_reviewer: bool = false,
+    says_reviewer: bool = true,
+    /// `apps` in its settings.
+    apps: []const u8 = "null",
+    /// Its answer to `turn/start`, if that is an error.
+    refuses_turn: ?[]const u8 = null,
+    /// Told while a turn runs.
+    during_turn: ?enum { sub_agent_review, other_reviewer } = null,
     chats: [8]Chat = @splat(.{}),
     count: usize = 0,
     /// Every request, one per line.
@@ -7606,6 +7764,7 @@ const FakeCodexChats = struct {
         /// The current connection has it open.
         open: bool = false,
         tier: ?[]const u8 = null,
+        reviewer: ?[]const u8 = null,
         loads: usize = 0,
         /// Index of the chat whose sub-agent this is.
         parent: ?usize = null,
@@ -7646,9 +7805,17 @@ const FakeCodexChats = struct {
             try out.append(arena, try ok(arena, id, try arena.print("{{\"userAgent\":\"editorts_native/{s} (Test 1; x86_64) x\"}}", .{self.version})));
         } else if (is(method, "config/read")) {
             try out.append(arena, try ok(arena, id, try arena.print(
-                "{{\"config\":{{\"mcp_servers\":{{\"verde\":{s}}}}},\"layers\":[{{\"name\":{{\"type\":\"project\"}},\"disabledReason\":\"not trusted\",\"config\":{{\"mcp_servers\":{{{s}}}}}}},{{\"name\":{{\"type\":\"{s}\"}},\"config\":{{\"mcp_servers\":{{\"verde\":{{}}}}}}}},{{\"name\":{{\"type\":\"system\"}},\"config\":{{}}}}]}}",
-                .{ self.verde, if (self.project_verde) "\"verde\":{}" else "\"other\":{}", self.layer },
+                "{{\"config\":{{\"apps\":{s},\"mcp_servers\":{{\"verde\":{s}}}}},\"layers\":[{{\"name\":{{\"type\":\"project\"}},\"disabledReason\":\"not trusted\",\"config\":{{\"mcp_servers\":{{{s}}}}}}},{{\"name\":{{\"type\":\"{s}\"}},\"config\":{{\"mcp_servers\":{{\"verde\":{{}}}}}}}},{{\"name\":{{\"type\":\"system\"}},\"config\":{{}}}}]}}",
+                .{ self.apps, self.verde, if (self.project_verde) "\"verde\":{}" else "\"other\":{}", self.layer },
             )));
+        } else if (is(method, "configRequirements/read")) {
+            try out.append(arena, try ok(arena, id, if (self.allows_only) |only|
+                try arena.print("{{\"requirements\":{{\"allowedApprovalsReviewers\":[\"{s}\"]}}}}", .{only})
+            else
+                "{\"requirements\":null}"));
+        } else if (is(method, "thread/settings/update")) {
+            self.named(params).reviewer = self.reviewerFor(getOptionalObjectString(params, "approvalsReviewer"));
+            try out.append(arena, try ok(arena, id, "{}"));
         } else if (is(method, "thread/loaded/list")) {
             var ids: std.ArrayList(u8) = .empty;
             for (self.chats[0..self.count], 0..) |chat, index| if (chat.loaded)
@@ -7676,11 +7843,13 @@ const FakeCodexChats = struct {
             const chat = &self.chats[index];
             const tier: ?[]const u8 = if (getObjectField(params, "serviceTier")) |value| (if (value == .string) "fast" else "standard") else null;
             const same_tier = tier == null or (self.keeps_same_tier and chat.tier != null and is(chat.tier.?, tier.?));
-            const overrides = (config != null or !same_tier) and !chat.open;
+            const named_reviewer = getOptionalObjectString(params, "approvalsReviewer");
+            const same_reviewer = named_reviewer == null or chat.reviewer == null or is(chat.reviewer.?, self.reviewerFor(named_reviewer));
+            const overrides = (config != null or !same_tier or !same_reviewer) and !chat.open;
             if (!chat.loaded or (overrides and !self.open_elsewhere)) {
                 if (chat.loaded) try out.append(arena, try arena.print("{{\"method\":\"thread/status/changed\",\"params\":{{\"threadId\":\"c-{d}\",\"status\":{{\"type\":\"notLoaded\"}}}}}}", .{index}));
                 if (chat.background) chat.killed = true;
-                chat.* = .{ .loaded = true, .killed = chat.killed, .parent = chat.parent, .tier = tier orelse chat.tier, .loads = chat.loads + 1 };
+                chat.* = .{ .loaded = true, .killed = chat.killed, .parent = chat.parent, .tier = tier orelse chat.tier, .reviewer = if (named_reviewer == null and chat.reviewer != null) chat.reviewer else self.reviewerFor(named_reviewer), .loads = chat.loads + 1 };
                 if (config) |value| if (getOptionalObjectString(value, "mcp_servers.verde.http_headers.X-Verde-Chat-Key")) |key| {
                     chat.key = key[0..chat_keys.KEY_LEN].*;
                     // The key never goes without where it may go.
@@ -7689,16 +7858,33 @@ const FakeCodexChats = struct {
                 };
             }
             chat.open = true;
-            try out.append(arena, try ok(arena, id, try arena.print("{{\"thread\":{{\"id\":\"c-{d}\"}}}}", .{index})));
+            const reviewer = if (self.says_reviewer) try arena.print(",\"approvalsReviewer\":\"{s}\"", .{chat.reviewer orelse self.reviewerFor(null)}) else "";
+            try out.append(arena, try ok(arena, id, try arena.print("{{\"thread\":{{\"id\":\"c-{d}\"}},\"approvalPolicy\":\"on-request\"{s}}}", .{ index, reviewer })));
         } else if (is(method, "thread/unsubscribe")) {
             self.named(params).open = false;
             try out.append(arena, try ok(arena, id, "{\"status\":\"unsubscribed\"}"));
         } else if (is(method, "turn/start")) {
             const index = self.indexOf(params);
+            if (self.refuses_turn) |message| {
+                try out.append(arena, try arena.print("{{\"id\":{d},\"error\":{{\"code\":-32600,\"message\":\"{s}\"}}}}", .{ id, message }));
+                return out.items;
+            }
             try out.append(arena, try ok(arena, id, "{\"turn\":{\"id\":\"t\"}}"));
+            if (self.during_turn) |what| {
+                try out.append(arena, switch (what) {
+                    .sub_agent_review => "{\"method\":\"item/autoApprovalReview/started\",\"params\":{\"threadId\":\"kid\",\"turnId\":\"kid-turn\"}}",
+                    .other_reviewer => try arena.print("{{\"method\":\"thread/settings/updated\",\"params\":{{\"threadId\":\"c-{d}\",\"threadSettings\":{{\"approvalPolicy\":\"on-request\",\"approvalsReviewer\":\"auto_review\"}}}}}}", .{index}),
+                });
+                return out.items;
+            }
             try out.append(arena, try arena.print("{{\"method\":\"turn/completed\",\"params\":{{\"threadId\":\"c-{d}\",\"turn\":{{\"id\":\"t\",\"status\":\"completed\"}}}}}}", .{index}));
         } else try out.append(arena, try ok(arena, id, "{}"));
         return out.items;
+    }
+
+    fn reviewerFor(self: *const FakeCodexChats, named_reviewer: ?[]const u8) []const u8 {
+        if (self.allows_only) |only| return only;
+        return if (self.ignores_reviewer) self.prefers else if (named_reviewer) |_| "user" else self.prefers;
     }
 
     fn indexOf(_: *FakeCodexChats, params: std.json.Value) usize {
@@ -7779,6 +7965,117 @@ const ChatKeyTest = struct {
         try std.testing.expect(found == null);
     }
 };
+
+test "a supervised Codex chat sends no prompt until Codex says that a person decides" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const AUTO = "auto_review";
+    const Case = struct {
+        codex: FakeCodexChats,
+        refusal: ?anyerror = null,
+        /// Codex itself refuses the turn.
+        turns: usize = 0,
+        /// Turns ended when Codex took them from the person: a sub-agent's too.
+        stops: usize = 0,
+    };
+    const cases = [_]Case{
+        // Codex confirms it.
+        .{ .codex = .{} },
+        .{ .codex = .{ .prefers = AUTO } },
+        // Versions that can't say it (`codex_reviewer.Support`).
+        .{ .codex = .{ .version = "0.112.0", .says_reviewer = false } },
+        .{ .codex = .{ .version = "0.114.0", .says_reviewer = false }, .refusal = error.CodexReviewerTooOld },
+        // No answer, another answer, and a version nobody knows yet.
+        .{ .codex = .{ .says_reviewer = false }, .refusal = error.CodexReviewerNotConfirmed },
+        .{ .codex = .{ .prefers = AUTO, .ignores_reviewer = true }, .refusal = error.CodexReviewerNotConfirmed },
+        .{ .codex = .{ .version = "1.4.0", .says_reviewer = false }, .refusal = error.CodexReviewerNotConfirmed },
+        .{ .codex = .{ .version = "0.0.0", .says_reviewer = false }, .refusal = error.CodexReviewerNotConfirmed },
+        .{ .codex = .{ .allows_only = AUTO }, .refusal = error.CodexReviewerForced },
+        .{ .codex = .{ .apps = "{\"x\":{\"approvals_reviewer\":\"auto_review\"}}" }, .refusal = error.CodexReviewerForApps },
+        // Codex changes its mind.
+        .{ .codex = .{ .refuses_turn = "To use model `m`, you need to use auto review." }, .refusal = error.CodexReviewerForced, .turns = 1 },
+        .{ .codex = .{ .during_turn = .sub_agent_review }, .refusal = error.CodexReviewerTookOver, .turns = 1, .stops = 2 },
+        .{ .codex = .{ .during_turn = .other_reviewer }, .refusal = error.CodexReviewerTookOver, .turns = 1, .stops = 1 },
+    };
+    const Told = struct {
+        fn threadId(context: ?*anyopaque, _: []const u8) void {
+            const told: *bool = @ptrCast(@alignCast(context.?));
+            told.* = true;
+        }
+    };
+    for (cases) |case| {
+        var t: ChatKeyTest = .{ .codex = case.codex };
+        try t.start(true);
+        defer t.stop();
+        for ([_]provider_types.SendPromptRequest{
+            .{ .prompt = "hi", .approval_policy = .on_request, .sandbox_mode = .workspace_write },
+            .{ .prompt = "hi", .approval_policy = .on_request, .sandbox_mode = .workspace_write, .mid_task_reply = true },
+            // Again on resume, also of a chat Codex still has loaded.
+            .{ .prompt = "hi", .approval_policy = .on_request, .sandbox_mode = .workspace_write, .thread_id = "c-0" },
+        }) |request| {
+            t.codex.clearLog();
+            var told = false;
+            var asked = request;
+            asked.stream_context = &told;
+            asked.on_thread_id = Told.threadId;
+            if (ChatKeyTest.prompt(asked)) |result| {
+                std.testing.allocator.free(result.thread_id);
+                std.testing.allocator.free(result.reply_text);
+                try std.testing.expect(case.refusal == null);
+                try std.testing.expectEqual(@as(usize, 1), t.codex.asked("\"turn/start\""));
+            } else |err| {
+                try std.testing.expectEqual(case.refusal orelse return err, err);
+                try std.testing.expect(codex_reviewer.refusalText(err) != null);
+                try std.testing.expectEqual(case.turns, t.codex.asked("\"turn/start\""));
+                // A conversation without history isn't remembered.
+                try std.testing.expectEqual(request.thread_id != null or case.turns != 0, told);
+                try std.testing.expectEqual(case.stops, t.codex.asked("\"turn/interrupt\""));
+            }
+        }
+        // Full access is never held up, and names nobody.
+        if (case.codex.during_turn != null) continue;
+        for ([_]?[]const u8{ null, "c-0" }) |thread_id| {
+            t.codex.clearLog();
+            const result = ChatKeyTest.prompt(.{ .prompt = "hi", .approval_policy = .never, .sandbox_mode = .danger_full_access, .thread_id = thread_id }) catch |err| {
+                // Codex's own refusal isn't about a supervised chat.
+                try std.testing.expect(case.codex.refuses_turn != null and err == error.CodexRpcFailed);
+                continue;
+            };
+            std.testing.allocator.free(result.thread_id);
+            std.testing.allocator.free(result.reply_text);
+            try std.testing.expectEqual(@as(usize, 1), t.codex.asked("\"turn/start\""));
+            try std.testing.expectEqual(@as(usize, 0), t.codex.asked("approvalsReviewer"));
+        }
+    }
+}
+
+test "a busy Codex chat changes to a person's answers without being loaded anew" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var t: ChatKeyTest = .{ .codex = .{ .prefers = "auto_review" } };
+    try t.start(true);
+    defer t.stop();
+    try std.testing.expectEqual(.given, try t.turn("boss", null, null));
+    // Something still runs, and Codex names another reviewer.
+    t.codex.chats[0].reviewer = "auto_review";
+    t.codex.chats[0].background = true;
+    try std.testing.expectEqual(.given, try t.turn("boss", "c-0", null));
+    try std.testing.expectEqualStrings("user", t.codex.chats[0].reviewer.?);
+    try std.testing.expect(!t.codex.chats[0].killed);
+}
+
+test "a goal starts only once a person decides" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var t: ChatKeyTest = .{ .codex = .{ .allows_only = "auto_review", .count = 1 } };
+    try t.start(true);
+    defer t.stop();
+    var client = try Client.init(std.testing.allocator, .{ .launch_on_connect = false });
+    defer client.deinit();
+    for ([_][]const u8{ "ship it", "active" }) |args| {
+        const result = try client.runSlashCommand(std.testing.allocator, .{ .command = .goal, .thread_id = "c-0", .raw_text = "/goal", .args = args });
+        defer result.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("Codex goal not set.", result.notice.?);
+    }
+    try std.testing.expectEqual(@as(usize, 0), t.codex.asked("thread/goal/set"));
+}
 
 test "each Codex chat gets its own key once and keeps it across turns" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
@@ -8118,7 +8415,7 @@ test "only a chat's own turn hands Codex a key" {
         std.testing.allocator.free(result.reply_text);
     }
     try std.testing.expectEqual(.undecided, outcome.load(.acquire));
-    try std.testing.expectEqual(@as(usize, 0), t.codex.asked("X-Verde-Chat-Key") + t.codex.asked("config/read"));
+    try std.testing.expectEqual(@as(usize, 0), t.codex.asked("X-Verde-Chat-Key") + t.codex.asked("\"includeLayers\":true"));
     // Without a folder nobody can say which `verde` it would be.
     codex_chat_keys.setTurn(.{ .registry = &t.registry, .allocator = std.testing.allocator, .chat = ChatKeyTest.chat("boss"), .outcome = &outcome });
     defer codex_chat_keys.setTurn(null);
