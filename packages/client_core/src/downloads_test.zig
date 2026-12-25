@@ -780,7 +780,8 @@ test "a failed slice is retried alone, and one out of retries keeps the others f
     try expectEqual(.finished, (try f.view("s1")).state);
 }
 
-/// What the iOS simulator does to a request that gets no byte.
+/// How long the iOS simulator lets a request wait that gets no byte. It was seen to send it again by
+/// itself then, unheard by verde. These tests are for a system that gives the slice up instead.
 const OS_PATIENCE: i64 = 65_000;
 
 fn waited(f: *Fixture, ms: i64) void {

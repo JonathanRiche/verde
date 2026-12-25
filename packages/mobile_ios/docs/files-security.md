@@ -49,10 +49,11 @@ paired, and `DownloadBanner` shows them on the file's own screen.
 - verde's record holds the file's path, size and version, the saved slices, iOS's
   task numbers and, of a finished slice, only the response headers the core judges.
 - A slice gets no byte until it is its turn; the core's 30-second limit is only for
-  `app`. verde asks iOS for 65 minutes of patience, but iOS may give a waiting slice
-  up after about one (the simulator does) and reports a timeout. The core then asks
-  for the slice again, and that never counts against the download.
-- With verde suspended, slices that iOS has given up are gone until it wakes verde,
+  `app`. verde asks iOS for 65 minutes of patience, but iOS may drop a waiting
+  request after about one. The simulator does, and was seen to send it again by
+  itself, without reporting anything. In case iOS gives the slice up and reports a
+  timeout, the core asks for it again, and that never counts against the download.
+- Should iOS give slices up with verde suspended, they are gone until it wakes verde,
   which it does once no transfer of the session is left. If verde's process still
   runs, the core asks for them again at once; iOS may delay transfers that begin in
   the background. If iOS had ended the process, they wait until verde is opened. No

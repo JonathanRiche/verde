@@ -331,9 +331,11 @@ final class DownloadTests: XCTestCase {
         XCTAssertGreaterThan(config.timeoutIntervalForResource, 24 * 60 * 60)
     }
 
-    /// The simulator gives a slice that gets nothing up after 65 seconds, far more often than the core
-    /// allows real failures. Which failures count is the core's business (downloads_test.zig); here every
-    /// report must be a timeout that leaves the rest alone, and the file must be whole in the end.
+    /// The simulator drops the request of a slice that gets nothing after about 65 seconds. It was seen to
+    /// send it again by itself, without a word to verde. This is the protection in case iOS ends the task
+    /// instead, which could happen far more often than the core allows real failures. Which failures count
+    /// is the core's business (downloads_test.zig); here every report must be a timeout that leaves the
+    /// rest alone, and the file must be whole in the end.
     func testSlicesGivenUpWhileWaitingAreFetchedAgainNextToASlowOne() throws {
         let rig = makeRig()
         try rig.add()

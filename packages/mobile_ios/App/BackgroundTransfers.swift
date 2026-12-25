@@ -100,9 +100,11 @@ final class BackgroundTransfers: SystemTransfers, @unchecked Sendable {
     static let connections = 1
 
     /// How long a transfer may receive nothing: another wish. A slice waits for the ones before it, so more
-    /// is better, up to the hour its pass is valid. But iOS may give a waiting slice up much sooner; the
-    /// simulator does after 65 seconds. It then ends the task with `NSURLErrorTimedOut`, and the core asks
-    /// for the slice again without holding it against the download (core-api.md §13).
+    /// is better, up to the hour its pass is valid. But iOS may drop a waiting request much sooner; the
+    /// simulator does after about 65 seconds. It then sent the request again by itself, under the same
+    /// task number, and verde heard nothing of it. Should iOS end the task with `NSURLErrorTimedOut`
+    /// instead, the core asks for the slice again and doesn't hold it against the download
+    /// (core-api.md §13).
     static let silence: TimeInterval = 65 * 60
 
     let queue: DispatchQueue

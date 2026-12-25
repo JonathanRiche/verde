@@ -46,7 +46,8 @@ pub const PROGRESS_INTERVAL_MS: u32 = 250;
 /// Automatic attempts in a row without real progress before giving up.
 pub const MAX_RETRIES = 5;
 /// A slice given up after at least this long only waited its turn, and is asked for again after
-/// about a second. One refused sooner waits longer each time, up to 30 s.
+/// about a second. One refused sooner waits longer each time, up to 30 s. (iOS was only seen to
+/// repeat a waiting request by itself, but it may give one up, and a proxy may too.)
 pub const LONG_WAIT_MS: i64 = 30_000;
 /// In the background a refused slice is asked for again at once this often in a row.
 pub const BACKGROUND_REPEATS = 3;
@@ -572,7 +573,7 @@ fn finishSlice(tx: *h.Transaction, e: *Entry, slice: *Slice, position: i64, tran
 /// waiting, so after `MAX_RETRIES` of one slice the download ends. Any saved slice resets every count.
 ///
 /// Every other failure is free, however often it comes: most slices get nothing until it is their
-/// turn, the OS or a proxy on the way may end that wait after a minute, and while the link is down
+/// turn, a proxy on the way or the OS might end that wait after a minute, and while the link is down
 /// each request is refused at once. `quietTooLong` ends a download whose host sends nothing at all.
 fn retrySlice(tx: *h.Transaction, e: *Entry, slice: *Slice, err: h.LocalError, counts: bool) E!void {
     if (gate(&tx.state, e.*) != null) return;

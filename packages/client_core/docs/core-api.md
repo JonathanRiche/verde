@@ -777,18 +777,21 @@ version are in `X-Verde-Slice: <from>-<to>/<total>` and `X-Verde-File-ETag`, whi
 core compares before anything is written; a 206 is never accepted.
 
 **Slices wait for their turn.** The gateway sends one slice per pass at a time, the
-lowest `from` first, and at most four at once to one phone, not counting ones that have
-stood still for a minute. The requests for the
-others stay open and get nothing, not even headers, until their turn comes; at 1
-Mbit/s one slice takes more than a minute. That is normal, not a stall:
-`idle_timeout_ms` doesn't apply to them. The OS, or a proxy on the way, may still end a
-waiting request after about a minute, whatever timeout the app asked for (the iOS
-simulator does, with `NSURLErrorTimedOut`). Report that as `timeout`; for a slice that
-was still waiting it costs the download nothing (below). So a dropped link costs the slice being sent and what was
-buffered on the way, not a part of every slice. Asking for a slice again replaces the
-older request for it. The gateway repeats all its checks when the turn comes, so 401,
-403 and 412 can also arrive after a long wait. It ends a transfer when the phone's side
-takes no more data for 15 minutes.
+lowest `from` first, and at most four at once to one phone, not counting ones that
+have stood still for a minute. The requests for the others stay open and get nothing,
+not even headers, until their turn comes; at 1 Mbit/s one slice takes more than a
+minute. That is normal, not a stall: `idle_timeout_ms` doesn't apply to them. The OS
+may still drop a waiting request after about a minute, whatever timeout the app asked
+for. The iOS simulator does after about 65 s, and was seen to send it again by itself,
+under the same task number and without reporting anything; the platform does nothing
+about that. As a protection in case the OS does give a slice up
+(`NSURLErrorTimedOut`), or a proxy on the way ends the wait, report that as `timeout`
+or `network`: for a slice that was still waiting it costs the download nothing
+(below). So a dropped link costs the slice being sent and what was buffered on the
+way, not a part of every slice. Asking for a slice again replaces the older request
+for it. The gateway repeats all its checks when the turn comes, so 401, 403 and 412
+can also arrive after a long wait. It ends a transfer when the phone's side takes no
+more data for 15 minutes.
 
 What the platform does, besides the list above:
 
@@ -844,10 +847,10 @@ What happens when something goes wrong:
   slice of the download being saved in between fails the download. Saved slices stay,
   and Retry fetches the missing ones.
 - **A free failure** is repeated after about a second if the slice had waited for at
-  least 30 s, as when the OS gives up one whose turn hasn't come. One that is refused
-  sooner is repeated after about 1, 2, 4, 8 and 16 s, then every 30 s. A saved slice
-  lets all the others go at once. When the host is connected again after a drop,
-  whatever waits after a free failure goes at once, but at most once a minute.
+  least 30 s, as when the OS or a proxy gives up one whose turn hasn't come. One that
+  is refused sooner is repeated after about 1, 2, 4, 8 and 16 s, then every 30 s. A
+  saved slice lets all the others go at once. When the host is connected again after a
+  drop, whatever waits after a free failure goes at once, but at most once a minute.
 - **A pass request that gets no answer**, or 502, 503 or 504, is free in the same way.
   Other answers are not: 408, 425, 429, 500 and 505–599 are retried five times in a
   row, after about 0.5, 1, 2, 4 and 8 s.
@@ -863,9 +866,9 @@ What happens when something goes wrong:
   suspended meanwhile, that slice is asked for when verde is next woken, at least 30 s
   after the last try by the phone's wall clock, or opened. The OS wakes verde only for
   tasks it still has: without any, the slice waits until verde is opened. Silence
-  isn't judged in the background; the pass ends the repeats after an hour. Slices the
-  OS gave up while verde was suspended are asked for when it next wakes verde, and the
-  OS may delay those.
+  isn't judged in the background; the pass ends the repeats after an hour. Should the
+  OS give slices up while verde is suspended, they are asked for when it next wakes
+  verde, and it may delay those.
 - **The pass expires** (401): saved slices stay, tasks still waiting at the gateway end one
   by one, the slice being sent goes on, and the download waits (`waiting_for: app`)
   until verde is open to get a new pass. A
