@@ -42,6 +42,11 @@ const MAX_SUBAGENT_STOP_ATTEMPTS: usize = 40;
 /// Working-tree diffs run `git diff` inside the service; sample them every
 /// ~1.5s instead of on every poll tick.
 const DIFF_POLL_STRIDE: usize = 10;
+const RULES_UNCONFIRMED_MESSAGE = "Not sent. This chat is supervised, but OpenCode didn't confirm that it asks you first. Nothing was run. Update OpenCode, restart it with `opencode service restart`, then send again.";
+/// A project OpenCode opens for the first time needs a moment to load.
+const MAX_AGENT_LOAD_POLLS: usize = 100;
+const AGENT_LOAD_INTERVAL_MS: u64 = 100;
+const MAX_CHILD_SESSION_PAGES: usize = 50;
 /// Keep in sync with OPENCODE_SIGN_IN_REQUIRED_MESSAGE in desktop/src/utils.zig,
 /// which renders this exact text as a sign-in card.
 const SIGN_IN_REQUIRED_MESSAGE = "OpenCode is not signed in. Sign in, then send your message again.";
@@ -275,15 +280,27 @@ pub const Client = struct {
         allocator: std.mem.Allocator,
         request: provider_types.SendPromptRequest,
     ) !provider_types.SendPromptResult {
+        var rules_arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer rules_arena.deinit();
+        const rules = self.accessRules(rules_arena.allocator(), request) catch |err| return refuseUnconfirmedRules(self.allocator, request, err);
+
         const session_id = if (request.thread_id) |existing|
             try allocator.dupe(u8, existing)
         else
-            try self.createSession(allocator, request);
+            try self.createSession(allocator, request, rules);
         errdefer allocator.free(session_id);
 
         if (request.on_thread_id) |on_thread_id| {
             on_thread_id(request.stream_context, session_id);
         }
+
+        // Every turn: the chat may have been switched since the last one, and
+        // the user's own OpenCode settings may have changed.
+        self.applyAccessRules(rules_arena.allocator(), session_id, rules) catch |err| {
+            if (rules != null) return refuseUnconfirmedRules(self.allocator, request, asUnconfirmed(err));
+            // What still asks is answered with yes in a full-access chat.
+            log.warn("failed to lift OpenCode permission rules: {s}", .{@errorName(err)});
+        };
 
         if (request.thread_id != null) {
             if (request.thread_title) |thread_title| {
@@ -377,8 +394,8 @@ pub const Client = struct {
         return error.UnsupportedOperation;
     }
 
-    fn createSession(self: *Client, allocator: std.mem.Allocator, request: provider_types.SendPromptRequest) ![]u8 {
-        const body = try buildSessionCreateBody(self.allocator, request.thread_title, self.config.working_directory, request);
+    fn createSession(self: *Client, allocator: std.mem.Allocator, request: provider_types.SendPromptRequest, rules: ?[]const PermissionRule) ![]u8 {
+        const body = try buildSessionCreateBody(self.allocator, request.thread_title, self.config.working_directory, request, rules);
         defer self.allocator.free(body);
 
         const path = try self.apiPathAlloc("/session", .{}, null);
@@ -393,6 +410,119 @@ pub const Client = struct {
         const session = getObjectField(parsed.value, "data") orelse return error.MissingSessionId;
         const id = getOptionalObjectString(session, "id") orelse return error.MissingSessionId;
         return allocator.dupe(u8, id);
+    }
+
+    /// The permission rules a supervised turn runs under; null for full access.
+    fn accessRules(self: *Client, arena: std.mem.Allocator, request: provider_types.SendPromptRequest) !?[]const PermissionRule {
+        if (request.approval_policy == .never) return null;
+
+        const agent_id: ?[]const u8 = if (request.thread_id) |session_id| agent: {
+            const session = try self.fetchJson(arena, try self.sessionPath(arena, session_id));
+            break :agent getOptionalObjectString(session, "agent");
+        } else null;
+
+        // The agents are complete once the plugins are listed; before that,
+        // the user's own rules can still be missing from them.
+        var attempt: usize = 0;
+        while (attempt < MAX_AGENT_LOAD_POLLS) : (attempt += 1) {
+            if (requestShouldStop(request)) return error.OpencodeTurnInterrupted;
+            const plugins = self.fetchJson(arena, try self.scopedPath(arena, "/plugin", null)) catch |err| return asUnconfirmed(err);
+            if (plugins == .array and plugins.array.items.len > 0) break;
+            if (self.poll_interval_ms > 0) sleepMs(AGENT_LOAD_INTERVAL_MS);
+        } else return error.OpencodeRulesNotConfirmed;
+
+        const agents = self.fetchJson(arena, try self.scopedPath(arena, "/agent", null)) catch |err| return asUnconfirmed(err);
+        const agent = findAgent(agents, agent_id) orelse return error.OpencodeRulesNotConfirmed;
+        const own_rules = try parsePermissionRules(arena, getObjectField(agent, "permissions") orelse .null) orelse
+            return error.OpencodeRulesNotConfirmed;
+        return try supervisedRules(arena, own_rules);
+    }
+
+    /// Puts the rules on the chat and on every sub-agent it has, and returns
+    /// only once OpenCode reports them back. A sub-agent takes over the rules
+    /// its chat has when it starts, and keeps them until its own are changed.
+    /// Without rules, those of an earlier supervised turn are lifted.
+    fn applyAccessRules(self: *Client, arena: std.mem.Allocator, session_id: []const u8, rules: ?[]const PermissionRule) !void {
+        // The chat first: a sub-agent it starts meanwhile already has them.
+        try self.applySessionRules(arena, session_id, rules);
+
+        var pending: std.ArrayList([]const u8) = .empty;
+        try pending.append(arena, session_id);
+        var next: usize = 0;
+        while (next < pending.items.len) : (next += 1) {
+            const known = pending.items.len;
+            try self.appendChildSessions(arena, pending.items[next], &pending);
+            for (pending.items[known..]) |child_id| try self.applySessionRules(arena, child_id, rules);
+        }
+    }
+
+    fn applySessionRules(self: *Client, arena: std.mem.Allocator, session_id: []const u8, rules: ?[]const PermissionRule) !void {
+        const current = try self.fetchSessionRules(arena, session_id);
+        // Rules someone else gave the session are not Verde's to lift.
+        if (rules == null and !areSupervisedRules(current)) return;
+        const wanted: []const PermissionRule = rules orelse &.{};
+        if (samePermissionRules(current, wanted)) return;
+
+        const path = try self.sessionPath(arena, session_id);
+        const status = try self.requestStatus(.PATCH, path, try stringifyAlloc(arena, .{ .permissions = wanted }));
+        if (status != .ok and status != .no_content) return error.OpencodeRulesNotConfirmed;
+        if (!samePermissionRules(try self.fetchSessionRules(arena, session_id), wanted)) return error.OpencodeRulesNotConfirmed;
+    }
+
+    fn fetchSessionRules(self: *Client, arena: std.mem.Allocator, session_id: []const u8) ![]const PermissionRule {
+        const session = try self.fetchJson(arena, try self.sessionPath(arena, session_id));
+        const permissions = getObjectField(session, "permissions") orelse return &.{};
+        if (permissions == .null) return &.{};
+        return try parsePermissionRules(arena, permissions) orelse return error.OpencodeRulesNotConfirmed;
+    }
+
+    fn appendChildSessions(self: *Client, arena: std.mem.Allocator, parent_id: []const u8, out: *std.ArrayList([]const u8)) !void {
+        const first_new = out.items.len;
+        var cursor: ?[]const u8 = null;
+        for (0..MAX_CHILD_SESSION_PAGES) |_| {
+            const query = try std.fmt.allocPrint(arena, "limit={d}&{s}={s}", .{
+                THREAD_LIST_LIMIT,
+                if (cursor == null) "parentID" else "cursor",
+                cursor orelse parent_id,
+            });
+            const body = try self.fetchBody(arena, try self.scopedPath(arena, "/session", query));
+            const sessions = getObjectField(body, "data") orelse return error.OpencodeRequestFailed;
+            if (sessions != .array) return error.OpencodeRequestFailed;
+            if (sessions.array.items.len == 0) return;
+            for (sessions.array.items) |session| {
+                const parent = getOptionalObjectString(session, "parentID") orelse continue;
+                if (!std.mem.eql(u8, parent, parent_id)) continue;
+                const id = getOptionalObjectString(session, "id") orelse continue;
+                for (out.items[first_new..]) |known| {
+                    if (std.mem.eql(u8, known, id)) break;
+                } else try out.append(arena, id);
+            }
+            if (sessions.array.items.len < THREAD_LIST_LIMIT) return;
+            cursor = getOptionalObjectString(getObjectField(body, "cursor") orelse .null, "next") orelse return;
+        }
+        return error.OpencodeRequestFailed;
+    }
+
+    fn sessionPath(self: *Client, arena: std.mem.Allocator, session_id: []const u8) ![]const u8 {
+        return self.scopedPath(arena, try std.fmt.allocPrint(arena, "/session/{s}", .{session_id}), null);
+    }
+
+    fn scopedPath(self: *Client, arena: std.mem.Allocator, route: []const u8, query: ?[]const u8) ![]const u8 {
+        const path = try self.apiPathAlloc("{s}", .{route}, query);
+        defer self.allocator.free(path);
+        return arena.dupe(u8, path);
+    }
+
+    fn fetchJson(self: *Client, arena: std.mem.Allocator, path: []const u8) !std.json.Value {
+        return getObjectField(try self.fetchBody(arena, path), "data") orelse return error.OpencodeRequestFailed;
+    }
+
+    /// The parsed body lives as long as the arena.
+    fn fetchBody(self: *Client, arena: std.mem.Allocator, path: []const u8) !std.json.Value {
+        const response = try self.requestJson(.GET, path, null);
+        defer self.allocator.free(response.body);
+        if (response.status != .ok) return error.OpencodeRequestFailed;
+        return std.json.parseFromSliceLeaky(std.json.Value, arena, response.body, .{ .allocate = .alloc_always });
     }
 
     fn ensureSessionTitle(self: *Client, session_id: []const u8, title: []const u8) !void {
@@ -1308,6 +1438,113 @@ const AssistantSnapshot = struct {
         return self.error_message != null;
     }
 };
+
+/// The turn ends before its prompt is sent. Other causes, such as a session
+/// that is gone, keep their own message.
+fn refuseUnconfirmedRules(allocator: std.mem.Allocator, request: provider_types.SendPromptRequest, cause: anyerror) anyerror {
+    if (cause == error.OpencodeRulesNotConfirmed) reportPromptFailure(allocator, request, "{s}", .{RULES_UNCONFIRMED_MESSAGE});
+    return cause;
+}
+
+/// A request about the rules that OpenCode turns down is one it doesn't know.
+fn asUnconfirmed(err: anyerror) anyerror {
+    return if (err == error.OpencodeRequestFailed) error.OpencodeRulesNotConfirmed else err;
+}
+
+/// One of OpenCode's permission rules. The last one that matches decides.
+const PermissionRule = struct {
+    action: []const u8,
+    resource: []const u8,
+    effect: []const u8,
+
+    fn eql(a: PermissionRule, b: PermissionRule) bool {
+        return std.mem.eql(u8, a.action, b.action) and std.mem.eql(u8, a.resource, b.resource) and std.mem.eql(u8, a.effect, b.effect);
+    }
+};
+
+/// Supervised: OpenCode asks before everything except reading and searching.
+const SUPERVISED_FIRST_RULES = [_]PermissionRule{
+    .{ .action = "*", .resource = "*", .effect = "ask" },
+    .{ .action = "read", .resource = "*", .effect = "allow" },
+    .{ .action = "glob", .resource = "*", .effect = "allow" },
+    .{ .action = "grep", .resource = "*", .effect = "allow" },
+};
+/// Tools a supervised chat goes without. Verde has no view for OpenCode's
+/// question form, so the agent asks in its reply. The others are tools OpenCode
+/// has no approval for: automations, other sessions and new worktrees.
+const SUPERVISED_LAST_RULES = [_]PermissionRule{
+    .{ .action = "question", .resource = "*", .effect = "deny" },
+    .{ .action = "automation_*", .resource = "*", .effect = "deny" },
+    .{ .action = "opencode_session_*", .resource = "*", .effect = "deny" },
+    .{ .action = "opencode_worktree_create", .resource = "*", .effect = "deny" },
+};
+
+/// Session rules outrank the agent's own, among them the user's settings, so
+/// those are carried along: what they refuse stays refused and what they ask
+/// for still asks (reading `.env` files, by OpenCode's default). What they
+/// allow is asked for, except reading and searching. A folder outside the
+/// project that they name counts as reading; writing there asks by itself.
+fn supervisedRules(arena: std.mem.Allocator, own_rules: []const PermissionRule) ![]const PermissionRule {
+    var rules: std.ArrayList(PermissionRule) = .empty;
+    try rules.appendSlice(arena, &SUPERVISED_FIRST_RULES);
+    for (own_rules) |rule| {
+        if (!std.mem.eql(u8, rule.effect, "allow") or isReadingAction(rule.action)) {
+            try rules.append(arena, rule);
+            continue;
+        }
+        try rules.append(arena, .{ .action = rule.action, .resource = rule.resource, .effect = "ask" });
+        if (!std.mem.eql(u8, rule.action, "*")) continue;
+        for (SUPERVISED_FIRST_RULES[1..]) |reading| {
+            try rules.append(arena, .{ .action = reading.action, .resource = rule.resource, .effect = "allow" });
+        }
+    }
+    try rules.appendSlice(arena, &SUPERVISED_LAST_RULES);
+    return rules.items;
+}
+
+fn isReadingAction(action: []const u8) bool {
+    for ([_][]const u8{ "read", "glob", "grep", "external_directory" }) |reading| {
+        if (std.mem.eql(u8, action, reading)) return true;
+    }
+    return false;
+}
+
+fn areSupervisedRules(rules: []const PermissionRule) bool {
+    if (rules.len < SUPERVISED_FIRST_RULES.len + SUPERVISED_LAST_RULES.len) return false;
+    return samePermissionRules(rules[0..SUPERVISED_FIRST_RULES.len], &SUPERVISED_FIRST_RULES) and
+        samePermissionRules(rules[rules.len - SUPERVISED_LAST_RULES.len ..], &SUPERVISED_LAST_RULES);
+}
+
+fn samePermissionRules(a: []const PermissionRule, b: []const PermissionRule) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |left, right| {
+        if (!left.eql(right)) return false;
+    }
+    return true;
+}
+
+/// Null when a rule has a form Verde doesn't know.
+fn parsePermissionRules(arena: std.mem.Allocator, value: std.json.Value) !?[]const PermissionRule {
+    if (value != .array) return null;
+    const rules = try arena.alloc(PermissionRule, value.array.items.len);
+    for (value.array.items, rules) |item, *rule| rule.* = .{
+        .action = getOptionalObjectString(item, "action") orelse return null,
+        .resource = getOptionalObjectString(item, "resource") orelse return null,
+        .effect = getOptionalObjectString(item, "effect") orelse return null,
+    };
+    return rules;
+}
+
+/// A session without an agent of its own uses the default, which OpenCode
+/// lists first.
+fn findAgent(agents: std.json.Value, agent_id: ?[]const u8) ?std.json.Value {
+    if (agents != .array or agents.array.items.len == 0) return null;
+    const wanted = agent_id orelse return agents.array.items[0];
+    for (agents.array.items) |agent| {
+        if (std.mem.eql(u8, getOptionalObjectString(agent, "id") orelse continue, wanted)) return agent;
+    }
+    return null;
+}
 
 const PermissionRequester = enum { chat, subagent };
 
@@ -2961,6 +3198,7 @@ fn buildSessionCreateBody(
     title: ?[]const u8,
     directory: ?[]const u8,
     request: provider_types.SendPromptRequest,
+    rules: ?[]const PermissionRule,
 ) ![]u8 {
     var writer: std.Io.Writer.Allocating = .init(allocator);
     errdefer writer.deinit();
@@ -2979,6 +3217,10 @@ fn buildSessionCreateBody(
     if (request.model != null) {
         try stringify.objectField("model");
         try writeModelRef(&stringify, request);
+    }
+    if (rules) |value| {
+        try stringify.objectField("permissions");
+        try stringify.write(value);
     }
     try stringify.endObject();
     return writer.toOwnedSlice();
@@ -3422,6 +3664,56 @@ const FakeSubagent = struct {
     }
 };
 
+/// The chat `ses_1` with a sub-agent `ses_child`, both with rules that can be
+/// set and read back, as `applyAccessRules` uses them.
+const FakeRules = struct {
+    const Mode = enum { keeps, no_route, forgets };
+
+    mode: Mode = .keeps,
+    /// Looks at the plugins until OpenCode has loaded them.
+    loading: usize = 2,
+    rules: [2]?[]u8 = .{ null, null },
+    changes: usize = 0,
+    buffer: [8192]u8 = undefined,
+
+    const AGENTS =
+        \\{"data":[{"id":"build","permissions":[{"action":"*","resource":"*","effect":"allow"},{"action":"read","resource":"*.env","effect":"ask"},{"action":"shell","resource":"rm *","effect":"deny"},{"action":"shell","resource":"git *","effect":"allow"}]},{"id":"plan","permissions":[{"action":"edit","resource":"*","effect":"deny"}]}]}
+    ;
+
+    fn deinit(self: *FakeRules) void {
+        for (self.rules) |rules| if (rules) |text| std.testing.allocator.free(text);
+    }
+
+    fn respond(self: *FakeRules, method: std.http.Method, path: []const u8, target: []const u8, request_body: []const u8) !?FakeOpenCodeService.Reply {
+        if (std.mem.eql(u8, path, "/api/plugin")) {
+            if (self.loading == 0) return .{ .body = "{\"data\":[{\"id\":\"opencode.config\"}]}" };
+            self.loading -= 1;
+            return .{ .body = "{\"data\":[]}" };
+        }
+        if (std.mem.eql(u8, path, "/api/agent")) {
+            // Not complete before the plugins are.
+            return .{ .body = if (self.loading == 0) AGENTS else "{\"data\":[{\"id\":\"build\",\"permissions\":[]}]}" };
+        }
+        if (std.mem.eql(u8, path, "/api/session")) return .{
+            .body = if (std.mem.indexOf(u8, target, "parentID=ses_1") != null)
+                "{\"data\":[{\"id\":\"ses_child\",\"parentID\":\"ses_1\"}],\"cursor\":{}}"
+            else
+                "{\"data\":[],\"cursor\":{}}",
+        };
+        const index: usize = if (std.mem.eql(u8, path, "/api/session/ses_1")) 0 else if (std.mem.eql(u8, path, "/api/session/ses_child")) 1 else return null;
+        if (method == .PATCH) {
+            if (self.mode == .no_route) return .{ .status = .not_found, .body = "" };
+            self.changes += 1;
+            if (self.mode == .forgets) return .{ .status = .no_content, .body = "" };
+            const start = "{\"permissions\":".len;
+            if (self.rules[index]) |text| std.testing.allocator.free(text);
+            self.rules[index] = try std.testing.allocator.dupe(u8, request_body[start .. request_body.len - 1]);
+            return .{ .status = .no_content, .body = "" };
+        }
+        return .{ .body = try std.fmt.bufPrint(&self.buffer, "{{\"data\":{{\"id\":\"x\",\"permissions\":{s}}}}}", .{self.rules[index] orelse "null"}) };
+    }
+};
+
 /// Loopback stand-in for the OpenCode service routes `waitForPromptResult`
 /// polls. Bodies are fixed per fixture; interrupts are counted.
 const FakeOpenCodeService = struct {
@@ -3431,12 +3723,16 @@ const FakeOpenCodeService = struct {
     thread: ?std.Thread = null,
     stopping: std.atomic.Value(bool) = .init(false),
     interrupts: std.atomic.Value(usize) = .init(0),
+    prompts: std.atomic.Value(usize) = .init(0),
     messages_body: []const u8,
     /// Served for the first requests instead, while `earlier_polls` lasts.
     earlier_messages_body: []const u8 = "",
     earlier_polls: usize = 0,
     active_body: []const u8 = "{\"data\":{}}",
     subagent: ?FakeSubagent = null,
+    rules: ?FakeRules = null,
+
+    const Reply = struct { status: std.http.Status = .ok, body: []const u8 };
 
     fn start(self: *FakeOpenCodeService) !void {
         const io = self.threaded.io();
@@ -3455,6 +3751,7 @@ const FakeOpenCodeService = struct {
         if (self.thread) |thread| thread.join();
         self.listener.deinit(io);
         self.threaded.deinit();
+        if (self.rules) |*rules| rules.deinit();
     }
 
     fn serve(self: *FakeOpenCodeService) void {
@@ -3475,15 +3772,21 @@ const FakeOpenCodeService = struct {
         var server: std.http.Server = .init(&reader.interface, &writer.interface);
         var request = try server.receiveHead();
         const target = request.head.target;
+        const method = request.head.method;
         // Reading the body reuses the buffer the target points into.
-        const path = try std.testing.allocator.dupe(u8, target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len]);
-        defer std.testing.allocator.free(path);
-        var request_body_buf: [1024]u8 = undefined;
+        const full_target = try std.testing.allocator.dupe(u8, target);
+        defer std.testing.allocator.free(full_target);
+        const path = full_target[0 .. std.mem.indexOfScalar(u8, full_target, '?') orelse full_target.len];
+        var request_body_buf: [8192]u8 = undefined;
         const request_body = if (request.head.content_length != null)
             try request.readerExpectNone(&request_body_buf).allocRemaining(std.testing.allocator, .limited(request_body_buf.len))
         else
             "";
         defer std.testing.allocator.free(request_body);
+        if (self.rules) |*rules| if (try rules.respond(method, path, full_target, request_body)) |reply| {
+            return request.respond(reply.body, .{ .status = reply.status, .keep_alive = false });
+        };
+        if (std.mem.endsWith(u8, path, "/prompt")) _ = self.prompts.fetchAdd(1, .acq_rel);
         const subagent_body = if (self.subagent) |*subagent| subagent.respond(path, request_body) else null;
         const body = if (subagent_body) |text| text else if (std.mem.endsWith(u8, path, "/interrupt")) blk: {
             _ = self.interrupts.fetchAdd(1, .acq_rel);
@@ -3508,7 +3811,7 @@ const FakeOpenCodeService = struct {
 const FakeOpenCodeSink = struct {
     stop_after_polls: ?usize = null,
     polls: usize = 0,
-    failure_buffer: [256]u8 = undefined,
+    failure_buffer: [512]u8 = undefined,
     failure_len: usize = 0,
     approvals: usize = 0,
     approval_title_buffer: [128]u8 = undefined,
@@ -3689,6 +3992,76 @@ test "OpenCode stop ends the chat's sub-agents and no other session" {
     // The chat itself, once more for each look at which the report woke it.
     try std.testing.expectEqual(@as(usize, 3), service.interrupts.load(.acquire));
     try std.testing.expect(!service.subagent.?.other_session_touched.load(.acquire));
+}
+
+fn expectOpenCodeRules(expected: []const u8, actual: ?[]const u8) !void {
+    try std.testing.expectEqualStrings(expected, actual orelse return error.TestRulesMissing);
+}
+
+test "OpenCode asks in a supervised chat, except for reading and searching" {
+    const allocator = std.testing.allocator;
+    const supervised_rules =
+        \\[{"action":"*","resource":"*","effect":"ask"},{"action":"read","resource":"*","effect":"allow"},{"action":"glob","resource":"*","effect":"allow"},{"action":"grep","resource":"*","effect":"allow"},
+    ++
+        \\{"action":"*","resource":"*","effect":"ask"},{"action":"read","resource":"*","effect":"allow"},{"action":"glob","resource":"*","effect":"allow"},{"action":"grep","resource":"*","effect":"allow"},
+    ++
+        // The user's own rules: refused stays refused, allowed is asked for.
+        \\{"action":"read","resource":"*.env","effect":"ask"},{"action":"shell","resource":"rm *","effect":"deny"},{"action":"shell","resource":"git *","effect":"ask"},
+    ++
+        \\{"action":"question","resource":"*","effect":"deny"},{"action":"automation_*","resource":"*","effect":"deny"},{"action":"opencode_session_*","resource":"*","effect":"deny"},{"action":"opencode_worktree_create","resource":"*","effect":"deny"}]
+    ;
+    var service: FakeOpenCodeService = .{ .threaded = .init(allocator, .{}), .messages_body = "", .rules = .{} };
+    try service.start();
+    defer service.stop();
+    var client = try fakeOpenCodeClient(&service);
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // From full access to supervised: the chat and its earlier sub-agent.
+    const supervised: provider_types.SendPromptRequest = .{ .prompt = "", .thread_id = "ses_1", .approval_policy = .on_request };
+    try client.applyAccessRules(arena, "ses_1", try client.accessRules(arena, supervised));
+    for (service.rules.?.rules) |rules| try expectOpenCodeRules(supervised_rules, rules);
+    // The next supervised turn finds them in place.
+    try client.applyAccessRules(arena, "ses_1", try client.accessRules(arena, supervised));
+    try std.testing.expectEqual(@as(usize, 2), service.rules.?.changes);
+
+    // Back to full access: lifted from both, and rules of others stay.
+    const full: provider_types.SendPromptRequest = .{ .prompt = "", .thread_id = "ses_1", .approval_policy = .never };
+    try std.testing.expect(try client.accessRules(arena, full) == null);
+    try client.applyAccessRules(arena, "ses_1", null);
+    for (service.rules.?.rules) |rules| try expectOpenCodeRules("[]", rules);
+    const others = [_]PermissionRule{.{ .action = "edit", .resource = "*", .effect = "deny" }};
+    try client.applySessionRules(arena, "ses_1", &others);
+    try client.applyAccessRules(arena, "ses_1", null);
+    try expectOpenCodeRules("[{\"action\":\"edit\",\"resource\":\"*\",\"effect\":\"deny\"}]", service.rules.?.rules[0]);
+
+    // A new session has them from its first moment.
+    const body = try buildSessionCreateBody(allocator, "Title", null, supervised, try client.accessRules(arena, supervised));
+    defer allocator.free(body);
+    try std.testing.expectEqualStrings("{\"title\":\"Title\",\"permissions\":" ++ supervised_rules ++ "}", body);
+}
+
+test "OpenCode supervised prompt is not sent when the rules are not confirmed" {
+    for ([_]FakeRules.Mode{ .no_route, .forgets }) |mode| {
+        var service: FakeOpenCodeService = .{ .threaded = .init(std.testing.allocator, .{}), .messages_body = "", .rules = .{ .mode = mode } };
+        try service.start();
+        defer service.stop();
+        var client = try fakeOpenCodeClient(&service);
+        defer client.deinit();
+
+        var sink: FakeOpenCodeSink = .{};
+        try std.testing.expectError(error.OpencodeRulesNotConfirmed, client.sendPrompt(std.testing.allocator, .{
+            .prompt = "hello",
+            .thread_id = "ses_1",
+            .stream_context = &sink,
+            .approval_policy = .on_request,
+            .on_failure = FakeOpenCodeSink.onFailure,
+        }));
+        try std.testing.expectEqualStrings(RULES_UNCONFIRMED_MESSAGE, sink.failure());
+        try std.testing.expectEqual(@as(usize, 0), service.prompts.load(.acquire));
+    }
 }
 
 test "OpenCode follow-up waits for its own prompt instead of taking the last reply" {

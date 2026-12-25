@@ -50,9 +50,9 @@ pub fn parse(text: ?[]const u8) error{InvalidParams}!?Level {
 
 /// Whether this provider's agent can be made to ask at all. When it asks is up
 /// to the agent: Codex works in its sandbox without asking, and never asks for
-/// Verde's own tools (providers/mcp.zig). OpenCode allows everything unless its
-/// user set it up otherwise, Pi has no approvals at all, and what a custom agent
-/// does is up to that agent.
+/// Verde's own tools (providers/mcp.zig). OpenCode asks in a supervised chat
+/// (providers/opencode.zig), but isn't offered to agents for one yet. Pi has no
+/// approvals at all, and what a custom agent does is up to that agent.
 pub fn asksFirst(provider: provider_types.Provider) bool {
     return switch (provider) {
         .claude, .codex, .cursor, .grok, .antigravity, .fx, .muse => true,

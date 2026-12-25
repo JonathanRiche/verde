@@ -81,6 +81,23 @@ Install [OpenCode](https://github.com/anomalyco/opencode) and verify `opencode`
 is on `PATH`. Verde starts `opencode serve` on demand when an OpenCode thread
 begins.
 
+In a **Supervised** thread OpenCode asks before everything except reading and
+searching: each request becomes an approval card in Verde, also those of its
+sub-agents and those for connected tools. Reading a `.env` file asks by OpenCode's
+default, and so does any file outside the project; searching inside the project
+covers `.env` files without asking. What your own OpenCode settings refuse stays
+refused, and what they allow is still asked for. In a supervised thread OpenCode
+puts its questions in its reply, and goes without its tools for automations, other
+sessions and new worktrees, which have no approval of their own.
+
+Verde sets these rules on the OpenCode session at every turn and lifts them when
+you switch to **Full access**; your OpenCode settings files are not changed. If
+OpenCode doesn't confirm the rules, Verde doesn't send the message and the chat
+says why. Switching an existing thread needs OpenCode 2.0.4 or newer.
+
+If you answered a request with *always* in OpenCode itself, OpenCode keeps that
+answer for the project and doesn't ask for it again, in Verde either.
+
 OpenCode does not have a Codex-style speed tier concept, so the **Speed** row is
 hidden when OpenCode is selected.
 

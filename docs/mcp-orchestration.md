@@ -57,9 +57,9 @@ result's `access_mode` says what the chat got, and `access_note` why.
   and the chat says why. Verde's own tools don't ask first in Codex, so a
   supervised Codex chat can still use them, including to write to a terminal and
   to answer for chats it opened.
-- Verde can't make OpenCode, Pi and custom agents ask before they act. Where a
-  chat would have to be supervised, these are refused rather than opened as
-  supervised in name only.
+- Verde can't make Pi and custom agents ask before they act. Where a chat would
+  have to be supervised, these are refused rather than opened as supervised in
+  name only. OpenCode is refused there as well.
 - An agent whose chat Verde can't tell gets the lowest level of the running
   chats it could be. Over MCP these are the chats whose agent has no key (see
   below). For the `verde` command, which never carries one, it is every running
