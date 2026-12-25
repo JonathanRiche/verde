@@ -1716,7 +1716,7 @@ fn antigravityHookCommandAllocForOs(
     return writer.toOwnedSlice();
 }
 
-fn mergeAntigravityHooksAlloc(allocator: std.mem.Allocator, existing: []const u8, hook_path: []const u8) ![]u8 {
+pub fn mergeAntigravityHooksAlloc(allocator: std.mem.Allocator, existing: []const u8, hook_path: []const u8) ![]u8 {
     const source = if (std.mem.trim(u8, existing, &std.ascii.whitespace).len == 0) "{}" else existing;
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, source, .{});
     defer parsed.deinit();

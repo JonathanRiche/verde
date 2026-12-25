@@ -443,3 +443,45 @@ test "custom agent turn fails when its agent is killed mid-reply" {
         }
     });
 }
+
+test "a supervised custom agent chat says before the reply that Verde can't make it ask" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const Seen = struct {
+        notices: usize = 0,
+        replied: bool = false,
+
+        fn event(context: ?*anyopaque, update: provider_types.StreamEvent) void {
+            const seen: *@This() = @ptrCast(@alignCast(context.?));
+            if (update != .supervised_notice or seen.replied) return;
+            if (std.mem.eql(u8, update.supervised_notice.body, SUPERVISED_NOTICE)) seen.notices += 1;
+        }
+
+        fn delta(context: ?*anyopaque, _: []const u8) void {
+            const seen: *@This() = @ptrCast(@alignCast(context.?));
+            seen.replied = true;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const executable = try acp.writeTestAgentAlloc(allocator, tmp.dir, "printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"stopReason\":\"end_turn\"}}\\n' \"$id\"");
+    defer allocator.free(executable);
+    var client = try Client.init(allocator, .{ .cwd = std.fs.path.dirname(executable).? });
+    defer client.deinit();
+    var id = "test".*;
+    const agent: custom_agents.Agent = .{ .id = &id, .name = &id, .command = executable };
+    for ([_]provider_types.ApprovalPolicy{ .on_request, .never }, [_]usize{ 1, 0 }) |policy, notices| {
+        var seen: Seen = .{};
+        const reply = try client.sendPromptAcp(allocator, agent, null, .{
+            .prompt = "hi",
+            .approval_policy = policy,
+            .stream_context = &seen,
+            .on_stream_delta = Seen.delta,
+            .on_stream_event = Seen.event,
+        });
+        defer allocator.free(reply.thread_id);
+        defer allocator.free(reply.reply_text);
+        try std.testing.expect(seen.replied);
+        try std.testing.expectEqual(notices, seen.notices);
+    }
+}

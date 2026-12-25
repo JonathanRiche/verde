@@ -1080,43 +1080,63 @@ const PROJECT_CONFIG_FOLDERS = [_][]const u8{ ".agents", ".agent", "_agents", "_
 /// agy asks for nothing a hook approves, or when the person's settings allow
 /// everything. Neither can be switched off for one chat.
 fn supervisedNotice(look: *supervised_notice.Look, env: *const std.process.Environ.Map, cwd: []const u8) error{OutOfMemory}!?[]const u8 {
-    if (supervised_notice.homeFolder(env)) |home| switch (try look.readJson(try look.path(&.{ home, ".gemini", "antigravity-cli", "settings.json" }))) {
-        // agy asks as usual when it can't read them.
-        .absent, .unreadable => {},
-        .found => |settings| {
-            // The person's own rule to ask first beats all of it.
-            if (asksForEveryCommand(settings)) return null;
-            if (std.mem.eql(u8, supervised_notice.stringField(settings, "toolPermission") orelse "", "always-proceed")) {
-                try look.add(&look.own, "Your Antigravity settings allow every command (`always-proceed`).");
-                return look.text();
+    if (supervised_notice.homeFolder(env)) |home| {
+        const gemini = try look.path(&.{ home, ".gemini" });
+        switch (try look.readJson(try look.path(&.{ gemini, "antigravity-cli", "settings.json" }))) {
+            // agy asks as usual when it can't read them.
+            .absent, .unreadable => {},
+            .found => |settings| {
+                // The person's own rule to ask first beats all of it.
+                if (asksForEveryCommand(settings)) return null;
+                if (std.mem.eql(u8, supervised_notice.stringField(settings, "toolPermission") orelse "", "always-proceed")) {
+                    try look.add(&look.own, "Your Antigravity settings allow every command (`always-proceed`).");
+                    return look.text();
+                }
+            },
+        }
+        for ([_][]const u8{ "config", "antigravity-cli" }) |name| for (try hookFiles(look, gemini, name)) |file| {
+            switch (try readHooks(look, try look.path(&.{ gemini, file }))) {
+                .cannot_approve => {},
+                .can_approve => try look.add(&look.own, "Your own Antigravity hooks can approve commands."),
+                .unreadable => try look.add(&look.own, "Your Antigravity hooks can't be read, so Verde treats them as ones that can approve commands."),
             }
-        },
-    };
+        };
+    }
     const folders = try look.projectFolders(cwd);
     const top = folders[folders.len - 1];
-    for (folders) |folder| for (PROJECT_CONFIG_FOLDERS) |name| {
-        const config = try look.path(&.{ folder, name });
-        try lookAtHooks(look, top, config, try look.arena.print("{s}/hooks.json", .{name}));
-        var plugins = std.Io.Dir.cwd().openDir(look.io, try look.path(&.{ config, "plugins" }), .{ .iterate = true }) catch continue;
-        defer plugins.close(look.io);
-        var entries = plugins.iterate();
-        while (entries.next(look.io) catch null) |entry| {
-            try lookAtHooks(look, top, config, try look.arena.print("{s}/plugins/{s}/hooks.json", .{ name, entry.name }));
-        }
+    for (folders) |folder| for (PROJECT_CONFIG_FOLDERS) |name| for (try hookFiles(look, folder, name)) |file| {
+        const path = try look.path(&.{ folder, file });
+        const list = switch (try readHooks(look, path)) {
+            .cannot_approve => continue,
+            .can_approve => &look.project,
+            .unreadable => &look.unread,
+        };
+        // agy leaves out files that a link brings in from outside the project.
+        if (try look.isInside(top, path)) try look.add(list, file);
     };
     return look.text();
 }
 
-/// Looks at the hooks file `name`, which starts with the name of the folder `config`.
-fn lookAtHooks(look: *supervised_notice.Look, top: []const u8, config: []const u8, name: []const u8) error{OutOfMemory}!void {
-    const file = try look.path(&.{ std.fs.path.dirname(config) orelse return, name });
-    const list = switch (try look.readJson(file)) {
-        .absent => return,
-        .unreadable => &look.unread,
-        .found => |groups| if (hooksApprove(groups)) &look.project else return,
+/// The hooks files agy may read in `folder`'s config folder `name`: its own and
+/// those of the plugins in it. The paths start with `name`.
+fn hookFiles(look: *supervised_notice.Look, folder: []const u8, name: []const u8) error{OutOfMemory}![]const []const u8 {
+    var files: std.ArrayList([]const u8) = .empty;
+    try files.append(look.arena, try look.arena.print("{s}/hooks.json", .{name}));
+    var plugins = std.Io.Dir.cwd().openDir(look.io, try look.path(&.{ folder, name, "plugins" }), .{ .iterate = true }) catch return files.items;
+    defer plugins.close(look.io);
+    var entries = plugins.iterate();
+    while (entries.next(look.io) catch null) |entry| {
+        try files.append(look.arena, try look.arena.print("{s}/plugins/{s}/hooks.json", .{ name, entry.name }));
+    }
+    return files.items;
+}
+
+fn readHooks(look: *supervised_notice.Look, file: []const u8) error{OutOfMemory}!enum { cannot_approve, can_approve, unreadable } {
+    return switch (try look.readJson(file)) {
+        .absent => .cannot_approve,
+        .unreadable => .unreadable,
+        .found => |groups| if (hooksApprove(groups)) .can_approve else .cannot_approve,
     };
-    // agy leaves out files that a link brings in from outside the project.
-    if (try look.isInside(top, file)) try look.add(list, name);
 }
 
 /// Whether a hooks file has a hook that can approve commands. The file maps
@@ -2092,8 +2112,31 @@ test "antigravity supervised chats say what runs without a question" {
     try folders.tmp.dir.symLink(std.testing.io, "../elsewhere", "project/.agents", .{});
     try folders.expectNotice(null, "project", supervisedNotice, .{});
 
+    // Verde's own hook only listens.
+    const OWN_HOOKS = "Your own Antigravity hooks can approve commands.";
+    const verde = try @import("hooks.zig").mergeAntigravityHooksAlloc(folders.arena.allocator(), "{}", "/x/verde-antigravity-notify-hook.sh");
+    try folders.put("home/.gemini/config/hooks.json", verde);
+    try folders.expectNotice(null, "project", supervisedNotice, .{});
+    const both = try @import("hooks.zig").mergeAntigravityHooksAlloc(folders.arena.allocator(), HOOK, "/x/verde-antigravity-notify-hook.sh");
+    try folders.put("home/.gemini/config/hooks.json", both);
+    try folders.expectNotice(OWN_HOOKS ++ MAY_RUN, "project", supervisedNotice, .{});
+    try folders.put("home/.gemini/config/hooks.json", "// {");
+    try folders.expectNotice("Your Antigravity hooks can't be read, so Verde treats them as ones that can approve commands." ++ MAY_RUN, "project", supervisedNotice, .{});
+    try folders.remove("home/.gemini/config");
+    for ([_][]const u8{ "config/plugins/p", "antigravity-cli", "antigravity-cli/plugins/p" }) |name| {
+        const file = try folders.arena.allocator().print("home/.gemini/{s}/hooks.json", .{name});
+        try folders.put(file, HOOK);
+        try folders.expectNotice(OWN_HOOKS ++ MAY_RUN, "project", supervisedNotice, .{});
+        try folders.remove(file);
+    }
+    // Here a link does count.
+    try folders.remove("home/.gemini/config");
+    try folders.tmp.dir.symLink(std.testing.io, "../../elsewhere", "home/.gemini/config", .{});
+    try folders.expectNotice(OWN_HOOKS ++ MAY_RUN, "project", supervisedNotice, .{});
+
     const OWN = "home/.gemini/antigravity-cli/settings.json";
     try folders.put("project/_agents/hooks.json", HOOK);
+    try folders.expectNotice(OWN_HOOKS ++ " This project's `_agents/hooks.json` can approve commands, and Verde can't turn that off." ++ MAY_RUN, "project", supervisedNotice, .{});
     try folders.put(OWN, "{\"toolPermission\":\"always-proceed\"}");
     try folders.expectNotice("Your Antigravity settings allow every command (`always-proceed`)." ++ MAY_RUN, "project", supervisedNotice, .{});
     try folders.put(OWN, "{\"toolPermission\":\"always-proceed\",\"permissions\":{\"ask\":[\"command(*)\",\"unsandboxed(*)\"]}}");
