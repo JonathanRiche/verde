@@ -268,7 +268,7 @@ internal fun CompanionSheet(
                                 workspaces.filter { it.workspace_id != active.workspace_id }.flatMap { it.threads }
                         }
                         CompanionConversation(transcript, active, knownThreads, voice, onBrain = { brainOnly = true },
-                            onSelection = { companion.persistBrain(active, it) },
+                            onSelection = { choice, picked -> companion.persistBrain(active, choice, transcript.composer.takeIf { picked }) },
                             onCitation = { onCitation(active.workspace_id, it) },
                             onMention = onMention,
                             onOpenThread = { childId -> onOpenChat(knownThreads.find { it.thread_id == childId }?.workspace_id ?: active.workspace_id, childId) },
@@ -580,8 +580,8 @@ internal fun CompanionConversation(model: TranscriptModel, active: CompanionEntr
     onMention: (MentionRef) -> Unit = {},
     /** R2: crew pills, Remembered chips and needs-you cards among the rows (the full companion screen). */
     inline: (List<TranscriptItem>) -> List<TranscriptItem> = { it },
-    /** R3: the composer's model/effort/speed changed; the companion's brain follows. */
-    onSelection: ((ChatSelection) -> Unit)? = null,
+    /** R3: the composer's model/effort/speed; the companion's brain follows. `picked` is false for what the chat opened with. */
+    onSelection: ((selection: ChatSelection, picked: Boolean) -> Unit)? = null,
     onRetry: () -> Unit = model::retry,
     onHosts: () -> Unit = {},
     crew: CompanionCrew? = null,
@@ -636,8 +636,9 @@ internal fun CompanionConversation(model: TranscriptModel, active: CompanionEntr
         val mic: (@Composable () -> Unit)? = if (voice != null && voice.available) ({ MicButton(voice, model, name) }) else null
         // R3: the same model + effort chip and menu as any chat (effort, speed, access where offered).
         val selection = state.composer?.selection
+        val opened = remember(model) { booleanArrayOf(false) }
         LaunchedEffect(selection?.provider, selection?.model, selection?.effort, selection?.speed) {
-            if (selection != null) onSelection?.invoke(selection)
+            if (selection != null) { onSelection?.invoke(selection, opened[0]); opened[0] = true }
         }
         if (crew != null && crew.summary.active_count > 0L) {
             CompanionCrewStrip(

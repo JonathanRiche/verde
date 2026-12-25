@@ -465,6 +465,21 @@ internal fun companionError(error: LocalError?): String = when (error?.code) {
     else -> error.message.ifBlank { "Something went wrong. Try again." }
 }
 
+/** Why a choice made in the companion's composer wasn't saved. Same wording as iOS's `companionBrainErrorText`. */
+internal fun brainSaveError(code: String?): String = when (code) {
+    "offline", "unavailable", "not_loaded" -> "Couldn't reach the computer, so that change wasn't saved."
+    // Sent, but the answer never came: it may have been saved.
+    null, "failed", "network", "timeout", "cancelled", "server_unavailable" -> "Lost the connection while saving. Check the setting and try again."
+    "insufficient_scope", "scope_denied" -> "This phone isn't allowed to change companions. Pair again with chat access."
+    "companion_busy" -> "Your companion is still working. Wait for the current turn to finish, then try again."
+    "not_found" -> "That companion was removed on another device."
+    else -> "The computer didn't accept that change, so it wasn't saved."
+}
+
+/** What [entry] has saved, as a composer selection ("" is the harness default). Access is the chat's own. */
+internal fun savedSelection(entry: CompanionEntry) = ChatSelection(provider = entry.provider.ifEmpty { null }, model = entry.model.ifEmpty { null },
+    effort = entry.effort.ifEmpty { null }, speed = entry.speed.ifEmpty { null })
+
 /** One `companion_update`: only non-null fields change. */
 internal data class CompanionPatch(
     val name: String? = null, val look: String? = null, val shape: String? = null, val color: String? = null,
@@ -1051,13 +1066,26 @@ internal class CompanionModel(
 
     /**
      * R3: the companion composer's model/effort/speed chip changed the thread's selection; the
-     * companion's brain follows, so new conversations and routines use it too.
+     * companion's brain follows, so new conversations and routines use it too. A failed save is
+     * reported in [composer], which then shows what is saved; null when the user didn't pick
+     * [selection] (the chat already had it when it opened).
      */
-    fun persistBrain(entry: CompanionEntry, selection: ChatSelection) {
+    fun persistBrain(entry: CompanionEntry, selection: ChatSelection, composer: ComposerModel?) {
+        val turn = (brainSaves[entry.id] ?: 0) + 1
+        brainSaves[entry.id] = turn
         val patch = brainPatch(entry, selection) ?: return
-        val s = session ?: return
-        scope.launch { try { s.update(entry.id, patch) } catch (e: CancellationException) { throw e } catch (_: Exception) { } }
+        val s = session
+        scope.launch {
+            val result = if (s == null) CompanionSave.Failed("", "offline") else try { s.update(entry.id, patch) }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { CompanionSave.Failed("", null) }
+            if (composer == null || result !is CompanionSave.Failed || brainSaves[entry.id] != turn) return@launch
+            val saved = s?.view?.value?.companions?.firstOrNull { it.id == entry.id } ?: entry
+            composer.selectionRefused(selection, savedSelection(saved), brainSaveError(result.code))
+        }
     }
+    /** The newest composer save per companion: a failure an even newer choice replaced stays quiet. */
+    private val brainSaves = HashMap<String, Int>()
 
     // ---- R2 panels and actions ----
 

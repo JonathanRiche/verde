@@ -853,7 +853,7 @@ internal fun CompanionScreen(
                         CompanionConversation(transcript, entry, known, voice, onBrain = onEdit, onCitation = { onCitation(entry.workspace_id, it) },
                             onOpenThread = { childId -> onOpenChat(known.find { it.thread_id == childId }?.workspace_id ?: entry.workspace_id, childId) },
                             onMention = onMention, inline = inline,
-                            onSelection = { companion.persistBrain(entry, it) }, onRetry = onRetry, onHosts = onHosts,
+                            onSelection = { choice, picked -> companion.persistBrain(entry, choice, transcript.composer.takeIf { picked }) }, onRetry = onRetry, onHosts = onHosts,
                             crew = activeCrew, onOpenCrewChat = onOpenChat,
                             workspaceLabels = remember(workspaces) { workspaceLabels(workspaces) })
                     } else Column(Modifier.fillMaxSize().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally,

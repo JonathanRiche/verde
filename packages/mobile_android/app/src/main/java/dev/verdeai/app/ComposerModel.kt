@@ -661,6 +661,24 @@ internal class ComposerModel(
         }
     }
 
+    /**
+     * The companion couldn't save [refused]: shows [saved] again, and says [why]. A choice made since
+     * then is left alone.
+     */
+    fun selectionRefused(refused: ChatSelection, saved: ChatSelection, why: String) {
+        scope.launch {
+            selectionLock.withLock {
+                val now = chat.latestComposer()?.selection ?: return@withLock
+                if (now.copy(access = null) != refused.copy(access = null)) return@withLock
+                val version = selectionVersion
+                val op = choose(saved.copy(access = now.access))
+                // The saved model may no longer offer the saved effort or speed.
+                if (op?.state == "failed" && op.error?.code == "invalid_selection") choose(saved.copy(access = now.access, effort = null, speed = null))
+                if (version == selectionVersion) notice = why
+            }
+        }
+    }
+
     private suspend fun choose(s: ChatSelection) = chat.dispatch { id, n, w -> EventComposerSelect(now_ms=n, wall_time_ms=w, intent_id=id,
         workspace_id=workspaceId, thread_id=threadId, provider=s.provider, model=s.model, effort=s.effort, access=s.access, speed=s.speed) }
 
