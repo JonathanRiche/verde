@@ -633,9 +633,9 @@ pub const Client = struct {
                 }
             } else if (std.mem.eql(u8, method, "approval/requested")) {
                 emitApprovalProgress(request, params);
-                try decideApproval(allocator, &proc, request, params, &approval_answer_id);
+                try decideApproval(allocator, &proc, request, session_id, params, &approval_answer_id);
             } else if (std.mem.eql(u8, method, "approval/updated")) {
-                if (approvalStillOpen(params)) try decideApproval(allocator, &proc, request, params, &approval_answer_id);
+                if (approvalStillOpen(params)) try decideApproval(allocator, &proc, request, session_id, params, &approval_answer_id);
             } else if (std.mem.eql(u8, method, "session/todoListChanged")) {
                 emitTodoEvent(request, params);
             } else if (std.mem.eql(u8, method, "session/tokenUsage")) {
@@ -1761,6 +1761,7 @@ fn decideApproval(
     allocator: std.mem.Allocator,
     proc: *acp.Process,
     request: provider_types.SendPromptRequest,
+    own_session_id: []const u8,
     params: std.json.Value,
     answer_id: *i64,
 ) !void {
@@ -1772,12 +1773,15 @@ fn decideApproval(
     const command = if (acp.getObjectField(params, "subject")) |subject| acp.getOptionalObjectString(subject, "command") else null;
     const tool_name = acp.getOptionalObjectString(params, "toolName") orelse if (command != null) "bash" else "Muse tool";
     const raw_args = acp.getOptionalObjectString(params, "rawArgs") orelse command orelse "";
-    const decision = if ((request.approval_policy orelse .on_request) == .never)
+    const foreign = acp.isFromAnotherSession(params, own_session_id);
+    const foreign_title = if (foreign) try std.fmt.allocPrint(allocator, "From another Muse session: {s}", .{tool_name}) else null;
+    defer if (foreign_title) |title| allocator.free(title);
+    const decision = if (!foreign and acp.shouldAutoApprovePermission(request))
         provider_types.ApprovalDecision.approve
     else if (request.on_approval_request) |callback|
         callback(request.stream_context, .{
             .call_id = approval_id,
-            .title = tool_name,
+            .title = foreign_title orelse tool_name,
             .body = raw_args,
             .tool = if (approvalCallId(params)) |id| .{ .call_id = id, .title = "", .kind = toolKind(tool_name) } else null,
         })
@@ -2709,6 +2713,8 @@ const FixtureRun = struct {
     folders: usize = 0,
     messages: usize = 0,
     asked: usize = 0,
+    /// How many of those cards said they come from another session.
+    asked_foreign: usize = 0,
     asked_unnamed: bool = false,
 
     fn deinit(self: FixtureRun, a: std.mem.Allocator) void {
@@ -2735,6 +2741,8 @@ const FixtureMuse = struct {
     decisions: []const u8 = "0",
     bwrap: enum { works, missing, fails } = .works,
     temp_folder: bool = true,
+    /// The session those decisions are for.
+    asking: []const u8 = "s1",
 
     fn approvalMode(self: FixtureMuse) []const u8 {
         return if (builtin.os.tag == .linux and self.bwrap == .works) "onRequest" else "promptUnmatched";
@@ -2749,7 +2757,7 @@ fn runFixture(a: std.mem.Allocator, muse: FixtureMuse, base: provider_types.Send
         \\#!/bin/sh
         \\printf '%s\n' "$*" > "$0.args"
         \\printf '%s\n' "${TMPDIR-}" "${TMP-}" "${TEMP-}" > "$0.env"
-        \\decided=0; needed=$(cat "$0.decisions"); used=' '
+        \\decided=0; needed=$(cat "$0.decisions"); asking=$(cat "$0.asking"); used=' '
         \\finish() {
         \\  echo '{"method":"item/started","params":{"item":{"kind":"toolCallArguments","itemId":"p1","turnId":"t1","callId":"c1","tool":"bash","status":"inProgress"}}}'
         \\  echo '{"method":"item/completed","params":{"item":{"kind":"toolCallArguments","itemId":"p1","turnId":"t1","callId":"c1","tool":"bash","status":"completed"}}}'
@@ -2758,7 +2766,7 @@ fn runFixture(a: std.mem.Allocator, muse: FixtureMuse, base: provider_types.Send
         \\  echo '{"method":"turn/completed","params":{"turnId":"t1","terminal":"completed"}}'
         \\}
         \\approval() {
-        \\  printf '{"method":"approval/%s","params":{"sessionId":"s1","approvalId":"a1","currentRequirementId":{"approvalId":"a1","sourceIndex":%s},"availableChoices":[{"choiceId":"allow_once","decision":"approved","scope":"once"},{"choiceId":"abort","decision":"abort","scope":"once"}],"subject":{"kind":"shell","command":"one && two"}%s}}\n' "$1" "$2" "$3"
+        \\  printf '{"method":"approval/%s","params":{"sessionId":"%s","approvalId":"a1","currentRequirementId":{"approvalId":"a1","sourceIndex":%s},"availableChoices":[{"choiceId":"allow_once","decision":"approved","scope":"once"},{"choiceId":"abort","decision":"abort","scope":"once"}],"subject":{"kind":"shell","command":"one && two"}%s}}\n' "$1" "$asking" "$2" "$3"
         \\}
         \\while IFS= read -r line; do
         \\  printf '%s\n' "$line" >> "$0.sent"
@@ -2796,8 +2804,8 @@ fn runFixture(a: std.mem.Allocator, muse: FixtureMuse, base: provider_types.Send
     , .flags = .{ .permissions = .fromMode(0o755) } });
     const mode = try a.print("{{\"id\":3,\"result\":{{\"applyOutcome\":\"completed\",\"effectiveMode\":{{\"mode\":\"{s}\"}}}}}}", .{muse.approvalMode()});
     defer a.free(mode);
-    const answers = .{ .version = muse.version, .setup = muse.setup, .mode = muse.mode orelse mode, .decisions = muse.decisions };
-    inline for (.{ "version", "setup", "mode", "decisions" }) |name| {
+    const answers = .{ .version = muse.version, .setup = muse.setup, .mode = muse.mode orelse mode, .decisions = muse.decisions, .asking = muse.asking };
+    inline for (.{ "version", "setup", "mode", "decisions", "asking" }) |name| {
         const line = try a.print("{s}\n", .{@field(answers, name)});
         defer a.free(line);
         try tmp.dir.writeFile(io, .{ .sub_path = "muse." ++ name, .data = line });
@@ -2839,7 +2847,10 @@ fn runFixture(a: std.mem.Allocator, muse: FixtureMuse, base: provider_types.Send
         fn note(context: ?*anyopaque, approval: provider_types.ApprovalRequest) provider_types.ApprovalDecision {
             const target: *FixtureRun = @ptrCast(@alignCast(context.?));
             target.asked += 1;
-            if (!std.mem.eql(u8, approval.title, "bash") or !std.mem.eql(u8, approval.body, "one && two")) target.asked_unnamed = true;
+            const prefix = "From another Muse session: ";
+            const foreign = std.mem.startsWith(u8, approval.title, prefix);
+            if (foreign) target.asked_foreign += 1;
+            if (!std.mem.eql(u8, approval.title[if (foreign) prefix.len else 0..], "bash") or !std.mem.eql(u8, approval.body, "one && two")) target.asked_unnamed = true;
             return .approve;
         }
     }.note;
@@ -3024,6 +3035,7 @@ test "Muse asks once for each decision and finishes the turn" {
         defer supervised.deinit(a);
         try std.testing.expectEqual(count, supervised.asked);
         try std.testing.expect(!supervised.asked_unnamed);
+        try std.testing.expectEqual(0, supervised.asked_foreign);
         try std.testing.expectEqual(count, std.mem.count(u8, supervised.sent, "approval/decide"));
         try std.testing.expect(supervised.answered);
 
@@ -3155,4 +3167,22 @@ test "Muse supervised chats say when hooks can answer for the person" {
     try folders.expectNotice(OWN ++ MAY_RUN, "project/app", supervisedNotice, .{});
     try folders.put("project/.muse/hooks.json", HOOK);
     try folders.expectNotice(OWN ++ " " ++ PROJECT ++ MAY_RUN, "project", supervisedNotice, .{});
+}
+
+test "Muse asks a person about another session's commands, whatever the chat's access" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    for ([_]provider_types.ApprovalPolicy{ .on_request, .never }) |policy| {
+        const run = try runFixture(a, .{ .decisions = "2", .asking = "s2" }, .{ .prompt = "", .approval_policy = policy });
+        defer run.deinit(a);
+        try std.testing.expectEqual(2, run.asked);
+        try std.testing.expectEqual(2, run.asked_foreign);
+        try std.testing.expect(!run.asked_unnamed);
+        // The answer goes to the session that asked.
+        var arena: std.heap.ArenaAllocator = .init(a);
+        defer arena.deinit();
+        const answer = (try run.params(arena.allocator(), "approval/decide")).?;
+        try std.testing.expectEqualStrings("s2", acp.getOptionalObjectString(answer, "sessionId").?);
+        try std.testing.expect(run.answered);
+    }
 }

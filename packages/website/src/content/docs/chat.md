@@ -71,6 +71,10 @@ what it found in a **Supervised chat** line in the chat, once until it changes.
 For Claude, Verde leaves the project's settings, skills, agents, commands and MCP
 servers out while one of them can approve commands or start programs.
 
+If a custom agent, Antigravity, Cursor, fx, Grok or Muse passes on a request from
+another of its sessions, Verde always asks you, even with **Full access**. The
+card says that it comes from another session.
+
 A chat that an agent opens gets at most the access of the chat that opened it, so
 a supervised chat can only open supervised ones, and none with OpenCode, Pi or a
 custom agent. This also holds for the chats of schedules an agent creates. See

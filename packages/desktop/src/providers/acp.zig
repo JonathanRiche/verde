@@ -588,12 +588,12 @@ pub fn handleSendPromptLine(
     // before matching response ids so a permission request cannot collide
     // with one of Verde's initialize/session/prompt request ids.
     if (isMethod(parsed.value, "session/request_permission")) {
-        try handlePermissionRequest(allocator, harness, parsed.value, request, stdin);
+        try handlePermissionRequest(allocator, harness, parsed.value, request, state.session_id, stdin);
         return .continue_reading;
     }
     if (isMethod(parsed.value, "elicitation/create") and serverRequestId(parsed.value) != null) {
         finishThinking(request, state);
-        try handleElicitationRequest(allocator, harness, parsed.value, request, stdin);
+        try handleElicitationRequest(allocator, harness, parsed.value, request, state.session_id, stdin);
         return .continue_reading;
     }
 
@@ -1196,6 +1196,18 @@ pub fn parseSessionListResponse(
 
 pub fn shouldAutoApprovePermission(request: provider_types.SendPromptRequest) bool {
     return (request.approval_policy orelse .on_request) == .never;
+}
+
+/// Whether an agent's request names another session than the turn's own. The
+/// chat's access level doesn't cover such a request, so a person decides it.
+/// `own` is null until the agent has named the session.
+pub fn isFromAnotherSession(params: std.json.Value, own: ?[]const u8) bool {
+    const session_id = getObjectField(params, "sessionId") orelse return false;
+    return switch (session_id) {
+        .null => false,
+        .string => |text| own == null or !std.mem.eql(u8, text, own.?),
+        else => true,
+    };
 }
 
 pub fn getObjectField(value: std.json.Value, key: []const u8) ?std.json.Value {
@@ -1921,24 +1933,28 @@ fn handlePermissionRequest(
     harness: Harness,
     value: std.json.Value,
     request: provider_types.SendPromptRequest,
+    own_session_id: ?[]const u8,
     stdin: ?std.Io.File,
 ) !void {
     const id = serverRequestId(value) orelse return;
     const params = getObjectField(value, "params") orelse value;
     const tool_call = getObjectField(params, "toolCall") orelse params;
-    const title = getOptionalObjectString(tool_call, "title") orelse getOptionalObjectString(params, "title") orelse harness.permission_default_title;
+    const tool_title = getOptionalObjectString(tool_call, "title") orelse getOptionalObjectString(params, "title") orelse harness.permission_default_title;
+    const foreign = isFromAnotherSession(params, own_session_id orelse request.thread_id);
+    const foreign_title = if (foreign) try std.fmt.allocPrint(allocator, "From another {s} session: {s}", .{ harness.assistant_author, tool_title }) else null;
+    defer if (foreign_title) |title| allocator.free(title);
     const body = permissionBody(params);
     const row_id = getOptionalObjectString(tool_call, "toolCallId");
     const call_id = row_id orelse getOptionalObjectString(params, "permissionId") orelse "acp-tool";
     // Everything a row needs, for agents that ask before they announce the call.
     const row: ?ToolEvent = if (row_id != null) try toolEventAlloc(allocator, tool_call) else null;
     defer if (row) |event| event.deinit(allocator);
-    const decision: provider_types.ApprovalDecision = if (shouldAutoApprovePermission(request))
+    const decision: provider_types.ApprovalDecision = if (!foreign and shouldAutoApprovePermission(request))
         .approve
     else if (request.on_approval_request) |on_approval_request|
         on_approval_request(request.stream_context, .{
             .call_id = call_id,
-            .title = title,
+            .title = foreign_title orelse tool_title,
             .body = body,
             .tool = if (row) |event| .{ .call_id = event.call_id, .title = event.title, .kind = event.tool_kind, .input = event.input, .locations = event.locations } else null,
         })
@@ -1957,10 +1973,19 @@ fn handleElicitationRequest(
     harness: Harness,
     value: std.json.Value,
     request: provider_types.SendPromptRequest,
+    own_session_id: ?[]const u8,
     stdin: ?std.Io.File,
 ) !void {
     const id = serverRequestId(value) orelse return;
-    const response = try elicitationResponseAlloc(allocator, harness, id, getObjectField(value, "params") orelse .null, request);
+    const params = getObjectField(value, "params") orelse .null;
+    var asking = harness;
+    const foreign_author = if (isFromAnotherSession(params, own_session_id orelse request.thread_id))
+        try std.fmt.allocPrint(allocator, "Another {s} session", .{harness.assistant_author})
+    else
+        null;
+    defer if (foreign_author) |author| allocator.free(author);
+    if (foreign_author) |author| asking.assistant_author = author;
+    const response = try elicitationResponseAlloc(allocator, asking, id, params, request);
     defer allocator.free(response);
     if (stdin) |file| try writeJsonLineToFile(allocator, file, response);
 }
@@ -3074,6 +3099,93 @@ test "ACP permission decisions use kinds and never approve an unrecognized rejec
     , response);
 }
 
+test "ACP requests from another session are never approved automatically" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const Person = struct {
+        asked: usize = 0,
+        title: [96]u8 = undefined,
+        title_len: usize = 0,
+        fn approve(context: ?*anyopaque, approval: provider_types.ApprovalRequest) provider_types.ApprovalDecision {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.asked += 1;
+            self.title_len = @min(approval.title.len, self.title.len);
+            @memcpy(self.title[0..self.title_len], approval.title[0..self.title_len]);
+            return .approve;
+        }
+    };
+    const FOREIGN_TITLE = "From another Assistant session: Run a command";
+    const Case = struct {
+        session: []const u8,
+        /// The session the agent has named, null while it is being set up.
+        own: ?[]const u8 = "own",
+        thread_id: ?[]const u8 = null,
+        policy: provider_types.ApprovalPolicy = .never,
+        person: bool = true,
+        /// The card's title, null when nobody is asked.
+        card: ?[]const u8,
+        approved: bool = true,
+    };
+    for ([_]Case{
+        .{ .session = "\"sessionId\":\"own\",", .card = null },
+        .{ .session = "\"sessionId\":\"own\",", .policy = .on_request, .card = "Run a command" },
+        .{ .session = "", .card = null },
+        .{ .session = "\"sessionId\":null,", .card = null },
+        .{ .session = "\"sessionId\":\"other\",", .card = FOREIGN_TITLE },
+        .{ .session = "\"sessionId\":\"other\",", .policy = .on_request, .card = FOREIGN_TITLE },
+        .{ .session = "\"sessionId\":7,", .card = FOREIGN_TITLE },
+        .{ .session = "\"sessionId\":\"other\",", .person = false, .card = null, .approved = false },
+        .{ .session = "\"sessionId\":\"own\",", .own = null, .thread_id = "own", .card = null },
+        .{ .session = "\"sessionId\":\"own\",", .own = null, .card = FOREIGN_TITLE },
+    }) |case| {
+        errdefer std.debug.print("session={s} own={?s} policy={t} person={}\n", .{ case.session, case.own, case.policy, case.person });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var person: Person = .{};
+        var state: SendPromptState = .{ .session_id = if (case.own) |own| try allocator.dupe(u8, own) else null };
+        defer state.deinit(allocator);
+        const line = try std.fmt.allocPrint(allocator,
+            \\{{"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{{{s}"toolCall":{{"toolCallId":"c1","title":"Run a command"}},"options":[{{"optionId":"yes","kind":"allow_once"}},{{"optionId":"no","kind":"reject_once"}}]}}}}
+        , .{case.session});
+        defer allocator.free(line);
+        {
+            const sent = try tmp.dir.createFile(std.testing.io, "sent", .{});
+            defer sent.close(std.testing.io);
+            try std.testing.expectEqual(SendLineAction.continue_reading, try handleSendPromptLine(allocator, TEST_HARNESS, line, .{
+                .prompt = "",
+                .thread_id = case.thread_id,
+                .approval_policy = case.policy,
+                .stream_context = &person,
+                .on_approval_request = if (case.person) Person.approve else null,
+            }, &state, sent));
+        }
+        const answer = try tmp.dir.readFileAlloc(std.testing.io, "sent", allocator, .limited(4096));
+        defer allocator.free(answer);
+        try std.testing.expect(std.mem.indexOf(u8, answer, if (case.approved) "\"yes\"" else "\"no\"") != null);
+        try std.testing.expectEqual(@as(usize, if (case.card == null) 0 else 1), person.asked);
+        if (case.card) |title| try std.testing.expectEqualStrings(title, person.title[0..person.title_len]);
+    }
+
+    // A question always reaches the person; the card names where it comes from.
+    for ([_][2][]const u8{ .{ "own", "Assistant" }, .{ "other", "Another Assistant session" } }) |case| {
+        var person: Person = .{};
+        var state: SendPromptState = .{ .session_id = try allocator.dupe(u8, "own") };
+        defer state.deinit(allocator);
+        const line = try std.fmt.allocPrint(allocator,
+            \\{{"jsonrpc":"2.0","id":9,"method":"elicitation/create","params":{{"sessionId":"{s}","message":"Proceed?"}}}}
+        , .{case[0]});
+        defer allocator.free(line);
+        _ = try handleSendPromptLine(allocator, TEST_HARNESS, line, .{
+            .prompt = "",
+            .approval_policy = .never,
+            .stream_context = &person,
+            .on_approval_request = Person.approve,
+        }, &state, null);
+        try std.testing.expectEqual(1, person.asked);
+        try std.testing.expectEqualStrings(case[1], person.title[0..person.title_len]);
+    }
+}
+
 test "ACP prompts preserve multiple images and reject unsupported attachments" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3748,7 +3860,7 @@ test "an ACP approval names the call it decides about" {
     , .{});
     defer parsed.deinit();
     var person: Person = .{};
-    try handlePermissionRequest(std.testing.allocator, TEST_HARNESS, parsed.value, .{ .prompt = "hi", .approval_policy = .on_request, .stream_context = &person, .on_approval_request = Person.decide }, null);
+    try handlePermissionRequest(std.testing.allocator, TEST_HARNESS, parsed.value, .{ .prompt = "hi", .approval_policy = .on_request, .stream_context = &person, .on_approval_request = Person.decide }, null, null);
     try std.testing.expectEqualStrings("call-9", person.id[0..person.len]);
     try std.testing.expectEqual(provider_types.ToolCallKind.execute, person.kind.?);
 }
