@@ -297,11 +297,22 @@ pub const ToolCallUpdate = struct {
     }
 };
 
+/// What a supervised chat has to know about its agent, for example that it can
+/// run commands without asking. At most one for each turn; it goes into the
+/// chat only when it differs from the last one there.
+pub const SupervisedNotice = struct {
+    body: []const u8,
+    /// Set when the notice only takes back an earlier one: it is dropped
+    /// unless the chat's last notice contains this text.
+    only_after: ?[]const u8 = null,
+};
+
 pub const StreamEvent = union(enum) {
     message: struct {
         title: []const u8,
         body: []const u8,
     },
+    supervised_notice: SupervisedNotice,
     tool_call: ToolCallUpdate,
     diff: StreamDiffUpdate,
 };

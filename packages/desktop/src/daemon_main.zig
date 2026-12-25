@@ -2330,5 +2330,6 @@ test {
     _ = @import("providers/opencode.zig");
     _ = @import("providers/pi.zig");
     _ = @import("providers/mcp.zig");
+    _ = @import("providers/supervised_notice.zig");
     _ = @import("providers/usage.zig");
 }

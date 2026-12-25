@@ -14,6 +14,7 @@ const process_env = @import("../platform/env.zig");
 const provider_cli_version = @import("cli_version.zig");
 const provider_mcp = @import("mcp.zig");
 const provider_types = @import("types.zig");
+const supervised_notice = @import("supervised_notice.zig");
 const runtime_log = @import("../runtime/log.zig");
 const toml = @import("toml");
 
@@ -740,6 +741,7 @@ pub const Client = struct {
                         }
                         var prompt_caps = state.capabilities;
                         prompt_caps.image = GROK_ACCEPTS_IMAGES or state.capabilities.image;
+                        supervised_notice.lookAndSend(allocator, proc.threaded.io(), request, supervisedNotice, .{ &proc.env_map, cwd });
                         try proc.writeLine(try acp.makePromptRequestWithCapabilitiesAlloc(allocator, 3, session_id, request, prompt_caps));
                         state.prompt_submitted = true;
                     }
@@ -1051,6 +1053,116 @@ fn supportsSupervised(value: std.json.Value) bool {
     const meta = acp.getObjectField(result, "_meta") orelse return true;
     const version = acp.getOptionalObjectString(meta, "agentVersion") orelse return true;
     return (provider_cli_version.compareInstalled(version, MIN_SUPERVISED_VERSION) orelse return true) != .lt;
+}
+
+/// Grok adds up the rules of the person, the project and Claude; a chat can't
+/// leave any of them out. The person's own Claude settings are looked at before
+/// (`checkSettingsAsk`).
+fn supervisedNotice(
+    look: *supervised_notice.Look,
+    env: *const std.process.Environ.Map,
+    cwd: []const u8,
+) error{OutOfMemory}!?[]const u8 {
+    const home = supervised_notice.homeFolder(env) orelse return null;
+    const grok_home = env.get("GROK_HOME") orelse try look.path(&.{ home, ".grok" });
+    const config: ?*const toml.Table = switch (try look.readToml(try look.path(&.{ grok_home, "config.toml" }))) {
+        .absent, .unreadable => null,
+        .found => |table| table,
+    };
+    const reads_claude = !(configFlag(config, "claude_compat", "imported") orelse false);
+
+    const folders = try look.projectFolders(cwd);
+    if (!try isTrusted(look, env, grok_home, config, folders[folders.len - 1])) return look.text();
+    const real_home = try look.realPath(home);
+    for (folders) |folder| {
+        // What is in there is the person's own.
+        if (std.mem.eql(u8, folder, real_home)) continue;
+        const rules = ".grok/config.toml";
+        switch (try look.readToml(try look.path(&.{ folder, rules }))) {
+            .absent => {},
+            .unreadable => try look.add(&look.unread, rules),
+            .found => |table| if (rulesAllowCommands(table)) try look.add(&look.project, rules),
+        }
+        if (reads_claude) for ([_][]const u8{ ".claude/settings.json", ".claude/settings.local.json" }) |name| {
+            switch (try look.readJson(try look.path(&.{ folder, name }))) {
+                .absent => {},
+                .unreadable => try look.add(&look.unread, name),
+                .found => |settings| {
+                    const permissions = supervised_notice.field(settings, "permissions") orelse .null;
+                    if (supervised_notice.anyCommandRule(supervised_notice.field(permissions, "allow")) or
+                        neverAsks(settings)) try look.add(&look.project, name);
+                },
+            }
+        };
+    }
+    return look.text();
+}
+
+fn configFlag(config: ?*const toml.Table, section: []const u8, name: []const u8) ?bool {
+    const table = (config orelse return null).get(section) orelse return null;
+    if (table != .table) return null;
+    const value = table.table.get(name) orelse return null;
+    return if (value == .boolean) value.boolean else null;
+}
+
+/// Whether a project's Claude settings name a mode in which Grok runs commands
+/// without asking.
+fn neverAsks(settings: std.json.Value) bool {
+    const permissions = supervised_notice.field(settings, "permissions") orelse .null;
+    const mode = supervised_notice.stringField(permissions, "defaultMode") orelse
+        supervised_notice.stringField(settings, "defaultMode") orelse return false;
+    return std.mem.eql(u8, mode, "bypassPermissions") or std.mem.eql(u8, mode, "auto");
+}
+
+/// Whether `[permission]` has an `allow` entry, or a rule with that action, that
+/// can stand for commands.
+fn rulesAllowCommands(table: *const toml.Table) bool {
+    const permission = table.get("permission") orelse return false;
+    if (permission != .table) return false;
+    if (permission.table.get("allow")) |allow| if (allow == .array) for (allow.array.items) |rule| {
+        if (rule == .string and !supervised_notice.leavesCommandsAlone(rule.string)) return true;
+    };
+    const rules = permission.table.get("rules") orelse return false;
+    if (rules != .array) return false;
+    for (rules.array.items) |rule| {
+        if (rule != .table) continue;
+        const action = rule.table.get("action") orelse continue;
+        if (action != .string or !std.ascii.eqlIgnoreCase(action.string, "allow")) continue;
+        const tool = rule.table.get("tool") orelse return true;
+        if (tool != .string or !supervised_notice.leavesCommandsAlone(tool.string)) return true;
+    }
+    return false;
+}
+
+/// Whether Grok goes by the files of the project in `top`. A linked worktree
+/// counts as its main checkout.
+fn isTrusted(
+    look: *supervised_notice.Look,
+    env: *const std.process.Environ.Map,
+    grok_home: []const u8,
+    config: ?*const toml.Table,
+    top: []const u8,
+) error{OutOfMemory}!bool {
+    if (std.mem.eql(u8, env.get("GROK_FOLDER_TRUST") orelse "", "0")) return true;
+    if (!(configFlag(config, "folder_trust", "enabled") orelse true)) return true;
+    const trusted = switch (try look.readToml(try look.path(&.{ grok_home, "trusted_folders.toml" }))) {
+        .absent => return false,
+        .unreadable => return true,
+        .found => |table| table.get("folders") orelse return false,
+    };
+    if (trusted != .table) return false;
+    var project = top;
+    switch (try look.read(try look.path(&.{ top, ".git" }))) {
+        .absent, .unreadable => {},
+        .found => |link| if (std.mem.startsWith(u8, link, "gitdir: ")) {
+            const checkout = std.mem.trim(u8, link["gitdir: ".len..], &std.ascii.whitespace);
+            if (std.mem.find(u8, checkout, "/.git/worktrees/")) |end| project = checkout[0..end];
+        },
+    }
+    const folder = trusted.table.get(project) orelse trusted.table.get(try look.realPath(project)) orelse return false;
+    if (folder != .table) return false;
+    const value = folder.table.get("trusted") orelse return false;
+    return value == .boolean and value.boolean;
 }
 
 /// Extracts `result._meta.subscription_tier` from the Grok `authenticate` response.
@@ -1569,4 +1681,48 @@ test "grok supervised turns need a home folder" {
     try std.testing.expectError(error.AgentSettingsUnknown, checkSettingsAsk(std.testing.allocator, &env_map, null));
     try env_map.put(if (builtin.os.tag == .windows) "USERPROFILE" else "HOME", " ");
     try std.testing.expectError(error.AgentSettingsUnknown, checkSettingsAsk(std.testing.allocator, &env_map, null));
+}
+
+test "grok supervised chats say what runs without a question" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var folders: supervised_notice.TestFolders = try .init();
+    defer folders.deinit();
+    const MAY_RUN = " Commands may run here without asking you.";
+    const RULES = "This project's `.grok/config.toml` can approve commands, and Verde can't turn that off." ++ MAY_RUN;
+    try folders.expectNotice(null, "project", supervisedNotice, .{});
+
+    // A project's rules count from a trusted folder.
+    try folders.put("project/.grok/config.toml", "[permission]\nallow = [\"Bash(*)\"]\n");
+    try folders.put("project/app/a.txt", "");
+    try folders.expectNotice(null, "project", supervisedNotice, .{});
+    const arena = folders.arena.allocator();
+    const trusted = "home/.grok/trusted_folders.toml";
+    try folders.put(trusted, try arena.print("[folders.\"{s}\"]\ntrusted = false\n", .{try folders.path("project")}));
+    try folders.expectNotice(null, "project", supervisedNotice, .{});
+    try folders.put(trusted, try arena.print("[folders.\"{s}\"]\ntrusted = true\n", .{try folders.path("project")}));
+    try folders.expectNotice(RULES, "project", supervisedNotice, .{});
+    try folders.expectNotice(RULES, "project/app", supervisedNotice, .{});
+    // A worktree is trusted along with its main checkout.
+    try folders.put("tree/.grok/config.toml", "[permission]\nrules = [{ action = \"allow\", tool = \"bash\" }]\n");
+    try folders.put("tree/.git", try arena.print("gitdir: {s}/.git/worktrees/tree\n", .{try folders.path("project")}));
+    try folders.expectNotice(RULES, "tree", supervisedNotice, .{});
+
+    for ([_][]const u8{
+        "[permission]\nallow = [\"Read\", \"Edit(src/**)\"]\ndeny = [\"Bash\"]\n",
+        "[permission]\nrules = [{ action = \"deny\", tool = \"bash\" }, { action = \"allow\", tool = \"read\" }]\n",
+        "[ui]\npermission_mode = \"always-approve\"\n",
+    }) |plain| {
+        try folders.put("project/.grok/config.toml", plain);
+        try folders.expectNotice(null, "project", supervisedNotice, .{});
+    }
+    try folders.put("project/.grok/config.toml", "[permission");
+    try folders.expectNotice("`.grok/config.toml` can't be read, so Verde treats it as one that can approve." ++ MAY_RUN, "project", supervisedNotice, .{});
+    try folders.remove("project/.grok");
+
+    // Grok goes by the project's Claude settings, unless the person took them over.
+    try folders.put("project/.claude/settings.json", "{\"permissions\":{\"allow\":[\"Bash\"]}}");
+    try folders.put("project/.claude/settings.local.json", "{\"permissions\":{\"defaultMode\":\"auto\"}}");
+    try folders.expectNotice("This project's `.claude/settings.json`, `.claude/settings.local.json` can approve commands, and Verde can't turn that off." ++ MAY_RUN, "project", supervisedNotice, .{});
+    try folders.put("home/.grok/config.toml", "[claude_compat]\nimported = true\n");
+    try folders.expectNotice(null, "project", supervisedNotice, .{});
 }

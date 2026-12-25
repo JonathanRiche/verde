@@ -747,6 +747,18 @@ pub const Client = struct {
             parsed.deinit();
             return;
         }
+        if (std.mem.eql(u8, kind, "supervised_notice")) {
+            if (stream_request) |request| {
+                if (request.on_stream_event) |on_stream_event| {
+                    if (getOptionalObjectString(parsed.value, "body")) |body| on_stream_event(request.stream_context, .{ .supervised_notice = .{
+                        .body = body,
+                        .only_after = getOptionalObjectString(parsed.value, "only_after"),
+                    } });
+                }
+            }
+            parsed.deinit();
+            return;
+        }
         if (std.mem.eql(u8, kind, "tool_call_event")) {
             if (stream_request) |request| {
                 _ = emitBridgeToolCallEvent(parsed.value, request);

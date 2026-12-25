@@ -10,6 +10,7 @@ const platform_process = @import("../platform/process.zig");
 const process_env = @import("../platform/env.zig");
 const provider_types = @import("types.zig");
 const image_type = @import("../chat/image_type.zig");
+const supervised_notice = @import("supervised_notice.zig");
 const platform_runtime = @import("platform_runtime");
 
 const DEFAULT_EXECUTABLE = "muse";
@@ -403,6 +404,7 @@ pub const Client = struct {
             defer allocator.free(mode_command_id);
             try proc.writeLine(try makeSessionSetApprovalModeRequestAlloc(allocator, 3, mode_command_id, session_id, approval_mode));
             waitForSupervisedMode(allocator, &reader, approval_mode) catch |err| return refuseUnconfirmed(request, err);
+            supervised_notice.lookAndSend(allocator, proc.threaded.io(), request, supervisedNotice, .{ &proc.env_map, cwd });
         }
         if (request.on_thread_id) |callback| callback(request.stream_context, session_id);
         // Nobody learns the session of a quick reply or a short question.
@@ -1044,6 +1046,29 @@ fn handshake(proc: *acp.Process, allocator: std.mem.Allocator, reader: anytype) 
 
 fn isSupervised(request: provider_types.SendPromptRequest) bool {
     return (request.approval_policy orelse .on_request) != .never;
+}
+
+/// Muse's hooks can answer in the person's place, whatever permissions a chat has.
+fn supervisedNotice(look: *supervised_notice.Look, env: *const std.process.Environ.Map, cwd: []const u8) error{OutOfMemory}!?[]const u8 {
+    const file = ".muse/hooks.json";
+    switch (try look.readJson(try look.path(&.{ cwd, file }))) {
+        .absent => {},
+        .unreadable => try look.add(&look.unread, file),
+        .found => |hooks| if (hooksAnswer(hooks)) try look.add(&look.project, file),
+    }
+    const config_root: ?[]const u8 = env.get("XDG_CONFIG_HOME") orelse
+        if (supervised_notice.homeFolder(env)) |home| try look.path(&.{ home, ".config" }) else null;
+    if (config_root) |root| switch (try look.readJson(try look.path(&.{ root, "muse", "settings.json" }))) {
+        .absent => {},
+        .unreadable => try look.add(&look.own, "Your Muse settings can't be read, so Verde treats them as ones that can approve commands."),
+        .found => |settings| if (hooksAnswer(settings)) try look.add(&look.own, "Your own Muse hooks can approve commands, and Verde can't turn that off."),
+    };
+    return look.text();
+}
+
+fn hooksAnswer(settings: std.json.Value) bool {
+    const hooks = supervised_notice.field(settings, "hooks") orelse return false;
+    return supervised_notice.anyCommandHook(supervised_notice.field(hooks, "PermissionRequest") orelse return false);
 }
 
 const SetupReport = enum { not_needed, if_known, needed };
@@ -3100,4 +3125,34 @@ test "supervised Muse gets the person's own copies of the computer's ssh setting
         }
         try tmp.dir.writeFile(io, .{ .sub_path = "usr/policy", .data = "User new\n" });
     }
+}
+
+test "Muse supervised chats say when hooks can answer for the person" {
+    var folders: supervised_notice.TestFolders = try .init();
+    defer folders.deinit();
+    const HOOK = "{\"hooks\":{\"PermissionRequest\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"x\"}]}]}}";
+    const PROJECT = "This project's `.muse/hooks.json` can approve commands, and Verde can't turn that off.";
+    const MAY_RUN = " Commands may run here without asking you.";
+    try folders.expectNotice(null, "project", supervisedNotice, .{});
+    try folders.put("project/.muse/hooks.json", HOOK);
+    try folders.expectNotice(PROJECT ++ MAY_RUN, "project", supervisedNotice, .{});
+    // Muse reads it only in the chat's own folder.
+    try folders.put("project/app/a.txt", "");
+    try folders.expectNotice(null, "project/app", supervisedNotice, .{});
+    for ([_][]const u8{
+        "{\"hooks\":{\"PermissionRequest\":[]}}",
+        "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"x\"}]}]}}",
+        "{\"hooks\":{\"PermissionRequest\":[{\"matcher\":\"Read|Edit\",\"hooks\":[{\"type\":\"command\",\"command\":\"x\"}]}]}}",
+    }) |plain| {
+        try folders.put("project/.muse/hooks.json", plain);
+        try folders.expectNotice(null, "project", supervisedNotice, .{});
+    }
+    try folders.put("project/.muse/hooks.json", "{");
+    try folders.expectNotice("`.muse/hooks.json` can't be read, so Verde treats it as one that can approve." ++ MAY_RUN, "project", supervisedNotice, .{});
+
+    const OWN = "Your own Muse hooks can approve commands, and Verde can't turn that off.";
+    try folders.put("home/.config/muse/settings.json", HOOK);
+    try folders.expectNotice(OWN ++ MAY_RUN, "project/app", supervisedNotice, .{});
+    try folders.put("project/.muse/hooks.json", HOOK);
+    try folders.expectNotice(OWN ++ " " ++ PROJECT ++ MAY_RUN, "project", supervisedNotice, .{});
 }

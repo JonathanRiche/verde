@@ -60,9 +60,15 @@ For Claude, **Default** is always the current Opus (Opus 5.6 with Claude Code
 `~/.claude/settings.json`; pick Sonnet or a pinned version such as Opus 5.5
 yourself if you want one.
 
-OpenCode, Pi and custom agents don't ask, even when set to **Supervised**. Codex
-works in the chat's folders without asking, and asks when it needs more. It can
-use Verde's own tools without asking, too.
+OpenCode and Pi don't ask, even when set to **Supervised**, and with a custom
+agent it is up to the agent. Codex works in the chat's folders without asking, and
+asks when it needs more. It can use Verde's own tools without asking, too.
+
+For some agents, files in the project or your own settings also decide what runs
+without asking. Verde looks before each message in a supervised chat, and says
+what it found in a **Supervised chat** line in the chat, once until it changes.
+For Claude, Verde leaves the project's settings, skills, agents, commands and MCP
+servers out while one of them can approve commands or start programs.
 
 A chat that an agent opens gets at most the access of the chat that opened it, so
 a supervised chat can only open supervised ones, and none with OpenCode, Pi or a

@@ -2147,6 +2147,8 @@ const ChatTurn = struct {
     /// acceptance may later assign "verde" to linked threads, so this is
     /// captured separately.
     agent_sent: bool = false,
+    /// Verde itself sent this prompt (`deliverThreadPrompt`).
+    verde_delivery: bool = false,
     /// A human message was steered into this automatic turn (a child
     /// notification or agent prompt); its reply must stay visible.
     human_steered: bool = false,
@@ -9917,7 +9919,7 @@ pub const Daemon = struct {
         };
         errdefer turn.deinit(self.allocator);
         if (turn_access) |decision| turn.request.access_mode = decision.granted.level;
-        turn.capped_by_chat = turn_access != null or turn.agent_sent or (jsonBool(params.object.get("_verde_delivery") orelse .null) orelse false);
+        turn.capped_by_chat = turn_access != null or turn.agent_sent or turn.verde_delivery;
         if (self.test_force_chat_stub) turn.use_stub = true;
         if (reply_to) |reply| turn.user_reply_to = try message_replies.dupe(self.allocator, reply);
         try applyCallerToTurn(self, turn, params);
@@ -14368,6 +14370,7 @@ fn recoveryParams(arena: std.mem.Allocator, turn: *const ChatTurn, message_id: [
         .parent_thread_id = turn.parent_thread_id,
         .task_owner = turn.task_owner,
         .agent_sent = turn.agent_sent,
+        ._verde_delivery = turn.verde_delivery,
         .orchestration_note = turn.orchestration_note,
     }, .{});
 }
@@ -28301,7 +28304,7 @@ fn gitChangesRecordEventHints(daemon: *Daemon, turn: *ChatTurn, event: harness.S
             .locations = tool.locations,
             .transcript = tool.transcript,
         }, &paths) catch return,
-        .message => return,
+        .message, .supervised_notice => return,
     }
     if (paths.items.len == 0) return;
     daemon.git_changes.mutex.lock();
@@ -31671,6 +31674,7 @@ fn createChatTurnFromParamsWithFallback(
         .parent_thread_id = parent_thread_id,
         .orchestration_note = orchestration_note,
         .agent_sent = if (task_owner) |owner| !std.mem.eql(u8, owner, "voice") else false,
+        .verde_delivery = jsonBool(params.object.get("_verde_delivery") orelse .null) orelse false,
         .turn_id = owned_turn_id,
         .workspace_id = workspace_id,
         .local_thread_id = local_thread_id,
@@ -35050,7 +35054,68 @@ fn streamEventStartsInFlightTitle(event: harness.StreamEvent) bool {
         .message => |message| std.mem.eql(u8, message.title, "Ran command") or
             std.mem.eql(u8, message.title, "Command failed") or
             std.mem.eql(u8, message.title, "Background command"),
+        .supervised_notice => false,
     };
+}
+
+/// Author of the rows that say what "supervised" means for a chat's agent.
+const SUPERVISED_NOTICE_TITLE = "Supervised chat";
+
+/// Writes a provider's notice about a supervised chat into it, unless its last
+/// one says the same. All providers come through here. Takes the store and turn
+/// locks, one after the other.
+fn noteSupervisedChat(turn: *ChatTurn, notice: harness.SupervisedNotice) void {
+    if (turn.request.access_mode != .supervised or !someoneAskedForTurn(turn)) return;
+    var arena_state: std.heap.ArenaAllocator = .init(turn.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A notice too many is better than a missing one.
+    const last = lastSupervisedNotice(arena, turn) catch |err| blk: {
+        log.warn("last supervised notice not read: {s}", .{@errorName(err)});
+        break :blk null;
+    };
+    if (notice.only_after) |earlier| {
+        if (std.mem.find(u8, last orelse return, earlier) == null) return;
+    }
+    if (last) |body| if (std.mem.eql(u8, body, notice.body)) return;
+    const payload = std.json.Stringify.valueAlloc(arena, .{ .title = SUPERVISED_NOTICE_TITLE, .body = notice.body }, .{}) catch return;
+    lockTurn(turn);
+    defer turn.mutex.unlock();
+    if (turn.committed_store_revision != null) return;
+    turn.appendEvent(turn.allocator, "message", payload);
+}
+
+/// False for turns Verde starts by itself, such as a child chat's result, and
+/// for other agents' messages to a companion: a notice there would show up where
+/// nobody wrote, also when the companion has nothing to say. The next turn
+/// someone asked for has it.
+fn someoneAskedForTurn(turn: *const ChatTurn) bool {
+    if (turn.agent_sent) return !std.mem.eql(u8, turn.workspace_id, companions.HOME_WORKSPACE_ID);
+    // A routine and a continued turn are the person's own requests.
+    return !turn.verde_delivery or std.mem.startsWith(u8, turn.turn_id, "schedule:") or
+        std.mem.startsWith(u8, turn.turn_id, AUTO_RESUME_TURN_PREFIX);
+}
+
+/// The chat's last supervised notice: from this turn, or the last one saved.
+fn lastSupervisedNotice(arena: std.mem.Allocator, turn: *ChatTurn) !?[]const u8 {
+    {
+        lockTurn(turn);
+        defer turn.mutex.unlock();
+        var index = turn.events.items.len;
+        while (index > 0) {
+            index -= 1;
+            const event = turn.events.items[index];
+            if (!std.mem.eql(u8, event.kind, "message")) continue;
+            const payload = try std.json.parseFromSliceLeaky(std.json.Value, arena, event.payload_json, .{ .allocate = .alloc_always });
+            if (!std.mem.eql(u8, jsonString(payload.object.get("title") orelse .null) orelse "", SUPERVISED_NOTICE_TITLE)) continue;
+            return jsonString(payload.object.get("body") orelse .null);
+        }
+    }
+    const svc = gitChangesPinStore(turn.daemon orelse return null) orelse return null;
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    return svc.store.lastSystemMessageBodyAlloc(arena, turn.workspace_id, turn.local_thread_id, SUPERVISED_NOTICE_TITLE);
 }
 
 /// Providers report a refused call as failed, cancelled or not at all; its row says denied.
@@ -35086,6 +35151,7 @@ fn noteToolDecision(turn: *ChatTurn, tool: harness.ToolCallUpdate, decision: App
 fn chatSinkEvent(context: ?*anyopaque, reported: harness.StreamEvent) void {
     const turn = chatTurnFromContext(context) orelse return;
     const event = eventAfterDecision(turn, reported);
+    if (event == .supervised_notice) return noteSupervisedChat(turn, event.supervised_notice);
     if (streamEventStartsInFlightTitle(event)) startArmedInFlightAutomaticChatTurnTitle(turn);
     if (turn.daemon) |daemon| switch (event) {
         .tool_call => |tool| if (tool.kind == .mcp and tool.status == .completed) {
@@ -35147,6 +35213,7 @@ fn chatSinkEvent(context: ?*anyopaque, reported: harness.StreamEvent) void {
             defer allocator.free(payload);
             turn.appendEvent(allocator, "diff", payload);
         },
+        .supervised_notice => unreachable,
     }
 }
 
@@ -47179,6 +47246,95 @@ test "a change a side reply leaves for later never raises its chat" {
         try std.testing.expectEqualStrings(case[1], @tagName(next.request.access_mode));
         try std.testing.expectEqualStrings(saved, try AccessTest.saved(daemon, arena, name));
     };
+}
+
+test "a supervised chat says once what its agent does without asking" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    {
+        const service = daemon.store_service.?;
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        _ = try companions.create(&service.store, std.testing.io, arena, root, .{ .name = "Juniper", .provider = "claude", .model = "sonnet" }, 1);
+    }
+
+    const H = struct {
+        daemon: *Daemon,
+        arena: std.mem.Allocator,
+        root: []const u8,
+        workspace_id: []const u8 = "ws-1",
+
+        const Kind = struct { access: send_runner.AccessMode = .supervised, agent_sent: bool = false, verde: bool = false };
+
+        /// Runs a turn whose agent sends `notice`, and returns the chat's
+        /// notices afterwards, each ending in "|".
+        fn turn(self: @This(), id: []const u8, kind: Kind, notice: harness.SupervisedNotice) ![]const u8 {
+            const a = self.daemon.allocator;
+            const made = try appendTestChatTurn(self.daemon, a, id, self.workspace_id, self.root, "Chat", "hi", .running, nowMs());
+            made.daemon = self.daemon;
+            made.request.access_mode = kind.access;
+            made.agent_sent = kind.agent_sent;
+            made.verde_delivery = kind.verde;
+            chatSinkEvent(made, .{ .supervised_notice = notice });
+            // An agent that starts twice in one turn says it twice.
+            chatSinkEvent(made, .{ .supervised_notice = notice });
+            made.status = .completed;
+            made.worker_done = true;
+            made.finished_at_ms = nowMs();
+            made.result_reply_text = try a.dupe(u8, "Done.");
+            try commitChatTurnDurable(self.daemon, made);
+            return self.notices();
+        }
+        fn notices(self: @This()) ![]const u8 {
+            const result = try testIssueResult(try testPrRpc(self.daemon, self.arena, "chat.message.list", .{ .workspace_id = self.workspace_id, .local_thread_id = "local-thread", .limit = 100 }));
+            var out: std.ArrayList(u8) = .empty;
+            for (result.get("messages").?.array.items) |row| {
+                if (!std.mem.eql(u8, row.object.get("author").?.string, SUPERVISED_NOTICE_TITLE)) continue;
+                try std.testing.expectEqualStrings("system", row.object.get("role").?.string);
+                try out.print(self.arena, "{s}|", .{row.object.get("body").?.string});
+            }
+            return out.items;
+        }
+    };
+    const chat: H = .{ .daemon = &daemon, .arena = arena, .root = root };
+    const a_notice: harness.SupervisedNotice = .{ .body = "left out: a" };
+    const b_notice: harness.SupervisedNotice = .{ .body = "left out: b" };
+    const again: harness.SupervisedNotice = .{ .body = "loaded again", .only_after = "left out" };
+
+    // Nothing to take back yet, and nothing to say with full access.
+    try std.testing.expectEqualStrings("", try chat.turn("t1", .{}, again));
+    try std.testing.expectEqualStrings("", try chat.turn("t2", .{ .access = .full_access }, a_notice));
+    // Once, then only when it says something else.
+    try std.testing.expectEqualStrings("left out: a|", try chat.turn("t3", .{}, a_notice));
+    try std.testing.expectEqualStrings("left out: a|", try chat.turn("t4", .{}, a_notice));
+    try std.testing.expectEqualStrings("left out: a|left out: b|", try chat.turn("t5", .{}, b_notice));
+    try std.testing.expectEqualStrings("left out: a|left out: b|loaded again|", try chat.turn("t6", .{}, again));
+    try std.testing.expectEqualStrings("left out: a|left out: b|loaded again|", try chat.turn("t7", .{}, again));
+    const before = try chat.turn("t8", .{}, a_notice);
+    try std.testing.expectEqualStrings("left out: a|left out: b|loaded again|left out: a|", before);
+
+    // Not in turns Verde starts by itself; a routine is the person's own, and in
+    // an ordinary chat the person also decides about another agent's message.
+    try std.testing.expectEqualStrings(before, try chat.turn("child-event:1", .{ .verde = true }, b_notice));
+    try std.testing.expectEqualStrings(try arena.print("{s}left out: b|", .{before}), try chat.turn("schedule:s:1", .{ .verde = true }, b_notice));
+    try std.testing.expectEqualStrings(try arena.print("{s}left out: b|left out: a|", .{before}), try chat.turn("t9", .{ .verde = true, .agent_sent = true }, a_notice));
+
+    // A companion can keep quiet about other agents' messages.
+    const companion: H = .{ .daemon = &daemon, .arena = arena, .root = root, .workspace_id = companions.HOME_WORKSPACE_ID };
+    try std.testing.expectEqualStrings("", try companion.turn("h1", .{ .agent_sent = true }, a_notice));
+    try std.testing.expectEqualStrings("left out: a|", try companion.turn("h2", .{}, a_notice));
 }
 
 /// Shared by the tests of proven links and private chats: chats at work whose

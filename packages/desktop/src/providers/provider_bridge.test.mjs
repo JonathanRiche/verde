@@ -1631,3 +1631,60 @@ test('servers the person added for this project stay when the project is left ou
   fs.rmSync(join(project.work, '.mcp.json'));
   assert.equal(await given(), null);
 });
+
+test('a supervised chat says when the project is left out, and when it no longer is', unixOnly, async t => {
+  const allow = { permissions: { allow: ['Bash'] } };
+  const init = { type: 'system', subtype: 'init' };
+  const notices = async (project, extra, { version = '2.1.354', messages = [init, init, turn] } = {}) => {
+    project.events.length = 0;
+    project.context.execFile = (_file, _args, _options, done) => version ? done(null, version) : done(new Error('timeout'), '');
+    await project.context.handleClaudeSendPrompt({ async *query() { yield* messages; } }, project.request(extra));
+    return plain(project.events.filter(event => event.type === 'supervised_notice'));
+  };
+  const LEFT_OUT = 'Verde leaves the project\'s settings, skills, agents, commands and MCP servers out of this supervised chat.';
+  const COUNTS = 'Its `CLAUDE.md`, its rules that forbid something or ask first, and your own settings still count.';
+  const found = (...names) => `This project has Claude settings that can approve commands or start programs by themselves: ${names.join(', ')}.`;
+
+  const project = projectOnDisk(t, { 'CLAUDE.md': '', 'app/a.txt': '' });
+  // Without such files Verde says so too. It shows only after the other notice.
+  const again = [{ type: 'supervised_notice', body: 'This project\'s Claude settings, skills, agents, commands and MCP servers are loaded again.', only_after: LEFT_OUT }];
+  assert.deepEqual(await notices(project), again);
+  project.put('.claude/settings.json', allow);
+  project.put('.mcp.json', { mcpServers: { a: { command: 'x' } } });
+  const [notice, ...more] = await notices(project);
+  assert.equal(notice.body, [found('`.claude/settings.json`', '`.mcp.json`'), LEFT_OUT, COUNTS].join(' '));
+  assert.equal(notice.only_after, undefined);
+  assert.deepEqual(more, []);
+  // Not where nobody is asked, not before Claude runs, not for a side reply.
+  assert.deepEqual(await notices(project, FULL_ACCESS), []);
+  assert.deepEqual(await notices(project, {}, { messages: [turn] }), []);
+  assert.deepEqual(await notices(project, { mid_task_reply: true }), []);
+
+  // Every CLAUDE.md that is left out is mentioned: in and below the project's folder, and above it.
+  const ALSO = ' `CLAUDE.local.md`, and `CLAUDE.md` files outside the workspace\'s folders or in subfolders, aren\'t loaded either.';
+  assert.ok((await notices(project, { cwd: join(project.work, 'app') }))[0].body.endsWith(COUNTS + ALSO));
+  assert.ok(!(await notices(project, { cwd: join(project.work, 'app'), workspace_roots: [project.work] }))[0].body.includes(ALSO));
+  project.put('app/CLAUDE.md', '');
+  assert.ok((await notices(project))[0].body.endsWith(COUNTS + ALSO));
+  assert.ok(!(await notices(project, { workspace_roots: [join(project.work, 'app')] }))[0].body.includes(ALSO));
+
+  // The person's servers for this project need a newer Claude Code.
+  project.put('~/.claude.json', { projects: { [project.work]: { mcpServers: { mine: { command: 'x' } } } } });
+  const UPDATE = ' Servers you added for this project only aren\'t loaded either. Updating Claude Code brings them back.';
+  assert.ok((await notices(project, {}, { version: '2.1.300' }))[0].body.endsWith(UPDATE));
+  assert.ok(!(await notices(project))[0].body.includes(UPDATE));
+  assert.ok(!(await notices(project, {}, { version: null }))[0].body.includes(UPDATE));
+
+  // Names only, at most three.
+  for (const name of ['a', 'b', 'c']) project.put(`.claude/skills/${name}/SKILL.md`, fields('allowed-tools: Bash'));
+  assert.match((await notices(project))[0].body, /themselves: `\.claude\/settings\.json`, `\.claude\/skills\/a\/SKILL\.md`, `\.claude\/skills\/b\/SKILL\.md` and 2 more\. Verde/);
+
+  // A file Verde can't read.
+  const broken = projectOnDisk(t, { '.claude/settings.json': '{' });
+  assert.equal((await notices(broken))[0].body,
+    `\`.claude/settings.json\` can't be read, so Verde treats it as one that can approve. Rules in there don't count. ${LEFT_OUT} ${COUNTS}`);
+  broken.put('../.claude/settings.json', '{');
+  assert.match((await notices(broken))[0].body, /^`\.claude\/settings\.json` can't be read, so Verde treats it as one that can approve\. /);
+  broken.put('.mcp.json', 'x');
+  assert.match((await notices(broken))[0].body, /^`\.claude\/settings\.json`, `\.mcp\.json` can't be read, so Verde treats them as ones that can approve\. /);
+});

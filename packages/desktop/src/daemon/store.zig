@@ -5120,6 +5120,25 @@ pub const Store = struct {
         return next_revision;
     }
 
+    /// The body of a chat's last system row by `author`, if it has one.
+    pub fn lastSystemMessageBodyAlloc(
+        self: *Self,
+        allocator: std.mem.Allocator,
+        workspace_id: []const u8,
+        local_thread_id: []const u8,
+        author: []const u8,
+    ) StoreError!?[]const u8 {
+        const system_code = roleCode("system") catch return error.InvalidParams;
+        const row = (self.conn.row(
+            "select m.body from messages m join threads t on t.id = m.thread_id " ++
+                "join workspaces w on w.id = t.workspace_id where w.workspace_id = ?1 and t.local_thread_id = ?2 " ++
+                "and m.role = ?3 and m.author = ?4 order by m.sort_index desc limit 1",
+            .{ workspace_id, local_thread_id, system_code, author },
+        ) catch |err| return mapStoreError(err)) orelse return null;
+        defer row.deinit();
+        return try allocator.dupe(u8, row.text(0));
+    }
+
     /// Rewrites the body of one daemon-authored system transcript row in
     /// place (same `message_id` and position) and advances store_revision.
     /// The row's idempotency key fingerprint is refreshed to match. Returns

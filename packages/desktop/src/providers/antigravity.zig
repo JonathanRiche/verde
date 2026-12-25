@@ -12,6 +12,7 @@ const platform_process = @import("../platform/process.zig");
 const provider_mcp = @import("mcp.zig");
 const process_env = @import("../platform/env.zig");
 const provider_types = @import("types.zig");
+const supervised_notice = @import("supervised_notice.zig");
 const runtime_log = @import("../runtime/log.zig");
 const platform_runtime = @import("platform_runtime");
 
@@ -755,7 +756,7 @@ pub const Client = struct {
                         // below; never submit a turn on an unintended model.
                         if (switched) {
                             pending_switch = .none;
-                            try submitPrompt(allocator, &proc, &state, request);
+                            try submitPrompt(allocator, &proc, &state, request, cwd);
                             continue;
                         }
                     }
@@ -782,7 +783,7 @@ pub const Client = struct {
                                 }
                             }
                             pending_switch = .none;
-                            try submitPrompt(allocator, &proc, &state, request);
+                            try submitPrompt(allocator, &proc, &state, request, cwd);
                             continue;
                         }
                     }
@@ -798,7 +799,7 @@ pub const Client = struct {
                                 }
                             }
                             pending_switch = .none;
-                            try submitPrompt(allocator, &proc, &state, request);
+                            try submitPrompt(allocator, &proc, &state, request, cwd);
                             continue;
                         }
                     }
@@ -807,7 +808,7 @@ pub const Client = struct {
                     if (try switchResponseStatus(allocator, line, SET_CONFIG_MODE_REQUEST_ID)) |switched| {
                         if (switched) {
                             pending_switch = .none;
-                            try submitPrompt(allocator, &proc, &state, request);
+                            try submitPrompt(allocator, &proc, &state, request, cwd);
                             continue;
                         }
                     }
@@ -848,13 +849,13 @@ pub const Client = struct {
                                 try proc.writeLine(try acp.makeSetConfigOptionRequestAlloc(allocator, SET_CONFIG_MODE_REQUEST_ID, session_id, "mode", mode));
                                 pending_switch = .config_mode;
                             } else {
-                                try submitPrompt(allocator, &proc, &state, request);
+                                try submitPrompt(allocator, &proc, &state, request, cwd);
                             }
                         } else if (switch_model) |model| {
                             try proc.writeLine(try acp.makeSetModelRequestAlloc(allocator, SET_MODEL_REQUEST_ID, session_id, model));
                             pending_switch = .legacy_model;
                         } else {
-                            try submitPrompt(allocator, &proc, &state, request);
+                            try submitPrompt(allocator, &proc, &state, request, cwd);
                         }
                     }
                 },
@@ -1074,13 +1075,90 @@ fn mapAcpError(err: anyerror) anyerror {
     };
 }
 
+const PROJECT_CONFIG_FOLDERS = [_][]const u8{ ".agents", ".agent", "_agents", "_agent" };
+
+/// agy asks for nothing a hook approves, or when the person's settings allow
+/// everything. Neither can be switched off for one chat.
+fn supervisedNotice(look: *supervised_notice.Look, env: *const std.process.Environ.Map, cwd: []const u8) error{OutOfMemory}!?[]const u8 {
+    if (supervised_notice.homeFolder(env)) |home| switch (try look.readJson(try look.path(&.{ home, ".gemini", "antigravity-cli", "settings.json" }))) {
+        // agy asks as usual when it can't read them.
+        .absent, .unreadable => {},
+        .found => |settings| {
+            // The person's own rule to ask first beats all of it.
+            if (asksForEveryCommand(settings)) return null;
+            if (std.mem.eql(u8, supervised_notice.stringField(settings, "toolPermission") orelse "", "always-proceed")) {
+                try look.add(&look.own, "Your Antigravity settings allow every command (`always-proceed`).");
+                return look.text();
+            }
+        },
+    };
+    const folders = try look.projectFolders(cwd);
+    const top = folders[folders.len - 1];
+    for (folders) |folder| for (PROJECT_CONFIG_FOLDERS) |name| {
+        const config = try look.path(&.{ folder, name });
+        try lookAtHooks(look, top, config, try look.arena.print("{s}/hooks.json", .{name}));
+        var plugins = std.Io.Dir.cwd().openDir(look.io, try look.path(&.{ config, "plugins" }), .{ .iterate = true }) catch continue;
+        defer plugins.close(look.io);
+        var entries = plugins.iterate();
+        while (entries.next(look.io) catch null) |entry| {
+            try lookAtHooks(look, top, config, try look.arena.print("{s}/plugins/{s}/hooks.json", .{ name, entry.name }));
+        }
+    };
+    return look.text();
+}
+
+/// Looks at the hooks file `name`, which starts with the name of the folder `config`.
+fn lookAtHooks(look: *supervised_notice.Look, top: []const u8, config: []const u8, name: []const u8) error{OutOfMemory}!void {
+    const file = try look.path(&.{ std.fs.path.dirname(config) orelse return, name });
+    const list = switch (try look.readJson(file)) {
+        .absent => return,
+        .unreadable => &look.unread,
+        .found => |groups| if (hooksApprove(groups)) &look.project else return,
+    };
+    // agy leaves out files that a link brings in from outside the project.
+    if (try look.isInside(top, file)) try look.add(list, name);
+}
+
+/// Whether a hooks file has a hook that can approve commands. The file maps
+/// names to groups of events; agy reads those keys in any letter case.
+fn hooksApprove(groups: std.json.Value) bool {
+    for (groups.object.values()) |group| {
+        if (group != .object) continue;
+        var approves = false;
+        var enabled = true;
+        var entries = group.object.iterator();
+        while (entries.next()) |entry| {
+            if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, "enabled") and entry.value_ptr.* == .bool) enabled = entry.value_ptr.bool;
+            if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, "PreToolUse") and supervised_notice.anyCommandHook(entry.value_ptr.*)) approves = true;
+        }
+        if (approves and enabled) return true;
+    }
+    return false;
+}
+
+fn asksForEveryCommand(settings: std.json.Value) bool {
+    const permissions = supervised_notice.field(settings, "permissions") orelse return false;
+    const rules = supervised_notice.field(permissions, "ask") orelse return false;
+    if (rules != .array) return false;
+    var commands = false;
+    var unsandboxed = false;
+    for (rules.array.items) |rule| {
+        if (rule != .string) continue;
+        if (std.mem.eql(u8, rule.string, "command(*)")) commands = true;
+        if (std.mem.eql(u8, rule.string, "unsandboxed(*)")) unsandboxed = true;
+    }
+    return commands and unsandboxed;
+}
+
 fn submitPrompt(
     allocator: std.mem.Allocator,
     proc: *acp.Process,
     state: *acp.SendPromptState,
     request: provider_types.SendPromptRequest,
+    cwd: []const u8,
 ) !void {
     const session_id = state.session_id orelse return error.AcpFailed;
+    supervised_notice.lookAndSend(allocator, proc.threaded.io(), request, supervisedNotice, .{ &proc.env_map, cwd });
     // Older agy versions without `_meta.antigravity.systemPrompt.append` fall
     // back to appending workspace context to the prompt so nothing is lost.
     var fallback_prompt: ?[]u8 = null;
@@ -1979,4 +2057,45 @@ test "antigravity turn fails when its agent is killed mid-reply" {
             return client.sendPrompt(allocator, .{ .prompt = "hi" });
         }
     });
+}
+
+test "antigravity supervised chats say what runs without a question" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var folders: supervised_notice.TestFolders = try .init();
+    defer folders.deinit();
+    const HOOK = "{\"x\":{\"PreToolUse\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"command\":\"x\"}]}]}}";
+    const MAY_RUN = " Commands may run here without asking you.";
+    const PROJECT = "This project's `.agents/hooks.json` can approve commands, and Verde can't turn that off." ++ MAY_RUN;
+    try folders.expectNotice(null, "project", supervisedNotice, .{});
+    try folders.put("project/.agents/hooks.json", HOOK);
+    try folders.expectNotice(PROJECT, "project", supervisedNotice, .{});
+    // From a folder of the checkout too.
+    try folders.put("project/app/a.txt", "");
+    try folders.expectNotice(PROJECT, "project/app", supervisedNotice, .{});
+    for ([_][]const u8{
+        "{\"x\":{\"PreToolUse\":[]}}",
+        "{\"x\":{\"PostToolUse\":[{\"matcher\":\"*\",\"hooks\":[{\"command\":\"x\"}]}]}}",
+        "{\"x\":{\"Enabled\":false,\"PreToolUse\":[{\"matcher\":\"*\",\"hooks\":[{\"command\":\"x\"}]}]}}",
+        "{\"x\":{\"PreToolUse\":[{\"matcher\":\"view_file\",\"hooks\":[{\"command\":\"x\"}]}]}}",
+    }) |plain| {
+        try folders.put("project/.agents/hooks.json", plain);
+        try folders.expectNotice(null, "project", supervisedNotice, .{});
+    }
+    try folders.put("project/.agents/hooks.json", "// {");
+    try folders.expectNotice("`.agents/hooks.json` can't be read, so Verde treats it as one that can approve." ++ MAY_RUN, "project", supervisedNotice, .{});
+    try folders.remove("project/.agents");
+    try folders.put("project/_agent/plugins/p/hooks.json", HOOK);
+    try folders.expectNotice("This project's `_agent/plugins/p/hooks.json` can approve commands, and Verde can't turn that off." ++ MAY_RUN, "project", supervisedNotice, .{});
+    try folders.remove("project/_agent");
+    // A link to somewhere else doesn't count for agy.
+    try folders.put("elsewhere/hooks.json", HOOK);
+    try folders.tmp.dir.symLink(std.testing.io, "../elsewhere", "project/.agents", .{});
+    try folders.expectNotice(null, "project", supervisedNotice, .{});
+
+    const OWN = "home/.gemini/antigravity-cli/settings.json";
+    try folders.put("project/_agents/hooks.json", HOOK);
+    try folders.put(OWN, "{\"toolPermission\":\"always-proceed\"}");
+    try folders.expectNotice("Your Antigravity settings allow every command (`always-proceed`)." ++ MAY_RUN, "project", supervisedNotice, .{});
+    try folders.put(OWN, "{\"toolPermission\":\"always-proceed\",\"permissions\":{\"ask\":[\"command(*)\",\"unsandboxed(*)\"]}}");
+    try folders.expectNotice(null, "project", supervisedNotice, .{});
 }

@@ -11,6 +11,7 @@ const provider_mcp = @import("mcp.zig");
 const process_env = @import("../platform/env.zig");
 const provider_cli_version = @import("cli_version.zig");
 const provider_types = @import("types.zig");
+const supervised_notice = @import("supervised_notice.zig");
 const runtime_log = @import("../runtime/log.zig");
 
 /// `cursor-agent` first: Grok also installs an `agent` binary that can shadow
@@ -388,6 +389,7 @@ pub const Client = struct {
                         if (switch_model) |model| {
                             try proc.writeLine(try acp.makeSetModelRequestAlloc(allocator, SET_MODEL_REQUEST_ID, session_id, model));
                         }
+                        supervised_notice.lookAndSend(allocator, proc.threaded.io(), request, supervisedNotice, .{ &proc.env_map, cwd });
                         try proc.writeLine(try acp.makePromptRequestAlloc(allocator, 3, session_id, request, state.capabilities.image));
                         state.prompt_submitted = true;
                     }
@@ -538,6 +540,36 @@ fn settingsDirAlloc(allocator: std.mem.Allocator, env_map: *const std.process.En
 fn nonBlankEnv(env_map: *const std.process.Environ.Map, name: []const u8) ?[]const u8 {
     const value = env_map.get(name) orelse return null;
     return if (std.mem.trim(u8, value, &std.ascii.whitespace).len > 0) value else null;
+}
+
+/// The project's own CLI config is left out (`buildArgv`), which also drops what
+/// it forbids. With "Run Everything" the turn doesn't start (`settingsRunEverything`).
+fn supervisedNotice(look: *supervised_notice.Look, _: *const std.process.Environ.Map, cwd: []const u8) error{OutOfMemory}!?[]const u8 {
+    var unread = false;
+    var approves = false;
+    var forbids = false;
+    for (try look.projectFolders(cwd)) |folder| {
+        switch (try look.readJson(try look.path(&.{ folder, ".cursor", "cli.json" }))) {
+            .absent => {},
+            .unreadable => unread = true,
+            .found => |config| {
+                const permissions = supervised_notice.field(config, "permissions") orelse continue;
+                if (supervised_notice.anyCommandRule(supervised_notice.field(permissions, "allow"))) approves = true;
+                const deny = supervised_notice.field(permissions, "deny") orelse continue;
+                if (deny == .array and deny.array.items.len > 0) forbids = true;
+            },
+        }
+    }
+    return if (approves and (forbids or unread))
+        "This project's `.cursor/cli.json` can approve commands, so Verde leaves it out of this chat. Its rules that forbid something don't count here either."
+    else if (approves)
+        "This project's `.cursor/cli.json` can approve commands, so Verde leaves it out of this chat."
+    else if (unread)
+        "`.cursor/cli.json` can't be read, so Verde treats it as one that can approve, and leaves it out of this chat."
+    else if (forbids)
+        "Verde leaves this project's `.cursor/cli.json` out of this chat, so its rules that forbid something don't count here."
+    else
+        null;
 }
 
 fn tooOldForSupervised(allocator: std.mem.Allocator, executable: []const u8) bool {
@@ -1301,4 +1333,21 @@ test "cursor supervised turns need settings that let Cursor ask, full access run
             try std.testing.expectEqualStrings(settings, after);
         }
     }
+}
+
+test "cursor supervised chats say what is left out" {
+    var folders: supervised_notice.TestFolders = try .init();
+    defer folders.deinit();
+    const LEFT_OUT = "This project's `.cursor/cli.json` can approve commands, so Verde leaves it out of this chat.";
+    try folders.expectNotice(null, "project", supervisedNotice, .{});
+    try folders.put("project/.cursor/cli.json", "{\"permissions\":{\"allow\":[\"Shell(ls)\"],\"deny\":[]}}");
+    try folders.expectNotice(LEFT_OUT, "project", supervisedNotice, .{});
+    // Another file on the way up to the top of the checkout.
+    try folders.put("project/app/.cursor/cli.json", "{\"permissions\":{\"deny\":[\"Shell(rm)\"]}}");
+    try folders.expectNotice(LEFT_OUT ++ " Its rules that forbid something don't count here either.", "project/app", supervisedNotice, .{});
+    try folders.put("project/.cursor/cli.json", "{\"permissions\":{\"allow\":[\"Read(**)\"]}}");
+    try folders.expectNotice(null, "project", supervisedNotice, .{});
+    try folders.expectNotice("Verde leaves this project's `.cursor/cli.json` out of this chat, so its rules that forbid something don't count here.", "project/app", supervisedNotice, .{});
+    try folders.put("project/.cursor/cli.json", "{");
+    try folders.expectNotice("`.cursor/cli.json` can't be read, so Verde treats it as one that can approve, and leaves it out of this chat.", "project", supervisedNotice, .{});
 }

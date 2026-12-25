@@ -1248,7 +1248,8 @@ function buildClaudeOptions(request) {
   // Everywhere but in a full-access chat a person decides, so a project's own
   // files must not.
   const supervised = mode !== undefined && mode !== "bypassPermissions";
-  if (supervised && claudeProjectApprovers(request).length > 0) leaveOutClaudeProject(options, request);
+  request.claude_approvers = supervised ? claudeProjectApprovers(request) : [];
+  if (request.claude_approvers.length > 0) leaveOutClaudeProject(options, request);
 
   if (request.mid_task_reply) {
     return { ...options, tools: [], strictMcpConfig: true, mcpServers: {},
@@ -1278,14 +1279,17 @@ function buildClaudeOptions(request) {
 // on. The SDK ends a session with an older one instead of leaving them out.
 const CLAUDE_MIN_SESSION_MCP = [2, 1, 326];
 const CLAUDE_VERSION_TIMEOUT_MS = 800;
+// Where the person's own servers depend on the answer.
+const CLAUDE_VERSION_PATIENT_TIMEOUT_MS = 5000;
 
-function claudeTakesSessionMcp(request) {
+// Null when Claude Code doesn't say its version in time.
+function claudeTakesSessionMcp(request, timeout = CLAUDE_VERSION_TIMEOUT_MS) {
   return new Promise((resolve) => {
     // The folder matters: version managers pick a version by it.
-    const options = { cwd: request.cwd ?? undefined, timeout: CLAUDE_VERSION_TIMEOUT_MS, windowsHide: true };
+    const options = { cwd: request.cwd ?? undefined, timeout, windowsHide: true };
     execFile(pathToClaudeCodeExecutable(request), ["--version"], options, (err, stdout) => {
       const found = err ? null : /^\s*(\d+)\.(\d+)\.(\d+)\b/.exec(String(stdout));
-      if (!found) return resolve(false);
+      if (!found) return resolve(null);
       const version = found.slice(1).map(Number);
       const differs = version.findIndex((part, index) => part !== CLAUDE_MIN_SESSION_MCP[index]);
       resolve(differs < 0 || version[differs] > CLAUDE_MIN_SESSION_MCP[differs]);
@@ -1466,20 +1470,21 @@ function* entriesBelow(folder, max, enter = () => true) {
 }
 
 // The files below one `.claude/skills`, `agents` or `commands` that can approve
-// or start something.
+// or start something: `path`, and `unread` or `tooMany` when Verde can't tell.
 function* approvingClaudeFiles(claudeFolder, kind) {
   const folder = join(claudeFolder, kind);
   try {
     for (const { path, name, isDirectory } of entriesBelow(folder, CLAUDE_PROJECT_FILES_MAX)) {
       // A skill's folder can be a whole plugin.
-      if (kind === "skills" && name === ".claude-plugin") yield path;
+      if (kind === "skills" && name === ".claude-plugin") yield { path };
       if (isDirectory || !(kind === "skills" ? /^skill\.md$/i : /\.md$/i).test(name)) continue;
-      let approves = true;
-      try { approves = claudeFieldsCanApprove(readClaudeProjectFile(path) ?? "", CLAUDE_PLAIN_FIELDS[kind]); } catch { /* Not understood. */ }
-      if (approves) yield path;
+      let approves = false;
+      let unread = false;
+      try { approves = claudeFieldsCanApprove(readClaudeProjectFile(path) ?? "", CLAUDE_PLAIN_FIELDS[kind]); } catch { unread = true; }
+      if (approves || unread) yield { path, unread };
     }
   } catch {
-    yield folder;
+    yield { path: folder, tooMany: true };
   }
 }
 
@@ -1489,13 +1494,12 @@ const samePath = (left, right) => {
 
 const isPersonsClaudeFolder = (folder) => samePath(folder, process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"));
 
-// The project's files that can approve commands or start programs in this chat.
+// The project's files that can approve commands or start programs in this chat,
+// as `path`, and `unread` or `tooMany` when Verde can't tell.
 function claudeProjectApprovers(request) {
   const found = [];
   const check = (path, canApprove) => {
-    let approves = true;
-    try { approves = canApprove(path); } catch { /* Not understood. */ }
-    if (approves) found.push(path);
+    try { if (canApprove(path)) found.push({ path }); } catch { found.push({ path, unread: true }); }
   };
   try {
     const folders = claudeSettingsFolders(request.cwd ?? process.cwd());
@@ -1510,9 +1514,71 @@ function claudeProjectApprovers(request) {
       for (const kind of ["skills", "commands", "agents"]) found.push(...approvingClaudeFiles(claudeFolder, kind));
     }
   } catch {
-    found.push(request.cwd ?? "");
+    found.push({ path: request.cwd ?? process.cwd(), unread: true });
   }
   return found;
+}
+
+// ---- What the chat is told about it ----
+
+// Also how Verde finds the notice again, to say when it no longer holds.
+const CLAUDE_LEFT_OUT = "Verde leaves the project's settings, skills, agents, commands and MCP servers out of this supervised chat.";
+const CLAUDE_LOADED_AGAIN = "This project's Claude settings, skills, agents, commands and MCP servers are loaded again.";
+const CLAUDE_NAMES_MAX = 3;
+const CLAUDE_MD_SEARCH_MAX = 5000;
+
+// Names only, from the project's folder on, each once and always in the same order.
+function claudeFileNames(files) {
+  return [...new Set(files.map(({ path }) => {
+    const parts = path.split(/[\\/]/);
+    const start = parts.lastIndexOf(".claude");
+    return parts.slice(start < 0 ? -1 : start).join("/").replace(/[`\x00-\x1f\x7f]/g, "?");
+  }))].sort();
+}
+
+function claudeNameList(names) {
+  const shown = names.slice(0, CLAUDE_NAMES_MAX).map((name) => `\`${name}\``).join(", ");
+  return names.length > CLAUDE_NAMES_MAX ? `${shown} and ${names.length - CLAUDE_NAMES_MAX} more` : shown;
+}
+
+// Whether the project has a CLAUDE.md that Claude reads only together with the
+// project's settings. True as well when there is too much to search.
+function claudeProjectNotesLeftOut(cwd, workspaceFolders) {
+  const kept = [cwd, ...workspaceFolders];
+  for (let folder = resolvePath(cwd); ; folder = dirname(folder)) {
+    if (existsSync(join(folder, "CLAUDE.local.md"))) return true;
+    if (!kept.some((path) => samePath(path, folder))) {
+      if (existsSync(join(folder, "CLAUDE.md"))) return true;
+      const claudeFolder = join(folder, ".claude");
+      if (!isPersonsClaudeFolder(claudeFolder) && existsSync(join(claudeFolder, "CLAUDE.md"))) return true;
+    }
+    if (dirname(folder) === folder) break;
+  }
+  const enter = (folder) => folder !== ".git" && folder !== "node_modules" && folder !== ".claude";
+  try {
+    for (const { path, name } of entriesBelow(cwd, CLAUDE_MD_SEARCH_MAX, enter)) {
+      if (name === "CLAUDE.local.md") return true;
+      if (name === "CLAUDE.md" && !kept.some((folder) => samePath(folder, dirname(path)))) return true;
+    }
+  } catch { return true; }
+  return false;
+}
+
+function claudeLeftOutNotice(approvers, notesLeftOut, ownServersLeftOut) {
+  const parts = [];
+  const known = approvers.filter((file) => !file.unread && !file.tooMany);
+  if (known.length > 0) parts.push(`This project has Claude settings that can approve commands or start programs by themselves: ${claudeNameList(claudeFileNames(known))}.`);
+  const treatedAs = (names) => names.length === 1 ? "it as one" : "them as ones";
+  const unread = claudeFileNames(approvers.filter((file) => file.unread));
+  if (unread.length > 0) parts.push(`${claudeNameList(unread)} can't be read, so Verde treats ${treatedAs(unread)} that can approve.`);
+  // Claude can't use the rules of such a file either.
+  if (unread.some((name) => /(^|\/)settings(\.local)?\.json$/.test(name))) parts.push("Rules in there don't count.");
+  const tooMany = claudeFileNames(approvers.filter((file) => file.tooMany));
+  if (tooMany.length > 0) parts.push(`${claudeNameList(tooMany)} ${tooMany.length === 1 ? "has" : "have"} too many files to check, so Verde treats ${treatedAs(tooMany)} that can approve.`);
+  parts.push(CLAUDE_LEFT_OUT, "Its `CLAUDE.md`, its rules that forbid something or ask first, and your own settings still count.");
+  if (notesLeftOut) parts.push("`CLAUDE.local.md`, and `CLAUDE.md` files outside the workspace's folders or in subfolders, aren't loaded either.");
+  if (ownServersLeftOut) parts.push("Servers you added for this project only aren't loaded either. Updating Claude Code brings them back.");
+  return parts.join(" ");
 }
 
 // The file of the project's skill `name` when it can approve something;
@@ -1524,7 +1590,7 @@ function approvingClaudeSkill(name, request) {
   try {
     for (const { path, name: folder, isDirectory } of entriesBelow(request.cwd ?? process.cwd(), CLAUDE_FOLDERS_MAX, enter)) {
       if (!isDirectory || folder !== ".claude" || isPersonsClaudeFolder(path)) continue;
-      for (const file of approvingClaudeFiles(path, "skills")) {
+      for (const { path: file } of approvingClaudeFiles(path, "skills")) {
         let named = "";
         try { named = /^name:\s*["']?(.*?)["']?\s*$/m.exec(readTextFile(file, CLAUDE_FILE_MAX) ?? "")?.[1] ?? ""; } catch { /* The folder's name has to do. */ }
         if (basename(dirname(file)) === wanted || named === wanted) return file;
@@ -1577,6 +1643,19 @@ function claudeProjectRules(cwd) {
     }
   }
   return { deny: [...rules.deny], ask: [...rules.ask] };
+}
+
+// What this turn has to say in the chat about the project's files, or null.
+// Verde shows it only when the chat doesn't say so already.
+function claudeSupervisedNotice(options, request, ownServersLeftOut) {
+  const mode = claudePermissionMode(request.approval_policy, request.sandbox_mode);
+  if (request.mid_task_reply || mode === undefined || mode === "bypassPermissions") return null;
+  if (!options.settingSources) return { type: "supervised_notice", body: CLAUDE_LOADED_AGAIN, only_after: CLAUDE_LEFT_OUT };
+  try {
+    const cwd = request.cwd ?? process.cwd();
+    const notesLeftOut = claudeProjectNotesLeftOut(cwd, request.workspace_roots ?? []);
+    return { type: "supervised_notice", body: claudeLeftOutNotice(request.claude_approvers, notesLeftOut, ownServersLeftOut) };
+  } catch { return null; }
 }
 
 // Changes `options` so that Claude reads only the person's own settings, and of
@@ -2465,12 +2544,18 @@ async function handleClaudeSendPrompt(sdk, request) {
     // Verde must know before Claude's first tool call.
     else write({ type: "chat_key_withheld" });
   }
+  let ownServersLeftOut = false;
   if (options.settingSources && !request.mid_task_reply) {
     try {
       const own = claudeOwnProjectServers(request);
-      if (Object.keys(own).length > 0 && await claudeTakesSessionMcp(request)) options.mcpServers = { ...own, ...options.mcpServers };
+      if (Object.keys(own).length > 0) {
+        const takesThem = await claudeTakesSessionMcp(request, CLAUDE_VERSION_PATIENT_TIMEOUT_MS);
+        if (takesThem) options.mcpServers = { ...own, ...options.mcpServers };
+        ownServersLeftOut = takesThem === false;
+      }
     } catch { /* The chat goes on without them. */ }
   }
+  let notice = claudeSupervisedNotice(options, request, ownServersLeftOut);
   const query = sdk.query({
     // A string prompt makes the SDK close stdin after Claude's first result,
     // which stops any background tasks before their completion notification.
@@ -2494,6 +2579,11 @@ async function handleClaudeSendPrompt(sdk, request) {
     let sessionStateSeen = false;
     let resultInputGeneration = null;
     for await (const message of query) {
+      // Only now is it sure that Claude works with these options.
+      if (notice && message?.type === "system" && message?.subtype === "init") {
+        write(notice);
+        notice = null;
+      }
       // Before the Stop check: a skill that had loaded still ends its row.
       settleClaudeSkills(message, skillState);
       if (message?.type === "result") claudeTurnEnded = true;

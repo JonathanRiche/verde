@@ -11,6 +11,7 @@ const platform_process = @import("../platform/process.zig");
 const platform_runtime = @import("platform_runtime");
 const process_env = @import("../platform/env.zig");
 const provider_types = @import("types.zig");
+const supervised_notice = @import("supervised_notice.zig");
 const image_type = @import("../chat/image_type.zig");
 const runtime_log = @import("../runtime/log.zig");
 
@@ -25,6 +26,9 @@ const RPC_STEER_RESPONSE_WAIT_MS = 500;
 // hang the provider readiness worker (see the OpenCode health-probe incident).
 const RPC_QUERY_DEADLINE_MS = 10_000;
 const THREAD_TITLE_MAX_BYTES = 80;
+
+/// Pi has no permission questions.
+const SUPERVISED_NOTICE = "Pi doesn't ask before it runs commands or changes files. Supervised makes no difference here.";
 
 const STATE_REQUEST_ID = "state-0";
 const PROMPT_REQUEST_ID = "turn-1";
@@ -598,6 +602,8 @@ pub const Client = struct {
         const id = getOptionalObjectString(root, "id") orelse return;
         const success = getOptionalObjectBool(root, "success") orelse true;
         if (std.mem.eql(u8, id, STATE_REQUEST_ID)) {
+            // Its first answer: Pi is running.
+            supervised_notice.send(request, SUPERVISED_NOTICE);
             const data = getObjectField(root, "data") orelse return;
             const session_id = getOptionalObjectString(data, "sessionId") orelse return;
             if (turn.thread_id) |old| self.allocator.free(old);
@@ -1653,4 +1659,26 @@ test "pi reap helpers join watchers before reaping and leave child reaped" {
         try std.testing.expect(child.child.id == null);
         try std.testing.expect(!deadline.expired.load(.acquire));
     }
+}
+
+test "pi says in a supervised chat that it doesn't ask" {
+    var client = try Client.init(std.testing.allocator, .{});
+    defer client.deinit();
+    const Capture = struct {
+        notices: usize = 0,
+        fn onEvent(context: ?*anyopaque, event: provider_types.StreamEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (event == .supervised_notice and std.mem.eql(u8, event.supervised_notice.body, SUPERVISED_NOTICE)) self.notices += 1;
+        }
+    };
+    var capture: Capture = .{};
+    for ([_]provider_types.ApprovalPolicy{ .on_request, .never }) |policy| {
+        var turn: TurnState = .{};
+        defer turn.deinit(std.testing.allocator);
+        try testHandleLine(&client, &turn, .{ .prompt = "hi", .approval_policy = policy, .stream_context = &capture, .on_stream_event = Capture.onEvent },
+            \\{"id":"state-0","type":"response","success":true,"data":{"sessionId":"s1"}}
+        );
+        try std.testing.expectEqualStrings("s1", turn.thread_id.?);
+    }
+    try std.testing.expectEqual(@as(usize, 1), capture.notices);
 }

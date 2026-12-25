@@ -7181,6 +7181,7 @@ const TestStreamEventCapture = struct {
                 }
                 self.diff_count += 1;
             },
+            .supervised_notice => {},
         }
     }
 

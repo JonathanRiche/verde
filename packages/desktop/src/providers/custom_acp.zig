@@ -12,11 +12,14 @@ const platform_process = @import("../platform/process.zig");
 const provider_mcp = @import("mcp.zig");
 const process_env = @import("../platform/env.zig");
 const provider_types = @import("types.zig");
+const supervised_notice = @import("supervised_notice.zig");
 const runtime_log = @import("../runtime/log.zig");
 
 /// Request id for `session/set_config_option`, outside the shared 1/2/3
 /// sequence so its response passes through `acp.handleSendPromptLine`.
 const SET_MODEL_REQUEST_ID: i64 = 12;
+
+const SUPERVISED_NOTICE = "Verde can't make this agent ask before it runs commands or changes files. Whether it asks is up to the agent.";
 
 var active_process_state: acp.ActiveProcessState = .{};
 
@@ -305,6 +308,7 @@ pub const Client = struct {
                         if (agent_model) |model| {
                             try proc.writeLine(try makeSetModelOptionRequestAlloc(allocator, SET_MODEL_REQUEST_ID, session_id, model));
                         }
+                        supervised_notice.send(request, SUPERVISED_NOTICE);
                         try proc.writeLine(try acp.makePromptRequestAlloc(allocator, 3, session_id, request, state.capabilities.image));
                         state.prompt_submitted = true;
                     }
