@@ -63,6 +63,7 @@ const kept_open = @import("../daemon/kept_open.zig");
 const request_caller = @import("../daemon/request_caller.zig");
 const chat_keys = @import("../daemon/chat_keys.zig");
 const codex_chat_keys = @import("../providers/codex_chat_keys.zig");
+const codex_provider = @import("../providers/codex.zig");
 const codex_reviewer = @import("../providers/codex_reviewer.zig");
 const secret_text = @import("../daemon/secret_text.zig");
 const approval_policy = @import("../daemon/approval_policy.zig");
@@ -3654,6 +3655,7 @@ pub const Daemon = struct {
         };
         service.mutex.unlock();
         self.endKeysOfDeletedChats(service);
+        pauseGoalsOfLoweredChats(self, service);
         return try okValueResponse(self.allocator, envelope.id, write_result);
     }
 
@@ -6589,7 +6591,11 @@ pub const Daemon = struct {
             .workspace_upsert => |request| _ = captureRepositoryOrigins(self, service, request.workspace.workspace_id, .fill_missing),
             .workspace_repository_upsert => |request| _ = captureRepositoryOrigins(self, service, request.workspace_id, .fill_missing),
             .workspace_repository_binding_upsert => |request| _ = captureRepositoryOrigins(self, service, request.workspace_id, .fill_missing),
-            .snapshot_replace => self.endKeysOfDeletedChats(service),
+            .snapshot_replace => {
+                self.endKeysOfDeletedChats(service);
+                pauseGoalsOfLoweredChats(self, service);
+            },
+            .thread_upsert => pauseGoalsOfLoweredChats(self, service),
             // It is another chat now, and must be given its own key.
             .thread_move => |request| codex_chat_keys.forgetChat(&self.chat_keys, .{ .workspace_id = request.workspace_id, .thread_id = request.local_thread_id }),
             else => {},
@@ -22457,6 +22463,84 @@ fn savedAccess(conn: zqlite.Conn, arena: std.mem.Allocator, workspace_id: []cons
         .provider = try arena.dupe(u8, providerNameFromCode(row.int(1))),
     };
 }
+
+/// Codex works towards a goal by itself, with the access it had when it began.
+/// When a chat is lowered to supervised, that has to end at once and not only
+/// with the next message, which pauses the goal as well. Take no lock before
+/// calling; the caller holds the store's `in_flight`.
+fn pauseGoalsOfLoweredChats(daemon: *Daemon, service: *StoreService) void {
+    const job = std.heap.page_allocator.create(LoweredGoals) catch return;
+    job.* = .{ .daemon = daemon, .service = service, .arena = .init(std.heap.page_allocator) };
+    const chats: []const daemon_store.Store.LoweredChat = blk: {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        break :blk service.store.takeLoweredCodexChats(job.arena.allocator()) catch |err| {
+            log.warn("could not look for lowered Codex chats: {s}", .{@errorName(err)});
+            break :blk &.{};
+        };
+    };
+    if (chats.len == 0 or builtin.is_test) return job.destroy();
+    job.chats = chats;
+    _ = service.in_flight.fetchAdd(1, .monotonic);
+    // Codex answers in its own time, and the person's change must not wait.
+    const worker = std.Thread.spawn(.{}, LoweredGoals.run, .{job}) catch |err| {
+        log.warn("could not pause the goals of lowered Codex chats: {s}", .{@errorName(err)});
+        _ = service.in_flight.fetchSub(1, .monotonic);
+        return job.destroy();
+    };
+    worker.detach();
+}
+
+const LoweredGoals = struct {
+    daemon: *Daemon,
+    service: *StoreService,
+    arena: std.heap.ArenaAllocator,
+    chats: []const daemon_store.Store.LoweredChat = &.{},
+
+    fn destroy(self: *LoweredGoals) void {
+        self.arena.deinit();
+        std.heap.page_allocator.destroy(self);
+    }
+
+    fn run(self: *LoweredGoals) void {
+        const service = self.service;
+        defer _ = service.in_flight.fetchSub(1, .monotonic);
+        defer self.destroy();
+        // Without Verde's Codex running, no goal runs either.
+        var client = send_runner.connectProvider(std.heap.page_allocator, .codex, "", false) catch return;
+        defer client.deinit();
+        for (self.chats) |chat| self.pause(&client.codex, chat) catch |err|
+            log.warn("could not pause a lowered chat's goal: {s}", .{@errorName(err)});
+    }
+
+    fn pause(self: *LoweredGoals, client: anytype, chat: daemon_store.Store.LoweredChat) !void {
+        const arena = self.arena.allocator();
+        const conn = self.service.store.conn;
+        {
+            lockStoreService(self.service);
+            defer self.service.mutex.unlock();
+            const saved = (try savedAccess(conn, arena, chat.workspace_id, chat.local_thread_id)) orelse return;
+            if (saved.level != .supervised) return;
+        }
+        if (!try client.pauseGoal(chat.provider_thread_id)) return;
+        // A message's turn keeps the access it began with. A turn of the goal
+        // has nobody who could see or answer it.
+        if (!threadTurnBusy(self.daemon, chat.workspace_id, chat.local_thread_id)) try client.stopRunningTurn(chat.provider_thread_id);
+        const now = nowMs();
+        const message_id = try std.fmt.allocPrint(arena, "goal-paused:{s}:{d}", .{ chat.local_thread_id, now });
+        const written = blk: {
+            lockStoreService(self.service);
+            defer self.service.mutex.unlock();
+            break :blk try self.service.store.appendMessage(.{
+                .mutation = .{ .request_key = message_id, .client_id = "daemon" },
+                .workspace_id = chat.workspace_id,
+                .thread_id = chat.local_thread_id,
+                .message = .{ .message_id = message_id, .role = "system", .author = codex_provider.GOAL_PAUSED_TITLE, .body = codex_provider.GOAL_PAUSED_BY_SWITCH, .created_at_ms = now, .updated_at_ms = now },
+            });
+        };
+        self.daemon.appendJournalEntry(.chat_thread, chat.local_thread_id, chat.workspace_id, .{ .store = written.store_revision });
+    }
+};
 
 /// What an agent's call may write as the level of a chat, new or not. A chat
 /// that exists keeps its level or gets a lower one. Store mutex held.

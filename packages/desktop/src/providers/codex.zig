@@ -621,7 +621,7 @@ pub const Client = struct {
 
         runtime_log.trace("codex.sendPrompt ensuring thread loaded thread_id_len={d}", .{thread_id.len});
         if (supervised and request.thread_id != null and !request.mid_task_reply) {
-            if (try self.loadSupervised(thread_id, setup_wait)) tellGoalPaused(request);
+            if (try self.loadSupervised(thread_id, setup_wait)) tellGoalPaused(request, GOAL_PAUSED_BY_SWITCH);
         } else try self.ensureThreadLoaded(thread_id, setup_wait);
         if (supervised and request.thread_id != null) try self.confirmPersonDecides(thread_id, request.cwd, setup_wait);
         if (self.left_out_line) |line| {
@@ -2331,6 +2331,17 @@ pub const Client = struct {
         return paused;
     }
 
+    /// Stops Codex from going on with a goal by itself. False without an active
+    /// one. Doesn't load the thread and doesn't end a running turn.
+    pub fn pauseGoal(self: *Client, thread_id: []const u8) !bool {
+        return self.pauseActiveGoal(thread_id, RPC_WAIT);
+    }
+
+    /// Ends the turn the thread runs, if any.
+    pub fn stopRunningTurn(self: *Client, thread_id: []const u8) !void {
+        return self.stopLastTurn(thread_id, RPC_WAIT);
+    }
+
     fn pauseActiveGoal(self: *Client, thread_id: []const u8, wait: ReadWait) !bool {
         {
             const payload = self.callRpcForResultAllocWait("thread/goal/get", .{ .threadId = thread_id }, wait) catch |err| switch (err) {
@@ -2606,7 +2617,7 @@ pub const Client = struct {
             // could answer what Codex asks on the way to it.
             if (!shouldAutoApproveRequest(request)) if (codex_reviewer.goalStarted(root)) |goal_thread| {
                 _ = try self.sendRequest("thread/goal/set", .{ .threadId = goal_thread, .status = "paused" });
-                if (!told_goal_paused) tellGoalPaused(request);
+                if (!told_goal_paused) tellGoalPaused(request, GOAL_PAUSED);
                 told_goal_paused = true;
             };
             if (try self.maybeHandleServerRequest(root, request)) {
@@ -4801,10 +4812,17 @@ const REVIEW_REFUSED =
     "\n\nCodex wanted to do something during the review that needs your approval. A slash command can't ask you, so it was refused. " ++
     "If it is needed, ask for it in a normal message.";
 
-fn tellGoalPaused(request: provider_types.SendPromptRequest) void {
+pub const GOAL_PAUSED_TITLE = "Goal paused";
+const GOAL_PAUSED =
+    "This chat is supervised, and Codex can't ask you anything while it works towards a goal by itself. " ++
+    "The goal stays paused until you resume it: give the chat full access, then send /goal active.";
+/// For a goal Codex worked towards with more access than the chat has now.
+pub const GOAL_PAUSED_BY_SWITCH = GOAL_PAUSED ++ " What is already running, such as a command, may still finish.";
+
+fn tellGoalPaused(request: provider_types.SendPromptRequest, body: []const u8) void {
     if (request.on_stream_event) |on_event| on_event(request.stream_context, .{ .message = .{
-        .title = "Goal paused",
-        .body = "This chat is supervised, and Codex can't ask you anything while it works towards a goal by itself. With full access, /goal active goes on with it.",
+        .title = GOAL_PAUSED_TITLE,
+        .body = body,
     } });
 }
 
@@ -9805,9 +9823,14 @@ test "a Codex goal is set only with full access" {
 test "nothing goes on by itself in a supervised Codex chat" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const Told = struct {
+        times: usize = 0,
+        by_switch: bool = false,
+
         fn event(context: ?*anyopaque, what: provider_types.StreamEvent) void {
-            const told: *usize = @ptrCast(@alignCast(context.?));
-            if (what == .message and std.mem.eql(u8, what.message.title, "Goal paused")) told.* += 1;
+            const told: *@This() = @ptrCast(@alignCast(context.?));
+            if (what != .message or !std.mem.eql(u8, what.message.title, GOAL_PAUSED_TITLE)) return;
+            told.times += 1;
+            told.by_switch = std.mem.eql(u8, what.message.body, GOAL_PAUSED_BY_SWITCH);
         }
     };
     const Case = struct { chat: FakeCodexChats.Chat, keeps_goal: bool = false, sets_goal: bool = false, refusal: ?anyerror = null, pauses: usize = 0, stops: usize = 0 };
@@ -9829,7 +9852,7 @@ test "nothing goes on by itself in a supervised Codex chat" {
         t.codex.chats[0] = case.chat;
         try t.start(true);
         defer t.stop();
-        var told: usize = 0;
+        var told: Told = .{};
         const result = ChatKeyTest.prompt(.{ .prompt = "hi", .thread_id = "c-0", .approval_policy = .on_request, .sandbox_mode = .workspace_write, .stream_context = &told, .on_stream_event = Told.event });
         if (result) |reply| {
             std.testing.allocator.free(reply.thread_id);
@@ -9842,16 +9865,39 @@ test "nothing goes on by itself in a supervised Codex chat" {
         try std.testing.expectEqual(@as(usize, if (case.refusal == null) 1 else 0), t.codex.asked("\"turn/start\""));
         try std.testing.expectEqual(case.pauses, t.codex.asked("\"thread/goal/set\""));
         try std.testing.expectEqual(case.stops, t.codex.asked("\"turn/interrupt\""));
-        try std.testing.expectEqual(@as(usize, if (case.pauses != 0 and case.refusal == null) 1 else 0), told);
+        try std.testing.expectEqual(@as(usize, if (case.pauses != 0 and case.refusal == null) 1 else 0), told.times);
+        if (told.times != 0) try std.testing.expectEqual(!case.sets_goal, told.by_switch);
         if (case.chat.goal_active) try std.testing.expect(std.mem.indexOf(u8, t.codex.log.items, "\"paused\"").? < std.mem.indexOf(u8, t.codex.log.items, "\"thread/resume\"") orelse std.math.maxInt(usize));
 
-        // With full access a goal goes on.
+        // With full access Verde leaves goals alone: a paused one stays paused.
         if (case.sets_goal) continue;
         t.codex.clearLog();
         const full = try ChatKeyTest.prompt(.{ .prompt = "hi", .thread_id = "c-0", .approval_policy = .never, .sandbox_mode = .danger_full_access });
         std.testing.allocator.free(full.thread_id);
         std.testing.allocator.free(full.reply_text);
         try std.testing.expectEqual(@as(usize, 0), t.codex.asked("\"thread/goal/"));
+        try std.testing.expectEqual(case.keeps_goal, t.codex.chats[0].goal_active);
+    }
+}
+
+test "a goal is paused without loading its thread, and its turn can be ended" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    for ([_]struct { chat: FakeCodexChats.Chat, paused: bool, stops: usize }{
+        .{ .chat = .{ .full_access = true }, .paused = false, .stops = 0 },
+        .{ .chat = .{ .loaded = true, .full_access = true, .goal_active = true }, .paused = true, .stops = 0 },
+        .{ .chat = .{ .loaded = true, .full_access = true, .goal_active = true, .running = true }, .paused = true, .stops = 1 },
+    }) |case| {
+        var t: ChatKeyTest = .{ .codex = .{ .count = 1 } };
+        t.codex.chats[0] = case.chat;
+        try t.start(true);
+        defer t.stop();
+        var client = try Client.init(std.testing.allocator, .{ .launch_on_connect = false });
+        defer client.deinit();
+        try std.testing.expectEqual(case.paused, try client.pauseGoal("c-0"));
+        try std.testing.expectEqual(@as(usize, 0), t.codex.asked("\"turn/interrupt\""));
+        if (case.paused) try client.stopRunningTurn("c-0");
+        try std.testing.expectEqual(case.stops, t.codex.asked("\"turn/interrupt\""));
+        try std.testing.expectEqual(@as(usize, 0), t.codex.asked("\"thread/resume\""));
     }
 }
 

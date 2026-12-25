@@ -68,12 +68,13 @@ access setting.
 
 **Goals and reviews.** Codex works towards a `/goal` by itself, also between your
 messages, when it can't ask you anything. So a goal needs **Full access**. In a
-supervised chat Verde doesn't set one, and pauses one that is still active before
-it sends your next message or command; `/goal active` goes on with it once the
-chat has full access again. A goal Codex sets itself in a supervised chat is
-paused too. `/review` runs with the chat's access and is refused whatever would
-need your approval. In a supervised chat with Codex before 0.179, it is refused
-if Codex still has the chat open with full access.
+supervised chat Verde doesn't set one, and when you switch a chat to
+**Supervised**, it pauses the active goal and ends what Codex is doing for it. A
+command that is already running may still finish. The goal stays paused, also when
+the chat has full access again, until you send `/goal active`. A goal Codex sets
+itself in a supervised chat is paused too. `/review` runs with the chat's access
+and is refused whatever would need your approval. In a supervised chat with Codex
+before 0.179, it is refused if Codex still has the chat open with full access.
 
 ## Claude Code
 
