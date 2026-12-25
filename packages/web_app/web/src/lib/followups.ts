@@ -161,7 +161,7 @@ export function createFollowupApi(deps: FollowupDependencies) {
   }
   // The daemon owns both transcript rows and any subsequent work. Never put
   // this request into the browser queue or fall back to a normal steer.
-  const askWhileRunning = async (pane: LivePane, prompt: string): Promise<boolean> => {
+  const askWhileRunning = async (pane: LivePane, prompt: string, steer_id = deps.id()): Promise<boolean> => {
     const turn_id = deps.activeTurn(pane)
     if (!turn_id || deps.remote(pane)) {
       deps.notice('Mid-task replies need a running turn on the local host.')
@@ -169,7 +169,7 @@ export function createFollowupApi(deps: FollowupDependencies) {
     }
     if (!prompt.trim()) return false
     try {
-      const response = await deps.rpc(pane, 'chat.turn.mid_task_reply', { turn_id, prompt, steer_id: deps.id() })
+      const response = await deps.rpc(pane, 'chat.turn.mid_task_reply', { turn_id, prompt, steer_id })
       if (response.error || response.ok === false) throw followupRpcError(response)
       if (!unwrapResult<{ accepted?: boolean }>(response)?.accepted) throw new Error('Mid-task reply was not confirmed.')
       return true

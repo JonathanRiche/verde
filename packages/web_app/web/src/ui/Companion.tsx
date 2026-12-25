@@ -794,7 +794,11 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
             aria-activedescendant={suggestions()?.activeId()}
             value={draft()}
             disabled={!current()}
-            onInput={(event) => { setDraft(event.currentTarget.value); setCaret(event.currentTarget.selectionStart) }}
+            onInput={(event) => {
+              const live = pane()
+              if (live && !event.currentTarget.value) store.forgetUnconfirmedSend(live, 'panel')
+              setDraft(event.currentTarget.value); setCaret(event.currentTarget.selectionStart)
+            }}
             onClick={updateCaret}
             onSelect={updateCaret}
             onCompositionStart={() => setComposing(true)}

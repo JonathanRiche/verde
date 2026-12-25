@@ -1715,7 +1715,10 @@ function Composer(props: { pane: LivePane; focused: boolean; embedded?: Embedded
           aria-controls={suggestions()?.listId}
           aria-expanded={suggestions()?.expanded() ?? false}
           aria-activedescendant={suggestions()?.activeId()}
-          onInput={(event) => { setBlank(event.currentTarget.value.trim().length === 0); updateSuggestions() }}
+          onInput={(event) => {
+            if (!event.currentTarget.value) store.forgetUnconfirmedSend(composer_pane, 'composer')
+            setBlank(event.currentTarget.value.trim().length === 0); updateSuggestions()
+          }}
           onClick={updateSuggestions}
           onSelect={updateSuggestions}
           onCompositionStart={() => setComposing(true)}

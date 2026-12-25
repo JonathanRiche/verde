@@ -19,6 +19,7 @@ import { dynamicModelOptions, newChatSettings, type DynamicModelRow, type ModelO
 import { writePane } from './pty'
 import { sidePanel } from './side_panel'
 import { createApprovalTracker } from './approvals'
+import { createSendAttempts, turnAlreadyTaken, type SendBox } from './send_attempts'
 import { createFollowupApi, followupKind, followupRpcError, FollowupRejectedError } from './followups'
 import { watchNotifications } from './notify'
 import { orchestratingKey, workingChildrenByChat } from './orchestrating'
@@ -3276,6 +3277,12 @@ export function createAppStore() {
   /// working) without touching what the user has in that chat's composer:
   /// sendDraft owns draft + attachments, so they are swapped out for the call
   /// and put back after. Returns whether the message was accepted.
+  const sendAttempts = createSendAttempts({ getItem: (key) => localStorage.getItem(key), setItem: (key, value) => localStorage.setItem(key, value) })
+  const composerContent = (pane: LivePane): string => JSON.stringify([
+    draftFor(pane), mentionChipsFor(pane).map((chip) => mentionRefKey(chip.ref)),
+    issueChips.list(issueChipKey(pane)).map((chip) => chip.id), attachmentsFor(pane).map((image) => image.path),
+  ])
+
   const sendPromptTo = async (pane: LivePane, text: string): Promise<boolean> => {
     if (pane.kind !== 'chat' || !text.trim()) return false
     if (sending() || uploadingAttachmentsFor(pane)) {
@@ -3290,7 +3297,7 @@ export function createAppStore() {
     setDraftAttachments((prev) => ({ ...prev, [key]: [] }))
     setDraftMentionChips((prev) => ({ ...prev, [key]: [] }))
     try {
-      await sendDraft(pane)
+      await sendDraft(pane, 'panel')
     } catch (err) {
       setNotice(err instanceof Error ? err.message : 'send failed')
     }
@@ -3527,6 +3534,7 @@ export function createAppStore() {
           access_mode: thread.access_mode ?? pane.access_mode,
         }
         const response = remote ? await paneRpc(pane, 'chat.turn.start', params) : await interactiveCall('chat.turn.start', params)
+        if (turnAlreadyTaken(response)) { void loadTranscript(pane, true); return }
         if (response.error || response.ok === false) throw followupRpcError(response)
         if (!unwrapResult<{ turn_id?: string }>(response)?.turn_id) throw new Error('Follow-up acceptance was not confirmed')
         setLastTurns((turns) => [...turns.filter((turn) => turn.turn_id !== followup.next_turn_id), {
@@ -3560,7 +3568,7 @@ export function createAppStore() {
   /// Mid-task Ask with explicit text, for composers that keep their own draft
   /// (the companion panel). `extras` reports attachments, mentions or issues,
   /// which a mid-task reply cannot carry. The caller clears its draft on true.
-  const askWhileRunning = async (pane: LivePane, text: string, extras = false): Promise<boolean> => {
+  const askWhileRunning = async (pane: LivePane, text: string, extras = false, box: SendBox = 'panel'): Promise<boolean> => {
     if (pane.kind !== 'chat' || !pane.thread_id || isSubagentThreadId(pane.thread_id) || sending()) return false
     if (!canAskWhileRunning(pane)) {
       setNotice('Mid-task replies are unavailable for this turn.')
@@ -3573,15 +3581,24 @@ export function createAppStore() {
     if (!text.trim()) return false
     setSending(true)
     try {
-      return await followups.askWhileRunning(pane, text)
+      const steer_id = sendAttempts.idFor(pane, box, JSON.stringify(['ask', activeFollowupTurn(pane), text]), () => mintId('web-followup-'))
+      const accepted = await followups.askWhileRunning(pane, text, steer_id)
+      if (accepted) sendAttempts.forget(pane, box)
+      else sendAttempts.unconfirmed(pane, box)
+      return accepted
     } finally {
       setSending(false)
     }
   }
 
-  const submitFollowup = async (pane: LivePane, kind?: FollowupKind | 'mid_task'): Promise<boolean> => {
+  const submitFollowup = async (pane: LivePane, kind?: FollowupKind | 'mid_task', box: SendBox = 'composer'): Promise<boolean> => {
     if (pane.kind !== 'chat' || !pane.thread_id || isSubagentThreadId(pane.thread_id) ||
         sending() || uploadingAttachmentsFor(pane)) return false
+    // The first try may be the very turn that is running now.
+    if (kind !== 'mid_task' && sendAttempts.isRetry(pane, box, composerContent(pane))) {
+      await sendDraft(pane, box)
+      return !sendAttempts.isRetry(pane, box, composerContent(pane))
+    }
     const text = draftFor(pane)
     const chips = [...mentionChipsFor(pane)]
     const slash = chips.length === 0 ? parseSlashCommand(text) : { kind: 'prompt' as const, text }
@@ -3596,13 +3613,14 @@ export function createAppStore() {
     const images = [...attachmentsFor(pane)]
     if (kind === 'mid_task') {
       const extras = images.length > 0 || chips.length > 0 || issueChips.list(issueChipKey(pane)).length > 0
-      const accepted = await askWhileRunning(pane, expanded, extras)
+      const accepted = await askWhileRunning(pane, expanded, extras, box)
       if (accepted && draftFor(pane) === text) setDraftFor(pane, '')
       return accepted
     }
     const key = paneKey(pane.workspace_id, pane.pane_id)
     if (chips.length > 0) setDraftMentionChips((prev) => ({ ...prev, [key]: [] }))
     const ok = await followups.submit(pane, expanded, images, kind)
+    if (ok) sendAttempts.forget(pane, box)
     if (!ok && chips.length > 0 && mentionChipsFor(pane).length === 0) {
       setDraftMentionChips((prev) => ({ ...prev, [key]: chips }))
     }
@@ -3673,7 +3691,7 @@ export function createAppStore() {
     }
   }
 
-  const sendDraft = async (pane = focusedChat()) => {
+  const sendDraft = async (pane = focusedChat(), box: SendBox = 'composer') => {
     const current = pane
     if (!current || current.kind !== 'chat') return
     const ws = workspaces().find((row) => row.workspace_id === paneOwningWorkspaceId(current))
@@ -3708,12 +3726,16 @@ export function createAppStore() {
       return
     }
     const issue_chips = issueChips.list(issueChipKey(current))
-    if (issue_chips.length && (activeFollowupTurn(current) || paneWorking(current))) {
+    const content = composerContent(current)
+    // A message whose answer was lost may be the running turn. Repeating its
+    // start is safe; steering it into that turn would deliver it twice.
+    const retry = sendAttempts.isRetry(current, box, content)
+    if (!retry && issue_chips.length && (activeFollowupTurn(current) || paneWorking(current))) {
       setNotice('Attached issues go with a new message. Send it when this response finishes.')
       return
     }
-    if (activeFollowupTurn(current) || paneWorking(current)) {
-      await submitFollowup(current)
+    if (!retry && (activeFollowupTurn(current) || paneWorking(current))) {
+      await submitFollowup(current, undefined, box)
       return
     }
     const expandedDraft = mention_chips.length > 0
@@ -3753,11 +3775,14 @@ export function createAppStore() {
         },
       ],
     }))
+    const turn_id = sendAttempts.idFor(current, box, content, () => mintId('web-turn-'))
+    const dropLocalRow = () => setTranscripts((prev) => ({
+      ...prev,
+      [key]: (prev[key] ?? []).filter((row) => row.message_id !== local_message_id),
+    }))
     const rollback = () => {
-      setTranscripts((prev) => ({
-        ...prev,
-        [key]: (prev[key] ?? []).filter((row) => row.message_id !== local_message_id),
-      }))
+      sendAttempts.unconfirmed(current, box)
+      dropLocalRow()
       // Only restore if the user has not started typing a new draft.
       if (!draftFor(current)) setDraftFor(current, rawDraft)
       if (attachmentsFor(current).length === 0) {
@@ -3813,7 +3838,6 @@ export function createAppStore() {
       const thread_title = isOpeningThread(thread, stored_title)
         ? makeThreadTitle(fallback_prompt)
         : stored_title
-      const turn_id = mintId('web-turn-')
       const cwd_params = chatCwdTurnParams(route_patch, remote, ws.path)
       const image_params = await chatTurnImages(current, images, cwd_params)
       const sent = await paneRpc(current, 'chat.turn.start', {
@@ -3833,10 +3857,18 @@ export function createAppStore() {
         provider_thread_id: execution_thread?.provider_thread_id,
         access_mode: thread?.access_mode ?? current.access_mode,
       })
-      if (sent.error || sent.ok === false) {
+      const already_finished = turnAlreadyTaken(sent)
+      if (!already_finished && (sent.error || sent.ok === false)) {
         rollback()
         setNotice(sent.error?.message ?? 'send did not apply')
         return
+      }
+      sendAttempts.forget(current, box)
+      const started = unwrapResult<{ created?: boolean; queued?: boolean }>(sent)
+      if (already_finished || (started?.created === false && !started.queued)) {
+        // The first try arrived, so the chat already holds the message.
+        dropLocalRow()
+        void loadTranscript(current, true)
       }
       if (issue_plan.refs.length) linkSentIssues(current, ws.workspace_id, current.thread_id, issue_plan.refs)
       if (remote) {
@@ -3854,7 +3886,7 @@ export function createAppStore() {
       }
       // Register the turn locally and start its streaming loop right away
       // instead of waiting for the projection poll to surface its record.
-      setLastTurns((turns) => [
+      if (!already_finished) setLastTurns((turns) => turns.some((turn) => turn.turn_id === turn_id) ? turns : [
         ...turns,
         {
           turn_id,
@@ -5734,6 +5766,8 @@ export function createAppStore() {
     beginDiffComment,
     beginDiffLinesComment,
     sendPromptTo,
+    /// The person emptied the box: what they write next is a new message.
+    forgetUnconfirmedSend: sendAttempts.forget,
     turnActivity,
     workingChildren,
     /// Local daemon RPC for workspace-scoped views (Changes, Files).
