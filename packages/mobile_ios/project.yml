@@ -209,3 +209,8 @@ schemes:
     test:
       targets: [Tests]
       gatherCoverageData: false
+      # Without this the system log is also copied to stderr, which xcodebuild reads through a
+      # pipe. A busy test Mac reads it late, and every logging thread, the main one included,
+      # then waits for seconds. The tests' own output doesn't go through the system log.
+      environmentVariables:
+        OS_ACTIVITY_MODE: disable
