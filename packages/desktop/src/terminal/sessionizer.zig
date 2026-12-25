@@ -32418,8 +32418,73 @@ fn attentionPayloadLocked(daemon: *Daemon, turn: *ChatTurn, arena: std.mem.Alloc
         .turn_id = try arena.dupe(u8, turn.turn_id),
         .kind = kind,
         .title = try arena.dupe(u8, turn.request.thread_title),
-        .snippet = try arena.dupe(u8, if (turn.pending_approval) |approval| approval.body else turn.blocked_reason orelse ""),
+        .snippet = try arena.dupe(u8, if (turn.pending_approval) |approval| approvalPushText(arena, approval.body) else turn.blocked_reason orelse ""),
     };
+}
+
+/// An approval as a notification shows it. A lock screen can show that text, so
+/// a file change names the file and leaves its contents out.
+fn approvalPushText(arena: std.mem.Allocator, body: []const u8) []const u8 {
+    const start = if (std.mem.startsWith(u8, body, "{")) 0 else (std.mem.indexOf(u8, body, "\n\n{") orelse return body) + 2;
+    var input = std.json.parseFromSliceLeaky(std.json.Value, arena, body[start..], .{}) catch return body;
+    if (input != .object) return body;
+    for ([_][]const u8{ "file_path", "notebook_path", "path" }) |key| {
+        if (input.object.contains(key)) break;
+    } else return body;
+    for ([_][]const u8{ "content", "old_string", "new_string", "new_source", "find", "replace", "old_str", "new_str", "edits" }) |key| {
+        if (input.object.getPtr(key)) |value| value.* = .{ .string = "…" };
+    }
+    // Lists and objects can hold contents as well. Without them the text is also
+    // flat, whatever the tool sent: the JSON writer has a fixed depth limit.
+    for (input.object.values()) |*value| switch (value.*) {
+        .array, .object => value.* = .{ .string = "…" },
+        else => {},
+    };
+    return std.fmt.allocPrint(arena, "{s}{f}", .{ body[0..start], std.json.fmt(input, .{}) }) catch body;
+}
+
+test "a notification about a file change names the file and leaves its contents out" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][2][]const u8{
+        // Claude: a new file, an edit, a notebook, a file elsewhere.
+        .{ "{ \"file_path\": \"/work/notes.txt\",\n  \"content\": \"one\\n\\ntwo\"\n}", "{\"file_path\":\"/work/notes.txt\",\"content\":\"…\"}" },
+        .{ "{ \"file_path\": \"/work/a.txt\",\n  \"old_string\": \"one\",\n  \"new_string\": \"two\",\n  \"replace_all\": false\n}", "{\"file_path\":\"/work/a.txt\",\"old_string\":\"…\",\"new_string\":\"…\",\"replace_all\":false}" },
+        .{ "{ \"notebook_path\": \"/work/n.ipynb\",\n  \"new_source\": \"one\"\n}", "{\"notebook_path\":\"/work/n.ipynb\",\"new_source\":\"…\"}" },
+        .{ "Path: /etc/hosts\n\nReason: Outside the project\n\n{ \"file_path\": \"/etc/hosts\",\n  \"content\": \"one\"\n}", "Path: /etc/hosts\n\nReason: Outside the project\n\n{\"file_path\":\"/etc/hosts\",\"content\":\"…\"}" },
+        // Muse, and an MCP tool with several edits.
+        .{ "{\"path\":\"notes.txt\",\"content\":\"one\"}", "{\"path\":\"notes.txt\",\"content\":\"…\"}" },
+        .{ "{\"path\":\"a.txt\",\"find\":\"one\",\"replace\":\"two\"}", "{\"path\":\"a.txt\",\"find\":\"…\",\"replace\":\"…\"}" },
+        .{ "Tool: mcp__files__edit\n\n{\n  \"path\": \"a.txt\",\n  \"edits\": [{\"new_string\": \"one\"}]\n}", "Tool: mcp__files__edit\n\n{\"path\":\"a.txt\",\"edits\":\"…\"}" },
+        .{ "{\"path\":\"a.txt\",\"edits\":\"one\",\"options\":{\"text\":\"two\"},\"line\":3}", "{\"path\":\"a.txt\",\"edits\":\"…\",\"options\":\"…\",\"line\":3}" },
+    }) |case| try std.testing.expectEqualStrings(case[1], approvalPushText(arena, case[0]));
+    // Any depth, in a list and in an object.
+    for ([_]usize{ 255, 256, 257, 300, 5000, 200_000 }) |depth| {
+        for ([_][2][]const u8{ .{ "[", "]" }, .{ "{\"a\":", "}" } }) |nest| {
+            var body: std.ArrayList(u8) = .empty;
+            try body.appendSlice(arena, "Tool: mcp__files__edit\n\n{\"path\":\"a.txt\",\"data\":");
+            for (0..depth) |_| try body.appendSlice(arena, nest[0]);
+            try body.appendSlice(arena, "1");
+            for (0..depth) |_| try body.appendSlice(arena, nest[1]);
+            try body.appendSlice(arena, "}");
+            try std.testing.expectEqualStrings("Tool: mcp__files__edit\n\n{\"path\":\"a.txt\",\"data\":\"…\"}", approvalPushText(arena, body.items));
+            // Without a file it stays as it is, and so does input that is cut off.
+            const unnamed = try std.mem.replaceOwned(u8, arena, body.items, "\"path\"", "\"name\"");
+            try std.testing.expectEqualStrings(unnamed, approvalPushText(arena, unnamed));
+            const cut = body.items[0 .. body.items.len - depth];
+            try std.testing.expectEqualStrings(cut, approvalPushText(arena, cut));
+        }
+    }
+    // Everything else stays as it is.
+    for ([_][]const u8{
+        "{ \"command\": \"make all\",\n  \"description\": \"Build\"\n}",
+        "Reason: Runs in the background.\n\n{ \"command\": \"npm run dev\"\n}",
+        "Tool: mcp__verde__send_chat_message\n\n{\n  \"message\": \"Hi\"\n}",
+        "Codex requested file change approval.",
+        "make all",
+        "",
+    }) |body| try std.testing.expectEqualStrings(body, approvalPushText(arena, body));
 }
 
 fn publishTurnAttention(daemon: *Daemon, turn: *ChatTurn, kind: []const u8) !void {

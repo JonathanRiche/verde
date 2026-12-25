@@ -253,13 +253,22 @@ function handleInputLine(line) {
   pending.resolve(message.decision === "approve");
 }
 
-function approvalRequestBody(toolName, input, options) {
-  if (options?.description) return options.description;
-  const parts = [`Tool: ${toolName}`];
-  if (options?.blockedPath) parts.push(`Path: ${options.blockedPath}`);
-  if (options?.decisionReason) parts.push(`Reason: ${options.decisionReason}`);
+// What the person decides about: always the tool's input, as the JSON at the
+// end. The phone apps read this form. For Claude Code's own tools, which the
+// title names, a command comes first and Claude's description last.
+function approvalRequestBody(toolName, input, options, longRunning) {
+  const { command, description, ...rest } = input ?? {};
+  const ownTool = !toolName.startsWith("mcp__");
+  const parts = ownTool ? [] : [`Tool: ${toolName}`];
+  if (longRunning !== null) parts.push("Reason: Runs in the background.");
+  if (!ownTool || command === undefined) {
+    if (options?.blockedPath) parts.push(`Path: ${options.blockedPath}`);
+    if (options?.decisionReason) parts.push(`Reason: ${options.decisionReason}`);
+  }
   try {
-    parts.push(JSON.stringify(input, null, 2));
+    const json = JSON.stringify(ownTool ? { command, ...rest, description } : input, null, 2);
+    // The first field stands beside the brace, so short previews show it too.
+    parts.push(ownTool ? json.replace(/^\{\n +/, "{ ") : json);
   } catch {
     parts.push(String(input ?? ""));
   }
@@ -277,10 +286,7 @@ async function requestToolApproval(toolName, input, options) {
     request_id: requestId,
     call_id: options?.toolUseID ?? String(requestId),
     title: options?.title ?? options?.displayName ?? `Claude wants to use ${toolName}`,
-    body: longRunning === null
-      ? approvalRequestBody(toolName, input, options)
-      // The note comes first: a card may cut a long text off at the end.
-      : `Keeps running in the background once allowed:\n\n${longRunning}`,
+    body: approvalRequestBody(toolName, input, options, longRunning),
   });
 
   const allowed = await new Promise((resolve) => {
