@@ -62,6 +62,8 @@ pub const Config = struct {
     cwd: ?[]const u8 = null,
     api_key: ?[]const u8 = null,
     model: ?[]const u8 = DEFAULT_MODEL,
+    /// Replaces the settings folder Cursor finds by itself.
+    settings_dir: ?[]const u8 = null,
 };
 
 /// How a process treats tool permissions; `unset` is for processes that never
@@ -425,6 +427,7 @@ pub const Client = struct {
         var env_map = try process_env.buildAugmentedEnvMap(allocator);
         errdefer env_map.deinit();
         try ensureCursorApiKeyEnv(allocator, self.config, &env_map);
+        if (self.config.settings_dir) |dir| try env_map.put("CURSOR_CONFIG_DIR", dir);
         return env_map;
     }
 
@@ -435,6 +438,8 @@ pub const Client = struct {
     fn spawnAcp(self: *Client, allocator: std.mem.Allocator, model_arg: ?[]const u8, approval: Approval) !acp.Process {
         var env_map = try self.cursorEnvMap(allocator);
         errdefer env_map.deinit();
+        // Checked at every start, so a changed setting counts from the next turn.
+        if (approval == .ask and try settingsRunEverything(allocator, &env_map, self.config.cwd)) return error.CursorRunsEverything;
         const executable = try self.resolveExecutable(allocator, &env_map);
         errdefer allocator.free(executable);
 
@@ -493,6 +498,46 @@ fn buildArgv(storage: *[5][]const u8, executable: []const u8, model_arg: ?[]cons
     if (model_arg) |model| argv.appendSliceAssumeCapacity(&.{ "--model", model });
     argv.appendAssumeCapacity("acp");
     return argv.items;
+}
+
+/// Whether the user's Cursor settings let every tool run without a question.
+/// No start option overrides that, so such a turn can't be supervised. Verde
+/// only reads the file; the user changes it in Cursor. Fails when it can't tell
+/// which file that is.
+fn settingsRunEverything(allocator: std.mem.Allocator, env_map: *const std.process.Environ.Map, cwd: ?[]const u8) !bool {
+    const dir = try settingsDirAlloc(allocator, env_map, cwd) orelse return error.AgentSettingsUnknown;
+    defer allocator.free(dir);
+    const path = try std.fs.path.join(allocator, &.{ dir, "cli-config.json" });
+    defer allocator.free(path);
+    var threaded: std.Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    const bytes = std.Io.Dir.cwd().readFileAlloc(threaded.io(), path, allocator, .limited(MAX_CURSOR_OUTPUT_BYTES)) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    defer allocator.free(bytes);
+    const Settings = struct { approvalMode: std.json.Value = .null };
+    var parsed = std.json.parseFromSlice(Settings, allocator, bytes, .{ .ignore_unknown_fields = true, .duplicate_field_behavior = .use_last }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        // Cursor may still read what Zig's parser rejects.
+        else => return std.mem.indexOf(u8, bytes, "\"unrestricted\"") != null,
+    };
+    defer parsed.deinit();
+    return parsed.value.approvalMode == .string and std.mem.eql(u8, parsed.value.approvalMode.string, "unrestricted");
+}
+
+/// The folder Cursor reads its settings from, found the way Cursor does.
+fn settingsDirAlloc(allocator: std.mem.Allocator, env_map: *const std.process.Environ.Map, cwd: ?[]const u8) !?[]u8 {
+    const base = cwd orelse ".";
+    if (nonBlankEnv(env_map, "CURSOR_CONFIG_DIR")) |dir| return try std.fs.path.resolve(allocator, &.{ base, dir });
+    if (nonBlankEnv(env_map, "XDG_CONFIG_HOME")) |dir| return try std.fs.path.resolve(allocator, &.{ base, dir, "cursor" });
+    const home = nonBlankEnv(env_map, if (builtin.os.tag == .windows) "USERPROFILE" else "HOME") orelse return null;
+    return try std.fs.path.resolve(allocator, &.{ base, home, ".cursor" });
+}
+
+fn nonBlankEnv(env_map: *const std.process.Environ.Map, name: []const u8) ?[]const u8 {
+    const value = env_map.get(name) orelse return null;
+    return if (std.mem.trim(u8, value, &std.ascii.whitespace).len > 0) value else null;
 }
 
 fn tooOldForSupervised(allocator: std.mem.Allocator, executable: []const u8) bool {
@@ -1093,7 +1138,7 @@ test "Grok's agent link is not mistaken for Cursor Agent" {
 test "cursor turn fails when its agent is killed mid-reply" {
     try acp.expectAgentExitFailsTurn(struct {
         pub fn run(allocator: std.mem.Allocator, executable: []const u8, cwd: []const u8) !provider_types.SendPromptResult {
-            var client = try Client.init(allocator, .{ .executable = executable, .cwd = cwd });
+            var client = try Client.init(allocator, .{ .executable = executable, .cwd = cwd, .settings_dir = cwd });
             defer client.deinit();
             return client.sendPrompt(allocator, .{ .prompt = "hi" });
         }
@@ -1150,7 +1195,8 @@ test "cursor supervised turns on an old build ask for an update, full access run
         defer allocator.free(script);
         const executable = try acp.writeTestScriptAlloc(allocator, tmp.dir, script);
         defer allocator.free(executable);
-        var client = try Client.init(allocator, .{ .executable = executable, .cwd = std.fs.path.dirname(executable).? });
+        const dir = std.fs.path.dirname(executable).?;
+        var client = try Client.init(allocator, .{ .executable = executable, .cwd = dir, .settings_dir = dir });
         defer client.deinit();
         for ([_]?[]const u8{ null, "s-1" }) |thread_id| {
             try std.testing.expectError(expected, client.sendPrompt(allocator, .{ .prompt = "hi", .thread_id = thread_id, .approval_policy = .on_request }));
@@ -1158,5 +1204,101 @@ test "cursor supervised turns on an old build ask for an update, full access run
         const reply = try client.sendPrompt(allocator, .{ .prompt = "hi", .approval_policy = .never });
         allocator.free(reply.thread_id);
         allocator.free(reply.reply_text);
+    }
+}
+
+test "cursor finds its settings folder in Cursor's order" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var env_map: std.process.Environ.Map = .init(allocator);
+    defer env_map.deinit();
+    try std.testing.expectError(error.AgentSettingsUnknown, settingsRunEverything(allocator, &env_map, null));
+    try env_map.put("HOME", "");
+    try std.testing.expectError(error.AgentSettingsUnknown, settingsRunEverything(allocator, &env_map, null));
+    const steps = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "HOME", "/home/u", "/home/u/.cursor" },
+        .{ "XDG_CONFIG_HOME", " ", "/home/u/.cursor" },
+        .{ "XDG_CONFIG_HOME", "/home/u/.config", "/home/u/.config/cursor" },
+        .{ "CURSOR_CONFIG_DIR", "", "/home/u/.config/cursor" },
+        .{ "CURSOR_CONFIG_DIR", "/cfg", "/cfg" },
+        .{ "CURSOR_CONFIG_DIR", "cfg", "/project/cfg" },
+    };
+    for (steps) |step| {
+        try env_map.put(step[0], step[1]);
+        const dir = (try settingsDirAlloc(allocator, &env_map, "/project")).?;
+        defer allocator.free(dir);
+        try std.testing.expectEqualStrings(step[2], dir);
+    }
+}
+
+test "cursor supervised turns need settings that let Cursor ask, full access runs" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const agent =
+        \\#!/bin/sh
+        \\cd "$(dirname "$0")"
+        \\echo "$*" >> args
+        \\while read -r line; do
+        \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+        \\  case "$line" in
+        \\  *'"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-1"}}\n' "$id" ;;
+        \\  *'"session/prompt"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+        \\  *) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id" ;;
+        \\  esac
+        \\done
+        \\
+    ;
+    const cases = [_]struct { ?[]const u8, bool }{
+        .{ null, true },
+        .{ "{\"permissions\":{\"allow\":[\"Shell(ls)\"],\"deny\":[]}}", true },
+        .{ "{\"approvalMode\":\"allowlist\",\"note\":\"unrestricted\"}", true },
+        .{ "{\"approvalMode\":\"auto-review\"}", true },
+        .{ "{\"approvalMode\":null}", true },
+        .{ "{\"approvalMode\":\"unrestricted\",\"approvalMode\":\"allowlist\"}", true },
+        .{ "not json", true },
+        .{ "{\"approvalMode\":\"unrestricted\",\"sandbox\":{\"mode\":\"disabled\"}}", false },
+        .{ "{\"approvalMode\":\"allowlist\",\"approvalMode\":\"unrestricted\"}", false },
+        // JavaScript reads half a surrogate pair, Zig's parser does not.
+        .{ "{\"model\":\"\\ud800\",\"approvalMode\":\"unrestricted\"}", false },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const executable = try acp.writeTestScriptAlloc(allocator, tmp.dir, agent);
+        defer allocator.free(executable);
+        if (case[0]) |settings| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "cli-config.json", .data = settings });
+        const dir = std.fs.path.dirname(executable).?;
+        var client = try Client.init(allocator, .{ .executable = executable, .cwd = dir, .settings_dir = dir, .model = null });
+        defer client.deinit();
+        for ([_]provider_types.SendPromptRequest{
+            .{ .prompt = "hi", .approval_policy = .on_request },
+            .{ .prompt = "hi", .thread_id = "s-1", .approval_policy = .on_request },
+            .{ .prompt = "hi", .approval_policy = .never },
+        }) |request| {
+            const reply = client.sendPrompt(allocator, request) catch |err| {
+                try std.testing.expectEqual(error.CursorRunsEverything, err);
+                try std.testing.expect(!case[1] and request.approval_policy == .on_request);
+                continue;
+            };
+            defer allocator.free(reply.thread_id);
+            defer allocator.free(reply.reply_text);
+            try std.testing.expect(case[1] or request.approval_policy == .never);
+        }
+        const args = try tmp.dir.readFileAlloc(std.testing.io, "args", allocator, .limited(4096));
+        defer allocator.free(args);
+        try std.testing.expectEqualStrings(if (case[1])
+            \\--disable-project-configs --model composer-2.5 acp
+            \\--disable-project-configs --model composer-2.5 acp
+            \\--force --model composer-2.5 acp
+            \\
+        else
+            \\--force --model composer-2.5 acp
+            \\
+        , args);
+        if (case[0]) |settings| {
+            const after = try tmp.dir.readFileAlloc(std.testing.io, "cli-config.json", allocator, .limited(4096));
+            defer allocator.free(after);
+            try std.testing.expectEqualStrings(settings, after);
+        }
     }
 }

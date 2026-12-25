@@ -31763,6 +31763,8 @@ fn providerFailureReasonForError(
     };
 }
 
+const OR_FULL_ACCESS = " Or give this chat full access.";
+
 /// Readable text for provider errors whose name alone would not tell the
 /// user what to do; everything else keeps its error name.
 fn providerErrorText(err: anyerror) []const u8 {
@@ -31771,6 +31773,8 @@ fn providerErrorText(err: anyerror) []const u8 {
     if (err == error.AcpAgentExited) return "The agent stopped before it finished its reply. Send a message to continue.";
     if (err == error.GrokTooOldForSupervised) return "This version of Grok is too old for supervised chats, so nothing was sent. Update Grok, for example with `grok update`, then send again.";
     if (err == error.CursorTooOldForSupervised) return "This version of Cursor Agent is too old for supervised chats, so nothing was sent. Update it, for example with `cursor-agent update`, then send again.";
+    if (err == error.CursorRunsEverything) return "Not sent. Cursor's own settings (`cli-config.json`) let it run everything without asking, so Verde can't supervise this chat. In Cursor Agent, open `/config` and change Approval mode from Run Everything to Allowlist, then send again." ++ OR_FULL_ACCESS;
+    if (err == error.AgentSettingsUnknown) return "Not sent. Verde can't find your home folder, so it can't check whether this agent would ask before it runs commands. Start Verde with " ++ (if (builtin.os.tag == .windows) "`USERPROFILE`" else "`HOME`") ++ " set, then send again." ++ OR_FULL_ACCESS;
     return @errorName(err);
 }
 
@@ -31779,6 +31783,8 @@ test "codex writer conflicts explain how to recover" {
     try std.testing.expectEqualStrings("CodexRpcFailed", providerErrorText(error.CodexRpcFailed));
     try std.testing.expect(std.mem.indexOf(u8, providerErrorText(error.GrokTooOldForSupervised), "grok update") != null);
     try std.testing.expect(std.mem.indexOf(u8, providerErrorText(error.CursorTooOldForSupervised), "cursor-agent update") != null);
+    try std.testing.expect(std.mem.indexOf(u8, providerErrorText(error.CursorRunsEverything), "cli-config.json") != null);
+    try std.testing.expect(std.mem.indexOf(u8, providerErrorText(error.AgentSettingsUnknown), "home folder") != null);
 }
 
 fn providerFailureMessage(reason: ProviderFailureReason) []const u8 {
