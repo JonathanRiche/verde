@@ -261,6 +261,100 @@ pub fn slashCommandRoot(raw_text: []const u8) ?[]const u8 {
     return text[0..root_end];
 }
 
+/// What an agent wanted to do in a slash command and needed approval for.
+const SlashRefusals = struct {
+    agent: []const u8,
+    names: std.ArrayList(u8) = .empty,
+    count: usize = 0,
+
+    const SHOWN = 5;
+    const NAME_LIMIT = 200;
+
+    /// A command has nobody to ask.
+    fn refuse(context: ?*anyopaque, asked: provider_types.ApprovalRequest) provider_types.ApprovalDecision {
+        const self: *SlashRefusals = @ptrCast(@alignCast(context.?));
+        // A question of the agent has only its name as title, and comes once
+        // for each choice.
+        const is_question = std.mem.eql(u8, asked.title, self.agent);
+        self.add(if (is_question) asked.body else asked.title, is_question) catch {};
+        return .deny;
+    }
+
+    fn add(self: *SlashRefusals, text: []const u8, is_question: bool) !void {
+        const line = std.mem.trim(u8, text, " \t\r\n");
+        const end = std.mem.indexOfAny(u8, line, "\r\n") orelse line.len;
+        const shown = if (line.len == 0) "a question" else truncateUtf8(line[0..end], NAME_LIMIT);
+        if (is_question and std.mem.indexOf(u8, self.names.items, shown) != null) return;
+        self.count += 1;
+        if (self.count > SHOWN) return;
+        const allocator = std.heap.smp_allocator;
+        if (self.names.items.len != 0) try self.names.appendSlice(allocator, ", ");
+        const cut = if (!is_question and shown.len < line.len) "…" else "";
+        const start = self.names.items.len + 1;
+        try self.names.print(allocator, "`{s}{s}`", .{ shown, cut });
+        std.mem.replaceScalar(u8, self.names.items[start..][0..shown.len], '`', '\'');
+    }
+
+    fn deinit(self: *SlashRefusals) void {
+        self.names.deinit(std.heap.smp_allocator);
+    }
+};
+
+/// Runs an agent's own slash command as a prompt, with the access of its chat.
+/// What needs approval is refused, and the result says so. `client` is the
+/// provider's, `agent` its name.
+pub fn runSlashPrompt(
+    client: anytype,
+    allocator: std.mem.Allocator,
+    request: provider_types.RunSlashCommandRequest,
+    agent: []const u8,
+    prompt: []const u8,
+    fallback: []const u8,
+) !provider_types.RunSlashCommandResult {
+    const command_name = slashCommandRoot(request.raw_text) orelse return error.UnsupportedOperation;
+    var refusals: SlashRefusals = .{ .agent = agent };
+    defer refusals.deinit();
+    const reply: ?provider_types.SendPromptResult = client.sendPrompt(allocator, .{
+        .thread_id = request.thread_id,
+        .prompt = prompt,
+        .cwd = request.cwd,
+        .approval_policy = if (request.supervised) .on_request else .never,
+        .sandbox_mode = if (request.supervised) .workspace_write else .danger_full_access,
+        .stream_context = &refusals,
+        .on_approval_request = SlashRefusals.refuse,
+    }) catch |err| blk: {
+        // Some agents end their turn after a refusal, which is what helps.
+        if (refusals.count == 0) return err;
+        break :blk null;
+    };
+    errdefer if (reply) |value| allocator.free(value.thread_id);
+    defer if (reply) |value| allocator.free(value.reply_text);
+
+    const text = std.mem.trim(u8, if (reply) |value| value.reply_text else "", " \t\r\n");
+    const more = refusals.count -| SlashRefusals.SHOWN;
+    const transcript_body = if (refusals.count == 0)
+        try allocator.dupe(u8, if (text.len == 0) fallback else text)
+    else if (more == 0)
+        try std.fmt.allocPrint(allocator, "{s} couldn't do this: {s}." ++ SLASH_REFUSED ++ "{s}{s}", .{ agent, refusals.names.items, if (text.len == 0) "" else "\n\n", text })
+    else
+        try std.fmt.allocPrint(allocator, "{s} couldn't do this: {s} and {d} more." ++ SLASH_REFUSED ++ "{s}{s}", .{ agent, refusals.names.items, more, if (text.len == 0) "" else "\n\n", text });
+    errdefer allocator.free(transcript_body);
+    const transcript_title = try allocator.dupe(u8, command_name);
+    errdefer allocator.free(transcript_title);
+    const notice = try std.fmt.allocPrint(allocator, "{s} {s} {s}.", .{ agent, if (refusals.count == 0) "ran" else "couldn't do everything in", command_name });
+    errdefer allocator.free(notice);
+
+    return .{
+        .handled = true,
+        .thread_id = if (reply) |value| value.thread_id else if (request.thread_id) |id| try allocator.dupe(u8, id) else null,
+        .notice = notice,
+        .transcript_title = transcript_title,
+        .transcript_body = transcript_body,
+    };
+}
+
+const SLASH_REFUSED = " It needs your approval, and a slash command can't ask you. Ask for it in a normal message in this chat.";
+
 /// A spawned ACP server child plus the resources needed to speak
 /// newline-delimited JSON-RPC with it. Providers construct this from their
 /// own argv/env logic; the transport methods are shared.
@@ -3184,6 +3278,50 @@ test "ACP requests from another session are never approved automatically" {
         try std.testing.expectEqual(1, person.asked);
         try std.testing.expectEqualStrings(case[1], person.title[0..person.title_len]);
     }
+}
+
+test "a slash command has the chat's access and says what it couldn't do" {
+    const Agent = struct {
+        asks: []const []const u8 = &.{},
+        reply: anyerror![]const u8 = "All good.",
+        full_access: bool = false,
+
+        fn sendPrompt(self: *@This(), allocator: std.mem.Allocator, request: provider_types.SendPromptRequest) !provider_types.SendPromptResult {
+            try std.testing.expectEqualStrings("/tidy now", request.prompt);
+            self.full_access = shouldAutoApprovePermission(request);
+            try std.testing.expectEqual(if (self.full_access) provider_types.SandboxMode.danger_full_access else .workspace_write, request.sandbox_mode.?);
+            if (!self.full_access) for (self.asks) |title| {
+                try std.testing.expectEqual(provider_types.ApprovalDecision.deny, request.on_approval_request.?(request.stream_context, .{ .call_id = "c", .title = title, .body = "Which one?\n\nOption: a" }));
+            };
+            const reply_text = try allocator.dupe(u8, try self.reply);
+            errdefer allocator.free(reply_text);
+            return .{ .thread_id = try allocator.dupe(u8, "s-1"), .reply_text = reply_text };
+        }
+
+        fn run(self: *@This(), supervised: bool) !provider_types.RunSlashCommandResult {
+            return runSlashPrompt(self, std.testing.allocator, .{ .thread_id = "s-1", .command = .compact, .raw_text = "/tidy now", .supervised = supervised }, "Fake", "/tidy now", "Done.");
+        }
+    };
+    const asked = " It needs your approval, and a slash command can't ask you. Ask for it in a normal message in this chat.";
+    const cases = [_]struct { agent: Agent, supervised: bool, notice: []const u8, body: []const u8 }{
+        .{ .agent = .{ .asks = &.{"touch a"} }, .supervised = false, .notice = "Fake ran /tidy.", .body = "All good." },
+        .{ .agent = .{ .reply = " \n" }, .supervised = true, .notice = "Fake ran /tidy.", .body = "Done." },
+        .{ .agent = .{ .asks = &.{ "touch a\ntouch b", "Edit `c`" } }, .supervised = true, .notice = "Fake couldn't do everything in /tidy.", .body = "Fake couldn't do this: `touch a…`, `Edit 'c'`." ++ asked ++ "\n\nAll good." },
+        .{ .agent = .{ .asks = &.{ "Fake", "Fake" } }, .supervised = true, .notice = "Fake couldn't do everything in /tidy.", .body = "Fake couldn't do this: `Which one?`." ++ asked ++ "\n\nAll good." },
+        .{ .agent = .{ .asks = &.{ "1", "2", "3", "4", "5", "6", "7" }, .reply = error.AcpFailed }, .supervised = true, .notice = "Fake couldn't do everything in /tidy.", .body = "Fake couldn't do this: `1`, `2`, `3`, `4`, `5` and 2 more." ++ asked },
+    };
+    for (cases) |case| {
+        var agent = case.agent;
+        var result = try agent.run(case.supervised);
+        defer result.deinit(std.testing.allocator);
+        try std.testing.expectEqual(!case.supervised, agent.full_access);
+        try std.testing.expectEqualStrings("s-1", result.thread_id.?);
+        try std.testing.expectEqualStrings("/tidy", result.transcript_title.?);
+        try std.testing.expectEqualStrings(case.notice, result.notice.?);
+        try std.testing.expectEqualStrings(case.body, result.transcript_body.?);
+    }
+    var failing: Agent = .{ .reply = error.AcpFailed };
+    try std.testing.expectError(error.AcpFailed, failing.run(true));
 }
 
 test "ACP prompts preserve multiple images and reject unsupported attachments" {

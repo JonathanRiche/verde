@@ -215,7 +215,8 @@ built-ins (`/compact`, `/context`, `/session-info`, `/always-approve`,
 `/loop`, `/workflow`, `/plugins`, `/hooks-list`), and any other command or
 installed skill grok advertises (for example `/figma-use` or `/omarchy`) is
 forwarded as typed. Verde sends the `/name args` text as a prompt turn, grok
-resolves it, and the reply lands in the thread as a system row.
+resolves it, and the reply lands in the thread as a system row. Commands follow
+the chat's **Access**; see [Chat](/docs/chat#configure-a-run).
 
 If Verde cannot find it, open `Ctrl+Shift+P` and run **Set Up Grok Build**.
 To use the interactive TUI instead, use **Start New Grok TUI** or:

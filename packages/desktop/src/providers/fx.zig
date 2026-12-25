@@ -282,30 +282,7 @@ pub const Client = struct {
         const is_compact = request.command == .compact or std.mem.eql(u8, command_name, "/compact");
         if (is_compact and request.thread_id == null) return error.UnsupportedOperation;
         const prompt = if (is_compact) "/compact" else std.mem.trim(u8, request.raw_text, " \t\r\n");
-
-        const reply = try self.sendPrompt(allocator, .{
-            .thread_id = request.thread_id,
-            .prompt = prompt,
-            .cwd = request.cwd,
-        });
-        errdefer allocator.free(reply.thread_id);
-        defer allocator.free(reply.reply_text);
-
-        const body = std.mem.trim(u8, reply.reply_text, " \t\r\n");
-        const fallback = if (is_compact) "Context compacted." else "Done.";
-        const transcript_body = try allocator.dupe(u8, if (body.len == 0) fallback else body);
-        errdefer allocator.free(transcript_body);
-        const transcript_title = try allocator.dupe(u8, command_name);
-        errdefer allocator.free(transcript_title);
-        const notice = try std.fmt.allocPrint(allocator, "FX ran {s}.", .{command_name});
-
-        return .{
-            .handled = true,
-            .thread_id = reply.thread_id,
-            .notice = notice,
-            .transcript_title = transcript_title,
-            .transcript_body = transcript_body,
-        };
+        return acp.runSlashPrompt(self, allocator, request, "FX", prompt, if (is_compact) "Context compacted." else "Done.");
     }
 
     /// Prefers the fast turn-free `fx status --json` probe and falls back to
