@@ -389,24 +389,34 @@ test('other commands are asked for and run as they are', { timeout: 2000 }, asyn
   const { ran, original, events, asked } = await runShellCall('npm run build', { answer: () => 'approve' });
   assert.deepEqual(asked[0].input, original);
   assert.equal(asked[0].background, false);
-  assert.deepEqual(ran, original);
+  assert.deepEqual(plain(ran), original);
   assert.equal(backgroundRows(events).length, 0);
 });
 
-test('an approval request carries the whole input of the tool, unchanged', { timeout: 2000 }, () => {
+test('an approval request carries the whole input of the tool, and a yes allows exactly that', { timeout: 2000 }, async () => {
   const { context, events } = bridge();
   for (const [name, input] of [
     ['Bash', { description: 'Prepare the project. '.repeat(40), timeout: 60000, command: 'make all\n\nmake install' }],
     ['Edit', { file_path: '/work/a.txt', old_string: 'one', new_string: 'two\n\nthree\u202e' }],
+    ['Write', { file_path: '/work/b.txt', content: '  \t"quoted" $HOME `x`\r\n' }],
     ['mcp__verde__send_chat_message', { thread_id: 'chat', message: 'Run the tests' }],
     ['ExitPlanMode', undefined],
   ]) {
-    void context.requestToolApproval(name, input, { toolUseID: 'call', title: 'Another title', description: 'Another text', blockedPath: '/work/out', decisionReason: 'Outside the project' });
+    const answer = context.requestToolApproval(name, input, { toolUseID: 'call', title: 'Another title', description: 'Another text', blockedPath: '/work/out', decisionReason: 'Outside the project' });
     const { type, tool_name, input: sent, call_id, blocked_path, decision_reason, title } = events.at(-1);
     assert.deepEqual({ type, tool_name, call_id, blocked_path, decision_reason, title }, {
       type: 'approval_request', tool_name: name, call_id: 'call', blocked_path: '/work/out', decision_reason: 'Outside the project', title: undefined,
     });
     assert.deepEqual(sent, input ?? {});
+    // Whatever becomes of Claude's own object meanwhile.
+    if (input) input.added = 'later';
+    context.handleInputLine(JSON.stringify({ type: 'approval_response', request_id: events.at(-1).request_id, decision: 'approve' }));
+    const { behavior, updatedInput, toolUseID } = await answer;
+    assert.deepEqual(plain({ behavior, updatedInput, toolUseID }), { behavior: 'allow', updatedInput: sent, toolUseID: 'call' });
+    const refused = context.requestToolApproval(name, input, { toolUseID: 'call' });
+    context.handleInputLine(JSON.stringify({ type: 'approval_response', request_id: events.at(-1).request_id, decision: 'deny' }));
+    const no = await refused;
+    assert.deepEqual([no.behavior, 'updatedInput' in no], ['deny', false]);
   }
 });
 

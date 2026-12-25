@@ -261,16 +261,20 @@ function handleInputLine(line) {
 // Answers Claude Code from a person's decision. A long-running command goes on
 // in the background once allowed. It is changed only then: until that point
 // Claude Code's rules and the person both judge the command as Claude wrote it.
+// Everything else is allowed as it was shown. The answer repeats it, because
+// older versions (2.1.160 for one) run nothing otherwise.
 async function requestToolApproval(toolName, input, options) {
   const requestId = nextApprovalRequestId++;
   const longRunning = longRunningClaudeCommand(toolName, input);
+  // A copy, so that nothing can change between the question and the answer.
+  const shown = JSON.parse(JSON.stringify(input ?? {}));
   activeClaudeCommands?.ask(options?.toolUseID);
   write({
     type: "approval_request",
     request_id: requestId,
     call_id: options?.toolUseID ?? String(requestId),
     tool_name: toolName,
-    input: input ?? {},
+    input: shown,
     background: longRunning !== null,
     blocked_path: options?.blockedPath,
     decision_reason: options?.decisionReason,
@@ -291,7 +295,7 @@ async function requestToolApproval(toolName, input, options) {
   return allowed
     ? {
       behavior: "allow",
-      ...(longRunning === null ? {} : { updatedInput: detachClaudeCommand(input, longRunning) }),
+      updatedInput: longRunning === null ? shown : detachClaudeCommand(shown, longRunning),
       toolUseID: options?.toolUseID,
       decisionClassification: "user_temporary",
     }
