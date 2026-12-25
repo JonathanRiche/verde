@@ -778,7 +778,7 @@ pub const Client = struct {
 
         var threaded: std.Io.Threaded = .init(allocator, .{});
         errdefer threaded.deinit();
-        var argv_storage: [10][]const u8 = undefined;
+        var argv_storage: [11][]const u8 = undefined;
         const argv = buildArgv(&argv_storage, executable, options);
         var child = try platform_process.spawn(allocator, threaded.io(), .{
             .argv = argv,
@@ -839,9 +839,9 @@ fn mapAcpError(err: anyerror) anyerror {
     };
 }
 
-// The model/effort/always-approve flags belong to `grok agent`, ahead of the
+// The model/effort/always-approve/no-leader flags belong to `grok agent`, ahead of the
 // `stdio` subcommand; `--permission-mode` belongs to `grok` itself.
-fn buildArgv(storage: *[10][]const u8, executable: []const u8, options: SpawnOptions) []const []const u8 {
+fn buildArgv(storage: *[11][]const u8, executable: []const u8, options: SpawnOptions) []const []const u8 {
     var len: usize = 0;
     storage[len] = executable;
     len += 1;
@@ -855,6 +855,12 @@ fn buildArgv(storage: *[10][]const u8, executable: []const u8, options: SpawnOpt
     }
     storage[len] = "agent";
     len += 1;
+    // A supervised turn runs in its own process, whatever the user's config
+    // says about sharing one between Grok clients.
+    if (options.approval == .ask) {
+        storage[len] = "--no-leader";
+        len += 1;
+    }
     if (options.approval == .always_approve) {
         storage[len] = "--always-approve";
         len += 1;
@@ -1220,7 +1226,7 @@ test "parseAvailableModelsAlloc keeps per-model reasoning efforts and clamps req
 }
 
 test "grok buildArgv passes --always-approve in Full Access and supports max effort when advertised" {
-    var storage: [10][]const u8 = undefined;
+    var storage: [11][]const u8 = undefined;
     const full = buildArgv(&storage, "grok", .{ .model = "grok-4.7", .effort = "high", .approval = .always_approve });
     try std.testing.expectEqual(@as(usize, 9), full.len);
     try std.testing.expectEqualStrings("--always-approve", full[3]);
@@ -1243,10 +1249,10 @@ test "grok buildArgv passes --always-approve in Full Access and supports max eff
     try std.testing.expectEqualStrings("xhigh", reasoningEffortArg(.max, without_max));
 }
 
-test "grok buildArgv states the permission mode for a supervised turn" {
-    var storage: [10][]const u8 = undefined;
+test "grok buildArgv gives a supervised turn its permission mode and its own process" {
+    var storage: [11][]const u8 = undefined;
     const argv = buildArgv(&storage, "grok", .{ .model = "grok-4.7", .effort = "high", .approval = .ask });
-    const expected = [_][]const u8{ "grok", "--no-auto-update", "--permission-mode", "default", "agent", "--model", "grok-4.7", "--reasoning-effort", "high", "stdio" };
+    const expected = [_][]const u8{ "grok", "--no-auto-update", "--permission-mode", "default", "agent", "--no-leader", "--model", "grok-4.7", "--reasoning-effort", "high", "stdio" };
     try std.testing.expectEqual(expected.len, argv.len);
     for (expected, argv) |want, got| try std.testing.expectEqualStrings(want, got);
 }
@@ -1334,8 +1340,8 @@ test "grok supervised turns on an old version ask for an update, full access run
     const args = try tmp.dir.readFileAlloc(std.testing.io, "args", allocator, .limited(4096));
     defer allocator.free(args);
     try std.testing.expectEqualStrings(
-        \\--no-auto-update --permission-mode default agent stdio
-        \\--no-auto-update --permission-mode default agent stdio
+        \\--no-auto-update --permission-mode default agent --no-leader stdio
+        \\--no-auto-update --permission-mode default agent --no-leader stdio
         \\--no-auto-update agent --always-approve stdio
         \\session
         \\
