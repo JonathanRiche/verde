@@ -39,8 +39,8 @@ const SESSION_CLOSE_REQUEST_ID: i64 = 15;
 /// the next readiness poll instead of piling up.
 const AUTH_PROBE_DEADLINE_MS: u64 = 10_000;
 
-/// Oldest Grok release Verde runs supervised chats with.
-const MIN_SUPERVISED_VERSION = "0.2.14";
+/// The oldest version Verde's supervised chats are checked with.
+const MIN_SUPERVISED_VERSION = "0.2.121";
 
 const MAX_SETTINGS_BYTES: usize = 4 * 1024 * 1024;
 
@@ -1358,7 +1358,7 @@ test "grok buildArgv gives a supervised turn its permission mode and its own pro
 test "grok supervised turns need a recent enough version" {
     const allocator = std.testing.allocator;
     for ([_]struct { []const u8, bool }{
-        .{ "0.1.202", false }, .{ "0.2.13", false }, .{ "0.2.14", true }, .{ "1.0.116", true }, .{ "2.0.25", true }, .{ "", true },
+        .{ "0.1.202", false }, .{ "0.2.120", false }, .{ "0.2.121", true }, .{ "1.0.116", true }, .{ "2.0.25", true }, .{ "", true },
     }) |case| {
         const raw = try allocator.print("{{\"id\":1,\"result\":{{\"_meta\":{{\"agentVersion\":\"{s}\"}}}}}}", .{case[0]});
         defer allocator.free(raw);
