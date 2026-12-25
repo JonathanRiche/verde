@@ -12601,7 +12601,7 @@ pub const Daemon = struct {
             .claude => provider_hooks.ensureClaudeGlobalHooks(self.allocator),
             .codex => provider_hooks.ensureCodexGlobalHooks(self.allocator),
             .cursor => provider_hooks.ensureCursorGlobalHooks(self.allocator),
-            .grok => provider_hooks.ensureGrokGlobalHooks(self.allocator),
+            .grok => provider_hooks.ensureGrokGlobalHooks(self.allocator, if (request.by_user) .by_user else .automatically),
             .amp => provider_hooks.ensureAmpGlobalHooks(self.allocator),
             .opencode => provider_hooks.ensureOpencodeGlobalHooks(self.allocator),
             .pi => provider_hooks.ensurePiGlobalHooks(self.allocator),
@@ -12624,7 +12624,8 @@ pub const Daemon = struct {
         );
         return try okValueResponse(self.allocator, id_value, headless.providers_protocol.HooksSetResult{
             .provider = request.provider,
-            .installed = request.installed,
+            // Grok's hook is left out where Verde can do without it.
+            .installed = if (request.provider == .grok) provider_hooks.grokGlobalHooksInstalled(self.allocator) else request.installed,
         });
     }
 
@@ -14167,6 +14168,9 @@ fn sessionizerServerReady(raw_context: *anyopaque) !void {
     // so identity creation and SQLite binding share endpoint ownership and a
     // failed cross-check fails readiness loudly (never a silent dual-writer).
     try maybeInitStoreService(context.daemon);
+    // Before any terminal of this daemon can run Grok. Tests keep out of the
+    // developer's own Grok folder.
+    if (!builtin.is_test) removeUnneededGrokHook(context.daemon.allocator);
     // Staged chat attachments never survive a daemon generation: their IDs
     // live only in this process, so leftovers are unclaimable garbage.
     wipeStagedChatAttachmentDirectory(context.daemon);
@@ -14205,6 +14209,12 @@ fn sessionizerServerReady(raw_context: *anyopaque) !void {
         .stop_requested = context.stop_requested,
     }});
     if (context.ready_callback) |callback| try callback.notify(callback.context);
+}
+
+fn removeUnneededGrokHook(allocator: std.mem.Allocator) void {
+    const found = provider_hooks.removeUnneededGrokHook(allocator) catch |err|
+        return log.warn("could not check Verde's Grok hook: {s}", .{@errorName(err)});
+    if (found == .edited) log.info("Verde's Grok hook was changed by hand, so it stays as it is", .{});
 }
 
 /// Invoked by platform_ipc.serve after the accept loop exits, BEFORE the

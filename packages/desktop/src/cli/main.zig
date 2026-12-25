@@ -2763,7 +2763,7 @@ const integration_providers = [_]IntegrationProvider{
     .{ .name = "amp", .hook_state = "global-plugin", .installable = true, .installed = false, .reason = "Amp lifecycle events are supported through a global ~/.config/amp/plugins/verde-notify.ts plugin." },
     .{ .name = "opencode", .hook_state = "global-plugin", .installable = true, .installed = false, .reason = "OpenCode lifecycle events are supported through a global ~/.config/opencode/plugin/verde-notify.ts plugin." },
     .{ .name = "cursor", .hook_state = "project-local", .installable = true, .installed = false, .reason = "Cursor Agent uses the same .cursor/hooks.json format in its terminal and desktop UI; Verde status updates require inherited Verde pane identity." },
-    .{ .name = "grok", .hook_state = "global", .installable = true, .installed = false, .reason = "Grok Build personal hooks report lifecycle status from ~/.grok/hooks/verde-notify.json without requiring project trust." },
+    .{ .name = "grok", .hook_state = "global", .installable = true, .installed = false, .reason = "Grok Build reports its status through the terminal, or through a personal hook in ~/.grok/hooks/verde-notify.json." },
     .{ .name = "antigravity", .hook_state = "global", .installable = true, .installed = false, .reason = "Antigravity CLI global hooks report lifecycle status from a Verde-named entry in ~/.gemini/config/hooks.json, shared by agy and agy acp." },
     .{ .name = "pi", .hook_state = "global-extension", .installable = true, .installed = false, .reason = "Pi lifecycle and session-title events are supported through ~/.pi/agent/extensions/verde-notify.ts." },
     .{ .name = "fx", .hook_state = "built-in", .installable = true, .installed = false, .reason = "FX reports lifecycle natively to Verde and supplies its session title through terminal OSC metadata." },
@@ -3009,8 +3009,28 @@ fn integrationProvidersWithInstalledState(allocator: std.mem.Allocator) [integra
             process_env.commandExists("muse")
         else
             false;
+        if (std.mem.eql(u8, provider.name, "grok")) provider.reason = grokIntegrationReason(
+            provider_hooks.grokGlobalHook(allocator) catch .edited,
+            provider_hooks.grokReportsThroughTerminal(allocator),
+        );
     }
     return providers;
+}
+
+/// What the state of Verde's Grok hook means for the user.
+fn grokIntegrationReason(hook: provider_hooks.GrokHook, terminal_status: bool) []const u8 {
+    return switch (hook) {
+        .by_user => "You turned on the hook in ~/.grok/hooks/verde-notify.json, so Verde leaves it in place. Because of it, Grok asks about trust in every folder.",
+        .edited => "The hook in ~/.grok/hooks/verde-notify.json was changed since Verde installed it, so Verde doesn't remove it by itself. Because of it, Grok asks about trust in every folder.",
+        .automatic => if (terminal_status)
+            "This Grok reports its status through the terminal. Verde removes the hook it installed in ~/.grok/hooks/verde-notify.json the next time its daemon starts."
+        else
+            "Verde gets this Grok's status from the hook in ~/.grok/hooks/verde-notify.json.",
+        .none => if (terminal_status)
+            "This Grok reports its status through the terminal, so no hook is needed. Install it with --global for status in tmux and from grok -p; Grok then asks about trust in every folder."
+        else
+            "Verde installs the hook in ~/.grok/hooks/verde-notify.json when it starts Grok in a terminal.",
+    };
 }
 
 fn printIntegrationsList(allocator: std.mem.Allocator, out: output.Output, json: bool) !void {
@@ -3056,10 +3076,14 @@ fn printIntegrationsDoctor(allocator: std.mem.Allocator, out: output.Output, jso
         \\  terminal identity: {s}
         \\  hook installers: claude, codex, cursor project-local/global; grok/antigravity global; amp/opencode/pi global plugins; fx built-in; muse native-log
         \\  generic paths: verde notify, OSC 777 notify, MCP surface tools
+        \\  grok: {s}
         \\
     , .{
         if (std.mem.eql(u8, verde_env, "1")) "yes" else "no",
         if (has_identity) "yes" else "no",
+        for (providers) |provider| {
+            if (std.mem.eql(u8, provider.name, "grok")) break provider.reason;
+        } else unreachable,
     });
 }
 
@@ -3252,7 +3276,7 @@ fn installIntegration(allocator: std.mem.Allocator, out: output.Output, json: bo
     }
 
     if (std.mem.eql(u8, provider.name, "grok") and global) {
-        provider_hooks.ensureGrokGlobalHooks(allocator) catch |err| {
+        provider_hooks.ensureGrokGlobalHooks(allocator, .by_user) catch |err| {
             if (json) {
                 try out.jsonValue(allocator, .{
                     .provider = provider.name,
@@ -3278,7 +3302,7 @@ fn installIntegration(allocator: std.mem.Allocator, out: output.Output, json: bo
             });
             return;
         }
-        try out.stdout("verde integrations install grok --global: installed global Grok hooks in ~/.grok/hooks/verde-notify.json\n", .{});
+        try out.stdout("verde integrations install grok --global: installed global Grok hooks in ~/.grok/hooks/verde-notify.json. Grok now asks about trust in every folder\n", .{});
         return;
     }
 
