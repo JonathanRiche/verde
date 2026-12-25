@@ -77,6 +77,13 @@ const ReadWait = struct {
     idle_timeout_ms: ?u64 = null,
     /// Lets a turn read on after a user's Stop.
     stop_grace: ?*StopGrace = null,
+    /// For a slash command: whether its chat is supervised.
+    supervised: ?bool = null,
+
+    /// False as well when it isn't known.
+    fn fullAccess(self: ReadWait) bool {
+        return if (self.request) |request| shouldAutoApproveRequest(request) else self.supervised == false;
+    }
 };
 
 /// Codex announces a command up to 100 ms after starting it. A stopped turn
@@ -706,7 +713,7 @@ pub const Client = struct {
     ) !provider_types.RunSlashCommandResult {
         const thread_id = request.thread_id orelse return error.MissingThreadId;
         try self.ensureConnected();
-        try self.ensureThreadLoaded(thread_id, RPC_WAIT);
+        try self.ensureThreadLoaded(thread_id, .{ .idle_timeout_ms = RPC_IDLE_TIMEOUT_MS, .supervised = request.supervised });
         if (request.supervised) try self.sayFullAccessBefore(thread_id, request) else try codex_full_access.note(self.owned_server_generation orelse 0, thread_id, false);
 
         const args = std.mem.trim(u8, request.args, " \t\r\n");
@@ -755,7 +762,7 @@ pub const Client = struct {
     ) !provider_types.RunSlashCommandResult {
         const thread_id = request.thread_id orelse return error.MissingThreadId;
         try self.ensureConnected();
-        try self.ensureThreadLoaded(thread_id, RPC_WAIT);
+        try self.ensureThreadLoaded(thread_id, .{ .idle_timeout_ms = RPC_IDLE_TIMEOUT_MS, .supervised = request.supervised });
 
         try self.callThreadCompactAndWait(thread_id);
 
@@ -774,7 +781,7 @@ pub const Client = struct {
     ) !provider_types.RunSlashCommandResult {
         const thread_id = request.thread_id orelse return error.MissingThreadId;
         try self.ensureConnected();
-        try self.ensureThreadLoaded(thread_id, RPC_WAIT);
+        try self.ensureThreadLoaded(thread_id, .{ .idle_timeout_ms = RPC_IDLE_TIMEOUT_MS, .supervised = request.supervised });
         if (request.supervised) try self.sayFullAccessBefore(thread_id, request) else try codex_full_access.note(self.owned_server_generation orelse 0, thread_id, false);
 
         const review_text = try self.callReviewStartAndWait(allocator, thread_id, request.args);
@@ -807,7 +814,7 @@ pub const Client = struct {
             );
         };
         try self.ensureConnected();
-        try self.ensureThreadLoaded(thread_id, RPC_WAIT);
+        try self.ensureThreadLoaded(thread_id, .{ .idle_timeout_ms = RPC_IDLE_TIMEOUT_MS, .supervised = request.supervised });
 
         const output = try self.callShellCommandAndWait(allocator, thread_id, command);
         defer allocator.free(output);
@@ -945,6 +952,7 @@ pub const Client = struct {
     /// Terminates one retained terminal without interrupting its owning turn.
     pub fn terminateBackgroundTerminal(self: *Client, thread_id: []const u8, process_id: []const u8) !void {
         try self.ensureConnected();
+        if (!try self.mayHaveCommands(thread_id)) return error.BackgroundTerminalNotTerminated;
         try self.ensureThreadLoaded(thread_id, RPC_WAIT);
         const payload = try self.callRpcForResultAlloc("thread/backgroundTerminals/terminate", .{
             .threadId = thread_id,
@@ -960,6 +968,7 @@ pub const Client = struct {
     /// Reports whether one retained terminal is still present in the provider.
     pub fn backgroundTerminalIsRunning(self: *Client, thread_id: []const u8, process_id: []const u8) !bool {
         try self.ensureConnected();
+        if (!try self.mayHaveCommands(thread_id)) return false;
         // Polling uses a fresh app-server connection. Thread-scoped RPCs are
         // rejected until that connection resumes the persisted thread.
         try self.ensureThreadLoaded(thread_id, RPC_WAIT);
@@ -1765,6 +1774,15 @@ pub const Client = struct {
         return self.allocator.dupe(u8, getOptionalObjectString(thread, "cwd") orelse return error.MissingRpcResult);
     }
 
+    /// Codex ends a chat's commands when it drops the chat. Loading it only to
+    /// look would give it the limits of a supervised one: the access isn't known.
+    fn mayHaveCommands(self: *Client, thread_id: []const u8) !bool {
+        return self.threadIsLoaded(thread_id, RPC_WAIT) catch |err| switch (err) {
+            error.CodexTurnInterrupted, error.ConnectionClosed => err,
+            else => true,
+        };
+    }
+
     fn threadIsLoaded(self: *Client, thread_id: []const u8, wait: ReadWait) !bool {
         const payload = try self.callRpcForResultAllocWait("thread/loaded/list", NO_PARAMS, wait);
         defer self.allocator.free(payload);
@@ -1911,6 +1929,7 @@ pub const Client = struct {
         plan.cwd = folder;
         plan.supervised = access != .full;
         if (plan.supervised) plan.left_out = project;
+        if (wait.request) |request| plan.workspace_roots = request.workspace_roots;
         switch (act) {
             .ask_what_runs => unreachable,
             .load => plan.loads = true,
@@ -1959,21 +1978,25 @@ pub const Client = struct {
         self.watched_unload = false;
         self.loaded_left_out = null;
         defer self.watched_thread = null;
-        if (plan.key == .no) return self.resumeThreadOnceAlloc(thread_id, plan, null, wait);
-        if (plan.key == .if_dropped) {
+        if (plan.key != .now) {
             const payload = try self.resumeThreadOnceAlloc(thread_id, plan, null, wait);
-            codex_chat_keys.noteResume(plan.server, thread_id, plan.service_tier, self.watched_unload);
-            if (!self.watched_unload) {
-                settleChatKey(plan.turn.?, .given, "kept");
+            if (plan.key == .if_dropped) codex_chat_keys.noteResume(plan.server, thread_id, plan.service_tier, self.watched_unload);
+            // Codex loaded it anew after all, for the tier say, and without
+            // what goes along when it does.
+            if (!self.watched_unload or (plan.key == .no and (!plan.supervised or plan.sendsConfig(null)))) {
+                if (plan.key == .if_dropped) settleChatKey(plan.turn.?, .given, "kept");
                 return payload;
             }
             self.allocator.free(payload);
+            if (plan.supervised) plan.load_anew = true;
             // Codex ignores a config from a connection that has the thread
             // open. It says so below if this did not close it.
             if (self.callRpcForResultAllocWait("thread/unsubscribe", .{ .threadId = thread_id }, chatKeyWait(wait.request))) |answer|
                 self.allocator.free(answer)
             else |err| if (err == error.CodexTurnInterrupted or err == error.ConnectionClosed) return err;
+            // Only what it says from here on counts for the next request.
             self.watched_unload = false;
+            if (plan.key == .no) return self.resumeThreadOnceAlloc(thread_id, plan, null, wait);
         }
         const payload = self.resumeWithKeyAlloc(thread_id, plan, wait) catch |err| {
             codex_chat_keys.forgetConversation(thread_id);
@@ -2067,7 +2090,7 @@ pub const Client = struct {
         }
         try stringify.objectField("persistExtendedHistory");
         try stringify.write(!request.mid_task_reply);
-        if (key != null or left_out != null) try writeThreadConfig(&stringify, key, left_out);
+        if (key != null or supervised) try writeThreadConfig(&stringify, key, left_out, supervised, request.cwd, request.workspace_roots);
         try stringify.endObject();
         try stringify.endObject();
 
@@ -2126,8 +2149,8 @@ pub const Client = struct {
             try stringify.objectField("cwd");
             try stringify.write(cwd);
         };
-        if (plan.supervised and plan.loads) if (plan.cwd) |cwd| try writeWorkspaceRoot(&stringify, cwd);
-        if (plan.sendsConfig(sent)) try writeThreadConfig(&stringify, sent, plan.left_out);
+        if (plan.supervised and (plan.loads or plan.load_anew)) if (plan.cwd) |cwd| try writeWorkspaceRoot(&stringify, cwd);
+        if (plan.sendsConfig(sent)) try writeThreadConfig(&stringify, sent, plan.left_out, plan.supervised, plan.cwd, plan.workspace_roots);
         // Verde already owns the visible transcript, so avoid returning the
         // potentially very large saved history merely to resume the thread.
         try stringify.objectField("excludeTurns");
@@ -2178,7 +2201,7 @@ pub const Client = struct {
         const own_folder = if (wait.request == null) try self.chatFolderAlloc(thread_id, wait) else null;
         defer if (own_folder) |folder| self.allocator.free(folder);
         const folder = own_folder orelse wait.request.?.cwd orelse self.config.cwd;
-        const access: codex_project.Access = if (wait.request) |request| (if (shouldAutoApproveRequest(request)) .full else .supervised) else .command;
+        const access: codex_project.Access = if (wait.fullAccess()) .full else if (wait.request != null) .supervised else .command;
         var project = try self.projectSettingsAlloc(folder, access != .full);
         defer if (project) |*settings| settings.deinit();
         const brought: ?*const codex_project.Settings = if (project) |*settings| settings else null;
@@ -3309,8 +3332,9 @@ const ThreadResume = struct {
     /// What this project brings along, to be left out whenever the thread is
     /// loaded (`codex_project`).
     left_out: ?*const codex_project.Settings = null,
-    /// Also for a command, which doesn't know the access.
+    /// Also for a command, unless its chat has full access.
     supervised: bool = false,
+    workspace_roots: []const []const u8 = &.{},
     /// Codex doesn't have the thread loaded.
     loads: bool = false,
     /// The chat's folder. Codex may load the chat, and would take the one the
@@ -3340,7 +3364,7 @@ const ThreadResume = struct {
 
     /// Whether the resume carries a `config`, and with it what is left out.
     fn sendsConfig(self: *const ThreadResume, sent: ?*const SentKey) bool {
-        return sent != null or self.load_anew or (self.loads and self.left_out != null);
+        return sent != null or self.load_anew or (self.loads and self.supervised);
     }
 
     /// Nothing that would make Codex load the thread anew.
@@ -3382,7 +3406,11 @@ fn settleNoChatKey(turn: codex_chat_keys.Turn, err: anyerror) void {
 
 /// The one place that writes a thread's `config`, which counts for that thread
 /// alone. Empty it only makes Codex load the thread anew.
-fn writeThreadConfig(stringify: *std.json.Stringify, sent: ?*const SentKey, left_out: ?*const codex_project.Settings) !void {
+///
+/// A supervised thread leaves the temp folders out. `writeTurnPolicyOverrides`
+/// says so with every turn, but what runs before the first one, and a review of
+/// some Codex versions, only has the thread's own settings.
+fn writeThreadConfig(stringify: *std.json.Stringify, sent: ?*const SentKey, left_out: ?*const codex_project.Settings, supervised: bool, cwd: ?[]const u8, folders: []const []const u8) !void {
     try stringify.objectField("config");
     try stringify.beginObject();
     if (sent) |value| try writeChatKeyConfig(stringify, value);
@@ -3394,6 +3422,21 @@ fn writeThreadConfig(stringify: *std.json.Stringify, sent: ?*const SentKey, left
             try stringify.write(.{ .trust_level = "untrusted" });
         }
         try stringify.endObject();
+    }
+    if (supervised) for ([_][]const u8{ "exclude_slash_tmp", "exclude_tmpdir_env_var" }) |name| {
+        var key: [64]u8 = undefined;
+        try stringify.objectField(try std.fmt.bufPrint(&key, "sandbox_workspace_write.{s}", .{name}));
+        try stringify.write(true);
+    };
+    // For /review and /goal, which run by these settings. The person's own may
+    // name other folders, or say full access.
+    if (supervised) {
+        try stringify.objectField("sandbox_workspace_write.writable_roots");
+        try writeFolders(stringify, cwd, folders);
+        try stringify.objectField("sandbox_mode");
+        try stringify.write("workspace-write");
+        try stringify.objectField("approval_policy");
+        try stringify.write("on-request");
     }
     try stringify.endObject();
 }
@@ -6813,6 +6856,13 @@ fn writeWorkspaceRoot(stringify: *std.json.Stringify, cwd: []const u8) !void {
     try stringify.write(&[_][]const u8{cwd});
 }
 
+fn writeFolders(stringify: *std.json.Stringify, cwd: ?[]const u8, folders: []const []const u8) !void {
+    try stringify.beginArray();
+    if (cwd) |folder| try stringify.write(folder);
+    for (folders) |folder| if (cwd == null or !std.mem.eql(u8, folder, cwd.?)) try stringify.write(folder);
+    try stringify.endArray();
+}
+
 fn writeTurnPolicyOverrides(
     stringify: *std.json.Stringify,
     request: provider_types.SendPromptRequest,
@@ -6837,6 +6887,12 @@ fn writeTurnPolicyOverrides(
         if (!request.mid_task_reply and sandbox_mode == .workspace_write) {
             try stringify.objectField("writableRoots");
             try stringify.write(request.workspace_roots);
+            // Other programs use the temp folders too, so a supervised chat
+            // asks before it writes there. Codex would include them.
+            for ([_][]const u8{ "excludeSlashTmp", "excludeTmpdirEnvVar" }) |name| {
+                try stringify.objectField(name);
+                try stringify.write(true);
+            }
         }
         try stringify.endObject();
     }
@@ -6878,7 +6934,8 @@ test "turn policy overrides preserve supervised and full access on resumed threa
             const roots = policy.get("writableRoots").?.array.items;
             try std.testing.expectEqual(@as(usize, 2), roots.len);
             try std.testing.expectEqualStrings("/work/api", roots[1].string);
-        } else try std.testing.expect(policy.get("writableRoots") == null);
+            try std.testing.expect(policy.get("excludeSlashTmp").?.bool and policy.get("excludeTmpdirEnvVar").?.bool);
+        } else try std.testing.expectEqual(@as(usize, 1), policy.count());
         try std.testing.expectEqualStrings(
             case.expected_sandbox_type,
             parsed.value.object.get("sandboxPolicy").?.object.get("type").?.string,
@@ -8053,7 +8110,7 @@ const FakeCodexChats = struct {
     layer: []const u8 = "user",
     /// A project Codex does not trust yet names a `verde` of its own.
     project_verde: bool = false,
-    refuses_config: bool = false,
+    refuses_key: bool = false,
     /// Somebody else has every chat open, so a config is ignored.
     open_elsewhere: bool = false,
     /// Codex can say what still runs for a chat.
@@ -8102,6 +8159,8 @@ const FakeCodexChats = struct {
         open: bool = false,
         tier: ?[]const u8 = null,
         reviewer: ?[]const u8 = null,
+        /// Its own settings leave the temp folders out.
+        limited: bool = false,
         loads: usize = 0,
         /// Loaded without what the project brings along.
         left_out: bool = false,
@@ -8206,7 +8265,7 @@ const FakeCodexChats = struct {
         } else if (is(method, "thread/start") or is(method, "thread/resume")) {
             const starting = is(method, "thread/start");
             const config = getObjectField(params, "config");
-            if (config != null and self.refuses_config) {
+            if (config != null and self.refuses_key and config.?.object.contains("mcp_servers.verde.url")) {
                 try out.append(arena, try arena.print("{{\"id\":{d},\"error\":{{\"code\":-32600,\"message\":\"invalid transport\"}}}}", .{id}));
                 return out.items;
             }
@@ -8224,6 +8283,8 @@ const FakeCodexChats = struct {
                 if (chat.background) chat.killed = true;
                 chat.* = .{ .loaded = true, .killed = chat.killed, .parent = chat.parent, .source = chat.source, .tier = tier orelse chat.tier, .reviewer = if (named_reviewer == null and chat.reviewer != null) chat.reviewer else self.reviewerFor(named_reviewer), .loads = chat.loads + 1, .left_out = if (config) |value| getObjectField(value, "projects") != null else false, .cwd_storage = chat.cwd_storage, .cwd_len = chat.cwd_len };
                 chat.enter(params);
+                if (config) |value| chat.limited = value.object.contains("sandbox_workspace_write.exclude_slash_tmp") and value.object.contains("sandbox_workspace_write.exclude_tmpdir_env_var") and value.object.contains("sandbox_workspace_write.writable_roots") and
+                    std.mem.eql(u8, getOptionalObjectString(value, "sandbox_mode") orelse "", "workspace-write") and std.mem.eql(u8, getOptionalObjectString(value, "approval_policy") orelse "", "on-request");
                 if (config) |value| if (getOptionalObjectString(value, "mcp_servers.verde.http_headers.X-Verde-Chat-Key")) |key| {
                     chat.key = key[0..chat_keys.KEY_LEN].*;
                     // The key never goes without where it may go.
@@ -8725,12 +8786,14 @@ test "a supervised message waits for Codex to say whether the chat is still load
         var asked: usize = 0;
         const result = Stop.send(with, "c-0", .on_request, if (how == .not_at_all) &asked else null);
         switch (how) {
-            .late => try result,
+            // An outdated one is loaded once more, without the settings.
+            .late, .outdated => try result,
             // Stop works while Verde waits.
             .not_at_all => try std.testing.expectError(error.CodexTurnInterrupted, result),
             else => try std.testing.expectError(error.CodexProjectUnanswered, result),
         }
-        try std.testing.expectEqual(@as(usize, if (how == .late) 1 else 0), t.codex.asked("\"turn/start\""));
+        try std.testing.expectEqual(@as(usize, if (how == .late or how == .outdated) 1 else 0), t.codex.asked("\"turn/start\""));
+        if (how == .outdated) try std.testing.expect(chat.left_out and chat.limited);
         if (how == .with_an_error) {
             // A project without settings and a chat with full access go on.
             try Stop.send(plain, "c-1", .on_request, null);
@@ -8745,6 +8808,10 @@ test "a supervised message waits for Codex to say whether the chat is still load
         try Stop.send(with, "c-0", .on_request, null);
         try std.testing.expect(chat.left_out);
     }
+    // Loaded with the settings, and not once more.
+    t.codex.says_loaded = .outdated;
+    t.codex.open_elsewhere = true;
+    try std.testing.expectError(error.CodexProjectUnanswered, Stop.send(with, "c-0", .on_request, null));
     try std.testing.expect(codex_reviewer.refusalText(error.CodexProjectUnanswered) != null);
 }
 
@@ -9088,6 +9155,93 @@ test "a Codex turn answers only for its own conversation and sub-agents" {
     }
 }
 
+test "a supervised Codex chat's own settings leave the temp folders out whenever it is loaded" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // With a chat key, and a version that gets none.
+    for ([_][]const u8{ "0.146.0", "0.125.0" }) |version| {
+        var t: ChatKeyTest = .{ .codex = .{ .version = version } };
+        try t.start(true);
+        defer t.stop();
+        const FULL: provider_types.SendPromptRequest = .{ .prompt = "hi", .cwd = "/repo", .approval_policy = .never, .sandbox_mode = .danger_full_access };
+        _ = try t.turn("boss", null, null);
+        const boss = &t.codex.chats[0];
+        try std.testing.expect(boss.limited);
+        // Left as it is while it stays loaded.
+        _ = try t.turn("boss", "c-0", null);
+        try std.testing.expectEqual(@as(usize, 1), boss.loads);
+        // Codex loads it anew for the tier.
+        _ = try t.turn("boss", "c-0", .fast);
+        try std.testing.expect(boss.limited and boss.loads > 1);
+        // A Codex that was started anew.
+        boss.* = .{};
+        _ = try t.turn("boss", "c-0", null);
+        try std.testing.expect(boss.limited);
+        // A command before the first message: by its chat's access.
+        for ([_]provider_types.ProviderSlashCommandId{ .goal, .review }) |command| for ([_]bool{ true, false }) |supervised| {
+            boss.* = .{};
+            t.codex.clearLog();
+            var client = try Client.init(std.testing.allocator, .{ .launch_on_connect = false });
+            defer client.deinit();
+            (try client.runSlashCommand(std.testing.allocator, .{ .thread_id = "c-0", .command = command, .raw_text = "", .args = "", .supervised = supervised })).deinit(std.testing.allocator);
+            try std.testing.expectEqual(supervised, boss.limited);
+            try std.testing.expectEqual(@as(usize, @intFromBool(supervised)), t.codex.asked("sandbox_workspace_write.writable_roots"));
+        };
+        // Looking after its background command doesn't load a chat for it.
+        boss.* = .{};
+        {
+            var client = try Client.init(std.testing.allocator, .{ .launch_on_connect = false });
+            defer client.deinit();
+            try std.testing.expect(!try client.backgroundTerminalIsRunning("c-0", "1"));
+            try std.testing.expectError(error.BackgroundTerminalNotTerminated, client.terminateBackgroundTerminal("c-0", "1"));
+            try std.testing.expect(!boss.loaded);
+        }
+        // Full access has none, and gives a loaded chat none.
+        for ([_]?[]const u8{ null, "c-1" }) |thread_id| {
+            var request = FULL;
+            request.thread_id = thread_id;
+            const result = try ChatKeyTest.prompt(request);
+            std.testing.allocator.free(result.thread_id);
+            std.testing.allocator.free(result.reply_text);
+            try std.testing.expect(!t.codex.chats[1].limited);
+        }
+        // Supervised from here on: the key loads it anew, else the turn limits it.
+        const loads = t.codex.chats[1].loads;
+        _ = try t.turn("peer", "c-1", null);
+        try std.testing.expectEqual(t.codex.chats[1].loads > loads, t.codex.chats[1].limited);
+        try std.testing.expectEqual(std.mem.eql(u8, version, "0.146.0"), t.codex.chats[1].limited);
+    }
+}
+
+test "a supervised Codex chat's messages and commands go by neither the project's settings nor the person's own access" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = try codex_project.TestFolder.init(allocator);
+    defer tmp.deinit(allocator);
+    try tmp.dir.createDirPath(std.testing.io, ".codex");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".codex/config.toml", .data = "sandbox_mode = \"danger-full-access\"\n[sandbox_workspace_write]\nwritable_roots = [\"/\"]\nnetwork_access = true\n" });
+    var t: ChatKeyTest = .{};
+    try t.start(true);
+    defer t.stop();
+    const chat = &t.codex.chats[0];
+    // New, then each the first thing after Codex has loaded the chat anew.
+    // With full access a command leaves both as they are.
+    for ([_]?provider_types.ProviderSlashCommandId{ null, .goal, .review, .goal, .review, null }, 0..) |command, index| {
+        errdefer std.debug.print("{d}\n", .{index});
+        const supervised = index < 3 or command == null;
+        chat.loaded = false;
+        if (command) |id| {
+            var client = try Client.init(allocator, .{ .launch_on_connect = false });
+            defer client.deinit();
+            (try client.runSlashCommand(allocator, .{ .thread_id = "c-0", .cwd = tmp.path, .command = id, .raw_text = "", .args = "", .supervised = supervised })).deinit(allocator);
+        } else {
+            const result = try ChatKeyTest.prompt(.{ .prompt = "hi", .thread_id = if (index == 0) null else "c-0", .cwd = tmp.path, .approval_policy = .on_request, .sandbox_mode = .workspace_write });
+            allocator.free(result.thread_id);
+            allocator.free(result.reply_text);
+        }
+        try std.testing.expect(chat.loaded and chat.left_out == supervised and chat.limited == supervised);
+    }
+}
+
 test "a busy Codex chat changes to a person's answers without being loaded anew" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var t: ChatKeyTest = .{ .codex = .{ .prefers = "auto_review" } };
@@ -9145,7 +9299,7 @@ test "each Codex chat gets its own key once and keeps it across turns" {
     t.codex.chats[0].loaded = false;
     try std.testing.expectEqual(.given, try t.turn("boss", "c-0", .fast));
     try std.testing.expectEqual(first, t.codex.chats[0].key.?);
-    for ([_]*const fn (*Client) anyerror!void{ OwnedServerUses.endBackgroundCommand, OwnedServerUses.steer, OwnedServerUses.pollBackgroundCommand }) |use| {
+    for ([_]*const fn (*Client) anyerror!void{ OwnedServerUses.goal, OwnedServerUses.steer }) |use| {
         t.codex.chats[0] = .{};
         var client = try Client.init(std.testing.allocator, .{ .launch_on_connect = false });
         defer client.deinit();
@@ -9256,7 +9410,7 @@ test "a lost Codex key comes back only when nothing runs that it would end" {
     try std.testing.expectEqual(.withheld, try t.turn("boss", "c-0", null));
     try std.testing.expect(try codex_chat_keys.held(std.testing.allocator, null, shared_server_state.generation, "c-0") == null);
     t.codex.open_elsewhere = false;
-    t.codex.refuses_config = true;
+    t.codex.refuses_key = true;
     try std.testing.expectEqual(.withheld, try t.turn("boss", "c-0", null));
     t.codex.chats[0].loaded = false;
     try std.testing.expectEqual(.withheld, try t.turn("boss", "c-0", null));
@@ -9265,7 +9419,7 @@ test "a lost Codex key comes back only when nothing runs that it would end" {
 
     // A conversation that belongs to another chat now does not keep the key
     // of the first one.
-    t.codex.refuses_config = false;
+    t.codex.refuses_key = false;
     try std.testing.expectEqual(.given, try t.turn("boss", "c-0", null));
     try std.testing.expectEqual(.given, try t.turn("third", "c-0", null));
     try t.expectHolder("third", 0);
@@ -9407,7 +9561,7 @@ test "a Codex chat that cannot take a key runs as before" {
         t.codex.chats[0].loaded = false;
         try std.testing.expectEqual(expected, try t.turn("boss", "c-0", .fast));
         try std.testing.expectEqual(case.keyed, try t.holder(0) != null);
-        if (!case.keyed) try std.testing.expectEqual(@as(usize, 0), t.codex.asked("\"config\""));
+        if (!case.keyed) try std.testing.expectEqual(@as(usize, 0), t.codex.asked("mcp_servers"));
     }
 
     // The entry changed hands while the chat was open: no more proof.
@@ -9521,7 +9675,7 @@ const OwnedServerUses = struct {
         _ = try client.readUsagePayloadsAlloc(std.testing.allocator);
     }
     fn goal(client: *Client) !void {
-        _ = try client.runSlashCommand(std.testing.allocator, .{ .command = .goal, .thread_id = thread, .raw_text = "/goal", .args = "" });
+        (try client.runSlashCommand(std.testing.allocator, .{ .command = .goal, .thread_id = thread, .raw_text = "/goal", .args = "" })).deinit(std.testing.allocator);
     }
     fn compact(client: *Client) !void {
         _ = try client.runSlashCommand(std.testing.allocator, .{ .command = .compact, .thread_id = thread, .raw_text = "/compact", .args = "" });

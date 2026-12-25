@@ -177,7 +177,8 @@ pub const Loaded = enum {
     }
 };
 
-/// Who wants to use a chat. A command such as /goal doesn't know the access.
+/// Who wants to use a chat. A command such as /goal is `full` only if its chat is
+/// known to have full access.
 pub const Access = enum { full, supervised, command };
 
 /// What Codex says still runs for a chat.
