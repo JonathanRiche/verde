@@ -283,6 +283,29 @@ final class CompanionNavigationTests: XCTestCase {
             + "accessibility \(reported), bar views \(views.prefix(80))"
     }
 
+    /// Keeps a picture of the test's own window. The test host's app-lock screen covers it, so a picture of
+    /// the simulator doesn't show it. Goes with the test's results, and to VERDE_NAV_SHOTS when that is set.
+    /// Without `afterScreenUpdates` it is what was last drawn, not a fresh drawing that could hide a glitch.
+    private func saveScreen(_ shell: Shell, _ name: String, afterScreenUpdates: Bool) {
+        let window = shell.window
+        var drawn = false
+        let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+            drawn = window.drawHierarchy(in: window.bounds, afterScreenUpdates: afterScreenUpdates)
+        }
+        let attachment = XCTAttachment(image: image)
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        let file = "nav-\(name)-\(Int(Date().timeIntervalSince1970)).png"
+        print("companion nav: picture \(file), \(drawn ? "complete" : "incomplete")")
+        guard let dir = ProcessInfo.processInfo.environment["VERDE_NAV_SHOTS"], !dir.isEmpty else { return }
+        do {
+            try image.pngData()?.write(to: URL(fileURLWithPath: dir).appendingPathComponent(file))
+        } catch {
+            print("companion nav: picture not saved: \(error)")
+        }
+    }
+
     /// What the stack, the scene's windows and the app-lock read look like, for a failure message.
     private func diagnosis(_ shell: Shell) -> String {
         let stacks = navigationControllers(in: shell.window.rootViewController)
@@ -515,11 +538,13 @@ final class CompanionNavigationTests: XCTestCase {
         }
         if found == nil {
             let bar = barDiagnosis(shell)
+            saveScreen(shell, "missing", afterScreenUpdates: false)
             // Looks once more with the tree built afresh; the test has already failed.
             setAccessibilityAutomation(false)
             try await Task.sleep(for: .seconds(1))
             setAccessibilityAutomation(true)
             let later = await poll(seconds: 5) { self.element(in: shell.window, match) != nil }
+            saveScreen(shell, "looked-again", afterScreenUpdates: true)
             print("companion nav: \(message) not found; with accessibility off and on again: "
                 + "\(later ? "found" : "still missing"); \(bar); \(diagnosis(shell))")
         }
