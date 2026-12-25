@@ -14,6 +14,7 @@ const process_env = @import("../platform/env.zig");
 const provider_types = @import("types.zig");
 const image_type = @import("../chat/image_type.zig");
 const tool_json = @import("tool_json.zig");
+const opencode_approval = @import("opencode_approval.zig");
 
 const log = std.log.scoped(.native_opencode);
 
@@ -876,7 +877,7 @@ pub const Client = struct {
             const decision: provider_types.ApprovalDecision = if (try workspaceDirectoryApproved(self.allocator, item, request.workspace_roots)) .approve else switch (request.approval_policy orelse .on_request) {
                 .never => .approve,
                 .on_request => if (request.on_approval_request) |on_approval_request|
-                    try self.requestPermissionApproval(item, request_id, requester, request.stream_context, on_approval_request)
+                    try self.requestPermissionApproval(session_id, item, request_id, requester, request.stream_context, on_approval_request)
                 else
                     .deny,
             };
@@ -890,31 +891,37 @@ pub const Client = struct {
 
     fn requestPermissionApproval(
         self: *Client,
+        session_id: []const u8,
         value: std.json.Value,
         request_id: []const u8,
         requester: PermissionRequester,
         context: ?*anyopaque,
         on_approval_request: *const fn (?*anyopaque, provider_types.ApprovalRequest) provider_types.ApprovalDecision,
     ) !provider_types.ApprovalDecision {
-        const action = getOptionalObjectString(value, "action") orelse "permission";
-        const asking = switch (requester) {
-            .chat => "OpenCode",
-            .subagent => "An OpenCode sub-agent",
-        };
-        const title = try std.fmt.allocPrint(self.allocator, "{s} wants {s} permission", .{ asking, action });
-        defer self.allocator.free(title);
-
-        const body = try buildPermissionBody(self.allocator, value);
-        defer self.allocator.free(body);
-
-        const source = getObjectField(value, "source") orelse .null;
+        var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        // Without the call the card says that something is missing.
+        const call = self.permissionCall(arena, session_id, value) catch null;
+        var details = try opencode_approval.read(arena, value, call);
+        if (requester == .subagent) details.from = .sub_agent;
         return on_approval_request(context, .{
             .call_id = request_id,
-            .title = title,
-            .body = body,
+            .details = details,
             // Its row already names the tool and what it asked for.
-            .tool = if (getOptionalObjectString(source, "callID")) |id| .{ .call_id = id, .title = "" } else null,
+            .tool = if (opencode_approval.source(value)) |from| .{ .call_id = from.call_id, .title = "" } else null,
         });
+    }
+
+    fn permissionCall(self: *Client, arena: std.mem.Allocator, session_id: []const u8, permission: std.json.Value) !?opencode_approval.Call {
+        const source = opencode_approval.source(permission) orelse return null;
+        const path = try self.apiPathAlloc("/session/{s}/message/{s}", .{ session_id, source.message_id }, null);
+        defer self.allocator.free(path);
+        const response = try self.requestJson(.GET, path, null);
+        defer self.allocator.free(response.body);
+        if (response.status != .ok) return null;
+        const message = try std.json.parseFromSliceLeaky(std.json.Value, arena, response.body, .{ .allocate = .alloc_always });
+        return opencode_approval.findCall(message, source.call_id);
     }
 
     fn replyToPermission(
@@ -3042,45 +3049,6 @@ fn buildPermissionReplyBody(allocator: std.mem.Allocator, decision: provider_typ
     } });
 }
 
-fn buildPermissionBody(allocator: std.mem.Allocator, value: std.json.Value) ![]u8 {
-    var text: std.ArrayList(u8) = .empty;
-    defer text.deinit(allocator);
-
-    const action = getOptionalObjectString(value, "action") orelse "permission";
-    const action_label = try std.fmt.allocPrint(allocator, "Action: {s}", .{action});
-    defer allocator.free(action_label);
-    try text.appendSlice(allocator, action_label);
-
-    if (getOptionalObjectString(value, "message")) |message| {
-        if (std.mem.trim(u8, message, &std.ascii.whitespace).len > 0) {
-            try text.appendSlice(allocator, "\n");
-            try text.appendSlice(allocator, message);
-        }
-    }
-
-    if (getObjectField(value, "resources")) |resources| {
-        if (resources == .array and resources.array.items.len > 0) {
-            try text.appendSlice(allocator, "\nResources:");
-            for (resources.array.items) |resource| {
-                if (resource != .string) continue;
-                const label = try std.fmt.allocPrint(allocator, "\n- {s}", .{resource.string});
-                defer allocator.free(label);
-                try text.appendSlice(allocator, label);
-            }
-        }
-    }
-
-    if (getObjectField(value, "source")) |source| {
-        if (getOptionalObjectString(source, "callID")) |call_id| {
-            const label = try std.fmt.allocPrint(allocator, "\nTool call: {s}", .{call_id});
-            defer allocator.free(label);
-            try text.appendSlice(allocator, label);
-        }
-    }
-
-    return text.toOwnedSlice(allocator);
-}
-
 // Diffs -----------------------------------------------------------------------
 
 fn appendSessionDiffFiles(value: std.json.Value, files: *std.ArrayList(provider_types.StreamDiffFile)) !void {
@@ -3664,9 +3632,12 @@ const FakeSubagent = struct {
         if (std.mem.eql(u8, path, "/api/session/ses_grandchild/permission")) {
             if (self.ended) return "{\"data\":[]}";
             return
-            \\{"data":[{"id":"per_1","sessionID":"ses_grandchild","action":"shell","resources":["make"]}]}
+            \\{"data":[{"id":"per_1","sessionID":"ses_grandchild","action":"shell","resources":["make"],"source":{"type":"tool","messageID":"msg_g","id":"call_1"}}]}
             ;
         }
+        if (std.mem.eql(u8, path, "/api/session/ses_grandchild/message/msg_g")) return
+        \\{"data":{"content":[{"type":"tool","id":"call_1","name":"shell","state":{"input":{"command":"make || true"}}}]}}
+        ;
         if (std.mem.eql(u8, path, "/api/session/ses_grandchild/permission/per_1/reply")) {
             self.answer.store(if (std.mem.indexOf(u8, request_body, "once") != null) .once else .reject, .release);
             self.ended = true;
@@ -3839,14 +3810,18 @@ const FakeOpenCodeSink = struct {
     failure_buffer: [512]u8 = undefined,
     failure_len: usize = 0,
     approvals: usize = 0,
-    approval_title_buffer: [128]u8 = undefined,
-    approval_title_len: usize = 0,
+    approval_from: provider_types.ApprovalOrigin = .chat,
+    approval_command_buffer: [128]u8 = undefined,
+    approval_command_len: usize = 0,
 
     fn approve(context: ?*anyopaque, request: provider_types.ApprovalRequest) provider_types.ApprovalDecision {
         const self: *FakeOpenCodeSink = @ptrCast(@alignCast(context orelse return .deny));
         self.approvals += 1;
-        self.approval_title_len = @min(request.title.len, self.approval_title_buffer.len);
-        @memcpy(self.approval_title_buffer[0..self.approval_title_len], request.title[0..self.approval_title_len]);
+        const details = request.details orelse return .deny;
+        const command = details.command orelse "";
+        self.approval_from = details.from;
+        self.approval_command_len = @min(command.len, self.approval_command_buffer.len);
+        @memcpy(self.approval_command_buffer[0..self.approval_command_len], command[0..self.approval_command_len]);
         return .approve;
     }
 
@@ -3994,10 +3969,10 @@ test "OpenCode sub-agents ask in their chat and keep its turn open" {
         try std.testing.expectEqual(case.asked, sink.approvals);
         try std.testing.expectEqual(case.answer, service.subagent.?.answer.load(.acquire));
         try std.testing.expect(!service.subagent.?.other_session_touched.load(.acquire));
-        if (case.asked > 0) try std.testing.expectEqualStrings(
-            "An OpenCode sub-agent wants shell permission",
-            sink.approval_title_buffer[0..sink.approval_title_len],
-        );
+        if (case.asked == 0) continue;
+        // The whole command, read from the session that asked.
+        try std.testing.expectEqual(.sub_agent, sink.approval_from);
+        try std.testing.expectEqualStrings("make || true", sink.approval_command_buffer[0..sink.approval_command_len]);
     }
 }
 

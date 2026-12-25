@@ -253,28 +253,6 @@ function handleInputLine(line) {
   pending.resolve(message.decision === "approve");
 }
 
-// What the person decides about: always the tool's input, as the JSON at the
-// end. The phone apps read this form. For Claude Code's own tools, which the
-// title names, a command comes first and Claude's description last.
-function approvalRequestBody(toolName, input, options, longRunning) {
-  const { command, description, ...rest } = input ?? {};
-  const ownTool = !toolName.startsWith("mcp__");
-  const parts = ownTool ? [] : [`Tool: ${toolName}`];
-  if (longRunning !== null) parts.push("Reason: Runs in the background.");
-  if (!ownTool || command === undefined) {
-    if (options?.blockedPath) parts.push(`Path: ${options.blockedPath}`);
-    if (options?.decisionReason) parts.push(`Reason: ${options.decisionReason}`);
-  }
-  try {
-    const json = JSON.stringify(ownTool ? { command, ...rest, description } : input, null, 2);
-    // The first field stands beside the brace, so short previews show it too.
-    parts.push(ownTool ? json.replace(/^\{\n +/, "{ ") : json);
-  } catch {
-    parts.push(String(input ?? ""));
-  }
-  return parts.filter(Boolean).join("\n\n");
-}
-
 // Answers Claude Code from a person's decision. A long-running command goes on
 // in the background once allowed. It is changed only then: until that point
 // Claude Code's rules and the person both judge the command as Claude wrote it.
@@ -285,8 +263,11 @@ async function requestToolApproval(toolName, input, options) {
     type: "approval_request",
     request_id: requestId,
     call_id: options?.toolUseID ?? String(requestId),
-    title: options?.title ?? options?.displayName ?? `Claude wants to use ${toolName}`,
-    body: approvalRequestBody(toolName, input, options, longRunning),
+    tool_name: toolName,
+    input: input ?? {},
+    background: longRunning !== null,
+    blocked_path: options?.blockedPath,
+    decision_reason: options?.decisionReason,
     tool: options?.toolUseID ? claudeToolRow({ type: "tool_use", id: options.toolUseID, name: toolName, input }) : undefined,
   });
 

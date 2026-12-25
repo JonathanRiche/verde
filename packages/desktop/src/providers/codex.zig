@@ -21,6 +21,7 @@ const process_env = @import("../platform/env.zig");
 const provider_types = @import("types.zig");
 const runtime_log = @import("../runtime/log.zig");
 const tool_json = @import("tool_json.zig");
+const codex_approval = @import("codex_approval.zig");
 // runtime_log is a no-op in the daemon; lifecycle lines that explain a
 // stuck thread must reach the daemon's stderr log.
 const lifecycle_log = std.log.scoped(.codex);
@@ -375,6 +376,7 @@ pub const Client = struct {
     next_request_id: u64 = 1,
     /// With what Codex last said about the reviewer.
     loaded_threads: std.StringHashMap(codex_reviewer.Answer),
+    file_changes: codex_approval.Changes = .{},
 
     pub fn init(allocator: std.mem.Allocator, config: Config) !Client {
         runtime_log.trace(
@@ -413,6 +415,7 @@ pub const Client = struct {
         self.freeLoadedThreads();
         self.loaded_threads.deinit();
         if (self.left_out_line) |line| self.allocator.free(line);
+        self.file_changes.deinit(self.allocator);
     }
 
     pub fn authState(self: *Client) !provider_types.AuthState {
@@ -2609,18 +2612,21 @@ pub const Client = struct {
                     on_input_tokens(request.stream_context, tokens);
                 }
             }
-            if (!shouldAutoApproveRequest(request)) if (codex_reviewer.takenOver(root, thread_id)) |taken| {
-                self.stopTakenOverTurn(thread_id, started_turn_id, taken);
-                return error.CodexReviewerTookOver;
-            };
+            if (!shouldAutoApproveRequest(request)) {
+                if (codex_reviewer.takenOver(root, thread_id)) |taken| {
+                    self.stopTakenOverTurn(thread_id, started_turn_id, taken);
+                    return error.CodexReviewerTookOver;
+                }
+                // The agent may set itself a goal. Once this turn is over nobody
+                // could answer what Codex asks on the way to it.
+                if (codex_reviewer.goalStarted(root)) |goal_thread| {
+                    _ = try self.sendRequest("thread/goal/set", .{ .threadId = goal_thread, .status = "paused" });
+                    if (!told_goal_paused) tellGoalPaused(request, GOAL_PAUSED);
+                    told_goal_paused = true;
+                }
+                try self.file_changes.note(self.allocator, root);
+            }
             if (try self.placeServerRequest(&unplaced, root, message, thread_id, request)) continue;
-            // The agent may set itself a goal. Once this turn is over nobody
-            // could answer what Codex asks on the way to it.
-            if (!shouldAutoApproveRequest(request)) if (codex_reviewer.goalStarted(root)) |goal_thread| {
-                _ = try self.sendRequest("thread/goal/set", .{ .threadId = goal_thread, .status = "paused" });
-                if (!told_goal_paused) tellGoalPaused(request, GOAL_PAUSED);
-                told_goal_paused = true;
-            };
             if (try self.maybeHandleServerRequest(root, request)) {
                 continue;
             }
@@ -3411,9 +3417,9 @@ pub const Client = struct {
         const request_id = parseServerRequestId(root) orelse return false;
 
         switch (serverRequestKind(method)) {
-            .command_approval => try handleCommandApprovalRequest(self, root, request_id, request),
-            .file_change_approval => try handleFileChangeApprovalRequest(self, root, request_id, request),
-            .permissions_approval => try handlePermissionsApprovalRequest(self, root, request_id, request),
+            .command_approval => try handleApprovalRequest(self, .command, root, request_id, request),
+            .file_change_approval => try handleApprovalRequest(self, .file_change, root, request_id, request),
+            .permissions_approval => try handleApprovalRequest(self, .permissions, root, request_id, request),
             .mcp_elicitation => try handleMcpElicitationRequest(self, root, request_id, request),
             .dynamic_tool => try handleDynamicToolCallRequest(self, root, request_id, request),
             .unsupported => {
@@ -6527,71 +6533,45 @@ fn truncateChildOutputAlloc(allocator: std.mem.Allocator, text: []const u8) !?[]
 }
 
 /// The item an approval is about, which is the call id of its transcript row.
-fn approvalItemId(root: std.json.Value) []const u8 {
-    const params = getObjectField(root, "params") orelse return "";
+fn approvalItemId(params: std.json.Value) []const u8 {
     return getOptionalObjectString(params, "itemId") orelse getOptionalObjectString(params, "callId") orelse "";
 }
 
-fn handleCommandApprovalRequest(self: *Client, root: std.json.Value, request_id: std.json.Value, request: provider_types.SendPromptRequest) !void {
-    const decision = if (shouldAutoApproveRequest(request))
+const ApprovalSort = enum { command, file_change, permissions };
+
+fn handleApprovalRequest(self: *Client, sort: ApprovalSort, root: std.json.Value, request_id: std.json.Value, request: provider_types.SendPromptRequest) !void {
+    const decision: provider_types.ApprovalDecision = if (shouldAutoApproveRequest(request))
         .approve
-    else blk: {
-        const on_approval_request = request.on_approval_request orelse break :blk .deny;
-        const body = extractCommandApprovalSummary(root) orelse "Codex requested command approval.";
-        const call_id = try serverRequestApprovalIdAlloc(self.allocator, request_id);
-        defer self.allocator.free(call_id);
-        break :blk on_approval_request(request.stream_context, .{
-            .call_id = call_id,
-            .title = "Command approval",
-            .body = body,
-            .tool = .{ .call_id = approvalItemId(root), .title = "", .kind = .execute, .input = extractCommandApprovalSummary(root) },
-        });
-    };
+    else if (request.on_approval_request != null) blk: {
+        var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const params = getObjectField(root, "params") orelse std.json.Value.null;
+        const details = switch (sort) {
+            .command => try codex_approval.command(arena, params, request.cwd),
+            .file_change => try codex_approval.fileChange(arena, params, request.cwd, &self.file_changes),
+            .permissions => try codex_approval.permissions(arena, params, request.cwd),
+        };
+        const row: provider_types.ToolCallUpdate = .{
+            .call_id = approvalItemId(params),
+            .title = "",
+            .kind = if (sort == .command) .execute else .edit,
+            .input = details.command,
+        };
+        // More access is no call of its own.
+        break :blk try askPerson(self, request_id, request, details, if (sort == .permissions) null else row);
+    } else .deny;
 
     try respondToServerRequest(request_id, self, .{
         .decision = approvalDecisionString(decision),
     });
 }
 
-fn handleFileChangeApprovalRequest(self: *Client, root: std.json.Value, request_id: std.json.Value, request: provider_types.SendPromptRequest) !void {
-    const decision = if (shouldAutoApproveRequest(request))
-        .approve
-    else blk: {
-        const on_approval_request = request.on_approval_request orelse break :blk .deny;
-        const body = extractFileChangeApprovalSummary(root) orelse "Codex requested file change approval.";
-        const call_id = try serverRequestApprovalIdAlloc(self.allocator, request_id);
-        defer self.allocator.free(call_id);
-        break :blk on_approval_request(request.stream_context, .{
-            .call_id = call_id,
-            .title = "File change approval",
-            .body = body,
-            .tool = .{ .call_id = approvalItemId(root), .title = "", .kind = .edit, .input = null },
-        });
-    };
-
-    try respondToServerRequest(request_id, self, .{
-        .decision = approvalDecisionString(decision),
-    });
-}
-
-fn handlePermissionsApprovalRequest(self: *Client, root: std.json.Value, request_id: std.json.Value, request: provider_types.SendPromptRequest) !void {
-    const decision = if (shouldAutoApproveRequest(request))
-        .approve
-    else blk: {
-        const on_approval_request = request.on_approval_request orelse break :blk .deny;
-        const body = extractPermissionsApprovalSummary(root) orelse "Codex requested additional permissions.";
-        const call_id = try serverRequestApprovalIdAlloc(self.allocator, request_id);
-        defer self.allocator.free(call_id);
-        break :blk on_approval_request(request.stream_context, .{
-            .call_id = call_id,
-            .title = "Permissions request",
-            .body = body,
-        });
-    };
-
-    try respondToServerRequest(request_id, self, .{
-        .decision = approvalDecisionString(decision),
-    });
+fn askPerson(self: *Client, request_id: std.json.Value, request: provider_types.SendPromptRequest, details: provider_types.ApprovalDetails, tool: ?provider_types.ToolCallUpdate) !provider_types.ApprovalDecision {
+    const callback = request.on_approval_request orelse return .deny;
+    const call_id = try serverRequestApprovalIdAlloc(self.allocator, request_id);
+    defer self.allocator.free(call_id);
+    return callback(request.stream_context, .{ .call_id = call_id, .details = details, .tool = tool });
 }
 
 fn handleMcpElicitationRequest(
@@ -6626,15 +6606,9 @@ fn handleMcpElicitationRequest(
         return;
     }
 
-    const decision = if (request.on_approval_request) |on_approval_request| blk: {
-        const call_id = try serverRequestApprovalIdAlloc(self.allocator, request_id);
-        defer self.allocator.free(call_id);
-        break :blk on_approval_request(request.stream_context, .{
-            .call_id = call_id,
-            .title = server_name,
-            .body = message,
-        });
-    } else .deny;
+    var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
+    defer arena_state.deinit();
+    const decision = try askPerson(self, request_id, request, try codex_approval.elicitation(arena_state.allocator(), params, server_name, getOptionalObjectString(elicitation, "message")), null);
     try respondMcpElicitation(request_id, self, decision);
 }
 
@@ -6921,31 +6895,6 @@ fn extractCommandSummary(root: std.json.Value) ?[]const u8 {
         findFirstStringByField(params, "rawInput") orelse
         findFirstStringByField(params, "cmd") orelse
         findFirstStringByField(params, "commandLine");
-}
-
-fn extractCommandApprovalSummary(root: std.json.Value) ?[]const u8 {
-    const params = getObjectField(root, "params") orelse return null;
-    return findFirstStringByField(params, "command") orelse
-        findFirstStringByField(params, "reason") orelse
-        findFirstStringByField(params, "cwd") orelse
-        findFirstStringByField(params, "title") orelse
-        findFirstStringByField(params, "message");
-}
-
-fn extractFileChangeApprovalSummary(root: std.json.Value) ?[]const u8 {
-    const params = getObjectField(root, "params") orelse return null;
-    return findFirstStringByField(params, "reason") orelse
-        findFirstStringByField(params, "grantRoot") orelse
-        findFirstStringByField(params, "title") orelse
-        findFirstStringByField(params, "message");
-}
-
-fn extractPermissionsApprovalSummary(root: std.json.Value) ?[]const u8 {
-    const params = getObjectField(root, "params") orelse return null;
-    return findFirstStringByField(params, "reason") orelse
-        findFirstStringByField(params, "reason") orelse
-        findFirstStringByField(params, "title") orelse
-        findFirstStringByField(params, "message");
 }
 
 const TurnTerminalState = enum {
@@ -7619,7 +7568,7 @@ test "a file change that was declined or failed changed nothing" {
 test "a Codex approval names the item it decides about" {
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"id\":1,\"params\":{\"itemId\":\"item-3\",\"command\":\"rm a\"}}", .{});
     defer parsed.deinit();
-    try std.testing.expectEqualStrings("item-3", approvalItemId(parsed.value));
+    try std.testing.expectEqualStrings("item-3", approvalItemId(getObjectField(parsed.value, "params").?));
 }
 
 test "file change items emit edit lifecycle and diff events" {

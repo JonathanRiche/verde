@@ -486,6 +486,26 @@ other clients list a chat created with `thread_create` once it has a message.
 Approval comes from the current turn summary/tail (`approvalFromTurn` rules),
 not only an approval event. `chat.turn.approve` uses `turn_id`, `call_id` and
 `approve|deny`; mark pending and reconcile approval resolved by another client.
+
+`pending_approval` holds `call_id`, `title`, `body` and, from a current daemon,
+`request`, which the daemon makes once for every app
+(`daemon/approval_request.zig`):
+
+- `kind`: `command`, `file_change`, `tool`, `permissions` or `question`.
+- `text`: what will run or change, hidden characters marked. For a question it
+  is what `speaker` asks.
+- `says`: the agent's own words, always shown with `speaker`'s name and after
+  `text`.
+- `notes`, `warnings`: Verde's sentences; `warnings` say what is missing, cut or
+  marked.
+- `whole`: nothing is missing or cut. `more`: how many characters follow `text`.
+- `exact`: `text` is the real text. If not, `chat.turn.tail` with
+  `approval_text: <call_id>` returns the real one as `approval_text`, for Copy.
+
+Draw `request` when it is there and never look into `body` then; `body` is the
+same request for apps that don't know `request`. A `call_id` names one request
+of its turn. The daemon takes the first answer and refuses any other with
+`not_found`, also an answer to an earlier request.
 Shell confirmation precedes `chat.shell.run`. Port web model/effort/access,
 usage and history rules, use `provider.slash.list`/`provider.slash.run` and
 `workspace.files.search`. Draft changes emit acknowledged persistence effects.

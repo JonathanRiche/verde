@@ -19,6 +19,7 @@ const provider_types = @import("types.zig");
 const image_type = @import("../chat/image_type.zig");
 const cursor_extensions = @import("cursor_extensions.zig");
 const tool_json = @import("tool_json.zig");
+const acp_approval = @import("acp_approval.zig");
 
 pub const MAX_LINE_BYTES = 16 * 1024 * 1024;
 pub const MCP_TOOL_NAME_FIELD = "_verdeMcpTool";
@@ -274,26 +275,36 @@ const SlashRefusals = struct {
     /// A command has nobody to ask.
     fn refuse(context: ?*anyopaque, asked: provider_types.ApprovalRequest) provider_types.ApprovalDecision {
         const self: *SlashRefusals = @ptrCast(@alignCast(context.?));
-        // A question of the agent has only its name as title, and comes once
-        // for each choice.
-        const is_question = std.mem.eql(u8, asked.title, self.agent);
-        self.add(if (is_question) asked.body else asked.title, is_question) catch {};
+        self.add(asked.details orelse .{ .agent = self.agent, .kind = .tool, .name = asked.title }) catch {};
         return .deny;
     }
 
-    fn add(self: *SlashRefusals, text: []const u8, is_question: bool) !void {
-        const line = std.mem.trim(u8, text, " \t\r\n");
+    fn add(self: *SlashRefusals, asked: provider_types.ApprovalDetails) !void {
+        const what: struct { verb: []const u8 = "", text: []const u8 = "", unnamed: []const u8 } = switch (asked.kind) {
+            .command => .{ .text = asked.command orelse "", .unnamed = "run a command" },
+            .file_change => .{ .verb = "change ", .text = if (asked.files.len > 0) asked.files[0].path else "", .unnamed = "change files" },
+            .tool => .{ .text = asked.name, .unnamed = "use a tool" },
+            .permissions => .{ .unnamed = "get more access" },
+            .question => .{ .verb = "ask ", .text = asked.says orelse "", .unnamed = "ask a question" },
+        };
+        const line = std.mem.trim(u8, what.text, " \t\r\n");
         const end = std.mem.indexOfAny(u8, line, "\r\n") orelse line.len;
-        const shown = if (line.len == 0) "a question" else truncateUtf8(line[0..end], NAME_LIMIT);
-        if (is_question and std.mem.indexOf(u8, self.names.items, shown) != null) return;
+        const shown = truncateUtf8(line[0..end], NAME_LIMIT);
+        // A question comes once for each choice.
+        if (asked.kind == .question and shown.len > 0 and std.mem.indexOf(u8, self.names.items, shown) != null) return;
         self.count += 1;
         if (self.count > SHOWN) return;
         const allocator = std.heap.smp_allocator;
         if (self.names.items.len != 0) try self.names.appendSlice(allocator, ", ");
-        const cut = if (!is_question and shown.len < line.len) "…" else "";
-        const start = self.names.items.len + 1;
-        try self.names.print(allocator, "`{s}{s}`", .{ shown, cut });
-        std.mem.replaceScalar(u8, self.names.items[start..][0..shown.len], '`', '\'');
+        if (shown.len == 0) {
+            try self.names.appendSlice(allocator, what.unnamed);
+        } else {
+            try self.names.appendSlice(allocator, what.verb);
+            const start = self.names.items.len + 1;
+            try self.names.print(allocator, "`{s}{s}`", .{ shown, if (asked.kind != .question and shown.len < line.len) "…" else "" });
+            std.mem.replaceScalar(u8, self.names.items[start..][0..shown.len], '`', '\'');
+        }
+        if (asked.from == .other_session) try self.names.appendSlice(allocator, " (from another session)");
     }
 
     fn deinit(self: *SlashRefusals) void {
@@ -2034,11 +2045,7 @@ fn handlePermissionRequest(
     const id = serverRequestId(value) orelse return;
     const params = getObjectField(value, "params") orelse value;
     const tool_call = getObjectField(params, "toolCall") orelse params;
-    const tool_title = getOptionalObjectString(tool_call, "title") orelse getOptionalObjectString(params, "title") orelse harness.permission_default_title;
     const foreign = isFromAnotherSession(params, own_session_id orelse request.thread_id);
-    const foreign_title = if (foreign) try std.fmt.allocPrint(allocator, "From another {s} session: {s}", .{ harness.assistant_author, tool_title }) else null;
-    defer if (foreign_title) |title| allocator.free(title);
-    const body = permissionBody(params);
     const row_id = getOptionalObjectString(tool_call, "toolCallId");
     const call_id = row_id orelse getOptionalObjectString(params, "permissionId") orelse "acp-tool";
     // Everything a row needs, for agents that ask before they announce the call.
@@ -2046,15 +2053,17 @@ fn handlePermissionRequest(
     defer if (row) |event| event.deinit(allocator);
     const decision: provider_types.ApprovalDecision = if (!foreign and shouldAutoApprovePermission(request))
         .approve
-    else if (request.on_approval_request) |on_approval_request|
-        on_approval_request(request.stream_context, .{
+    else if (request.on_approval_request) |on_approval_request| blk: {
+        var arena_state: std.heap.ArenaAllocator = .init(allocator);
+        defer arena_state.deinit();
+        var details = try acp_approval.read(arena_state.allocator(), harness.assistant_author, params);
+        if (foreign) details.from = .other_session;
+        break :blk on_approval_request(request.stream_context, .{
             .call_id = call_id,
-            .title = foreign_title orelse tool_title,
-            .body = body,
+            .details = details,
             .tool = if (row) |event| .{ .call_id = event.call_id, .title = event.title, .kind = event.tool_kind, .input = event.input, .locations = event.locations } else null,
-        })
-    else
-        .deny;
+        });
+    } else .deny;
     if (stdin) |file| {
         const option_id = permissionOptionId(params, decision);
         const response = try makePermissionResponseAlloc(allocator, id, option_id);
@@ -2073,14 +2082,8 @@ fn handleElicitationRequest(
 ) !void {
     const id = serverRequestId(value) orelse return;
     const params = getObjectField(value, "params") orelse .null;
-    var asking = harness;
-    const foreign_author = if (isFromAnotherSession(params, own_session_id orelse request.thread_id))
-        try std.fmt.allocPrint(allocator, "Another {s} session", .{harness.assistant_author})
-    else
-        null;
-    defer if (foreign_author) |author| allocator.free(author);
-    if (foreign_author) |author| asking.assistant_author = author;
-    const response = try elicitationResponseAlloc(allocator, asking, id, params, request);
+    const from: provider_types.ApprovalOrigin = if (isFromAnotherSession(params, own_session_id orelse request.thread_id)) .other_session else .chat;
+    const response = try elicitationResponseAlloc(allocator, harness, from, id, params, request);
     defer allocator.free(response);
     if (stdin) |file| try writeJsonLineToFile(allocator, file, response);
 }
@@ -2092,6 +2095,7 @@ fn handleElicitationRequest(
 fn elicitationResponseAlloc(
     allocator: std.mem.Allocator,
     harness: Harness,
+    from: provider_types.ApprovalOrigin,
     id: std.json.Value,
     params: std.json.Value,
     request: provider_types.SendPromptRequest,
@@ -2101,6 +2105,10 @@ fn elicitationResponseAlloc(
     }
     const callback = request.on_approval_request orelse return elicitationActionAlloc(allocator, id, "decline");
     const message = getOptionalObjectString(params, "message") orelse harness.permission_default_title;
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var question: provider_types.ApprovalDetails = .{ .agent = harness.assistant_author, .from = from, .kind = .question, .says = getOptionalObjectString(params, "message") };
 
     const mode = getOptionalObjectString(params, "mode") orelse "";
     if (std.mem.eql(u8, mode, "url") or getOptionalObjectString(params, "url") != null) {
@@ -2111,11 +2119,9 @@ fn elicitationResponseAlloc(
         defer allocator.free(call_id);
         const prompt_body = try std.fmt.allocPrint(allocator, "{s}\n\nOpen URL: {s}", .{ message, url });
         defer allocator.free(prompt_body);
-        const decision = callback(request.stream_context, .{
-            .call_id = call_id,
-            .title = harness.assistant_author,
-            .body = prompt_body,
-        });
+        question.asks = "asks to open a page in your browser";
+        question.notes = &.{try std.fmt.allocPrint(arena, "Allow opens {s}", .{url})};
+        const decision = callback(request.stream_context, .{ .call_id = call_id, .details = question });
         if (request.on_should_stop) |should_stop| {
             if (should_stop(request.stream_context)) return elicitationActionAlloc(allocator, id, "cancel");
         }
@@ -2136,11 +2142,7 @@ fn elicitationResponseAlloc(
     if (props_value == null or props_value.? != .object or props_value.?.object.count() == 0) {
         const call_id = try std.json.Stringify.valueAlloc(allocator, id, .{});
         defer allocator.free(call_id);
-        const decision = callback(request.stream_context, .{
-            .call_id = call_id,
-            .title = harness.assistant_author,
-            .body = message,
-        });
+        const decision = callback(request.stream_context, .{ .call_id = call_id, .details = question });
         if (request.on_should_stop) |should_stop| {
             if (should_stop(request.stream_context)) return elicitationActionAlloc(allocator, id, "cancel");
         }
@@ -2186,13 +2188,8 @@ fn elicitationResponseAlloc(
         if (std.mem.eql(u8, prop_type, "boolean")) {
             var call_buf: [64]u8 = undefined;
             const call_id = std.fmt.bufPrint(&call_buf, "acp-elicit-{d}", .{field_index}) catch "acp-elicit";
-            const body = try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ message, prop_title });
-            defer allocator.free(body);
-            const decision = callback(request.stream_context, .{
-                .call_id = call_id,
-                .title = harness.assistant_author,
-                .body = body,
-            });
+            question.says = try std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ message, prop_title });
+            const decision = callback(request.stream_context, .{ .call_id = call_id, .details = question });
             if (request.on_should_stop) |should_stop| {
                 if (should_stop(request.stream_context)) return elicitationActionAlloc(allocator, id, "cancel");
             }
@@ -2208,13 +2205,9 @@ fn elicitationResponseAlloc(
                     if (opt != .string) continue;
                     var call_buf: [64]u8 = undefined;
                     const call_id = std.fmt.bufPrint(&call_buf, "acp-elicit-{d}-{d}", .{ field_index, opt_index }) catch "acp-elicit";
-                    const body = try std.fmt.allocPrint(allocator, "{s}\n\n{s}\nOption: {s}", .{ message, prop_title, opt.string });
-                    defer allocator.free(body);
-                    const decision = callback(request.stream_context, .{
-                        .call_id = call_id,
-                        .title = harness.assistant_author,
-                        .body = body,
-                    });
+                    question.says = try std.fmt.allocPrint(arena, "{s}\n\n{s}\nChoice {d}: {s}", .{ message, prop_title, opt_index + 1, opt.string });
+                    question.notes = &.{try std.fmt.allocPrint(arena, "Allow selects choice {d} of {d}. Decline goes on to the next one.", .{ opt_index + 1, enum_val.array.items.len })};
+                    const decision = callback(request.stream_context, .{ .call_id = call_id, .details = question });
                     if (request.on_should_stop) |should_stop| {
                         if (should_stop(request.stream_context)) return elicitationActionAlloc(allocator, id, "cancel");
                     }
@@ -2296,13 +2289,6 @@ fn permissionOptionId(params: std.json.Value, decision: provider_types.ApprovalD
     }
     // Never answer a rejection with an unrelated (possibly approving) option.
     return fallback;
-}
-
-fn permissionBody(params: std.json.Value) []const u8 {
-    if (getOptionalObjectString(params, "body")) |body| return body;
-    if (getOptionalObjectString(params, "description")) |description| return description;
-    if (getOptionalObjectString(params, "toolCallId")) |tool| return tool;
-    return "";
 }
 
 fn sessionUpdateObject(value: std.json.Value) ?std.json.Value {
@@ -3205,17 +3191,14 @@ test "ACP requests from another session are never approved automatically" {
     const allocator = std.testing.allocator;
     const Person = struct {
         asked: usize = 0,
-        title: [96]u8 = undefined,
-        title_len: usize = 0,
+        from: provider_types.ApprovalOrigin = .chat,
         fn approve(context: ?*anyopaque, approval: provider_types.ApprovalRequest) provider_types.ApprovalDecision {
             const self: *@This() = @ptrCast(@alignCast(context.?));
             self.asked += 1;
-            self.title_len = @min(approval.title.len, self.title.len);
-            @memcpy(self.title[0..self.title_len], approval.title[0..self.title_len]);
+            self.from = approval.details.?.from;
             return .approve;
         }
     };
-    const FOREIGN_TITLE = "From another Assistant session: Run a command";
     const Case = struct {
         session: []const u8,
         /// The session the agent has named, null while it is being set up.
@@ -3223,21 +3206,21 @@ test "ACP requests from another session are never approved automatically" {
         thread_id: ?[]const u8 = null,
         policy: provider_types.ApprovalPolicy = .never,
         person: bool = true,
-        /// The card's title, null when nobody is asked.
-        card: ?[]const u8,
+        /// Where the card says it comes from, null when nobody is asked.
+        card: ?provider_types.ApprovalOrigin,
         approved: bool = true,
     };
     for ([_]Case{
         .{ .session = "\"sessionId\":\"own\",", .card = null },
-        .{ .session = "\"sessionId\":\"own\",", .policy = .on_request, .card = "Run a command" },
+        .{ .session = "\"sessionId\":\"own\",", .policy = .on_request, .card = .chat },
         .{ .session = "", .card = null },
         .{ .session = "\"sessionId\":null,", .card = null },
-        .{ .session = "\"sessionId\":\"other\",", .card = FOREIGN_TITLE },
-        .{ .session = "\"sessionId\":\"other\",", .policy = .on_request, .card = FOREIGN_TITLE },
-        .{ .session = "\"sessionId\":7,", .card = FOREIGN_TITLE },
+        .{ .session = "\"sessionId\":\"other\",", .card = .other_session },
+        .{ .session = "\"sessionId\":\"other\",", .policy = .on_request, .card = .other_session },
+        .{ .session = "\"sessionId\":7,", .card = .other_session },
         .{ .session = "\"sessionId\":\"other\",", .person = false, .card = null, .approved = false },
         .{ .session = "\"sessionId\":\"own\",", .own = null, .thread_id = "own", .card = null },
-        .{ .session = "\"sessionId\":\"own\",", .own = null, .card = FOREIGN_TITLE },
+        .{ .session = "\"sessionId\":\"own\",", .own = null, .card = .other_session },
     }) |case| {
         errdefer std.debug.print("session={s} own={?s} policy={t} person={}\n", .{ case.session, case.own, case.policy, case.person });
         var tmp = std.testing.tmpDir(.{});
@@ -3264,11 +3247,11 @@ test "ACP requests from another session are never approved automatically" {
         defer allocator.free(answer);
         try std.testing.expect(std.mem.indexOf(u8, answer, if (case.approved) "\"yes\"" else "\"no\"") != null);
         try std.testing.expectEqual(@as(usize, if (case.card == null) 0 else 1), person.asked);
-        if (case.card) |title| try std.testing.expectEqualStrings(title, person.title[0..person.title_len]);
+        if (case.card) |from| try std.testing.expectEqual(from, person.from);
     }
 
-    // A question always reaches the person; the card names where it comes from.
-    for ([_][2][]const u8{ .{ "own", "Assistant" }, .{ "other", "Another Assistant session" } }) |case| {
+    // A question always reaches the person; the card says where it comes from.
+    for ([_]struct { []const u8, provider_types.ApprovalOrigin }{ .{ "own", .chat }, .{ "other", .other_session } }) |case| {
         var person: Person = .{};
         var state: SendPromptState = .{ .session_id = try allocator.dupe(u8, "own") };
         defer state.deinit(allocator);
@@ -3283,13 +3266,13 @@ test "ACP requests from another session are never approved automatically" {
             .on_approval_request = Person.approve,
         }, &state, null);
         try std.testing.expectEqual(1, person.asked);
-        try std.testing.expectEqualStrings(case[1], person.title[0..person.title_len]);
+        try std.testing.expectEqual(case[1], person.from);
     }
 }
 
 test "a slash command has the chat's access and says what it couldn't do" {
     const Agent = struct {
-        asks: []const []const u8 = &.{},
+        asks: []const provider_types.ApprovalDetails = &.{},
         reply: anyerror![]const u8 = "All good.",
         full_access: bool = false,
 
@@ -3297,8 +3280,8 @@ test "a slash command has the chat's access and says what it couldn't do" {
             try std.testing.expectEqualStrings("/tidy now", request.prompt);
             self.full_access = shouldAutoApprovePermission(request);
             try std.testing.expectEqual(if (self.full_access) provider_types.SandboxMode.danger_full_access else .workspace_write, request.sandbox_mode.?);
-            if (!self.full_access) for (self.asks) |title| {
-                try std.testing.expectEqual(provider_types.ApprovalDecision.deny, request.on_approval_request.?(request.stream_context, .{ .call_id = "c", .title = title, .body = "Which one?\n\nOption: a" }));
+            if (!self.full_access) for (self.asks) |details| {
+                try std.testing.expectEqual(provider_types.ApprovalDecision.deny, request.on_approval_request.?(request.stream_context, .{ .call_id = "c", .details = details }));
             };
             const reply_text = try allocator.dupe(u8, try self.reply);
             errdefer allocator.free(reply_text);
@@ -3310,12 +3293,20 @@ test "a slash command has the chat's access and says what it couldn't do" {
         }
     };
     const asked = " It needs your approval, and a slash command can't ask you. Ask for it in a normal message in this chat.";
+    const F = struct {
+        fn command(text: []const u8) provider_types.ApprovalDetails {
+            return .{ .agent = "Fake", .kind = .command, .command = text };
+        }
+    };
+    const question: provider_types.ApprovalDetails = .{ .agent = "Fake", .kind = .question, .says = "Which one?\n\nOption: a" };
+    const file: provider_types.ApprovalDetails = .{ .agent = "Fake", .kind = .file_change, .files = &.{.{ .path = "c`d" }} };
+    const foreign: provider_types.ApprovalDetails = .{ .agent = "Fake", .kind = .tool, .name = "files__run", .from = .other_session };
     const cases = [_]struct { agent: Agent, supervised: bool, notice: []const u8, body: []const u8 }{
-        .{ .agent = .{ .asks = &.{"touch a"} }, .supervised = false, .notice = "Fake ran /tidy.", .body = "All good." },
+        .{ .agent = .{ .asks = &.{F.command("touch a")} }, .supervised = false, .notice = "Fake ran /tidy.", .body = "All good." },
         .{ .agent = .{ .reply = " \n" }, .supervised = true, .notice = "Fake ran /tidy.", .body = "Done." },
-        .{ .agent = .{ .asks = &.{ "touch a\ntouch b", "Edit `c`" } }, .supervised = true, .notice = "Fake couldn't do everything in /tidy.", .body = "Fake couldn't do this: `touch a…`, `Edit 'c'`." ++ asked ++ "\n\nAll good." },
-        .{ .agent = .{ .asks = &.{ "Fake", "Fake" } }, .supervised = true, .notice = "Fake couldn't do everything in /tidy.", .body = "Fake couldn't do this: `Which one?`." ++ asked ++ "\n\nAll good." },
-        .{ .agent = .{ .asks = &.{ "1", "2", "3", "4", "5", "6", "7" }, .reply = error.AcpFailed }, .supervised = true, .notice = "Fake couldn't do everything in /tidy.", .body = "Fake couldn't do this: `1`, `2`, `3`, `4`, `5` and 2 more." ++ asked },
+        .{ .agent = .{ .asks = &.{ F.command("touch a\ntouch b"), file, foreign } }, .supervised = true, .notice = "Fake couldn't do everything in /tidy.", .body = "Fake couldn't do this: `touch a…`, change `c'd`, `files__run` (from another session)." ++ asked ++ "\n\nAll good." },
+        .{ .agent = .{ .asks = &.{ question, question, .{ .agent = "Fake", .kind = .permissions } } }, .supervised = true, .notice = "Fake couldn't do everything in /tidy.", .body = "Fake couldn't do this: ask `Which one?`, get more access." ++ asked ++ "\n\nAll good." },
+        .{ .agent = .{ .asks = &.{ F.command("1"), F.command("2"), F.command("3"), F.command("4"), F.command("5"), F.command("6"), F.command("7") }, .reply = error.AcpFailed }, .supervised = true, .notice = "Fake couldn't do everything in /tidy.", .body = "Fake couldn't do this: `1`, `2`, `3`, `4`, `5` and 2 more." ++ asked },
     };
     for (cases) |case| {
         var agent = case.agent;
@@ -3584,7 +3575,7 @@ test "live session_info_update, embedded resources, and elicitation forms" {
         \\{"message":"Proceed?","requestedSchema":{"type":"object","properties":{}}}
     , .{});
     defer confirm_params.deinit();
-    const confirm_resp = try elicitationResponseAlloc(allocator, TEST_HARNESS, .{ .integer = 40 }, confirm_params.value, req);
+    const confirm_resp = try elicitationResponseAlloc(allocator, TEST_HARNESS, .chat, .{ .integer = 40 }, confirm_params.value, req);
     defer allocator.free(confirm_resp);
     try std.testing.expect(std.mem.indexOf(u8, confirm_resp, "\"action\":\"accept\"") != null);
 
@@ -3592,7 +3583,7 @@ test "live session_info_update, embedded resources, and elicitation forms" {
         \\{"message":"Pick mode","requestedSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["fast","safe"]}}}}
     , .{});
     defer enum_params.deinit();
-    const enum_resp = try elicitationResponseAlloc(allocator, TEST_HARNESS, .{ .integer = 41 }, enum_params.value, req);
+    const enum_resp = try elicitationResponseAlloc(allocator, TEST_HARNESS, .chat, .{ .integer = 41 }, enum_params.value, req);
     defer allocator.free(enum_resp);
     try std.testing.expect(std.mem.indexOf(u8, enum_resp, "\"mode\":\"fast\"") != null);
 
@@ -3600,7 +3591,7 @@ test "live session_info_update, embedded resources, and elicitation forms" {
         \\{"message":"Enter token","requestedSchema":{"type":"object","properties":{"token":{"type":"string"}}}}
     , .{});
     defer text_params.deinit();
-    const text_resp = try elicitationResponseAlloc(allocator, TEST_HARNESS, .{ .integer = 42 }, text_params.value, req);
+    const text_resp = try elicitationResponseAlloc(allocator, TEST_HARNESS, .chat, .{ .integer = 42 }, text_params.value, req);
     defer allocator.free(text_resp);
     try std.testing.expect(std.mem.indexOf(u8, text_resp, "\"action\":\"decline\"") != null);
 }
@@ -3800,7 +3791,7 @@ test "ACP v1 stop reasons, notices, recovery, fx toolCall meta, systemPrompt, an
         \\{"mode":"url","message":"Sign in to Linear","url":"https://linear.app/oauth/authorize"}
     , .{});
     defer safe_url.deinit();
-    const safe_resp = try elicitationResponseAlloc(allocator, TEST_HARNESS, .{ .integer = 50 }, safe_url.value, req);
+    const safe_resp = try elicitationResponseAlloc(allocator, TEST_HARNESS, .chat, .{ .integer = 50 }, safe_url.value, req);
     defer allocator.free(safe_resp);
     try std.testing.expect(std.mem.indexOf(u8, safe_resp, "\"action\":\"accept\"") != null);
 
@@ -3808,7 +3799,7 @@ test "ACP v1 stop reasons, notices, recovery, fx toolCall meta, systemPrompt, an
         \\{"mode":"url","message":"Bad link","url":"javascript:alert(1)"}
     , .{});
     defer bad_url.deinit();
-    const bad_resp = try elicitationResponseAlloc(allocator, TEST_HARNESS, .{ .integer = 51 }, bad_url.value, req);
+    const bad_resp = try elicitationResponseAlloc(allocator, TEST_HARNESS, .chat, .{ .integer = 51 }, bad_url.value, req);
     defer allocator.free(bad_resp);
     try std.testing.expect(std.mem.indexOf(u8, bad_resp, "\"action\":\"decline\"") != null);
 }

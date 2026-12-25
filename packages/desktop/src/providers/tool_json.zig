@@ -37,6 +37,26 @@ pub fn valueAlloc(allocator: std.mem.Allocator, value: std.json.Value, options: 
     return writer.toOwnedSlice();
 }
 
+/// Whether `valueAlloc` leaves something of `value` out.
+pub fn isShortened(value: std.json.Value) bool {
+    return deeper(value, MAX_DEPTH);
+}
+
+fn deeper(value: std.json.Value, levels: usize) bool {
+    switch (value) {
+        .array => |array| {
+            if (levels == 0) return true;
+            for (array.items) |item| if (deeper(item, levels - 1)) return true;
+        },
+        .object => |object| {
+            if (levels == 0) return true;
+            for (object.values()) |item| if (deeper(item, levels - 1)) return true;
+        },
+        else => {},
+    }
+    return false;
+}
+
 /// `depth` lists or objects inside each other, for tests.
 pub fn nestedAlloc(arena: std.mem.Allocator, depth: usize, open: []const u8, close: []const u8) ![]u8 {
     var text: std.ArrayList(u8) = .empty;
@@ -59,6 +79,7 @@ test "tool JSON is written as it is, and cut below a depth limit" {
             const json = try nestedAlloc(arena, depth, nest[0], nest[1]);
             const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});
             const written = try valueAlloc(arena, value, .{});
+            try std.testing.expectEqual(depth > MAX_DEPTH, isShortened(value));
             const cut = try std.mem.replaceOwned(u8, arena, try nestedAlloc(arena, MAX_DEPTH, nest[0], nest[1]), "1", "\"…\"");
             try std.testing.expectEqualStrings(if (depth > MAX_DEPTH) cut else json, written);
             _ = try std.json.parseFromSliceLeaky(std.json.Value, arena, try valueAlloc(arena, value, .{ .whitespace = .indent_2 }), .{});

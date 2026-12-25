@@ -307,11 +307,6 @@ async function runShellCall(command, { request = SUPERVISED, answer, agentID, pl
   }
   return { ran: allowed ? input : null, original, events, asked: events.filter(e => e.type === 'approval_request') };
 }
-// The tool input as the phone apps read it: from the first part that starts with a brace.
-const requestInput = body => {
-  const parts = body.split('\n\n');
-  return JSON.parse(parts.slice(parts.findIndex(part => part.startsWith('{'))).join('\n\n'));
-};
 const backgroundRows = events => events.filter(e => e.title === 'Background command');
 
 const LONG_RUNNING = [
@@ -324,8 +319,8 @@ for (const agentID of [undefined, 'child']) {
   test(`a supervised chat asks before a long-running command, and shows all of it${agentID ? ' (sub-agent)' : ''}`, { timeout: 2000 }, async () => {
     for (const command of LONG_RUNNING) {
       const { ran, events, asked } = await runShellCall(command, { agentID, answer: (request, soFar) => {
-        assert.equal(requestInput(request.body).command, command);
-        assert.match(request.body, /^Reason: Runs in the background\./);
+        assert.equal(request.input.command, command);
+        assert.equal(request.background, true);
         assert.equal(soFar.length, 1);
         return 'deny';
       } });
@@ -377,8 +372,7 @@ for (const [level, request] of [['supervised', SUPERVISED], ['full-access', FULL
 test('on Windows the approval shows the command, not its encoded launcher', { timeout: 2000 }, async () => {
   const command = 'npm run dev -- --port 3000';
   const { ran, asked } = await runShellCall(command, { platform: 'win32', answer: () => 'approve' });
-  assert.equal(requestInput(asked[0].body).command, command);
-  assert.doesNotMatch(asked[0].body, /EncodedCommand/);
+  assert.equal(asked[0].input.command, command);
   assert.match(ran.command, /^powershell\.exe .* -EncodedCommand /);
 });
 
@@ -393,44 +387,27 @@ test('a full-access chat starts a long-running command in the background without
 
 test('other commands are asked for and run as they are', { timeout: 2000 }, async () => {
   const { ran, original, events, asked } = await runShellCall('npm run build', { answer: () => 'approve' });
-  assert.deepEqual(requestInput(asked[0].body), original);
+  assert.deepEqual(asked[0].input, original);
+  assert.equal(asked[0].background, false);
   assert.deepEqual(ran, original);
   assert.equal(backgroundRows(events).length, 0);
 });
 
-test('an approval contains the input of the tool, with a command before its description', { timeout: 2000 }, async () => {
+test('an approval request carries the whole input of the tool, unchanged', { timeout: 2000 }, () => {
   const { context, events } = bridge();
-  const ask = (name, input, options = {}) => {
-    void context.requestToolApproval(name, input, { displayName: name, ...options });
-    return events.at(-1).body;
-  };
-  const description = 'Prepare the project. '.repeat(40);
-  for (const [name, command, rest] of [
-    ['Bash', 'make all', { timeout: 60000 }],
-    ['Bash', 'npm run dev', {}],
-    ['Bash', 'make all\n\nmake install', {}],
-    ['Monitor', 'make watch', { timeout_ms: 3000 }],
+  for (const [name, input] of [
+    ['Bash', { description: 'Prepare the project. '.repeat(40), timeout: 60000, command: 'make all\n\nmake install' }],
+    ['Edit', { file_path: '/work/a.txt', old_string: 'one', new_string: 'two\n\nthree\u202e' }],
+    ['mcp__verde__send_chat_message', { thread_id: 'chat', message: 'Run the tests' }],
+    ['ExitPlanMode', undefined],
   ]) {
-    const input = { description, ...rest, command };
-    const body = ask(name, input, { description, blockedPath: '/work/out', decisionReason: 'This command requires approval' });
-    assert.deepEqual(requestInput(body), input);
-    assert.ok(body.includes(`{ "command": ${JSON.stringify(command)},\n`));
-    assert.ok(body.indexOf('"command"') < body.indexOf(description));
-    assert.doesNotMatch(body, /^(Tool|Path): |requires approval/m);
+    void context.requestToolApproval(name, input, { toolUseID: 'call', title: 'Another title', description: 'Another text', blockedPath: '/work/out', decisionReason: 'Outside the project' });
+    const { type, tool_name, input: sent, call_id, blocked_path, decision_reason, title } = events.at(-1);
+    assert.deepEqual({ type, tool_name, call_id, blocked_path, decision_reason, title }, {
+      type: 'approval_request', tool_name: name, call_id: 'call', blocked_path: '/work/out', decision_reason: 'Outside the project', title: undefined,
+    });
+    assert.deepEqual(sent, input ?? {});
   }
-
-  // Tools without a command. The SDK's description is only a file name or an address.
-  for (const [name, input, options] of [
-    ['Edit', { file_path: '/work/a.txt', old_string: 'one', new_string: 'two\n\nthree' }, { description: 'a.txt' }],
-    ['WebFetch', { url: 'https://example.com/a', prompt: 'Read it' }, { description: 'https://example.com/a' }],
-    ['Agent', { description, prompt: 'Look around' }, { description }],
-  ]) assert.deepEqual(requestInput(ask(name, input, options)), input);
-  assert.ok(ask('Agent', { description, prompt: 'Look around' }, { description }).startsWith('{ "prompt": "Look around"'));
-  assert.match(ask('Read', { file_path: '/etc/hosts' }, { description: '/etc/hosts', decisionReason: 'Outside the project' }), /^Reason: Outside the project\n\n\{/);
-
-  // An MCP tool: the title is a short name, so the whole one is in the text.
-  const input = { thread_id: 'chat', message: 'Run the tests' };
-  assert.equal(ask('mcp__verde__send_chat_message', input), `Tool: mcp__verde__send_chat_message\n\n${JSON.stringify(input, null, 2)}`);
 });
 
 test('only a full-access chat has a hook that allows commands', () => {

@@ -190,13 +190,81 @@ pub const ApprovalDecision = enum(u8) {
     deny,
 };
 
+/// What an agent wants to do and waits for. A provider hands over `details`,
+/// and `daemon/approval_request.zig` makes every text of the card from it.
+/// `title` and `body` count only without them.
 pub const ApprovalRequest = struct {
     call_id: []const u8,
-    title: []const u8,
-    body: []const u8,
+    title: []const u8 = "",
+    body: []const u8 = "",
+    details: ?ApprovalDetails = null,
     /// The tool call this decides about, by the id its transcript row uses. A "no" marks that row
     /// as denied, or adds it when the provider shows no row of its own.
     tool: ?ToolCallUpdate = null,
+};
+
+pub const ApprovalKind = enum { command, file_change, tool, permissions, question };
+
+/// Who of the agent asks: the chat's own conversation, a sub-agent of it, or a
+/// session the chat doesn't know.
+pub const ApprovalOrigin = enum { chat, sub_agent, other_session };
+
+/// A request as the agent sent it, uncut and unchanged.
+pub const ApprovalDetails = struct {
+    /// Its name, such as "Claude".
+    agent: []const u8,
+    from: ApprovalOrigin = .chat,
+    kind: ApprovalKind,
+    /// What it asks, after its name, in Verde's words: "asks a question".
+    /// Null: from the kind.
+    asks: ?[]const u8 = null,
+    /// The tool, for `tool`.
+    name: []const u8 = "",
+    command: ?[]const u8 = null,
+    files: []const ApprovalFile = &.{},
+    /// Everything `tool` is called with, or what `permissions` asks for. For
+    /// `command` and `file_change` what came besides, an object.
+    input: ?std.json.Value = null,
+    /// The agent's own words; for `question` the whole request.
+    says: ?[]const u8 = null,
+    /// Who says them, if not the agent.
+    speaker: ?[]const u8 = null,
+    /// Verde's sentences about it.
+    notes: []const []const u8 = &.{},
+    /// Set when the agent sent less than what it will do: a sentence saying so.
+    missing: ?[]const u8 = null,
+};
+
+pub const ApprovalFile = struct {
+    path: []const u8,
+    /// Where it goes, when it moves.
+    new_path: ?[]const u8 = null,
+    kind: enum { create, change, write, delete } = .change,
+    old_text: ?[]const u8 = null,
+    new_text: ?[]const u8 = null,
+    /// The texts are the whole file, not a passage of it.
+    whole: bool = false,
+    /// A diff the agent made itself.
+    patch: ?[]const u8 = null,
+};
+
+/// A request ready to show, `pending_approval.request` on the wire. Older
+/// daemons don't send it.
+pub const ApprovalView = struct {
+    kind: ApprovalKind,
+    /// What will run, change or be asked. Hidden characters are marked.
+    text: []const u8,
+    /// Whether `text` is unchanged and uncut. Otherwise `chat.turn.tail` with
+    /// `approval_text` gives the real one.
+    exact: bool,
+    /// Whether nothing is missing or cut.
+    whole: bool,
+    /// Characters after `text`.
+    more: usize = 0,
+    speaker: []const u8,
+    says: ?[]const u8 = null,
+    notes: []const []const u8 = &.{},
+    warnings: []const []const u8 = &.{},
 };
 
 /// `error_text` of a `cancelled` tool call that somebody refused; other cancelled calls were

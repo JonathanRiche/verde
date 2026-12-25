@@ -2295,6 +2295,7 @@ test {
     _ = @import("daemon/change_journal.zig");
     _ = @import("daemon/pairing_requests.zig");
     _ = @import("daemon/connection_approval_text.zig");
+    _ = @import("daemon/approval_request.zig");
     _ = @import("daemon/connection_approvals.zig");
     _ = @import("daemon/connection_approval_rpc.zig");
     _ = @import("daemon/process_registry.zig");
@@ -2332,5 +2333,9 @@ test {
     _ = @import("providers/mcp.zig");
     _ = @import("providers/supervised_notice.zig");
     _ = @import("providers/tool_json.zig");
+    _ = @import("providers/tool_request.zig");
+    _ = @import("providers/acp_approval.zig");
+    _ = @import("providers/codex_approval.zig");
+    _ = @import("providers/opencode_approval.zig");
     _ = @import("providers/usage.zig");
 }

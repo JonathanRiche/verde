@@ -8,6 +8,7 @@ const platform_runtime = @import("platform_runtime");
 const process_env = @import("../platform/env.zig");
 const provider_mcp = @import("mcp.zig");
 const provider_types = @import("types.zig");
+const tool_request = @import("tool_request.zig");
 const runtime_log = @import("../runtime/log.zig");
 
 const MAX_BRIDGE_LINE_BYTES = 8 * 1024 * 1024;
@@ -783,12 +784,11 @@ pub const Client = struct {
                         return;
                     };
                     const call_id = getOptionalObjectString(parsed.value, "call_id") orelse "claude-tool";
-                    const title = getOptionalObjectString(parsed.value, "title") orelse "Claude permission request";
-                    const body = getOptionalObjectString(parsed.value, "body") orelse "";
+                    var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
+                    defer arena_state.deinit();
                     const decision = on_approval_request(request.stream_context, .{
                         .call_id = call_id,
-                        .title = title,
-                        .body = body,
+                        .details = try approvalDetails(arena_state.allocator(), parsed.value),
                         .tool = if (getObjectField(parsed.value, "tool")) |tool| bridgeToolCall(tool) else null,
                     });
                     if (stdin) |input| {
@@ -812,6 +812,29 @@ pub const Client = struct {
         parsed.deinit();
     }
 };
+
+/// What the bridge says about a tool Claude wants to use.
+fn approvalDetails(arena: std.mem.Allocator, event: std.json.Value) !provider_types.ApprovalDetails {
+    const name = getOptionalObjectString(event, "tool_name") orelse "";
+    var details = try tool_request.read(arena, .{
+        .agent = "Claude",
+        .name = name,
+        .own = !std.mem.startsWith(u8, name, "mcp__"),
+        .input = getObjectField(event, "input") orelse .null,
+    });
+    var notes: std.ArrayList([]const u8) = .empty;
+    try notes.appendSlice(arena, details.notes);
+    if (getOptionalObjectBool(event, "background") orelse false) for (details.notes) |note| {
+        if (std.mem.eql(u8, note, tool_request.BACKGROUND)) break;
+    } else try notes.append(arena, tool_request.BACKGROUND);
+    // For a command they repeat that it needs an answer.
+    if (details.kind != .command) {
+        if (getOptionalObjectString(event, "blocked_path")) |path| try notes.append(arena, try std.fmt.allocPrint(arena, "Claude Code stopped at {s}", .{path}));
+        if (getOptionalObjectString(event, "decision_reason")) |reason| try notes.append(arena, try std.fmt.allocPrint(arena, "Claude Code says: {s}", .{reason}));
+    }
+    details.notes = notes.items;
+    return details;
+}
 
 pub fn shutdownOwnedServer() void {
     active_process_state.mutex.lock();

@@ -76,6 +76,7 @@ const message_files = @import("../daemon/message_files.zig");
 const skill_uses = @import("../daemon/skill_uses.zig");
 const connection_approvals = @import("../daemon/connection_approvals.zig");
 const connection_approval_rpc = @import("../daemon/connection_approval_rpc.zig");
+const approval_request = @import("../daemon/approval_request.zig");
 const companion_rules = @import("../daemon/companion_rules.zig");
 const companion_skills = @import("../daemon/companion_skills.zig");
 const chat_questions = @import("../daemon/chat_questions.zig");
@@ -1868,12 +1869,17 @@ const AcceptanceOwnership = enum { owned, conflict_not_owned };
 const PendingApproval = struct {
     call_id: []u8,
     title: []u8,
+    /// For apps that don't know `request`.
     body: []u8,
+    /// Everything Verde shows of it, in `arena`.
+    texts: ?approval_request.Built = null,
+    arena: ?std.heap.ArenaAllocator = null,
 
     fn deinit(self: *PendingApproval, allocator: std.mem.Allocator) void {
         allocator.free(self.call_id);
         allocator.free(self.title);
         allocator.free(self.body);
+        if (self.arena) |*arena| arena.deinit();
     }
 };
 
@@ -2271,6 +2277,8 @@ const ChatTurn = struct {
     pending_approval: ?PendingApproval = null,
     approval_call_id: ?[]u8 = null,
     approval_decision: ?ApprovalDecision = null,
+    /// Hashes of the ids of all requests so far, so that no two are the same.
+    approval_ids: std.ArrayList(u64) = .empty,
     /// Keep tokens and keys out of text that streams in, the answer's and each
     /// tool call's own transcript's (by owned call id).
     answer_stream: secret_text.Stream = .{},
@@ -2349,6 +2357,7 @@ const ChatTurn = struct {
         if (self.error_message) |value| allocator.free(value);
         if (self.pending_approval) |*approval| approval.deinit(allocator);
         if (self.approval_call_id) |value| allocator.free(value);
+        self.approval_ids.deinit(allocator);
         if (self.git_start_snapshot) |*snapshot| snapshot.deinit();
         if (self.pending_checkpoint) |pending| pending.destroy(allocator);
         if (self.provider_turn_ref) |value| allocator.free(value);
@@ -10290,6 +10299,21 @@ pub const Daemon = struct {
         const wait_deadline_ms: i64 = nowMs() + effective_wait_ms;
         var wait_exhausted = false;
 
+        // The real text of an open request instead of the turn, for Copy.
+        if (jsonString(params.object.get("approval_text") orelse .null)) |call_id| {
+            lockDaemon(self);
+            if (self.findChatTurn(turn_id)) |turn| {
+                lockTurn(turn);
+                self.mutex.unlock();
+                defer turn.mutex.unlock();
+                const approval = turn.pending_approval orelse return try errorResponseAlloc(self.allocator, id_value, "not_found", "approval not found");
+                if (!std.mem.eql(u8, approval.call_id, call_id)) return try errorResponseAlloc(self.allocator, id_value, "not_found", "approval not found");
+                return try okValueResponse(self.allocator, id_value, .{ .approval_text = if (approval.texts) |texts| texts.full else approval.body });
+            }
+            // Otherwise it may be on a paired machine, below.
+            self.mutex.unlock();
+        }
+
         park_loop: while (true) {
             // Missed-wake protocol: load the signal word BEFORE reading turn
             // state. appendEvent/commit bump it only after their change is
@@ -10405,8 +10429,14 @@ pub const Daemon = struct {
             self.mutex.unlock();
             defer turn.mutex.unlock();
             if (turn.pending_approval == null or !std.mem.eql(u8, turn.pending_approval.?.call_id, call_id)) return try errorResponseAlloc(self.allocator, id_value, "not_found", "approval not found");
+            // The first answer counts; the agent may already act on it.
+            if (turn.approval_decision) |given| {
+                if (given != decision) return try errorResponseAlloc(self.allocator, id_value, "not_found", "approval already answered");
+                return try okValueResponse(self.allocator, id_value, .{ .accepted = true });
+            }
+            const answered = try self.allocator.dupe(u8, call_id);
             if (turn.approval_call_id) |old| self.allocator.free(old);
-            turn.approval_call_id = try self.allocator.dupe(u8, call_id);
+            turn.approval_call_id = answered;
             turn.approval_decision = decision;
             return try okValueResponse(self.allocator, id_value, .{ .accepted = true });
         }
@@ -19210,6 +19240,16 @@ fn chatTailMetadataUpperBound(turn: *const ChatTurn, include_prompt: bool, inclu
         total = saturatedAdd(total, jsonStringUpperBound(approval.call_id));
         total = saturatedAdd(total, jsonStringUpperBound(approval.title));
         total = saturatedAdd(total, jsonStringUpperBound(approval.body));
+        if (approval.texts) |texts| {
+            total = saturatedAdd(total, 256);
+            total = saturatedAdd(total, jsonStringUpperBound(texts.view.text));
+            total = saturatedAdd(total, jsonStringUpperBound(texts.view.speaker));
+            if (texts.view.says) |words| total = saturatedAdd(total, jsonStringUpperBound(words));
+            for ([_][]const []const u8{ texts.view.notes, texts.view.warnings }) |list|
+                for (list) |line| {
+                    total = saturatedAdd(total, jsonStringUpperBound(line));
+                };
+        }
     }
     return total;
 }
@@ -19350,6 +19390,10 @@ fn writePendingApproval(s: *std.json.Stringify, pending: ?PendingApproval) !void
     try s.write(approval.title);
     try s.objectField("body");
     try s.write(approval.body);
+    if (approval.texts) |texts| {
+        try s.objectField("request");
+        try s.write(texts.view);
+    }
     try s.endObject();
 }
 
@@ -21475,6 +21519,7 @@ fn forwardRemoteTurnRpc(
         if (std.mem.eql(u8, rpc_method, "chat.turn.tail")) {
             if (params.object.get("after_seq")) |v| try forward_params.put(arena, "after_seq", v);
             if (params.object.get("wait_ms")) |v| try forward_params.put(arena, "wait_ms", v);
+            if (params.object.get("approval_text")) |v| try forward_params.put(arena, "approval_text", v);
             if (approval_policy.fromAgent(params.object)) try forward_params.put(arena, "via_agent", .{ .bool = true });
             const requested_max = jsonI64(params.object.get("max_bytes") orelse .null) orelse REMOTE_CHAT_TAIL_MAX_BYTES;
             try forward_params.put(arena, "max_bytes", .{ .integer = @min(@max(requested_max, 1), REMOTE_CHAT_TAIL_MAX_BYTES) });
@@ -32759,73 +32804,8 @@ fn attentionPayloadLocked(daemon: *Daemon, turn: *ChatTurn, arena: std.mem.Alloc
         .approval = if (turn.pending_approval) |approval| .{ .turn_id = try arena.dupe(u8, turn.turn_id), .call_id = try arena.dupe(u8, approval.call_id) } else null,
         .kind = kind,
         .title = try arena.dupe(u8, turn.request.thread_title),
-        .snippet = try arena.dupe(u8, if (turn.pending_approval) |approval| approvalPushText(arena, approval.body) else turn.blocked_reason orelse ""),
+        .snippet = try arena.dupe(u8, if (turn.pending_approval) |approval| (if (approval.texts) |texts| texts.push else approval.title) else turn.blocked_reason orelse ""),
     };
-}
-
-/// An approval as a notification shows it. A lock screen can show that text, so
-/// a file change names the file and leaves its contents out.
-fn approvalPushText(arena: std.mem.Allocator, body: []const u8) []const u8 {
-    const start = if (std.mem.startsWith(u8, body, "{")) 0 else (std.mem.indexOf(u8, body, "\n\n{") orelse return body) + 2;
-    var input = std.json.parseFromSliceLeaky(std.json.Value, arena, body[start..], .{}) catch return body;
-    if (input != .object) return body;
-    for ([_][]const u8{ "file_path", "notebook_path", "path" }) |key| {
-        if (input.object.contains(key)) break;
-    } else return body;
-    for ([_][]const u8{ "content", "old_string", "new_string", "new_source", "find", "replace", "old_str", "new_str", "edits" }) |key| {
-        if (input.object.getPtr(key)) |value| value.* = .{ .string = "…" };
-    }
-    // Lists and objects can hold contents as well. Without them the text is also
-    // flat, whatever the tool sent: the JSON writer has a fixed depth limit.
-    for (input.object.values()) |*value| switch (value.*) {
-        .array, .object => value.* = .{ .string = "…" },
-        else => {},
-    };
-    return std.fmt.allocPrint(arena, "{s}{f}", .{ body[0..start], std.json.fmt(input, .{}) }) catch body;
-}
-
-test "a notification about a file change names the file and leaves its contents out" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    for ([_][2][]const u8{
-        // Claude: a new file, an edit, a notebook, a file elsewhere.
-        .{ "{ \"file_path\": \"/work/notes.txt\",\n  \"content\": \"one\\n\\ntwo\"\n}", "{\"file_path\":\"/work/notes.txt\",\"content\":\"…\"}" },
-        .{ "{ \"file_path\": \"/work/a.txt\",\n  \"old_string\": \"one\",\n  \"new_string\": \"two\",\n  \"replace_all\": false\n}", "{\"file_path\":\"/work/a.txt\",\"old_string\":\"…\",\"new_string\":\"…\",\"replace_all\":false}" },
-        .{ "{ \"notebook_path\": \"/work/n.ipynb\",\n  \"new_source\": \"one\"\n}", "{\"notebook_path\":\"/work/n.ipynb\",\"new_source\":\"…\"}" },
-        .{ "Path: /etc/hosts\n\nReason: Outside the project\n\n{ \"file_path\": \"/etc/hosts\",\n  \"content\": \"one\"\n}", "Path: /etc/hosts\n\nReason: Outside the project\n\n{\"file_path\":\"/etc/hosts\",\"content\":\"…\"}" },
-        // Muse, and an MCP tool with several edits.
-        .{ "{\"path\":\"notes.txt\",\"content\":\"one\"}", "{\"path\":\"notes.txt\",\"content\":\"…\"}" },
-        .{ "{\"path\":\"a.txt\",\"find\":\"one\",\"replace\":\"two\"}", "{\"path\":\"a.txt\",\"find\":\"…\",\"replace\":\"…\"}" },
-        .{ "Tool: mcp__files__edit\n\n{\n  \"path\": \"a.txt\",\n  \"edits\": [{\"new_string\": \"one\"}]\n}", "Tool: mcp__files__edit\n\n{\"path\":\"a.txt\",\"edits\":\"…\"}" },
-        .{ "{\"path\":\"a.txt\",\"edits\":\"one\",\"options\":{\"text\":\"two\"},\"line\":3}", "{\"path\":\"a.txt\",\"edits\":\"…\",\"options\":\"…\",\"line\":3}" },
-    }) |case| try std.testing.expectEqualStrings(case[1], approvalPushText(arena, case[0]));
-    // Any depth, in a list and in an object.
-    for ([_]usize{ 255, 256, 257, 300, 5000, 200_000 }) |depth| {
-        for ([_][2][]const u8{ .{ "[", "]" }, .{ "{\"a\":", "}" } }) |nest| {
-            var body: std.ArrayList(u8) = .empty;
-            try body.appendSlice(arena, "Tool: mcp__files__edit\n\n{\"path\":\"a.txt\",\"data\":");
-            for (0..depth) |_| try body.appendSlice(arena, nest[0]);
-            try body.appendSlice(arena, "1");
-            for (0..depth) |_| try body.appendSlice(arena, nest[1]);
-            try body.appendSlice(arena, "}");
-            try std.testing.expectEqualStrings("Tool: mcp__files__edit\n\n{\"path\":\"a.txt\",\"data\":\"…\"}", approvalPushText(arena, body.items));
-            // Without a file it stays as it is, and so does input that is cut off.
-            const unnamed = try std.mem.replaceOwned(u8, arena, body.items, "\"path\"", "\"name\"");
-            try std.testing.expectEqualStrings(unnamed, approvalPushText(arena, unnamed));
-            const cut = body.items[0 .. body.items.len - depth];
-            try std.testing.expectEqualStrings(cut, approvalPushText(arena, cut));
-        }
-    }
-    // Everything else stays as it is.
-    for ([_][]const u8{
-        "{ \"command\": \"make all\",\n  \"description\": \"Build\"\n}",
-        "Reason: Runs in the background.\n\n{ \"command\": \"npm run dev\"\n}",
-        "Tool: mcp__verde__send_chat_message\n\n{\n  \"message\": \"Hi\"\n}",
-        "Codex requested file change approval.",
-        "make all",
-        "",
-    }) |body| try std.testing.expectEqualStrings(body, approvalPushText(arena, body));
 }
 
 fn publishTurnAttention(daemon: *Daemon, turn: *ChatTurn, kind: []const u8) !void {
@@ -35363,40 +35343,32 @@ fn chatSinkUserStop(context: ?*anyopaque) bool {
 fn chatSinkApproval(context: ?*anyopaque, request: harness.ApprovalRequest) harness.ApprovalDecision {
     const turn = chatTurnFromContext(context) orelse return .deny;
     const allocator = turn.allocator;
+    var asked = pendingApprovalAlloc(turn, request) catch return .deny;
+    // For the companion's log, which outlives the request.
+    const call_id = allocator.dupe(u8, asked.call_id) catch {
+        asked.deinit(allocator);
+        return .deny;
+    };
+    defer allocator.free(call_id);
+    const title = allocator.dupe(u8, asked.title) catch {
+        asked.deinit(allocator);
+        return .deny;
+    };
+    defer allocator.free(title);
     lockTurn(turn);
     if (turn.suspend_requested or turn.cancel_requested) {
         turn.mutex.unlock();
+        asked.deinit(allocator);
         return .deny;
     }
-    if (turn.pending_approval) |*old| {
-        old.deinit(allocator);
-        turn.pending_approval = null;
-    }
-    const call_id = allocator.dupe(u8, request.call_id) catch {
-        turn.mutex.unlock();
-        return .deny;
-    };
-    const title = allocator.dupe(u8, request.title) catch {
-        allocator.free(call_id);
-        turn.mutex.unlock();
-        return .deny;
-    };
-    const body = allocator.dupe(u8, request.body) catch {
-        allocator.free(call_id);
-        allocator.free(title);
-        turn.mutex.unlock();
-        return .deny;
-    };
-    // Shown on the card, to the chat that started this one and on phones.
-    secret_text.hide(title);
-    secret_text.hide(body);
-    turn.pending_approval = .{ .call_id = call_id, .title = title, .body = body };
+    if (turn.pending_approval) |*old| old.deinit(allocator);
+    turn.pending_approval = asked;
     turn.status = .waiting_approval;
     turn.approval_decision = null;
-    turn.appendStringEvent(allocator, "approval_requested", "call_id", request.call_id);
+    turn.appendStringEvent(allocator, "approval_requested", "call_id", call_id);
     turn.mutex.unlock();
     if (turn.daemon) |daemon| publishTaskApproval(daemon, turn, true) catch |err| log.warn("task approval publication failed: {s}", .{@errorName(err)});
-    if (turn.daemon) |daemon| logCompanionApproval(daemon, turn, .approval_requested, request.call_id, request.title, null);
+    if (turn.daemon) |daemon| logCompanionApproval(daemon, turn, .approval_requested, call_id, title, null);
     while (true) {
         sleepMs(20);
         lockTurn(turn);
@@ -35412,12 +35384,39 @@ fn chatSinkApproval(context: ?*anyopaque, request: harness.ApprovalRequest) harn
             }
             turn.mutex.unlock();
             if (turn.daemon) |daemon| publishTaskApproval(daemon, turn, false) catch |err| log.warn("task approval resolution failed: {s}", .{@errorName(err)});
-            if (turn.daemon) |daemon| logCompanionApproval(daemon, turn, .approval_resolved, request.call_id, request.title, if (decision == .approve) "approved" else "denied");
+            if (turn.daemon) |daemon| logCompanionApproval(daemon, turn, .approval_resolved, call_id, title, if (decision == .approve) "approved" else "denied");
             if (request.tool) |tool| noteToolDecision(turn, tool, decision);
             return if (decision == .approve) .approve else .deny;
         }
         turn.mutex.unlock();
     }
+}
+
+/// The texts of a request, and an id no earlier request of the turn had: some
+/// agents use one again, and an answer must reach only what it was given for.
+fn pendingApprovalAlloc(turn: *ChatTurn, request: harness.ApprovalRequest) !PendingApproval {
+    const allocator = turn.allocator;
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    errdefer arena.deinit();
+    const texts = try approval_request.build(arena.allocator(), request);
+    const title = try allocator.dupe(u8, texts.title);
+    errdefer allocator.free(title);
+    const body = try allocator.dupe(u8, texts.body);
+    errdefer allocator.free(body);
+    lockTurn(turn);
+    defer turn.mutex.unlock();
+    try turn.approval_ids.ensureUnusedCapacity(allocator, 1);
+    var call_id = try allocator.dupe(u8, request.call_id);
+    errdefer allocator.free(call_id);
+    var number = turn.approval_ids.items.len;
+    while (std.mem.indexOfScalar(u64, turn.approval_ids.items, std.hash.Wyhash.hash(0, call_id)) != null) {
+        number += 1;
+        const next = try std.fmt.allocPrint(allocator, "{s}#{d}", .{ request.call_id, number });
+        allocator.free(call_id);
+        call_id = next;
+    }
+    turn.approval_ids.appendAssumeCapacity(std.hash.Wyhash.hash(0, call_id));
+    return .{ .call_id = call_id, .title = title, .body = body, .texts = texts, .arena = arena };
 }
 
 /// One `chat turn phase` line; caller holds the turn lock. Fires only on
@@ -49473,7 +49472,7 @@ test "a refused tool call stays denied in the chat, whatever its agent reports" 
     const turn = try appendTestChatTurn(&daemon, allocator, "asks", "ws", "/tmp", "Chat", "work", .running, 1);
     const Ask = struct {
         fn run(asking: *ChatTurn, call_id: []const u8) void {
-            _ = chatSinkApproval(asking, .{ .call_id = "card", .title = "Run a command", .body = "rm a", .tool = .{ .call_id = call_id, .title = "", .kind = .execute, .input = "rm a" } });
+            _ = chatSinkApproval(asking, .{ .call_id = "card", .details = .{ .agent = "Codex", .kind = .command, .command = "rm a" }, .tool = .{ .call_id = call_id, .title = "", .kind = .execute, .input = "rm a" } });
         }
         fn answer(asked: *ChatTurn, call_id: []const u8, decision: ApprovalDecision) !void {
             const asking = try std.Thread.spawn(.{}, run, .{ asked, call_id });
@@ -49508,6 +49507,68 @@ test "a refused tool call stays denied in the chat, whatever its agent reports" 
     try std.testing.expectEqualStrings("cancelled", messages[0].tool_call_status.?);
     try std.testing.expectEqualStrings("Ran command", messages[1].author);
     try std.testing.expectEqualStrings("Ran command", messages[2].author);
+}
+
+test "an answer reaches only the request it was given for, and only the first one counts" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const turn = try appendTestChatTurn(&daemon, allocator, "asking", "ws", "/tmp", "Chat", "work", .running, 1);
+
+    const real = "echo \u{202E}one";
+    // An agent that uses the same id for each of its requests.
+    const Ask = struct {
+        fn run(target: *ChatTurn, decision: *harness.ApprovalDecision) void {
+            decision.* = chatSinkApproval(target, .{ .call_id = "call", .details = .{ .agent = "Codex", .kind = .command, .command = real, .says = "Say one" } });
+        }
+        fn waiting(d: *Daemon, a: std.mem.Allocator) !std.json.ObjectMap {
+            while (true) {
+                const tail = try testPrRpc(d, a, "chat.turn.tail", .{ .turn_id = "asking" });
+                const pending = tail.object.get("result").?.object.get("pending_approval").?;
+                if (pending == .object) return pending.object;
+                sleepMs(5);
+            }
+        }
+        fn answer(d: *Daemon, a: std.mem.Allocator, call_id: []const u8, decision: []const u8) ![]const u8 {
+            return testPrErrorCode(try testPrRpc(d, a, "chat.turn.approve", .{ .turn_id = "asking", .call_id = call_id, .decision = decision }));
+        }
+    };
+    var ids: [2][]const u8 = undefined;
+    for (&ids, [_][]const u8{ "deny", "approve" }, [_][]const u8{ "approve", "deny" }, 0..) |*id, first, second, round| {
+        var decision: harness.ApprovalDecision = if (round == 0) .approve else .deny;
+        const asking = try std.Thread.spawn(.{}, Ask.run, .{ turn, &decision });
+        const pending = try Ask.waiting(&daemon, arena);
+        id.* = pending.get("call_id").?.string;
+        try std.testing.expectEqualStrings("Codex wants to run a command", pending.get("title").?.string);
+        const request = pending.get("request").?.object;
+        try std.testing.expectEqualStrings("command", request.get("kind").?.string);
+        try std.testing.expectEqualStrings("echo ‹U+202E›one", request.get("text").?.string);
+        try std.testing.expectEqualStrings("Say one", request.get("says").?.string);
+        try std.testing.expect(!request.get("exact").?.bool);
+        const full = try testPrRpc(&daemon, arena, "chat.turn.tail", .{ .turn_id = "asking", .approval_text = id.* });
+        try std.testing.expectEqualStrings(real, full.object.get("result").?.object.get("approval_text").?.string);
+        if (round == 1) {
+            // The answer to the earlier one changes nothing here.
+            try std.testing.expect(!std.mem.eql(u8, ids[0], ids[1]));
+            try std.testing.expectEqualStrings("not_found", try Ask.answer(&daemon, arena, ids[0], "deny"));
+            try std.testing.expectEqualStrings("not_found", testPrErrorCode(try testPrRpc(&daemon, arena, "chat.turn.tail", .{ .turn_id = "asking", .approval_text = ids[0] })));
+        }
+        try std.testing.expectEqualStrings("", try Ask.answer(&daemon, arena, id.*, first));
+        try std.testing.expectEqualStrings("not_found", try Ask.answer(&daemon, arena, id.*, second));
+        asking.join();
+        try std.testing.expectEqual(if (round == 0) harness.ApprovalDecision.deny else .approve, decision);
+    }
 }
 
 test "a turn that starts to wait just as an agent stops it follows the rule" {

@@ -9,6 +9,7 @@ const chat_temp = @import("chat_temp.zig");
 const platform_process = @import("../platform/process.zig");
 const process_env = @import("../platform/env.zig");
 const provider_types = @import("types.zig");
+const tool_request = @import("tool_request.zig");
 const image_type = @import("../chat/image_type.zig");
 const supervised_notice = @import("supervised_notice.zig");
 const platform_runtime = @import("platform_runtime");
@@ -1771,27 +1772,51 @@ fn decideApproval(
     if (choices != .array) return error.MuseProtocolFailed;
     // Only the first request for a call names its tool; an update has the subject.
     const command = if (acp.getObjectField(params, "subject")) |subject| acp.getOptionalObjectString(subject, "command") else null;
-    const tool_name = acp.getOptionalObjectString(params, "toolName") orelse if (command != null) "bash" else "Muse tool";
-    const raw_args = acp.getOptionalObjectString(params, "rawArgs") orelse command orelse "";
+    const tool_name = acp.getOptionalObjectString(params, "toolName") orelse if (command != null) "bash" else "";
     const foreign = acp.isFromAnotherSession(params, own_session_id);
-    const foreign_title = if (foreign) try std.fmt.allocPrint(allocator, "From another Muse session: {s}", .{tool_name}) else null;
-    defer if (foreign_title) |title| allocator.free(title);
     const decision = if (!foreign and acp.shouldAutoApprovePermission(request))
         provider_types.ApprovalDecision.approve
-    else if (request.on_approval_request) |callback|
-        callback(request.stream_context, .{
+    else if (request.on_approval_request) |callback| blk: {
+        var arena_state: std.heap.ArenaAllocator = .init(allocator);
+        defer arena_state.deinit();
+        var details = try approvalDetails(arena_state.allocator(), params, command);
+        if (foreign) details.from = .other_session;
+        break :blk callback(request.stream_context, .{
             .call_id = approval_id,
-            .title = foreign_title orelse tool_name,
-            .body = raw_args,
+            .details = details,
             .tool = if (approvalCallId(params)) |id| .{ .call_id = id, .title = "", .kind = toolKind(tool_name) } else null,
-        })
-    else
-        provider_types.ApprovalDecision.deny;
+        });
+    } else provider_types.ApprovalDecision.deny;
     const choice_id = chooseApprovalChoice(choices.array.items, decision) orelse return error.MuseProtocolFailed;
     const command_id = try uuidV7Alloc(allocator, proc.threaded.io());
     defer allocator.free(command_id);
     try proc.writeLine(try makeApprovalDecisionRequestAlloc(allocator, answer_id.*, command_id, params, requirement, choice_id));
     answer_id.* += 1;
+}
+
+/// `rawArgs` is the tool's input as JSON text, or the command alone. When Muse
+/// asks about a command part by part, `command` is the part to decide.
+fn approvalDetails(arena: std.mem.Allocator, params: std.json.Value, command: ?[]const u8) !provider_types.ApprovalDetails {
+    const tool_name = acp.getOptionalObjectString(params, "toolName") orelse if (command != null) "bash" else "";
+    const raw = acp.getOptionalObjectString(params, "rawArgs") orelse return if (command) |text|
+        .{ .agent = "Muse", .kind = .command, .command = text }
+    else
+        .{ .agent = "Muse", .kind = .tool, .name = tool_name, .missing = "Muse didn't say what the tool is called with." };
+    const input = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => std.json.Value.null,
+    };
+    const shell = std.ascii.eqlIgnoreCase(tool_name, "bash") or std.ascii.eqlIgnoreCase(tool_name, "shell");
+    if (input != .object) return if (shell)
+        .{ .agent = "Muse", .kind = .command, .command = raw }
+    else
+        .{ .agent = "Muse", .kind = .tool, .name = tool_name, .input = .{ .string = raw } };
+    return tool_request.read(arena, .{
+        .agent = "Muse",
+        .name = tool_name,
+        .own = !std.mem.startsWith(u8, tool_name, "mcp") and std.mem.indexOf(u8, tool_name, "__") == null,
+        .input = input,
+    });
 }
 
 fn chooseApprovalChoice(choices: []const std.json.Value, decision: provider_types.ApprovalDecision) ?[]const u8 {
@@ -2847,10 +2872,9 @@ fn runFixture(a: std.mem.Allocator, muse: FixtureMuse, base: provider_types.Send
         fn note(context: ?*anyopaque, approval: provider_types.ApprovalRequest) provider_types.ApprovalDecision {
             const target: *FixtureRun = @ptrCast(@alignCast(context.?));
             target.asked += 1;
-            const prefix = "From another Muse session: ";
-            const foreign = std.mem.startsWith(u8, approval.title, prefix);
-            if (foreign) target.asked_foreign += 1;
-            if (!std.mem.eql(u8, approval.title[if (foreign) prefix.len else 0..], "bash") or !std.mem.eql(u8, approval.body, "one && two")) target.asked_unnamed = true;
+            const details = approval.details orelse provider_types.ApprovalDetails{ .agent = "", .kind = .tool };
+            if (details.from == .other_session) target.asked_foreign += 1;
+            if (details.kind != .command or !std.mem.eql(u8, details.command orelse "", "one && two")) target.asked_unnamed = true;
             return .approve;
         }
     }.note;

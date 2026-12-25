@@ -88,7 +88,9 @@ fn planResponseAlloc(allocator: std.mem.Allocator, id: std.json.Value, params: s
     // Plan approval is a user decision even when tool permissions are disabled.
     const decision = if (!stopped(request)) decision: {
         const callback = request.on_approval_request orelse break :decision types.ApprovalDecision.deny;
-        break :decision callback(request.stream_context, .{ .call_id = call_id, .title = title, .body = plan });
+        const words = if (acp.getOptionalObjectString(params, "name")) |name| try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ name, plan }) else try allocator.dupe(u8, plan);
+        defer allocator.free(words);
+        break :decision callback(request.stream_context, .{ .call_id = call_id, .details = .{ .agent = "Cursor", .kind = .question, .asks = "asks you to approve a plan", .says = words } });
     } else types.ApprovalDecision.deny;
     const cancelled = stopped(request);
     emitTool(request, params, title, .other, plan, if (decision == .approve and !cancelled) .completed else .cancelled);
@@ -120,15 +122,17 @@ fn questionResponseAlloc(allocator: std.mem.Allocator, id: std.json.Value, param
             const label = acp.getOptionalObjectString(option, "label") orelse continue;
             var body: std.Io.Writer.Allocating = .init(allocator);
             defer body.deinit();
-            // Keep the current choice first: the existing approval card clips
-            // long bodies, while Copy exposes the complete question/options.
-            try body.writer.print("Select: {s}\nAllow selects this option. Decline skips it.{s}\n\n{s}\n\n", .{ label, if (multiple) " You can select more than one." else "", prompt });
+            if (acp.getOptionalObjectString(params, "title")) |title| try body.writer.print("{s}\n\n", .{title});
+            // The choice this request is about first, then the whole question.
+            try body.writer.print("Choice {d}: {s}\n\n{s}\n\n", .{ option_index + 1, label, prompt });
             for (options.array.items, 0..) |choice, index| {
                 try body.writer.print("{d}. {s}\n", .{ index + 1, acp.getOptionalObjectString(choice, "label") orelse "" });
             }
             const call_id = try std.json.Stringify.valueAlloc(allocator, .{ id, question_index, option_index }, .{});
             defer allocator.free(call_id);
-            const decision = callback(request.stream_context, .{ .call_id = call_id, .title = acp.getOptionalObjectString(params, "title") orelse "Cursor question", .body = body.written() });
+            const note = try std.fmt.allocPrint(allocator, "Allow selects choice {d}. Decline skips it.{s}", .{ option_index + 1, if (multiple) " You can select more than one." else "" });
+            defer allocator.free(note);
+            const decision = callback(request.stream_context, .{ .call_id = call_id, .details = .{ .agent = "Cursor", .kind = .question, .says = body.written(), .notes = &.{note} } });
             if (stopped(request)) return outcomeAlloc(allocator, id, "cancelled");
             if (decision == .approve) {
                 try selected.append(allocator, option_id);
