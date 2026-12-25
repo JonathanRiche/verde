@@ -19721,7 +19721,7 @@ fn companionResponse(daemon: *Daemon, id_value: std.json.Value, method: []const 
                 }
                 // ...and its effort and speed, like a composer selection.
                 if ((request.effort != null or request.speed != null) and result.companion.thread_id.len > 0) {
-                    if (applyCompanionPrefsLocked(svc, result.companion, companions.HOME_WORKSPACE_ID, result.companion.thread_id)) |revision| {
+                    if (applyCompanionPrefsLocked(svc, result.companion, result.companion.provider, companions.HOME_WORKSPACE_ID, result.companion.thread_id)) |revision| {
                         thread_revision = @max(thread_revision orelse 0, revision);
                     }
                 }
@@ -22781,13 +22781,14 @@ fn syncCompanionThreadPrefsLocked(svc: *StoreService, workspace_id: []const u8, 
     var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena_state.deinit();
     const companion = (companions.findByThread(svc.store.conn, arena_state.allocator(), workspace_id, thread_id) catch null) orelse return null;
-    return applyCompanionPrefsLocked(svc, companion, workspace_id, thread_id);
+    return applyCompanionPrefsLocked(svc, companion, companion.provider, workspace_id, thread_id);
 }
 
 /// Applies `companion`'s effort and speed to any thread it drives (its own
-/// thread, or a chat a routine opened for it). Caller holds the store mutex.
-fn applyCompanionPrefsLocked(svc: *StoreService, companion: companions.Companion, workspace_id: []const u8, thread_id: []const u8) ?u64 {
-    return svc.store.setThreadExecutionPrefs(workspace_id, thread_id, companions.threadEffort(companion), companions.threadFastMode(companion)) catch |err| {
+/// thread, or a chat a routine opened for it on `provider`). Caller holds the store mutex.
+fn applyCompanionPrefsLocked(svc: *StoreService, companion: companions.Companion, provider: []const u8, workspace_id: []const u8, thread_id: []const u8) ?u64 {
+    const reasoning = companions.threadReasoning(provider, companions.carriedEffort(companion.provider, provider, companion.effort));
+    return svc.store.setThreadExecutionPrefs(workspace_id, thread_id, reasoning.effort, reasoning.variant, companions.threadFastMode(companion)) catch |err| {
         log.warn("companion effort/speed not applied to {s}: {s}", .{ thread_id, @errorName(err) });
         return null;
     };
@@ -24728,7 +24729,7 @@ fn fireScheduleRun(daemon: *Daemon, arena: std.mem.Allocator, svc: *StoreService
                 defer svc.mutex.unlock();
                 if (companionForSchedule(arena, svc.store.conn, schedule)) |owner| {
                     if (companions.find(svc.store.conn, arena, owner) catch null) |companion| {
-                        if (applyCompanionPrefsLocked(svc, companion, target.workspace_id, minted)) |revision| daemon.appendJournalEntry(.chat_thread, minted, target.workspace_id, .{ .store = revision });
+                        if (applyCompanionPrefsLocked(svc, companion, target.provider, target.workspace_id, minted)) |revision| daemon.appendJournalEntry(.chat_thread, minted, target.workspace_id, .{ .store = revision });
                     }
                 }
             }
@@ -26148,7 +26149,7 @@ fn companionBrainSwitchResponse(daemon: *Daemon, id_value: std.json.Value, param
     if (model.len == 0) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "model is required");
     // Contract R3: effort and speed travel with the brain ("" = harness default).
     const effort = companions.optionalString(fields, "effort") catch return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "effort must be a string");
-    if (effort) |value| _ = companions.normalizeEffort(value) catch return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid effort");
+    if (effort) |value| _ = companions.normalizeEffort(provider, value) catch return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid effort");
     const speed = companions.optionalString(fields, "speed") catch return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "speed must be a string");
     if (speed) |value| _ = companions.normalizeSpeed(value) catch return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "speed must be fast, standard or empty");
     const want_brief = jsonBool(fields.get("brief") orelse .null) orelse true;

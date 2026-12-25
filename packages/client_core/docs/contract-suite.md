@@ -61,7 +61,8 @@ core (test thread) -> adapter workers -> envelope proxy (127.0.0.1:0) -> verde-w
 7. Companions are created, updated and brain-switched with speed `off` and `on`.
    The daemon must store `standard` and `fast`, and the core must show `off` and
    `on` again. The daemon must also accept `off`/`on` sent to it directly, as
-   apps up to 0.1.136 do.
+   apps up to 0.1.136 do. Every effort the core's catalogs offer goes the same
+   way, and must reach the thread field that provider's turns read.
 8. D-04 `sign_out` makes the core send targeted `device.self.revoke` over its
    authenticated RPC. The host must then reach `signed_out` with a succeeded
    operation, after acknowledged deletes of the `credential` and `profile`

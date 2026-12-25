@@ -4988,8 +4988,9 @@ pub const Store = struct {
         return next_revision;
     }
 
-    /// Sets a thread's reasoning effort and fast mode, as the chat composer's
-    /// selection does (null clears to the harness default). Used to keep a
+    /// Sets a thread's reasoning and fast mode, as the chat composer's
+    /// selection does (null clears to the harness default, except that a null
+    /// variant keeps the one picked in the chat). Used to keep a
     /// companion's thread on the companion's brain settings. Returns the new
     /// revision, or null when nothing changed.
     pub fn setThreadExecutionPrefs(
@@ -4997,6 +4998,7 @@ pub const Store = struct {
         workspace_id: []const u8,
         local_thread_id: []const u8,
         reasoning_effort: ?[]const u8,
+        reasoning_variant: ?[]const u8,
         fast_mode: ?[]const u8,
     ) StoreError!?u64 {
         const effort_code: ?i64 = if (reasoning_effort) |value| reasoningEffortCode(value) catch return error.InvalidParams else null;
@@ -5005,16 +5007,17 @@ pub const Store = struct {
         var transaction_open = true;
         defer if (transaction_open) self.conn.rollback();
         const owner = self.conn.row(
-            "select t.reasoning_effort, t.fast_mode from threads t join workspaces w on w.id = t.workspace_id where w.workspace_id = ?1 and t.local_thread_id = ?2",
+            "select t.reasoning_effort, t.fast_mode, t.reasoning_variant from threads t join workspaces w on w.id = t.workspace_id where w.workspace_id = ?1 and t.local_thread_id = ?2",
             .{ workspace_id, local_thread_id },
         ) catch |err| return mapStoreError(err);
         const current = owner orelse return error.ResourceNotFound;
-        const unchanged = current.nullableInt(0) == effort_code and current.nullableInt(1) == fast_code;
+        const same_variant = if (reasoning_variant) |value| std.mem.eql(u8, value, current.nullableText(2) orelse "") else true;
+        const unchanged = current.nullableInt(0) == effort_code and current.nullableInt(1) == fast_code and same_variant;
         current.deinit();
         if (unchanged) return null;
         self.conn.exec(
-            "update threads set reasoning_effort = ?1, fast_mode = ?2 where workspace_id = (select id from workspaces where workspace_id = ?3) and local_thread_id = ?4",
-            .{ effort_code, fast_code, workspace_id, local_thread_id },
+            "update threads set reasoning_effort = ?1, fast_mode = ?2, reasoning_variant = coalesce(?5, reasoning_variant) where workspace_id = (select id from workspaces where workspace_id = ?3) and local_thread_id = ?4",
+            .{ effort_code, fast_code, workspace_id, local_thread_id, reasoning_variant },
         ) catch |err| return mapStoreError(err);
         const revision = self.readStoreRevision() catch |err| return mapStoreError(err);
         const next_revision = std.math.add(u64, revision, 1) catch return error.StoreUnavailable;
@@ -6815,7 +6818,7 @@ fn harnessCode(value: []const u8) !i64 {
     return error.InvalidParams;
 }
 
-fn reasoningEffortCode(value: []const u8) !i64 {
+pub fn reasoningEffortCode(value: []const u8) !i64 {
     if (std.mem.eql(u8, value, "low")) return 0;
     if (std.mem.eql(u8, value, "medium")) return 1;
     if (std.mem.eql(u8, value, "high")) return 2;

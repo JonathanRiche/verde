@@ -16,6 +16,7 @@ const builtin = @import("builtin");
 const contract_options = @import("contract_options");
 const h = @import("host.zig");
 const auth = @import("auth.zig");
+const chat_catalogs = @import("chat_catalogs.zig");
 const wire = @import("wire.zig");
 const c = std.c;
 const V = std.json.Value;
@@ -1364,6 +1365,8 @@ const Core = struct {
     fn rpcCall(core: *Core, method: []const u8, params: anytype, mutation: bool) !V {
         var tx = try h.Transaction.init(&core.host);
         defer tx.deinit();
+        // The core leaves replies to requests it didn't make; earlier ones were copied below.
+        while (h.rpc.takeResult(&tx)) |_| {}
         const id = try h.rpc.request(&tx, method, params, .{ .mutation = mutation });
         const batch = try tx.commit(&core.host, core.scratch.allocator());
         try core.dispatch(batch);
@@ -1449,6 +1452,117 @@ fn expectSpeed(core: *Core, name: []const u8, stored: []const u8, shown: []const
     }.pred);
 }
 
+const Brain = struct { provider: []const u8, model: []const u8, effort: ?[]const u8 = null, speed: ?[]const u8 = null };
+
+/// Retries while the companion's first turn runs: its brain can't switch until that ends.
+fn switchBrain(core: *Core, a: A, companion_id: []const u8, brain: Brain) !void {
+    const deadline = monoMs() + step_timeout_ms;
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        const id = try std.fmt.allocPrint(a, "k14-switch-{s}-{s}-{s}-{s}-{d}", .{ companion_id, brain.provider, brain.effort orelse "", brain.speed orelse "", attempt });
+        try core.intent("companion_brain_switch", .{ .intent_id = id, .companion_id = companion_id, .provider = brain.provider, .model = brain.model, .effort = brain.effort, .speed = brain.speed, .brief = false });
+        try core.waitFor("brain switch answer", step_timeout_ms, id, struct {
+            fn pred(k: *Core, wanted: []const u8) !bool {
+                return !h.eq(k.operationState(wanted), "pending");
+            }
+        }.pred);
+        if (h.eq(str(get(try core.query("companion"), "brain_switch"), "error_code"), "companion_busy") and monoMs() < deadline) {
+            sleepMs(50);
+            continue;
+        }
+        return core.requireNotFailed(id);
+    }
+}
+
+/// Every effort the core's catalogs offer on `provider`, each with the first model that has it.
+fn offeredEfforts(a: A, provider: []const u8, dynamic: V) ![]const Brain {
+    const models = (try chat_catalogs.catalogs(a, .{ .provider = provider }, dynamic, .null)).models;
+    var out: std.ArrayList(Brain) = .empty;
+    for (models) |model| {
+        next: for ((try chat_catalogs.catalogs(a, .{ .provider = provider, .model = model.id }, dynamic, .null)).efforts) |effort| {
+            if (effort.id.len == 0) continue;
+            for (out.items) |known| if (h.eq(known.effort.?, effort.id)) continue :next;
+            try out.append(a, .{ .provider = provider, .model = model.id, .effort = effort.id });
+        }
+    }
+    return out.items;
+}
+
+const EffortCheck = struct { name: []const u8, thread_id: []const u8, brain: Brain, settled: bool = false };
+
+/// The companion has the effort, the core shows it, and it is on the thread in the field that
+/// provider's turns read. `settled` also waits for the companion's first turn, which writes back
+/// the settings it ran with.
+fn expectEffort(core: *Core, check: EffortCheck) !void {
+    const effort = check.brain.effort.?;
+    try std.testing.expectEqualStrings(effort, str(companionNamed(try core.rpcCall("companion.list", .{}, false), check.name), "effort"));
+    try core.waitFor("companion effort in the view", step_timeout_ms, check, struct {
+        fn pred(k: *Core, want: EffortCheck) !bool {
+            return h.eq(str(companionNamed(try k.query("companion"), want.name), "effort"), want.brain.effort.?);
+        }
+    }.pred);
+    const deadline = monoMs() + step_timeout_ms;
+    const thread = while (true) {
+        const found = get(try core.rpcCall("chat.thread.get", .{ .workspace_id = "verde-companions", .local_thread_id = check.thread_id }, false), "thread");
+        if (!check.settled) break found;
+        for (items(get(found, "messages"))) |message| {
+            if (std.mem.indexOf(u8, str(message, "body"), "stub-ok") != null) break;
+        } else {
+            if (monoMs() > deadline) return error.ContractTimeout;
+            sleepMs(20);
+            continue;
+        }
+        break found;
+    };
+    const variant = h.eq(check.brain.provider, "cursor") or h.eq(check.brain.provider, "opencode");
+    try std.testing.expectEqualStrings(if (variant) "" else effort, str(thread, "reasoning_effort"));
+    try std.testing.expectEqualStrings(if (variant) effort else "", str(thread, "reasoning_variant"));
+}
+
+/// Every effort the core can offer for a companion, through create, update and brain switch.
+fn companionEfforts(core: *Core) !void {
+    // Ids outlive the core's per-step scratch memory.
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var seen: std.ArrayList([]const u8) = .empty;
+    for (@import("manage.zig").providers) |entry| {
+        for (try offeredEfforts(a, entry[0], .null)) |brain| {
+            for (seen.items) |known| {
+                if (h.eq(known, brain.effort.?)) break;
+            } else try seen.append(a, brain.effort.?);
+        }
+    }
+    // OpenCode's efforts only come from its own model list, under any name.
+    const opencode = try h.parse(a, try h.encode(a, .{ .models = .{.{ .provider_id = "opencode", .model_id = "contract", .reasoning_variant_keys = seen.items }} }));
+    for (@import("manage.zig").providers) |entry| {
+        const provider = entry[0];
+        const brains = try offeredEfforts(a, provider, if (h.eq(provider, "opencode")) opencode else .null);
+        if (brains.len == 0) continue;
+        errdefer std.debug.print("contract: effort failed on {s}\n", .{provider});
+        const name = try std.fmt.allocPrint(a, "Effort {s}", .{provider});
+        const first = brains[0];
+        const create_id = try std.fmt.allocPrint(a, "k14-effort-{s}", .{provider});
+        try core.intent("companion_create", .{ .intent_id = create_id, .name = name, .provider = provider, .model = first.model, .effort = first.effort });
+        try saved(core, create_id);
+        const row = companionNamed(try core.query("companion"), name);
+        const id = try a.dupe(u8, str(row, "id"));
+        const companion_thread = try a.dupe(u8, str(row, "thread_id"));
+        try expectEffort(core, .{ .name = name, .thread_id = companion_thread, .brain = first, .settled = true });
+        for (brains, 0..) |brain, i| {
+            errdefer std.debug.print("contract: effort {s} on {s} failed\n", .{ brain.effort.?, provider });
+            const update_id = try std.fmt.allocPrint(a, "k14-effort-{s}-{s}", .{ provider, brain.effort.? });
+            try core.intent("companion_update", .{ .intent_id = update_id, .id = id, .model = brain.model, .effort = brain.effort });
+            try saved(core, update_id);
+            try expectEffort(core, .{ .name = name, .thread_id = companion_thread, .brain = brain });
+            const next = brains[(i + 1) % brains.len];
+            try switchBrain(core, a, id, next);
+            try expectEffort(core, .{ .name = name, .thread_id = companion_thread, .brain = next });
+        }
+        _ = try core.rpcCall("companion.delete", .{ .id = id }, true);
+    }
+}
+
 /// A companion's speed as the phone apps pick it (`off`/`on`), through every core intent that
 /// carries one, and as apps up to 0.1.136 sent it straight to the daemon.
 fn companionSpeeds(core: *Core) !void {
@@ -1477,25 +1591,10 @@ fn companionSpeeds(core: *Core) !void {
             try saved(core, update_id);
             try expectSpeed(core, name, next.daemon, next.app);
         }
-        // The new companion's first turn has to finish before its brain can switch.
-        var attempt: usize = 0;
-        const deadline = monoMs() + step_timeout_ms;
-        for ([_]Speed{ second, first }) |next| while (true) : (attempt += 1) {
-            const switch_id = try std.fmt.allocPrint(a, "k14-switch-{s}-{s}-{d}", .{ name, next.app, attempt });
-            try core.intent("companion_brain_switch", .{ .intent_id = switch_id, .companion_id = id, .provider = next.provider, .model = next.model, .speed = next.app, .brief = false });
-            try core.waitFor("brain switch answer", step_timeout_ms, switch_id, struct {
-                fn pred(k: *Core, wanted: []const u8) !bool {
-                    return !h.eq(k.operationState(wanted), "pending");
-                }
-            }.pred);
-            if (h.eq(str(get(try core.query("companion"), "brain_switch"), "error_code"), "companion_busy") and monoMs() < deadline) {
-                sleepMs(50);
-                continue;
-            }
-            try core.requireNotFailed(switch_id);
+        for ([_]Speed{ second, first }) |next| {
+            try switchBrain(core, a, id, .{ .provider = next.provider, .model = next.model, .speed = next.app });
             try expectSpeed(core, name, next.daemon, next.app);
-            break;
-        };
+        }
         // Installed apps.
         const old_name = try std.fmt.allocPrint(a, "Old {s}", .{name});
         const old = get(try core.rpcCall("companion.create", .{ .name = old_name, .provider = first.provider, .model = first.model, .speed = first.app }, true), "companion");
@@ -1657,6 +1756,7 @@ test "K-14 contract: real core pairs, syncs, runs an approval turn, and signs ou
     }
 
     try companionSpeeds(&core);
+    try companionEfforts(&core);
 
     // A photo on a thread created without repository metadata: the host stages uploads only for
     // repository routes, so the core routes the turn through the workspace manifest.

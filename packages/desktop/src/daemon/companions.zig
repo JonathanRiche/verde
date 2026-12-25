@@ -49,6 +49,7 @@ pub const MAX_NAME_BYTES: usize = 32;
 pub const MAX_ORDERS_BYTES: usize = 1024;
 const MAX_PROVIDER_BYTES: usize = 64;
 const MAX_MODEL_BYTES: usize = 256;
+const MAX_VARIANT_BYTES: usize = 32;
 const MAX_SCOPE_WORKSPACES: usize = 256;
 
 /// Exact enum strings, in picker order (contract §3). Cubby is the default.
@@ -739,13 +740,34 @@ fn normalizeModel(raw: []const u8) Failure![]const u8 {
     return raw;
 }
 
-/// The reasoning efforts a thread can store (the composer's set); "" keeps
-/// the harness default.
-pub const EFFORTS = [_][]const u8{ "", "minimal", "low", "medium", "high", "xhigh", "max" };
+/// Efforts that carry over when only the harness changes; Codex's `ultra` and
+/// `persistent` and the variants below mean nothing to another one.
+const SHARED_EFFORTS = [_][]const u8{ "", "minimal", "low", "medium", "high", "xhigh", "max" };
 pub const SPEEDS = [_][]const u8{ "", "standard", "fast" };
 
-pub fn normalizeEffort(raw: []const u8) Failure![]const u8 {
-    return oneOf(&EFFORTS, raw) orelse error.InvalidParams;
+/// Cursor and OpenCode name their own efforts per model ("none", "extra-high");
+/// a thread keeps those as its `reasoning_variant`.
+fn takesVariant(provider: []const u8) bool {
+    return std.mem.eql(u8, provider, "cursor") or std.mem.eql(u8, provider, "opencode");
+}
+
+/// "" (the harness default) or an effort a thread on `provider` can store.
+pub fn normalizeEffort(provider: []const u8, raw: []const u8) Failure![]const u8 {
+    if (raw.len == 0) return raw;
+    if (!takesVariant(provider)) {
+        _ = daemon_store.reasoningEffortCode(raw) catch return error.InvalidParams;
+        return raw;
+    }
+    if (raw.len > MAX_VARIANT_BYTES) return error.InvalidParams;
+    for (raw) |byte| if (!(std.ascii.isAlphanumeric(byte) or byte == '-' or byte == '_' or byte == '.')) return error.InvalidParams;
+    return raw;
+}
+
+/// The effort of a companion on `from` for a thread on `to`; "" when `to` has no such effort.
+pub fn carriedEffort(from: []const u8, to: []const u8, effort: []const u8) []const u8 {
+    if (std.mem.eql(u8, from, to)) return effort;
+    if (takesVariant(from) or takesVariant(to)) return "";
+    return oneOf(&SHARED_EFFORTS, effort) orelse "";
 }
 
 /// Also takes a thread's `fast_mode` spelling ("on" | "off"), which phone apps
@@ -756,9 +778,15 @@ pub fn normalizeSpeed(raw: []const u8) Failure![]const u8 {
     return oneOf(&SPEEDS, raw) orelse error.InvalidParams;
 }
 
-/// Thread `reasoning_effort` for a companion; null = harness default.
-pub fn threadEffort(companion: Companion) ?[]const u8 {
-    return if (companion.effort.len == 0) null else companion.effort;
+pub const ThreadReasoning = struct {
+    effort: ?[]const u8 = null,
+    variant: ?[]const u8 = null,
+};
+
+/// An effort in the thread field `provider`'s turns read; both null = harness default.
+pub fn threadReasoning(provider: []const u8, effort: []const u8) ThreadReasoning {
+    if (effort.len == 0) return .{};
+    return if (takesVariant(provider)) .{ .variant = effort } else .{ .effort = effort };
 }
 
 /// Thread `fast_mode` ("on" | "off") for a companion; null = harness default.
@@ -811,7 +839,7 @@ pub fn validateCreate(conn: zqlite.Conn, arena: std.mem.Allocator, params: Creat
         .provider = try normalizeProvider(params.provider orelse ""),
         .model = try normalizeModel(params.model orelse ""),
         .orders = if (params.orders) |raw| try normalizeOrders(raw) else "",
-        .effort = if (params.effort) |raw| try normalizeEffort(raw) else "",
+        .effort = if (params.effort) |raw| try normalizeEffort(params.provider orelse "", raw) else "",
         .speed = if (params.speed) |raw| try normalizeSpeed(raw) else "",
     };
     if (try companionCount(conn) >= MAX_COMPANIONS) return error.TooManyCompanions;
@@ -857,7 +885,7 @@ pub fn update(conn: zqlite.Conn, arena: std.mem.Allocator, params: UpdateParams,
     const sort_index = params.sort_index orelse current.sort_index;
     const lead = params.lead orelse current.lead;
     const routines_freely = params.routines_freely orelse current.routines_freely;
-    const effort = if (params.effort) |raw| try normalizeEffort(raw) else current.effort;
+    const effort = if (params.effort) |raw| try normalizeEffort(provider, raw) else carriedEffort(current.provider, provider, current.effort);
     const speed = if (params.speed) |raw| try normalizeSpeed(raw) else current.speed;
     if (params.lead == true) try conn.exec("update companions set lead=0 where id<>?", .{current.id});
 
@@ -931,17 +959,22 @@ pub fn setActive(conn: zqlite.Conn, id: []const u8) !i64 {
 
 /// Saves the brain a companion's brain switch moved to. Returns the new
 /// revision, or null when the companion is gone.
-/// `effort`/`speed` null keep the saved values.
+/// `speed` null keeps the saved value; `effort` null keeps it where `provider` has it.
 pub fn setBrain(conn: zqlite.Conn, id: []const u8, provider: []const u8, model: []const u8, effort: ?[]const u8, speed: ?[]const u8, now_ms: i64) !?i64 {
     _ = try normalizeProvider(provider);
     _ = try normalizeModel(model);
-    if (effort) |value| _ = try normalizeEffort(value);
+    if (effort) |value| _ = try normalizeEffort(provider, value);
     const saved_speed: ?[]const u8 = if (speed) |value| try normalizeSpeed(value) else null;
     try conn.execNoArgs("begin immediate");
     errdefer conn.rollback();
+    const saved_effort: ?[]const u8 = effort orelse blk: {
+        var row = (try conn.row("select provider,effort from companions where id=?", .{id})) orelse break :blk null;
+        defer row.deinit();
+        break :blk if (carriedEffort(row.text(0), provider, row.text(1)).len == 0) "" else null;
+    };
     try conn.exec(
         "update companions set provider=?,model=?,effort=coalesce(?,effort),speed=coalesce(?,speed),updated_at_ms=? where id=?",
-        .{ provider, model, effort, saved_speed, now_ms, id },
+        .{ provider, model, saved_effort, saved_speed, now_ms, id },
     );
     if (conn.changes() == 0) {
         conn.rollback();
@@ -1069,7 +1102,8 @@ pub fn create(
             .provider = value.provider,
             .harness = "local_cli",
             .model_ref = value.model,
-            .reasoning_effort = if (value.effort.len == 0) null else value.effort,
+            .reasoning_effort = threadReasoning(value.provider, value.effort).effort,
+            .reasoning_variant = threadReasoning(value.provider, value.effort).variant,
             .fast_mode = if (std.mem.eql(u8, value.speed, "fast")) "on" else if (std.mem.eql(u8, value.speed, "standard")) "off" else null,
             .cwd = try memoryDirAlloc(arena, pref_path, id),
             .last_activity_at = @divTrunc(now_ms, std.time.ms_per_s),
@@ -1211,7 +1245,8 @@ pub fn newConversation(
             .provider = companion.provider,
             .harness = "local_cli",
             .model_ref = companion.model,
-            .reasoning_effort = threadEffort(companion),
+            .reasoning_effort = threadReasoning(companion.provider, companion.effort).effort,
+            .reasoning_variant = threadReasoning(companion.provider, companion.effort).variant,
             .fast_mode = threadFastMode(companion),
             .cwd = memory_dir,
             .last_activity_at = @divTrunc(now_ms, std.time.ms_per_s),
@@ -2106,15 +2141,15 @@ test "companion R3: effort and speed are saved, migrated, and applied to the thr
     const updated = try update(conn, arena, .{ .id = a.id, .effort = "minimal", .speed = "standard" }, 2);
     try std.testing.expectEqualStrings("minimal", updated.companion.effort);
     try std.testing.expectEqualStrings("standard", updated.companion.speed);
-    try std.testing.expectEqualStrings("minimal", threadEffort(updated.companion).?);
+    try std.testing.expectEqualStrings("minimal", threadReasoning("codex", updated.companion.effort).effort.?);
     try std.testing.expectEqualStrings("off", threadFastMode(updated.companion).?);
     try std.testing.expectError(error.InvalidParams, update(conn, arena, .{ .id = a.id, .effort = "huge" }, 3));
 
     // The store applies them like a composer selection, and reports no-ops.
-    const thread_revision = (try env.store.setThreadExecutionPrefs(HOME_WORKSPACE_ID, a.thread_id, threadEffort(updated.companion), threadFastMode(updated.companion))).?;
+    const thread_revision = (try env.store.setThreadExecutionPrefs(HOME_WORKSPACE_ID, a.thread_id, updated.companion.effort, null, threadFastMode(updated.companion))).?;
     try std.testing.expect(thread_revision > 0);
-    try std.testing.expect((try env.store.setThreadExecutionPrefs(HOME_WORKSPACE_ID, a.thread_id, "minimal", "off")) == null);
-    try std.testing.expectError(error.InvalidParams, env.store.setThreadExecutionPrefs(HOME_WORKSPACE_ID, a.thread_id, "turbo", null));
+    try std.testing.expect((try env.store.setThreadExecutionPrefs(HOME_WORKSPACE_ID, a.thread_id, "minimal", null, "off")) == null);
+    try std.testing.expectError(error.InvalidParams, env.store.setThreadExecutionPrefs(HOME_WORKSPACE_ID, a.thread_id, "turbo", null, null));
 
     // A brain switch keeps them unless it carries new ones.
     _ = (try setBrain(conn, a.id, "claude", "opus", null, null, 4)).?;
@@ -2162,6 +2197,43 @@ test "companion speed: a phone's on and off are stored as fast and standard" {
         _ = (try setBrain(conn, made.id, "claude", "opus", null, sent, 5)).?;
         try std.testing.expectEqualStrings(stored, (try find(conn, arena, made.id)).?.speed);
     }
+}
+
+test "companion effort: each harness's own efforts reach the thread field its turns read" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const conn = env.store.conn;
+    const arena = env.arena();
+    const Check = struct {
+        fn thread(c: zqlite.Conn, id: []const u8, code: ?i64, variant: ?[]const u8) !void {
+            var row = (try c.row("select reasoning_effort, reasoning_variant from threads where local_thread_id=?", .{id})).?;
+            defer row.deinit();
+            try std.testing.expectEqual(code, row.nullableInt(0));
+            if (variant) |value| try std.testing.expectEqualStrings(value, row.nullableText(1).?) else try std.testing.expect(row.nullableText(1) == null);
+        }
+    };
+    const codex = (try env.create(.{ .name = "Juniper", .effort = "ultra" })).companion;
+    try Check.thread(conn, codex.thread_id, 6, null);
+    const cursor = (try env.create(.{ .name = "Moss", .provider = "cursor", .model = "gpt-5.5-medium", .effort = "extra-high" })).companion;
+    try Check.thread(conn, cursor.thread_id, null, "extra-high");
+    const fresh = (try newConversation(&env.store, std.testing.io, arena, env.pref, cursor.id, 2)).companion;
+    try Check.thread(conn, fresh.thread_id, null, "extra-high");
+    // The harness default leaves a variant that was picked in the chat.
+    const none = threadReasoning("cursor", "none");
+    _ = (try env.store.setThreadExecutionPrefs(HOME_WORKSPACE_ID, fresh.thread_id, none.effort, none.variant, "on")).?;
+    try Check.thread(conn, fresh.thread_id, null, "none");
+    _ = (try env.store.setThreadExecutionPrefs(HOME_WORKSPACE_ID, fresh.thread_id, null, null, null)).?;
+    try Check.thread(conn, fresh.thread_id, null, "none");
+
+    try std.testing.expectError(error.InvalidParams, env.create(.{ .name = "Bad", .effort = "extra-high" }));
+    try std.testing.expectError(error.InvalidParams, env.create(.{ .name = "Bad", .provider = "cursor", .model = "auto", .effort = "a b" }));
+
+    // Only an effort the next harness has comes along.
+    _ = (try setBrain(conn, codex.id, "claude", "opus", null, null, 3)).?;
+    try std.testing.expectEqualStrings("", (try find(conn, arena, codex.id)).?.effort);
+    const moved = try update(conn, arena, .{ .id = cursor.id, .provider = "codex", .model = "gpt-5" }, 4);
+    try std.testing.expectEqualStrings("", moved.companion.effort);
 }
 
 test "companion R5: onboarding state, Verde-native persona, and finish_setup" {
