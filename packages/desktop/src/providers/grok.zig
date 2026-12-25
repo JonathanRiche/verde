@@ -15,6 +15,7 @@ const provider_cli_version = @import("cli_version.zig");
 const provider_mcp = @import("mcp.zig");
 const provider_types = @import("types.zig");
 const runtime_log = @import("../runtime/log.zig");
+const toml = @import("toml");
 
 const log = std.log.scoped(.grok);
 
@@ -40,6 +41,8 @@ const AUTH_PROBE_DEADLINE_MS: u64 = 10_000;
 
 /// Oldest Grok release Verde runs supervised chats with.
 const MIN_SUPERVISED_VERSION = "0.2.14";
+
+const MAX_SETTINGS_BYTES: usize = 4 * 1024 * 1024;
 
 const ACP_HARNESS: acp.Harness = .{
     .cursor_extensions_enabled = true,
@@ -389,6 +392,8 @@ pub const Config = struct {
     cwd: ?[]const u8 = null,
     // grok persists its own model selection per session; null defers to it.
     model: ?[]const u8 = null,
+    /// Replaces the user's home folder.
+    home: ?[]const u8 = null,
 };
 
 pub const Client = struct {
@@ -773,6 +778,12 @@ pub const Client = struct {
     fn spawnAcp(self: *Client, allocator: std.mem.Allocator, options: SpawnOptions) !acp.Process {
         var env_map = try process_env.buildAugmentedEnvMap(allocator);
         errdefer env_map.deinit();
+        if (self.config.home) |home| {
+            try env_map.put("HOME", home);
+            _ = env_map.swapRemove("GROK_HOME");
+        }
+        // Checked at every start, so a changed setting counts from the next turn.
+        if (options.approval == .ask) try checkSettingsAsk(allocator, &env_map, self.config.cwd);
         const executable = try resolveGrokExecutableAlloc(allocator, &env_map, self.config.executable);
         errdefer allocator.free(executable);
 
@@ -837,6 +848,93 @@ fn mapAcpError(err: anyerror) anyerror {
         error.AcpAttachmentsUnsupported => error.GrokAttachmentsUnsupported,
         else => err,
     };
+}
+
+/// The permission modes in Claude's settings under which Grok asks before file
+/// changes and commands, tried with 0.2.121, 1.0.116 and 2.0.25. Spelled
+/// exactly like this; every other value stops a supervised turn. "manual" is
+/// Claude's newer name for "default".
+const ASKING_CLAUDE_MODES = [_][]const u8{ "default", "manual", "plan" };
+
+/// The ones under which Grok was seen to act without asking.
+const ACTING_CLAUDE_MODES = [_][]const u8{ "bypassPermissions", "auto", "acceptEdits" };
+
+/// Fails when the user's Claude settings name a permission mode under which
+/// Grok isn't known to ask. Grok follows that mode and no start option
+/// overrides it, so such a turn can't be supervised. Verde only reads the
+/// files.
+fn checkSettingsAsk(parent: std.mem.Allocator, env_map: *const std.process.Environ.Map, cwd: ?[]const u8) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(parent);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const home = nonBlankEnv(env_map, if (builtin.os.tag == .windows) "USERPROFILE" else "HOME") orelse return error.AgentSettingsUnknown;
+    const grok_home = nonBlankEnv(env_map, "GROK_HOME") orelse try std.fs.path.join(arena, &.{ home, ".grok" });
+    const base = cwd orelse ".";
+
+    if (readSettings(arena, &.{ base, grok_home, "config.toml" })) |bytes| {
+        if (toml.parseSlice(arena, withoutMark(bytes), null)) |config| {
+            if (config.get("claude_compat")) |compat| if (compat == .table) {
+                if (compat.table.get("imported")) |imported| if (imported == .boolean and imported.boolean) return;
+            };
+        } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+    } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+
+    // The first file that names a mode decides it.
+    const files = [_]struct { name: []const u8, acts: anyerror, other: anyerror, unreadable: anyerror }{
+        .{
+            .name = "settings.local.json",
+            .acts = error.GrokFollowsClaudeLocalSettings,
+            .other = error.GrokFollowsClaudeLocalMode,
+            .unreadable = error.GrokClaudeLocalSettingsUnreadable,
+        },
+        .{
+            .name = "settings.json",
+            .acts = error.GrokFollowsClaudeSettings,
+            .other = error.GrokFollowsClaudeMode,
+            .unreadable = error.GrokClaudeSettingsUnreadable,
+        },
+    };
+    for (files) |file| {
+        // Grok may still follow what Verde can't read or make out.
+        const whole = readSettings(arena, &.{ base, home, ".claude", file.name }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return file.unreadable,
+        };
+        const bytes = withoutMark(whole);
+        const settings = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{ .duplicate_field_behavior = .use_last }) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            for (ACTING_CLAUDE_MODES) |mode|
+                if (std.mem.indexOf(u8, bytes, try arena.print("\"{s}\"", .{mode})) != null) return file.unreadable;
+            continue;
+        };
+        const permissions = acp.getObjectField(settings, "permissions") orelse std.json.Value.null;
+        const mode = acp.getObjectField(permissions, "defaultMode") orelse
+            acp.getObjectField(settings, "defaultMode") orelse continue;
+        if (mode != .string) return file.other;
+        for (ACTING_CLAUDE_MODES) |acting| if (std.mem.eql(u8, mode.string, acting)) return file.acts;
+        for (ASKING_CLAUDE_MODES) |asking| {
+            if (std.mem.eql(u8, mode.string, asking)) break;
+        } else return file.other;
+        // Some Grok versions leave out a file with a byte order mark.
+        if (bytes.len == whole.len) return;
+    }
+}
+
+fn readSettings(arena: std.mem.Allocator, path: []const []const u8) ![]const u8 {
+    var threaded: std.Io.Threaded = .init(arena, .{});
+    defer threaded.deinit();
+    return std.Io.Dir.cwd().readFileAlloc(threaded.io(), try std.fs.path.resolve(arena, path), arena, .limited(MAX_SETTINGS_BYTES));
+}
+
+/// `bytes` without a byte order mark, which some programs on Windows write.
+fn withoutMark(bytes: []const u8) []const u8 {
+    return std.mem.cutPrefix(u8, bytes, "\xef\xbb\xbf") orelse bytes;
+}
+
+fn nonBlankEnv(env_map: *const std.process.Environ.Map, name: []const u8) ?[]const u8 {
+    const value = env_map.get(name) orelse return null;
+    return if (std.mem.trim(u8, value, &std.ascii.whitespace).len > 0) value else null;
 }
 
 // The model/effort/always-approve/no-leader flags belong to `grok agent`, ahead of the
@@ -1328,7 +1426,8 @@ test "grok supervised turns on an old version ask for an update, full access run
         \\
     );
     defer allocator.free(executable);
-    var client = try Client.init(allocator, .{ .executable = executable, .cwd = std.fs.path.dirname(executable).? });
+    const dir = std.fs.path.dirname(executable).?;
+    var client = try Client.init(allocator, .{ .executable = executable, .cwd = dir, .home = dir });
     defer client.deinit();
     for ([_]?[]const u8{ null, "s-1" }) |thread_id| {
         try std.testing.expectError(error.GrokTooOldForSupervised, client.sendPrompt(allocator, .{ .prompt = "hi", .thread_id = thread_id, .approval_policy = .on_request }));
@@ -1351,9 +1450,123 @@ test "grok supervised turns on an old version ask for an update, full access run
 test "grok turn fails when its agent is killed mid-reply" {
     try acp.expectAgentExitFailsTurn(struct {
         pub fn run(allocator: std.mem.Allocator, executable: []const u8, cwd: []const u8) !provider_types.SendPromptResult {
-            var client = try Client.init(allocator, .{ .executable = executable, .cwd = cwd });
+            var client = try Client.init(allocator, .{ .executable = executable, .cwd = cwd, .home = cwd });
             defer client.deinit();
             return client.sendPrompt(allocator, .{ .prompt = "hi" });
         }
     });
+}
+
+test "grok supervised turns need settings that let Grok ask, full access runs" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const agent =
+        \\#!/bin/sh
+        \\cd "$(dirname "$0")"
+        \\echo "$*" >> args
+        \\while read -r line; do
+        \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+        \\  case "$line" in
+        \\  *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"authMethods":[{"id":"cached_token"}],"agentCapabilities":{"loadSession":true},"_meta":{"agentVersion":"1.0.116"}}}\n' "$id" ;;
+        \\  *'"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-1"}}\n' "$id" ;;
+        \\  *) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+        \\  esac
+        \\done
+        \\
+    ;
+    const grok = ".grok/config.toml";
+    const claude = ".claude/settings.json";
+    const local = ".claude/settings.local.json";
+    const File = struct { []const u8, []const u8 };
+    const bypass: File = .{ claude, "{\"permissions\":{\"defaultMode\":\"bypassPermissions\"}}" };
+    const accept: File = .{ claude, "{\"permissions\":{\"defaultMode\":\"acceptEdits\"}}" };
+    const default = "{\"permissions\":{\"defaultMode\":\"default\"}}";
+    const cases = [_]struct { []const File, ?anyerror }{
+        .{ &.{}, null },
+        .{ &.{.{ claude, default }}, null },
+        // The start arguments outrank Grok's own mode.
+        .{ &.{.{ grok, "[ui]\npermission_mode = \"always-approve\"\nyolo = true\n" }}, null },
+        // Rules the user wrote keep counting.
+        .{ &.{.{ grok, "[permission]\nallow = [\"Bash(*)\"]\n" }}, null },
+        .{ &.{.{ claude, "{\"permissions\":{\"defaultMode\":\"default\",\"allow\":[\"Bash(npm test:*)\",\"BashOutput\",\"Edit\"],\"deny\":[\"Bash(*)\"]}}" }}, null },
+        .{ &.{.{ claude, "{\"permissions\":{\"allow\":[\"Bash(*)\"]}}" }}, null },
+        .{ &.{.{ claude, "{\"permissions\":{\"defaultMode\":\"auto\"}}" }}, error.GrokFollowsClaudeSettings },
+        .{ &.{.{ claude, "{\"permissions\":{\"defaultMode\":\"plan\"}}" }}, null },
+        .{ &.{accept}, error.GrokFollowsClaudeSettings },
+        .{ &.{.{ claude, "{\"defaultMode\":\"acceptEdits\",\"permissions\":{\"allow\":[]}}" }}, error.GrokFollowsClaudeSettings },
+        .{ &.{.{ local, accept[1] }}, error.GrokFollowsClaudeLocalSettings },
+        .{ &.{ .{ claude, default }, .{ local, accept[1] } }, error.GrokFollowsClaudeLocalSettings },
+        .{ &.{ accept, .{ local, default } }, null },
+        // Claude settings without a mode, or with Claude's newer name for it.
+        .{ &.{.{ claude, "" }}, null },
+        .{ &.{.{ claude, "{}" }}, null },
+        .{ &.{ .{ claude, "{\"model\":\"opus\"}" }, .{ local, "{\"permissions\":{\"allow\":[\"Bash(ls)\"]}}" } }, null },
+        .{ &.{.{ ".claude/CLAUDE.md", "" }}, null },
+        .{ &.{.{ claude, "{\"permissions\":{\"defaultMode\":\"manual\"}}" }}, null },
+        .{ &.{ accept, .{ local, "{\"permissions\":{\"defaultMode\":\"manual\"}}" } }, null },
+        // Grok answers its own questions with no, or Verde doesn't know the mode.
+        .{ &.{.{ claude, "{\"permissions\":{\"defaultMode\":\"dontAsk\"}}" }}, error.GrokFollowsClaudeMode },
+        .{ &.{.{ claude, "{\"permissions\":{\"defaultMode\":\"someday\"}}" }}, error.GrokFollowsClaudeMode },
+        .{ &.{.{ claude, "{\"permissions\":{\"defaultMode\":\"Default\"}}" }}, error.GrokFollowsClaudeMode },
+        .{ &.{.{ claude, "{\"permissions\":{\"defaultMode\":\"\"}}" }}, error.GrokFollowsClaudeMode },
+        .{ &.{ .{ claude, default }, .{ local, "{\"permissions\":{\"defaultMode\":\"acceptEdits \"}}" } }, error.GrokFollowsClaudeLocalMode },
+        .{ &.{.{ claude, "\xef\xbb\xbf{\"defaultMode\":\"bypassPermissions\"}" }}, error.GrokFollowsClaudeSettings },
+        .{ &.{ accept, .{ local, "\xef\xbb\xbf" ++ default } }, error.GrokFollowsClaudeSettings },
+        .{ &.{.{ local, "\xef\xbb\xbf" ++ default }}, null },
+        .{ &.{.{ claude, "{\"permissions\":{\"defaultMode\":\"default\",\"defaultMode\":\"bypassPermissions\"}}" }}, error.GrokFollowsClaudeSettings },
+        // What Verde can't make out counts, if it can name such a mode.
+        .{ &.{.{ claude, "// not JSON\n{\"defaultMode\":\"bypassPermissions\"}" }}, error.GrokClaudeSettingsUnreadable },
+        .{ &.{.{ local, "{\"note\":\"\\ud83d\",\"permissions\":{\"defaultMode\":\"acceptEdits\"}}" }}, error.GrokClaudeLocalSettingsUnreadable },
+        .{ &.{ .{ local, "{ \"defaultMode\": \"plan\"" }, .{ claude, default } }, null },
+        .{ &.{.{ local, "" }}, null },
+        .{ &.{.{ local, "{\"permissions\":{\"defaultMode\":5},\"defaultMode\":\"default\"}" }}, error.GrokFollowsClaudeLocalMode },
+        .{ &.{.{ claude ++ "/a", "" }}, error.GrokClaudeSettingsUnreadable },
+        .{ &.{bypass}, error.GrokFollowsClaudeSettings },
+        .{ &.{ bypass, .{ local, "{\"permissions\":{\"allow\":[]}}" } }, error.GrokFollowsClaudeSettings },
+        .{ &.{ bypass, .{ local, default } }, null },
+        .{ &.{.{ local, bypass[1] }}, error.GrokFollowsClaudeLocalSettings },
+        .{ &.{ bypass, .{ grok, "[claude_compat]\nimported = true\n" } }, null },
+        .{ &.{ accept, .{ grok, "[claude_compat]\nimported = true\n" } }, null },
+        .{ &.{ bypass, .{ grok, "[claude_compat]\nimported = false\n" } }, error.GrokFollowsClaudeSettings },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const executable = try acp.writeTestScriptAlloc(allocator, tmp.dir, agent);
+        defer allocator.free(executable);
+        for (case[0]) |file| {
+            try tmp.dir.createDirPath(std.testing.io, std.fs.path.dirname(file[0]).?);
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = file[0], .data = file[1] });
+        }
+        const dir = std.fs.path.dirname(executable).?;
+        var client = try Client.init(allocator, .{ .executable = executable, .cwd = dir, .home = dir });
+        defer client.deinit();
+        for ([_]provider_types.SendPromptRequest{
+            .{ .prompt = "hi", .approval_policy = .on_request },
+            .{ .prompt = "hi", .thread_id = "s-1", .approval_policy = .on_request },
+            .{ .prompt = "hi", .approval_policy = .never },
+        }) |request| {
+            const wanted = if (request.approval_policy == .on_request) case[1] else null;
+            const reply = client.sendPrompt(allocator, request) catch |err| {
+                try std.testing.expectEqual(wanted, @as(?anyerror, err));
+                continue;
+            };
+            defer allocator.free(reply.thread_id);
+            defer allocator.free(reply.reply_text);
+            try std.testing.expectEqual(wanted, null);
+        }
+        const args = try tmp.dir.readFileAlloc(std.testing.io, "args", allocator, .limited(4096));
+        defer allocator.free(args);
+        const supervised = "--no-auto-update --permission-mode default agent --no-leader stdio\n";
+        const full = "--no-auto-update agent --always-approve stdio\n";
+        try std.testing.expectEqualStrings(if (case[1] == null) supervised ++ supervised ++ full else full, args);
+    }
+}
+
+test "grok supervised turns need a home folder" {
+    var env_map: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env_map.deinit();
+    try std.testing.expectError(error.AgentSettingsUnknown, checkSettingsAsk(std.testing.allocator, &env_map, null));
+    try env_map.put(if (builtin.os.tag == .windows) "USERPROFILE" else "HOME", " ");
+    try std.testing.expectError(error.AgentSettingsUnknown, checkSettingsAsk(std.testing.allocator, &env_map, null));
 }

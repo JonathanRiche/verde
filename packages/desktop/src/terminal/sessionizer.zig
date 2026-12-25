@@ -12248,6 +12248,7 @@ pub const Daemon = struct {
         var provider_client = send_runner.connectProvider(self.allocator, request.provider, request.project_path, true) catch |err|
             return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_PROVIDER_UNAVAILABLE, @errorName(err));
         defer provider_client.deinit();
+        // Only Codex goes by the chat's access. Elsewhere it counts as supervised.
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         var chat = CodexCommandChat.find(self, arena.allocator(), request);
@@ -12260,7 +12261,7 @@ pub const Daemon = struct {
             .supervised = chat.supervised,
             .on_stream_event = if (chat.supervised and chat.thread_id.len > 0) CodexCommandChat.say else null,
             .stream_context = &chat,
-        }) catch |err| return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_PROVIDER_UNAVAILABLE, providerErrorText(err));
+        }) catch |err| return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_PROVIDER_UNAVAILABLE, if (request.provider == .codex) providerErrorText(err) else supervisedErrorText(err));
         defer result.deinit(self.allocator);
         return try okValueResponse(self.allocator, id_value, headless.providers_protocol.SlashRunResult{
             .provider = request.provider,
@@ -31772,6 +31773,17 @@ fn providerFailureReasonForError(
 
 const OR_FULL_ACCESS = " Or give this chat full access.";
 
+const CLAUDE_ACTS = "lets it change files or run commands without asking";
+const CLAUDE_OTHER_MODE = "sets a permission mode that isn't known to ask you first";
+
+fn grokFollowsClaudeText(comptime file: []const u8, comptime what: []const u8) []const u8 {
+    return "Not sent. Grok also follows your Claude settings, and `" ++ file ++ "` " ++ what ++ ", so Verde can't supervise this chat. Set `defaultMode` to `default` there, then send again." ++ OR_FULL_ACCESS;
+}
+
+fn claudeUnreadableText(comptime file: []const u8) []const u8 {
+    return "Not sent. Grok also follows your Claude settings, and Verde can't read `" ++ file ++ "`, so Verde can't supervise this chat. Check that you can open the file and that it is valid JSON, then send again." ++ OR_FULL_ACCESS;
+}
+
 /// Readable text for provider errors whose name alone would not tell the
 /// user what to do; everything else keeps its error name.
 fn providerErrorText(err: anyerror) []const u8 {
@@ -31779,6 +31791,12 @@ fn providerErrorText(err: anyerror) []const u8 {
     if (codex_reviewer.refusalText(err)) |text| return text;
     if (err == error.AcpAgentExited) return "The agent stopped before it finished its reply. Send a message to continue.";
     if (err == error.GrokTooOldForSupervised) return "This version of Grok is too old for supervised chats, so nothing was sent. Update Grok, for example with `grok update`, then send again.";
+    if (err == error.GrokFollowsClaudeSettings) return grokFollowsClaudeText("~/.claude/settings.json", CLAUDE_ACTS);
+    if (err == error.GrokFollowsClaudeLocalSettings) return grokFollowsClaudeText("~/.claude/settings.local.json", CLAUDE_ACTS);
+    if (err == error.GrokFollowsClaudeMode) return grokFollowsClaudeText("~/.claude/settings.json", CLAUDE_OTHER_MODE);
+    if (err == error.GrokFollowsClaudeLocalMode) return grokFollowsClaudeText("~/.claude/settings.local.json", CLAUDE_OTHER_MODE);
+    if (err == error.GrokClaudeSettingsUnreadable) return claudeUnreadableText("~/.claude/settings.json");
+    if (err == error.GrokClaudeLocalSettingsUnreadable) return claudeUnreadableText("~/.claude/settings.local.json");
     if (err == error.CursorTooOldForSupervised) return "This version of Cursor Agent is too old for supervised chats, so nothing was sent. Update it, for example with `cursor-agent update`, then send again.";
     if (err == error.CursorRunsEverything) return "Not sent. Cursor's own settings (`cli-config.json`) let it run everything without asking, so Verde can't supervise this chat. In Cursor Agent, open `/config` and change Approval mode from Run Everything to Allowlist, then send again." ++ OR_FULL_ACCESS;
     if (err == error.AgentSettingsUnknown) return "Not sent. Verde can't find your home folder, so it can't check whether this agent would ask before it runs commands. Start Verde with " ++ (if (builtin.os.tag == .windows) "`USERPROFILE`" else "`HOME`") ++ " set, then send again." ++ OR_FULL_ACCESS;
@@ -31797,6 +31815,9 @@ test "quick replies say why they failed" {
     const reply = sideFailureReply(arena.allocator(), error.CursorRunsEverything);
     try std.testing.expect(std.mem.startsWith(u8, reply, "I couldn't get a quick reply. No changes were sent to the task.\n\nNot sent. Cursor's own settings"));
     try std.testing.expect(std.mem.endsWith(u8, reply, "then send again."));
+    const grok_reply = sideFailureReply(arena.allocator(), error.GrokFollowsClaudeSettings);
+    try std.testing.expect(std.mem.indexOf(u8, grok_reply, "~/.claude/settings.json") != null);
+    try std.testing.expect(std.mem.indexOf(u8, grok_reply, "full access") == null);
     try std.testing.expectEqualStrings("I couldn't get a quick reply. No changes were sent to the task.", sideFailureReply(arena.allocator(), error.InvalidReply));
 }
 
@@ -31804,6 +31825,11 @@ test "codex writer conflicts explain how to recover" {
     try std.testing.expect(std.mem.indexOf(u8, providerErrorText(error.CodexThreadActiveWriter), "Codex") != null);
     try std.testing.expectEqualStrings("CodexRpcFailed", providerErrorText(error.CodexRpcFailed));
     try std.testing.expect(std.mem.indexOf(u8, providerErrorText(error.GrokTooOldForSupervised), "grok update") != null);
+    try std.testing.expectEqualStrings("Not sent. Grok also follows your Claude settings, and `~/.claude/settings.json` lets it change files or run commands without asking, so Verde can't supervise this chat. Set `defaultMode` to `default` there, then send again. Or give this chat full access.", providerErrorText(error.GrokFollowsClaudeSettings));
+    try std.testing.expectEqualStrings("Not sent. Grok also follows your Claude settings, and `~/.claude/settings.json` sets a permission mode that isn't known to ask you first, so Verde can't supervise this chat. Set `defaultMode` to `default` there, then send again. Or give this chat full access.", providerErrorText(error.GrokFollowsClaudeMode));
+    try std.testing.expectEqualStrings("Not sent. Grok also follows your Claude settings, and Verde can't read `~/.claude/settings.json`, so Verde can't supervise this chat. Check that you can open the file and that it is valid JSON, then send again. Or give this chat full access.", providerErrorText(error.GrokClaudeSettingsUnreadable));
+    for ([_]anyerror{ error.GrokFollowsClaudeLocalSettings, error.GrokFollowsClaudeLocalMode, error.GrokClaudeLocalSettingsUnreadable }) |err|
+        try std.testing.expect(std.mem.indexOf(u8, providerErrorText(err), "`~/.claude/settings.local.json`") != null);
     try std.testing.expect(std.mem.indexOf(u8, providerErrorText(error.CursorTooOldForSupervised), "cursor-agent update") != null);
     try std.testing.expect(std.mem.indexOf(u8, providerErrorText(error.CursorRunsEverything), "cli-config.json") != null);
     try std.testing.expect(std.mem.indexOf(u8, providerErrorText(error.AgentSettingsUnknown), "home folder") != null);
