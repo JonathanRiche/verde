@@ -4,6 +4,7 @@
 //! the Cursor CLI, and Cursor's model id suffix algebra.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const acp = @import("acp.zig");
 const platform_process = @import("../platform/process.zig");
 const provider_mcp = @import("mcp.zig");
@@ -32,6 +33,9 @@ const RESOURCE_EXHAUSTED_MESSAGE =
     \\Technical details: `RetriableError: [resource_exhausted] Error`
 ;
 
+/// Oldest Cursor Agent build Verde runs supervised chats with.
+const MIN_SUPERVISED_VERSION = "2026.05.15";
+
 const ACP_HARNESS: acp.Harness = .{
     .cursor_extensions_enabled = true,
     .diagnostics_category = .cursor_acp,
@@ -59,6 +63,10 @@ pub const Config = struct {
     api_key: ?[]const u8 = null,
     model: ?[]const u8 = DEFAULT_MODEL,
 };
+
+/// How a process treats tool permissions; `unset` is for processes that never
+/// run a turn.
+const Approval = enum { unset, ask, run_everything };
 
 pub const Client = struct {
     allocator: std.mem.Allocator,
@@ -227,7 +235,7 @@ pub const Client = struct {
     }
 
     fn listThreadsAcp(self: *Client, allocator: std.mem.Allocator) ![]provider_types.ChatThreadSummary {
-        var proc = try self.spawnAcp(allocator, null, false);
+        var proc = try self.spawnAcp(allocator, null, .unset);
         defer proc.deinit();
 
         var state: acp.ListThreadsState = .{};
@@ -261,7 +269,7 @@ pub const Client = struct {
         allocator: std.mem.Allocator,
         thread_id: []const u8,
     ) !provider_types.ReadThreadResult {
-        var proc = try self.spawnAcp(allocator, null, false);
+        var proc = try self.spawnAcp(allocator, null, .unset);
         defer proc.deinit();
 
         const cwd = try self.cwdAbsoluteAlloc(allocator);
@@ -320,7 +328,8 @@ pub const Client = struct {
         // Cursor can issue multiple permission requests concurrently. In Full
         // Access, launch its native Run Everything mode so those tools do not
         // deadlock behind ACP's single pending approval exchange.
-        var proc = try self.spawnAcp(allocator, model_arg, acp.shouldAutoApprovePermission(request));
+        const approval: Approval = if (acp.shouldAutoApprovePermission(request)) .run_everything else .ask;
+        var proc = try self.spawnAcp(allocator, model_arg, approval);
         defer proc.deinit();
 
         const cwd = try self.cwdAbsoluteAllocForRequest(allocator, request);
@@ -345,6 +354,7 @@ pub const Client = struct {
         const requested_model = request.model orelse self.config.model;
         var switch_model: ?[]u8 = null;
         defer if (switch_model) |model| allocator.free(model);
+        var initialized = false;
 
         try proc.writeLine(try acp.makeInitializeRequestAlloc(allocator, 1));
 
@@ -360,11 +370,14 @@ pub const Client = struct {
             const action = try acp.handleSendPromptLine(allocator, ACP_HARNESS, line, request, &state, proc.process.child.stdin);
             switch (action) {
                 .continue_reading => {},
-                .initialized => try proc.writeLine(try acp.makeTurnSessionRequestAlloc(allocator, 2, state.capabilities, .{
-                    .cwd = cwd,
-                    .session_id = request.thread_id,
-                    .mcp_http = mcp_http,
-                })),
+                .initialized => {
+                    initialized = true;
+                    try proc.writeLine(try acp.makeTurnSessionRequestAlloc(allocator, 2, state.capabilities, .{
+                        .cwd = cwd,
+                        .session_id = request.thread_id,
+                        .mcp_http = mcp_http,
+                    }));
+                },
                 .session_ready => {
                     if (state.session_id) |session_id| {
                         active_process_state.register(&proc.process, proc.process.child.stdin, session_id);
@@ -387,7 +400,12 @@ pub const Client = struct {
                     return error.CodexTurnInterrupted;
                 }
             }
-        } else return acp.agentExitError(&state);
+        } else {
+            // An older build does not know the supervised options and exits
+            // before it answers; its version tells that from other failures.
+            if (approval == .ask and !initialized and tooOldForSupervised(allocator, proc.executable)) return error.CursorTooOldForSupervised;
+            return acp.agentExitError(&state);
+        }
 
         active_process_state.unregister(&proc.process);
         try proc.closeStdin();
@@ -414,7 +432,7 @@ pub const Client = struct {
         return resolveCursorExecutableAlloc(allocator, env_map, self.config.executable);
     }
 
-    fn spawnAcp(self: *Client, allocator: std.mem.Allocator, model_arg: ?[]const u8, force_commands: bool) !acp.Process {
+    fn spawnAcp(self: *Client, allocator: std.mem.Allocator, model_arg: ?[]const u8, approval: Approval) !acp.Process {
         var env_map = try self.cursorEnvMap(allocator);
         errdefer env_map.deinit();
         const executable = try self.resolveExecutable(allocator, &env_map);
@@ -422,17 +440,9 @@ pub const Client = struct {
 
         var threaded: std.Io.Threaded = .init(allocator, .{});
         errdefer threaded.deinit();
-        const argv_with_model_and_force = [_][]const u8{ executable, "--force", "--model", model_arg orelse "", "acp" };
-        const argv_with_model = [_][]const u8{ executable, "--model", model_arg orelse "", "acp" };
-        const argv_with_force = [_][]const u8{ executable, "--force", "acp" };
-        const argv_default = [_][]const u8{ executable, "acp" };
+        var argv_storage: [5][]const u8 = undefined;
         var child = try platform_process.spawn(allocator, threaded.io(), .{
-            .argv = if (model_arg != null)
-                if (force_commands) argv_with_model_and_force[0..] else argv_with_model[0..]
-            else if (force_commands)
-                argv_with_force[0..]
-            else
-                argv_default[0..],
+            .argv = buildArgv(&argv_storage, executable, model_arg, approval),
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .inherit,
@@ -469,6 +479,32 @@ pub fn shutdownOwnedServer() void {
     active_process_state.lock();
     defer active_process_state.unlock();
     if (active_process_state.child) |child| child.terminateTree();
+}
+
+fn buildArgv(storage: *[5][]const u8, executable: []const u8, model_arg: ?[]const u8, approval: Approval) []const []const u8 {
+    var argv: std.ArrayList([]const u8) = .initBuffer(storage);
+    argv.appendAssumeCapacity(executable);
+    switch (approval) {
+        .unset => {},
+        // A supervised chat asks in Verde, not by the project's CLI config.
+        .ask => argv.appendAssumeCapacity("--disable-project-configs"),
+        .run_everything => argv.appendAssumeCapacity("--force"),
+    }
+    if (model_arg) |model| argv.appendSliceAssumeCapacity(&.{ "--model", model });
+    argv.appendAssumeCapacity("acp");
+    return argv.items;
+}
+
+fn tooOldForSupervised(allocator: std.mem.Allocator, executable: []const u8) bool {
+    var buffer: [128]u8 = undefined;
+    const version = provider_cli_version.probe(allocator, executable, &buffer) orelse return false;
+    return olderThanSupervised(version);
+}
+
+fn olderThanSupervised(version: []const u8) bool {
+    // Builds are named by day and commit, and only days have an order.
+    const day = std.mem.sliceTo(provider_cli_version.shortVersion(version), '-');
+    return provider_cli_version.compareInstalled(day, MIN_SUPERVISED_VERSION) == .lt;
 }
 
 /// Maps provider-neutral ACP errors to Cursor's error names so existing
@@ -1062,4 +1098,65 @@ test "cursor turn fails when its agent is killed mid-reply" {
             return client.sendPrompt(allocator, .{ .prompt = "hi" });
         }
     });
+}
+
+test "cursor supervised turns leave the project's CLI config out, full access does not" {
+    var storage: [5][]const u8 = undefined;
+    const cases = [_]struct { ?[]const u8, Approval, []const u8 }{
+        .{ null, .unset, "c acp" },
+        .{ null, .ask, "c --disable-project-configs acp" },
+        .{ "auto", .ask, "c --disable-project-configs --model auto acp" },
+        .{ null, .run_everything, "c --force acp" },
+        .{ "auto", .run_everything, "c --force --model auto acp" },
+    };
+    for (cases) |case| {
+        const line = try std.mem.join(std.testing.allocator, " ", buildArgv(&storage, "c", case[0], case[1]));
+        defer std.testing.allocator.free(line);
+        try std.testing.expectEqualStrings(case[2], line);
+    }
+}
+
+test "cursor supervised turns need a recent enough build" {
+    try std.testing.expect(olderThanSupervised("2026.05.09-0afadcc"));
+    try std.testing.expect(!olderThanSupervised("2026.05.15-3f71873"));
+    try std.testing.expect(!olderThanSupervised("2026.12.15-0000000"));
+    try std.testing.expect(!olderThanSupervised("not a version"));
+}
+
+test "cursor supervised turns on an old build ask for an update, full access runs" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const agent =
+        \\#!/bin/sh
+        \\case "$*" in
+        \\  --version) echo VERSION; exit 0 ;;
+        \\  *--disable-project-configs*) read -r line; exit 1 ;;
+        \\esac
+        \\while read -r line; do
+        \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+        \\  case "$line" in
+        \\  *'"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-1"}}\n' "$id" ;;
+        \\  *'"session/prompt"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+        \\  *) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id" ;;
+        \\  esac
+        \\done
+        \\
+    ;
+    // A build that is new enough and still will not start keeps its own error.
+    for ([_][]const u8{ "2026.05.09-0afadcc", "2026.12.15-0000000" }, [_]anyerror{ error.CursorTooOldForSupervised, error.CursorAcpFailed }) |version, expected| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const script = try std.mem.replaceOwned(u8, allocator, agent, "VERSION", version);
+        defer allocator.free(script);
+        const executable = try acp.writeTestScriptAlloc(allocator, tmp.dir, script);
+        defer allocator.free(executable);
+        var client = try Client.init(allocator, .{ .executable = executable, .cwd = std.fs.path.dirname(executable).? });
+        defer client.deinit();
+        for ([_]?[]const u8{ null, "s-1" }) |thread_id| {
+            try std.testing.expectError(expected, client.sendPrompt(allocator, .{ .prompt = "hi", .thread_id = thread_id, .approval_policy = .on_request }));
+        }
+        const reply = try client.sendPrompt(allocator, .{ .prompt = "hi", .approval_policy = .never });
+        allocator.free(reply.thread_id);
+        allocator.free(reply.reply_text);
+    }
 }

@@ -31675,6 +31675,7 @@ fn providerErrorText(err: anyerror) []const u8 {
     if (err == error.CodexThreadActiveWriter) return "Another Codex process still has this thread open, so Verde can't resume it: a Codex session you have open, or one left over from before a restart that is still finishing. Close it or let it finish, then send again.";
     if (err == error.AcpAgentExited) return "The agent stopped before it finished its reply. Send a message to continue.";
     if (err == error.GrokTooOldForSupervised) return "This version of Grok is too old for supervised chats, so nothing was sent. Update Grok, for example with `grok update`, then send again.";
+    if (err == error.CursorTooOldForSupervised) return "This version of Cursor Agent is too old for supervised chats, so nothing was sent. Update it, for example with `cursor-agent update`, then send again.";
     return @errorName(err);
 }
 
@@ -31682,6 +31683,7 @@ test "codex writer conflicts explain how to recover" {
     try std.testing.expect(std.mem.indexOf(u8, providerErrorText(error.CodexThreadActiveWriter), "Codex") != null);
     try std.testing.expectEqualStrings("CodexRpcFailed", providerErrorText(error.CodexRpcFailed));
     try std.testing.expect(std.mem.indexOf(u8, providerErrorText(error.GrokTooOldForSupervised), "grok update") != null);
+    try std.testing.expect(std.mem.indexOf(u8, providerErrorText(error.CursorTooOldForSupervised), "cursor-agent update") != null);
 }
 
 fn providerFailureMessage(reason: ProviderFailureReason) []const u8 {
