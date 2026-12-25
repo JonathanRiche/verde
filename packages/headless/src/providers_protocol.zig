@@ -312,6 +312,9 @@ pub const SlashRunRequest = struct {
     command: provider_types.ProviderSlashCommandId,
     raw_text: []const u8,
     args: []const u8,
+    /// The chat the command was typed in.
+    workspace_id: ?[]const u8 = null,
+    local_thread_id: ?[]const u8 = null,
     /// The access level the chat shows in the app. It can only lower the level
     /// saved with the chat, which a switch just now may not have reached yet.
     access_mode: ?[]const u8 = null,

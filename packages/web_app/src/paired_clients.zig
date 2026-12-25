@@ -64,7 +64,8 @@ pub const Manager = struct {
         const root = &parsed.value.object;
         const method = root.get("method").?.string;
         const shell = std.mem.eql(u8, method, "chat.shell.run");
-        if (!shell and !std.mem.eql(u8, method, "chat.turn.start"))
+        const slash = std.mem.eql(u8, method, "provider.slash.run");
+        if (!shell and !slash and !std.mem.eql(u8, method, "chat.turn.start"))
             return self.forwardUnchecked(allocator, io, claims, raw, daemon);
         const target: ?protocol.RequestTarget = if (root.get("target")) |value|
             protocol.parseRequestTarget(value) catch return self.forwardUnchecked(allocator, io, claims, raw, daemon)
@@ -101,6 +102,13 @@ pub const Manager = struct {
             return self.forwardUnchecked(allocator, io, claims, raw, daemon);
         const params = root.getPtr("params") orelse return self.forwardUnchecked(allocator, io, claims, raw, daemon);
         if (params.* != .object) return self.forwardUnchecked(allocator, io, claims, raw, daemon);
+        if (slash) {
+            // An older app doesn't name the chat a notice would go to.
+            try params.object.put(parsed.arena.allocator(), "access_mode", .{ .string = "supervised" });
+            const lowered = try std.json.Stringify.valueAlloc(allocator, parsed.value, .{});
+            defer allocator.free(lowered);
+            return self.forwardUnchecked(allocator, io, claims, lowered, daemon);
+        }
         const requested = params.object.get("access_mode") orelse .null;
         // Missing, null and unrecognized values all mean full_access to the daemon.
         const clamped = shell or requested != .string or !std.mem.eql(u8, requested.string, "supervised");
@@ -637,6 +645,20 @@ test "paired execution clamps defaults and elevated modes with durable notices a
     try std.testing.expectEqualStrings("full_access", uncapped_params.get("access_mode").?.string);
     try std.testing.expectEqualStrings(&claims.device_id, uncapped_params.get(GATEWAY_ACTOR_FIELD).?.object.get("device_id").?.string);
     try std.testing.expectEqual(@as(usize, 10), daemon.executions);
+
+    daemon.cap = .supervised;
+    const notices = daemon.notices;
+    for ([_][]const u8{ ",\"access_mode\":\"full_access\"", ",\"access_mode\":\"supervised\"", "" }) |mode| {
+        const slash = try std.fmt.allocPrint(a, "{{\"id\":4,\"method\":\"provider.slash.run\",\"params\":{{\"provider\":\"codex\",\"command\":\"goal\"{s}}}}}", .{mode});
+        defer a.free(slash);
+        const forwarded = try manager.forward(a, std.testing.io, claims, slash, &daemon);
+        defer a.free(forwarded);
+        try std.testing.expect(std.mem.indexOf(u8, forwarded, "\"goal\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, forwarded, "\"access_mode\":\"supervised\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, forwarded, "full_access") == null);
+    }
+    try std.testing.expectEqual(@as(usize, 13), daemon.executions);
+    try std.testing.expectEqual(notices, daemon.notices);
 }
 
 test "gateway stamps _gateway_actor on mutating chat RPCs and strips spoofed values" {

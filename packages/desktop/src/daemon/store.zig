@@ -6824,7 +6824,7 @@ fn boolToInt(value: bool) i64 {
     return if (value) 1 else 0;
 }
 
-fn providerCode(value: []const u8) !i64 {
+pub fn providerCode(value: []const u8) !i64 {
     if (std.mem.eql(u8, value, "opencode")) return 0;
     if (std.mem.eql(u8, value, "codex")) return 1;
     if (std.mem.eql(u8, value, "cursor")) return 2;

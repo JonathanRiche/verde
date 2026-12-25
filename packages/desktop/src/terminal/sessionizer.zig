@@ -12264,10 +12264,9 @@ pub const Daemon = struct {
         var provider_client = send_runner.connectProvider(self.allocator, request.provider, request.project_path, true) catch |err|
             return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_PROVIDER_UNAVAILABLE, @errorName(err));
         defer provider_client.deinit();
-        // Only Codex goes by the chat's access. Elsewhere it counts as supervised.
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        var chat = CodexCommandChat.find(self, arena.allocator(), request);
+        var chat = SlashCommandChat.find(self, arena.allocator(), request);
         const result = provider_client.runSlashCommand(self.allocator, .{
             .thread_id = request.thread_id,
             .cwd = request.project_path,
@@ -12275,9 +12274,9 @@ pub const Daemon = struct {
             .raw_text = request.raw_text,
             .args = request.args,
             .supervised = chat.supervised,
-            .on_stream_event = if (chat.supervised and chat.thread_id.len > 0) CodexCommandChat.say else null,
+            .on_stream_event = if (chat.supervised and chat.thread_id.len > 0) SlashCommandChat.say else null,
             .stream_context = &chat,
-        }) catch |err| return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_PROVIDER_UNAVAILABLE, if (request.provider == .codex) providerErrorText(err) else supervisedErrorText(err));
+        }) catch |err| return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_PROVIDER_UNAVAILABLE, providerErrorText(err));
         defer result.deinit(self.allocator);
         return try okValueResponse(self.allocator, id_value, headless.providers_protocol.SlashRunResult{
             .provider = request.provider,
@@ -22393,32 +22392,33 @@ fn joinsAboveChat(daemon: *Daemon, arena: std.mem.Allocator, params: std.json.Ob
     return !turn.said_full_access;
 }
 
-/// The Codex chat a slash command comes from. The request names only Codex's
-/// own thread.
-const CodexCommandChat = struct {
+/// The chat a slash command comes from, and the access it runs with. Older apps
+/// name only the provider's own conversation.
+const SlashCommandChat = struct {
     daemon: *Daemon,
     /// Also when the chat isn't found.
     supervised: bool = true,
     workspace_id: []const u8 = "",
     thread_id: []const u8 = "",
 
-    fn find(daemon: *Daemon, arena: std.mem.Allocator, request: headless.providers_protocol.SlashRunRequest) CodexCommandChat {
-        const unknown: CodexCommandChat = .{ .daemon = daemon };
-        if (request.provider != .codex) return unknown;
+    fn find(daemon: *Daemon, arena: std.mem.Allocator, request: headless.providers_protocol.SlashRunRequest) SlashCommandChat {
+        const unknown: SlashCommandChat = .{ .daemon = daemon };
         const service = (daemon.beginStagedAttachmentRequest() catch return unknown) orelse return unknown;
         defer _ = service.in_flight.fetchSub(1, .monotonic);
         lockStoreService(service);
         defer service.mutex.unlock();
-        // Of several chats with that thread, one without full access counts.
+        // A command works on the provider's conversation, so every chat that has
+        // it counts, and so does the one the app names. One without full access
+        // comes first, and one with another conversation last.
         const row = (service.store.conn.row(
-            "select t.access_mode,w.workspace_id,t.local_thread_id from threads t join workspaces w on w.id=t.workspace_id where t.provider=1 and t.provider_thread_id=? order by t.access_mode is 0,w.path=? desc limit 1",
-            .{ request.thread_id orelse return unknown, request.project_path },
+            "select t.access_mode,w.workspace_id,t.local_thread_id,?1 is null or t.provider_thread_id is ?1 as same from threads t join workspaces w on w.id=t.workspace_id where t.provider=?2 and (t.provider_thread_id=?1 or (w.workspace_id=?3 and t.local_thread_id=?4)) order by t.access_mode is 0,same desc,w.path=?5 desc limit 1",
+            .{ request.thread_id, daemon_store.providerCode(@tagName(request.provider)) catch return unknown, request.workspace_id, request.local_thread_id, request.project_path },
         ) catch return unknown) orelse return unknown;
         defer row.deinit();
         const saved = if (row.nullableInt(0)) |code| access_level.parse(accessModeNameFromCode(code)) catch null else null;
         return .{
             .daemon = daemon,
-            .supervised = countsAsSupervised(request.access_mode, saved),
+            .supervised = countsAsSupervised(request.access_mode, saved) or row.int(3) == 0,
             .workspace_id = arena.dupe(u8, row.text(1)) catch return unknown,
             .thread_id = arena.dupe(u8, row.text(2)) catch return unknown,
         };
@@ -22426,7 +22426,7 @@ const CodexCommandChat = struct {
 
     /// Adds a line to the chat, as a turn does.
     fn say(context: ?*anyopaque, event: harness.StreamEvent) void {
-        const self: *const CodexCommandChat = @ptrCast(@alignCast(context.?));
+        const self: *const SlashCommandChat = @ptrCast(@alignCast(context.?));
         const service = (self.daemon.beginStagedAttachmentRequest() catch return) orelse return;
         defer _ = service.in_flight.fetchSub(1, .monotonic);
         const now = nowMs();
@@ -39228,9 +39228,9 @@ test "a line before a Codex command goes into its supervised chat only" {
     }) |case| {
         // The line's key is the time, and two cases can share a millisecond.
         for ([_][:0]const u8{ "delete from messages", "delete from client_message_keys", "delete from store_receipts" }) |clear| try store.conn.execNoArgs(clear);
-        var chat = CodexCommandChat.find(&daemon, arena.allocator(), .{ .provider = .codex, .project_path = "/a", .thread_id = case[0], .command = .review, .raw_text = "", .args = "", .access_mode = case[1] });
+        var chat = SlashCommandChat.find(&daemon, arena.allocator(), .{ .provider = .codex, .project_path = "/a", .thread_id = case[0], .command = .review, .raw_text = "", .args = "", .access_mode = case[1] });
         try std.testing.expectEqual(case[2], chat.supervised);
-        if (chat.supervised and chat.thread_id.len > 0) CodexCommandChat.say(&chat, .{ .message = .{ .title = "Supervised chat", .body = "line" } });
+        if (chat.supervised and chat.thread_id.len > 0) SlashCommandChat.say(&chat, .{ .message = .{ .title = "Supervised chat", .body = "line" } });
         const rows = (try store.conn.row("select count(*), max(w.workspace_id || ' ' || t.local_thread_id), max(m.author || m.body) from messages m join threads t on t.id=m.thread_id join workspaces w on w.id=t.workspace_id", .{})).?;
         defer rows.deinit();
         try std.testing.expectEqual(@as(i64, if (case[3] == null) 0 else 1), rows.int(0));
@@ -39239,7 +39239,8 @@ test "a line before a Codex command goes into its supervised chat only" {
             try std.testing.expectEqualStrings("Supervised chatline", rows.text(2));
         }
     }
-    const other = CodexCommandChat.find(&daemon, arena.allocator(), .{ .provider = .claude, .project_path = "/a", .thread_id = "full", .command = .compact, .raw_text = "", .args = "", .access_mode = "full_access" });
+    // Another provider's conversation, whatever its name.
+    const other = SlashCommandChat.find(&daemon, arena.allocator(), .{ .provider = .claude, .project_path = "/a", .thread_id = "full", .command = .compact, .raw_text = "", .args = "", .access_mode = "full_access" });
     try std.testing.expect(other.supervised and other.thread_id.len == 0);
     try std.testing.expectEqual(@as(usize, 0), daemon.store_service.?.in_flight.load(.monotonic));
 }
@@ -45863,6 +45864,89 @@ const AccessTest = struct {
         return error.TestTurnStuck;
     }
 };
+
+test "a slash command has full access only where the chat has it saved and the app shows nothing less" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+
+    const Case = struct { thread_id: ?[]const u8 = null, chat: ?[]const u8 = null, shown: ?[]const u8 = "full_access", level: access_level.Level = .supervised, provider: harness.Provider = .claude };
+    const S = struct {
+        fn check(d: *Daemon, case: Case) !void {
+            errdefer std.debug.print("{any}\n", .{case});
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const chat = SlashCommandChat.find(d, arena.allocator(), .{
+                .provider = case.provider,
+                .project_path = "/",
+                .thread_id = case.thread_id,
+                .command = .custom,
+                .raw_text = "/x",
+                .args = "",
+                .workspace_id = "ws",
+                .local_thread_id = case.chat,
+                .access_mode = case.shown,
+            });
+            try std.testing.expectEqual(case.level == .supervised, chat.supervised);
+        }
+    };
+    // Without a store no level is known.
+    try S.check(&daemon, .{ .thread_id = "full-1", .chat = "full" });
+
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    try AccessTest.addWorkspace(&daemon, root);
+    {
+        const svc = daemon.store_service.?;
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        // Provider 3 is Claude, access 1 supervised.
+        for ([_]struct { []const u8, ?[]const u8, ?i64 }{
+            .{ "unset", "unset-1", null },
+            .{ "full", "full-1", 0 },
+            .{ "supervised", "supervised-1", 1 },
+            .{ "new", null, 0 },
+            .{ "new-supervised", null, 1 },
+            // Two chats on one conversation.
+            .{ "one", "shared", 0 },
+            .{ "other", "shared", 1 },
+        }) |chat| try svc.store.conn.exec(
+            "insert into threads(workspace_id,sort_index,title,local_thread_id,provider_thread_id,access_mode,provider,harness,committed) select id,0,?1,?1,?2,?3,3,0,1 from workspaces where workspace_id='ws'",
+            .{ chat[0], chat[1], chat[2] },
+        );
+    }
+    for ([_]Case{
+        .{ .thread_id = "full-1", .chat = "full", .level = .full_access },
+        .{ .thread_id = "full-1", .level = .full_access },
+        .{ .chat = "new", .level = .full_access },
+        // An older app says nothing.
+        .{ .thread_id = "full-1", .shown = null, .level = .full_access },
+        .{ .thread_id = "supervised-1", .shown = null },
+        // The app shows less, or something unknown.
+        .{ .thread_id = "full-1", .chat = "full", .shown = "supervised" },
+        .{ .thread_id = "full-1", .chat = "full", .shown = "all" },
+        // The app shows more than is saved.
+        .{ .thread_id = "unset-1", .chat = "unset" },
+        .{ .thread_id = "supervised-1", .chat = "supervised" },
+        .{ .thread_id = "supervised-1" },
+        .{ .chat = "new-supervised" },
+        // The conversation counts, whatever chat is named, and the lowest level.
+        .{ .thread_id = "supervised-1", .chat = "full" },
+        .{ .thread_id = "full-1", .chat = "supervised" },
+        .{ .thread_id = "shared", .chat = "one" },
+        // Nothing saved.
+        .{ .thread_id = "unknown", .chat = "full" },
+        .{ .chat = "unknown" },
+        .{},
+        .{ .thread_id = "full-1", .chat = "full", .provider = .codex },
+    }) |case| try S.check(&daemon, case);
+}
 
 test "a chat an agent opens gets the level of its opener's running turn, never more" {
     const allocator = std.testing.allocator;

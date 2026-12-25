@@ -378,6 +378,8 @@ pub const RunSlashCommandRequest = struct {
     raw_text: []const u8,
     args: []const u8,
     /// The chat's access level. True as well when it isn't known.
+    /// A command can't ask anybody anything, so in a supervised chat it is
+    /// refused what would need an answer.
     supervised: bool = true,
     /// Set for a supervised chat only: gets what the person has to know before
     /// the command runs.
