@@ -1398,12 +1398,11 @@ fn handleWebSocketTicket(
     };
     defer parsed.deinit();
     const bootstrap_mask = headless.access_protocol.webSocketBootstrapScopeMask();
-    if (!headless.access_protocol.scopeMaskContains(claims.scope_mask, bootstrap_mask) or
-        !authorizePairClaims(allocator, daemon, auth, claims, claims.scope_mask))
-    {
+    if (!headless.access_protocol.scopeMaskContains(claims.scope_mask, bootstrap_mask)) {
         try respondJson(request, .forbidden, "{\"ok\":false,\"error\":\"insufficient_scope\"}");
         return;
     }
+    if (!try authorizeApiContext(allocator, daemon, auth, .{ .pair = claims }, claims.scope_mask, request)) return;
     var issued = auth.pair_credentials.issueWebSocketTicket(
         io,
         claims,
@@ -1684,8 +1683,8 @@ const PairedDevices = struct {
     }
 };
 
-/// Like `authorizeApiContext`, but an unreachable daemon answers 503: a phone
-/// resumes its download after a restart instead of reading it as a refusal.
+/// `authorizeApiContext` for a file: the deadline is not checked here, and tests
+/// can stand in for the daemon.
 fn authorizeFileContext(devices: anytype, context: AuthContext, scope: headless.access_protocol.Scope, request: *std.http.Server.Request) !bool {
     const claims = switch (context) {
         .owner_bearer, .owner_session => return true,
@@ -3054,6 +3053,8 @@ fn authorizeApiContext(
     return (try authorizeApiContextPolicy(allocator, daemon, auth, context, required_mask, request)) != null;
 }
 
+/// Null when the request was refused, and answered. A daemon that gives no
+/// verdict answers 503, so a phone tries again instead of reading a refusal.
 fn authorizeApiContextPolicy(
     allocator: std.mem.Allocator,
     daemon: *daemon_mod.Daemon,
@@ -3069,7 +3070,10 @@ fn authorizeApiContextPolicy(
                 try respondJson(request, .forbidden, "{\"ok\":false,\"error\":\"insufficient_scope\"}");
                 return null;
             }
-            const policy = authorizePairClaimsPolicy(allocator, daemon, auth, claims, required_mask) orelse {
+            const policy = (authorizePairClaimsPolicy(allocator, daemon, auth, claims, required_mask) catch {
+                try respondDaemonUnavailable(request);
+                return null;
+            }) orelse {
                 try respondJson(request, .forbidden, "{\"ok\":false,\"error\":\"insufficient_scope\"}");
                 return null;
             };
@@ -3085,7 +3089,7 @@ fn authorizePairClaims(
     claims: auth_mod.PairClaims,
     required_mask: u16,
 ) bool {
-    return authorizePairClaimsPolicy(allocator, daemon, auth, claims, required_mask) != null;
+    return (authorizePairClaimsPolicy(allocator, daemon, auth, claims, required_mask) catch return false) != null;
 }
 
 fn authorizePairClaimsPolicy(
@@ -3094,11 +3098,12 @@ fn authorizePairClaimsPolicy(
     auth: *auth_mod.Service,
     claims: auth_mod.PairClaims,
     required_mask: u16,
-) ?@import("paired_clients.zig").Manager.VerifiedPolicy {
+) error{DaemonUnavailable}!?@import("paired_clients.zig").Manager.VerifiedPolicy {
     if (claims.deadline_ms <= auth_mod.nowMillis(daemon.io)) return null;
     return switch (checkPairedDevice(allocator, daemon, auth, &claims.device_id, required_mask)) {
         .authorized => |max_mode| .{ .max_access_mode = max_mode },
-        .rejected, .unavailable => null,
+        .rejected => null,
+        .unavailable => error.DaemonUnavailable,
     };
 }
 
@@ -5200,7 +5205,7 @@ test "a slice waits without its handler and passes every check again when its tu
 }
 
 /// The two questions the gateway asks the daemon about a device, over its real
-/// socket. One of the checks can be held up.
+/// socket. One of the checks can be held up, or all answered with an error.
 const TestDaemon = struct {
     const io = std.testing.io;
 
@@ -5208,6 +5213,7 @@ const TestDaemon = struct {
     group: std.Io.Group = .init,
     checks: std.atomic.Value(usize) = .init(0),
     held_check: usize = 0,
+    error_code: ?[]const u8 = null,
     holding: std.Io.Event = .unset,
     release: std.Io.Event = .unset,
 
@@ -5230,6 +5236,8 @@ const TestDaemon = struct {
         const id = call.value.id;
         if (std.mem.eql(u8, call.value.method, "core.status")) {
             writer.interface.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"runtime_id\":\"{s}\",\"instance_id\":\"{s}\",\"runtime_capabilities\":[\"rpc.target.v1\",\"access.pair.v1\"]}}}}\n", .{ id, @as([32]u8, @splat('1')), @as([32]u8, @splat('2')) }) catch return;
+        } else if (self.error_code) |code| {
+            writer.interface.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":\"{s}\",\"message\":\"no\"}}}}\n", .{ id, code }) catch return;
         } else {
             if (self.checks.fetchAdd(1, .monotonic) + 1 == self.held_check) {
                 self.holding.set(io);
@@ -5240,6 +5248,78 @@ const TestDaemon = struct {
         writer.interface.flush() catch {};
     }
 };
+
+test "a ticket or RPC answers 503 while the daemon gives no verdict and 403 once it refuses the device" {
+    const t = std.testing;
+    const io = t.io;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "token", .data = "test-only-gateway-token-01234567890123456789", .flags = .{ .permissions = .fromMode(0o600) } });
+    var auth = try auth_mod.Service.initFromTokenFile(t.allocator, io, try tmp.dir.realPathFileAlloc(io, "token", a), .{}, .{});
+    defer auth.deinit();
+    const socket_path = try std.fmt.allocPrint(a, "/tmp/verde-web-test-{x}.sock", .{std.mem.readInt(u64, tmp.sub_path[0..8], .little)});
+    std.Io.Dir.deleteFileAbsolute(io, socket_path) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, socket_path) catch {};
+    var daemon = daemon_mod.Daemon.init(t.allocator, io, .{ .sessionizer_endpoint = socket_path });
+    defer daemon.deinit();
+
+    const device: [32]u8 = @splat('a');
+    const granted = headless.access_protocol.webSocketBootstrapScopeMask();
+    const Route = enum { ticket, rpc };
+    const Phone = struct {
+        arena: std.mem.Allocator,
+        auth: *auth_mod.Service,
+        daemon: *daemon_mod.Daemon,
+
+        /// The status line and body of the answer, and whether the bearer survived it.
+        fn expect(self: @This(), route: Route, mask: u16, expired: bool, status: []const u8, body: []const u8, kept: bool) !void {
+            const now_ms = auth_mod.nowMillis(io);
+            var token = try self.auth.pair_credentials.issueAccessToken(io, &device, mask, now_ms, auth_mod.unixNowMillis(io));
+            defer token.clear();
+            const sent = switch (route) {
+                .ticket => "{\"access_protocol_version\":1}",
+                .rpc => "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"core.snapshot\",\"params\":{}}",
+            };
+            const wire = try std.fmt.allocPrint(self.arena, "POST / HTTP/1.1\r\nHost: 127.0.0.1:6783\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ &token.value, sent.len, sent });
+            var input = std.Io.Reader.fixed(wire);
+            var output: std.Io.Writer.Allocating = .init(self.arena);
+            var server = std.http.Server.init(&input, &output.writer);
+            var request = try server.receiveHead();
+            switch (route) {
+                .ticket => try handleWebSocketTicket(t.allocator, io, self.daemon, self.auth, "phone", &request),
+                .rpc => try handleRpc(t.allocator, self.daemon, self.auth, .{ .pair = .{ .device_id = device, .scope_mask = mask, .deadline_ms = if (expired) now_ms else now_ms + 60_000 } }, &request),
+            }
+            errdefer std.debug.print("{s}: {s}\n", .{ @tagName(route), output.written() });
+            try t.expect(std.mem.startsWith(u8, output.written(), status));
+            try t.expect(std.mem.endsWith(u8, output.written(), body));
+            try t.expectEqual(kept, try self.auth.pair_credentials.validateAccessToken(io, &token.value, auth_mod.nowMillis(io)) != null);
+        }
+    };
+    const phone: Phone = .{ .arena = a, .auth = &auth, .daemon = &daemon };
+    const unavailable = .{ "HTTP/1.1 503 ", "{\"ok\":false,\"error\":\"daemon_unavailable\"}", true };
+    const refused = .{ "HTTP/1.1 403 ", "{\"ok\":false,\"error\":\"insufficient_scope\"}" };
+
+    // Nothing listens: no verdict. What the gateway refuses by itself stays refused.
+    const chat_only = headless.access_protocol.scopeBit(.chat_read);
+    for ([_]Route{ .ticket, .rpc }) |route| {
+        try @call(.auto, Phone.expect, .{ phone, route, granted, false } ++ unavailable);
+        try @call(.auto, Phone.expect, .{ phone, route, chat_only, false } ++ refused ++ .{true});
+    }
+    try @call(.auto, Phone.expect, .{ phone, .rpc, granted, true } ++ refused ++ .{true});
+
+    const address = try std.Io.net.UnixAddress.init(socket_path);
+    var fake: TestDaemon = .{ .listener = try address.listen(io, .{}), .error_code = "store_unavailable" };
+    defer fake.listener.deinit(io);
+    defer fake.group.cancel(io);
+    try fake.group.concurrent(io, TestDaemon.run, .{&fake});
+    for ([_]Route{ .ticket, .rpc }) |route| try @call(.auto, Phone.expect, .{ phone, route, granted, false } ++ unavailable);
+    // The device is unpaired: refused, and its bearer is gone.
+    fake.error_code = "authentication_rejected";
+    for ([_]Route{ .ticket, .rpc }) |route| try @call(.auto, Phone.expect, .{ phone, route, granted, false } ++ refused ++ .{false});
+}
 
 test "a connection with a pass waits, is replaced, expires and answers HEAD as documented" {
     const t = std.testing;

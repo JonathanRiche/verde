@@ -579,6 +579,21 @@ test "a proxy that answers 502 everywhere never ends the pairing, and verde keep
     };
 }
 
+test "a real 403 for a ticket or the handshake stops verde until something changes" {
+    for ([_][]const u8{ "/auth/websocket-ticket", "/api/rpc" }) |url| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        const signed_in = try signIn(&f, try relaunched(&f));
+        const batch = try f.response(try findUrl(signed_in, url), 403, .{ .ok = false, .@"error" = "insufficient_scope" });
+        try expect(if (named(batch, "auth_retry")) |_| false else |_| true);
+        try no(batch, "http_request");
+        try expect(f.host.state.auth.blocked and f.host.state.auth.retry == null);
+        try expect(h.eq(f.host.state.auth_state, "paired") and f.host.state.auth.credential != null);
+        const probe = try find(try f.event("retry_connection", .{ .intent_id = "retry" }), "tls_probe");
+        try shakeHands(&f, try signIn(&f, probe));
+    }
+}
+
 test "a live session survives a proxy that refuses its websocket and its new token" {
     var f = try Fixture.init();
     defer f.deinit();
