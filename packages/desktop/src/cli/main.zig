@@ -5715,6 +5715,42 @@ threadlocal var mcp_transport_caller_token: ?[]const u8 = null;
 /// goes only to those that act on it (daemon/chat_keys.zig).
 threadlocal var mcp_transport_chat_key: ?[]const u8 = null;
 
+/// The transport's key while one message is handled. Codex shows one key for
+/// all calls on a chat's connection, and says in `_meta` which conversation made
+/// this one. The daemon needs both, in the call's params and in the mark every
+/// request carries.
+const McpShownKey = struct {
+    allocator: std.mem.Allocator,
+    text: ?[]u8,
+    key_before: ?[]const u8,
+    agent_before: ?request_caller.Agent,
+
+    fn begin(allocator: std.mem.Allocator, params: std.json.Value) !McpShownKey {
+        const self: McpShownKey = .{
+            .allocator = allocator,
+            .text = if (mcp_transport_chat_key) |key|
+                try codex_chat_keys.Shown.writeAlloc(allocator, key, if (params == .object) params.object.get("_meta") orelse .null else .null)
+            else
+                null,
+            .key_before = mcp_transport_chat_key,
+            .agent_before = request_caller.current,
+        };
+        if (self.text) |text| {
+            mcp_transport_chat_key = text;
+            if (request_caller.current) |*agent| agent.chat_key = text;
+        }
+        return self;
+    }
+
+    fn end(self: *McpShownKey) void {
+        mcp_transport_chat_key = self.key_before;
+        request_caller.current = self.agent_before;
+        const text = self.text orelse return;
+        std.crypto.secureZero(u8, text);
+        self.allocator.free(text);
+    }
+};
+
 fn mcpCallerToken(arguments: std.json.Value) ?[]const u8 {
     return mcpArgString(arguments, "caller_token") orelse mcp_transport_caller_token;
 }
@@ -5812,19 +5848,8 @@ fn handleMcpMessage(
         }
     }
 
-    // Codex shows one key for all calls on a chat's connection, and says in
-    // `_meta` which conversation made this one.
-    const shown_key = mcp_transport_chat_key;
-    defer mcp_transport_chat_key = shown_key;
-    const key_and_caller = if (shown_key) |key|
-        try codex_chat_keys.Shown.writeAlloc(allocator, key, if (params == .object) params.object.get("_meta") orelse .null else .null)
-    else
-        null;
-    defer if (key_and_caller) |text| {
-        std.crypto.secureZero(u8, text);
-        allocator.free(text);
-    };
-    if (key_and_caller) |text| mcp_transport_chat_key = text;
+    var shown = try McpShownKey.begin(allocator, params);
+    defer shown.end();
 
     if (std.mem.eql(u8, method, "initialize")) {
         try mcpInitialize(allocator, out, id_value, params);
@@ -13003,6 +13028,33 @@ const FakeDaemon = struct {
         return std.testing.allocator.dupe(u8, self.answers[@min(self.asked.items.len, self.answers.len) - 1]);
     }
 };
+
+test "both proofs of an MCP call name the Codex conversation that made it" {
+    const allocator = std.testing.allocator;
+    const key = "vck1_" ++ comptime @as([64]u8, @splat('a'));
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, "{\"_meta\":{\"threadId\":\"c-sub\",\"sessionId\":\"c-boss\"}}", .{});
+    defer parsed.deinit();
+    mcp_transport_chat_key = key;
+    defer mcp_transport_chat_key = null;
+    request_caller.current = .{ .chat_key = key, .caller_token = "token" };
+    defer request_caller.current = null;
+    {
+        var shown = try McpShownKey.begin(allocator, parsed.value);
+        defer shown.end();
+        try std.testing.expectEqualStrings(key ++ " c-sub c-boss", mcp_transport_chat_key.?);
+        const marked = try request_caller.markedAlloc(allocator, "{\"id\":1}");
+        defer request_caller.freeMarked(allocator, marked);
+        try std.testing.expect(std.mem.indexOf(u8, marked.?, "\"caller_token\":\"token\",\"chat_key\":\"" ++ key ++ " c-sub c-boss\"") != null);
+    }
+    try std.testing.expectEqualStrings(key, mcp_transport_chat_key.?);
+    try std.testing.expectEqualStrings(key, request_caller.current.?.chat_key.?);
+    // Without a key there is nothing to add, and a person stays one.
+    mcp_transport_chat_key = null;
+    request_caller.current = null;
+    var none = try McpShownKey.begin(allocator, parsed.value);
+    try std.testing.expect(mcp_transport_chat_key == null and request_caller.current == null);
+    none.end();
+}
 
 test "what the app answers an agent loses its text, never the outcome" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;

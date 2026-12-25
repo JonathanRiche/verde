@@ -46129,6 +46129,82 @@ test "the daemon records a link only for the chat that proved it made it" {
     try std.testing.expectEqualStrings("boss", (try H.starter(&daemon, arena, "own")).?.thread_id);
 }
 
+test "a Codex chat with a proven key is a proven link, one whose key was withheld is not" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    const root = std.fs.path.dirname(db_path).?;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const T = ChatsTest;
+    const t = try T.init(&daemon, arena, root);
+    const C = struct {
+        /// Opens `child` as an agent of `parent` and says who is above it.
+        fn opened(of: T, child: []const u8, parent_workspace: []const u8, parent: []const u8, proof: anytype) !chat_origins.Chain {
+            const raw = try std.json.Stringify.valueAlloc(of.arena, proof, .{});
+            var params = (try std.json.parseFromSliceLeaky(std.json.Value, of.arena, raw, .{})).object;
+            for ([_][2][]const u8{ .{ "workspace_id", "ws" }, .{ "parent_workspace_id", parent_workspace }, .{ "parent_thread_id", parent }, .{ "provider", "codex" }, .{ "local_thread_id", child } }) |field|
+                try params.put(of.arena, field[0], .{ .string = field[1] });
+            try params.put(of.arena, "via_mcp", .{ .bool = true });
+            const reply = try testPrRpc(of.daemon, of.arena, "chat.subagent.open", std.json.Value{ .object = params });
+            try std.testing.expectEqualStrings("", testPrErrorCode(reply));
+            const svc = of.daemon.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            return chat_origins.chainOf(svc.store.conn, of.arena, T.chat(child));
+        }
+    };
+
+    // Given: the key counts together with the conversation Codex names.
+    const boss = daemon.findChatTurn("boss-1").?;
+    boss.request.provider = .codex;
+    beginTurnChatKey(&daemon, boss);
+    const key = try codex_chat_keys.keyFor(codex_chat_keys.currentTurn().?, 1, "c-boss", .{ .url = "http://127.0.0.1:1/mcp", .cwd = "/repo" });
+    leaveTurnChatKey();
+    boss.codex_key.store(.given, .release);
+    const by_boss = "{\"workspace_id\":\"ws\",\"parent_thread_id\":\"boss\",\"local_thread_id\":\"third\"}";
+    for ([_][]const u8{ "", " c-peer c-peer" }) |conversation| {
+        _ = try t.ask("chat.links.create", by_boss, try t.withKey(try std.fmt.allocPrint(arena, "{s}{s}", .{ key, conversation })));
+        try std.testing.expectEqual(@as(usize, 0), (try t.provenLinks("third")).len);
+    }
+    const proof = try std.fmt.allocPrint(arena, "{s} c-boss c-boss", .{key});
+    _ = try t.ask("chat.links.create", by_boss, try t.withKey(proof));
+    try std.testing.expect((try t.provenLinks("third"))[0].linker.eql(T.chat("boss")));
+    const from_boss = try C.opened(t, "from-boss", "ws", "boss", .{ .chat_key = proof });
+    try std.testing.expect(from_boss.starters.len == 1 and from_boss.starters[0].eql(T.chat("boss")));
+
+    // Without its key it has at most a token, which any agent could have read.
+    // That proves a chat only where Codex is too old for keys.
+    const wren: chat_starters.Chat = .{ .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = t.wren.thread_id };
+    for ([_][]const u8{ "peer-1", "wren-1" }, [_]chat_starters.Chat{ T.chat("peer"), wren }) |turn_id, chat| {
+        const turn = daemon.findChatTurn(turn_id).?;
+        turn.request.provider = .codex;
+        const token = try caller_token.mintAlloc(arena, chat.workspace_id, chat.thread_id);
+        const link = try std.fmt.allocPrint(arena, "{{\"workspace_id\":\"ws\",\"parent_workspace_id\":\"{s}\",\"parent_thread_id\":\"{s}\",\"local_thread_id\":\"boss\"}}", .{ chat.workspace_id, chat.thread_id });
+        const caller = try std.fmt.allocPrint(arena, "{{\"via_agent\":true,\"caller_token\":\"{s}\"}}", .{token});
+        const known = (try t.provenLinks("boss")).len;
+        for ([_]codex_chat_keys.Outcome{ .withheld, .undecided, .cannot }) |outcome| {
+            errdefer std.debug.print("{s} {t}\n", .{ turn_id, outcome });
+            turn.codex_key.store(outcome, .release);
+            const counts = outcome == .cannot;
+            const child = try std.fmt.allocPrint(arena, "{s}-{t}", .{ turn_id, outcome });
+            const chain = try C.opened(t, child, chat.workspace_id, chat.thread_id, .{ .caller_token = token });
+            if (counts) {
+                try std.testing.expect(chain.starters.len == 1 and chain.starters[0].eql(chat));
+            } else try std.testing.expect(chain.starters.len == 0 and chain.top.unproven == .no_record);
+            _ = try t.ask("chat.links.create", link, caller);
+            try std.testing.expectEqual(known + @intFromBool(counts), (try t.provenLinks("boss")).len);
+        }
+    }
+}
+
 test "no chat is private until marked, and a marked one shows other agents nothing" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
