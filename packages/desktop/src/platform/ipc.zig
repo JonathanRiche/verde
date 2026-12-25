@@ -1519,12 +1519,13 @@ test "unix request cancel abandons a pending response promptly" {
     if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     var threaded = std.Io.Threaded.init_single_threaded;
     const io = threaded.io();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const dir_len = try tmp.dir.realPath(std.testing.io, &path_buf);
-    const endpoint = try std.fs.path.join(std.testing.allocator, &.{ path_buf[0..dir_len], "c.sock" });
+    // A socket path holds about 100 bytes, fewer than the path of a checkout
+    // may have, so the socket is not in the test's own folder.
+    var random: [8]u8 = undefined;
+    std.testing.io.random(&random);
+    const endpoint = try std.testing.allocator.print("/tmp/verde-cancel-{s}.sock", .{&std.fmt.bytesToHex(random, .lower)});
     defer std.testing.allocator.free(endpoint);
+    defer std.Io.Dir.deleteFileAbsolute(std.testing.io, endpoint) catch {};
     // A listener that never answers stands in for a parked long-poll.
     const address = try std.Io.net.UnixAddress.init(endpoint);
     var listener = try address.listen(io, .{});
