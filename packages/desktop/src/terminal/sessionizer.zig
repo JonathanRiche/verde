@@ -19743,7 +19743,7 @@ fn companionResponse(daemon: *Daemon, id_value: std.json.Value, method: []const 
                 }
                 // ...and its effort and speed, like a composer selection.
                 if ((request.effort != null or request.speed != null) and result.companion.thread_id.len > 0) {
-                    if (applyCompanionPrefsLocked(svc, result.companion, result.companion.provider, companions.HOME_WORKSPACE_ID, result.companion.thread_id)) |revision| {
+                    if (applyCompanionPrefsLocked(svc, result.companion, result.companion.provider, companions.HOME_WORKSPACE_ID, result.companion.thread_id, request.effort != null)) |revision| {
                         thread_revision = @max(thread_revision orelse 0, revision);
                     }
                 }
@@ -22883,14 +22883,15 @@ fn syncCompanionThreadPrefsLocked(svc: *StoreService, workspace_id: []const u8, 
     var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena_state.deinit();
     const companion = (companions.findByThread(svc.store.conn, arena_state.allocator(), workspace_id, thread_id) catch null) orelse return null;
-    return applyCompanionPrefsLocked(svc, companion, companion.provider, workspace_id, thread_id);
+    return applyCompanionPrefsLocked(svc, companion, companion.provider, workspace_id, thread_id, false);
 }
 
 /// Applies `companion`'s effort and speed to any thread it drives (its own
-/// thread, or a chat a routine opened for it on `provider`). Caller holds the store mutex.
-fn applyCompanionPrefsLocked(svc: *StoreService, companion: companions.Companion, provider: []const u8, workspace_id: []const u8, thread_id: []const u8) ?u64 {
+/// thread, or a chat a routine opened for it on `provider`). A Default effort leaves the variant picked in that
+/// chat unless `effort_picked`. Caller holds the store mutex.
+fn applyCompanionPrefsLocked(svc: *StoreService, companion: companions.Companion, provider: []const u8, workspace_id: []const u8, thread_id: []const u8, effort_picked: bool) ?u64 {
     const reasoning = companions.threadReasoning(provider, companions.carriedEffort(companion.provider, provider, companion.effort));
-    return svc.store.setThreadExecutionPrefs(workspace_id, thread_id, reasoning.effort, reasoning.variant, companions.threadFastMode(companion)) catch |err| {
+    return svc.store.setThreadExecutionPrefs(workspace_id, thread_id, reasoning.effort, reasoning.variant orelse if (effort_picked) "" else null, companions.threadFastMode(companion)) catch |err| {
         log.warn("companion effort/speed not applied to {s}: {s}", .{ thread_id, @errorName(err) });
         return null;
     };
@@ -24831,7 +24832,7 @@ fn fireScheduleRun(daemon: *Daemon, arena: std.mem.Allocator, svc: *StoreService
                 defer svc.mutex.unlock();
                 if (companionForSchedule(arena, svc.store.conn, schedule)) |owner| {
                     if (companions.find(svc.store.conn, arena, owner) catch null) |companion| {
-                        if (applyCompanionPrefsLocked(svc, companion, target.provider, target.workspace_id, minted)) |revision| daemon.appendJournalEntry(.chat_thread, minted, target.workspace_id, .{ .store = revision });
+                        if (applyCompanionPrefsLocked(svc, companion, target.provider, target.workspace_id, minted, false)) |revision| daemon.appendJournalEntry(.chat_thread, minted, target.workspace_id, .{ .store = revision });
                     }
                 }
             }
@@ -44063,6 +44064,70 @@ test "message reactions: user and companion, idempotent, listed, tailed, validat
         var row = (try service.store.conn.row("select count(*) from message_reactions where workspace_id='react-ws'", .{})).?;
         defer row.deinit();
         try std.testing.expectEqual(@as(i64, 0), row.int(0));
+    }
+}
+
+test "companion effort: a picked Default clears a chat's Cursor or OpenCode variant, other syncs keep it" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const service = daemon.store_service.?;
+    const H = struct {
+        fn call(d: *Daemon, a: std.mem.Allocator, method: []const u8, params: anytype) !void {
+            const reply = try testPrRpc(d, a, method, params);
+            if (reply.object.get("error")) |err| {
+                std.debug.print("{s}: {s}\n", .{ method, err.object.get("message").?.string });
+                return error.TestUnexpectedError;
+            }
+        }
+        fn expectVariant(svc: *StoreService, thread_id: []const u8, want: ?[]const u8) !void {
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            var row = (try svc.store.conn.row("select reasoning_variant from threads where local_thread_id=?", .{thread_id})).?;
+            defer row.deinit();
+            try std.testing.expectEqualStrings(want orelse "(default)", row.nullableText(0) orelse "(default)");
+        }
+    };
+    for ([_][3][]const u8{ .{ "Juniper", "cursor", "gpt-5.5-medium" }, .{ "Moss", "opencode", "anthropic/claude-sonnet" } }) |case| {
+        const name, const provider, const model = case;
+        const companion = blk: {
+            lockStoreService(service);
+            defer service.mutex.unlock();
+            break :blk (try companions.create(&service.store, std.testing.io, arena, root, .{ .name = name, .provider = provider, .model = model, .effort = "high" }, 1)).companion;
+        };
+        try H.expectVariant(service, companion.thread_id, "high");
+        try H.call(&daemon, arena, companions.METHOD_UPDATE, .{ .id = companion.id, .effort = "" });
+        try H.expectVariant(service, companion.thread_id, null);
+
+        // Picked in the chat itself: nobody chose Default for the companion since.
+        {
+            lockStoreService(service);
+            defer service.mutex.unlock();
+            _ = try service.store.setThreadReasoning(companions.HOME_WORKSPACE_ID, companion.thread_id, null, "low");
+        }
+        try H.call(&daemon, arena, companions.METHOD_UPDATE, .{ .id = companion.id, .speed = "standard" });
+        try H.expectVariant(service, companion.thread_id, "low");
+        syncCompanionThreadPrefs(&daemon, service, companions.HOME_WORKSPACE_ID, companion.thread_id);
+        try H.expectVariant(service, companion.thread_id, "low");
+
+        // Default picked again clears it, also where the companion already had Default.
+        try H.call(&daemon, arena, companions.METHOD_UPDATE, .{ .id = companion.id, .effort = "" });
+        try H.expectVariant(service, companion.thread_id, null);
+        try H.call(&daemon, arena, companions.METHOD_UPDATE, .{ .id = companion.id, .effort = "high" });
+        try H.call(&daemon, arena, "companion.brain.switch", .{ .companion_id = companion.id, .provider = provider, .model = model, .effort = "", .brief = false });
+        try H.expectVariant(service, companion.thread_id, null);
     }
 }
 

@@ -4990,7 +4990,7 @@ pub const Store = struct {
 
     /// Sets a thread's reasoning and fast mode, as the chat composer's
     /// selection does (null clears to the harness default, except that a null
-    /// variant keeps the one picked in the chat). Used to keep a
+    /// variant keeps the one picked in the chat and "" clears it). Used to keep a
     /// companion's thread on the companion's brain settings. Returns the new
     /// revision, or null when nothing changed.
     pub fn setThreadExecutionPrefs(
@@ -5016,7 +5016,7 @@ pub const Store = struct {
         current.deinit();
         if (unchanged) return null;
         self.conn.exec(
-            "update threads set reasoning_effort = ?1, fast_mode = ?2, reasoning_variant = coalesce(?5, reasoning_variant) where workspace_id = (select id from workspaces where workspace_id = ?3) and local_thread_id = ?4",
+            "update threads set reasoning_effort = ?1, fast_mode = ?2, reasoning_variant = nullif(coalesce(?5, reasoning_variant), '') where workspace_id = (select id from workspaces where workspace_id = ?3) and local_thread_id = ?4",
             .{ effort_code, fast_code, workspace_id, local_thread_id, reasoning_variant },
         ) catch |err| return mapStoreError(err);
         const revision = self.readStoreRevision() catch |err| return mapStoreError(err);
