@@ -1462,6 +1462,7 @@ pub const Client = struct {
             .cwd = .inherit,
             .environ_map = env_map,
             .scope = .agent,
+            .ends_with_daemon = true,
         }) catch |err| {
             runtime_log.diagnostic("codex.spawnWebSocketServer process.spawn failed: {s}", .{@errorName(err)});
             return err;

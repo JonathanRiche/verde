@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const process_env = @import("../platform/env.zig");
 const own_scope = @import("own_scope.zig");
+const daemon_guard = @import("daemon_guard.zig");
 const agent_origin = @import("agent_origin.zig");
 
 const windows = std.os.windows;
@@ -26,6 +27,10 @@ pub const SpawnOptions = struct {
     /// A command a person typed that only shares the agents' scope. Everything
     /// else with `scope = .agent` is marked as an agent (agent_origin.zig).
     typed_by_person: bool = false,
+    /// Ends the child soon after the daemon, however that ends. For a server
+    /// that would run on alone; a child on the daemon's pipes notices itself.
+    /// Windows' job objects end every owned child with the daemon.
+    ends_with_daemon: bool = false,
 };
 
 /// A spawned child plus the platform resource that owns its descendants.
@@ -234,7 +239,7 @@ const libc_process = if (builtin.os.tag != .windows and builtin.os.tag != .wasi 
 /// Detects child exit while deliberately leaving the leader as a zombie.
 /// Desktop targets use POSIX waitid(WNOWAIT); Windows already retains an exact
 /// process/job handle and therefore never enters this path.
-fn waitForExitedUnreaped(pid: std.posix.pid_t, nohang: bool) !bool {
+pub fn waitForExitedUnreaped(pid: std.posix.pid_t, nohang: bool) !bool {
     comptime std.debug.assert(builtin.os.tag != .windows and builtin.os.tag != .wasi);
     comptime if (wait_id_options.exited == 0) {
         @compileError("owned POSIX process trees require waitid(WNOWAIT) support");
@@ -324,11 +329,16 @@ pub fn spawn(
         if (job) |handle| windows.CloseHandle(handle);
     };
 
-    const scoped_argv = if (options.scope) |kind| own_scope.childArgv(allocator, kind, argv) else null;
+    var pid_buffer: [16]u8 = undefined;
+    const guarded_argv = if (options.ends_with_daemon) daemon_guard.childArgv(allocator, argv, &pid_buffer) else null;
+    defer if (guarded_argv) |guarded| allocator.free(guarded);
+    const own_argv = guarded_argv orelse argv;
+
+    const scoped_argv = if (options.scope) |kind| own_scope.childArgv(allocator, kind, own_argv) else null;
     defer if (scoped_argv) |scoped| allocator.free(scoped);
 
     var child = try std.process.spawn(io, .{
-        .argv = scoped_argv orelse argv,
+        .argv = scoped_argv orelse own_argv,
         .cwd = options.cwd,
         .environ_map = env_map,
         .stdin = options.stdin,

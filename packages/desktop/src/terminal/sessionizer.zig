@@ -13977,7 +13977,10 @@ pub fn runDaemonForTest(
     defer allocator.free(pid_path);
 
     var daemon = Daemon.initWithPrefPath(allocator, pref_path);
-    defer daemon.deinit();
+    defer {
+        daemon.deinit();
+        harness.shutdownOwnedProviderProcesses();
+    }
     daemon.idle_exit_ms = null;
     if (configure_fn) |cfg| try cfg(configure_ctx.?, &daemon);
     daemon.registry.revision_hook = .{ .context = &daemon, .notify = registryRevisionHookNotify };

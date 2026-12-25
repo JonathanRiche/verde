@@ -7,6 +7,9 @@
 //! orphan is pure garbage that blocks recovery. Everything here therefore goes
 //! by /proc and signals, never by the socket, and works the same for servers
 //! from before the password existed.
+//!
+//! platform/daemon_guard.zig ends a server soon after its daemon. This is for
+//! one that is still finishing a turn and for those of an older Verde.
 
 const std = @import("std");
 const builtin = @import("builtin");
